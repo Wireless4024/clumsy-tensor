@@ -86,9 +86,12 @@ const ADDRESSES: [&str; 2] = ["10.80.0.1", "10.80.0.2"];
 const OWN: &str = "gangfault-";
 /// The two ends of the virtual pair, one in each namespace.
 const PAIR: [&str; 2] = ["fault0", "fault1"];
-/// How long the two ends of a link have to see each other: a port takes a few seconds to
-/// agree with the other end of its cable.
+/// How long each end of a link has to see a carrier: a port takes a few seconds to agree
+/// with the other end of its cable.
 const CARRIER: Duration = Duration::from_secs(15);
+/// How long Docker waits for whoever still holds the output of a process that has ended,
+/// before it hands the status of that process on.
+const HELD: Duration = Duration::from_secs(2);
 /// The image the containers of the harness run: directories and links, and no file. What
 /// runs in one is this machine's `/usr` and what was built here, which it has at [`BUILT`].
 const IMAGE: &str = "clumsy-gang-fault-root";
@@ -109,7 +112,8 @@ pub struct Options {
     #[arg(long, value_enum)]
     started_by: Option<Starter>,
     /// Two ports of this machine that a cable joins: the link of netns and of containers, in
-    /// place of a virtual pair. Both have to be down and without an address, and are left so.
+    /// place of a virtual pair. Both have to be set down, without an address and in no bridge
+    /// or bond, and are left so.
     #[arg(long, value_name = "PORT,PORT")]
     wire: Option<String>,
     /// Print what the launcher and the members wrote for every row, not only for one that
@@ -211,6 +215,10 @@ pub fn run(root: &Path, options: Options) -> Result<()> {
         }
     };
     let built = build(root)?;
+    if place != Place::Host {
+        // A port that a harness left in a namespace is back before the ports are looked at.
+        sweep(place == Place::Containers)?;
+    }
     let wire = wire.as_deref().map(ports).transpose()?;
     let user = user()?;
     let mut failed = Vec::new();
@@ -222,12 +230,12 @@ pub fn run(root: &Path, options: Options) -> Result<()> {
             Place::Containers => (Some(Namespaces::make(Some(&built), wire.as_ref())?), BUILT),
         };
         let harness = Harness {
-            gang: format!("{at}/{GANG}"),
-            member: format!("{at}/{MEMBER}"),
+            gang: format!("{at}/{GANG}").into(),
+            member: format!("{at}/{MEMBER}").into(),
             place,
             starter,
             namespaces,
-            user: user.clone(),
+            user: user.as_str().into(),
             verbose,
         };
         if !harness.row(fault)? {
@@ -261,26 +269,30 @@ fn build(root: &Path) -> Result<String> {
     text.with_context(|| format!("{} is not text", built.display()))
 }
 
-/// The two ports `wire` names. A port that is up or has an address is in use: in a namespace
-/// it loses both, and the harness gives neither back.
-fn ports(wire: &str) -> Result<[String; 2]> {
+/// The two ports `wire` names. A port that is set up, has an address or is part of a bridge
+/// or a bond is in use: in a namespace it loses all of that, and the harness gives none of it
+/// back.
+fn ports(wire: &str) -> Result<[Box<str>; 2]> {
     let ports = wire.split_once(',').filter(|(first, second)| first != second);
     let (first, second) = ports.context("--wire takes two ports of this machine, as PORT,PORT")?;
     for port in [first, second] {
-        let shown = call("ip", &["-brief", "address", "show", "dev", port]);
+        let shown = call("ip", &["-json", "address", "show", "dev", port]);
         let shown = shown.with_context(|| format!("{port} is no port of this machine"))?;
-        // The name, the state, and then every address.
-        let mut shown = shown.split_whitespace().skip(1);
-        let state = shown.next().unwrap_or_default();
-        let addresses: Vec<&str> = shown.collect();
+        let shown: Vec<serde_json::Value> = serde_json::from_str(&shown).context("`ip` wrote no JSON")?;
+        let shown = shown.first().with_context(|| format!("`ip` shows no {port}"))?;
+        let has = |flag: &str| {
+            shown["flags"]
+                .as_array()
+                .is_some_and(|flags| flags.iter().any(|has| has == flag))
+        };
+        let addresses = shown["addr_info"].as_array().map_or(0, Vec::len);
         ensure!(
-            state == "DOWN" && addresses.is_empty(),
-            "{port} is {state} with {} addresses: the harness takes a port that is down and has none, and leaves it \
-             so",
-            addresses.len()
+            !has("UP") && addresses == 0 && shown.get("master").is_none(),
+            "{port} is in use: the harness takes a port that is set down, has no address and is in no bridge or \
+             bond, and leaves it so"
         );
     }
-    Ok([first, second].map(str::to_owned))
+    Ok([first, second].map(Box::from))
 }
 
 /// The number of the user this process runs as, which a process in a namespace runs as too.
@@ -338,9 +350,9 @@ fn signal(as_root: bool, name: &str, processes: &[u32]) -> Result<()> {
 /// its own, and its network namespace is given a name here, so that this side works on a
 /// container as it does on a namespace it made.
 struct Namespaces {
-    names: [String; 2],
+    names: [Box<str>; 2],
     /// The device of the link in each namespace.
-    devices: [String; 2],
+    devices: [Box<str>; 2],
     /// Whether each namespace is a container's.
     containers: bool,
     /// Whether the devices are ports of this machine, and no virtual pair.
@@ -350,27 +362,13 @@ struct Namespaces {
 impl Namespaces {
     /// Make the two, as containers that have the directory `built` when there is one, and
     /// joined by the ports of `wire` when there is one.
-    fn make(built: Option<&str>, wire: Option<&[String; 2]>) -> Result<Self> {
-        sudo(&["true"]).context("two network namespaces take `sudo` without a password")?;
-        let listed = call("ip", &["netns", "list"]);
-        let listed = listed.context("two network namespaces take the `ip` command of iproute2")?;
-        // A harness that was killed left its namespaces, and whatever it had stopped in them.
-        let stale = |name: &&str| maker(name).is_some_and(|maker| !harness(maker));
-        let names = listed.lines().filter_map(|line| line.split_whitespace().next());
-        names.filter(stale).for_each(remove);
-        if built.is_some() {
-            let listed = call("docker", &["ps", "--all", "--format", "{{.Names}}"]);
-            let listed = listed.context("two containers take Docker on this machine")?;
-            for name in listed.lines().map(str::trim).filter(stale) {
-                let _ = call("docker", &["rm", "--force", name]);
-            }
-        }
+    fn make(built: Option<&str>, wire: Option<&[Box<str>; 2]>) -> Result<Self> {
         let own = std::process::id();
         // What is made from here on is taken away again when this is dropped, also when
         // making it fails half way.
         let made = Self {
-            names: [0, 1].map(|side| format!("{OWN}{own}-{side}")),
-            devices: wire.map_or_else(|| PAIR.map(str::to_owned), Clone::clone),
+            names: [0, 1].map(|side| format!("{OWN}{own}-{side}").into()),
+            devices: wire.map_or_else(|| PAIR.map(Box::from), Clone::clone),
             containers: built.is_some(),
             wired: wire.is_some(),
         };
@@ -408,18 +406,13 @@ impl Namespaces {
             }
             run.extend([IMAGE, "sleep", "infinity"]);
             call("docker", &run)?;
-            let first = call("docker", &["inspect", "--format", "{{.State.Pid}}", name])?;
-            let first = first.trim();
-            // A daemon may count processes as another machine does, and the number it gives
-            // is then a stranger's here. The harness kills by namespace: it takes the number
-            // only of a process whose root says it is this container.
-            let host = sudo(&["cat", &format!("/proc/{first}/root/etc/hostname")]);
+            let first = first(name)?;
             ensure!(
-                host.is_ok_and(|host| host.trim() == name),
+                runs_here(name, &first),
                 "Docker runs {name} as its process {first}, which is not that container on this machine: the \
                  place containers takes a daemon whose processes this machine counts"
             );
-            sudo(&["ip", "netns", "attach", name, first])?;
+            sudo(&["ip", "netns", "attach", name, &first])?;
         }
         let [first, _] = &self.names;
         let gang = format!("{BUILT}/{GANG}");
@@ -438,7 +431,7 @@ impl Namespaces {
     }
 
     /// Join the two namespaces, by the ports of the wire or by a virtual pair, and wait for
-    /// both ends to see each other.
+    /// each end to see a carrier.
     fn join(&self) -> Result<()> {
         let [first, second] = &self.names;
         let [here, there] = &self.devices;
@@ -478,7 +471,7 @@ impl Namespaces {
             }
             ensure!(
                 Instant::now() < until,
-                "{here} and {there} do not see each other after {CARRIER:?}: no cable joins them"
+                "{here} and {there} do not both see a carrier after {CARRIER:?}: no cable joins them"
             );
             thread::sleep(Duration::from_millis(50));
         }
@@ -487,7 +480,7 @@ impl Namespaces {
     /// The words that run what follows them in the namespace `side`, as `user` where the
     /// namespace has the users of this machine.
     fn enter(&self, side: usize, user: &str) -> Vec<String> {
-        let name = self.names[side].as_str();
+        let name = &*self.names[side];
         let user = format!("#{user}");
         let words: &[&str] = match self.containers {
             true => &["docker", "exec", name],
@@ -536,7 +529,9 @@ impl Namespaces {
 impl Drop for Namespaces {
     fn drop(&mut self) {
         for name in &self.names {
-            remove(name);
+            if let Err(kept) = remove(name) {
+                eprintln!("{kept:#}");
+            }
             if self.containers {
                 let _ = call("docker", &["rm", "--force", name]);
             }
@@ -550,8 +545,10 @@ fn image(built: &str) -> Result<()> {
     if call("docker", &["image", "inspect", "--format", "{{.Id}}", IMAGE]).is_ok() {
         return Ok(());
     }
+    // A machine has those of these that its loader and its shell take.
     let links = ["/bin", "/sbin", "/lib", "/lib64"];
-    for link in links {
+    let links: Vec<&str> = links.into_iter().filter(|link| Path::new(link).exists()).collect();
+    for link in &links {
         let into = fs::read_link(link);
         ensure!(
             into.is_ok_and(|into| into.starts_with("usr") || into.starts_with("/usr")),
@@ -602,7 +599,7 @@ fn maker(name: &str) -> Option<u32> {
 
 /// Whether the process `id` is a harness that runs.
 fn harness(id: u32) -> bool {
-    Process::read(id).is_some_and(|(process, _)| process.name == "xtask")
+    Process::read(id).is_some_and(|(process, _)| &*process.name == "xtask")
 }
 
 /// The processes in the namespace `name`.
@@ -624,26 +621,93 @@ fn inner(status: &str) -> Option<u32> {
     numbers.split_whitespace().last()?.parse().ok()
 }
 
+/// Remove what a harness that was killed left: its namespaces with whatever it had stopped
+/// in them, and its containers when `containers` says to look for them.
+fn sweep(containers: bool) -> Result<()> {
+    sudo(&["true"]).context("two network namespaces take `sudo` without a password")?;
+    let listed = call("ip", &["netns", "list"]);
+    let listed = listed.context("two network namespaces take the `ip` command of iproute2")?;
+    let stale = |name: &&str| maker(name).is_some_and(|maker| !harness(maker));
+    let names = listed.lines().filter_map(|line| line.split_whitespace().next());
+    for name in names.filter(stale) {
+        remove(name)?;
+    }
+    if !containers {
+        return Ok(());
+    }
+    let listed = call("docker", &["ps", "--all", "--format", "{{.Names}}"]);
+    let listed = listed.context("two containers take Docker on this machine")?;
+    for name in listed.lines().map(str::trim).filter(stale) {
+        // One that still runs has a network namespace that lost its name here, and a port
+        // may be in it.
+        let first = first(name).unwrap_or_default();
+        if first != "0" && !first.is_empty() {
+            if !runs_here(name, &first) {
+                // The daemon runs it for a harness that this machine does not count.
+                continue;
+            }
+            sudo(&["ip", "netns", "attach", name, &first])?;
+            remove(name)?;
+        }
+        let _ = call("docker", &["rm", "--force", name]);
+    }
+    Ok(())
+}
+
+/// The first process of the container `name`, as its daemon counts it: 0 when it does not
+/// run.
+fn first(name: &str) -> Result<String> {
+    let first = call("docker", &["inspect", "--format", "{{.State.Pid}}", name])?;
+    Ok(first.trim().to_owned())
+}
+
+/// Whether the process `first` of this machine is the container `name`: its root says so. A
+/// daemon may count processes as another machine does, and the number it gives is then a
+/// stranger's here. The harness kills by namespace, and takes no such number.
+fn runs_here(name: &str, first: &str) -> bool {
+    let host = sudo(&["cat", &format!("/proc/{first}/root/etc/hostname")]);
+    host.is_ok_and(|host| host.trim() == name)
+}
+
+/// The name of `link`, which `ip` shows in JSON with its details, when it is a port of a
+/// machine: a link of no kind that is no loopback. The host hands such a link to the
+/// machine's first namespace when its namespace goes, and every other link goes with it.
+fn port(link: &serde_json::Value) -> Option<&str> {
+    let plain = link.get("linkinfo").is_none() && link["link_type"] != "loopback";
+    link["ifname"].as_str().filter(|_| plain)
+}
+
 /// Remove the namespace `name` with whatever is in it, but for a port of this machine, which
 /// comes back to the namespace of this process. A namespace that is gone already takes
-/// nothing with it.
-fn remove(name: &str) {
+/// nothing with it. One whose port did not come back stays, and is the error.
+fn remove(name: &str) -> Result<()> {
     let _ = signal(true, "KILL", &inside(name).unwrap_or_default());
     for device in PAIR {
         let _ = sudo(&["ip", "-n", name, "link", "delete", device]);
     }
-    // The host hands a port that is in a namespace as it goes to the machine's first
-    // namespace, which a harness that runs in a container is not in. Whatever link is left
-    // goes back here first. One that cannot move, as the loopback, goes with the namespace.
+    if !Path::new("/var/run/netns").join(name).exists() {
+        return Ok(());
+    }
+    // The first namespace of the machine is one a harness that runs in a container is not
+    // in: a port that went there is out of its reach.
+    let kept = || format!("the namespace {name} is kept, for a port of this machine may be in it");
+    let links = sudo(&["ip", "-n", name, "-json", "-details", "link", "show"]).with_context(kept)?;
+    let links: Vec<serde_json::Value> = serde_json::from_str(&links).with_context(kept)?;
     let own = std::process::id().to_string();
-    let links = sudo(&["ip", "-n", name, "-brief", "link"]).unwrap_or_default();
-    let links = links
-        .lines()
-        .filter_map(|line| line.split_whitespace().next()?.split('@').next());
-    for device in links.filter(|device| *device != "lo") {
-        let _ = sudo(&["ip", "-n", name, "link", "set", "dev", device, "netns", &own]);
+    let moves = |link: &&serde_json::Value| link["link_type"] != "loopback";
+    for link in links.iter().filter(moves) {
+        let Some(device) = link["ifname"].as_str() else {
+            continue;
+        };
+        let moved = sudo(&["ip", "-n", name, "link", "set", "dev", device, "netns", &own]);
+        // A link of a kind that cannot move goes with its namespace, as a tunnel does that
+        // the host puts in every namespace. A port would not.
+        if port(link).is_some() {
+            moved.with_context(kept)?;
+        }
     }
     let _ = sudo(&["ip", "netns", "del", name]);
+    Ok(())
 }
 
 /// A process as `/proc` shows it.
@@ -653,7 +717,7 @@ struct Process {
     parent: u32,
     /// When it started, in ticks since the host did: with it the number names one process.
     started: u64,
-    name: String,
+    name: Box<str>,
 }
 
 impl Process {
@@ -667,7 +731,7 @@ impl Process {
     /// third.
     fn parse(id: u32, stat: &str) -> Option<(Self, char)> {
         let (head, tail) = stat.rsplit_once(") ")?;
-        let name = head.split_once(" (")?.1.to_owned();
+        let name = head.split_once(" (")?.1.into();
         let mut fields = tail.split(' ');
         let state = fields.next()?.chars().next()?;
         let parent = fields.next()?.parse().ok()?;
@@ -771,7 +835,7 @@ struct Job {
     as_root: bool,
     /// The namespaces of the containers the job runs in, when it does. What runs in a
     /// container is under no process of this side.
-    containers: Vec<String>,
+    containers: Box<[Box<str>]>,
 }
 
 impl Job {
@@ -843,7 +907,7 @@ impl Job {
 
     /// The launcher itself, which is under what entered its namespace when there is one.
     fn launcher(&self) -> Result<u32> {
-        let launcher = self.tree.iter().find(|process| process.name == "clumsy-gang");
+        let launcher = self.tree.iter().find(|process| &*process.name == "clumsy-gang");
         launcher.map(|process| process.id).context("the job has no launcher")
     }
 
@@ -852,7 +916,7 @@ impl Job {
         let mut chain = vec![process];
         let of = |id: u32| self.tree.iter().find(|process| process.id == id);
         while let Some(above) = chain.last().and_then(|last| of(of(*last)?.parent)) {
-            if above.name == "clumsy-gang" {
+            if &*above.name == "clumsy-gang" {
                 break;
             }
             chain.push(above.id);
@@ -904,6 +968,12 @@ impl Job {
     /// The processes of the job that are still there after [`STRAGGLE`], or as soon as none
     /// is left other than `but`.
     fn left(&mut self, but: &[u32]) -> Vec<Process> {
+        // A process that came since the job was looked at is one of its own too.
+        for process in self.now().unwrap_or_default() {
+            if !self.tree.contains(&process) {
+                self.tree.push(process);
+            }
+        }
         let others: Vec<u32> = self.all().into_iter().filter(|id| !but.contains(id)).collect();
         // Running out of time is an answer here, and what is left says the rest.
         let _ = self.root.try_wait();
@@ -966,20 +1036,15 @@ impl Drop for Job {
     }
 }
 
-/// What a row found, check by check. A check that neither holds nor fails is a note.
+/// What a row found, check by check.
 #[derive(Default)]
 struct Found {
-    checks: Vec<(String, Option<bool>)>,
+    checks: Vec<(String, bool)>,
 }
 
 impl Found {
     fn check(&mut self, what: impl Into<String>, holds: bool) {
-        self.checks.push((what.into(), Some(holds)));
-    }
-
-    /// Something the row saw that the guide gives no budget for.
-    fn note(&mut self, what: impl Into<String>) {
-        self.checks.push((what.into(), None));
+        self.checks.push((what.into(), holds));
     }
 
     /// That `took` is within `budget`, which the guide gives for `what`.
@@ -1000,12 +1065,12 @@ impl Found {
 }
 
 struct Harness {
-    gang: String,
-    member: String,
+    gang: Box<str>,
+    member: Box<str>,
     place: Place,
     starter: Starter,
     namespaces: Option<Namespaces>,
-    user: String,
+    user: Box<str>,
     verbose: bool,
 }
 
@@ -1047,7 +1112,7 @@ impl Harness {
             None => Vec::new(),
         };
         let own = |words: &[&str]| words.iter().map(|word| (*word).to_owned()).collect::<Vec<_>>();
-        words.push(self.gang.clone());
+        words.push(self.gang.to_string());
         words.extend(own(&["--slots", "2", "--record", "--rendezvous-deadline-ms"]));
         words.push(meet.as_millis().to_string());
         words.extend(own(&[
@@ -1077,7 +1142,7 @@ impl Harness {
         );
         told.listen(root.stderr.take().context("the launcher has no standard error")?, true);
         let tree = below(root.id());
-        let contained = self.contained().map(|namespaces| namespaces.names.to_vec());
+        let contained = self.contained().map(|namespaces| namespaces.names.clone().into());
         Ok(Job {
             root,
             told,
@@ -1098,7 +1163,19 @@ impl Harness {
             Starter::Launcher => "the launcher",
             Starter::Run => "one run of a shell",
         };
-        println!("{} {}: a gang of two, started by {by}", word(self.place), word(fault));
+        let over = match &self.namespaces {
+            Some(Namespaces {
+                devices: [here, there],
+                wired: true,
+                ..
+            }) => format!(", over the ports {here} and {there}"),
+            _ => String::new(),
+        };
+        println!(
+            "{} {}: a gang of two, started by {by}{over}",
+            word(self.place),
+            word(fault)
+        );
         let rounds = if fault == Fault::Unhurt { ROUNDS } else { ROUNDS_HURT };
         let mut job = self.start(rounds, MEET, true)?;
         let mut members = job.members()?;
@@ -1189,12 +1266,22 @@ impl Harness {
                     found.check(format!("its cause says `{say}`"), cause.contains(say));
                 }
                 found.within("the launcher left", left_at.duration_since(hurt_at), budget);
+                // Only what a container is entered by holds a status back, and for no longer
+                // than it waits for the output.
+                let held = if self.contained().is_some() {
+                    HELD
+                } else {
+                    Duration::ZERO
+                };
                 let late = told_at.duration_since(left_at);
                 if late > SLACK {
-                    found.note(format!(
-                        "its status came {:.2} s after it, through what started the launcher",
-                        late.as_secs_f64()
-                    ));
+                    let said = format!(
+                        "its status came {:.2} s after it, through what started the launcher, which may hold it for \
+                         {:.1} s",
+                        late.as_secs_f64(),
+                        held.as_secs_f64()
+                    );
+                    found.check(said, late <= held + SLACK);
                 }
                 let record = job.record();
                 let of_hurt = record.iter().find(|(slot, _)| *slot == HURT);
@@ -1215,7 +1302,7 @@ impl Harness {
                     let clients = job
                         .tree
                         .iter()
-                        .filter(|process| process.name == "docker" && process.id != top);
+                        .filter(|process| &*process.name == "docker" && process.id != top);
                     stopped.extend(clients.map(|process| process.id));
                 }
                 let left = job.left(&stopped);
@@ -1402,14 +1489,9 @@ impl Harness {
 
     /// Print what a row found, and say whether every check held.
     fn report(&self, job: &Job, found: &Found) -> bool {
-        let passed = found.checks.iter().all(|(_, holds)| *holds != Some(false));
+        let passed = found.checks.iter().all(|(_, holds)| *holds);
         for (what, holds) in &found.checks {
-            let holds = match holds {
-                Some(true) => "ok  ",
-                Some(false) => "FAIL",
-                None => "note",
-            };
-            println!("  {holds}  {what}");
+            println!("  {}  {what}", if *holds { "ok  " } else { "FAIL" });
         }
         if self.verbose || !passed {
             job.told.print();
@@ -1441,7 +1523,7 @@ mod tests {
                 id: 4242,
                 parent: 17,
                 started: 987_654,
-                name: "a (odd) name".to_owned(),
+                name: "a (odd) name".into(),
             }
         );
         assert!(Process::parse(1, "1 (cut").is_none());
@@ -1461,6 +1543,19 @@ mod tests {
         );
         assert_eq!(inner("Name:\tgang_paces\nNSpid:\t4242\n"), Some(4242));
         assert_eq!(inner("Name:\tgang_paces\n"), None);
+    }
+
+    #[test]
+    fn a_port_is_a_link_of_no_kind_that_is_no_loopback() {
+        let links = r#"[
+            {"ifname": "lo", "link_type": "loopback", "flags": ["LOOPBACK", "UP"]},
+            {"ifname": "eno1", "link_type": "ether", "flags": ["BROADCAST"], "parentbus": "pci"},
+            {"ifname": "fault0", "link_type": "ether", "linkinfo": {"info_kind": "veth"}},
+            {"ifname": "tunl0", "link_type": "ipip", "linkinfo": {"info_kind": "ipip"}}
+        ]"#;
+        let links: Vec<serde_json::Value> = serde_json::from_str(links).unwrap();
+        let ports: Vec<&str> = links.iter().filter_map(port).collect();
+        assert_eq!(ports, ["eno1"]);
     }
 
     #[test]

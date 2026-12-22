@@ -609,9 +609,12 @@ byte between the members crosses the cable between them:
 cargo xtask gang-fault containers --wire eno1,eno2
 ```
 
-Both ports have to be down and without an address. They come back to the
-network namespace the command runs in when a fault is done, down as they
-were.
+Both ports have to be set down, without an address and in no bridge or bond.
+They come back to the network namespace the command runs in when a fault is
+done, as they were, and a row names the ports it ran over. The command waits
+for each port to see a carrier. That does not show that the two see each
+other: two ports of one switch pass as well, and the gang then crosses the
+switch.
 
 A container shows two things the other places do not:
 
@@ -622,7 +625,7 @@ containers stop-member: a gang of two, started by one run of a shell
   ok    its cause says `slot 1 has been silent for 2s`
   ok    its cause says `not seen gone`
   ok    the launcher left 9.05 s after the fault, and the guide gives it 9.0 s, which a row may be over by 0.5 s
-  note  its status came 2.00 s after it, through what started the launcher
+  ok    its status came 2.00 s after it, through what started the launcher, which may hold it for 2.0 s
   ok    its record says slot 1 `was not seen gone`
   ok    the stopped member is still there
   ok    nothing else is there
@@ -632,10 +635,11 @@ containers stop-member: a gang of two, started by one run of a shell
 The launcher is gone within its budget, and `docker exec` hands its status
 on two seconds later: the `docker exec` that waits for the stopped member
 still holds the launcher's output, and Docker waits that long for it. A row
-times the launcher by its process, and notes a status that came more than
-half a second after it. The stopped member is then ended by the kill its
-place has, `docker kill` of its container, where the launcher could only
-name it.
+times the launcher by its process. A status that came more than half a
+second after it is held against those two seconds in `containers`, and fails
+the row in the other places, where nothing holds one back. The stopped
+member is then ended by the kill its place has, `docker kill` of its
+container, where the launcher could only name it.
 
 Who started a member decides the status under `stop-member` only: a launcher
 kills its own run and is done after five and a half seconds, and can only
@@ -660,7 +664,9 @@ namespaces, named `gangfault-` with its process number, and under
 `containers` two containers of the same names. The next run of either place
 removes the namespaces with whatever is in them, and the next run under
 `containers` the containers. A port of `--wire` that was left in one comes
-back first. Do not delete such a namespace by hand: a port that is in a
+back first, before the run looks for its ports, so the same command works
+again. A namespace whose port does not come back is kept, and the run ends
+with its name. Do not delete such a namespace by hand: a port that is in a
 namespace as it goes is handed to the machine's first network namespace,
 which is out of reach of a command that runs in a container. Under
 `host` it may be a launcher or a member it had stopped, which nothing looks
@@ -780,7 +786,7 @@ which holds directories and four links: `docker image rm` removes it.
   admits one process per card on its default path, so two members cannot
   share a card under it.
 
-Containers, a batch system and separate machines are
+A batch system and separate machines are
 [separate work](https://github.com/Wireless4024/clumsy-tensor/issues/80).
 
 ## Non-goals
