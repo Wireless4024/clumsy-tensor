@@ -300,7 +300,7 @@ impl Layout {
 
 async fn run(case: &Case, owner: &Device, layout: Layout, bf16_grads: [DType; 3]) -> Result<()> {
     let entry = case.entries[usize::from(matches!(layout, Layout::Inline | Layout::Broadcast))];
-    eprintln!("WGPU_POINTWISE {entry} {layout:?} bf16_grads={bf16_grads:?}");
+    eprintln!("WGPU_POINTWISE case={entry} {layout:?} bf16_grads={bf16_grads:?}");
     let mut cpu = Vec::new();
     let mut gpu = Vec::new();
     for (slot, &dtype) in case.inputs.iter().enumerate() {
@@ -353,7 +353,7 @@ async fn run(case: &Case, owner: &Device, layout: Layout, bf16_grads: [DType; 3]
     Ok(())
 }
 
-fn vulkan() -> Result<Device> {
+fn vulkan(families: &[&'static str]) -> Result<Device> {
     let owner = device()?;
     let Device::Dynamic(dynamic) = &owner else {
         unreachable!()
@@ -363,8 +363,35 @@ fn vulkan() -> Result<Device> {
             .unwrap()
             .contains(clumsy_wgpu_backend::SHADER_PASSTHROUGH)
     );
-    log_shaders(&owner, &["binary", "ternary"]);
+    log_shaders(&owner, families);
     Ok(owner)
+}
+
+// No ordinary Add to hide a missing accumulation launch; no direct VJPs
+// to hide a missing composition. Check the embedded family, not just the store.
+#[clumsy_compute_macros::test]
+#[ignore = "requires the ten-entry diagnostic binary bundle, data and Vulkan Float64"]
+async fn filtered_binary() -> Result<()> {
+    let owner = vulkan(&["binary"])?;
+    let mut matrix = Matrix::default();
+    matrix.accumulate::<f32>();
+    matrix.accumulate::<f64>();
+    matrix.accumulate::<BF16>();
+    matrix.binary::<f32, f32, _>(Mul);
+    matrix.binary::<f32, f32, _>(Div::default());
+    let mut expected = matrix.cases.iter().flat_map(|case| case.entries).collect::<Vec<_>>();
+    expected.sort_unstable();
+    let shaders = clumsy_kernels::catalogue::with_variant(&clumsy_kernels::BINARY, clumsy_wgpu_backend::KEY, |_, v| {
+        v.and_then(clumsy_kernels::Variant::shaders)
+    })
+    .unwrap();
+    assert_eq!(shaders.entries.iter().map(|e| e.name).collect::<Vec<_>>(), expected);
+    for case in matrix.cases {
+        for layout in [Layout::Flat, Layout::Inline] {
+            run(&case, &owner, layout, [DType::BF16; 3]).await?;
+        }
+    }
+    owner.synchronize().await
 }
 
 #[clumsy_compute_macros::test]
@@ -373,7 +400,7 @@ async fn matrix() -> Result<()> {
     if clumsy_compute::math::ALGEBRAIC_ON_ACCURATE {
         anyhow::bail!("the division RHS kernels require ordered Full division");
     }
-    let owner = vulkan()?;
+    let owner = vulkan(&["binary", "ternary"])?;
     for case in cases().cases {
         for layout in [Layout::Flat, Layout::Inline] {
             run(&case, &owner, layout, [DType::BF16; 3]).await?;
@@ -434,7 +461,7 @@ async fn boundaries() -> Result<()> {
 #[clumsy_compute_macros::test]
 #[ignore = "requires Vulkan SPIR-V, Float64 and F32 axis reductions"]
 async fn broadcast_and_packing() -> Result<()> {
-    let owner = vulkan()?;
+    let owner = vulkan(&["binary", "ternary"])?;
     // The F64 forward entry does not supply an F64 broadcast reduction.
     let wide = Tensor::from_slice_on(&[1f64, 2.], &[2], &owner).await?;
     let scalar = wide.view(DynLayout::contiguous(&[1])?, 0)?.with_grad()?;

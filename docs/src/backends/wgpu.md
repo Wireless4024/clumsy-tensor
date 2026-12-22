@@ -180,7 +180,7 @@ to compare the public operations and first-order gradients with the CPU:
 cargo xtask spirv --locked --family unary,binary,ternary --verify --store "$CLUMSY_KERNEL_BUNDLE"
 CLUMSY_AUTO_TRANSFER=0 CLUMSY_DEVICE_LOCK=wait CLUMSY_DEVICE='wgpu(adapter=0)' \
   cargo test --locked -p clumsy-tensor --no-default-features --features wgpu \
-  --test wgpu_backend -- --ignored unary:: pointwise:: --test-threads=1 --nocapture
+  --test wgpu_backend -- --ignored unary:: pointwise:: --skip filtered_binary --test-threads=1 --nocapture
 ```
 
 `pointwise::matrix` needs ordered Full division. Both `unary::double` and
@@ -188,6 +188,13 @@ the pointwise matrix require native Float64 and its float controls.
 `unary::mixed_precision_affine` also needs independent 16- and 64-bit denormal
 modes. The RTX 4080 ran both; the RX 9070 XT on RADV declined Full F16 affine
 because these modes are tied. A refusal is not numerical coverage.
+
+`pointwise::filtered_binary` instead requires a diagnostic binary bundle with
+only the contiguous and `inline_grid_stride1` F32 Mul and Div entries, and the
+contiguous and `inline_strided` BF16/F32/F64 `add_assign` entries, alongside
+`data`. With no ordinary Add, accumulation must use the direct writers. With
+no direct Mul or Div backward entry, those gradients must use the composed
+operations. An execution failure is not permission to retry.
 
 ## First-order training
 

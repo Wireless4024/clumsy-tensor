@@ -115,7 +115,7 @@ async fn division_write<S: TensorElement, G: TensorElement, D: TensorElement + D
     // inputs and the seed. Guarded bindings apply independent source origins
     // and retain external metadata. The worker rounds the full contribution to
     // D before Add, or initializes every cell without reading old contents.
-    unsafe {
+    let result = unsafe {
         kernel
             .write_into(
                 sources,
@@ -137,6 +137,29 @@ async fn division_write<S: TensorElement, G: TensorElement, D: TensorElement + D
                 },
             )
             .await
+    };
+    #[cfg(feature = "dynamic")]
+    if matches!(owner, crate::Device::Dynamic(_)) && result.as_ref().is_err_and(|e| kernel.unavailable(e)) {
+        let work = if lhs.dtype() == DType::BF16 {
+            DType::F32
+        } else {
+            lhs.dtype()
+        };
+        let partial = super::divisor_partial(&lhs.to_dtype(work).await?, &rhs.to_dtype(work).await?).await?;
+        let value = super::negate(&grad.to_dtype(work).await?.mul(&partial).await?).await?;
+        return publish(target, mode, value).await;
+    }
+    result
+}
+
+/// A filtered shader bundle can provide the composition without the direct
+/// writer. Keep the sink's rounding boundary and its single destination grant.
+#[cfg(feature = "dynamic")]
+async fn publish(target: &mut TensorMut, mode: WriteMode, value: Tensor) -> Result<()> {
+    let value = value.to_dtype(target.dtype()).await?;
+    match mode {
+        WriteMode::Overwrite => target.set(&value).await,
+        WriteMode::Add => target.add_assign(&value).await,
     }
 }
 
@@ -244,7 +267,7 @@ async fn write<
     // Guarded bindings apply source origins and retain storage and metadata.
     // Overwrite initializes every element; Add reads only its own initialized
     // destination after the worker rounds the contribution to D.
-    unsafe {
+    let result = unsafe {
         kernel
             .write_into(sources, &mut [target], &[], &work, |inputs, outputs, _| {
                 let args = prepared
@@ -260,7 +283,13 @@ async fn write<
                 })
             })
             .await
+    };
+    #[cfg(feature = "dynamic")]
+    if matches!(owner, crate::Device::Dynamic(_)) && result.as_ref().is_err_and(|e| kernel.unavailable(e)) {
+        let value = grad.mul(&other.to_dtype(grad.dtype()).await?).await?;
+        return publish(target, mode, value).await;
     }
+    result
 }
 
 async fn transposed<S: TensorElement, G: TensorElement, D: TensorElement + TransposeMulKernel<S, G>>(
