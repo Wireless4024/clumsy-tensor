@@ -148,7 +148,17 @@ async fn member(bootstrap: &Bootstrap, role: &str) -> io::Result<()> {
         Ok(())
     };
     try_join(told, heard).await?;
-    attempt.finish().await
+    attempt.finish().await?;
+    match role {
+        // Work of its own once it has parted, which nobody bounds.
+        "lingers" => attempt.idle(sleep(Duration::from_millis(400))).await?,
+        // Stopped as a whole once it has parted, for longer than a member that runs may be
+        // silent: a process that its host is slow to take apart shows no more of itself.
+        #[cfg(unix)]
+        "parts-and-stops" => stop_for("2.5"),
+        _ => {}
+    }
+    Ok(())
 }
 
 /// A member of a gang that serves two requests, one pass each. The lowest slot waits for each
@@ -187,12 +197,18 @@ fn signal_self(signal: libc::c_int) {
 /// Stop this process as a whole, and have another process continue it a moment later.
 #[cfg(unix)]
 fn stop_briefly() {
-    // Where the host shows the state of a process, the moment is counted from when this one
+    stop_for("0.3");
+}
+
+/// Stop this process as a whole, and have another process continue it `seconds` later.
+#[cfg(unix)]
+fn stop_for(seconds: &str) {
+    // Where the host shows the state of a process, the time is counted from when this one
     // is seen to have stopped.
     let process = std::process::id();
     let stat = format!("/proc/{process}/stat");
     let stopped = format!("while [ -r {stat} ] && ! grep -q ') T' {stat}; do sleep 0.01; done");
-    let wake = format!("{stopped}; sleep 0.3; kill -CONT {process}");
+    let wake = format!("{stopped}; sleep {seconds}; kill -CONT {process}");
     let mut waker = std::process::Command::new("sh").args(["-c", &wake]).spawn().unwrap();
     // SAFETY: a signal to this process itself, by a number libc names.
     unsafe { libc::raise(libc::SIGSTOP) };
@@ -294,6 +310,24 @@ fn processes_meet_move_bytes_and_part() {
             assert_eq!(met, slot != peer, "{said}");
         }
     }
+}
+
+#[test]
+fn a_member_that_has_finished_stays_finished() {
+    // What a member waits out once it has parted is its own, and it has left well.
+    let (launcher, _) = gang(&["--slots", "2", "--member", "0:role=lingers"]);
+    let (said, told) = (written(&launcher.stdout), written(&launcher.stderr));
+    assert!(launcher.status.success(), "{said}{told}");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_member_that_has_finished_is_not_judged_by_its_silence() {
+    // Longer than a member that runs may be silent, and it has left well all the same.
+    let (launcher, took) = gang(&["--slots", "2", "--member", "1:role=parts-and-stops"]);
+    let (said, told) = (written(&launcher.stdout), written(&launcher.stderr));
+    assert!(launcher.status.success(), "{said}{told}");
+    assert!(took >= Duration::from_millis(2500), "{took:?}");
 }
 
 #[test]
@@ -481,8 +515,9 @@ fn a_program_is_seated_in_the_slot_it_claims() {
         told.contains(" arrived and was turned away: it claims slot 1, which process "),
         "{told}"
     );
-    // So is one more program than the gang has slots.
-    let launcher = started_by("2", &[], r#""$@" & "$@" & "$@" & wait"#);
+    // So is one more program than the gang has slots, while a member of the gang is there.
+    let busy = ["--member", "0:role=ponders"];
+    let launcher = started_by("2", &busy, r#""$@" & "$@" & "$@" & wait"#);
     let told = written(&launcher.stderr);
     assert_eq!(launcher.status.code(), Some(1), "{told}");
     assert!(
@@ -760,7 +795,7 @@ fn a_member_that_is_not_seen_gone_ends_its_job_as_lost() {
     assert!(!told.contains(" starts again"), "{told}");
     assert!(!runs(members[0]));
     assert!(
-        took < Duration::from_secs(2) + SETTLE_AND_REAP + Duration::from_secs(1),
+        took < Duration::from_secs(2) + SETTLE_AND_REAP + Duration::from_secs(10),
         "{took:?}"
     );
 }

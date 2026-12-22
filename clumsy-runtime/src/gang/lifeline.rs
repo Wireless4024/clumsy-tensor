@@ -25,12 +25,21 @@
 use super::{
     Bootstrap,
     Invitation,
+    elsewhere,
     refuse,
     wire::{
         Reader,
         Writer,
         read_frame,
     },
+};
+#[cfg(unix)]
+use std::os::{
+    fd::{
+        AsRawFd as _,
+        RawFd,
+    },
+    unix::net::UnixStream as Wake,
 };
 use std::{
     collections::VecDeque,
@@ -47,13 +56,6 @@ use std::{
         TcpListener,
         TcpStream,
         ToSocketAddrs as _,
-    },
-    os::{
-        fd::{
-            AsRawFd as _,
-            RawFd,
-        },
-        unix::net::UnixStream,
     },
     sync::{
         Arc,
@@ -105,6 +107,9 @@ const AWAY: Duration = Duration::from_secs(1);
 /// a second from a thread of its own, whatever its owner thread does, and so does a launcher
 /// echo.
 pub(super) const SILENCE: Duration = Duration::from_secs(2);
+/// How long a member that leaves because nobody stands by it waits for its line about that
+/// to be written.
+const SAY: Duration = Duration::from_millis(200);
 /// How long a program waits for its launcher to take its arrival.
 const ARRIVAL: Duration = Duration::from_secs(10);
 /// How long the launcher's thread waits for something to arrive before it looks anyway.
@@ -119,8 +124,9 @@ pub(super) enum Stage {
     /// It runs a pass. A member that neither begins nor ends a wait on a peer for long here
     /// is stuck.
     Running = 1,
-    /// It has parted from the gang. What it does next is its own, and a lifeline that closes
-    /// from here on says it left well.
+    /// It has parted from the gang, and stays so whatever it does next, which is its own: no
+    /// launcher takes it for stuck or silent any more, and a lifeline that closes from here
+    /// on says it left well.
     Finished = 2,
     /// It is at something that may take as long as it likes, and nobody expects it to move
     /// anything meanwhile: a request to come from outside its gang, a word of its cohort,
@@ -210,19 +216,26 @@ impl Lifeline {
         (seated.gang == bootstrap.gang && seated.slot == bootstrap.slot).then(|| standing.lifeline.clone())
     }
 
-    /// Say where this member is. That it has finished is said at once, because how its
-    /// lifeline closes is read by it, and a member may be gone before its next beat.
+    /// Say where this member is, unless it has finished: that is where it stays. That it has
+    /// finished is said at once, because how its lifeline closes is read by it, and a member
+    /// may be gone before its next beat.
     pub fn stage(&self, stage: Stage) {
-        self.0.stage.store(stage as u8, Relaxed);
+        let _ = self.put(stage);
         if stage == Stage::Finished {
             // A launcher that is gone is the beating thread's to find.
             let _ = self.0.beat();
         }
     }
 
-    /// Say that this member is idle. Whether it ran until now.
+    /// Say that this member is idle, unless it has finished. Whether it ran until now.
     pub fn idles(&self) -> bool {
-        self.0.stage.swap(Stage::Idle as u8, Relaxed) == Stage::Running as u8
+        self.put(Stage::Idle) == Some(Stage::Running as u8)
+    }
+
+    /// Put a member that has not finished at `stage`. The stage it was at, if it moved.
+    fn put(&self, stage: Stage) -> Option<u8> {
+        let moves = |at: u8| (at != Stage::Finished as u8).then_some(stage as u8);
+        self.0.stage.try_update(Relaxed, Relaxed, moves).ok()
     }
 
     /// Count a wait on a peer that begins or ends well: a sign that this member is not stuck.
@@ -257,7 +270,27 @@ pub fn leaving(refused: bool, why: &str) {
     let _ = pulse.line().launcher.write_all(&said);
 }
 
+/// What a launcher wakes its thread over. A gang runs on unix hosts, and no other host makes
+/// one.
+#[cfg(not(unix))]
+type Wake = TcpStream;
+
+/// The two ends a launcher wakes its thread over.
+fn waker() -> io::Result<(Wake, Wake)> {
+    #[cfg(unix)]
+    return Wake::pair();
+    #[cfg(not(unix))]
+    Err(elsewhere())
+}
+
 /// The name of this host, as it tells a member's host from another in what a launcher says.
+#[cfg(not(unix))]
+pub(super) fn host() -> Box<str> {
+    "a host without a name".into()
+}
+
+/// The name of this host, as it tells a member's host from another in what a launcher says.
+#[cfg(unix)]
 pub(super) fn host() -> Box<str> {
     let mut name = [0u8; 256];
     // SAFETY: the buffer is writable for the length given, which leaves its last byte zero.
@@ -272,6 +305,9 @@ pub(super) fn host() -> Box<str> {
 /// Arrive at the launcher `invitation` names, and start to beat. A process that has arrived
 /// is told again what it was answered.
 pub(super) fn arrive(invitation: &Invitation) -> io::Result<Bootstrap> {
+    if cfg!(not(unix)) {
+        return Err(elsewhere());
+    }
     let _arriving = ARRIVING.lock().unwrap_or_else(PoisonError::into_inner);
     if let Some(standing) = STANDING.get() {
         if standing.invitation == *invitation {
@@ -402,14 +438,28 @@ fn beat(mut launcher: TcpStream, pulse: &Pulse, mut echoed: Instant) -> ! {
 /// owner thread, which may be the reason the launcher gave the member up.
 fn orphaned(slot: u32, how: &str) -> ! {
     let line = format!("clumsy gang: slot {slot} {how} and leaves\n");
-    let _ = io::stderr().write_all(line.as_bytes());
+    // Standard error may be held by an owner thread that is stuck in a write to it, or be
+    // full with nobody reading: the line is written by a thread of its own, and the member
+    // leaves whether or not it got through.
+    let said = thread::Builder::new().spawn(move || {
+        let _ = io::stderr().write_all(line.as_bytes());
+    });
+    let until = Instant::now() + SAY;
+    while said.as_ref().is_ok_and(|said| !said.is_finished()) && Instant::now() < until {
+        thread::sleep(Duration::from_millis(1));
+    }
     leave()
 }
 
 /// End this process without running anything more of it.
 fn leave() -> ! {
     // SAFETY: `_exit` ends the process without running anything of it, and takes any status.
-    unsafe { libc::_exit(1) }
+    #[cfg(unix)]
+    unsafe {
+        libc::_exit(1)
+    }
+    #[cfg(not(unix))]
+    std::process::abort()
 }
 
 /// One member as its launcher knows it.
@@ -480,13 +530,15 @@ impl Watch {
     /// has been silent for `silence`, or one that runs and has neither begun nor ended a wait
     /// on a peer for `still`. The one member of a gang of one has no peer in its gang: it is
     /// judged by its waits from the first one it begins, on a member of another gang. A slot
-    /// nobody has arrived for is not judged here.
+    /// nobody has arrived for is not judged here, and neither is a member that has finished:
+    /// between its last beat and the close of its lifeline its host takes the process apart,
+    /// for as long as that has memory to give back.
     pub fn stuck(&self, silence: Duration, still: Duration) -> Option<String> {
         // A member is judged as of the last look, which is where time the launcher was away
         // is taken off: a launcher stopped since then would count that against its members.
         let now = self.looked_at;
         (0..).zip(&*self.members).find_map(|(slot, known): (u32, _)| {
-            let known = known.as_ref().filter(|known| known.here())?;
+            let known = known.as_ref().filter(|known| known.here() && !known.finished())?;
             let Known { process, host, .. } = known;
             if now.duration_since(known.heard_at) > silence {
                 return Some(format!(
@@ -498,6 +550,18 @@ impl Watch {
                 .then(|| format!("slot {slot} runs and has moved nothing for {still:?}, process {process} on {host}"))
         })
     }
+
+    /// Whether every member has finished and said nothing of leaving badly, and each of them
+    /// whose lifeline is still open has been silent for `quiet`. Such a member runs no more:
+    /// its host is still taking it apart, or the host or the way to it is gone.
+    pub fn quiet(&self, quiet: Duration) -> bool {
+        let now = self.looked_at;
+        let gone_quiet = |known: &Option<Known>| {
+            let known = known.as_ref().filter(|known| known.finished() && known.word.is_none());
+            known.is_some_and(|known| !known.here() || now.duration_since(known.heard_at) > quiet)
+        };
+        self.members.iter().all(gone_quiet)
+    }
 }
 
 /// The launcher's end of the lifelines of one gang incarnation. A thread of its own takes
@@ -507,7 +571,7 @@ pub(super) struct Lifelines {
     address: Box<str>,
     watch: Arc<(Mutex<Watch>, Condvar)>,
     /// A byte here has the thread look at once.
-    wake: UnixStream,
+    wake: Wake,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -518,7 +582,7 @@ impl Lifelines {
         let listener = TcpListener::bind((address, 0))?;
         listener.set_nonblocking(true)?;
         let address = listener.local_addr()?.to_string().into();
-        let (wake, woken) = UnixStream::pair()?;
+        let (wake, woken) = waker()?;
         wake.set_nonblocking(true)?;
         woken.set_nonblocking(true)?;
         let watch = Watch {
@@ -566,6 +630,13 @@ impl Lifelines {
         let _ = (&self.wake).write(&[0]);
     }
 
+    /// Whether the thread has ended, which it does over an [error](Watch::error) of its own
+    /// before the launcher is done with it. It has let go of every member then: they leave,
+    /// and nothing more is seen of them.
+    pub fn ended(&self) -> bool {
+        self.thread.as_ref().is_none_or(JoinHandle::is_finished)
+    }
+
     /// Wait until everything that has reached this host by now is taken in: an arrival, a
     /// beat, a last word, a lifeline that closed.
     pub fn settle(&self) {
@@ -574,8 +645,7 @@ impl Lifelines {
         let asked = watch.asked;
         self.wake();
         // A thread that has ended takes no more looks.
-        let ended = || self.thread.as_ref().is_none_or(JoinHandle::is_finished);
-        while watch.taken < asked && !ended() {
+        while watch.taken < asked && !self.ended() {
             let (waited, _) = self
                 .watch
                 .1
@@ -650,7 +720,7 @@ impl Arrival {
 struct Keeper {
     /// Until the gang has ended.
     listener: Option<TcpListener>,
-    woken: UnixStream,
+    woken: Wake,
     /// By slot: what a launcher answers the member it seats there.
     seats: Box<[Bootstrap]>,
     /// Connections that have not said all of their arrival: where each comes from and what
@@ -686,6 +756,13 @@ impl Keeper {
     }
 
     /// Wait until something has arrived, for a short while at most.
+    #[cfg(not(unix))]
+    fn wait(&self) {
+        thread::sleep(LOOK);
+    }
+
+    /// Wait until something has arrived, for a short while at most.
+    #[cfg(unix)]
     fn wait(&self) {
         let listener = self.listener.iter().map(TcpListener::as_raw_fd);
         let strangers = self.strangers.iter().map(|(stranger, ..)| stranger.as_raw_fd());
@@ -724,8 +801,9 @@ impl Keeper {
                         self.strangers.push((stranger, from, Vec::new()));
                     }
                     Err(error) if error.kind() == ErrorKind::WouldBlock => break,
-                    // A connection that ended before it was taken is none.
-                    Err(error) if matches!(error.kind(), ErrorKind::Interrupted | ErrorKind::ConnectionAborted) => {}
+                    // A connection that ended or failed before it was taken is none: its error
+                    // is of the way to that one program, and not of the listener.
+                    Err(error) if passing(&error) => {}
                     Err(error) => return Err(error),
                 }
             }
@@ -863,6 +941,33 @@ impl Keeper {
         });
         self.lines[slot] = Some((stranger, rest.to_vec()));
     }
+}
+
+/// Whether `error` of an `accept` is of the connection that was waiting, which is gone, and
+/// not of the listener, which goes on.
+fn passing(error: &io::Error) -> bool {
+    use ErrorKind::{
+        ConnectionAborted,
+        ConnectionReset,
+        HostUnreachable,
+        Interrupted,
+        NetworkDown,
+        NetworkUnreachable,
+        TimedOut,
+    };
+    let kind = error.kind();
+    let of_the_way = matches!(
+        kind,
+        ConnectionReset | HostUnreachable | NetworkDown | NetworkUnreachable | TimedOut
+    );
+    // The errors of a protocol or a host that Linux hands on from the connection as well.
+    #[cfg(target_os = "linux")]
+    let of_the_way = of_the_way
+        || matches!(
+            error.raw_os_error(),
+            Some(libc::EPROTO | libc::ENOPROTOOPT | libc::EHOSTDOWN | libc::ENONET | libc::EOPNOTSUPP)
+        );
+    of_the_way || matches!(kind, Interrupted | ConnectionAborted)
 }
 
 /// Take the beats and the last word out of `said`, which the member `known` sent over

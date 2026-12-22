@@ -311,6 +311,13 @@ pub fn refusal(error: &io::Error) -> Option<&Refusal> {
     error.get_ref()?.downcast_ref()
 }
 
+/// What a host that is no unix host is told of a gang: nothing of one was run there, so its
+/// launcher starts none and a program that was invited joins none. A program that was not
+/// invited runs alone on any host.
+fn elsewhere() -> io::Error {
+    io::Error::new(io::ErrorKind::Unsupported, "a gang runs on unix hosts")
+}
+
 fn refuse(reason: impl Into<Box<str>>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, Refusal(reason.into()))
 }

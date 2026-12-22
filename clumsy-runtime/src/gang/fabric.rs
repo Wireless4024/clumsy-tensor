@@ -7,7 +7,6 @@ use std::{
     net::{
         IpAddr,
         Ipv4Addr,
-        Ipv6Addr,
     },
     str::FromStr,
 };
@@ -118,6 +117,13 @@ fn leading(value: u128, width: u8, prefix: u8) -> u128 {
 }
 
 /// The addresses of this host's interfaces that are up.
+#[cfg(not(unix))]
+fn addresses() -> io::Result<Vec<IpAddr>> {
+    Err(super::elsewhere())
+}
+
+/// The addresses of this host's interfaces that are up.
+#[cfg(unix)]
 fn addresses() -> io::Result<Vec<IpAddr>> {
     let mut list = std::ptr::null_mut();
     // SAFETY: `list` is a valid place for the head of the list.
@@ -145,7 +151,7 @@ fn addresses() -> io::Result<Vec<IpAddr>> {
             libc::AF_INET6 => {
                 // SAFETY: an address of this family is a `sockaddr_in6`.
                 let address = unsafe { entry.ifa_addr.cast::<libc::sockaddr_in6>().read_unaligned() };
-                found.push(IpAddr::V6(Ipv6Addr::from(address.sin6_addr.s6_addr)));
+                found.push(IpAddr::V6(address.sin6_addr.s6_addr.into()));
             }
             _ => {}
         }

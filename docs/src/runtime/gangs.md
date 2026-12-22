@@ -293,7 +293,7 @@ A gang ends as a whole. `clumsy-gang` leaves with one of four statuses:
 | 78 | had a member that was refused: another mesh, another build, another row, a setting that differs, a mark in an epoch its [lineage](#keep-a-lineage) has gone on from. Another attempt would be refused the same | ends the others and names the lowest refused slot, with its gang in a job of several |
 | 78 | was to resume from a window, named with `--base`, that its [lineage](#keep-a-lineage) holds no mark of | starts no member and says which window |
 | 1 | did not start within the rendezvous deadline, or a member left badly or before the gang started | ends the others and names every member that left badly on its own |
-| 1 | had a member that sent no sign of life for two seconds, or that ran and neither began nor ended a wait on a peer for the pass deadline and two seconds more | ends them all and names the member |
+| 1 | had a member that had not finished and sent no sign of life for two seconds, or that ran and neither began nor ended a wait on a peer for the pass deadline and two seconds more | ends them all and names the member |
 | 1 | had a run of its program end before the gang started, or a program arrive that could not be seated: one more than the gang has slots, or a second claim to a slot | ends them all and says which |
 | 75 | ended, and a member was *not seen gone*: the launcher hung up on it and its lifeline did not close in the five seconds after | names the member by slot, process, host and address, and starts nothing again |
 
@@ -338,6 +338,14 @@ stuck outside a hand-off is seen. The member of a gang of one has no peer
 until it waits on a member of another gang and is not judged by it before
 that, and neither is a member that is [idle](#serve-requests).
 
+A member that has finished stays finished, whatever it does afterwards, and
+is not judged by its signs any more: between the last one and the close of
+its lifeline its host takes the process apart, which takes as long as the
+process has memory to give back. When every member has finished and one of
+them has been silent for thirty seconds with its lifeline still open, the
+launcher hangs up on it as it does on any member, and the job ends with
+status 75 if that does not show it gone.
+
 The launcher answers every sign from a thread of its own. A member that finds
 its lifeline closed, or that has heard no answer to a sign it sent in the last
 two seconds it ran, leaves at once: nobody stands by it any more. That is
@@ -358,6 +366,7 @@ member to be gone once the launcher has hung up.
 | A member runs a pass and neither begins nor ends a wait | the pass deadline and two seconds |
 | The launcher is killed | a tenth of a second, by each member |
 | The launcher is stopped alone, or the way to it is cut | two seconds, by each member |
+| A member that has finished is silent and its lifeline stays open | thirty seconds of silence, once every member has finished |
 
 A member that fails closes its sessions, so its peers end at once instead of
 waiting for it, and each writes its cause to standard error as a line that
@@ -482,6 +491,10 @@ words instead, `env CLUMSY_INVITATION=... program`.
   taken, and one program more than the gang has slots, end the gang.
 - **Settings follow the slot.** A `--member SLOT:NAME=VALUE` reaches whichever
   process is seated in that slot.
+- **The invitation is for the member alone.** A process a member starts
+  inherits the member's environment, the invitation with it. If it enters a
+  mesh itself it arrives as one program more and ends the gang, so a member
+  takes `CLUMSY_INVITATION` out of the environment of what it starts.
 
 ## Limits
 
@@ -490,6 +503,10 @@ words instead, `env CLUMSY_INVITATION=... program`.
   and nothing in the gang depends on who started a member. What is checked so
   far is members started by another process than the launcher on one host.
   Containers, a batch system and separate machines are not qualified yet.
+- **Unix hosts.** The launcher and the members have run on Linux. On a host
+  that is no unix host the launcher starts nothing and a program that was
+  invited joins nothing, and each says so. A program that was not invited runs
+  alone there as anywhere.
 - **A member the launcher cannot reach is named, not ended.** Hanging up ends
   a member that runs. One that is stopped on another host, or cut off, is
   left to whatever started it, and the job ends with status 75.
@@ -555,8 +572,9 @@ words instead, `env CLUMSY_INVITATION=... program`.
   other one, so a gang of `n` members holds `n(n-1)/2` of them. Nothing routes
   a payload through a third member.
 - **Host bytes over framed TCP.** A payload is read back from the sender's
-  device and crosses the loopback interface, also between two cards: no
-  memory is registered with a device or shared between the members.
+  device and crosses the job's `--fabric`, which is the loopback interface
+  unless another is named, also between two cards: no memory is registered
+  with a device or shared between the members.
 - **One gang is tested on cards.** A gated feed-forward block in F32, with
   CUDA at slot 0 and HIP at slot 1, agrees with the CPU within the
   [F32 reference bound](../development/testing.md#non-text-bf16-and-f32-references),
@@ -570,7 +588,7 @@ words instead, `env CLUMSY_INVITATION=... program`.
   admits one process per card on its default path, so two members cannot
   share a card under it.
 
-Members on other hosts are
+Containers, a batch system and separate machines are
 [separate work](https://github.com/Wireless4024/clumsy-tensor/issues/80).
 
 ## Non-goals
