@@ -446,18 +446,18 @@ caught by the aliased-mutation guard.
 
 | Path | CPU | CUDA and HIP | WGPU |
 | --- | --- | --- | --- |
-| R unary | Yes | Yes, through native backward entries | F32 `neg`, `div_scalar` (`UDiv`) and `rsqrt` |
-| BF16 unary | Yes | Yes, where a BF16 backward entry exists | No |
-| F16 and raw FP8 unary | Yes, with F32 cotangents | F32 cotangents for all 30 F16 and four raw FP8 operations per format | No |
+| R unary | Yes | Yes, through native backward entries | First order for 34 F32 and 33 F64 rules, subject to [shader requirements](clumsy-kernels.md#additional-pointwise-shader-builds) |
+| BF16 unary | Yes | Yes, where a BF16 backward entry exists | 30 operations with BF16 or F32 gradients |
+| F16 and raw FP8 unary | Yes, with F32 cotangents | F32 cotangents for all 30 F16 and four raw FP8 operations per format | Same as CUDA and HIP |
 | Decimals | Yes | No | No |
 | Tracked `matmul` | Yes | Yes | [Dense products with F32 or BF16 gradients](#matmul-routes) |
 | Convolution, pooling, resize, columns | R, plus F16 and BF16 for convolution and max pooling | The same | No |
 
-Narrow unary entries write F32 gradients directly on CPU, CUDA and HIP.
+Narrow unary entries write F32 gradients directly on CPU, CUDA, HIP and WGPU.
 BF16 values also support direct BF16 gradients; see
 [gradient storage](../tensors/autograd.md#graph-and-backward-apis).
 Equal-shape multiplication also writes first-order F32/F64 and BF16/F32
-cotangents directly into gradient destinations on those backends. Each requested
+cotangents directly into gradient destinations on CPU, CUDA and HIP. Each requested
 parent receives a separately rounded contribution, including repeated inputs;
 broadcast reductions and graph-producing derivatives keep their composed rules.
 Equal-shape division also writes its right-hand contribution directly on those
@@ -479,8 +479,11 @@ positive zero. Broadcast reductions retain the composed rule. Tensor-bound
 clamp's retained-derivative, JVP, Taylor and capture restrictions are unchanged;
 see the [kernel contract](clumsy-kernels.md#clamp-gradient-destinations).
 
-On WGPU, F32 `neg`, `div_scalar` and `rsqrt` record for backward; other unary operations
-and BF16 RMSNorm refuse tracked inputs.
+On WGPU, F32 `neg`, `div_scalar` and `rsqrt` retain their composed derivatives.
+Other tracked unary operations require a matching backward entry for the value and
+gradient types. Tensor packs strided saved inputs and upstream gradients on the
+device for that flat, first-order pass. `Log10` and `DerivativeSign` are forward
+only there, as is BF16 RMSNorm.
 F32 sums, means, extrema, softmax, LayerNorm and RMSNorm, `where_cond` and F32 `Fma`
 record there. F32 `narrow` restores its gradient by padding the sliced axis with zeros.
 `backward` runs each gradient operation on the device, within the limits the

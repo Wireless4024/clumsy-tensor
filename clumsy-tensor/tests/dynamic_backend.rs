@@ -568,6 +568,12 @@ async fn a_standing_refusal_moves_nothing_and_a_permitted_one_goes_to_the_cpu() 
     let error = tracked.add(&right).await.unwrap_err();
     assert!(error.downcast_ref::<UnsupportedOperation>().is_some(), "{error:#}");
     assert_eq!(counts(), before, "unsupported Add must not transfer or allocate");
+    let error = tracked.silu().await.unwrap_err();
+    assert_eq!(
+        error.downcast_ref::<UnsupportedOperation>().unwrap().operation,
+        "clumsy_silu_f32_backward"
+    );
+    assert_eq!(counts(), before, "a missing unary VJP must precede the forward launch");
     // Otherwise the CPU computes what the provider declines, and the result
     // returns to the provider's device.
     let sum = left.add(&right).await?;

@@ -4,7 +4,7 @@ macro_rules! backward_entries {
     (backward [$($suffix:literal => $grad:ty => $map:ident),+],
         $op:ty, $ty:ty, $parameter:ty, $name:ident, $value:pat => $construct:expr
     ) => {$(paste::paste! {
-        #[clumsy_compute::kernel(launch=crate::backward::plan,selection=$name)]
+        #[clumsy_compute::kernel(launch=crate::backward::plan,admit=crate::backward::admit,selection=$name)]
         /// # Safety
         /// The selected backward mapper's saved-value, layout, extent and destination contract.
         pub unsafe fn [<$name _backward $suffix>](args: BackwardArgs<$ty, $parameter, $grad>) {

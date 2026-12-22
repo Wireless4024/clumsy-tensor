@@ -4,6 +4,8 @@
 
 #[path = "wgpu_backend/timing.rs"]
 mod timing;
+#[path = "wgpu_backend/unary.rs"]
+mod unary;
 
 use clumsy_compute::{
     BF16,
@@ -1715,10 +1717,9 @@ async fn unsupported_wgpu_traversals_and_operations_return_capability_errors() -
     ] {
         assert!(error.downcast_ref::<UnsupportedOperation>().is_some(), "{error:#}");
     }
-    // Tensor refuses a tracked input for want of a backward entry; the
-    // error's type depends on the build's native features.
+    // A published forward-only entry is not a derivative.
     let tracked = Tensor::from_slice_on(&[1f32, 2.], &[2], &owner).await?.with_grad()?;
-    let error = tracked.apply(Erf).await.unwrap_err();
+    let error = tracked.apply(Log10).await.unwrap_err();
     assert!(
         matches!(
             error.downcast_ref::<TensorError>(),
@@ -1726,15 +1727,35 @@ async fn unsupported_wgpu_traversals_and_operations_return_capability_errors() -
         ) || error.downcast_ref::<UnsupportedOperation>().is_some(),
         "{error:#}"
     );
-    // A BF16 input has backward kernels on the native devices and none here.
+    let erf = tracked.apply(Erf).await?;
+    let error = backward(&erf, None, BackwardMode::Recorded).await.unwrap_err();
+    assert!(
+        matches!(
+            error.downcast_ref::<TensorError>(),
+            Some(TensorError::HigherOrderNotSupported { .. })
+        ),
+        "{error:#}"
+    );
+    let Device::Dynamic(dynamic) = &owner else {
+        unreachable!()
+    };
+    if !clumsy_wgpu_backend::device_features(dynamic.erased())
+        .unwrap()
+        .intersects(clumsy_wgpu_backend::OPTIONAL_SHADER_FEATURES)
+    {
+        let wide = Tensor::from_slice_on(&[1f64, 2.], &[2], &owner).await?.with_grad()?;
+        let error = wide.silu().await.unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<UnsupportedOperation>().unwrap().operation,
+            "clumsy_silu_f64_backward"
+        );
+    }
     let narrow = Tensor::from_slice(&[1f32, 2.], &[2])?
         .to_dtype(DType::BF16)
         .await?
         .to_device(&owner)
         .await?
         .with_grad()?;
-    let error = narrow.apply(Silu::default()).await.unwrap_err();
-    assert!(error.downcast_ref::<UnsupportedOperation>().is_some(), "{error:#}");
     {
         let _scope = clumsy_tensor::transfer::auto_transfer_scope(true);
         let error = narrow.softmax(0).await.unwrap_err();

@@ -10,7 +10,7 @@ Custom rules and higher-order limitations are described below.
 |---|---|
 | Compute value VJPs | F32/F64; F16, BF16, E4M3FN and E5M2 return F32 gradients where their forward operation exists |
 | Tensor CPU tape | Operation-owned typed unary rules with independent result and cotangent types; detached `backward` / `GradStore::accumulate` |
-| Tensor GPU unary tape | Plain and configured F32/F64 and narrow unary operations on CUDA/HIP, subject to selected images and dtype |
+| Tensor GPU unary tape | Plain and configured F32/F64 and narrow unary operations on CUDA/HIP and [WGPU](../features/clumsy-tensor.md#backends), subject to selected images and dtype |
 | Narrow signatures | F32 cotangents for every native F16 and BF16 unary operation and for raw FP8 `sqr`, `cube`, `powf`, `powi`. BF16 also accepts BF16 cotangents. CPU rules without native forward entries stay available on CPU. |
 | Higher-order unary tape | Same-domain F32/F64 operation-owned scalar/graph recipes, including Clamp; see the [admitted rules](../tensors/autograd.md) |
 | Integer, bitwise, scale and quantized encoders | No fabricated real gradients or straight-through estimator |
@@ -117,8 +117,11 @@ this pointwise path needs no barrier or subgroup collective. Overwrite never rea
 old gradient contents; Add fuses
 accumulation into the same traversal without a contribution Tensor.
 
-Tracked forward preflights the exact backward entry in the selected image,
-including empty work. Missing exports and unsupported dtype/device combinations
+CUDA/HIP preflight the exact backward entry in the selected image for a tracked
+forward, including empty work. WGPU checks required shader passes for nonempty
+work and packs non-contiguous saved inputs and seeds on the device because
+the backward packet has no shader binding for external axes. The F32 `neg`,
+`div_scalar` and `rsqrt` recipes remain composed. Missing exports and unsupported dtype/device combinations
 fail before forward dispatch where possible. Detached/no-grad forward keeps its
 existing capability requirements. Custom CPU rules remain supported; custom GPU
 rules need a registered kernel and are rejected rather than executed on the CPU.

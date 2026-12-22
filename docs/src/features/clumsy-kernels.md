@@ -59,7 +59,7 @@ does not qualify Tensor admission.
 
 | Entry group | Values and operations | Exports | Workgroup X |
 | --- | --- | --- | --- |
-| Flat unary backward | Selected rules with F32 values/gradients, or BF16 values with BF16/F32 gradients | 94 | 64 |
+| Flat unary backward | 34 F32 and 33 F64 rules with same-type gradients; 30 BF16 rules each with BF16 and F32 gradients | 127 | 64 |
 | [Flat unary backward](../kernels/unary-backward.md) with F32 gradients | 30 F16 operations; `sqr`, `cube`, `powf` and `powi` on raw E4M3FN and E5M2 | 38 | 64 |
 | Grouped unary | Selected F32 operations, including grouped contiguous `abs` | 35 | 64 |
 | Full affine | F16, contiguous and strided; native Float64 intermediates required | 2 | 64 |
@@ -89,7 +89,9 @@ Dispatch along X. Prepared `Tiles2` shaders stride over pairs of workgroup
 widths, so a capped grid can cover the full input. Transpose shaders reuse
 a padded 32-by-33 workgroup tile and require 256 workers. Grouped and
 packet128 entries retain their packet alignment and planner requirements.
-Flat unary backward packets reject external metadata.
+Flat unary backward packets reject external metadata. [Tensor](clumsy-tensor.md#backends)
+packs non-contiguous inputs and seeds on WGPU. The grouped entries are alternatives
+for the native grouped planner, not extra Tensor operations.
 
 Check the receipt for a record without optional capabilities: F64 arithmetic
 requires native Float64. Full F16 affine preserves its rounding contract with
@@ -97,8 +99,8 @@ internal F64 arithmetic; it has no portable record or WGSL translation. Other
 entries may also lack WGSL, as each build receipt reports. FloatExpansion and
 BigDecimal remain excluded. F64 SiLU and affine standalone entries retain F64
 arithmetic and scalar packet values; they require Float64, SZN64 and RTE64,
-without Int64 or F64 denormal preservation. This does not establish Tensor
-WGPU admission for F64.
+without Int64 or F64 denormal preservation. Tensor checks the backward entry's
+requirements before recording a nonempty tracked launch.
 
 F64 ELU and Tanh also compile as standalone contiguous and strided entries.
 Their F64 `copysign` legalization uses U32 words and changes only the sign bit,

@@ -76,8 +76,8 @@ impl<R: unary::Rule + 'static> SingleRule<1> for Unary<R> {
         grad: &Tensor,
         sink: &mut GradientSink<'_>,
     ) -> Result<()> {
-        // Dynamic admits only unary rules with a composed derivative;
-        // there is no native destination kernel on that owner.
+        // Only composed unary rules reach this wrapper on dynamic devices.
+        // Direct shader VJPs write through their own SingleRule.
         let composed = super::recording();
         #[cfg(feature = "dynamic")]
         let composed = composed || matches!(input.device(), crate::DeviceRef::Dynamic(_));

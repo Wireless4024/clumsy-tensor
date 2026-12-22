@@ -36,10 +36,10 @@ use core::{
 };
 use futures_util::FutureExt;
 use futures_util::future::LocalBoxFuture;
+mod direct;
 #[cfg(any(feature = "cuda", feature = "hip"))]
 mod gpu;
 mod graph;
-mod narrow;
 mod special;
 pub(crate) use clumsy_kernels::unary::backward::WriteMode;
 pub(crate) use special::record_adjacent;
@@ -126,30 +126,38 @@ where
         })
     }
 }
-pub(crate) fn prepare<T: TensorElement, Op: UnaryOp<T> + 'static>(input: &Tensor) -> Result<Option<Factory<Op>>> {
+pub(crate) fn prepare<T: TensorElement, Op: UnaryOp<T> + 'static>(
+    input: &Tensor,
+    op: &Op,
+) -> Result<Option<Factory<Op>>> {
     if !recording() || !input.requires_grad() {
         return Ok(None);
     }
     input.storage().require_dense("unary derivative input")?;
-    let local = matches!(input.device(), crate::DeviceRef::Cpu);
-    // Mean and normalization need these F32 recipes. Their derivatives
-    // use only negation and binary operations available on the same device.
-    #[cfg(feature = "dynamic")]
-    let local = {
-        use core::any::TypeId;
-        local
-            || (matches!(input.device(), crate::DeviceRef::Dynamic(_))
-                && T::DTYPE == DType::F32
-                && (TypeId::of::<Op>() == TypeId::of::<clumsy_compute::ops::Neg>()
-                    || TypeId::of::<Op>() == TypeId::of::<clumsy_compute::ops::UDiv<f32>>()
-                    || TypeId::of::<Op>() == TypeId::of::<clumsy_compute::ops::Rsqrt>()))
-    };
-    let factory = if let Some(factory) = <Op as narrow::Capability<T>>::factory(input)? {
-        Some(factory)
-    } else if local {
-        <Op as Capability<T>>::factory()
-    } else {
-        <Op as GpuCapability<T>>::factory(input)?
+    let factory = match input.device() {
+        #[cfg(feature = "dynamic")]
+        crate::DeviceRef::Dynamic(_) => {
+            // Keep the composed F32 rules used by mean and normalization, including graph construction.
+            let op_type = op as &dyn core::any::Any;
+            if T::DTYPE == DType::F32
+                && (op_type.is::<clumsy_compute::ops::Neg>()
+                    || op_type.is::<clumsy_compute::ops::UDiv<f32>>()
+                    || op_type.is::<clumsy_compute::ops::Rsqrt>())
+            {
+                <Op as Capability<T>>::factory()
+            } else {
+                <Op as direct::Capability<T>>::factory(op, input)?
+            }
+        }
+        _ => {
+            if let Some(factory) = <Op as direct::Capability<T>>::factory(op, input)? {
+                Some(factory)
+            } else if matches!(input.device(), crate::DeviceRef::Cpu) {
+                <Op as Capability<T>>::factory()
+            } else {
+                <Op as GpuCapability<T>>::factory(input)?
+            }
+        }
     };
     let factory = factory.ok_or_else(|| TensorError::BackwardNotSupported {
         operation: core::any::type_name::<Op>(),
