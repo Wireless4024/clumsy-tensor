@@ -105,7 +105,7 @@ pub fn plan<T, P, G>(args: &BackwardArgs<T, P, G>, _: &(), context: &LaunchConte
 
 /// The shader has only the four value bindings. Native plans also accept external axes.
 #[clumsy_compute::kernel(plan)]
-pub fn admit<T, P, G>(args: &BackwardArgs<T, P, G>) -> Result<u64, LaunchError> {
+pub(crate) fn admit<T, P, G>(args: &BackwardArgs<T, P, G>) -> Result<u64, LaunchError> {
     if !args.axes.is_contiguous() {
         return Err(LaunchError::InvalidWork("unary backward shader requires flat axes"));
     }
