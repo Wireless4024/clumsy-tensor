@@ -1920,12 +1920,17 @@ mod tests {
                 parted: Cell::new(false),
                 waiting: RefCell::default(),
             };
-            // A peer of the member's own gang left, and what the hub said is looked at after.
-            own.poison("slot 1 left");
-            io::Result::Ok(end.failed(refuse("the hub holds another plan")))
+            // The member's attempt ended, and what the hub said is looked at after.
+            own.poison("a deadline passed");
+            let refused = end.failed(refuse("the hub holds another plan"));
+            let other = end.failed(io::Error::other("unexpected end of file"));
+            io::Result::Ok((refused, other))
         });
+        let (refused, other) = answered.unwrap();
         let refuses = super::super::attempt::LateRefusal::default() == super::super::attempt::LateRefusal::Refuses;
-        assert_eq!(super::super::refusal(&answered.unwrap()).is_some(), refuses);
+        assert_eq!(super::super::refusal(&refused).is_some(), refuses);
+        // Anything else that comes late is what the closed session looks like.
+        assert!(other.to_string().ends_with("a deadline passed"), "{other}");
     }
 
     #[test]

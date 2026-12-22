@@ -215,7 +215,7 @@ is refused after its attempt has ended for another cause. That happens in two
 ways:
 
 - What its hub or a peer said had arrived, and the member looked at it after
-  it saw another session end: a member that was stopped or busy, for one.
+  its attempt had ended: a member that was stopped or busy, for one.
 - A closure of the program's refused while a peer was lost, as the one that
   [writes a window's outcome down](../tensors/mesh.md#replicas-in-gangs) does over a lineage
   that another epoch has followed.
@@ -225,7 +225,7 @@ ways:
 | Value | Selection |
 | --- | --- |
 | `Refuses` (default) | The refusal: another attempt would be refused too. The job ends with status 78 and no restart is spent |
-| `Ended` | The cause the attempt ended over. The gang fails with status 1, a restart is spent when one is left, and the next attempt is refused when it finds out in time |
+| `Ended` | The cause the attempt ended over. Unless another member of the gang is refused, the gang fails with status 1 and a restart is spent when one is left. The next attempt is refused when it finds out in time; over a lineage that another launcher has gone on with, no next attempt starts and the job ends with status 1 |
 
 `clumsy-runtime` owns the choice, and the build of the program decides it:
 the launcher is told what the member leaves with and chooses nothing. The
@@ -234,8 +234,9 @@ cause under either value.
 
 A word that is still on its way when the attempt ends is found under neither
 value. The member shuts its sessions as its attempt ends, so nothing is
-compared, the gang fails with status 1, and the next attempt is refused if it
-finds out in time.
+compared, and the member leaves with the first cause. Unless another member
+of the gang is refused, the gang fails with status 1, and the next attempt is
+refused if it finds out in time.
 
 ## Resolution and scopes
 

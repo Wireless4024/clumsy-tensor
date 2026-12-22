@@ -299,7 +299,7 @@ A gang ends as a whole. `clumsy-gang` leaves with one of four statuses:
 | Status | The gang | What the launcher does about it |
 | --- | --- | --- |
 | 0 | started, and every member left well | nothing |
-| 78 | had a member that was refused: another mesh, another build, another row, a setting that differs, a mark in an epoch its [lineage](#keep-a-lineage) has gone on from. Another attempt would be refused the same | ends the others and names the lowest refused slot, with its gang in a job of several |
+| 78 | had a member that was refused: another mesh, another build, another row, a setting that differs, a mark in an epoch its [lineage](#keep-a-lineage) has gone on from. Another attempt would be refused the same. A member that finds it out after its attempt has ended leaves with what [the build says](../kernels/build-configuration.md#what-a-late-refusal-answers) | ends the others and names the lowest refused slot, with its gang in a job of several |
 | 78 | was to resume from a window, named with `--base`, that its [lineage](#keep-a-lineage) holds no mark of | starts no member and says which window |
 | 1 | did not start within the rendezvous deadline, or a member left badly or before the gang started | ends the others and names every member that left badly on its own |
 | 1 | had a member that had not finished and sent no sign of life for two seconds, or that ran and neither began nor ended a wait on a peer for the pass deadline and two seconds more | ends them all and names the member |

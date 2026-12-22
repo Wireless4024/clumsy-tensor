@@ -336,11 +336,11 @@ impl Shared {
 /// `clumsy.gang.late_refusal` selects it when this crate is built.
 ///
 /// A refusal is late in two ways. What a peer said had arrived, and the member looked at it
-/// after it saw another session end. Or a closure of the program's refused while a peer was
+/// after its attempt had ended. Or a closure of the program's refused while a peer was
 /// lost, as the one that writes a window's outcome down does over a lineage that another
 /// epoch has followed. A word that is still on its way when the attempt ends is never
-/// found: the attempt shuts its sessions as it ends, nothing is compared, and neither
-/// choice is asked.
+/// found: the attempt shuts its sessions as it ends, nothing is compared, and either
+/// choice answers the first cause.
 ///
 /// The cause the attempt ended over stays the one it is poisoned with under either choice.
 #[clumsy_compute_macros::clumsy_config("clumsy.gang.late_refusal")]
@@ -352,6 +352,7 @@ pub(super) enum LateRefusal {
     Refuses,
     /// The cause the attempt ended over. The gang fails as any other does, a restart is
     /// spent when one is left, and the next attempt is refused when it finds out in time.
+    /// Over a lineage that another launcher has gone on with, no next attempt starts.
     Ended,
 }
 
@@ -401,15 +402,18 @@ mod late {
     #[test]
     fn an_attempt_that_ended_answers_a_late_refusal_as_the_build_says() {
         let own = Shared::alone();
-        own.poison("slot 1 left");
+        own.poison("a deadline passed");
         let answered = own.failed(io::Error::other(Refusal::new("another plan")));
         assert_eq!(
             refusal(&answered).is_some(),
             LateRefusal::default() == LateRefusal::Refuses
         );
+        // Anything else that comes late is what the closed sessions look like.
+        let other = own.failed(io::Error::other("unexpected end of file")).to_string();
+        assert!(other.ends_with("a deadline passed"), "{other}");
         // What the attempt ended over is still its cause.
         let ended = own.check().unwrap_err().to_string();
-        assert!(ended.ends_with("slot 1 left"), "{ended}");
+        assert!(ended.ends_with("a deadline passed"), "{ended}");
     }
 
     #[test]
