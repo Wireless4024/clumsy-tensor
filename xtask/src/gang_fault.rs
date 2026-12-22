@@ -88,9 +88,10 @@ const OWN: &str = "gangfault-";
 const PAIR: [&str; 2] = ["fault0", "fault1"];
 /// The type of the filesystem a namespace is mounted from, as `stat` writes it in hex.
 const NSFS: &str = "6e736673";
-/// How long each end of a link has to see a carrier: a port takes a few seconds to agree
-/// with the other end of its cable.
-const CARRIER: Duration = Duration::from_secs(15);
+/// How long each end of a link has to see a carrier. A port takes a few seconds to agree
+/// with the other end of its cable, and several times that when it has to try again: a 2.5
+/// gigabit pair has been seen to take 8 s most times and 22 s at worst.
+const CARRIER: Duration = Duration::from_secs(60);
 /// How long Docker waits for whoever still holds the output of a process that has ended,
 /// before it hands the status of that process on.
 const HELD: Duration = Duration::from_secs(2);
