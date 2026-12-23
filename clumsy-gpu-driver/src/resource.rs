@@ -7,6 +7,8 @@ use crate::{
     GpuBackend,
     Result,
 };
+#[cfg(any(feature = "cuda", feature = "hip"))]
+use alloc::collections::VecDeque;
 use alloc::{
     borrow::Cow,
     rc::Rc,
@@ -417,7 +419,8 @@ impl<B: GpuBackend> Stream<B> {
         Ok(output)
     }
     /// Upload borrowed values through owned staging and await their completion.
-    /// The execution owner's completion policy controls the wait. Allocation and
+    /// Values longer than the staging registered for them are uploaded an extent
+    /// at a time. The execution owner's completion policy controls the wait. Allocation and
     /// host registration/unregistration can block; pending drop drains submitted work.
     /// Captured static uploads retain the synchronous API's record/replay order.
     /// Retain a [`crate::TransferPool`] and use its equivalent method to reuse
@@ -446,22 +449,42 @@ impl<B: GpuBackend> Stream<B> {
         let bytes = size_of_val(values);
         if bytes != 0 {
             let temporary;
-            let pool = match pool {
-                Some(pool) => pool,
+            let (pool, mut idle) = match pool {
+                // A retained pool lends one slot, which holds the values or refuses them.
+                Some(pool) => (pool, vec![pool.acquire(bytes)?]),
                 None => {
-                    temporary = crate::TransferPool::new(self.clone(), bytes, 1)?;
-                    &temporary
+                    temporary = crate::TransferPool::temporary(self.clone(), bytes)?;
+                    (&temporary, temporary.lanes()?)
                 }
             };
-            let mut slot = pool.acquire(bytes)?;
             // SAFETY: valid MemoryValue values have no padding or uninitialized bytes;
-            // this view covers exactly the borrowed input and is copied before await.
+            // this view covers exactly the borrowed input, which DMA never reads:
+            // each extent is copied into an owned slot before its upload is submitted.
             let source = unsafe { core::slice::from_raw_parts(values.as_ptr().cast::<u8>(), bytes) };
-            slot.as_bytes_mut().copy_from_slice(source);
             // SAFETY: u8 can represent every byte and the view spans the complete
-            // allocation. The completion owns it until initialization finishes.
+            // allocation. The completions own it until initialization finishes.
             let destination = unsafe { output.reinterpret::<u8>()? };
-            let (_slot, _destination) = pool.upload(slot, destination)?.await?;
+            // One slot's extent is uploaded at a time. With a second slot the
+            // next extent is copied into it while this one's upload runs.
+            let extent = idle[0].len();
+            let mut writing = VecDeque::with_capacity(idle.len());
+            let mut next = 0;
+            loop {
+                while next < bytes
+                    && let Some(mut slot) = idle.pop()
+                {
+                    let range = next..bytes.min(next + extent);
+                    slot.truncate(range.len());
+                    slot.as_bytes_mut().copy_from_slice(&source[range.clone()]);
+                    writing.push_back(pool.upload(slot, destination.slice(range.clone())?)?);
+                    next = range.end;
+                }
+                let Some(written) = writing.pop_front() else {
+                    break;
+                };
+                let (slot, _destination) = written.await?;
+                idle.push(slot);
+            }
             self.device.check_err()?;
         }
         Ok(output)
@@ -523,7 +546,9 @@ impl<B: GpuBackend> Stream<B> {
         Ok(output)
     }
     /// Await readback into owned staging, then copy into the borrowed destination.
-    /// The destination is untouched if the future is cancelled before completion.
+    /// A destination that one staging slot holds is untouched unless the read
+    /// completes. A longer one is copied an extent at a time, and a read that
+    /// fails or is cancelled may leave the extents it had read.
     #[cfg(any(feature = "cuda", feature = "hip"))]
     pub async fn memcpy_dtoh_async<T: MemoryValue>(
         self: &Rc<Self>,
@@ -537,9 +562,10 @@ impl<B: GpuBackend> Stream<B> {
         // SAFETY: an initialized T representation is also valid as bytes. The
         // retained view covers only the requested prefix of the source.
         let source = unsafe { source.reinterpret::<u8>()? }.slice(0..size_of_val(output))?;
+        let bytes = core::ptr::slice_from_raw_parts_mut(output.as_mut_ptr().cast::<u8>(), size_of_val(output));
         // SAFETY: output owns the complete writable destination for this await,
         // and the source contains the same T representation without conversion.
-        unsafe { self.download_raw_async(source, output.as_mut_ptr().cast()).await }
+        unsafe { self.download_raw_async(source, bytes).await }
     }
     /// Read initialized device values with the execution owner's completion policy.
     #[cfg(any(feature = "cuda", feature = "hip"))]
@@ -552,14 +578,17 @@ impl<B: GpuBackend> Stream<B> {
     /// The source view is retained through completion, cancellation or a forgotten
     /// future. No DMA writes to dst. Registration/unregistration and pending-drop
     /// cleanup can block.
+    /// A source longer than the staging registered for it is read an extent at a
+    /// time, each copied to dst as its read completes. A dst that is not as long
+    /// as the source is refused before anything is read.
     /// A retained [`crate::TransferPool`] offers the same readback with reusable staging.
     ///
     /// # Safety
-    /// The source must contain initialized bytes. If this future completes, dst
-    /// must be writable for source.len() bytes, and the bytes must satisfy any
+    /// The source must contain initialized bytes. Whenever this future is polled,
+    /// every byte of dst must be writable, and the bytes must satisfy any
     /// subsequently exposed type. No typed reference to dst is constructed here.
     #[cfg(any(feature = "cuda", feature = "hip"))]
-    pub async unsafe fn download_raw_async(self: &Rc<Self>, source: Buffer<B, u8>, dst: *mut u8) -> Result<()> {
+    pub async unsafe fn download_raw_async(self: &Rc<Self>, source: Buffer<B, u8>, dst: *mut [u8]) -> Result<()> {
         // SAFETY: the caller supplies this source's initialization and the full
         // writable destination required by the shared staged readback path.
         unsafe { self.download_raw_staged(source, dst, None).await }
@@ -571,11 +600,14 @@ impl<B: GpuBackend> Stream<B> {
     pub(crate) async unsafe fn download_raw_staged(
         self: &Rc<Self>,
         source: Buffer<B, u8>,
-        dst: *mut u8,
+        dst: *mut [u8],
         pool: Option<&crate::TransferPool<B>>,
     ) -> Result<()> {
         source.check_stream(self)?;
         let bytes = source.len();
+        if dst.len() != bytes {
+            return Err(Error::Invalid("GPU readback destination and source extents differ"));
+        }
         if bytes == 0 {
             return Ok(());
         }
@@ -585,19 +617,45 @@ impl<B: GpuBackend> Stream<B> {
             ));
         }
         let temporary;
-        let pool = match pool {
-            Some(pool) => pool,
+        let (pool, mut idle) = match pool {
+            // A retained pool lends one slot, which holds the source or refuses it.
+            Some(pool) => (pool, vec![pool.acquire(bytes)?]),
             None => {
-                temporary = crate::TransferPool::new(self.clone(), bytes, 1)?;
-                &temporary
+                temporary = crate::TransferPool::temporary(self.clone(), bytes)?;
+                (&temporary, temporary.lanes()?)
             }
         };
-        let slot = pool.acquire(bytes)?;
-        let (slot, _source) = pool.download(slot, source)?.await?;
-        self.device.check_err()?;
-        // SAFETY: completion initialized the owned staging bytes, and the caller
-        // supplies a writable destination of that extent. Staging is disjoint.
-        unsafe { core::ptr::copy_nonoverlapping(slot.as_bytes().as_ptr(), dst, bytes) };
+        // One slot's extent is read at a time. With a second slot the read of
+        // the next extent runs while this one is copied out of its slot.
+        let extent = idle[0].len();
+        // The whole source is leased before its first extent is read, so that
+        // nothing writes what a later extent reads.
+        drop(source.device_ptr(pool.stream())?);
+        let lease = source.lease_read(core::slice::from_ref(&(0..bytes)))?;
+        let mut reading = VecDeque::with_capacity(idle.len());
+        let mut next = 0;
+        loop {
+            while next < bytes
+                && let Some(mut slot) = idle.pop()
+            {
+                let range = next..bytes.min(next + extent);
+                slot.truncate(range.len());
+                reading.push_back((pool.download_leased(slot, lease.slice(range.clone())?)?, range.start));
+                next = range.end;
+            }
+            let Some((read, start)) = reading.pop_front() else {
+                break;
+            };
+            let (slot, _source) = read.await?;
+            self.device.check_err()?;
+            // SAFETY: completion initialized the owned staging bytes. The extent
+            // lies inside dst, which is as long as the source and which the caller
+            // keeps writable. Staging is disjoint.
+            unsafe {
+                core::ptr::copy_nonoverlapping(slot.as_bytes().as_ptr(), dst.cast::<u8>().add(start), slot.len())
+            };
+            idle.push(slot);
+        }
         Ok(())
     }
     /// Read into uninitialized host storage without constructing a typed reference.

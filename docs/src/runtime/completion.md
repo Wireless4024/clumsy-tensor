@@ -89,17 +89,23 @@ The driver provides asynchronous convenience methods over owned staging:
 | API | Ownership and completion |
 | --- | --- |
 | `stream.clone_htod_async(values).await?` | Copies borrowed values into registered staging, retains the destination, and returns it after upload completion. |
-| `stream.memcpy_dtoh_async(source, output).await?` | Retains a source view, reads into staging, and copies the requested prefix into `output` only after completion. |
+| `stream.memcpy_dtoh_async(source, output).await?` | Retains a source view, reads into staging, and copies the requested prefix into `output` as the read of each extent completes. |
 | `stream.clone_dtoh_async(source).await?` | Returns a complete typed host vector after readback. |
-| `stream.download_raw_async(source, dst).await?` | Unsafe readback into uninitialized host memory; consumes an owned `Buffer<B, u8>` view whose extent defines the copy. |
+| `stream.download_raw_async(source, dst).await?` | Unsafe readback into uninitialized host memory; consumes an owned `Buffer<B, u8>` view whose extent defines the copy and is the length of `dst`. |
 
 These methods use the execution owner's completion policy. A borrowed host
-destination is never passed to DMA. Cancelling before readback completion leaves
-that destination unchanged; forgetting a future retains the submitted owners.
-The raw method requires a writable destination when the future completes and
-valid representations for any subsequently exposed type.
+destination is never passed to DMA. A transfer longer than its staging crosses
+an extent at a time. A readback that one staging slot holds leaves its
+destination unchanged unless it completes; a longer one that fails or is
+cancelled may leave the extents it had read. Forgetting a future retains the
+submitted owners. The raw method takes its
+destination as a raw slice and refuses one that is not as long as the source
+before it reads. It requires that destination writable whenever the future is
+polled, and valid representations for any subsequently exposed type.
 
-Each Stream convenience call creates request-sized registered staging. Native allocation,
+Each Stream convenience call registers staging of its own: one slot as long as
+the request, up to 8 MiB, and a second one for a longer request whose
+completions are awaited, so that one extent crosses while the other is copied. Native allocation,
 registration and unregistration can block; unregistration can also wait for other
 work submitted while the copy was pending. Reuse a caller-owned `TransferPool` when
 registration lifetime and overlap with subsequent work must be controlled.
@@ -112,7 +118,8 @@ its owners are released. Capacity and slot exhaustion fail without growing the
 pool. Static capture replay reuses its recorded upload without leasing a slot.
 
 Tensor execution owners keep a lazy pool of 32 slots of 64 KiB for ordinary
-`from_slice_on` uploads, existing-allocation writes, small readbacks and
+`from_slice_on` and `bytes::from_le_bytes` uploads, existing-allocation writes,
+small readbacks and
 [CUDA binary layout tables](../design/async-execution.md#await-has-an-operation-specific-meaning).
 Cloned device handles share the pool;
 independent owners have separate pools even on the same GPU. Larger transfers or

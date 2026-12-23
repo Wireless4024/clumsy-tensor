@@ -68,6 +68,55 @@ fn staged<B: GpuBackend>() -> Test {
     })
 }
 
+/// A transfer longer than the staging registered for it crosses whole, an
+/// extent at a time. A retained pool still refuses what its slot cannot hold.
+fn extents<B: GpuBackend>() -> Test {
+    const SLOT: usize = 8 << 20;
+    let stream = Device::<B>::new(0)?.new_stream()?;
+    let long = (0..2 * SLOT + 4099).map(|i| (i % 251) as u8).collect::<Vec<_>>();
+    // One slot, a second for a single byte, two whole slots, and a tail after them.
+    for bytes in [SLOT, SLOT + 1, 2 * SLOT, long.len()] {
+        let expected = &long[long.len() - bytes..];
+        let device = clumsy_runtime::block_on(stream.clone_htod_async(expected))?;
+        assert!(stream.clone_dtoh(&device)? == expected, "{bytes} bytes up");
+        assert!(
+            clumsy_runtime::block_on(stream.clone_dtoh_async(&device))? == expected,
+            "{bytes} bytes down"
+        );
+    }
+    let device = stream.clone_htod(&long[..SLOT + 1])?;
+    let mut short = vec![0xa5u8; SLOT];
+    // SAFETY: `short` stays writable through the call, which refuses its length.
+    assert!(
+        unsafe { clumsy_runtime::block_on(stream.download_raw_async(device.clone(), &raw mut short[..])) }.is_err()
+    );
+    assert!(
+        short.iter().all(|&byte| byte == 0xa5),
+        "a refused readback writes nothing"
+    );
+    let pool = TransferPool::new(stream.clone(), 4096, 2)?;
+    assert!(clumsy_runtime::block_on(pool.clone_htod_async(&long[..4097])).is_err());
+    let mut read = vec![0u8; SLOT + 1];
+    // SAFETY: `read` is as long as the source and stays writable through the call.
+    assert!(unsafe { clumsy_runtime::block_on(pool.download_raw_async(device, &raw mut read[..])) }.is_err());
+    assert_eq!(pool.stats().checked_out, 0);
+    Ok(())
+}
+
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "requires CUDA and pinned-memory support"]
+fn cuda_extents() -> Test {
+    extents::<clumsy_gpu_driver::Cuda>()
+}
+
+#[cfg(feature = "hip")]
+#[test]
+#[ignore = "requires HIP and pinned-memory support"]
+fn hip_extents() -> Test {
+    extents::<clumsy_gpu_driver::Hip>()
+}
+
 #[cfg(feature = "cuda")]
 #[test]
 #[ignore = "requires CUDA and io_uring"]

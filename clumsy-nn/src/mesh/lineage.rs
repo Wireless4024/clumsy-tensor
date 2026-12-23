@@ -980,14 +980,18 @@ impl Checkpoint {
             checkpoint: self,
             open: BTreeMap::new(),
         };
+        let mut scratch = Scratch::default();
         for seat in seats {
             for kind in Kind::ALL {
                 let store = kind.of(seat);
-                let mut values = Assembled(BTreeMap::new());
-                for info in store.info() {
-                    let bytes = parts.value(kind, &info).await?;
-                    values.0.insert(info.name.clone(), bytes);
-                }
+                let mut values = Listed {
+                    parts: &mut parts,
+                    scratch: &mut scratch,
+                    kind,
+                    live: (store.info().into_iter())
+                        .map(|info| (info.name.clone(), info))
+                        .collect(),
+                };
                 write_values(store, &mut values).await?;
                 let archive = parts.any(kind).await?;
                 store.restore_metadata(self.manifest.metadata(kind).clone(), archive.metadata())?;
@@ -997,16 +1001,32 @@ impl Checkpoint {
     }
 }
 
-/// The bytes of the values of one store, as its tensors hold them.
-struct Assembled(BTreeMap<Rc<str>, Vec<u8>>);
+/// The bytes a restore reads values into. They are kept from one value to the next, so a
+/// restore holds one value at a time: the largest it has read, and beside it the largest
+/// it has put together.
+#[derive(Default)]
+struct Scratch {
+    /// What a part holds of the value last read.
+    read: Vec<u8>,
+    /// The value last put together from more than one part.
+    joined: Vec<u8>,
+}
 
-impl SavedValues for Assembled {
+/// The values of one store as its tensors hold them, each read from the parts of a
+/// checkpoint when it is asked for.
+struct Listed<'a, 'c> {
+    parts: &'a mut Parts<'c>,
+    scratch: &'a mut Scratch,
+    kind: Kind,
+    /// What the store says of each of its values.
+    live: BTreeMap<Rc<str>, StateInfo>,
+}
+
+impl SavedValues for Listed<'_, '_> {
     async fn saved(&mut self, name: &str) -> Result<&[u8]> {
-        let bytes = self
-            .0
-            .get(name)
-            .with_context(|| format!("{name} was not read from the checkpoint"))?;
-        Ok(bytes)
+        let live = self.live.get(name);
+        let live = live.with_context(|| format!("{name} is not a value of the store being restored"))?;
+        self.parts.value(self.kind, live, self.scratch).await
     }
 }
 
@@ -1047,6 +1067,16 @@ impl Parts<'_> {
         Ok(self.open.get_mut(&(index, kind)).expect("opened above"))
     }
 
+    /// Fill `into` with what the part at `index` holds of the value `name` of a store `kind`.
+    async fn read(&mut self, index: usize, kind: Kind, name: &str, into: &mut Vec<u8>) -> Result<()> {
+        let archive = self.archive(index, kind).await?;
+        let range = archive.range(name)?;
+        into.clear();
+        (into.try_reserve_exact(range.len())).with_context(|| format!("{name} is larger than memory"))?;
+        into.resize(range.len(), 0);
+        archive.read_owned_range(&range, into).await
+    }
+
     /// Any part of the store `kind`.
     async fn any(&mut self, kind: Kind) -> Result<&SourceArchive<'static>> {
         Ok(&*self.archive(0, kind).await?)
@@ -1055,36 +1085,37 @@ impl Parts<'_> {
     /// The bytes of the value `live` of a store `kind`, as a tensor that holds what `live`
     /// says of the value lists them: from the first part that holds each range of it. Only
     /// the parts that hold some of it are read and hashed.
-    async fn value(&mut self, kind: Kind, live: &StateInfo) -> Result<Vec<u8>> {
+    ///
+    /// What a part holds of it that is the whole of it as `live` holds it is lent as it was
+    /// read. A value that takes several parts is put together first.
+    async fn value<'s>(&mut self, kind: Kind, live: &StateInfo, scratch: &'s mut Scratch) -> Result<&'s [u8]> {
+        let Scratch { read, joined } = scratch;
         let name = &*live.name;
         let checkpoint = self.checkpoint;
-        let holders = checkpoint.manifest.parts.iter().enumerate();
-        let holders = holders.filter_map(|(index, part)| {
-            let stored = part.stored(kind);
-            let info = stored.state.iter().find(|info| &*info.name == name)?;
-            Some((index, info, stored.hashes.get(name)?))
-        });
         let wanted = live.held.as_ref();
         let listed = |held: &crate::Held| {
             (held.elements()).with_context(|| format!("{name} is described with more elements than this host counts"))
         };
-        let mut bytes: Option<Vec<u8>> = None;
-        let mut filled = 0;
-        let mut read: Vec<&Option<crate::Held>> = Vec::new();
-        for (index, info, hash) in holders {
+        let mut holders: Vec<(usize, &StateInfo, &str)> = Vec::new();
+        for (index, part) in checkpoint.manifest.parts.iter().enumerate() {
+            let stored = part.stored(kind);
+            let held = stored.state.iter().find(|info| &*info.name == name);
+            let (Some(info), Some(hash)) = (held, stored.hashes.get(name)) else {
+                continue;
+            };
             // A part that holds nothing `live` does is not read, and neither is one that
             // holds what another did: it is a copy of it.
             let shares = match (wanted, &info.held) {
                 (Some(wanted), Some(held)) => wanted.overlaps(held),
                 _ => true,
             };
-            if !shares || read.contains(&&info.held) {
-                continue;
+            if shares && holders.iter().all(|(_, read, _)| read.held != info.held) {
+                holders.push((index, info, &**hash));
             }
-            read.push(&info.held);
-            let saved = self.archive(index, kind).await?.bytes(name).await?;
+        }
+        let listed_as = |saved: &[u8], index: usize, hash: &str| {
             ensure!(
-                *hex(&value_hash(saved)) == **hash,
+                *hex(&value_hash(saved)) == *hash,
                 "{name} in {} of {} is not the value its manifest lists",
                 kind.file([
                     checkpoint.manifest.parts[index].stage,
@@ -1092,9 +1123,30 @@ impl Parts<'_> {
                 ]),
                 checkpoint.directory.display()
             );
+            Ok(())
+        };
+        // A value nobody cut is whole in every part that holds it, and so is one that the
+        // only part to read cut as `live` does.
+        let uncut = holders
+            .iter()
+            .find(|(_, info, _)| wanted.is_none() || info.held.is_none());
+        let whole = uncut.or(match &holders[..] {
+            [only] if only.1.held.as_ref() == wanted => Some(only),
+            _ => None,
+        });
+        if let Some(&(index, _, hash)) = whole {
+            self.read(index, kind, name, read).await?;
+            listed_as(read, index, hash)?;
+            return Ok(read);
+        }
+        joined.clear();
+        let mut filled = 0;
+        for &(index, info, hash) in &holders {
+            self.read(index, kind, name, read).await?;
+            let saved = &read[..];
+            listed_as(saved, index, hash)?;
             let (Some(wanted), Some(held)) = (wanted, &info.held) else {
-                // A value nobody cut is whole in every part that holds it.
-                return Ok(saved.to_vec());
+                unreachable!("an uncut value is whole in one part");
             };
             let elements = listed(held)?;
             if elements == 0 {
@@ -1103,10 +1155,13 @@ impl Parts<'_> {
             let width = saved.len() / elements;
             let room = listed(wanted)?.checked_mul(width);
             let room = room.with_context(|| format!("{name} is larger than memory"))?;
-            let into = bytes.get_or_insert_with(|| vec![0; room]);
+            if joined.is_empty() {
+                (joined.try_reserve_exact(room)).with_context(|| format!("{name} is larger than memory"))?;
+                joined.resize(room, 0);
+            }
             // What both hold is copied a stretch at a time, as the ranges of the two say.
             wanted.runs(held, |at, from, len| {
-                into[at * width..][..len * width].copy_from_slice(&saved[from * width..][..len * width]);
+                joined[at * width..][..len * width].copy_from_slice(&saved[from * width..][..len * width]);
                 filled += len;
             });
         }
@@ -1115,7 +1170,7 @@ impl Parts<'_> {
             filled == wanted,
             "the checkpoint holds {filled} of the {wanted} elements this process holds of {name}"
         );
-        Ok(bytes.unwrap_or_default())
+        Ok(joined)
     }
 }
 

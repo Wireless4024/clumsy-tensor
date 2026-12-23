@@ -34,7 +34,7 @@ fn contract<B: GpuBackend>(image: &str, launch: Launch<B>) -> Result<()> {
     // SAFETY: raw remains writable for this complete eight-byte view until the
     // awaited read finishes; source and destination are independent allocations.
     unsafe {
-        clumsy_runtime::block_on(stream.download_raw_async(bytes, raw.as_mut_ptr()))?;
+        clumsy_runtime::block_on(stream.download_raw_async(bytes, &raw mut raw))?;
     }
     assert_eq!(&raw[..4], &expected(61, 2_000_000).to_ne_bytes());
     assert_eq!(&raw[4..], &5u32.to_ne_bytes());

@@ -149,6 +149,40 @@ impl CudaAllocation {
         );
         work.await
     }
+    /// Fill `into` with the bytes of this allocation from `start` on, with no
+    /// host allocation in between. A range that passes the allocation is refused
+    /// before anything is read.
+    /// # Safety
+    /// As [`Self::download`] for the bytes read.
+    pub(crate) async unsafe fn download_into(
+        &self,
+        start: usize,
+        into: &mut [core::mem::MaybeUninit<u8>],
+    ) -> Result<()> {
+        let end = start
+            .checked_add(into.len())
+            .context("range passes the address space")?;
+        let Some(data) = &self.data else {
+            anyhow::ensure!(end == 0, "range outside empty allocation");
+            return Ok(());
+        };
+        let data = data.slice(start..end)?;
+        let pool = self.device.staging_pool(data.len())?;
+        let bytes = core::ptr::from_mut(into) as *mut [u8];
+        let work = async {
+            // SAFETY: the caller answers for the source. `into` is borrowed alone
+            // for this read, which writes no byte outside it.
+            unsafe { super::read_native(&data, self.device.stream(), pool, bytes).await }
+                .context("copy tensor bytes from CUDA")
+        };
+        // Instrument the future directly to preserve the unsafe async signature.
+        #[cfg(feature = "fastrace")]
+        let work = fastrace::future::FutureExt::in_span(
+            work,
+            fastrace::Span::enter_with_local_parent("clumsy_tensor::storage::cuda::download"),
+        );
+        work.await
+    }
 }
 impl core::fmt::Debug for CudaAllocation {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {

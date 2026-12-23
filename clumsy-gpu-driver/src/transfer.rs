@@ -35,6 +35,8 @@ mod destination;
 pub use destination::DeviceDestination;
 
 pub type OwnedTransfer<B> = Completion<B, (HostSlot<B>, Buffer<B, u8>)>;
+/// The longest slot of staging registered for one transfer.
+const TEMPORARY_SLOT_BYTES: usize = 8 << 20;
 struct Registration<B: GpuBackend> {
     memory: BufferAllocation,
     pointer: *mut u8,
@@ -98,6 +100,21 @@ impl<B: GpuBackend> TransferPool<B> {
         let memory =
             ReadBuffers::new(slot_bytes, slots).map_err(|_| Error::Invalid("invalid or unavailable staging memory"))?;
         Self::register(stream, memory)
+    }
+    /// Staging for one transfer of `bytes` whose caller retains none: a slot no
+    /// longer than [`TEMPORARY_SLOT_BYTES`], and a second one when the transfer
+    /// takes more than the first holds and its completions are awaited, so that
+    /// one extent crosses while the other is copied. A longer transfer registers
+    /// no more.
+    pub(crate) fn temporary(stream: Rc<Stream<B>>, bytes: usize) -> Result<Self> {
+        let overlaps = stream.context().completion_mode() == CompletionMode::Cooperative;
+        let slots = if bytes > TEMPORARY_SLOT_BYTES && overlaps { 2 } else { 1 };
+        Self::new(stream, bytes.min(TEMPORARY_SLOT_BYTES), slots)
+    }
+    /// Every slot of staging that [`Self::temporary`] made, whole.
+    pub(crate) fn lanes(&self) -> Result<Vec<HostSlot<B>>> {
+        let memory = &self.inner.memory;
+        (0..memory.slots()).map(|_| self.acquire(memory.slot_bytes())).collect()
     }
     fn register(stream: Rc<Stream<B>>, memory: ReadBuffers) -> Result<Self> {
         let mut registered = Vec::with_capacity(memory.slots());
@@ -226,14 +243,15 @@ impl<B: GpuBackend> TransferPool<B> {
     /// No DMA writes to dst; it is touched only after completion. Source and slot
     /// owners survive cancellation or a forgotten future, and a completed slot
     /// returns to this retained pool without unregistering its backing.
-    /// Oversized requests and slot exhaustion fail without growing the pool.
+    /// Oversized requests and slot exhaustion fail without growing the pool, and
+    /// a dst that is not as long as the source is refused before anything is read.
     /// Pending-drop cleanup still drains submitted work.
     ///
     /// # Safety
-    /// The source must contain initialized bytes. If this future completes, dst
-    /// must be writable for source.len() bytes, and the bytes must satisfy any
+    /// The source must contain initialized bytes. Whenever this future is polled,
+    /// every byte of dst must be writable, and the bytes must satisfy any
     /// subsequently exposed type. No typed reference to dst is constructed here.
-    pub async unsafe fn download_raw_async(&self, source: Buffer<B, u8>, dst: *mut u8) -> Result<()> {
+    pub async unsafe fn download_raw_async(&self, source: Buffer<B, u8>, dst: *mut [u8]) -> Result<()> {
         // SAFETY: the caller supplies this source's initialization and the full
         // writable destination required by the shared staged readback path.
         unsafe { self.stream().download_raw_staged(source, dst, Some(self)).await }

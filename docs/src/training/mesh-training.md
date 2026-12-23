@@ -471,21 +471,22 @@ lists them.
   where the driver that keeps a lineage is built, before a window is run. A
   driver that keeps none trains with it.
 - Publishing a checkpoint reads no value: it compares what the parts say
-  they hold, range by range. Restoring one puts a store of a seat together
-  in host memory before it writes any of it: all the values the seat holds
-  of that store, beside the largest value read from each file it has opened.
-  No list of elements is kept.
+  they hold, range by range. Restoring one has a value at a time in host
+  memory: what a part holds of the value it is writing, and beside it the
+  value put together when several parts hold pieces of it. It keeps the room
+  of the largest of each until it is done. No list of elements is kept.
 - A process reads and hashes its stores on the thread that serves its
   routes. The writing leaves that thread and puts a part in its file a value
   at a time. The largest checkpoint that has been taken and restored holds
   1,073,741,824 F32 parameters and the moments of their AdamW: 12 GiB over 8
   slices, in one process on a HIP card, by
   [mesh_checkpoint.rs](https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-nn/examples/mesh_checkpoint.rs)
-  in a release build. Its stores were read and hashed in 7.2 s, of which the
-  hash took 0.4 s, and written and published in 3.9 s, and the process held
-  12.7 GiB of host memory at the most. It was restored in 9.9 s with 9.7 GiB.
+  in a release build. Its stores were read and hashed in 2.6 s, of which the
+  hash took 0.4 s, and written and published in 3.7 s, and the process held
+  12.2 GiB of host memory at the most. It was restored in 3.1 s with 0.7 GiB.
   Most of that time copies bytes: off the card and into a file, and
-  back. No step had been taken, so the moments, two thirds of the bytes, were
+  back. The card hands them over faster than one core of the host copies them
+  into memory it has not used before, which is what the reading waits for. No step had been taken, so the moments, two thirds of the bytes, were
   zeros, and the parts were restored right after they were written, on the
   overlay filesystem of a container, where zeros are written faster than
   other bytes. Neither a trained model nor parts read from a cold disk have
