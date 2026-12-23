@@ -31,7 +31,6 @@ use serde::{
     Deserialize,
     Serialize,
 };
-use sha2::Digest as _;
 use std::{
     collections::{
         BTreeMap,
@@ -198,6 +197,14 @@ pub(crate) fn saved_state(archive: &SourceArchive<'_>) -> Result<SavedState> {
         metadata,
     })
 }
+/// The hash a checkpoint keeps of the bytes of a value: XXH3 of 128 bits, which `xxhsum`
+/// calls XXH128, in its canonical byte order. It costs about what reading the bytes does.
+///
+/// It tells a value that decayed where it was kept, or that is not the copy another holds.
+/// It is not a cryptographic hash: bytes can be made to collide on purpose.
+pub(crate) fn value_hash(bytes: &[u8]) -> [u8; 16] {
+    twox_hash::XxHash3_128::oneshot(bytes).to_be_bytes()
+}
 /// The values of a store, read once: what [`VarStore::to_safetensors`] writes, before it is
 /// written.
 pub(crate) struct Snapshot {
@@ -205,18 +212,39 @@ pub(crate) struct Snapshot {
     data: Vec<NamedBytes>,
 }
 impl Snapshot {
-    /// The SHA-256 of the bytes of each value, by its name, in the order of the store.
-    pub(crate) fn hashes(&self) -> Vec<(Rc<str>, [u8; 32])> {
-        let hash = |value: &NamedBytes| (value.name.clone(), sha2::Sha256::digest(&value.bytes).into());
+    /// The [hash](value_hash) of the bytes of each value, by its name, in the order of the
+    /// store.
+    pub(crate) fn hashes(&self) -> Vec<(Rc<str>, [u8; 16])> {
+        let hash = |value: &NamedBytes| (value.name.clone(), value_hash(&value.bytes));
         self.data.iter().map(hash).collect()
     }
     /// Put one more entry in the header of the file.
     pub(crate) fn describe(&mut self, key: &str, value: String) {
         self.header.insert(key.to_owned(), value);
     }
-    /// The bytes of the file.
-    pub(crate) fn serialize(&self) -> Result<Vec<u8>> {
-        Ok(safetensors::serialize(views(&self.data)?, Some(self.header.clone()))?)
+    /// The values and the header, free of the store they were read from, for the thread that
+    /// writes the file.
+    pub(crate) fn into_staged(self) -> Staged {
+        let value = |value: NamedBytes| ((*value.name).into(), value.dtype, value.shape, value.bytes);
+        Staged {
+            header: self.header,
+            values: self.data.into_iter().map(value).collect(),
+        }
+    }
+}
+/// A file of values that was read and is not yet written.
+pub(crate) struct Staged {
+    header: std::collections::HashMap<String, String>,
+    values: Vec<(Box<str>, Dtype, Vec<usize>, Vec<u8>)>,
+}
+impl Staged {
+    /// Write the file at `path` a value at a time, so that it is never whole in memory. A
+    /// file that is there is replaced, and nothing is synced.
+    pub(crate) fn write(&self, path: &std::path::Path) -> Result<()> {
+        let views = (self.values.iter())
+            .map(|(name, dtype, shape, bytes)| Ok((&**name, TensorView::new(*dtype, shape.clone(), bytes)?)))
+            .collect::<Result<Vec<_>>>()?;
+        Ok(safetensors::serialize_to_file(views, Some(self.header.clone()), path)?)
     }
 }
 impl VarStore {

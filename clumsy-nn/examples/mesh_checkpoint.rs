@@ -181,7 +181,7 @@ async fn main() -> Result<()> {
         Some(took) => println!("{name:<24} {:>9.3} s", took.as_secs_f64()),
         None => println!("{name:<24}   unknown"),
     };
-    stage("read, hashed, serialized", Some(asked), begun);
+    stage("read and hashed", Some(asked), begun);
     stage("written and published", begun, Some(told));
     say("taken, all of it", took);
     drop(trainer.into_seats());

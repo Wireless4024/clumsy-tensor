@@ -5,7 +5,7 @@
 //! of replica 0 writes two parts there, `model-<stage>-<slice>.safetensors` and
 //! `state-<stage>-<slice>.safetensors`: the two stores of its [seat](Seat), as
 //! [`VarStore::to_safetensors`] writes them, with one more header entry that says which
-//! window, coordinate and position the part is of, and the SHA-256 of the bytes of each
+//! window, coordinate and position the part is of, and the XXH128 of the bytes of each
 //! value. The other replicas hold copies of the same values and write nothing.
 //! `manifest.json` lists the parts. A checkpoint is complete when the
 //! [ledger](gang::Ledger) of the lineage holds the mark of its window, whose token is the
@@ -63,7 +63,9 @@ use super::log::Position;
 use super::train::Seat;
 use crate::checkpoint::{
     SavedValues,
+    Staged,
     saved_state,
+    value_hash,
     write_values,
 };
 use crate::model::archive::SourceArchive;
@@ -214,7 +216,7 @@ struct Described {
     stage: u32,
     slice: u32,
     at: Position,
-    /// The SHA-256 of the bytes of each value, by its name.
+    /// The XXH128 of the bytes of each value, by its name.
     hashes: BTreeMap<Box<str>, Box<str>>,
 }
 
@@ -299,7 +301,7 @@ impl Manifest {
 /// What one process holds in a checkpoint window, read once.
 pub(super) struct Taken {
     /// The files of the parts this process writes, by name.
-    files: Vec<(String, Vec<u8>)>,
+    files: Vec<(String, Staged)>,
     /// What each coordinate of the process holds, as one hash.
     pub digests: Box<[(MeshCoord, [u8; 32])]>,
 }
@@ -356,7 +358,7 @@ pub(super) async fn take<T>(seats: &[Seat<T>], identity: &Identity) -> Result<Ta
                     hashes,
                 };
                 snapshot.describe(PART_KEY, serde_json::to_string(&described)?);
-                files.push((kind.file([stage, slice]), snapshot.serialize()?));
+                files.push((kind.file([stage, slice]), snapshot.into_staged()));
             }
         }
         digests.push((coord, digest.finalize().into()));
@@ -368,19 +370,27 @@ pub(super) async fn take<T>(seats: &[Seat<T>], identity: &Identity) -> Result<Ta
 }
 
 /// Write `files` into `directory`, each under a name nobody holds, durably.
-fn write(directory: &Path, files: &[(String, Vec<u8>)]) -> io::Result<()> {
+fn write(directory: &Path, files: &[(String, Staged)]) -> io::Result<()> {
     match fs::create_dir(directory) {
         // Whoever writes first makes the directory: nobody knows the window's number sooner.
         Err(error) if error.kind() != io::ErrorKind::AlreadyExists => return Err(error),
         _ => {}
     }
-    for (name, bytes) in files {
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(directory.join(name))?;
-        file.write_all(bytes)?;
-        file.sync_all()?;
+    for (name, staged) in files {
+        // A part goes to its file a value at a time, under a name of this process's own, and
+        // is linked to its name once it is whole and on disk: a name that is held stays held.
+        // The file keeps the permissions this process gives a file it creates.
+        let own = directory.join(format!(".{name}.{}", std::process::id()));
+        let created = OpenOptions::new().write(true).create_new(true).open(&own)?;
+        let permissions = created.metadata()?.permissions();
+        drop(created);
+        let written = (staged.write(&own).map_err(io::Error::other))
+            .and_then(|()| fs::set_permissions(&own, permissions))
+            .and_then(|()| File::open(&own)?.sync_all())
+            .and_then(|()| fs::hard_link(&own, directory.join(name)));
+        let removed = fs::remove_file(&own);
+        written?;
+        removed?;
     }
     File::open(directory)?.sync_all()
 }
@@ -860,7 +870,7 @@ impl Checkpoint {
     /// It is the SHA-256 over the parts, ascending by stage and then by slice, of the SHA-256
     /// of each part. The hash of a part is over its model store and then its state store, and
     /// in each over the values in the order of the store: the name of the store, a zero byte,
-    /// the name of the value, a zero byte, the SHA-256 of the value's little-endian bytes in
+    /// the name of the value, a zero byte, the XXH128 of the value's little-endian bytes in
     /// lower-case hexadecimal, and a zero byte.
     pub fn digest(&self) -> Box<str> {
         let mut digest = Sha256::new();
@@ -1070,7 +1080,7 @@ impl Parts<'_> {
             read.push(&info.held);
             let saved = self.archive(index, kind).await?.bytes(name).await?;
             ensure!(
-                *hex(&Sha256::digest(saved)) == **hash,
+                *hex(&value_hash(saved)) == **hash,
                 "{name} in {} of {} is not the value its manifest lists",
                 kind.file([
                     checkpoint.manifest.parts[index].stage,
@@ -1113,6 +1123,14 @@ mod tests {
         Held,
         Role,
     };
+
+    #[test]
+    fn the_hash_of_a_value_is_the_xxh128_of_its_bytes() {
+        // What `xxhsum -H2` prints of no bytes.
+        let hash = value_hash(b"");
+        assert_eq!(&*hex(&hash), "99aa06d3014798d86001c324468d497f");
+        assert_ne!(hash, value_hash(&[0]));
+    }
 
     #[test]
     fn a_note_says_what_a_coordinate_holds_or_why_nothing_was_written() {

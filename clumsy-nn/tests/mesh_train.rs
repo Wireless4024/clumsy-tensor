@@ -319,7 +319,8 @@ fn digest(parts: &[&Vec<Value>]) -> String {
         let mut one = Sha256::new();
         for (store, name, _, bits) in part.iter() {
             let bytes: Vec<u8> = bits.iter().flat_map(|bits| bits.to_le_bytes()).collect();
-            for text in [store, name, &hex(&Sha256::digest(&bytes))] {
+            let hash = twox_hash::XxHash3_128::oneshot(&bytes).to_be_bytes();
+            for text in [store, name, &hex(&hash)] {
                 one.update(text.as_bytes());
                 one.update([0]);
             }
