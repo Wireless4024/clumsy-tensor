@@ -6,6 +6,7 @@ use serde::{
     Deserialize,
     Serialize,
 };
+use std::borrow::Cow;
 
 /// The part of a whole value that one tensor holds: the dims of the whole and, along each
 /// tensor axis the value is cut on, the ranges of the whole that the tensor lists.
@@ -46,9 +47,86 @@ impl HeldAxis {
 
     fn extent(&self) -> usize {
         // A description that was read and not checked yet may say anything.
-        (self.ranges.iter())
-            .map(|[start, end]| end.saturating_sub(*start))
-            .sum()
+        (self.ranges.iter()).fold(0, |extent: usize, [start, end]| {
+            extent.saturating_add(end.saturating_sub(*start))
+        })
+    }
+}
+
+/// How many elements a tensor of dims `dims` has, or `None` when that is more than a `usize`
+/// counts. A tensor with an empty axis has none, whatever its other axes are.
+fn elements(dims: &[usize]) -> Option<usize> {
+    if dims.contains(&0) {
+        return Some(0);
+    }
+    (dims.iter()).try_fold(1usize, |count, extent| count.checked_mul(*extent))
+}
+
+/// A stretch of one axis that two parts of a value both hold.
+struct Shared {
+    /// Where it begins along the axis of the first part's tensor.
+    at: usize,
+    /// Where it begins along the axis of the second part's tensor.
+    from: usize,
+    len: usize,
+}
+
+/// What the ranges `one` and `other` of one axis both hold, ascending. What is next to each
+/// other in both tensors is one stretch, as it is across places that both parts leave out.
+fn shared(one: &[[usize; 2]], other: &[[usize; 2]]) -> Vec<Shared> {
+    let mut shared: Vec<Shared> = Vec::new();
+    let (mut at, mut from) = (0, 0);
+    // How much of the axis each tensor lists before the range that is looked at.
+    let (mut before, mut behind) = (0usize, 0usize);
+    while let (Some(&[start, end]), Some(&[first, until])) = (one.get(at), other.get(from)) {
+        let (begin, stop) = (start.max(first), end.min(until));
+        if begin < stop {
+            let next = Shared {
+                at: before + (begin - start),
+                from: behind + (begin - first),
+                len: stop - begin,
+            };
+            match shared.last_mut() {
+                Some(last) if [last.at + last.len, last.from + last.len] == [next.at, next.from] => {
+                    last.len += next.len;
+                }
+                _ => shared.push(next),
+            }
+        }
+        if end <= until {
+            before += end.saturating_sub(start);
+            at += 1;
+        }
+        if until <= end {
+            behind += until.saturating_sub(first);
+            from += 1;
+        }
+    }
+    shared
+}
+
+/// The stretches of [`Held::runs`] under one place along the axes before `axis`: `outer` is
+/// what the parts share along each axis that is not inside a stretch, `at` and `from` are
+/// where that place begins in each tensor, and `mine` and `theirs` are how many elements one
+/// step along each axis is in each tensor.
+fn stretches(
+    outer: &[Vec<Shared>],
+    [mine, theirs]: [&[usize]; 2],
+    axis: usize,
+    [at, from]: [usize; 2],
+    run: &mut impl FnMut(usize, usize, usize),
+) {
+    for shared in &outer[axis] {
+        let (at, from) = (at + shared.at * mine[axis], from + shared.from * theirs[axis]);
+        if axis + 1 == outer.len() {
+            // One step along the last of these axes is all of the axes after it, in both.
+            run(at, from, shared.len * mine[axis]);
+            continue;
+        }
+        for index in 0..shared.len {
+            let below = [at + index * mine[axis], from + index * theirs[axis]];
+            stretches(outer, [mine, theirs], axis + 1, below, run);
+        }
     }
 }
 
@@ -139,25 +217,80 @@ impl Held {
         dims
     }
 
-    /// Where each element of the tensor is in the whole value, counted in row-major order, in
-    /// the order the tensor lists its elements. The places ascend, so what two parts both hold
-    /// is found in one walk over both.
-    pub(crate) fn places(&self) -> Box<[usize]> {
-        let mut places = vec![0];
-        for (axis, extent) in self.whole.iter().enumerate() {
-            let held: Box<[usize]> = match self.cuts.iter().find(|cut| cut.axis == axis) {
-                Some(cut) => cut.ranges().flatten().collect(),
-                None => (0..*extent).collect(),
-            };
-            let along = |place: usize| held.iter().map(move |index| place * extent + index);
-            places = places.into_iter().flat_map(along).collect();
+    /// How many elements the tensor that holds this part has, or `None` when that is more
+    /// than a `usize` counts, which a description that was [checked](Self::check) never says.
+    pub(crate) fn elements(&self) -> Option<usize> {
+        elements(&self.dims())
+    }
+
+    /// How many elements the whole value has, or `None` when that is more than a `usize`
+    /// counts.
+    pub(crate) fn elements_of_whole(&self) -> Option<usize> {
+        elements(&self.whole)
+    }
+
+    /// The ranges of the whole that are held along `axis`, ascending.
+    fn along(&self, axis: usize) -> Cow<'_, [[usize; 2]]> {
+        match (self.cuts.iter().find(|cut| cut.axis == axis), self.whole.get(axis)) {
+            (Some(cut), _) => Cow::Borrowed(&cut.ranges),
+            (None, Some(&extent)) if extent > 0 => Cow::Owned(vec![[0, extent]]),
+            (None, _) => Cow::Borrowed(&[]),
         }
-        places.into()
+    }
+
+    /// Whether this part and `other`, a part of the same whole value, both hold an element.
+    /// A part holds every combination of what it holds along each axis, so two parts share an
+    /// element when they share a place along every axis. A value without axes is one element.
+    pub(crate) fn overlaps(&self, other: &Self) -> bool {
+        (0..self.whole.len()).all(|axis| !shared(&self.along(axis), &other.along(axis)).is_empty())
+    }
+
+    /// Call `run` with every stretch of elements that this part and `saved`, a part of the
+    /// same whole value, both hold and that the tensors of both list without a gap: where the
+    /// stretch begins in the tensor of this part, where it begins in the tensor of `saved`,
+    /// and how many elements it is, counted in row-major order. Each element both hold is in
+    /// one stretch.
+    ///
+    /// The stretches come from the ranges, and no element is listed to find them. The
+    /// trailing axes of which both tensors hold the same whole are inside one stretch, so two
+    /// tensors that hold all of a value share one stretch however many elements it has. Both
+    /// descriptions are of tensors that exist, so their element counts are counted.
+    pub(crate) fn runs(&self, saved: &Self, mut run: impl FnMut(usize, usize, usize)) {
+        let rank = self.whole.len();
+        let (mine, theirs) = (self.dims(), saved.dims());
+        let along = |axis| shared(&self.along(axis), &saved.along(axis));
+        let mut outer: Vec<Vec<Shared>> = (0..rank).map(along).collect();
+        if outer.iter().any(Vec::is_empty) {
+            return;
+        }
+        // The trailing axes that both tensors list from end to end, and alike.
+        let listed = |axis: usize, shared: &[Shared]| {
+            let [all] = shared else {
+                return false;
+            };
+            [all.at, all.from] == [0, 0] && [all.len; 2] == [mine[axis], theirs[axis]]
+        };
+        while outer.last().is_some_and(|shared| listed(outer.len() - 1, shared)) {
+            outer.pop();
+        }
+        if outer.is_empty() {
+            return run(0, 0, mine.iter().product());
+        }
+        // How many elements one step along each axis is, in each tensor.
+        let steps =
+            |dims: &[usize]| -> Box<[usize]> { (1..=rank).map(|after| dims[after..].iter().product()).collect() };
+        stretches(&outer, [&steps(&mine), &steps(&theirs)], 0, [0, 0], &mut run);
     }
 
     /// Check a description that was read from a file, or built here, against itself. There is
-    /// one way to write the ranges that are held, so that equal ranges compare equal.
+    /// one way to write the ranges that are held, so that equal ranges compare equal. A whole
+    /// with more elements than a `usize` counts is no value a tensor here holds a part of.
     fn validate(&self) -> Result<()> {
+        ensure!(
+            self.elements_of_whole().is_some(),
+            "a value of dims {:?} has more elements than this host counts",
+            self.whole
+        );
         let mut after = 0;
         for cut in &self.cuts {
             let axis = cut.axis;
@@ -210,17 +343,126 @@ impl Held {
 mod tests {
     use super::*;
 
+    /// Where each element of the tensor of `held` is in the whole value, counted in row-major
+    /// order, in the order the tensor lists its elements: one place for each element, which
+    /// is what the answers from the ranges are held against.
+    fn places(held: &Held) -> Vec<usize> {
+        let mut places = vec![0];
+        for (axis, extent) in held.whole.iter().enumerate() {
+            let along: Vec<usize> = match held.cuts.iter().find(|cut| cut.axis == axis) {
+                Some(cut) => cut.ranges().flatten().collect(),
+                None => (0..*extent).collect(),
+            };
+            let under = |place: usize| along.iter().map(move |index| place * extent + index);
+            places = places.into_iter().flat_map(under).collect();
+        }
+        places
+    }
+
     #[test]
     fn a_part_lists_its_places_in_the_whole_in_ascending_order() {
         let whole = [3, 2, 4];
-        assert_eq!(*Held::entire(&whole).places(), (0..24).collect::<Vec<_>>());
+        assert_eq!(places(&Held::entire(&whole)), (0..24).collect::<Vec<_>>());
         // Rows 0 and 2, and the last two columns of each.
         let part = Held::new(&whole, [(0, 0..1), (0, 2..3), (2, 2..4)]).unwrap();
-        assert_eq!(*part.places(), [2, 3, 6, 7, 18, 19, 22, 23]);
-        assert_eq!(part.places().len(), part.dims().iter().product::<usize>());
-        assert!(Held::new(&whole, [(1, 0..0)]).unwrap().places().is_empty());
+        assert_eq!(places(&part), [2, 3, 6, 7, 18, 19, 22, 23]);
+        assert_eq!(part.elements(), Some(8));
+        assert_eq!(part.elements_of_whole(), Some(24));
+        assert_eq!(Held::new(&whole, [(1, 0..0)]).unwrap().elements(), Some(0));
         // A value without axes has one element.
-        assert_eq!(*Held::entire(&[]).places(), [0]);
+        assert_eq!(places(&Held::entire(&[])), [0]);
+        assert_eq!(Held::entire(&[]).elements(), Some(1));
+    }
+
+    #[test]
+    fn what_two_parts_share_is_found_from_their_ranges() {
+        let whole = [3, 2, 4];
+        let cuts: [&[(usize, Range<usize>)]; 10] = [
+            &[],
+            &[(0, 0..1), (0, 2..3), (2, 2..4)],
+            &[(0, 1..2)],
+            &[(0, 0..2)],
+            &[(1, 0..1)],
+            &[(1, 1..2), (2, 0..3)],
+            &[(2, 1..2), (2, 3..4)],
+            &[(2, 0..2)],
+            &[(0, 2..3), (1, 0..1), (2, 0..1)],
+            &[(1, 0..0)],
+        ];
+        let parts = cuts.map(|cuts| Held::new(&whole, cuts.iter().cloned()).unwrap());
+        for wanted in &parts {
+            for saved in &parts {
+                let (mine, theirs) = (places(wanted), places(saved));
+                let both = mine.iter().filter(|place| theirs.contains(place)).count();
+                assert_eq!(wanted.overlaps(saved), both > 0, "{wanted:?} {saved:?}");
+                // The tensor of `saved` holds the place of each of its elements, and the
+                // stretches copy what both hold to where the tensor of `wanted` lists it.
+                let mut into = vec![usize::MAX; mine.len()];
+                let mut copied = 0;
+                wanted.runs(saved, |at, from, len| {
+                    assert!(len > 0, "{wanted:?} {saved:?}");
+                    assert!(into[at..at + len].iter().all(|place| *place == usize::MAX));
+                    into[at..at + len].copy_from_slice(&theirs[from..from + len]);
+                    copied += len;
+                });
+                assert_eq!(copied, both, "{wanted:?} {saved:?}");
+                let expected = mine.iter().map(|place| match theirs.contains(place) {
+                    true => *place,
+                    false => usize::MAX,
+                });
+                assert_eq!(into, expected.collect::<Vec<_>>(), "{wanted:?} {saved:?}");
+                assert_eq!(wanted.elements(), Some(mine.len()));
+            }
+        }
+    }
+
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    fn what_a_value_held_whole_shares_does_not_grow_with_its_elements() {
+        // More elements than a list of them could be kept of.
+        let whole = [1 << 31, 1 << 31];
+        let entire = Held::entire(&whole);
+        assert_eq!(entire.elements(), Some(1 << 62));
+        assert_eq!(entire.elements_of_whole(), Some(1 << 62));
+        assert!(entire.overlaps(&entire));
+        let stretches = |wanted: &Held, saved: &Held| {
+            let mut stretches = Vec::new();
+            wanted.runs(saved, |at, from, len| stretches.push((at, from, len)));
+            stretches
+        };
+        assert_eq!(stretches(&entire, &entire), [(0, 0, 1 << 62)]);
+        // Rows of it are one stretch for each range of rows.
+        let rows = Held::new(&whole, [(0, 0..5), (0, 7..9)]).unwrap();
+        assert_eq!(rows.elements(), Some(7 << 31));
+        assert!(entire.overlaps(&rows) && rows.overlaps(&entire));
+        assert_eq!(
+            stretches(&entire, &rows),
+            [(0, 0, 5 << 31), (7 << 31, 5 << 31, 2 << 31)]
+        );
+        assert_eq!(stretches(&rows, &rows), [(0, 0, 7 << 31)]);
+        let others = Held::new(&whole, [(0, 5..7)]).unwrap();
+        assert!(!rows.overlaps(&others));
+        assert_eq!(stretches(&rows, &others), []);
+        // A value without axes is one element, and an empty axis leaves none to count.
+        let scalar = Held::entire(&[]);
+        assert_eq!(stretches(&scalar, &scalar), [(0, 0, 1)]);
+        assert_eq!(Held::entire(&[0, usize::MAX]).elements_of_whole(), Some(0));
+    }
+
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    fn a_whole_with_more_elements_than_the_host_counts_is_refused() {
+        // A small part of a whole nobody could hold, as a file that was damaged says it.
+        let written = r#"{"whole":[9223372036854775808,4],"cuts":[{"axis":0,"ranges":[[0,1]]}]}"#;
+        let held: Held = serde_json::from_str(written).unwrap();
+        assert_eq!(held.dims(), [1, 4]);
+        assert_eq!(held.elements_of_whole(), None);
+        let told = held.check(&[1, 4]).unwrap_err().to_string();
+        assert!(told.contains("has more elements than this host counts"), "{told}");
+        assert!(Held::new(&[1 << 63, 4], [(0, 0..1)]).is_err());
+        assert!(Held::entire(&[1 << 63, 4]).check(&[1 << 63, 4]).is_err());
+        // An empty axis leaves nothing to count.
+        Held::entire(&[0, usize::MAX]).check(&[0, usize::MAX]).unwrap();
     }
 
     #[test]

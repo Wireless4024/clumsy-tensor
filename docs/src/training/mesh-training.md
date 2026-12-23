@@ -459,10 +459,11 @@ lists them.
   weight is, and described as held of a value, whole or in part, is refused
   where the driver that keeps a lineage is built, before a window is run. A
   driver that keeps none trains with it.
-- Publishing a checkpoint and restoring one list where every element of a
-  described value is in its whole: 8 bytes of host memory for each element
-  of each part, beside the values. Only small models have been through
-  either.
+- Publishing a checkpoint reads no value: it compares what the parts say
+  they hold, range by range. Restoring one reads each part of a value whole
+  and copies what a seat holds of it a stretch at a time, so the host memory
+  it takes is that of the values: the part that is read, beside the value
+  that is put together. Only small models have been through either.
 - What a process says of a window is shorter the more replicas a mesh has: a
   report holds 4078 bytes divided by the replicas, less 20. The loss of a
   step takes up to 56 bytes, which 53 replicas always leave room for; with

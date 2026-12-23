@@ -694,8 +694,8 @@ fn one_state(manifest: &Manifest) -> Outcome<(), Box<str>> {
         for (name, holders) in values {
             let (first, _) = holders[0];
             let whole = |info: &StateInfo| info.held.as_ref().map(|held| held.whole().to_vec());
-            let mut covered = 0;
-            let mut seen: Vec<(&StateInfo, &str, Box<[usize]>)> = Vec::new();
+            let mut covered = Some(0usize);
+            let mut seen: Vec<(&StateInfo, &str)> = Vec::new();
             for (info, hash) in &holders {
                 let same = (
                     info.role,
@@ -715,38 +715,35 @@ fn one_state(manifest: &Manifest) -> Outcome<(), Box<str>> {
                 if !same || (info.held.is_none() && info.shape != first.shape) {
                     return Err(format!("{name} of the {store} stores is not described alike by every holder").into());
                 }
-                if let Some((_, other, _)) = seen.iter().find(|(known, ..)| known.held == info.held) {
+                if let Some((_, other)) = seen.iter().find(|(known, _)| known.held == info.held) {
                     if other != hash {
                         return Err(format!("the copies of {name} of the {store} stores differ").into());
                     }
                     continue;
                 }
-                let places = info.held.as_ref().map_or_else(Box::default, |held| held.places());
-                if seen.iter().any(|(.., known)| overlap(known, &places)) {
-                    return Err(format!("{name} of the {store} stores is held twice in parts that differ").into());
+                // Parts that differ hold no element twice, so what they hold adds up to no
+                // more than the whole.
+                if let Some(held) = &info.held {
+                    let known = seen.iter().filter_map(|(known, _)| known.held.as_ref());
+                    if known.into_iter().any(|known| known.overlaps(held)) {
+                        return Err(format!("{name} of the {store} stores is held twice in parts that differ").into());
+                    }
+                    covered = covered
+                        .zip(held.elements())
+                        .and_then(|(covered, held)| covered.checked_add(held));
                 }
-                covered += places.len();
-                seen.push((info, hash, places));
+                seen.push((info, hash));
             }
-            if whole(first).is_some_and(|whole| covered != whole.iter().product::<usize>()) {
+            if first
+                .held
+                .as_ref()
+                .is_some_and(|held| covered.is_none() || covered != held.elements_of_whole())
+            {
                 return Err(format!("the parts of {name} of the {store} stores do not cover it").into());
             }
         }
     }
     Ok(())
-}
-
-/// Whether two ascending lists of places share one.
-fn overlap(one: &[usize], other: &[usize]) -> bool {
-    let (mut at, mut with) = (0, 0);
-    while at < one.len() && with < other.len() {
-        match one[at].cmp(&other[with]) {
-            core::cmp::Ordering::Less => at += 1,
-            core::cmp::Ordering::Greater => with += 1,
-            core::cmp::Ordering::Equal => return true,
-        }
-    }
-    false
 }
 
 /// Whether every replica holds what replica 0 wrote: each coordinate another process spoke
@@ -1048,7 +1045,10 @@ impl Parts<'_> {
             let info = stored.state.iter().find(|info| &*info.name == name)?;
             Some((index, info, stored.hashes.get(name)?))
         });
-        let wanted = live.held.as_ref().map(|held| held.places());
+        let wanted = live.held.as_ref();
+        let listed = |held: &crate::Held| {
+            (held.elements()).with_context(|| format!("{name} is described with more elements than this host counts"))
+        };
         let mut bytes: Option<Vec<u8>> = None;
         let mut filled = 0;
         let mut read: Vec<&Option<crate::Held>> = Vec::new();
@@ -1068,30 +1068,25 @@ impl Parts<'_> {
                 ]),
                 checkpoint.directory.display()
             );
-            let (Some(wanted), Some(held)) = (&wanted, &info.held) else {
+            let (Some(wanted), Some(held)) = (wanted, &info.held) else {
                 // A value nobody cut is whole in every part that holds it.
                 return Ok(saved.to_vec());
             };
-            let places = held.places();
-            if places.is_empty() {
+            let elements = listed(held)?;
+            if elements == 0 {
                 continue;
             }
-            let width = saved.len() / places.len();
-            let into = bytes.get_or_insert_with(|| vec![0; wanted.len() * width]);
-            let (mut at, mut from) = (0, 0);
-            while at < wanted.len() && from < places.len() {
-                match wanted[at].cmp(&places[from]) {
-                    core::cmp::Ordering::Less => at += 1,
-                    core::cmp::Ordering::Greater => from += 1,
-                    core::cmp::Ordering::Equal => {
-                        into[at * width..][..width].copy_from_slice(&saved[from * width..][..width]);
-                        filled += 1;
-                        (at, from) = (at + 1, from + 1);
-                    }
-                }
-            }
+            let width = saved.len() / elements;
+            let room = listed(wanted)?.checked_mul(width);
+            let room = room.with_context(|| format!("{name} is larger than memory"))?;
+            let into = bytes.get_or_insert_with(|| vec![0; room]);
+            // What both hold is copied a stretch at a time, as the ranges of the two say.
+            wanted.runs(held, |at, from, len| {
+                into[at * width..][..len * width].copy_from_slice(&saved[from * width..][..len * width]);
+                filled += len;
+            });
         }
-        let wanted = wanted.map_or(0, |wanted| wanted.len());
+        let wanted = wanted.map(listed).transpose()?.unwrap_or(0);
         ensure!(
             filled == wanted,
             "the checkpoint holds {filled} of the {wanted} elements this process holds of {name}"
