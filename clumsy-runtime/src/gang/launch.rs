@@ -181,14 +181,21 @@ impl Trace {
 
     /// Write that `what` is so of the subject now.
     fn say(&self, what: fmt::Arguments<'_>) {
-        self.at(Instant::now(), what);
-    }
-
-    /// Write that `what` was so of the subject at `at`: one line, with the seconds since the
-    /// launcher began. A line that cannot be written is left out: a trace decides nothing.
-    fn at(&self, at: Instant, what: fmt::Arguments<'_>) {
         #[cfg(feature = "fastrace")]
         self.scope.say(what);
+        self.write(Instant::now(), what);
+    }
+
+    /// Write that `what` was so of the subject at `at`, which is not later than now.
+    fn at(&self, at: Instant, what: fmt::Arguments<'_>) {
+        #[cfg(feature = "fastrace")]
+        self.scope.seen(at, what);
+        self.write(at, what);
+    }
+
+    /// One line of the file: `what`, with the seconds from when the launcher began to `at`.
+    /// A line that cannot be written is left out: a trace decides nothing.
+    fn write(&self, at: Instant, what: fmt::Arguments<'_>) {
         let Some(sink) = &self.sink else {
             return;
         };

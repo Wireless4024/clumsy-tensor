@@ -673,39 +673,52 @@ members also report what they did as
 ## Follow a job across its processes
 
 Built with the feature `fastrace-enable`, the launcher and the program of a
-gang report [fastrace](https://docs.rs/fastrace) spans that belong to one
-trace. Each process writes a file of its own into the directory
-`CLUMSY_GANG_SPANS` names, which is made when it is not there:
+gang collect [fastrace](https://docs.rs/fastrace) spans that belong to one
+trace, and a process that is asked to writes its own into a file. The
+directory is the one `CLUMSY_GANG_SPANS` names, which is made when it is not
+there:
 
 ```console
-$ cargo build -p clumsy-runtime --features fastrace-enable --bin clumsy-gang --example gang_paces
-$ CLUMSY_GANG_SPANS=spans target/debug/clumsy-gang --slots 2 --setting rounds=3 -- target/debug/examples/gang_paces
+$ cargo build --locked -p clumsy-runtime --features fastrace-enable --bin clumsy-gang --example gang_paces
+$ CLUMSY_GANG_SPANS=$PWD/spans target/debug/clumsy-gang --slots 2 --setting rounds=3 -- target/debug/examples/gang_paces
 $ ls spans
-node-4101.jsonl  node-4107.jsonl  node-4108.jsonl
+node-4101-18f3c2928d5df339.jsonl  node-4107-18f3c2928ea23ed2.jsonl  node-4108-18f3c2928ea3a78a.jsonl
 ```
 
-A file is named for the host and the process that wrote it, so the processes
-of a job share one directory, on one host or on a file system their hosts
-share. A line is one span, as a JSON object with `trace_id`, `span_id` and
-`parent_id` in hexadecimal, `begin_time_unix_ns`, `duration_ns`, `name`,
-`properties` as pairs of texts, `events` and `links`.
+A file is named for the host and the process that wrote it and for when it
+was made, and no file that is there is written over. So the processes of a
+job share one directory, on one host or on a file system their hosts share,
+and so do the jobs that come after. Each process looks for a directory that
+is not absolute from where it runs. A line is one span, a JSON object with
+the fields of a [raw record](../development/profiling.md#stream-raw-records-to-json-lines).
+The file holds every span its process collects, those below among them.
 
 | Span | Written by | Under | What it holds |
 | --- | --- | --- | --- |
 | `gang.job` | The launcher | Nothing: it begins the trace | The job and how many gangs it has. Its events are what the [launcher's trace](#read-the-trace) says of the job |
 | `gang.incarnation` | The launcher | `gang.job` | The job, the gang, the epoch and the incarnation. Its events are what the launcher's trace says of that incarnation: who was seated, who left and how, what it failed over |
-| `gang.join` | Each member | The `gang.incarnation` it was seated in | The same and the slot, from the call of `join` until the member is told to go or `join` fails |
+| `gang.join` | Each member | The `gang.incarnation` it was seated in | The same and the slot, from the call of `join` until the member is in session with every other member, or `join` fails |
+
+An event has the time the launcher wrote it. Where the launcher's trace has
+the earlier time [something was seen](#read-the-trace), the event has that
+time as its property `seen_unix_ns`.
 
 The launcher answers every program it seats with the context of the
 incarnation's span, beside the bootstrap, and the member's spans go under it.
-A launcher that reports no spans answers with none, and a member built
-without the feature takes no notice of what it is answered, so the launcher
-and the program need not be built alike.
+A launcher built without `fastrace-enable` answers with none, and its members
+then collect no span of a gang. One built with it answers whether or not it
+was asked to write its own spans: members that write theirs are then in one
+trace, under an incarnation that no file holds. A member built without the
+feature takes no notice of what it is answered, so the launcher and the
+program need not be built alike.
 
-A program reports its spans when it asks to: `gang_paces` calls
+A program writes its spans when it asks to: `gang_paces` calls
 `clumsy_runtime::gang::report_spans_from_env` once it has arrived and
-`flush_spans` before it leaves. The library reports nothing by itself. Built
-with `fastrace` and without `fastrace-enable`, the spans are compiled in and
+`flush_spans` before it leaves, after it has told its launcher why when it
+leaves over an error. `clumsy-gang` does the same for the launcher. The
+library writes nothing by itself, and a process has one reporter: a program
+that chooses another after the call has its spans go there. Built with
+`fastrace` and without `fastrace-enable`, the spans are compiled in and
 nothing collects them; built with neither, there are none, and the crate does
 not depend on fastrace.
 
@@ -713,8 +726,13 @@ What a set of files does not tell:
 
 - A span is written within 50 ms of its end, and not before. A member that is
   killed, or that its launcher hangs up on, loses what it had not written.
-  The span of an incarnation is written when the launcher has ended that
-  incarnation, and the span of the job when the job has ended.
+- The span of an incarnation is written when the launcher has ended that
+  incarnation, and the span of the job when the job has ended. A launcher
+  that is killed or interrupted writes neither, and what its members wrote is
+  left under spans that no file holds.
+- `flush_spans` waits a second at most. What a file system that does not
+  answer has not taken by then is lost, and a line that could not be written
+  ends the file: one line on standard error says so.
 - The times are those of each host's clock. Nothing here orders what
   happened on one host against what happened on another.
 - A pass, a transfer and a restart are not spans of their own. They are

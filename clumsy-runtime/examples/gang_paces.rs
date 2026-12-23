@@ -93,15 +93,17 @@ fn main() -> ExitCode {
         // A member that cannot report its spans still runs.
         eprintln!("slot {}: its spans are not reported: {error}", bootstrap.slot);
     }
-    let ran = clumsy_runtime::run(member(&bootstrap));
-    #[cfg(feature = "fastrace")]
-    clumsy_runtime::gang::flush_spans();
-    let Err(error) = ran else {
+    let Err(error) = clumsy_runtime::run(member(&bootstrap)) else {
+        #[cfg(feature = "fastrace")]
+        clumsy_runtime::gang::flush_spans();
         return ExitCode::SUCCESS;
     };
     eprintln!("slot {}: {error}", bootstrap.slot);
     // The launcher hears how this member leaves from the member, wherever it runs.
     let refused = refusal(&error).is_some();
     leaving(refused, &error.to_string());
+    // The launcher has heard: what is left to write of the spans no longer keeps it waiting.
+    #[cfg(feature = "fastrace")]
+    clumsy_runtime::gang::flush_spans();
     ExitCode::from(if refused { EXIT_REFUSED } else { 1 })
 }

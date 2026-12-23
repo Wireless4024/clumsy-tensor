@@ -253,14 +253,14 @@ struct Standing {
     bootstrap: Bootstrap,
     lifeline: Lifeline,
     /// The trace the launcher has this member's work under, as it was answered: empty when the
-    /// launcher traces nothing. A build that traces nothing keeps it unread.
+    /// launcher's build collects no spans. A build that traces nothing keeps it unread.
     #[cfg_attr(not(feature = "fastrace"), expect(dead_code))]
     trace: Box<str>,
 }
 
 /// The trace the launcher has the work of the member `bootstrap` seats under, in the text
 /// this process was answered with when it arrived as that member. `None` for a member that
-/// did not arrive at a launcher, and for one whose launcher traces nothing.
+/// did not arrive at a launcher, and for one whose launcher answered none.
 #[cfg(feature = "fastrace")]
 pub(super) fn traced(bootstrap: &Bootstrap) -> Option<&'static str> {
     let standing = STANDING.get()?;

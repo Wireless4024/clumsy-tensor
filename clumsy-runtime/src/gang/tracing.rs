@@ -16,17 +16,22 @@ use std::{
     fs::{
         self,
         File,
+        OpenOptions,
     },
     io::{
         self,
         BufWriter,
         Write,
     },
-    path::{
-        Path,
-        PathBuf,
+    path::Path,
+    sync::mpsc,
+    thread,
+    time::{
+        Duration,
+        Instant,
+        SystemTime,
+        UNIX_EPOCH,
     },
-    time::Duration,
 };
 
 use fastrace::{
@@ -53,10 +58,13 @@ pub const SPANS_ENV: &str = "CLUMSY_GANG_SPANS";
 /// How long a span that has ended waits to be written, at most.
 const REPORTED: Duration = Duration::from_millis(50);
 
+/// How long a process waits for its spans to be written before it goes on.
+const FLUSHED: Duration = Duration::from_secs(1);
+
 /// A span of the launcher: a job, or one incarnation of one of its gangs.
 pub(super) struct Scope {
     span: Span,
-    /// Whether anything collects the span: what nothing collects is not put into words.
+    /// Whether this build collects spans. One that does not puts nothing into words.
     collected: bool,
 }
 
@@ -96,8 +104,21 @@ impl Scope {
         }
     }
 
-    /// The context a member is answered, so that its spans go under this one. Empty when
-    /// nothing collects the span.
+    /// Note that `what` was so of the span's subject at `at`. An event has the time it is
+    /// noted at, so the time it was so is its property `seen_unix_ns`.
+    pub fn seen(&self, at: Instant, what: fmt::Arguments<'_>) {
+        if !self.collected {
+            return;
+        }
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
+        let seen = now.saturating_sub(at.elapsed()).as_nanos();
+        let event = Event::new(what.to_string()).with_property(|| ("seen_unix_ns", seen.to_string()));
+        self.span.add_event(event);
+    }
+
+    /// The context a member is answered, so that its spans go under this one. Empty in a
+    /// build that collects no spans. A build that collects them answers it whether or not
+    /// the process reports them: the reporter is the program's.
     pub fn context(&self) -> Box<str> {
         SpanContext::from_span(&self.span)
             .map(|context| context.encode_w3c_traceparent().into())
@@ -107,7 +128,7 @@ impl Scope {
 
 /// A span `name` of what the member `bootstrap` seats does, under the incarnation the
 /// launcher answered it with. It collects nothing for a member no launcher answered, and for
-/// one whose launcher traces nothing or said so in a way this build does not read.
+/// one whose launcher answered no context or one this build does not read.
 pub(super) fn member(name: &'static str, bootstrap: &Bootstrap) -> Span {
     let context = lifeline::traced(bootstrap).and_then(SpanContext::decode_w3c_traceparent);
     let Some(context) = context else {
@@ -125,46 +146,82 @@ pub(super) fn member(name: &'static str, bootstrap: &Bootstrap) -> Span {
 }
 
 /// Report the spans of this process into the directory [`SPANS_ENV`] names, when it names
-/// one: see [`report_spans_into`]. The answer is the file, or `None` when the variable is not set.
-pub fn report_spans_from_env() -> io::Result<Option<PathBuf>> {
+/// one: see [`report_spans_into`]. The answer is the file, or `None` when the variable is
+/// not set.
+pub fn report_spans_from_env() -> io::Result<Option<Box<Path>>> {
     match std::env::var_os(SPANS_ENV) {
         Some(directory) if !directory.is_empty() => report_spans_into(Path::new(&directory)).map(Some),
         _ => Ok(None),
     }
 }
 
-/// Report the spans of this process into a file of its own in `directory`, which is made
-/// when it is not there, and answer the file. Its name is the host and the process, so the
-/// launcher and the members of a gang may share one directory, on one host or on a file
-/// system several hosts share.
+/// Report every span of this process, those of a gang and any other, into a new file of its
+/// own in `directory`, which is made when it is not there, and answer the file. Its name is
+/// the host, the process and the time it was made, so the launcher and the members of a job
+/// may share one directory, on one host or on a file system several hosts share, and a file
+/// that is there is not written over. A directory that is not absolute is looked for from
+/// where each process runs.
 ///
 /// A line of the file is one span, as a JSON object: `trace_id`, `span_id` and `parent_id`
 /// in hexadecimal, `begin_time_unix_ns`, `duration_ns`, `name`, `properties` as pairs of
 /// texts, `events` and `links`. A span is written once the span it is collected under has
-/// ended: call [`flush_spans`] before the process leaves.
+/// ended: call [`flush_spans`] before the process leaves. Once a line could not be written
+/// the file is left as it is, and one line on standard error says so.
 ///
-/// This turns the collector of the process on, which is a program's choice: a library does
-/// not call it. A build without `fastrace/enable` collects nothing, and the file stays empty.
-pub fn report_spans_into(directory: &Path) -> io::Result<PathBuf> {
-    fs::create_dir_all(directory)?;
-    let name = format!("{}-{}.jsonl", lifeline::host(), std::process::id());
-    let path = directory.join(name);
-    let file = BufWriter::new(File::create(&path)?);
-    let config = Config::default().report_interval(REPORTED);
-    fastrace::set_reporter(Lines { file: Some(file) }, config);
+/// A process has one reporter: this one takes the place of any the program chose before,
+/// and one chosen later takes its place. Choosing it is a program's to do, and no library
+/// calls this. A build without `fastrace/enable` collects nothing, and the file stays empty.
+pub fn report_spans_into(directory: &Path) -> io::Result<Box<Path>> {
+    let at = |error: io::Error| {
+        let told = format!("the spans in {}: {error}", directory.display());
+        io::Error::new(error.kind(), told)
+    };
+    fs::create_dir_all(directory).map_err(at)?;
+    let made = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
+    let name = format!(
+        "{}-{}-{:x}.jsonl",
+        lifeline::host(),
+        std::process::id(),
+        made.as_nanos()
+    );
+    let path: Box<Path> = directory.join(name).into();
+    let file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&path)
+        .map_err(at)?;
+    let lines = Lines {
+        file: Some(BufWriter::new(file)),
+        path: path.clone(),
+    };
+    fastrace::set_reporter(lines, Config::default().report_interval(REPORTED));
     Ok(path)
 }
 
-/// Have every span that may be reported by now written. A span whose collection has not
-/// ended stays behind.
+/// Have every span that may be written by now written, and wait a second for that at most.
+/// A span whose collection has not ended stays behind, and so does what a file system that
+/// does not answer keeps waiting.
+///
+/// A member that leaves over an error tells its launcher why [first](super::leaving): the
+/// launcher counts the time until it hears.
 pub fn flush_spans() {
-    fastrace::flush();
+    let (done, flushed) = mpsc::channel();
+    let flush = thread::Builder::new().name("clumsy-spans".into()).spawn(move || {
+        fastrace::flush();
+        let _ = done.send(());
+    });
+    // A thread that did not start writes nothing, and one that ends without a word leaves
+    // nothing to wait for.
+    if flush.is_ok() {
+        let _ = flushed.recv_timeout(FLUSHED);
+    }
 }
 
 /// A file of spans, one to a line.
 struct Lines {
     /// Until a line could not be written: the lines after it are left out.
     file: Option<BufWriter<File>>,
+    path: Box<Path>,
 }
 
 impl Reporter for Lines {
@@ -176,14 +233,26 @@ impl Reporter for Lines {
         for span in &spans {
             line(&mut lines, span);
         }
-        // What cannot be written is left out: a trace decides nothing.
-        if file.write_all(lines.as_bytes()).and_then(|()| file.flush()).is_err() {
-            self.file = None;
+        let written = file.write_all(lines.as_bytes()).and_then(|()| file.flush());
+        let Err(error) = written else {
+            return;
+        };
+        // A buffer that is dropped is written once more: taken apart, it is not.
+        if let Some(file) = self.file.take() {
+            let _ = file.into_parts();
         }
+        // This is the collector's thread, where a log or a span would come back here, and a
+        // standard error that is gone is no reason to end the process.
+        let _ = writeln!(
+            io::stderr().lock(),
+            "clumsy gang: the spans at {} are no longer written: {error}",
+            self.path.display()
+        );
     }
 }
 
-/// Write `span` to `to` as one line.
+/// Write `span` to `to` as one line. The fields, their order and their forms are those of
+/// the raw records `clumsy-kernels` streams to its trace file, so one reader takes both.
 fn line(to: &mut String, span: &SpanRecord) {
     let _ = write!(
         to,

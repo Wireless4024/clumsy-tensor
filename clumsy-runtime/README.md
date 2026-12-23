@@ -228,10 +228,14 @@ effects are documented in [the signal owner](src/signal.rs).
 See [inference execution](../docs/src/inference/execution.md) for the application
 transport and outer-runtime arrangement.
 
-The optional `fastrace` feature adds logical I/O spans and blocking-worker
-handoff timestamps. Applications enable
-collection and install a reporter; the runtime does not choose one or read a
-trace-output environment variable. Caller-wait spans do not measure physical
+The optional `fastrace` feature adds logical I/O spans, blocking-worker
+handoff timestamps and the spans of a [gang](../docs/src/runtime/gangs.md#follow-a-job-across-its-processes).
+Applications enable collection and install a reporter: the library installs
+none and reads no trace-output environment variable by itself. A program may
+ask for a reporter that writes a file to a process:
+`gang::report_spans_from_env` takes its directory from `CLUMSY_GANG_SPANS`.
+The `fastrace-enable` feature turns collection on for the launcher and the
+examples of this package. Caller-wait spans do not measure physical
 disk time, and cancellation records do not imply rollback. See
 [storage tracing](../docs/src/runtime/file-io.md#storage-tracing) and the
 [Tensor trace example](../clumsy-tensor/examples/trace_probe.rs).
@@ -245,6 +249,13 @@ Linux check that requires a usable io_uring:
 ```sh
 cargo test --locked -p clumsy-runtime
 cargo test --locked -p clumsy-runtime native_ -- --ignored
+```
+
+The spans of a gang are read back from the files of its processes only when
+the collector is on:
+
+```sh
+cargo test --locked -p clumsy-runtime --features fastrace-enable --test gang_launch
 ```
 
 For the focused [Tokio checks](../docs/src/runtime/index.md#tokio-nesting)

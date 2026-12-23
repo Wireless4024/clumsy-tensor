@@ -293,15 +293,19 @@ fn a_member_the_launcher_started() {
         Some(part) => clumsy_runtime::run(cohort(&bootstrap, part)),
         None => clumsy_runtime::run(member(&bootstrap, role)),
     };
-    #[cfg(feature = "fastrace")]
-    clumsy_runtime::gang::flush_spans();
-    let Err(error) = ran else { exit(0) };
+    let Err(error) = ran else {
+        #[cfg(feature = "fastrace")]
+        clumsy_runtime::gang::flush_spans();
+        exit(0)
+    };
     // One write, so the lines of the members do not run into each other.
     let line = format!("slot {}: {error}\n", bootstrap.slot);
     io::stderr().write_all(line.as_bytes()).unwrap();
     // The launcher hears how this member leaves from the member, wherever it runs.
     let refused = refusal(&error).is_some();
     leaving(refused, &error.to_string());
+    #[cfg(feature = "fastrace")]
+    clumsy_runtime::gang::flush_spans();
     exit(if refused { EXIT_REFUSED.into() } else { 1 })
 }
 
@@ -345,6 +349,49 @@ fn field<'a>(span: &'a str, key: &str) -> &'a str {
     &span[from..from + span[from..].find('"').unwrap()]
 }
 
+/// What each file of spans in `directory` holds.
+#[cfg(all(unix, feature = "fastrace-enable"))]
+fn span_files(directory: &std::path::Path) -> Vec<String> {
+    let files = std::fs::read_dir(directory).unwrap();
+    files
+        .map(|file| std::fs::read_to_string(file.unwrap().path()).unwrap())
+        .collect()
+}
+
+/// A launcher that collects spans answers its members a context whether or not it reports
+/// its own: members that report alone are in one trace, under one incarnation that no file
+/// holds.
+#[cfg(all(unix, feature = "fastrace-enable"))]
+#[test]
+fn members_report_under_a_launcher_that_does_not() {
+    let spans = std::env::temp_dir().join(format!("clumsy-gang-spans-members-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&spans);
+    // The directory is in the environment of the members alone.
+    let launcher = Command::new(env!("CARGO_BIN_EXE_clumsy-gang"))
+        .args(["--slots", "2", "--setting", "mesh=1x1x2", "--pass-deadline-ms", LONG])
+        .args(["--member", "0:device=card0", "--member", "1:device=card1"])
+        .args(["--", "env"])
+        .arg(format!("{}={}", clumsy_runtime::gang::SPANS_ENV, spans.display()))
+        .arg(std::env::current_exe().unwrap())
+        .args(["--exact", MEMBER, "--nocapture"])
+        .env_remove(clumsy_runtime::gang::SPANS_ENV)
+        .output()
+        .unwrap();
+    let (said, told) = (written(&launcher.stdout), written(&launcher.stderr));
+    assert!(launcher.status.success(), "{said}{told}");
+
+    let files = span_files(&spans);
+    assert_eq!(files.len(), 2, "{files:?}");
+    let spans_written: Vec<&str> = files.iter().flat_map(|file| file.lines()).collect();
+    assert_eq!(spans_written.len(), 2, "{files:?}");
+    let (one, other) = (spans_written[0], spans_written[1]);
+    assert_eq!((field(one, "name"), field(other, "name")), ("gang.join", "gang.join"));
+    assert_eq!(field(one, "trace_id"), field(other, "trace_id"), "{files:?}");
+    assert_eq!(field(one, "parent_id"), field(other, "parent_id"), "{files:?}");
+    assert_ne!(field(one, "parent_id"), "0000000000000000", "{one}");
+    std::fs::remove_dir_all(&spans).unwrap();
+}
+
 /// A gang is one trace across its processes: the incarnation of the gang is under the job in
 /// the launcher's file, and what each member did to join is under the incarnation, in the
 /// member's own.
@@ -366,10 +413,7 @@ fn a_gang_is_one_trace_across_its_processes() {
     assert!(launcher.status.success(), "{said}{told}");
 
     // One file to a process: the launcher's, and one for each member.
-    let files: Vec<String> = std::fs::read_dir(&spans)
-        .unwrap()
-        .map(|file| std::fs::read_to_string(file.unwrap().path()).unwrap())
-        .collect();
+    let files = span_files(&spans);
     assert_eq!(files.len(), 3, "{files:?}");
     let named = |name: &str| -> Vec<&str> {
         let lines = files.iter().flat_map(|file| file.lines());
