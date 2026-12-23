@@ -484,9 +484,10 @@ lists them.
   been taken, so the moments, two thirds of the bytes, were zeros, and the
   parts were restored right after they were written, on the overlay
   filesystem of a container, where zeros are written faster than other
-  bytes. Neither a trained model nor parts read from a cold disk have been
-  measured, no larger checkpoint has been taken or restored, and none of
-  that size in a job.
+  bytes. The host's CPU has SHA instructions, which the hash uses. Neither
+  a CPU without them, a trained model nor parts read from a cold disk have
+  been measured, no larger checkpoint has been taken or restored, and none
+  of that size in a job.
 - What a process says of a window is shorter the more replicas a mesh has: a
   report holds 4078 bytes divided by the replicas, less 20. The loss of a
   step takes up to 56 bytes, so a driver is refused where it is built on a
