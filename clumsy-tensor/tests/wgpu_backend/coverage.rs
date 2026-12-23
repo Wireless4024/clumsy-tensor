@@ -4,6 +4,29 @@ use std::collections::BTreeMap;
 
 pub(super) type Routes<K = &'static str> = BTreeMap<K, &'static str>;
 
+// Running the inventory tests must not silently miss an entire new family.
+#[test]
+fn inventory_families() {
+    use clumsy_kernels::*;
+    let covered = [
+        &UNARY,
+        &DATA,
+        &NN,
+        &OPTIM,
+        &REDUCE,
+        &INDEXING,
+        &CONV,
+        &BINARY,
+        &TERNARY,
+        &GGML,
+        &TRANSFORMER,
+    ];
+    assert_eq!(
+        MODULES.iter().map(|m| m.name()).collect::<Vec<_>>(),
+        covered.map(Module::name)
+    );
+}
+
 pub(super) fn verify<K: Ord + std::borrow::Borrow<str> + std::fmt::Debug>(
     module: &clumsy_kernels::Module,
     mut routes: Routes<K>,

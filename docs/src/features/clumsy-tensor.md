@@ -651,18 +651,23 @@ codec only.
 
 | Operation | CPU, CUDA, HIP | WGPU |
 | --- | --- | --- |
-| `quantize`, `quantize_direct`, `quantize_weight_training` | Yes | No direct encoder |
-| `quantize_with` | Yes | Tensor-scaled E4M3FN and E5M2 with `Fp8Scale::Value` or `Fp8Scale::AbsMax` |
+| `quantize`, `quantize_direct` | Yes | GGML Q8_0, detached inputs only |
+| `quantize_weight_training` | Yes | GGML Q8_0, BF16 or F32 master weights |
+| `quantize_with` | Yes | Q8_0 with `Direct`; tensor-scaled E4M3FN and E5M2 with `Fp8Scale::Value` or `Fp8Scale::AbsMax` |
 | `quantize_fp8_blockwise`, `quantize_fp8_groupwise`, `quantize_fp8_rowwise` | Yes | E4M3FN: 128 by 128 cells, groups of 128 columns or full rows |
 | `with_fp8_scale`, `with_fp8_block_scales` | Yes | Import existing codes without requantizing |
 | `dequantize` | Yes | Scaled and block-scaled FP8 or GGML to F32, F16 or BF16 |
 | `matmul` on an encoded weight | Yes | [GGML and scaled or block-scaled FP8 via dense reconstruction](#matmul-routes) |
 
 WGPU encoding needs the corresponding [Data shaders](clumsy-kernels.md#data-shader-entries).
+For Q8_0 also load the [GGML shaders](clumsy-kernels.md#ggml-shader-entries).
+Encode complete blocks of 32 values. To pass a weight gradient straight through
+to the dense master, use `quantize_weight_training`, not `quantize`. This does
+not enable tracked [encoded products](#matmul-routes) on WGPU.
 `AbsMax` also needs the SPIR-V F32 maximum reduction. The built-in encoders keep the
 payload on the device and read back a status word. Importing a block-scale grid
-reads that grid for validation, not the codes. Encoding supports a first-order
-straight-through gradient, not capture. Import requires detached inputs.
+reads that grid for validation, not the codes. FP8 encoding supports a first-order
+straight-through gradient. Encoding does not support capture. Import requires detached inputs.
 To decode a tracked weight, detach it first or run `dequantize` under `no_grad`.
 
 ### Inspecting formats and checkpoint compatibility

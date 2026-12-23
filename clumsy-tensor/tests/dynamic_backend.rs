@@ -200,11 +200,11 @@ async fn fp8_import_keeps_validated_scales_until_copy_or_cancellation() -> Resul
 }
 
 #[clumsy_compute_macros::test]
-async fn refused_fp8_encoders_do_not_pack_fit_or_allocate() -> Result<()> {
+async fn refused_encoders_do_not_pack_fit_or_allocate() -> Result<()> {
     use clumsy_compute::encoding::ScaledF8E4M3FN;
     use clumsy_tensor::Fp8Scale;
     let owner = device()?;
-    let source = Tensor::from_slice_on(&[1f32; 6], &[2, 3], &owner)
+    let source = Tensor::from_slice_on(&[1f32; 64], &[32, 2], &owner)
         .await?
         .permute(&[1, 0])?;
     for permission in [false, true] {
@@ -215,6 +215,10 @@ async fn refused_fp8_encoders_do_not_pack_fit_or_allocate() -> Result<()> {
                 .await
                 .unwrap_err(),
             clumsy_tensor::quantized::quantize_fp8_blockwise(&source)
+                .await
+                .unwrap_err(),
+            #[cfg(feature = "ggml")]
+            clumsy_tensor::quantized::quantize::<clumsy_compute::encoding::Q8_0>(&source)
                 .await
                 .unwrap_err(),
         ] {

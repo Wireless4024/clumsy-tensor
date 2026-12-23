@@ -261,8 +261,7 @@ impl<B: EncodedBlock> QuantizeBuffers<B> {
         match source.device() {
             #[cfg(feature = "dynamic")]
             crate::DeviceRef::Dynamic(_) => {
-                let header = self.header.as_ref().ok_or(crate::TensorError::StorageBounds)?;
-                dispatch::shader::encode(source, header, self.plan.format(), &mut self.output).await?;
+                dispatch::shader::encode(source, self.header.as_ref(), self.plan.format(), &mut self.output).await?;
             }
             _ => dispatch::encode_into(source, self.plan.format(), &mut self.output)?,
         }
@@ -386,9 +385,10 @@ pub async fn quantize_with<B: EncodedBlock>(input: &Tensor, strategy: impl Quant
         if !matches!(
             B::FORMAT,
             QuantizedFormat::ScaledF8E4M3FN | QuantizedFormat::ScaledF8E5M2
-        ) {
+        ) && !(cfg!(feature = "ggml") && B::FORMAT == QuantizedFormat::Q8_0)
+        {
             return Err(crate::TensorError::UnsupportedBackend {
-                operation: "non-FP8 shader encoding",
+                operation: "no shader encoder for this format",
             }
             .into());
         }

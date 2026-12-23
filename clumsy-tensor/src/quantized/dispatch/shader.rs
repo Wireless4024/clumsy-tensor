@@ -1,7 +1,8 @@
-//! FP8 encoders write separate buffers: a writable WGPU binding may not
+//! Encoders write separate buffers: a writable WGPU binding may not
 //! share an allocation with another binding, even at a disjoint offset.
 use super::{
     Allocation,
+    CodecFamily,
     Data,
     EncodeArgs,
     EncodeKernel,
@@ -33,9 +34,9 @@ use clumsy_compute::{
     TypedKernel,
     encoding::{
         Fp8BlockLayout,
+        QuantizedBlock,
         ScaledF8E4M3FN,
         ScaledF8E5M2,
-        ScaledFp8,
     },
 };
 use clumsy_kernels::data::block_codec::{
@@ -65,25 +66,26 @@ pub(in crate::quantized) fn offered(source: &Tensor, format: QuantizedFormat) ->
     {
         return Err(crate::execution::dynamic::unsupported(
             device,
-            "FP8 encoding outside shader index limits",
+            "encoding outside shader index limits",
         ));
     }
     if source.is_empty() {
         return Ok(());
     }
-    let header = Tensor::from_slice(&vec![0u8; format.header_bytes()], &[format.header_bytes()])?;
-    prepare(source, &header, format).map(drop)
+    let n = format.header_bytes();
+    let header = (n != 0).then(|| Tensor::from_slice(&vec![0u8; n], &[n])).transpose()?;
+    prepare(source, header.as_ref(), format).map(drop)
 }
 
 pub(in crate::quantized) async fn encode(
     source: &Tensor,
-    header: &Tensor,
+    header: Option<&Tensor>,
     format: QuantizedFormat,
     output: &mut Allocation,
 ) -> Result<()> {
     ensure!(
         source.layout().is_contiguous() && output.num_bytes() == format.bytes_for_shape(&source.shape())?,
-        "invalid FP8 encoder extent"
+        "invalid encoder extent"
     );
     if source.is_empty() {
         return Ok(());
@@ -96,16 +98,23 @@ pub(in crate::quantized) async fn encode(
     Ok(())
 }
 
-fn prepare<'a>(source: &'a Tensor, header: &'a Tensor, format: QuantizedFormat) -> Result<Pending<'a>> {
-    ensure!(header.numel() == format.header_bytes(), "invalid FP8 encoder header");
+fn prepare<'a>(source: &'a Tensor, header: Option<&'a Tensor>, format: QuantizedFormat) -> Result<Pending<'a>> {
+    ensure!(
+        header.map_or(0, Tensor::numel) == format.header_bytes(),
+        "invalid encoder header"
+    );
     macro_rules! select {
         ($ty:ty) => {
-            match format {
-                QuantizedFormat::ScaledF8E4M3FN => scaled::<$ty, ScaledF8E4M3FN>(source, header),
-                QuantizedFormat::ScaledF8E5M2 => scaled::<$ty, ScaledF8E5M2>(source, header),
-                QuantizedFormat::BlockScaledF8E4M3FN(layout) => grid::<$ty>(source, header, layout),
+            match (format, header) {
+                #[cfg(feature = "ggml")]
+                (QuantizedFormat::Q8_0, None) => {
+                    direct::<super::Ggml, $ty, clumsy_compute::encoding::Q8_0, _>([source])
+                }
+                (QuantizedFormat::ScaledF8E4M3FN, Some(h)) => direct::<Data, $ty, ScaledF8E4M3FN, _>([source, h]),
+                (QuantizedFormat::ScaledF8E5M2, Some(h)) => direct::<Data, $ty, ScaledF8E5M2, _>([source, h]),
+                (QuantizedFormat::BlockScaledF8E4M3FN(layout), Some(h)) => grid::<$ty>(source, h, layout),
                 _ => Err(TensorError::UnsupportedBackend {
-                    operation: "non-FP8 shader encoding",
+                    operation: "no shader encoder for this format",
                 }
                 .into()),
             }
@@ -123,21 +132,29 @@ fn prepare<'a>(source: &'a Tensor, header: &'a Tensor, format: QuantizedFormat) 
     }
 }
 
-fn scaled<'a, X: TensorElement + EncodeKernel<B, Data>, B: ScaledFp8>(
-    source: &'a Tensor,
-    header: &'a Tensor,
+fn direct<'a, F: CodecFamily, X: TensorElement + EncodeKernel<B, F>, B: QuantizedBlock, const N: usize>(
+    inputs: [&'a Tensor; N],
 ) -> Result<Pending<'a>> {
-    let blocks = source.numel() as u64;
-    // SAFETY: each scaled FP8 block is one byte per source value. The
-    // contiguous source and prepared header are checked by the strategy.
+    let blocks = inputs[0].numel() / B::FORMAT.block_values();
+    let bytes = blocks * B::FORMAT.block_bytes();
+    // SAFETY: bytes_for_shape checked complete blocks and the output extent.
+    // The strategy packs the input and initializes any required header.
     unsafe {
-        launch(X::ENCODE, [source, header], None, move |inputs, outputs, _| {
+        launch::<F, _, _>(X::ENCODE, inputs, bytes, None, move |inputs, outputs, _| {
+            let source = inputs[0].after_packing::<X>(true)?;
+            // Every shader view needs a binding. Headerless Q8_0 never reads
+            // parameters, so reuse the read-only source rather than a null view.
+            let parameters = if B::HEADER_BYTES == 0 {
+                source.cast()
+            } else {
+                inputs[1].dense::<u8>()?.cast()
+            };
             Ok(EncodeArgs {
-                source: Global::new(inputs[0].after_packing::<X>(true)?),
-                parameters: Global::new(inputs[1].dense::<u8>()?.cast()),
+                source: Global::new(source),
+                parameters: Global::new(parameters),
                 output: Global::new_mut(outputs[0].dense::<u8>()?.cast()),
                 status: Global::new_mut(outputs[1].dense::<u32>()?),
-                blocks,
+                blocks: blocks as u64,
             })
         })
     }
@@ -152,9 +169,10 @@ fn grid<'a, X: TensorElement + Fp8BlockEncodeKernel>(
     // SAFETY: the header is generated from this layout. Each cell owns
     // one scale and the in-bounds subset of its row or rectangle.
     unsafe {
-        launch(
+        launch::<Data, _, _>(
             X::FP8_BLOCK_ENCODE,
             [source, header],
+            source.numel(),
             Some(groups),
             move |inputs, outputs, _| {
                 Ok(Fp8BlockEncodeArgs {
@@ -182,9 +200,10 @@ pub(in crate::quantized) async fn transcode(
     // SAFETY: the peak and conversion entries use the same validated
     // E5M2 view and axes. The fitted header supplies the E4 decode scale.
     let conversion = unsafe {
-        launch(
+        launch::<Data, _, _>(
             clumsy_fp8_e5m2_to_e4::TYPED,
             [source, axes, header],
+            source.numel(),
             None,
             |inputs, outputs, _| {
                 Ok(E5M2TranscodeArgs {
@@ -202,11 +221,12 @@ pub(in crate::quantized) async fn transcode(
 
 /// # Safety
 /// `entry` and `bind` describe an encoder reading the given inputs and
-/// writing at most one code per input value, one status word and (for a
+/// writing exactly `len` payload bytes on success, one status word and (for a
 /// grid) exactly `groups` scales. On success all codes and scales are valid.
-unsafe fn launch<'a, A: 'static, const N: usize>(
+unsafe fn launch<'a, F: CodecFamily, A: 'static, const N: usize>(
     entry: TypedKernel<A>,
     inputs: [&'a Tensor; N],
+    len: usize,
     groups: Option<usize>,
     bind: impl Fn(&[Input<'_>], &[Output<'_>], &[Scratch]) -> Result<A> + 'a,
 ) -> Result<Pending<'a>> {
@@ -214,7 +234,6 @@ unsafe fn launch<'a, A: 'static, const N: usize>(
         return Err(TensorError::BackendMismatch.into());
     };
     let owner = Device::Dynamic(device.clone());
-    let len = inputs[0].numel();
     let mut specs = vec![
         ValueSpec::dense::<u8>(&[len], owner.clone())?,
         ValueSpec::dense::<u32>(&[1], owner.clone())?,
@@ -223,7 +242,7 @@ unsafe fn launch<'a, A: 'static, const N: usize>(
         specs.push(ValueSpec::dense::<f32>(&[n], owner.clone())?);
     }
     let _read = inputs[0].storage().read_encoded()?;
-    Kernel::new(&owner, &clumsy_kernels::DATA, &entry).offered_fresh(device, &inputs, &specs, &bind)?;
+    Kernel::new(&owner, &F::REGISTERED, &entry).offered_fresh(device, &inputs, &specs, &bind)?;
     Ok(async move {
         // Invalid input can leave codes unwritten, and the status is an
         // atomic OR. Use initialized outputs even on a failed invocation.
@@ -238,7 +257,7 @@ unsafe fn launch<'a, A: 'static, const N: usize>(
         // SAFETY: the caller fixes the packet and extents, and all writable
         // bindings are independent initialized roots on this device.
         unsafe {
-            Kernel::new(&owner, &clumsy_kernels::DATA, &entry)
+            Kernel::new(&owner, &F::REGISTERED, &entry)
                 .write_into(&inputs, &mut outputs, &[], &(), bind)
                 .await?;
         }

@@ -134,7 +134,7 @@ The copy and the contiguous operation both need runnable shader records.
 | Tensor unit-offset RMSNorm | `rms_norm_unit_offset` applies `weight + 1` in F32 and rounds only the product to the input dtype. Contiguous BF16 operands on one device can use one [workgroup pass](spirv.md#work-items-and-workgroup-values) for rows of at least 128 values. Shorter rows, tracked operands, capture and other layouts use the ordinary casts, scalar add and F32 `rms_norm`. |
 | Tensor matmul | `matmul` and `linalg::gemm` on matching dense F32, BF16, F16, F8E4M3FN or F8E5M2 operands. The [NN shaders](spirv.md#work-items-and-workgroup-values) accumulate in F32 even when TF32 is permitted. They decline F16 accumulation. The device may [round a multiply-add once or twice](spirv.md#current-profile-and-numerical-policy). An empty contraction gives zeros; an empty output launches nothing. The entries accept nonzero origins, 32-bit dimensions and strides, at most four batch axes after simplification and output and operand extents below 2^31 bytes. Pitched and transposed views that fit run directly. If strides prevent batch axes from merging, a dense product can pack the noncontiguous operands on the device. It does not expand broadcasts. For [F32 and BF16 gradients](../features/clumsy-tensor.md#matmul-routes), budget for packing strided narrow views, casting saved operands to F32, transposed products and broadcast reductions. Encoded products are forward only; budget for the decoded weight and any casts. Check the [WGSL limits](spirv.md#entry-records) for each entry. These products are not runtime-qualified on WGSL. |
 | Tensor FP8 | [Scaled FP8 encoding, import and decode](../features/clumsy-tensor.md#quantized-storage) keep the codes on the device. Scale fitting and reconstruction use F32 even on adapters with native F16. Encoding packs non-contiguous inputs on the device and requires input and encoded sizes below 2^31 bytes. Decode accepts contiguous or inline views. The grid encoders and the maximum reduction for `Fp8Scale::AbsMax` require SPIR-V. |
-| Tensor GGML dequantize | With the `ggml` feature and the [GGML archive](../features/clumsy-kernels.md#ggml-shader-entries), `quantized::dequantize` has entries for F32, F16 and BF16 in all thirteen formats. The IQ codebooks are [shader constants](spirv.md#constant-tables). Non-contiguous views can carry up to six axes with 32-bit dimensions and strides. Value indices must stay below 2^31. BF16 reconstruction matched the CPU bit for bit in all thirteen formats on the adapters above. That comparison does not qualify every F32 or F16 entry, or their WGSL translations. |
+| Tensor GGML | With the `ggml` feature and [GGML shaders](../features/clumsy-kernels.md#ggml-shader-entries), decode all thirteen formats to F32, F16 or BF16. Non-contiguous views can carry up to six axes with 32-bit dimensions and strides. Value indices must stay below 2^31. [Encode Q8_0](../features/clumsy-tensor.md#quantized-storage) from any of those three types with `data` also loaded. Non-contiguous inputs pack on the device. Input and encoded sizes must stay below 2^31 bytes. |
 | Tensor fill and copy | `TensorMut::full` and `fill`, and copies (`TensorMut::copy`, `set`, `set_region`, `set_rows`, row gathers and concatenation), for dense scalars of 8, 16, 24, 32 and 64 bits. Rebuild the `data` family for full-width 64-bit fill values. A strided copy carries up to four axes inline, then uses a read-only table of dimensions and strides. Both must fit 32 bits in storage words. U24 adds an inner byte axis and counts strides in bytes. Each launch declares exactly the bytes it writes. |
 | Tensor random numbers | [Uniform and normal fills, dropout and mask replay](../features/clumsy-tensor.md#random-numbers) use the data family on the selected device. First-order dropout gradients replay in F32 or F64. F64 needs an optional shader record. |
 | AdamW | [Dense F32 and BNB8](#first-order-training) update the parameter and moments in place on one owner. BNB8 requires Vulkan SPIR-V and nine storage bindings. |
@@ -186,29 +186,33 @@ inputs are therefore not established on a Mac by either route.
 
 ### Check SPIR-V operation coverage
 
-Build the families below without entry filters. Include `indexing` for sorted
-values, `max_with_index` and mean cross-entropy. The tests `unary::inventory`,
-`pointwise::inventory`, `reduce::inventory`, `data::inventory`, `indexing::inventory`,
-`conv::inventory`, `optim::inventory`, `nn::inventory` and `nn::transformer_inventory`
-compare each generated inventory under `target/kernels/spirv` with the receipt,
-embedded SPIR-V archive and typed cases. They need no adapter. Native
-alternatives, blocked signatures, exclusions and unavailable packets are reported separately.
-The `conv` inventory covers all 113 convolution, pooling, resize and column entries.
+Build the full catalogue without entry filters. The inventory tests need no
+adapter. They compare each family's generated inventory under `target/kernels/spirv`
+with its receipt, embedded SPIR-V archive and operation cases. A new family or
+unclassified entry fails the check. Alternatives, blocked signatures, exclusions
+and unavailable packets are reported separately from exercised operations.
 For `nn`, use [SPIR-V Tools with BF16 support](spirv.md#prerequisites)
 for both `SPIRV_OPT` and `SPIRV_VAL`, even if you only run F32 cases.
+
+```sh
+cargo xtask spirv --locked --verify --store "$CLUMSY_KERNEL_BUNDLE"
+cargo test --locked -p clumsy-tensor --no-default-features --features wgpu,ggml \
+  --test wgpu_backend -- --include-ignored inventory --test-threads=1 --nocapture
+```
+
 Compare public operations and first-order gradients with the CPU on Vulkan:
 
 ```sh
-cargo xtask spirv --locked --family unary,binary,ternary,reduce,data,indexing,conv,optim,nn,transformer --verify --store "$CLUMSY_KERNEL_BUNDLE"
 CLUMSY_AUTO_TRANSFER=0 CLUMSY_DEVICE_LOCK=wait CLUMSY_DEVICE='wgpu(adapter=0)' \
-  cargo test --locked -p clumsy-tensor --no-default-features --features wgpu \
+  cargo test --locked -p clumsy-tensor --no-default-features --features wgpu,ggml \
   --test wgpu_backend --test rng --test indexing --test adamw --test spectral \
   --test portable_backward_matrix_triangular --lib -- --ignored unary:: pointwise:: reduce:: data:: \
   indexing:: wgpu_indexing conv:: wgpu_grouped_causal_conv1d optim:: wgpu_adamw_updates_offset_gradients_and_moments \
   nn:: wgpu_spectral_contract wgpu_triangular_adjoint wgpu_unit_lower_solve wgpu_cached_rotary \
-  wgpu_dense_attention wgpu_paged_attention \
+  wgpu_dense_attention wgpu_paged_attention ggml::q8_0_encode wgpu_dequantize_decodes_ggml \
+  wgpu_ggml_reconstruction wgpu_bf16_products_decode_ggml \
   wgpu_fill_ wgpu_copy_ wgpu_random_constructors wgpu_all_six_fills wgpu_fp8_ wgpu_e5_to_e4 \
-  --skip filtered_ --skip no_float64 --test-threads=1 --nocapture
+  --skip inventory --skip filtered_ --skip no_float64 --test-threads=1 --nocapture
 CLUMSY_AUTO_TRANSFER=0 CLUMSY_DEVICE_LOCK=wait CLUMSY_DEVICE='wgpu(adapter=0)' \
   cargo test --locked -p clumsy-nn --no-default-features --features wgpu \
   --test layers --test bnb8 -- --ignored --exact wgpu_embedding_uses_the_selected_owner wgpu_bnb8

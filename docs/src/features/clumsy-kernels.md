@@ -423,10 +423,12 @@ describes its separate execution coverage.
 ## GGML shader entries
 
 Build `ggml` with `--features ggml`. All thirteen weight formats have F32,
-F16 and BF16 decode entries. For standalone Q8_0 encoding, supply
+F16 and BF16 decode entries. Tensor [Q8_0 encoding](clumsy-tensor.md#quantized-storage)
+and standalone launches use one job per block. Supply
 complete blocks of 32 F32, F16 or BF16 values. Each 64-worker group strides
 over blocks. The payload contains a binary16 scale and 32 signed bytes per
-block. No header is read; the payload and status retain bindings 2 and 3.
+block. Bind the read-only source again for the unused header view; the
+payload and status retain bindings 2 and 3.
 IQ4_XS, Q4_K, Q5_K and Q6_K encoding still require private byte arrays
 outside the shader profile. Their decoders are separate entries.
 
@@ -455,8 +457,9 @@ requires an F32 output plane per part; Stream-K requires two writable F32 tile
 slots per worker after the pack. Finish only after the product writes are
 visible. Check the device's [workgroup storage grant](../backends/wgpu.md#device-limits)
 against the record, even for 64-row tiles. For example, Q8_0 needs 23.5 KiB
-at 64×32 and 42.5 KiB at 128×32. These standalone exports do not enable
-Tensor dispatch.
+at 64×32 and 42.5 KiB at 128×32. These packed products quantize the
+activation as well. Tensor WGPU instead multiplies the original activation
+by the [reconstructed weight](clumsy-tensor.md#matmul-routes).
 
 ## Initialized accumulation
 

@@ -8,6 +8,9 @@ mod conv;
 mod coverage;
 #[path = "wgpu_backend/data.rs"]
 mod data;
+#[cfg(feature = "ggml")]
+#[path = "wgpu_backend/ggml.rs"]
+mod ggml;
 #[path = "wgpu_backend/indexing.rs"]
 mod indexing;
 #[path = "wgpu_backend/nn.rs"]
@@ -3900,38 +3903,26 @@ fn arbitrary_blocks(bytes: usize) -> Vec<u8> {
     payload
 }
 
-/// A GGML weight on the device decodes to dense BF16 there, through the
-/// format's own entry, into the bits the CPU decodes: the whole weight and a
-/// slab of its rows as runs of blocks, and a column slice and a transposed
-/// view through the axes their packet carries.
+/// Compare F32, F16 and BF16 reconstruction bit for bit with the CPU,
+/// both for runs of whole blocks and for views that need explicit axes.
 #[cfg(feature = "ggml")]
 #[clumsy_compute_macros::test]
 #[ignore = "requires a WGPU adapter"]
 async fn wgpu_dequantize_decodes_ggml_weights_like_the_cpu() -> Result<()> {
-    use clumsy_tensor::QuantizedFormat;
-    let owner = device()?;
+    async fn compare<T: TensorElement>(cpu: &Tensor, gpu: &Tensor, owner: &Device) -> Result<()> {
+        let expected = clumsy_tensor::quantized::dequantize::<T>(cpu).await?;
+        let decoded = clumsy_tensor::quantized::dequantize::<T>(gpu).await?;
+        assert!(decoded.quantization().is_none());
+        coverage::exact(&expected, &decoded, owner).await
+    }
+    let owner = vulkan(&["ggml"])?;
     // A row of a weight is whole blocks of 256 values, or of Q8_0's 32.
     let (out, hidden) = (6usize, 256usize);
-    for format in [
-        QuantizedFormat::Q8_0,
-        QuantizedFormat::IQ1_S,
-        QuantizedFormat::IQ1_M,
-        QuantizedFormat::IQ2_XXS,
-        QuantizedFormat::IQ2_XS,
-        QuantizedFormat::IQ2_S,
-        QuantizedFormat::IQ3_XXS,
-        QuantizedFormat::IQ3_S,
-        QuantizedFormat::IQ4_XS,
-        QuantizedFormat::Q2_K,
-        QuantizedFormat::Q4_K,
-        QuantizedFormat::Q5_K,
-        QuantizedFormat::Q6_K,
-    ] {
+    for format in ggml::formats() {
         let bytes = arbitrary_blocks(format.bytes_for_shape(&[out, hidden])?);
         let encoded = clumsy_tensor::quantized::from_encoded_format(format, &bytes, &Device::Cpu)
             .await?
-            .reshape(&[out, hidden])?
-            .with_dequant_dtype(DType::BF16)?;
+            .reshape(&[out, hidden])?;
         let moved = encoded.to_device(&owner).await?;
         let views: [(&str, fn(&Tensor) -> Result<Tensor>); 5] = [
             ("whole", |weight| Ok(weight.clone())),
@@ -3942,19 +3933,12 @@ async fn wgpu_dequantize_decodes_ggml_weights_like_the_cpu() -> Result<()> {
             ("transposed", |weight| weight.permute(&[1, 0])),
         ];
         for (name, view) in views {
-            let expected = clumsy_tensor::quantized::dequantize::<BF16>(&view(&encoded)?).await?;
-            let decoded = clumsy_tensor::quantized::dequantize::<BF16>(&view(&moved)?).await?;
-            assert!(decoded.device().same_device(&owner.as_ref()));
-            assert!(decoded.quantization().is_none());
-            assert_eq!(
-                decoded.layout().dims().collect::<Vec<_>>(),
-                expected.layout().dims().collect::<Vec<_>>()
-            );
-            let host = decoded.to_device(&Device::Cpu).await?;
-            let bits = |tensor: &Tensor| -> Result<Vec<u16>> {
-                Ok(tensor.as_slice::<BF16>()?.iter().map(|value| value.to_bits()).collect())
-            };
-            assert_eq!(bits(&host)?, bits(&expected)?, "{} {name}", format.name());
+            let cpu = view(&encoded)?;
+            let gpu = view(&moved)?;
+            eprintln!("{} {name}", format.name());
+            compare::<f32>(&cpu, &gpu, &owner).await?;
+            compare::<F16>(&cpu, &gpu, &owner).await?;
+            compare::<BF16>(&cpu, &gpu, &owner).await?;
         }
     }
     Ok(())
@@ -3965,8 +3949,7 @@ async fn wgpu_dequantize_decodes_ggml_weights_like_the_cpu() -> Result<()> {
 #[ignore = "requires a WGPU adapter"]
 async fn wgpu_ggml_reconstruction_and_mixed_products() -> Result<()> {
     use clumsy_tensor::QuantizedFormat;
-    let owner = device()?;
-    log_shaders(&owner, &["ggml", "data", "nn"]);
+    let owner = vulkan(&["ggml", "data", "nn"])?;
     let (out, hidden) = (6usize, 256usize);
     let bytes = arbitrary_blocks(QuantizedFormat::Q4_K.bytes_for_shape(&[out, hidden])?);
     let encoded = clumsy_tensor::quantized::from_encoded_format(QuantizedFormat::Q4_K, &bytes, &Device::Cpu)
@@ -4006,6 +3989,11 @@ async fn wgpu_ggml_reconstruction_and_mixed_products() -> Result<()> {
         .await?
         .reshape(&[out, hidden])?;
     let moved = host.to_device(&owner).await?.permute(&[1, 0])?;
+    let tracked = Tensor::from_slice_on(&[1f32; 256], &[1, hidden], &owner)
+        .await?
+        .with_grad()?;
+    let error = tracked.matmul(&moved, None).await.unwrap_err();
+    assert!(error.is::<UnsupportedOperation>(), "{error:#}");
     // Compare against the dense reconstruction. An encoded CPU product can
     // additionally quantize the activation to Q8_1, unlike this route.
     for (activation, reconstruction) in [(DType::F32, DType::BF16), (DType::BF16, DType::F32)] {
@@ -4049,8 +4037,7 @@ async fn wgpu_ggml_reconstruction_and_mixed_products() -> Result<()> {
 #[clumsy_compute_macros::test]
 #[ignore = "requires a WGPU adapter"]
 async fn wgpu_bf16_products_decode_ggml_weights() -> Result<()> {
-    use clumsy_tensor::QuantizedFormat;
-    let owner = device()?;
+    let owner = vulkan(&["ggml", "nn"])?;
     let value = |seed: usize| BF16::from_f32(((seed * 7 + 3) % 33) as f32 * 0.25 - 4.);
     async fn bits(tensor: &Tensor) -> Result<Vec<u16>> {
         let host = tensor.to_device(&Device::Cpu).await?;
@@ -4060,41 +4047,10 @@ async fn wgpu_bf16_products_decode_ggml_weights() -> Result<()> {
         let values: Vec<BF16> = (0..dims.iter().product()).map(|at| value(at * seed + 1)).collect();
         Tensor::from_slice(&values, dims)
     };
-    // Arbitrary blocks in which no pair of bytes reads as an infinite or NaN
-    // half, which is all the formats' validation asks.
-    let blocks = |bytes: usize| {
-        let mut state = 0x9e37_79b9u32;
-        let mut payload: Vec<u8> = (0..bytes)
-            .map(|_| {
-                state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-                (state >> 24) as u8
-            })
-            .collect();
-        for pair in payload.as_chunks_mut::<2>().0 {
-            if pair[1] & 0x7c == 0x7c {
-                pair[1] &= !0x40;
-            }
-        }
-        payload
-    };
     // A row of a weight is whole blocks of 256 values, or of Q8_0's 32.
     let (out, hidden) = (8usize, 256usize);
-    for format in [
-        QuantizedFormat::Q8_0,
-        QuantizedFormat::IQ1_S,
-        QuantizedFormat::IQ1_M,
-        QuantizedFormat::IQ2_XXS,
-        QuantizedFormat::IQ2_XS,
-        QuantizedFormat::IQ2_S,
-        QuantizedFormat::IQ3_XXS,
-        QuantizedFormat::IQ3_S,
-        QuantizedFormat::IQ4_XS,
-        QuantizedFormat::Q2_K,
-        QuantizedFormat::Q4_K,
-        QuantizedFormat::Q5_K,
-        QuantizedFormat::Q6_K,
-    ] {
-        let bytes = blocks(format.bytes_for_shape(&[out, hidden])?);
+    for format in ggml::formats() {
+        let bytes = arbitrary_blocks(format.bytes_for_shape(&[out, hidden])?);
         let encoded = clumsy_tensor::quantized::from_encoded_format(format, &bytes, &Device::Cpu)
             .await?
             .with_dequant_dtype(DType::BF16)?;
