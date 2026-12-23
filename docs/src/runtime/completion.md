@@ -98,17 +98,18 @@ destination is never passed to DMA. A transfer longer than its staging crosses
 an extent at a time. A readback that one staging slot holds leaves its
 destination unchanged unless it completes; a longer one that fails or is
 cancelled may leave the extents it had read. Forgetting a future retains the
-submitted owners. The raw method takes its
-destination as a raw slice and refuses one that is not as long as the source
-before it reads. It requires that destination writable whenever the future is
-polled, and valid representations for any subsequently exposed type.
+submitted owners. The raw method takes its destination as a raw slice and
+refuses one that is not as long as the source before it reads. It requires
+that destination writable whenever the future is polled, and valid
+representations for any subsequently exposed type.
 
 Each Stream convenience call registers staging of its own: one slot as long as
 the request, up to 8 MiB, and a second one for a longer request whose
-completions are awaited, so that one extent crosses while the other is copied. Native allocation,
-registration and unregistration can block; unregistration can also wait for other
-work submitted while the copy was pending. Reuse a caller-owned `TransferPool` when
-registration lifetime and overlap with subsequent work must be controlled.
+completions are awaited, so that one extent crosses while the other is
+copied. Native allocation, registration and unregistration can block;
+unregistration can also wait for other work submitted while the copy was
+pending. Reuse a caller-owned `TransferPool` when registration lifetime and
+overlap with subsequent work must be controlled.
 The `Completion` event itself still covers only its recorded stream point.
 
 `TransferPool::clone_htod_async` and unsafe `TransferPool::download_raw_async`

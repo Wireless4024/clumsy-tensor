@@ -40,11 +40,9 @@ pub async fn from_le_bytes(bytes: &[u8], dtype: DType, dims: &[usize], device: &
                 .await?,
         ),
     };
-    // All scalar representations are padding-free bytes; FP4's upper bits
-    // were checked. CPU copy / CUDA upload initialized the complete extent.
     // SAFETY: validate_dense matched the byte count to the dense layout and rejected BigInteger and
-    // noncanonical FP4 input; every remaining dtype accepts any bit pattern, and each Allocation::copy
-    // writes or enqueues the complete extent on the target owner.
+    // noncanonical FP4 input; every remaining dtype accepts any bit pattern. The CPU copy wrote the
+    // complete extent, and a card's upload of it had completed when its copy returned.
     Tensor::from_storage(unsafe { Storage::initialized(dtype, allocation) }, layout, 0)
 }
 

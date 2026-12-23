@@ -1071,8 +1071,9 @@ impl Parts<'_> {
     async fn read(&mut self, index: usize, kind: Kind, name: &str, into: &mut Vec<u8>) -> Result<()> {
         let archive = self.archive(index, kind).await?;
         let range = archive.range(name)?;
-        into.clear();
-        (into.try_reserve_exact(range.len())).with_context(|| format!("{name} is larger than memory"))?;
+        // The read fills all of `into` or fails, so only what the buffer grows by is zeroed.
+        (into.try_reserve_exact(range.len().saturating_sub(into.len())))
+            .with_context(|| format!("{name} is larger than memory"))?;
         into.resize(range.len(), 0);
         archive.read_owned_range(&range, into).await
     }
