@@ -168,7 +168,22 @@ async fn member(bootstrap: &Bootstrap, role: &str) -> io::Result<()> {
         }
         Ok(())
     };
-    try_join(told, heard).await?;
+    let moved = try_join(told, heard);
+    // A program whose work runs in a span of a trace of its own, as one under a runtime
+    // that makes such a span does.
+    #[cfg(feature = "fastrace")]
+    let moved = {
+        use fastrace::{
+            Span,
+            future::FutureExt as _,
+            prelude::SpanContext,
+        };
+        moved.in_span(match role {
+            "rooted" => Span::root("program", SpanContext::random()),
+            _ => Span::noop(),
+        })
+    };
+    moved.await?;
     attempt.finish().await?;
     match role {
         // Work of its own once it has parted, which nobody bounds.
@@ -421,9 +436,11 @@ fn members_report_under_a_launcher_that_does_not() {
     std::fs::remove_dir_all(&spans).unwrap();
 }
 
-/// A gang is one trace across its processes: the incarnation of the gang is under the job in
-/// the launcher's file, and what each member did to join is under the incarnation, in the
-/// member's own.
+/// A gang is one trace across its processes. The launcher's file holds the span the job
+/// began with, the span the incarnation began with under it, and under each of the two the
+/// span of what the launcher had of it for as long as it lasted. What each member did is
+/// under the span its incarnation began with, in the member's own file, also where the
+/// member's program runs it in a span of another trace.
 #[cfg(all(unix, feature = "fastrace-enable"))]
 #[test]
 fn a_gang_is_one_trace_across_its_processes() {
@@ -431,7 +448,14 @@ fn a_gang_is_one_trace_across_its_processes() {
     let _ = std::fs::remove_dir_all(&spans);
     let launcher = Command::new(env!("CARGO_BIN_EXE_clumsy-gang"))
         .args(["--slots", "2", "--setting", "mesh=1x1x2", "--pass-deadline-ms", LONG])
-        .args(["--member", "0:device=card0", "--member", "1:device=card1"])
+        .args([
+            "--member",
+            "0:device=card0",
+            "--member",
+            "1:device=card1",
+            "--member",
+            "1:role=rooted",
+        ])
         .arg("--")
         .arg(std::env::current_exe().unwrap())
         .args(["--exact", MEMBER, "--nocapture"])
@@ -448,24 +472,37 @@ fn a_gang_is_one_trace_across_its_processes() {
         let lines = files.iter().flat_map(|file| file.lines());
         lines.filter(|span| field(span, "name") == name).collect()
     };
-    let (job, incarnation, joins) = (named("gang.job"), named("gang.incarnation"), named("gang.join"));
-    assert_eq!((job.len(), incarnation.len(), joins.len()), (1, 1, 2), "{files:?}");
-    let (job, incarnation) = (job[0], incarnation[0]);
+    let one = |name: &str| -> &str {
+        let [span] = *named(name) else {
+            panic!("not one {name}: {files:?}");
+        };
+        span
+    };
+    let (job, launch) = (one("gang.job"), one("gang.job.begins"));
+    let (incarnation, start) = (one("gang.incarnation"), one("gang.incarnation.begins"));
+    let joins = named("gang.join");
+    assert_eq!(joins.len(), 2, "{files:?}");
 
-    // The job begins the trace, and the incarnation is under it.
-    let trace = field(job, "trace_id");
-    assert_eq!(field(job, "parent_id"), "0000000000000000", "{job}");
-    assert_eq!(field(incarnation, "trace_id"), trace, "{incarnation}");
-    assert_eq!(field(incarnation, "parent_id"), field(job, "span_id"), "{incarnation}");
-    assert!(incarnation.contains("[\"incarnation\",\"1\"]"), "{incarnation}");
-    // What the launcher saw of the incarnation is in its span.
+    // The span the job began with begins the trace. The job is under it, and so is the span
+    // the incarnation began with, which the incarnation is under.
+    let trace = field(launch, "trace_id");
+    assert_eq!(field(launch, "parent_id"), "0000000000000000", "{launch}");
+    for (span, above) in [(job, launch), (start, launch), (incarnation, start)] {
+        assert_eq!(field(span, "trace_id"), trace, "{span}");
+        assert_eq!(field(span, "parent_id"), field(above, "span_id"), "{span}");
+    }
+    for span in [start, incarnation] {
+        assert_eq!(property(span, "incarnation"), "1", "{span}");
+    }
+    // What the launcher saw of the incarnation is in the span that lasted as long.
     assert!(incarnation.contains("begins, its lifelines at"), "{incarnation}");
+    assert!(job.contains("ends: "), "{job}");
 
-    // Each member joined under the incarnation it was seated in, and reported for itself.
+    // Each member joined under the span its incarnation began with, and reported for itself.
     let mut slots = Vec::new();
     for join in joins {
         assert_eq!(field(join, "trace_id"), trace, "{join}");
-        assert_eq!(field(join, "parent_id"), field(incarnation, "span_id"), "{join}");
+        assert_eq!(field(join, "parent_id"), field(start, "span_id"), "{join}");
         assert!(
             files.iter().any(|file| file.contains(join) && !file.contains(job)),
             "{files:?}"
@@ -487,22 +524,151 @@ fn a_gang_is_one_trace_across_its_processes() {
         };
         for end in [send, *receive] {
             assert_eq!(field(end, "trace_id"), trace, "{end}");
-            assert_eq!(field(end, "parent_id"), field(incarnation, "span_id"), "{end}");
+            assert_eq!(field(end, "parent_id"), field(start, "span_id"), "{end}");
             let moved = (property(end, "label"), property(end, "bytes"), property(end, "moved"));
             assert_eq!(moved, ("process", "4", "4"), "{end}");
             assert_eq!(property(end, "ended"), "done", "{end}");
             property(end, "wait_ns").parse::<u64>().unwrap();
+            // The member in slot 1 moves its bytes in a span of a trace of its program's own,
+            // which the span of the transfer keeps as a link and is not under.
+            let rooted = property(end, "here") == "slot 1";
+            assert_eq!(end.contains("\"links\":[]"), !rooted, "{end}");
+            assert_eq!(end.matches("\"trace_id\"").count(), if rooted { 2 } else { 1 }, "{end}");
+            assert_eq!(end.matches(trace).count(), 1, "{end}");
         }
         // The two ends are two processes.
         assert!(!files.iter().any(|file| file.contains(send) && file.contains(*receive)));
     }
     for agreement in agreed {
-        assert_eq!(
-            field(agreement, "parent_id"),
-            field(incarnation, "span_id"),
-            "{agreement}"
-        );
+        assert_eq!(field(agreement, "parent_id"), field(start, "span_id"), "{agreement}");
         assert_eq!(property(agreement, "what"), "plan", "{agreement}");
+    }
+    std::fs::remove_dir_all(&spans).unwrap();
+}
+
+/// A gang that starts again is in the trace of its launcher: the incarnation that failed
+/// with what it failed over, the job's word that the gang starts again, and the incarnation
+/// after it. The members of each are under the span their own incarnation began with.
+#[cfg(all(unix, feature = "fastrace-enable"))]
+#[test]
+fn a_gang_that_starts_again_is_in_the_trace_of_its_launcher() {
+    let spans = std::env::temp_dir().join(format!("clumsy-gang-spans-again-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&spans);
+    let launcher = Command::new(env!("CARGO_BIN_EXE_clumsy-gang"))
+        .args(["--slots", "2", "--member", "1:role=dies-once", "--restarts", "1"])
+        .args(["--pass-deadline-ms", LONG])
+        .arg("--")
+        .arg(std::env::current_exe().unwrap())
+        .args(["--exact", MEMBER, "--nocapture"])
+        .env(clumsy_runtime::gang::SPANS_ENV, &spans)
+        .output()
+        .unwrap();
+    let (said, told) = (written(&launcher.stdout), written(&launcher.stderr));
+    assert!(launcher.status.success(), "{said}{told}");
+
+    let files = span_files(&spans);
+    let named = |name: &str| -> Vec<&str> {
+        let lines = files.iter().flat_map(|file| file.lines());
+        lines.filter(|span| field(span, "name") == name).collect()
+    };
+    let of = |spans: &[&str], incarnation: &str| -> String {
+        let of = |span: &&&str| property(span, "incarnation") == incarnation;
+        let [span] = *spans.iter().filter(of).collect::<Vec<_>>() else {
+            panic!("not one span of incarnation {incarnation}: {spans:?}");
+        };
+        (*span).to_owned()
+    };
+    let ([job], [launch]) = (&*named("gang.job"), &*named("gang.job.begins")) else {
+        panic!("not one job: {files:?}");
+    };
+    let (starts, incarnations) = (named("gang.incarnation.begins"), named("gang.incarnation"));
+    assert_eq!((starts.len(), incarnations.len()), (2, 2), "{files:?}");
+
+    // The job says that its gang failed and starts again.
+    assert_eq!(job.matches("gang 0 failed and starts again").count(), 1, "{job}");
+    // The first incarnation says who went and how, and what it failed over.
+    let failed = of(&incarnations, "1");
+    assert!(failed.contains("slot 1 is gone: it left without a word"), "{failed}");
+    assert!(
+        failed.contains(" of its program left with signal: 9 (SIGKILL)"),
+        "{failed}"
+    );
+    assert!(failed.contains("fails: a member left badly"), "{failed}");
+    // The second ran to its end.
+    let finished = of(&incarnations, "2");
+    assert!(finished.contains("every member has finished"), "{finished}");
+    assert!(!finished.contains("fails: "), "{finished}");
+
+    let joins = named("gang.join");
+    for (incarnation, lasted) in [("1", &failed), ("2", &finished)] {
+        let start = of(&starts, incarnation);
+        assert_eq!(field(&start, "parent_id"), field(launch, "span_id"), "{start}");
+        assert_eq!(field(lasted, "parent_id"), field(&start, "span_id"), "{lasted}");
+        // Both members of the second wrote their joining. Of the first, the member that was
+        // killed wrote what had ended a while before, and no more.
+        let under = |join: &&&str| field(join, "parent_id") == field(&start, "span_id");
+        let mut slots: Vec<&str> = joins.iter().filter(under).map(|join| property(join, "slot")).collect();
+        slots.sort_unstable();
+        slots.dedup();
+        assert!(slots.contains(&"0"), "{joins:?}");
+        assert!(incarnation == "1" || slots == ["0", "1"], "{joins:?}");
+    }
+    std::fs::remove_dir_all(&spans).unwrap();
+}
+
+/// What the members of a gang wrote is under a span their launcher wrote, also when the
+/// launcher is killed: it writes the span a job and an incarnation begin with as they begin.
+/// What it had of the job and of the incarnation for as long as they lasted is lost with it.
+#[cfg(all(target_os = "linux", feature = "fastrace-enable"))]
+#[test]
+fn a_killed_launcher_has_written_what_its_members_are_under() {
+    let spans = std::env::temp_dir().join(format!("clumsy-gang-spans-killed-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&spans);
+    // The members are runs of another program, so they outlive the launcher long enough to
+    // find it gone by their lifelines.
+    let mut launcher = Command::new(env!("CARGO_BIN_EXE_clumsy-gang"));
+    launcher.args(["--slots", "2", "--starts", "1"]);
+    launcher.args(["--member", "0:role=spins", "--member", "1:role=spins"]);
+    launcher.args(["--", "sh", "-c", r#""$@" & "$@"; wait"#, "sh"]);
+    launcher.arg(std::env::current_exe().unwrap());
+    launcher.args(["--exact", MEMBER, "--nocapture"]);
+    launcher.env(clumsy_runtime::gang::SPANS_ENV, &spans);
+    let (mut launcher, members, _said) = watched(&mut launcher, 2);
+    // Both members have joined once each has written so. A line may be part-way written.
+    let joined = || {
+        let files = span_files(&spans);
+        let whole = files
+            .iter()
+            .flat_map(|file| file.lines())
+            .filter(|span| span.ends_with('}'));
+        whole.filter(|span| field(span, "name") == "gang.join").count()
+    };
+    let until = Instant::now() + Duration::from_secs(10);
+    while joined() < 2 {
+        assert!(Instant::now() < until, "the members have not joined");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(!outlive(&mut launcher, &members), "a member outlived its launcher");
+
+    let files = span_files(&spans);
+    assert_eq!(files.len(), 3, "{files:?}");
+    let named = |name: &str| -> Vec<&str> {
+        let lines = files.iter().flat_map(|file| file.lines());
+        lines.filter(|span| field(span, "name") == name).collect()
+    };
+    let ([launch], [start]) = (&*named("gang.job.begins"), &*named("gang.incarnation.begins")) else {
+        panic!("the launcher did not write what its job and its gang began with: {files:?}");
+    };
+    assert_eq!(field(start, "parent_id"), field(launch, "span_id"), "{start}");
+    assert!(
+        named("gang.job").is_empty() && named("gang.incarnation").is_empty(),
+        "{files:?}"
+    );
+    let joins = named("gang.join");
+    assert_eq!(joins.len(), 2, "{files:?}");
+    for join in joins {
+        assert_eq!(field(join, "trace_id"), field(launch, "trace_id"), "{join}");
+        assert_eq!(field(join, "parent_id"), field(start, "span_id"), "{join}");
     }
     std::fs::remove_dir_all(&spans).unwrap();
 }
@@ -543,13 +709,13 @@ fn a_pass_is_under_the_span_it_was_announced_under() {
     };
     let slot = |span: &str| property(span, "slot").parse::<u32>().unwrap();
     let file = |span: &str| files.iter().position(|file| file.contains(span)).unwrap();
-    let [incarnation] = *named("gang.incarnation") else {
+    let [incarnation] = *named("gang.incarnation.begins") else {
         panic!("not one incarnation: {files:?}");
     };
     let (announced, parts) = (named("gang.announce"), named("serves.pass"));
     assert_eq!((announced.len(), parts.len()), (2, 6), "{files:?}");
     for pass in ["1", "2"] {
-        // The lowest slot announced the pass, under the incarnation it was seated in.
+        // The lowest slot announced the pass, under the span its incarnation began with.
         let [announce] = *announced
             .iter()
             .filter(|span| property(span, "pass") == pass)
@@ -580,8 +746,8 @@ fn a_pass_is_under_the_span_it_was_announced_under() {
             [0, 1, 2],
             "{parts:?}"
         );
-        members.dedup_by_key(|(_, file)| *file);
-        assert_eq!(members.len(), 3, "{parts:?}");
+        let written: std::collections::HashSet<usize> = members.iter().map(|(_, file)| *file).collect();
+        assert_eq!(written.len(), 3, "{parts:?}");
         assert_eq!(file(announce), members[0].1, "{announce}");
         for part in &parts {
             assert_eq!(field(part, "trace_id"), field(announce, "trace_id"), "{part}");

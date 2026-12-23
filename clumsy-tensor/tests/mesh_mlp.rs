@@ -581,10 +581,10 @@ fn property<'a>(span: &'a str, key: &str) -> &'a str {
 }
 
 /// A pass of a gang of two processes is one trace. One member announces the pass in a span
-/// under the incarnation the launcher seated it in, each direction of the pass at a member
-/// is under that announcement, each transition under its direction, and what one member
-/// sends for a transition is what the other receives: the two spans have one label, and
-/// each has its bytes and its wait.
+/// under the span its incarnation began with, each direction of the pass at a member is
+/// under that announcement, each transition under its direction, and what one member sends
+/// for a transition is what the other receives: the two spans have one label, and each has
+/// its bytes and its wait.
 #[cfg(feature = "fastrace")]
 #[test]
 fn a_pass_of_a_gang_of_processes_is_one_trace() {
@@ -640,17 +640,18 @@ fn a_pass_of_a_gang_of_processes_is_one_trace() {
         .collect();
     assert_eq!(members.len(), 2, "{files:?}");
 
-    // The trace is the job's, and the members are under the incarnation of its gang.
-    let job = named(own, "gang.job")
+    // The trace is the job's, and the members are under the span the incarnation of its gang
+    // began with.
+    let job = named(own, "gang.job.begins")
         .into_iter()
         .find(|job| property(job, "job") == "mesh trace");
-    let job = job.expect("the span of the job");
+    let job = job.expect("the span the job began with");
     let trace = field(&job, "trace_id");
-    let incarnations = named(own, "gang.incarnation");
+    let incarnations = named(own, "gang.incarnation.begins");
     let incarnation = incarnations.iter().find(|span| field(span, "trace_id") == trace);
-    let incarnation = field(incarnation.expect("the span of the incarnation"), "span_id");
+    let incarnation = field(incarnation.expect("the span the incarnation began with"), "span_id");
 
-    // The member the job names announced the pass, under the incarnation it was seated in.
+    // The member the job names announced the pass, under the span its incarnation began with.
     let pass = PASS.to_string();
     let announced = members.iter().flat_map(|member| named(member, "gang.announce"));
     let [announce] = &*announced.collect::<Vec<_>>() else {
@@ -681,12 +682,20 @@ fn a_pass_of_a_gang_of_processes_is_one_trace() {
         for direction in alone {
             assert_eq!(field(direction, "parent_id"), incarnation, "{direction}");
         }
+        // Every transition is under a direction, and some are under those of the gang's pass.
         let transitions = named(member, "mesh.transition");
-        let under = |transition: &&String| {
+        let under = |directions: &[&String], transition: &String| {
             let above = |direction: &&String| field(direction, "span_id") == field(transition, "parent_id");
-            of_gang.iter().any(above)
+            directions.iter().any(above)
         };
-        let transitions: Vec<&String> = transitions.iter().filter(under).collect();
+        let every: Vec<&String> = directions.iter().collect();
+        for transition in &transitions {
+            assert!(under(&every, transition), "{transition}");
+        }
+        let transitions: Vec<&String> = transitions
+            .iter()
+            .filter(|transition| under(&of_gang, transition))
+            .collect();
         assert!(!transitions.is_empty(), "{member}");
         // Every transfer of the member is under a transition of the pass of its gang.
         for way in ["gang.send", "gang.receive"] {

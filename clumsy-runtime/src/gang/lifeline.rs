@@ -267,6 +267,12 @@ pub(super) fn traced() -> Option<(&'static Bootstrap, &'static str)> {
     (!standing.trace.is_empty()).then_some((&standing.bootstrap, &*standing.trace))
 }
 
+/// The member this process arrived as, whatever its launcher answered of a trace.
+#[cfg(feature = "fastrace")]
+pub(super) fn standing() -> Option<&'static Bootstrap> {
+    STANDING.get().map(|standing| &standing.bootstrap)
+}
+
 /// A process is one member: it arrives once.
 static STANDING: OnceLock<Standing> = OnceLock::new();
 /// One arrival at a time.
@@ -561,6 +567,10 @@ fn orphaned(slot: u32, how: &str) -> ! {
     while said.as_ref().is_ok_and(|said| !said.is_finished()) && Instant::now() < until {
         thread::sleep(Duration::from_millis(1));
     }
+    // The spans that have ended are written, for as long as that is waited for anywhere. One
+    // that the owner thread is still in ends with the process and is not.
+    #[cfg(feature = "fastrace")]
+    super::tracing::flush_spans();
     leave()
 }
 

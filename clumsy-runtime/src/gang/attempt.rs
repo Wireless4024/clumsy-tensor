@@ -848,8 +848,8 @@ impl Attempt {
             let long = format!("the note of pass {pass} is longer than {NOTE_MAX} bytes");
             return Err(self.shared.failed(io::Error::other(long)));
         }
-        // The announcement is a span that ends here, so the span every member puts its part
-        // of the pass under is written whatever becomes of the announcer after it.
+        // The announcement is a span that ends here and not with the pass, so the span the
+        // members put their parts of the pass under is written while the pass still runs.
         #[cfg(feature = "fastrace")]
         let announcing = super::tracing::Announcing::begin(pass, note.len());
         #[cfg(feature = "fastrace")]
@@ -885,7 +885,8 @@ impl Attempt {
             idle.stays();
             return Ok(None);
         };
-        // What this member does of the pass goes under the span it was announced under.
+        // What this member does of the pass in a span of that pass goes under the span it
+        // was announced under.
         #[cfg(feature = "fastrace")]
         super::tracing::taken(announced.pass, &above);
         #[cfg(not(feature = "fastrace"))]

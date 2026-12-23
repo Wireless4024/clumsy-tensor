@@ -129,7 +129,7 @@ struct Sink {
 struct Trace {
     sink: Option<Rc<Sink>>,
     subject: Rc<str>,
-    /// The span of the subject, which ends with the last copy of these lines.
+    /// The spans of the subject. The one that lasts ends with the last copy of these lines.
     #[cfg(feature = "fastrace")]
     scope: Rc<tracing::Scope>,
 }
@@ -171,7 +171,7 @@ impl Trace {
     }
 
     /// What a member of the subject is answered beside its bootstrap, so that its spans go
-    /// under the subject's: nothing in a build that traces nothing.
+    /// under the span the subject began with: nothing in a build that traces nothing.
     fn context(&self) -> Box<str> {
         #[cfg(feature = "fastrace")]
         return self.scope.context();

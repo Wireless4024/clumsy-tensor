@@ -1,12 +1,21 @@
 //! One trace across the processes of a job.
 //!
-//! The launcher's span of a job begins the trace. Every incarnation of a gang is a span under
-//! it, and the launcher answers each arrival with the context of that span, so what a member
-//! does goes under the incarnation it is a member of. A member that announces a pass does so
-//! in a span, and the announcement carries its context, so what every member does of the pass
-//! goes under that one span. Each of these spans is the root of a collection of its own: the
-//! process it ends in reports it when it ends, and a process that is killed loses the spans
-//! it had not reported.
+//! A launcher begins a job with a span, which begins the trace, and every incarnation of a
+//! gang with a span under that one. It answers each arrival with the context of the span its
+//! incarnation began with, so what a member does goes under the incarnation it is a member
+//! of. A member that announces a pass does so in a span, and the announcement carries its
+//! context, so what every member does of the pass in a [span of that pass](pass_span) goes
+//! under that one span.
+//!
+//! A context that crosses to another process is that of a span that ends at once or soon:
+//! the one a job or an incarnation began with, an announcement. The span another process
+//! writes under is then written a moment after it was made, and does not wait for the job,
+//! the incarnation or the pass to end. What lasts, a job and an incarnation as the launcher
+//! has them, is a span of its own beside them, written when it ends.
+//!
+//! Each of these spans is the root of a collection of its own: the process it ends in
+//! reports it when it ends, and a process that is killed loses the spans it had not
+//! reported.
 //!
 //! Tracing decides nothing: no deadline, order or liveness reads a span.
 
@@ -78,53 +87,75 @@ const REPORTED: Duration = Duration::from_millis(50);
 /// How long a process waits for its spans to be written before it goes on.
 const FLUSHED: Duration = Duration::from_secs(1);
 
-/// A span of the launcher: a job, or one incarnation of one of its gangs.
+/// How long a process waits for the file of its spans to be made before it goes on without.
+const OPENED: Duration = Duration::from_secs(1);
+
+/// What a launcher traces of one subject: a job, or one incarnation of one of its gangs.
+///
+/// The subject is two spans. One ends as the subject begins, and what goes under the
+/// subject goes under that one: a launcher that is lost later has written it. The other
+/// lasts as long as the launcher has the subject, holds what the launcher says of it and is
+/// written when it ends.
 pub(super) struct Scope {
+    /// The span that lasts.
     span: Span,
-    /// Whether this build collects spans. One that does not puts nothing into words.
-    collected: bool,
+    /// The span the subject began with, which has ended. `None` in a build that collects no
+    /// spans: it puts nothing into words.
+    began: Option<SpanContext>,
 }
 
 impl Scope {
-    fn of(span: Span) -> Self {
-        let collected = SpanContext::from_span(&span).is_some();
-        Self { span, collected }
-    }
-
-    /// The span of the job `name` of `gangs` gangs, which begins a trace.
-    pub fn job(name: &str, gangs: u32) -> Self {
-        let span = Span::root("gang.job", SpanContext::random())
-            .with_properties(|| [("job", name.to_owned()), ("gangs", gangs.to_string())]);
-        Self::of(span)
-    }
-
-    /// The span of the incarnation `gang` of a gang of this job, in the job's trace.
-    pub fn incarnation(&self, gang: &Identity) -> Self {
-        let Some(job) = SpanContext::from_span(&self.span) else {
-            return Self::of(Span::noop());
+    /// The spans `begins` and `lasts` of a subject under `above`, which each say `named`.
+    fn of<const N: usize>(
+        begins: &'static str,
+        lasts: &'static str,
+        above: SpanContext,
+        named: impl Fn() -> [(&'static str, String); N],
+    ) -> Self {
+        let began = SpanContext::from_span(&Span::root(begins, above).with_properties(&named));
+        let span = match began {
+            Some(began) => Span::root(lasts, began).with_properties(&named),
+            None => Span::noop(),
         };
-        let span = Span::root("gang.incarnation", job).with_properties(|| {
+        Self { span, began }
+    }
+
+    /// The spans of the job `name` of `gangs` gangs, which begin a trace.
+    pub fn job(name: &str, gangs: u32) -> Self {
+        let named = || [("job", name.to_owned()), ("gangs", gangs.to_string())];
+        Self::of("gang.job.begins", "gang.job", SpanContext::random(), named)
+    }
+
+    /// The spans of the incarnation `gang` of a gang of this job, in the job's trace.
+    pub fn incarnation(&self, gang: &Identity) -> Self {
+        let Some(job) = self.began else {
+            return Self {
+                span: Span::noop(),
+                began: None,
+            };
+        };
+        let named = || {
             [
                 ("job", gang.job.to_string()),
                 ("gang", gang.gang.to_string()),
                 ("epoch", gang.epoch.to_string()),
                 ("incarnation", gang.incarnation.to_string()),
             ]
-        });
-        Self::of(span)
+        };
+        Self::of("gang.incarnation.begins", "gang.incarnation", job, named)
     }
 
-    /// Note that `what` is so of the span's subject now.
+    /// Note that `what` is so of the subject now.
     pub fn say(&self, what: fmt::Arguments<'_>) {
-        if self.collected {
+        if self.began.is_some() {
             self.span.add_event(Event::new(what.to_string()));
         }
     }
 
-    /// Note that `what` was so of the span's subject at `at`. An event has the time it is
-    /// noted at, so the time it was so is its property `seen_unix_ns`.
+    /// Note that `what` was so of the subject at `at`. An event has the time it is noted
+    /// at, so the time it was so is its property `seen_unix_ns`.
     pub fn seen(&self, at: Instant, what: fmt::Arguments<'_>) {
-        if !self.collected {
+        if self.began.is_none() {
             return;
         }
         let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
@@ -133,19 +164,19 @@ impl Scope {
         self.span.add_event(event);
     }
 
-    /// The context a member is answered, so that its spans go under this one. Empty in a
-    /// build that collects no spans. A build that collects them answers it whether or not
-    /// the process reports them: the reporter is the program's.
+    /// The context a member is answered, so that its spans go under the span the subject
+    /// began with. Empty in a build that collects no spans. A build that collects them
+    /// answers it whether or not the process reports them: the reporter is the program's.
     pub fn context(&self) -> Box<str> {
-        SpanContext::from_span(&self.span)
-            .map(|context| context.encode_w3c_traceparent().into())
+        self.began
+            .map(|began| began.encode_w3c_traceparent().into())
             .unwrap_or_default()
     }
 }
 
-/// The incarnation this process was seated in as a member, as the parent of its spans, and
-/// who the member is. `None` for a process no launcher answered, and for one whose launcher
-/// answered no context or one this build does not read.
+/// The span the incarnation this process was seated in began with, as the parent of the
+/// member's spans, and who the member is. `None` for a process no launcher answered, and for
+/// one whose launcher answered no context or one this build does not read.
 fn seated() -> Option<(SpanContext, &'static Bootstrap)> {
     let (bootstrap, context) = lifeline::traced()?;
     Some((SpanContext::decode_w3c_traceparent(context)?, bootstrap))
@@ -162,9 +193,9 @@ fn member(bootstrap: &Bootstrap) -> [(&'static str, String); 5] {
     ]
 }
 
-/// A span `name` of what the member `bootstrap` seats does to join its gang, under the
-/// incarnation the launcher answered it with. It collects nothing for a process that did not
-/// arrive as that member.
+/// A span `name` of what the member `bootstrap` seats does to join its gang, under the span
+/// its incarnation began with, which the launcher answered it. It collects nothing for a
+/// process that did not arrive as that member.
 pub(super) fn joining(name: &'static str, bootstrap: &Bootstrap) -> Span {
     match seated() {
         Some((incarnation, seated)) if seated.gang == bootstrap.gang && seated.slot == bootstrap.slot => {
@@ -178,8 +209,8 @@ pub(super) fn joining(name: &'static str, bootstrap: &Bootstrap) -> Span {
 ///
 /// In a process that was seated as a member and answered a context by its launcher, the
 /// span is in the trace of its job: under the span its caller runs in, when the caller has
-/// made a span of that trace the local parent of its thread, and else under the incarnation
-/// the member was seated in, where it says which member that is. A local parent of another
+/// made a span of that trace the local parent of its thread, and else under the span the
+/// member's incarnation began with, where it says which member that is. A local parent of another
 /// trace, as a program's own root is, is kept as a link of the span. In any other process,
 /// a member whose launcher answered no context among them, the span goes under the local
 /// parent of its thread, and collects nothing when there is none.
@@ -203,8 +234,9 @@ pub fn span(name: &'static str) -> Span {
 }
 
 /// The passes this process has announced or taken from a peer and the span each was announced
-/// under, the latest last. A process is a member of one incarnation, so the number of a pass
-/// says which one it is.
+/// under, the latest last. A pass is known by its number until that number is announced
+/// again or enough later passes have come: running the pass does not end that, since its
+/// way back asks after its way forward has ended.
 static PASSES: Mutex<VecDeque<(u64, SpanContext)>> = Mutex::new(VecDeque::new());
 
 /// How many passes a process knows the span of at a time: more than it has under way.
@@ -259,19 +291,22 @@ impl Above {
 ///
 /// It goes under the span the pass was announced under, by this process or to it. That puts
 /// what every member does of one pass under one span, in the trace of the member that
-/// announced it, and the announcement has ended by then: it is written whatever becomes of
-/// its announcer. The span says which member this process is, when it was seated as one,
-/// and keeps a local parent of its thread as a link.
+/// announced it. The announcement ends once every peer was handed it and not with the pass,
+/// so an announcer that is lost during the pass has written it, unless it is lost within a
+/// moment of announcing. The span says which member this process is, when it arrived at a
+/// launcher as one, and keeps a local parent of its thread as a link.
 ///
 /// A pass that no span was announced for goes where [`span`] puts it: no member announced
-/// it, or the one that did collects no spans.
+/// it, or the one that did collects no spans. The last announcement of a number is the one
+/// that counts, also for a pass that takes the number later and is not announced: give
+/// such a pass a number no announced pass had.
 pub fn pass_span(name: &'static str, pass: u64) -> Span {
     let Some(above) = above(pass) else {
         return span(name);
     };
     let span = Span::root(name, above);
-    let span = match lifeline::traced() {
-        Some((bootstrap, _)) => span.with_properties(|| member(bootstrap)),
+    let span = match lifeline::standing() {
+        Some(bootstrap) => span.with_properties(|| member(bootstrap)),
         None => span,
     };
     match SpanContext::current_local_parent() {
@@ -455,6 +490,10 @@ pub fn report_spans_from_env() -> io::Result<Option<Box<Path>>> {
 /// ended: call [`flush_spans`] before the process leaves. Once a line could not be written
 /// the file is left as it is, and one line on standard error says so.
 ///
+/// The file is made on a thread of its own and waited for a second at most. A directory
+/// that has not answered by then is an error, the process reports no spans, and a file that
+/// is made after all is taken away again.
+///
 /// A process has one reporter: this one takes the place of any the program chose before,
 /// and one chosen later takes its place. Choosing it is a program's to do, and no library
 /// calls this. A build without `fastrace/enable` collects nothing, and the file stays empty.
@@ -463,7 +502,29 @@ pub fn report_spans_into(directory: &Path) -> io::Result<Box<Path>> {
         let told = format!("the spans in {}: {error}", directory.display());
         io::Error::new(error.kind(), told)
     };
-    fs::create_dir_all(directory).map_err(at)?;
+    let (made, opened) = mpsc::channel();
+    let within: Box<Path> = directory.into();
+    let open = thread::Builder::new().name("clumsy-spans".into()).spawn(move || {
+        // Nobody waits for a file that comes late, and it would stay empty.
+        if let Err(mpsc::SendError(Ok((path, _)))) = made.send(open(&within)) {
+            let _ = fs::remove_file(path);
+        }
+    });
+    open.map_err(at)?;
+    let slow = |_| io::Error::new(io::ErrorKind::TimedOut, format!("no answer within {OPENED:?}"));
+    let (path, file) = opened.recv_timeout(OPENED).map_err(slow).flatten().map_err(at)?;
+    let lines = Lines {
+        file: Some(BufWriter::new(file)),
+        path: path.clone(),
+    };
+    fastrace::set_reporter(lines, Config::default().report_interval(REPORTED));
+    Ok(path)
+}
+
+/// Make a new file for the spans of this process in `directory`, and the directory when it
+/// is not there.
+fn open(directory: &Path) -> io::Result<(Box<Path>, File)> {
+    fs::create_dir_all(directory)?;
     let made = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
     let name = format!(
         "{}-{}-{:x}.jsonl",
@@ -472,17 +533,8 @@ pub fn report_spans_into(directory: &Path) -> io::Result<Box<Path>> {
         made.as_nanos()
     );
     let path: Box<Path> = directory.join(name).into();
-    let file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&path)
-        .map_err(at)?;
-    let lines = Lines {
-        file: Some(BufWriter::new(file)),
-        path: path.clone(),
-    };
-    fastrace::set_reporter(lines, Config::default().report_interval(REPORTED));
-    Ok(path)
+    let file = OpenOptions::new().write(true).create_new(true).open(&path)?;
+    Ok((path, file))
 }
 
 /// Have every span that may be written by now written, and wait a second for that at most.
