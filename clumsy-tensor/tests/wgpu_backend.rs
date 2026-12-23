@@ -2,6 +2,8 @@
 //! family entries (`cargo xtask spirv`).
 #![cfg(feature = "wgpu")]
 
+#[path = "wgpu_backend/conv.rs"]
+mod conv;
 #[path = "wgpu_backend/coverage.rs"]
 mod coverage;
 #[path = "wgpu_backend/data.rs"]
@@ -2490,12 +2492,9 @@ async fn wgpu_grouped_causal_conv1d_preserves_bf16_views() -> Result<()> {
     assert!(result.device().same_device(&owner.as_ref()));
     assert_eq!(result.shape(), expected.shape());
     assert_eq!(to_le_bytes(&result).await?, to_le_bytes(&expected).await?);
-    assert!(
-        conv1d(&input.with_grad()?, &weight, config)
-            .await
-            .unwrap_err()
-            .is::<UnsupportedOperation>()
-    );
+    let tracked = conv1d(&input.with_grad()?, &weight, config).await?;
+    assert_eq!(tracked.gradient_spec().unwrap().dtype(), DType::F32);
+    assert_eq!(to_le_bytes(&tracked).await?, to_le_bytes(&expected).await?);
     Ok(())
 }
 

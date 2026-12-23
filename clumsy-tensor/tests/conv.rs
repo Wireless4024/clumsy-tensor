@@ -326,7 +326,7 @@ async fn cuda_conv1d() -> Result<()> {
 #[clumsy_compute_macros::test]
 #[ignore = "requires the HIP convolution image"]
 async fn hip_conv1d() -> Result<()> {
-    let device = Device::hip(0)?;
+    let device = clumsy_tensor::DeviceSelector::Hip(0).open_with_env_images()?;
     contract(&device).await?;
     arithmetic(&device).await
 }

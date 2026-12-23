@@ -179,10 +179,12 @@ matching indexing images on native devices. See [value gradients](../tensors/ind
 | Linear resize | F32, F64, F16, BF16, U8, U32 | see differentiation |
 | Bicubic resize | F32, F64, U8 | see differentiation |
 
-The table covers CPU, CUDA and HIP. WGPU runs untracked BF16 `conv1d`
-with input and weights on the same owner, including grouped causal convolution
-on strided views. The other rows have no Tensor route on WGPU. Shader builds
-alone do not establish support. For the underlying kernels see the
+The table covers CPU, CUDA and HIP. On Vulkan SPIR-V, WGPU runs
+[ordinary and transposed 1D and 2D convolution](../tensors/convolution.md)
+with all eight forward types and the listed first-order input and weight
+gradients. Keep both operands on one owner. F64 needs Float64 arithmetic
+and its float controls. Pooling, resize and columns have no Tensor route
+on WGPU. For the underlying kernels see the
 generated [convolution entries](https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-kernels/conv/CAPABILITIES.md).
 
 ### Data

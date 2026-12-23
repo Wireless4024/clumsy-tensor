@@ -148,8 +148,10 @@ Build the `conv` family for standalone SPIR-V and dispatch along X with
 `[64, 1, 1]` workgroups. Use the prepared shapes and element strides, with
 byte origins in the buffer fields. Keep each dense output disjoint from
 its inputs. These entries use the direct workers, not the CUDA/HIP
-pointwise matrix schedule. For Tensor dispatch see the
-[convolution family](clumsy-tensor.md#convolution-family).
+pointwise matrix schedule. The [Tensor convolution routes](clumsy-tensor.md#convolution-family)
+use all 32 ordinary and transposed forward entries and all 12 input and weight
+adjoints. Each padded input axis (expanded axis before cropping for transpose)
+must fit U32, not just the individual packet fields.
 
 | Entry | Stored values and constraints |
 | --- | --- |

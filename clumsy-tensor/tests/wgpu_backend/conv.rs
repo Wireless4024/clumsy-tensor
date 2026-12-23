@@ -1,0 +1,329 @@
+//! Typed convolution entries and their public value / cotangent signatures.
+use super::*;
+use clumsy_compute::{
+    Entry,
+    Scalar,
+};
+use clumsy_kernels::conv::{
+    arguments::{
+        Conv1dArgs,
+        Conv2dArgs,
+        ConvTranspose1dArgs,
+        ConvTranspose2dArgs,
+    },
+    backward::{
+        ConvBackwardArgs,
+        Input as InputGradient,
+        Weight,
+    },
+};
+use clumsy_tensor::{
+    Conv1dConfig,
+    Conv1dPadding,
+    Conv2dConfig,
+    ConvTranspose1dConfig,
+    ConvTranspose2dConfig,
+    GradStore,
+    operation::spatial::{
+        conv_transpose1d,
+        conv_transpose2d,
+        conv1d,
+        conv2d,
+    },
+};
+use coverage::{
+    Routes,
+    exact,
+};
+
+#[derive(Default)]
+struct Cases {
+    routes: Routes,
+    values: Vec<DType>,
+}
+
+fn cases() -> Cases {
+    use clumsy_kernels::conv::{
+        bicubic::BicubicArgs,
+        columns::{
+            ColumnsArgs,
+            Fold,
+            Unfold,
+        },
+        pool::{
+            Average,
+            Maximum,
+            Pool2dArgs,
+            WithWinners,
+        },
+        pool_backward::{
+            PoolBackwardArgs,
+            Tangent,
+        },
+        resize::{
+            Bilinear,
+            Nearest,
+            Resize2dArgs,
+        },
+        resize_backward::ResizeBackwardArgs,
+    };
+    let mut cases = Cases::default();
+    let routes = &mut cases.routes;
+    macro_rules! forward {
+        ($($T:ty),+) => {$(
+            cases.values.push(<$T as Scalar>::DTYPE);
+            routes.insert(<Conv1dArgs<$T> as Entry>::KERNEL.name(), "conv1d");
+            routes.insert(<Conv2dArgs<$T> as Entry>::KERNEL.name(), "conv2d");
+            routes.insert(<ConvTranspose1dArgs<$T> as Entry>::KERNEL.name(), "conv_transpose1d");
+            routes.insert(<ConvTranspose2dArgs<$T> as Entry>::KERNEL.name(), "conv_transpose2d");
+            routes.insert(<Pool2dArgs<$T> as Entry<Average>>::KERNEL.name(), POOL);
+            routes.insert(<Pool2dArgs<$T> as Entry<Maximum>>::KERNEL.name(), POOL);
+            routes.insert(<ColumnsArgs<$T> as Entry<Unfold>>::KERNEL.name(), COLUMNS);
+            routes.insert(<ColumnsArgs<$T> as Entry<Fold>>::KERNEL.name(), COLUMNS);
+            routes.insert(<Resize2dArgs<$T> as Entry<Nearest>>::KERNEL.name(), RESIZE);
+        )+};
+    }
+    macro_rules! adjoints {
+        ($($A:ty),+) => {$(
+            routes.insert(<$A as Entry<InputGradient>>::KERNEL.name(), "convolution input VJP");
+            routes.insert(<$A as Entry<Weight>>::KERNEL.name(), "convolution weight VJP");
+        )+};
+    }
+    const POOL: &str = "pending: pooling";
+    const COLUMNS: &str = "pending: column transforms";
+    const RESIZE: &str = "pending: resize";
+    forward!(f32, f64, F16, BF16, u8, u16, u32, i64);
+    adjoints!(
+        ConvBackwardArgs<f32>, ConvBackwardArgs<f64>, ConvBackwardArgs<F16, f32, f32>,
+        ConvBackwardArgs<BF16>, ConvBackwardArgs<BF16, f32, f32>, ConvBackwardArgs<BF16, f32, BF16>
+    );
+    macro_rules! pending {
+        ($route:expr, $role:ty; $($A:ty),+) => {$(routes.insert(<$A as Entry<$role>>::KERNEL.name(), $route);)+};
+    }
+    pending!(POOL, WithWinners; Pool2dArgs<f32>, Pool2dArgs<f64>, Pool2dArgs<F16>, Pool2dArgs<BF16>);
+    pending!(POOL, Average; PoolBackwardArgs<f32>, PoolBackwardArgs<f64>);
+    pending!(POOL, Tangent; PoolBackwardArgs<f32>, PoolBackwardArgs<f64>);
+    pending!(POOL, Maximum; PoolBackwardArgs<f32>, PoolBackwardArgs<f64>, PoolBackwardArgs<BF16>,
+        PoolBackwardArgs<f32, F16>, PoolBackwardArgs<f32, BF16>, PoolBackwardArgs<f32, u8>,
+        PoolBackwardArgs<f64, u8>, PoolBackwardArgs<BF16, u8>);
+    pending!(RESIZE, Bilinear; Resize2dArgs<f32>, Resize2dArgs<f64>, Resize2dArgs<F16>, Resize2dArgs<BF16>,
+        Resize2dArgs<u8>, Resize2dArgs<u32>, ResizeBackwardArgs<f32>, ResizeBackwardArgs<f64>);
+    pending!(RESIZE, Nearest; ResizeBackwardArgs<f32>, ResizeBackwardArgs<f64>);
+    pending!(RESIZE, (); BicubicArgs<f32, f32>, BicubicArgs<f64, f64>, BicubicArgs<u8, i16>);
+    cases
+}
+
+#[test]
+#[ignore = "requires the all-generated conv inventory and embedded bundle"]
+fn inventory() -> Result<()> {
+    coverage::verify(&clumsy_kernels::CONV, cases().routes, &[], Routes::new())
+}
+
+async fn operand(owner: &Device, dtype: DType, shape: &[usize], step: usize) -> Result<[Tensor; 2]> {
+    let n = shape.iter().product::<usize>() * step + 1;
+    let raw = match dtype {
+        DType::I64 => {
+            let data: Vec<_> = (0..n).map(|i| i64::MIN + (i % 17) as i64).collect();
+            Tensor::from_slice(&data, &[n])?
+        }
+        DType::U8 | DType::U16 | DType::U32 => {
+            let data: Vec<_> = (0..n).map(|i| u32::MAX - (i % 17) as u32).collect();
+            Tensor::from_slice(&data, &[n])?.to_dtype(dtype).await?
+        }
+        _ => {
+            let data: Vec<_> = (0..n).map(|i| ((i % 17) as f32 - 8.) / 8.).collect();
+            Tensor::from_slice(&data, &[n])?.to_dtype(dtype).await?
+        }
+    };
+    let strides: Vec<_> = DynLayout::contiguous(shape)?.strides().map(|s| s * step).collect();
+    let layout = DynLayout::strided(shape, &strides)?;
+    let moved = raw.to_device(owner).await?;
+    Ok([raw.view(layout.clone(), 1)?, moved.view(layout, 1)?])
+}
+
+async fn check(
+    owner: &Device,
+    dtype: DType,
+    x_shape: &[usize],
+    w_shape: &[usize],
+    op: impl AsyncFn(&Tensor, &Tensor) -> Result<Tensor>,
+) -> Result<()> {
+    let [x, gpu_x] = operand(owner, dtype, x_shape, 2).await?;
+    let [w, gpu_w] = operand(owner, dtype, w_shape, 3).await?;
+    let gradients: &[_] = match dtype {
+        DType::BF16 => &[
+            (DType::BF16, DType::BF16),
+            (DType::F32, DType::F32),
+            (DType::BF16, DType::F32),
+            (DType::F32, DType::BF16),
+        ],
+        DType::F16 | DType::F32 => &[(DType::F32, DType::F32)],
+        DType::F64 => &[(DType::F64, DType::F64)],
+        _ => return exact(&op(&x, &w).await?, &op(&gpu_x, &gpu_w).await?, owner).await,
+    };
+    for &(dx, dw) in gradients {
+        let (x, w) = (x.with_grad_dtype(dx)?, w.with_grad_dtype(dw)?);
+        let (gpu_x, gpu_w) = (gpu_x.with_grad_dtype(dx)?, gpu_w.with_grad_dtype(dw)?);
+        let expected = op(&x, &w).await?;
+        let actual = op(&gpu_x, &gpu_w).await?;
+        exact(&expected, &actual, owner).await?;
+        let (mut reference, mut store) = (GradStore::new(), GradStore::new());
+        for (seed, moved) in coverage::stepped_seeds(&expected, owner).await? {
+            reference.accumulate(&expected, Some(&seed)).await?;
+            store.accumulate(&actual, Some(&moved)).await?;
+            for (cpu, gpu) in [(&x, &gpu_x), (&w, &gpu_w)] {
+                exact(reference.get(cpu)?.unwrap(), store.get(gpu)?.unwrap(), owner).await?;
+            }
+        }
+    }
+    Ok(())
+}
+
+#[clumsy_compute_macros::test]
+#[ignore = "requires Vulkan SPIR-V and Float64"]
+async fn convolutions() -> Result<()> {
+    let owner = vulkan(&["conv", "data", "binary"])?;
+    for dtype in cases().values {
+        let c = Conv1dConfig {
+            groups: 2,
+            stride: 2,
+            dilation: 2,
+            padding: Conv1dPadding::Causal,
+        };
+        check(&owner, dtype, &[1, 4, 9], &[6, 2, 3], async |x, w| {
+            conv1d(x, w, c).await
+        })
+        .await?;
+        let c = Conv2dConfig {
+            groups: 2,
+            stride: [2, 1],
+            dilation: [1, 2],
+            padding: [[1, 0], [1, 2]],
+        };
+        check(&owner, dtype, &[1, 4, 4, 7], &[6, 2, 2, 3], async |x, w| {
+            conv2d(x, w, c).await
+        })
+        .await?;
+        let c = ConvTranspose1dConfig {
+            groups: 2,
+            stride: 2,
+            dilation: 2,
+            padding: [1, 2],
+            output_padding: 1,
+        };
+        check(&owner, dtype, &[1, 4, 5], &[4, 3, 3], async |x, w| {
+            conv_transpose1d(x, w, c).await
+        })
+        .await?;
+        let c = ConvTranspose2dConfig {
+            groups: 2,
+            stride: [1, 2],
+            dilation: [2, 1],
+            padding: [[1, 0], [2, 1]],
+            output_padding: [0, 1],
+        };
+        check(&owner, dtype, &[1, 4, 3, 4], &[4, 3, 2, 3], async |x, w| {
+            conv_transpose2d(x, w, c).await
+        })
+        .await?;
+    }
+    Ok(())
+}
+
+#[clumsy_compute_macros::test]
+#[ignore = "requires Vulkan SPIR-V"]
+async fn empty_and_coordinates() -> Result<()> {
+    let owner = vulkan(&["conv", "data", "binary"])?;
+    check(&owner, DType::F32, &[1, 2, 2], &[3, 2, 3], async |x, w| {
+        conv1d(x, w, Default::default()).await
+    })
+    .await?;
+    check(&owner, DType::F32, &[1, 0, 3], &[3, 0, 2], async |x, w| {
+        conv1d(x, w, Default::default()).await
+    })
+    .await?;
+    // Tiny results; all individual fields fit, but not the stride plus the last tap.
+    let x = Tensor::from_slice_on(&[1f32, 2.], &[1, 1, 2], &owner).await?;
+    let max = u32::MAX as usize;
+    let ordinary = Conv1dConfig {
+        stride: max,
+        dilation: 2,
+        padding: Conv1dPadding::Explicit([max, 1]),
+        groups: 1,
+    };
+    let transpose = ConvTranspose1dConfig {
+        stride: max,
+        dilation: 2,
+        padding: [max, 0],
+        ..Default::default()
+    };
+    for result in [
+        conv1d(&x, &x, ordinary).await,
+        conv_transpose1d(&x.with_grad()?, &x, transpose).await,
+    ] {
+        let err = result.unwrap_err();
+        assert!(err.is::<UnsupportedOperation>(), "{err:#}");
+    }
+    Ok(())
+}
+
+#[clumsy_compute_macros::test]
+#[ignore = "requires Vulkan SPIR-V with features=none"]
+async fn no_float64() -> Result<()> {
+    let owner = vulkan(&["conv"])?;
+    let x = Tensor::from_slice_on(&[1f64, 2.], &[1, 1, 2], &owner).await?;
+    for source in [x.clone(), x.with_grad()?] {
+        let err = conv1d(&source, &x, Default::default()).await.unwrap_err();
+        assert!(err.is::<UnsupportedOperation>(), "{err:#}");
+    }
+    Ok(())
+}
+
+#[clumsy_compute_macros::test]
+#[ignore = "requires the filtered conv bundle documented in backends/wgpu"]
+async fn filtered_backward() -> Result<()> {
+    let owner = vulkan(&["conv"])?;
+    let x = Tensor::from_slice_on(&[1f32, 2.], &[1, 1, 2], &owner)
+        .await?
+        .with_grad()?;
+    let w = Tensor::from_slice_on(&[3f32], &[1, 1, 1], &owner).await?.with_grad()?;
+    let c = Conv1dConfig::default();
+    let y = clumsy_tensor::no_grad(conv1d(&x, &w, c)).await?;
+    assert!(!y.requires_grad());
+    let y = conv1d(&x, &w.detach(), c).await?;
+    let grad = backward(&y, Some(&x.detach()), BackwardMode::Detached).await?;
+    exact(
+        &Tensor::from_slice(&[3f32, 6.], &[1, 1, 2])?,
+        grad.get(&x)?.unwrap(),
+        &owner,
+    )
+    .await?;
+    let b = Tensor::from_slice_on(&[BF16::from_f32(1.)], &[1, 1, 1, 1], &owner).await?;
+    let wide = b.with_grad()?;
+    let narrow = b.with_grad_dtype(DType::BF16)?;
+    let t = ConvTranspose2dConfig::default();
+    conv_transpose2d(&b, &wide, t).await?;
+    for (result, name) in [
+        (conv1d(&x, &w, c).await, "clumsy_conv_weight_backward_f32"),
+        (
+            conv1d(&x.narrow(2, 0, 0)?, &w, c).await,
+            "clumsy_conv_weight_backward_f32",
+        ),
+        (
+            conv_transpose2d(&narrow, &wide, t).await,
+            "clumsy_conv_input_backward_bf16_f32_bf16",
+        ),
+        (
+            conv_transpose2d(&b, &narrow, t).await,
+            "clumsy_conv_weight_backward_bf16",
+        ),
+    ] {
+        let err = result.unwrap_err();
+        assert_eq!(
+            err.downcast_ref::<UnsupportedOperation>().map(|e| e.operation),
+            Some(name),
+            "{err:#}"
+        );
+    }
+    Ok(())
+}

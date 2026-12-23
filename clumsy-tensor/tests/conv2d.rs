@@ -387,7 +387,7 @@ async fn cuda_conv2d() -> Result<()> {
 #[clumsy_compute_macros::test]
 #[ignore = "requires the rebuilt HIP Conv2D image"]
 async fn hip_conv2d() -> Result<()> {
-    let device = Device::hip(0)?;
+    let device = clumsy_tensor::DeviceSelector::Hip(0).open_with_env_images()?;
     contract(&device).await?;
     arithmetic(&device).await
 }

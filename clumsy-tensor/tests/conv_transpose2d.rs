@@ -328,7 +328,7 @@ async fn cuda_conv_transpose2d() -> Result<()> {
 #[clumsy_compute_macros::test]
 #[ignore = "requires rebuilt HIP convolution image"]
 async fn hip_conv_transpose2d() -> Result<()> {
-    let d = Device::hip(0)?;
+    let d = clumsy_tensor::DeviceSelector::Hip(0).open_with_env_images()?;
     contract(&d).await?;
     arithmetic(&d).await
 }
