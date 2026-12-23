@@ -269,8 +269,58 @@ What it costs, and where it stops:
   ran is another build, which the hub
   [refuses](../runtime/gangs.md#what-ends-a-gang), and a refusal ends the
   job.
-- Taking a gang back has run on the CPU in F64, on one host and one local
-  filesystem, as three gangs of two members.
+- Taking a gang back has run in F64, on one host and one local filesystem,
+  as three gangs of two members: with every gang on the CPU, and with the
+  gang that comes back on a CUDA card or on a HIP card.
+
+## Replicas on other devices
+
+A `World` opens no device, so each process trains on the device its program
+opens, and the replicas of one job may be on the CPU, on a CUDA card and on a
+HIP card at once. The program holds the stores of its seats there, builds the
+state of its optimizers there and follows its row there, as it would alone.
+
+Such replicas hold one state, bit for bit. The cotangents of a window are
+summed in one order and reach every replica as the same bits, and the step of
+AdamW is
+[one sequence of rounded operations](https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-kernels/optim/src/scalar.rs)
+on every device. A job of such replicas therefore marks its checkpoints, and
+a gang on a card is [taken back](#take-a-lost-gang-back) on a checkpoint that
+a replica on the CPU wrote.
+
+The job as a whole is not the job on the CPU. What a card computes of a
+window, the loss and the cotangents of its samples, can differ from the CPU's
+in its last places, and every replica then steps on that. The MLP of the
+tests, as three replicas of two slices, was this far from the same job on the
+CPU, counted over the 204 elements of each kind that its six processes hold:
+
+| Element type | Committed windows | Parameters | First moments | Second moments |
+| --- | --- | --- | --- | --- |
+| F64 | 4 | the same bits | the same bits | 3 elements, 1 step |
+| F64 | 64 | the same bits | 9 elements, up to 9 steps | 6 elements, 1 step |
+| F32 | 4 | the same bits | the same bits | the same bits |
+| F32 | 64 | 12 elements, up to 2 steps | 42 elements, up to 28 steps | 6 elements, 1 step |
+
+A step is the distance between two neighbouring values of the element type.
+The rows are of a job with every replica on one card, an RTX 4080 (`sm_89`)
+or a `gfx1201` card: the two gave the same numbers and held the same bits as
+each other. A job with one replica on the CPU, one on CUDA and one on HIP was
+no farther from the job on the CPU in any cell, and nearer in some. In F32
+the loss of 13 of the 64 windows was another, from window 37 on; in F64 the
+loss of every window was the same.
+
+- A replay of the log of such a job on another device is as far from the job
+  as the table says: [`Trainer::replay`](#the-log-of-the-windows) runs every
+  replica's part in one process, on the device that process names.
+- Where a step does round otherwise on one device, that replica holds another
+  state than the others. The checkpoint then has no mark and says which
+  coordinate differs, nobody is taken back on it, and the run goes on. Nothing
+  brings such a replica back to the state of the others.
+- The numbers are of dense F32 and F64 values under AdamW, with every member
+  one build of the default
+  [numerical policy](../kernels/build-configuration.md#numerical-algorithm-policy).
+  BF16 parameters, another policy, the `vendor-math` feature, other cards and
+  replicas on several hosts have not been measured.
 
 ## What ends a process
 
@@ -427,5 +477,6 @@ lists them.
   gang again under the next epoch and a new file, from its last checkpoint or
   else from the start.
 - A window carries one run of one row at each coordinate.
-- Checkpoints have run on the CPU in F64, on one local filesystem and on
-  meshes of one stage.
+- Checkpoints have run in F64 and F32, on the CPU and with
+  [replicas on a CUDA card and on a HIP card](#replicas-on-other-devices), on
+  one local filesystem and on meshes of one stage.

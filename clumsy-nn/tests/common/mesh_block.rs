@@ -87,17 +87,6 @@ pub fn config<T: Real>() -> AdamWConfig<T> {
     }
 }
 
-/// A store that holds `held` of each whole value in `wholes`, and says so.
-pub fn holder<T: Real>(wholes: &[(&str, Vec<f64>, Held)]) -> Result<VarStore> {
-    let store = VarStore::new();
-    for (name, values, held) in wholes {
-        let values: Vec<T> = part(values, held).into_iter().map(T::of).collect();
-        store.insert_parameter(name, TensorMut::from_slice(&values, &held.dims())?)?;
-        store.declare_held(name, held.clone())?;
-    }
-    Ok(store)
-}
-
 pub const REPLICA: MeshAxis = MeshAxis::Replica;
 pub const SLICE: MeshAxis = MeshAxis::Slice;
 pub const SAMPLES: usize = 6;

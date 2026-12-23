@@ -24,6 +24,17 @@ use futures_util::future::try_join_all;
 mod mesh_block;
 use mesh_block::*;
 
+/// A store that holds `held` of each whole value in `wholes`, and says so.
+fn holder<T: Real>(wholes: &[(&str, Vec<f64>, Held)]) -> Result<VarStore> {
+    let store = VarStore::new();
+    for (name, values, held) in wholes {
+        let values: Vec<T> = part(values, held).into_iter().map(T::of).collect();
+        store.insert_parameter(name, TensorMut::from_slice(&values, &held.dims())?)?;
+        store.declare_held(name, held.clone())?;
+    }
+    Ok(store)
+}
+
 /// What an optimizer wrote of itself into `state`.
 fn record(state: &VarStore) -> BTreeMap<String, Rc<str>> {
     state.metadata().clone()

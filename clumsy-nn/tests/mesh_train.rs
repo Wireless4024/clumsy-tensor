@@ -134,6 +134,9 @@ struct Asked {
     starts: Option<u64>,
     /// Whether the driver is told of other counts of samples than the row was derived for.
     miscounts: bool,
+    /// The device every coordinate of the process holds its values on and computes on, which
+    /// is the CPU unless one is named.
+    device: Option<Device>,
     shows: Shows,
 }
 
@@ -166,8 +169,28 @@ enum Shows {
     ByHand(&'static [Option<[u64; 2]>]),
 }
 
-fn bits(value: &Tensor) -> Result<Vec<u64>> {
-    Ok(read::<f64>(value)?.iter().map(|value| value.to_bits()).collect())
+/// `tensor` on `device`. A tensor that is there already stays the one it is.
+async fn on(tensor: &Tensor, device: &Device) -> Result<Tensor> {
+    match (tensor.device(), device) {
+        (clumsy_tensor::DeviceRef::Cpu, Device::Cpu) => Ok(tensor.clone()),
+        _ => tensor.to_device(device).await,
+    }
+}
+
+/// `values` of dims `dims` as elements of `T` on `device`.
+async fn placed<T: Real>(values: &[f64], dims: &[usize], device: &Device) -> Result<TensorMut> {
+    let values: Vec<T> = values.iter().map(|value| T::of(*value)).collect();
+    TensorMut::from_slice_on(&values, dims, device).await
+}
+
+/// The elements of `value` as `f64`, read from the device that holds it.
+async fn host<T: Real>(value: &Tensor) -> Result<Vec<f64>> {
+    read::<T>(&on(value, &Device::Cpu).await?)
+}
+
+/// The elements of `value`, each as the bits of the `f64` that equals it.
+async fn bits<T: Real>(value: &Tensor) -> Result<Vec<u64>> {
+    Ok(host::<T>(value).await?.iter().map(|value| value.to_bits()).collect())
 }
 
 /// What one coordinate holds of one value: the store and the name of the value, the places in
@@ -195,19 +218,20 @@ fn places(held: &Held) -> Vec<usize> {
 }
 
 /// Every value of both stores of each seat of `trainer`, in the order of the stores.
-fn holds(trainer: &Trainer<'_, f64>) -> Result<Vec<Vec<Value>>> {
-    let seat = |seat: &Seat<f64>| -> Result<Vec<Value>> {
+async fn holds<T: Real>(trainer: &Trainer<'_, T>) -> Result<Vec<Vec<Value>>> {
+    let mut seats = Vec::new();
+    for seat in trainer.seats() {
         let mut values = Vec::new();
         for (store, kept) in [("model", seat.model()), ("state", seat.state())] {
             for info in kept.info() {
-                let bits = bits(&kept.get(&info.name)?)?;
+                let bits = bits::<T>(&kept.get(&info.name)?).await?;
                 let places = info.held.as_ref().map_or_else(|| (0..bits.len()).collect(), places);
                 values.push((store.to_owned(), info.name.to_string(), places, bits));
             }
         }
-        Ok(values)
-    };
-    trainer.seats().iter().map(seat).collect()
+        seats.push(values);
+    }
+    Ok(seats)
 }
 
 /// The hash a checkpoint says of itself, from what the coordinates of replica 0 hold: `parts`
@@ -239,10 +263,12 @@ fn die() -> ! {
     panic!("the member outlived its kill");
 }
 
-/// Train [`block`] in `world` up to `until`, on samples that are a function of their place in
-/// the data, or run the windows of each log of `replay` again, one log after the other.
-async fn train(world: &World, asked: &Asked, until: Position, replay: Vec<Log<f64>>) -> Result<Left> {
+/// Train [`block`] in `world` up to `until` in elements of `T`, on samples that are a function
+/// of their place in the data, or run the windows of each log of `replay` again, one log after
+/// the other.
+async fn train<T: Real>(world: &World, asked: &Asked, until: Position, replay: Vec<Log<T>>) -> Result<Left> {
     let mesh = world.mesh();
+    let device = asked.device.clone().unwrap_or(Device::Cpu);
     let holders = |extent: u32| (0..extent).collect::<Vec<_>>();
     let (replicas, slices) = (mesh.extent(REPLICA), mesh.extent(SLICE));
     // An axis of one holder is left whole.
@@ -252,10 +278,10 @@ async fn train(world: &World, asked: &Asked, until: Position, replay: Vec<Log<f6
     let inner = Arc::new(PieceMap::new(INNER, 1, cut(slices, &[2]), &holders(slices), slices)?);
     // What the driver is told the replicas take, which a program may get wrong.
     let counted = match asked.miscounts {
-        true => Some(labels(mesh, &Arc::new(pieces(&[2, 3])?), &inner, DType::F64)[0].clone()),
+        true => Some(labels(mesh, &Arc::new(pieces(&[2, 3])?), &inner, T::DTYPE)[0].clone()),
         false => None,
     };
-    let labels = labels(mesh, &samples, &inner, DType::F64);
+    let labels = labels(mesh, &samples, &inner, T::DTYPE);
     let counted = counted.unwrap_or_else(|| labels[0].clone());
     let declared = labels.clone().map(|label| Declared { label, tracked: true });
     let plan: Rc<SemanticPlan> = Rc::new(dry_run(mesh, declared, block).await?);
@@ -270,16 +296,14 @@ async fn train(world: &World, asked: &Asked, until: Position, replay: Vec<Log<f6
                 (NAMES[input], wave(DIMS[input], 0.4 + input as f64), held)
             })
             .collect();
-        let model = match asked.undescribed {
-            false => holder::<f64>(&wholes)?,
-            true => {
-                let store = VarStore::new();
-                for (name, values, held) in &wholes {
-                    store.insert_parameter(name, TensorMut::from_slice(&part(values, held), &held.dims())?)?;
-                }
-                store
+        // A store that holds a part of each whole value, and says so unless it is asked not to.
+        let model = VarStore::new();
+        for (name, values, held) in &wholes {
+            model.insert_parameter(name, placed::<T>(&part(values, held), &held.dims(), &device).await?)?;
+            if !asked.undescribed {
+                model.declare_held(name, held.clone())?;
             }
-        };
+        }
         if let Some(odd) = asked.odd {
             let short = clumsy_nn::mesh::held(&labels[2], MeshCoord::new(coord.index(REPLICA), 0, 0))?;
             let (dims, phase) = match odd {
@@ -289,7 +313,7 @@ async fn train(world: &World, asked: &Asked, until: Position, replay: Vec<Log<f6
                 Odd::Short => (short.dims(), 0),
             };
             let values = wave(&dims, 0.2 + f64::from(phase));
-            model.insert_buffer("odd", TensorMut::from_slice(&values, &dims)?)?;
+            model.insert_buffer("odd", placed::<T>(&values, &dims, &device).await?)?;
             if odd == Odd::Short {
                 model.declare_held("odd", short)?;
             }
@@ -301,19 +325,20 @@ async fn train(world: &World, asked: &Asked, until: Position, replay: Vec<Log<f6
         let mut schedules = StepSchedules::default();
         if let Some([start, end]) = asked.rates.filter(|_| odd) {
             schedules.learning_rate = Some(Schedule::Linear {
-                start,
-                end,
+                start: T::of(start),
+                end: T::of(end),
                 start_step: 0,
                 transition_steps: 1,
             });
         }
         let kept = VarStore::new();
-        let state = builder::<f64>(&kept);
-        let mut adam = AdamW::<f64>::new_scheduled(model.parameters(), config(), schedules, state).await?;
+        let state = VarBuilder::from_store(kept.clone(), T::DTYPE, device.clone()).pp("optimizer");
+        let mut adam = AdamW::<T>::new_scheduled(model.parameters(), config(), schedules, state).await?;
         if asked.ahead && odd {
             let nothing = async |parameter: &NamedVar| {
                 let dims: Vec<usize> = parameter.tensor().layout().dims().collect();
-                Ok(Some(tensor::<f64>(&vec![0.; dims.iter().product()], &dims)?))
+                let zeros = tensor::<T>(&vec![0.; dims.iter().product()], &dims)?;
+                Ok(Some(on(&zeros, &device).await?))
             };
             adam.step_with(nothing).await?;
         }
@@ -322,7 +347,7 @@ async fn train(world: &World, asked: &Asked, until: Position, replay: Vec<Log<f6
     }
     // The inputs of the row at a coordinate whose replica takes the samples `taken`. A replica a
     // window runs without takes none, and is fed zeros of the shape it holds.
-    let inputs = |coord: MeshCoord, taken: Range<u64>| -> Result<[Option<Tensor>; 5]> {
+    let inputs = async |coord: MeshCoord, taken: Range<u64>| -> Result<[Option<Tensor>; 5]> {
         let count = samples.held_by(coord.index(REPLICA)).len();
         let mut values = vec![0.; count * WIDTH];
         for (row, index) in taken.enumerate() {
@@ -336,7 +361,7 @@ async fn train(world: &World, asked: &Asked, until: Position, replay: Vec<Log<f6
                 };
             }
         }
-        let mut inputs = vec![Some(tensor::<f64>(&values, &[count, WIDTH])?)];
+        let mut inputs = vec![Some(on(&tensor::<T>(&values, &[count, WIDTH])?, &device).await?)];
         let (_, model) = models.iter().find(|(seated, _)| *seated == coord).unwrap();
         for name in &NAMES[1..] {
             inputs.push(Some(model.get(name)?));
@@ -348,19 +373,25 @@ async fn train(world: &World, asked: &Asked, until: Position, replay: Vec<Log<f6
         let over: u64 = taken.iter().flatten().map(|[from, to]| to - from).sum();
         let hand = async |coord: &MeshCoord| -> Result<Vec<Vec<u64>>> {
             let takes = taken[coord.index(REPLICA) as usize];
-            let fed = inputs(*coord, takes.map_or(0..0, |[from, to]| from..to))?;
-            let run = follow(&plan, *coord, 0, &Device::Cpu, world.exchange(), fed, block).await?;
+            let fed = inputs(*coord, takes.map_or(0..0, |[from, to]| from..to)).await?;
+            let run = follow(&plan, *coord, 0, &device, world.exchange(), fed, block).await?;
             // The loss is half the square of the output, so the seed of its mean is the output
             // over the samples of the window. A replica that takes none sends none.
             let output = run.outputs()[0].clone().expect("every coordinate has its samples");
             let dims: Vec<usize> = output.layout().dims().collect();
-            let mean: Vec<f64> = read::<f64>(&output)?.iter().map(|value| value / over as f64).collect();
-            let seed = takes.map(|_| tensor::<f64>(&mean, &dims)).transpose()?;
+            let mean: Vec<f64> = (host::<T>(&output).await?.iter())
+                .map(|value| value / over as f64)
+                .collect();
+            let seed = match takes {
+                Some(_) => Some(on(&tensor::<T>(&mean, &dims)?, &device).await?),
+                None => None,
+            };
             let back = run.backward([seed]).await?;
-            let back = back[1..]
-                .iter()
-                .map(|cotangent| bits(cotangent.as_ref().expect("a tracked input")));
-            back.collect()
+            let mut shown = Vec::new();
+            for cotangent in &back[1..] {
+                shown.push(bits::<T>(cotangent.as_ref().expect("a tracked input")).await?);
+            }
+            Ok(shown)
         };
         let parameters = try_join_all(coords.iter().map(hand)).await?;
         world.finish().await?;
@@ -389,7 +420,7 @@ async fn train(world: &World, asked: &Asked, until: Position, replay: Vec<Log<f6
             let trainer = Trainer::resume(world, seats, &counted, 0, &lineage).await?;
             // An epoch with a base holds what it restored.
             if lineage.base().is_some() {
-                held.push(holds(&trainer)?);
+                held.push(holds(&trainer).await?);
             }
             trainer
         }
@@ -428,14 +459,14 @@ async fn train(world: &World, asked: &Asked, until: Position, replay: Vec<Log<f6
         }
     }
 
-    let each = async |at: &At<'_, f64>| -> Result<()> {
+    let each = async |at: &At<'_, T>| -> Result<()> {
         let coord = at.coord();
         let (replica, slice, taken) = (coord.index(REPLICA), coord.index(SLICE), at.samples());
         if asked.dies.contains(&(world.epoch(), replica, at.pass())) && slice + 1 == slices {
             die();
         }
-        let fed = inputs(coord, taken.clone())?;
-        let run = follow(&plan, coord, at.pass(), &Device::Cpu, world.exchange(), fed, block).await?;
+        let fed = inputs(coord, taken.clone()).await?;
+        let run = follow(&plan, coord, at.pass(), &device, world.exchange(), fed, block).await?;
         // The loss is half the square of the output, so its cotangent is the output. Every
         // slice of a replica holds the output, and one of them says the loss.
         let output = run.outputs()[0].clone().expect("every coordinate has its samples");
@@ -443,7 +474,7 @@ async fn train(world: &World, asked: &Asked, until: Position, replay: Vec<Log<f6
         // cotangent that comes back.
         let poisoned = taken.clone().any(|index| asked.poison.contains(&index));
         if slice == 0 && !poisoned {
-            let half: f64 = read::<f64>(&output)?.iter().map(|value| value * value / 2.).sum();
+            let half: f64 = (host::<T>(&output).await?.iter()).map(|value| value * value / 2.).sum();
             let lost = asked.lossless == Some(at.pass());
             at.loss(if lost { f64::NAN } else { half }, taken.count() as u64);
         }
@@ -499,7 +530,7 @@ async fn train(world: &World, asked: &Asked, until: Position, replay: Vec<Log<f6
                 if let Some(taken) = taken {
                     let kept = taken.kept.map(String::from).map_err(String::from);
                     saved.push((taken.window, taken.at, kept));
-                    held.push(holds(&trainer)?);
+                    held.push(holds(&trainer).await?);
                 }
             }
         }
@@ -513,11 +544,17 @@ async fn train(world: &World, asked: &Asked, until: Position, replay: Vec<Log<f6
     let mut parameters = Vec::new();
     for ((_, model), seat) in models.iter().zip(trainer.seats()) {
         for name in &NAMES[1..] {
+            // What a process trains stays on the device it was named.
+            let host = matches!(model.get(name)?.device(), clumsy_tensor::DeviceRef::Cpu);
+            anyhow::ensure!(
+                host == matches!(device, Device::Cpu),
+                "{name} is held on another device"
+            );
             let shown = match asked.shows {
                 Shows::Moments => seat.optimizer().moments(name)?.0.clone(),
                 _ => model.get(name)?,
             };
-            parameters.push(bits(&shown)?);
+            parameters.push(bits::<T>(&shown).await?);
         }
     }
     Ok(Left {
@@ -764,6 +801,14 @@ fn a_member_of_a_job_that_trains() {
             let mut rate = || rates.next().unwrap().parse::<f64>().unwrap();
             (gang == bootstrap.gang.gang).then(|| [rate(), rate()])
         });
+        // The device of each gang, in the order of their numbers and with a `+` between two:
+        // the replicas of a job can be of several numerical classes. A member opens its device
+        // before the gang starts.
+        let device = world.setting("devices").map(|devices| {
+            let named = devices.split('+').nth(gang as usize);
+            named.expect("a device for each gang").parse::<Device>()
+        });
+        let device = device.transpose()?;
         // The gang that its launcher started again first comes back counting other samples
         // to the replicas than the run does, as it [spoils](Asked::spoils) a checkpoint: no
         // other strays. What a checkpoint holds cannot differ so, since the gang restores it.
@@ -788,9 +833,18 @@ fn a_member_of_a_job_that_trains() {
             odd,
             starts,
             rates,
+            device,
             ..Default::default()
         };
-        train(&world, &asked, UNTIL, Vec::new()).await
+        // A job can say how many windows it commits and the element type it trains in.
+        let until = world.setting("until").map_or(UNTIL, |version| Position {
+            version: numbers(version)[0],
+            ..UNTIL
+        });
+        match world.setting("element") {
+            Some("f32") => train::<f32>(&world, &asked, until, Vec::new()).await,
+            _ => train::<f64>(&world, &asked, until, Vec::new()).await,
+        }
     };
     match clumsy_runtime::run(member) {
         Ok(left) => say(serde_json::to_string(&left).unwrap()),
@@ -906,9 +960,12 @@ fn job_traced(
     let seen = scratch(&format!("seen-{name}"));
     let mut all = vec![("seen", seen.to_str().unwrap().to_owned())];
     all.extend(settings.iter().cloned());
+    // A member that is named a card opens it before its gang starts, and waits for one that
+    // another job holds.
+    let cards = settings.iter().any(|(name, _)| *name == "devices");
     let job = Job {
         name: "mesh training".into(),
-        rendezvous_deadline: Duration::from_secs(60),
+        rendezvous_deadline: Duration::from_secs(if cards { 300 } else { 60 }),
         pass_deadline,
         settings: Entries::new(all).unwrap(),
         members: vec![Entries::default(); 2].into(),
@@ -1827,6 +1884,229 @@ fn the_gangs_of_a_job_take_the_checkpoint_a_process_alone_takes() {
     // It stands where the checkpoint does, and its next window is the third step.
     let stands: Vec<_> = one.settled.iter().map(|window| (window.1, window.2)).collect();
     assert_eq!(stands, [(Commit, three)]);
+}
+
+/// How far apart two processes hold the values of one kind: how many of their elements
+/// differ, and by at most how much, as the difference over the size of the value it is from
+/// and as the count of representable values of the element type between the two.
+#[cfg(all(feature = "cuda", feature = "hip"))]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct Apart {
+    differ: usize,
+    of: usize,
+    relative: f64,
+    steps: u64,
+}
+
+#[cfg(all(feature = "cuda", feature = "hip"))]
+impl Apart {
+    /// Take in `ours` against `theirs`, which are `f32` if they are `single`.
+    fn take(&mut self, ours: f64, theirs: f64, single: bool) {
+        assert!(ours.is_finite() && theirs.is_finite(), "{ours} against {theirs}");
+        // The bits of a number as an integer that is ordered as the numbers are.
+        let ordered = |value: f64| -> i64 {
+            if single {
+                let bits = (value as f32).to_bits() as i32;
+                i64::from(if bits < 0 { i32::MIN - bits } else { bits })
+            } else {
+                let bits = value.to_bits() as i64;
+                if bits < 0 { i64::MIN - bits } else { bits }
+            }
+        };
+        self.of += 1;
+        // A zero of the other sign is another state to a checkpoint, and no step away.
+        self.differ += usize::from(ours.to_bits() != theirs.to_bits());
+        if theirs != 0. {
+            self.relative = self.relative.max((ours - theirs).abs() / theirs.abs());
+        }
+        self.steps = self.steps.max(ordered(ours).abs_diff(ordered(theirs)));
+    }
+
+    /// Both of two.
+    fn with(self, other: Self) -> Self {
+        Self {
+            differ: self.differ + other.differ,
+            of: self.of + other.of,
+            relative: self.relative.max(other.relative),
+            steps: self.steps.max(other.steps),
+        }
+    }
+}
+
+#[cfg(all(feature = "cuda", feature = "hip"))]
+impl core::fmt::Display for Apart {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        let Self {
+            differ,
+            of,
+            relative,
+            steps,
+        } = self;
+        match differ {
+            0 => write!(f, "the same bits"),
+            _ => write!(
+                f,
+                "{differ} of {of} elements differ, by at most {steps} steps ({relative:.1e} of the value)"
+            ),
+        }
+    }
+}
+
+/// The kinds of value a replica holds that a step changes.
+#[cfg(all(feature = "cuda", feature = "hip"))]
+const KINDS: [&str; 3] = ["parameters", "first moments", "second moments"];
+
+/// How far apart `ours` and `theirs` hold each of the [`KINDS`] at the checkpoint both took
+/// last, as two processes at one slice.
+#[cfg(all(feature = "cuda", feature = "hip"))]
+fn apart(ours: &Left, theirs: &Left, single: bool) -> [Apart; 3] {
+    let mut apart = [Apart::default(); 3];
+    let last = |left: &Left| left.held.last().expect("a checkpoint")[0].clone();
+    for (ours, theirs) in last(ours).iter().zip(&last(theirs)) {
+        assert_eq!(ours.0, theirs.0);
+        assert_eq!(
+            (&ours.1, &ours.2),
+            (&theirs.1, &theirs.2),
+            "the processes hold other values"
+        );
+        let kind = match (&*ours.0, &*ours.1) {
+            ("model", _) => 0,
+            (_, name) if name.contains("first_moment") => 1,
+            (_, name) if name.contains("second_moment") => 2,
+            (_, name) => panic!("{name} is no moment"),
+        };
+        for (ours, theirs) in ours.3.iter().zip(&theirs.3) {
+            apart[kind].take(f64::from_bits(*ours), f64::from_bits(*theirs), single);
+        }
+    }
+    apart
+}
+
+/// Replicas on the CPU, on a CUDA card and on a HIP card train one model as the gangs of one
+/// job, and hold one state bit for bit: every replica takes the same cotangents, since what
+/// the replicas exchange crosses as the bits it is, and the step of the optimizer is one
+/// sequence of rounded operations on every device. So a checkpoint of such a job has its mark.
+///
+/// A job with a card in it is still not the job on the CPU: what a card computes of a window
+/// can differ from the CPU's in its last places, and every replica then steps on that. The run
+/// says how far each job is from the job on the CPU, after a few windows and after many and
+/// in each element type, and holds that to finite values and the same verdicts only.
+#[cfg(all(feature = "cuda", feature = "hip"))]
+#[test]
+#[ignore = "requires a CUDA and a HIP owner and matching images"]
+fn the_replicas_of_a_job_hold_one_state_on_whatever_devices_they_train() {
+    // What the members of a job of three replicas on `devices` were left with, in the order
+    // of their gangs and slots: each takes a checkpoint at the last of its `windows`.
+    let job = |devices: &str, element: &str, windows: u64| -> Vec<Left> {
+        let name = format!("classes-{element}-{windows}-{}", devices.replace('+', "-"));
+        let logs = scratch(&name);
+        let settings = [
+            ("log", logs.to_str().unwrap().to_owned()),
+            ("devices", devices.to_owned()),
+            ("element", element.to_owned()),
+            ("until", windows.to_string()),
+            ("checkpoint", windows.to_string()),
+        ];
+        // The first pass on a card loads its kernels.
+        let (ended, seen) = job_within(&name, &settings, 0, Duration::from_secs(300));
+        assert_eq!(ended, End::Finished, "{devices} in {element}");
+        let members = (0..3).flat_map(|gang| [(gang, 0), (gang, 1)]);
+        members.map(|(gang, slot)| member(&seen, gang, slot)).collect()
+    };
+    let verdicts = |left: &Left| -> Vec<_> { left.settled.iter().map(|window| (window.0, window.1)).collect() };
+    let losses = |left: &Left| -> Vec<_> { left.settled.iter().map(|window| window.3).collect() };
+    // How far apart two jobs hold each of the kinds, over all their members.
+    let between = |ours: &[Left], theirs: &[Left], single: bool| -> [Apart; 3] {
+        let mut all = [Apart::default(); 3];
+        for (ours, theirs) in ours.iter().zip(theirs) {
+            let one = apart(ours, theirs, single);
+            all = core::array::from_fn(|kind| all[kind].with(one[kind]));
+        }
+        all
+    };
+    for (element, windows) in [("f64", 4), ("f64", 64), ("f32", 4), ("f32", 64)] {
+        let single = element == "f32";
+        let alone = job("cpu+cpu+cpu", element, windows);
+        let mut cards = Vec::new();
+        for devices in ["cuda+cuda+cuda", "hip+hip+hip", "cpu+cuda+hip"] {
+            let left = job(devices, element, windows);
+            // Each replica holds what replica 0 holds at its slice, and the checkpoint is marked.
+            let mut own = [Apart::default(); 3];
+            for (at, member) in left.iter().enumerate() {
+                let one = apart(member, &left[at % 2], single);
+                own = core::array::from_fn(|kind| own[kind].with(one[kind]));
+            }
+            assert!(
+                own.iter().all(|apart| apart.differ == 0),
+                "{devices} in {element}: {own:?}"
+            );
+            let kept = &left[0].saved.last().expect("a checkpoint").2;
+            assert!(kept.is_ok(), "{devices} in {element}: {kept:?}");
+            // A replica on a card commits the windows the CPU commits.
+            for (at, member) in left.iter().enumerate() {
+                assert_eq!(verdicts(member), verdicts(&alone[at]), "member {at} on {devices}");
+            }
+
+            // The windows whose loss the job says otherwise than the job on the CPU does.
+            let (ours, theirs) = (losses(&left[0]), losses(&alone[0]));
+            let other: Vec<_> = (ours.iter().zip(&theirs).enumerate())
+                .filter(|(_, (ours, theirs))| ours != theirs)
+                .map(|(window, _)| window)
+                .collect();
+            let loss = match other.first() {
+                Some(first) => format!("another loss in {} windows, from window {first}", other.len()),
+                None => "the same losses".into(),
+            };
+            println!("{element}, {windows} windows, replicas on {devices}, against the job on the CPU: {loss}");
+            for (kind, apart) in KINDS.iter().zip(between(&left, &alone, single)) {
+                println!("  {kind}: {apart}");
+            }
+            cards.push(left);
+        }
+        println!("{element}, {windows} windows, the job on CUDA against the job on HIP:");
+        for (kind, apart) in KINDS.iter().zip(between(&cards[0], &cards[1], single)) {
+            println!("  {kind}: {apart}");
+        }
+    }
+}
+
+/// A gang on a card that is lost is taken back on a checkpoint the replica on the CPU wrote,
+/// and ends holding what the others hold, bit for bit and on its card.
+#[cfg(all(feature = "cuda", feature = "hip"))]
+#[test]
+#[ignore = "requires a CUDA and a HIP owner and matching images"]
+fn a_gang_on_a_card_that_is_lost_is_taken_back_on_a_checkpoint() {
+    // The last member of the gang is killed inside window 1.
+    for (gang, device) in [(1, "cuda"), (2, "hip")] {
+        let logs = scratch(&format!("back-{device}"));
+        let settings = [
+            ("log", logs.to_str().unwrap().to_owned()),
+            ("devices", "cpu+cuda+hip".to_owned()),
+            ("dies", format!("1:{gang}:1")),
+            ("admits", "30000".to_owned()),
+            ("checkpoint", "4".to_owned()),
+        ];
+        let (ended, seen) = job_within(&format!("back-{device}"), &settings, 1, Duration::from_secs(300));
+        assert_eq!(ended, End::Finished, "{device}");
+        // Window 2 is the checkpoint the gang comes back on, and window 3 takes it back.
+        let log = Log::<f64>::read(&log_path(&logs, 1)).unwrap();
+        let steps = vec![(0, Commit), (1, Void), (3, Commit), (4, Commit), (5, Commit)];
+        assert_eq!(came(&log), (steps, vec![(2, true), (6, true)]), "{device}");
+        for slot in 0..2 {
+            let (hub, returned) = (member(&seen, 0, slot), member(&seen, gang, slot));
+            // What it restored, and what it held at the last checkpoint.
+            assert_eq!(
+                returned.held,
+                hub.held[hub.held.len() - returned.held.len()..],
+                "{device} slot {slot}"
+            );
+            assert_eq!(
+                returned.saved,
+                hub.saved[hub.saved.len() - returned.saved.len()..],
+                "{device} slot {slot}"
+            );
+        }
+    }
 }
 
 #[test]
