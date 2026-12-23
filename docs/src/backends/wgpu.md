@@ -124,6 +124,7 @@ The copy and the contiguous operation both need runnable shader records.
 | Explicit index selection | `operation::reduction::extreme_index_on_owner` accepts the same WGPU inputs as `argmin` and `argmax`. Passing `true` selects strict tie and NaN handling regardless of the build default. It never moves the reduction to the CPU. |
 | Convolution | [Ordinary and transposed 1D and 2D](../tensors/convolution.md) on one owner, including groups and strided views. Vulkan SPIR-V supports [eight forward types and first-order floating input and weight gradients](../features/clumsy-tensor.md#convolution-family). |
 | Pooling | Vulkan SPIR-V runs [average and max pooling](../tensors/pooling.md) on strided NCHW views with the same eight forward types as convolution. Both support F32/F64 gradients and JVPs. Max also supports F16 with F32 gradients and BF16 with F32 or BF16 gradients. |
+| Columns and resize | Vulkan SPIR-V runs [fold and unfold](../tensors/image-columns.md) in 1D and 2D and [nearest, bilinear and antialiased bicubic resize](../tensors/resizing.md) on strided views. See [forward types](../features/clumsy-tensor.md#convolution-family). All support F32/F64 gradients and JVPs. U8/U32 bilinear requires Float64. |
 | Scan and triangular solve | F32 `cumsum` and untracked F32 `operation::linalg::solve_lower_unit` pack strided inputs on the device. The [row scan](../features/clumsy-kernels.md#reduction-shader-builds) uses 512 invocations per group without a partition pass. Tracked nonempty scans require the reverse entry for first-order gradients. The unit-lower solve uses 256 invocations and 16 KiB of workgroup storage. Each input and output must fit the [buffer limits](#device-limits). |
 | Tensor softmax | `softmax(axis)` accepts F32, F64 or BF16 with fewer than 2^31 values. Use `-1` for the last axis. Tensor moves the selected axis last, packs rows on the device within the copy limits below and restores axis order. F32 and widened BF16 rows through width 2,048 and F64 rows through 1,024 need 128 invocations per workgroup; wider rows need 1,024. Backward uses stored probabilities. For BF16 it rounds products to the seed dtype before summing in F32. Empty outputs need no softmax launch. Decimal softmax is CPU only. |
 | Tensor cross-entropy | [Class-index loss](../training/normalization-and-loss.md#cross-entropy-from-logits) accepts fewer than 2^31 F32 or F64 logits. Tensor packs the class axis last and validates the labels on-device. Nonempty tracked logits require the matching backward entry. Mean uses checked `index_select` to count supervised rows and divides by that count. |
@@ -190,7 +191,7 @@ values, `max_with_index` and mean cross-entropy. The tests `unary::inventory`,
 compare each generated inventory under `target/kernels/spirv` with the receipt,
 embedded SPIR-V archive and typed cases. They need no adapter. Native
 alternatives, blocked signatures, exclusions and unavailable packets are reported separately.
-The `conv` inventory covers convolution and pooling. Resize and column entries remain pending.
+The `conv` inventory covers all 113 convolution, pooling, resize and column entries.
 Compare public operations and first-order gradients with the CPU on Vulkan:
 
 ```sh
@@ -211,7 +212,8 @@ matrix and the F64 arithmetic in reduction, data, indexing and convolution cases
 float controls. `unary::mixed_precision_affine` and `data::mixed_precision_cast`
 also need independent 16- and 64-bit denormal modes. The RTX 4080 supports
 both tests; the RX 9070 XT on RADV ties these modes. A refusal is not numerical
-coverage. Run `reduce::no_float64`, `indexing::no_float64`, `conv::no_float64` and `wgpu_random_constructors_and_dropout_share_full_width_streams`
+coverage. Run `reduce::no_float64`, `indexing::no_float64`, `conv::no_float64`,
+`conv::spatial_no_float64` and `wgpu_random_constructors_and_dropout_share_full_width_streams`
 separately with `CLUMSY_DEVICE='wgpu(adapter=0,features=none)'` to test refusal.
 
 `pointwise::filtered_binary` instead requires a diagnostic binary bundle with
@@ -266,6 +268,15 @@ averages, replayed maxima and BF16 gradient destinations must be refused.
 clumsy_avg_pool2d_f32              clumsy_max_pool2d_f32
 clumsy_max_pool2d_with_winners_f32 clumsy_max_pool2d_with_winners_bf16
 clumsy_max_pool2d_saved_backward_f32
+```
+
+For `conv::filtered_spatial`, keep `data` and `binary` and use these four
+`conv` entries on an adapter with Float64. Each works without tracking but
+lacks its matching adjoint. Bicubic must refuse even its first axis.
+
+```text
+clumsy_im2col_f32              clumsy_col2im_f64
+clumsy_upsample_nearest2d_f32  clumsy_upsample_bilinear2d_f32
 ```
 
 ## First-order training

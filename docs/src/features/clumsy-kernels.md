@@ -158,6 +158,12 @@ forwards, four with saved winners, ten adjoints and two max tangents. Bind
 the winner slot even for a plain forward. Only the paired max entries write
 it, one byte per output for tracked windows of 2–256 elements.
 
+The remaining 37 entries serve [columns](../tensors/image-columns.md) and
+[resize](../tensors/resizing.md). The 16 im2col and col2im entries cover
+both spatial ranks and are each other's floating adjoints. Nearest and
+bilinear use 14 forward and four backward entries. The three bicubic entries
+run one axis at a time; floating backward reuses them with transposed rows.
+
 | Entry | Stored values and constraints |
 | --- | --- |
 | 1D and 2D convolution, transposed convolution, im2col, col2im, average and max pool, nearest resize | U8, U16, U32, I64, F16, BF16, F32, F64. Use OI weights for convolution and IO for transpose. Fold sums overlapping contributions. |

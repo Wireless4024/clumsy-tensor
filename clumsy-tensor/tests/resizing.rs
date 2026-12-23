@@ -270,7 +270,7 @@ async fn cuda_resizing() -> Result<()> {
 #[clumsy_compute_macros::test]
 #[ignore = "requires rebuilt HIP resize exports"]
 async fn hip_resizing() -> Result<()> {
-    contract(&Device::hip(0)?).await
+    contract(&clumsy_tensor::DeviceSelector::Hip(0).open_with_env_images()?).await
 }
 #[clumsy_compute_macros::test]
 async fn invalid_resizing() -> Result<()> {

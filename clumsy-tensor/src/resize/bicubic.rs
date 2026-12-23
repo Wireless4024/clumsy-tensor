@@ -33,14 +33,13 @@ use std::rc::Rc;
 /// the input device for JVP and graph VJP. Untracked resizes only prepare forward rows.
 /// No encoded input or graph capture; F16/BF16 are not supported.
 pub async fn resize_bicubic2d_aa(source: &Tensor, size: [usize; 2]) -> Result<Tensor> {
-    let attempt = resize_bicubic2d_aa_on_owner(source, size).await;
-    crate::execution::or_last_resort(source, attempt, [source], async |[input]| {
-        resize_bicubic2d_aa_on_owner(&input, size).await
+    crate::execution::on_owner([source], move |[input]: [Tensor; 1]| {
+        resize_bicubic2d_aa_on_owner(input, size)
     })
     .await
 }
 
-async fn resize_bicubic2d_aa_on_owner(source: &Tensor, size: [usize; 2]) -> Result<Tensor> {
+async fn resize_bicubic2d_aa_on_owner(source: Tensor, size: [usize; 2]) -> Result<Tensor> {
     ensure!(source.rank() == 4, "bicubic resize requires rank-four NCHW input");
     let input = [source.layout().dim(2), source.layout().dim(3)];
     let layout = DynLayout::contiguous(&[source.layout().dim(0), source.layout().dim(1), size[0], size[1]])?;
@@ -54,7 +53,7 @@ async fn resize_bicubic2d_aa_on_owner(source: &Tensor, size: [usize; 2]) -> Resu
         transpose: false,
         filters: [None, None],
     }
-    .apply(source)
+    .apply(&source)
     .await
 }
 
@@ -93,17 +92,38 @@ impl Resize {
         );
         let dims = [source.layout().dim(0), source.layout().dim(1), to[0], to[1]];
         let layout = DynLayout::contiguous(&dims)?;
-        let width = match source.dtype() {
-            DType::F32 => 4,
-            DType::F64 => 8,
-            DType::U8 => 1,
-            _ => unreachable!(),
-        };
+        let width = source.dtype().size_in_bytes();
         family::output_bytes(layout.numel(), width)?;
         if from == to {
             return source.copy().await;
         }
         let result = if layout.is_empty() || source.numel() == 0 {
+            #[cfg(feature = "dynamic")]
+            if tracked
+                && source.numel() != 0
+                && let crate::DeviceRef::Dynamic(device) = source.device()
+            {
+                // The transpose of an empty grid still writes a dense zero image.
+                let len = source.numel();
+                macro_rules! offer {
+                    ($ty:ty) => {{
+                        let args = clumsy_kernels::data::arguments::FillArgs::new(core::ptr::null_mut(), len, 0 as $ty);
+                        crate::execution::dynamic::planned_kernel::<$ty, _>(
+                            device,
+                            &crate::data::DATA,
+                            args.kernel(),
+                            args,
+                            &[0],
+                            len,
+                        )?;
+                    }};
+                }
+                match source.dtype() {
+                    DType::F32 => offer!(f32),
+                    DType::F64 => offer!(f64),
+                    _ => unreachable!("tracked floating bicubic resize"),
+                }
+            }
             let device = source.device().to_owned();
             match source.dtype() {
                 DType::F32 => creation::full(0f32, &dims, &device).await?,
@@ -113,12 +133,41 @@ impl Resize {
             }
         } else {
             let axes = if self.transpose { [2, 3] } else { [3, 2] };
-            let mut intermediate = [dims[0], dims[1], from[0], from[1]];
+            let mut previous = source.layout().clone();
+            #[cfg(feature = "dynamic")]
+            let mut origin = source.start_offset() * width;
             // The separable intermediate can exceed both endpoint sizes. Check
             // every allocation's arithmetic before constructing filter tables.
             for axis in axes {
-                intermediate[axis] = to[axis - 2];
-                family::output_bytes(DynLayout::contiguous(&intermediate)?.numel(), width)?;
+                if from[axis - 2] == to[axis - 2] {
+                    continue;
+                }
+                let next = axis_layout(&previous, axis, to[axis - 2])?;
+                family::output_bytes(next.numel(), width)?;
+                #[cfg(feature = "dynamic")]
+                if let crate::DeviceRef::Dynamic(device) = source.device() {
+                    // The sparse indices in storage, unlike dimensions in the
+                    // packet, aren't checked by the shader argument decoder.
+                    if previous.dim(axis) > u32::MAX as usize {
+                        return Err(crate::execution::dynamic::unsupported(device, "bicubic source axis"));
+                    }
+                    macro_rules! offer {
+                        ($ty:ty) => {{
+                            offer_axis::<$ty>(device, &previous, &next, axis, origin)?;
+                            if tracked {
+                                offer_axis::<$ty>(device, &next, &previous, axis, 0)?;
+                            }
+                        }};
+                    }
+                    match source.dtype() {
+                        DType::F32 => offer!(f32),
+                        DType::F64 => offer!(f64),
+                        DType::U8 => offer!(u8),
+                        _ => unreachable!(),
+                    }
+                    origin = 0;
+                }
+                previous = next;
             }
             let mut forward_only = [None, None];
             for axis in axes {
@@ -148,7 +197,7 @@ impl Resize {
                     .map(|pair| &pair[usize::from(self.transpose)])
                     .or(forward_only[i].as_ref());
                 if let Some(rows) = rows {
-                    result = rows.apply(&result, axis, to[i])?;
+                    result = rows.apply(&result, axis, to[i]).await?;
                 }
             }
             result
@@ -242,20 +291,68 @@ impl Rows {
         ])
     }
 
-    fn apply(&self, source: &Tensor, axis: usize, output: usize) -> Result<Tensor> {
-        let mut dims: [usize; 4] = core::array::from_fn(|i| source.layout().dim(i));
-        dims[axis] = output;
-        let layout = DynLayout::contiguous(&dims)?;
+    async fn apply(&self, source: &Tensor, axis: usize, output: usize) -> Result<Tensor> {
+        let layout = axis_layout(source.layout(), axis, output)?;
         match (source.dtype(), self.coefficients.dtype()) {
-            (DType::F32, DType::F32) => launch::<f32>(source, self, layout, axis),
-            (DType::F64, DType::F64) => launch::<f64>(source, self, layout, axis),
-            (DType::U8, DType::I16) => launch::<u8>(source, self, layout, axis),
+            (DType::F32, DType::F32) => launch::<f32>(source, self, layout, axis).await,
+            (DType::F64, DType::F64) => launch::<f64>(source, self, layout, axis).await,
+            (DType::U8, DType::I16) => launch::<u8>(source, self, layout, axis).await,
             _ => anyhow::bail!("bicubic coefficient type mismatch"),
         }
     }
 }
 
-fn launch<T: TensorElement + BicubicValue>(
+fn axis_layout(source: &DynLayout, axis: usize, output: usize) -> Result<DynLayout> {
+    let mut dims: [usize; 4] = core::array::from_fn(|i| source.dim(i));
+    dims[axis] = output;
+    Ok(DynLayout::contiguous(&dims)?)
+}
+
+fn axis_args<T: BicubicValue>(
+    source: &DynLayout,
+    layout: &DynLayout,
+    axis: usize,
+    precision: u32,
+    [input, output, offsets, indices, coefficients]: [usize; 5],
+) -> BicubicArgs<T, T::Coefficient> {
+    BicubicArgs {
+        source: Global::new(input as *const T),
+        output: Global::new_mut(output as *mut T),
+        offsets: Global::new(offsets as *const u64),
+        indices: Global::new(indices as *const u64),
+        coefficients: Global::new(coefficients as *const T::Coefficient),
+        len: layout.numel() as u64,
+        dims: core::array::from_fn(|i| layout.dim(i) as u64),
+        source_strides: core::array::from_fn(|i| source.stride(i) as u64),
+        axis: axis as u32,
+        precision,
+    }
+}
+
+#[cfg(feature = "dynamic")]
+fn offer_axis<T: TensorElement + BicubicValue>(
+    device: &crate::DynamicDevice,
+    source: &DynLayout,
+    layout: &DynLayout,
+    axis: usize,
+    origin: usize,
+) -> Result<()>
+where
+    BicubicArgs<T, T::Coefficient>: clumsy_compute::Entry + clumsy_compute::shader_arg::ShaderArg,
+{
+    // Check the entry and the destination before allocating tables. Submission
+    // binds the actual packed row views and the plan's checked U8 precision.
+    crate::execution::dynamic::planned_kernel::<T, _>(
+        device,
+        &clumsy_kernels::CONV,
+        <BicubicArgs<T, T::Coefficient> as clumsy_compute::Entry>::KERNEL,
+        axis_args::<T>(source, layout, axis, 0, [origin, 0, 0, 0, 0]),
+        &[0, 4, 1, 2, 3],
+        layout.numel(),
+    )
+}
+
+async fn launch<T: TensorElement + BicubicValue>(
     source: &Tensor,
     rows: &Rows,
     layout: DynLayout,
@@ -263,25 +360,46 @@ fn launch<T: TensorElement + BicubicValue>(
 ) -> Result<Tensor>
 where
     BicubicArgs<T, T::Coefficient>: clumsy_compute::Entry,
+    T::Coefficient: TensorElement,
 {
-    let allocation = crate::execution::conv::launch(
-        &[source, &rows.offsets, &rows.indices, &rows.coefficients],
-        family::output_bytes(layout.numel(), size_of::<T>())?,
-        <BicubicArgs<T, T::Coefficient> as clumsy_compute::Entry>::KERNEL,
-        "bicubic axis",
-        |p, out| BicubicArgs {
-            source: Global::new(p[0] as *const T),
-            output: Global::new_mut(out as *mut T),
-            offsets: Global::new(p[1] as *const u64),
-            indices: Global::new(p[2] as *const u64),
-            coefficients: Global::new(p[3] as *const T::Coefficient),
-            len: layout.numel() as u64,
-            dims: core::array::from_fn(|i| layout.dim(i) as u64),
-            source_strides: core::array::from_fn(|i| source.layout().stride(i) as u64),
-            axis: axis as u32,
-            precision: rows.precision,
-        },
-    )?;
+    let inputs = &[source, &rows.offsets, &rows.indices, &rows.coefficients];
+    let entry = <BicubicArgs<T, T::Coefficient> as clumsy_compute::Entry>::KERNEL;
+    let bind = |addresses| axis_args::<T>(source.layout(), &layout, axis, rows.precision, addresses);
+    let allocation = match source.device() {
+        #[cfg(feature = "dynamic")]
+        crate::DeviceRef::Dynamic(device) => {
+            // SAFETY: all sparse rows are initialized, read-only inputs from
+            // this axis plan. Each lane writes its own fresh output element.
+            let ([output], _) = unsafe {
+                family::launch_dynamic(
+                    family::Family::Conv,
+                    device,
+                    inputs,
+                    [(T::DTYPE, &layout)],
+                    (T::DTYPE, &[]),
+                    |i, o, _| {
+                        let args = bind([
+                            i[0].dense::<T>()? as usize,
+                            o[0].dense::<T>()? as usize,
+                            i[1].dense::<u64>()? as usize,
+                            i[2].dense::<u64>()? as usize,
+                            i[3].dense::<T::Coefficient>()? as usize,
+                        ]);
+                        Ok(clumsy_compute::Passes::new((entry, args), None))
+                    },
+                )
+                .await?
+            };
+            output
+        }
+        _ => crate::execution::conv::launch(
+            inputs,
+            family::output_bytes(layout.numel(), size_of::<T>())?,
+            entry,
+            "bicubic axis",
+            |p, out| bind([p[0], out, p[1], p[2], p[3]]),
+        )?,
+    };
     // SAFETY: the checked plan has in-bounds sparse rows and bounded integer
     // accumulation. The shared kernel writes every output exactly once into
     // this fresh allocation, inline on CPU or ordered on the source stream.

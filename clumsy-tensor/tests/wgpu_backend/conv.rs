@@ -24,6 +24,8 @@ use clumsy_tensor::{
     ConvTranspose1dConfig,
     ConvTranspose2dConfig,
     GradStore,
+    Patch1dConfig,
+    Patch2dConfig,
     Pool2dConfig,
     autograd::{
         ConstantOutputs,
@@ -35,7 +37,14 @@ use clumsy_tensor::{
         conv_transpose2d,
         conv1d,
         conv2d,
+        fold1d,
+        fold2d,
         max_pool2d,
+        resize_bicubic2d_aa,
+        unfold1d,
+        unfold2d,
+        upsample_bilinear2d,
+        upsample_nearest2d,
     },
 };
 use coverage::{
@@ -85,9 +94,9 @@ fn cases() -> Cases {
             routes.insert(<ConvTranspose2dArgs<$T> as Entry>::KERNEL.name(), "conv_transpose2d");
             routes.insert(<Pool2dArgs<$T> as Entry<Average>>::KERNEL.name(), "avg_pool2d");
             routes.insert(<Pool2dArgs<$T> as Entry<Maximum>>::KERNEL.name(), "max_pool2d");
-            routes.insert(<ColumnsArgs<$T> as Entry<Unfold>>::KERNEL.name(), COLUMNS);
-            routes.insert(<ColumnsArgs<$T> as Entry<Fold>>::KERNEL.name(), COLUMNS);
-            routes.insert(<Resize2dArgs<$T> as Entry<Nearest>>::KERNEL.name(), RESIZE);
+            routes.insert(<ColumnsArgs<$T> as Entry<Unfold>>::KERNEL.name(), "unfold1d/2d and floating fold VJP");
+            routes.insert(<ColumnsArgs<$T> as Entry<Fold>>::KERNEL.name(), "fold1d/2d and floating unfold VJP");
+            routes.insert(<Resize2dArgs<$T> as Entry<Nearest>>::KERNEL.name(), "upsample_nearest2d");
         )+};
     }
     macro_rules! adjoints {
@@ -96,8 +105,6 @@ fn cases() -> Cases {
             routes.insert(<$A as Entry<Weight>>::KERNEL.name(), "convolution weight VJP");
         )+};
     }
-    const COLUMNS: &str = "pending: column transforms";
-    const RESIZE: &str = "pending: resize";
     forward!(f32, f64, F16, BF16, u8, u16, u32, i64);
     adjoints!(
         ConvBackwardArgs<f32>, ConvBackwardArgs<f64>, ConvBackwardArgs<F16, f32, f32>,
@@ -112,10 +119,12 @@ fn cases() -> Cases {
     entries!("max_pool2d replay VJP", Maximum; PoolBackwardArgs<f32>, PoolBackwardArgs<f64>, PoolBackwardArgs<BF16>,
         PoolBackwardArgs<f32, F16>, PoolBackwardArgs<f32, BF16>);
     entries!("max_pool2d saved VJP", Maximum; PoolBackwardArgs<f32, u8>, PoolBackwardArgs<f64, u8>, PoolBackwardArgs<BF16, u8>);
-    entries!(RESIZE, Bilinear; Resize2dArgs<f32>, Resize2dArgs<f64>, Resize2dArgs<F16>, Resize2dArgs<BF16>,
-        Resize2dArgs<u8>, Resize2dArgs<u32>, ResizeBackwardArgs<f32>, ResizeBackwardArgs<f64>);
-    entries!(RESIZE, Nearest; ResizeBackwardArgs<f32>, ResizeBackwardArgs<f64>);
-    entries!(RESIZE, (); BicubicArgs<f32, f32>, BicubicArgs<f64, f64>, BicubicArgs<u8, i16>);
+    entries!("upsample_bilinear2d", Bilinear; Resize2dArgs<f32>, Resize2dArgs<f64>, Resize2dArgs<F16>,
+        Resize2dArgs<BF16>, Resize2dArgs<u8>, Resize2dArgs<u32>);
+    entries!("upsample_bilinear2d VJP", Bilinear; ResizeBackwardArgs<f32>, ResizeBackwardArgs<f64>);
+    entries!("upsample_nearest2d VJP", Nearest; ResizeBackwardArgs<f32>, ResizeBackwardArgs<f64>);
+    entries!("resize_bicubic2d_aa and transpose", (); BicubicArgs<f32, f32>, BicubicArgs<f64, f64>);
+    entries!("resize_bicubic2d_aa fixed-point", (); BicubicArgs<u8, i16>);
     cases
 }
 
@@ -342,7 +351,7 @@ async fn filtered_backward() -> Result<()> {
 
 async fn check_pool(
     owner: &Device,
-    [cpu, gpu]: &[Tensor; 2],
+    inputs: &[Tensor; 2],
     config: Pool2dConfig,
     maximum: bool,
     gradient: Option<DType>,
@@ -354,16 +363,13 @@ async fn check_pool(
             avg_pool2d(x, config).await
         }
     };
-    let Some(dtype) = gradient else {
-        return exact(&apply(cpu).await?, &apply(gpu).await?, owner).await;
-    };
     let check = async |expected: &Tensor, actual: &Tensor, adjoint: bool| -> Result<()> {
         if maximum {
             return exact(expected, actual, owner).await;
         }
         // Division need not round identically on Vulkan. Use the spatial
         // JVP bound for F64 and the WGPU gradient bound for F32 overlaps.
-        if dtype == DType::F64 {
+        if expected.dtype() == DType::F64 {
             assert!(actual.device().same_device(&owner.as_ref()));
             assert_eq!(actual.shape(), expected.shape());
             let actual = actual.detach().to_device(&Device::Cpu).await?;
@@ -376,6 +382,19 @@ async fn check_pool(
         } else {
             exact(expected, actual, owner).await
         }
+    };
+    check_spatial(owner, inputs, gradient, apply, check).await
+}
+
+async fn check_spatial(
+    owner: &Device,
+    [cpu, gpu]: &[Tensor; 2],
+    gradient: Option<DType>,
+    apply: impl AsyncFn(&Tensor) -> Result<Tensor>,
+    check: impl AsyncFn(&Tensor, &Tensor, bool) -> Result<()>,
+) -> Result<()> {
+    let Some(dtype) = gradient else {
+        return exact(&apply(cpu).await?, &apply(gpu).await?, owner).await;
     };
     let (x, gpu_x) = (cpu.with_grad_dtype(dtype)?, gpu.with_grad_dtype(dtype)?);
     let (y, gpu_y) = (apply(&x).await?, apply(&gpu_x).await?);
@@ -491,6 +510,183 @@ async fn filtered_pooling() -> Result<()> {
             max_pool2d(&b.with_grad_dtype(DType::BF16)?, c).await,
             "clumsy_max_pool2d_saved_backward_bf16",
         ),
+    ] {
+        let err = result.unwrap_err();
+        assert_eq!(
+            err.downcast_ref::<UnsupportedOperation>().map(|e| e.operation),
+            Some(name),
+            "{err:#}"
+        );
+    }
+    Ok(())
+}
+
+async fn check_map(
+    owner: &Device,
+    inputs: &[Tensor; 2],
+    interpolate: bool,
+    apply: impl AsyncFn(&Tensor) -> Result<Tensor>,
+) -> Result<()> {
+    let dtype = inputs[0].dtype();
+    let gradient = matches!(dtype, DType::F32 | DType::F64).then_some(dtype);
+    let check = async |expected: &Tensor, actual: &Tensor, _: bool| -> Result<()> {
+        if !interpolate {
+            return exact(expected, actual, owner).await;
+        }
+        // Use the bilinear fixture and F64 spatial JVP bounds for both
+        // interpolators. Integer and narrow forwards above are bit-exact.
+        assert!(actual.device().same_device(&owner.as_ref()));
+        assert_eq!(actual.shape(), expected.shape());
+        assert_eq!(actual.dtype(), dtype);
+        let tolerance = if dtype == DType::F64 { 3e-11 } else { 3e-6 };
+        let actual = actual
+            .detach()
+            .to_device(&Device::Cpu)
+            .await?
+            .to_dtype(DType::F64)
+            .await?;
+        let expected = expected.detach().to_dtype(DType::F64).await?;
+        for (&a, &b) in actual.as_slice::<f64>()?.iter().zip(expected.as_slice::<f64>()?.iter()) {
+            assert!((a - b).abs() <= tolerance * b.abs().max(1.), "{a} vs CPU {b}");
+        }
+        Ok(())
+    };
+    check_spatial(owner, inputs, gradient, apply, check).await
+}
+
+#[clumsy_compute_macros::test]
+#[ignore = "requires Vulkan SPIR-V and Float64"]
+async fn columns() -> Result<()> {
+    let owner = vulkan(&["conv", "data", "binary"])?;
+    let line = Patch1dConfig {
+        padding: [2, 1],
+        dilation: 2,
+        ..Patch1dConfig::new(3)
+    };
+    let patch = Patch2dConfig {
+        kernel: [2, 3],
+        stride: [2, 1],
+        dilation: [1, 2],
+        padding: [[1, 0], [2, 1]],
+    };
+    for dtype in cases().values {
+        let x = operand(&owner, dtype, &[2, 3, 11], 2).await?;
+        check_map(&owner, &x, false, async |x| unfold1d(x, line).await).await?;
+        let cols = operand(&owner, dtype, &[2, 9, 10], 3).await?;
+        check_map(&owner, &cols, false, async |x| fold1d(x, 11, line).await).await?;
+        let x = operand(&owner, dtype, &[1, 3, 5, 9], 2).await?;
+        check_map(&owner, &x, false, async |x| unfold2d(x, patch).await).await?;
+        let cols = operand(&owner, dtype, &[1, 18, 24], 3).await?;
+        check_map(&owner, &cols, false, async |x| fold2d(x, [5, 9], patch).await).await?;
+    }
+    Ok(())
+}
+
+#[clumsy_compute_macros::test]
+#[ignore = "requires Vulkan SPIR-V and Float64"]
+async fn resize() -> Result<()> {
+    let owner = vulkan(&["conv", "data", "binary"])?;
+    for dtype in cases().values {
+        let x = operand(&owner, dtype, &[2, 3, 5, 7], 2).await?;
+        check_map(&owner, &x, false, async |x| upsample_nearest2d(x, [7, 4]).await).await?;
+        if !matches!(dtype, DType::I64 | DType::U16) {
+            for align in [false, true] {
+                check_map(&owner, &x, true, async |x| upsample_bilinear2d(x, [3, 9], align).await).await?;
+            }
+        }
+        if matches!(dtype, DType::F32 | DType::F64 | DType::U8) {
+            check_map(&owner, &x, true, async |x| resize_bicubic2d_aa(x, [8, 3]).await).await?;
+        }
+    }
+    Ok(())
+}
+
+#[clumsy_compute_macros::test]
+#[ignore = "requires Vulkan SPIR-V"]
+async fn spatial_boundaries() -> Result<()> {
+    let owner = vulkan(&["conv", "data", "binary"])?;
+    let x = operand(&owner, DType::F32, &[1, 1, 2, 2], 2).await?;
+    check_map(&owner, &x, false, async |x| {
+        unfold2d(x, Patch2dConfig::new([3, 3])).await
+    })
+    .await?;
+    check_map(&owner, &x, false, async |x| upsample_nearest2d(x, [0, 3]).await).await?;
+    check_map(&owner, &x, false, async |x| upsample_bilinear2d(x, [0, 3], true).await).await?;
+    check_map(&owner, &x, false, async |x| resize_bicubic2d_aa(x, [0, 3]).await).await?;
+    check_map(&owner, &x, true, async |x| resize_bicubic2d_aa(x, [5, 5]).await).await?;
+    let max = u32::MAX as usize;
+    let wide = x[1].view(DynLayout::strided(&[1, 1, 1, max], &[0; 4])?, 0)?;
+    let oversized = Patch1dConfig {
+        kernel: 2,
+        stride: max,
+        dilation: 2,
+        padding: [max, 1],
+    };
+    for result in [
+        upsample_nearest2d(&wide, [1, 3]).await,
+        unfold1d(&x[1].view(DynLayout::contiguous(&[1, 1, 4])?, 0)?, oversized).await,
+        fold1d(&x[1].view(DynLayout::contiguous(&[1, 2, 2])?, 0)?, 4, oversized).await,
+    ] {
+        let err = result.unwrap_err();
+        assert!(err.is::<UnsupportedOperation>(), "{err:#}");
+    }
+    let half = operand(&owner, DType::F16, &[1, 1, 2, 2], 2).await?[1].with_grad()?;
+    assert!(unfold2d(&half, Patch2dConfig::new([1, 2])).await.is_err());
+    assert!(upsample_nearest2d(&half, [2, 3]).await.is_err());
+    assert!(upsample_bilinear2d(&half, [2, 3], true).await.is_err());
+    assert!(resize_bicubic2d_aa(&half.detach(), [2, 3]).await.is_err());
+    Ok(())
+}
+
+#[clumsy_compute_macros::test]
+#[ignore = "requires Vulkan SPIR-V with features=none"]
+async fn spatial_no_float64() -> Result<()> {
+    let owner = vulkan(&["conv"])?;
+    let x = Tensor::from_slice_on(&[1f64, 2.], &[1, 1, 1, 2], &owner).await?;
+    let patch = Patch2dConfig::new([1, 2]);
+    // Exact copies don't need Float64 arithmetic, but their adjoints do.
+    let cols = unfold2d(&x, patch).await?;
+    upsample_nearest2d(&x, [1, 3]).await?;
+    let u = Tensor::from_slice_on(&[1u8, 2], &[1, 1, 1, 2], &owner).await?;
+    for result in [
+        unfold2d(&x.with_grad()?, patch).await,
+        fold2d(&cols, [1, 2], patch).await,
+        upsample_nearest2d(&x.with_grad()?, [1, 3]).await,
+        upsample_bilinear2d(&x, [1, 3], false).await,
+        upsample_bilinear2d(&u, [1, 3], false).await,
+        resize_bicubic2d_aa(&x, [1, 3]).await,
+    ] {
+        let err = result.unwrap_err();
+        assert!(err.is::<UnsupportedOperation>(), "{err:#}");
+    }
+    Ok(())
+}
+
+#[clumsy_compute_macros::test]
+#[ignore = "requires the filtered spatial bundle documented in backends/wgpu"]
+async fn filtered_spatial() -> Result<()> {
+    let owner = vulkan(&["conv"])?;
+    let x = Tensor::from_slice_on(&[1f32, 2.], &[1, 1, 1, 2], &owner)
+        .await?
+        .with_grad()?;
+    let cols = Tensor::from_slice_on(&[1f64, 2.], &[1, 2, 1], &owner)
+        .await?
+        .with_grad()?;
+    let patch = Patch2dConfig::new([1, 2]);
+    clumsy_tensor::no_grad(unfold2d(&x, patch)).await?;
+    clumsy_tensor::no_grad(fold2d(&cols, [1, 2], patch)).await?;
+    clumsy_tensor::no_grad(upsample_nearest2d(&x, [1, 3])).await?;
+    clumsy_tensor::no_grad(upsample_bilinear2d(&x, [1, 3], false)).await?;
+    for (result, name) in [
+        (unfold2d(&x, patch).await, "clumsy_col2im_f32"),
+        (unfold2d(&x, Patch2dConfig::new([2, 2])).await, "clumsy_col2im_f32"),
+        (fold2d(&cols, [1, 2], patch).await, "clumsy_im2col_f64"),
+        (upsample_nearest2d(&x, [1, 3]).await, "clumsy_nearest2d_backward_f32"),
+        (
+            upsample_bilinear2d(&x, [0, 3], true).await,
+            "clumsy_bilinear2d_backward_f32",
+        ),
+        (resize_bicubic2d_aa(&x, [1, 3]).await, "clumsy_resize_bicubic_axis_f32"),
     ] {
         let err = result.unwrap_err();
         assert_eq!(

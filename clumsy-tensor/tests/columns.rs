@@ -262,7 +262,7 @@ async fn cuda_columns() -> Result<()> {
 #[clumsy_compute_macros::test]
 #[ignore = "requires rebuilt HIP column entries"]
 async fn hip_columns() -> Result<()> {
-    let d = Device::hip(0)?;
+    let d = clumsy_tensor::DeviceSelector::Hip(0).open_with_env_images()?;
     contract(&d).await?;
     arithmetic(&d).await
 }
