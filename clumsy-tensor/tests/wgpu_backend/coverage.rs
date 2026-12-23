@@ -2,13 +2,13 @@
 use super::*;
 use std::collections::BTreeMap;
 
-pub(super) type Routes = BTreeMap<&'static str, &'static str>;
+pub(super) type Routes<K = &'static str> = BTreeMap<K, &'static str>;
 
-pub(super) fn verify(
+pub(super) fn verify<K: Ord + std::borrow::Borrow<str> + std::fmt::Debug>(
     module: &clumsy_kernels::Module,
-    mut routes: Routes,
+    mut routes: Routes<K>,
     unavailable: &[&str],
-    excluded: Routes,
+    mut excluded: Routes<K>,
 ) -> Result<()> {
     use serde_json::Value;
     use sha2::{
@@ -41,7 +41,7 @@ pub(super) fn verify(
     let published = receipt["entries"].as_array().unwrap();
     let mut totals = BTreeMap::new();
     let mut missing = Vec::new();
-    let mut exclusions = BTreeMap::new();
+    let exclusions = excluded.len();
     let mut compiled = Vec::new();
     for entry in generated {
         let name = entry["entry"].as_str().unwrap();
@@ -53,7 +53,7 @@ pub(super) fn verify(
         if entry["status"] == "excluded" {
             let reason = entry["reason"].as_str().unwrap();
             assert_eq!(entry["exclusion"], reason, "{entry}");
-            assert!(exclusions.insert(name, reason).is_none(), "duplicate exclusion: {name}");
+            assert_eq!(excluded.remove(name), Some(reason), "unexpected exclusion: {name}");
             continue;
         }
         assert_eq!(entry["status"], "compiled", "failed or unexpected status: {entry}");
@@ -65,7 +65,7 @@ pub(super) fn verify(
     }
     assert!(routes.is_empty(), "missing generated entries: {routes:?}");
     assert_eq!(missing, unavailable, "{family}: unavailable packets");
-    assert_eq!(exclusions, excluded, "{family}: excluded entries");
+    assert!(excluded.is_empty(), "missing exclusions: {excluded:?}");
     assert_eq!(compiled.len(), published.len());
     assert_eq!(published.len(), shaders.entries.len());
     for ((source, row), embedded) in compiled.iter().zip(published).zip(shaders.entries) {
@@ -93,9 +93,8 @@ pub(super) fn verify(
         }
     }
     eprintln!(
-        "{family} spirv_sha256={sha} compiled={} unavailable={missing:?} excluded={} {totals:?}",
-        compiled.len(),
-        exclusions.len()
+        "{family} spirv_sha256={sha} compiled={} unavailable={missing:?} excluded={exclusions} {totals:?}",
+        compiled.len()
     );
     Ok(())
 }

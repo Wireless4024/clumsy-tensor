@@ -555,7 +555,7 @@ For residual fitting, `optim::newton_cg::least_squares_loss` computes
 | dense BF16 `matmul` with bias | BF16 | Yes | Yes | Yes | No |
 | `operation::linalg::scaled_mm` | F32, F16 or BF16 activations on scaled FP8 weights | Yes | Yes | Yes | No |
 | `matmul` with an encoded right operand | F32, F16 or BF16 activations | Yes | Yes | Yes | GGML, scaled or block-scaled FP8 decoded to F32, BF16 or F16 |
-| `operation::linalg::solve_lower_unit` | F32 | Yes | Yes | Yes | F32 forward only; 256 invocations and 16 KiB per workgroup |
+| `operation::linalg::solve_lower_unit` | F32 | Yes | Yes | Yes | F32 forward and first-order gradients; 256 invocations and 16 KiB per workgroup |
 
 `x.matmul(&weight, Some(&bias))` takes a dense `[N]` bias. For the dense
 BF16 path the epilogue adds bias before output conversion. Otherwise the
@@ -591,11 +591,13 @@ apply to the dense product after decoding.
 | `cublaslt` | `matmul` on F32 and F64, the narrow `operation::linalg::gemm` modes, dense BF16 `matmul` with a packed bias, scaled FP8 | Clumsy's own kernels, also for a layout the library cannot express |
 | `hipblaslt` | The same without the bias epilogue | The same |
 
-On CPU, CUDA and HIP, `operation::linalg::solve_lower_unit` has first-order F32 gradients for both inputs. Its adjoint
+On CPU, CUDA, HIP and Vulkan SPIR-V, `operation::linalg::solve_lower_unit` has first-order F32 gradients for both inputs. Its adjoint
 reuses the unit-lower solve after reversing the row order. The reverse indices
 are generated locally with a checked integer extent, so these four internal
 selections omit device-to-host bounds readbacks. Input packing, the solve
 recurrence and the zero gradient for diagonal/upper matrix entries are preserved.
+On Vulkan, tracking either input needs I64 index selection. Only a matrix gradient
+also needs an F32 matrix product, negation and U8 mask selection.
 
 ### Spectral
 
@@ -607,9 +609,10 @@ recurrence and the zero gradient for diagonal/upper matrix entries are preserved
 | `spectral::magnitude`, `spectral::power` | F32 | |
 | `spectral::hann_window` | F32 | Length up to 1024 |
 
-CPU, CUDA and HIP. WGPU refuses the transforms and has no last resort for
-them. Forward only: there is no gradient, no inverse transform and no complex
-element type.
+CPU, CUDA, HIP and Vulkan SPIR-V. On Vulkan, [RFFT and STFT](../tensors/spectral.md)
+need 128 invocations and 16 KiB per workgroup. Magnitude and power need shader
+Float64 with its float controls. Forward only: there is no gradient, inverse
+transform or complex element type.
 
 ### Random numbers
 

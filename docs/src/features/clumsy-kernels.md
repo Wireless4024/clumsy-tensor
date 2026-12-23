@@ -238,7 +238,7 @@ Bind every packet view, even an unused input such as the weights in QK.
 | `nn` | Attention backward finalization: optionally scale each physical K or V gradient and round to BF16 before summing groups of 1–127 query heads. | 32 |
 | `nn` | TurboQuant query and output transforms: row-major F32 rotation, strided BF16 queries to F32, or F32 values through the transpose to BF16. | 64 |
 | `nn` | Rotary on the first 64 of 256 channels: BF16 forward, F32 backward with saved BF16 factors. | 64 |
-| `nn` | Strided complex F32 magnitude or power. Requires Float64 and its float controls. | 64 |
+| `nn` | Strided complex F32 [magnitude or power](../tensors/spectral.md), forward only. Requires Float64 and its float controls. | 64 |
 | `transformer` | Four-tap causal delta convolution: token-major BF16 input and output, F32 weights and separate BF16 history buffers in channel-major order. Bind the past buffer even when `has_past` is zero. | 128 |
 | `transformer` | Delta SiLU and QKV split: packed BF16 rows, three distinct BF16 outputs, Q/K group width and repetition count, SiLU evaluator. | 128 |
 | `transformer` | Delta gates: token-major BF16 projections, per-head F32 bias and signed rate, sigmoid evaluator and separate F32 decay and BF16 update outputs. | 128 |
@@ -275,7 +275,7 @@ strides count decoded elements, not compressed bytes.
 | MMA three-stage: Compact (64×64), Wide and Deep (64×128), Large (128×128) | TF32 and BF16 with F32 accumulation; F16, E4M3FN and E5M2 with F32 or F16 accumulation. | 128 |
 | MMA Wide single-stage (64×128) | BF16 or F16 with F32 accumulation. | 128 |
 | Split-K: partials, then reduction | Aligned row-major F32. Full 64×128 tiles, 1–32 equal partitions of whole K16 panels. Make all partial planes visible before the second dispatch. | 256; 64 |
-| Unit-lower solve | Dense F32, implicit diagonal. Reserve 16 KiB per workgroup. Shader admission counts one group per eight RHS columns per batch through 256 rows, then one invocation per column per batch. | 256 |
+| Unit-lower solve | Dense F32, implicit diagonal. Reserve 16 KiB per workgroup. Shader admission counts one group per eight RHS columns per batch through 256 rows, then one invocation per column per batch. [Tensor's adjoint](clumsy-tensor.md#matmul-routes) reuses this entry. | 256 |
 
 The MMA entries use software matrix arithmetic, not a hardware matrix
 instruction. Supply one nonempty, dense product with 16-byte-aligned inputs,
@@ -329,7 +329,7 @@ decoding a shader packet does not replace the host algorithm's validation.
 | Shared FMA matrix product | F32; matrix edges, K tails and declared external batch metadata | 256 |
 | Wide-stride ALU matrix products | BF16/F32 BT, F16/F32, F16/F16 BT, and E4M3FN/E5M2 with F32 or F16 accumulation BT | 256 |
 | Small transposed ALU matrix product | BF16 storage, F32 accumulation | 32 |
-| Real FFT/STFT | F32; supported radix lengths through 1024 | 128 |
+| [Real FFT/STFT](../tensors/spectral.md) | F32 forward; supported radix lengths through 1024. One workgroup per frame with 16 KiB of scratch. | 128 |
 | Heap argsort | U8, U16, F16, BF16, U32 and I64 keys, U32 indices | 64 |
 | Heap keys-only sort | U32, I64 | 64 |
 

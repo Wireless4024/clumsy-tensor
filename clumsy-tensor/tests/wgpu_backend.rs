@@ -10,6 +10,8 @@ mod coverage;
 mod data;
 #[path = "wgpu_backend/indexing.rs"]
 mod indexing;
+#[path = "wgpu_backend/nn.rs"]
+mod nn;
 #[path = "wgpu_backend/optim.rs"]
 mod optim;
 #[path = "wgpu_backend/pointwise.rs"]
@@ -2524,12 +2526,6 @@ async fn wgpu_unit_lower_solve_on_owner() -> Result<()> {
         let x = solve_lower_unit(&a, &b).await?;
         assert!(x.device().same_device(&owner.as_ref()));
         assert_eq!(f32_values(&x).await?, f32_values(&expected).await?);
-        assert!(
-            solve_lower_unit(&a, &b.with_grad()?)
-                .await
-                .unwrap_err()
-                .is::<UnsupportedOperation>()
-        );
     }
     Ok(())
 }

@@ -31,18 +31,21 @@ fn gradient(inputs: &[&Tensor], operation: &'static str) -> Result<Option<&'stat
 }
 
 fn broadcast(inputs: &[&Tensor; 3]) -> Result<(crate::DynLayout, Vec<u64>)> {
-    let pair = prepare(inputs[1].layout(), inputs[2].layout())?;
-    let output = prepare(inputs[0].layout(), pair.output_layout())?.into_output_layout();
+    broadcast_layouts(inputs.map(Tensor::layout))
+}
+
+pub(crate) fn broadcast_layouts(inputs: [&crate::DynLayout; 3]) -> Result<(crate::DynLayout, Vec<u64>)> {
+    let pair = prepare(inputs[1], inputs[2])?;
+    let output = prepare(inputs[0], pair.output_layout())?.into_output_layout();
     let rank = output.rank();
     let mut axes = Vec::new();
     if output.numel() != 0
         && !inputs
             .iter()
-            .all(|input| input.layout().is_contiguous() && input.layout().dims().eq(output.dims()))
+            .all(|layout| layout.is_contiguous() && layout.dims().eq(output.dims()))
     {
         axes.extend(output.dims().map(|v| v as u64));
-        for input in inputs {
-            let layout = input.layout();
+        for layout in inputs {
             let leading = rank - layout.rank();
             axes.extend((0..rank).map(|axis| {
                 if axis < leading || layout.dim(axis - leading) == 1 {

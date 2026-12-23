@@ -125,7 +125,8 @@ The copy and the contiguous operation both need runnable shader records.
 | Convolution | [Ordinary and transposed 1D and 2D](../tensors/convolution.md) on one owner, including groups and strided views. Vulkan SPIR-V supports [eight forward types and first-order floating input and weight gradients](../features/clumsy-tensor.md#convolution-family). |
 | Pooling | Vulkan SPIR-V runs [average and max pooling](../tensors/pooling.md) on strided NCHW views with the same eight forward types as convolution. Both support F32/F64 gradients and JVPs. Max also supports F16 with F32 gradients and BF16 with F32 or BF16 gradients. |
 | Columns and resize | Vulkan SPIR-V runs [fold and unfold](../tensors/image-columns.md) in 1D and 2D and [nearest, bilinear and antialiased bicubic resize](../tensors/resizing.md) on strided views. See [forward types](../features/clumsy-tensor.md#convolution-family). All support F32/F64 gradients and JVPs. U8/U32 bilinear requires Float64. |
-| Scan and triangular solve | F32 `cumsum` and untracked F32 `operation::linalg::solve_lower_unit` pack strided inputs on the device. The [row scan](../features/clumsy-kernels.md#reduction-shader-builds) uses 512 invocations per group without a partition pass. Tracked nonempty scans require the reverse entry for first-order gradients. The unit-lower solve uses 256 invocations and 16 KiB of workgroup storage. Each input and output must fit the [buffer limits](#device-limits). |
+| Scan and triangular solve | F32 `cumsum` and `operation::linalg::solve_lower_unit` pack strided inputs on the device. The [row scan](../features/clumsy-kernels.md#reduction-shader-builds) uses 512 invocations per group without a partition pass. Tracked nonempty scans require the reverse entry. The [unit-lower solve](../features/clumsy-tensor.md#matmul-routes) uses 256 invocations and 16 KiB of workgroup storage and supports both first-order gradients. Each input and output must fit the [buffer limits](#device-limits). |
+| [Spectral transforms](../tensors/spectral.md) | Vulkan SPIR-V runs F32 RFFT and STFT directly on strided views. Complex magnitude and power require shader Float64. Forward only. |
 | Tensor softmax | `softmax(axis)` accepts F32, F64 or BF16 with fewer than 2^31 values. Use `-1` for the last axis. Tensor moves the selected axis last, packs rows on the device within the copy limits below and restores axis order. F32 and widened BF16 rows through width 2,048 and F64 rows through 1,024 need 128 invocations per workgroup; wider rows need 1,024. Backward uses stored probabilities. For BF16 it rounds products to the seed dtype before summing in F32. Empty outputs need no softmax launch. Decimal softmax is CPU only. |
 | Tensor cross-entropy | [Class-index loss](../training/normalization-and-loss.md#cross-entropy-from-logits) accepts fewer than 2^31 F32 or F64 logits. Tensor packs the class axis last and validates the labels on-device. Nonempty tracked logits require the matching backward entry. Mean uses checked `index_select` to count supervised rows and divides by that count. |
 | Tensor LayerNorm | `layer_norm(input, weight, bias, eps)` normalizes the last dimension of F32, F64 or BF16 inputs with matching weight and bias vectors and fewer than 2^31 input values. Tensor packs views on-device. BF16 uses F32 working values, rounding once after the affine transform. For F32 working values with widths divisible by four and 16-byte aligned origins, a 128-invocation workgroup computes a row and its statistics together. Other rows use 512 invocations for moments and 256 for affine. Backward supports all three inputs and uses the forward mean and reciprocal standard deviation. Empty results need no normalization launch. |
@@ -183,23 +184,27 @@ behavior, which every portable record is. The first record of a float entry
 restricts it and has not run on a Mac. Results for NaN, infinity and subnormal
 inputs are therefore not established on a Mac by either route.
 
-### Check pointwise, reduction, data, indexing, convolution and optimizer coverage
+### Check SPIR-V operation coverage
 
 Build the families below without entry filters. Include `indexing` for sorted
 values, `max_with_index` and mean cross-entropy. The tests `unary::inventory`,
-`pointwise::inventory`, `reduce::inventory`, `data::inventory`, `indexing::inventory`, `conv::inventory` and `optim::inventory`
+`pointwise::inventory`, `reduce::inventory`, `data::inventory`, `indexing::inventory`, `conv::inventory`, `optim::inventory` and `nn::inventory`
 compare each generated inventory under `target/kernels/spirv` with the receipt,
 embedded SPIR-V archive and typed cases. They need no adapter. Native
 alternatives, blocked signatures, exclusions and unavailable packets are reported separately.
 The `conv` inventory covers all 113 convolution, pooling, resize and column entries.
+For `nn`, use [SPIR-V Tools with BF16 support](spirv.md#prerequisites)
+for both `SPIRV_OPT` and `SPIRV_VAL`, even if you only run F32 cases.
 Compare public operations and first-order gradients with the CPU on Vulkan:
 
 ```sh
-cargo xtask spirv --locked --family unary,binary,ternary,reduce,data,indexing,conv,optim --verify --store "$CLUMSY_KERNEL_BUNDLE"
+cargo xtask spirv --locked --family unary,binary,ternary,reduce,data,indexing,conv,optim,nn --verify --store "$CLUMSY_KERNEL_BUNDLE"
 CLUMSY_AUTO_TRANSFER=0 CLUMSY_DEVICE_LOCK=wait CLUMSY_DEVICE='wgpu(adapter=0)' \
   cargo test --locked -p clumsy-tensor --no-default-features --features wgpu \
-  --test wgpu_backend --test rng --test indexing --test adamw --lib -- --ignored unary:: pointwise:: reduce:: data:: \
+  --test wgpu_backend --test rng --test indexing --test adamw --test spectral \
+  --test portable_backward_matrix_triangular --lib -- --ignored unary:: pointwise:: reduce:: data:: \
   indexing:: wgpu_indexing conv:: wgpu_grouped_causal_conv1d optim:: wgpu_adamw_updates_offset_gradients_and_moments \
+  nn:: wgpu_spectral_contract wgpu_triangular_adjoint wgpu_unit_lower_solve wgpu_cached_rotary \
   wgpu_fill_ wgpu_copy_ wgpu_random_constructors wgpu_all_six_fills wgpu_fp8_ wgpu_e5_to_e4 \
   --skip filtered_ --skip no_float64 --test-threads=1 --nocapture
 CLUMSY_AUTO_TRANSFER=0 CLUMSY_DEVICE_LOCK=wait CLUMSY_DEVICE='wgpu(adapter=0)' \
@@ -211,13 +216,18 @@ Run `optim::filtered_bnb8` separately with `data` and a diagnostic `optim`
 archive built with `--entry clumsy_adamw_f32`. Both nonempty BNB8 updates
 must fail preflight, while empty updates need no optimizer entry.
 
+For `nn::filtered_adjoint` use the supporting families above and build `nn`
+with only `--entry clumsy_solve_lower_unit_f32 --entry clumsy_rotary64_head256_bf16`.
+The RHS gradient still works, the matrix gradient is refused before the solve,
+and tracked rotary must use its ordinary operations.
+
 `pointwise::matrix` needs ordered Full division. `unary::double`, the pointwise
 matrix and the F64 arithmetic in reduction, data, indexing and convolution cases require native Float64 and its
 float controls. `unary::mixed_precision_affine` and `data::mixed_precision_cast`
 also need independent 16- and 64-bit denormal modes. The RTX 4080 supports
 both tests; the RX 9070 XT on RADV ties these modes. A refusal is not numerical
 coverage. Run `reduce::no_float64`, `indexing::no_float64`, `conv::no_float64`,
-`conv::spatial_no_float64` and `wgpu_random_constructors_and_dropout_share_full_width_streams`
+`conv::spatial_no_float64`, `nn::no_float64` and `wgpu_random_constructors_and_dropout_share_full_width_streams`
 separately with `CLUMSY_DEVICE='wgpu(adapter=0,features=none)'` to test refusal.
 
 `pointwise::filtered_binary` instead requires a diagnostic binary bundle with

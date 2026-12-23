@@ -51,6 +51,7 @@ pub(crate) async fn gradient_axes<const N: usize, const ROWS: usize>(
 /// The built-in family whose image holds the entry on a GPU backend.
 #[derive(Clone, Copy)]
 pub(crate) enum Family {
+    #[cfg(feature = "dynamic")]
     Nn,
     Ternary,
     Data,
@@ -62,6 +63,7 @@ pub(crate) enum Family {
 impl Family {
     fn module(self) -> &'static clumsy_kernels::Module {
         match self {
+            #[cfg(feature = "dynamic")]
             Family::Nn => &clumsy_kernels::NN,
             Family::Ternary => &clumsy_kernels::TERNARY,
             Family::Data => &clumsy_kernels::DATA,

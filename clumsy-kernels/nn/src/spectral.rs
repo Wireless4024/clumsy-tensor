@@ -46,7 +46,7 @@ pub struct TransformArgs {
 }
 
 #[clumsy_compute::kernel(plan)]
-pub fn transform_plan(args: &TransformArgs, _: &(), context: &LaunchContext<'_>) -> PlanResult {
+fn transform_work(args: &TransformArgs) -> Result<u64, LaunchError> {
     let n = usize::try_from(args.n_fft).map_err(|_| LaunchError::ArithmeticOverflow)?;
     let Some((radices, stages)) = spectral::factors(n) else {
         return Err(LaunchError::InvalidWork("unsupported real-transform length"));
@@ -59,11 +59,31 @@ pub fn transform_plan(args: &TransformArgs, _: &(), context: &LaunchContext<'_>)
             "reflection padding must be shorter than the signal",
         ));
     }
-    let work = args
-        .batches
+    args.batches
         .checked_mul(args.frames)
         .and_then(|v| v.checked_mul(WORKGROUP_SIZE as u64))
-        .ok_or(LaunchError::ArithmeticOverflow)?;
+        .ok_or(LaunchError::ArithmeticOverflow)
+}
+
+#[clumsy_compute::kernel(plan)]
+fn admit_transform(args: &TransformArgs) -> Result<u64, LaunchError> {
+    let work = transform_work(args)?;
+    // Decoding bounds individual fields, and the provider bounds storage spans.
+    // A broadcast signal can still put the last padded coordinate past u32.
+    if work != 0 {
+        (args.frames - 1)
+            .checked_mul(args.hop)
+            .and_then(|start| start.checked_add(args.n_fft - 1))
+            .and_then(|last| u32::try_from(last).ok())
+            .ok_or(LaunchError::ArithmeticOverflow)?;
+    }
+    Ok(work)
+}
+
+#[clumsy_compute::kernel(plan)]
+pub fn transform_plan(args: &TransformArgs, _: &(), context: &LaunchContext<'_>) -> PlanResult {
+    let work = transform_work(args)?;
+    let n = args.n_fft as usize;
     // Frames own disjoint outputs and workgroup-local scratch. Expose each frame
     // to the scheduler; the body's grid-stride loop handles device grid limits.
     let workgroups =
@@ -77,7 +97,7 @@ pub fn transform_plan(args: &TransformArgs, _: &(), context: &LaunchContext<'_>)
     )
 }
 
-#[clumsy_compute::kernel(launch=transform_plan,shader_workgroup=[clumsy_compute::spectral::WORKGROUP_SIZE as u32,1,1])]
+#[clumsy_compute::kernel(launch=transform_plan, admit=admit_transform, shader_workgroup=[clumsy_compute::spectral::WORKGROUP_SIZE as u32,1,1])]
 /// # Safety
 /// The packet satisfies spectral::transform's shape, memory and participation
 /// contract. Native dynamic shared memory contains at least 4*n_fft F32 values.
@@ -127,19 +147,22 @@ pub struct PowerArgs {
 }
 
 #[clumsy_compute::kernel(plan)]
-pub fn power_plan(args: &PowerArgs, _: &(), context: &LaunchContext<'_>) -> PlanResult {
+fn power_work(args: &PowerArgs) -> Result<u64, LaunchError> {
     if args.batches == 0 || args.bins == 0 || args.frames == 0 {
-        return LaunchPlan::linear(0, 256, 4, context);
+        return Ok(0);
     }
-    let work = args
-        .batches
+    args.batches
         .checked_mul(args.bins)
         .and_then(|v| v.checked_mul(args.frames))
-        .ok_or(LaunchError::ArithmeticOverflow)?;
-    LaunchPlan::linear(work, 256, 4, context)
+        .ok_or(LaunchError::ArithmeticOverflow)
 }
 
-#[clumsy_compute::kernel(launch=power_plan)]
+#[clumsy_compute::kernel(plan)]
+pub fn power_plan(args: &PowerArgs, _: &(), context: &LaunchContext<'_>) -> PlanResult {
+    LaunchPlan::linear(power_work(args)?, 256, 4, context)
+}
+
+#[clumsy_compute::kernel(launch=power_plan, admit=power_work)]
 /// # Safety
 /// The packet satisfies spectral::power's checked extent, stride, origin and
 /// disjoint-output contract; the input's final logical dimension is exactly two.

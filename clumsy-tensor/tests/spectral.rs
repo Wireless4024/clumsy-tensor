@@ -66,6 +66,7 @@ async fn contract(device: &Device) -> Result<()> {
         .collect::<Vec<_>>();
     let input = Tensor::from_slice_on(&signal, &[n], device).await?;
     let result = plan.rfft(&input).await?;
+    assert!(result.device().same_device(&device.as_ref()));
     assert_eq!(result.shape(), [201, 2]);
     close(&values(&result).await?, &dft(&signal), "rfft");
     let mut backing = vec![f32::NAN; 2 * n + 7];
@@ -96,6 +97,7 @@ async fn contract(device: &Device) -> Result<()> {
         pad_mode: PadMode::Reflect,
     };
     let stft = plan.stft(&audio_tensor, &window, config).await?;
+    assert!(stft.device().same_device(&device.as_ref()));
     let frames = length / 160 + 1;
     assert_eq!(stft.shape(), [201, frames, 2]);
     let padded = audio[1..=200]
@@ -120,6 +122,8 @@ async fn contract(device: &Device) -> Result<()> {
     let retained = stft.narrow(1, 0, frames - 1)?;
     let power = spectral::power(&retained).await?;
     let magnitude = spectral::magnitude(&retained).await?;
+    assert!(power.device().same_device(&device.as_ref()));
+    assert!(magnitude.device().same_device(&device.as_ref()));
     assert_eq!(power.shape(), [201, frames - 1]);
     assert!(power.layout().is_contiguous());
     assert_eq!(values(&power).await?, values(&magnitude.sqr().await?).await?);
@@ -142,6 +146,8 @@ async fn contract(device: &Device) -> Result<()> {
     assert!(plan.stft(&short, &window, config).await.is_err());
     assert!(plan.rfft(&short).await.is_err());
     assert!(plan.rfft(&input.with_grad()?).await.is_err());
+    assert!(plan.stft(&input, &window.with_grad()?, config).await.is_err());
+    assert!(spectral::power(&result.with_grad()?).await.is_err());
     assert!(
         clumsy_tensor::capture::with_capture(async { plan.rfft(&input).await })
             .await
@@ -174,7 +180,17 @@ async fn cuda_spectral_contract() -> Result<()> {
 #[clumsy_compute_macros::test]
 #[ignore = "requires rebuilt HIP NN and unary images"]
 async fn hip_spectral_contract() -> Result<()> {
-    contract(&Device::hip(0)?).await
+    contract(&clumsy_tensor::DeviceSelector::Hip(0).open_with_env_images()?).await
+}
+
+#[cfg(feature = "wgpu")]
+#[clumsy_compute_macros::test]
+#[ignore = "requires WGPU with shader Float64 and the NN, data and unary shaders"]
+async fn wgpu_spectral_contract() -> Result<()> {
+    let device = Device::from_env()?;
+    clumsy_tensor::transfer::set_auto_transfer(false);
+    anyhow::ensure!(matches!(&device, Device::Dynamic(d) if d.erased().backend().name() == "wgpu"));
+    contract(&device).await
 }
 
 #[clumsy_compute_macros::test]

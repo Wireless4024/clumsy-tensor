@@ -26,8 +26,9 @@ use clumsy_kernels::nn::triangular::{
 /// Solve A*X=B for F32 unit-lower A and F32 B on the same owner.
 /// A is `[...,N,N]`; B is `[...,N,K]` with identical batch dimensions.
 /// Diagonal/upper A entries are ignored. Inputs are packed without mutation;
-/// X is fresh. Dynamic providers support forward only. On CPU/CUDA/HIP,
-/// first-order F32 gradients of ignored A entries are zero.
+/// X is fresh. First-order F32 gradients of ignored A entries are zero.
+/// On dynamic devices the adjoint requires index selection; tracking A
+/// also requires the F32 product, negation and mask selection.
 pub async fn solve_lower_unit(matrix: &Tensor, rhs: &Tensor) -> Result<Tensor> {
     let attempt = invoke(SolveLowerUnit, &[matrix.clone(), rhs.clone()]).await;
     crate::execution::or_last_resort(matrix, attempt, [matrix, rhs], async |inputs| {
@@ -78,11 +79,9 @@ impl TensorOperation<2, 1> for SolveLowerUnit {
         #[cfg(feature = "dynamic")]
         if let crate::Device::Dynamic(device) = &inputs[0].owner
             && gradients.iter().any(Option::is_some)
+            && !inputs[1].layout.is_empty()
         {
-            return Err(crate::execution::dynamic::unsupported(
-                device,
-                "tracked solve_lower_unit",
-            ));
+            adjoint_offered(device, &inputs[0].layout, &b, gradients[0].is_some())?;
         }
         Ok([OutputSpec {
             value: ValueSpec::dense::<f32>(&b, inputs[0].owner.clone())?,
@@ -130,6 +129,92 @@ impl TensorOperation<2, 1> for SolveLowerUnit {
         })
     }
 }
+#[cfg(feature = "dynamic")]
+fn adjoint_offered(device: &crate::DynamicDevice, a: &crate::DynLayout, b: &[usize], matrix: bool) -> Result<()> {
+    use crate::{
+        DynLayout,
+        execution::dynamic,
+    };
+    use clumsy_kernels::{
+        indexing::{
+            IndexOp,
+            PreparedIndex,
+        },
+        ternary::{
+            WhereArgs,
+            WhereKernel,
+        },
+    };
+    use core::ptr::{
+        null,
+        null_mut,
+    };
+
+    // Every reversal uses the same unchecked I64 selection. The second
+    // solve has the forward shape and entry, so needs no separate offer.
+    let rank = b.len();
+    let rows = b[rank - 2];
+    let ids = DynLayout::contiguous(&[rows])?;
+    let x = DynLayout::contiguous(b)?;
+    let mut transpose = (0..rank).collect::<Vec<_>>();
+    transpose.swap(rank - 2, rank - 1);
+    let at = a.permute(&transpose)?;
+    let dense = DynLayout::contiguous(a)?;
+    for (source, axis) in [(&at, rank - 2), (&dense, rank - 1), (&x, rank - 2)] {
+        let selection = PreparedIndex::new(IndexOp::IndexSelect, source, &ids, None, axis)?;
+        let mut args = selection.bind(null(), null(), null(), null_mut()).with_metadata(null());
+        args.read_slice = 0;
+        dynamic::planned_kernel::<f32, _>(
+            device,
+            &clumsy_kernels::INDEXING,
+            selection.kernel::<i64, f32>(),
+            args,
+            &[0, 1, 0, 3, 2],
+            source.numel(),
+        )?;
+    }
+    if !matrix {
+        return Ok(());
+    }
+
+    let da = dynamic::adjoint_product(
+        device,
+        dynamic::output_spec(DType::F32, &x),
+        dynamic::output_spec(DType::F32, &x.permute(&transpose)?),
+    )?;
+    let neg = clumsy_kernels::unary::prepare(&da)?.bind(null::<f32>(), null_mut(), ());
+    dynamic::planned_kernel::<f32, _>(
+        device,
+        &clumsy_kernels::UNARY,
+        neg.kernel(&clumsy_compute::ops::Neg),
+        neg,
+        &[0, 1],
+        da.numel(),
+    )?;
+
+    let mask = DynLayout::contiguous(&[rows, rows])?;
+    let zero = DynLayout::contiguous(&[])?;
+    let (_, axes) = crate::selection::broadcast_layouts([&mask, &da, &zero])?;
+    let plan = dynamic::ternary_entry(
+        &da,
+        &axes,
+        <u8 as WhereKernel<f32>>::CONTIGUOUS,
+        <u8 as WhereKernel<f32>>::INLINE_GRID_STRIDE1,
+    );
+    let mut args = WhereArgs::new(null(), null(), null(), null_mut(), da.numel());
+    if let Some(axes) = plan.inline {
+        args = args.with_inline(axes);
+    }
+    dynamic::planned_kernel::<f32, _>(
+        device,
+        &clumsy_kernels::TERNARY,
+        plan.entry,
+        args,
+        &[0, 1, 2, 3],
+        da.numel(),
+    )
+}
+
 impl Vjp<2, 1> for Backward {
     async fn gradients(
         &self,
@@ -145,7 +230,7 @@ impl Vjp<2, 1> for Backward {
                 Contribution::Unrequested
             }
         });
-        let Some(grad) = grad.filter(|_| needed.iter().any(|&needed| needed)) else {
+        let Some(grad) = grad.filter(|g| g.numel() != 0 && needed.iter().any(|&needed| needed)) else {
             return Ok(result);
         };
         let a = cx.value(&self.matrix)?;
