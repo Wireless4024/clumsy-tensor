@@ -215,8 +215,9 @@ counts to its launcher while it reads and hashes its stores for a checkpoint:
 | `Idle` (default) | The read takes as long as the stores need. A process of the gang that opens the windows that stalls in it stops the job |
 | `Running` | The launcher ends the gang of a process whose read goes on for the pass deadline and two seconds more, whether it stalls or its stores are that large |
 
-The driver in `clumsy-nn` owns the choice. Writing the stores is idle and
-bounded by the checkpoint's own time under either value.
+The driver in `clumsy-nn` owns the choice. Under either value, writing the
+stores is idle and bounded by the checkpoint's own time, and publishing them
+is idle and bounded by the pass deadline.
 
 ## What a late refusal answers
 

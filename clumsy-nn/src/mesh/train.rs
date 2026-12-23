@@ -280,7 +280,8 @@ pub struct Saved {
 /// checkpoint. `clumsy.mesh.checkpoint.read` selects it when this crate is built.
 ///
 /// What a process reads and hashes grows with its stores and not with a pass. Writing them
-/// is bounded by the checkpoint's own time and is idle under either choice.
+/// is bounded by the checkpoint's own time, and publishing them by the deadline of a pass:
+/// both are idle under either choice.
 #[clumsy_compute_macros::clumsy_config("clumsy.mesh.checkpoint.read")]
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 enum CheckpointRead {
@@ -827,7 +828,9 @@ impl<'w, T: OptimizerElement + Serialize + DeserializeOwned> Trainer<'w, T> {
     ///
     /// The process that decides the window then sees that the parts are one state and that
     /// every other replica holds the same, lists them, and marks the window in the ledger of
-    /// the lineage. What it finds wrong leaves the window without a mark and is the cause in
+    /// the lineage. In a job it gives that up at the deadline of a pass, and is idle to its
+    /// launcher until then: the line it writes in the log afterwards has the time of a pass
+    /// of its own. What it finds wrong leaves the window without a mark and is the cause in
     /// [`Saved::kept`]: a part that was not written, a value whose copies differ, a value
     /// the parts do not cover, a value its holders know by other aliases, an alias that
     /// names two values. The run goes on either way.
@@ -989,7 +992,10 @@ impl<'w, T: OptimizerElement + Serialize + DeserializeOwned> Trainer<'w, T> {
                     #[cfg(feature = "fastrace")]
                     let publishing =
                         tracing::under(tracing::of_window("mesh.publish", number), publishing, tracing::kept);
-                    publishing.await?
+                    // The publication is held to the deadline of a pass by itself. Its launcher
+                    // counts what follows it, the line of the window in the log, from where the
+                    // publication ends.
+                    world.idle(publishing).await??
                 }
                 Err(cause) => Err(cause),
             };

@@ -443,8 +443,8 @@ pub(super) fn fitted(
 }
 
 impl Said {
-    /// How many bytes the note of a process that runs one coordinate takes at most in a mesh
-    /// of `stages` stages and `slices` slices.
+    /// How many bytes the note that says what a coordinate holds takes at most in a mesh of
+    /// `stages` stages and `slices` slices.
     pub(super) fn longest(stages: u32, slices: u32) -> usize {
         let at = [stages.saturating_sub(1), slices.saturating_sub(1)];
         let whole = Self {
@@ -1172,6 +1172,7 @@ mod tests {
         }
     }
 
+    #[cfg(target_pointer_width = "64")]
     #[test]
     fn the_parts_of_a_value_hold_each_place_of_it_once() {
         let rows = |whole: &[usize], rows: core::ops::Range<usize>| Held::new(whole, [(0, rows)]).unwrap();

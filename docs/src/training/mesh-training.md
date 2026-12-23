@@ -140,7 +140,10 @@ Between the manifest and the mark the deciding process passes the
 `checkpoint.manifest.after`. A process that is lost there leaves the parts
 and the manifest of a window that no run resumes from: the next epoch starts
 from the last window that was marked. A hold at the point is a part of the
-publication, and counts to the pass deadline as the rest of step 2 does.
+publication, and counts to the pass deadline as the rest of step 2 does. The
+deciding process gives the publication up at that deadline itself and is idle
+to its launcher until then, so the line it writes in the log afterwards has
+the time of a pass of its own.
 
 Only the newest run of a lineage marks windows in it. When another run has
 begun an epoch in the directory, a second launcher or a process alone that
@@ -322,9 +325,9 @@ first of them window 38. In F64 the loss of every window was the same.
   not reproduce bit for bit a job with a replica on another device. How far a
   replay ends from one has not been measured.
 - Where a step does round otherwise on one device, that replica holds another
-  state than the others. A checkpoint that [compares the copies](#limits)
-  then has no mark and says which coordinate differs, nobody is taken back on
-  it, and the run goes on. A replica that stands is not brought back to the
+  state than the others. A checkpoint compares the copies, so it then has no
+  mark and says which coordinate differs, nobody is taken back on it, and the
+  run goes on. A replica that stands is not brought back to the
   state of the others. One that is lost and taken back restores what replica
   0 wrote, and so does every replica of a later epoch that starts from a
   checkpoint.
@@ -469,10 +472,11 @@ lists them.
 - What a process says of a window is shorter the more replicas a mesh has: a
   report holds 4078 bytes divided by the replicas, less 20. The loss of a
   step takes up to 56 bytes, so a driver is refused where it is built on a
-  mesh of more than 53 replicas, in a job and alone alike. The report of a
-  checkpoint, in which a member of a job says the hash of what it holds,
-  takes fewer bytes than that unless the numbers of its stage and its slice
-  have eight digits or more between them.
+  mesh of more than 53 replicas, in a job and alone alike. A replay says
+  nothing and is not refused. The report of a checkpoint, in which a member
+  of a job says the hash of what it holds, takes no more bytes than that
+  unless the numbers of its stage and its slice have eight digits or more
+  between them.
 - A process that stalls while it reads its stores for a checkpoint is idle
   to its launcher, which does not end it. The processes of the gang that
   opens the windows wait within the pass deadline for what another gang says,
