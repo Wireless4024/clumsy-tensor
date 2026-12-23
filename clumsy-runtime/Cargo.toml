@@ -11,6 +11,9 @@ publish.workspace = true
 [features]
 default = []
 fastrace = ["dep:fastrace"]
+# For a program: the launcher and the examples of this package collect the spans they
+# report. A library selects `fastrace` alone and leaves the collector to its program.
+fastrace-enable = ["fastrace", "fastrace/enable"]
 
 [dependencies]
 clumsy-compute-macros.workspace = true

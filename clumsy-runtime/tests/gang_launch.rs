@@ -267,6 +267,8 @@ fn a_member_the_launcher_started() {
             })
         }
     };
+    #[cfg(feature = "fastrace")]
+    clumsy_runtime::gang::report_spans_from_env().unwrap();
     let role = bootstrap.member.get("role").unwrap_or("member");
     println!("slot {} is process {}", bootstrap.slot, std::process::id());
     if let Some(lineage) = &bootstrap.lineage {
@@ -291,6 +293,8 @@ fn a_member_the_launcher_started() {
         Some(part) => clumsy_runtime::run(cohort(&bootstrap, part)),
         None => clumsy_runtime::run(member(&bootstrap, role)),
     };
+    #[cfg(feature = "fastrace")]
+    clumsy_runtime::gang::flush_spans();
     let Err(error) = ran else { exit(0) };
     // One write, so the lines of the members do not run into each other.
     let line = format!("slot {}: {error}\n", bootstrap.slot);
@@ -331,6 +335,73 @@ fn processes_meet_move_bytes_and_part() {
             assert_eq!(met, slot != peer, "{said}");
         }
     }
+}
+
+/// The text of the field `key` in `span`, one line of a file of spans.
+#[cfg(all(unix, feature = "fastrace-enable"))]
+fn field<'a>(span: &'a str, key: &str) -> &'a str {
+    let opens = format!("\"{key}\":\"");
+    let from = span.find(&opens).unwrap_or_else(|| panic!("no {key} in {span}")) + opens.len();
+    &span[from..from + span[from..].find('"').unwrap()]
+}
+
+/// A gang is one trace across its processes: the incarnation of the gang is under the job in
+/// the launcher's file, and what each member did to join is under the incarnation, in the
+/// member's own.
+#[cfg(all(unix, feature = "fastrace-enable"))]
+#[test]
+fn a_gang_is_one_trace_across_its_processes() {
+    let spans = std::env::temp_dir().join(format!("clumsy-gang-spans-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&spans);
+    let launcher = Command::new(env!("CARGO_BIN_EXE_clumsy-gang"))
+        .args(["--slots", "2", "--setting", "mesh=1x1x2", "--pass-deadline-ms", LONG])
+        .args(["--member", "0:device=card0", "--member", "1:device=card1"])
+        .arg("--")
+        .arg(std::env::current_exe().unwrap())
+        .args(["--exact", MEMBER, "--nocapture"])
+        .env(clumsy_runtime::gang::SPANS_ENV, &spans)
+        .output()
+        .unwrap();
+    let (said, told) = (written(&launcher.stdout), written(&launcher.stderr));
+    assert!(launcher.status.success(), "{said}{told}");
+
+    // One file to a process: the launcher's, and one for each member.
+    let files: Vec<String> = std::fs::read_dir(&spans)
+        .unwrap()
+        .map(|file| std::fs::read_to_string(file.unwrap().path()).unwrap())
+        .collect();
+    assert_eq!(files.len(), 3, "{files:?}");
+    let named = |name: &str| -> Vec<&str> {
+        let lines = files.iter().flat_map(|file| file.lines());
+        lines.filter(|span| field(span, "name") == name).collect()
+    };
+    let (job, incarnation, joins) = (named("gang.job"), named("gang.incarnation"), named("gang.join"));
+    assert_eq!((job.len(), incarnation.len(), joins.len()), (1, 1, 2), "{files:?}");
+    let (job, incarnation) = (job[0], incarnation[0]);
+
+    // The job begins the trace, and the incarnation is under it.
+    let trace = field(job, "trace_id");
+    assert_eq!(field(job, "parent_id"), "0000000000000000", "{job}");
+    assert_eq!(field(incarnation, "trace_id"), trace, "{incarnation}");
+    assert_eq!(field(incarnation, "parent_id"), field(job, "span_id"), "{incarnation}");
+    assert!(incarnation.contains("[\"incarnation\",\"1\"]"), "{incarnation}");
+    // What the launcher saw of the incarnation is in its span.
+    assert!(incarnation.contains("begins, its lifelines at"), "{incarnation}");
+
+    // Each member joined under the incarnation it was seated in, and reported for itself.
+    let mut slots = Vec::new();
+    for join in joins {
+        assert_eq!(field(join, "trace_id"), trace, "{join}");
+        assert_eq!(field(join, "parent_id"), field(incarnation, "span_id"), "{join}");
+        assert!(
+            files.iter().any(|file| file.contains(join) && !file.contains(job)),
+            "{files:?}"
+        );
+        slots.push((0..2).find(|slot| join.contains(&format!("[\"slot\",\"{slot}\"]"))));
+    }
+    slots.sort();
+    assert_eq!(slots, [Some(0), Some(1)]);
+    std::fs::remove_dir_all(&spans).unwrap();
 }
 
 #[test]

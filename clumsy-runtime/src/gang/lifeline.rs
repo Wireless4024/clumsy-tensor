@@ -252,6 +252,21 @@ struct Standing {
     invitation: Invitation,
     bootstrap: Bootstrap,
     lifeline: Lifeline,
+    /// The trace the launcher has this member's work under, as it was answered: empty when the
+    /// launcher traces nothing. A build that traces nothing keeps it unread.
+    #[cfg_attr(not(feature = "fastrace"), expect(dead_code))]
+    trace: Box<str>,
+}
+
+/// The trace the launcher has the work of the member `bootstrap` seats under, in the text
+/// this process was answered with when it arrived as that member. `None` for a member that
+/// did not arrive at a launcher, and for one whose launcher traces nothing.
+#[cfg(feature = "fastrace")]
+pub(super) fn traced(bootstrap: &Bootstrap) -> Option<&'static str> {
+    let standing = STANDING.get()?;
+    let seated = &standing.bootstrap;
+    let trace = &*standing.trace;
+    (seated.gang == bootstrap.gang && seated.slot == bootstrap.slot && !trace.is_empty()).then_some(trace)
 }
 
 /// A process is one member: it arrives once.
@@ -429,6 +444,7 @@ pub(super) fn arrive(invitation: &Invitation) -> io::Result<Bootstrap> {
         return Err(refuse(format!("the launcher turned this program away: {reason}")));
     }
     let bootstrap = Bootstrap::read(&mut answer)?;
+    let trace = answer.text()?;
     answer.end()?;
 
     let echoes = launcher.try_clone()?;
@@ -453,6 +469,7 @@ pub(super) fn arrive(invitation: &Invitation) -> io::Result<Bootstrap> {
         invitation: invitation.clone(),
         bootstrap: bootstrap.clone(),
         lifeline: Lifeline(pulse.clone()),
+        trace,
     };
     // Nothing else sets it, and one arrival runs at a time.
     let _ = STANDING.set(standing);
@@ -725,8 +742,9 @@ pub(super) struct Lifelines {
 
 impl Lifelines {
     /// Listen at `address` of this host for the members `seats` has a bootstrap for, by
-    /// slot.
-    pub fn open(seats: Box<[Bootstrap]>, address: IpAddr) -> io::Result<Self> {
+    /// slot. Every member is answered `trace` beside its bootstrap: the trace its work goes
+    /// under, or nothing.
+    pub fn open(seats: Box<[Bootstrap]>, trace: Box<str>, address: IpAddr) -> io::Result<Self> {
         let listener = TcpListener::bind((address, 0))?;
         listener.set_nonblocking(true)?;
         let address = listener.local_addr()?.to_string().into();
@@ -751,6 +769,7 @@ impl Lifelines {
             woken,
             lines: seats.iter().map(|_| None).collect(),
             seats,
+            trace,
             strangers: Vec::new(),
             dismissed: false,
             watch: watch.clone(),
@@ -880,6 +899,8 @@ struct Keeper {
     woken: Wake,
     /// By slot: what a launcher answers the member it seats there.
     seats: Box<[Bootstrap]>,
+    /// What every member is answered beside its bootstrap: the trace its work goes under.
+    trace: Box<str>,
     /// Connections that have not said all of their arrival: where each comes from and what
     /// it has said.
     strangers: Vec<(TcpStream, SocketAddr, Vec<u8>)>,
@@ -1109,6 +1130,7 @@ impl Keeper {
         let mut seated = Writer::default();
         seated.u8(SEATED);
         self.seats[slot].write(&mut seated);
+        seated.text(&self.trace);
         // A program that is gone before it is answered has not arrived.
         if (&stranger).write_all(&seated.frame()).is_err() {
             return;

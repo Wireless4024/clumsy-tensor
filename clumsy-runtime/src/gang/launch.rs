@@ -3,6 +3,8 @@
 //! that fails is ended as a whole, and started again as a new incarnation as often as its job
 //! allows.
 
+#[cfg(feature = "fastrace")]
+use super::tracing;
 use super::{
     Bootstrap,
     Counterpart,
@@ -127,6 +129,9 @@ struct Sink {
 struct Trace {
     sink: Option<Rc<Sink>>,
     subject: Rc<str>,
+    /// The span of the subject, which ends with the last copy of these lines.
+    #[cfg(feature = "fastrace")]
+    scope: Rc<tracing::Scope>,
 }
 
 impl Trace {
@@ -147,15 +152,31 @@ impl Trace {
             None => None,
         };
         let subject = format!("job {}", job.name).into();
-        Ok(Self { sink, subject })
+        Ok(Self {
+            sink,
+            subject,
+            #[cfg(feature = "fastrace")]
+            scope: Rc::new(tracing::Scope::job(&job.name, job.gangs)),
+        })
     }
 
-    /// The lines about `subject` in the same trace.
-    fn of(&self, subject: &dyn fmt::Display) -> Self {
+    /// The lines about the incarnation `gang` of a gang of the job, in the same trace.
+    fn of(&self, gang: &Identity) -> Self {
         Self {
             sink: self.sink.clone(),
-            subject: subject.to_string().into(),
+            subject: gang.to_string().into(),
+            #[cfg(feature = "fastrace")]
+            scope: Rc::new(self.scope.incarnation(gang)),
         }
+    }
+
+    /// What a member of the subject is answered beside its bootstrap, so that its spans go
+    /// under the subject's: nothing in a build that traces nothing.
+    fn context(&self) -> Box<str> {
+        #[cfg(feature = "fastrace")]
+        return self.scope.context();
+        #[cfg(not(feature = "fastrace"))]
+        Box::default()
     }
 
     /// Write that `what` is so of the subject now.
@@ -166,6 +187,8 @@ impl Trace {
     /// Write that `what` was so of the subject at `at`: one line, with the seconds since the
     /// launcher began. A line that cannot be written is left out: a trace decides nothing.
     fn at(&self, at: Instant, what: fmt::Arguments<'_>) {
+        #[cfg(feature = "fastrace")]
+        self.scope.say(what);
         let Some(sink) = &self.sink else {
             return;
         };
@@ -722,7 +745,8 @@ impl Running {
                 .map(|hold| hold.point.clone())
                 .collect(),
         };
-        let lifelines = Lifelines::open((0..).zip(&job.members).map(seat).collect(), address)?;
+        let seats = (0..).zip(&job.members).map(seat).collect();
+        let lifelines = Lifelines::open(seats, trace.context(), address)?;
         trace.say(format_args!(
             "begins, its lifelines at {} and its meeting point at {rendezvous}",
             lifelines.address()

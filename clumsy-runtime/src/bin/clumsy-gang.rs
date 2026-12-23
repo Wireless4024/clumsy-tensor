@@ -99,7 +99,20 @@ fn main() -> ExitCode {
     if !job.holds.is_empty() {
         release_on_signal();
     }
-    match launch(&job, &mut program) {
+    #[cfg(feature = "fastrace")]
+    if let Err(error) = clumsy_runtime::gang::report_spans_from_env() {
+        // A launcher that cannot report its spans still runs its job.
+        eprintln!("clumsy-gang: its spans are not reported: {error}");
+    }
+    let ended = ended(&job, &mut program);
+    #[cfg(feature = "fastrace")]
+    clumsy_runtime::gang::flush_spans();
+    ended
+}
+
+/// Run `job` with `program`, say how it ended and answer the status to leave with.
+fn ended(job: &Job, program: &mut Command) -> ExitCode {
+    match launch(job, program) {
         Ok(End::Finished) => ExitCode::SUCCESS,
         Ok(End::Refused { gang, slot }) => {
             let of = if job.gangs > 1 {

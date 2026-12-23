@@ -666,9 +666,61 @@ older than the one before it: sorted by their times, the lines are in order.
 The file is made anew by each launch. A line that cannot
 be written is left out, and nothing the launcher decides reads the trace.
 
-The trace is the launcher's alone. A member writes none, and following one
-pass across the members of a gang is
-[separate work](https://github.com/Wireless4024/clumsy-tensor/issues/89).
+The trace is the launcher's alone, and in its words. The launcher and the
+members also report what they did as
+[spans of one trace](#follow-a-job-across-its-processes).
+
+## Follow a job across its processes
+
+Built with the feature `fastrace-enable`, the launcher and the program of a
+gang report [fastrace](https://docs.rs/fastrace) spans that belong to one
+trace. Each process writes a file of its own into the directory
+`CLUMSY_GANG_SPANS` names, which is made when it is not there:
+
+```console
+$ cargo build -p clumsy-runtime --features fastrace-enable --bin clumsy-gang --example gang_paces
+$ CLUMSY_GANG_SPANS=spans target/debug/clumsy-gang --slots 2 --setting rounds=3 -- target/debug/examples/gang_paces
+$ ls spans
+node-4101.jsonl  node-4107.jsonl  node-4108.jsonl
+```
+
+A file is named for the host and the process that wrote it, so the processes
+of a job share one directory, on one host or on a file system their hosts
+share. A line is one span, as a JSON object with `trace_id`, `span_id` and
+`parent_id` in hexadecimal, `begin_time_unix_ns`, `duration_ns`, `name`,
+`properties` as pairs of texts, `events` and `links`.
+
+| Span | Written by | Under | What it holds |
+| --- | --- | --- | --- |
+| `gang.job` | The launcher | Nothing: it begins the trace | The job and how many gangs it has. Its events are what the [launcher's trace](#read-the-trace) says of the job |
+| `gang.incarnation` | The launcher | `gang.job` | The job, the gang, the epoch and the incarnation. Its events are what the launcher's trace says of that incarnation: who was seated, who left and how, what it failed over |
+| `gang.join` | Each member | The `gang.incarnation` it was seated in | The same and the slot, from the call of `join` until the member is told to go or `join` fails |
+
+The launcher answers every program it seats with the context of the
+incarnation's span, beside the bootstrap, and the member's spans go under it.
+A launcher that reports no spans answers with none, and a member built
+without the feature takes no notice of what it is answered, so the launcher
+and the program need not be built alike.
+
+A program reports its spans when it asks to: `gang_paces` calls
+`clumsy_runtime::gang::report_spans_from_env` once it has arrived and
+`flush_spans` before it leaves. The library reports nothing by itself. Built
+with `fastrace` and without `fastrace-enable`, the spans are compiled in and
+nothing collects them; built with neither, there are none, and the crate does
+not depend on fastrace.
+
+What a set of files does not tell:
+
+- A span is written within 50 ms of its end, and not before. A member that is
+  killed, or that its launcher hangs up on, loses what it had not written.
+  The span of an incarnation is written when the launcher has ended that
+  incarnation, and the span of the job when the job has ended.
+- The times are those of each host's clock. Nothing here orders what
+  happened on one host against what happened on another.
+- A pass, a transfer and a restart are not spans of their own. They are
+  [further work](https://github.com/Wireless4024/clumsy-tensor/issues/89).
+
+Nothing the launcher or a member decides reads a span.
 
 ## Hold a member at a point
 
