@@ -941,7 +941,7 @@ impl<B: GpuBackend, T: MemoryValue> Buffer<B, T> {
             self.allocation.base + self.offset as u64
         }
     }
-    fn check_stream(&self, stream: &Rc<Stream<B>>) -> Result<()> {
+    pub(crate) fn check_stream(&self, stream: &Rc<Stream<B>>) -> Result<()> {
         if Rc::ptr_eq(&self.allocation.stream, stream) {
             Ok(())
         } else {

@@ -112,6 +112,18 @@ pending. Reuse a caller-owned `TransferPool` when registration lifetime and
 overlap with subsequent work must be controlled.
 The `Completion` event itself still covers only its recorded stream point.
 
+`stream.read_into(source, host).await?` reads with no staging, into host memory
+the read owns until it is over: the spare capacity of a `Vec<u8>`, which holds
+at least the source. The driver registers the memory 32 MiB at a time and the
+card writes it, the next extent being registered while this one is filled.
+The vector comes back with the bytes after what it held. Dropping the future waits for the card before the
+memory is released. Forgetting it keeps the memory, and so does a read whose
+completion could not be proved. Registration pins the memory and gives each
+page of it a frame, which blocks for as long as writing new pages would.
+Memory that was used before is pinned in a small part of that time, and a card
+then fills it at the rate of its link, so a caller that reads again and again
+keeps its buffer.
+
 `TransferPool::clone_htod_async` and unsafe `TransferPool::download_raw_async`
 provide the same upload and raw readback operations using the caller's retained
 pool. Slots return to that pool after completion; registrations remain until
@@ -124,7 +136,9 @@ small readbacks and
 [CUDA binary layout tables](../design/async-execution.md#await-has-an-operation-specific-meaning).
 Cloned device handles share the pool;
 independent owners have separate pools even on the same GPU. Larger transfers or
-requests that find every slot occupied use temporary staging. The retained limit
+requests that find every slot occupied use temporary staging, except that
+`bytes::to_le_bytes` and `bytes::read_le_bytes` read a contiguous value that
+the pool does not take straight into the buffer they return. The retained limit
 is 2 MiB per GPU owner, and CPU owners reserve nothing.
 `Device::transfer_staging_bytes()` reports that planned capacity before first
 use. Admission for resident models and image phases includes it once per distinct

@@ -74,8 +74,38 @@ fn contract<B: GpuBackend>(image: &str, launch: Launch<B>) -> Result<()> {
         clumsy_runtime::block_on(stream.clone_dtoh_async(&source))?,
         [2, expected(67, 2_000_000), 5, 7]
     );
+
+    // A read into memory its caller owns, longer than two of its extents and
+    // dropped while the card still has to write the first two of them.
+    let pattern = (0..(70usize << 20) + 4099).map(|i| (i % 251) as u8).collect::<Vec<_>>();
+    let mut long = stream.clone_htod(&pattern)?;
+    launch(&stream, &module, &mut work, 2_000_000, 71)?;
+    let mut dropped = Box::pin(stream.read_into(long.clone(), Vec::with_capacity(pattern.len())));
+    assert!(
+        dropped
+            .as_mut()
+            .poll(&mut Context::from_waker(std::task::Waker::noop()))
+            .is_pending(),
+        "cancellation must exercise a direct read still waiting for prior work"
+    );
+    let submitted = stream.record_event()?;
+    let last = pattern.len() - 1..pattern.len();
+    assert!(
+        long.slice(last)?.device_ptr_mut(&stream).is_err(),
+        "an extent not yet read is not written while the read is pending"
+    );
+    drop(dropped);
+    assert!(
+        submitted.query()?,
+        "a dropped direct read waits for the card before its memory is released"
+    );
+    drop(long.device_ptr_mut(&stream)?);
+    assert!(
+        clumsy_runtime::block_on(stream.read_into(long, Vec::new())).is_err(),
+        "a destination shorter than the source is refused"
+    );
     println!(
-        "ASYNC_DOWNLOAD_PASS {}: pending polls={polls}, wakeups={wakes}, independent task progressed, exact prefix/raw/clone bytes, bounds and stream checks, cancelled destination unchanged",
+        "ASYNC_DOWNLOAD_PASS {}: pending polls={polls}, wakeups={wakes}, independent task progressed, exact prefix/raw/clone bytes, bounds and stream checks, cancelled destination unchanged, dropped direct read drained",
         B::BACKEND.name()
     );
     Ok(())

@@ -103,6 +103,65 @@ fn extents<B: GpuBackend>() -> Test {
     Ok(())
 }
 
+/// A read into memory its caller owns lands whole and gives the memory back,
+/// whether the memory is new or was used before and wherever it begins.
+fn direct<B: GpuBackend>() -> Test {
+    const EXTENT: usize = 32 << 20;
+    let stream = Device::<B>::new(0)?.new_stream()?;
+    let long = (0..2 * EXTENT + (3 << 20) + 4099)
+        .map(|i| (i % 251) as u8)
+        .collect::<Vec<_>>();
+    // A byte, a page and a byte, an extent, an extent and a byte, and a tail after two extents.
+    for bytes in [1, 4097, EXTENT, EXTENT + 1, long.len()] {
+        let expected = &long[long.len() - bytes..];
+        let device = stream.clone_htod(expected)?;
+        let mut host = clumsy_runtime::block_on(stream.read_into(device.clone(), Vec::with_capacity(bytes)))?;
+        assert!(host == expected, "{bytes} bytes into new memory");
+        host.fill(0);
+        host.clear();
+        let host = clumsy_runtime::block_on(stream.read_into(device.clone(), host))?;
+        assert!(host == expected, "{bytes} bytes into memory used before");
+        // Memory that begins three bytes into its allocation, after bytes that stay.
+        let mut odd = vec![0x11u8; 3];
+        odd.reserve_exact(bytes);
+        let odd = clumsy_runtime::block_on(stream.read_into(device, odd))?;
+        assert!(
+            odd[..3] == [0x11; 3] && odd[3..] == *expected,
+            "{bytes} bytes past a prefix"
+        );
+    }
+    let empty = stream.clone_htod::<u8>(&[])?;
+    assert!(clumsy_runtime::block_on(stream.read_into(empty, vec![7u8; 2]))? == [7, 7]);
+    let device = stream.clone_htod(&long[..9])?;
+    let full = clumsy_runtime::block_on(stream.read_into(device, Vec::from([7u8; 2])));
+    assert!(full.is_err(), "bytes a buffer holds are not room for a read");
+    let device = stream.clone_htod(&long[..4097])?;
+    assert!(
+        clumsy_runtime::block_on(stream.read_into(device.clone(), Vec::with_capacity(4096))).is_err(),
+        "a destination shorter than the source is refused"
+    );
+    let other = Device::<B>::new(0)?.new_stream()?;
+    assert!(
+        clumsy_runtime::block_on(other.read_into(device, Vec::with_capacity(4097))).is_err(),
+        "a source of another stream is refused"
+    );
+    Ok(())
+}
+
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "requires CUDA and pinned-memory support"]
+fn cuda_direct() -> Test {
+    direct::<clumsy_gpu_driver::Cuda>()
+}
+
+#[cfg(feature = "hip")]
+#[test]
+#[ignore = "requires HIP and pinned-memory support"]
+fn hip_direct() -> Test {
+    direct::<clumsy_gpu_driver::Hip>()
+}
+
 #[cfg(feature = "cuda")]
 #[test]
 #[ignore = "requires CUDA and pinned-memory support"]

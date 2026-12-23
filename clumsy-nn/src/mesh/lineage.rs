@@ -61,6 +61,7 @@ use sha2::{
 
 use super::log::Position;
 use super::train::Seat;
+pub(super) use crate::checkpoint::Room;
 use crate::checkpoint::{
     SavedValues,
     Staged,
@@ -324,12 +325,31 @@ pub(super) fn cuts<T>(seat: &Seat<T>) -> Result<()> {
     Ok(())
 }
 
+/// What a process does, once its parts of a checkpoint are written, with the host memory
+/// they were read into. `clumsy.mesh.checkpoint.room` selects it when this crate is built.
+#[clumsy_compute_macros::clumsy_config("clumsy.mesh.checkpoint.room")]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+enum CheckpointRoom {
+    /// It keeps it, and the next checkpoint is read into it. A card fills memory that was
+    /// used before at the rate of its link, so every checkpoint after the first is read
+    /// in a fraction of the time. Between two checkpoints the process holds as much host
+    /// memory as it does while it takes one.
+    #[default]
+    Kept,
+    /// It gives it back. Every checkpoint is read into new memory, which has to be given
+    /// its frames while the card waits.
+    Released,
+}
+
 /// Read what `seats` hold for the checkpoint `identity`: the parts of the coordinates of
 /// replica 0 among them, and the hash of what each coordinate holds. Every value is copied
-/// to host memory and hashed on this thread.
-pub(super) async fn take<T>(seats: &[Seat<T>], identity: &Identity) -> Result<Taken> {
+/// to host memory, into the buffers `room` has for it, and hashed on this thread. What is
+/// hashed and not written leaves its buffers to the values read after it.
+pub(super) async fn take<T>(seats: &[Seat<T>], identity: &Identity, room: &mut Room) -> Result<Taken> {
     let mut files = Vec::new();
     let mut digests = Vec::with_capacity(seats.len());
+    let kept = CheckpointRoom::default() == CheckpointRoom::Kept;
+    room.begin();
     for seat in seats {
         let coord = seat.coord();
         let [stage, slice] = [MeshAxis::Stage, MeshAxis::Slice].map(|axis| coord.index(axis));
@@ -338,7 +358,7 @@ pub(super) async fn take<T>(seats: &[Seat<T>], identity: &Identity) -> Result<Ta
         let mut digest = Sha256::new();
         for kind in Kind::ALL {
             let store = kind.of(seat);
-            let mut snapshot = store.snapshot().await?;
+            let mut snapshot = store.snapshot(room).await?;
             let hashes: BTreeMap<Box<str>, Box<str>> = (snapshot.hashes().iter())
                 .map(|(name, hash)| ((**name).into(), hex(hash)))
                 .collect();
@@ -359,10 +379,13 @@ pub(super) async fn take<T>(seats: &[Seat<T>], identity: &Identity) -> Result<Ta
                 };
                 snapshot.describe(PART_KEY, serde_json::to_string(&described)?);
                 files.push((kind.file([stage, slice]), snapshot.into_staged()));
+            } else if kept {
+                room.keep(snapshot.into_buffers());
             }
         }
         digests.push((coord, digest.finalize().into()));
     }
+    room.end();
     Ok(Taken {
         files,
         digests: digests.into(),
@@ -401,23 +424,30 @@ fn write(directory: &Path, files: &[(String, Staged)]) -> io::Result<()> {
 
 /// Write the parts `taken` holds, off this thread, within `within`. A process is idle for
 /// the World while it writes, so a slow disk is not taken for a process that is stuck. What
-/// went wrong is what the process says of the window.
+/// went wrong is what the process says of the window. The memory the parts were read into
+/// comes back to `room` with the thread that wrote them, where [`CheckpointRoom`] keeps it.
 pub(super) async fn put(
     world: &World,
     identity: &Identity,
     taken: &mut Taken,
     within: Duration,
+    room: &mut Room,
 ) -> Result<Outcome<(), Box<str>>> {
     let files = core::mem::take(&mut taken.files);
     if files.is_empty() {
         return Ok(Ok(()));
     }
     let directory = identity.directory();
-    let written = clumsy_runtime::run_blocking(move || write(&directory, &files));
+    let kept = CheckpointRoom::default() == CheckpointRoom::Kept;
+    // Memory that is given back is given back by the thread that wrote from it.
+    let written = clumsy_runtime::run_blocking(move || (write(&directory, &files), kept.then_some(files)));
     Ok(match world.idle(world.within(within, written)).await? {
         None => Err(format!("a part was not written within {within:?}").into()),
-        Some(Err(error)) | Some(Ok(Err(error))) => Err(format!("a part was not written: {error}").into()),
-        Some(Ok(Ok(()))) => Ok(()),
+        Some(Err(error)) => Err(format!("a part was not written: {error}").into()),
+        Some(Ok((written, files))) => {
+            room.keep((files.into_iter().flatten()).flat_map(|(_, staged)| staged.into_buffers()));
+            written.map_err(|error| format!("a part was not written: {error}").into())
+        }
     })
 }
 

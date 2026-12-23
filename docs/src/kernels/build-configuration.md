@@ -219,6 +219,21 @@ The driver in `clumsy-nn` owns the choice. Under either value, writing the
 stores is idle and bounded by the checkpoint's own time, and publishing them
 is idle and bounded by the pass deadline.
 
+## Where the memory of a checkpoint goes
+
+`clumsy.mesh.checkpoint.room` selects what a process of a
+[mesh program that trains](../training/mesh-training.md#take-a-checkpoint)
+does with the host memory its parts of a checkpoint were read into, once they
+are written:
+
+| Value | Selection |
+| --- | --- |
+| `Kept` (default) | The next checkpoint is read into it. A card fills memory that was used before at the rate of its link, so every checkpoint after the first is read in a fraction of the time. Between two checkpoints the process holds as much host memory as it does while it takes one |
+| `Released` | It is given back. Every checkpoint is read into new memory, which is given its frames while the card waits |
+
+The driver in `clumsy-nn` owns the choice. Parts that were not written within
+their time take their memory with them under either value.
+
 ## What a late refusal answers
 
 A member of a [gang](../runtime/gangs.md#what-ends-a-gang) can find that it

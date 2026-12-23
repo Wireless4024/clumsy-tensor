@@ -1,5 +1,5 @@
-//! Take a checkpoint of a matrix that the slices of a mesh hold in parts, restore it, and say
-//! what each stage took of time and of host memory.
+//! Take two checkpoints of a matrix that the slices of a mesh hold in parts, restore the
+//! second, and say what each stage took of time and of host memory.
 //! Run with: cargo run --locked -p clumsy-nn --release --example mesh_checkpoint -- <directory> [parameters] [slices]
 //! CPU is the default. For CUDA or HIP, enable the matching Cargo feature and set
 //! CLUMSY_DEVICE to cuda(0) or hip(0).
@@ -8,8 +8,8 @@
 //! Each seat holds its rows of an F32 matrix and the dense moments of its AdamW, so a
 //! checkpoint holds three times the bytes of the parameters. No step is taken, so the
 //! moments are zeros. `<directory>` is the lineage:
-//! the run begins two epochs there, one that takes the checkpoint and one that resumes from
-//! it, and leaves the parts for the caller to remove.
+//! the run begins two epochs there, one that takes the checkpoints and one that resumes from
+//! the second, and leaves the parts of both for the caller to remove.
 use std::path::{
     Path,
     PathBuf,
@@ -154,36 +154,41 @@ async fn main() -> Result<()> {
     let held = sums(&trainer).await?;
     say("built", began.elapsed());
 
-    let (began, asked) = (Instant::now(), SystemTime::now());
-    let saved = trainer
-        .checkpoint(WITHIN)
-        .await?
-        .context("a process alone takes its checkpoint")?;
-    let (took, told) = (began.elapsed(), SystemTime::now());
-    let token = saved
-        .kept
-        .map_err(|cause| anyhow::anyhow!("the checkpoint has no mark: {cause}"))?;
-    let taken = Checkpoint::latest(&directory)?.context("the lineage has no checkpoint")?;
-    anyhow::ensure!(
-        *taken.token() == *token,
-        "the lineage holds another checkpoint than this run took"
-    );
-    let parts = lineage
-        .directory()
-        .join(format!("checkpoint-{}-{}", taken.epoch(), taken.window()));
-    // The last sync of the parts is not told apart from their publication, so the two
-    // are one stage here.
-    let begun = begun(&parts)?;
-    let stage = |name: &str, from: Option<SystemTime>, to: Option<SystemTime>| match from
-        .zip(to)
-        .and_then(|(from, to)| to.duration_since(from).ok())
-    {
-        Some(took) => println!("{name:<24} {:>9.3} s", took.as_secs_f64()),
-        None => println!("{name:<24}   unknown"),
-    };
-    stage("read and hashed", Some(asked), begun);
-    stage("written and published", begun, Some(told));
-    say("taken, all of it", took);
+    // The first checkpoint is read into new host memory, and the second into the memory the
+    // first was read into, unless this crate was built to release it.
+    for memory in ["new memory", "the memory of the one before"] {
+        println!("a checkpoint read into {memory}:");
+        let (began, asked) = (Instant::now(), SystemTime::now());
+        let saved = trainer
+            .checkpoint(WITHIN)
+            .await?
+            .context("a process alone takes its checkpoint")?;
+        let (took, told) = (began.elapsed(), SystemTime::now());
+        let token = saved
+            .kept
+            .map_err(|cause| anyhow::anyhow!("the checkpoint has no mark: {cause}"))?;
+        let taken = Checkpoint::latest(&directory)?.context("the lineage has no checkpoint")?;
+        anyhow::ensure!(
+            *taken.token() == *token,
+            "the lineage holds another checkpoint than this run took"
+        );
+        let parts = lineage
+            .directory()
+            .join(format!("checkpoint-{}-{}", taken.epoch(), taken.window()));
+        // The last sync of the parts is not told apart from their publication, so the two
+        // are one stage here.
+        let begun = begun(&parts)?;
+        let stage = |name: &str, from: Option<SystemTime>, to: Option<SystemTime>| match from
+            .zip(to)
+            .and_then(|(from, to)| to.duration_since(from).ok())
+        {
+            Some(took) => println!("{name:<24} {:>9.3} s", took.as_secs_f64()),
+            None => println!("{name:<24}   unknown"),
+        };
+        stage("read and hashed", Some(asked), begun);
+        stage("written and published", begun, Some(told));
+        say("taken, all of it", took);
+    }
     drop(trainer.into_seats());
     world.finish().await?;
 

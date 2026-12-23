@@ -385,6 +385,8 @@ pub struct Trainer<'w, T> {
     source: Source<T>,
     /// Where the run keeps its log and its checkpoints, when it keeps any.
     kept: Option<Keeps>,
+    /// The host memory the last checkpoint was read into, for the next one.
+    room: lineage::Room,
     /// Set when the program has the driver take back the gangs that ask.
     admits: Option<Admits>,
 }
@@ -565,6 +567,7 @@ impl<'w, T: OptimizerElement + Serialize + DeserializeOwned> Trainer<'w, T> {
             at: from,
             source,
             kept: None,
+            room: lineage::Room::default(),
             admits: None,
         };
         trainer.in_step()?;
@@ -954,12 +957,12 @@ impl<'w, T: OptimizerElement + Serialize + DeserializeOwned> Trainer<'w, T> {
             window: number,
             at: self.at,
         };
-        let take = lineage::take(&self.seats, &identity);
+        let take = lineage::take(&self.seats, &identity, &mut self.room);
         let mut taken = match CheckpointRead::default() {
             CheckpointRead::Idle => world.idle(take).await??,
             CheckpointRead::Running => take.await?,
         };
-        let written = lineage::put(world, &identity, &mut taken, within).await?;
+        let written = lineage::put(world, &identity, &mut taken, within, &mut self.room).await?;
         let longest = gang::report_note_max(world.mesh().extent(REPLICA));
         let note = lineage::Said::note(&taken, &written, longest)?;
         let Source::World { writer, .. } = &mut self.source else {
