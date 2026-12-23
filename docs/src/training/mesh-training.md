@@ -282,8 +282,8 @@ state of its optimizers there and follows its row there, as it would alone.
 
 On the cards below such replicas held one state, bit for bit. The cotangents
 of a window are summed in one order and reach every replica as the same bits,
-and in the default build each operation of the AdamW step rounded alike on the
-three devices: in F32 the step is
+and in the default build the AdamW step left the same bits on the three
+devices at every checkpoint: in F32 the step is
 [one kernel](https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-kernels/optim/src/scalar.rs),
 in F64 a
 [sequence of Tensor operations](https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-tensor/src/optim/typed.rs).
@@ -297,8 +297,8 @@ window, the loss and the cotangents of its samples, can differ from the CPU's
 in its last places, and every replica then steps on that. The MLP of the
 tests, as three replicas of two slices, was this far from the same job on the
 CPU, counted over the 204 elements of each kind that its six processes hold,
-so that an element that differs is counted once for each of the three
-replicas:
+so that an element that differs is counted once for each process that holds
+it:
 
 | Element type | Committed windows | Parameters | First moments | Second moments |
 | --- | --- | --- | --- | --- |
@@ -316,15 +316,16 @@ job on one card said another loss than the job on the CPU in 13 of the 64
 windows, the first of them window 37, and the job on three devices in 4, the
 first of them window 38. In F64 the loss of every window was the same.
 
-- A replay runs every replica's part in one process on one device, so it does
-  not reproduce such a job bit for bit. How far a replay ends from one has not
-  been measured.
+- A replay runs every replica's part in one process on one device, so it need
+  not reproduce bit for bit a job with a replica on another device. How far a
+  replay ends from one has not been measured.
 - Where a step does round otherwise on one device, that replica holds another
   state than the others. A checkpoint that [compares the copies](#limits)
   then has no mark and says which coordinate differs, nobody is taken back on
   it, and the run goes on. A replica that stands is not brought back to the
   state of the others. One that is lost and taken back restores what replica
-  0 wrote, and so does every replica of a later epoch.
+  0 wrote, and so does every replica of a later epoch that starts from a
+  checkpoint.
 - The numbers are of dense F32 and F64 values under AdamW, with every member
   one default build. Not measured: BF16 parameters, a build with another
   [arithmetic policy](../kernels/arithmetic-policy.md), the `vendor-math`
@@ -408,7 +409,7 @@ it. A replica the window ran without has no samples in it: its coordinates run
 the row on anything of the right shape and send no seed back. What a replay is
 left with equals what the job's processes hold, bit for bit where no replica
 was absent and every replica trained on the device the replay runs on: a job
-with [replicas on other devices](#replicas-on-other-devices) is not
+with [replicas on other devices](#replicas-on-other-devices) need not be
 reproduced so. It writes nothing, and a checkpoint asked of it is not taken.
 
 A run of several epochs is replayed one log after the other. The windows of
