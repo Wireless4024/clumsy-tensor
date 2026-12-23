@@ -13,14 +13,14 @@ fn label_status_preserves_first_position_masks_guards_and_empty_reset() {
     ] {
         let mut output = [77u64, 99, 77];
         // The validator writes only the middle word, including an empty scan.
-        unsafe {
-            i64::VALIDATE.dispatch(ClassArgs {
-                labels: Global::from(labels),
-                output: Global::new_mut(output.as_mut_ptr().add(1)),
-                rows: labels.len() as u64,
-                cols: 3,
-            });
-        }
+        let args = ClassArgs {
+            labels: Global::from(labels),
+            output: Global::new_mut(&mut output[1]),
+            rows: labels.len() as u64,
+            cols: 3,
+        };
+        assert_eq!(i64::VALIDATE.admission().unwrap()(&args), Ok(1));
+        unsafe { i64::VALIDATE.dispatch(args) };
         assert_eq!(output, [77, expected, 77]);
     }
 }

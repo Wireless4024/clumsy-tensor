@@ -782,13 +782,16 @@ async fn declined_operations_are_computed_by_the_cpu_when_transfers_are_permitte
         moved.sum(1, false).await.unwrap_err(),
         moved.max(1, false).await.unwrap_err(),
         moved.argmin(1).await.unwrap_err(),
+        cross_entropy(&moved, &moved_rows, -1, Reduction::None)
+            .await
+            .unwrap_err(),
     ] {
         assert!(refusal.downcast_ref::<UnsupportedOperation>().is_some(), "{refusal:#}");
     }
     assert_eq!(
         counts(),
         before,
-        "a refused reduction must not upload axes or allocate output"
+        "a refused reduction must not upload axes or allocate output or label status"
     );
     falls_back!("sum", |x, _rows, _weight| x.sum(1, false));
     falls_back!("max", |x, _rows, _weight| x.max(1, false));
@@ -844,9 +847,17 @@ async fn declined_operations_are_computed_by_the_cpu_when_transfers_are_permitte
             to_le_bytes(&rms_norm(&narrow, &narrow_weight, 1e-5).await?).await?
         );
         let tracked = moved_narrow.clone().with_grad()?;
+        let before = counts();
         let refusal = rms_norm(&tracked, &moved_narrow_weight, 1e-5).await.unwrap_err();
-        assert!(refusal.downcast_ref::<UnsupportedOperation>().is_some(), "{refusal:#}");
-        assert!(format!("{refusal:#}").contains("tracked input"), "{refusal:#}");
+        assert_eq!(
+            refusal.downcast_ref::<UnsupportedOperation>().unwrap().operation,
+            "clumsy_rmsnorm_stats_bf16"
+        );
+        assert_eq!(
+            counts(),
+            before,
+            "a missing RMSNorm VJP must precede transfers and allocations"
+        );
     }
     // A fill has no input to move: the CPU fills and the values move to the device.
     let refusal = creation::full(7f32, &[2, 2], &owner).await.unwrap_err();

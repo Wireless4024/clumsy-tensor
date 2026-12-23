@@ -323,6 +323,7 @@ fills, dropout of untracked inputs, indexing, and a binary operation the
 provider does not declare run through their family's kernel entries where
 the provider's module publishes them. The same applies to the
 [supported reductions and normalization](../features/clumsy-tensor.md#reductions-and-normalization),
+[class-index cross-entropy](../features/clumsy-tensor.md#sorting-indexing-and-loss),
 [dense matrix products](../features/clumsy-tensor.md#matmul-routes),
 including products of decoded weights, FP8 encoding and
 [quantized decoding](../features/clumsy-tensor.md#quantized-storage), cached

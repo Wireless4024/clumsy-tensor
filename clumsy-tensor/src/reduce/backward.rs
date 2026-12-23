@@ -5,10 +5,7 @@ use crate::operation::creation;
 use crate::operation::{
     Contribution,
     GradientSink,
-    kernel::{
-        Input,
-        Kernel,
-    },
+    kernel::Kernel,
     record::{
         SingleRule,
         record_single,
@@ -249,27 +246,6 @@ pub(super) async fn normalise_tangent<const N: usize>(
     eps: f64,
 ) -> Result<Option<Tensor>> {
     graph::normalise_tangent(input, weight, tangents, statistics, eps).await
-}
-
-/// # Safety
-/// Bind initialized dense operands of the entry's declared extents and a
-/// disjoint output which the entry fully initializes with `shape` values.
-async unsafe fn row_output<T: TensorElement, A>(
-    inputs: &[&Tensor],
-    shape: &[usize],
-    entry: TypedKernel<A>,
-    bind: impl FnOnce(&[Input<'_>], *mut T) -> Result<A>,
-) -> Result<Tensor> {
-    let owner = inputs[0].device().to_owned();
-    let output = crate::ValueSpec::dense::<T>(shape, owner.clone())?;
-    let kernel = Kernel::new(&owner, &clumsy_kernels::REDUCE, &entry);
-    // SAFETY: the caller supplies the packet and full-write guarantees above.
-    let [result] = unsafe {
-        kernel
-            .allocate(inputs, [output], &[], &(), |i, o, _| bind(i, o[0].dense::<T>()?))
-            .await?
-    };
-    Ok(result)
 }
 
 // A filtered shader bundle can still run the original composed VJP. Never

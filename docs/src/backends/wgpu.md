@@ -125,6 +125,7 @@ The copy and the contiguous operation both need runnable shader records.
 | Convolution | Untracked BF16 [`conv1d`](../tensors/convolution.md) on one owner, with strided NCL input and OIK weights. The padded length and packet geometry must fit in 32 bits. |
 | Scan and triangular solve | F32 `cumsum` and untracked F32 `operation::linalg::solve_lower_unit` pack strided inputs on the device. The [row scan](../features/clumsy-kernels.md#reduction-shader-builds) uses 512 invocations per group without a partition pass. Tracked nonempty scans require the reverse entry for first-order gradients. The unit-lower solve uses 256 invocations and 16 KiB of workgroup storage. Each input and output must fit the [buffer limits](#device-limits). |
 | Tensor softmax | `softmax(axis)` accepts F32, F64 or BF16 with fewer than 2^31 values. Use `-1` for the last axis. Tensor moves the selected axis last, packs rows on the device within the copy limits below and restores axis order. F32 and widened BF16 rows through width 2,048 and F64 rows through 1,024 need 128 invocations per workgroup; wider rows need 1,024. Backward uses stored probabilities. For BF16 it rounds products to the seed dtype before summing in F32. Empty outputs need no softmax launch. Decimal softmax is CPU only. |
+| Tensor cross-entropy | [Class-index loss](../training/normalization-and-loss.md#cross-entropy-from-logits) accepts fewer than 2^31 F32 or F64 logits. Tensor packs the class axis last and validates the labels on-device. Nonempty tracked logits require the matching backward entry. Mean uses checked `index_select` to count supervised rows and divides by that count. |
 | Tensor LayerNorm | `layer_norm(input, weight, bias, eps)` normalizes the last dimension of F32, F64 or BF16 inputs with matching weight and bias vectors and fewer than 2^31 input values. Tensor packs views on-device. BF16 uses F32 working values, rounding once after the affine transform. For F32 working values with widths divisible by four and 16-byte aligned origins, a 128-invocation workgroup computes a row and its statistics together. Other rows use 512 invocations for moments and 256 for affine. Backward supports all three inputs and uses the forward mean and reciprocal standard deviation. Empty results need no normalization launch. |
 | Tensor RMSNorm | `rms_norm(input, weight, eps)` accepts matching BF16, F32 or F64 values, fewer than 2^31 in all. Tensor packs views on-device. The regular entry uses 32 invocations; BF16 and F32 rows of at least 128 values can use the [256-invocation entry](spirv.md#work-items-and-workgroup-values). Empty outputs need no launch. BF16 accumulates in F32 and rounds the normalized value to BF16 **before** scaling. Input and weight gradients preserve that boundary, with F32 sums and the requested BF16 or F32 destinations. |
 | Tensor unit-offset RMSNorm | `rms_norm_unit_offset` applies `weight + 1` in F32 and rounds only the product to the input dtype. Contiguous BF16 operands on one device can use one [workgroup pass](spirv.md#work-items-and-workgroup-values) for rows of at least 128 values. Shorter rows, tracked operands, capture and other layouts use the ordinary casts, scalar add and F32 `rms_norm`. |
@@ -182,12 +183,13 @@ inputs are therefore not established on a Mac by either route.
 ### Check pointwise and reduction coverage
 
 Use a `CLUMSY_KERNEL_BUNDLE` store with `data` for device packing and fills
-and `indexing` for `max_with_index`. Build the families below without entry
+and `indexing` for `max_with_index` and mean cross-entropy. Build the families below without entry
 filters. `unary::inventory`, `pointwise::inventory` and `reduce::inventory`
 compare each generated inventory under `target/kernels/spirv` with the receipt,
 embedded SPIR-V archive and typed cases. They need no adapter. The reduction
-checks cover sums, means, sums of squares, extrema and scans. Other groups
-and unavailable packets are reported separately. Compare public operations
+checks cover sums, means, sums of squares, extrema, scans, softmax, normalization
+and cross-entropy. Native alternatives, blocked signatures and unavailable packets
+are reported separately. Compare public operations
 and first-order gradients with the CPU on a Vulkan adapter:
 
 ```sh
@@ -217,6 +219,10 @@ For `reduce::filtered_scan_and_mask`, add a `reduce` bundle containing only
 and `clumsy_sum_to_f32` to that diagnostic store. A nonempty `cumsum` can
 then run untracked but must refuse tracked inputs. Without `Equal`, the
 maximum gradient must use the row mask kernel to share gradients across ties.
+
+For `reduce::filtered_loss`, use a separate `reduce` bundle with only
+`clumsy_class_validate_u8` and `clumsy_cross_entropy_u8_f32`. Untracked loss
+must run, but tracking logits must fail without `clumsy_cross_entropy_backward_u8_f32`.
 
 ## First-order training
 

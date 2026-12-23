@@ -169,15 +169,17 @@ Use the workgroup `[X, 1, 1]` declared by each entry and dispatch along X.
 Check device limits first: even a record without optional capabilities can
 require 1,024 invocations. F64 arithmetic requires native Float64 and the
 record's float controls, not native Int64. Sum-to-shape, inline full sum, tiled extrema,
-the row extrema mask, both unpartitioned row scans, softmax and normalization
-report shader invocation counts through `TypedKernel::admission`. Regular row
+the row extrema mask, both unpartitioned row scans, softmax, normalization,
+class validation and cross-entropy report shader invocation counts through
+`TypedKernel::admission`. Regular row
 adjoints use 32 invocations per row (per column for weight gradients). BF16
 RMSNorm terms and input gradients and the BF16 softmax F32 finalizer use one
 logical invocation per element. For extrema this admits a single pass over fewer
 than 2^31 nonempty input values. Use `PreparedReduce::shader_extreme_plan`
 for scalar-width tiles and keep the unused partials binding distinct.
 For the subset exposed through Tensor, see
-[reductions and normalization](clumsy-tensor.md#reductions-and-normalization).
+[reductions and normalization](clumsy-tensor.md#reductions-and-normalization)
+and [class loss](clumsy-tensor.md#sorting-indexing-and-loss).
 
 | Entry | Values and packet contract | X |
 | --- | --- | --- |
@@ -185,7 +187,7 @@ For the subset exposed through Tensor, see
 | Column sum | F32, F64. Batched workgroup-Y tiles or logical 32-lane inputs. Height is `16 / output_vec`. | 512 |
 | Minimum, maximum, argmin, argmax | BF16, F32, F64. Use the prepared dimensions, physical strides and logical strides. Match `V` to the output vector width (1, 2 or 4). Index outputs are U32; strict entries select the first logical tie or NaN. | 512 / V; 1,024 for simple indices |
 | Full sum; sum of squares | F32/F64 full sum with inline or external axes; contiguous BF16/F32 squares widened to F64. Keep the logical worker count across passes. | 512 |
-| Class validation; cross entropy and backward | U8/U16/U24/U32/I64 labels. Validate the U64 status even for empty input. F32/F64 loss per row or gradient per logit. | 1; 32 |
+| Class validation; cross-entropy and backward | U8/U16/U24/U32/I64 labels. One invocation writes the U64 status even for zero labels. For fewer than 2^31 logits, one workgroup per row writes an F32/F64 loss or a gradient per logit. | 1; 32 |
 | Softmax | Dense F32, F64. Select a subgroup or register entry covering the entire row, or the streaming entry. | 128; 1,024; 1,024 |
 | Inclusive cumulative sum | F32 rows, forward and reverse. Partitioned scans use at most 512 totals, one per contiguous partition in scan order. | 512 |
 | RMSNorm and RMS statistics | BF16 with F32 accumulation, F32, F64. The wide-row entries cover BF16, F32 and BF16 with unit-offset scaling in F32. | 32; 256 |

@@ -126,7 +126,13 @@ cotangent. Labels are not differentiable. Empty and fully ignored batches have
 a zero sum, a NaN mean and zero logits gradients. Nonempty batches require at
 least one class.
 
-With matching F32/F64 gradients, all three reductions support graph-building
+On Vulkan SPIR-V, keep logits and targets on one device. All three reductions
+support first-order logits gradients; see the [device limits](../backends/wgpu.md#supported-execution).
+The class validator scans nonempty labels on their owner. On CUDA, HIP and
+Vulkan it waits for one eight-byte status, not the labels or logits. Mean
+also uses checked indexing to count supervised targets.
+
+On CPU, CUDA and HIP with matching F32/F64 gradients, all three reductions support graph-building
 backward, joint Hessian-vector products and repeated differentiation. The first
 backward still uses the fused class kernel. Its recorded derivative reuses the
 shared softmax rule and a unit-seed class gradient, retaining the original
@@ -142,11 +148,6 @@ A seed-only tangent uses the incoming seed direction without reading the old
 seed value, including when that old value is zero or nonfinite. Labels remain
 nondifferentiable. An empty mean tangent follows the same `0/0` arithmetic as
 the empty mean value; its input derivatives are empty.
-
-The current bounds validator scans labels on their owner and, on CUDA/HIP, reads
-one eight-byte status back to the host. This validation wait is synchronous. It
-does not download label or logit payloads or deliberately trigger a device
-fault.
 
 ## Dropout with explicit replay
 

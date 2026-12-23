@@ -940,6 +940,29 @@ fn rows_and_cols(dense: &Tensor) -> (usize, usize) {
     (dense.numel().checked_div(cols).unwrap_or(0), cols)
 }
 
+/// # Safety
+/// Bind initialized dense operands of the entry's declared extents and a
+/// disjoint output which the entry fully initializes with `shape` values.
+pub(crate) async unsafe fn row_output<T: TensorElement, A>(
+    inputs: &[&Tensor],
+    shape: &[usize],
+    entry: TypedKernel<A>,
+    bind: impl FnOnce(&[crate::operation::kernel::Input<'_>], *mut T) -> Result<A>,
+) -> Result<Tensor> {
+    use crate::operation::kernel::Kernel;
+
+    let owner = inputs[0].device().to_owned();
+    let output = crate::ValueSpec::dense::<T>(shape, owner.clone())?;
+    let kernel = Kernel::new(&owner, &clumsy_kernels::REDUCE, &entry);
+    // SAFETY: the caller supplies the packet and full-write guarantees above.
+    let [result] = unsafe {
+        kernel
+            .allocate(inputs, [output], &[], &(), |i, o, _| bind(i, o[0].dense::<T>()?))
+            .await?
+    };
+    Ok(result)
+}
+
 #[cfg(feature = "dynamic")]
 #[allow(clippy::await_holding_refcell_ref)] // Protect the source during table upload and submission.
 async fn dynamic_extreme<T>(
