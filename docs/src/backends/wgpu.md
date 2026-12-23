@@ -301,21 +301,26 @@ clumsy_upsample_nearest2d_f32  clumsy_upsample_bilinear2d_f32
 
 ## First-order training
 
-With the [shader store](#enable-and-select) built, run one F32 linear regression
-step on WGPU with automatic transfers off:
+Train a two-layer F32 classifier for one step on Vulkan SPIR-V. Build the
+[shader store](#enable-and-select) first, then disable automatic transfers:
 
 ```sh
 CLUMSY_DEVICE='wgpu(adapter=0)' CLUMSY_AUTO_TRANSFER=0 \
   cargo test --locked -p clumsy-nn --no-default-features --features wgpu \
-  --test adamw_training -- --ignored --exact wgpu_accumulated_linear_adamw
+  --test adamw_training -- --ignored --exact wgpu_accumulated_classifier_adamw --nocapture
 ```
 
-The test accumulates squared-error gradients from two microbatches into one
-`GradStore`. It checks the weight, bias, gradients and both AdamW moments on
-the selected owner, then reads them back explicitly for comparison with the
-analytical first step. The example selects `MomentPolicy::Dense` with
-`AdamW::new_with_options` to inspect the dense moments. It does not establish
-higher-order differentiation or transformer training.
+The classifier projects two inputs to four hidden units, applies SiLU and
+produces three logits. Two microbatches of three rows accumulate summed
+cross-entropy gradients into one `GradStore`. One label is ignored. The test
+checks the loss, all four parameter gradients, updated weights and biases,
+and both dense AdamW moments against a single six-row CPU batch. It prints
+the loss, device memory domain and embedded shader digests.
+
+For an analytical check, substitute `wgpu_accumulated_linear_adamw` to run
+linear regression with squared error. Both tests use `MomentPolicy::Dense`
+and read back results explicitly. Neither qualifies higher-order derivatives
+or transformer training.
 
 The [automatic policy](../training/optimizers.md#bnb8-moments-and-master-weights)
 can select BNB8 for F32 and BF16 parameters. Use `optim` and `data` on a Vulkan

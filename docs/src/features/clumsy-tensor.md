@@ -516,7 +516,7 @@ wherever the operations do.
 
 | Update | Working type | Parameter storage | State | CPU | CUDA and HIP | WGPU |
 | --- | --- | --- | --- | --- | --- | --- |
-| `AdamWUpdate` | F32 | F32 | Dense F32 moments | Yes | Yes | Yes |
+| `AdamWUpdate` | F32 | F32 | Dense F32 moments | Yes | Yes | Yes, including a [two-layer classifier step on Vulkan](../backends/wgpu.md#first-order-training) |
 | `TypedAdamWUpdate`, `AdamWOptimizer` | F32, F64, DECIMAL128, DECIMAL512 | Any type whose working type is accepted | Dense moments in the working type | Yes | Yes, without decimals | F32 on F32: Yes. Other pairs follow the elementwise rows |
 | `SgdUpdate` | The same | The same | Dense velocity | Yes | Yes, without decimals | Follows the elementwise rows |
 | `Bnb8AdamWUpdate` | F32 | F32, BF16 | U8 codes with one F32 scale per 256 values | Yes | Yes | Vulkan SPIR-V, nine storage bindings |

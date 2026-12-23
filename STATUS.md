@@ -73,6 +73,7 @@ which is not evidence that it fails.
 | HIP, the other 27 released processors from `gfx1010` to `gfx1310` | Nothing | Compiled; runtime untested |
 | WGPU, Vulkan SPIR-V | RTX 4080 and Apple M4 (MoltenVK) | [Qwen3.5-0.8B text inference](docs/src/backends/wgpu.md#qwen35-text-inference) with resident BF16 weights and KV, automatic transfers off. Cached replay and greedy token checks pass. Logits and layer states miss strict HF CUDA parity. |
 | WGPU, Vulkan SPIR-V | Linux, adapter 0 | [F32 linear regression](docs/src/backends/wgpu.md#first-order-training): two microbatches, first-order gradients and a dense AdamW step with automatic transfers off. |
+| WGPU, Vulkan SPIR-V | RTX 4080 and RX 9070 XT | [F32 classifier](docs/src/backends/wgpu.md#first-order-training): two linear layers, SiLU, cross-entropy and a dense AdamW step. Accumulated gradients, parameters and both moments match the CPU within tolerance with automatic transfers off. |
 
 The NVIDIA runs used drivers 535, 570, 580, 595 and 620; the
 [driver each image needs](docs/src/backends/cuda.md#driver-versions-for-the-released-images)

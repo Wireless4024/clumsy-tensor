@@ -22,10 +22,11 @@ async fn construct(store: &VarStore, vb: VarBuilder) -> Result<(Linear, AdamW)> 
     let optimizer = AdamW::new(store.parameters(), optimizer_config(), vb.pp("optimizer")).await?;
     Ok((layer, optimizer))
 }
+const INPUTS: [f32; 12] = [1., 0., -1., 0., 0., 1., 0., -1., 1., 1., -1., -1.];
 fn data() -> Result<(Tensor, Tensor)> {
     // y = 2*x0 - 3*x1 + 0.5, with independent bias and full-rank design.
     Ok((
-        Tensor::from_slice(&[1f32, 0., -1., 0., 0., 1., 0., -1., 1., 1., -1., -1.], &[6, 2])?,
+        Tensor::from_slice(&INPUTS, &[6, 2])?,
         Tensor::from_slice(&[2.5f32, -1.5, -2.5, 3.5, -0.5, 1.5], &[6, 1])?,
     ))
 }
@@ -60,6 +61,20 @@ async fn same(a: &VarStore, b: &VarStore) -> Result<()> {
     Ok(())
 }
 
+async fn dense_adam(store: &VarStore, vb: &VarBuilder, config: AdamWConfig) -> Result<AdamW> {
+    AdamW::new_with_options(
+        store.parameters(),
+        config,
+        StepSchedules::default(),
+        AdamWOptions {
+            moments: MomentPolicy::Dense,
+            ..Default::default()
+        },
+        vb.pp("optimizer"),
+    )
+    .await
+}
+
 async fn accumulated_linear_step(device: Device) -> Result<()> {
     let store = VarStore::for_training()?;
     let vb = VarBuilder::from_store(store.clone(), DType::F32, device.clone()).with_init(Init::Zeros);
@@ -70,17 +85,7 @@ async fn accumulated_linear_step(device: Device) -> Result<()> {
         epsilon: 0.25,
         ..optimizer_config()
     };
-    let mut adam = AdamW::new_with_options(
-        store.parameters(),
-        config,
-        StepSchedules::default(),
-        AdamWOptions {
-            moments: MomentPolicy::Dense,
-            ..Default::default()
-        },
-        vb.pp("optimizer"),
-    )
-    .await?;
+    let mut adam = dense_adam(&store, &vb, config).await?;
     let (input, target) = data()?;
     let input = input.to_device(&device).await?;
     let target = target.to_device(&device).await?;
@@ -134,6 +139,114 @@ async fn wgpu_accumulated_linear_adamw() -> Result<()> {
     assert!(matches!(&device, Device::Dynamic(d) if d.erased().backend().name() == "wgpu"));
     assert!(!clumsy_tensor::transfer::auto_transfer_enabled());
     accumulated_linear_step(device).await
+}
+
+async fn classifier_step(device: &Device, batch: usize) -> Result<(f32, VarStore, GradStore, AdamW)> {
+    use clumsy_tensor::operation::loss::{
+        Reduction,
+        cross_entropy,
+    };
+
+    let store = VarStore::for_training()?;
+    let vb = VarBuilder::from_store(store.clone(), DType::F32, device.clone()).with_init(Init::Zeros);
+    let model = seq()
+        .add(linear(2, 4, vb.pp("hidden")).await?.with_activation(Activation::Silu))
+        .add(linear(4, 3, vb.pp("output")).await?);
+    // Distinct rows keep the hidden gradient from cancelling across classes.
+    for (name, shape) in [("hidden.weight", [4, 2]), ("output.weight", [3, 4])] {
+        let weights: Vec<_> = (0..shape[0] * shape[1])
+            .map(|i| ((7 * i % 13) as f32 - 6.) / 8.)
+            .collect();
+        store
+            .set(name, &Tensor::from_slice_on(&weights, &shape, device).await?)
+            .await?;
+    }
+    let mut adam = dense_adam(&store, &vb, optimizer_config()).await?;
+    let inputs = Tensor::from_slice_on(&INPUTS, &[6, 2], device).await?;
+    let labels = Tensor::from_slice_on(&[0u32, 2, 1, 2, 1, u32::MAX], &[6], device).await?;
+    let mut gradients = GradStore::new();
+    let mut total = 0.;
+    for start in (0..6).step_by(batch) {
+        let logits = model.forward_t(&[inputs.narrow(0, start, batch)?], true).await?;
+        assert!(logits.device().same_device(&device.as_ref()));
+        let loss = cross_entropy(&logits, &labels.narrow(0, start, batch)?, -1, Reduction::Sum).await?;
+        assert!(loss.device().same_device(&device.as_ref()));
+        gradients.accumulate(&loss, None).await?;
+        total += loss.detach().to_device(&Device::Cpu).await?.as_slice::<f32>()?[0];
+    }
+    assert_eq!(adam.step(&gradients).await?, 4);
+    assert_eq!(adam.step_count()?, 1);
+    Ok((total, store, gradients, adam))
+}
+
+async fn accumulated_classifier_step(device: &Device) -> Result<()> {
+    // A single CPU batch is independent of how GradStore combines the two backwards.
+    let (expected, reference, cpu_grad, cpu_adam) = classifier_step(&Device::Cpu, 6).await?;
+    let (loss, store, gradients, adam) = classifier_step(device, 3).await?;
+    assert!(
+        (loss - expected).abs() <= 1e-6 + 1e-5 * expected.abs(),
+        "{loss} vs {expected}"
+    );
+    eprintln!("F32 classifier sum loss: {loss} vs CPU {expected}");
+    for p in &reference.parameters() {
+        let name = p.name();
+        let cpu = p.variable().tensor();
+        let parameter = store.get(name)?;
+        let (m, v) = adam.moments(name)?;
+        let (cpu_m, cpu_v) = cpu_adam.moments(name)?;
+        let gradient = cpu_grad.get(cpu)?.unwrap();
+        assert!(gradient.as_slice::<f32>()?.iter().any(|&g| g != 0.), "{name}");
+        for (role, actual, expected) in [
+            ("gradient", gradients.get(&parameter)?.unwrap(), gradient),
+            ("parameter", &parameter, cpu),
+            ("first", m, cpu_m),
+            ("second", v, cpu_v),
+        ] {
+            assert!(actual.device().same_device(&device.as_ref()));
+            assert_eq!(actual.shape(), expected.shape());
+            let host = actual.detach().to_device(&Device::Cpu).await?;
+            for (&a, &b) in host.as_slice::<f32>()?.iter().zip(expected.as_slice::<f32>()?.iter()) {
+                assert!((a - b).abs() <= 1e-6 * (1. + b.abs()), "{name} {role}: {a} vs {b}");
+            }
+        }
+    }
+    Ok(())
+}
+
+#[clumsy_compute_macros::test]
+async fn cpu_accumulated_classifier_adamw() -> Result<()> {
+    accumulated_classifier_step(&Device::Cpu).await
+}
+
+#[cfg(feature = "wgpu")]
+#[clumsy_compute_macros::test]
+#[ignore = "requires Vulkan SPIR-V, CLUMSY_DEVICE=wgpu and CLUMSY_AUTO_TRANSFER=0"]
+async fn wgpu_accumulated_classifier_adamw() -> Result<()> {
+    use sha2::{
+        Digest,
+        Sha256,
+    };
+    let device = Device::from_env()?;
+    let Device::Dynamic(owner) = &device else {
+        panic!("select WGPU")
+    };
+    let owner = owner.erased();
+    assert_eq!(owner.backend().name(), "wgpu");
+    assert!(!clumsy_tensor::transfer::auto_transfer_enabled());
+    eprintln!("WGPU classifier PCI domain: {:x?}", owner.memory_domain());
+    for family in ["data", "nn", "binary", "unary", "reduce", "optim"] {
+        let module = clumsy_kernels::Module::registered(family);
+        let shaders = clumsy_kernels::catalogue::with_variant(&module, owner.backend(), |_, v| {
+            v.and_then(clumsy_kernels::Variant::shaders)
+        })
+        .expect("embedded shaders");
+        eprintln!(
+            "{family} spirv_sha256={:02x?} wgsl={}",
+            &Sha256::digest(shaders.spirv)[..],
+            shaders.wgsl.is_some()
+        );
+    }
+    accumulated_classifier_step(&device).await
 }
 
 #[clumsy_compute_macros::test]
