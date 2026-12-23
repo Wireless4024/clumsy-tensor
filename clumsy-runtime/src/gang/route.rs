@@ -1,6 +1,8 @@
 //! A route moves the bytes of a transfer over one session: one transfer each way at a time,
 //! chunk by chunk, and never a chunk the receiver has not asked for.
 
+#[cfg(feature = "fastrace")]
+use super::tracing;
 use super::{
     attempt::{
         Announced,
@@ -280,8 +282,12 @@ impl Route {
     /// another label or length ends the attempt with a [`Mismatch`], and so does every other
     /// failure, a wait past the deadline and a send dropped part-way.
     pub async fn send(&self, label: &[u8], source: &impl ByteSource) -> io::Result<()> {
-        let _turn = self.sending.acquire().await;
         let total = source.byte_len();
+        #[cfg(feature = "fastrace")]
+        let traced = tracing::Exchange::begin("gang.send", &*self.scope, self.peer, "label", label, total);
+        let _turn = self.sending.acquire().await;
+        #[cfg(feature = "fastrace")]
+        traced.turned();
         let chunks = async {
             named(label)?;
             let mut report = TransferReport {
@@ -295,7 +301,10 @@ impl Route {
                     let (read, credit) = self.endpoint.recv_tagged(CREDIT, space).await;
                     read.map(|_| credit)
                 };
-                let asked = self.within("to be asked for a chunk", asked).await?;
+                let asked = self.within("to be asked for a chunk", asked);
+                #[cfg(feature = "fastrace")]
+                let asked = traced.waiting(asked);
+                let asked = asked.await?;
                 let Some((lengths, asked_label)) = asked.split_at_checked(16) else {
                     return Err(io::Error::other("a credit is too short"));
                 };
@@ -316,13 +325,18 @@ impl Route {
                 };
                 self.within("to hand over a chunk", chunk).await?;
                 self.scope.sent(length);
+                #[cfg(feature = "fastrace")]
+                traced.moved(length);
                 report.completed_bytes += length;
                 if report.completed_bytes >= total {
                     return Ok(());
                 }
             }
         };
-        self.guarded("sending to", chunks).await
+        let sent = self.guarded("sending to", chunks).await;
+        #[cfg(feature = "fastrace")]
+        traced.ended(&sent);
+        sent
     }
 
     /// Receive the transfer `label` of exactly `bytes` into `landing`.
@@ -331,7 +345,11 @@ impl Route {
     /// flight that has nowhere to land. Every failure, a wait past the deadline and a receive
     /// dropped part-way end the attempt.
     pub async fn receive(&self, label: &[u8], bytes: usize, landing: &mut impl Landing) -> io::Result<()> {
+        #[cfg(feature = "fastrace")]
+        let traced = tracing::Exchange::begin("gang.receive", &*self.scope, self.peer, "label", label, bytes);
         let _turn = self.receiving.acquire().await;
+        #[cfg(feature = "fastrace")]
+        traced.turned();
         let chunks = async {
             named(label)?;
             let mut offset = 0;
@@ -345,34 +363,50 @@ impl Route {
                 // The receive is polled first, so it waits before the credit leaves.
                 let posted = self.endpoint.recv_into(DATA, length, destination);
                 let asked = self.endpoint.send_tagged(CREDIT, credit);
-                let (landed, asked) = self
-                    .within("for a chunk it asked for", join(posted, asked).map(Ok))
-                    .await?;
+                let chunk = self.within("for a chunk it asked for", join(posted, asked).map(Ok));
+                #[cfg(feature = "fastrace")]
+                let chunk = traced.waiting(chunk);
+                let (landed, asked) = chunk.await?;
                 asked.0?;
                 landed.result?;
                 landing.landed(landed.destination)?;
                 self.scope.received(length);
+                #[cfg(feature = "fastrace")]
+                traced.moved(length);
                 offset += length;
                 if offset >= bytes {
                     return Ok(());
                 }
             }
         };
-        self.guarded("receiving from", chunks).await
+        let received = self.guarded("receiving from", chunks).await;
+        #[cfg(feature = "fastrace")]
+        traced.ended(&received);
+        received
     }
 
     /// Check that the peer holds the same bytes under the name `what`: a digest of a plan,
     /// for one. Both ends call it in the same order. A peer that holds other bytes is
     /// [refused](super::Refusal), and the attempt ends.
     pub async fn agree(&self, what: &str, ours: &[u8]) -> io::Result<()> {
+        #[cfg(feature = "fastrace")]
+        let traced = {
+            let (what, bytes) = (what.as_bytes(), ours.len());
+            tracing::Exchange::begin("gang.agree", &*self.scope, self.peer, "what", what, bytes)
+        };
         let _turn = self.agreeing.acquire().await;
+        #[cfg(feature = "fastrace")]
+        traced.turned();
         let compared = async {
             if ours.len() > AGREE_MAX {
                 return Err(io::Error::other(format!("the {what} is too long to agree on")));
             }
             let said = self.endpoint.send_tagged(AGREE, ours.to_vec());
             let heard = self.endpoint.recv_tagged(AGREE, Vec::with_capacity(AGREE_MAX));
-            let ((said, _), (heard, theirs)) = self.within("to agree", join(said, heard).map(Ok)).await?;
+            let both = self.within("to agree", join(said, heard).map(Ok));
+            #[cfg(feature = "fastrace")]
+            let both = traced.waiting(both);
+            let ((said, _), (heard, theirs)) = both.await?;
             said?;
             heard?;
             if *theirs != *ours {
@@ -381,7 +415,10 @@ impl Route {
             }
             Ok(())
         };
-        self.guarded("agreeing with", compared).await
+        let agreed = self.guarded("agreeing with", compared).await;
+        #[cfg(feature = "fastrace")]
+        traced.ended(&agreed);
+        agreed
     }
 
     /// Tell the peer that the pass `pass` begins, with `note`, which is no longer than

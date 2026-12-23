@@ -35,7 +35,8 @@ refused: step 2 (clumsy.mesh.linear) is refused: SpreadsDisagree at operand 0 al
 ```
 
 The same program [runs as two processes](../runtime/gangs.md), one slice in
-each, and prints the same sums.
+each, and prints the same sums. Built for it, the two write the pass as
+[spans of one trace](../runtime/gangs.md#follow-a-job-across-its-processes).
 
 Every region goes through the same four steps:
 

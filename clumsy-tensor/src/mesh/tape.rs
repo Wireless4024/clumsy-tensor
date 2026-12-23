@@ -178,8 +178,12 @@ impl<const I: usize, const O: usize> Run<I, O> {
     /// the exchange of the run, as [`follow`](super::follow) does.
     pub async fn backward(self, cotangents: [Option<Tensor>; O]) -> Result<[Option<Tensor>; I]> {
         let underway = Underway::new(self.seat.exchange.clone());
-        let returned = self.send_back(cotangents).await;
-        underway.end(returned)
+        #[cfg(feature = "fastrace")]
+        let (pass, coord) = (self.seat.pass, self.seat.coord);
+        let returned = self.send_back(cotangents);
+        #[cfg(feature = "fastrace")]
+        let returned = super::tracing::pass("mesh.backward", pass, coord, returned);
+        underway.end(returned.await)
     }
 
     async fn send_back(self, cotangents: [Option<Tensor>; O]) -> Result<[Option<Tensor>; I]> {

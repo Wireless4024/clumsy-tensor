@@ -530,7 +530,7 @@ pub struct Attempt {
 pub async fn join(bootstrap: &Bootstrap, published: &Entries) -> io::Result<Attempt> {
     // The span is held, not entered: nothing below runs under it as a local parent.
     #[cfg(feature = "fastrace")]
-    let _joining = super::tracing::member("gang.join", bootstrap);
+    let _joining = super::tracing::joining("gang.join", bootstrap);
     let until = Instant::now() + bootstrap.rendezvous_deadline;
     match timeout_at(until, gather(bootstrap, published, until)).await {
         Ok(joined) => joined,

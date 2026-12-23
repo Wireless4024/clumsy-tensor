@@ -102,7 +102,7 @@ fn main() -> ExitCode {
     // The launcher hears how this member leaves from the member, wherever it runs.
     let refused = refusal(&error).is_some();
     leaving(refused, &error.to_string());
-    // The launcher has heard: what is left to write of the spans no longer keeps it waiting.
+    // The launcher has heard why before this process waits for its spans to be written.
     #[cfg(feature = "fastrace")]
     clumsy_runtime::gang::flush_spans();
     ExitCode::from(if refused { EXIT_REFUSED } else { 1 })

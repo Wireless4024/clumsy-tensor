@@ -349,6 +349,14 @@ fn field<'a>(span: &'a str, key: &str) -> &'a str {
     &span[from..from + span[from..].find('"').unwrap()]
 }
 
+/// The property `key` of `span`, one line of a file of spans.
+#[cfg(all(unix, feature = "fastrace-enable"))]
+fn property<'a>(span: &'a str, key: &str) -> &'a str {
+    let opens = format!("[\"{key}\",\"");
+    let from = span.find(&opens).unwrap_or_else(|| panic!("no {key} in {span}")) + opens.len();
+    &span[from..from + span[from..].find('"').unwrap()]
+}
+
 /// What each file of spans in `directory` holds.
 #[cfg(all(unix, feature = "fastrace-enable"))]
 fn span_files(directory: &std::path::Path) -> Vec<String> {
@@ -382,10 +390,11 @@ fn members_report_under_a_launcher_that_does_not() {
 
     let files = span_files(&spans);
     assert_eq!(files.len(), 2, "{files:?}");
-    let spans_written: Vec<&str> = files.iter().flat_map(|file| file.lines()).collect();
-    assert_eq!(spans_written.len(), 2, "{files:?}");
-    let (one, other) = (spans_written[0], spans_written[1]);
-    assert_eq!((field(one, "name"), field(other, "name")), ("gang.join", "gang.join"));
+    let joins = files.iter().flat_map(|file| file.lines());
+    let joins: Vec<&str> = joins.filter(|span| field(span, "name") == "gang.join").collect();
+    let [one, other] = *joins else {
+        panic!("not one join to a member: {files:?}");
+    };
     assert_eq!(field(one, "trace_id"), field(other, "trace_id"), "{files:?}");
     assert_eq!(field(one, "parent_id"), field(other, "parent_id"), "{files:?}");
     assert_ne!(field(one, "parent_id"), "0000000000000000", "{one}");
@@ -445,6 +454,36 @@ fn a_gang_is_one_trace_across_its_processes() {
     }
     slots.sort();
     assert_eq!(slots, [Some(0), Some(1)]);
+
+    // What a member sends is a span at both ends, which the label and the two ends tie
+    // together. Each end says how many bytes moved and how long it waited for its peer.
+    let (sends, receives, agreed) = (named("gang.send"), named("gang.receive"), named("gang.agree"));
+    assert_eq!((sends.len(), receives.len(), agreed.len()), (2, 2, 2), "{files:?}");
+    for send in sends {
+        let (here, there) = (property(send, "here"), property(send, "there"));
+        let other = |receive: &&&str| (property(receive, "here"), property(receive, "there")) == (there, here);
+        let [receive] = *receives.iter().filter(other).collect::<Vec<_>>() else {
+            panic!("no one receive for {send}: {files:?}");
+        };
+        for end in [send, *receive] {
+            assert_eq!(field(end, "trace_id"), trace, "{end}");
+            assert_eq!(field(end, "parent_id"), field(incarnation, "span_id"), "{end}");
+            let moved = (property(end, "label"), property(end, "bytes"), property(end, "moved"));
+            assert_eq!(moved, ("process", "4", "4"), "{end}");
+            assert_eq!(property(end, "ended"), "done", "{end}");
+            property(end, "wait_ns").parse::<u64>().unwrap();
+        }
+        // The two ends are two processes.
+        assert!(!files.iter().any(|file| file.contains(send) && file.contains(*receive)));
+    }
+    for agreement in agreed {
+        assert_eq!(
+            field(agreement, "parent_id"),
+            field(incarnation, "span_id"),
+            "{agreement}"
+        );
+        assert_eq!(property(agreement, "what"), "plan", "{agreement}");
+    }
     std::fs::remove_dir_all(&spans).unwrap();
 }
 

@@ -113,6 +113,7 @@ pub use tracing::{
     flush_spans,
     report_spans_from_env,
     report_spans_into,
+    span,
 };
 
 /// The exit status of a program that was [refused](Refusal), and of a launcher whose job

@@ -258,15 +258,13 @@ struct Standing {
     trace: Box<str>,
 }
 
-/// The trace the launcher has the work of the member `bootstrap` seats under, in the text
-/// this process was answered with when it arrived as that member. `None` for a member that
-/// did not arrive at a launcher, and for one whose launcher answered none.
+/// The member this process arrived as, and the trace the launcher has its work under, in the
+/// text the launcher answered. `None` for a process that did not arrive at a launcher, and
+/// for one whose launcher answered no trace.
 #[cfg(feature = "fastrace")]
-pub(super) fn traced(bootstrap: &Bootstrap) -> Option<&'static str> {
+pub(super) fn traced() -> Option<(&'static Bootstrap, &'static str)> {
     let standing = STANDING.get()?;
-    let seated = &standing.bootstrap;
-    let trace = &*standing.trace;
-    (seated.gang == bootstrap.gang && seated.slot == bootstrap.slot && !trace.is_empty()).then_some(trace)
+    (!standing.trace.is_empty()).then_some((&standing.bootstrap, &*standing.trace))
 }
 
 /// A process is one member: it arrives once.

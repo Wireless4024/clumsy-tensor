@@ -9,6 +9,10 @@
 //! Tracing decides nothing: no deadline, order or liveness reads a span.
 
 use std::{
+    cell::{
+        Cell,
+        RefCell,
+    },
     fmt::{
         self,
         Write as _,
@@ -50,6 +54,7 @@ use super::{
     Bootstrap,
     Identity,
     lifeline,
+    route::Scope as RouteScope,
 };
 
 /// The directory a program [reports](report_spans_from_env) its spans into, when it is set.
@@ -126,23 +131,162 @@ impl Scope {
     }
 }
 
-/// A span `name` of what the member `bootstrap` seats does, under the incarnation the
-/// launcher answered it with. It collects nothing for a member no launcher answered, and for
-/// one whose launcher answered no context or one this build does not read.
-pub(super) fn member(name: &'static str, bootstrap: &Bootstrap) -> Span {
-    let context = lifeline::traced(bootstrap).and_then(SpanContext::decode_w3c_traceparent);
-    let Some(context) = context else {
-        return Span::noop();
-    };
-    Span::root(name, context).with_properties(|| {
-        [
-            ("job", bootstrap.gang.job.to_string()),
-            ("gang", bootstrap.gang.gang.to_string()),
-            ("epoch", bootstrap.gang.epoch.to_string()),
-            ("incarnation", bootstrap.gang.incarnation.to_string()),
-            ("slot", bootstrap.slot.to_string()),
-        ]
-    })
+/// The incarnation this process was seated in as a member, as the parent of its spans, and
+/// who the member is. `None` for a process no launcher answered, and for one whose launcher
+/// answered no context or one this build does not read.
+fn seated() -> Option<(SpanContext, &'static Bootstrap)> {
+    let (bootstrap, context) = lifeline::traced()?;
+    Some((SpanContext::decode_w3c_traceparent(context)?, bootstrap))
+}
+
+/// Who the member `bootstrap` seats is, as the properties of a span.
+fn member(bootstrap: &Bootstrap) -> [(&'static str, String); 5] {
+    [
+        ("job", bootstrap.gang.job.to_string()),
+        ("gang", bootstrap.gang.gang.to_string()),
+        ("epoch", bootstrap.gang.epoch.to_string()),
+        ("incarnation", bootstrap.gang.incarnation.to_string()),
+        ("slot", bootstrap.slot.to_string()),
+    ]
+}
+
+/// A span `name` of what the member `bootstrap` seats does to join its gang, under the
+/// incarnation the launcher answered it with. It collects nothing for a process that did not
+/// arrive as that member.
+pub(super) fn joining(name: &'static str, bootstrap: &Bootstrap) -> Span {
+    match seated() {
+        Some((incarnation, seated)) if seated.gang == bootstrap.gang && seated.slot == bootstrap.slot => {
+            Span::root(name, incarnation).with_properties(|| member(bootstrap))
+        }
+        _ => Span::noop(),
+    }
+}
+
+/// A span `name` of what this process does now.
+///
+/// In a process that was seated as a member, the span is in the trace of its job: under the
+/// span its caller runs in, when the caller has made a span of that trace the local parent of
+/// its thread, and else under the incarnation the member was seated in, where it says which
+/// member that is. A local parent of another trace, as a program's own root is, is kept as a
+/// link of the span. In any other process the span goes under the local parent of its
+/// thread, and collects nothing when there is none.
+///
+/// The span is the root of a collection of its own, so it is written when it ends and not
+/// when the span above it does: a process that is killed has written what had ended.
+pub fn span(name: &'static str) -> Span {
+    let above = SpanContext::current_local_parent();
+    match (seated(), above) {
+        (Some((incarnation, _)), Some(above)) if above.trace_id == incarnation.trace_id => Span::root(name, above),
+        (Some((incarnation, bootstrap)), above) => {
+            let span = Span::root(name, incarnation).with_properties(|| member(bootstrap));
+            match above {
+                Some(above) => span.with_link(above),
+                None => span,
+            }
+        }
+        (None, Some(above)) => Span::root(name, above),
+        (None, None) => Span::noop(),
+    }
+}
+
+/// What one exchange with a peer over a route did, which its span says once the exchange has
+/// ended or was dropped.
+pub(super) struct Exchange {
+    span: Span,
+    began: Instant,
+    turn: Cell<Duration>,
+    waited: Cell<Duration>,
+    moved: Cell<usize>,
+    /// How the exchange ended, once it has: the error, for one that failed.
+    ended: RefCell<Option<Option<Box<str>>>>,
+}
+
+impl Exchange {
+    /// The exchange `name` over a route of `scope` with the peer in the slot `peer`, which
+    /// begins now: `bytes` bytes under the name `what`, which `named` calls it by. The two
+    /// ends are named as the causes of the scope name them.
+    pub fn begin(
+        name: &'static str,
+        scope: &dyn RouteScope,
+        peer: u32,
+        named: &'static str,
+        what: &[u8],
+        bytes: usize,
+    ) -> Self {
+        let span = span(name).with_properties(|| {
+            [
+                ("here", scope.here()),
+                ("there", scope.there(peer)),
+                (named, label(what)),
+                ("bytes", bytes.to_string()),
+            ]
+        });
+        Self {
+            span,
+            began: Instant::now(),
+            turn: Cell::default(),
+            waited: Cell::default(),
+            moved: Cell::default(),
+            ended: RefCell::default(),
+        }
+    }
+
+    /// The exchange has its turn on the route from here on.
+    pub fn turned(&self) {
+        self.turn.set(self.began.elapsed());
+    }
+
+    /// Count how long `wait` takes as a wait of the exchange on its peer.
+    pub async fn waiting<T>(&self, wait: impl Future<Output = T>) -> T {
+        let began = Instant::now();
+        let waited = wait.await;
+        self.waited.set(self.waited.get() + began.elapsed());
+        waited
+    }
+
+    /// `bytes` more bytes have moved.
+    pub fn moved(&self, bytes: usize) {
+        self.moved.set(self.moved.get() + bytes);
+    }
+
+    /// The exchange ended as `ended`.
+    pub fn ended<T>(&self, ended: &io::Result<T>) {
+        let failed = ended.as_ref().err().map(|error| error.to_string().into());
+        *self.ended.borrow_mut() = Some(failed);
+    }
+}
+
+impl Drop for Exchange {
+    fn drop(&mut self) {
+        let ended = match self.ended.take() {
+            Some(None) => "done".to_owned(),
+            Some(Some(error)) => format!("failed: {error}"),
+            None => "dropped".to_owned(),
+        };
+        self.span.add_properties(|| {
+            [
+                ("moved", self.moved.get().to_string()),
+                ("turn_ns", self.turn.get().as_nanos().to_string()),
+                ("wait_ns", self.waited.get().as_nanos().to_string()),
+                ("ended", ended),
+            ]
+        });
+    }
+}
+
+/// What a transfer or an agreement is named by, as a span says it: text as it is, and
+/// anything else in hexadecimal.
+fn label(what: &[u8]) -> String {
+    let plain = |byte: &u8| byte.is_ascii_graphic() || *byte == b' ';
+    match std::str::from_utf8(what) {
+        Ok(text) if !text.is_empty() && what.iter().all(plain) => text.to_owned(),
+        _ => what
+            .iter()
+            .fold(String::with_capacity(2 * what.len()), |mut hex, byte| {
+                let _ = write!(hex, "{byte:02x}");
+                hex
+            }),
+    }
 }
 
 /// Report the spans of this process into the directory [`SPANS_ENV`] names, when it names

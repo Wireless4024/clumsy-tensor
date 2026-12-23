@@ -40,6 +40,8 @@ mod refusal;
 mod rules;
 mod scope;
 mod tape;
+#[cfg(feature = "fastrace")]
+mod tracing;
 mod transit;
 mod value;
 mod world;

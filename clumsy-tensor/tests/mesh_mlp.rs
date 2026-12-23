@@ -484,6 +484,8 @@ fn a_member_of_a_gang_of_processes() {
     let Some(bootstrap) = arrive().unwrap() else {
         return;
     };
+    #[cfg(feature = "fastrace")]
+    clumsy_runtime::gang::report_spans_from_env().unwrap();
     // The mesh the member seats, which is the gang's size unless the launcher says otherwise.
     let seats = bootstrap.job.get("seats").map(|seats| seats.parse().unwrap());
     let ((mesh, pieces), dtype) = gang_case(seats.unwrap_or(bootstrap.gang.slots));
@@ -542,9 +544,149 @@ fn a_member_of_a_gang_of_processes() {
         }
         Result::<()>::Ok(())
     };
-    if let Err(error) = clumsy_runtime::run(member) {
-        std::process::exit(leaving(&error).into());
+    let ran = clumsy_runtime::run(member);
+    // A member that fails tells its launcher why before it waits for its spans.
+    let left = ran.as_ref().err().map(leaving);
+    #[cfg(feature = "fastrace")]
+    clumsy_runtime::gang::flush_spans();
+    if let Some(status) = left {
+        std::process::exit(status.into());
     }
+}
+
+/// The text of the field `key` of `span`, one line of a file of spans.
+#[cfg(feature = "fastrace")]
+fn field<'a>(span: &'a str, key: &str) -> &'a str {
+    let opens = format!("\"{key}\":\"");
+    let from = span.find(&opens).unwrap_or_else(|| panic!("no {key} in {span}")) + opens.len();
+    &span[from..from + span[from..].find('"').unwrap()]
+}
+
+/// The property `key` of `span`, one line of a file of spans.
+#[cfg(feature = "fastrace")]
+fn property<'a>(span: &'a str, key: &str) -> &'a str {
+    let opens = format!("[\"{key}\",\"");
+    let from = span.find(&opens).unwrap_or_else(|| panic!("no {key} in {span}")) + opens.len();
+    &span[from..from + span[from..].find('"').unwrap()]
+}
+
+/// A pass of a gang of two processes is one trace. Each direction of the pass at a member is
+/// under the incarnation the launcher seated the member in, each transition under its
+/// direction, and what one member sends for a transition is what the other receives: the two
+/// spans have one label, and each has its bytes and its wait.
+#[cfg(feature = "fastrace")]
+#[test]
+fn a_pass_of_a_gang_of_processes_is_one_trace() {
+    let spans = std::env::temp_dir().join(format!("clumsy-mesh-spans-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&spans);
+    // The launcher runs in this process, which writes its spans beside its members'.
+    let launcher = clumsy_runtime::gang::report_spans_into(&spans).unwrap();
+    let job = Job {
+        name: "mesh trace".into(),
+        rendezvous_deadline: Duration::from_secs(60),
+        pass_deadline: Duration::from_secs(60),
+        settings: Entries::default(),
+        members: vec![Entries::default(); 2].into(),
+        gangs: 1,
+        starts: None,
+        fabric: Fabric::LOOPBACK,
+        record: false,
+        restarts: 0,
+        lineage: None,
+        base: None,
+        holds: Box::default(),
+        trace: None,
+    };
+    let mut program = Command::new(std::env::current_exe().unwrap());
+    program
+        .args(["--exact", MEMBER, "--nocapture"])
+        .stdout(Stdio::null())
+        .env(clumsy_runtime::gang::SPANS_ENV, &spans);
+    assert_eq!(launch(&job, &mut program).unwrap(), End::Finished);
+    clumsy_runtime::gang::flush_spans();
+
+    let read = |file: std::io::Result<std::fs::DirEntry>| {
+        let path = file.unwrap().path();
+        (*path == *launcher, std::fs::read_to_string(path).unwrap())
+    };
+    let files: Vec<(bool, String)> = std::fs::read_dir(&spans).unwrap().map(read).collect();
+    let named = |file: &str, name: &str| -> Vec<String> {
+        let spans = file.lines().filter(|span| field(span, "name") == name);
+        spans.map(str::to_owned).collect()
+    };
+    let own = &files
+        .iter()
+        .find(|(launcher, _)| *launcher)
+        .expect("the launcher's file")
+        .1;
+    let members: Vec<&str> = files
+        .iter()
+        .filter(|(launcher, _)| !launcher)
+        .map(|(_, file)| &**file)
+        .collect();
+    assert_eq!(members.len(), 2, "{files:?}");
+
+    // The trace is the job's, and the members are under the incarnation of its gang.
+    let job = named(own, "gang.job")
+        .into_iter()
+        .find(|job| property(job, "job") == "mesh trace");
+    let job = job.expect("the span of the job");
+    let trace = field(&job, "trace_id");
+    let incarnations = named(own, "gang.incarnation");
+    let incarnation = incarnations.iter().find(|span| field(span, "trace_id") == trace);
+    let incarnation = field(incarnation.expect("the span of the incarnation"), "span_id");
+
+    let pass = PASS.to_string();
+    let mut moved = Vec::new();
+    for member in &members {
+        // A member also runs every slice as tasks of its one thread, to hold its own slice
+        // against: those passes are its work as well, and hand their bytes over in memory.
+        let (forward, backward) = (named(member, "mesh.forward"), named(member, "mesh.backward"));
+        assert!(!forward.is_empty() && !backward.is_empty(), "{member}");
+        let directions: Vec<String> = forward.into_iter().chain(backward).collect();
+        for direction in &directions {
+            assert_eq!(field(direction, "trace_id"), trace, "{direction}");
+            assert_eq!(field(direction, "parent_id"), incarnation, "{direction}");
+            assert_eq!(property(direction, "pass"), pass, "{direction}");
+        }
+        let transitions = named(member, "mesh.transition");
+        assert!(!transitions.is_empty(), "{member}");
+        for transition in &transitions {
+            let above = |direction: &String| field(direction, "span_id") == field(transition, "parent_id");
+            assert!(directions.iter().any(above), "{transition}");
+        }
+        // Every transfer of the member is under one of its transitions.
+        for way in ["gang.send", "gang.receive"] {
+            for transfer in named(member, way) {
+                assert_eq!(field(&transfer, "trace_id"), trace, "{transfer}");
+                let above = |transition: &String| field(transition, "span_id") == field(&transfer, "parent_id");
+                assert!(transitions.iter().any(above), "{transfer}");
+                assert_eq!(property(&transfer, "ended"), "done", "{transfer}");
+                assert_eq!(property(&transfer, "moved"), property(&transfer, "bytes"), "{transfer}");
+                property(&transfer, "wait_ns").parse::<u64>().unwrap();
+                let (label, bytes) = (property(&transfer, "label"), property(&transfer, "bytes"));
+                moved.push((
+                    way,
+                    label.to_owned(),
+                    bytes.to_owned(),
+                    property(&transfer, "here").to_owned(),
+                ));
+            }
+        }
+    }
+    // Each send has its receive at the other member, under the same label with the same bytes.
+    let sent = moved.iter().filter(|(way, ..)| *way == "gang.send");
+    let mut sends = 0;
+    for (_, label, bytes, here) in sent {
+        let received = |(way, its, moved, there): &&(&str, String, String, String)| {
+            *way == "gang.receive" && its == label && moved == bytes && there != here
+        };
+        assert_eq!(moved.iter().filter(received).count(), 1, "{label}: {moved:?}");
+        sends += 1;
+    }
+    assert!(sends >= 2, "{moved:?}");
+    assert_eq!(moved.len(), 2 * sends, "{moved:?}");
+    std::fs::remove_dir_all(&spans).unwrap();
 }
 
 #[test]
