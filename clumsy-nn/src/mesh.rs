@@ -27,7 +27,6 @@ pub use lineage::{
     Lineage,
 };
 pub use log::{
-    Base,
     Checkpointed,
     Decision,
     Header,

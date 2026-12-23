@@ -242,9 +242,26 @@ it found: committed, or skipped when it vetoes. Its notes are held to the
 lengths they have in a job of one gang for each replica, so a program that
 runs alone says nothing a job could not. A note that is longer, or a record
 that fails, ends its windows as it ends a member's attempt: the window stays
-undecided and every later call returns the cause. `world.replicas(&window)`
+undecided and every later call to open, await or close one returns the cause.
+`world.replicas(&window)`
 says which replicas a window has terms of: every one alone, and those of the
 gangs that stand in a job.
+
+What a program gets wrong about its windows it gets wrong in every attempt,
+so the process is refused, with status 78 and no restart, alone and in a job
+alike: when it opens or awaits a window, or parts, with one still open, when
+it awaits a window that it is to open, and when it closes a window that is
+not the open one. A job refuses what takes another process to get wrong as
+well: a window opened or awaited before the World has started, a second
+start, a window opened by a process that is to await it, a payload sent to
+another gang, a term of another gang's replica, and a cotangent added across
+the gangs outside the window of that number. Over a window that is open or
+is not, a sum outside its window and a World that has not started, a process
+whose attempt has ended leaves with what ended it instead: a window whose
+close failed stays open, and a start that failed starts nothing. A process
+alone whose windows have ended was told the cause when they did, and parts
+without a refusal. A program whose step failed leaves with that error, and
+does not finish first.
 
 A window is committed when every process holds its results, computed from the
 window's version, and only a committed window is applied. A gang that is lost
@@ -307,7 +324,8 @@ value would find there, however the value is cut.
   its program chooses, and a launcher's setting
   [can name one](../runtime/gangs.md#write-a-program-for-a-gang).
 - **Between gangs only the sum of an input's cotangent crosses**, inside a
-  window, and a window carries one run. In a `World` of one gang, or of a
+  window, and a window carries one run. Anything else that would cross
+  refuses the process. In a `World` of one gang, or of a
   process alone, the replicas hand their shares to each other as its slices
   do. A process alone has windows of its own. One gang has none, however
   many processes it has, and refuses one: its members have no way to tell

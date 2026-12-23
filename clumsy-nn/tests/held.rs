@@ -220,6 +220,16 @@ async fn an_optimizer_of_whole_values_refuses_a_part() -> Result<()> {
     let muon = Muon::<f32>::new_typed(cut.parameters(), Default::default(), builder::<f32>(&VarStore::new()));
     let refused = muon.await.err().expect("Muon over a part");
     assert!(refused.to_string().contains("a part of a larger value"), "{refused:#}");
+
+    // A norm is of whole values, whatever gradients came back.
+    let none = clumsy_tensor::autograd::GradStore::new();
+    let clipped = optim::clip_grad_norm(&cut.parameters(), &none, 1.0).await;
+    let refused = clipped.err().expect("a norm over a part");
+    assert!(refused.to_string().contains("a part of a larger value"), "{refused:#}");
+    assert_eq!(
+        optim::clip_grad_norm(&entire.parameters(), &none, 1.0).await?.norm(),
+        0.0
+    );
     Ok(())
 }
 

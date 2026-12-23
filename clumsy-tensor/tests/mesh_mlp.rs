@@ -60,6 +60,7 @@ use clumsy_tensor::mesh::{
     ValueLabel,
     World,
     dry_run,
+    exit_status,
     follow,
     leaving,
 };
@@ -891,9 +892,15 @@ fn a_process_alone_opens_and_decides_its_windows() {
             );
             assert!(window.sealed.is_empty());
             assert_eq!(*world.replicas(&window), [0, 1, 2]);
-            // A window is closed before the next is opened, and nobody else opens one.
-            assert!(world.open(0, b"").await.is_err());
-            assert!(world.opened().await.is_err());
+            // A window is closed before the next is opened and before the process parts, and
+            // nobody else opens one. A program that gets it wrong does in every attempt.
+            let refused = |told: Option<Error>| {
+                let told = told.expect("a window is open");
+                assert_eq!(exit_status(&told), 78, "{told:#}");
+            };
+            refused(world.open(0, b"").await.err());
+            refused(world.opened().await.err());
+            refused(world.finish().await.err());
             let record = async |decided: &Decided<'_>| {
                 // The record is handed the verdict and what this process said.
                 assert_eq!(decided.verdict(), verdict);
@@ -907,7 +914,7 @@ fn a_process_alone_opens_and_decides_its_windows() {
             );
             // A window is closed once.
             let again = world.close(&window, state, finding, b"", async |_| Ok(Vec::new()));
-            assert!(again.await.is_err());
+            refused(again.await.err());
         }
         // A note is as long as a job of one gang for each replica could say it.
         use clumsy_runtime::gang::{
@@ -1675,6 +1682,14 @@ fn a_member_of_a_job_of_gangs() {
             _ => replicated_row(RANK, dtype).await?,
         };
         world.agree(&plan).await?;
+        // What a job has its program get wrong, in every member and in every attempt alike.
+        let misuse = bootstrap.job.get("misuse");
+        // A window is opened or awaited once the World has started.
+        match misuse {
+            Some("early") if world.opens() => drop(world.open(0, b"").await?),
+            Some("early") => drop(world.opened().await?),
+            _ => {}
+        }
         world.start().await?;
         let [coord] = *world.coords() else {
             panic!("a member runs one coordinate");
@@ -1688,6 +1703,10 @@ fn a_member_of_a_job_of_gangs() {
         let dies = lost == Some(replica) && bootstrap.slot + 1 == bootstrap.gang.slots;
 
         let (wholes, seed) = sampled_wholes(RANK, dtype).await?;
+        // A coordinate of another gang, and a value to hand it.
+        let abroad = mesh.coords().find(|other| other.index(REPLICA) != replica);
+        let abroad = abroad.expect("a job has several gangs");
+        let term = wave(&[1], 0.0, dtype).await?;
         let (mut voided, mut committed) = (0, 0);
         loop {
             // The version of the state is the number of windows that were applied to it.
@@ -1703,7 +1722,39 @@ fn a_member_of_a_job_of_gangs() {
             if dies {
                 die();
             }
-            let seen = replica_slice(&plan, &wholes, &seed, coord, window.number, world.exchange()).await?;
+            match misuse {
+                // A window is closed before the next is opened or awaited, and before the
+                // member parts.
+                Some("opens") if world.opens() => drop(world.open(committed, b"").await?),
+                Some("opens") => drop(world.opened().await?),
+                Some("parts") => world.finish().await?,
+                // The process that opens the windows does not await them, and no other
+                // opens one.
+                Some("awaits") if world.opens() => drop(world.opened().await?),
+                Some("intrudes") if !world.opens() => drop(world.open(committed, b"").await?),
+                // Nothing but the sum of an input's cotangent goes to another gang, and a
+                // gang gives that sum the term of its own replica.
+                Some("crosses") => {
+                    let key = ExchangeKey::new(window.number, 0, coord, abroad);
+                    world.exchange().send(key, &term).await?;
+                }
+                Some("strays") => {
+                    let landing = Landing {
+                        dtype,
+                        dims: &[1],
+                        device: &Device::Cpu,
+                    };
+                    let exchange = world.exchange();
+                    let sum = exchange.sum(window.number, 0, abroad, REPLICA, &term, landing);
+                    drop(sum.expect("a job adds the terms of its gangs in one place").await?);
+                }
+                // A World starts once.
+                Some("starts") => world.start().await?,
+                _ => {}
+            }
+            // A sum crosses the gangs inside the window of its number.
+            let pass = window.number + u64::from(misuse == Some("sums"));
+            let seen = replica_slice(&plan, &wholes, &seed, coord, pass, world.exchange()).await?;
             // Every member says where it sits, and the one that decides puts what it was told
             // on the outcome: one note from each member of each gang that stands.
             let said = [replica as u8, slice as u8];
@@ -1715,6 +1766,11 @@ fn a_member_of_a_job_of_gangs() {
                 Ok(notes.collect())
             };
             let outcome = world.close(&window, committed, Finding::Holds, &said, record).await?;
+            if misuse == Some("closes") {
+                // A window is closed once.
+                let again = async |_: &Decided<'_>| Ok(Vec::new());
+                world.close(&window, committed, Finding::Holds, &said, again).await?;
+            }
             if outcome.verdict == Verdict::Commit {
                 let stand = world.replicas(&window);
                 assert_eq!(stand.len(), window.sealed.len());
@@ -1809,8 +1865,13 @@ fn the_gangs_of_a_job_compute_what_the_replicas_of_one_thread_do() {
     assert_eq!(launch(&job, &mut program).unwrap(), End::Finished);
 
     // A mesh of more replicas than the job has gangs is refused, and so are a row of such a
-    // mesh and a row that adds anything along the replicas on the way forward. The member the
-    // job ends for says which of them it was refused for.
+    // mesh and a row that adds anything along the replicas on the way forward. So is what a
+    // program gets wrong about its windows: one that it opens or awaits before the World
+    // has started, or with a window open, a member that parts with one open, one that awaits
+    // a window it is to open, one that opens a window it is to await, a second start, a window
+    // that is closed twice, a payload for another gang, a term of another gang's replica, and
+    // a sum across the gangs outside the window of its number. The member the job ends for
+    // says which of them it was refused for.
     let refused = [
         ("replicas", "4", "the mesh has 4 replicas and the job has 3 gangs"),
         (
@@ -1819,6 +1880,36 @@ fn the_gangs_of_a_job_compute_what_the_replicas_of_one_thread_do() {
             "the row is of a mesh of 4x1x2 and the World is of a mesh of 3x1x2",
         ),
         ("row", "reduced", "along the replica axis on the way forward"),
+        ("misuse", "early", "the World has not started"),
+        ("misuse", "opens", "window 0 is open and was not closed"),
+        (
+            "misuse",
+            "awaits",
+            "the member in slot 0 of gang 0 opens the windows of a job itself",
+        ),
+        (
+            "misuse",
+            "intrudes",
+            "the member in slot 0 of gang 0 opens the windows of a job",
+        ),
+        (
+            "misuse",
+            "crosses",
+            "crosses between gangs, where only the sum of an input's cotangent does",
+        ),
+        (
+            "misuse",
+            "strays",
+            "across gangs: a gang sends the term of its own replica",
+        ),
+        ("misuse", "starts", "a World starts once"),
+        ("misuse", "parts", "window 0 is open and was not closed"),
+        ("misuse", "closes", "window 0 is not the window that is open"),
+        (
+            "misuse",
+            "sums",
+            "adds a cotangent across gangs outside a window of its number",
+        ),
     ];
     for (name, value, cause) in refused {
         let seen = std::env::temp_dir().join(format!("clumsy-mesh-refused-{value}-{}", std::process::id()));

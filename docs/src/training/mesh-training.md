@@ -239,12 +239,14 @@ What it costs, and where it stops:
   every lost member. A process of the gang that calls the hub after the
   window has opened is waited for, up to half that deadline, and the processes
   in its slot start the step that much later.
-- A checkpoint without a mark takes nobody back. A window that takes a gang
-  back and comes out void may not have either: the gang was lost again, or
-  one of its processes had not called the hub half a pass deadline after the
-  window opened. A gang that stands after such a window stays, whatever
-  voided it. Either way the next try waits one step, and twice as many after
-  each further try in a row that ends this way. A gang whose restore fails
+- A checkpoint without a mark takes nobody back, and neither does one whose
+  askers have all gone again by the time it has its mark. A window that takes
+  a gang back and comes out void may not have either: the gang was lost
+  again, or one of its processes had not called the hub half a pass deadline
+  after the window opened. A gang that stands after such a window stays,
+  whatever voided it. A window that none of the gangs it names stands in took
+  nobody back. In each case the next try waits one step, and twice as many
+  after each further try in a row that ends this way. A gang whose restore fails
   leaves with an error, which costs a restart. A job whose restore never
   fits the pass deadline spends its restarts this way, and is better off
   without `admits`.
@@ -347,7 +349,9 @@ window, and a launcher ends the job without starting a gang again:
 - a lineage the run cannot enter: a job that was launched without one, an
   epoch the lineage has no record of, a process alone that was given no
   directory;
-- seats that hold other values than the checkpoint they resume from;
+- seats that hold other values than the checkpoint they resume from, and a
+  seat of a driver that keeps a lineage with a value that is both encoded and
+  described as held of a value, whole or in part;
 - a coordinate whose closure never calls `at.backward`, or calls it twice;
 - an input named as a parameter the optimizer does not hold, and two inputs
   named as one parameter;
@@ -362,8 +366,7 @@ window, and a launcher ends the job without starting a gang again:
 - a process that asks for a checkpoint when the first window it meets takes a
   step, with the same exception;
 - a checkpoint, or `admits`, asked of a driver that keeps no lineage and is
-  no replay, and a seat with a value that is both encoded and described as
-  held of a value, whole or in part;
+  no replay;
 - a log file that is already there.
 
 A run whose lineage [another run has gone on in](#take-a-checkpoint) is
@@ -414,15 +417,18 @@ reproduced so. It writes nothing, and a checkpoint asked of it is not taken.
 
 A run of several epochs is replayed one log after the other. The windows of
 an epoch that count are those below the checkpoint the next epoch resumed
-from, which `Log::below(window)` keeps, and `Trainer::into_seats` hands the
-seats on to the driver of the next log:
+from, which `Log::below(&base)` keeps, and `Trainer::into_seats` hands the
+seats on to the driver of the next log. `below` takes the base of the next
+epoch and is an error for a base of another epoch than the log's: an epoch
+that marked nothing hands on the base it resumed from itself, and its own log
+is no part of the chain:
 
 ```rust
 let first = Log::<f32>::read(&log_path(&directory, 1))?;
 let second = Log::<f32>::read(&log_path(&directory, 2))?;
 let base = second.header.as_ref().and_then(|header| header.base.clone()).expect("epoch 2 resumed");
 
-let mut trainer = Trainer::replay(&world, seats, &samples, 0, first.below(base.window))?;
+let mut trainer = Trainer::replay(&world, seats, &samples, 0, first.below(&base)?)?;
 while trainer.step(until, &each).await?.is_some() {}
 let mut trainer = Trainer::replay(&world, trainer.into_seats().into_vec(), &samples, 0, second)?;
 while trainer.step(until, &each).await?.is_some() {}
@@ -450,7 +456,9 @@ lists them.
   with hard links. The coordinates of replica 0 hold the same host metadata
   in their stores, so every one of them trains the same named values.
 - A checkpoint cuts dense values. A value that is both encoded, as a BNB8
-  weight is, and described as held of a value, whole or in part, is refused.
+  weight is, and described as held of a value, whole or in part, is refused
+  where the driver that keeps a lineage is built, before a window is run. A
+  driver that keeps none trains with it.
 - Publishing a checkpoint and restoring one list where every element of a
   described value is in its whole: 8 bytes of host memory for each element
   of each part, beside the values. Only small models have been through

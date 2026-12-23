@@ -8,8 +8,10 @@ use clumsy_runtime::{
         Entries,
         Finding,
         HostLanding,
+        Invitation,
         Ledger,
         Publisher,
+        Refusal,
         Relay,
         Spoke,
         Started,
@@ -48,6 +50,9 @@ use std::{
 const MEMBER: &str = "a_member_the_launcher_started";
 /// A deadline no test here waits out.
 const LONG: &str = "60000";
+/// The gang incarnation whose program leaves before a member of it arrives, in the
+/// environment of the launcher that starts it.
+const UNSTARTED: &str = "CLUMSY_TEST_UNSTARTED";
 /// How long a request is in coming to a gang that serves: longer than a member that runs may
 /// go without a wait on a peer when the deadline of a pass is half a second.
 const REQUEST: Duration = Duration::from_secs(3);
@@ -286,6 +291,14 @@ fn runs(process: u32) -> bool {
 
 #[test]
 fn a_member_the_launcher_started() {
+    // The program of one gang incarnation leaves before a member of it arrives.
+    let invited = Invitation::from_env()
+        .ok()
+        .flatten()
+        .map(|invitation| invitation.incarnation);
+    if invited.is_some_and(|invited| std::env::var(UNSTARTED).is_ok_and(|unstarted| unstarted == invited.to_string())) {
+        exit(4);
+    }
     let bootstrap = match arrive() {
         Ok(Some(bootstrap)) => bootstrap,
         // Only the launcher invites this process. In a run of the tests it is alone and there
@@ -1141,6 +1154,95 @@ fn a_refused_member_ends_its_job_as_refused() {
     assert!(told.contains("was refused, and so would another attempt be"), "{told}");
 }
 
+/// A member that was refused would be refused in every attempt, also when the launcher
+/// sees the hub fail before the gang of that member has ended.
+#[cfg(unix)]
+#[test]
+fn a_refusal_in_a_gang_decides_when_the_hub_fails_first() {
+    let options = [
+        "--slots",
+        "2",
+        "--gangs",
+        "2",
+        "--restarts",
+        "1",
+        "--setting",
+        "cohort=spoke-refused",
+    ];
+    let (mut launcher, trace) = tracing("refused-behind", &options);
+    let (out, err) = (std::process::Stdio::piped(), std::process::Stdio::piped());
+    let launcher = launcher.stdout(out).stderr(err).spawn().unwrap();
+    // The gang of the refused member has failed and is given a while to end: its other
+    // member is still there.
+    let fails =
+        |lines: String| (lines.lines()).any(|line| line.contains(" gang 1 incarnation ") && line.contains(": fails: "));
+    let until = Instant::now() + Duration::from_secs(30);
+    while !std::fs::read_to_string(&trace).is_ok_and(fails) {
+        assert!(Instant::now() < until, "gang 1 did not fail");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    // Inside that while the hub fails as a whole, which the launcher sees at once.
+    for slot in 0..2 {
+        signal(seated(&trace, 0, slot), libc::SIGKILL);
+    }
+    let launcher = launcher.wait_with_output().unwrap();
+    let lines = std::fs::read_to_string(&trace).unwrap();
+    std::fs::remove_file(&trace).unwrap();
+    let told = written(&launcher.stderr);
+    // The hub ended first: the gang of the refused member ended with its epoch.
+    assert!(lines.contains(" gang 1 incarnation 2: ends with its epoch"), "{lines}");
+    assert_eq!(launcher.status.code(), Some(EXIT_REFUSED.into()), "{told}");
+    let refused = " gang 1 incarnation 2 slot 1 was refused: a part this job cannot give it";
+    assert_eq!(told.matches(refused).count(), 1, "{told}");
+    assert!(!told.contains(" starts again"), "{told}");
+}
+
+/// In a job of several gangs, what a gang was started again after says whose cause it is:
+/// the hub's failure starts every gang again.
+#[cfg(unix)]
+#[test]
+fn what_a_gang_was_started_again_after_names_the_gang_that_failed() {
+    let options = [
+        "--slots",
+        "2",
+        "--gangs",
+        "2",
+        "--restarts",
+        "1",
+        "--setting",
+        "cohort=stays",
+    ];
+    let (mut launcher, trace) = tracing("again-after-hub", &options);
+    // Gang 1 of the second epoch is the fourth gang incarnation of the job.
+    launcher.env(UNSTARTED, "4");
+    let (out, err) = (std::process::Stdio::piped(), std::process::Stdio::piped());
+    let launcher = launcher.stdout(out).stderr(err).spawn().unwrap();
+    let met = |lines: String| {
+        (0..2).all(|slot| {
+            let seat = format!(": slot {slot} is seated, process ");
+            (lines.lines()).any(|line| line.contains(" gang 1 incarnation ") && line.contains(&seat))
+        })
+    };
+    let until = Instant::now() + Duration::from_secs(30);
+    while !std::fs::read_to_string(&trace).is_ok_and(met) {
+        assert!(Instant::now() < until, "gang 1 did not meet");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    signal(seated(&trace, 0, 1), libc::SIGKILL);
+    let launcher = launcher.wait_with_output().unwrap();
+    std::fs::remove_file(&trace).unwrap();
+    let told = written(&launcher.stderr);
+    assert_eq!(launcher.status.code(), Some(1), "{told}");
+    assert_eq!(told.matches(" starts again").count(), 1, "{told}");
+    let last = told.lines().rev().find(|line| line.starts_with("clumsy-gang: "));
+    let last = last.expect("the launcher's last word");
+    let (ended, earlier) = last
+        .split_once("; the gang had been started again after: ")
+        .expect(last);
+    assert!(ended.starts_with("clumsy-gang: gang 1: "), "{last}");
+    assert!(earlier.starts_with("gang 0: "), "{last}");
+}
+
 #[test]
 fn a_gang_that_does_not_meet_ends_at_its_deadline() {
     let options = [
@@ -1393,6 +1495,8 @@ fn a_killed_member_ends_its_gang_and_the_gang_starts_again() {
     assert_eq!(launcher.status.code(), Some(1), "{said}{told}");
     assert_eq!(told.matches(" failed and starts again: ").count(), 2, "{told}");
     assert_eq!(processes(&launcher).len(), 6);
+    // Each of its incarnations started, and failed over what its own members did.
+    assert!(!told.contains("started again after"), "{told}");
 
     // A refused gang would be refused again, and is not started again.
     let refused = ["--slots", "2", "--member", "1:role=other-build", "--restarts", "2"];
@@ -1400,6 +1504,45 @@ fn a_killed_member_ends_its_gang_and_the_gang_starts_again() {
     let told = written(&launcher.stderr);
     assert_eq!(launcher.status.code(), Some(EXIT_REFUSED.into()), "{told}");
     assert!(!told.contains(" starts again"), "{told}");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_gang_that_does_not_start_again_says_what_it_was_started_again_after() {
+    // What starts the members does so once. Its second run leaves as the step of a batch
+    // system does that finds a node of its job gone or busy: with nothing, and no member
+    // comes of it.
+    let mark = std::env::temp_dir().join(format!("clumsy-gang-once-{}", std::process::id()));
+    let _ = std::fs::remove_file(&mark);
+    let script = format!(
+        r#"if [ -e '{mark}' ]; then exit 4; fi; : > '{mark}'; CLUMSY_SLOT=0 "$@" & CLUMSY_SLOT=1 "$@"; wait"#,
+        mark = mark.display()
+    );
+    let options = [
+        "--member",
+        "1:role=dies-once",
+        "--pass-deadline-ms",
+        LONG,
+        "--restarts",
+        "1",
+    ];
+    let launcher = started_by("2", &options, &script);
+    std::fs::remove_file(&mark).unwrap();
+    let told = written(&launcher.stderr);
+    assert_eq!(launcher.status.code(), Some(1), "{told}");
+    assert_eq!(told.matches(" failed and starts again: ").count(), 1, "{told}");
+    // The last word names the member that was lost, which the run that came to nothing
+    // cannot.
+    let last = told.lines().rev().find(|line| line.starts_with("clumsy-gang: "));
+    let last = last.expect("the launcher's last word");
+    let (ended, earlier) = last
+        .split_once("; the gang had been started again after: ")
+        .expect(last);
+    assert_eq!(
+        ended,
+        "clumsy-gang: the run of the program left with exit status: 4 and no member arrived"
+    );
+    assert!(earlier.contains("slot 1 left without a word, process "), "{last}");
 }
 
 #[cfg(unix)]
@@ -1641,6 +1784,16 @@ async fn cohort(bootstrap: &Bootstrap, part: &str) -> io::Result<()> {
     // its gang, which in the hub of a job of several slots is a relay. What goes wrong at
     // the publisher goes wrong in slot 0.
     let last = attempt.slot() + 1 == gang.slots;
+    if part == "spoke-refused" || part == "stays" {
+        // In the part where a spoke is refused, one member of gang 1 is. Every other member
+        // stays until it is ended, so that its gang neither ends nor fails by itself.
+        if part == "spoke-refused" && gang.gang == 1 && last {
+            return Err(io::Error::other(Refusal::new("a part this job cannot give it")));
+        }
+        loop {
+            std::thread::sleep(Duration::from_secs(1));
+        }
+    }
     let share = (u64::from(gang.gang) + 1).to_be_bytes();
     let add = async |shares: Vec<(u32, Vec<u8>)>| Ok(total(&share, &shares));
     // In the part where the gangs agree before their window, one member of gang 1 holds

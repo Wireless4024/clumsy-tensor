@@ -64,8 +64,9 @@ impl Held {
     /// A value of dims `whole` of which a part is held: each of `cuts` is a tensor axis and a
     /// range of the whole along it, and the ranges of one axis come in the order the tensor
     /// lists them. Ranges that touch are one range, and an axis that is held from end to end
-    /// is not cut, which an axis without elements always is. An empty range adds nothing to
-    /// what is held along its axis, which is nothing at all when it is the only one.
+    /// is not cut, which an axis without elements always is. An empty range inside its axis
+    /// adds nothing to what is held along it, which is nothing at all when it is the only one.
+    /// A range that runs backward or ends beyond its axis is refused, empty or not.
     pub fn new(whole: &[usize], cuts: impl IntoIterator<Item = (usize, Range<usize>)>) -> Result<Self> {
         let mut kept: Vec<(usize, Vec<[usize; 2]>)> = Vec::new();
         for (axis, range) in cuts {
@@ -75,6 +76,16 @@ impl Held {
                 kept.len() - 1
             });
             let joined = &mut kept[at].1;
+            // A range that holds nothing is still a range of the axis: one that is not says
+            // that the caller counted wrongly, which holding nothing would hide.
+            if let Some(&extent) = whole.get(axis) {
+                ensure!(
+                    range.start <= range.end && range.end <= extent,
+                    "the range {}..{} is not inside axis {axis} of extent {extent}",
+                    range.start,
+                    range.end
+                );
+            }
             if range.is_empty() {
                 continue;
             }
@@ -245,6 +256,12 @@ mod tests {
         let whole = [6, 4];
         assert!(Held::new(&whole, [(2, 0..1)]).is_err());
         assert!(Held::new(&whole, [(0, 4..7)]).is_err());
+        // A range that holds nothing is refused where one that holds something would be.
+        let backward = Range { start: 4, end: 2 };
+        assert!(Held::new(&whole, [(0, backward)]).is_err());
+        assert!(Held::new(&whole, [(0, 9..9)]).is_err());
+        assert!(Held::new(&whole, [(0, 7..7)]).is_err());
+        assert!(Held::new(&whole, [(0, 6..6), (0, 0..2)]).is_ok());
         assert!(Held::new(&whole, [(0, 3..5), (0, 0..2)]).is_err());
         assert!(Held::new(&whole, [(0, 0..3), (0, 2..5)]).is_err());
         let held = Held::new(&whole, [(0, 0..2), (0, 4..6)]).unwrap();

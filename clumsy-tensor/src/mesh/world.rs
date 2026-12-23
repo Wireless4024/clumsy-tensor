@@ -280,7 +280,9 @@ impl World {
     }
 
     /// Wait until every process of this World is ready. The passes follow. The gangs of a job
-    /// join each other here, each once its own members are ready.
+    /// join each other here, each once its own members are ready, and their World starts
+    /// once: a process of a job of several gangs that starts it again is
+    /// [refused](gang::Refusal).
     pub async fn start(&self) -> Result<()> {
         match &self.carrier {
             Carrier::Alone(_) => Ok(()),
@@ -371,6 +373,12 @@ impl World {
     /// Every note of its windows is held to the length it has in a job of one gang for each
     /// replica of the mesh, so a program that runs alone says nothing a job could not. A note
     /// that is longer [ends its windows](Self::close), as a member's attempt ends.
+    ///
+    /// A window is closed before the next is opened. A process that opens one with a window
+    /// still open is [refused](gang::Refusal), alone and in a job: going on with one open is
+    /// the program's doing, whatever left it open. In a job so is a process that opens one
+    /// before the World has [started](Self::start), and one that does not
+    /// [open the windows](Self::opens).
     pub async fn open(&self, state: u64, note: &[u8]) -> Result<Rc<Window>> {
         if let Some(cohort) = self.carrier.cohort()? {
             return cohort.open(state, note).await;
@@ -378,7 +386,7 @@ impl World {
         self.standing()?;
         let (number, open) = self.windows.get();
         if let Some(open) = open {
-            return Err(Error::msg(format!("window {open} is open and was not closed")));
+            return Err(gang::Refusal::new(format!("window {open} is open and was not closed")).into());
         }
         self.short("a window", gang::window_note_max(self.gangs()), note)?;
         self.windows.set((number + 1, Some(number)));
@@ -395,13 +403,15 @@ impl World {
     /// parts instead, and what is left is to [finish](Self::finish). The process that opens
     /// the windows has nobody to wait for. A process of a gang that [asks](Self::asking)
     /// waits here to be taken back, and leaves with an error when the World parts without
-    /// it.
+    /// it. A process that awaits a window with one still open, or that opens the windows
+    /// itself, is [refused](gang::Refusal), and so is one in a job that awaits a window
+    /// before the World has [started](Self::start).
     pub async fn opened(&self) -> Result<Option<Rc<Window>>> {
         match self.carrier.cohort()? {
             Some(cohort) => cohort.opened().await,
             None => {
                 self.standing()?;
-                Err(Error::msg("a process alone opens its windows itself"))
+                Err(gang::Refusal::new("a process alone opens its windows itself").into())
             }
         }
     }
@@ -430,6 +440,9 @@ impl World {
     /// job could not, has no windows from then on: the window stays undecided, its record is
     /// not asked for again, and every later call to open, await or close one returns the
     /// cause.
+    ///
+    /// A window is closed once. A process that closes one that is not the window it has open
+    /// is [refused](gang::Refusal), alone and in a job.
     pub async fn close(
         &self,
         window: &Window,
@@ -445,7 +458,7 @@ impl World {
         let (next, open) = self.windows.get();
         if open != Some(window.number) {
             let number = window.number;
-            return Err(Error::msg(format!("window {number} is not the window that is open")));
+            return Err(gang::Refusal::new(format!("window {number} is not the window that is open")).into());
         }
         self.short("a report", gang::report_note_max(self.gangs()), note)?;
         let held = state == window.state && finding == Finding::Holds;
@@ -558,10 +571,19 @@ impl World {
         }
     }
 
-    /// Part from the other processes of this World, once every pass is done.
+    /// Part from the other processes of this World, once every pass is done and every window
+    /// is closed. A window that is still open is [refused](gang::Refusal), unless the windows
+    /// of the process or its attempt have ended: the program was told of that already. A
+    /// program whose step failed leaves with that error and does not finish first: its window
+    /// is still open, and the refusal would say nothing of the error.
     pub async fn finish(&self) -> Result<()> {
         match &self.carrier {
-            Carrier::Alone(_) => Ok(()),
+            Carrier::Alone(_) => match (self.windows.get().1, self.ended.get()) {
+                (Some(open), None) => {
+                    Err(gang::Refusal::new(format!("window {open} is open and was not closed")).into())
+                }
+                _ => Ok(()),
+            },
             Carrier::Joined(exchange) => exchange.finish().await,
             Carrier::Among(exchange) => exchange.finish().await,
         }
