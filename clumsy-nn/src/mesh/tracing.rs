@@ -32,14 +32,20 @@ pub(super) fn kept(kept: &Outcome<Box<str>, Box<str>>) -> Vec<(&'static str, Str
 
 /// Take `step` under `span`. The span is the local parent while the step runs, and says
 /// how the step `ended`: `done`, with what it came to in the words of `came_to`, `failed:`
-/// with the error, or `dropped` for a step that was given up before it ended.
-pub(super) async fn under<T>(
+/// with the error, or `dropped` for a step that was given up before it ended, one that was
+/// never begun among them.
+pub(super) fn under<T>(
     span: Span,
     step: impl Future<Output = Result<T>>,
     came_to: impl FnOnce(&T) -> Vec<(&'static str, String)>,
-) -> Result<T> {
+) -> impl Future<Output = Result<T>> {
     /// Says how the step ended as it goes: nothing was said of one that was dropped.
     struct Ended(Span, Option<Vec<(&'static str, String)>>);
+    impl Ended {
+        fn say(&mut self, said: Vec<(&'static str, String)>) {
+            self.1 = Some(said);
+        }
+    }
     impl Drop for Ended {
         fn drop(&mut self) {
             let said = self.1.take();
@@ -47,20 +53,23 @@ pub(super) async fn under<T>(
             self.0.add_properties(|| said);
         }
     }
+    // The step holds the guard from here, so that one nobody polls says it was dropped.
     let mut ended = Ended(span, None);
-    let mut step = pin!(step);
-    let done = poll_fn(|context| {
-        let _under = ended.0.set_local_parent();
-        step.as_mut().poll(context)
-    })
-    .await;
-    ended.1 = Some(match &done {
-        Ok(done) => {
-            let mut said = came_to(done);
-            said.push(("ended", "done".to_owned()));
-            said
-        }
-        Err(error) => vec![("ended", format!("failed: {error:#}"))],
-    });
-    done
+    async move {
+        let mut step = pin!(step);
+        let done = poll_fn(|context| {
+            let _under = ended.0.set_local_parent();
+            step.as_mut().poll(context)
+        })
+        .await;
+        ended.say(match &done {
+            Ok(done) => {
+                let mut said = came_to(done);
+                said.push(("ended", "done".to_owned()));
+                said
+            }
+            Err(error) => vec![("ended", format!("failed: {error:#}"))],
+        });
+        done
+    }
 }

@@ -789,12 +789,11 @@ and the wait for it, and in a job that
 [trains](../training/mesh-training.md) the parts of a checkpoint, its
 publication and the restore of a gang that is taken back.
 
-The span of a step that can fail says how it `ended`: `done`, `failed:` with
-the error, or `dropped` for a step that was given up before it ended. Those
-are `gang.announce`, `gang.gather`, `gang.call`, `gang.window`,
-`gang.report`, `gang.decide`, `gang.outcome`, the three of an exchange with a
-peer, and `mesh.checkpoint`, `mesh.publish` and `mesh.restore`. The other
-spans say nothing of it.
+These spans say how their step `ended`, as `done`, `failed:` with the error,
+or `dropped` for a step that was given up before it ended: `gang.announce`,
+`gang.gather`, `gang.call`, `gang.window`, `gang.report`, `gang.decide`,
+`gang.outcome`, `gang.agree`, `gang.send`, `gang.receive`, `mesh.checkpoint`,
+`mesh.publish` and `mesh.restore`. The other spans have no `ended`.
 
 A process knows the span of the last 64 passes and windows it announced,
 opened or took, by their numbers, and the last of a number is the one that
