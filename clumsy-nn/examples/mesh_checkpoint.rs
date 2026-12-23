@@ -6,7 +6,8 @@
 //!
 //! One process runs every coordinate of a mesh of one replica, one stage and `slices` slices.
 //! Each seat holds its rows of an F32 matrix and the dense moments of its AdamW, so a
-//! checkpoint holds three times the bytes of the parameters. `<directory>` is the lineage:
+//! checkpoint holds three times the bytes of the parameters. No step is taken, so the
+//! moments are zeros. `<directory>` is the lineage:
 //! the run begins two epochs there, one that takes the checkpoint and one that resumes from
 //! it, and leaves the parts for the caller to remove.
 use std::path::{
@@ -110,20 +111,20 @@ async fn sums(trainer: &Trainer<'_, f32>) -> Result<Vec<f32>> {
     Ok(sums)
 }
 
-/// When the first part of the checkpoint in `directory` was begun and when the last was
-/// written: the parts are written once every store is read, and published once written.
-fn written(directory: &Path) -> Result<(SystemTime, SystemTime)> {
-    let mut times = Vec::new();
+/// When the first part of the checkpoint in `directory` was begun, where the filesystem
+/// says when a file was: the parts are written once every store is read.
+fn begun(directory: &Path) -> Result<Option<SystemTime>> {
+    let mut first: Option<SystemTime> = None;
     for entry in std::fs::read_dir(directory)? {
         let entry = entry?;
         if entry.file_name().to_string_lossy().ends_with(".safetensors") {
-            let metadata = entry.metadata()?;
-            times.push((metadata.created()?, metadata.modified()?));
+            let Ok(begun) = entry.metadata()?.created() else {
+                return Ok(None);
+            };
+            first = Some(first.map_or(begun, |first| first.min(begun)));
         }
     }
-    let begun = times.iter().map(|times| times.0).min();
-    let ended = times.iter().map(|times| times.1).max();
-    begun.zip(ended).context("the checkpoint has no parts")
+    Ok(first)
 }
 
 #[clumsy_tensor::main]
@@ -170,17 +171,18 @@ async fn main() -> Result<()> {
     let parts = lineage
         .directory()
         .join(format!("checkpoint-{}-{}", taken.epoch(), taken.window()));
-    let (begun, ended) = written(&parts)?;
-    let between = |from: SystemTime, to: SystemTime| to.duration_since(from).unwrap_or_default();
-    println!(
-        "read, hashed, serialized {:>9.3} s",
-        between(asked, begun).as_secs_f64()
-    );
-    println!(
-        "written                  {:>9.3} s",
-        between(begun, ended).as_secs_f64()
-    );
-    println!("published                {:>9.3} s", between(ended, told).as_secs_f64());
+    // The last sync of the parts is not told apart from their publication, so the two
+    // are one stage here.
+    let begun = begun(&parts)?;
+    let stage = |name: &str, from: Option<SystemTime>, to: Option<SystemTime>| match from
+        .zip(to)
+        .and_then(|(from, to)| to.duration_since(from).ok())
+    {
+        Some(took) => println!("{name:<24} {:>9.3} s", took.as_secs_f64()),
+        None => println!("{name:<24}   unknown"),
+    };
+    stage("read, hashed, serialized", Some(asked), begun);
+    stage("written and published", begun, Some(told));
     say("taken, all of it", took);
     drop(trainer.into_seats());
     world.finish().await?;

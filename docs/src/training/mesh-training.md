@@ -200,9 +200,10 @@ lacks, an optimizer whose options are not those of the saved record, and, in
 a process that runs every coordinate, a value of the checkpoint that no seat
 holds. A manifest that is not the one its mark names, a part that is not what
 the manifest lists, a value that is not what its hash says and a part that
-cannot be read are refused the same way: another attempt would be given the
+cannot be read end the run the same way: another attempt would be given the
 same base, so the job ends with the cause, and `clumsy-gang --base` names
-another one.
+another one. A process finds the last three as it reads, so it may have
+written other values by then.
 
 `Checkpoint::latest(directory)` is the checkpoint an epoch that began now
 would resume from, and `Checkpoint::open(directory, epoch, window)` the one of
@@ -335,9 +336,10 @@ first of them window 38. In F64 the loss of every window was the same.
 - The numbers are of dense F32 and F64 values under AdamW, with every member
   one default build. Not measured: BF16 parameters, a build with another
   [arithmetic policy](../kernels/arithmetic-policy.md), the `vendor-math`
-  feature, other cards, replicas on several hosts, a replay on a card, an
-  epoch that resumes with a replica on a card, a checkpoint that a replica on
-  a card wrote and another restores, and the restore of an F32 checkpoint.
+  feature, other cards, replicas on several hosts, a replay on a card, a job
+  that resumes an epoch with a replica on a card, a checkpoint that a replica
+  on a card wrote and another restores, and the restore of an F32 checkpoint
+  in a job or on a CUDA card.
 
 ## What ends a process
 
@@ -476,10 +478,15 @@ lists them.
   parameters and the moments of their AdamW: 12 GiB over 8 slices, in one
   process on a HIP card, by
   [mesh_checkpoint.rs](https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-nn/examples/mesh_checkpoint.rs)
-  in a release build. Its stores were read, hashed and serialized in 16.4 s,
-  written in 3.3 s and published in 0.9 s, and the process held 13.2 GiB of
-  host memory at the most. It was restored in 16.1 s with 9.7 GiB. No larger
-  one has been through either, and none of that size in a job.
+  in a release build. Its stores were read, hashed and serialized in 16.4 s
+  and written and published in 4.2 s, and the process held 13.2 GiB of host
+  memory at the most. It was restored in 16.1 s with 9.7 GiB. No step had
+  been taken, so the moments, two thirds of the bytes, were zeros, and the
+  parts were restored right after they were written, on the overlay
+  filesystem of a container, where zeros are written faster than other
+  bytes. Neither a trained model nor parts read from a cold disk have been
+  measured, no larger checkpoint has been through either, and none of that
+  size in a job.
 - What a process says of a window is shorter the more replicas a mesh has: a
   report holds 4078 bytes divided by the replicas, less 20. The loss of a
   step takes up to 56 bytes, so a driver is refused where it is built on a

@@ -1058,8 +1058,8 @@ impl Parts<'_> {
         let mut filled = 0;
         let mut read: Vec<&Option<crate::Held>> = Vec::new();
         for (index, info, hash) in holders {
-            // A part that holds nothing this process does is not read, and neither is one
-            // that holds what another did: it is a copy of it.
+            // A part that holds nothing `live` does is not read, and neither is one that
+            // holds what another did: it is a copy of it.
             let shares = match (wanted, &info.held) {
                 (Some(wanted), Some(held)) => wanted.overlaps(held),
                 _ => true,
