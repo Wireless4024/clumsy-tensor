@@ -246,6 +246,14 @@ undecided and every later call returns the cause. `world.replicas(&window)`
 says which replicas a window has terms of: every one alone, and those of the
 gangs that stand in a job.
 
+A program handles its windows the same way alone and in a job, and what it
+gets wrong there it gets wrong in every attempt. So the process is refused,
+with status 78 and no restart, when it opens or awaits a window, or parts,
+with one still open, when it closes a window that is not the open one, and in
+a job when it adds a cotangent across the gangs outside the window of that
+number. A process whose attempt has ended leaves with what ended it instead:
+a window whose close failed stays open.
+
 A window is committed when every process holds its results, computed from the
 window's version, and only a committed window is applied. A gang that is lost
 inside a window makes it void: its sums may be short of that replica's share,
@@ -307,7 +315,8 @@ value would find there, however the value is cut.
   its program chooses, and a launcher's setting
   [can name one](../runtime/gangs.md#write-a-program-for-a-gang).
 - **Between gangs only the sum of an input's cotangent crosses**, inside a
-  window, and a window carries one run. In a `World` of one gang, or of a
+  window, and a window carries one run. Anything else that would cross
+  refuses the process. In a `World` of one gang, or of a
   process alone, the replicas hand their shares to each other as its slices
   do. A process alone has windows of its own. One gang has none, however
   many processes it has, and refuses one: its members have no way to tell

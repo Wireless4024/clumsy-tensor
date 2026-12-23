@@ -130,9 +130,8 @@ impl CohortExchange {
     }
 
     fn part(&self) -> Result<&Part> {
-        self.part
-            .get()
-            .context("the gangs of this World have not joined each other: the World has not started")
+        let started = self.part.get();
+        started.ok_or_else(|| refused("the gangs of this World have not joined each other: the World has not started"))
     }
 
     /// Check with the other members of this gang that they follow `plan`, and with the other
@@ -152,7 +151,9 @@ impl CohortExchange {
     /// Start this gang, join the other gangs of the job, and check that every gang holds the
     /// same settings and the plans this member checked, in their order.
     pub(super) async fn start(&self) -> Result<()> {
-        anyhow::ensure!(self.part.get().is_none(), "a World starts once");
+        if self.part.get().is_some() {
+            return Err(refused("a World starts once"));
+        }
         self.gang.start().await?;
         let attempt = self.gang.attempt();
         let part = match (attempt.gang().gang, attempt.slot()) {
@@ -186,8 +187,9 @@ impl CohortExchange {
     /// Open the next window on the state of version `state`, as [`Publisher::open`] does.
     pub(super) async fn open(&self, state: u64, note: &[u8]) -> Result<Rc<Window>> {
         let Part::Publisher(hub) = self.part()? else {
-            anyhow::bail!("the member in slot 0 of gang 0 opens the windows of a job");
+            return Err(refused("the member in slot 0 of gang 0 opens the windows of a job"));
         };
+        self.closed()?;
         let window = Rc::new(hub.open(state, note).await?);
         self.window.replace(Some(window.clone()));
         Ok(window)
@@ -195,8 +197,15 @@ impl CohortExchange {
 
     /// Wait for the next window, or for nothing when the job parts instead.
     pub(super) async fn opened(&self) -> Result<Option<Rc<Window>>> {
-        let window = match self.part()? {
-            Part::Publisher(_) => anyhow::bail!("the member in slot 0 of gang 0 opens the windows of a job itself"),
+        let part = self.part()?;
+        if let Part::Publisher(_) = part {
+            return Err(refused(
+                "the member in slot 0 of gang 0 opens the windows of a job itself",
+            ));
+        }
+        self.closed()?;
+        let window = match part {
+            Part::Publisher(_) => unreachable!("the publisher was refused"),
             Part::Relay(relay) => relay.opened().await?,
             Part::Spoke(spoke) => spoke.opened().await?,
         };
@@ -217,7 +226,14 @@ impl CohortExchange {
         note: &[u8],
         record: impl AsyncFnOnce(&Decided<'_>) -> Result<Vec<u8>>,
     ) -> Result<Outcome> {
-        let decided = match self.part()? {
+        let part = self.part()?;
+        let open = self.window.borrow().as_ref().map(|open| open.number);
+        if open != Some(window.number) {
+            self.gang.attempt().check()?;
+            let number = window.number;
+            return Err(refused(format!("window {number} is not the window that is open")));
+        }
+        let decided = match part {
             Part::Publisher(hub) => {
                 let own = if state == window.state { finding } else { Finding::Veto };
                 let record = async |reports: &gang::Reports<'_>| {
@@ -254,6 +270,7 @@ impl CohortExchange {
 
     /// Part from the other gangs, if this member joined them, and then from its own.
     pub(super) async fn finish(&self) -> Result<()> {
+        self.closed()?;
         match self.part.get() {
             Some(Part::Publisher(hub)) => hub.finish().await?,
             Some(Part::Relay(relay)) => relay.finish().await?,
@@ -266,8 +283,25 @@ impl CohortExchange {
     /// The window the pass `pass` adds its cotangents in.
     fn window_of(&self, pass: u64) -> Result<Rc<Window>> {
         let open = self.window.borrow().clone();
-        open.filter(|window| window.number == pass)
-            .with_context(|| format!("pass {pass} adds a cotangent across gangs outside a window of its number"))
+        if let Some(window) = open.filter(|window| window.number == pass) {
+            return Ok(window);
+        }
+        self.gang.attempt().check()?;
+        Err(refused(format!(
+            "pass {pass} adds a cotangent across gangs outside a window of its number"
+        )))
+    }
+
+    /// No window is open, as it is before one is opened or awaited and when the member parts.
+    /// A window that was left open is [refused](gang::Refusal): the program would leave it
+    /// open in every attempt. An attempt that has ended answers with what ended it instead,
+    /// since a window whose close failed stays open.
+    fn closed(&self) -> Result<()> {
+        let Some(open) = self.window.borrow().as_ref().map(|open| open.number) else {
+            return Ok(());
+        };
+        self.gang.attempt().check()?;
+        Err(refused(format!("window {open} is open and was not closed")))
     }
 
     /// The sum of `term` and every other gang's term of entry `entry`, as this member's end of
@@ -282,10 +316,11 @@ impl CohortExchange {
         landing: Landing<'_>,
     ) -> Result<Tensor> {
         let own = self.gang.coord();
-        anyhow::ensure!(
-            at == own,
-            "the member at {own} cannot add a term of {at} across gangs: a gang sends the term of its own replica"
-        );
+        if at != own {
+            return Err(refused(format!(
+                "the member at {own} cannot add a term of {at} across gangs: a gang sends the term of its own replica"
+            )));
+        }
         let window = self.window_of(pass)?;
         let bytes = landing.bytes().context("a cotangent is larger than memory")?;
         let mut sum = None;
@@ -310,12 +345,19 @@ impl CohortExchange {
     /// Refuse a payload that would cross between gangs.
     fn in_gang(&self, key: ExchangeKey) -> Result<()> {
         let [from, to] = [key.sender(), key.receiver()].map(|coord: MeshCoord| coord.index(REPLICA));
-        anyhow::ensure!(
-            from == to,
-            "{key:?} crosses between gangs, where only the sum of an input's cotangent does"
-        );
+        if from != to {
+            return Err(refused(format!(
+                "{key:?} crosses between gangs, where only the sum of an input's cotangent does"
+            )));
+        }
         Ok(())
     }
+}
+
+/// What a program does to the hand-off between gangs in every attempt alike: another attempt
+/// would meet it again, so the member is [refused](gang::Refusal).
+fn refused(reason: impl Into<Box<str>>) -> crate::Error {
+    gang::Refusal::new(reason).into()
 }
 
 /// A fold for a member of gang 0: it adds the shares of the other gangs to `term`, this

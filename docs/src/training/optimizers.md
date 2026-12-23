@@ -230,7 +230,7 @@ optimizers are settled together by the driver in
 | Optimizer record | Keeps the dims of the whole value. Every holder writes the same record, and a record written over one cut is taken up over another |
 | Moments and master weights | Dense, of the dims of the tensor held, and described as the parameter is. `MomentPolicy::Auto` means dense, and `Bnb8 { .. }` is refused for a parameter the optimizer updates: BNB8 blocks follow one tensor's own order. Dense F32 moments take 8 bytes an element where BNB8 takes about 2 |
 | Checkpoint | The [state manifest][checkpoint] says what each tensor holds. A store's own file is restored only into a store that holds the same part of every value, so a file of another holder with tensors of the same shape is refused. The [checkpoint of a mesh program](mesh-training.md#keep-a-lineage-and-go-on-from-a-checkpoint) is the files of every holder, and restores a value into whatever part of it a store holds |
-| `Sgd`, `Muon` | Refuse a parameter that holds a part. Muon's update is a function of the whole matrix. Both train a value that is described as whole |
+| `Sgd`, `Muon`, `clip_grad_norm` | Refuse a parameter that holds a part. Muon's update and a gradient norm are functions of the whole value. All three take a value that is described as whole |
 
 An update is one element at a time, so nothing crosses between the holders for
 it: a holder of a part ends with the bits one owner of the whole has at those
@@ -238,8 +238,8 @@ elements, given the same cotangents. Hand on what `Run::backward` returns as it
 is, zeros included, since a cotangent that is left out skips the step for that
 value in one process only. Every process must take the same steps.
 
-Three things are not offered. `clip_grad_norm` reads a `GradStore` and would
-see one process's part of the norm of a value that is cut.
+Three things are not offered. `clip_grad_norm` refuses a parameter that holds
+a part: it reads a `GradStore` and would see one process's part of the norm.
 `clumsy_nn::mesh::held` describes no value that lives at one index of a mesh
 axis longer than one: its holders and the processes without it would write
 different records. And BNB8 moments do not follow a value from one cut to

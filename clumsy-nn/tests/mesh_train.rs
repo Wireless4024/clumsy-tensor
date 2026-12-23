@@ -22,7 +22,6 @@ use std::time::{
 
 use clumsy_nn::mesh::{
     At,
-    Base,
     Checkpoint,
     Decision,
     Lineage,
@@ -34,6 +33,7 @@ use clumsy_nn::mesh::{
 };
 use clumsy_nn::*;
 use clumsy_runtime::gang::{
+    Base,
     End,
     Entries,
     Fabric,
@@ -126,6 +126,9 @@ struct Asked {
     odd: Option<Odd>,
     /// Whether the stores say nothing of what their values are parts of.
     undescribed: bool,
+    /// Whether the model of every coordinate holds a value more that is encoded and described
+    /// as held of a value, which no checkpoint cuts.
+    encoded: bool,
     /// Whether the record of the epoch is gone from the lineage before the run enters it.
     unrecorded: bool,
     /// Whether the directory of the lineage is gone before the driver starts its log there.
@@ -341,6 +344,10 @@ async fn train<T: Real>(world: &World, asked: &Asked, until: Position, replay: V
                 Ok(Some(on(&zeros, &device).await?))
             };
             adam.step_with(nothing).await?;
+        }
+        if asked.encoded {
+            model.insert_quantized_parameter("coded", coded(&device).await?)?;
+            model.declare_held("coded", Held::entire(&[4, 64]))?;
         }
         seats.push(Seat::new(*coord, model.clone(), kept, adam)?);
         models.push((*coord, model));
@@ -584,6 +591,25 @@ fn alone_on(
 }
 
 /// An empty directory of this test process under `name`.
+/// An encoded value: a matrix of FP8 codes with the scales of its blocks.
+async fn coded(device: &Device) -> Result<Tensor> {
+    use clumsy_compute::encoding::{
+        Fp8BlockLayout,
+        Fp8Grid,
+        QuantizedFormat,
+    };
+    let layout = Fp8BlockLayout::new(4, 64, Fp8Grid::Row32)?;
+    let mut bytes = layout.header()?.to_vec();
+    bytes.extend([0x38; 256]);
+    bytes.resize(layout.scale_offset()?, 0);
+    for _ in 0..layout.scale_count()? {
+        bytes.extend(1f32.to_le_bytes());
+    }
+    let format = QuantizedFormat::BlockScaledF8E4M3FN(layout);
+    let coded = clumsy_tensor::quantized::from_encoded_format(format, &bytes, device).await?;
+    coded.with_dequant_dtype(DType::BF16)?.reshape(&[4, 64])
+}
+
 fn scratch(name: &str) -> PathBuf {
     let directory = std::env::temp_dir().join(format!("clumsy-train-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&directory);
@@ -1729,7 +1755,7 @@ fn a_process_alone_goes_on_from_the_checkpoint_of_its_lineage() {
         window: 2,
         token: checkpoint.token().into(),
     };
-    assert_eq!((header.epoch, header.start, header.base), (2, at, Some(base)));
+    assert_eq!((header.epoch, header.start, header.base), (2, at, Some(base.clone())));
 
     // So is a process alone that runs the windows of the first log below the checkpoint
     // again, and then those of the second. A replay takes no checkpoint it is asked for.
@@ -1737,7 +1763,7 @@ fn a_process_alone_goes_on_from_the_checkpoint_of_its_lineage() {
         checkpoints: vec![2],
         ..Default::default()
     };
-    let replayed = alone(asked, UNTIL, vec![first.below(2), second]).unwrap();
+    let replayed = alone(asked, UNTIL, vec![first.below(&base).unwrap(), second]).unwrap();
     assert_eq!((&replayed.parameters, replayed.saved.len()), (&whole.parameters, 0));
 }
 
@@ -2144,7 +2170,7 @@ fn a_job_that_loses_its_hub_goes_on_from_its_checkpoint() {
         assert_eq!((header.epoch, header.start), (2, at), "{name}");
         assert_eq!(header.base, Some(base.clone()), "{name}");
         let after = second.windows.len();
-        let replayed = alone(Asked::default(), UNTIL, vec![first.below(base.window), second]).unwrap();
+        let replayed = alone(Asked::default(), UNTIL, vec![first.below(&base).unwrap(), second]).unwrap();
         let from = replayed.settled.len() - after;
         for (gang, slot) in (0..3).flat_map(|gang| [(gang, 0), (gang, 1)]) {
             let left = member(&seen, gang, slot);
@@ -2469,6 +2495,18 @@ fn what_a_lineage_cannot_give_a_run_is_refused() {
         ..Default::default()
     };
     refused([3, 1, 2], asked, "a checkpoint is kept in a lineage");
+
+    // A value that no checkpoint cuts is refused where the driver that keeps a lineage is
+    // built, and not after the training up to the first checkpoint. A driver that keeps
+    // nothing trains with it.
+    let coded = |log: Option<PathBuf>| Asked {
+        log,
+        encoded: true,
+        ..Default::default()
+    };
+    let cause = "is encoded and described as held of a value, and a checkpoint cuts dense values only";
+    refused([1, 1, 1], coded(Some(scratch("coded"))), cause);
+    alone_on([1, 1, 1], coded(None), UNTIL, Vec::new()).unwrap();
 
     // Two lineages with a checkpoint each: one of the program's values, and one of a value
     // more.

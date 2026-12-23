@@ -72,25 +72,38 @@ impl From<gang::Verdict> for Decision {
     }
 }
 
-/// The complete window of a lineage that an epoch resumed from.
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Base {
-    /// The epoch the window is of.
-    pub epoch: u64,
-    /// The number of the window in its epoch.
-    pub window: u64,
-    /// The token of the window's mark in the lineage.
-    pub token: Box<str>,
-}
+/// How a header writes the [base](gang::Base) of its epoch, which is the launcher's type:
+/// its three fields by their names, and no other.
+mod base {
+    use serde::{
+        Deserialize,
+        Deserializer,
+        Serialize,
+        Serializer,
+    };
 
-impl From<&gang::Base> for Base {
-    fn from(base: &gang::Base) -> Self {
-        Self {
+    use super::gang::Base;
+
+    #[derive(Serialize, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Written {
+        epoch: u64,
+        window: u64,
+        token: Box<str>,
+    }
+
+    pub(super) fn serialize<S: Serializer>(base: &Option<Base>, to: S) -> Result<S::Ok, S::Error> {
+        let written = base.as_ref().map(|base| Written {
             epoch: base.epoch,
             window: base.window,
             token: base.token.clone(),
-        }
+        });
+        written.serialize(to)
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(from: D) -> Result<Option<Base>, D::Error> {
+        let written = Option::<Written>::deserialize(from)?;
+        Ok(written.map(|Written { epoch, window, token }| Base { epoch, window, token }))
     }
 }
 
@@ -111,12 +124,12 @@ pub struct Header {
     pub takes: Box<[u64]>,
     /// The checkpoint the epoch resumed from, which `start` is the position of. Without
     /// one the epoch started where the program did.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub base: Option<Base>,
+    #[serde(default, skip_serializing_if = "Option::is_none", with = "base")]
+    pub base: Option<gang::Base>,
 }
 
 impl Header {
-    pub(super) fn new(epoch: u64, mesh: [u32; 3], start: Position, takes: &[u64], base: Option<Base>) -> Self {
+    pub(super) fn new(epoch: u64, mesh: [u32; 3], start: Position, takes: &[u64], base: Option<gang::Base>) -> Self {
         Self {
             format: FORMAT.into(),
             version: VERSION,
@@ -356,12 +369,26 @@ impl<T: DeserializeOwned> Log<T> {
 }
 
 impl<T> Log<T> {
-    /// The log up to `window`, a window of its epoch that was opened: the windows with a
-    /// lower number, each of which was heard before `window` could open.
+    /// The log up to the window `base` names, a window of its epoch that was opened: the
+    /// windows with a lower number, each of which was heard before that window could open.
     ///
-    /// This is what an epoch that resumed from `window` was built on. Replayed, it ends at
-    /// the position the checkpoint of `window` holds.
-    pub fn below(self, window: u64) -> Self {
+    /// This is what an epoch that resumed from `base` was built on. Replayed, it ends at the
+    /// position the checkpoint of that window holds. A base of another epoch than the log's
+    /// is an error: an epoch that marked nothing hands on the base it resumed from itself,
+    /// and the windows of its log are no part of what the next epoch was built on.
+    pub fn below(self, base: &gang::Base) -> Result<Self> {
+        let epoch = self.header.as_ref().map(|header| header.epoch);
+        ensure!(
+            epoch == Some(base.epoch),
+            "the base is window {} of epoch {}, and the log is {}",
+            base.window,
+            base.epoch,
+            epoch.map_or_else(
+                || "of no epoch: it has no header".to_owned(),
+                |epoch| format!("of epoch {epoch}")
+            )
+        );
+        let window = base.window;
         let windows: Vec<_> = self
             .windows
             .into_iter()
@@ -372,12 +399,12 @@ impl<T> Log<T> {
             .into_iter()
             .filter(|kept| kept.window < window)
             .collect();
-        Self {
+        Ok(Self {
             header: self.header,
             windows: windows.into(),
             checkpoints: checkpoints.into(),
             heard: true,
-        }
+        })
     }
 }
 
@@ -408,12 +435,19 @@ mod tests {
         let _ = std::fs::remove_dir_all(&directory);
         std::fs::create_dir_all(&directory).unwrap();
         let start = Position { version: 4, cursor: 40 };
-        let base = Base {
+        let base = gang::Base {
             epoch: 0,
             window: 9,
             token: "token".into(),
         };
-        let header = Header::new(1, [2, 1, 2], start, &[2, 3], Some(base));
+        let header = Header::new(1, [2, 1, 2], start, &[2, 3], Some(base.clone()));
+        // A header says its base as three named fields.
+        let said = serde_json::to_string(&header).unwrap();
+        assert!(
+            said.ends_with(r#""base":{"epoch":0,"window":9,"token":"token"}}"#),
+            "{said}"
+        );
+        assert_eq!(serde_json::from_str::<Header>(&said).unwrap(), header);
         let mut writer = Writer::create(&directory, &header).unwrap();
         let path = path(&directory, 1);
         // A header alone is an epoch that decided nothing.
@@ -498,13 +532,28 @@ mod tests {
         let read = Log::<f64>::read(&path).unwrap();
         assert_eq!((read.windows.len(), read.checkpoints.len(), read.heard), (4, 2, false));
         // What is below a window is what was decided before it opened, all of it heard.
-        let below = read.clone().below(4);
+        let of = |window| gang::Base {
+            epoch: 1,
+            window,
+            token: "mark".into(),
+        };
+        let below = read.clone().below(&of(4)).unwrap();
         assert_eq!(
             (&*below.windows, &*below.checkpoints, below.heard),
             (&*written, &[third][..], true)
         );
-        assert_eq!(read.clone().below(9).windows.len(), 4);
-        assert_eq!(read.below(0).windows.len(), 0);
+        assert_eq!(read.clone().below(&of(9)).unwrap().windows.len(), 4);
+        assert_eq!(read.clone().below(&of(0)).unwrap().windows.len(), 0);
+        // The log of an epoch is cut at a window of that epoch: the base this epoch resumed
+        // from is a window of another.
+        let Err(told) = read.below(&base) else {
+            panic!("a base of another epoch");
+        };
+        assert!(
+            told.to_string()
+                .contains("window 9 of epoch 0, and the log is of epoch 1"),
+            "{told}"
+        );
         // A checkpoint out of its sequence is an error as a window is.
         for stray in [kept(4, at, Ok("mark")), kept(3, start, Ok("mark"))] {
             std::fs::write(&path, format!("{whole}{}\n", line(&Line::Checkpoint(stray)))).unwrap();

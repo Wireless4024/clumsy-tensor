@@ -307,23 +307,35 @@ pub(super) struct Taken {
 /// Read what `seats` hold for the checkpoint `identity`: the parts of the coordinates of
 /// replica 0 among them, and the hash of what each coordinate holds. Every value is copied
 /// to host memory and hashed on this thread.
+/// Whether a checkpoint can cut what `seat` holds, which it can of dense values only. A
+/// program that holds a value that is encoded and described as held of a value holds it in
+/// every attempt, so that seat is [refused](gang::Refusal).
+pub(super) fn cuts<T>(seat: &Seat<T>) -> Result<()> {
+    let coord = seat.coord();
+    for kind in Kind::ALL {
+        let store = kind.of(seat);
+        if let Some(info) = (store.info().into_iter()).find(|info| info.encoding.is_some() && info.held.is_some()) {
+            return Err(refused(format!(
+                "{} at {coord} is encoded and described as held of a value, and a checkpoint cuts dense \
+                 values only",
+                info.name
+            )));
+        }
+    }
+    Ok(())
+}
+
 pub(super) async fn take<T>(seats: &[Seat<T>], identity: &Identity) -> Result<Taken> {
     let mut files = Vec::new();
     let mut digests = Vec::with_capacity(seats.len());
     for seat in seats {
         let coord = seat.coord();
         let [stage, slice] = [MeshAxis::Stage, MeshAxis::Slice].map(|axis| coord.index(axis));
+        // A store is shared, and may have been told of such a value since its driver was built.
+        cuts(seat)?;
         let mut digest = Sha256::new();
         for kind in Kind::ALL {
             let store = kind.of(seat);
-            // A program that holds such a value holds it in every attempt.
-            if let Some(info) = (store.info().into_iter()).find(|info| info.encoding.is_some() && info.held.is_some()) {
-                return Err(refused(format!(
-                    "{} at {coord} is encoded and described as held of a value, and a checkpoint cuts dense \
-                     values only",
-                    info.name
-                )));
-            }
             let mut snapshot = store.snapshot().await?;
             let hashes: BTreeMap<Box<str>, Box<str>> = (snapshot.hashes().iter())
                 .map(|(name, hash)| ((**name).into(), hex(hash)))

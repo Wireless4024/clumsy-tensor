@@ -58,7 +58,8 @@ impl ClippedGradients<'_> {
 ///
 /// Missing gradients stay missing, present zeros stay present, and excluded
 /// parameters and aliases do not contribute to the norm. Nonfinite values,
-/// unsupported gradient dtypes, invalid windows and a nonfinite resulting norm
+/// unsupported gradient dtypes, invalid windows, a nonfinite resulting norm and an
+/// enabled parameter that [holds a part](crate::Held::is_cut) of a larger value
 /// fail before any optimizer or source-gradient mutation. The returned tensors
 /// are read-only inputs for `AdamW::step_with`, `Sgd::step_with` or `Muon::step_with`.
 /// Scaling is rounded to the gradient's working precision; the bound is subject
@@ -97,6 +98,13 @@ pub async fn clip_grad_norm<'a>(
     let mut squared_norm = 0.0f64;
     let mut wide_norm = 0.0f64;
     for parameter in parameters.iter().filter(|p| p.options().enabled) {
+        // The norm is of whole values. A holder of a part has its part of the sum only, and
+        // would scale by another factor than the holders of the other parts.
+        ensure!(
+            !parameter.variable().held().is_some_and(crate::Held::is_cut),
+            "gradient norm clipping is not offered for {}, which holds a part of a larger value",
+            parameter.name()
+        );
         let tensor = parameter.variable().tensor();
         let Some(gradient) = gradients.get(tensor)? else {
             continue;
