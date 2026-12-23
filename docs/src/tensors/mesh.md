@@ -315,8 +315,10 @@ value would find there, however the value is cut.
   program [takes it back](#replicas-in-gangs). A `World` weighs nothing:
   `world.replicas(&window)` says which replicas a window is left with, and
   the [training driver](../training/mesh-training.md#what-the-driver-settles)
-  weighs their samples. Replicas in gangs have run on the CPU in F64, as
-  three gangs of two members.
+  weighs their samples. Replicas in gangs have run as three gangs of two
+  members, in F64 and F32: on the CPU, and
+  [on a CUDA card and a HIP card](../training/mesh-training.md#replicas-on-other-devices)
+  where they train.
 - **A gang carries one run at a time.** A `LocalExchange` keeps several
   passes in flight apart by their keys. Between two members of a gang one
   transfer moves each way at a time, so a second run in flight can ask for
@@ -343,6 +345,8 @@ value would find there, however the value is cut.
   owner while it chooses, and `reduce_scatter` of a maximum sends what
   `all_reduce` sends before each coordinate keeps its pieces. The maximum uses
   only operations the CPU, CUDA and HIP have, and has run on the CPU.
-- **Checked on the CPU**, with F64, F32 and BF16 values. On cards one case is
-  tested: a block like the one above in F32 as a
-  [gang](../runtime/gangs.md#limits), with CUDA at slot 0 and HIP at slot 1.
+- **Checked on the CPU**, with F64, F32 and BF16 values. On cards two cases
+  are tested: a block like the one above in F32 as a
+  [gang](../runtime/gangs.md#limits), with CUDA at slot 0 and HIP at slot 1,
+  and a job that trains such a block in F32 and F64 with
+  [a device for each replica](../training/mesh-training.md#replicas-on-other-devices).

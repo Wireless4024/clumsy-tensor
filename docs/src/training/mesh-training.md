@@ -269,8 +269,69 @@ What it costs, and where it stops:
   ran is another build, which the hub
   [refuses](../runtime/gangs.md#what-ends-a-gang), and a refusal ends the
   job.
-- Taking a gang back has run on the CPU in F64, on one host and one local
-  filesystem, as three gangs of two members.
+- Taking a gang back has run in F64, on one host and one local filesystem,
+  as three gangs of two members: with every gang on the CPU, and with the
+  gang that comes back on a CUDA card or on a HIP card.
+
+## Replicas on other devices
+
+A `World` opens no device, so each process trains on the device its program
+opens, and the replicas of one job may be on the CPU, on a CUDA card and on a
+HIP card at once. The program holds the stores of its seats there, builds the
+state of its optimizers there and follows its row there, as it would alone.
+
+On the cards below such replicas held one state, bit for bit. The cotangents
+of a window are summed in one order and reach every replica as the same bits,
+and in the default build the AdamW step left the same bits on the three
+devices at every checkpoint: in F32 the step is
+[one kernel](https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-kernels/optim/src/scalar.rs),
+in F64 a
+[sequence of Tensor operations](https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-tensor/src/optim/typed.rs).
+The optimizer does not promise that for every device or build. A job whose
+replicas hold one state marks its checkpoints, and a gang on a card was
+[taken back](#take-a-lost-gang-back) on a checkpoint that a replica on the CPU
+wrote.
+
+The job as a whole is not the job on the CPU. What a card computes of a
+window, the loss and the cotangents of its samples, can differ from the CPU's
+in its last places, and every replica then steps on that. The MLP of the
+tests, as three replicas of two slices, was this far from the same job on the
+CPU, counted over the 204 elements of each kind that its six processes hold,
+so that an element that differs is counted once for each process that holds
+it:
+
+| Element type | Committed windows | Parameters | First moments | Second moments |
+| --- | --- | --- | --- | --- |
+| F64 | 4 | the same bits | the same bits | 3 elements, 1 step |
+| F64 | 64 | the same bits | 9 elements, up to 9 steps | 6 elements, 1 step |
+| F32 | 4 | the same bits | the same bits | the same bits |
+| F32 | 64 | 12 elements, up to 2 steps | 42 elements, up to 28 steps | 6 elements, 1 step |
+
+A step is the distance between two neighbouring values of the element type.
+The rows are of a job with every replica on one card, an RTX 4080 (`sm_89`)
+or a `gfx1201` card: the two gave the same numbers and held the same bits as
+each other. A job with one replica on the CPU, one on CUDA and one on HIP was
+no farther from the job on the CPU in any cell, and nearer in some. In F32 a
+job on one card said another loss than the job on the CPU in 13 of the 64
+windows, the first of them window 37, and the job on three devices in 4, the
+first of them window 38. In F64 the loss of every window was the same.
+
+- A replay runs every replica's part in one process on one device, so it need
+  not reproduce bit for bit a job with a replica on another device. How far a
+  replay ends from one has not been measured.
+- Where a step does round otherwise on one device, that replica holds another
+  state than the others. A checkpoint that [compares the copies](#limits)
+  then has no mark and says which coordinate differs, nobody is taken back on
+  it, and the run goes on. A replica that stands is not brought back to the
+  state of the others. One that is lost and taken back restores what replica
+  0 wrote, and so does every replica of a later epoch that starts from a
+  checkpoint.
+- The numbers are of dense F32 and F64 values under AdamW, with every member
+  one default build. Not measured: BF16 parameters, a build with another
+  [arithmetic policy](../kernels/arithmetic-policy.md), the `vendor-math`
+  feature, other cards, replicas on several hosts, a replay on a card, an
+  epoch that resumes with a replica on a card, a checkpoint that a replica on
+  a card wrote and another restores, and the restore of an F32 checkpoint.
 
 ## What ends a process
 
@@ -347,7 +408,9 @@ or void, runs each committed window again under its own number, and applies
 it. A replica the window ran without has no samples in it: its coordinates run
 the row on anything of the right shape and send no seed back. What a replay is
 left with equals what the job's processes hold, bit for bit where no replica
-was absent. It writes nothing, and a checkpoint asked of it is not taken.
+was absent and every replica trained on the device the replay runs on: a job
+with [replicas on other devices](#replicas-on-other-devices) need not be
+reproduced so. It writes nothing, and a checkpoint asked of it is not taken.
 
 A run of several epochs is replayed one log after the other. The windows of
 an epoch that count are those below the checkpoint the next epoch resumed
@@ -427,5 +490,6 @@ lists them.
   gang again under the next epoch and a new file, from its last checkpoint or
   else from the start.
 - A window carries one run of one row at each coordinate.
-- Checkpoints have run on the CPU in F64, on one local filesystem and on
-  meshes of one stage.
+- Checkpoints have been taken in F64 and F32, on the CPU and with
+  [replicas on a CUDA card and on a HIP card](#replicas-on-other-devices), and
+  restored in F64, on one local filesystem and on meshes of one stage.

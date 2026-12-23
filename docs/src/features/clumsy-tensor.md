@@ -771,7 +771,7 @@ coordinates.
 | Where a program's coordinates run | `World::enter`: every coordinate in a process started on its own, one coordinate in each process that takes the invitation of [`clumsy-gang`](../runtime/gangs.md), which has run on one machine, where the gangs of a job of several are the [replicas of the mesh](../tensors/mesh.md#replicas-in-gangs) |
 | Windows of a state that changes in steps | `World::open`, `opened` and `close`, in a process alone and in a job of several gangs, where `asking` and `admit` take back a gang that was lost. A `World` of one gang refuses a window |
 | Differentiation | First order, through `Run::backward`. The cotangent of a BF16 value is F32 |
-| Element types run | F64, F32 and BF16 on the CPU. F32 in a gang with CUDA at slot 0 and HIP at slot 1, within the F32 reference bound of the CPU. No region has run on WGPU |
+| Element types run | F64, F32 and BF16 on the CPU. F32 in a gang with CUDA at slot 0 and HIP at slot 1, within the F32 reference bound of the CPU. F32 and F64 in a job that trains with a CUDA card or a HIP card for each replica. No region has run on WGPU |
 
 ## Runtime
 
