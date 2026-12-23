@@ -18,12 +18,14 @@ use std::time::{
 };
 
 use clumsy_runtime::gang::{
-    Bootstrap,
     End,
     Entries,
+    Fabric,
     Finding,
+    Invitation,
     Job,
     Verdict,
+    arrive,
     launch,
 };
 use clumsy_runtime::net::{
@@ -58,8 +60,8 @@ use clumsy_tensor::mesh::{
     ValueLabel,
     World,
     dry_run,
-    exit_status,
     follow,
+    leaving,
 };
 use clumsy_tensor::operation::shape::cat;
 use clumsy_tensor::{
@@ -477,9 +479,9 @@ const MEMBER: &str = "a_member_of_a_gang_of_processes";
 
 #[test]
 fn a_member_of_a_gang_of_processes() {
-    // Only a launcher hands this process a bootstrap. In a run of the tests it is alone and
-    // there is nothing to do.
-    let Some(bootstrap) = Bootstrap::from_env().unwrap() else {
+    // Only a launcher invites this process. In a run of the tests it is alone and there is
+    // nothing to do.
+    let Some(bootstrap) = arrive().unwrap() else {
         return;
     };
     // The mesh the member seats, which is the gang's size unless the launcher says otherwise.
@@ -541,7 +543,7 @@ fn a_member_of_a_gang_of_processes() {
         Result::<()>::Ok(())
     };
     if let Err(error) = clumsy_runtime::run(member) {
-        std::process::exit(exit_status(&error).into());
+        std::process::exit(leaving(&error).into());
     }
 }
 
@@ -555,9 +557,14 @@ fn the_processes_of_a_gang_compute_what_the_slices_of_one_thread_do() {
             settings: Entries::default(),
             members: vec![Entries::default(); members].into(),
             gangs: 1,
+            starts: None,
+            fabric: Fabric::LOOPBACK,
+            record: false,
             restarts: 0,
             lineage: None,
             base: None,
+            holds: Box::default(),
+            trace: None,
         };
         // Each member is this binary again, and holds its slice against the slices of one
         // thread itself: it leaves well only when they are the same.
@@ -604,6 +611,8 @@ fn the_processes_of_a_gang_compute_what_the_slices_of_one_thread_do() {
                 restarts: 1,
                 lineage: None,
                 base: None,
+                holds: Box::default(),
+                trace: None,
                 ..job
             };
             program.stderr(Stdio::null());
@@ -617,7 +626,7 @@ fn the_processes_of_a_gang_compute_what_the_slices_of_one_thread_do() {
 /// replica of its mesh, and nobody can be lost to it.
 #[test]
 fn a_process_alone_opens_and_decides_its_windows() {
-    if Bootstrap::from_env().unwrap().is_some() {
+    if Invitation::from_env().unwrap().is_some() {
         return;
     }
     let alone = async {
@@ -721,9 +730,14 @@ fn a_gang_on_two_kinds_of_card_computes_what_the_slices_of_one_thread_do() {
         settings: Entries::default(),
         members: [on("cuda"), on("hip")].into(),
         gangs: 1,
+        starts: None,
+        fabric: Fabric::LOOPBACK,
+        record: false,
         restarts: 0,
         lineage: None,
         base: None,
+        holds: Box::default(),
+        trace: None,
     };
     let mut program = Command::new(std::env::current_exe().unwrap());
     program.args(["--exact", MEMBER, "--nocapture"]).stdout(Stdio::null());
@@ -888,9 +902,9 @@ async fn accept(
 
 #[test]
 fn a_member_of_a_gang_that_serves_requests() {
-    // Only a launcher hands this process a bootstrap. In a run of the tests it is alone and
-    // there is nothing to do.
-    let Some(bootstrap) = Bootstrap::from_env().unwrap() else {
+    // Only a launcher invites this process. In a run of the tests it is alone and there is
+    // nothing to do.
+    let Some(bootstrap) = arrive().unwrap() else {
         return;
     };
     let ((mesh, pieces), dtype) = gang_case(bootstrap.gang.slots);
@@ -946,7 +960,7 @@ fn a_member_of_a_gang_that_serves_requests() {
     };
     if let Err(error) = clumsy_runtime::run(member) {
         let _ = io::stderr().write_all(format!("{error:#}\n").as_bytes());
-        std::process::exit(exit_status(&error).into());
+        std::process::exit(leaving(&error).into());
     }
 }
 
@@ -1030,9 +1044,14 @@ fn serves(name: &str, members: [Entries; 2], dtype: DType, exact: bool, patience
         settings: Entries::new([("processes", seen.to_str().unwrap())]).unwrap(),
         members: members.collect(),
         gangs: 1,
+        starts: None,
+        fabric: Fabric::LOOPBACK,
+        record: false,
         restarts: 2,
         lineage: None,
         base: None,
+        holds: Box::default(),
+        trace: None,
     };
     // What the members write of their own ends is kept: it says why each one ended.
     let said = std::fs::File::options()
@@ -1381,9 +1400,9 @@ const WINDOWS: u64 = 2;
 
 #[test]
 fn a_member_of_a_job_of_gangs() {
-    // Only a launcher hands this process a bootstrap. In a run of the tests it is alone and
-    // there is nothing to do.
-    let Some(bootstrap) = Bootstrap::from_env().unwrap() else {
+    // Only a launcher invites this process. In a run of the tests it is alone and there is
+    // nothing to do.
+    let Some(bootstrap) = arrive().unwrap() else {
         return;
     };
     let (dtype, split) = CASES[0];
@@ -1510,7 +1529,7 @@ fn a_member_of_a_job_of_gangs() {
             let _ = std::fs::write(format!("{seen}/gang-{gang}-slot-{slot}"), &said);
         }
         let _ = io::stderr().write_all(format!("{said}\n").as_bytes());
-        std::process::exit(exit_status(&error).into());
+        std::process::exit(leaving(&error).into());
     }
 }
 
@@ -1523,9 +1542,14 @@ fn job_of_gangs(settings: Entries) -> (Job, Command) {
         settings,
         members: vec![Entries::default(); 2].into(),
         gangs: 3,
+        starts: None,
+        fabric: Fabric::LOOPBACK,
+        record: false,
         restarts: 0,
         lineage: None,
         base: None,
+        holds: Box::default(),
+        trace: None,
     };
     let mut program = Command::new(std::env::current_exe().unwrap());
     program

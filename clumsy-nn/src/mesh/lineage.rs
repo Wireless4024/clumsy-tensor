@@ -43,7 +43,6 @@ use clumsy_runtime::gang::{
     self,
     Ledger,
 };
-use clumsy_runtime::time::timeout;
 use clumsy_tensor::mesh::{
     MeshAxis,
     MeshCoord,
@@ -389,10 +388,10 @@ pub(super) async fn put(
     }
     let directory = identity.directory();
     let written = clumsy_runtime::run_blocking(move || write(&directory, &files));
-    Ok(match world.idle(timeout(within, written)).await? {
-        Err(_) => Err(format!("a part was not written within {within:?}").into()),
-        Ok(Err(error)) | Ok(Ok(Err(error))) => Err(format!("a part was not written: {error}").into()),
-        Ok(Ok(Ok(()))) => Ok(()),
+    Ok(match world.idle(world.within(within, written)).await? {
+        None => Err(format!("a part was not written within {within:?}").into()),
+        Some(Err(error)) | Some(Ok(Err(error))) => Err(format!("a part was not written: {error}").into()),
+        Some(Ok(Ok(()))) => Ok(()),
     })
 }
 
@@ -493,9 +492,15 @@ async fn part(directory: &Path, kind: Kind, at: [u32; 2]) -> Result<(SourceArchi
 /// `held` what this process itself holds at the coordinates it runs. `within` bounds the
 /// publication, for a process that others wait on.
 ///
-/// An error is one after which nobody knows whether the window has its mark, or the
+/// Once the manifest is written and before the mark is made, the process passes the
+/// [point](World::point) `checkpoint.manifest.after`. A hold there is a part of the
+/// publication, and counts to `within` as the rest does.
+///
+/// An error is one after which nobody knows whether the window has its mark, one that came
+/// before the mark was begun, after which the window has none, or the
 /// [refusal](gang::Refusal) of an epoch that another has followed, which marks nothing.
 pub(super) async fn publish(
+    world: &World,
     identity: &Identity,
     mesh: [u32; 3],
     said: &[(u32, u32, Said)],
@@ -505,12 +510,12 @@ pub(super) async fn publish(
     // Set once the publication is given up, so that a mark nobody has begun to make is not
     // made. One that is being made when the time runs out may still land.
     let abandoned = Arc::new(AtomicBool::new(false));
-    let published = published(identity, mesh, said, held, abandoned.clone());
+    let published = published(world, identity, mesh, said, held, abandoned.clone());
     match within {
         None => published.await,
-        Some(within) => match timeout(within, published).await {
-            Ok(published) => published,
-            Err(_) => {
+        Some(within) => match world.within(within, published).await {
+            Some(published) => published,
+            None => {
                 abandoned.store(true, Ordering::SeqCst);
                 Ok(Err(format!("the checkpoint was not published within {within:?}").into()))
             }
@@ -519,6 +524,7 @@ pub(super) async fn publish(
 }
 
 async fn published(
+    world: &World,
     identity: &Identity,
     mesh: [u32; 3],
     said: &[(u32, u32, Said)],
@@ -599,20 +605,22 @@ async fn published(
     let token = hex(&Sha256::digest(&bytes));
     let (root, epoch, window) = (identity.root.clone(), identity.epoch, identity.window);
     let marked = token.clone();
+    let lineage = root.clone();
+    let write = move || -> io::Result<()> {
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(directory.join(MANIFEST))?;
+        file.write_all(&bytes)?;
+        file.sync_all()?;
+        File::open(&directory)?.sync_all()?;
+        File::open(&lineage)?.sync_all()
+    };
+    if let Err(error) = clumsy_runtime::run_blocking(write).await? {
+        return Ok(Err(format!("the manifest was not written: {error}").into()));
+    }
+    world.point("checkpoint.manifest.after").await?;
     let mark = move || -> io::Result<Outcome<(), Box<str>>> {
-        let written = (|| {
-            let mut file = OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(directory.join(MANIFEST))?;
-            file.write_all(&bytes)?;
-            file.sync_all()?;
-            File::open(&directory)?.sync_all()?;
-            File::open(&root)?.sync_all()
-        })();
-        if let Err(error) = written {
-            return Ok(Err(format!("the manifest was not written: {error}").into()));
-        }
         if abandoned.load(Ordering::SeqCst) {
             return Ok(Err("the checkpoint was given up before its mark".into()));
         }

@@ -1,14 +1,19 @@
 //! One attempt of a gang: members that start together, meet once and end together.
 //!
-//! A launcher starts every member of a gang and hands each the same [`Identity`] and its own
-//! slot, as a [`Bootstrap`]. The members gather at one [`MeetingPoint`], which holds no
-//! decision: it hands every member the same table once all slots have arrived, and tells them
-//! to go once all are bound. In between, each member opens one session with every other and
-//! prepares what it will run. A [`Route`] moves bytes over a session.
+//! A launcher runs the program that starts the members and hands every start the same
+//! [`Invitation`]. Each process that takes it [arrives](arrive) at the launcher, which seats
+//! it and answers with the same [`Identity`] and its own slot, as a [`Bootstrap`]. The members
+//! then gather at one [`MeetingPoint`], which holds no decision: it hands every member the
+//! same table once all slots have arrived, and tells them to go once all are bound. In
+//! between, each member opens one session with every other and prepares what it will run. A
+//! [`Route`] moves bytes over a session.
 //!
-//! [`launch`] is that launcher for the processes of one host, and the `clumsy-gang` program
-//! is its command line. It watches each member over a lifeline, ends a gang whose member
-//! left badly, stopped or moves nothing, and starts it again as often as its job allows.
+//! [`launch`] is that launcher, and the `clumsy-gang` program is its command line. Its own
+//! runs of the program are processes of its host. What they start may run anywhere inside the
+//! job's [`Fabric`]: a member is known by its arrival, not by who started it. The launcher
+//! watches each member over a lifeline, ends a gang whose member left badly, stopped or moves
+//! nothing, and starts it again as often as its job allows. A member whose launcher is gone
+//! or silent ends itself, and on Linux the host kills the launcher's own runs with it.
 //!
 //! A gang that serves requests is idle between them. The member that accepts a request
 //! [announces](Attempt::begin) each pass it takes to its peers, which
@@ -40,6 +45,7 @@ use std::{
 mod attempt;
 mod bootstrap;
 mod cohort;
+mod fabric;
 mod launch;
 mod ledger;
 mod lifeline;
@@ -55,6 +61,7 @@ pub use attempt::{
 pub use bootstrap::{
     Bootstrap,
     Counterpart,
+    Invitation,
 };
 pub use cohort::{
     Finding,
@@ -70,16 +77,20 @@ pub use cohort::{
     report_note_max,
     window_note_max,
 };
+pub use fabric::Fabric;
 pub use launch::{
     End,
+    Hold,
     Job,
     launch,
+    release,
 };
 pub use ledger::{
     Base,
     Ledger,
     Started,
 };
+pub use lifeline::leaving;
 pub use meeting::{
     Hello,
     MeetingPoint,
@@ -95,9 +106,24 @@ pub use route::{
     Route,
 };
 
-/// The exit status of a member that was [refused](Refusal). A launcher that sees it ends the
-/// job instead of starting the gang again.
+/// The exit status of a program that was [refused](Refusal), and of a launcher whose job
+/// ended over a member that was. A member [tells](leaving) its launcher that it was refused:
+/// the status is for whoever started the program or the launcher.
 pub const EXIT_REFUSED: u8 = 78;
+
+/// The exit status of a launcher whose job ended with a member that was
+/// [not seen gone](End::Lost).
+pub const EXIT_LOST: u8 = 75;
+
+/// Arrive at the gang this process was started for: the [`Invitation`] in its environment
+/// names the launcher, which seats the process and answers with its [`Bootstrap`]. `None`
+/// when the process was not invited and is alone. A process arrives once, and is told the
+/// same whenever it asks again.
+pub fn arrive() -> io::Result<Option<Bootstrap>> {
+    Invitation::from_env()?
+        .map(|invitation| invitation.arrive())
+        .transpose()
+}
 
 /// What every member of one gang incarnation was handed, alike.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -260,10 +286,10 @@ impl fmt::Display for Entries {
     }
 }
 
-/// Why a member was turned away for good: a bootstrap, a setting, a build or a plan that does
-/// not fit its gang, or a [lineage](Ledger::mark) that has gone on without its epoch. Another
-/// attempt would be turned away the same, so a member that meets one leaves with
-/// [`EXIT_REFUSED`].
+/// Why a member was turned away for good: an invitation, a setting, a build or a plan that
+/// does not fit its gang, or a [lineage](Ledger::mark) that has gone on without its epoch.
+/// Another attempt would be turned away the same, so a member that meets one
+/// [tells](leaving) its launcher and leaves with [`EXIT_REFUSED`].
 #[derive(Debug)]
 pub struct Refusal(Box<str>);
 
@@ -285,6 +311,13 @@ impl std::error::Error for Refusal {}
 /// The refusal `error` carries, if it is one.
 pub fn refusal(error: &io::Error) -> Option<&Refusal> {
     error.get_ref()?.downcast_ref()
+}
+
+/// What a host that is no unix host is told of a gang: nothing of one was run there, so its
+/// launcher starts none and a program that was invited joins none. A program that was not
+/// invited runs alone on any host.
+fn elsewhere() -> io::Error {
+    io::Error::new(io::ErrorKind::Unsupported, "a gang runs on unix hosts")
 }
 
 fn refuse(reason: impl Into<Box<str>>) -> io::Error {

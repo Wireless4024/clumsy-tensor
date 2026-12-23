@@ -8,7 +8,7 @@ on the tensors it holds, and the places where owners must hand data to each
 other are named steps of it.
 
 **Today the owners are tasks of one thread, the processes of one gang, or the
-gangs of one job, all on one host.** A program enters a `World` and runs the
+gangs of one job, and all of that has run on one machine.** A program enters a `World` and runs the
 coordinates it finds there. Started on its own, it runs every coordinate as a
 task of one thread, and `LocalExchange` hands bytes over in memory. Started by
 [`clumsy-gang`](../runtime/gangs.md), it is one member of a gang and runs one
@@ -230,7 +230,10 @@ program writes down what must outlast the decision, and what it returns is
 the note on the outcome. Every process passes the same closure, and it runs
 in one. When it fails, that process ends its attempt with nothing said, and
 no process applies the window. A closure that fails with a refusal refuses
-the process, which ends the job with status 78 and no restart.
+the process, which ends the job with status 78 and no restart. For one that
+fails after the process's attempt has ended,
+[the build says](../kernels/build-configuration.md#what-a-late-refusal-answers)
+what the process leaves with.
 
 A process alone opens and closes the same windows, following every coordinate
 it runs together inside each, as step 3 says. It decides each window by what
@@ -298,7 +301,8 @@ value would find there, however the value is cut.
   are the hand-offs, and between the gangs of a job the sessions of their
   cohort. All carry little-endian bytes that the sender reads back from its
   device, and the receiver lands them on its own. A gang's members are
-  processes of [one host](../runtime/gangs.md#limits). Each opens the device
+  processes that reach each other over the job's network, and they have run
+  on [one machine](../runtime/gangs.md#limits). Each opens the device
   its program chooses, and a launcher's setting
   [can name one](../runtime/gangs.md#write-a-program-for-a-gang).
 - **Between gangs only the sum of an input's cotangent crosses**, inside a

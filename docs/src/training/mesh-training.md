@@ -135,6 +135,13 @@ the last step is one every process calls.
 3. Every process that asked is told the token, or why the window has no mark,
    in `Saved::kept`. The run goes on either way.
 
+Between the manifest and the mark the deciding process passes the
+[point](../runtime/gangs.md#hold-a-member-at-a-point)
+`checkpoint.manifest.after`. A process that is lost there leaves the parts
+and the manifest of a window that no run resumes from: the next epoch starts
+from the last window that was marked. A hold at the point is a part of the
+publication, and counts to the pass deadline as the rest of step 2 does.
+
 Only the newest run of a lineage marks windows in it. When another run has
 begun an epoch in the directory, a second launcher or a process alone that
 entered it, the earlier run trains on until its next checkpoint. It writes

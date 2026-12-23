@@ -3,6 +3,7 @@
 
 use super::{
     Entries,
+    Fabric,
     Identity,
     Refusal,
     wire::{
@@ -18,6 +19,7 @@ use std::{
     io,
     net::{
         Shutdown,
+        SocketAddr,
         TcpListener,
         TcpStream,
     },
@@ -167,6 +169,8 @@ pub struct MeetingPoint {
     gang: Identity,
     seats: Box<[Option<Seat>]>,
     bound: Box<[bool]>,
+    /// The network a member has to listen inside, when the gang has one.
+    fabric: Option<Fabric>,
 }
 
 impl MeetingPoint {
@@ -174,14 +178,22 @@ impl MeetingPoint {
         let slots = gang.slots as usize;
         Self {
             gang,
+            fabric: None,
             seats: vec![None; slots].into(),
             bound: vec![false; slots].into(),
         }
     }
 
+    /// Seat only a member that listens inside `fabric`, for its sessions and for the other
+    /// gangs alike: what it publishes is where every peer calls it.
+    pub fn within(mut self, fabric: Fabric) -> Self {
+        self.fabric = Some(fabric);
+        self
+    }
+
     /// Seat a member. The table is the answer once every slot is seated. A member of another
     /// job, gang or incarnation is refused, and so is a slot the gang does not have or that is
-    /// taken.
+    /// taken, and a member that listens outside the [fabric](Self::within) of the gang.
     pub fn arrive(&mut self, hello: Hello) -> Result<Option<Table>, Refusal> {
         let Hello { gang, slot, seat } = hello;
         if let Some(field) = self.gang.differs(&gang) {
@@ -194,6 +206,18 @@ impl MeetingPoint {
         };
         if place.is_some() {
             return Err(Refusal(format!("slot {slot} is taken").into()));
+        }
+        if let Some(fabric) = self.fabric {
+            for listens in [Some(&seat.session), seat.cohort.as_ref()].into_iter().flatten() {
+                let inside = listens
+                    .parse::<SocketAddr>()
+                    .is_ok_and(|listens| fabric.contains(listens.ip()));
+                if !inside {
+                    return Err(Refusal(
+                        format!("slot {slot} listens at {listens}, outside the fabric {fabric}").into(),
+                    ));
+                }
+            }
         }
         *place = Some(seat);
         Ok(self.table())
@@ -254,6 +278,12 @@ pub(super) struct Meeting {
 }
 
 impl Meeting {
+    /// Seat only members that listen inside `fabric`.
+    pub fn within(mut self, fabric: Fabric) -> Self {
+        self.host.point.fabric = Some(fabric);
+        self
+    }
+
     /// The meeting point of `gang` on `listener`, which has `deadline` from now to see every
     /// member told to go.
     pub fn open(listener: TcpListener, gang: Identity, deadline: Duration) -> io::Result<Self> {

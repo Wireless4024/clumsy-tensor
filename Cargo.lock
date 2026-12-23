@@ -939,6 +939,7 @@ dependencies = [
 name = "clumsy-runtime"
 version = "0.1.0"
 dependencies = [
+ "clumsy-compute-macros",
  "errno",
  "fastrace",
  "futures-channel",

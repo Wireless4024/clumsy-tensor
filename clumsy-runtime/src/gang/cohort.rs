@@ -29,9 +29,12 @@
 //! A gang that was lost can come back as a later incarnation. Every member of the hub goes on
 //! answering where it listened, and holds the member in its slot of a later incarnation of a
 //! gang of the job that calls: its session with the earlier incarnation ends there, and the
-//! caller is held to everything the cohort [agreed](Publisher::agree). A gang held this way
-//! [asks](Publisher::asking), and is no part of any window until the publisher's program
-//! [takes it back](Publisher::admit). The next window is then sealed with it under a
+//! caller is held to everything the cohort [agreed](Publisher::agree). A member that still
+//! gathers seats the caller instead, in the place of the earlier incarnation. A gang the
+//! publisher holds this way [asks](Publisher::asking), and is no part of any window until
+//! the publisher's program [takes it back](Publisher::admit); one the publisher seats is in
+//! its first window, whatever another member made of its caller. The next window is then
+//! sealed with a gang that was taken back under a
 //! generation of its own, and each member of the hub makes the caller it holds a session of
 //! that window. A member whose caller has yet to come waits for it, up to half the deadline of
 //! a pass, and then says that it holds none, which voids the window and puts the gang out
@@ -54,7 +57,6 @@ use super::{
         STAGING_SLOTS,
         Shared,
     },
-    lifeline::Stage,
     refuse,
     route::{
         CHUNK,
@@ -82,7 +84,6 @@ use crate::{
         TaggedEndpoint,
         Transport,
     },
-    time::timeout,
 };
 use futures_util::{
     future::{
@@ -395,7 +396,7 @@ impl Scope for End {
 
     fn failed(&self, error: io::Error) -> io::Error {
         if let Err(ended) = self.standing() {
-            return ended;
+            return super::attempt::LateRefusal::default().answer(ended, error);
         }
         self.lose(&error.to_string());
         error
@@ -407,6 +408,18 @@ impl Scope for End {
 
     fn moved(&self) {
         self.own.moved();
+    }
+
+    fn away(&self) -> Duration {
+        self.own.away()
+    }
+
+    fn sent(&self, bytes: usize) {
+        self.own.sent(bytes);
+    }
+
+    fn received(&self, bytes: usize) {
+        self.own.received(bytes);
     }
 
     fn announce(&self, pass: Announced) {
@@ -769,23 +782,34 @@ async fn joined<T>(
     joining: impl Future<Output = io::Result<T>>,
     late: &str,
 ) -> io::Result<T> {
-    own.stage(Stage::Idle);
-    let Ok(joined) = timeout(deadline, joining).await else {
+    let _idle = own.waiting();
+    let Some(joined) = own.within(deadline, joining).await else {
         let late = format!("gang {} slot {} {late}", own.gang.gang, own.slot);
         return Err(own.failed(io::Error::new(io::ErrorKind::TimedOut, late)));
     };
-    let joined = joined.map_err(|error| own.failed(error))?;
-    own.stage(Stage::Running);
-    Ok(joined)
+    joined.map_err(|error| own.failed(error))
 }
 
 /// Whom a member of the hub seats: what the caller is to it, its gang and its slot.
 type Place = (Peer, u32, u32);
 
+/// What a member of the hub has seated while it gathers.
+#[derive(Default)]
+struct Seated {
+    /// Each place a caller has, and the incarnation that called for it last.
+    taken: Vec<(Place, u64)>,
+    /// The sessions that were opened: no more than one for a place, and that one of the
+    /// incarnation the place is taken by.
+    links: Vec<Link>,
+}
+
 /// Answer one caller of a member of the hub: a spoke in this member's slot, or, at the
-/// publisher, another member of the hub gang. A caller is answered when nobody holds its
-/// place among `taken`, and holds it from then on unless its session fails to open.
-async fn answer(own: &Rc<Shared>, session: TcpStream, gangs: u32, taken: &RefCell<Vec<Place>>) -> io::Result<Link> {
+/// publisher, another member of the hub gang. A caller is answered when nobody of its own
+/// incarnation or of a later one has its place among `seated`, and has it from then on
+/// unless its session fails to open. A later incarnation of a gang says that the earlier one
+/// is over: this member's session with the earlier one ends as the later one takes the
+/// place, which is empty until the later one's session stands.
+async fn answer(own: &Rc<Shared>, session: TcpStream, gangs: u32, seated: &RefCell<Seated>) -> io::Result<()> {
     session.set_nodelay(true)?;
     let hub = of(&own.gang);
     let (caller, slot, meant) = introduced(&session, &own.gang).await?;
@@ -795,57 +819,78 @@ async fn answer(own: &Rc<Shared>, session: TcpStream, gangs: u32, taken: &RefCel
         _ => slot == own.slot && (1..gangs).contains(&caller.gang),
     };
     let place = (kind, caller.gang, slot);
-    if !known || meant != hub || taken.borrow().contains(&place) {
-        return Err(io::Error::other("the caller is no member this one still waits for"));
+    let later = "a later incarnation of its gang called";
+    {
+        let mut seated = seated.borrow_mut();
+        let held = |(held, by): &(Place, u64)| *held == place && *by >= caller.incarnation;
+        if !known || meant != hub || seated.taken.iter().any(held) {
+            return Err(io::Error::other("the caller is no member this one still waits for"));
+        }
+        seated.taken.retain(|(held, _)| *held != place);
+        seated.taken.push((place, caller.incarnation));
+        let earlier = |link: &mut Link| (link.end.kind, link.end.peer.gang, link.end.slot) == place;
+        for earlier in seated.links.extract_if(.., earlier) {
+            earlier.end.lose(later);
+        }
     }
-    taken.borrow_mut().push(place);
     let opened = async {
         send_frame(&session, preamble(&own.gang, own.slot, hub)).await?;
         Link::open(own, session.clone(), caller, slot, kind).await
     };
     let opened = opened.await;
-    if opened.is_err() {
-        taken.borrow_mut().retain(|held| *held != place);
+    let mut seated = seated.borrow_mut();
+    let taken = (place, caller.incarnation);
+    match opened {
+        Ok(link) if seated.taken.contains(&taken) => {
+            own.adopt(link.end.session.clone());
+            seated.links.push(link);
+            Ok(())
+        }
+        // The place went to a later incarnation while this session opened.
+        Ok(link) => {
+            link.end.lose(later);
+            Err(io::Error::other(later))
+        }
+        Err(error) => {
+            seated.taken.retain(|held| *held != taken);
+            Err(error)
+        }
     }
-    opened
 }
 
 /// Take the sessions a member of the hub gathers: one from the member in its slot of each
 /// other gang of the job, which has `gangs` of them, and at the publisher one from each other
 /// member of the hub. A caller that is none of them, or that fails before its session stands,
-/// is left out, and whoever it stood for may call again. The callers are answered side by
-/// side, so one that says nothing holds up no other.
+/// is left out, and whoever it stood for may call again. A gang that the launcher starts
+/// again meanwhile calls as a later incarnation: it is seated in the place of the earlier
+/// one, whose session ends here. The callers are answered side by side, so one that says
+/// nothing holds up no other.
 async fn seat(own: &Rc<Shared>, listener: &TcpListener, gangs: u32) -> io::Result<Vec<Link>> {
     let relays = if own.slot == 0 { own.gang.slots - 1 } else { 0 };
     let expected = (gangs - 1 + relays) as usize;
-    let mut links: Vec<Link> = Vec::with_capacity(expected);
-    let taken = RefCell::new(Vec::with_capacity(expected));
+    let seated = RefCell::new(Seated::default());
     let mut callers = FuturesUnordered::new();
     // One accept stays in flight across the callers it is raced with: dropping it could lose
     // a connection that was already taken.
     let mut accepting = Box::pin(listener.accept());
-    while links.len() < expected {
-        let next = if callers.is_empty() {
-            Either::Left(accepting.as_mut().await)
+    while seated.borrow().links.len() < expected {
+        let caller = if callers.is_empty() {
+            Some(accepting.as_mut().await)
         } else {
             match select(accepting.as_mut(), callers.next()).await {
-                Either::Left((caller, _)) => Either::Left(caller),
-                Either::Right((answered, _)) => Either::Right(answered),
+                Either::Left((caller, _)) => Some(caller),
+                // A caller that was answered took its seat itself, and one that was not is
+                // left out.
+                Either::Right(_) => None,
             }
         };
-        match next {
-            Either::Left(caller) => {
-                callers.push(answer(own, caller?.0, gangs, &taken));
-                accepting.set(listener.accept());
-            }
-            Either::Right(Some(Ok(link))) => {
-                own.adopt(link.end.session.clone());
-                links.push(link);
-            }
-            Either::Right(_) => {}
+        if let Some(caller) = caller {
+            callers.push(answer(own, caller?.0, gangs, &seated));
+            accepting.set(listener.accept());
         }
     }
-    Ok(links)
+    drop(callers);
+    Ok(seated.into_inner().links)
 }
 
 /// Take the listener a member of the hub holds for its cohort, which it gathers once.
@@ -1001,7 +1046,7 @@ async fn hold(own: &Rc<Shared>, session: TcpStream, gangs: u32, seats: &Seats) {
         send_frame(&session, preamble(&own.gang, own.slot, hub)).await?;
         Link::open(own, session.clone(), caller, slot, Peer::Spoke).await
     };
-    let Ok(Ok(link)) = timeout(own.pass_deadline, opened).await else {
+    let Some(Ok(link)) = own.within(own.pass_deadline, opened).await else {
         return;
     };
     own.adopt(link.end.session.clone());
@@ -1082,9 +1127,9 @@ impl Column {
             (!waits).then_some(absent)
         };
         own.moved();
-        let absent = timeout(own.pass_deadline / 2, own.until(settled)).await;
+        let absent = own.within(own.pass_deadline / 2, own.until(settled)).await;
         own.moved();
-        absent.unwrap_or_else(|_| missing())
+        absent.unwrap_or_else(missing)
     }
 
     /// The gangs that are out of the cohort in this slot and not expelled yet: their session
@@ -1228,9 +1273,10 @@ pub struct Publisher {
 impl Publisher {
     /// Take one session from the member in slot 0 of each other gang of the job, and one from
     /// each other member of the hub gang. A caller that is none of them, or that fails before
-    /// its session stands, is left out, and whoever it stood for may call again. A gather
-    /// that has not seated them all within the job's rendezvous deadline, counted from here,
-    /// ends this member's attempt.
+    /// its session stands, is left out, and whoever it stood for may call again. A gang that
+    /// is lost and started again meanwhile is seated as the incarnation that called last. A
+    /// gather that has not seated them all within the job's rendezvous deadline, counted from
+    /// here, ends this member's attempt.
     ///
     /// The member is the one in slot 0 of the hub, gang 0 of a job of several, and gathers
     /// once: any other is [refused](super::Refusal).
@@ -1440,9 +1486,10 @@ impl Publisher {
         notes.extend(heard.into_iter().map(|(gang, note)| (gang, 0, note)));
         // A relay hears its spokes first, each for the deadline of a pass. How long that takes
         // is the relay's to answer for, and nobody expects this member to move anything.
-        me.stage(Stage::Idle);
-        let columns = join_all(self.relays.iter().map(|relay| relay.column(window.number))).await;
-        me.stage(Stage::Running);
+        let columns = {
+            let _idle = me.waiting();
+            join_all(self.relays.iter().map(|relay| relay.column(window.number))).await
+        };
         let mut out = self.column.out();
         for (relay, column) in self.relays.iter().zip(columns) {
             let (found, gone, said) = column?;
@@ -1493,9 +1540,10 @@ impl Publisher {
         me.check()?;
         // A relay parts once it has taken the goodbye. How long that takes is the relay's to
         // answer for, and nobody expects this member to move anything.
-        me.stage(Stage::Idle);
-        both(self.column.part(), join_all(self.relays.iter().map(Link::part))).await;
-        me.stage(Stage::Running);
+        {
+            let _idle = me.waiting();
+            both(self.column.part(), join_all(self.relays.iter().map(Link::part))).await;
+        }
         me.check()
     }
 }
@@ -1512,10 +1560,8 @@ impl Follower {
     /// Wait on the other end. This member is idle meanwhile: how long the other end takes is
     /// that end's to answer for, and nobody expects this member to move anything.
     async fn idle<T>(&self, wait: impl Future<Output = io::Result<T>>) -> io::Result<T> {
-        self.own.stage(Stage::Idle);
-        let waited = wait.await?;
-        self.own.stage(Stage::Running);
-        Ok(waited)
+        let _idle = self.own.waiting();
+        wait.await
     }
 
     /// The next word that asks something of this member, as long as that takes, or nothing
@@ -1555,8 +1601,10 @@ pub struct Relay {
 impl Relay {
     /// Call the publisher, and take one session from the member in this slot of each other
     /// gang of the job. A caller that is no such member, or that fails before its session
-    /// stands, is left out, and its gang may call again. A gather that is not whole within
-    /// the job's rendezvous deadline, counted from here, ends this member's attempt.
+    /// stands, is left out, and its gang may call again. A gang that is lost and started
+    /// again meanwhile is seated as the incarnation that called last. A gather that is not
+    /// whole within the job's rendezvous deadline, counted from here, ends this member's
+    /// attempt.
     ///
     /// The member is one of the hub, gang 0 of a job of several, in another slot than 0, and
     /// gathers once: any other is [refused](super::Refusal).
@@ -1714,10 +1762,13 @@ impl Spoke {
     /// has not answered within the job's rendezvous deadline, counted from here, ends this
     /// member's attempt. A member that was handed no hub is [refused](super::Refusal).
     ///
-    /// A hub whose cohort has gathered answers a gang that started again as it answers the
-    /// first incarnation. Such a gang [asks](Publisher::asking) to be taken back: nothing
-    /// tells it apart here, and its first [window](Self::opened) is the first one the
-    /// publisher seals with it.
+    /// A hub answers a gang that started again as it answers the first incarnation, and
+    /// nothing tells the two apart here. A member of the hub that still gathers seats it. One
+    /// that has gathered holds it, and where that member is the publisher the gang
+    /// [asks](Publisher::asking) to be taken back: its first [window](Self::opened) is the
+    /// first one the publisher seals with it.
+    ///
+    /// The member passes the [point](Attempt::point) `cohort.call.before` before it calls.
     pub async fn call(attempt: &Attempt) -> io::Result<Self> {
         let own = attempt.shared().clone();
         own.check()?;
@@ -1725,6 +1776,7 @@ impl Spoke {
         let Some(Counterpart { incarnation, address }) = &among.hub else {
             return Err(refuse("this member was handed no hub to call"));
         };
+        own.point("cohort.call.before").await?;
         let hub = Member {
             gang: 0,
             incarnation: *incarnation,
@@ -1772,7 +1824,9 @@ impl Spoke {
     /// Wait for the hub to open a window, as long as that takes. Nothing once the hub has
     /// said goodbye. A window sealed without this gang ends its attempt, and so does a word
     /// of the hub's that does not read. A gang that asks to be taken back hears of no window
-    /// until one is sealed with it, and loses its hub when the hub finishes first.
+    /// until one is sealed with it. When the hub finishes first, the gang's member in a slot
+    /// where the hub's member held it loses its hub. Where the hub's member had seated it, the
+    /// gang's member hears the goodbye, unless the end of its own gang reaches it first.
     pub async fn opened(&self) -> io::Result<Option<Window>> {
         match self.next().await? {
             None => Ok(None),
@@ -1787,13 +1841,18 @@ impl Spoke {
 
     /// Send `share` as this gang's part of the entry `entry` of `window`, and take what the
     /// hub reduced the shares to. Both ends reduce the entries of a window in the same order.
+    ///
+    /// The member passes the [point](Attempt::point) `window.share.before` before it sends,
+    /// and `window.result.after` once it holds what the hub reduced.
     pub async fn share(&self, window: &Window, entry: u32, share: &[u8]) -> io::Result<Vec<u8>> {
+        self.hub.own.point("window.share.before").await?;
         let mut landing = HostLanding::new(share.len());
         let (asked, given) = (label(TO_HUB, window, entry), label(FROM_HUB, window, entry));
         let route = &self.hub.link.route;
         let sent = route.send(&asked, &share);
         let taken = route.receive(&given, share.len(), &mut landing);
         self.hub.idle(try_join(sent, taken)).await?;
+        self.hub.own.point("window.result.after").await?;
         Ok(landing.into_bytes())
     }
 
@@ -1815,13 +1874,18 @@ impl Spoke {
 
     /// Wait for the decision on `window`, as long as that takes. A word of the hub's that is
     /// neither that nor one that changes nothing here ends this member's attempt.
+    ///
+    /// The member passes the [point](Attempt::point) `window.outcome.after` once it has the
+    /// decision.
     pub async fn outcome(&self, window: &Window) -> io::Result<Outcome> {
         let number = window.number;
-        match self.next().await? {
-            Some(Word::Outcome(decided)) if decided.window == number => Ok(decided),
-            Some(_) => Err(self.hub.out(format!("the hub did not decide window {number} next"))),
-            None => Err(self.hub.out(format!("the hub parted inside window {number}"))),
-        }
+        let decided = match self.next().await? {
+            Some(Word::Outcome(decided)) if decided.window == number => decided,
+            Some(_) => return Err(self.hub.out(format!("the hub did not decide window {number} next"))),
+            None => return Err(self.hub.out(format!("the hub parted inside window {number}"))),
+        };
+        self.hub.own.point("window.outcome.after").await?;
+        Ok(decided)
     }
 
     /// Say goodbye to the hub and wait for its own, as long as that takes.
@@ -1833,6 +1897,41 @@ impl Spoke {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A spoke's end of the session with its hub answers for the spoke's attempt as well.
+    #[test]
+    fn a_session_whose_attempt_ended_answers_a_late_refusal_as_the_build_says() {
+        let answered = crate::run(async {
+            let listener = TcpListener::bind("127.0.0.1:0").await?;
+            let address = listener.local_addr()?.to_string();
+            let (session, _hub) = try_join(TcpStream::connect(&*address), listener.accept()).await?;
+            let own = Rc::new(Shared::alone());
+            let end = End {
+                own: own.clone(),
+                session,
+                peer: Member {
+                    gang: 0,
+                    incarnation: 1,
+                },
+                slot: 0,
+                kind: Peer::Hub,
+                lost: OnceCell::new(),
+                said: RefCell::default(),
+                parted: Cell::new(false),
+                waiting: RefCell::default(),
+            };
+            // The member's attempt ended, and what the hub said is looked at after.
+            own.poison("a deadline passed");
+            let refused = end.failed(refuse("the hub holds another plan"));
+            let other = end.failed(io::Error::other("unexpected end of file"));
+            io::Result::Ok((refused, other))
+        });
+        let (refused, other) = answered.unwrap();
+        let refuses = super::super::attempt::LateRefusal::default() == super::super::attempt::LateRefusal::Refuses;
+        assert_eq!(super::super::refusal(&refused).is_some(), refuses);
+        // Anything else that comes late is what the closed session looks like.
+        assert!(other.to_string().ends_with("a deadline passed"), "{other}");
+    }
 
     #[test]
     fn an_outcome_is_taken_once() {

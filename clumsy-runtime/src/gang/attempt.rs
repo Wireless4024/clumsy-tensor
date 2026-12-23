@@ -43,7 +43,11 @@ use crate::{
         TaggedEndpoint,
         Transport,
     },
-    time::timeout_at,
+    time::{
+        sleep,
+        timeout,
+        timeout_at,
+    },
 };
 use futures_util::{
     StreamExt,
@@ -71,7 +75,10 @@ use std::{
         Write as _,
     },
     net::Shutdown,
-    pin::pin,
+    pin::{
+        Pin,
+        pin,
+    },
     rc::Rc,
     task::{
         Poll,
@@ -86,6 +93,8 @@ use std::{
 /// How many chunks may wait between their sources and the sessions at once.
 pub(super) const STAGING_SLOTS: usize = 2;
 const PREAMBLE: &str = "clumsy gang session 1";
+/// How often a member that holds at a point looks whether its launcher has released it.
+const HELD: Duration = Duration::from_millis(10);
 
 /// What the routes of one attempt share: its deadline and its end.
 pub(super) struct Shared {
@@ -95,8 +104,10 @@ pub(super) struct Shared {
     poisoned: OnceCell<Box<str>>,
     /// Every session that ends with the attempt.
     sessions: RefCell<Vec<TcpStream>>,
-    /// The member's lifeline to its launcher, when one stands by.
+    /// The member's lifeline to its launcher, when it arrived at one.
     lifeline: Option<Lifeline>,
+    /// The points this member holds at, by name.
+    holds: Box<[Box<str>]>,
     /// The passes peers have announced and this member has not taken.
     announced: RefCell<VecDeque<Announced>>,
     /// A peer has said goodbye.
@@ -132,11 +143,62 @@ pub struct Announced {
 }
 
 impl Shared {
+    /// A member of a gang of one that no launcher stands by and that holds no session.
+    #[cfg(test)]
+    pub fn alone() -> Self {
+        Self {
+            gang: Identity {
+                job: "tests".into(),
+                epoch: 1,
+                gang: 1,
+                incarnation: 1,
+                slots: 1,
+                credential: "word".into(),
+            },
+            slot: 0,
+            pass_deadline: Duration::from_secs(1),
+            poisoned: OnceCell::new(),
+            sessions: RefCell::default(),
+            lifeline: None,
+            holds: Box::default(),
+            announced: RefCell::default(),
+            parting: Cell::new(false),
+            waiting: RefCell::default(),
+            waits: Cell::new(0),
+        }
+    }
+
     /// Count a wait on a peer that begins or ends well, for whoever watches that this member
     /// is not stuck.
     pub fn moved(&self) {
         if let Some(lifeline) = &self.lifeline {
             lifeline.moved();
+        }
+    }
+
+    /// How long this process has not run since it arrived at its launcher: it was stopped as
+    /// a whole, or its host starved it. A process no launcher stands by does not know.
+    pub fn away(&self) -> Duration {
+        self.lifeline.as_ref().map_or(Duration::ZERO, Lifeline::away)
+    }
+
+    /// Wait for `wait`, for no longer than this process runs for `deadline`. See [`within`].
+    pub async fn within<T>(&self, deadline: Duration, wait: impl Future<Output = T>) -> Option<T> {
+        within(|| self.away(), deadline, pin!(wait)).await
+    }
+
+    /// Count `bytes` of a transfer that have left for a peer, for the record a launcher keeps.
+    pub fn sent(&self, bytes: usize) {
+        if let Some(lifeline) = &self.lifeline {
+            lifeline.sent(bytes);
+        }
+    }
+
+    /// Count `bytes` of a transfer that have landed from a peer, for the record a launcher
+    /// keeps.
+    pub fn received(&self, bytes: usize) {
+        if let Some(lifeline) = &self.lifeline {
+            lifeline.received(bytes);
         }
     }
 
@@ -192,9 +254,51 @@ impl Shared {
         }
     }
 
-    /// This member is idle from here. Whether it ran until now.
-    fn idles(&self) -> bool {
-        self.lifeline.as_ref().is_some_and(Lifeline::idles)
+    /// This member is idle for as long as what comes back lives, and runs again after it if
+    /// it ran until now.
+    fn idling(&self) -> Idling<'_> {
+        let runs = self.lifeline.as_ref().is_some_and(Lifeline::idles);
+        Idling { own: self, runs }
+    }
+
+    /// This member is idle for as long as what comes back lives, and runs after it whatever
+    /// it did until now: a wait of the runtime's own, on a peer whose time is that peer's to
+    /// answer for.
+    pub fn waiting(&self) -> Idling<'_> {
+        self.stage(Stage::Idle);
+        Idling { own: self, runs: true }
+    }
+
+    /// Wait for `wait` as [`Attempt::idle`] says.
+    pub async fn idle<T>(&self, wait: impl Future<Output = T>) -> io::Result<T> {
+        self.check()?;
+        let _idle = self.idling();
+        let ended = self.until(|shared| shared.check().err());
+        match select(pin!(wait), pin!(ended)).await {
+            Either::Left((outcome, _)) => Ok(outcome),
+            Either::Right((ended, _)) => Err(ended),
+        }
+    }
+
+    /// Pass the point `name` as [`Attempt::point`] says.
+    pub async fn point(&self, name: &str) -> io::Result<()> {
+        // Nobody asked this member to hold anywhere: every member of a job that is not run
+        // to see how it takes a fault.
+        if self.holds.is_empty() {
+            return Ok(());
+        }
+        let armed = self.holds.iter().any(|held| **held == *name);
+        let Some(lifeline) = self.lifeline.as_ref().filter(|_| armed) else {
+            return Ok(());
+        };
+        self.check()?;
+        lifeline.hold(name).map_err(|error| self.failed(error))?;
+        let released = async {
+            while !lifeline.released() {
+                sleep(HELD).await;
+            }
+        };
+        self.idle(released).await
     }
 
     /// End the attempt. The first cause is the one kept and reported, on standard error where
@@ -237,13 +341,160 @@ impl Shared {
 
     /// End the attempt over `error`. The error comes back unless the attempt had ended
     /// before: then `error` is what the closed sessions look like, and the first cause is the
-    /// answer.
+    /// answer, but for a [refusal](super::Refusal) the build [lets through](LateRefusal).
     pub fn failed(&self, error: io::Error) -> io::Error {
         if let Err(ended) = self.check() {
-            return ended;
+            return LateRefusal::default().answer(ended, error);
         }
         self.poison(&error.to_string());
         error
+    }
+}
+
+/// A wait a member is idle for. When it is over, a member that is to run after it runs:
+/// when the wait ended, and when whoever awaited it gave it up, so that no member is left
+/// idle by a wait nobody is in any more. One that did not run before a wait of its own
+/// stays idle, and an attempt that has ended runs nothing more and stays as it is.
+pub(super) struct Idling<'a> {
+    own: &'a Shared,
+    runs: bool,
+}
+
+impl Idling<'_> {
+    /// The member stays idle after this wait: nothing of a pass follows it.
+    pub fn stays(mut self) {
+        self.runs = false;
+    }
+}
+
+impl Drop for Idling<'_> {
+    fn drop(&mut self) {
+        if self.runs && self.own.poisoned.get().is_none() {
+            self.own.stage(Stage::Running);
+        }
+    }
+}
+
+/// Wait for `wait`, for no longer than this process runs for `deadline`. `away` says how long
+/// the process has not run so far, and what is added to that during the wait is not counted:
+/// a job that is stopped as a whole stops whoever the wait is on as well, and nothing came
+/// any nearer in that time. `None` once the deadline has passed.
+pub(super) async fn within<T>(
+    away: impl Fn() -> Duration,
+    deadline: Duration,
+    mut wait: Pin<&mut impl Future<Output = T>>,
+) -> Option<T> {
+    let (began, before) = (Instant::now(), away());
+    let mut left = deadline;
+    loop {
+        if let Ok(outcome) = timeout(left, wait.as_mut()).await {
+            return Some(outcome);
+        }
+        let ran = began.elapsed().saturating_sub(away().saturating_sub(before));
+        if ran >= deadline {
+            return None;
+        }
+        left = deadline - ran;
+    }
+}
+
+/// What a member answers with when it is [refused](super::Refusal) after its attempt, or
+/// the session the refusal came over, has ended for another cause.
+/// `clumsy.gang.late_refusal` selects it when this crate is built.
+///
+/// A refusal is late in two ways. What a peer said had arrived, and the member looked at it
+/// after its attempt had ended. Or a closure of the program's refused while a peer was
+/// lost, as the one that writes a window's outcome down does over a lineage that another
+/// epoch has followed. A word that is still on its way when the attempt ends is never
+/// found: the attempt shuts its sessions as it ends, nothing is compared, and either
+/// choice answers the first cause.
+///
+/// The cause the attempt ended over stays the one it is poisoned with under either choice.
+#[clumsy_compute_macros::clumsy_config("clumsy.gang.late_refusal")]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(super) enum LateRefusal {
+    /// The refusal: another attempt would be refused too. The job ends with it, and no
+    /// restart is spent.
+    #[default]
+    Refuses,
+    /// The cause the attempt ended over. The gang fails as any other does, a restart is
+    /// spent when one is left, and the next attempt is refused when it finds out in time.
+    /// Over a lineage that another launcher has gone on with, no next attempt starts.
+    Ended,
+}
+
+impl LateRefusal {
+    /// What comes back of `ended`, the cause an attempt or a session ended over before, and
+    /// `error`, what was found after it.
+    pub(super) fn answer(self, ended: io::Error, error: io::Error) -> io::Error {
+        match self {
+            Self::Refuses if super::refusal(&error).is_some() => error,
+            _ => ended,
+        }
+    }
+}
+
+#[cfg(test)]
+mod late {
+    use super::{
+        LateRefusal,
+        Shared,
+    };
+    use crate::gang::{
+        Refusal,
+        refusal,
+    };
+    use std::io;
+
+    #[test]
+    fn the_build_says_what_a_late_refusal_answers() {
+        let set = std::env::var("CLUMSY_CONFIG_SET").unwrap_or_default();
+        let asked = (set.split(',').filter_map(|setting| setting.trim().split_once('=')))
+            .find(|(key, _)| key.trim() == "clumsy.gang.late_refusal")
+            .map(|(_, choice)| choice.trim().trim_matches(['"', '\'']).to_owned());
+        let built = format!("{:?}", LateRefusal::default());
+        // The test reads the environment it runs in, which is the one its crate was built in
+        // when Cargo runs it. A choice of null is no choice.
+        match asked.as_deref().filter(|asked| *asked != "null") {
+            Some(asked) => assert_eq!(
+                built, asked,
+                "CLUMSY_CONFIG_SET must rebuild what a late refusal answers"
+            ),
+            // A file may choose as well. Without one the source says.
+            None if std::env::var_os("CLUMSY_CONFIG").is_none() => assert_eq!(built, "Refuses"),
+            None => {}
+        }
+    }
+
+    #[test]
+    fn an_attempt_that_ended_answers_a_late_refusal_as_the_build_says() {
+        let own = Shared::alone();
+        own.poison("a deadline passed");
+        let answered = own.failed(io::Error::other(Refusal::new("another plan")));
+        assert_eq!(
+            refusal(&answered).is_some(),
+            LateRefusal::default() == LateRefusal::Refuses
+        );
+        // Anything else that comes late is what the closed sessions look like.
+        let other = own.failed(io::Error::other("unexpected end of file")).to_string();
+        assert!(other.ends_with("a deadline passed"), "{other}");
+        // What the attempt ended over is still its cause.
+        let ended = own.check().unwrap_err().to_string();
+        assert!(ended.ends_with("a deadline passed"), "{ended}");
+    }
+
+    #[test]
+    fn each_choice_answers_a_late_refusal_its_own_way() {
+        let ended = || io::Error::other("the attempt carries nothing any more");
+        let refused = || io::Error::other(Refusal::new("another plan"));
+        assert!(refusal(&LateRefusal::Refuses.answer(ended(), refused())).is_some());
+        assert!(refusal(&LateRefusal::Ended.answer(ended(), refused())).is_none());
+        // Anything else that comes late is what the closed sessions look like.
+        let other = io::Error::other("unexpected end of file");
+        assert_eq!(
+            LateRefusal::Refuses.answer(ended(), other).to_string(),
+            ended().to_string()
+        );
     }
 }
 
@@ -294,8 +545,8 @@ fn late(slot: u32, what: &str) -> io::Error {
 async fn gather(bootstrap: &Bootstrap, published: &Entries, until: Instant) -> io::Result<Attempt> {
     let Bootstrap { gang, slot, .. } = bootstrap;
     let slot = *slot;
-    // The launcher hears of this member before the gang does.
-    let lifeline = Lifeline::open(bootstrap)?;
+    // A member that arrived at a launcher reports to it from here on.
+    let lifeline = Lifeline::of(bootstrap);
     let meeting = TcpStream::connect(&*bootstrap.rendezvous).await?;
     meeting.set_nodelay(true)?;
     // Peers reach this member the way it reaches the meeting point.
@@ -350,6 +601,7 @@ async fn gather(bootstrap: &Bootstrap, published: &Entries, until: Instant) -> i
         poisoned: OnceCell::new(),
         sessions: RefCell::new(sessions.iter().map(|(_, session)| session.clone()).collect()),
         lifeline,
+        holds: bootstrap.holds.clone(),
         announced: RefCell::default(),
         parting: Cell::new(false),
         waiting: RefCell::default(),
@@ -540,22 +792,42 @@ impl Attempt {
     /// as the wait takes, and nobody expects it to move anything meanwhile. Its launcher does
     /// not take a member that is idle for stuck, so one that stalls in the wait is found only
     /// by a peer that waits on it within a deadline. A member that ran before the wait runs
-    /// again when the wait ends, and its launcher judges it as it judges any member that
-    /// runs. The wait is no wait on a peer and counts as none. An attempt that ends meanwhile
-    /// ends the wait with its cause.
+    /// again when the wait ends or is given up, and its launcher judges it as it judges any
+    /// member that runs. The wait is no wait on a peer and counts as none. An attempt that
+    /// ends meanwhile ends the wait with its cause.
     pub async fn idle<T>(&self, wait: impl Future<Output = T>) -> io::Result<T> {
-        self.shared.check()?;
-        let ran = self.shared.idles();
-        let ended = self.shared.until(|shared| shared.check().err());
-        match select(pin!(wait), pin!(ended)).await {
-            Either::Left((outcome, _)) => {
-                if ran {
-                    self.shared.stage(Stage::Running);
-                }
-                Ok(outcome)
-            }
-            Either::Right((ended, _)) => Err(ended),
-        }
+        self.shared.idle(wait).await
+    }
+
+    /// Pass the point `name`: a place where this member hands one piece of its work on to
+    /// the next, which whoever launches a job may [ask](super::Hold) its members to hold at.
+    /// The runtime names its own points, and a program names the ones between its own pieces.
+    ///
+    /// A member that was not asked to hold here goes straight on. One that was tells its
+    /// launcher that it holds at `name` and is [idle](Self::idle) until the launcher has it
+    /// go on: what awaits the point goes no further, its launcher does not take the member
+    /// for stuck, and a peer whose wait on it has a deadline still gives up at that
+    /// deadline. An attempt that ends meanwhile ends the hold with its cause. A member that
+    /// no launcher stands by holds nowhere.
+    ///
+    /// A member passes one point at a time and waits it out. The launcher releases a member
+    /// once for each hold it hears of, so a hold that is dropped before its release, or two
+    /// that are awaited at once, may take each other's release.
+    ///
+    /// A point does nothing else. What happens to a member that holds, a kill or a cable
+    /// pulled, is done to it from outside.
+    pub async fn point(&self, name: &str) -> io::Result<()> {
+        self.shared.point(name).await
+    }
+
+    /// Wait for `wait`, for no longer than this process runs for `deadline`: the bound of
+    /// work that the member's peers wait on. The time the process was stopped for is not
+    /// counted, as no wait on a peer counts it, so a job that is stopped as a whole and
+    /// continued does not run out of time by that. A stop of up to a second is counted, and
+    /// so is every stop of a member that no launcher stands by, which does not know of one.
+    /// `None` once the deadline has passed.
+    pub async fn within<T>(&self, deadline: Duration, wait: impl Future<Output = T>) -> Option<T> {
+        self.shared.within(deadline, wait).await
     }
 
     /// Announce the pass `pass` to every peer, with a `note` on it whose meaning is the
@@ -578,11 +850,12 @@ impl Attempt {
 
     /// Wait for the next pass a peer announces, as long as that takes: until then this member
     /// is idle. From the announcement on it runs, and each of its waits on a peer has the
-    /// deadline of a pass. Nothing when a peer has said goodbye instead: the gang parts, and
-    /// what is left to this member is to [finish](Self::finish).
+    /// deadline of a pass. It runs as well when the wait is given up before a pass is
+    /// announced. Nothing when a peer has said goodbye instead: the gang parts, and what is
+    /// left to this member is to [finish](Self::finish).
     pub async fn announced(&self) -> io::Result<Option<Announced>> {
         self.shared.check()?;
-        self.shared.stage(Stage::Idle);
+        let idle = self.shared.waiting();
         let next = |shared: &Shared| {
             if let Err(ended) = shared.check() {
                 return Some(Err(ended));
@@ -592,8 +865,9 @@ impl Attempt {
             announced.map(Some).or(shared.parting.get().then_some(None)).map(Ok)
         };
         let announced = self.shared.until(next).await?;
-        if announced.is_some() {
-            self.shared.stage(Stage::Running);
+        if announced.is_none() {
+            // The gang parts: no pass follows.
+            idle.stays();
         }
         Ok(announced)
     }
@@ -635,6 +909,42 @@ impl Drop for Attempt {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A deadline counts the time its process ran: what the process was away for meanwhile
+    /// is waited out again, and a wait that ends in that time has ended in time.
+    #[test]
+    fn a_deadline_does_not_count_the_time_its_process_did_not_run() {
+        const DEADLINE: Duration = Duration::from_millis(60);
+        const AWAY: Duration = Duration::from_millis(100);
+        crate::run(async {
+            // A process that was never away waits for as long as the deadline says, and is
+            // asked as its wait begins and as its deadline passes.
+            let asked = Cell::new(0);
+            let never_away = || {
+                asked.set(asked.get() + 1);
+                Duration::ZERO
+            };
+            let never = pin!(std::future::pending::<()>());
+            assert!(within(never_away, DEADLINE, never).await.is_none());
+            assert_eq!(asked.get(), 2);
+
+            // One that was away while it waited waits that time out again.
+            asked.set(0);
+            let away = || {
+                asked.set(asked.get() + 1);
+                if asked.get() == 1 { Duration::ZERO } else { AWAY }
+            };
+            let began = Instant::now();
+            let never = pin!(std::future::pending::<()>());
+            assert!(within(away, DEADLINE, never).await.is_none());
+            assert!(began.elapsed() >= DEADLINE + AWAY, "{:?}", began.elapsed());
+
+            // What comes in the time that is waited out again has come in time.
+            asked.set(0);
+            let late = pin!(sleep(DEADLINE + AWAY / 2));
+            assert!(within(away, DEADLINE, late).await.is_some());
+        });
+    }
 
     /// A caller that learned of this listener from a table of the incarnation before gets no
     /// session, and the caller of this incarnation still gets its own.

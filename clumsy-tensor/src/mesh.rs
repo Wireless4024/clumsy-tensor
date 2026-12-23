@@ -121,6 +121,7 @@ pub use world::{
     World,
     exit_status,
     leave,
+    leaving,
 };
 
 // Labels, refusals and plans are plain data that another thread may read.

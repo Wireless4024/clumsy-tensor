@@ -1,7 +1,7 @@
 # Running one program as several processes
 
-`clumsy-gang` starts one program several times on one host, as the members of
-a *gang*: processes that start together, meet once and end together. The
+`clumsy-gang` runs one program as the members of a *gang*: processes that
+start together, meet once and end together, on one host or on several. The
 program computes a region over a [mesh](../tensors/mesh.md), and each member
 runs one coordinate of it. Started on its own, the same program runs every
 coordinate in one process and prints the same numbers.
@@ -27,8 +27,9 @@ program is the [example of the mesh guide](../tensors/mesh.md#split-a-feed-forwa
 A program enters a `clumsy_tensor::mesh::World` and never asks which kind it
 is in:
 
-1. **`World::enter(mesh)`** joins the gang when a launcher started the
-   process, and is a World of this process alone otherwise.
+1. **`World::enter(mesh)`** joins the gang when a launcher
+   [invited](#start-the-members-anywhere) the process, and is a World of this
+   process alone otherwise.
 2. **Dry-run the regions and `agree` on each row.** Every member derives its
    rows itself. `agree` compares a row's digest with every other member, and
    every member calls it for the same rows in the same order.
@@ -40,7 +41,9 @@ is in:
    of its gang's replica in a
    [job of several gangs](#run-several-gangs-as-one-job).
 5. **`finish`** parts from the other members.
-6. **Leave through `mesh::leave`**, which turns a refusal into exit status 78.
+6. **Leave through `mesh::leave`**, which tells the launcher why a member
+   leaves badly and turns a refusal into exit status 78. A program that exits
+   another way calls `mesh::leaving` first.
 
 A gang carries [one run at a time](../tensors/mesh.md#limits).
 
@@ -153,7 +156,8 @@ end of the cohort after `start`:
 | Another slot of gang 0 | `Relay::gather(&attempt)` | calls the publisher, takes one session from the member in its slot of every other gang, and passes on what the publisher says |
 | A member of another gang | `Spoke::call(&attempt)` | calls the hub's member in its slot, at the address the launcher handed it |
 
-Each has the rendezvous deadline, counted from the call. The publisher then
+Each has the rendezvous deadline, counted from the call, of the
+[time it runs](#what-ends-a-gang). The publisher then
 opens numbered *windows*, one round of the cohort each. In a window every
 spoke sends a share of each entry to the hub's member in its slot, which
 reduces the shares with its own and sends the result back. Every spoke
@@ -203,7 +207,9 @@ too. A member of the hub hands it the shares of the other gangs in the order
 of their numbers, it adds the hub's own, and what it gives back is as long as
 a share. Either end can also check that the other holds the same bytes under
 a name with `agree`, as the members of one gang do with a plan: a spoke that
-holds other bytes than its hub is refused.
+holds other bytes than its hub is refused, also when its attempt has ended
+for another cause by the time it finds out, unless the build
+[says otherwise](../kernels/build-configuration.md#what-a-late-refusal-answers).
 
 A note is said in one word of at most 4096 bytes together with the cohort's
 own fields, so each kind has its bound: `window_note_max(gangs)` bytes for a
@@ -248,9 +254,16 @@ end of the job too.
 A gang that was lost and [started again](#what-ends-a-gang) calls
 the hub as the first incarnation did, and every member of the hub that still
 stands answers the member in its slot. The hub's session with the earlier
-incarnation ends there, and the caller is held to what the cohort agreed
-before. From then on the gang *asks*: it is part of no window, and waits as a
-spoke waits for its hub. Taking it back is the publisher's program's call:
+incarnation ends there. A member of the hub that still gathers seats the
+caller where the earlier incarnation sat, or would have, and one that has
+gathered holds the caller to what the cohort agreed before. The members of
+the hub gather each on their own, and what becomes of the gang is the
+publisher's to say, since the publisher seals the windows. A gang the
+publisher seats while it still gathers is one of the cohort, and the first
+window is sealed with it, whatever another member of the hub made of its
+caller. A gang the publisher holds *asks*: it is part of no window, and
+waits as a spoke waits for its hub, also in a slot whose member still
+gathered and seated it. Taking it back is the publisher's program's call:
 
 ```rust,ignore
 for member in hub.asking() {
@@ -282,30 +295,42 @@ mesh guide shows [replicas in gangs](../tensors/mesh.md#replicas-in-gangs).
 
 ## What ends a gang
 
-A gang ends as a whole. `clumsy-gang` leaves with one of three statuses:
+A gang ends as a whole. `clumsy-gang` leaves with one of four statuses:
 
 | Status | The gang | What the launcher does about it |
 | --- | --- | --- |
 | 0 | started, and every member left well | nothing |
-| 78 | had a member that was refused: another mesh, another build, another row, a setting that differs, a mark in an epoch its [lineage](#keep-a-lineage) has gone on from. Another attempt would be refused the same | ends the others and names the lowest refused slot, with its gang in a job of several |
+| 78 | had a member that was refused: another mesh, another build, another row, a setting that differs, a mark in an epoch its [lineage](#keep-a-lineage) has gone on from. Another attempt would be refused the same. A member that finds it out after its attempt has ended leaves with what [the build says](../kernels/build-configuration.md#what-a-late-refusal-answers) | ends the others and names the lowest refused slot, with its gang in a job of several |
 | 78 | was to resume from a window, named with `--base`, that its [lineage](#keep-a-lineage) holds no mark of | starts no member and says which window |
 | 1 | did not start within the rendezvous deadline, or a member left badly or before the gang started | ends the others and names every member that left badly on its own |
-| 1 | had a member that sent no sign of life for two seconds, or that ran and neither began nor ended a wait on a peer for the pass deadline and two seconds more | ends them all and names the member |
+| 1 | had a member that had not finished and sent no sign of life for two seconds, or that ran and neither began nor ended a wait on a peer for the pass deadline and two seconds more | ends them all and names the member |
+| 1 | had a run of its program end before the gang started, or a program arrive that could not be seated: one more than the gang has slots, or a second claim to a slot | ends them all and says which |
+| 75 | ended, and a member was *not seen gone*: the launcher hung up on it and its lifeline did not close in the five seconds after | names the member by slot, process, host and address, and starts nothing again |
+
+How a member left is what it told its launcher, not the status of its
+process: a launcher sees the status of its own runs of the program and of
+nothing they started on another host. A member that leaves badly says why
+before it goes, which is what `mesh::leave` does. A member that goes before
+it has finished without a word is taken to have left badly, and when its
+process is a run of the launcher's own, the cause names that status too.
 
 With `--restarts N` a gang that ended with status 1 is started again, up to
 *N* times, and the last attempt gives the status. Each restart is one line on
 standard error that says why the attempt failed. A restarted gang is a new
-*incarnation*: every member is a new process, the launcher has killed and seen
-gone every member of the old one first, and a process of the old incarnation
-that is somehow still there can neither join the new one nor open a session
-with a member of it. A refused gang is not started again.
+*incarnation*: the program is run again and every member is a new process.
+The launcher has hung up on every member of the old one and seen each of them
+gone first, and a process of the old incarnation that is somehow still there
+can neither arrive at the new one, join it nor open a session with a member
+of it. A refused gang is not started again, and neither is anything once a
+member was not seen gone.
 
 A job of several gangs has one count of restarts for all of them. It ends as
 soon as one of its gangs is refused, or fails with no restart left: every
 other gang is ended with it, and the status and the cause are that gang's. A
 gang other than the hub starts again alone, two seconds after its members are
-gone, and the other gangs go on. It calls the hub that stands, and waits
-there until the hub's program
+gone, and the other gangs go on. It calls the hub that stands. A publisher
+that still gathers seats it with the others, and one that has gathered has
+it wait until the hub's program
 [takes it back](#run-several-gangs-as-one-job). Once the hub gang has
 finished there is no cohort to come back to: a gang that is due to start
 again then is not started and costs no restart, and the job ends with status
@@ -322,30 +347,67 @@ is told apart from one whose owner thread is busy. The sign carries a count of
 the waits on a peer the member has begun and ended: that is how a member
 stuck outside a hand-off is seen. The member of a gang of one has no peer
 until it waits on a member of another gang and is not judged by it before
-that, and neither is a member that is [idle](#serve-requests). A launcher
-that was stopped itself, with its whole job by a shell for one, does not hold
-the time it was away against its members. Until it has finished, a member
-whose launcher is gone leaves at once.
+that, and neither is a member that is [idle](#serve-requests).
+
+A member that has finished stays finished, whatever it does afterwards, and
+is not judged by its signs any more: between the last one and the close of
+its lifeline its host takes the process apart, which takes as long as the
+process has memory to give back. When every member has finished and one of
+them has been silent for thirty seconds with its lifeline still open, the
+launcher hangs up on it as it does on any member, and the job ends with
+status 75 if that does not show it gone.
+
+The launcher answers every sign from a thread of its own. A member that finds
+its lifeline closed, or that has heard no answer to a sign it sent in the last
+two seconds it ran, leaves at once: nobody stands by it any more. That is
+also how the launcher ends a member, on whichever host the member runs: it
+hangs up. Neither side holds against the other the time it did not run
+itself. A process learns of that time from the thread of its lifeline, which
+has missed its turns once the process was stopped for more than a second,
+and a member counts none of it against a wait on a peer either: the peer was
+stopped as well if the job was. So a job that is stopped and continued as a
+whole, its launcher with it, goes on, also when the stop is longer than the
+pass deadline and a member was waiting on a peer all the while. The members
+of a launcher that is stopped alone for more than two seconds leave, and a
+member that is stopped alone for as long ends its gang: each is a failure
+like any other, and the table below says what the launcher makes of it. The
+time the members of one gang have to meet is counted as the clock has it: a job that
+is stopped before every member of a gang was told to go can run out of its
+rendezvous deadline.
+
+On Linux the host also kills every run of the launcher's own once the
+launcher is gone. A run that is no member, a shell or a batch step that waits
+for its turn, has no lifeline to find that out by, and a member that is
+stopped runs nothing, the thread of its lifeline included. A member the
+launcher started itself therefore goes with a launcher that is killed, and
+has no time for a line of its own.
 
 How long a fault takes to end a gang is its *failure budget*: the time to see
-the fault, two seconds for the others to end on their own, and five for a
-killed member to be gone.
+the fault, two seconds for the others to end on their own, and five for every
+member to be gone once the launcher has hung up.
 
 | Fault | Seen after |
 | --- | --- |
 | A member is killed, or leaves badly | at once |
 | A member is stopped | two seconds |
 | A member runs a pass and neither begins nor ends a wait | the pass deadline and two seconds |
-| The launcher is killed | a tenth of a second, by each member |
+| The launcher is killed | at once for the launcher's own runs on Linux, which the host kills, and a tenth of a second by every other member |
+| The launcher is stopped alone, or the way to it is cut | two seconds, by each member |
+| A member that has finished is silent and its lifeline stays open | thirty seconds of silence, once every member has finished |
 
 A member that fails closes its sessions, so its peers end at once instead of
 waiting for it, and each writes its cause to standard error as a line that
 starts with `clumsy gang:`. Once one member has failed the launcher gives the
 others up to two seconds to end on their own, because the member that knows
-the reason is not always the first to exit. It kills what is left and waits
-until every member is gone. A member that is still there five seconds after
-it was killed is the launcher's own failure, with status 1: the launcher
-leaves it as it is and starts nothing more.
+the reason is not always the first to exit. Then it hangs up on every member
+that is left, which ends each one that runs. Half a second later it asks its
+own runs of the program that are still there to end, and a second after that
+it kills them. A member whose lifeline has not closed five seconds after the
+hang-up was stopped, or its host or the way to it is gone: the launcher
+cannot tell which, names the member and leaves with status 75. A run of the
+program that is still there five seconds after the hang-up is the launcher's
+own failure, with status 1: the launcher leaves it as it is and starts
+nothing more.
 
 A member that is refused before it joins has no sessions to close and writes
 no such line. Its cause is what its program writes when it leaves.
@@ -379,8 +441,8 @@ window for the first epoch of a launch, which is the way back from a window
 that is complete and unwanted. A window without a mark is refused with
 status 78, and no member starts.
 
-A member finds the directory, as an absolute path, in `Bootstrap::lineage`
-(the variable `CLUMSY_LINEAGE`), and the record of its own epoch with
+A member finds the directory, as an absolute path, in `Bootstrap::lineage`,
+and the record of its own epoch with
 `Ledger::started`. The runtime keeps the ledger and nothing else. What a mark
 stands for is written, made durable and read by the program, which calls
 `Ledger::mark` once all of it is durable. A mesh program that trains leaves
@@ -395,36 +457,531 @@ has the rules for names and for what counts as newest.
 | --- | --- | --- |
 | `--slots N` | required | The number of members of a gang |
 | `--gangs N` | 1 | The number of gangs, each with the same members. Gang 0 is the [hub](#run-several-gangs-as-one-job) the others join |
+| `--starts N` | the number of slots | How many times the program is run for each gang, each run [starting one member or several](#start-the-members-anywhere) |
+| `--fabric NETWORK` | `127.0.0.0/8` | The network the members reach each other and the launcher over, as `ADDRESS/PREFIX`. Every host of the job has exactly one address inside it, and a member that listens outside it is refused |
 | `--job NAME` | `gang` | The name the members know the job by |
 | `--setting NAME=VALUE` | none | A setting every member is handed alike. Repeatable |
 | `--member SLOT:NAME=VALUE` | none | A setting of one member, published to the others. Repeatable |
+| `--record` | off | Say on standard error [who the members of each gang were](#read-the-record) once it has ended |
 | `--rendezvous-deadline-ms MS` | 60000 | How long the members have to meet, prepare and start |
-| `--pass-deadline-ms MS` | 60000 | How long a member waits on a peer inside a pass. A running member that computes for two seconds longer than this without reaching a wait is taken for stuck |
-| `--restarts N` | 0 | How many times a gang that failed is started again, over all the gangs of the job. The hub starts again with every other gang. Another gang starts again alone and [waits at the hub](#limits) until the program takes it back |
+| `--pass-deadline-ms MS` | 60000 | How long a member waits on a peer inside a pass, [of the time it runs](#what-ends-a-gang). A running member that computes for two seconds longer than this without reaching a wait is taken for stuck |
+| `--restarts N` | 0 | How many times a gang that failed is started again, over all the gangs of the job. The hub starts again with every other gang. Another gang starts again alone and, once the hub's publisher has gathered, [waits at the hub](#limits) until the program takes it back |
 | `--lineage DIRECTORY` | none | Where the job keeps what it [resumes from](#keep-a-lineage), made when it is not there. Without one a job numbers its epochs from 1 and keeps nothing |
 | `--base EPOCH-WINDOW` | the last epoch's last mark, or else its base | The marked window of the lineage that the first epoch of this launch resumes from |
+| `--hold [SLOT:]POINT[=MS]` | none | Have every member, or the member in one slot, [hold at a point](#hold-a-member-at-a-point) when it reaches it. It goes on after `MS`, or without one when the launcher gets `SIGUSR1`. Repeatable |
+| `--trace FILE` | none | Write [what the launcher learns of the job](#read-the-trace) to a file as it learns it |
 | `-h`, `--help` | | Print the usage and start nothing |
 
 A name holds no `=` or comma and a value no comma. A `World` publishes
 settings of its own under the names `mesh` and `build`, so a job gives neither
 with `--setting`. Everything after `--` is
-the program and its arguments, the same for every member. The members inherit
-the launcher's environment, standard output and standard error, and read
-nothing from standard input.
+the program and its arguments, the same for every run. The runs inherit the
+launcher's environment, standard output and standard error, and read nothing
+from standard input.
 
 The launcher is also a function, `clumsy_runtime::gang::launch`, for a
 program that starts its own members. The
 [`gang` module](https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-runtime/src/gang.rs)
-holds the rest: the bootstrap variables a member reads, the meeting point,
-and the sessions and routes between members.
+holds the rest: the invitation a program is started with, the bootstrap a
+member is answered, the meeting point, and the sessions and routes between
+members.
+
+## Start the members anywhere
+
+The launcher does not start members: it runs a program and seats whoever
+arrives. Every run of the program gets the same *invitation* in its
+environment, and a process that takes it calls the launcher, is given a slot
+and learns the rest from the answer.
+
+| Variable | Meaning |
+| --- | --- |
+| `CLUMSY_INVITATION` | `ADDRESS:PORT,INCARNATION,CREDENTIAL`: where the launcher listens, which incarnation of the gang the run is for, and the word of the job. One value, to pass on whole |
+| `CLUMSY_SLOT` | Optional. The slot this process claims. Without it the launcher gives it the lowest slot that is free when it arrives |
+
+With the default `--starts`, the program is run once per slot and each run is
+a member, which is a gang on one host. With `--starts 1` the program is run
+once and starts every member itself, wherever it likes:
+
+```console
+$ clumsy-gang --slots 4 --fabric 10.80.0.0/24 --starts 1 -- srun -n 4 target/debug/examples/mesh_mlp
+```
+
+Whatever carries a start to its member has to carry the invitation with it.
+A batch step and a shell do. A carrier that drops the environment takes it as
+words instead, `env CLUMSY_INVITATION=... program`.
+
+- **A run lasts as long as the members it started.** The launcher reads a run
+  that ends before the gang has started as a gang that will not start, and a
+  run that ends badly after every member has finished fails the gang.
+- **A program that was not invited is alone.** With neither variable a process
+  runs every coordinate itself. A program started beside a gang without its
+  invitation is therefore no member: the launcher says that its run ended and
+  no member arrived.
+- **Every start claims a slot, or none does.** A claim to a slot that is
+  taken, and one program more than the gang has slots, end the gang.
+- **Settings follow the slot.** A `--member SLOT:NAME=VALUE` reaches whichever
+  process is seated in that slot.
+- **The invitation is for the member alone.** A process a member starts
+  inherits the member's environment, the invitation with it. If it enters a
+  mesh itself it arrives as one program more and ends the gang, so a member
+  takes `CLUMSY_INVITATION` and `CLUMSY_SLOT` out of the environment of what
+  it starts.
+
+### Under Slurm
+
+A batch script runs the launcher, and the launcher runs one step:
+
+```sh
+#!/bin/sh
+#SBATCH --nodes=2 --ntasks=2
+exec clumsy-gang --slots 2 --fabric 10.80.0.0/24 --starts 1 --record -- \
+    srun --nodes 2 --ntasks 2 \
+    sh -c 'CLUMSY_SLOT=$SLURM_PROCID exec target/debug/examples/mesh_mlp'
+```
+
+`srun` hands its own environment on to every task, which is the one the
+launcher gave it, the invitation with it. The `--fabric` is the network the nodes reach each other
+over, and the launcher listens on the first node's address in it.
+
+- **A member's rank is its slot only when the program says so.** Seats go by
+  arrival otherwise, and the task of the second node may be seated first.
+  `CLUMSY_SLOT=$SLURM_PROCID` deals them by rank.
+- **`srun -n 2 program` without the launcher is no gang.** It is two
+  programs alone, each running every coordinate and each with the right
+  answer. The launcher's [record](#read-the-record) is what tells the two
+  apart: two slots, a process on each node, and bytes that crossed.
+- **Run the launcher in the batch script.** `scontrol suspend` stops every
+  step of a job, the batch step with it, and a launcher that is stopped
+  with its members [goes on](#what-ends-a-gang) with them when the job is
+  resumed. A launcher outside the job, one that a login shell started around
+  `srun`, is not stopped: it finds its members silent after two seconds and
+  ends the gang with status 1. A job of two nodes has gone on after eight
+  seconds of suspension with a pass deadline of three.
+- **A member that fails costs a restart and no new allocation.** The next
+  incarnation is a new step of the same job.
+- **A node that is lost ends the job.** The launcher names the member and
+  its node inside the [failure budget](#what-ends-a-gang): with status 1
+  when the node's end closes its connections, `slot 1 left without a word,
+  process 131 on node-b`, and with status 75 when the node only falls
+  silent. Slurm takes the node for down later, when the cluster's
+  `SlurmdTimeout` has passed. A restart did not help where it was tried: the
+  step of the next incarnation stayed pending in the allocation that was
+  left until the rendezvous deadline, in a job that `--no-kill` kept
+  alive. Submit the job again over its [lineage](#keep-a-lineage) instead.
+- **A stopped member is ended by its step.** The launcher asks its run of
+  `srun` to end, and `srun` ends the tasks of its step with it, a stopped
+  one included, where a member that a shell started on another host is
+  [only named](#limits).
+- **What a member writes comes through `srun`.** The last line of a member
+  is lost when `srun` goes with a launcher that was killed, and when the
+  node is cut off.
+
+## Read the record
+
+A program that was started beside a gang without its invitation computes the
+same numbers alone, so a right answer does not show that a gang ran. The
+launcher's record does. With `--record` the launcher writes one line per slot
+to standard error when a gang incarnation has ended, however it ended:
+
+```console
+$ CLUMSY_DEVICE=cpu clumsy-gang --slots 2 --record -- target/debug/examples/mesh_mlp
+clumsy gang: record of job gang epoch 1 gang 0 incarnation 1: slot 0 was process 302424 on node-a at 127.0.0.1:49542, listened at 127.0.0.1:43163, sent 128 bytes, received 128 bytes and finished
+clumsy gang: record of job gang epoch 1 gang 0 incarnation 1: slot 1 was process 302425 on node-a at 127.0.0.1:49544, listened at 127.0.0.1:36797, sent 128 bytes, received 128 bytes and finished
+```
+
+The lines of a gang are written when that gang has ended: after everything
+its own members print, unless one of them was not seen gone.
+
+A line says the process and the host the member said it is, the address its
+lifeline came from, where it listened for its sessions, the bytes its
+transfers sent and received, and how it left: `finished`, `was refused` or
+`failed` with what the member said, `left without a word`, `was hung up on`
+when the launcher ended it, or `was not seen gone`, which also follows what a
+member said before it stayed. A slot nobody arrived for `was not taken`.
+
+The record is the evidence that one gang ran, and not as many programs alone:
+every slot is on a line once, each with a process of its own and `finished`,
+and the bytes sent add up to the bytes received. How many bytes a member
+moves is its program's: a member that only sends shows none received, and the
+one member of a gang of one shows none at all. A process that ran the program
+without arriving is on no line. Neither is one that arrived and was turned
+away. When it held the invitation of this incarnation the gang fails over it,
+and the launcher names it in the reason.
+
+The bytes are those of the transfers a member sent and received in full
+chunks, as its last sign of life said. The sums agree when every line says
+`finished`, because a member finishes only once each of its peers has said
+goodbye. They need not when a member was lost: it may have moved a tenth of a
+second more than its line says, and what one member counts as sent its peer
+may never have landed. In a job of several gangs a member's bytes include
+what it exchanged with the other gangs, so the sums are taken over every line
+of the job and need not agree over one gang.
+
+## Read the trace
+
+The record says who the members were once a gang has ended. With `--trace
+FILE` the launcher also writes what it learns while the job runs, one line
+for each thing, as it learns it:
+
+```console
+$ CLUMSY_DEVICE=cpu clumsy-gang --slots 2 --trace job.trace -- target/debug/examples/mesh_mlp
+$ cat job.trace
+0.000004 job gang: begins: gangs 1, slots 2
+0.000023 job gang: epoch 1 begins
+0.000135 job gang epoch 1 gang 0 incarnation 1: begins, its lifelines at 127.0.0.1:35429 and its meeting point at 127.0.0.1:39231
+0.000344 job gang epoch 1 gang 0 incarnation 1: run 0 of its program is process 831855
+0.002728 job gang epoch 1 gang 0 incarnation 1: run 1 of its program is process 831856
+0.003382 job gang epoch 1 gang 0 incarnation 1: slot 0 is seated, process 831855 on node-a at 127.0.0.1:38072
+0.003894 job gang epoch 1 gang 0 incarnation 1: slot 1 is seated, process 831856 on node-a at 127.0.0.1:38084
+2.242479 job gang epoch 1 gang 0 incarnation 1: every member is told to go
+2.243972 job gang epoch 1 gang 0 incarnation 1: slot 0 has finished
+2.243972 job gang epoch 1 gang 0 incarnation 1: slot 1 has finished
+2.244674 job gang epoch 1 gang 0 incarnation 1: slot 0 is gone: it finished
+2.244674 job gang epoch 1 gang 0 incarnation 1: slot 1 is gone: it finished
+2.246617 job gang epoch 1 gang 0 incarnation 1: run 0 of its program left with exit status: 0
+2.246630 job gang epoch 1 gang 0 incarnation 1: run 1 of its program left with exit status: 0
+2.246642 job gang epoch 1 gang 0 incarnation 1: every member has finished
+2.248704 job gang epoch 1 gang 0 incarnation 1: its members are hung up on
+2.248709 job gang epoch 1 gang 0 incarnation 1: ends: finished
+2.248745 job gang: ends: finished
+```
+
+A line is the seconds since the launcher began, then what the line is about,
+a job or one incarnation of a gang, then what happened to it. A gang that
+fails has a line with what it failed over, then the hang-up, each run of its
+program that was asked to end or killed, each member as it is gone with how
+it left in the words of the [record](#read-the-record), a member that was
+not seen gone, and the restart. A member that
+[holds at a point](#hold-a-member-at-a-point) has a line when it holds and
+one when it is released.
+
+The times are the launcher's own, counted on a clock that does not jump, and
+no time of another host is in the file. The launcher hears of a member over
+that member's lifeline, so a line about a member has the time the launcher
+heard it, which is later than when it happened by the way between them. What
+the launcher's thread of the lifelines saw is written when the launcher next
+looks at that gang, with the time it was seen. That is milliseconds later as
+a rule and seconds while the launcher ends another gang, so a line can be
+older than the one before it: sorted by their times, the lines are in order.
+The file is made anew by each launch. A line that cannot
+be written is left out, and nothing the launcher decides reads the trace.
+
+The trace is the launcher's alone. A member writes none, and following one
+pass across the members of a gang is
+[separate work](https://github.com/Wireless4024/clumsy-tensor/issues/89).
+
+## Hold a member at a point
+
+Some faults only count when they land between two steps that follow each
+other in no time: after a launcher has looked at its lineage and before it
+has written to it, for one. A *point* is such a place with a name. The code
+passes it in one branch, and a job that is run to see how it takes a fault
+there asks for its members to hold at it:
+
+```console
+$ clumsy-gang --slots 2 --hold 1:the.point -- member &
+clumsy gang: job gang epoch 1 gang 0 incarnation 1 slot 1 holds at the.point
+$ kill -USR1 $!
+```
+
+`--hold POINT` holds every member that reaches the point, `--hold
+SLOT:POINT` the member in that slot of every gang, and `--hold POINT=MS` has
+a member go on by itself after that many milliseconds. A member that holds
+tells its launcher, which says so in one line on standard error. `SIGUSR1`
+to the launcher releases everything it has said holds: a member that comes
+to hold later, at the same point again for one, waits for the next signal.
+The signal goes to the launcher alone, as `$!` names it here: one sent to
+its whole process group, which `%1` names in a shell that controls its jobs,
+reaches the members too and ends them. A release and a hold with a time both
+wait while the launcher ends another gang. A launcher that was given no
+`--hold` leaves the signal alone, and it ends that launcher as it ends any
+program.
+
+A point does nothing but that. No member kills, stops or delays itself, and
+what happens to one that holds, a kill or a pulled cable, is done from
+outside, as [`cargo xtask gang-fault`](#hurt-a-gang-on-purpose) does it. A
+hold moves no deadline either. A member that holds is idle: its launcher
+does not take it for stuck, and a peer whose wait on it has a deadline gives
+up at that deadline. A member of the hub waits for a spoke that long, and a
+spoke waits for its hub as long as their session stands. A member that no
+launcher stands by holds nowhere.
+
+A program names the points between its own pieces with `Attempt::point`:
+
+```rust,ignore
+attempt.point("checkpoint.written").await?;
+```
+
+The runtime has these of its own. The last one holds the launcher itself:
+
+| Point | Who passes it | Where |
+| --- | --- | --- |
+| `cohort.call.before` | a member of a gang other than the hub | Before it calls the hub's member in its slot, which waits for the call while it gathers, up to the rendezvous deadline |
+| `window.share.before` | the same member, in a [window](#run-several-gangs-as-one-job) | Before it sends its share of an entry |
+| `window.result.after` | the same member | Once it holds what the hub reduced the shares of that entry to |
+| `window.outcome.after` | the same member | Once it has the decision on the window |
+| `mint.looked` | the launcher of a job with a [lineage](#keep-a-lineage) | Between its look at the epochs of the lineage and the link of the record of the next one. A second launcher that begins an epoch meanwhile takes the name, and the one that held begins nothing |
+
+A [mesh program](../tensors/mesh.md#replicas-in-gangs) passes a point with
+`World::point`, which a process alone goes straight through. The step driver
+of `clumsy-nn` has one point of its own, `checkpoint.manifest.after`, where
+[a checkpoint](../training/mesh-training.md#take-a-checkpoint) has its
+manifest and not yet its mark.
+
+A name that no member passes holds nobody. A program that launches a job
+itself gives the holds in `Job::holds` and releases them with
+`clumsy_runtime::gang::release`.
+
+## Hurt a gang on purpose
+
+Most of what this page says of a fault is checked by doing it. `cargo xtask
+gang-fault` runs a gang of two whose members exchange blocks for a minute,
+[`gang_paces`](https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-runtime/examples/gang_paces.rs),
+does one thing to it from outside, and holds how the job ends against the
+[statuses and the failure budget](#what-ends-a-gang): the launcher's status,
+the cause it names, its record, the time from the fault to the end, and
+whether a process is left.
+
+```console
+$ cargo xtask gang-fault host stop-member
+host stop-member: a gang of two, started by the launcher
+  ok    the launcher left with status 1 (exit status: 1)
+  ok    its cause says `slot 1 has been silent for 2s`
+  ok    the launcher left 5.49 s after the fault, and the guide gives it 9.0 s
+  ok    its record says slot 1 `was hung up on`
+  ok    every process is gone
+        clumsy-gang: slot 1 has been silent for 2s, process 390136 on node-a
+        record: slot 0 was process 390135 on node-a at 127.0.0.1:35540, listened at 127.0.0.1:44035, sent 5120 bytes, received 5120 bytes and was hung up on
+        record: slot 1 was process 390136 on node-a at 127.0.0.1:35548, listened at 127.0.0.1:45129, sent 5120 bytes, received 5120 bytes and was hung up on
+```
+
+The first word is the place, the second the fault. Without a fault the
+command runs every fault the place has, and it fails when one check of one
+of them does.
+
+| Place | The gang |
+| --- | --- |
+| `host` | Every process on this host, over its loopback |
+| `netns` | The launcher and slot 0 in one network namespace, slot 1 in a second, and a virtual pair between them. The command makes both and removes them, which takes `sudo` without a password and `ip` |
+| `containers` | The launcher and slot 0 in one container, slot 1 in a second, each with a host name and a count of processes of its own, and a virtual pair between them. The command makes both and removes them, which takes Docker on this machine and what `netns` takes |
+| `slurm` | The two containers as the two nodes of a Slurm cluster, the first its controller as well. The launcher runs in the first and starts both members as one step, with `srun`. Takes what `containers` takes, and Slurm with munge under this machine's `/usr` |
+| `guests` | The launcher and slot 0 in one guest under KVM, slot 1 in a second: two machines with a kernel and a clock each, and a link between their emulators that nothing of this machine is on. The command boots both from one image that it makes and removes. Takes `/dev/kvm`, `qemu-system-x86_64`, `busybox`, `mke2fs`, `setpriv` and a kernel image named with `--kernel`, and no root |
+
+| Fault | What is done | How the job has to end |
+| --- | --- | --- |
+| `none` | Nothing | Status 0, and the [record](#read-the-record) of one gang: both slots, two processes, the bytes of every round both ways, in every place but `host` a member at each address, and in `containers`, `slurm` and `guests` each on a host of its own. When a shell starts the members, a second gang follows in every place but `guests`, in which it hands the invitation to slot 0 only: status 1, slot 1 `was not taken`, and the program that was not invited says it is alone |
+| `kill-member` | Slot 1 is killed | Status 1, and the cause names slot 1 |
+| `stop-member` | Slot 1 is stopped | Status 1 when the launcher started the member, which it kills. Status 75 when a shell did: the member is named and is still there. Continued, it leaves by itself. In `containers` its container is killed instead, which ends it. In `slurm` the step ends with the launcher's run of `srun`, the stopped member with it: status 1 |
+| `kill-launcher` | The launcher is killed. Where the launcher started the members, slot 1 is stopped first | Every process of the job is gone, the stopped member with it |
+| `stop-launcher` | The launcher is stopped until its members are gone | Both members are gone after two seconds, and the launcher leaves with status 1 once it is continued |
+| `cut-link` | Every place but `host`: the link of slot 1's namespace is taken down, in `guests` its guest's end of the link by its emulator | Status 75. Slot 1 is named, and leaves by itself after two seconds |
+| `kill-node` | Every place but `host`: the link is taken down and every process in that namespace is killed, in `containers` and `slurm` by `docker kill`. In `guests` the emulator of slot 1's guest is killed | Status 75, and slot 1 is named |
+
+`guests` has `none`, `cut-link` and `kill-node` and no other fault: a guest
+shows this machine no process to kill or to stop.
+
+`--started-by run` has one shell start both members, as a batch step would,
+where the launcher runs the program once per slot otherwise. In every place
+but `host` a shell always does. `--verbose` prints everything the launcher
+and the members wrote.
+
+In `containers` the shell starts slot 1 with `docker exec`, which is told to
+hand on `CLUMSY_INVITATION` and `CLUMSY_SLOT` and stays for as long as that
+member: the shape of a remote shell, and of a batch system's step. The
+containers run an image without a file of its own, on this machine's `/usr`
+and the launcher and member that were built here, so nothing is pulled. The
+first container has the Docker socket, for that one `docker exec`.
+
+In `slurm` the shell is `srun`, and a member's rank in the step is its slot.
+Each container is made a node first: it gets a key of the cluster, a
+configuration that names both nodes by their addresses on the link, and the
+daemons of Slurm and munge from this machine's `/usr`, which the containers
+are privileged for. On Ubuntu `apt-get install --no-install-recommends
+slurm-wlm munge` provides them. Those daemons are the place's and no part of
+the job: a row does not count them among the processes that have to be gone.
+A member's output reaches the launcher through `srun` there, so
+`kill-launcher` and `cut-link` do not look for a member's last line, which
+is lost with the `srun` or with the link: `cut-link` times the process of
+the member that was cut off instead. The launcher of a row runs in the first
+container and outside any job, around `srun`, which is not where
+[a batch script](#under-slurm) has it. Every row but `cut-link` and
+`kill-node`, which leave the controller a node it cannot reach, also waits
+until the controller has no job left.
+
+In `guests` each member has a machine to itself. The command makes one image
+of some twenty megabytes, with `busybox` for a userland, the launcher, the member
+and the libraries they load, and boots two guests from it, read only, each
+with one processor. Their link joins the two emulators and nothing else. The
+first guest runs the launcher, whose shell hands the invitation to a
+listener in the second, `nc`, which starts slot 1 there. The connection
+stays for as long as that member: a remote shell once more. Nothing in a guest is a process of
+this machine, so a row reads what the guests write on their serial lines:
+everything the launcher and the members wrote, the launcher's status, and
+when slot 1 was there and when it was gone. `cut-link` has the emulator take
+the second guest's end of the link down, which that guest's kernel sees as a
+cable that was pulled. `kill-node` kills that emulator: the guest is gone
+between two instructions, and nothing closes its connections.
+
+The guests load no module, so the kernel image has to have virtio block,
+virtio net and ext4 built in, and the user that runs the command has to be
+able to read it. A guest that does not come up ends its row with everything
+it wrote. The image inside Ubuntu's kernel package is such a kernel, and
+comes out of the package without an installation. The place ran with QEMU
+8.2 and the kernel 6.8 of Ubuntu 24.04:
+
+```sh
+sudo apt-get install --no-install-recommends qemu-system-x86 busybox-static
+mkdir -p /var/tmp/gang-guests
+cd /var/tmp/gang-guests
+apt-get download "$(apt-cache depends linux-image-generic | awk '/Depends: linux-image-[0-9]/ { print $2 }')"
+dpkg-deb --extract linux-image-*.deb .
+cd -
+cargo xtask gang-fault guests --kernel /var/tmp/gang-guests/boot/vmlinuz-*-generic
+```
+
+`--wire PORT,PORT` joins the two namespaces or containers by two ports of
+this machine in place of the virtual pair, one port in each, so that every
+byte between the members crosses the cable between them:
+
+```sh
+cargo xtask gang-fault containers --wire eno1,eno2
+```
+
+Both ports have to be set down, without an address and in no bridge or bond.
+They come back to the network namespace the command runs in when a fault is
+done, as they were, and a row names the ports it ran over. The command waits
+for each port to see a carrier, for a minute at most: a pair takes a few
+seconds to agree each time, and now and then several times that. A carrier
+does not show that the two see each
+other: two ports of one switch pass as well, and the gang then crosses the
+switch.
+
+A container shows two things the other places do not:
+
+```console
+$ cargo xtask gang-fault containers stop-member
+containers stop-member: a gang of two, started by one run of a shell
+  ok    the launcher left with status 75 (exit status: 75)
+  ok    its cause says `slot 1 has been silent for 2s`
+  ok    its cause says `not seen gone`
+  ok    the launcher left 9.05 s after the fault, and the guide gives it 9.0 s, which a row may be over by 0.5 s
+  ok    its status came 2.00 s after it, through what started the launcher, which may hold it for 2.0 s
+  ok    its record says slot 1 `was not seen gone`
+  ok    the stopped member is still there
+  ok    nothing else is there
+  ok    its container killed, it is gone, 0.09 s later
+```
+
+The launcher is gone within its budget, and `docker exec` hands its status
+on two seconds later: the `docker exec` that waits for the stopped member
+still holds the launcher's output, and Docker waits that long for it. A row
+times the launcher by its process. A status that came more than half a
+second after it is held against those two seconds in `containers`, and fails
+the row in the other places, where nothing holds one back. The stopped
+member is then ended by the kill its place has, `docker kill` of its
+container, where the launcher could only name it.
+
+Who started a member decides the status under `stop-member` only: a launcher
+kills its own run and is done after five and a half seconds, and can only
+name a member that something else started, which takes the whole budget of
+nine. Under `kill-member` it shows in the cause, which has the status of a
+run of the launcher's own and `left without a word` for any other member.
+Under `kill-launcher` it shows in what ends a member: the host, or the member
+itself, which says so. A cut link and a killed namespace take those nine
+seconds too, and look the same from the launcher: it cannot tell a host that
+is gone from one it cannot reach.
+
+A time may be half a second over its budget, for the signs of life that are a
+tenth of a second apart, and the row says so when it is. Two rows of the
+[budget table](#what-ends-a-gang) are not among the faults: a member that
+runs and moves nothing, and one that has finished and stays silent. The
+tests of the runtime run the first. Of the second they check the rule alone:
+no test waits out its thirty seconds.
+
+The command runs on Linux and on one machine. A run that is interrupted
+leaves what it had. Under `guests` that is its directory in the temporary
+directory, `gangfault-` with its process number and `-guests`, which nothing
+removes afterwards. Its emulators end with the command, however it ends. In
+`netns`, `containers` and `slurm` it is its two
+namespaces, named `gangfault-` with its process number, and under
+`containers` and `slurm` two containers of the same names. The next run of
+any of those places removes the namespaces with whatever is in them, and the
+next run under `containers` or `slurm` the containers. A port of `--wire` that was left in one comes
+back first, before the run looks for its ports, so the same command works
+again. A namespace whose port does not come back is kept, and the run ends
+with its name. Do not delete such a namespace by hand: a port that is in a
+namespace as it goes is handed to the machine's first network namespace,
+which is out of reach of a command that runs in a container. Under
+`host` it may be a launcher or a member it had stopped, which nothing looks
+for afterwards. `containers` and `slurm` keep their image, `clumsy-gang-fault-root`,
+which holds directories and links and no file: `docker image rm` removes it.
 
 ## Limits
 
-- **One host.** The meeting point listens on the loopback address, and the
-  members are processes of the host the launcher runs on.
+- **Members on several hosts are tested on one machine.** The launcher, the
+  members and every listener between them stay inside the job's `--fabric`,
+  and a member is seated and takes its part whoever started it. What a
+  launcher can do about a member does depend on that: it kills a run of its
+  own and reads how it left, and has only the lifeline of any other. What is
+  checked so far is members started by another process than the launcher, and
+  one gang with a member in each of two network namespaces of one machine,
+  which share no loopback: the launcher's [record](#read-the-record) shows a
+  member at each address, and when the invitation is not handed on to the
+  second namespace the launcher fails the gang and records that slot as not
+  taken. The same holds with a member in each of two containers, which
+  `docker exec` starts the second of, and with a cable between two ports of
+  the machine as the only way from one member to the other.
+  Each of those places ends as this page says under every
+  [fault of the harness](#hurt-a-gang-on-purpose).
+  Two such containers have also run
+  [the example of this page](#write-a-program-for-a-gang) as one gang with a
+  card each, an NVIDIA card that only the first could see and an AMD card
+  that only the second could, over a virtual pair.
+  A [Slurm job](#under-slurm) has run a gang, and the feed-forward block of
+  [the example](#write-a-program-for-a-gang) as one, over two nodes that are
+  two containers of one machine, and its step ends as this page says under
+  every fault of the harness, whose launcher runs around `srun` and in no
+  batch script. The batch script, suspension, a lost node and a restart
+  were looked at by hand there and are no test, with Slurm 23.11, and a
+  launcher outside a suspended job on one node only.
+  Two guests under KVM, each with a kernel of its own and a clock that
+  starts at its boot, end as this page says under the faults of a machine: a
+  link that goes down, and a machine that is gone. By hand,
+  [the example](#write-a-program-for-a-gang) has run as one gang with a CPU
+  member in each of two guests under KVM, and both slices held the sum they
+  hold on one host. A guest that was frozen for three seconds and then went
+  on, tried once by hand, ended its gang inside the failure budget: the
+  launcher said that slot 1 had been silent for two seconds, and left with
+  status 1 once the guest ran again and its member had left.
+  Gang time-slicing, a stop of more than seconds, and separate machines are
+  not qualified yet.
+- **Unix hosts.** The launcher and the members have run on Linux. On a host
+  that is no unix host the launcher starts nothing and a program that was
+  invited joins nothing, and each says so. A program that was not invited runs
+  alone there as anywhere.
+- **A member the launcher cannot reach is named, not ended.** Hanging up ends
+  a member that runs. One that is stopped on another host, or cut off, is
+  left to whatever started it, and the job ends with status 75.
+- **A launcher's status passes through what started it.** `docker exec` hands
+  it on up to two seconds after the launcher has left, for as long as a
+  process the job left behind holds the launcher's output. What waits for a
+  stopped member does.
+- **Only Linux ends a killed launcher's runs for it.** On another unix host a
+  member that is stopped, and a run that is no member, outlive a launcher
+  that is killed. On Linux a run that changes its user on the way, as `sudo`
+  does, sheds the tie, and so does whatever a run starts. Of those, a member
+  that runs leaves by its lifeline. One that is stopped, and a process that
+  is no member, outlive the launcher there too.
+- **The members and the launcher reach each other directly.** A member behind
+  an address translation would publish an address nobody else can call.
 - **A pass reaches a hand-off within the pass deadline.** A member that
   computes for two seconds longer than that between two waits on a peer is
-  taken for stuck, and its gang ends.
+  taken for stuck, and its gang ends. A peer that waits for it gives up at
+  the deadline itself. The first run on a CUDA card can take that long when
+  the build holds PTX: the driver
+  [compiles it](../backends/cuda.md#first-load-of-a-ptx-image) and keeps the
+  result under the user's home, which took more than the default minute in a
+  new container. Give that run a longer `--pass-deadline-ms`.
 - **A restart keeps what the program marked in its lineage, and nothing
   else.** The launcher starts the same program again and keeps nothing of the
   failed attempt, a request it was answering included. With
@@ -447,8 +1004,8 @@ and the sessions and routes between members.
 - **Nothing is removed from a lineage.** Records, marks and what the program
   wrote stay until someone deletes the directory.
 - **A gang that starts again alone is taken back only by the hub's
-  program.** The hub answers it and holds it, and nothing of its state is
-  carried over or checked by the cohort. A window a gang was lost in stays
+  program,** once the publisher has gathered. The hub answers it and holds it, and
+  nothing of its state is carried over or checked by the cohort. A window a gang was lost in stays
   void for the gangs that are left.
 - **A gang that is not taken back waits for the rest of the job.** Its
   processes stay, idle, with whatever they loaded, and cost no further
@@ -482,8 +1039,9 @@ and the sessions and routes between members.
   other one, so a gang of `n` members holds `n(n-1)/2` of them. Nothing routes
   a payload through a third member.
 - **Host bytes over framed TCP.** A payload is read back from the sender's
-  device and crosses the loopback interface, also between two cards: no
-  memory is registered with a device or shared between the members.
+  device and crosses the job's `--fabric`, which is the loopback interface
+  unless another is named, also between two cards: no memory is registered
+  with a device or shared between the members.
 - **One gang is tested on cards.** A gated feed-forward block in F32, with
   CUDA at slot 0 and HIP at slot 1, agrees with the CPU within the
   [F32 reference bound](../development/testing.md#non-text-bf16-and-f32-references),
@@ -496,9 +1054,6 @@ and the sessions and routes between members.
   [device lock](../getting-started/environment.md#queue-gpu-jobs-across-checkouts)
   admits one process per card on its default path, so two members cannot
   share a card under it.
-
-Members on other hosts are
-[separate work](https://github.com/Wireless4024/clumsy-tensor/issues/80).
 
 ## Non-goals
 

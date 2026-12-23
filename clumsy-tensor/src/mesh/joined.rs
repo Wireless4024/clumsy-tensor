@@ -1,6 +1,7 @@
 //! The hand-off between coordinates that run in the members of one gang.
 
 use std::rc::Rc;
+use std::time::Duration;
 
 use clumsy_runtime::gang::{
     Announced,
@@ -139,6 +140,20 @@ impl GangExchange {
     /// Wait for `wait`, which may take as long as it likes, as [`Attempt::idle`] does.
     pub fn idle<'a, T: 'a>(&'a self, wait: impl Future<Output = T> + 'a) -> impl Future<Output = Result<T>> + 'a {
         self.attempt.idle(wait).err_into()
+    }
+
+    /// Pass the point `name`, as [`Attempt::point`] does.
+    pub fn point<'a>(&'a self, name: &'a str) -> impl Future<Output = Result<()>> + 'a {
+        self.attempt.point(name).err_into()
+    }
+
+    /// Wait for `wait` within `deadline`, as [`Attempt::within`] does.
+    pub fn within<'a, T: 'a>(
+        &'a self,
+        deadline: Duration,
+        wait: impl Future<Output = T> + 'a,
+    ) -> impl Future<Output = Option<T>> + 'a {
+        self.attempt.within(deadline, wait)
     }
 
     /// Announce the pass `pass` to every other member, as [`Attempt::begin`] does.

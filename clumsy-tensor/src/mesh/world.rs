@@ -18,7 +18,6 @@ use std::time::Duration;
 use clumsy_runtime::gang::{
     self,
     Announced,
-    Bootstrap,
     EXIT_REFUSED,
     Entries,
     Finding,
@@ -26,6 +25,7 @@ use clumsy_runtime::gang::{
     Verdict,
     Window,
 };
+use clumsy_runtime::time::timeout;
 use sha2::{
     Digest,
     Sha256,
@@ -133,7 +133,8 @@ fn extents(mesh: MeshShape) -> String {
 impl World {
     /// Enter the World of `mesh` this process was started into.
     ///
-    /// A process a launcher handed a [`Bootstrap`] is a member of its gang. It joins the gang
+    /// A process a launcher invited is a member of its gang: it [arrives](gang::arrive) at the
+    /// launcher, which answers with its [`Bootstrap`](gang::Bootstrap). It joins the gang
     /// and runs the coordinate of its slot, in the order of [`Seating::in_order`]. The mesh and
     /// the digest of the running executable are settings every member must hold alike, so a
     /// member started for another mesh or from another build is refused. They are published
@@ -146,7 +147,7 @@ impl World {
     /// refused. The gangs join each other when the World [starts](Self::start), and a gang
     /// that holds another mesh or another build than gang 0 is refused there.
     pub async fn enter(mesh: MeshShape) -> Result<Self> {
-        let Some(bootstrap) = Bootstrap::from_env()? else {
+        let Some(bootstrap) = gang::arrive()? else {
             return Ok(Self {
                 mesh,
                 carrier: Carrier::Alone(Rc::new(LocalExchange::new())),
@@ -301,9 +302,11 @@ impl World {
 
     /// The gangs of the job that ask to be taken back into this World, in the order of their
     /// numbers. A gang that was lost and that its launcher started again calls gang 0 when
-    /// its World [starts](Self::start), as the gang before it did. It holds the rows this
-    /// World agreed on and waits for a window, and it is part of none until the process that
-    /// [opens the windows](Self::opens) [takes it back](Self::admit).
+    /// its World [starts](Self::start), as the gang before it did. When the process that
+    /// [opens the windows](Self::opens) has gathered the gangs by then, the gang holds the
+    /// rows this World agreed on and waits for a window, and it is part of none until that
+    /// process [takes it back](Self::admit). A gang that calls while that process still
+    /// gathers is gathered with the others, and asks nothing.
     ///
     /// This is what that process holds of each gang: the member in its own slot. Nothing in
     /// any other process, for a process alone and in a World of one gang.
@@ -503,6 +506,28 @@ impl World {
         }
     }
 
+    /// Pass the point `name`: a place between two steps of the program where a job that is
+    /// run to see how it takes a fault can [hold](gang::Attempt::point) a member. A member
+    /// that was not asked to hold there goes straight on, and so does a process alone.
+    pub async fn point(&self, name: &str) -> Result<()> {
+        match self.carrier.gang() {
+            None => Ok(()),
+            Some(gang) => gang.point(name).await,
+        }
+    }
+
+    /// Wait for `wait`, for no longer than this process runs for `deadline`: how a program
+    /// bounds work that other processes wait on. A member of a gang that a launcher stands
+    /// by does not [count](gang::Attempt::within) the time it was stopped for, beyond a
+    /// second at a time, so a job that is stopped as a whole and continued does not run out
+    /// of time by that. `None` once the deadline has passed.
+    pub async fn within<T>(&self, deadline: Duration, wait: impl Future<Output = T>) -> Option<T> {
+        match self.carrier.gang() {
+            None => timeout(deadline, wait).await.ok(),
+            Some(gang) => gang.within(deadline, wait).await,
+        }
+    }
+
     /// Announce the pass `pass` to the other processes of this process's gang, with a `note`
     /// on it whose meaning is the program's: what they must know of a request to run their
     /// part. The process that accepts a request does this for each pass the request takes, and
@@ -560,19 +585,31 @@ fn build() -> Result<String> {
 }
 
 /// How a program leaves after `outcome`: well, or with the [status](exit_status) of its error,
-/// which goes to standard error first. The error is written in one piece, because the members
-/// of a gang share a standard error and their lines would run into each other.
+/// which goes to standard error first and, for a member of a gang, to its launcher: a
+/// launcher hears how a member left from the member, wherever the member runs. The error is
+/// written in one piece, because the members of a gang share a standard error and their lines
+/// would run into each other.
 pub fn leave(outcome: Result<()>) -> ExitCode {
     let Err(error) = outcome else {
         return ExitCode::SUCCESS;
     };
     let _ = io::stderr().write_all(format!("{error:#}\n").as_bytes());
-    ExitCode::from(exit_status(&error))
+    ExitCode::from(leaving(&error))
+}
+
+/// Tell the launcher that stands by this process that the process leaves over `error`, and
+/// give the [status](exit_status) it leaves with. A process no launcher stands by tells
+/// nobody. A program that does not leave through [`leave`] says so here before it exits.
+pub fn leaving(error: &Error) -> u8 {
+    let status = exit_status(error);
+    gang::leaving(status == EXIT_REFUSED, &format!("{error:#}"));
+    status
 }
 
 /// The exit status of a program that ends with `error`: [`EXIT_REFUSED`] when a region or a
-/// member was refused, which another attempt would be as well, and 1 for any other failure. A
-/// launcher tells by it whether starting the gang again can help.
+/// member was refused, which another attempt would be as well, and 1 for any other failure.
+/// Whoever started the program reads it. The program's launcher is [told](leaving) the same,
+/// and tells by it whether starting the gang again can help.
 pub fn exit_status(error: &Error) -> u8 {
     let refused = |cause: &(dyn core::error::Error + 'static)| {
         let wrapped = cause.downcast_ref::<io::Error>().and_then(gang::refusal);
