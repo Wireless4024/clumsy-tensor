@@ -995,7 +995,15 @@ impl<'w, T: OptimizerElement + Serialize + DeserializeOwned> Trainer<'w, T> {
                     // The publication is held to the deadline of a pass by itself. Its launcher
                     // counts what follows it, the line of the window in the log, from where the
                     // publication ends.
-                    world.idle(publishing).await??
+                    let mut publishing = core::pin::pin!(publishing);
+                    match world.idle(publishing.as_mut()).await {
+                        Ok(published) => published?,
+                        // The attempt ended meanwhile, and what the publication comes to still
+                        // counts: a mark that lands is what the next epoch resumes from, and the
+                        // refusal of a lineage that another epoch has followed outlasts the
+                        // attempt.
+                        Err(_) => publishing.await?,
+                    }
                 }
                 Err(cause) => Err(cause),
             };

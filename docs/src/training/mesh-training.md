@@ -485,7 +485,9 @@ lists them.
   [`clumsy.mesh.checkpoint.read=Running`](../kernels/build-configuration.md#how-a-checkpoint-is-read)
   has the launcher judge the read instead: it ends the gang of a process that
   stalls, and of one whose stores take longer to read than the pass deadline
-  and two seconds.
+  and two seconds. The process that publishes is idle to its launcher too. It
+  gives the publication up at the pass deadline itself, which it cannot do
+  while its own thread is blocked, and then nobody ends it.
 - Nobody removes a checkpoint. By hand, the directory of a window with no
   mark may go once a later epoch has begun, and the base of the newest epoch
   never. When a base cannot be loaded, `clumsy-gang --base` names another.

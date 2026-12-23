@@ -1926,14 +1926,18 @@ fn a_checkpoint_whose_stores_take_longer_to_read_than_a_pass_may_is_taken() {
     let began = Instant::now();
     let (ended, seen) = job_within("lingers", &settings, 0, deadline);
     // A build that has the launcher judge the read ends the gang of the first process it
-    // finds there.
-    if chosen("clumsy.mesh.checkpoint.read").as_deref() == Some("Running") {
-        let End::Failed(told) = ended else {
-            panic!("{ended:?}");
-        };
+    // finds there. A file may choose as well, and then either build is the one that ran.
+    let judged = match chosen("clumsy.mesh.checkpoint.read") {
+        Some(choice) => Some(choice == "Running"),
+        None if std::env::var_os("CLUMSY_CONFIG").is_none() => Some(false),
+        None => None,
+    };
+    if let End::Failed(told) = &ended {
+        assert!(judged != Some(false), "{told}");
         assert!(told.contains(" runs and has moved nothing for 5s"), "{told}");
         return;
     }
+    assert!(judged != Some(true), "{ended:?}");
     assert_eq!(ended, End::Finished);
     assert!(began.elapsed() >= lingers);
     let taken = Checkpoint::latest(&kept).unwrap().expect("the job took a checkpoint");

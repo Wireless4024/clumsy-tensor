@@ -1491,8 +1491,9 @@ impl Publisher {
     /// the verdict and every note. It is where the program writes down what must outlast the
     /// decision, and what it returns is the note on the outcome. A record that fails ends
     /// this member's attempt with nothing said, so no member applies a window whose record
-    /// was not made. This member runs meanwhile: a record that moves nothing for longer than
-    /// a launcher waits on a running member is ended by it.
+    /// was not made. This member runs meanwhile, unless the record has it wait
+    /// [idle](Attempt::idle): a record that moves nothing for longer than a launcher waits on
+    /// a running member is ended by it.
     ///
     /// A gang the outcome does not reach is lost, and the outcome stands. The outcome is said
     /// in one word, its note included, so the note is no longer than [`OUTCOME_NOTE_MAX`]. A
