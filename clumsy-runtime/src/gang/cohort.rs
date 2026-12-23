@@ -59,6 +59,7 @@ use super::{
     },
     refuse,
     route::{
+        Above,
         CHUNK,
         NOTE_MAX,
         Scope,
@@ -422,7 +423,7 @@ impl Scope for End {
         self.own.received(bytes);
     }
 
-    fn announce(&self, pass: Announced) {
+    fn announce(&self, pass: Announced, _above: Above) {
         self.said.borrow_mut().push_back(pass);
         self.wake();
     }
@@ -494,7 +495,7 @@ impl Link {
     /// Say `said`, which [fits](fits) one word, to the peer.
     async fn say(&self, said: Vec<u8>) -> io::Result<()> {
         let number = self.told.replace(self.told.get() + 1);
-        self.route.announce(number, &said).await
+        self.route.announce(number, &Above::NONE, &said).await
     }
 
     /// What the peer says next, or nothing once it has said goodbye.

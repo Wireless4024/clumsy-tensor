@@ -19,6 +19,7 @@ use super::{
     },
     refuse,
     route::{
+        Above,
         CHUNK,
         NOTE_MAX,
         TAGS,
@@ -108,8 +109,9 @@ pub(super) struct Shared {
     lifeline: Option<Lifeline>,
     /// The points this member holds at, by name.
     holds: Box<[Box<str>]>,
-    /// The passes peers have announced and this member has not taken.
-    announced: RefCell<VecDeque<Announced>>,
+    /// The passes peers have announced and this member has not taken, each with the span it
+    /// was announced under.
+    announced: RefCell<VecDeque<(Announced, Above)>>,
     /// A peer has said goodbye.
     parting: Cell<bool>,
     /// Who waits for a peer to say something or for the attempt to end, each wait under a
@@ -202,9 +204,9 @@ impl Shared {
         }
     }
 
-    /// A peer has announced `pass`.
-    pub fn announce(&self, pass: Announced) {
-        self.announced.borrow_mut().push_back(pass);
+    /// A peer has announced `pass` under the span `above`.
+    pub fn announce(&self, pass: Announced, above: Above) {
+        self.announced.borrow_mut().push_back((pass, above));
         self.wake();
     }
 
@@ -846,9 +848,20 @@ impl Attempt {
             let long = format!("the note of pass {pass} is longer than {NOTE_MAX} bytes");
             return Err(self.shared.failed(io::Error::other(long)));
         }
+        // The announcement is a span that ends here, so the span every member puts its part
+        // of the pass under is written whatever becomes of the announcer after it.
+        #[cfg(feature = "fastrace")]
+        let announcing = super::tracing::Announcing::begin(pass, note.len());
+        #[cfg(feature = "fastrace")]
+        let above = announcing.above();
+        #[cfg(not(feature = "fastrace"))]
+        let above = Above::NONE;
         let routes = self.routes.iter().flatten();
-        try_join_all(routes.map(|route| route.announce(pass, note))).await?;
-        Ok(())
+        let told = try_join_all(routes.map(|route| route.announce(pass, &above, note)));
+        let told = told.await.map(drop);
+        #[cfg(feature = "fastrace")]
+        announcing.ended(&told);
+        told
     }
 
     /// Wait for the next pass a peer announces, as long as that takes: until then this member
@@ -867,12 +880,17 @@ impl Attempt {
             let announced = shared.announced.borrow_mut().pop_front();
             announced.map(Some).or(shared.parting.get().then_some(None)).map(Ok)
         };
-        let announced = self.shared.until(next).await?;
-        if announced.is_none() {
+        let Some((announced, above)) = self.shared.until(next).await? else {
             // The gang parts: no pass follows.
             idle.stays();
-        }
-        Ok(announced)
+            return Ok(None);
+        };
+        // What this member does of the pass goes under the span it was announced under.
+        #[cfg(feature = "fastrace")]
+        super::tracing::taken(announced.pass, &above);
+        #[cfg(not(feature = "fastrace"))]
+        let _ = above;
+        Ok(Some(announced))
     }
 
     /// End the attempt for every member, with `cause`.

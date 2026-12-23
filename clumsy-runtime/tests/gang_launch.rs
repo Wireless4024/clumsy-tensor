@@ -190,21 +190,41 @@ async fn serves(attempt: &Attempt) -> io::Result<()> {
             attempt.idle(sleep(REQUEST)).await?;
             let number = pass.to_be_bytes();
             attempt.begin(pass, &number).await?;
-            for peer in 1..attempt.gang().slots {
-                attempt.route(peer)?.send(b"pass", &number).await?;
-            }
+            let told = async {
+                for peer in 1..attempt.gang().slots {
+                    attempt.route(peer)?.send(b"pass", &number).await?;
+                }
+                io::Result::Ok(())
+            };
+            of_pass(pass, told).await?;
         }
         return attempt.finish().await;
     }
     while let Some(announced) = attempt.announced().await? {
-        let mut landing = HostLanding::new(announced.note.len());
-        let route = attempt.route(announced.from)?;
-        route.receive(b"pass", announced.note.len(), &mut landing).await?;
-        if landing.into_bytes() != announced.pass.to_be_bytes() {
+        let heard = async {
+            let mut landing = HostLanding::new(announced.note.len());
+            let route = attempt.route(announced.from)?;
+            route.receive(b"pass", announced.note.len(), &mut landing).await?;
+            io::Result::Ok(landing.into_bytes())
+        };
+        if of_pass(announced.pass, heard).await? != announced.pass.to_be_bytes() {
             return Err(io::Error::other("a pass is not the one that was announced"));
         }
     }
     attempt.finish().await
+}
+
+/// Run `part`, what this member does of the pass `pass`, under a span of that pass in a build
+/// that has spans.
+async fn of_pass<T>(pass: u64, part: impl Future<Output = T>) -> T {
+    #[cfg(feature = "fastrace")]
+    let part = {
+        use fastrace::future::FutureExt as _;
+        part.in_span(clumsy_runtime::gang::pass_span("serves.pass", pass))
+    };
+    #[cfg(not(feature = "fastrace"))]
+    let _ = pass;
+    part.await
 }
 
 /// Send this process `signal` and wait for what it does.
@@ -483,6 +503,104 @@ fn a_gang_is_one_trace_across_its_processes() {
             "{agreement}"
         );
         assert_eq!(property(agreement, "what"), "plan", "{agreement}");
+    }
+    std::fs::remove_dir_all(&spans).unwrap();
+}
+
+/// A pass is under the span it was announced under, in every process of its gang. The member
+/// that announces it does so in a span under the incarnation, which its own file holds, and
+/// what each member does of the pass, the announcer among them, is under that span in the
+/// file of the member that did it.
+#[cfg(all(unix, feature = "fastrace-enable"))]
+#[test]
+fn a_pass_is_under_the_span_it_was_announced_under() {
+    let spans = std::env::temp_dir().join(format!("clumsy-gang-spans-pass-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&spans);
+    let launcher = Command::new(env!("CARGO_BIN_EXE_clumsy-gang"))
+        .args(["--slots", "3", "--pass-deadline-ms", "500"])
+        .args([
+            "--member",
+            "0:role=serves",
+            "--member",
+            "1:role=serves",
+            "--member",
+            "2:role=serves",
+        ])
+        .arg("--")
+        .arg(std::env::current_exe().unwrap())
+        .args(["--exact", MEMBER, "--nocapture"])
+        .env(clumsy_runtime::gang::SPANS_ENV, &spans)
+        .output()
+        .unwrap();
+    let (said, told) = (written(&launcher.stdout), written(&launcher.stderr));
+    assert!(launcher.status.success(), "{said}{told}");
+
+    let files = span_files(&spans);
+    assert_eq!(files.len(), 4, "{files:?}");
+    let named = |name: &str| -> Vec<&str> {
+        let lines = files.iter().flat_map(|file| file.lines());
+        lines.filter(|span| field(span, "name") == name).collect()
+    };
+    let slot = |span: &str| property(span, "slot").parse::<u32>().unwrap();
+    let file = |span: &str| files.iter().position(|file| file.contains(span)).unwrap();
+    let [incarnation] = *named("gang.incarnation") else {
+        panic!("not one incarnation: {files:?}");
+    };
+    let (announced, parts) = (named("gang.announce"), named("serves.pass"));
+    assert_eq!((announced.len(), parts.len()), (2, 6), "{files:?}");
+    for pass in ["1", "2"] {
+        // The lowest slot announced the pass, under the incarnation it was seated in.
+        let [announce] = *announced
+            .iter()
+            .filter(|span| property(span, "pass") == pass)
+            .collect::<Vec<_>>()
+        else {
+            panic!("not one announcement of pass {pass}: {announced:?}");
+        };
+        assert_eq!(
+            field(announce, "trace_id"),
+            field(incarnation, "trace_id"),
+            "{announce}"
+        );
+        assert_eq!(
+            field(announce, "parent_id"),
+            field(incarnation, "span_id"),
+            "{announce}"
+        );
+        assert_eq!((slot(announce), property(announce, "bytes")), (0, "8"), "{announce}");
+        assert_eq!(property(announce, "ended"), "done", "{announce}");
+
+        // Every member's part of the pass is under the announcement, in a file of its own.
+        let under = |span: &&&str| field(span, "parent_id") == field(announce, "span_id");
+        let parts: Vec<&str> = parts.iter().filter(under).copied().collect();
+        let mut members: Vec<(u32, usize)> = parts.iter().map(|part| (slot(part), file(part))).collect();
+        members.sort();
+        assert_eq!(
+            members.iter().map(|(slot, _)| *slot).collect::<Vec<_>>(),
+            [0, 1, 2],
+            "{parts:?}"
+        );
+        members.dedup_by_key(|(_, file)| *file);
+        assert_eq!(members.len(), 3, "{parts:?}");
+        assert_eq!(file(announce), members[0].1, "{announce}");
+        for part in &parts {
+            assert_eq!(field(part, "trace_id"), field(announce, "trace_id"), "{part}");
+        }
+
+        // What moved for the pass is under the part of the member that moved it.
+        let moved = |way: &str| -> Vec<&str> {
+            let under = |span: &&str| {
+                parts
+                    .iter()
+                    .any(|part| field(part, "span_id") == field(span, "parent_id"))
+            };
+            named(way).into_iter().filter(under).collect()
+        };
+        let (sends, receives) = (moved("gang.send"), moved("gang.receive"));
+        assert_eq!((sends.len(), receives.len()), (2, 2), "{files:?}");
+        for transfer in sends.iter().chain(&receives) {
+            assert_eq!(property(transfer, "label"), "pass", "{transfer}");
+        }
     }
     std::fs::remove_dir_all(&spans).unwrap();
 }

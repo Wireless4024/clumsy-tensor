@@ -2,9 +2,11 @@
 //!
 //! The launcher's span of a job begins the trace. Every incarnation of a gang is a span under
 //! it, and the launcher answers each arrival with the context of that span, so what a member
-//! does goes under the incarnation it is a member of. Each of these spans is the root of a
-//! collection of its own: the process it ends in reports it when it ends, and a process that
-//! is killed loses the spans it had not reported.
+//! does goes under the incarnation it is a member of. A member that announces a pass does so
+//! in a span, and the announcement carries its context, so what every member does of the pass
+//! goes under that one span. Each of these spans is the root of a collection of its own: the
+//! process it ends in reports it when it ends, and a process that is killed loses the spans
+//! it had not reported.
 //!
 //! Tracing decides nothing: no deadline, order or liveness reads a span.
 
@@ -13,6 +15,7 @@ use std::{
         Cell,
         RefCell,
     },
+    collections::VecDeque,
     fmt::{
         self,
         Write as _,
@@ -28,7 +31,11 @@ use std::{
         Write,
     },
     path::Path,
-    sync::mpsc,
+    sync::{
+        Mutex,
+        PoisonError,
+        mpsc,
+    },
     thread,
     time::{
         Duration,
@@ -45,7 +52,9 @@ use fastrace::{
         Config,
         EventRecord,
         Reporter,
+        SpanId,
         SpanRecord,
+        TraceId,
     },
     prelude::SpanContext,
 };
@@ -54,7 +63,10 @@ use super::{
     Bootstrap,
     Identity,
     lifeline,
-    route::Scope as RouteScope,
+    route::{
+        Above,
+        Scope as RouteScope,
+    },
 };
 
 /// The directory a program [reports](report_spans_from_env) its spans into, when it is set.
@@ -190,6 +202,132 @@ pub fn span(name: &'static str) -> Span {
     }
 }
 
+/// The passes this process has announced or taken from a peer and the span each was announced
+/// under, the latest last. A process is a member of one incarnation, so the number of a pass
+/// says which one it is.
+static PASSES: Mutex<VecDeque<(u64, SpanContext)>> = Mutex::new(VecDeque::new());
+
+/// How many passes a process knows the span of at a time: more than it has under way.
+const PASSES_KEPT: usize = 64;
+
+/// From here on the pass `pass` of this process is under `above`, or under no span of an
+/// announcement when there is none.
+fn announced(pass: u64, above: Option<SpanContext>) {
+    let mut passes = PASSES.lock().unwrap_or_else(PoisonError::into_inner);
+    // A number that comes again is another pass.
+    passes.retain(|(known, _)| *known != pass);
+    if let Some(above) = above {
+        if passes.len() == PASSES_KEPT {
+            passes.pop_front();
+        }
+        passes.push_back((pass, above));
+    }
+}
+
+/// This process takes the pass `pass`, which a peer announced under `above`.
+pub(super) fn taken(pass: u64, above: &Above) {
+    announced(pass, above.context());
+}
+
+/// The span the pass `pass` of this process was announced under, when it was under one.
+fn above(pass: u64) -> Option<SpanContext> {
+    let passes = PASSES.lock().unwrap_or_else(PoisonError::into_inner);
+    let known = passes.iter().find(|(known, _)| *known == pass);
+    known.map(|(_, above)| *above)
+}
+
+impl Above {
+    fn of(span: SpanContext) -> Self {
+        let mut above = Self::NONE;
+        above.0[..16].copy_from_slice(&span.trace_id.0.to_be_bytes());
+        above.0[16..24].copy_from_slice(&span.span_id.0.to_be_bytes());
+        above.0[24] = span.sampled.into();
+        above
+    }
+
+    /// The span, when the announcement names one: no trace has the number zero.
+    fn context(&self) -> Option<SpanContext> {
+        let (trace, rest) = self.0.split_first_chunk()?;
+        let (span, flags) = rest.split_first_chunk()?;
+        let trace = u128::from_be_bytes(*trace);
+        let span = SpanContext::new(TraceId(trace), SpanId(u64::from_be_bytes(*span)));
+        (trace != 0).then_some(span.sampled(flags[0] & 1 == 1))
+    }
+}
+
+/// A span `name` of what this process does of the pass `pass`.
+///
+/// It goes under the span the pass was announced under, by this process or to it. That puts
+/// what every member does of one pass under one span, in the trace of the member that
+/// announced it, and the announcement has ended by then: it is written whatever becomes of
+/// its announcer. The span says which member this process is, when it was seated as one,
+/// and keeps a local parent of its thread as a link.
+///
+/// A pass that no span was announced for goes where [`span`] puts it: no member announced
+/// it, or the one that did collects no spans.
+pub fn pass_span(name: &'static str, pass: u64) -> Span {
+    let Some(above) = above(pass) else {
+        return span(name);
+    };
+    let span = Span::root(name, above);
+    let span = match lifeline::traced() {
+        Some((bootstrap, _)) => span.with_properties(|| member(bootstrap)),
+        None => span,
+    };
+    match SpanContext::current_local_parent() {
+        Some(local) if local != above => span.with_link(local),
+        _ => span,
+    }
+}
+
+/// How what a span stands for ended, as the span says it: `ended` is the error, for what
+/// failed, and nothing for what was dropped before it ended.
+fn how(ended: Option<Option<Box<str>>>) -> String {
+    match ended {
+        Some(None) => "done".to_owned(),
+        Some(Some(error)) => format!("failed: {error}"),
+        None => "dropped".to_owned(),
+    }
+}
+
+/// The announcement of a pass to every peer, which its span says once it has ended or was
+/// dropped.
+pub(super) struct Announcing {
+    span: Span,
+    ended: RefCell<Option<Option<Box<str>>>>,
+}
+
+impl Announcing {
+    /// The announcement of the pass `pass` with a note of `bytes` bytes, which begins now.
+    /// From here on the pass is under its span in this process as well.
+    pub fn begin(pass: u64, bytes: usize) -> Self {
+        let span = span("gang.announce").with_properties(|| [("pass", pass.to_string()), ("bytes", bytes.to_string())]);
+        announced(pass, SpanContext::from_span(&span));
+        Self {
+            span,
+            ended: RefCell::default(),
+        }
+    }
+
+    /// The span, as the announcement carries it to a peer.
+    pub fn above(&self) -> Above {
+        SpanContext::from_span(&self.span).map_or(Above::NONE, Above::of)
+    }
+
+    /// The announcement ended as `ended`.
+    pub fn ended(&self, ended: &io::Result<()>) {
+        let failed = ended.as_ref().err().map(|error| error.to_string().into());
+        *self.ended.borrow_mut() = Some(failed);
+    }
+}
+
+impl Drop for Announcing {
+    fn drop(&mut self) {
+        let ended = how(self.ended.take());
+        self.span.add_properties(|| [("ended", ended)]);
+    }
+}
+
 /// What one exchange with a peer over a route did, which its span says once the exchange has
 /// ended or was dropped.
 pub(super) struct Exchange {
@@ -265,11 +403,7 @@ impl Exchange {
 
 impl Drop for Exchange {
     fn drop(&mut self) {
-        let ended = match self.ended.take() {
-            Some(None) => "done".to_owned(),
-            Some(Some(error)) => format!("failed: {error}"),
-            None => "dropped".to_owned(),
-        };
+        let ended = how(self.ended.take());
         // An exchange that is dropped before its turn waited for it until now.
         let turn = self.turn.get().unwrap_or_else(|| self.began.elapsed());
         self.span.add_properties(|| {
@@ -489,6 +623,37 @@ mod tests {
     };
 
     use super::*;
+
+    #[test]
+    fn an_announcement_carries_the_span_it_is_under() {
+        let span = SpanContext::new(
+            TraceId(0x0af7_6519_16cd_43dd_8448_eb21_1c80_319c),
+            SpanId(0xb7ad_6b71_6920_3331),
+        );
+        for span in [span, span.sampled(false)] {
+            let carried = Above::of(span);
+            assert_eq!(carried.0[..2], [0x0a, 0xf7]);
+            assert_eq!(carried.0[16..18], [0xb7, 0xad]);
+            assert_eq!(carried.context(), Some(span));
+        }
+        assert_eq!(Above::NONE.context(), None);
+
+        // A pass is under the span it was last announced under, and under none once it is
+        // announced without one.
+        let pass = u64::MAX - 7;
+        taken(pass, &Above::of(span));
+        assert_eq!(above(pass), Some(span));
+        taken(pass, &Above::NONE);
+        assert_eq!(above(pass), None);
+        // No more are kept than a process has under way: the earliest give way. The numbers
+        // are far from those of any other test of this process.
+        let (first, last) = (pass - 2 * PASSES_KEPT as u64, pass - 1);
+        for pass in first..=last {
+            taken(pass, &Above::of(span));
+        }
+        assert!(PASSES.lock().unwrap().len() <= PASSES_KEPT);
+        assert_eq!((above(first), above(last)), (None, Some(span)));
+    }
 
     #[test]
     fn a_span_is_one_line_of_json() {

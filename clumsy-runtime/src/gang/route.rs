@@ -60,10 +60,23 @@ pub(super) const CHUNK: usize = 4 << 20;
 const LABEL_MAX: usize = 256;
 const AGREE_MAX: usize = 1 << 16;
 const GOODBYE: &[u8] = b"goodbye";
-/// What announces a pass, before its number and its note.
+/// What announces a pass, before its number, the span it is announced under and its note.
 const BEGIN: &[u8] = b"begin";
 /// The longest note a pass is announced with, in bytes.
 pub const NOTE_MAX: usize = 1 << 12;
+
+/// The span a pass is announced under, as the announcement carries it: the trace in sixteen
+/// bytes, the span in eight and whether it is sampled in one, each number big-endian. All
+/// zero when no span stands for the announcement, which is what a build that collects no
+/// spans says of every pass. Every build carries it, so members of two builds are one gang.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) struct Above(pub [u8; Self::BYTES]);
+
+impl Above {
+    pub const BYTES: usize = 16 + 8 + 1;
+    /// No span stands for the announcement.
+    pub const NONE: Self = Self([0; Self::BYTES]);
+}
 
 /// Where one transfer lands. The route asks for the destination of each chunk in order and
 /// hands it back once it holds its bytes, before it asks for the next.
@@ -181,8 +194,8 @@ pub(super) trait Scope {
     fn sent(&self, bytes: usize);
     /// A chunk of `bytes` of a transfer has landed from the peer.
     fn received(&self, bytes: usize);
-    /// The peer has announced a pass.
-    fn announce(&self, pass: Announced);
+    /// The peer has announced a pass under the span `above`.
+    fn announce(&self, pass: Announced, above: Above);
     /// The peer has said goodbye.
     fn part(&self);
 }
@@ -228,8 +241,8 @@ impl Scope for Shared {
         Shared::received(self, bytes);
     }
 
-    fn announce(&self, pass: Announced) {
-        Shared::announce(self, pass);
+    fn announce(&self, pass: Announced, above: Above) {
+        Shared::announce(self, pass, above);
     }
 
     fn part(&self) {
@@ -421,13 +434,14 @@ impl Route {
         agreed
     }
 
-    /// Tell the peer that the pass `pass` begins, with `note`, which is no longer than
-    /// [`NOTE_MAX`].
-    pub(super) async fn announce(&self, pass: u64, note: &[u8]) -> io::Result<()> {
+    /// Tell the peer that the pass `pass` begins under the span `above`, with `note`, which
+    /// is no longer than [`NOTE_MAX`].
+    pub(super) async fn announce(&self, pass: u64, above: &Above, note: &[u8]) -> io::Result<()> {
         let told = async {
-            let mut begin = Vec::with_capacity(BEGIN.len() + 8 + note.len());
+            let mut begin = Vec::with_capacity(BEGIN.len() + 8 + Above::BYTES + note.len());
             begin.extend(BEGIN);
             begin.extend(pass.to_be_bytes());
+            begin.extend(above.0);
             begin.extend(note);
             let sent = self.endpoint.send_tagged(CONTROL, begin).map(|(sent, _)| sent);
             self.within("to announce a pass", sent).await
@@ -536,7 +550,7 @@ impl Drop for Route {
 /// what the route answers to, whether or not anything waits on it at the time.
 async fn watch(endpoint: Rc<TaggedEndpoint>, scope: Rc<dyn Scope>, peer: u32, heard: oneshot::Sender<()>) {
     let cause = loop {
-        let space = Vec::with_capacity(BEGIN.len() + 8 + NOTE_MAX);
+        let space = Vec::with_capacity(BEGIN.len() + 8 + Above::BYTES + NOTE_MAX);
         let (read, said) = endpoint.recv_tagged(CONTROL, space).await;
         if let Err(error) = read {
             let there = scope.there(peer);
@@ -549,14 +563,16 @@ async fn watch(endpoint: Rc<TaggedEndpoint>, scope: Rc<dyn Scope>, peer: u32, he
             return;
         }
         let begun = said.strip_prefix(BEGIN).and_then(|begun| begun.split_first_chunk());
-        let Some((pass, note)) = begun else {
+        let begun = begun.and_then(|(pass, begun)| Some((pass, begun.split_first_chunk()?)));
+        let Some((pass, (above, note))) = begun else {
             break format!("{} said something no route knows", scope.there(peer));
         };
-        scope.announce(Announced {
+        let pass = Announced {
             pass: u64::from_be_bytes(*pass),
             from: peer,
             note: note.into(),
-        });
+        };
+        scope.announce(pass, Above(*above));
     };
     scope.poison(&cause);
 }

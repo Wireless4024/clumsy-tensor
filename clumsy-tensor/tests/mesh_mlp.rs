@@ -519,6 +519,16 @@ fn a_member_of_a_gang_of_processes() {
             let _held = on(&wholes[0], device).await?;
             die();
         }
+        // The member a job names announces the pass, and the others wait to hear of it.
+        let announces = world.setting("announces").map(|slot| slot.parse::<u32>().unwrap());
+        match announces {
+            Some(announcer) if announcer == bootstrap.slot => world.begin(PASS, b"").await?,
+            Some(announcer) => {
+                let announced = world.announced().await?.expect("a pass");
+                assert_eq!((announced.pass, announced.from), (PASS, announcer));
+            }
+            None => {}
+        }
         let seen = slice(&plan, &pieces, &wholes, &seed, at, device, world.exchange()).await?;
         world.finish().await?;
         // What the slice computed and what came back to it are where the launcher said.
@@ -570,10 +580,11 @@ fn property<'a>(span: &'a str, key: &str) -> &'a str {
     &span[from..from + span[from..].find('"').unwrap()]
 }
 
-/// A pass of a gang of two processes is one trace. Each direction of the pass at a member is
-/// under the incarnation the launcher seated the member in, each transition under its
-/// direction, and what one member sends for a transition is what the other receives: the two
-/// spans have one label, and each has its bytes and its wait.
+/// A pass of a gang of two processes is one trace. One member announces the pass in a span
+/// under the incarnation the launcher seated it in, each direction of the pass at a member
+/// is under that announcement, each transition under its direction, and what one member
+/// sends for a transition is what the other receives: the two spans have one label, and
+/// each has its bytes and its wait.
 #[cfg(feature = "fastrace")]
 #[test]
 fn a_pass_of_a_gang_of_processes_is_one_trace() {
@@ -585,7 +596,7 @@ fn a_pass_of_a_gang_of_processes_is_one_trace() {
         name: "mesh trace".into(),
         rendezvous_deadline: Duration::from_secs(60),
         pass_deadline: Duration::from_secs(60),
-        settings: Entries::default(),
+        settings: Entries::new([("announces", "1")]).unwrap(),
         members: vec![Entries::default(); 2].into(),
         gangs: 1,
         starts: None,
@@ -639,30 +650,49 @@ fn a_pass_of_a_gang_of_processes_is_one_trace() {
     let incarnation = incarnations.iter().find(|span| field(span, "trace_id") == trace);
     let incarnation = field(incarnation.expect("the span of the incarnation"), "span_id");
 
+    // The member the job names announced the pass, under the incarnation it was seated in.
     let pass = PASS.to_string();
+    let announced = members.iter().flat_map(|member| named(member, "gang.announce"));
+    let [announce] = &*announced.collect::<Vec<_>>() else {
+        panic!("not one announcement: {files:?}");
+    };
+    assert_eq!(field(announce, "trace_id"), trace, "{announce}");
+    assert_eq!(field(announce, "parent_id"), incarnation, "{announce}");
+    assert_eq!((property(announce, "pass"), property(announce, "slot")), (&*pass, "1"));
+    let announce = field(announce, "span_id");
+
     let mut moved = Vec::new();
     for member in &members {
-        // A member also runs every slice as tasks of its one thread, to hold its own slice
-        // against: those passes are its work as well, and hand their bytes over in memory.
         let (forward, backward) = (named(member, "mesh.forward"), named(member, "mesh.backward"));
-        assert!(!forward.is_empty() && !backward.is_empty(), "{member}");
         let directions: Vec<String> = forward.into_iter().chain(backward).collect();
         for direction in &directions {
             assert_eq!(field(direction, "trace_id"), trace, "{direction}");
-            assert_eq!(field(direction, "parent_id"), incarnation, "{direction}");
             assert_eq!(property(direction, "pass"), pass, "{direction}");
         }
-        let transitions = named(member, "mesh.transition");
-        assert!(!transitions.is_empty(), "{member}");
-        for transition in &transitions {
-            let above = |direction: &String| field(direction, "span_id") == field(transition, "parent_id");
-            assert!(directions.iter().any(above), "{transition}");
+        // The member's part of the pass of its gang is under the announcement, one span each
+        // way. Before its gang started it also ran every slice as tasks of its one thread, to
+        // hold its own slice against: no member had announced a pass then, so those are
+        // under the incarnation, and they hand their bytes over in memory.
+        let of_gang = |direction: &&String| field(direction, "parent_id") == announce;
+        let (of_gang, alone): (Vec<&String>, Vec<&String>) = directions.iter().partition(of_gang);
+        let ways: Vec<&str> = of_gang.iter().map(|direction| field(direction, "name")).collect();
+        assert_eq!(ways, ["mesh.forward", "mesh.backward"], "{member}");
+        assert!(!alone.is_empty(), "{member}");
+        for direction in alone {
+            assert_eq!(field(direction, "parent_id"), incarnation, "{direction}");
         }
-        // Every transfer of the member is under one of its transitions.
+        let transitions = named(member, "mesh.transition");
+        let under = |transition: &&String| {
+            let above = |direction: &&String| field(direction, "span_id") == field(transition, "parent_id");
+            of_gang.iter().any(above)
+        };
+        let transitions: Vec<&String> = transitions.iter().filter(under).collect();
+        assert!(!transitions.is_empty(), "{member}");
+        // Every transfer of the member is under a transition of the pass of its gang.
         for way in ["gang.send", "gang.receive"] {
             for transfer in named(member, way) {
                 assert_eq!(field(&transfer, "trace_id"), trace, "{transfer}");
-                let above = |transition: &String| field(transition, "span_id") == field(&transfer, "parent_id");
+                let above = |transition: &&String| field(transition, "span_id") == field(&transfer, "parent_id");
                 assert!(transitions.iter().any(above), "{transfer}");
                 assert_eq!(property(&transfer, "ended"), "done", "{transfer}");
                 assert_eq!(property(&transfer, "moved"), property(&transfer, "bytes"), "{transfer}");

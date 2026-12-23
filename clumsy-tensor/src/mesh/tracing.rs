@@ -2,12 +2,17 @@
 //!
 //! Each direction of a pass at a coordinate is a span, each exchanging transition of it is a
 //! span under that, and what the carrier moves for a transition goes under the transition. The
-//! outermost goes where [`clumsy_runtime::gang::span`] puts it: under the span its caller
-//! runs in or, for a member of a gang with none, under the incarnation it was seated in.
+//! outermost goes where [`clumsy_runtime::gang::pass_span`] puts it: under the span a member
+//! of the gang announced the pass under, which is one span for every member. A pass that was
+//! not announced goes under the span its caller runs in or, for a member of a gang with
+//! none, under the incarnation it was seated in.
 
 use std::future::Future;
 
-use clumsy_runtime::gang::span;
+use clumsy_runtime::gang::{
+    pass_span,
+    span,
+};
 use fastrace::future::FutureExt as _;
 
 use super::{
@@ -23,7 +28,7 @@ pub(super) fn pass<F: Future>(
     coord: MeshCoord,
     run: F,
 ) -> impl Future<Output = F::Output> {
-    let span = span(name).with_properties(|| [("pass", pass.to_string()), ("coord", coord.to_string())]);
+    let span = pass_span(name, pass).with_properties(|| [("pass", pass.to_string()), ("coord", coord.to_string())]);
     run.in_span(span)
 }
 

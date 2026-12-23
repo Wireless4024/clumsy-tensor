@@ -700,7 +700,8 @@ The file holds every span its process collects, those below among them.
 | `gang.join` | Each member | The `gang.incarnation` it was seated in | The same and the slot, from the call of `join` until the member is in session with every other member, or `join` fails |
 | `gang.agree` | Both ends | [Where the caller is](#where-a-span-goes) | One agreement with one peer: `what` is compared and how many `bytes` of it |
 | `gang.send`, `gang.receive` | The end that sends, the end that receives | Where the caller is | One transfer with one peer: its `label`, the `bytes` asked for and how many `moved` |
-| `mesh.forward`, `mesh.backward` | Each member | Where the caller is | One direction of a pass of a [region](../tensors/mesh.md) at one coordinate: `pass` and `coord` |
+| `gang.announce` | The member that announces | Where the caller is | One call of `begin`, until every other member is told: the `pass` and the `bytes` of its note |
+| `mesh.forward`, `mesh.backward` | Each member | The `gang.announce` of the pass, and where the caller is for a pass no member announced | One direction of a pass of a [region](../tensors/mesh.md) at one coordinate: `pass` and `coord` |
 | `mesh.transition` | Each member | The direction it belongs to | One exchanging transition of that pass: `pass`, `coord`, the `entry` of the row and its `kind` |
 
 An event has the time the launcher wrote it. Where the launcher's trace has
@@ -710,8 +711,9 @@ written: after the clock was set, it can come out later than the event.
 
 An agreement and a transfer say `here` and `there`, the two ends in the words
 their route has for them: `slot 0` within a gang, and a name with the gang in
-it on a route between the gangs of a job. They end as `done`, as `failed:` with the error, or as `dropped`. Each has
-two times in nanoseconds beside its length. `turn_ns` is how long it waited
+it on a route between the gangs of a job. They and an announcement say how
+they `ended`: `done`, `failed:` with the error, or `dropped`. An agreement
+and a transfer have two times in nanoseconds beside their length. `turn_ns` is how long it waited
 for the route, which carries one send, one receive and one agreement at a
 time. `wait_ns` is how long it waited for its peer: a send to be asked for
 each chunk, a receive for each chunk it asked for, the way between them
@@ -745,8 +747,22 @@ under its direction, a transfer under its transition. Any other goes under
 the incarnation, and says which member wrote it: the job, the gang, the
 epoch, the incarnation and the slot. A span of another trace that the caller
 runs in, as the one `clumsy_tensor::block_on` makes for a program, is kept as
-a link. So the spans of a pass at two members are tied by their pass number
-and by their transfers, and neither is under the other.
+a link.
+
+A pass that a member [announces](#serve-requests) is one tree
+across the gang. The announcement is a span, `gang.announce`, and it carries
+the context of that span to every other member. Each direction of the pass
+goes under it at every member, the one that announced among them, and says
+which member wrote it. The announcement ends once the others are told, so it
+is written whatever becomes of its announcer during the pass. A span of a
+program's own for its part of a pass is made with
+`clumsy_runtime::gang::pass_span`, and what the program moves inside it goes
+under it. A process knows the span of the last 64 passes it announced or
+took, by their numbers.
+
+A pass that no member announced has no such span: its directions go where the
+caller is, and those of two members are tied by their pass number and by
+their transfers. So is a pass whose announcer was built without the feature.
 
 Each of these spans is collected by itself and written when it ends, whether
 or not the span above it has ended.
@@ -797,9 +813,8 @@ builds its examples and tests with the collector on.
   to `block_on`, as `mesh_mlp` does.
 - The times are those of each host's clock. Nothing here orders what
   happened on one host against what happened on another.
-- A pass is not under the span of the member that announced it, and a window
-  of a job of several gangs and what a replica does with it have no spans of
-  their own. They are
+- A window of a job of several gangs and what a replica does with it have no
+  spans of their own. They are
   [further work](https://github.com/Wireless4024/clumsy-tensor/issues/89).
 
 Nothing the launcher or a member decides reads a span.

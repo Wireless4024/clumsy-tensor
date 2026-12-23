@@ -111,6 +111,7 @@ pub use route::{
 pub use tracing::{
     SPANS_ENV,
     flush_spans,
+    pass_span,
     report_spans_from_env,
     report_spans_into,
     span,
