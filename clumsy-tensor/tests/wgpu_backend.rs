@@ -10,6 +10,8 @@ mod coverage;
 mod data;
 #[path = "wgpu_backend/indexing.rs"]
 mod indexing;
+#[path = "wgpu_backend/optim.rs"]
+mod optim;
 #[path = "wgpu_backend/pointwise.rs"]
 mod pointwise;
 #[path = "wgpu_backend/reduce.rs"]

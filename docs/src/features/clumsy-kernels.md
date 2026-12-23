@@ -292,20 +292,19 @@ route remains excluded because it needs device-wide completion ordering.
 
 ## Optimizer shader builds
 
-Build `optim` for standalone SPIR-V. Pass coefficients from
+Build `optim` for [AdamW on Vulkan SPIR-V](../backends/wgpu.md#first-order-training).
+For standalone launches, pass coefficients from
 `AdamWConfig::prepare` for the current step, including the Nesterov flag.
-Use disjoint initialized buffers and dispatch along X.
-Dense AdamW admits one shader invocation per value for the
-[WGPU Tensor update](../backends/wgpu.md#first-order-training). The BNB8
-entries below are standalone shader builds, not WGPU Tensor updates.
+Use disjoint initialized buffers and dispatch one invocation per value along X,
+rounding up to complete workgroups.
 
 | Entry | State | Workgroup X |
 | --- | --- | --- |
 | AdamW | F32 parameters, gradients and two F32 moment arrays | 64 |
 | BNB8 AdamW | F32 or BF16 parameters, optional F32 master, BF16 or F32 gradients, two byte-code arrays and F32 scales | 256 |
 
-BNB8 needs nine storage bindings including metadata. Bind the master view
-even when unused. For every 256 elements or partial block, supply one scale
+Dense AdamW needs five storage bindings and BNB8 needs nine, including metadata.
+Bind a separate master view even when unused. For every 256 elements or partial block, supply one scale
 per moment and one writable status byte. Reject the update if any status
 is nonzero: a failed block may already have changed some parameters.
 

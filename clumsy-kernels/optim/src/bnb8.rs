@@ -149,6 +149,17 @@ where
     }
 }
 #[clumsy_compute::kernel(plan)]
+fn admit<T>(a: &Bnb8Args<T>) -> Result<u64, clumsy_compute::launch::LaunchError> {
+    if a.len != 0 && (a.use_master > 1 || a.gradient_bf16 > 1) {
+        return Err(clumsy_compute::launch::LaunchError::InvalidWork(
+            "invalid BNB8 precision mode",
+        ));
+    }
+    // One invocation per value. Rounding up to the fixed workgroup size
+    // gives a complete workgroup even for the last partial block.
+    Ok(a.len)
+}
+#[clumsy_compute::kernel(plan)]
 pub fn plan<T>(
     a: &Bnb8Args<T>,
     _: &(),
@@ -158,16 +169,12 @@ pub fn plan<T>(
     use clumsy_compute::launch::{
         LaunchConfig,
         LaunchDecision,
-        LaunchError,
         LaunchPlan,
     };
-    if a.len == 0 {
+    let work = admit(a)?.div_ceil(BLOCK as u64);
+    if work == 0 {
         return Ok(LaunchDecision::Skip);
     }
-    if a.use_master > 1 || a.gradient_bf16 > 1 {
-        return Err(LaunchError::InvalidWork("invalid BNB8 precision mode"));
-    }
-    let work = a.len.div_ceil(BLOCK as u64);
     let cap = (u64::from(gpu.compute_unit_count) * 4).min(u64::from(gpu.max_grid(0, BLOCK as u32)));
     let config = LaunchConfig {
         workgroup_count: [work.min(cap) as u32, 1, 1],
@@ -397,13 +404,13 @@ unsafe fn map_mode<T: MemoryValue + CastImpl<f32>, const NESTEROV: bool>(
         block_index += step;
     }
 }
-#[clumsy_compute::kernel(launch=plan, entry = (), shader_workgroup=[BLOCK as u32,1,1])]
+#[clumsy_compute::kernel(launch=plan, admit=admit, entry = (), shader_workgroup=[BLOCK as u32,1,1])]
 /// # Safety
 /// Packet satisfies map's initialized extents and phase/launch contract.
 pub unsafe fn clumsy_adamw_bnb8_f32(a: Bnb8Args<f32>) {
     map(&a);
 }
-#[clumsy_compute::kernel(launch=plan, entry = (), shader_workgroup=[BLOCK as u32,1,1])]
+#[clumsy_compute::kernel(launch=plan, admit=admit, entry = (), shader_workgroup=[BLOCK as u32,1,1])]
 /// # Safety
 /// Packet satisfies map's initialized extents and phase/launch contract.
 pub unsafe fn clumsy_adamw_bnb8_bf16(a: Bnb8Args<clumsy_compute::BF16>) {

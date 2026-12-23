@@ -160,6 +160,27 @@ impl AdamWUpdate {
         let _first = first.storage().write()?;
         let _second = second.storage().write()?;
         let _gradient = gradient.storage().read()?;
+        #[cfg(feature = "dynamic")]
+        if let crate::DeviceRef::Dynamic(device) = parameter.device()
+            && parameter.numel() != 0
+        {
+            let args = AdamWArgs {
+                parameter: Global::new_mut(core::ptr::null_mut()),
+                first: Global::new_mut(core::ptr::null_mut()),
+                second: Global::new_mut(core::ptr::null_mut()),
+                gradient: Global::new(core::ptr::null::<f32>().wrapping_add(gradient.start_offset())),
+                len: gradient.numel() as u64,
+                coefficients: self.coefficients,
+            };
+            crate::execution::dynamic::planned_kernel::<f32, _>(
+                device,
+                &clumsy_kernels::OPTIM,
+                args.kernel(),
+                args,
+                &[1, 2, 3, 0],
+                gradient.numel(),
+            )?;
+        }
         Ok(())
     }
     /// Update parameter/moments in place on supported CPU/GPU owners. Existing aliases and

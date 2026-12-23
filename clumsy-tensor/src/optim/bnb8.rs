@@ -4,7 +4,7 @@ use super::{
     AdamWConfig,
     OptimizerScalar,
 };
-use crate::storage::Allocation;
+use crate::operation::kernel::Kernel;
 use crate::{
     DType,
     DTypeCapabilities,
@@ -26,6 +26,8 @@ use clumsy_kernels::optim::bnb8::{
     self,
     Bnb8Args,
 };
+use futures_util::FutureExt;
+use futures_util::future::LocalBoxFuture;
 
 /// Four independently named physical buffers. Codes are flattened canonical
 /// row-major values; scales cover consecutive blocks of 256. Decode is an
@@ -177,6 +179,26 @@ impl Bnb8AdamWUpdate {
             .map(|value| value.storage().write())
             .collect::<Result<Vec<_>>>()?;
         let _read = gradient.storage().read()?;
+        #[cfg(feature = "dynamic")]
+        if let crate::DeviceRef::Dynamic(device) = parameter.device()
+            && parameter.numel() != 0
+        {
+            macro_rules! offer {($($dtype:pat=>$ty:ty),+ $(,)?)=>{match parameter.dtype() {
+                $($dtype=><$ty as RegisteredLaunch>::offer(device, gradient, master.is_some(), self.coefficients),)+
+                _=>anyhow::bail!("BNB8 parameter dtype is not registered"),
+            }};}
+            crate::capabilities::runtime_scalars!(offer)?;
+            let blocks = gradient.numel().div_ceil(bnb8::BLOCK);
+            let status = clumsy_kernels::data::arguments::FillArgs::new(core::ptr::null_mut(), blocks, 0u8);
+            crate::execution::dynamic::planned_kernel::<u8, _>(
+                device,
+                &crate::data::DATA,
+                status.kernel(),
+                status,
+                &[0],
+                blocks,
+            )?;
+        }
         Ok(())
     }
     /// Native update with O(ceil(n/256)) status storage, no decoded moment arrays.
@@ -193,33 +215,29 @@ impl Bnb8AdamWUpdate {
         if parameter.numel() == 0 {
             return Ok(());
         }
-        let status = TensorMut::full(
+        let mut status = TensorMut::full(
             0u8,
             &[parameter.numel().div_ceil(bnb8::BLOCK)],
             &parameter.device().to_owned(),
         )
         .await?;
         {
-            let mut values = vec![parameter.as_tensor()];
-            values.extend(moments.components());
-            values.push(status.as_tensor());
-            if let Some(master) = master.as_deref() {
-                values.push(master.as_tensor());
-            }
-            let mut writes = values
-                .iter()
-                .map(|value| value.storage().write())
-                .collect::<Result<Vec<_>>>()?;
-            let source = gradient.storage().read()?;
-            let len = parameter.numel() as u64;
-            let use_master = u32::from(master.is_some());
-            let gradient_bf16 = u32::from(gradient.dtype() == DType::BF16);
-            let offset = (gradient.start_offset() * gradient.dtype().size_in_bytes()) as u64;
+            let mut writable = parameter.untracked_alias();
+            let gradient = gradient.detach();
+            let mut writes = vec![
+                &mut writable,
+                &mut moments.first,
+                &mut moments.second,
+                &mut moments.first_scale,
+                &mut moments.second_scale,
+                &mut status,
+            ];
+            writes.extend(master);
             macro_rules! dispatch {($($dtype:pat=>$ty:ty),+ $(,)?)=>{match parameter.dtype() {
-                $($dtype=><$ty as RegisteredLaunch>::run(&mut writes,&source,len,use_master,gradient_bf16,offset,self.coefficients),)+
+                $($dtype=><$ty as RegisteredLaunch>::run(&mut writes, &gradient, self.coefficients),)+
                 _=>anyhow::bail!("BNB8 parameter dtype is not registered"),
             }};}
-            crate::capabilities::runtime_scalars!(dispatch)?;
+            crate::capabilities::runtime_scalars!(dispatch).await?;
         }
         let status = status.to_device(&Device::Cpu).await?;
         ensure!(
@@ -232,27 +250,30 @@ impl Bnb8AdamWUpdate {
 // Admission and execution both specialize on Bnb8Args<T>: Entry through the same
 // runtime scalar list. A new parameter kernel needs no second dtype switch.
 trait RegisteredLaunch {
-    fn run(
-        writes: &mut [std::cell::RefMut<'_, Allocation>],
-        source: &Allocation,
-        len: u64,
-        use_master: u32,
-        gradient_bf16: u32,
-        offset: u64,
+    #[cfg(feature = "dynamic")]
+    fn offer(
+        device: &crate::DynamicDevice,
+        gradient: &Tensor,
+        master: bool,
         coefficients: AdamWCoefficients,
     ) -> Result<()>;
+    fn run<'a>(
+        writes: &'a mut [&mut TensorMut],
+        gradient: &'a Tensor,
+        coefficients: AdamWCoefficients,
+    ) -> LocalBoxFuture<'a, Result<()>>;
 }
 impl<T> RegisteredLaunch for T {
-    default fn run(
-        _writes: &mut [std::cell::RefMut<'_, Allocation>],
-        _source: &Allocation,
-        _len: u64,
-        _use_master: u32,
-        _gradient_bf16: u32,
-        _offset: u64,
-        _coefficients: AdamWCoefficients,
-    ) -> Result<()> {
-        anyhow::bail!("BNB8 parameter dtype has no registered native kernel")
+    #[cfg(feature = "dynamic")]
+    default fn offer(_: &crate::DynamicDevice, _: &Tensor, _: bool, _: AdamWCoefficients) -> Result<()> {
+        anyhow::bail!("BNB8 parameter dtype has no registered kernel")
+    }
+    default fn run<'a>(
+        _: &'a mut [&mut TensorMut],
+        _: &'a Tensor,
+        _: AdamWCoefficients,
+    ) -> LocalBoxFuture<'a, Result<()>> {
+        async { anyhow::bail!("BNB8 parameter dtype has no registered kernel") }.boxed_local()
     }
 }
 impl<T: TensorElement> RegisteredLaunch for T
@@ -260,143 +281,94 @@ where
     Bnb8Args<T>: clumsy_compute::Entry,
     f32: CastImpl<T>,
 {
-    fn run(
-        writes: &mut [std::cell::RefMut<'_, Allocation>],
-        source: &Allocation,
-        len: u64,
-        use_master: u32,
-        gradient_bf16: u32,
-        offset: u64,
+    #[cfg(feature = "dynamic")]
+    fn offer(
+        device: &crate::DynamicDevice,
+        gradient: &Tensor,
+        master: bool,
         coefficients: AdamWCoefficients,
     ) -> Result<()> {
-        launch::<T>(writes, source, len, use_master, gradient_bf16, offset, coefficients)
+        let offset = gradient.start_offset() * gradient.dtype().size_in_bytes();
+        let args = packet::<T>([0; 7], offset, gradient, master, coefficients);
+        crate::execution::dynamic::planned_kernel::<T, _>(
+            device,
+            &clumsy_kernels::OPTIM,
+            args.kernel(),
+            args,
+            &[1, 7, 0, 2, 3, 4, 5, 6],
+            gradient.numel(),
+        )
+    }
+    fn run<'a>(
+        writes: &'a mut [&mut TensorMut],
+        gradient: &'a Tensor,
+        coefficients: AdamWCoefficients,
+    ) -> LocalBoxFuture<'a, Result<()>> {
+        async move {
+            let owner = gradient.device().to_owned();
+            let entry = <Bnb8Args<T> as clumsy_compute::Entry>::KERNEL;
+            let kernel = Kernel::new(&owner, &clumsy_kernels::OPTIM, &entry);
+            let master = writes.len() == 7;
+            // Shader bindings cannot be null or alias another writable buffer.
+            // When use_master is clear the kernel never touches this word.
+            let scratch: &[usize] = match &owner {
+                #[cfg(feature = "dynamic")]
+                Device::Dynamic(_) if !master => &[size_of::<f32>()],
+                _ => &[],
+            };
+            // SAFETY: validate checked initialized, disjoint dense state and the
+            // gradient's actual dtype. dense() applies its origin before erasure.
+            // Status is a fresh initialized byte per block, including the tail.
+            unsafe {
+                kernel
+                    .write_into(&[gradient], writes, scratch, &(), |inputs, outputs, scratch| {
+                        let source = if gradient.dtype() == DType::BF16 {
+                            inputs[0].dense::<crate::BF16>()? as usize
+                        } else {
+                            inputs[0].dense::<f32>()? as usize
+                        };
+                        let addresses = [
+                            outputs[0].dense::<T>()? as usize,
+                            outputs[1].dense::<u8>()? as usize,
+                            outputs[2].dense::<u8>()? as usize,
+                            outputs[3].dense::<f32>()? as usize,
+                            outputs[4].dense::<f32>()? as usize,
+                            outputs[5].dense::<u8>()? as usize,
+                            if master {
+                                outputs[6].dense::<f32>()? as usize
+                            } else if let Some(word) = scratch.first() {
+                                word.pointer::<f32>()? as usize
+                            } else {
+                                0
+                            },
+                        ];
+                        Ok(packet(addresses, source, gradient, master, coefficients))
+                    })
+                    .await
+            }
+        }
+        .boxed_local()
     }
 }
 fn packet<T>(
-    p: &[u64],
-    gradient: u64,
-    len: u64,
-    use_master: u32,
-    gradient_bf16: u32,
+    [parameter, first, second, first_scale, second_scale, status, master]: [usize; 7],
+    source: usize,
+    gradient: &Tensor,
+    use_master: bool,
     coefficients: AdamWCoefficients,
 ) -> Bnb8Args<T> {
     Bnb8Args {
-        parameter: Global::new_mut(p[0] as *mut T),
-        first: Global::new_mut(p[1] as *mut u8),
-        second: Global::new_mut(p[2] as *mut u8),
-        first_scale: Global::new_mut(p[3] as *mut f32),
-        second_scale: Global::new_mut(p[4] as *mut f32),
-        status: Global::new_mut(p[5] as *mut u8),
-        master: Global::new_mut(if use_master != 0 {
-            p[6] as *mut f32
-        } else {
-            core::ptr::null_mut()
-        }),
-        gradient: Global::new(gradient as *const u8),
-        len,
-        use_master,
-        gradient_bf16,
+        parameter: Global::new_mut(parameter as *mut T),
+        master: Global::new_mut(master as *mut f32),
+        gradient: Global::new(source as *const u8),
+        first: Global::new_mut(first as *mut u8),
+        second: Global::new_mut(second as *mut u8),
+        first_scale: Global::new_mut(first_scale as *mut f32),
+        second_scale: Global::new_mut(second_scale as *mut f32),
+        status: Global::new_mut(status as *mut u8),
+        len: gradient.numel() as u64,
+        use_master: u32::from(use_master),
+        gradient_bf16: u32::from(gradient.dtype() == DType::BF16),
         coefficients,
-    }
-}
-fn launch<T: TensorElement>(
-    writes: &mut [std::cell::RefMut<'_, Allocation>],
-    source: &Allocation,
-    len: u64,
-    use_master: u32,
-    gradient_bf16: u32,
-    offset: u64,
-    coefficients: AdamWCoefficients,
-) -> Result<()>
-where
-    Bnb8Args<T>: clumsy_compute::Entry,
-    f32: CastImpl<T>,
-{
-    match source {
-        #[cfg(feature = "dynamic")]
-        Allocation::Dynamic(_) => anyhow::bail!("dynamic backend does not provide BNB8 optimization"),
-        Allocation::Cpu(source) => {
-            let pointers = writes
-                .iter_mut()
-                .map(|value| match &mut **value {
-                    Allocation::Cpu(value) => Ok(value.as_mut_ptr() as u64),
-                    #[allow(unreachable_patterns)]
-                    _ => anyhow::bail!("BNB8 backend mismatch"),
-                })
-                .collect::<Result<Vec<_>>>()?;
-            // SAFETY: `validate` checked dtypes/shapes, contiguity, zero-origin writable state and no aliasing;
-            // `writes` follows `packet`'s order (status is a fresh zero-filled grid) and the gradient offset is
-            // applied.
-            unsafe {
-                packet::<T>(
-                    &pointers,
-                    source.as_ptr() as u64 + offset,
-                    len,
-                    use_master,
-                    gradient_bf16,
-                    coefficients,
-                )
-                .dispatch();
-            }
-            Ok(())
-        }
-        #[cfg(feature = "cuda")]
-        Allocation::Cuda(source) => {
-            let device = source.device.clone();
-            device.context().bind_to_thread()?;
-            let stream = device.stream();
-            let mut guards = Vec::with_capacity(writes.len());
-            let mut pointers = Vec::with_capacity(writes.len());
-            for value in writes {
-                let Allocation::Cuda(value) = &mut **value else {
-                    anyhow::bail!("BNB8 backend mismatch")
-                };
-                let (pointer, guard) = value.write();
-                pointers.push(pointer);
-                guards.push(guard);
-            }
-            let (source, _source) = source.read();
-            let args = packet::<T>(&pointers, source + offset, len, use_master, gradient_bf16, coefficients);
-            // SAFETY: `validate` checked dtypes/shapes, contiguity, zero-origin writable state and no aliasing on this
-            // device; `pointers` follows `packet`'s order (status is fresh and zero-filled) and guards outlive the
-            // enqueue.
-            unsafe {
-                device
-                    .modules()
-                    .borrow_mut()
-                    .launch(&clumsy_kernels::OPTIM, stream, &args.kernel(), &args, &())?;
-            }
-            device.context().check_err()?;
-            Ok(())
-        }
-        #[cfg(feature = "hip")]
-        Allocation::Hip(source) => {
-            let device = source.device.clone();
-            device.context().bind_to_thread()?;
-            let stream = device.stream();
-            let mut guards = Vec::with_capacity(writes.len());
-            let mut pointers = Vec::with_capacity(writes.len());
-            for value in writes {
-                let Allocation::Hip(value) = &mut **value else {
-                    anyhow::bail!("BNB8 backend mismatch")
-                };
-                let (pointer, guard) = value.write();
-                pointers.push(pointer);
-                guards.push(guard);
-            }
-            let (source, _source) = source.read();
-            let args = packet::<T>(&pointers, source + offset, len, use_master, gradient_bf16, coefficients);
-            // SAFETY: `validate` checked dtypes/shapes, contiguity, zero-origin writable state and no aliasing on this
-            // device; `pointers` follows `packet`'s order (status is fresh and zero-filled) and guards outlive the
-            // enqueue.
-            unsafe {
-                device
-                    .modules()
-                    .borrow_mut()
-                    .launch(&clumsy_kernels::OPTIM, stream, &args.kernel(), &args, &())?;
-            }
-            device.context().check_err()?;
-            Ok(())
-        }
     }
 }

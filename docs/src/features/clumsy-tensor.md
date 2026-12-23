@@ -516,24 +516,25 @@ wherever the operations do.
 
 | Update | Working type | Parameter storage | State | CPU | CUDA and HIP | WGPU |
 | --- | --- | --- | --- | --- | --- | --- |
-| `AdamWUpdate` | F32 | F32 | Dense F32 moments | Yes | Yes | No |
-| `TypedAdamWUpdate`, `AdamWOptimizer` | F32, F64, DECIMAL128, DECIMAL512 | Any type whose working type is accepted | Dense moments in the working type | Yes | Yes, without decimals | F32 on F32: No. Other pairs follow the elementwise rows |
+| `AdamWUpdate` | F32 | F32 | Dense F32 moments | Yes | Yes | Yes |
+| `TypedAdamWUpdate`, `AdamWOptimizer` | F32, F64, DECIMAL128, DECIMAL512 | Any type whose working type is accepted | Dense moments in the working type | Yes | Yes, without decimals | F32 on F32: Yes. Other pairs follow the elementwise rows |
 | `SgdUpdate` | The same | The same | Dense velocity | Yes | Yes, without decimals | Follows the elementwise rows |
-| `Bnb8AdamWUpdate` | F32 | F32, BF16 | U8 codes with one F32 scale per 256 values | Yes | Yes | No |
+| `Bnb8AdamWUpdate` | F32 | F32, BF16 | U8 codes with one F32 scale per 256 values | Yes | Yes | Vulkan SPIR-V, nine storage bindings |
 | Newton-CG and Gauss-Newton steps | F32, F64, DECIMAL128, DECIMAL512 | Blocks in the working type | None | Yes | No | No |
 
 F16, BF16, F8E4M3FN and F8E5M2 parameters default to an F32 working type.
 Integers, F8E8M0FNU and F4E2M1FN have none. A decimal parameter needs its own
-decimal as the working type. Only the F32 update is one fused kernel: every
-other pair is composed from Tensor operations and rounds per operation. SGD has
+decimal as the working type. Dense AdamW fuses F32 on F32: every other dense
+pair is composed from Tensor operations and rounds per operation. SGD has
 momentum and coupled weight decay, without dampening or Nesterov. The
 optimizers with schedules and parameter groups live in `clumsy-nn`. The kernel
 entries are in the generated
 [optimizer entries](https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-kernels/optim/CAPABILITIES.md).
 
-On WGPU the fused [F32 AdamW step](../backends/wgpu.md#first-order-training)
-accepts disjoint contiguous parameters, gradients and dense moments on one
-owner. The gradient may start at a nonzero offset. BNB8 is not dispatched.
+The fused [AdamW steps on Vulkan](../backends/wgpu.md#first-order-training)
+accept disjoint contiguous buffers on one owner. Only the gradient may start
+at a nonzero offset. BNB8 accepts F32 or BF16 gradients and an optional F32
+master. Both updates mutate state in place without recording gradients.
 
 ### Loss
 

@@ -136,7 +136,7 @@ The copy and the contiguous operation both need runnable shader records.
 | Tensor GGML dequantize | With the `ggml` feature and the [GGML archive](../features/clumsy-kernels.md#ggml-shader-entries), `quantized::dequantize` has entries for F32, F16 and BF16 in all thirteen formats. The IQ codebooks are [shader constants](spirv.md#constant-tables). Non-contiguous views can carry up to six axes with 32-bit dimensions and strides. Value indices must stay below 2^31. BF16 reconstruction matched the CPU bit for bit in all thirteen formats on the adapters above. That comparison does not qualify every F32 or F16 entry, or their WGSL translations. |
 | Tensor fill and copy | `TensorMut::full` and `fill`, and copies (`TensorMut::copy`, `set`, `set_region`, `set_rows`, row gathers and concatenation), for dense scalars of 8, 16, 24, 32 and 64 bits. Rebuild the `data` family for full-width 64-bit fill values. A strided copy carries up to four axes inline, then uses a read-only table of dimensions and strides. Both must fit 32 bits in storage words. U24 adds an inner byte axis and counts strides in bytes. Each launch declares exactly the bytes it writes. |
 | Tensor random numbers | [Uniform and normal fills, dropout and mask replay](../features/clumsy-tensor.md#random-numbers) use the data family on the selected device. First-order dropout gradients replay in F32 or F64. F64 needs an optional shader record. |
-| Dense AdamW | [F32 parameters, gradients and moments](#first-order-training) on one owner. The `optim` family updates the parameter and both moments in place. |
+| AdamW | [Dense F32 and BNB8](#first-order-training) update the parameter and moments in place on one owner. BNB8 requires Vulkan SPIR-V and nine storage bindings. |
 | Tensor sorting | [Row sorting](../tensors/sorting.md) on U8, U16, U32, I64, F16 and BF16. BF16 backward scatters through the saved permutation with F32 or BF16 cotangents. |
 | Tensor indexing | [Selection, gather and updates](../features/clumsy-tensor.md#sorting-indexing-and-loss), including dense `clumsy-nn` embedding lookup and weight gradients with its `wgpu` feature. Use same-owner inputs with fewer than 2^31 logical elements per tensor and per axis. Bounds checking reads back one U64 status per 1,024 IDs, not the table or the IDs. Updates preserve source order. Tracked calls check the required [value gradient](../tensors/indexing.md#value-gradients) shaders before dispatch. |
 | Rotary and attention | The cached [`rotary_split_half`](../features/clumsy-tensor.md#split-half-rotary) kernel supports BF16 forward and F32 input gradients with frozen factors. [Dense and paged attention](../features/clumsy-tensor.md#paged-attention) supports forward execution with grouped heads and KV append; BF16 streaming needs SPIR-V. |
@@ -183,11 +183,11 @@ behavior, which every portable record is. The first record of a float entry
 restricts it and has not run on a Mac. Results for NaN, infinity and subnormal
 inputs are therefore not established on a Mac by either route.
 
-### Check pointwise, reduction, data, indexing and convolution coverage
+### Check pointwise, reduction, data, indexing, convolution and optimizer coverage
 
 Build the families below without entry filters. Include `indexing` for sorted
 values, `max_with_index` and mean cross-entropy. The tests `unary::inventory`,
-`pointwise::inventory`, `reduce::inventory`, `data::inventory`, `indexing::inventory` and `conv::inventory`
+`pointwise::inventory`, `reduce::inventory`, `data::inventory`, `indexing::inventory`, `conv::inventory` and `optim::inventory`
 compare each generated inventory under `target/kernels/spirv` with the receipt,
 embedded SPIR-V archive and typed cases. They need no adapter. Native
 alternatives, blocked signatures, exclusions and unavailable packets are reported separately.
@@ -195,17 +195,21 @@ The `conv` inventory covers all 113 convolution, pooling, resize and column entr
 Compare public operations and first-order gradients with the CPU on Vulkan:
 
 ```sh
-cargo xtask spirv --locked --family unary,binary,ternary,reduce,data,indexing,conv --verify --store "$CLUMSY_KERNEL_BUNDLE"
+cargo xtask spirv --locked --family unary,binary,ternary,reduce,data,indexing,conv,optim --verify --store "$CLUMSY_KERNEL_BUNDLE"
 CLUMSY_AUTO_TRANSFER=0 CLUMSY_DEVICE_LOCK=wait CLUMSY_DEVICE='wgpu(adapter=0)' \
   cargo test --locked -p clumsy-tensor --no-default-features --features wgpu \
-  --test wgpu_backend --test rng --test indexing --lib -- --ignored unary:: pointwise:: reduce:: data:: \
-  indexing:: wgpu_indexing conv:: wgpu_grouped_causal_conv1d \
+  --test wgpu_backend --test rng --test indexing --test adamw --lib -- --ignored unary:: pointwise:: reduce:: data:: \
+  indexing:: wgpu_indexing conv:: wgpu_grouped_causal_conv1d optim:: wgpu_adamw_updates_offset_gradients_and_moments \
   wgpu_fill_ wgpu_copy_ wgpu_random_constructors wgpu_all_six_fills wgpu_fp8_ wgpu_e5_to_e4 \
   --skip filtered_ --skip no_float64 --test-threads=1 --nocapture
 CLUMSY_AUTO_TRANSFER=0 CLUMSY_DEVICE_LOCK=wait CLUMSY_DEVICE='wgpu(adapter=0)' \
   cargo test --locked -p clumsy-nn --no-default-features --features wgpu \
-  --test layers -- --ignored --exact wgpu_embedding_uses_the_selected_owner
+  --test layers --test bnb8 -- --ignored --exact wgpu_embedding_uses_the_selected_owner wgpu_bnb8
 ```
+
+Run `optim::filtered_bnb8` separately with `data` and a diagnostic `optim`
+archive built with `--entry clumsy_adamw_f32`. Both nonempty BNB8 updates
+must fail preflight, while empty updates need no optimizer entry.
 
 `pointwise::matrix` needs ordered Full division. `unary::double`, the pointwise
 matrix and the F64 arithmetic in reduction, data, indexing and convolution cases require native Float64 and its
@@ -293,10 +297,16 @@ CLUMSY_DEVICE='wgpu(adapter=0)' CLUMSY_AUTO_TRANSFER=0 \
 The test accumulates squared-error gradients from two microbatches into one
 `GradStore`. It checks the weight, bias, gradients and both AdamW moments on
 the selected owner, then reads them back explicitly for comparison with the
-analytical first step. Select `MomentPolicy::Dense` with `AdamW::new_with_options`;
-the [automatic policy](../training/optimizers.md#bnb8-moments-and-master-weights)
-can select BNB8, which has no WGPU Tensor update route. This example does not
-establish higher-order differentiation or transformer training.
+analytical first step. The example selects `MomentPolicy::Dense` with
+`AdamW::new_with_options` to inspect the dense moments. It does not establish
+higher-order differentiation or transformer training.
+
+The [automatic policy](../training/optimizers.md#bnb8-moments-and-master-weights)
+can select BNB8 for F32 and BF16 parameters. Use `optim` and `data` on a Vulkan
+adapter that supports [the launch and binding limits](../features/clumsy-kernels.md#optimizer-shader-builds).
+The step keeps both moments encoded on the device, optionally updates an F32
+master and reads back one status byte per block. A numerical error can follow
+partial writes: restore the complete checkpoint before continuing.
 
 ## Qwen3.5 text inference
 

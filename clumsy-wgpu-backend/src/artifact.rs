@@ -805,6 +805,16 @@ mod tests {
         limits.max_compute_invocations_per_workgroup = 512;
         assert!(eligible(&entry(512), &limits, &grants, true, false)?);
         assert!(!eligible(&entry(512), &limits, &Grants::default(), true, false)?);
+        // BNB8 has eight views even with its master disabled. A device
+        // admitting dense AdamW can still be one packet binding short.
+        let mut update = entry(256);
+        limits.max_storage_buffers_per_shader_stage = 8;
+        update.writable = &[true, true, true, false];
+        assert!(eligible(&update, &limits, &grants, true, false)?);
+        update.writable = &[true, true, false, true, true, true, true, true];
+        assert!(!eligible(&update, &limits, &grants, true, false)?);
+        limits.max_storage_buffers_per_shader_stage = 9;
+        assert!(eligible(&update, &limits, &grants, true, false)?);
         Ok(())
     }
 
