@@ -83,6 +83,30 @@ fn refusing<T>(made: Result<T>) -> Result<T> {
     })
 }
 
+/// How many bytes the loss of a step takes at most in what a process says of its window: the
+/// longest an `f64` and a `u64` are written.
+const LOSS_SAID: usize = 56;
+
+/// Refuse a mesh of these extents whose processes have no room for what a driver has them
+/// say of a window. A report is shorter the more replicas a mesh has, in a job and alone
+/// alike. The longest a driver says is the loss of a step, or, when it `keeps` checkpoints,
+/// the hash of what a coordinate holds. A longer report would end the process that says it
+/// in the window it is said in.
+fn roomy([replicas, stages, slices]: [u32; 3], keeps: bool) -> Result<()> {
+    let holds = gang::report_note_max(replicas);
+    let held = match keeps {
+        true => lineage::Said::longest(stages, slices),
+        false => 0,
+    };
+    let longest = LOSS_SAID.max(held);
+    ensure!(
+        longest <= holds,
+        "a mesh of {replicas} replicas leaves what a process says of a window {holds} bytes, and this driver says \
+         up to {longest}"
+    );
+    Ok(())
+}
+
 /// What one coordinate of a mesh program trains: the values it holds, and the optimizer of
 /// the parameters among them.
 pub struct Seat<T> {
@@ -438,7 +462,8 @@ impl<'w, T: OptimizerElement + Serialize + DeserializeOwned> Trainer<'w, T> {
     ///
     /// Every optimizer has taken as many steps as `from` has versions. What is wrong with the
     /// seats, the samples or the start is [refused](gang::Refusal): another attempt would be
-    /// handed the same.
+    /// handed the same. So is a mesh of more replicas than leave the report of a process room
+    /// for the loss of a step.
     pub fn new(
         world: &'w World,
         seats: Vec<Seat<T>>,
@@ -452,7 +477,8 @@ impl<'w, T: OptimizerElement + Serialize + DeserializeOwned> Trainer<'w, T> {
             met: false,
             stepped: false,
         };
-        refusing(Self::seated(world, seats, samples, axis, from, source))
+        let made = roomy(extents(world), false).and_then(|()| Self::seated(world, seats, samples, axis, from, source));
+        refusing(made)
     }
 
     /// A driver that takes its windows from `log` instead of opening them: the run of a
@@ -559,7 +585,9 @@ impl<'w, T: OptimizerElement + Serialize + DeserializeOwned> Trainer<'w, T> {
     ///
     /// A seat that holds a value that is encoded and described as held of a value is
     /// [refused](gang::Refusal) here: a checkpoint cuts dense values only, and the first one
-    /// asked of the driver would be refused after the training up to it.
+    /// asked of the driver would be refused after the training up to it. So is a mesh whose
+    /// reports have no room for the loss of a step, or for the hash of what a coordinate
+    /// holds in a checkpoint.
     ///
     /// The process that opens the windows keeps the log of the epoch in the directory of the
     /// lineage, where [`log_path`](super::log_path) names it. Each window is on disk before
@@ -591,6 +619,7 @@ impl<'w, T: OptimizerElement + Serialize + DeserializeOwned> Trainer<'w, T> {
         axis: usize,
         lineage: &Lineage,
     ) -> Result<Self> {
+        roomy(extents(world), true)?;
         let start = match lineage.base() {
             Some(base) => {
                 let checkpoint = Checkpoint::open(lineage.directory(), base.epoch, base.window)?;
@@ -1541,7 +1570,36 @@ mod tests {
     use super::{
         Admits,
         CheckpointRead,
+        LOSS_SAID,
+        Said,
+        roomy,
     };
+
+    #[test]
+    fn a_mesh_is_refused_when_its_reports_have_no_room_for_what_a_driver_says() {
+        // The longest a loss is written: every digit of an `f64` with its sign and exponent,
+        // and of a `u64`.
+        let longest = serde_json::to_vec(&Said {
+            loss: Some((-2.2250738585072014e-308, u64::MAX)),
+        });
+        assert_eq!(longest.unwrap().len(), LOSS_SAID);
+        // 53 replicas leave a report that many bytes, and one more does not.
+        roomy([53, 1, 1], false).unwrap();
+        roomy([53, 9, 9], true).unwrap();
+        let told = roomy([54, 1, 1], false).unwrap_err().to_string();
+        assert!(
+            told.contains("a mesh of 54 replicas leaves") && told.contains("55 bytes"),
+            "{told}"
+        );
+        // A driver that keeps checkpoints says the hash of a coordinate with the numbers of its
+        // stage and slice, which take more room the more digits they have.
+        roomy([53, 10_000_000, 10], false).unwrap();
+        let told = roomy([53, 10_000_000, 10], true).unwrap_err().to_string();
+        assert!(
+            told.contains("a mesh of 53 replicas leaves") && told.contains("up to 57"),
+            "{told}"
+        );
+    }
 
     #[test]
     fn a_try_that_takes_nobody_back_doubles_the_wait_for_the_next() {

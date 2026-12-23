@@ -252,8 +252,9 @@ impl Held {
     /// one stretch.
     ///
     /// The stretches come from the ranges, and no element is listed to find them. The
-    /// trailing axes of which both tensors hold the same whole are inside one stretch, so two
-    /// tensors that hold all of a value share one stretch however many elements it has. Both
+    /// trailing axes that both tensors list alike from end to end, held whole or cut the same
+    /// way, are inside one stretch, so two tensors that hold all of a value share one stretch
+    /// however many elements it has. Both
     /// descriptions are of tensors that exist, so their element counts are counted.
     pub(crate) fn runs(&self, saved: &Self, mut run: impl FnMut(usize, usize, usize)) {
         let rank = self.whole.len();
@@ -443,6 +444,12 @@ mod tests {
         let others = Held::new(&whole, [(0, 5..7)]).unwrap();
         assert!(!rows.overlaps(&others));
         assert_eq!(stretches(&rows, &others), []);
+        // Where a stretch begins counts what each tensor lists before it, ranges that
+        // ended and the start of the one it is in.
+        let one = Held::new(&[9], [(0, 0..2), (0, 4..8)]).unwrap();
+        let other = Held::new(&[9], [(0, 1..2), (0, 5..7)]).unwrap();
+        assert_eq!(stretches(&one, &other), [(1, 0, 1), (3, 1, 2)]);
+        assert_eq!(stretches(&other, &one), [(0, 1, 1), (1, 3, 2)]);
         // A value without axes is one element, and an empty axis leaves none to count.
         let scalar = Held::entire(&[]);
         assert_eq!(stretches(&scalar, &scalar), [(0, 0, 1)]);

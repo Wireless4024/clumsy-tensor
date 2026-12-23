@@ -128,10 +128,10 @@ the last step is one every process calls.
    has it judge the read. A replica above 0 has that
    deadline to say its hash once the process of replica 0 in its slot has
    written its part, and the publication of the next step is held to it too.
-2. The process that decides the window reads what was written, sees that it
-   is one state, lists it in `manifest.json`, and marks the window in the
-   ledger of the lineage. The token of the mark is the SHA-256 of the
-   manifest.
+2. The process that decides the window reads the headers of what was
+   written, sees that it is one state, lists it in `manifest.json`, and marks
+   the window in the ledger of the lineage. The token of the mark is the
+   SHA-256 of the manifest.
 3. Every process that asked is told the token, or why the window has no mark,
    in `Saved::kept`. The run goes on either way.
 
@@ -344,6 +344,8 @@ window, and a launcher ends the job without starting a gang again:
 - what the driver is built from: a coordinate with no seat or a seat with no
   coordinate, an optimizer that updates nothing or has taken another number of
   steps than the start has versions, samples the replicas do not cut;
+- a mesh of more replicas than leave a process
+  [room for what it says of a window](#limits): more than 53;
 - a seat whose optimizer updates a tensor its model store does not hold under
   the parameter's name, or keeps a moment outside its state store;
 - a lineage the run cannot enter: a job that was launched without one, an
@@ -460,20 +462,17 @@ lists them.
   where the driver that keeps a lineage is built, before a window is run. A
   driver that keeps none trains with it.
 - Publishing a checkpoint reads no value: it compares what the parts say
-  they hold, range by range. Restoring one reads each part of a value whole
-  and copies what a seat holds of it a stretch at a time, so the host memory
-  it takes is that of the values: the part that is read, beside the value
-  that is put together. Only small models have been through either.
+  they hold, range by range. Restoring one puts a store of a seat together
+  in host memory before it writes any of it: all the values the seat holds
+  of that store, beside the largest value read from each file it has opened.
+  No list of elements is kept. Only small models have been through either.
 - What a process says of a window is shorter the more replicas a mesh has: a
   report holds 4078 bytes divided by the replicas, less 20. The loss of a
-  step takes up to 56 bytes, which 53 replicas always leave room for; with
-  more, a process whose loss takes more than its report holds ends with an
-  error. A member of a job says fewer digits of the hash of what it holds
-  in a checkpoint's report, and from 75 replicas on none, or from a few
-  replicas fewer where a stage or a slice has a number of two digits or
-  more: the
-  copies above replica 0 are then not compared with what replica 0 wrote. A
-  process alone compares every copy itself.
+  step takes up to 56 bytes, so a driver is refused where it is built on a
+  mesh of more than 53 replicas, in a job and alone alike. The report of a
+  checkpoint, in which a member of a job says the hash of what it holds,
+  takes fewer bytes than that unless the numbers of its stage and its slice
+  have eight digits or more between them.
 - A process that stalls while it reads its stores for a checkpoint is idle
   to its launcher, which does not end it. The processes of the gang that
   opens the windows wait within the pass deadline for what another gang says,

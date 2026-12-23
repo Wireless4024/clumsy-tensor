@@ -48,9 +48,11 @@ use clumsy_runtime::time::sleep;
 use clumsy_tensor::mesh::{
     Declared,
     MeshCoord,
+    MeshLayout,
     MeshShape,
     PieceMap,
     SemanticPlan,
+    ValueLabel,
     World,
     dry_run,
     exit_status,
@@ -2536,6 +2538,48 @@ fn what_a_lineage_cannot_give_a_run_is_refused() {
     // What was refused wrote nothing, and the lineage still loads.
     let left = alone(loads(&more, Some(Odd::Same), false), UNTIL, Vec::new()).unwrap();
     assert_eq!(left.settled.last().map(|window| window.2.version), Some(4));
+}
+
+#[test]
+fn a_mesh_whose_reports_have_no_room_is_refused_where_its_driver_is_built() {
+    // A driver of no seats on a mesh of `replicas` replicas, which keeps a lineage in `kept`
+    // when it is given one. It is refused either way: for its mesh, or else for what it was
+    // handed.
+    let built = |replicas: u32, kept: Option<PathBuf>| {
+        let made: Result<()> = clumsy_runtime::run(async {
+            let world = World::enter(MeshShape::new(replicas, 1, 1)?).await?;
+            let samples = ValueLabel {
+                layout: MeshLayout::at(world.mesh(), MeshCoord::ORIGIN)?,
+                dims: DIMS[0].into(),
+                format: clumsy_tensor::StorageFormat::Dense(DType::F64),
+            };
+            match kept {
+                Some(directory) => {
+                    let lineage = Lineage::enter(&world, Some(&directory))?;
+                    Trainer::<f64>::resume(&world, Vec::new(), &samples, 0, &lineage).await?;
+                }
+                None => {
+                    Trainer::<f64>::new(&world, Vec::new(), &samples, 0, UNTIL)?;
+                }
+            }
+            Ok(())
+        });
+        let error = made.expect_err("a driver of no seats");
+        (exit_status(&error), format!("{error:#}"))
+    };
+    // What a driver says of a window fits the reports of 53 replicas, and not those of 54.
+    let narrow = "a mesh of 54 replicas leaves what a process says of a window 55 bytes, and this driver says up to 56";
+    for keeps in [false, true] {
+        let kept = |name: &str| keeps.then(|| scratch(name));
+        let (status, told) = built(54, kept("narrow"));
+        assert!(status == 78 && told.contains(narrow), "{keeps}: {status}, {told}");
+        let (status, told) = built(53, kept("roomy"));
+        let handed = match keeps {
+            true => "this process was given no seat",
+            false => "the samples are not cut along the replica axis, which has 53",
+        };
+        assert!(status == 78 && told.contains(handed), "{keeps}: {status}, {told}");
+    }
 }
 
 #[test]

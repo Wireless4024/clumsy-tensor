@@ -419,10 +419,8 @@ pub(super) struct Said {
     pub failed: Option<Box<str>>,
 }
 
-/// How many digits of the hash of what a coordinate holds a note says when it has the room.
+/// How many digits of the hash of what a coordinate holds a note says.
 const SAID: usize = 32;
-/// The fewest digits that tell two states apart. A note with room for fewer says none.
-const SAID_LEAST: usize = 16;
 
 /// The note `said` makes of `cause`, with the cause cut until the note takes at most `longest`
 /// bytes, whatever its escapes take.
@@ -445,10 +443,22 @@ pub(super) fn fitted(
 }
 
 impl Said {
-    /// The note of a process whose write came to `written`, on what it `taken` holds, in at
-    /// most `longest` bytes. A process that runs one coordinate says the hash of it, for the
-    /// process that publishes to compare with the part of that stage and slice: as many of
-    /// its digits as the note has room for, which shrinks as a job has more gangs.
+    /// How many bytes the note of a process that runs one coordinate takes at most in a mesh
+    /// of `stages` stages and `slices` slices.
+    pub(super) fn longest(stages: u32, slices: u32) -> usize {
+        let at = [stages.saturating_sub(1), slices.saturating_sub(1)];
+        let whole = Self {
+            held: Some((at, "0".repeat(SAID).into())),
+            failed: None,
+        };
+        serde_json::to_vec(&whole).map_or(usize::MAX, |note| note.len())
+    }
+
+    /// The note of a process whose write came to `written`, on what it `taken` holds. A
+    /// process that runs one coordinate says the hash of it, for the process that publishes
+    /// to compare with the part of that stage and slice. A driver that keeps a lineage is
+    /// built only on a mesh whose reports hold [that note](Self::longest). The cause of a
+    /// write that failed is cut until the note takes at most `longest` bytes.
     pub(super) fn note(taken: &Taken, written: &Outcome<(), Box<str>>, longest: usize) -> Result<Vec<u8>> {
         if let Err(cause) = written {
             let said = |cause: &str| {
@@ -463,17 +473,10 @@ impl Said {
             return Ok(serde_json::to_vec(&Self::default())?);
         };
         let at = [MeshAxis::Stage, MeshAxis::Slice].map(|axis| coord.index(axis));
-        let said = |digits: usize| {
-            serde_json::to_vec(&Self {
-                held: Some((at, hex(digest)[..digits].into())),
-                failed: None,
-            })
-        };
-        let room = longest.saturating_sub(said(0)?.len()).min(SAID);
-        Ok(match room < SAID_LEAST {
-            true => serde_json::to_vec(&Self::default())?,
-            false => said(room)?,
-        })
+        Ok(serde_json::to_vec(&Self {
+            held: Some((at, hex(digest)[..SAID].into())),
+            failed: None,
+        })?)
     }
 }
 
@@ -757,8 +760,8 @@ fn copies(manifest: &Manifest, said: &[(u32, u32, Said)], held: &[(MeshCoord, [u
         let Some((at, digest)) = &said.held else {
             continue;
         };
-        // A process says the first digits of its hash, as many as its note had room for.
-        let same = digest.len() >= SAID_LEAST && written(*at).is_some_and(|written| written.starts_with(&**digest));
+        // A process says the first digits of its hash.
+        let same = digest.len() == SAID && written(*at).is_some_and(|written| written.starts_with(&**digest));
         if !same {
             let [stage, slice] = at;
             return Err(format!(
@@ -1098,9 +1101,14 @@ impl Parts<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{
+        DType,
+        Held,
+        Role,
+    };
 
     #[test]
-    fn a_note_says_what_it_has_room_for() {
+    fn a_note_says_what_a_coordinate_holds_or_why_nothing_was_written() {
         let taken = Taken {
             files: Vec::new(),
             digests: [(MeshCoord::new(1, 0, 1), [0xab; 32])].into(),
@@ -1109,17 +1117,115 @@ mod tests {
         let read = |note: &[u8]| serde_json::from_slice::<Said>(note).unwrap();
         let whole = note(Ok(()), gang::NOTE_MAX);
         assert_eq!(read(&whole).held, Some(([0, 1], "ab".repeat(SAID / 2).into())));
-        // A shorter note says fewer digits of the hash, and none once they would not tell two
-        // states apart.
-        let fewer = note(Ok(()), whole.len() - 10);
-        assert_eq!(fewer.len(), whole.len() - 10);
-        assert_eq!(read(&fewer).held, Some(([0, 1], "ab".repeat((SAID - 10) / 2).into())));
-        let none = read(&note(Ok(()), whole.len() - SAID + SAID_LEAST - 1));
-        assert!(none.held.is_none() && none.failed.is_none());
+        // It is as long as a mesh is counted to need, and longer with the digits of a stage
+        // or a slice.
+        assert_eq!(whole.len(), Said::longest(1, 2));
+        assert_eq!(Said::longest(11, 101), whole.len() + 3);
         // A cause is cut to what fits, with what its escapes take.
         let cause = "\"\u{1}\u{e9}".repeat(100);
         let failed = note(Err(cause.as_str().into()), 64);
         let said = read(&failed).failed.expect("the note says why");
         assert!(failed.len() <= 64 && !said.is_empty() && cause.starts_with(&*said));
+    }
+
+    /// A manifest of one stage, with a part per slice that holds `held` of the one value of
+    /// its model store under `hash`.
+    fn of_parts(parts: &[(&Held, &str)]) -> Manifest {
+        let none = || Stored {
+            state: Vec::new(),
+            aliases: StateAliases::new(),
+            hashes: BTreeMap::new(),
+        };
+        let part = |slice: usize, (held, hash): &(&Held, &str)| Part {
+            stage: 0,
+            slice: slice as u32,
+            model: Stored {
+                state: vec![StateInfo {
+                    name: "w".into(),
+                    role: Role::Parameter,
+                    dtype: DType::F32,
+                    shape: held.dims(),
+                    encoding: None,
+                    policy: None,
+                    gradient_dtype: None,
+                    held: Some((*held).clone()),
+                }],
+                hashes: [("w".into(), (*hash).into())].into(),
+                ..none()
+            },
+            state: none(),
+        };
+        Manifest {
+            format: FORMAT.into(),
+            version: VERSION,
+            epoch: 0,
+            window: 0,
+            mesh: [1, 1, parts.len() as u32],
+            at: Position { version: 0, cursor: 0 },
+            model: BTreeMap::new(),
+            state: BTreeMap::new(),
+            parts: parts
+                .iter()
+                .enumerate()
+                .map(|(slice, held)| part(slice, held))
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn the_parts_of_a_value_hold_each_place_of_it_once() {
+        let rows = |whole: &[usize], rows: core::ops::Range<usize>| Held::new(whole, [(0, rows)]).unwrap();
+        let state = |parts: &[(&Held, &str)]| one_state(&of_parts(parts)).map_err(String::from);
+        let refused = |parts: &[(&Held, &str)], text: &str| assert_eq!(state(parts), Err(text.into()));
+        let [low, high, across, last] = [0..3, 3..6, 2..5, 4..6].map(|held| rows(&[6, 2], held));
+        assert_eq!(state(&[(&low, "a"), (&high, "b")]), Ok(()));
+        // Parts that share a place are refused though what they hold adds up to the whole.
+        refused(
+            &[(&low, "a"), (&across, "b")],
+            "w of the model stores is held twice in parts that differ",
+        );
+        refused(
+            &[(&low, "a"), (&last, "b")],
+            "the parts of w of the model stores do not cover it",
+        );
+        // Holders of the same part are copies of it.
+        assert_eq!(state(&[(&low, "a"), (&high, "b"), (&low, "a")]), Ok(()));
+        refused(
+            &[(&low, "a"), (&high, "b"), (&low, "c")],
+            "the copies of w of the model stores differ",
+        );
+        // What the parts hold is compared by their ranges, whatever the value has of elements.
+        let large = [1 << 31, 1 << 31];
+        let [half, other, more] = [0..1 << 30, 1 << 30..1 << 31, (1 << 30) - 1..1 << 31].map(|held| rows(&large, held));
+        assert_eq!(state(&[(&half, "a"), (&other, "b")]), Ok(()));
+        refused(
+            &[(&half, "a"), (&more, "b")],
+            "w of the model stores is held twice in parts that differ",
+        );
+        refused(&[(&half, "a")], "the parts of w of the model stores do not cover it");
+        let whole = Held::entire(&large);
+        assert_eq!(state(&[(&whole, "a"), (&whole, "a")]), Ok(()));
+    }
+
+    #[test]
+    fn a_copy_is_the_part_of_its_stage_and_slice_by_every_digit_a_note_says() {
+        let held = Held::entire(&[2]);
+        let manifest = of_parts(&[(&held, "a")]);
+        let written = hex(&manifest.parts[0].digest());
+        let told = |at: [u32; 2], digest: &str| {
+            let said = Said {
+                held: Some((at, digest.into())),
+                failed: None,
+            };
+            copies(&manifest, &[(1, 0, said)], &[]).map_err(String::from)
+        };
+        assert_eq!(told([0, 0], &written[..SAID]), Ok(()));
+        let other = "gang 1, slot 0 holds another state at stage 0, slice 0 than replica 0 wrote";
+        // Fewer digits than a note says are of no copy, and neither is a hash of another state.
+        for digest in ["", &written[..SAID - 1], &"0".repeat(SAID)] {
+            assert_eq!(told([0, 0], digest), Err(other.into()), "{digest}");
+        }
+        let nowhere = "gang 1, slot 0 holds another state at stage 0, slice 1 than replica 0 wrote";
+        assert_eq!(told([0, 1], &written[..SAID]), Err(nowhere.into()));
     }
 }
