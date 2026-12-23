@@ -1251,7 +1251,7 @@ which holds directories and links and no file: `docker image rm` removes it.
   also after the member on either card was killed and the gang started again,
   in one run and in the middle of a request it served. The example above ran
   on the two cards by hand. No other element type and no other seating of
-  cards is tested in one gang. The gangs of a job that trains have run with
+  cards is tested in a job of one gang. The gangs of a job that trains have run with
   [a card for each replica](../training/mesh-training.md#replicas-on-other-devices).
 - **The example opens its device before the gang starts**, inside the
   rendezvous deadline. The development

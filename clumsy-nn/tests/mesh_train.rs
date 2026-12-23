@@ -960,8 +960,8 @@ fn job_traced(
     let seen = scratch(&format!("seen-{name}"));
     let mut all = vec![("seen", seen.to_str().unwrap().to_owned())];
     all.extend(settings.iter().cloned());
-    // A member that is named a card opens it before its gang starts, and waits for one that
-    // another job holds.
+    // A member that is named a card opens it before its gang starts, which takes longer than
+    // joining does.
     let cards = settings.iter().any(|(name, _)| *name == "devices");
     let job = Job {
         name: "mesh training".into(),
@@ -1962,7 +1962,9 @@ const KINDS: [&str; 3] = ["parameters", "first moments", "second moments"];
 fn apart(ours: &Left, theirs: &Left, single: bool) -> [Apart; 3] {
     let mut apart = [Apart::default(); 3];
     let last = |left: &Left| left.held.last().expect("a checkpoint")[0].clone();
-    for (ours, theirs) in last(ours).iter().zip(&last(theirs)) {
+    let (ours, theirs) = (last(ours), last(theirs));
+    assert_eq!(ours.len(), theirs.len(), "the processes hold other values");
+    for (ours, theirs) in ours.iter().zip(&theirs) {
         assert_eq!(ours.0, theirs.0);
         assert_eq!(
             (&ours.1, &ours.2),
@@ -1979,18 +1981,27 @@ fn apart(ours: &Left, theirs: &Left, single: bool) -> [Apart; 3] {
             apart[kind].take(f64::from_bits(*ours), f64::from_bits(*theirs), single);
         }
     }
+    assert!(
+        apart.iter().all(|apart| apart.of > 0),
+        "a kind of value is held by neither"
+    );
     apart
 }
 
 /// Replicas on the CPU, on a CUDA card and on a HIP card train one model as the gangs of one
-/// job, and hold one state bit for bit: every replica takes the same cotangents, since what
-/// the replicas exchange crosses as the bits it is, and the step of the optimizer is one
-/// sequence of rounded operations on every device. So a checkpoint of such a job has its mark.
+/// job, and are held to one state bit for bit: every replica takes the same cotangents, since
+/// what the replicas exchange crosses as the bits it is, and on these devices each operation
+/// of the optimizer's step rounds alike in the default build. The optimizer promises that for
+/// no device, so this test is what says it of the two cards it runs on. A checkpoint of such a
+/// job has its mark.
 ///
 /// A job with a card in it is still not the job on the CPU: what a card computes of a window
 /// can differ from the CPU's in its last places, and every replica then steps on that. The run
 /// says how far each job is from the job on the CPU, after a few windows and after many and
 /// in each element type, and holds that to finite values and the same verdicts only.
+///
+/// The members of a gang share a card, which the development device lock does not admit: hold
+/// the locks of both cards around the command and leave `CLUMSY_DEVICE_LOCK` off.
 #[cfg(all(feature = "cuda", feature = "hip"))]
 #[test]
 #[ignore = "requires a CUDA and a HIP owner and matching images"]
@@ -2071,7 +2082,8 @@ fn the_replicas_of_a_job_hold_one_state_on_whatever_devices_they_train() {
 }
 
 /// A gang on a card that is lost is taken back on a checkpoint the replica on the CPU wrote,
-/// and ends holding what the others hold, bit for bit and on its card.
+/// takes the steps that are left and ends holding what the others hold, bit for bit and on its
+/// card. It runs as the test above does, under the locks of both cards.
 #[cfg(all(feature = "cuda", feature = "hip"))]
 #[test]
 #[ignore = "requires a CUDA and a HIP owner and matching images"]
@@ -2092,19 +2104,16 @@ fn a_gang_on_a_card_that_is_lost_is_taken_back_on_a_checkpoint() {
         let log = Log::<f64>::read(&log_path(&logs, 1)).unwrap();
         let steps = vec![(0, Commit), (1, Void), (3, Commit), (4, Commit), (5, Commit)];
         assert_eq!(came(&log), (steps, vec![(2, true), (6, true)]), "{device}");
+        let after = [(3, 2, 12), (4, 3, 18), (5, 4, 24)];
         for slot in 0..2 {
             let (hub, returned) = (member(&seen, 0, slot), member(&seen, gang, slot));
-            // What it restored, and what it held at the last checkpoint.
-            assert_eq!(
-                returned.held,
-                hub.held[hub.held.len() - returned.held.len()..],
-                "{device} slot {slot}"
-            );
-            assert_eq!(
-                returned.saved,
-                hub.saved[hub.saved.len() - returned.saved.len()..],
-                "{device} slot {slot}"
-            );
+            let stands = returned.settled.iter().map(|window| (window.0, window.1, window.2));
+            let expected = after.map(|(window, version, cursor)| (window, Commit, Position { version, cursor }));
+            assert_eq!(stands.collect::<Vec<_>>(), expected, "{device} slot {slot}");
+            // What it held at the last checkpoint, which is the one every process asked for.
+            assert_eq!((hub.held.len(), hub.saved.len()), (1, 1), "{device} slot {slot}");
+            assert_eq!(returned.held, hub.held, "{device} slot {slot}");
+            assert_eq!(returned.saved, hub.saved, "{device} slot {slot}");
         }
     }
 }
