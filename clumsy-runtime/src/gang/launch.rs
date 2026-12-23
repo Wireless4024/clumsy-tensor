@@ -340,9 +340,13 @@ pub enum End {
 /// hub fails, every gang of the job ends and starts again under the next job epoch, a gang that
 /// was starting again alone among them. A gang that fell while the hub was failing, or within the
 /// two seconds before the hub was seen to, goes with the hub and costs no restart of its own.
-/// Each restart is one line on standard error. A job with a gang that was
+/// Each restart is one line on standard error. A gang that was started again and fails before
+/// it has started also says what it was started again after: what ended the incarnation before,
+/// a host that is gone for one, mostly is what keeps the next from starting. A job with a gang that was
 /// [refused](End::Refused) ends there, and what a refused member said is a line on standard
-/// error as well. `program` keeps the invitation of the last gang incarnation in its
+/// error as well. A member of a gang that has not ended may have said so when another gang's
+/// failure ends the job, or the hub's failure its epoch: the job then ends as refused too,
+/// and no restart is spent. `program` keeps the invitation of the last gang incarnation in its
 /// environment.
 ///
 /// On Linux the host kills a run of `program` that is still there when the thread that called
@@ -443,13 +447,15 @@ fn epochs(job: &Job, slots: u32, trace: &Trace, program: &mut Command) -> io::Re
         credential: credential(),
     };
     let mut restarts = job.restarts;
+    // What the restart was spent on that began the epoch.
+    let mut again = None;
     loop {
         first.epoch = match &mut ledger {
             Some(ledger) => begin(job, trace, ledger, base.take())?,
             None => first.epoch + 1,
         };
         trace.say(format_args!("epoch {} begins", first.epoch));
-        if let Some(ended) = epoch(job, trace, &mut first, &mut restarts, program)? {
+        if let Some(ended) = epoch(job, trace, &mut first, &mut restarts, &mut again, program)? {
             return Ok(ended);
         }
     }
@@ -525,6 +531,7 @@ fn epoch(
     trace: &Trace,
     last: &mut Identity,
     restarts: &mut u32,
+    again: &mut Option<Box<str>>,
     program: &mut Command,
 ) -> io::Result<Option<End>> {
     let mut next = |gang: u32| {
@@ -539,6 +546,9 @@ fn epoch(
     let mut fallen: Box<[Option<(Identity, Box<str>, Instant)>]> = gangs.iter().map(|_| None).collect();
     // The first gang that failed once the hub gang had finished, and why.
     let mut left: Option<Box<str>> = None;
+    // By gang: what the restart was spent on that started the incarnation that runs. The hub
+    // starts again with every other gang.
+    let mut after: Box<[Option<Box<str>>]> = gangs.iter().map(|_| again.clone()).collect();
     let hub = next(0);
     gangs[0] = Some(Running::start(job, trace, hub.clone(), None, program)?);
     // Where the members of the hub listen for the other gangs, by slot, once all have said.
@@ -551,6 +561,7 @@ fn epoch(
             let Some(ended) = running.tick(job)? else {
                 continue;
             };
+            let started = running.started;
             let gang = gangs[number as usize].take().map(|running| running.gang.clone());
             let gang = gang.expect("the gang that ended");
             let reason = match ended {
@@ -561,6 +572,17 @@ fn epoch(
                 End::Refused { .. } | End::Lost(_) => return close(&mut gangs, ended).map(Some),
                 End::Failed(reason) => reason,
             };
+            // A gang that failed and then does not start mostly cannot for what it failed over:
+            // a host that is gone is named by the incarnation that lost it, and by none after.
+            let earlier = after[number as usize].take().filter(|_| !started);
+            let (reason, carried): (Box<str>, Box<str>) = match earlier {
+                Some(earlier) => (
+                    format!("{reason}; the gang had been started again after: {earlier}").into(),
+                    earlier,
+                ),
+                None => (reason.clone(), reason),
+            };
+            after[number as usize] = Some(carried.clone());
             if number == 0 {
                 // A restart is spent and said once the other gangs are seen gone: a member of
                 // one that is not ends the job, and nothing starts again.
@@ -569,6 +591,7 @@ fn epoch(
                 } else {
                     reason.clone()
                 };
+                *again = Some(carried);
                 return Ok(match close(&mut gangs, End::Failed(over))? {
                     End::Failed(_) => spend(job, trace, restarts, &gang, &reason),
                     lost => Some(lost),
@@ -601,7 +624,8 @@ fn epoch(
             let started = Running::start(job, trace, next(number), hub, program)?;
             gangs[number as usize] = Some(started);
         }
-        if counterparts.is_none() {
+        // A hub that is failing ends its epoch: the gangs that would call it are not started.
+        if counterparts.is_none() && !hub_fails {
             let table = gangs[0].as_ref().and_then(|hub| hub.table.as_ref());
             if let Some(table) = table {
                 let addresses: Box<[Box<str>]> = table.seats().iter().map(counterpart).collect::<io::Result<_>>()?;
@@ -649,15 +673,21 @@ fn spend(job: &Job, trace: &Trace, restarts: &mut u32, gang: &Identity, reason: 
     None
 }
 
-/// End every gang that is still there. The job ends as `ended`, unless a member of one of
-/// those gangs is not seen gone: then it ends as [lost](End::Lost), and the reason says what
-/// it was ending over.
+/// End every gang that is still there. The job ends as `ended`, with two exceptions. A job
+/// that was ending as [failed](End::Failed) ends as [refused](End::Refused) when a member of
+/// one of those gangs had told the launcher that it was: it would be refused in every attempt,
+/// so no restart is spent on it. And when a member of one of those gangs is not seen gone the
+/// job ends as [lost](End::Lost), and the reason says what it was ending over.
 fn close(gangs: &mut [Option<Running>], ended: End) -> io::Result<End> {
     let mut lost = Vec::new();
     let mut failed = None;
+    let mut refused = None;
     for mut running in gangs.iter_mut().filter_map(Option::take) {
         let cleared = running.clear();
         running.trace.say(format_args!("ends with its epoch"));
+        if let Some(slot) = running.refused() {
+            refused = refused.or(Some((running.gang.gang, slot)));
+        }
         match cleared {
             Ok(Some(unseen)) => lost.push(format!("gang {}: {unseen}", running.gang.gang)),
             Ok(None) => {}
@@ -667,6 +697,10 @@ fn close(gangs: &mut [Option<Running>], ended: End) -> io::Result<End> {
     if let Some(error) = failed {
         return Err(error);
     }
+    let ended = match (ended, refused) {
+        (End::Failed(_), Some((gang, slot))) => End::Refused { gang, slot },
+        (ended, _) => ended,
+    };
     if lost.is_empty() {
         return Ok(ended);
     }
@@ -989,7 +1023,6 @@ impl Running {
     fn failed(&mut self) -> io::Result<End> {
         let lost = self.clear()?;
         let watch = self.lifelines.watch();
-        let mut refused = None;
         let mut badly = Vec::new();
         for (slot, known) in (0..).zip(&*watch.members) {
             let Some(known) = known.as_ref().filter(|known| known.left_badly()) else {
@@ -1001,15 +1034,7 @@ impl Running {
                 None => format!("slot {slot} left"),
             };
             match &known.word {
-                Some((turned, why)) => {
-                    if *turned {
-                        // One write: the members share this standard error.
-                        let line = format!("clumsy gang: {} slot {slot} was refused: {why}\n", self.gang);
-                        let _ = io::stderr().write_all(line.as_bytes());
-                        refused = refused.or(Some(slot));
-                    }
-                    badly.push(format!("{left}: {why}"));
-                }
+                Some((_, why)) => badly.push(format!("{left}: {why}")),
                 // No member can have run its part before the word to go.
                 None if !self.started => badly.push(format!("{left} before the gang started")),
                 None if status.is_some_and(|status| !status.success()) => badly.push(left),
@@ -1031,11 +1056,28 @@ impl Running {
         if let Some(lost) = lost {
             return Ok(End::Lost(format!("{lost}; the gang was ending over: {reason}").into()));
         }
-        if let Some(slot) = refused {
+        if let Some(slot) = self.refused() {
             let gang = self.gang.gang;
             return Ok(End::Refused { gang, slot });
         }
         Ok(End::Failed(reason.into()))
+    }
+
+    /// The lowest slot of a member that told the launcher it was [refused](End::Refused),
+    /// which it would be in every attempt. Each such member is one line on standard error.
+    fn refused(&self) -> Option<u32> {
+        let watch = self.lifelines.watch();
+        let mut refused = None;
+        for (slot, known) in (0..).zip(&*watch.members) {
+            let Some((true, why)) = known.as_ref().and_then(|known| known.word.as_ref()) else {
+                continue;
+            };
+            // One write: the members share this standard error.
+            let line = format!("clumsy gang: {} slot {slot} was refused: {why}\n", self.gang);
+            let _ = io::stderr().write_all(line.as_bytes());
+            refused = refused.or(Some(slot));
+        }
+        refused
     }
 
     /// End a gang whose members have all finished: see them and the runs of its program gone,

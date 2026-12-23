@@ -316,7 +316,11 @@ process is a run of the launcher's own, the cause names that status too.
 
 With `--restarts N` a gang that ended with status 1 is started again, up to
 *N* times, and the last attempt gives the status. Each restart is one line on
-standard error that says why the attempt failed. A restarted gang is a new
+standard error that says why the attempt failed. A gang that was started
+again and fails before it has started ends with both causes, its own and,
+after `the gang had been started again after:`, the one of the attempt
+before: a host that is gone is named by the attempt that lost it, and mostly
+is what keeps the next from starting. A restarted gang is a new
 *incarnation*: the program is run again and every member is a new process.
 The launcher has hung up on every member of the old one and seen each of them
 gone first, and a process of the old incarnation that is somehow still there
@@ -326,7 +330,10 @@ member was not seen gone.
 
 A job of several gangs has one count of restarts for all of them. It ends as
 soon as one of its gangs is refused, or fails with no restart left: every
-other gang is ended with it, and the status and the cause are that gang's. A
+other gang is ended with it, and the status and the cause are that gang's,
+unless a member of a gang that is ended so had told the launcher that it was
+refused. Then the job ends with status 78: that member would be refused in
+every attempt. A
 gang other than the hub starts again alone, two seconds after its members are
 gone, and the other gangs go on. It calls the hub that stands. A publisher
 that still gathers seats it with the others, and one that has gathered has
@@ -336,7 +343,10 @@ finished there is no cohort to come back to: a gang that is due to start
 again then is not started and costs no restart, and the job ends with status
 1 and that gang's cause when every other gang has ended. When the hub fails
 every gang of the job ends, and all of them start again under the next
-*epoch* of the job, for one restart. A gang that falls while the hub is
+*epoch* of the job, for one restart, unless a member of one of them had said
+it was refused: the job ends there with status 78 and the restart is kept.
+A member that finds its refusal only after the launcher has hung up on it is
+not heard, and is refused again in the next epoch. A gang that falls while the hub is
 failing, or in the two seconds before the launcher sees the hub fail, goes
 with the hub and costs no restart of its own. No process of an earlier epoch
 can join a gang of the new one or call its hub.
@@ -566,10 +576,24 @@ over, and the launcher listens on the first node's address in it.
   when the node's end closes its connections, `slot 1 left without a word,
   process 131 on node-b`, and with status 75 when the node only falls
   silent. Slurm takes the node for down later, when the cluster's
-  `SlurmdTimeout` has passed. A restart did not help where it was tried: the
-  step of the next incarnation stayed pending in the allocation that was
-  left until the rendezvous deadline, in a job that `--no-kill` kept
-  alive. Submit the job again over its [lineage](#keep-a-lineage) instead.
+  `SlurmdTimeout` has passed. Submit the job again over its
+  [lineage](#keep-a-lineage).
+- **A restart does not run in the allocation that is left.** A node whose
+  end closes its connections looks like a member that left badly, so a
+  launcher with a restart left spends it, in a job that `--no-kill` kept
+  alive. The launcher has ended its run of `srun` by then, and the controller
+  still holds that step on both nodes: `squeue --steps` lists it until the job
+  ends, and the step of the next incarnation is answered `Requested nodes are
+  busy` and waits. A step that is given `--immediate`, as in
+  `srun --immediate=5 --nodes 2 --ntasks 2`, leaves when it has not started
+  after that many seconds, and the job ended 12 seconds after the node was
+  lost. Without it the step waits out the rendezvous deadline: 69 seconds
+  with a deadline of 60. Either way the launcher's last word names the
+  node, since it [says what the gang was started again
+  after](#what-ends-a-gang): `the run of the program left with exit status: 1
+  and no member arrived; the gang had been started again after: … slot 1 left
+  without a word, process 40 on node-b`. A node that only falls silent costs
+  no restart: a member that was not seen gone ends the job.
 - **A stopped member is ended by its step.** The launcher asks its run of
   `srun` to end, and `srun` ends the tasks of its step with it, a stopped
   one included, where a member that a shell started on another host is
