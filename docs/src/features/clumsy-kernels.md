@@ -153,6 +153,11 @@ use all 32 ordinary and transposed forward entries and all 12 input and weight
 adjoints. Each padded input axis (expanded axis before cropping for transpose)
 must fit U32, not just the individual packet fields.
 
+Tensor also uses all 32 [pooling entries](../tensors/pooling.md): 16 plain
+forwards, four with saved winners, ten adjoints and two max tangents. Bind
+the winner slot even for a plain forward. Only the paired max entries write
+it, one byte per output for tracked windows of 2–256 elements.
+
 | Entry | Stored values and constraints |
 | --- | --- |
 | 1D and 2D convolution, transposed convolution, im2col, col2im, average and max pool, nearest resize | U8, U16, U32, I64, F16, BF16, F32, F64. Use OI weights for convolution and IO for transpose. Fold sums overlapping contributions. |

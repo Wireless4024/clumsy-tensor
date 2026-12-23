@@ -61,12 +61,12 @@ Unary and binary dispatch match those 18 and nothing else.
 | Element type | Registered | Store, view, move | Copy | Fill | Compute on CPU | Compute on CUDA and HIP | Compute on WGPU |
 | --- | --- | --- | --- | --- | --- | --- | --- |
 | F32 | Yes | Yes | Yes | Yes | Every operation | The widest set | The widest shader set |
-| F64 | Yes | Yes | Yes | Yes | Every operation | As F32, without `log1p` and `log10` | Unary operations without `log1p` and `log10`, arithmetic, comparisons, `max`, `min`, `where` values, `Fma`, casts, [indexing and cross-entropy](#sorting-indexing-and-loss), [reductions and normalization](#reductions-and-normalization), [convolution](#convolution-family), [random fills and dropout](#random-numbers). An entry that computes in F64 needs a device that grants 64-bit floats |
-| BF16 | Yes | Yes | Yes | Yes | Every operation | 30 unary operations, arithmetic, comparisons, and `Add` with an F32 operand | 30 unary operations, arithmetic, comparisons, `max`, `min`, `Add` with an F32 operand, casts, `where` values, sorting, indexing, `argmin`, `argmax`, matmul, [softmax and normalization](#reductions-and-normalization), [convolution](#convolution-family), [random fills and dropout](#random-numbers), and as a decode target |
-| F16 | Yes | Yes | Yes | Yes | Every operation | 30 unary operations with F32 gradients; forward arithmetic and comparisons | 30 unary operations, arithmetic, comparisons, `max`, `min`, casts, `where` values, sorting, indexing, [convolution](#convolution-family), [dropout](#random-numbers) and [matmul with F32 accumulation](#matmul-routes) |
+| F64 | Yes | Yes | Yes | Yes | Every operation | As F32, without `log1p` and `log10` | Unary operations without `log1p` and `log10`, arithmetic, comparisons, `max`, `min`, `where` values, `Fma`, casts, [indexing and cross-entropy](#sorting-indexing-and-loss), [reductions and normalization](#reductions-and-normalization), [convolution and pooling](#convolution-family), [random fills and dropout](#random-numbers). An entry that computes in F64 needs a device that grants 64-bit floats |
+| BF16 | Yes | Yes | Yes | Yes | Every operation | 30 unary operations, arithmetic, comparisons, and `Add` with an F32 operand | 30 unary operations, arithmetic, comparisons, `max`, `min`, `Add` with an F32 operand, casts, `where` values, sorting, indexing, `argmin`, `argmax`, matmul, [softmax and normalization](#reductions-and-normalization), [convolution and pooling](#convolution-family), [random fills and dropout](#random-numbers), and as a decode target |
+| F16 | Yes | Yes | Yes | Yes | Every operation | 30 unary operations with F32 gradients; forward arithmetic and comparisons | 30 unary operations, arithmetic, comparisons, `max`, `min`, casts, `where` values, sorting, indexing, [convolution and pooling](#convolution-family), [dropout](#random-numbers) and [matmul with F32 accumulation](#matmul-routes) |
 | F8E4M3FN, F8E5M2 | Yes | Yes | Yes | Yes | Every operation | `sqr`, `cube`, `powf`, `powi`, matmul inputs and casts | `sqr`, `cube`, `powf`, `powi`, `Fma`, casts and [dense matmul with F32 accumulation](#matmul-routes) |
 | F8E8M0FNU, F4E2M1FN | Yes | Yes | Yes | Yes | `identity` and the comparisons | Casts only | Casts only |
-| U8, U16, U32, I64 | Yes | Yes | Yes | Yes | Every operation | Comparisons, `max`, `min`, `where`, sort, indexing, the convolution family, a unary subset. U8 also has `BitAnd` and `BitOr`. No `add`, `sub`, `mul` or `div` | Comparisons, `max`, `min`, `where` masks and values, casts, sorting, indexing, [convolution](#convolution-family), class labels and the integer unary subset. U8 also has `BitAnd` and `BitOr` |
+| U8, U16, U32, I64 | Yes | Yes | Yes | Yes | Every operation | Comparisons, `max`, `min`, `where`, sort, indexing, the convolution family, a unary subset. U8 also has `BitAnd` and `BitOr`. No `add`, `sub`, `mul` or `div` | Comparisons, `max`, `min`, `where` masks and values, casts, sorting, indexing, [convolution and pooling](#convolution-family), class labels and the integer unary subset. U8 also has `BitAnd` and `BitOr` |
 | I8, I16, I32, U64 | Yes | Yes | Yes | Yes | Every operation | The integer unary subset and casts | The integer unary subset and casts |
 | DECIMAL128, DECIMAL512 | Yes | Yes | Yes | CPU only | Arithmetic, comparisons, unary including the decimal-only functions, matmul, `sum`, `softmax`, `where`, Newton-CG | No | No |
 | U24 | No | Yes | Yes | By copy | As an index or label type only | As an index or label type only | As an index or label type only |
@@ -181,10 +181,12 @@ matching indexing images on native devices. See [value gradients](../tensors/ind
 
 The table covers CPU, CUDA and HIP. On Vulkan SPIR-V, WGPU runs
 [ordinary and transposed 1D and 2D convolution](../tensors/convolution.md)
-with all eight forward types and the listed first-order input and weight
-gradients. Keep both operands on one owner. F64 needs Float64 arithmetic
-and its float controls. Pooling, resize and columns have no Tensor route
-on WGPU. For the underlying kernels see the
+and [average and max pooling](../tensors/pooling.md) with all eight forward
+types and the listed first-order gradients. Convolution differentiates
+both input and weight; keep them on one owner. Pooling also supports
+F32/F64 JVPs. F64 needs Float64 arithmetic and its float controls.
+Resize and columns have no Tensor route on WGPU.
+For the underlying kernels see the
 generated [convolution entries](https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-kernels/conv/CAPABILITIES.md).
 
 ### Data
@@ -454,7 +456,8 @@ caught by the aliased-mutation guard.
 | Decimals | Yes | No | No |
 | Tracked `matmul` | Yes | Yes | [Dense products with F32 or BF16 gradients](#matmul-routes) |
 | Ordinary and transposed 1D and 2D convolution | R, F16 and BF16 | The same | [First order for the same types](#convolution-family) |
-| Pooling, resize, columns | R, plus F16 and BF16 for max pooling | The same | No |
+| Average and max pooling | R, plus F16 and BF16 for max pooling | The same | [First order for the same types, JVPs for R](../tensors/pooling.md#gradients) |
+| Resize, columns | R | The same | No |
 
 Narrow unary entries write F32 gradients directly on CPU, CUDA, HIP and WGPU.
 BF16 values also support direct BF16 gradients; see

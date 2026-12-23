@@ -123,6 +123,7 @@ The copy and the contiguous operation both need runnable shader records.
 | Tensor extrema | `min` and `max` reduce F32 and F64 values over an axis, to a shape or to a scalar. Backward splits the gradient equally among tied winners. Async `argmin` and `argmax` take F32, F64 or BF16, keep the axis and return untracked U32 logical indices even on strided views. Strict math selects the first NaN or the first tied winner. `max_with_index` uses that strict choice and `gather`, so only the selected element receives the gradient. It refuses an empty axis; ordinary empty extrema give positive infinity for `min`, negative infinity for `max` and zero for indices. Nonempty reductions need SPIR-V, 512 invocations per workgroup, 32-bit axis metadata and fewer than 2^31 elements. The source end offset, output size and metadata size must each be below 2^31 bytes. |
 | Explicit index selection | `operation::reduction::extreme_index_on_owner` accepts the same WGPU inputs as `argmin` and `argmax`. Passing `true` selects strict tie and NaN handling regardless of the build default. It never moves the reduction to the CPU. |
 | Convolution | [Ordinary and transposed 1D and 2D](../tensors/convolution.md) on one owner, including groups and strided views. Vulkan SPIR-V supports [eight forward types and first-order floating input and weight gradients](../features/clumsy-tensor.md#convolution-family). |
+| Pooling | Vulkan SPIR-V runs [average and max pooling](../tensors/pooling.md) on strided NCHW views with the same eight forward types as convolution. Both support F32/F64 gradients and JVPs. Max also supports F16 with F32 gradients and BF16 with F32 or BF16 gradients. |
 | Scan and triangular solve | F32 `cumsum` and untracked F32 `operation::linalg::solve_lower_unit` pack strided inputs on the device. The [row scan](../features/clumsy-kernels.md#reduction-shader-builds) uses 512 invocations per group without a partition pass. Tracked nonempty scans require the reverse entry for first-order gradients. The unit-lower solve uses 256 invocations and 16 KiB of workgroup storage. Each input and output must fit the [buffer limits](#device-limits). |
 | Tensor softmax | `softmax(axis)` accepts F32, F64 or BF16 with fewer than 2^31 values. Use `-1` for the last axis. Tensor moves the selected axis last, packs rows on the device within the copy limits below and restores axis order. F32 and widened BF16 rows through width 2,048 and F64 rows through 1,024 need 128 invocations per workgroup; wider rows need 1,024. Backward uses stored probabilities. For BF16 it rounds products to the seed dtype before summing in F32. Empty outputs need no softmax launch. Decimal softmax is CPU only. |
 | Tensor cross-entropy | [Class-index loss](../training/normalization-and-loss.md#cross-entropy-from-logits) accepts fewer than 2^31 F32 or F64 logits. Tensor packs the class axis last and validates the labels on-device. Nonempty tracked logits require the matching backward entry. Mean uses checked `index_select` to count supervised rows and divides by that count. |
@@ -189,7 +190,7 @@ values, `max_with_index` and mean cross-entropy. The tests `unary::inventory`,
 compare each generated inventory under `target/kernels/spirv` with the receipt,
 embedded SPIR-V archive and typed cases. They need no adapter. Native
 alternatives, blocked signatures, exclusions and unavailable packets are reported separately.
-The `conv` inventory lists pooling, resize and column entries separately as pending.
+The `conv` inventory covers convolution and pooling. Resize and column entries remain pending.
 Compare public operations and first-order gradients with the CPU on Vulkan:
 
 ```sh
@@ -255,6 +256,16 @@ must fail at the tracked forward, even if its result would be empty.
 ```text
 clumsy_conv1d_f32            clumsy_conv_input_backward_f32
 clumsy_conv_transpose2d_bf16 clumsy_conv_weight_backward_bf16_f32
+```
+
+For `conv::filtered_pooling`, keep `data` and `binary` and use only these five
+`conv` entries. The saved F32 adjoint also works with BF16 values. Tracked
+averages, replayed maxima and BF16 gradient destinations must be refused.
+
+```text
+clumsy_avg_pool2d_f32              clumsy_max_pool2d_f32
+clumsy_max_pool2d_with_winners_f32 clumsy_max_pool2d_with_winners_bf16
+clumsy_max_pool2d_saved_backward_f32
 ```
 
 ## First-order training

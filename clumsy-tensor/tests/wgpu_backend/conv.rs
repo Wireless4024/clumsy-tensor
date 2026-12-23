@@ -24,11 +24,18 @@ use clumsy_tensor::{
     ConvTranspose1dConfig,
     ConvTranspose2dConfig,
     GradStore,
+    Pool2dConfig,
+    autograd::{
+        ConstantOutputs,
+        jvp,
+    },
     operation::spatial::{
+        avg_pool2d,
         conv_transpose1d,
         conv_transpose2d,
         conv1d,
         conv2d,
+        max_pool2d,
     },
 };
 use coverage::{
@@ -76,8 +83,8 @@ fn cases() -> Cases {
             routes.insert(<Conv2dArgs<$T> as Entry>::KERNEL.name(), "conv2d");
             routes.insert(<ConvTranspose1dArgs<$T> as Entry>::KERNEL.name(), "conv_transpose1d");
             routes.insert(<ConvTranspose2dArgs<$T> as Entry>::KERNEL.name(), "conv_transpose2d");
-            routes.insert(<Pool2dArgs<$T> as Entry<Average>>::KERNEL.name(), POOL);
-            routes.insert(<Pool2dArgs<$T> as Entry<Maximum>>::KERNEL.name(), POOL);
+            routes.insert(<Pool2dArgs<$T> as Entry<Average>>::KERNEL.name(), "avg_pool2d");
+            routes.insert(<Pool2dArgs<$T> as Entry<Maximum>>::KERNEL.name(), "max_pool2d");
             routes.insert(<ColumnsArgs<$T> as Entry<Unfold>>::KERNEL.name(), COLUMNS);
             routes.insert(<ColumnsArgs<$T> as Entry<Fold>>::KERNEL.name(), COLUMNS);
             routes.insert(<Resize2dArgs<$T> as Entry<Nearest>>::KERNEL.name(), RESIZE);
@@ -89,7 +96,6 @@ fn cases() -> Cases {
             routes.insert(<$A as Entry<Weight>>::KERNEL.name(), "convolution weight VJP");
         )+};
     }
-    const POOL: &str = "pending: pooling";
     const COLUMNS: &str = "pending: column transforms";
     const RESIZE: &str = "pending: resize";
     forward!(f32, f64, F16, BF16, u8, u16, u32, i64);
@@ -97,19 +103,19 @@ fn cases() -> Cases {
         ConvBackwardArgs<f32>, ConvBackwardArgs<f64>, ConvBackwardArgs<F16, f32, f32>,
         ConvBackwardArgs<BF16>, ConvBackwardArgs<BF16, f32, f32>, ConvBackwardArgs<BF16, f32, BF16>
     );
-    macro_rules! pending {
+    macro_rules! entries {
         ($route:expr, $role:ty; $($A:ty),+) => {$(routes.insert(<$A as Entry<$role>>::KERNEL.name(), $route);)+};
     }
-    pending!(POOL, WithWinners; Pool2dArgs<f32>, Pool2dArgs<f64>, Pool2dArgs<F16>, Pool2dArgs<BF16>);
-    pending!(POOL, Average; PoolBackwardArgs<f32>, PoolBackwardArgs<f64>);
-    pending!(POOL, Tangent; PoolBackwardArgs<f32>, PoolBackwardArgs<f64>);
-    pending!(POOL, Maximum; PoolBackwardArgs<f32>, PoolBackwardArgs<f64>, PoolBackwardArgs<BF16>,
-        PoolBackwardArgs<f32, F16>, PoolBackwardArgs<f32, BF16>, PoolBackwardArgs<f32, u8>,
-        PoolBackwardArgs<f64, u8>, PoolBackwardArgs<BF16, u8>);
-    pending!(RESIZE, Bilinear; Resize2dArgs<f32>, Resize2dArgs<f64>, Resize2dArgs<F16>, Resize2dArgs<BF16>,
+    entries!("max_pool2d with saved winners", WithWinners; Pool2dArgs<f32>, Pool2dArgs<f64>, Pool2dArgs<F16>, Pool2dArgs<BF16>);
+    entries!("avg_pool2d VJP", Average; PoolBackwardArgs<f32>, PoolBackwardArgs<f64>);
+    entries!("max_pool2d JVP", Tangent; PoolBackwardArgs<f32>, PoolBackwardArgs<f64>);
+    entries!("max_pool2d replay VJP", Maximum; PoolBackwardArgs<f32>, PoolBackwardArgs<f64>, PoolBackwardArgs<BF16>,
+        PoolBackwardArgs<f32, F16>, PoolBackwardArgs<f32, BF16>);
+    entries!("max_pool2d saved VJP", Maximum; PoolBackwardArgs<f32, u8>, PoolBackwardArgs<f64, u8>, PoolBackwardArgs<BF16, u8>);
+    entries!(RESIZE, Bilinear; Resize2dArgs<f32>, Resize2dArgs<f64>, Resize2dArgs<F16>, Resize2dArgs<BF16>,
         Resize2dArgs<u8>, Resize2dArgs<u32>, ResizeBackwardArgs<f32>, ResizeBackwardArgs<f64>);
-    pending!(RESIZE, Nearest; ResizeBackwardArgs<f32>, ResizeBackwardArgs<f64>);
-    pending!(RESIZE, (); BicubicArgs<f32, f32>, BicubicArgs<f64, f64>, BicubicArgs<u8, i16>);
+    entries!(RESIZE, Nearest; ResizeBackwardArgs<f32>, ResizeBackwardArgs<f64>);
+    entries!(RESIZE, (); BicubicArgs<f32, f32>, BicubicArgs<f64, f64>, BicubicArgs<u8, i16>);
     cases
 }
 
@@ -275,6 +281,12 @@ async fn no_float64() -> Result<()> {
     for source in [x.clone(), x.with_grad()?] {
         let err = conv1d(&source, &x, Default::default()).await.unwrap_err();
         assert!(err.is::<UnsupportedOperation>(), "{err:#}");
+        let input = source.reshape(&[1, 1, 1, 2])?;
+        let config = Pool2dConfig::new([1, 2]);
+        for result in [avg_pool2d(&input, config).await, max_pool2d(&input, config).await] {
+            let err = result.unwrap_err();
+            assert!(err.is::<UnsupportedOperation>(), "{err:#}");
+        }
     }
     Ok(())
 }
@@ -316,6 +328,168 @@ async fn filtered_backward() -> Result<()> {
         (
             conv_transpose2d(&b, &narrow, t).await,
             "clumsy_conv_weight_backward_bf16",
+        ),
+    ] {
+        let err = result.unwrap_err();
+        assert_eq!(
+            err.downcast_ref::<UnsupportedOperation>().map(|e| e.operation),
+            Some(name),
+            "{err:#}"
+        );
+    }
+    Ok(())
+}
+
+async fn check_pool(
+    owner: &Device,
+    [cpu, gpu]: &[Tensor; 2],
+    config: Pool2dConfig,
+    maximum: bool,
+    gradient: Option<DType>,
+) -> Result<()> {
+    let apply = async |x: &Tensor| {
+        if maximum {
+            max_pool2d(x, config).await
+        } else {
+            avg_pool2d(x, config).await
+        }
+    };
+    let Some(dtype) = gradient else {
+        return exact(&apply(cpu).await?, &apply(gpu).await?, owner).await;
+    };
+    let check = async |expected: &Tensor, actual: &Tensor, adjoint: bool| -> Result<()> {
+        if maximum {
+            return exact(expected, actual, owner).await;
+        }
+        // Division need not round identically on Vulkan. Use the spatial
+        // JVP bound for F64 and the WGPU gradient bound for F32 overlaps.
+        if dtype == DType::F64 {
+            assert!(actual.device().same_device(&owner.as_ref()));
+            assert_eq!(actual.shape(), expected.shape());
+            let actual = actual.detach().to_device(&Device::Cpu).await?;
+            for (&a, &b) in actual.as_slice::<f64>()?.iter().zip(expected.as_slice::<f64>()?.iter()) {
+                assert!((a - b).abs() <= 3e-11 * b.abs().max(1.), "{a} vs CPU {b}");
+            }
+            Ok(())
+        } else if adjoint {
+            coverage::compare(actual, expected, owner, true).await
+        } else {
+            exact(expected, actual, owner).await
+        }
+    };
+    let (x, gpu_x) = (cpu.with_grad_dtype(dtype)?, gpu.with_grad_dtype(dtype)?);
+    let (y, gpu_y) = (apply(&x).await?, apply(&gpu_x).await?);
+    check(&y, &gpu_y, false).await?;
+    let (mut reference, mut store) = (GradStore::new(), GradStore::new());
+    for (seed, moved) in coverage::stepped_seeds(&y, owner).await? {
+        reference.accumulate(&y, Some(&seed)).await?;
+        store.accumulate(&gpu_y, Some(&moved)).await?;
+        check(reference.get(&x)?.unwrap(), store.get(&gpu_x)?.unwrap(), true).await?;
+    }
+    if matches!(x.dtype(), DType::F32 | DType::F64) {
+        let [v, gpu_v] = operand(owner, dtype, &x.shape(), 3).await?;
+        let expected = jvp(&[&y], &[&x], &[&v], ConstantOutputs::Reject).await?;
+        let actual = jvp(&[&gpu_y], &[&gpu_x], &[&gpu_v], ConstantOutputs::Reject).await?;
+        check(&expected[0], &actual[0], false).await?;
+    }
+    Ok(())
+}
+
+#[clumsy_compute_macros::test]
+#[ignore = "requires Vulkan SPIR-V and Float64"]
+async fn pooling() -> Result<()> {
+    let owner = vulkan(&["conv", "data", "binary"])?;
+    let overlap = Pool2dConfig {
+        kernel: [3, 3],
+        stride: [1, 2],
+    };
+    for dtype in cases().values {
+        let x = operand(&owner, dtype, &[1, 3, 7, 11], 2).await?;
+        let real = matches!(dtype, DType::F32 | DType::F64);
+        check_pool(&owner, &x, overlap, false, real.then_some(dtype)).await?;
+        check_pool(&owner, &x, overlap, true, None).await?;
+        let gradients: &[_] = match dtype {
+            DType::F32 | DType::F16 => &[DType::F32],
+            DType::F64 => &[DType::F64],
+            DType::BF16 => &[DType::F32, DType::BF16],
+            _ => continue,
+        };
+        let wide = operand(&owner, dtype, &[1, 1, 2, 265], 2).await?;
+        let replay = Pool2dConfig {
+            kernel: [1, 257],
+            stride: [1, 3],
+        };
+        for &grad in gradients {
+            check_pool(&owner, &x, overlap, true, Some(grad)).await?;
+            check_pool(&owner, &wide, replay, true, Some(grad)).await?;
+        }
+    }
+    Ok(())
+}
+
+#[clumsy_compute_macros::test]
+#[ignore = "requires Vulkan SPIR-V"]
+async fn pool_boundaries() -> Result<()> {
+    let owner = vulkan(&["conv", "data", "binary"])?;
+    // First equal (including -0), last NaN. Byte offset 255 is a winner, not a sentinel.
+    let mut data = [0f32; 512];
+    data[0] = -0.;
+    data[510] = f32::from_bits(0x7fc0_0001);
+    data[511] = f32::from_bits(0x7fc0_0002);
+    let x = Tensor::from_slice(&data, &[1, 2, 1, 256])?;
+    let pair = [x.clone(), x.to_device(&owner).await?];
+    for width in [1, 256, 257] {
+        check_pool(&owner, &pair, Pool2dConfig::new([1, width]), true, Some(DType::F32)).await?;
+    }
+    check_pool(&owner, &pair, Pool2dConfig::new([2, 1]), false, Some(DType::F32)).await?;
+    let max = u32::MAX as usize;
+    let x = pair[1]
+        .narrow(1, 0, 1)?
+        .narrow(3, 0, 1)?
+        .broadcast_as(&[1, 1, 1, max + 2])?;
+    let config = Pool2dConfig {
+        kernel: [1, 2],
+        stride: [1, max],
+    };
+    let err = max_pool2d(&x, config).await.unwrap_err();
+    assert!(err.is::<UnsupportedOperation>(), "{err:#}");
+    Ok(())
+}
+
+#[clumsy_compute_macros::test]
+#[ignore = "requires the filtered pooling bundle documented in backends/wgpu"]
+async fn filtered_pooling() -> Result<()> {
+    let owner = vulkan(&["conv"])?;
+    let x = Tensor::from_slice_on(&[1f32, 2.], &[1, 1, 1, 2], &owner)
+        .await?
+        .with_grad()?;
+    let c = Pool2dConfig::new([1, 2]);
+    assert!(!clumsy_tensor::no_grad(avg_pool2d(&x, c)).await?.requires_grad());
+    assert!(!clumsy_tensor::no_grad(max_pool2d(&x, c)).await?.requires_grad());
+    let b = Tensor::from_slice_on(&[BF16::ONE; 2], &[1, 1, 1, 2], &owner).await?;
+    let wide = b.with_grad()?;
+    let y = max_pool2d(&wide, c).await?;
+    let seed = x.detach().narrow(3, 1, 1)?;
+    let store = backward(&y, Some(&seed), BackwardMode::Detached).await?;
+    exact(
+        &Tensor::from_slice(&[2f32, 0.], &[1, 1, 1, 2])?,
+        store.get(&wide)?.unwrap(),
+        &owner,
+    )
+    .await?;
+    for (result, name) in [
+        (avg_pool2d(&x, c).await, "clumsy_avg_pool2d_backward_f32"),
+        (
+            max_pool2d(&x, Pool2dConfig::new([1, 1])).await,
+            "clumsy_max_pool2d_backward_f32",
+        ),
+        (
+            max_pool2d(&x.narrow(3, 0, 1)?, c).await,
+            "clumsy_max_pool2d_backward_f32",
+        ),
+        (
+            max_pool2d(&b.with_grad_dtype(DType::BF16)?, c).await,
+            "clumsy_max_pool2d_saved_backward_bf16",
         ),
     ] {
         let err = result.unwrap_err();
