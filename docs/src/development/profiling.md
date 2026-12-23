@@ -591,8 +591,9 @@ installed only during each poll. After runtime task cancellation and owned-I/O
 teardown, it reaps **ready** GPU intervals and attempts a collector flush. This
 cleanup also runs during panic unwinding without replacing the original panic.
 A returned Tensor or device owner remains alive during that final probe.
-Normal cleanup keeps `fastrace::flush`'s panic behavior; the unwind path protects
-an already-propagating panic.
+The flush runs on a thread of its own and is waited for a second at most, so a
+reporter that does not answer, or a flush that panics, does not keep the
+program from leaving; the unwind path protects an already-propagating panic.
 
 The application must still install its reporter once and enable the fastrace
 collector. The wrapper does not replace an existing reporter or read

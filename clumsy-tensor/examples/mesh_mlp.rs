@@ -100,7 +100,8 @@ fn main() -> ExitCode {
         eprintln!("its spans are not written: {error}");
     }
     // A refusal leaves with a status of its own, so a launcher does not start the gang again.
-    let left = leave(clumsy_tensor::block_on(program()));
+    // The launcher is told why inside the program, before anything waits for spans.
+    let left = clumsy_tensor::block_on(async { leave(program().await) });
     #[cfg(feature = "fastrace")]
     clumsy_runtime::gang::flush_spans();
     left

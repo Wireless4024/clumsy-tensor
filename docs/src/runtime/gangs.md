@@ -732,7 +732,8 @@ $ CLUMSY_DEVICE=cpu CLUMSY_GANG_SPANS=$PWD/spans target/debug/clumsy-gang --slot
 Each member's file then holds the two agreements on its rows, and for the
 pass a `mesh.forward` with one `mesh.transition` under it and a
 `gang.send` and a `gang.receive` under that, and the same under
-`mesh.backward`. The spans of the tensor operations of the process are in the
+`mesh.backward`. One more `mesh.forward` has nothing under it: the region the
+example runs to show a refusal. The spans of the tensor operations of the process are in the
 file as well.
 
 ### Where a span goes
@@ -750,8 +751,9 @@ and by their transfers, and neither is under the other.
 Each of these spans is collected by itself and written when it ends, whether
 or not the span above it has ended.
 
-A launcher built without `fastrace-enable` answers with no context, and its
-members then collect no span of a gang. One built with it answers whether or
+A launcher built without `fastrace-enable` answers with no context. The spans
+of its members are then in no one trace: each goes under the span its program
+runs in, and there is none where there is no such span. One built with it answers whether or
 not it was asked to write its own spans: members that write theirs are then
 in one trace, under an incarnation that no file holds. A member built without
 the feature takes no notice of what it is answered, so the launcher and the
@@ -768,9 +770,11 @@ A program writes its spans when it asks to: `gang_paces` and `mesh_mlp` call
 writes nothing by itself, and a process has one reporter: a program that
 chooses another after the call has its spans go there. A span of a program's
 own that is to go where these do is made with `clumsy_runtime::gang::span`.
-Built with `fastrace` and without `fastrace-enable`, the spans of
-`clumsy-runtime` are compiled in and nothing collects them; built with
-neither, there are none, and the crate does not depend on fastrace.
+A program of `clumsy-runtime` built with `fastrace` and without
+`fastrace-enable` has the spans compiled in and nothing collects them; built
+with neither, there are none, and the crate does not depend on fastrace. An
+example of `clumsy-tensor` built with `fastrace` collects: that package
+builds its examples and tests with the collector on.
 
 ### What a set of files does not tell
 
@@ -788,8 +792,9 @@ neither, there are none, and the crate does not depend on fastrace.
   answer has not taken by then is lost, and a line that could not be written
   ends the file: one line on standard error says so.
 - A member tells its launcher why it leaves before it waits for its spans.
-  A program that runs under `clumsy_tensor::block_on` has its spans flushed
-  as that returns, for as long as it takes, and tells its launcher after.
+  `clumsy_tensor::block_on` flushes as it returns, for a second at most, so a
+  program that leaves over an error tells its launcher inside what it hands
+  to `block_on`, as `mesh_mlp` does.
 - The times are those of each host's clock. Nothing here orders what
   happened on one host against what happened on another.
 - A pass is not under the span of the member that announced it, and a window

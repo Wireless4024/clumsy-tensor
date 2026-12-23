@@ -164,12 +164,13 @@ pub(super) fn joining(name: &'static str, bootstrap: &Bootstrap) -> Span {
 
 /// A span `name` of what this process does now.
 ///
-/// In a process that was seated as a member, the span is in the trace of its job: under the
-/// span its caller runs in, when the caller has made a span of that trace the local parent of
-/// its thread, and else under the incarnation the member was seated in, where it says which
-/// member that is. A local parent of another trace, as a program's own root is, is kept as a
-/// link of the span. In any other process the span goes under the local parent of its
-/// thread, and collects nothing when there is none.
+/// In a process that was seated as a member and answered a context by its launcher, the
+/// span is in the trace of its job: under the span its caller runs in, when the caller has
+/// made a span of that trace the local parent of its thread, and else under the incarnation
+/// the member was seated in, where it says which member that is. A local parent of another
+/// trace, as a program's own root is, is kept as a link of the span. In any other process,
+/// a member whose launcher answered no context among them, the span goes under the local
+/// parent of its thread, and collects nothing when there is none.
 ///
 /// The span is the root of a collection of its own, so it is written when it ends and not
 /// when the span above it does: a process that is killed has written what had ended.
@@ -194,7 +195,8 @@ pub fn span(name: &'static str) -> Span {
 pub(super) struct Exchange {
     span: Span,
     began: Instant,
-    turn: Cell<Duration>,
+    /// How long the exchange waited for its turn, once it has it.
+    turn: Cell<Option<Duration>>,
     waited: Cell<Duration>,
     moved: Cell<usize>,
     /// How the exchange ended, once it has: the error, for one that failed.
@@ -233,15 +235,20 @@ impl Exchange {
 
     /// The exchange has its turn on the route from here on.
     pub fn turned(&self) {
-        self.turn.set(self.began.elapsed());
+        self.turn.set(Some(self.began.elapsed()));
     }
 
     /// Count how long `wait` takes as a wait of the exchange on its peer.
     pub async fn waiting<T>(&self, wait: impl Future<Output = T>) -> T {
-        let began = Instant::now();
-        let waited = wait.await;
-        self.waited.set(self.waited.get() + began.elapsed());
-        waited
+        /// A wait that counts when it ends, also when it is dropped part-way.
+        struct Wait<'a>(&'a Cell<Duration>, Instant);
+        impl Drop for Wait<'_> {
+            fn drop(&mut self) {
+                self.0.set(self.0.get() + self.1.elapsed());
+            }
+        }
+        let _wait = Wait(&self.waited, Instant::now());
+        wait.await
     }
 
     /// `bytes` more bytes have moved.
@@ -263,10 +270,12 @@ impl Drop for Exchange {
             Some(Some(error)) => format!("failed: {error}"),
             None => "dropped".to_owned(),
         };
+        // An exchange that is dropped before its turn waited for it until now.
+        let turn = self.turn.get().unwrap_or_else(|| self.began.elapsed());
         self.span.add_properties(|| {
             [
                 ("moved", self.moved.get().to_string()),
-                ("turn_ns", self.turn.get().as_nanos().to_string()),
+                ("turn_ns", turn.as_nanos().to_string()),
                 ("wait_ns", self.waited.get().as_nanos().to_string()),
                 ("ended", ended),
             ]

@@ -610,8 +610,11 @@ fn a_pass_of_a_gang_of_processes_is_one_trace() {
         (*path == *launcher, std::fs::read_to_string(path).unwrap())
     };
     let files: Vec<(bool, String)> = std::fs::read_dir(&spans).unwrap().map(read).collect();
+    // Other tests of this binary write to the launcher's file while it is read: a last line
+    // that is not whole yet is none of this job's.
     let named = |file: &str, name: &str| -> Vec<String> {
-        let spans = file.lines().filter(|span| field(span, "name") == name);
+        let whole = file.lines().filter(|span| span.ends_with('}'));
+        let spans = whole.filter(|span| field(span, "name") == name);
         spans.map(str::to_owned).collect()
     };
     let own = &files
