@@ -1294,6 +1294,14 @@ impl Publisher {
     /// The member is the one in slot 0 of the hub, gang 0 of a job of several, and gathers
     /// once: any other is [refused](super::Refusal).
     pub async fn gather(attempt: &Attempt) -> io::Result<Self> {
+        let gathering = Self::gathering(attempt);
+        #[cfg(feature = "fastrace")]
+        let gathering = super::tracing::Step::joining("gang.gather").over(gathering);
+        gathering.await
+    }
+
+    /// [`gather`](Self::gather), which the span of the step is around.
+    async fn gathering(attempt: &Attempt) -> io::Result<Self> {
         let own = attempt.shared().clone();
         own.check()?;
         if own.slot != 0 {
@@ -1407,12 +1415,9 @@ impl Publisher {
         own.check()?;
         // The gangs that are taken back join under a generation of their own.
         let seats = &self.column.seats;
-        let joined = self
-            .admitted
-            .take()
-            .into_iter()
-            .filter(|member| seats.take_back(*member));
-        if joined.count() > 0 {
+        let back = self.admitted.take().into_iter();
+        let back: Box<[Member]> = back.filter(|member| seats.take_back(*member)).collect();
+        if !back.is_empty() {
             self.generation.set(self.generation.get() + 1);
         }
         let window = Window {
@@ -1429,13 +1434,16 @@ impl Publisher {
         // The window is opened in a span that ends here, and every member of every gang it is
         // sealed with is handed that span with the window.
         #[cfg(feature = "fastrace")]
-        let opening = super::tracing::Opening::begin(&window);
+        let opening = super::tracing::Opening::begin(&window, &back);
         #[cfg(feature = "fastrace")]
         let above = opening.above();
         #[cfg(not(feature = "fastrace"))]
         let above = Above::NONE;
         both(self.column.tell(&window, &said, &above), self.relay(&said, &above)).await;
-        own.check()?;
+        let told = own.check();
+        #[cfg(feature = "fastrace")]
+        opening.ended(&told);
+        told?;
         Ok(window)
     }
 
@@ -1490,6 +1498,22 @@ impl Publisher {
     /// in one word, its note included, so the note is no longer than [`OUTCOME_NOTE_MAX`]. A
     /// longer one ends this member's attempt after its record was made.
     pub async fn decide(
+        &self,
+        window: &Window,
+        own: Finding,
+        note: &[u8],
+        record: impl AsyncFnOnce(&Reports<'_>) -> io::Result<Vec<u8>>,
+    ) -> io::Result<Outcome> {
+        let deciding = self.deciding(window, own, note, record);
+        #[cfg(feature = "fastrace")]
+        let deciding = super::tracing::Step::closing("gang.decide", window)
+            .found(own)
+            .decided(deciding);
+        deciding.await
+    }
+
+    /// [`decide`](Self::decide), which the span of the step is around.
+    async fn deciding(
         &self,
         window: &Window,
         own: Finding,
@@ -1634,6 +1658,14 @@ impl Relay {
     /// The member is one of the hub, gang 0 of a job of several, in another slot than 0, and
     /// gathers once: any other is [refused](super::Refusal).
     pub async fn gather(attempt: &Attempt) -> io::Result<Self> {
+        let gathering = Self::gathering(attempt);
+        #[cfg(feature = "fastrace")]
+        let gathering = super::tracing::Step::joining("gang.gather").over(gathering);
+        gathering.await
+    }
+
+    /// [`gather`](Self::gather), which the span of the step is around.
+    async fn gathering(attempt: &Attempt) -> io::Result<Self> {
         let own = attempt.shared().clone();
         own.check()?;
         if own.slot == 0 {
@@ -1725,6 +1757,17 @@ impl Relay {
     /// this one with `note`. Each sealed gang's report is awaited for the deadline of a pass.
     /// A note longer than [a report carries](report_note_max) ends this member's attempt.
     pub async fn report(&self, window: &Window, state: u64, finding: Finding, note: &[u8]) -> io::Result<()> {
+        let reporting = self.reporting(window, state, finding, note);
+        #[cfg(feature = "fastrace")]
+        let reporting = super::tracing::Step::closing("gang.report", window)
+            .found(finding)
+            .noted(note.len())
+            .over(reporting);
+        reporting.await
+    }
+
+    /// [`report`](Self::report), which the span of the step is around.
+    async fn reporting(&self, window: &Window, state: u64, finding: Finding, note: &[u8]) -> io::Result<()> {
         let own = &self.column.own;
         own.check()?;
         let gangs = self.column.gangs;
@@ -1745,6 +1788,14 @@ impl Relay {
     /// Wait for the publisher's decision on `window`, as long as that takes, and pass it on
     /// to the gangs the window is sealed with. Any other word ends this member's attempt.
     pub async fn outcome(&self, window: &Window) -> io::Result<Outcome> {
+        let hearing = self.hearing(window);
+        #[cfg(feature = "fastrace")]
+        let hearing = super::tracing::Step::closing("gang.outcome", window).decided(hearing);
+        hearing.await
+    }
+
+    /// [`outcome`](Self::outcome), which the span of the step is around.
+    async fn hearing(&self, window: &Window) -> io::Result<Outcome> {
         let number = window.number;
         let Some(word) = self.publisher.next().await? else {
             return Err(self
@@ -1799,6 +1850,14 @@ impl Spoke {
     ///
     /// The member passes the [point](Attempt::point) `cohort.call.before` before it calls.
     pub async fn call(attempt: &Attempt) -> io::Result<Self> {
+        let calling = Self::calling(attempt);
+        #[cfg(feature = "fastrace")]
+        let calling = super::tracing::Step::joining("gang.call").over(calling);
+        calling.await
+    }
+
+    /// [`call`](Self::call), which the span of the step is around.
+    async fn calling(attempt: &Attempt) -> io::Result<Self> {
         let own = attempt.shared().clone();
         own.check()?;
         let among = attempt.among();
@@ -1901,6 +1960,17 @@ impl Spoke {
     /// program is handed every note when the window is decided. A note longer than
     /// [a report carries](report_note_max) ends this member's attempt.
     pub async fn report(&self, window: &Window, state: u64, finding: Finding, note: &[u8]) -> io::Result<()> {
+        let reporting = self.reporting(window, state, finding, note);
+        #[cfg(feature = "fastrace")]
+        let reporting = super::tracing::Step::closing("gang.report", window)
+            .found(finding)
+            .noted(note.len())
+            .over(reporting);
+        reporting.await
+    }
+
+    /// [`report`](Self::report), which the span of the step is around.
+    async fn reporting(&self, window: &Window, state: u64, finding: Finding, note: &[u8]) -> io::Result<()> {
         short(&self.hub.own, "a report", self.gangs, report_note_max(self.gangs), note)?;
         self.hub.link.say(report(window.number, state, finding, note)).await
     }
@@ -1911,6 +1981,14 @@ impl Spoke {
     /// The member passes the [point](Attempt::point) `window.outcome.after` once it has the
     /// decision.
     pub async fn outcome(&self, window: &Window) -> io::Result<Outcome> {
+        let hearing = self.hearing(window);
+        #[cfg(feature = "fastrace")]
+        let hearing = super::tracing::Step::closing("gang.outcome", window).decided(hearing);
+        hearing.await
+    }
+
+    /// [`outcome`](Self::outcome), which the span of the step is around.
+    async fn hearing(&self, window: &Window) -> io::Result<Outcome> {
         let number = window.number;
         let decided = match self.next().await? {
             Some(Word::Outcome(decided)) if decided.window == number => decided,

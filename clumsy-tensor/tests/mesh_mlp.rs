@@ -486,6 +486,28 @@ fn a_member_of_a_gang_of_processes() {
     };
     #[cfg(feature = "fastrace")]
     clumsy_runtime::gang::report_spans_from_env().unwrap();
+    // A member whose spans go to a reporter that takes the first of them and never answers,
+    // as a file system that has stopped answering does. It joins its gang and parts from it
+    // in the runtime a Tensor program runs in, which waits for the spans as it returns.
+    #[cfg(feature = "fastrace")]
+    if bootstrap.job.get("stalls").is_some() {
+        struct Stalled;
+        impl fastrace::collector::Reporter for Stalled {
+            fn report(&mut self, _: Vec<fastrace::collector::SpanRecord>) {
+                loop {
+                    std::thread::park();
+                }
+            }
+        }
+        fastrace::set_reporter(Stalled, fastrace::collector::Config::default());
+        let ((mesh, _), _) = gang_case(bootstrap.gang.slots);
+        let parted = clumsy_tensor::block_on(async {
+            let world = World::enter(mesh).await?;
+            world.start().await?;
+            world.finish().await
+        });
+        return parted.unwrap();
+    }
     // The mesh the member seats, which is the gang's size unless the launcher says otherwise.
     let seats = bootstrap.job.get("seats").map(|seats| seats.parse().unwrap());
     let ((mesh, pieces), dtype) = gang_case(seats.unwrap_or(bootstrap.gang.slots));
@@ -578,6 +600,43 @@ fn property<'a>(span: &'a str, key: &str) -> &'a str {
     let opens = format!("[\"{key}\",\"");
     let from = span.find(&opens).unwrap_or_else(|| panic!("no {key} in {span}")) + opens.len();
     &span[from..from + span[from..].find('"').unwrap()]
+}
+
+/// A member whose spans are never taken does not hold its job once it has finished: the
+/// runtime a Tensor program runs in waits thirty seconds for them and returns. A launcher
+/// leaves a member that has finished and still shows signs of life alone, so a wait without
+/// end there would be a job without end.
+#[cfg(feature = "fastrace")]
+#[test]
+#[ignore = "waits the thirty seconds a member gives its spans"]
+fn a_member_that_has_finished_does_not_wait_for_its_spans_without_end() {
+    let job = Job {
+        name: "mesh stalled".into(),
+        rendezvous_deadline: Duration::from_secs(60),
+        pass_deadline: Duration::from_secs(60),
+        settings: Entries::new([("stalls", "1")]).unwrap(),
+        members: vec![Entries::default(); 2].into(),
+        gangs: 1,
+        starts: None,
+        fabric: Fabric::LOOPBACK,
+        record: false,
+        restarts: 0,
+        lineage: None,
+        base: None,
+        holds: Box::default(),
+        trace: None,
+    };
+    let mut program = Command::new(std::env::current_exe().unwrap());
+    program.args(["--exact", MEMBER, "--nocapture"]).stdout(Stdio::null());
+    let began = Instant::now();
+    let (ended, waited) = std::sync::mpsc::channel();
+    std::thread::spawn(move || ended.send(launch(&job, &mut program).unwrap()));
+    let ended = waited.recv_timeout(Duration::from_secs(75));
+    let ended = ended.expect("the job is held by members that wait for their spans");
+    assert_eq!(ended, End::Finished);
+    // The members did wait: their reporter had not answered.
+    let took = began.elapsed();
+    assert!(took >= Duration::from_secs(30), "{took:?}");
 }
 
 /// A pass of a gang of two processes is one trace. One member announces the pass in a span

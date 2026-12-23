@@ -12,9 +12,9 @@ use std::future::Future;
 /// parent exists. The parent is installed only during each future poll. After
 /// runtime teardown it collects ready GPU intervals and flushes fastrace with
 /// `clumsy_runtime::gang::flush_spans_when_done`, which waits until the trace
-/// is written except in a member of a gang. A workload panic still propagates;
-/// tracing cleanup during unwinding is best effort and does not replace that
-/// panic.
+/// is written except in a process that a launcher seated as a member of a
+/// gang. A workload panic still propagates; tracing cleanup during unwinding
+/// is best effort and does not replace that panic.
 ///
 /// Applications enable `fastrace/enable` and install their reporter explicitly,
 /// for example a `profiling::TraceProbe::from_env` clone. This function neither

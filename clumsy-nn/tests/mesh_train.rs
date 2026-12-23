@@ -719,6 +719,11 @@ fn a_member_of_a_job_that_trains() {
     let Some(bootstrap) = arrive().unwrap() else {
         return;
     };
+    // A job that asks for it has each member write its spans where the job says.
+    #[cfg(feature = "fastrace")]
+    if let Some(spans) = bootstrap.job.get("spans") {
+        clumsy_runtime::gang::report_spans_into(std::path::Path::new(spans)).unwrap();
+    }
     // A member says what it is left with, or why it left, where its launcher looks.
     let say = |said: String| {
         let (seen, gang, slot) = (bootstrap.job.get("seen").unwrap(), bootstrap.gang.gang, bootstrap.slot);
@@ -791,9 +796,15 @@ fn a_member_of_a_job_that_trains() {
         Ok(left) => say(serde_json::to_string(&left).unwrap()),
         Err(error) => {
             say(format!("{error:#}"));
-            std::process::exit(leaving(&error).into());
+            // The launcher hears why before the member waits for its spans.
+            let status = leaving(&error);
+            #[cfg(feature = "fastrace")]
+            clumsy_runtime::gang::flush_spans();
+            std::process::exit(status.into());
         }
     }
+    #[cfg(feature = "fastrace")]
+    clumsy_runtime::gang::flush_spans();
 }
 
 /// Launch a job of three gangs of two members, each of which is this binary again, and say how
@@ -1113,6 +1124,108 @@ fn a_gang_that_is_lost_is_taken_back_on_a_checkpoint_and_trains_on() {
     let refused = alone(asked, UNTIL, Vec::new()).unwrap_err();
     assert_eq!(exit_status(&refused), 78, "{refused:#}");
     assert!(format!("{refused:#}").contains("built without one"), "{refused:#}");
+}
+
+/// What a window of a training job comes to is under the span the window was opened under,
+/// in every process: the steps of a region, the parts of a checkpoint and its publication,
+/// and the restore of a gang that is taken back.
+#[cfg(feature = "fastrace")]
+#[test]
+fn what_a_window_of_a_job_that_trains_comes_to_is_under_its_span() {
+    let (logs, spans) = (scratch("spans-log"), scratch("spans-files"));
+    // As in the job above: gang 1 is lost inside window 1 and taken back in window 3 on the
+    // checkpoint of window 2, and every process takes one more in window 6.
+    let settings = [
+        ("log", logs.to_str().unwrap().to_owned()),
+        ("dies", "1:1:1".to_owned()),
+        ("admits", "30000".to_owned()),
+        ("checkpoint", "4".to_owned()),
+        ("spans", spans.to_str().unwrap().to_owned()),
+    ];
+    let (ended, _) = job("spans", &settings, 1);
+    assert_eq!(ended, End::Finished);
+
+    fn text(span: &str, opens: String) -> &str {
+        let from = span.find(&opens).unwrap_or_else(|| panic!("no {opens} in {span}")) + opens.len();
+        &span[from..from + span[from..].find('"').unwrap()]
+    }
+    fn field<'a>(span: &'a str, key: &str) -> &'a str {
+        text(span, format!("\"{key}\":\""))
+    }
+    fn property<'a>(span: &'a str, key: &str) -> &'a str {
+        text(span, format!("[\"{key}\",\""))
+    }
+    let files: Vec<String> = (std::fs::read_dir(&spans).unwrap())
+        .map(|file| std::fs::read_to_string(file.unwrap().path()).unwrap())
+        .collect();
+    let named = |name: &str| -> Vec<&str> {
+        // The last line of the member that was killed may be part-way written.
+        let lines = files.iter().flat_map(|file| file.lines());
+        let whole = lines.filter(|span| span.ends_with('}'));
+        whole.filter(|span| field(span, "name") == name).collect()
+    };
+    // The process that opens the windows opened seven, each in a span.
+    let windows = named("gang.window");
+    let window = |number: u64| -> &str {
+        let mut of = (windows.iter()).filter(|span| property(span, "window") == number.to_string());
+        match (of.next(), of.next()) {
+            (Some(span), None) => span,
+            _ => panic!("not one span of window {number}: {windows:?}"),
+        }
+    };
+    assert_eq!(windows.len(), 7, "{windows:?}");
+    let under = |span: &str, number: u64| {
+        let above = window(number);
+        field(span, "trace_id") == field(above, "trace_id") && field(span, "parent_id") == field(above, "span_id")
+    };
+    let of_window = |span: &str| property(span, "window").parse::<u64>().unwrap();
+    // It decided each: the window gang 1 was lost in is void, and every other is committed.
+    let decided = named("gang.decide");
+    assert_eq!(decided.len(), 7, "{decided:?}");
+    for decide in decided {
+        let number = of_window(decide);
+        assert!(under(decide, number), "{decide}");
+        let verdict = if number == 1 { "void" } else { "commit" };
+        assert_eq!(property(decide, "verdict"), verdict, "{decide}");
+    }
+    // Windows 2 and 6 take a checkpoint. Each process that stands writes its part of it,
+    // which gang 1 does not in window 2, and the process that decides publishes it.
+    let parts = named("mesh.checkpoint");
+    let count = |number: u64| parts.iter().filter(|part| of_window(part) == number).count();
+    assert_eq!((parts.len(), count(2), count(6)), (10, 4, 6), "{parts:?}");
+    for part in &parts {
+        assert!(under(part, of_window(part)), "{part}");
+        assert_eq!(
+            (property(part, "kept"), property(part, "ended")),
+            ("true", "done"),
+            "{part}"
+        );
+    }
+    let published = named("mesh.publish");
+    let numbers: Vec<u64> = published.iter().map(|span| of_window(span)).collect();
+    assert!(numbers == [2, 6] || numbers == [6, 2], "{published:?}");
+    for publish in published {
+        assert!(under(publish, of_window(publish)), "{publish}");
+        let said = ["gang", "slot", "kept"].map(|key| property(publish, key));
+        assert_eq!(said, ["0", "0", "true"], "{publish}");
+    }
+    // Window 3 takes gang 1 back, and both its members restore the checkpoint of window 2
+    // under the span of window 3.
+    assert_eq!(property(window(3), "taken_back"), "1", "{}", window(3));
+    let restored = named("mesh.restore");
+    assert_eq!(restored.len(), 2, "{restored:?}");
+    for restore in restored {
+        assert!(under(restore, 3), "{restore}");
+        let said = ["gang", "base", "version", "cursor", "ended"].map(|key| property(restore, key));
+        assert_eq!(said, ["1", "2", "1", "6", "done"], "{restore}");
+    }
+    // The steps of a region run under the window that takes them, in every process.
+    let forward = named("mesh.forward");
+    assert!(!forward.is_empty());
+    for direction in forward {
+        let pass = property(direction, "pass").parse::<u64>().unwrap();
+        assert!(under(direction, pass), "{direction}");
+    }
 }
 
 #[test]

@@ -71,7 +71,11 @@ use fastrace::{
 
 use super::{
     Bootstrap,
+    Finding,
     Identity,
+    Member,
+    Outcome,
+    Verdict,
     Window,
     lifeline,
     route::{
@@ -240,17 +244,19 @@ pub fn span(name: &'static str) -> Span {
     }
 }
 
-/// The passes this process has announced or taken from a peer and the span each was announced
-/// under, the latest last. A pass is known by its number until that number is announced
-/// again or enough later passes have come: running the pass does not end that, since its
-/// way back asks after its way forward has ended.
+/// The passes this process has announced or taken from a peer, the windows it has opened or
+/// heard of, and the span each was announced or opened under, the latest last. A window is
+/// here under its number, as the pass a member runs under it. A number is known until it
+/// is announced or opened again or enough later ones have come: running the pass does not
+/// end that, since its way back asks after its way forward has ended.
 static PASSES: Mutex<VecDeque<(u64, SpanContext)>> = Mutex::new(VecDeque::new());
 
-/// How many passes a process knows the span of at a time: more than it has under way.
+/// How many passes and windows a process knows the span of at a time: more than it has
+/// under way.
 const PASSES_KEPT: usize = 64;
 
-/// From here on the pass `pass` of this process is under `above`, or under no span of an
-/// announcement when there is none.
+/// From here on the pass or the window `pass` of this process is under `above`, or under no
+/// span of an announcement or an opening when there is none.
 fn announced(pass: u64, above: Option<SpanContext>) {
     let mut passes = PASSES.lock().unwrap_or_else(PoisonError::into_inner);
     // A number that comes again is another pass.
@@ -263,12 +269,14 @@ fn announced(pass: u64, above: Option<SpanContext>) {
     }
 }
 
-/// This process takes the pass `pass`, which a peer announced under `above`.
+/// This process takes the pass `pass`, which a peer announced under `above`, or the window
+/// of that number, which its hub opened under it.
 pub(super) fn taken(pass: u64, above: &Above) {
     announced(pass, above.context());
 }
 
-/// The span the pass `pass` of this process was announced under, when it was under one.
+/// The span the pass `pass` of this process was announced under, or the window of that
+/// number opened under, when it was under one.
 fn above(pass: u64) -> Option<SpanContext> {
     let passes = PASSES.lock().unwrap_or_else(PoisonError::into_inner);
     let known = passes.iter().find(|(known, _)| *known == pass);
@@ -294,19 +302,24 @@ impl Above {
     }
 }
 
-/// A span `name` of what this process does of the pass `pass`.
+/// A span `name` of what this process does of the pass `pass`, or of the window of that
+/// number in a job of several gangs.
 ///
-/// It goes under the span the pass was announced under, by this process or to it. That puts
-/// what every member does of one pass under one span, in the trace of the member that
-/// announced it. The announcement ends once every peer was handed it and not with the pass,
-/// so an announcer that is lost during the pass has written it, unless it is lost within a
-/// moment of announcing. The span says which member this process is, when it arrived at a
-/// launcher as one, and keeps a local parent of its thread as a link.
+/// It goes under the span the pass was announced under, by this process or to it, or the
+/// span the window was [opened](super::Publisher::open) under. That puts what every member
+/// does of one pass or one window under one span, in the trace of the member that announced
+/// or opened it. That span ends once the announcement or the window was handed on and not
+/// with the pass, so a member that is lost during the pass has written it, unless it is
+/// lost within a moment of announcing or opening. The span says which member this process
+/// is, when it arrived at a launcher as one, and keeps a local parent of its thread as a
+/// link.
 ///
-/// A pass that no span was announced for goes where [`span`] puts it: no member announced
-/// it, or the one that did collects no spans. The last announcement of a number is the one
-/// that counts, also for a pass that takes the number later and is not announced: give
-/// such a pass a number no announced pass had.
+/// A number that no span was announced or opened for goes where [`span`] puts it: no member
+/// announced the pass, or the one that did collects no spans. Passes and windows share
+/// their numbers here, and the last announcement or opening of a number is the one that
+/// counts, also for a pass that takes the number later and is not announced: give such a
+/// pass a number that no announced pass and no window had. A window's number is the
+/// cohort's, which counts from zero.
 pub fn pass_span(name: &'static str, pass: u64) -> Span {
     let Some(above) = above(pass) else {
         return span(name);
@@ -370,16 +383,21 @@ impl Drop for Announcing {
     }
 }
 
-/// The opening of a window of a job of several gangs, which its span says once every gang
-/// the window is sealed with was handed it.
+/// The opening of a window of a job of several gangs, from when its gangs are sealed until
+/// the publisher has handed it to the gangs in its own slot and to the other members of its
+/// hub, or has lost the ones it could not reach. Its span says how that ended once it has,
+/// or that it was dropped.
 pub(super) struct Opening {
     span: Span,
+    /// How the opening ended, once it has: the error, for one that failed.
+    ended: RefCell<Option<Option<Box<str>>>>,
 }
 
 impl Opening {
-    /// The opening of `window`, which begins now. From here on what this process does of
-    /// the window, under the window's number as a [pass](pass_span), is under its span.
-    pub fn begin(window: &Window) -> Self {
+    /// The opening of `window`, which takes the gangs `back` into the cohort and begins now.
+    /// From here on what this process does of the window, under the window's number as a
+    /// [pass](pass_span), is under its span.
+    pub fn begin(window: &Window, back: &[Member]) -> Self {
         let span = span("gang.window").with_properties(|| {
             [
                 ("window", window.number.to_string()),
@@ -389,13 +407,114 @@ impl Opening {
                 ("bytes", window.note.len().to_string()),
             ]
         });
+        if !back.is_empty() {
+            let gangs: Vec<String> = back.iter().map(|member| member.gang.to_string()).collect();
+            span.add_property(|| ("taken_back", gangs.join(",")));
+        }
         announced(window.number, SpanContext::from_span(&span));
-        Self { span }
+        Self {
+            span,
+            ended: RefCell::default(),
+        }
     }
 
     /// The span, as the window carries it to the gangs it is sealed with.
     pub fn above(&self) -> Above {
         SpanContext::from_span(&self.span).map_or(Above::NONE, Above::of)
+    }
+
+    /// The opening ended as `ended`.
+    pub fn ended(&self, ended: &io::Result<()>) {
+        let failed = ended.as_ref().err().map(|error| error.to_string().into());
+        *self.ended.borrow_mut() = Some(failed);
+    }
+}
+
+impl Drop for Opening {
+    fn drop(&mut self) {
+        let ended = how(self.ended.take());
+        self.span.add_properties(|| [("ended", ended)]);
+    }
+}
+
+/// One step a member takes with the other gangs of its job: it gathers them or calls its
+/// hub, or it reports on a window, decides it or waits for the decision. The span of the
+/// step says how it ended once it has, or that it was dropped.
+pub(super) struct Step {
+    span: Span,
+    /// How the step ended, once it has: the error, for one that failed.
+    ended: Option<Option<Box<str>>>,
+}
+
+impl Step {
+    /// The step `name` of joining the other gangs of the job, which begins now.
+    pub fn joining(name: &'static str) -> Self {
+        Self {
+            span: span(name),
+            ended: None,
+        }
+    }
+
+    /// The step `name` of closing `window`, which begins now, under the span the window was
+    /// opened under.
+    pub fn closing(name: &'static str, window: &Window) -> Self {
+        let span = pass_span(name, window.number).with_properties(|| {
+            [
+                ("window", window.number.to_string()),
+                ("generation", window.generation.to_string()),
+            ]
+        });
+        Self { span, ended: None }
+    }
+
+    /// The member found `finding` in the window itself.
+    pub fn found(self, finding: Finding) -> Self {
+        let found = match finding {
+            Finding::Holds => "holds",
+            Finding::Veto => "veto",
+        };
+        self.span.add_property(|| ("finding", found));
+        self
+    }
+
+    /// The member says its finding with a note of `bytes` bytes.
+    pub fn noted(self, bytes: usize) -> Self {
+        self.span.add_property(|| ("bytes", bytes.to_string()));
+        self
+    }
+
+    /// Take the step `step`, and say how it ended.
+    pub async fn over<T>(mut self, step: impl Future<Output = io::Result<T>>) -> io::Result<T> {
+        let ended = step.await;
+        self.ended = Some(ended.as_ref().err().map(|error| error.to_string().into()));
+        ended
+    }
+
+    /// Take the step `step`, which ends with the decision on the window, and say the verdict
+    /// and how many bytes the note on it has.
+    pub async fn decided(mut self, step: impl Future<Output = io::Result<Outcome>>) -> io::Result<Outcome> {
+        let decided = step.await;
+        if let Ok(decided) = &decided {
+            let verdict = match decided.verdict {
+                Verdict::Commit => "commit",
+                Verdict::Skip => "skip",
+                Verdict::Void => "void",
+            };
+            let said = [
+                ("verdict", verdict.to_owned()),
+                ("bytes", decided.note.len().to_string()),
+            ];
+            self.span.add_properties(|| said);
+        }
+        self.ended = Some(decided.as_ref().err().map(|error| error.to_string().into()));
+        decided
+    }
+}
+
+impl Drop for Step {
+    fn drop(&mut self) {
+        let ended = how(self.ended.take());
+        self.span.add_properties(|| [("ended", ended)]);
     }
 }
 

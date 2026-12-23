@@ -29,6 +29,8 @@ futures-util = { workspace = true, features = ["std", "async-await"] }
 [dev-dependencies]
 clumsy-kernels.workspace = true
 clumsy-gpu-driver.workspace = true
+# The tests collect the spans the `fastrace` feature compiles in.
+fastrace = { workspace = true, features = ["enable"] }
 libc.workspace = true
 
 [features]

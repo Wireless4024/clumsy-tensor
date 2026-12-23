@@ -602,6 +602,97 @@ fn a_window_is_under_the_span_it_was_opened_under() {
         members.insert((property(part, "gang"), property(part, "slot")));
     }
     assert_eq!((parts.len(), members.len()), (6, 6), "{parts:?}");
+    // What the window came to is under that span as well: the publisher decided it, and
+    // every other member reported on it and heard the decision.
+    let under = |span: &str| {
+        field(span, "trace_id") == field(window, "trace_id") && field(span, "parent_id") == field(window, "span_id")
+    };
+    let [decide] = *named("gang.decide") else {
+        panic!("not one decision: {files:?}");
+    };
+    assert!(under(decide), "{decide}");
+    let said = ["gang", "slot", "finding", "verdict", "ended"].map(|key| property(decide, key));
+    assert_eq!(said, ["0", "0", "holds", "commit", "done"], "{decide}");
+    let (reports, outcomes) = (named("gang.report"), named("gang.outcome"));
+    assert_eq!((reports.len(), outcomes.len()), (5, 5), "{files:?}");
+    for report in reports {
+        assert!(under(report), "{report}");
+        let said = (property(report, "finding"), property(report, "ended"));
+        assert_eq!(said, ("holds", "done"), "{report}");
+    }
+    for outcome in outcomes {
+        assert!(under(outcome), "{outcome}");
+        let said = (property(outcome, "verdict"), property(outcome, "ended"));
+        assert_eq!(said, ("commit", "done"), "{outcome}");
+    }
+    // How the gangs came together is in the trace of the job: the members of the hub
+    // gathered the others, which called them.
+    let (gathers, calls) = (named("gang.gather"), named("gang.call"));
+    assert_eq!((gathers.len(), calls.len()), (2, 4), "{files:?}");
+    for met in gathers.iter().chain(&calls) {
+        assert_eq!(field(met, "trace_id"), field(window, "trace_id"), "{met}");
+        assert_eq!(property(met, "ended"), "done", "{met}");
+        let hub = property(met, "gang") == "0";
+        assert_eq!(hub, field(met, "name") == "gang.gather", "{met}");
+    }
+    std::fs::remove_dir_all(&spans).unwrap();
+}
+
+/// A gang that is lost inside a window and taken back into the next is in the trace of each:
+/// the first window is decided void, and the one that takes the gang back says so and is
+/// decided with it.
+#[cfg(all(unix, feature = "fastrace-enable"))]
+#[test]
+fn a_gang_that_is_taken_back_is_in_the_span_of_its_window() {
+    let spans = std::env::temp_dir().join(format!("clumsy-gang-spans-back-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&spans);
+    let launcher = Command::new(env!("CARGO_BIN_EXE_clumsy-gang"))
+        .args(job("cohort=spoke-comes-back", &["--restarts", "1"]))
+        .arg("--")
+        .arg(std::env::current_exe().unwrap())
+        .args(["--exact", MEMBER, "--nocapture"])
+        .env(clumsy_runtime::gang::SPANS_ENV, &spans)
+        .output()
+        .unwrap();
+    let (said, told) = (written(&launcher.stdout), written(&launcher.stderr));
+    assert!(launcher.status.success(), "{said}{told}");
+
+    let files = span_files(&spans);
+    let named = |name: &str| -> Vec<&str> {
+        // The last line of the member that was killed may be part-way written.
+        let lines = files.iter().flat_map(|file| file.lines());
+        let whole = lines.filter(|span| span.ends_with('}'));
+        whole.filter(|span| field(span, "name") == name).collect()
+    };
+    fn of<'a>(spans: Vec<&'a str>, window: &str) -> &'a str {
+        let mut of = spans.into_iter().filter(|span| property(span, "window") == window);
+        match (of.next(), of.next()) {
+            (Some(span), None) => span,
+            _ => panic!("not one span of window {window}"),
+        }
+    }
+    let (first, second) = (of(named("gang.window"), "0"), of(named("gang.window"), "1"));
+    assert!(!first.contains("taken_back"), "{first}");
+    assert_eq!(property(second, "taken_back"), "1", "{second}");
+    assert_eq!(property(second, "gangs"), "3", "{second}");
+    // The publisher decided each window under the span it opened it under.
+    for (window, verdict) in [(first, "void"), (second, "commit")] {
+        let decide = of(named("gang.decide"), property(window, "window"));
+        assert_eq!(field(decide, "parent_id"), field(window, "span_id"), "{decide}");
+        assert_eq!(property(decide, "verdict"), verdict, "{decide}");
+    }
+    // Both members of the incarnation that came back called their hub, and heard the window
+    // that took them back decided. The gangs the launcher starts first are the first three
+    // incarnations of the job.
+    let back = |span: &&str| property(span, "gang") == "1" && property(span, "incarnation").parse::<u64>().unwrap() > 3;
+    let calls = named("gang.call").into_iter().filter(back).count();
+    let heard = named("gang.outcome").into_iter().filter(back);
+    let heard: Vec<&str> = heard.filter(|span| property(span, "window") == "1").collect();
+    assert_eq!((calls, heard.len()), (2, 2), "{files:?}");
+    for outcome in heard {
+        assert_eq!(field(outcome, "parent_id"), field(second, "span_id"), "{outcome}");
+        assert_eq!(property(outcome, "verdict"), "commit", "{outcome}");
+    }
     std::fs::remove_dir_all(&spans).unwrap();
 }
 

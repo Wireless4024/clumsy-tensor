@@ -705,9 +705,16 @@ The file holds every span its process collects, those below among them.
 | `gang.agree` | Both ends | [Where the caller is](#where-a-span-goes) | One agreement with one peer: `what` is compared and how many `bytes` of it |
 | `gang.send`, `gang.receive` | The end that sends, the end that receives | Where the caller is | One transfer with one peer: its `label`, the `bytes` asked for and how many `moved` |
 | `gang.announce` | The member that announces | Where the caller is | One call of `begin`, until the announcement is handed over for every other member, which does not say that they heard it: the `pass` and the `bytes` of its note |
-| `gang.window` | The member of the hub that opens a window | Where the caller is | One call of `open` in a [job of several gangs](#run-several-gangs-as-one-job), until the window is handed over for every gang it is sealed with: the `window`, its `generation` and `state`, how many `gangs` it is sealed with and the `bytes` of its note |
+| `gang.gather`, `gang.call` | Each member of the hub, each member of another gang | Where the caller is | In a [job of several gangs](#run-several-gangs-as-one-job), from the call until the member holds a session with the gangs it gathers, or with the member of the hub it calls |
+| `gang.window` | The member of the hub that opens a window | Where the caller is | The opening of a window, from when its gangs are sealed until that member has handed it to the gangs in its own slot and to the other members of the hub, or has lost the ones it could not reach: the `window`, its `generation` and `state`, how many `gangs` it is sealed with, the gangs that are `taken_back` with it and the `bytes` of its note |
+| `gang.report` | Every member but the one that opened the window | The `gang.window` of the window | One call of `report`: the `window`, its `generation`, the member's own `finding` and the `bytes` of its note. A member of the hub hears the gangs in its slot first |
+| `gang.decide` | The member that opened the window | The `gang.window` of the window | One call of `decide`, from the wait for the reports until the outcome is handed on: the member's own `finding`, the `verdict` (`commit`, `skip` or `void`) and the `bytes` of the note on it |
+| `gang.outcome` | Every member but the one that opened the window | The `gang.window` of the window | One call of `outcome`, the wait for the decision: the `verdict` and the `bytes` of its note |
 | `mesh.forward`, `mesh.backward` | Each member | The `gang.announce` of the pass or the `gang.window` of the window it runs under, and where the caller is for a pass with neither | One direction of a pass of a [region](../tensors/mesh.md) at one coordinate: `pass` and `coord` |
 | `mesh.transition` | Each member | The direction it belongs to | One exchanging transition of that pass: `pass`, `coord`, the `entry` of the row and its `kind` |
+| `mesh.checkpoint` | Each process that stands | The `gang.window` of the window | Its part of a [checkpoint](../training/mesh-training.md#take-a-checkpoint), from reading its stores until it has the decision: the `window`, the `version` and `cursor` it is of, and whether it was `kept`, with the `cause` when it was not |
+| `mesh.publish` | The process that decides the window | The `gang.window` of the window | The publication of a checkpoint, in which that process sees that the parts are one state, lists them and marks the window in the lineage: whether it was `kept`, with the `cause` when it was not |
+| `mesh.restore` | Each process of a gang that is [taken back](../training/mesh-training.md#take-a-lost-gang-back) | The `gang.window` of the window that takes it back | The restore of the checkpoint of window `base`, and the `version` and `cursor` it leaves the process at |
 
 An event has the time the launcher wrote it. Where the launcher's trace has
 the earlier time [something was seen](#read-the-trace), the event has that
@@ -777,27 +784,34 @@ member of the hub that opens it does so in a span, `gang.window`, and the
 window carries the context of that span to every member of every gang it is
 sealed with. What a member does of the window under the window's number goes
 under it: `pass_span` with that number, and so each direction of a region
-that is followed under it.
+that is followed under it, each member's report on the window, its decision
+and the wait for it, and in a job that
+[trains](../training/mesh-training.md) the parts of a checkpoint, its
+publication and the restore of a gang that is taken back. A span of these
+says how its step `ended`: `done`, `failed:` with the error, or `dropped`.
 
 A process knows the span of the last 64 passes and windows it announced,
 opened or took, by their numbers, and the last of a number is the one that
-counts. A pass
-that takes the number of an earlier one and is not announced itself goes
-under the earlier announcement: give it a number no announced pass had.
+counts. Passes and windows share those numbers, and a window's number is the
+cohort's, which counts from zero. A pass that takes the number of an earlier
+one and is not announced itself goes under the earlier span: give it a
+number that no announced pass and no window had.
 
-A pass that no member announced has no such span: its directions go where the
-caller is, and those of two members are tied by their pass number and by
-their transfers. So is a pass whose announcer was built without the feature.
+A pass that no member announced, and that runs under no window, has no such
+span: its directions go where the caller is, and those of two members are
+tied by their pass number and by their transfers. So is a pass whose
+announcer, or a window whose opener, was built without the feature.
 
 Each of these spans is collected by itself and written when it ends, whether
 or not the span above it has ended.
 
 A launcher built without `fastrace-enable` answers with no context. The spans
 of its members are then in no one trace: each goes under the span its program
-runs in, and there is none where there is no such span. An announced pass is
-the exception. The announcement goes under the span its program runs in, and
-what the other members do of the pass joins it there, in the announcer's
-trace. One built with it answers whether or not it was asked to write its own
+runs in, and there is none where there is no such span. An announced pass
+and a window are the exceptions. The announcement or the opening goes under
+the span its program runs in, and what the other members do of the pass or
+the window joins it there, in the trace of the member that announced or
+opened it. One built with it answers whether or not it was asked to write its own
 spans: members that write theirs are then in one trace, under spans that no
 file holds. A member built without the feature takes no notice of what it is
 answered, so the launcher and the program need not be built alike.
@@ -851,10 +865,6 @@ builds its examples and tests with the collector on.
   would hold its job without end. What is not written by then is lost.
 - The times are those of each host's clock. Nothing here orders what
   happened on one host against what happened on another.
-- What a window comes to has no span of its own: the verdict it is decided
-  with, the checkpoint a training job publishes after it, and a gang that is
-  taken back. They are
-  [further work](https://github.com/Wireless4024/clumsy-tensor/issues/89).
 
 Nothing the launcher or a member decides reads a span.
 

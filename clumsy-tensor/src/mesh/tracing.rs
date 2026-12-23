@@ -3,9 +3,10 @@
 //! Each direction of a pass at a coordinate is a span, each exchanging transition of it is a
 //! span under that, and what the carrier moves for a transition goes under the transition. The
 //! outermost goes where [`clumsy_runtime::gang::pass_span`] puts it: under the span a member
-//! of the gang announced the pass under, which is one span for every member. A pass that was
-//! not announced goes under the span its caller runs in or, for a member of a gang with
-//! none, under the span the incarnation it was seated in began with.
+//! of the gang announced the pass under, or the span the window the pass runs under was
+//! opened under in a job of several gangs, which is one span for every member. A pass with
+//! neither goes under the span its caller runs in or, for a member of a gang with none,
+//! under the span the incarnation it was seated in began with.
 
 use std::future::Future;
 
