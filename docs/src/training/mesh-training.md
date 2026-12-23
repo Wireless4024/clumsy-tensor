@@ -485,8 +485,8 @@ lists them.
   parts were restored right after they were written, on the overlay
   filesystem of a container, where zeros are written faster than other
   bytes. Neither a trained model nor parts read from a cold disk have been
-  measured, no larger checkpoint has been through either, and none of that
-  size in a job.
+  measured, no larger checkpoint has been taken or restored, and none of
+  that size in a job.
 - What a process says of a window is shorter the more replicas a mesh has: a
   report holds 4078 bytes divided by the replicas, less 20. The loss of a
   step takes up to 56 bytes, so a driver is refused where it is built on a
@@ -525,4 +525,4 @@ lists them.
 - Checkpoints have been taken in F64 and F32, on the CPU and with
   [replicas on a CUDA card and on a HIP card](#replicas-on-other-devices).
   They have been restored in F64, and in F32 on the CPU and on a HIP card,
-  on one local filesystem and on meshes of one stage.
+  on local filesystems and on meshes of one stage.
