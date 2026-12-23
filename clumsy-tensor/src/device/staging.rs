@@ -41,8 +41,10 @@ impl<B: GpuBackend> Staging<B> {
         }
         let pool = cached.as_ref().expect("initialized staging pool");
         // Selection and the following transfer submission occur in the same
-        // local poll. Busy slots use ordinary temporary staging without growing
-        // this retained cache or waiting for a possibly forgotten lease.
+        // local poll. With every slot busy the caller transfers without this
+        // pool, through temporary staging or a read straight into its buffer:
+        // the retained cache does not grow and no possibly forgotten lease is
+        // waited for.
         Ok((pool.stats().checked_out < SLOTS).then(|| pool.clone()))
     }
 }

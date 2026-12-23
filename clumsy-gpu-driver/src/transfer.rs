@@ -40,8 +40,8 @@ pub type OwnedTransfer<B> = Completion<B, (HostSlot<B>, Buffer<B, u8>)>;
 const TEMPORARY_SLOT_BYTES: usize = 8 << 20;
 /// How much of a caller's memory a read into it registers at a time. The first
 /// extent is longer by what it takes to reach the next boundary.
-/// Registering one takes the host about as long as the card takes to fill it, so
-/// a short extent lets the two overlap sooner.
+/// Registering new memory takes the host longer than the card takes to fill it,
+/// so a short extent lets the two overlap sooner.
 const DIRECT_EXTENT_BYTES: usize = 32 << 20;
 /// Where the extents of a read into a caller's memory meet: an address that
 /// pages of up to 2 MiB divide, so that no two registrations of one read share
@@ -417,12 +417,12 @@ impl<B: GpuBackend, T> Drop for Submitted<'_, B, T> {
 /// One extent of a caller's memory, registered while a read fills it. It shares
 /// the owner of that memory, which is therefore released only after every
 /// registration of it has ended.
-struct Registered<B: GpuBackend, H> {
+struct Registered<B: GpuBackend> {
     pointer: *mut u8,
     device: Rc<Device<B>>,
-    host: Option<Rc<H>>,
+    host: Option<Rc<Vec<u8>>>,
 }
-impl<B: GpuBackend, H> Drop for Registered<B, H> {
+impl<B: GpuBackend> Drop for Registered<B> {
     fn drop(&mut self) {
         let result = self
             .device
@@ -510,12 +510,12 @@ impl<B: GpuBackend> Stream<B> {
     }
     /// Register `source.len()` bytes at `target` and submit the read that fills
     /// them. The completion ends the registration once the card is done with it.
-    fn read_extent<H: 'static>(
+    fn read_extent(
         self: &Rc<Self>,
         source: ReadLease<B>,
         target: *mut u8,
-        host: &Rc<H>,
-    ) -> Result<Completion<B, Registered<B, H>>> {
+        host: &Rc<Vec<u8>>,
+    ) -> Result<Completion<B, Registered<B>>> {
         // A capture begun since the extent before would record this copy.
         if self.is_capturing()? {
             return Err(Error::Unsupported(

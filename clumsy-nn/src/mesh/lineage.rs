@@ -343,8 +343,9 @@ enum CheckpointRoom {
 
 /// Read what `seats` hold for the checkpoint `identity`: the parts of the coordinates of
 /// replica 0 among them, and the hash of what each coordinate holds. Every value is copied
-/// to host memory, into the buffers `room` has for it, and hashed on this thread. What is
-/// hashed and not written leaves its buffers to the values read after it.
+/// to host memory, into the buffers `room` has for it, and hashed on this thread. Under
+/// [`CheckpointRoom::Kept`], what is hashed and not written leaves its buffers to the values
+/// read after it.
 pub(super) async fn take<T>(seats: &[Seat<T>], identity: &Identity, room: &mut Room) -> Result<Taken> {
     let mut files = Vec::new();
     let mut digests = Vec::with_capacity(seats.len());

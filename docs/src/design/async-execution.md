@@ -69,7 +69,9 @@ Tensor handle and does not wait for prior work.
 Small constructor uploads, existing-allocation writes, readbacks and CUDA binary
 layout tables share 32 registered 64 KiB host slots per GPU owner. The slots remain warm
 until that owner is released; larger transfers or requests beyond the slot limit
-use temporary staging. Admission for resident models and image phases reserves
+use temporary staging, except that `bytes::to_le_bytes` and
+`bytes::read_le_bytes` have the card write a contiguous value straight into the
+buffer they return. Admission for resident models and image phases reserves
 the 2 MiB retained capacity once per distinct execution owner.
 See [borrowed transfers](../runtime/completion.md#borrowed-transfers) for the
 driver APIs and cancellation lifetime rules.

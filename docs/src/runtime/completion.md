@@ -116,9 +116,10 @@ The `Completion` event itself still covers only its recorded stream point.
 the read owns until it is over: the spare capacity of a `Vec<u8>`, which holds
 at least the source. The driver registers the memory 32 MiB at a time and the
 card writes it, the next extent being registered while this one is filled.
-The vector comes back with the bytes after what it held. Dropping the future waits for the card before the
-memory is released. Forgetting it keeps the memory, and so does a read whose
-completion could not be proved. Registration pins the memory and gives each
+The vector comes back with the bytes after what it held. Dropping the future
+waits for the card before the memory is released. Forgetting it keeps the
+memory, and so does a read whose completion could not be proved. Registration
+pins the memory and gives each
 page of it a frame, which blocks for as long as writing new pages would.
 Memory that was used before is pinned in a small part of that time, and a card
 then fills it at the rate of its link, so a caller that reads again and again

@@ -476,31 +476,31 @@ lists them.
   put together when several parts hold pieces of it, and on the CPU the value
   once more while it is written. It keeps the room of the largest of each of
   the first two until it is done. No list of elements is kept.
-- A process reads and hashes its stores on the thread that serves its
-  routes. A card writes each value straight into the host memory that keeps
-  it, and the process keeps that memory for its next checkpoint: between two
-  checkpoints it holds as much host memory as it does while it takes one. A
-  build with
+- A process reads and hashes its stores on the thread that serves its routes.
+  A card writes a dense value of more than 64 KiB straight into the host
+  memory that keeps it, and the process keeps that memory for its next
+  checkpoint: between two checkpoints it holds as much host memory as it does
+  while it takes one. A build with
   [`clumsy.mesh.checkpoint.room=Released`](../kernels/build-configuration.md#where-the-memory-of-a-checkpoint-goes)
   gives the memory back instead. The writing leaves that thread and puts a
   part in its file a value at a time.
-- The largest checkpoint that has been taken and restored holds
-  1,073,741,824 F32 parameters and the moments of their AdamW: 12 GiB over 8
-  slices, in one process on a HIP card, by
+- The largest checkpoint that has been taken and restored holds 1,073,741,824
+  F32 parameters and the moments of their AdamW: 12 GiB over 8 slices, in one
+  process on a HIP card, by
   [mesh_checkpoint.rs](https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-nn/examples/mesh_checkpoint.rs)
-  in a release build, which takes two. The stores were read and hashed in
-  1.7 to 1.9 s for the first and in 0.8 s for the second, of which the hash
-  took 0.4 s. New memory is given its frames while the card waits, which is more
-  than half of what the first reading took; the second went into the memory
-  of the first at the rate of the card's link. Each was written and published
-  in 3.1 to 3.2 s, and the process held 12.2 GiB of host memory at the most.
-  The second was restored in 2.1 to 2.5 s with 0.7 GiB. No step had been
-  taken, so the moments,
-  two thirds of the bytes, were zeros, and the parts were restored right
-  after they were written, on the overlay filesystem of a container, where
-  zeros are written faster than other bytes. Neither a trained model nor
-  parts read from a cold disk have been measured, no larger checkpoint has
-  been taken or restored, and none of that size in a job or on a CUDA card.
+  in a release build, which takes two. The stores were read and hashed in 1.7
+  to 1.9 s for the first and in 0.8 s for the second, of which the hash takes
+  0.3 to 0.4 s. New memory is given its frames while the card waits, which is
+  more than half of what the first reading took; the second went into the
+  memory of the first at the rate of the card's link. Each was written and
+  published in 3.1 to 3.2 s, and the process held 12.2 GiB of host memory at
+  the most. The second was restored in 2.1 to 2.5 s with 0.7 GiB. No step had
+  been taken, so the moments, two thirds of the bytes, were zeros, and the
+  parts were restored right after they were written, on the overlay filesystem
+  of a container, where zeros are written faster than other bytes. Neither a
+  trained model nor parts read from a cold disk have been measured, no larger
+  checkpoint has been taken or restored, and none of that size in a job or on
+  a CUDA card.
 - What a process says of a window is shorter the more replicas a mesh has: a
   report holds 4078 bytes divided by the replicas, less 20. The loss of a
   step takes up to 56 bytes, so a driver is refused where it is built on a

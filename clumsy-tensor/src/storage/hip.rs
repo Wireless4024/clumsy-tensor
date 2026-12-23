@@ -168,8 +168,8 @@ impl HipAllocation {
         work.await
     }
     /// Read `count` bytes of this allocation from `start` on into the room of
-    /// `into`, which comes back holding them and nothing else. A value that one
-    /// retained staging slot holds crosses that slot. A longer one is read
+    /// `into`, which comes back holding them and nothing else. A value that a
+    /// free retained staging slot holds crosses that slot. Any other is read
     /// straight into the room, which the driver registers for the read. A range
     /// that passes the allocation, or the room, is refused before anything is
     /// read. The room is not given back when the read fails.
