@@ -9,6 +9,7 @@
 // Private, method-only capability dispatch from runtime storage to BinaryOp<T>.
 // No specialized associated types, pointer casts, or GPU implementation here.
 #![feature(specialization)]
+#![feature(cfg_overflow_checks)]
 #![feature(allocator_ext)]
 #![feature(stmt_expr_attributes)]
 // Every `unsafe` block states its invariant; `unsafe fn` bodies rely on their `# Safety` contract.

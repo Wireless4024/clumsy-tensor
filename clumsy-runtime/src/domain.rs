@@ -27,6 +27,7 @@ use std::{
         Condvar,
         Mutex,
         MutexGuard,
+        OnceLock,
         PoisonError,
         Weak,
         atomic::{
@@ -404,6 +405,7 @@ static SERIAL: AtomicU64 = AtomicU64::new(1);
 
 struct Inner {
     serial: u64,
+    fork_overhead: OnceLock<Duration>,
     cpus: CpuSet,
     budget: ThreadBudget,
     policy: PagePolicy,
@@ -463,6 +465,10 @@ impl Domain {
     /// a key for what is kept per domain, which does not hold the domain.
     pub fn serial(&self) -> u64 {
         self.inner.serial
+    }
+
+    pub(crate) fn fork_overhead(&self) -> &OnceLock<Duration> {
+        &self.inner.fork_overhead
     }
 
     /// Where the domain asks the kernel to put the pages of its blocks.
@@ -581,6 +587,7 @@ impl Domain {
                 });
                 Inner {
                     serial: SERIAL.fetch_add(1, Ordering::Relaxed),
+                    fork_overhead: OnceLock::new(),
                     cpus,
                     budget: plan.budget,
                     policy,
@@ -646,6 +653,7 @@ impl Domain {
                 });
                 Inner {
                     serial: SERIAL.fetch_add(1, Ordering::Relaxed),
+                    fork_overhead: OnceLock::new(),
                     cpus,
                     budget: ThreadBudget {
                         capacity,

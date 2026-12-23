@@ -589,8 +589,9 @@ bolt-on. It is how compute-heavy work gets out of the runtime's way:
 The rule at the border is the same every time: owned `Send` data crosses,
 tensors and devices stay home.
 
-Tensor uses the fork itself. A large CPU binary operation, 262,144 output
-elements by default, can be forked across Rayon. Every worker runs the same
+Tensor uses the fork itself. A CPU binary operation above its
+[fork threshold](../kernels/build-configuration.md#cpu-fork-threshold)
+can be forked across Rayon. Every worker runs the same
 kernel entry on its own consecutive block of the output, which is the
 `Share { index, count }` from episode 1. The tensor never moves. The raw pointers
 do, and the `await` suspends meanwhile so the runtime keeps serving. The data

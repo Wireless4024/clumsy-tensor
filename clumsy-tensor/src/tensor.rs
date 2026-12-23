@@ -278,9 +278,10 @@ impl Tensor {
     /// The operation is borrowed and may have owned parameters. Its type must
     /// be 'static for the runtime capability adapter; the borrow need not be.
     /// The typed arity mapper has no such operator-lifetime restriction.
-    /// On CPU, a large contiguous mapping calls an operation that is
-    /// `Copy + Send + Sync` from Rayon workers, concurrently and in no fixed
-    /// element order, and returns a panic raised there as an error. An
+    /// On CPU, a large mapping may call a `Copy + Send + Sync` operation
+    /// concurrently on Rayon workers in no fixed element order. A worker panic
+    /// returns an error. Only built-ins are sampled for timing; custom
+    /// operations keep the fixed fork threshold. An
     /// operation that reads thread-local state or depends on call order should
     /// not have all three traits.
     /// Built-in floating arithmetic records tracked inputs;
@@ -309,7 +310,7 @@ impl Tensor {
     /// On large contiguous CPU inputs, `Copy + Send + Sync` operations can run
     /// concurrently on Rayon workers in no fixed element order. A worker panic
     /// returns an error. Leave off `Copy` if the operation relies on thread-local
-    /// state or call order.
+    /// state or call order. CPU calibration never replays custom operations.
     /// The actual owned operation is retained only for tracked inputs. Its
     /// UnaryBackward rule supplies first-order gradients on admitted owners.
     /// F32, F64 and decimal rules with a shared compute recipe also retain

@@ -32,6 +32,7 @@ use std::{
         Condvar,
         Mutex,
         MutexGuard,
+        OnceLock,
         PoisonError,
         atomic::{
             AtomicBool,
@@ -41,6 +42,10 @@ use std::{
     task::{
         Context,
         Poll,
+    },
+    time::{
+        Duration,
+        Instant,
     },
 };
 
@@ -264,6 +269,43 @@ where
     F: Fn(u32, u32) + Send + Sync + 'static,
 {
     fork_rayon_on(&PoolSelector::Inherit, len, grain, body)
+}
+
+/// Warm two-share submission and join time for the pool [`fork_rayon`] would use.
+/// The first caller awaits empty forks; later calls reuse the estimate for the
+/// life of the domain (or process for ambient Rayon). Concurrent probes need
+/// not wait for one another. No worker or pool is kept alive by the cache.
+///
+/// Returns `None` for inline, single-worker or unavailable pools and on Rayon
+/// workers, where a fork runs synchronously. Like [`fork_rayon`], this may
+/// initialize Rayon's global pool.
+pub async fn rayon_fork_overhead() -> Option<Duration> {
+    static GLOBAL: OnceLock<Duration> = OnceLock::new();
+    if rayon::current_thread_index().is_some() {
+        return None;
+    }
+    let pool = PoolSelector::inherited_off_worker();
+    let cache = match &pool {
+        PoolSelector::Bound(domain) if domain.budget().pool_workers > 1 && domain.is_open() => domain.fork_overhead(),
+        PoolSelector::Ambient if rayon::current_num_threads() > 1 => &GLOBAL,
+        _ => return None,
+    };
+    if let Some(&cost) = cache.get() {
+        return Some(cost);
+    }
+
+    // Exclude worker and locality-table startup. A delayed wake should not
+    // single-handedly set the crossover for the lifetime of the pool.
+    let probe = || fork_rayon_on(&pool, 2, 1, |_, _| {});
+    probe().await.ok()?;
+    let mut times = [Duration::ZERO; 3];
+    for time in &mut times {
+        let start = Instant::now();
+        probe().await.ok()?;
+        *time = start.elapsed();
+    }
+    times.sort_unstable();
+    Some(*cache.get_or_init(|| times[1]))
 }
 
 /// Fork `len` units of work across the pool `pool` selects.

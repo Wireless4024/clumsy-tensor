@@ -24,6 +24,7 @@ use futures_util::future::{
 // Inline work returns directly. Only suspended preparation or forked CPU
 // work needs an erased future.
 type BinaryOutput<'a> = Either<Tensor, LocalBoxFuture<'a, Result<Tensor>>>;
+mod calibration;
 mod parallel;
 mod unary;
 pub(crate) use unary::map_unary;
@@ -40,7 +41,7 @@ mod hip;
 enum Inputs<'a> {
     #[cfg(any(feature = "cuda", feature = "hip", feature = "dynamic"))]
     Transfer,
-    Cpu(&'a CpuAllocation, &'a CpuAllocation),
+    Cpu(&'a CpuAllocation, &'a CpuAllocation, Option<std::time::Duration>),
     #[cfg(feature = "cuda")]
     Cuda(&'a crate::storage::CudaAllocation, &'a crate::storage::CudaAllocation),
     #[cfg(feature = "hip")]
@@ -124,7 +125,7 @@ async fn binary_on_owner<Op: 'static>(op: &Op, operation: &'static str, values: 
             let lhs_storage = lhs.storage().read()?;
             let rhs_storage = rhs.storage().read()?;
             let inputs = match (&*lhs_storage, &*rhs_storage) {
-                (Allocation::Cpu(a), Allocation::Cpu(b)) => Inputs::Cpu(a, b),
+                (Allocation::Cpu(a), Allocation::Cpu(b)) => Inputs::Cpu(a, b, calibration::overhead::<Op>(lhs, Some(rhs)).await),
                 #[cfg(feature = "cuda")]
                 (Allocation::Cuda(a), Allocation::Cuda(b)) if a.device.same_device(&b.device) => Inputs::Cuda(a, b),
                 #[cfg(feature = "hip")]
@@ -249,7 +250,7 @@ where
                 }
                 return Ok(None);
             }
-            Inputs::Cpu(a, b) => {
+            Inputs::Cpu(a, b, overhead) => {
                 let mut output = crate::pool::allocate(len * size_of::<Op::Output>(), crate::DeviceRef::Cpu)?;
                 let args = prepared.bind(
                     a.pointer
@@ -266,10 +267,10 @@ where
                 );
                 // Dtype was matched once. Tensor spans are validated and output
                 // is fresh. A panic frees the unpublished raw owner, not values.
-                let output = if len >= parallel::MIN_ELEMENTS {
+                let output = if overhead.is_some() || len >= parallel::MIN_ELEMENTS {
                     // SAFETY: the contract of the inline mapping below; map_binary's read guards stay
                     // held across the await of the returned future, so no writer reaches either input.
-                    match unsafe { parallel::fork_binary(self, &args, output, [lhs, rhs]) } {
+                    match unsafe { parallel::fork_binary(self, &args, output, [lhs, rhs], overhead) } {
                         Ok(forked) => {
                             return Ok(Some(Either::Right(
                                 async move { finish(forked.join().await?, prepared) }.boxed_local(),

@@ -1,5 +1,6 @@
 //! Launch kernel-family entries over dense inputs on their owner. The caller
 //! binds the operation's packets; this module owns leases and fresh results.
+use super::calibration;
 use crate::storage::Allocation;
 use crate::{
     Result,
@@ -311,6 +312,16 @@ pub(crate) async unsafe fn launch_dense<T: crate::TensorElement, A>(
     })
 }
 
+/// Only these built-in forwards may bind and run a shorter flat packet more
+/// than once. A kernel taking the same arguments need not be pure.
+pub(crate) enum Ternary {
+    Where,
+    Clamp,
+    Fma(clumsy_compute::ops::Policy),
+    #[cfg(test)]
+    Count,
+}
+
 /// Single-output where, tensor clamp and FMA forwards. Their flat entries divide
 /// work by CPU share; the family tag alone says nothing about that property.
 /// `axes` is the unpacked broadcast plan: only an empty plan is flat. An inline
@@ -323,11 +334,19 @@ pub(crate) async fn map_ternary<A: 'static>(
     axes: &[u64],
     bytes: usize,
     kernel: TypedKernel<A>,
-    operation: &'static str,
+    forward: Ternary,
     bind: impl Fn(&[usize], usize, usize, Axes<6>) -> A + Send + Sync + 'static,
 ) -> Result<Allocation> {
+    let (operation, policy) = match forward {
+        Ternary::Where => ("where_cond", Some(0)),
+        Ternary::Clamp => ("clamp", Some(0)),
+        Ternary::Fma(policy) => ("FMA", Some(policy as u8)),
+        #[cfg(test)]
+        Ternary::Count => ("count_ternary", None),
+    };
     let len = layout.numel();
-    if len >= super::parallel::MIN_ELEMENTS
+    let sample = calibration::candidate(len) && policy.is_some();
+    if (sample || len >= super::parallel::MIN_ELEMENTS)
         && axes.is_empty()
         && inputs
             .iter()
@@ -342,12 +361,26 @@ pub(crate) async fn map_ternary<A: 'static>(
         }
         let mut output = crate::CpuAllocation::new(bytes, 64)?;
         let destination = output.as_mut_ptr() as usize;
-        let forked = super::parallel::fork(len, *inputs, output, move |share, shares| {
-            let args = bind(&addresses, destination, len, Axes::flat());
+        let overhead = if sample {
+            clumsy_runtime::rayon_fork_overhead().await
+        } else {
+            None
+        };
+        let run = move |out, count, share, shares| {
+            let args = bind(&addresses, out, count, Axes::flat());
             // SAFETY: where (select or generate), clamp (generate) and FMA (map3)
             // divide these flat, equally sized spans by share. The output is
             // fresh and the guards and owners outlive every dispatch.
             unsafe { with_share(share, shares, || kernel.dispatch(args)) };
+        };
+        let Some(grain) = calibration::grain::<A>(len, overhead, policy.unwrap_or_default(), bytes / len, |out| {
+            run(out as usize, calibration::SAMPLE, 0, 1);
+        }) else {
+            run(destination, len, 0, 1);
+            return Ok(Allocation::Cpu(output));
+        };
+        let forked = super::parallel::fork(len, grain, *inputs, output, move |share, shares| {
+            run(destination, len, share, shares);
         });
         return Ok(Allocation::Cpu(forked.join().await?));
     }
@@ -805,7 +838,7 @@ mod tests {
                 &[],
                 len * size_of::<f32>(),
                 count_ternary::TYPED,
-                "count_ternary",
+                super::Ternary::Count,
                 |p, out, len, _| {
                     FmaArgs::new(
                         p[0] as *const f32,

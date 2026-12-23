@@ -77,24 +77,21 @@ impl Target {
 }
 
 impl PoolSelector {
+    // Resolve once for a sequence of submissions, without retaining a live pool.
+    pub(crate) fn inherited_off_worker() -> Self {
+        match SCOPED.try_with(Clone::clone) {
+            Some(Self::Inherit) | None => crate::driver::domain().map_or(Self::Ambient, Self::Bound),
+            Some(scoped) => scoped,
+        }
+    }
+
     pub(crate) fn target(&self) -> Result<Target, RayonError> {
         match self {
             Self::Inline => Ok(Target::Inline),
             Self::Ambient => Ok(Target::Current),
             Self::Bound(domain) => domain.pool().map(Target::Pool),
-            Self::Inherit => {
-                if rayon::current_thread_index().is_some() {
-                    return Ok(Target::Current);
-                }
-                match SCOPED.try_with(Clone::clone) {
-                    Some(Self::Inherit) | None => {}
-                    Some(scoped) => return scoped.target(),
-                }
-                match crate::driver::domain() {
-                    Some(domain) => domain.pool().map(Target::Pool),
-                    None => Ok(Target::Current),
-                }
-            }
+            Self::Inherit if rayon::current_thread_index().is_some() => Ok(Target::Current),
+            Self::Inherit => Self::inherited_off_worker().target(),
         }
     }
 
@@ -111,16 +108,11 @@ impl PoolSelector {
         match self {
             Self::Inline | Self::Ambient => None,
             Self::Bound(domain) => Some(domain.clone()),
-            Self::Inherit => {
-                if rayon::current_thread_index().is_some() {
-                    return crate::domain::seat_domain();
-                }
-                match SCOPED.try_with(Clone::clone) {
-                    Some(Self::Inherit) | None => {}
-                    Some(scoped) => return scoped.domain(),
-                }
-                crate::driver::domain()
-            }
+            Self::Inherit if rayon::current_thread_index().is_some() => crate::domain::seat_domain(),
+            Self::Inherit => match Self::inherited_off_worker() {
+                Self::Bound(domain) => Some(domain),
+                _ => None,
+            },
         }
     }
 

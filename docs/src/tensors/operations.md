@@ -305,8 +305,8 @@ or narrow dtype reject tracked inputs.
 numerical options. Stock shortcuts use the same operation implementations.
 `map_binary(&rhs, &op)` supports custom untracked binary operations; arbitrary
 callbacks do not automatically acquire a backward rule.
-On CPU, a large binary mapping calls a `Copy + Send + Sync + 'static`
-operation from Rayon workers; see
+On CPU, a `Copy + Send + Sync + 'static` operation can run concurrently on
+Rayon workers. Custom callbacks are never replayed for calibration; see
 [forked CPU arithmetic](../design/async-execution.md#forked-cpu-arithmetic).
 
 See [scalar operations](../kernels/scalar-operations.md),
