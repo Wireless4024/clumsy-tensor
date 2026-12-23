@@ -1133,9 +1133,9 @@ async fn wgpu_dense_attention_streams_visible_keys_on_owner() -> Result<()> {
         sdpa_masked_noncausal,
         sdpa_masked_window,
         sdpa_noncausal,
+        sdpa_padded_prefix,
     };
-    let owner = device()?;
-    log_shaders(&owner, &["nn", "data"]);
+    let owner = vulkan(&["nn", "data"])?;
     let rows = async |tokens: usize, phase: f32| -> Result<Tensor> {
         let values = (0..tokens * 2 * 64)
             .map(|index| (index as f32 * 0.37 + phase).sin())
@@ -1163,16 +1163,21 @@ async fn wgpu_dense_attention_streams_visible_keys_on_owner() -> Result<()> {
             sdpa_masked_window(&q, &k, &v, 0.125, 4).await?,
             sdpa_noncausal(&q, &k, &v, 0.125).await?,
             sdpa_masked_noncausal(&q, &k, &v, 0.125).await?,
+            sdpa_padded_prefix(&q, &k, &v, 0.125).await?,
         ])
     };
     for (actual, expected) in run(&owner).await?.iter().zip(run(&Device::Cpu).await?) {
         assert!(actual.device().same_device(&owner.as_ref()));
         assert_eq!(to_le_bytes(actual).await?, to_le_bytes(&expected).await?);
     }
-    let refusal = sdpa(&moved[0].with_grad()?, &moved[1], &moved[2], 8, 0.125, None)
-        .await
-        .unwrap_err();
-    assert!(refusal.downcast_ref::<UnsupportedOperation>().is_some(), "{refusal:#}");
+    for result in [
+        sdpa(&moved[0].with_grad()?, &moved[1], &moved[2], 8, 0.125, None).await,
+        sdpa_noncausal(&moved[0], &moved[1].with_grad()?, &moved[2], 0.125).await,
+        sdpa_padded_prefix(&moved[0], &moved[1], &moved[2].with_grad()?, 0.125).await,
+    ] {
+        let error = result.unwrap_err();
+        assert!(error.is::<UnsupportedOperation>(), "{error:#}");
+    }
     owner.synchronize().await?;
     Ok(())
 }
@@ -1226,6 +1231,7 @@ async fn wgpu_paged_attention_appends_and_decodes_on_owner() -> Result<()> {
             .await?;
         let q = rows(&[0., 0., 1.]).await?;
         let result = cache.attention(1, &batch, &q, 1., BF.then_some(2)).await?;
+        assert!(result.device().same_device(&owner.as_ref()));
         let actual = f32_values(&result.to_dtype(DType::F32).await?).await?;
         let e = 1f32.exp();
         let base = if BF {
@@ -1239,10 +1245,15 @@ async fn wgpu_paged_attention_appends_and_decodes_on_owner() -> Result<()> {
                 "{actual:?}"
             );
         }
+        if BF && dtype == DType::BF16 {
+            let error = cache.attention(1, &batch, &q.with_grad()?, 1., None).await.unwrap_err();
+            assert!(error.is::<UnsupportedOperation>(), "{error:#}");
+        } else if !BF {
+            assert!(cache.attention(1, &batch, &q, 1., Some(2)).await.is_err());
+        }
         Ok(())
     }
-    let owner = device()?;
-    log_shaders(&owner, &["nn", "reduce", "data"]);
+    let owner = vulkan(&["nn", "reduce", "data"])?;
     run::<false>(&owner, DType::F32).await?;
     run::<true>(&owner, DType::BF16).await?;
     run::<true>(&owner, DType::F32).await

@@ -695,8 +695,8 @@ be accepted. See [model loading](../models/loading.md) and
 
 | Entry | Element types | CPU, CUDA, HIP | WGPU | Training |
 | --- | --- | --- | --- | --- |
-| `Bf16PagedKv` | BF16 or F32 projections and queries | Yes | Append and forward | First order on CPU/CUDA/HIP, for BF16 projections |
-| `F32PagedKv` | F32 | Yes | Append and forward, no sliding window | No |
+| `Bf16PagedKv` | BF16 or F32 projections and queries | Yes | BF16 or F32 append to BF16 storage; streaming forward with optional window | First order on CPU/CUDA/HIP, for BF16 projections |
+| `F32PagedKv` | F32 | Yes | F32 append and QK → softmax → AV forward, no sliding window | No |
 | `Fp8PagedKv`, `sdpa_fp8` | BF16 or F32 projections, scaled FP8 storage | Yes; CUDA needs [an image built for SM89 or later](../tensors/paged-attention.md#scaled-fp8-attention) | No | First order, straight-through |
 | `TurboQuantPagedKv` | BF16 projections, 1 to 8 bits each for keys and values | Yes | No | No |
 | `Q8PagedKv`, with `ggml` | BF16 projections | Yes | No | No |
@@ -707,8 +707,11 @@ be accepted. See [model loading](../models/loading.md) and
 The head dimension is at most 512 for every entry except `F32PagedKv`, which
 has no such cap. On WGPU, BF16 attention streams keys through a fixed workgroup
 buffer instead of allocating a score matrix. It requires a compatible SPIR-V
-entry, not just WGSL. The F32 cache uses a separate F32 score tensor and softmax.
-KV append has WGSL entries, but F32 attention needs compatible SPIR-V softmax shaders.
+entry, not just WGSL. The [NN shaders](clumsy-kernels.md#attention-and-recurrent-shader-builds)
+accept independently strided K and V. KV append has WGSL entries, but F32 attention
+also needs compatible SPIR-V softmax shaders from `reduce` and a separate score tensor.
+Neither attention path supports backward on WGPU: the preparation and finalization
+shaders do not compute the main attention gradients.
 Keep the batch, cache and projections on one initialized owner.
 
 BF16 attention backward prepares raw Q, K and V gradient buffers together.

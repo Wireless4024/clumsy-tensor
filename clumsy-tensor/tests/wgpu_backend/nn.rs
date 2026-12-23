@@ -17,6 +17,7 @@ use coverage::Routes;
 #[ignore = "requires the all-generated NN inventory and embedded bundle"]
 fn inventory() -> Result<()> {
     use clumsy_kernels::nn::{
+        paged,
         rotary,
         spectral,
         triangular,
@@ -38,14 +39,14 @@ fn inventory() -> Result<()> {
             "cached rotary input VJP",
         ),
         (
-            "clumsy_attention_stream_bf16",
-            "pending: dense and paged BF16 streaming attention",
+            paged::portable::clumsy_attention_stream_bf16::TYPED.name(),
+            "dense and paged BF16 streaming attention",
         ),
-        ("clumsy_paged_qk_f32", "pending: paged F32 attention scores"),
-        ("clumsy_paged_av_f32", "pending: paged F32 attention values"),
-        ("clumsy_kv_append_bf16", "pending: F32 to BF16 KV append"),
-        ("clumsy_kv_append_f32", "pending: F32 KV append"),
-        ("clumsy_kv_append_native_bf16", "pending: BF16 KV append"),
+        (paged::clumsy_paged_qk_f32::TYPED.name(), "F32PagedKv attention scores"),
+        (paged::clumsy_paged_av_f32::TYPED.name(), "F32PagedKv attention values"),
+        (paged::clumsy_kv_append_bf16::TYPED.name(), "F32 to BF16 KV append"),
+        (paged::clumsy_kv_append_f32::TYPED.name(), "F32 KV append"),
+        (paged::clumsy_kv_append_native_bf16::TYPED.name(), "BF16 KV append"),
         (
             "clumsy_attention_backward_prepare",
             "blocked: no main attention adjoint",
@@ -333,4 +334,72 @@ async fn filtered_adjoint() -> Result<()> {
     assert!(error.is::<UnsupportedOperation>(), "{error:#}");
     // Without its adjoint, cached rotary must use ordinary differentiable operations.
     rotary(&owner).await
+}
+
+#[clumsy_compute_macros::test]
+#[ignore = "requires Vulkan SPIR-V with NN, data and reduce shaders"]
+async fn paged_views() -> Result<()> {
+    use clumsy_tensor::paged::{
+        KvSequence,
+        PagedKv,
+    };
+
+    async fn run<const BF: bool>(device: &Device, dtype: DType) -> Result<(Tensor, Tensor)> {
+        const D: usize = 33;
+        const ROW: usize = 8 * D;
+        let mut cache = PagedKv::<BF>::new(2, 4, 3, 2, D, device).await?;
+        let batch = cache
+            .prepare_capacity(
+                &[
+                    KvSequence {
+                        position: 0,
+                        count: 5,
+                        blocks: &[2, 0],
+                    },
+                    KvSequence {
+                        position: 0,
+                        count: 2,
+                        blocks: &[3],
+                    },
+                ],
+                9,
+            )
+            .await?;
+        // One offset projection: Q and K interleave heads, V has contiguous channels.
+        let n = batch.token_count();
+        let data = (0..1 + n * ROW)
+            .map(|i| ((i * 13 % 47) as f32 - 23.) / 31.)
+            .collect::<Vec<_>>();
+        let base = Tensor::from_slice_on(&data, &[data.len()], device)
+            .await?
+            .to_dtype(dtype)
+            .await?;
+        let q = base.view(DynLayout::strided(&[n, 4, D], &[ROW, 1, 4])?, 1)?;
+        let k = base.view(DynLayout::strided(&[n, 2, D], &[ROW, 1, 2])?, 1 + 4 * D)?;
+        let v = base.view(DynLayout::strided(&[n, 2, D], &[ROW, D, 1])?, 1 + 6 * D)?;
+        let output = cache.append_attention(1, &batch, &q, &k, &v, 0.125).await?;
+        Ok((cache.storage(), output))
+    }
+
+    async fn check<const BF: bool>(owner: &Device, dtype: DType) -> Result<()> {
+        let (cache, expected) = run::<BF>(&Device::Cpu, dtype).await?;
+        let (actual_cache, actual) = run::<BF>(owner, dtype).await?;
+        // Check both planes, the unwritten slots and the untouched layer.
+        coverage::exact(&cache, &actual_cache, owner).await?;
+        if BF {
+            return coverage::exact(&expected, &actual, owner).await;
+        }
+        assert!(actual.device().same_device(&owner.as_ref()));
+        assert_eq!(actual.shape(), expected.shape());
+        let values = f32_values(&actual).await?;
+        for (i, (&a, &b)) in values.iter().zip(expected.as_slice::<f32>()?.iter()).enumerate() {
+            assert!((a - b).abs() <= 1e-6, "F32 paged attention [{i}]: {a} vs {b}");
+        }
+        Ok(())
+    }
+
+    let owner = vulkan(&["nn", "reduce", "data"])?;
+    check::<false>(&owner, DType::F32).await?;
+    check::<true>(&owner, DType::BF16).await?;
+    check::<true>(&owner, DType::F32).await
 }

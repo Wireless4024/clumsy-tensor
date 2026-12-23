@@ -80,15 +80,16 @@ is separate from the decode scales stored with quantized data. See the [shared A
 with every query attending to every key. Query and key lengths may differ;
 both must be positive. Keys and values are dense BF16, queries are dense BF16
 or F32 (F32 queries use BF16 working values and return BF16-rounded F32).
-It supports the existing first-order BF16/F32 cotangents; a tracked query must
-be BF16. There is no causal
-offset, sliding window, append operation or encoded-input dispatch in this API.
+On CPU, CUDA and HIP it supports first-order BF16/F32 cotangents; a tracked
+query must be BF16. There is no causal offset, sliding window, append operation
+or encoded-input dispatch in this API.
 
-The BF16 path uses tiled online softmax and split-KV combination with F32
-accumulation, without allocating the full score matrix. Backend adapters execute
-the shared kernel algorithm; that does not make cross-backend output bitwise
-identical or establish a performance target.
+On Vulkan SPIR-V, [dense and paged attention](../features/clumsy-tensor.md#paged-attention)
+are forward only. BF16 attention streams visible keys without storing a full
+score matrix. The F32 cache does allocate scores and needs both the `nn` and
+`reduce` shader families.
 
+On CPU, CUDA and HIP the BF16 path uses tiled online softmax and F32 accumulation.
 Dense attention chooses its split count before creating query-tile metadata and
 retains that decision through saved backward state. Ordinary unsplit dense calls
 can use 128-row query tiles when they still supply at least one block per GPU
