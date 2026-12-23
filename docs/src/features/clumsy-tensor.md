@@ -152,7 +152,7 @@ Target-shape reductions, sums of squares, weighted sums, `extreme_index`,
 | Operation | Element types | WGPU |
 | --- | --- | --- |
 | [`operation::sorting::{sort, sort_values, argsort}`](../tensors/sorting.md) | U8, U16, U32, I64, F16, BF16, F32, F64 | U8, U16, U32, I64, F16 and BF16. Sorted values use checked gather except for untracked U32/I64 `sort_values`. BF16 value gradients use the saved permutation. |
-| `index_select`, `gather`, `scatter`, `scatter_add`, `index_add` | Values F32, F64, F16, BF16, U8, U16, U32, I64. Indices U8, U16, U24, U32, I64 | Same types with matching [indexing shaders](clumsy-kernels.md#indexing-shader-builds); F64 optional. F32 and BF16 first-order value gradients tested. No index gradients or capture |
+| `index_select`, `gather`, `scatter`, `scatter_add`, `index_add` | Values F32, F64, F16, BF16, U8, U16, U32, I64. Indices U8, U16, U24, U32, I64 | Same forward types with matching [indexing shaders](clumsy-kernels.md#indexing-shader-builds). First-order value gradients for F32, F64 and BF16 (F32 or BF16 cotangents), including repeated IDs. F64 arithmetic requires Float64. No index gradients or capture |
 | [`operation::loss::cross_entropy`](../training/normalization-and-loss.md#cross-entropy-from-logits) | Logits F32, F64. Labels U8, U16, U24, U32, I64 | Same types on Vulkan SPIR-V, all reductions and first-order logits gradients. Mean also requires `indexing`. No capture |
 
 First-order vector selection backward on CPU/CUDA/HIP uses bounded membership

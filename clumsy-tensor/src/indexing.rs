@@ -28,10 +28,12 @@ impl Tensor {
     /// U8/U16/U24/U32/I64 maximum is a zero-producing sentinel; other out-of-range
     /// indices, including negatives, are errors. F32/F64 and first-order BF16 value gradients sum
     /// duplicate reads; integer indices are nondifferentiable.
+    /// On WGPU, tracked indexing also checks the shaders needed for value gradients.
     pub async fn index_select(&self, indices: &Self, dim: impl crate::Dim) -> Result<Self> {
         execute(self, indices, None, dim, IndexOp::IndexSelect, "index_select", true).await
     }
-    /// The same selection kernel without the device-to-host bounds-validation pass.
+    /// The same selection without forward bounds validation. Backward still
+    /// validates the saved indices, so tracked WGPU calls need the validator.
     /// Shape, storage, dtype and owner validation remain unchanged.
     /// # Safety
     /// Every index must be in `[0, self.layout().dim(resolved_dim))` or the dtype's maximum
@@ -53,9 +55,10 @@ impl Tensor {
         execute(source, indices, Some(self), dim, IndexOp::Scatter, "scatter", true).await
     }
     /// Scatter into a copy of self, adding every source contribution.
-    /// F32/F64 may use atomics: duplicate addition order is unspecified.
+    /// CPU/CUDA/HIP F32/F64 may use atomics: duplicate addition order is unspecified.
+    /// WGPU adds in source-axis order.
     /// Integers wrap; F16/BF16 round after each addition.
-    /// F32/F64 gradients preserve the base and gather each source contribution.
+    /// F32/F64 and first-order BF16 gradients preserve the base and gather each source contribution.
     pub async fn scatter_add(&self, indices: &Self, source: &Self, dim: impl crate::Dim) -> Result<Self> {
         execute(
             source,
@@ -128,10 +131,11 @@ async fn execute_on_owner(
             None => &[source],
         };
         if source.dtype() == DType::BF16 && crate::autograd::recording() && values.iter().any(|v| v.requires_grad()) {
-            family::bf16_gradient(values, name)?;
-            true
+            Some(family::bf16_gradient(values, name)?)
+        } else if family::track_values(values, name)? {
+            Some(family::float_gradient(source.dtype(), name)?)
         } else {
-            family::track_values(values, name)?
+            None
         }
     };
     crate::capture::reject("indexing capture is not implemented")?;
@@ -164,9 +168,13 @@ async fn execute_on_owner(
                 Some([source, indices, base]) => &[source, indices, base],
                 Some(_) => unreachable!("one transfer per indexing input"),
             };
+            #[cfg(feature = "dynamic")]
+            if let (Some(gradient), crate::DeviceRef::Dynamic(device)) = (tracked, target.device()) {
+                backward::offered::<$I>(device, inputs, &prepared, dim, checked, gradient.dtype)?;
+            }
             let result = typed::<$I, $T>(inputs, &prepared, name, checked).await?;
-            let result = if tracked {
-                backward::record(result, inputs[0], inputs[1], inputs.get(2).copied(), dim, op, name)?
+            let result = if let Some(gradient) = tracked {
+                backward::record(result, inputs, dim, op, name, gradient)?
             } else {
                 result
             };

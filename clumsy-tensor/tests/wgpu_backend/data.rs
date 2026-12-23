@@ -36,7 +36,10 @@ use clumsy_tensor::{
     SortOrder,
     operation::sorting,
 };
-use coverage::Routes;
+use coverage::{
+    Routes,
+    exact,
+};
 
 fn casts() -> [(DType, DType, &'static str); 216] {
     macro_rules! pairs {
@@ -129,15 +132,7 @@ fn inventory() -> Result<()> {
     for name in [clumsy_fp8_e5m2_peak::TYPED.name(), clumsy_fp8_e5m2_to_e4::TYPED.name()] {
         routes.insert(name, "internal: paged FP8 attention's fp8_to_e4");
     }
-    coverage::verify(&clumsy_kernels::DATA, routes, &[])
-}
-
-async fn exact(cpu: &Tensor, gpu: &Tensor, owner: &Device) -> Result<()> {
-    assert!(gpu.device().same_device(&owner.as_ref()));
-    assert_eq!(cpu.shape(), gpu.shape());
-    assert_eq!(cpu.dtype(), gpu.dtype());
-    assert_eq!(to_le_bytes(cpu).await?, to_le_bytes(gpu).await?);
-    Ok(())
+    coverage::verify(&clumsy_kernels::DATA, routes, &[], Routes::new())
 }
 
 async fn tracked(cpu: &Tensor, gpu: &Tensor, expected: Tensor, actual: Tensor) -> Result<()> {

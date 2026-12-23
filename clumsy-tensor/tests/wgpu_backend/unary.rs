@@ -178,7 +178,7 @@ fn inventory() -> Result<()> {
             routes.insert(name, route);
         }
     }
-    coverage::verify(&clumsy_kernels::UNARY, routes, &[])
+    coverage::verify(&clumsy_kernels::UNARY, routes, &[], Routes::new())
 }
 
 async fn run(case: &Case, owner: &Device) -> Result<()> {

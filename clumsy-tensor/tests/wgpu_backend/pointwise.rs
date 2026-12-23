@@ -260,8 +260,8 @@ fn cases() -> Matrix {
 #[ignore = "requires unfiltered binary and ternary xtask spirv builds and their CLUMSY_KERNEL_BUNDLE"]
 fn inventory() -> Result<()> {
     let matrix = cases();
-    coverage::verify(&clumsy_kernels::BINARY, matrix.binary, &[])?;
-    coverage::verify(&clumsy_kernels::TERNARY, matrix.ternary, &[])
+    coverage::verify(&clumsy_kernels::BINARY, matrix.binary, &[], Routes::new())?;
+    coverage::verify(&clumsy_kernels::TERNARY, matrix.ternary, &[], Routes::new())
 }
 
 // Powers of two for divisors make the Full results and both division partials

@@ -87,6 +87,12 @@ Overwrite `scatter` zeros the overwritten base positions and differentiates
 only the **last** source occurrence for each destination. Sentinels contribute
 zero. Index tensors themselves are nondifferentiable.
 
+For BF16 updates, if either tracked input uses F32 gradients, supply an F32
+seed. Each input still receives its declared gradient dtype. On WGPU a tracked
+call needs the shaders for its requested nonempty gradient destinations, even
+when the forward only copies bits. An additive base gradient reuses the seed;
+it needs a `data` cast instead of an indexing adjoint when narrowing to BF16.
+
 Each gradient destination accumulates its floating-point contributors in order.
 Shared integer index groups avoid repeating the search for each output. Gather's
 smaller non-axis domains leave the unselected source region with zero gradient.

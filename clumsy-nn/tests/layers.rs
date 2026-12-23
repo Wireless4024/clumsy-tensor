@@ -12,29 +12,40 @@ async fn wgpu_embedding_uses_the_selected_owner() -> Result<()> {
     let device = Device::from_env()?;
     clumsy_tensor::transfer::set_auto_transfer(false);
     assert!(matches!(&device, Device::Dynamic(d) if d.erased().backend().name() == "wgpu"));
-    let store = VarStore::for_training()?;
-    store.insert_parameter(
-        "weight",
-        TensorMut::from_slice_on(&[1f32, 2., 3., 4., 5., 6.], &[3, 2], &device).await?,
-    )?;
-    let tokens = embedding(3, 2, VarBuilder::from_store(store, DType::F32, device.clone())).await?;
-    let ids = Tensor::from_slice_on(&[2u32, u32::MAX, 1, 2], &[2, 2], &device)
-        .await?
-        .permute(&[1, 0])?;
-    let output = tokens.forward_single(&ids).await?;
-    assert!(output.device().same_device(&device.as_ref()));
-    assert!(output.layout().dims().eq([2, 2, 2]));
-    assert_eq!(
-        output.to_device(&Device::Cpu).await?.as_slice::<f32>()?,
-        [5., 6., 3., 4., 0., 0., 5., 6.]
-    );
-    let gradients = backward(&output, None, BackwardMode::Detached).await?;
-    let weight = gradients.get(tokens.weight().as_tensor()?)?.unwrap();
-    assert!(weight.device().same_device(&device.as_ref()));
-    assert_eq!(
-        weight.to_device(&Device::Cpu).await?.as_slice::<f32>()?,
-        [0., 0., 1., 1., 2., 2.]
-    );
+    let run = async |owner: &Device, dtype| -> Result<_> {
+        let store = VarStore::for_training()?;
+        let values = [1f32, 2., 3., 4., 5., 6.];
+        let table = if dtype == DType::BF16 {
+            TensorMut::from_slice_on(&values.map(BF16::from_f32), &[3, 2], owner).await?
+        } else {
+            TensorMut::from_slice_on(&values, &[3, 2], owner).await?
+        };
+        store.insert_parameter("weight", table)?;
+        let tokens = embedding(3, 2, VarBuilder::from_store(store, dtype, owner.clone())).await?;
+        let ids = Tensor::from_slice_on(&[2u32, u32::MAX, 1, 2], &[2, 2], owner)
+            .await?
+            .permute(&[1, 0])?;
+        let output = tokens.forward_single(&ids).await?;
+        assert!(output.device().same_device(&owner.as_ref()));
+        assert!(output.layout().dims().eq([2, 2, 2]));
+        assert_eq!(output.dtype(), dtype);
+        let gradients = backward(&output, None, BackwardMode::Detached).await?;
+        let weight = gradients.get(tokens.weight().as_tensor()?)?.unwrap();
+        assert!(weight.device().same_device(&owner.as_ref()));
+        assert_eq!(weight.dtype(), DType::F32);
+        Ok((output.detach(), weight.clone()))
+    };
+    for dtype in [DType::F32, DType::BF16] {
+        let (expected, gradient) = run(&Device::Cpu, dtype).await?;
+        let (actual, weight) = run(&device, dtype).await?;
+        assert_eq!(to_le_bytes(&actual).await?, to_le_bytes(&expected).await?);
+        assert_eq!(to_le_bytes(&weight).await?, to_le_bytes(&gradient).await?);
+        assert_eq!(
+            expected.to_dtype(DType::F32).await?.as_slice::<f32>()?,
+            [5., 6., 3., 4., 0., 0., 5., 6.]
+        );
+        assert_eq!(gradient.as_slice::<f32>()?, [0., 0., 1., 1., 2., 2.]);
+    }
     Ok(())
 }
 

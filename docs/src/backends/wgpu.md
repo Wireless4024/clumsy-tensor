@@ -136,7 +136,7 @@ The copy and the contiguous operation both need runnable shader records.
 | Tensor random numbers | [Uniform and normal fills, dropout and mask replay](../features/clumsy-tensor.md#random-numbers) use the data family on the selected device. First-order dropout gradients replay in F32 or F64. F64 needs an optional shader record. |
 | Dense AdamW | [F32 parameters, gradients and moments](#first-order-training) on one owner. The `optim` family updates the parameter and both moments in place. |
 | Tensor sorting | [Row sorting](../tensors/sorting.md) on U8, U16, U32, I64, F16 and BF16. BF16 backward scatters through the saved permutation with F32 or BF16 cotangents. |
-| Tensor indexing | [Selection, gather and updates](../features/clumsy-tensor.md#sorting-indexing-and-loss), including dense `clumsy-nn` embedding lookup with its `wgpu` feature. Use same-owner inputs with fewer than 2^31 logical elements per tensor and per axis. Bounds checking reads back one U64 status per 1,024 IDs, not the table or the IDs. Updates preserve source order. |
+| Tensor indexing | [Selection, gather and updates](../features/clumsy-tensor.md#sorting-indexing-and-loss), including dense `clumsy-nn` embedding lookup and weight gradients with its `wgpu` feature. Use same-owner inputs with fewer than 2^31 logical elements per tensor and per axis. Bounds checking reads back one U64 status per 1,024 IDs, not the table or the IDs. Updates preserve source order. Tracked calls check the required [value gradient](../tensors/indexing.md#value-gradients) shaders before dispatch. |
 | Rotary and attention | The cached [`rotary_split_half`](../features/clumsy-tensor.md#split-half-rotary) kernel supports BF16 forward and F32 input gradients with frozen factors. [Dense and paged attention](../features/clumsy-tensor.md#paged-attention) supports forward execution with grouped heads and KV append; BF16 streaming needs SPIR-V. |
 | Kernel entries | An embedded family entry with a shader form and an `admit` predicate, through `Operation::Kernel`, with the packet Tensor's `Kernel` binding callback builds. Tensor refuses an entry without them before binding its packet. Each device extracts the module's archive once and compiles only the entries it uses. Later launches reuse the pipelines. |
 | Prepared kernel work | Retained typed pipeline, bindings and resources; replay enqueues without provider, module or resource rediscovery. |
@@ -181,31 +181,35 @@ behavior, which every portable record is. The first record of a float entry
 restricts it and has not run on a Mac. Results for NaN, infinity and subnormal
 inputs are therefore not established on a Mac by either route.
 
-### Check pointwise and reduction coverage
+### Check pointwise, reduction, data and indexing coverage
 
 Build the families below without entry filters. Include `indexing` for sorted
 values, `max_with_index` and mean cross-entropy. The tests `unary::inventory`,
-`pointwise::inventory`, `reduce::inventory` and `data::inventory`
+`pointwise::inventory`, `reduce::inventory`, `data::inventory` and `indexing::inventory`
 compare each generated inventory under `target/kernels/spirv` with the receipt,
 embedded SPIR-V archive and typed cases. They need no adapter. Native
-alternatives, blocked signatures and unavailable packets are reported separately.
+alternatives, blocked signatures, exclusions and unavailable packets are reported separately.
 Compare public operations and first-order gradients with the CPU on Vulkan:
 
 ```sh
 cargo xtask spirv --locked --family unary,binary,ternary,reduce,data,indexing --verify --store "$CLUMSY_KERNEL_BUNDLE"
 CLUMSY_AUTO_TRANSFER=0 CLUMSY_DEVICE_LOCK=wait CLUMSY_DEVICE='wgpu(adapter=0)' \
   cargo test --locked -p clumsy-tensor --no-default-features --features wgpu \
-  --test wgpu_backend --test rng --lib -- --ignored unary:: pointwise:: reduce:: data:: \
+  --test wgpu_backend --test rng --test indexing --lib -- --ignored unary:: pointwise:: reduce:: data:: \
+  indexing:: wgpu_indexing \
   wgpu_fill_ wgpu_copy_ wgpu_random_constructors wgpu_all_six_fills wgpu_fp8_ wgpu_e5_to_e4 \
   --skip filtered_ --skip no_float64 --test-threads=1 --nocapture
+CLUMSY_AUTO_TRANSFER=0 CLUMSY_DEVICE_LOCK=wait CLUMSY_DEVICE='wgpu(adapter=0)' \
+  cargo test --locked -p clumsy-nn --no-default-features --features wgpu \
+  --test layers -- --ignored --exact wgpu_embedding_uses_the_selected_owner
 ```
 
 `pointwise::matrix` needs ordered Full division. `unary::double`, the pointwise
-matrix and the F64 reduction and data cases require native Float64 and its
+matrix and the F64 arithmetic in reduction, data and indexing cases require native Float64 and its
 float controls. `unary::mixed_precision_affine` and `data::mixed_precision_cast`
 also need independent 16- and 64-bit denormal modes. The RTX 4080 supports
 both tests; the RX 9070 XT on RADV ties these modes. A refusal is not numerical
-coverage. Run `reduce::no_float64` and `wgpu_random_constructors_and_dropout_share_full_width_streams`
+coverage. Run `reduce::no_float64`, `indexing::no_float64` and `wgpu_random_constructors_and_dropout_share_full_width_streams`
 separately with `CLUMSY_DEVICE='wgpu(adapter=0,features=none)'` to test refusal.
 
 `pointwise::filtered_binary` instead requires a diagnostic binary bundle with
@@ -228,6 +232,19 @@ must run, but tracking logits must fail without `clumsy_cross_entropy_backward_u
 For `data::filtered_backward`, publish just `clumsy_dropout_bf16` and
 `clumsy_cast_f32_bf16` in a separate `data` bundle. Both run untracked, but
 tracking needs F32 dropout replay and a BF16 to F32 cast, respectively.
+
+For `indexing::filtered_backward`, use a separate store with `clumsy_cast_bf16_f32`
+as its only `data` entry and the `indexing` entries below. This omits the U32
+adjoint, the U16 validator and the F32 to BF16 cast for a
+mixed-precision additive base. Untracked reads and base-only addition still work.
+
+```text
+clumsy_validate_indices_u32   clumsy_index_select_u32_f32
+clumsy_index_add_u32_f32      clumsy_scatter_u32_f32
+clumsy_index_select_u16_f32   clumsy_index_backward_u16_f32
+clumsy_validate_indices_u8    clumsy_index_add_u8_bf16
+clumsy_index_backward_u8_f32
+```
 
 ## First-order training
 

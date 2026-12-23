@@ -183,7 +183,12 @@ fn inventory() -> Result<()> {
     classes::<U24>(&mut routes);
     classes::<u32>(&mut routes);
     classes::<i64>(&mut routes);
-    coverage::verify(&clumsy_kernels::REDUCE, routes, &["clumsy_rmsnorm_bf16_q8_1"])
+    coverage::verify(
+        &clumsy_kernels::REDUCE,
+        routes,
+        &["clumsy_rmsnorm_bf16_q8_1"],
+        Routes::new(),
+    )
 }
 
 async fn check(cpu: &Tensor, gpu: &Tensor, expected: Tensor, actual: Tensor) -> Result<()> {

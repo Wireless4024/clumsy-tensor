@@ -173,7 +173,7 @@ async fn cuda_indexed_value_gradients() -> Result<()> {
 #[clumsy_compute_macros::test]
 #[ignore = "requires rebuilt native indexing family"]
 async fn hip_indexed_value_gradients() -> Result<()> {
-    reference(Device::hip(0)?).await
+    reference(clumsy_tensor::DeviceSelector::Hip(0).open_with_env_images()?).await
 }
 #[cfg(all(feature = "cuda", feature = "hip"))]
 #[clumsy_compute_macros::test]

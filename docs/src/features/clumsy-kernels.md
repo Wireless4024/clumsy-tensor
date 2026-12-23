@@ -137,7 +137,7 @@ including padding, and keep output storage disjoint from all inputs.
 | Validate indices | One 32-lane workgroup per active row, grid-striding over 1,024-index chunks. Even empty input writes one U64 status. |
 | Gather, index-select | U8, U16, U32, I64, F16, BF16, F32, F64. Scalar and contiguous slice reads; one Y group covers slice tiles by striding. |
 | Scatter, scatter-add, index-add | Same values. One writer per axis lane, in source order, with `update_phase = 0`. No dynamic scratch. The two-phase floating-point atomic exports are excluded. |
-| Index backward | F32, F64, BF16 and BF16↔F32. Each destination gathers its contributions without launch-owned scratch. |
+| Index backward | Seed → destination: F32 → F32, F64 → F64, BF16 → BF16 and F32 → BF16. Each destination gathers its contributions without launch-owned scratch. BF16 → F32 also compiles for all five index widths, but [Tensor](../tensors/indexing.md#value-gradients) requires an F32 seed for an F32 destination. |
 
 These are low-level SPIR-V exports, not Tensor dispatch guarantees. Check the
 record's device requirements, including Float64 where needed.

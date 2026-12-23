@@ -6,6 +6,8 @@
 mod coverage;
 #[path = "wgpu_backend/data.rs"]
 mod data;
+#[path = "wgpu_backend/indexing.rs"]
+mod indexing;
 #[path = "wgpu_backend/pointwise.rs"]
 mod pointwise;
 #[path = "wgpu_backend/reduce.rs"]
