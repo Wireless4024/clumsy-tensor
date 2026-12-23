@@ -77,7 +77,7 @@ use crate::{
 };
 
 const FORMAT: &str = "clumsy.checkpoint";
-const VERSION: u32 = 1;
+const VERSION: u32 = 2;
 /// The header entry of a part that says what the part is of.
 const PART_KEY: &str = "clumsy.checkpoint.part";
 const MANIFEST: &str = "manifest.json";
@@ -379,13 +379,17 @@ fn write(directory: &Path, files: &[(String, Staged)]) -> io::Result<()> {
     for (name, staged) in files {
         // A part goes to its file a value at a time, under a name of this process's own, and
         // is linked to its name once it is whole and on disk: a name that is held stays held.
-        // The file keeps the permissions this process gives a file it creates.
+        // The file keeps the permissions this process gives a file it creates. The writer
+        // fills a temporary file beside it first, which stays behind if the process is killed.
         let own = directory.join(format!(".{name}.{}", std::process::id()));
         let created = OpenOptions::new().write(true).create_new(true).open(&own)?;
         let permissions = created.metadata()?.permissions();
         drop(created);
         let written = (staged.write(&own).map_err(io::Error::other))
-            .and_then(|()| fs::set_permissions(&own, permissions))
+            .and_then(|()| match fs::metadata(&own)?.permissions() == permissions {
+                true => Ok(()),
+                false => fs::set_permissions(&own, permissions),
+            })
             .and_then(|()| File::open(&own)?.sync_all())
             .and_then(|()| fs::hard_link(&own, directory.join(name)));
         let removed = fs::remove_file(&own);

@@ -193,8 +193,8 @@ coordinate holds every value whole, and says so with `Held::entire`. A value
 nobody describes is restored whole into a tensor of its shape. A process
 reads a value only from the parts that hold some of what its seats hold of
 it, and every value that is read is checked against its hash in the manifest.
-The hash is the XXH128 of the value's bytes, which costs about what reading
-them does. It finds a value that decayed where it was kept and a copy that
+The hash is the XXH128 of the value's bytes, which costs a small part of what
+reading them does. It finds a value that decayed where it was kept and a copy that
 differs from another, and is no guard against bytes that were forged.
 
 Seats that hold other values than the checkpoint are refused, and nothing is
@@ -484,7 +484,7 @@ lists them.
   in a release build. Its stores were read and hashed in 7.2 s, of which the
   hash took 0.4 s, and written and published in 3.9 s, and the process held
   12.7 GiB of host memory at the most. It was restored in 9.9 s with 9.7 GiB.
-  Nearly all of that time copies bytes: off the card and into a file, and
+  Most of that time copies bytes: off the card and into a file, and
   back. No step had been taken, so the moments, two thirds of the bytes, were
   zeros, and the parts were restored right after they were written, on the
   overlay filesystem of a container, where zeros are written faster than

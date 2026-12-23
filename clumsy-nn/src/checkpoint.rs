@@ -198,7 +198,8 @@ pub(crate) fn saved_state(archive: &SourceArchive<'_>) -> Result<SavedState> {
     })
 }
 /// The hash a checkpoint keeps of the bytes of a value: XXH3 of 128 bits, which `xxhsum`
-/// calls XXH128, in its canonical byte order. It costs about what reading the bytes does.
+/// calls XXH128, in its canonical byte order. It costs a small part of what copying the
+/// bytes does.
 ///
 /// It tells a value that decayed where it was kept, or that is not the copy another holds.
 /// It is not a cryptographic hash: bytes can be made to collide on purpose.
@@ -235,10 +236,10 @@ impl Snapshot {
 /// A file of values that was read and is not yet written.
 pub(crate) struct Staged {
     header: std::collections::HashMap<String, String>,
-    values: Vec<(Box<str>, Dtype, Vec<usize>, Vec<u8>)>,
+    values: Box<[(Box<str>, Dtype, Vec<usize>, Vec<u8>)]>,
 }
 impl Staged {
-    /// Write the file at `path` a value at a time, so that it is never whole in memory. A
+    /// Write the file at `path` a value at a time, so that no second copy of it is in memory. A
     /// file that is there is replaced, and nothing is synced.
     pub(crate) fn write(&self, path: &std::path::Path) -> Result<()> {
         let views = (self.values.iter())
