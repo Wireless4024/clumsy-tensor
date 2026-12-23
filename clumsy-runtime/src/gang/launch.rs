@@ -341,13 +341,14 @@ pub enum End {
 /// was starting again alone among them. A gang that fell while the hub was failing, or within the
 /// two seconds before the hub was seen to, goes with the hub and costs no restart of its own.
 /// Each restart is one line on standard error. A gang that was started again and fails before
-/// it has started also says what it was started again after: what ended the last attempt that
-/// had started, the gang's own or the hub's that every gang starts again with, or the first
-/// attempt when none had. A host that is gone is named by the attempt that lost it, and can be
-/// what keeps the next from starting. In a job of several gangs that cause begins with the gang
-/// it is of. A job with a gang that was [refused](End::Refused) ends there, and what a refused member said is a line on standard
-/// error as well. A member of a gang that has not ended may have said so when another gang's
-/// failure ends the job, or the hub's failure its epoch: the job then ends as refused too,
+/// it has started also says what it was started again after. An attempt that does not start
+/// passes on the cause it was started after, so that is what ended the last attempt that had
+/// started, or the first when none had: an attempt of the gang's own, or of the hub's once the
+/// hub has started every gang again. A host that is gone is named by the attempt that lost it,
+/// and can be what keeps the next from starting. In a job of several gangs that cause begins
+/// with the gang it is of. A job with a gang that was [refused](End::Refused) ends there, and
+/// what a refused member said is a line on standard error as well. A member of a gang that has not ended may have said
+/// so when another gang's failure ends the job, or the hub's failure its epoch: the job then ends as refused too,
 /// and no restart is spent. `program` keeps the invitation of the last gang incarnation in its
 /// environment.
 ///

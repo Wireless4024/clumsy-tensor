@@ -321,8 +321,9 @@ again and fails before it has started ends with both causes, its own and,
 after `the gang had been started again after:`, that of the last attempt
 that had started, or of the first when none had: a host that is gone is named
 by the attempt that lost it, and can be what keeps the next from starting. In
-a job of several gangs that cause begins with the gang it is of, `gang 0:`
-when the hub's failure started every gang again. A restarted gang is a new
+a job of several gangs that cause begins with the gang it is of, and it is
+the hub's, `gang 0:`, once the hub's failure has started every gang again. A
+restarted gang is a new
 *incarnation*: the program is run again and every member is a new process.
 The launcher has hung up on every member of the old one and seen each of them
 gone first, and a process of the old incarnation that is somehow still there

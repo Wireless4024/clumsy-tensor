@@ -280,8 +280,9 @@ impl World {
     }
 
     /// Wait until every process of this World is ready. The passes follow. The gangs of a job
-    /// join each other here, each once its own members are ready. A World in a job starts
-    /// once, and a process that starts it again is [refused](gang::Refusal).
+    /// join each other here, each once its own members are ready, and their World starts
+    /// once: a process of a job of several gangs that starts it again is
+    /// [refused](gang::Refusal).
     pub async fn start(&self) -> Result<()> {
         match &self.carrier {
             Carrier::Alone(_) => Ok(()),
