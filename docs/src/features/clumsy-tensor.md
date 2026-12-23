@@ -62,11 +62,11 @@ Unary and binary dispatch match those 18 and nothing else.
 | --- | --- | --- | --- | --- | --- | --- | --- |
 | F32 | Yes | Yes | Yes | Yes | Every operation | The widest set | The widest shader set |
 | F64 | Yes | Yes | Yes | Yes | Every operation | As F32, without `log1p` and `log10` | Unary operations without `log1p` and `log10`, arithmetic, comparisons, `max`, `min`, `where` values, `Fma`, casts, [indexing and cross-entropy](#sorting-indexing-and-loss), [reductions and normalization](#reductions-and-normalization), [random fills and dropout](#random-numbers). An entry that computes in F64 needs a device that grants 64-bit floats |
-| BF16 | Yes | Yes | Yes | Yes | Every operation | 30 unary operations, arithmetic, comparisons, and `Add` with an F32 operand | 30 unary operations, arithmetic, comparisons, `max`, `min`, `Add` with an F32 operand, casts, `where` values, indexing, `argmin`, `argmax`, matmul, [softmax and normalization](#reductions-and-normalization), `conv1d`, [random fills and dropout](#random-numbers), and as a decode target |
-| F16 | Yes | Yes | Yes | Yes | Every operation | 30 unary operations with F32 gradients; forward arithmetic and comparisons | 30 unary operations, arithmetic, comparisons, `max`, `min`, casts, `where` values, indexing, [dropout](#random-numbers) and [matmul with F32 accumulation](#matmul-routes) |
+| BF16 | Yes | Yes | Yes | Yes | Every operation | 30 unary operations, arithmetic, comparisons, and `Add` with an F32 operand | 30 unary operations, arithmetic, comparisons, `max`, `min`, `Add` with an F32 operand, casts, `where` values, sorting, indexing, `argmin`, `argmax`, matmul, [softmax and normalization](#reductions-and-normalization), `conv1d`, [random fills and dropout](#random-numbers), and as a decode target |
+| F16 | Yes | Yes | Yes | Yes | Every operation | 30 unary operations with F32 gradients; forward arithmetic and comparisons | 30 unary operations, arithmetic, comparisons, `max`, `min`, casts, `where` values, sorting, indexing, [dropout](#random-numbers) and [matmul with F32 accumulation](#matmul-routes) |
 | F8E4M3FN, F8E5M2 | Yes | Yes | Yes | Yes | Every operation | `sqr`, `cube`, `powf`, `powi`, matmul inputs and casts | `sqr`, `cube`, `powf`, `powi`, `Fma`, casts and [dense matmul with F32 accumulation](#matmul-routes) |
 | F8E8M0FNU, F4E2M1FN | Yes | Yes | Yes | Yes | `identity` and the comparisons | Casts only | Casts only |
-| U8, U16, U32, I64 | Yes | Yes | Yes | Yes | Every operation | Comparisons, `max`, `min`, `where`, sort, indexing, the convolution family, a unary subset. U8 also has `BitAnd` and `BitOr`. No `add`, `sub`, `mul` or `div` | Comparisons, `max`, `min`, `where` masks and values, casts, indexing, class labels and the integer unary subset. U8 also has `BitAnd` and `BitOr` |
+| U8, U16, U32, I64 | Yes | Yes | Yes | Yes | Every operation | Comparisons, `max`, `min`, `where`, sort, indexing, the convolution family, a unary subset. U8 also has `BitAnd` and `BitOr`. No `add`, `sub`, `mul` or `div` | Comparisons, `max`, `min`, `where` masks and values, casts, sorting, indexing, class labels and the integer unary subset. U8 also has `BitAnd` and `BitOr` |
 | I8, I16, I32, U64 | Yes | Yes | Yes | Yes | Every operation | The integer unary subset and casts | The integer unary subset and casts |
 | DECIMAL128, DECIMAL512 | Yes | Yes | Yes | CPU only | Arithmetic, comparisons, unary including the decimal-only functions, matmul, `sum`, `softmax`, `where`, Newton-CG | No | No |
 | U24 | No | Yes | Yes | By copy | As an index or label type only | As an index or label type only | As an index or label type only |
@@ -151,7 +151,7 @@ Target-shape reductions, sums of squares, weighted sums, `extreme_index`,
 
 | Operation | Element types | WGPU |
 | --- | --- | --- |
-| [`operation::sorting::{sort, sort_values, argsort}`](../tensors/sorting.md) | U8, U16, U32, I64, F16, BF16, F32, F64 | No |
+| [`operation::sorting::{sort, sort_values, argsort}`](../tensors/sorting.md) | U8, U16, U32, I64, F16, BF16, F32, F64 | U8, U16, U32, I64, F16 and BF16. Sorted values use checked gather except for untracked U32/I64 `sort_values`. BF16 value gradients use the saved permutation. |
 | `index_select`, `gather`, `scatter`, `scatter_add`, `index_add` | Values F32, F64, F16, BF16, U8, U16, U32, I64. Indices U8, U16, U24, U32, I64 | Same types with matching [indexing shaders](clumsy-kernels.md#indexing-shader-builds); F64 optional. F32 and BF16 first-order value gradients tested. No index gradients or capture |
 | [`operation::loss::cross_entropy`](../training/normalization-and-loss.md#cross-entropy-from-logits) | Logits F32, F64. Labels U8, U16, U24, U32, I64 | Same types on Vulkan SPIR-V, all reductions and first-order logits gradients. Mean also requires `indexing`. No capture |
 
@@ -192,13 +192,13 @@ generated [convolution entries](https://github.com/Wireless4024/clumsy-tensor/bl
 | Copy | Every storable type except `BigInteger` and `UBigInteger` | Every dense scalar of 8, 16, 24, 32 or 64 bits. [External axes and pointwise packing](../backends/wgpu.md#supported-execution) for wide views |
 | Fill | The registered types. Decimals on CPU only | Every dense scalar of 8, 16, 24, 32 or 64 bits |
 | `Rng::uniform`, `Rng::normal` | F32, F64, BF16 | [Random numbers](#random-numbers) |
-| Dropout | F32, F64, F16, BF16 | [Forward and replay](#random-numbers) |
+| Dropout | F32, F64, F16, BF16 | [Forward, replay and first-order gradients](#random-numbers) |
 
 ### Casts
 
 | Pairs | CPU | CUDA and HIP | WGPU |
 | --- | --- | --- | --- |
-| Any ordered pair among U8, I8, U16, I16, U32, I32, U64, I64, F32, F64, F16, BF16, F8E4M3FN, F8E5M2, F4E2M1FN | Yes | Yes | Yes. A pair whose entry computes in F64 needs a device that grants 64-bit floats. Strided sources pack on the device |
+| Any ordered pair among U8, I8, U16, I16, U32, I32, U64, I64, F32, F64, F16, BF16, F8E4M3FN, F8E5M2, F4E2M1FN | Yes | Yes | Yes. F64 arithmetic requires Float64. F16 to F64 also needs independent 16- and 64-bit denormal modes. Strided sources pack on the device |
 | F32, F64, F16, BF16 to F8E8M0FNU. F8E8M0FNU to F32, F64 | Yes | Yes | Yes. A pair whose entry computes in F64 needs a device that grants 64-bit floats |
 | `FloatExpansion` to and from F32 and F64, and between expansions | Yes | Yes | No |
 | F32 and F64 to and from DECIMAL128 and DECIMAL512 | Yes | No | No |
@@ -611,7 +611,7 @@ element type.
 | Operation | Element types | CPU, CUDA, HIP | WGPU |
 | --- | --- | --- | --- |
 | `Rng::uniform`, `Rng::normal` | F32, F64, BF16 | Yes | F32, BF16; optional F64 |
-| `Rng::dropout`, `DropoutReplay::apply` | F32, F64, F16, BF16 | Yes | F32, F16, BF16; optional F64. Forward only |
+| `Rng::dropout`, `DropoutReplay::apply` | F32, F64, F16, BF16 | Yes | F32, F16, BF16; optional F64. First-order backward replays in F32 or F64 |
 
 On CPU, CUDA and HIP, detached dropout backward replays directly into the
 [gradient destination](clumsy-kernels.md#dropout-gradient-destinations).
@@ -621,9 +621,9 @@ inputs use F32 gradients. Recorded backward retains the seed's history.
 On WGPU, F64 needs the [Data shaders](clumsy-kernels.md#data-shader-entries)
 with native Float64 and their required float controls. A zero-standard-deviation
 normal uses ordinary [fill](#data), not a random shader. Dropout at `p = 0` is
-the identity. Otherwise use an untracked input or `no_grad`; for `0 < p < 1`
-a noncontiguous input also needs a [copy](#data) into logical order. A declined
-random or dropout kernel has no CPU fallback.
+the identity. Tracked F16/BF16 inputs otherwise require the F32 replay entry.
+For `0 < p < 1` a noncontiguous input or cotangent also needs a [copy](#data)
+into logical order. A declined random or dropout kernel has no CPU fallback.
 
 `Rng` is not `Send`, and the default generator is per thread. There is no
 Bernoulli, integer, multinomial or permutation sampler.

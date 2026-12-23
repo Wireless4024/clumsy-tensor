@@ -79,7 +79,7 @@ impl<T, U> RowSortArgs<T, U> {
     }
 }
 #[clumsy_compute::kernel(plan)]
-pub fn plan<T, U>(args: &RowSortArgs<T, U>, _: &(), context: &LaunchContext<'_>) -> PlanResult {
+fn admit<T, U>(args: &RowSortArgs<T, U>) -> Result<u64, LaunchError> {
     if args.flags & !3 != 0 {
         return Err(LaunchError::InvalidWork("invalid row sort flags"));
     }
@@ -94,7 +94,11 @@ pub fn plan<T, U>(args: &RowSortArgs<T, U>, _: &(), context: &LaunchContext<'_>)
     if width == 0 || count > (isize::MAX as usize / width) as u64 {
         return Err(LaunchError::ArithmeticOverflow);
     }
-    LaunchPlan::linear(if args.cols == 0 { 0 } else { args.rows }, 256, 4, context)
+    Ok(if args.cols == 0 { 0 } else { args.rows })
+}
+#[clumsy_compute::kernel(plan)]
+pub fn plan<T, U>(args: &RowSortArgs<T, U>, _: &(), context: &LaunchContext<'_>) -> PlanResult {
+    LaunchPlan::linear(admit(args)?, 256, 4, context)
 }
 
 mod sealed {
@@ -255,12 +259,12 @@ macro_rules! large_entries {
     };
 }
 macro_rules! entries {($keys_cfg:meta,$large:ident,$argsort_plan:path,$keys_plan:path,$argsort:path,$keys:path;$($symbol:ident=>$ty:ty),+) => {paste::paste! {$(
-    #[clumsy_compute::kernel(launch=$argsort_plan)]
+    #[clumsy_compute::kernel(launch=$argsort_plan, admit=admit)]
     /// # Safety
     /// Arguments satisfy row_sort::argsort's full extent, flags and alias contract.
     pub unsafe fn [<clumsy_argsort_last_ $symbol>](args:RowSortArgs<$ty,u32>) {$argsort(&args);}
     #[cfg($keys_cfg)]
-    #[clumsy_compute::kernel(launch=$keys_plan)]
+    #[clumsy_compute::kernel(launch=$keys_plan, admit=admit)]
     /// # Safety
     /// Arguments satisfy row_sort::keys's full extent, flags and alias contract.
     pub unsafe fn [<clumsy_sort_keys_last_ $symbol>](args:RowSortArgs<$ty,$ty>) {$keys(&args);}

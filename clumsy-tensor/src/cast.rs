@@ -231,6 +231,23 @@ fn cast_typed<S: TensorElement + CastKernel<D>, D: TensorElement>(source: &Tenso
 /// The data family's cast entries on a dynamic device.
 #[cfg(feature = "dynamic")]
 async fn dispatch_dynamic(device: &crate::DynamicDevice, source: &Tensor, target: DType) -> Result<Allocation> {
+    // The cotangent follows the cast result, not necessarily the source's
+    // declared gradient. A filtered archive may contain only the forward pair.
+    if crate::autograd::recording()
+        && let Some(input) = source.backprop()
+        && target != input.gradient.dtype
+    {
+        let reverse = match (target, input.gradient.dtype) {
+            (DType::F32, DType::F64) => contiguous_cast_offered::<f32, f64>,
+            (DType::F64, DType::F32) => contiguous_cast_offered::<f64, f32>,
+            (DType::F32, DType::BF16) => contiguous_cast_offered::<f32, crate::BF16>,
+            (DType::F64, DType::BF16) => contiguous_cast_offered::<f64, crate::BF16>,
+            (DType::BF16, DType::F32) => contiguous_cast_offered::<crate::BF16, f32>,
+            (DType::BF16, DType::F64) => contiguous_cast_offered::<crate::BF16, f64>,
+            (from, to) => return Err(TensorError::UnsupportedCast { from, to }.into()),
+        };
+        reverse(device, 0, source.numel())?;
+    }
     macro_rules! pairs {
         ($($s:ident : $S:ty => [$($d:ident : $D:ty),+ $(,)?]);+ $(;)?) => {
             match (source.dtype(), target) {

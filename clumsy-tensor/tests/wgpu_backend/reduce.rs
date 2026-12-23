@@ -36,6 +36,7 @@ use clumsy_tensor::operation::normalization::{
 use coverage::{
     Routes,
     compare,
+    stepped_seeds,
 };
 
 fn extrema<T: TensorElement + ExtremeKernel>(routes: &mut Routes) {
@@ -195,21 +196,6 @@ async fn check(cpu: &Tensor, gpu: &Tensor, expected: Tensor, actual: Tensor) -> 
     )
     .await?;
     check_gradients(cpu, gpu, expected, actual).await
-}
-
-// Exercise both overwrite and accumulation with independently offset, stepped seeds.
-async fn stepped_seeds(expected: &Tensor, owner: &Device) -> Result<[(Tensor, Tensor); 2]> {
-    let n = expected.numel();
-    let data: Vec<_> = (0..2 * n + 2).map(|i| (i % 11) as f32 - 4.).collect();
-    let seed = Tensor::from_slice(&data, &[data.len()])?
-        .to_dtype(expected.gradient_spec().unwrap().dtype())
-        .await?;
-    let moved = seed.to_device(owner).await?;
-    let shape = expected.shape();
-    let strides: Vec<_> = DynLayout::contiguous(&shape)?.strides().map(|s| s * 2).collect();
-    let layout = DynLayout::strided(&shape, &strides)?;
-    let pair = |offset| -> Result<_> { Ok((seed.view(layout.clone(), offset)?, moved.view(layout.clone(), offset)?)) };
-    Ok([pair(1)?, pair(2)?])
 }
 
 async fn check_gradients(cpu: &Tensor, gpu: &Tensor, expected: Tensor, actual: Tensor) -> Result<()> {

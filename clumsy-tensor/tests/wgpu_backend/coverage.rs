@@ -118,3 +118,18 @@ pub(super) async fn compare(actual: &Tensor, expected: &Tensor, owner: &Device, 
     }
     Ok(())
 }
+
+// Exercise both overwrite and accumulation with independently offset, stepped seeds.
+pub(super) async fn stepped_seeds(expected: &Tensor, owner: &Device) -> Result<[(Tensor, Tensor); 2]> {
+    let n = expected.numel();
+    let data: Vec<_> = (0..2 * n + 2).map(|i| (i % 11) as f32 - 4.).collect();
+    let seed = Tensor::from_slice(&data, &[data.len()])?
+        .to_dtype(expected.gradient_spec().unwrap().dtype())
+        .await?;
+    let moved = seed.to_device(owner).await?;
+    let shape = expected.shape();
+    let strides: Vec<_> = DynLayout::contiguous(&shape)?.strides().map(|s| s * 2).collect();
+    let layout = DynLayout::strided(&shape, &strides)?;
+    let pair = |offset| -> Result<_> { Ok((seed.view(layout.clone(), offset)?, moved.view(layout.clone(), offset)?)) };
+    Ok([pair(1)?, pair(2)?])
+}

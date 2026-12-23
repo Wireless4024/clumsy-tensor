@@ -118,7 +118,7 @@ The copy and the contiguous operation both need runnable shader records.
 | Tensor unary | `Tensor::apply` of a built-in operation whose entry for the input's dtype and layout is [published](spirv.md#build-the-existing-kernel-example), with any logical origin: the contiguous entry on a contiguous input, the strided one on a layout that fits six axes of 32-bit extents and strides once [normalized](https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-compute/src/prepared_axes.rs) (singleton axes dropped, neighbours that are contiguous in memory merged), with permuted, stepped and repeated axes included. External axes use the packed path above. On the adapters they were run on (an NVIDIA card on its own driver and an AMD card on Mesa's RADV), the F32 entries for sign, ceiling, floor, `Round` in every mode, clamping, addition, subtraction and multiplication operations matched the CPU's values for the tested inputs in both layouts and the ported error functions and `DerivativeExp::Libm` stayed within 4 ULP; the [numerical policy](spirv.md#current-profile-and-numerical-policy) states what a device leaves undefined. Division and the others evaluate the device's native shader math, whose accuracy is the platform's. The BF16 entries cover the F32 list without the cosine, sine, `Log10`, `Log1p` and the derivative recipes. Each computes as the CPU's does: negation, the absolute value and the sign act on the stored bits, ReLU and clamping select among stored values, the identity copies one, and the others widen a value to F32, apply the F32 operation and round the result once to BF16. On the NVIDIA card every one matched the CPU bit for bit on the tested values in both layouts and both records, and on the AMD card all but two did, SiLU, with one tested value on the neighbouring BF16 value, and GELU, whose far negative tail differed by less than 1e-6 as its F32 entry's does. F64, F16, integer and raw FP8 entries use the same dispatch. Entries with 64-bit arithmetic, including Full F16 affine, need the declared Float64 controls. Capture is the same as on other owners. [First-order unary gradients](../features/clumsy-tensor.md#backends) use the saved input, output and configuration. Tensor checks the requested backward entry before recording and packs strided inputs and seeds on the device. F32 `neg`, `div_scalar` (`UDiv`) and `rsqrt` keep their composed derivatives. A forward entry alone does not admit a tracked input. |
 | Tensor selection and FMA | `Tensor::where_cond` with a U8, U16, U32 or I64 mask over F32, F64, F16, BF16, U8, U16, U32 or I64 values; `Tensor::clamp` with three same-type F32, F64, F16 or BF16 tensors; `Fma` of F32, F64, F8E4M3FN or F8E5M2 through `operation::invoke`. All take permuted and broadcast inputs, nonzero origins and read-only input aliases. Inline traversal takes up to six non-singleton axes with each extent, the element count and each input span below 2^31 elements. Larger layouts use device packing within the copy limits. Selection copies the chosen bits. FMA uses the shader's `fma`, whose [rounding is the device's](spirv.md#current-profile-and-numerical-policy). |
 | [First-order pointwise gradients](../features/clumsy-tensor.md#backends) | F32, F64 and BF16 arithmetic, extrema, selection and tensor clamp; F32, F64 and raw FP8 FMA. Equal-shape multiplication, ordered division's right operand and tensor clamp write directly to gradient destinations. Broadcast gradients sum back to the operand shape in F32 or F64. BF16 and raw FP8 gradients use F32 reductions. F64 arithmetic requires the adapter's Float64 controls. F16 binary and tensor selection operations are forward only. |
-| Tensor casts | `Tensor::to_dtype` between any two of U8, I8, U16, I16, U32, I32, U64, I64, F16, BF16, F32, F64, F8E4M3FN, F8E5M2 and F4E2M1FN, from F16, BF16, F32 or F64 to F8E8M0FNU, and from F8E8M0FNU to F32 or F64, with any logical origin. Tensor packs strided sources on the device first. An entry whose record declares 64-bit floats loads only where the device grants them. Every contiguous pair among U8, I8, U16, I16, U32, I32, F16, BF16 and F32 matched the CPU bit for bit on the tested values, including values outside the target's range and integers that round into a half; the other pairs have not been compared with the CPU through Tensor here. |
+| Tensor casts | All 216 nonidentity pairs in the first two rows of [Casts](../features/clumsy-tensor.md#casts), with any logical origin. Strided sources pack on the device. An entry computing in F64 requires native Float64. For [tracked casts](../features/clumsy-tensor.md#shape-movement-and-casts), a conversion from the result cotangent to the input gradient dtype also needs its own entry. |
 | Tensor sum and mean | `sum(dims, keepdim)`, `operation::reduction::sum_to_shape` and their mean counterparts on F32 and F64 values. Nonempty reductions require fewer than 2^31 elements and 32-bit extents and strides. Full sums carry at most six axes after [sorting by stride and merging](https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-kernels/reduce/src/prepare.rs); large inputs use a second launch to fold partials. Sums with multiple outputs use a separate axes table, not the six-axis packet. Backward broadcasts the incoming gradient, dividing it by the count first for means. The reverse of a broadcast sums back to the input shape. A 32-invocation workgroup reduces each retained coordinate, including on stepped, permuted and repeated views. Rounding follows the entry's tree. Empty sums give positive zero for each output. Means divide by the count on the device; zero over zero gives NaN only where the division record [keeps NaNs](spirv.md#current-profile-and-numerical-policy). |
 | Tensor extrema | `min` and `max` reduce F32 and F64 values over an axis, to a shape or to a scalar. Backward splits the gradient equally among tied winners. Async `argmin` and `argmax` take F32, F64 or BF16, keep the axis and return untracked U32 logical indices even on strided views. Strict math selects the first NaN or the first tied winner. `max_with_index` uses that strict choice and `gather`, so only the selected element receives the gradient. It refuses an empty axis; ordinary empty extrema give positive infinity for `min`, negative infinity for `max` and zero for indices. Nonempty reductions need SPIR-V, 512 invocations per workgroup, 32-bit axis metadata and fewer than 2^31 elements. The source end offset, output size and metadata size must each be below 2^31 bytes. |
 | Explicit index selection | `operation::reduction::extreme_index_on_owner` accepts the same WGPU inputs as `argmin` and `argmax`. Passing `true` selects strict tie and NaN handling regardless of the build default. It never moves the reduction to the CPU. |
@@ -133,8 +133,9 @@ The copy and the contiguous operation both need runnable shader records.
 | Tensor FP8 | [Scaled FP8 encoding, import and decode](../features/clumsy-tensor.md#quantized-storage) keep the codes on the device. Scale fitting and reconstruction use F32 even on adapters with native F16. Encoding packs non-contiguous inputs on the device and requires input and encoded sizes below 2^31 bytes. Decode accepts contiguous or inline views. The grid encoders and the maximum reduction for `Fp8Scale::AbsMax` require SPIR-V. |
 | Tensor GGML dequantize | With the `ggml` feature and the [GGML archive](../features/clumsy-kernels.md#ggml-shader-entries), `quantized::dequantize` has entries for F32, F16 and BF16 in all thirteen formats. The IQ codebooks are [shader constants](spirv.md#constant-tables). Non-contiguous views can carry up to six axes with 32-bit dimensions and strides. Value indices must stay below 2^31. BF16 reconstruction matched the CPU bit for bit in all thirteen formats on the adapters above. That comparison does not qualify every F32 or F16 entry, or their WGSL translations. |
 | Tensor fill and copy | `TensorMut::full` and `fill`, and copies (`TensorMut::copy`, `set`, `set_region`, `set_rows`, row gathers and concatenation), for dense scalars of 8, 16, 24, 32 and 64 bits. Rebuild the `data` family for full-width 64-bit fill values. A strided copy carries up to four axes inline, then uses a read-only table of dimensions and strides. Both must fit 32 bits in storage words. U24 adds an inner byte axis and counts strides in bytes. Each launch declares exactly the bytes it writes. |
-| Tensor random numbers | [Uniform and normal fills, dropout and mask replay](../features/clumsy-tensor.md#random-numbers) use the data family on the selected device. Dropout is forward only. F64 needs an optional shader record. |
+| Tensor random numbers | [Uniform and normal fills, dropout and mask replay](../features/clumsy-tensor.md#random-numbers) use the data family on the selected device. First-order dropout gradients replay in F32 or F64. F64 needs an optional shader record. |
 | Dense AdamW | [F32 parameters, gradients and moments](#first-order-training) on one owner. The `optim` family updates the parameter and both moments in place. |
+| Tensor sorting | [Row sorting](../tensors/sorting.md) on U8, U16, U32, I64, F16 and BF16. BF16 backward scatters through the saved permutation with F32 or BF16 cotangents. |
 | Tensor indexing | [Selection, gather and updates](../features/clumsy-tensor.md#sorting-indexing-and-loss), including dense `clumsy-nn` embedding lookup with its `wgpu` feature. Use same-owner inputs with fewer than 2^31 logical elements per tensor and per axis. Bounds checking reads back one U64 status per 1,024 IDs, not the table or the IDs. Updates preserve source order. |
 | Rotary and attention | The cached [`rotary_split_half`](../features/clumsy-tensor.md#split-half-rotary) kernel supports BF16 forward and F32 input gradients with frozen factors. [Dense and paged attention](../features/clumsy-tensor.md#paged-attention) supports forward execution with grouped heads and KV append; BF16 streaming needs SPIR-V. |
 | Kernel entries | An embedded family entry with a shader form and an `admit` predicate, through `Operation::Kernel`, with the packet Tensor's `Kernel` binding callback builds. Tensor refuses an entry without them before binding its packet. Each device extracts the module's archive once and compiles only the entries it uses. Later launches reuse the pipelines. |
@@ -182,30 +183,30 @@ inputs are therefore not established on a Mac by either route.
 
 ### Check pointwise and reduction coverage
 
-Use a `CLUMSY_KERNEL_BUNDLE` store with `data` for device packing and fills
-and `indexing` for `max_with_index` and mean cross-entropy. Build the families below without entry
-filters. `unary::inventory`, `pointwise::inventory` and `reduce::inventory`
+Build the families below without entry filters. Include `indexing` for sorted
+values, `max_with_index` and mean cross-entropy. The tests `unary::inventory`,
+`pointwise::inventory`, `reduce::inventory` and `data::inventory`
 compare each generated inventory under `target/kernels/spirv` with the receipt,
-embedded SPIR-V archive and typed cases. They need no adapter. The reduction
-checks cover sums, means, sums of squares, extrema, scans, softmax, normalization
-and cross-entropy. Native alternatives, blocked signatures and unavailable packets
-are reported separately. Compare public operations
-and first-order gradients with the CPU on a Vulkan adapter:
+embedded SPIR-V archive and typed cases. They need no adapter. Native
+alternatives, blocked signatures and unavailable packets are reported separately.
+Compare public operations and first-order gradients with the CPU on Vulkan:
 
 ```sh
-cargo xtask spirv --locked --family unary,binary,ternary,reduce --verify --store "$CLUMSY_KERNEL_BUNDLE"
+cargo xtask spirv --locked --family unary,binary,ternary,reduce,data,indexing --verify --store "$CLUMSY_KERNEL_BUNDLE"
 CLUMSY_AUTO_TRANSFER=0 CLUMSY_DEVICE_LOCK=wait CLUMSY_DEVICE='wgpu(adapter=0)' \
   cargo test --locked -p clumsy-tensor --no-default-features --features wgpu \
-  --test wgpu_backend -- --ignored unary:: pointwise:: reduce:: \
+  --test wgpu_backend --test rng --lib -- --ignored unary:: pointwise:: reduce:: data:: \
+  wgpu_fill_ wgpu_copy_ wgpu_random_constructors wgpu_all_six_fills wgpu_fp8_ wgpu_e5_to_e4 \
   --skip filtered_ --skip no_float64 --test-threads=1 --nocapture
 ```
 
 `pointwise::matrix` needs ordered Full division. `unary::double`, the pointwise
-matrix and the F64 reduction cases require native Float64 and its float controls.
-Run `reduce::no_float64` separately with `CLUMSY_DEVICE='wgpu(adapter=0,features=none)'`.
-`unary::mixed_precision_affine` also needs independent 16- and 64-bit denormal
-modes. Full F16 affine ran on the RTX 4080; the RX 9070 XT on RADV declined
-it because these modes are tied. A refusal is not numerical coverage.
+matrix and the F64 reduction and data cases require native Float64 and its
+float controls. `unary::mixed_precision_affine` and `data::mixed_precision_cast`
+also need independent 16- and 64-bit denormal modes. The RTX 4080 supports
+both tests; the RX 9070 XT on RADV ties these modes. A refusal is not numerical
+coverage. Run `reduce::no_float64` and `wgpu_random_constructors_and_dropout_share_full_width_streams`
+separately with `CLUMSY_DEVICE='wgpu(adapter=0,features=none)'` to test refusal.
 
 `pointwise::filtered_binary` instead requires a diagnostic binary bundle with
 only the contiguous and `inline_grid_stride1` F32 Mul and Div entries, and the
@@ -223,6 +224,10 @@ maximum gradient must use the row mask kernel to share gradients across ties.
 For `reduce::filtered_loss`, use a separate `reduce` bundle with only
 `clumsy_class_validate_u8` and `clumsy_cross_entropy_u8_f32`. Untracked loss
 must run, but tracking logits must fail without `clumsy_cross_entropy_backward_u8_f32`.
+
+For `data::filtered_backward`, publish just `clumsy_dropout_bf16` and
+`clumsy_cast_f32_bf16` in a separate `data` bundle. Both run untracked, but
+tracking needs F32 dropout replay and a BF16 to F32 cast, respectively.
 
 ## First-order training
 

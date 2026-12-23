@@ -4,6 +4,8 @@
 
 #[path = "wgpu_backend/coverage.rs"]
 mod coverage;
+#[path = "wgpu_backend/data.rs"]
+mod data;
 #[path = "wgpu_backend/pointwise.rs"]
 mod pointwise;
 #[path = "wgpu_backend/reduce.rs"]
@@ -1526,16 +1528,23 @@ async fn wgpu_random_constructors_and_dropout_share_full_width_streams() -> Resu
     assert!(rng.dropout(&empty, 0.3).await?.1.is_empty());
     let constant = rng.normal(&[3], DType::F32, &owner, 2., 0.).await?;
     assert_eq!(f32_values(&constant).await?, [2.; 3]);
-    let error = rng.dropout(&source.with_grad()?, 0.3).await.unwrap_err();
-    assert!(error.downcast_ref::<UnsupportedOperation>().is_some(), "{error:#}");
+    let tracked = replay.apply(&source.with_grad()?).await?;
+    assert!(tracked.requires_grad());
+    assert_eq!(to_le_bytes(&tracked.detach()).await?, to_le_bytes(&expected).await?);
     let features = clumsy_wgpu_backend::device_features(dynamic.erased()).unwrap();
     if !features.intersects(clumsy_wgpu_backend::OPTIONAL_SHADER_FEATURES) {
-        // A published entry with no runnable record is refused at preparation,
-        // after allocation but before the stream is reserved.
+        // Even a published entry needs a runnable record. This includes
+        // the reverse conversion for a tracked F32 -> BF16 cast.
         let wide = Tensor::from_slice_on(&[1f64; 3], &[3], &owner).await?;
         for error in [
+            source
+                .with_grad_dtype(DType::F64)?
+                .to_dtype(DType::BF16)
+                .await
+                .unwrap_err(),
             rng.normal(&[3], DType::F64, &owner, 0., 1.).await.unwrap_err(),
             rng.dropout(&wide, 0.5).await.unwrap_err(),
+            rng.dropout(&wide.with_grad()?, 0.5).await.unwrap_err(),
         ] {
             assert!(error.downcast_ref::<UnsupportedOperation>().is_some(), "{error:#}");
         }
@@ -2359,12 +2368,16 @@ async fn wgpu_fp8_encodes_and_decodes_on_owner() -> Result<()> {
     for peak in [36f32, 1e-37] {
         let cpu = Tensor::from_slice(&[peak, -peak / 2., -0.], &[1, 3])?;
         let gpu = cpu.to_device(&owner).await?;
-        compare(
-            clumsy_tensor::quantized::quantize_with::<ScaledF8E4M3FN>(&cpu, Fp8Scale::AbsMax).await?,
-            clumsy_tensor::quantized::quantize_with::<ScaledF8E4M3FN>(&gpu, Fp8Scale::AbsMax).await?,
-            &owner,
-        )
-        .await?;
+        for scale in [Fp8Scale::Value(peak / 448.), Fp8Scale::AbsMax] {
+            eprintln!("WGPU_FP8 peak={peak:e} {scale:?}");
+            compare(
+                clumsy_tensor::quantized::quantize_with::<ScaledF8E4M3FN>(&cpu, scale).await?,
+                clumsy_tensor::quantized::quantize_with::<ScaledF8E4M3FN>(&gpu, scale).await?,
+                &owner,
+            )
+            .await?;
+        }
+        eprintln!("WGPU_FP8 peak={peak:e} blockwise");
         compare(
             clumsy_tensor::quantized::quantize_fp8_blockwise(&cpu).await?,
             clumsy_tensor::quantized::quantize_fp8_blockwise(&gpu).await?,

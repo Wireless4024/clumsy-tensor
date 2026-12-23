@@ -319,7 +319,7 @@ cargo test --locked --release -p clumsy-tensor --no-default-features \
 Provider registration does not imply support for every Tensor operation. The
 semantic bridge exposes binary and matmul descriptions. Built-in unary
 operations, fills and copies, selections, fused multiply-adds, casts, random
-fills, dropout of untracked inputs, indexing, and a binary operation the
+fills, dropout and replay gradients, row sorting, indexing, and a binary operation the
 provider does not declare run through their family's kernel entries where
 the provider's module publishes them. The same applies to the
 [supported reductions and normalization](../features/clumsy-tensor.md#reductions-and-normalization),

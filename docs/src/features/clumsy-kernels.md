@@ -326,8 +326,9 @@ scratch while preserving ownership. LayerNorm's moments entry still requires
 a device admitting 512 invocations. FFT uses 16 KiB of shared storage and
 requires validated framing and radix factors. Narrow keys-only sorting and
 the tiled/radix sorting routes remain excluded from shader exports because
-their write ownership or launch-sized scratch contracts differ. These
-standalone builds do not by themselves enable Tensor's WGPU routes.
+their write ownership or launch-sized scratch contracts differ. Tensor uses
+[heap argsort and checked gather](../tensors/sorting.md#layouts-and-execution-costs)
+for narrow sorted values on WGPU.
 
 The F64 ALU and F32 overlap shaders each use 12,544 bytes of workgroup storage.
 Their K8 panels keep the ordered contraction and fit the 16 KiB default;
@@ -466,6 +467,9 @@ axes when the element count and maximum relative element offset fit `i32`.
 Strides affect only the seed address, not the random word. Overwrite never
 reads the destination. Accumulation adds the rounded product (positive zero
 for discarded lanes) to the initialized destination in the same precision.
+
+WGPU reuses the forward F32 or F64 entry on the cotangent. Tensor packs
+strided seeds when needed and accumulates the replayed contribution separately.
 
 ## Multiplication gradient destinations
 

@@ -19,8 +19,9 @@ use clumsy_kernels::data::row_sort::{
 
 /// Return untracked U32 indices sorting `input` along `dim`. Stable ties
 /// retain original order in either direction. Floating keys use total bit
-/// order, including NaNs and signed zeros. CPU/CUDA/HIP pack strided rows
-/// on their owner; restoring a non-last axis can give a strided result.
+/// order, including NaNs and signed zeros. Strided rows are packed on
+/// their owner; restoring a non-last axis can give a strided result.
+/// WGPU supports U8, U16, U32, I64, F16 and BF16 keys.
 pub async fn argsort(input: &Tensor, dim: impl crate::Dim, options: Sort) -> Result<Tensor> {
     let dim = dim.to_index(input.layout(), "argsort")?;
     let rows = input.movedim(dim, crate::D::Minus1)?;
@@ -28,12 +29,17 @@ pub async fn argsort(input: &Tensor, dim: impl crate::Dim, options: Sort) -> Res
 }
 
 /// Sort values along `dim`, preserving every input bit. Tracked inputs use
-/// [`sort`]'s saved permutation. Untracked inputs avoid allocating indices
-/// and waiting for a checked gather.
+/// [`sort`]'s saved permutation. Untracked inputs use keys-only sorting
+/// except on WGPU for narrow keys, where [`sort`] avoids shared word writes.
 pub async fn sort_values(input: &Tensor, dim: impl crate::Dim, options: Sort) -> Result<Tensor> {
     let dim = dim.to_index(input.layout(), "sort_values")?;
     let rows = input.movedim(dim, crate::D::Minus1)?;
-    let values = if crate::autograd::recording() && input.requires_grad() {
+    let permutation = crate::autograd::recording() && input.requires_grad();
+    #[cfg(feature = "dynamic")]
+    let permutation = permutation
+        || (matches!(input.device(), crate::DeviceRef::Dynamic(_))
+            && matches!(input.dtype(), DType::U8 | DType::U16 | DType::F16 | DType::BF16));
+    let values = if permutation {
         sort(&rows, -1, options).await?.0
     } else {
         sort_rows(&rows, options, false).await?
@@ -109,35 +115,38 @@ async fn typed<T: TensorElement + RowSortKernel>(
     {
         launch_large(&source, bytes, entries, rows, cols, sort, operation)?
     } else if indices {
-        family::launch(
-            family::Family::Data,
-            &[&source],
-            bytes,
-            &[],
-            T::ARGSORT,
-            operation,
-            |p, out, _| RowSortArgs::new(p[0] as *const T, out as *mut u32, rows, cols, sort),
-        )?
+        return single(&source, T::ARGSORT, rows, cols, sort).await;
     } else {
-        family::launch(
-            family::Family::Data,
-            &[&source],
-            bytes,
-            &[],
-            T::KEYS,
-            operation,
-            |p, out, _| RowSortArgs::new(p[0] as *const T, out as *mut T, rows, cols, sort),
-        )?
+        return single(&source, T::KEYS, rows, cols, sort).await;
     };
     Tensor::from_storage(
-        // SAFETY: each ordinary entry initializes every output. The large-row
-        // pipeline initializes all seed runs, then reads only the preceding
-        // pass's completed buffer. Its parity ends in this fresh output; every
-        // required dispatch runs inline on CPU or on the owner's ordered stream.
+        // SAFETY: the large-row pipeline initializes all seed runs, then reads only
+        // the preceding pass's completed buffer. Its parity ends in this fresh output.
         unsafe { Storage::initialized(if indices { DType::U32 } else { T::DTYPE }, allocation) },
         source.layout().clone(),
         0,
     )
+}
+
+async fn single<T: TensorElement, U: TensorElement>(
+    source: &Tensor,
+    entry: clumsy_compute::TypedKernel<RowSortArgs<T, U>>,
+    rows: usize,
+    cols: usize,
+    sort: Sort,
+) -> Result<Tensor> {
+    let owner = source.device().to_owned();
+    let output = crate::ValueSpec::dense::<U>(&source.shape(), owner.clone())?;
+    // SAFETY: disjoint contiguous rows cover both tensors. Each row initializes
+    // its entire output before using that row as sorting workspace.
+    let [result] = unsafe {
+        crate::operation::kernel::Kernel::new(&owner, &clumsy_kernels::DATA, &entry)
+            .allocate(&[source], [output], &[], &(), |i, o, _| {
+                Ok(RowSortArgs::new(i[0].dense()?, o[0].dense()?, rows, cols, sort))
+            })
+            .await?
+    };
+    Ok(result)
 }
 
 fn launch_large<T: Copy, U: Copy>(
