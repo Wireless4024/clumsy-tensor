@@ -300,7 +300,7 @@ A gang ends as a whole. `clumsy-gang` leaves with one of four statuses:
 | Status | The gang | What the launcher does about it |
 | --- | --- | --- |
 | 0 | started, and every member left well | nothing |
-| 78 | had a member that was refused: another mesh, another build, another row, a setting that differs, a mark in an epoch its [lineage](#keep-a-lineage) has gone on from. Another attempt would be refused the same. A member that finds it out after its attempt has ended leaves with what [the build says](../kernels/build-configuration.md#what-a-late-refusal-answers) | ends the others and names the lowest refused slot, with its gang in a job of several |
+| 78 | had a member that was refused: another mesh, another build, another row, a setting that differs, a [window handled wrongly](../tensors/mesh.md#replicas-in-gangs), a mark in an epoch its [lineage](#keep-a-lineage) has gone on from. Another attempt would be refused the same. A member that finds it out after its attempt has ended leaves with what [the build says](../kernels/build-configuration.md#what-a-late-refusal-answers) | ends the others and names the lowest refused slot, with its gang in a job of several |
 | 78 | was to resume from a window, named with `--base`, that its [lineage](#keep-a-lineage) holds no mark of | starts no member and says which window |
 | 1 | did not start within the rendezvous deadline, or a member left badly or before the gang started | ends the others and names every member that left badly on its own |
 | 1 | had a member that had not finished and sent no sign of life for two seconds, or that ran and neither began nor ended a wait on a peer for the pass deadline and two seconds more | ends them all and names the member |
@@ -318,9 +318,11 @@ With `--restarts N` a gang that ended with status 1 is started again, up to
 *N* times, and the last attempt gives the status. Each restart is one line on
 standard error that says why the attempt failed. A gang that was started
 again and fails before it has started ends with both causes, its own and,
-after `the gang had been started again after:`, the one of the attempt
-before: a host that is gone is named by the attempt that lost it, and mostly
-is what keeps the next from starting. A restarted gang is a new
+after `the gang had been started again after:`, that of the last attempt
+that had started, or of the first when none had: a host that is gone is named
+by the attempt that lost it, and can be what keeps the next from starting. In
+a job of several gangs that cause begins with the gang it is of, `gang 0:`
+when the hub's failure started every gang again. A restarted gang is a new
 *incarnation*: the program is run again and every member is a new process.
 The launcher has hung up on every member of the old one and seen each of them
 gone first, and a process of the old incarnation that is somehow still there
@@ -578,22 +580,26 @@ over, and the launcher listens on the first node's address in it.
   silent. Slurm takes the node for down later, when the cluster's
   `SlurmdTimeout` has passed. Submit the job again over its
   [lineage](#keep-a-lineage).
-- **A restart does not run in the allocation that is left.** A node whose
-  end closes its connections looks like a member that left badly, so a
+- **A restart was not seen to run in the allocation that is left.** A node
+  whose end closes its connections looks like a member that left badly, so a
   launcher with a restart left spends it, in a job that `--no-kill` kept
-  alive. The launcher has ended its run of `srun` by then, and the controller
-  still holds that step on both nodes: `squeue --steps` lists it until the job
-  ends, and the step of the next incarnation is answered `Requested nodes are
-  busy` and waits. A step that is given `--immediate`, as in
+  alive. With Slurm 23.11 on two nodes of one processor each, where the step
+  asks for both, the launcher had ended its run of `srun` by then and the
+  controller still held that step on both nodes: `squeue --steps` listed it
+  until the job ended, and no step of the next incarnation was created. A
+  step that is given `--immediate`, as in
   `srun --immediate=5 --nodes 2 --ntasks 2`, leaves when it has not started
-  after that many seconds, and the job ended 12 seconds after the node was
-  lost. Without it the step waits out the rendezvous deadline: 69 seconds
-  with a deadline of 60. Either way the launcher's last word names the
-  node, since it [says what the gang was started again
-  after](#what-ends-a-gang): `the run of the program left with exit status: 1
-  and no member arrived; the gang had been started again after: … slot 1 left
-  without a word, process 40 on node-b`. A node that only falls silent costs
-  no restart: a member that was not seen gone ends the job.
+  after that many seconds, there with `Requested nodes are busy`, and the job
+  ended 9 seconds after the node was lost: `the run of the program left with
+  exit status: 1 and no member arrived; the gang had been started again
+  after: … slot 1 left without a word, process 40 on node-b`. Without it the
+  step waits out the rendezvous deadline, and the job ended 66 seconds after
+  the loss with a deadline of 60: `the gang did not start: the gang was not
+  complete at the rendezvous deadline, not arrived: slot 0, 1; the gang had
+  been started again after: …` and the same member. Either way the launcher's
+  last word names the node, since it [says what the gang was started again
+  after](#what-ends-a-gang). A node that only falls silent costs no restart:
+  a member that was not seen gone ends the job.
 - **A stopped member is ended by its step.** The launcher asks its run of
   `srun` to end, and `srun` ends the tasks of its step with it, a stopped
   one included, where a member that a shell started on another host is

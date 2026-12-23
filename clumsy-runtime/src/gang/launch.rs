@@ -341,9 +341,11 @@ pub enum End {
 /// was starting again alone among them. A gang that fell while the hub was failing, or within the
 /// two seconds before the hub was seen to, goes with the hub and costs no restart of its own.
 /// Each restart is one line on standard error. A gang that was started again and fails before
-/// it has started also says what it was started again after: what ended the incarnation before,
-/// a host that is gone for one, mostly is what keeps the next from starting. A job with a gang that was
-/// [refused](End::Refused) ends there, and what a refused member said is a line on standard
+/// it has started also says what it was started again after: what ended the last attempt that
+/// had started, the gang's own or the hub's that every gang starts again with, or the first
+/// attempt when none had. A host that is gone is named by the attempt that lost it, and can be
+/// what keeps the next from starting. In a job of several gangs that cause begins with the gang
+/// it is of. A job with a gang that was [refused](End::Refused) ends there, and what a refused member said is a line on standard
 /// error as well. A member of a gang that has not ended may have said so when another gang's
 /// failure ends the job, or the hub's failure its epoch: the job then ends as refused too,
 /// and no restart is spent. `program` keeps the invitation of the last gang incarnation in its
@@ -447,7 +449,8 @@ fn epochs(job: &Job, slots: u32, trace: &Trace, program: &mut Command) -> io::Re
         credential: credential(),
     };
     let mut restarts = job.restarts;
-    // What the restart was spent on that began the epoch.
+    // What ended the hub's last attempt that had started, or its first when none had: what the
+    // gangs of the next epoch are started again after.
     let mut again = None;
     loop {
         first.epoch = match &mut ledger {
@@ -546,8 +549,8 @@ fn epoch(
     let mut fallen: Box<[Option<(Identity, Box<str>, Instant)>]> = gangs.iter().map(|_| None).collect();
     // The first gang that failed once the hub gang had finished, and why.
     let mut left: Option<Box<str>> = None;
-    // By gang: what the restart was spent on that started the incarnation that runs. The hub
-    // starts again with every other gang.
+    // By gang: what ended the last attempt that had started, the gang's own or the hub's, with
+    // which every gang starts again, or the first attempt when none had.
     let mut after: Box<[Option<Box<str>>]> = gangs.iter().map(|_| again.clone()).collect();
     let hub = next(0);
     gangs[0] = Some(Running::start(job, trace, hub.clone(), None, program)?);
@@ -572,7 +575,7 @@ fn epoch(
                 End::Refused { .. } | End::Lost(_) => return close(&mut gangs, ended).map(Some),
                 End::Failed(reason) => reason,
             };
-            // A gang that failed and then does not start mostly cannot for what it failed over:
+            // A gang that failed and then does not start may be kept from it by what it failed over:
             // a host that is gone is named by the incarnation that lost it, and by none after.
             let earlier = after[number as usize].take().filter(|_| !started);
             let (reason, carried): (Box<str>, Box<str>) = match earlier {
@@ -580,12 +583,16 @@ fn epoch(
                     format!("{reason}; the gang had been started again after: {earlier}").into(),
                     earlier,
                 ),
+                // The cause goes on to other gangs when the hub starts again with them, so
+                // it says whose it is.
+                None if job.gangs > 1 => (reason.clone(), format!("gang {number}: {reason}").into()),
                 None => (reason.clone(), reason),
             };
             after[number as usize] = Some(carried.clone());
             if number == 0 {
                 // A restart is spent and said once the other gangs are seen gone: a member of
-                // one that is not ends the job, and nothing starts again.
+                // one that is not ends the job, as does one that had said it was refused, and
+                // nothing starts again.
                 let over = if job.gangs > 1 {
                     format!("gang 0: {reason}").into()
                 } else {
@@ -594,7 +601,7 @@ fn epoch(
                 *again = Some(carried);
                 return Ok(match close(&mut gangs, End::Failed(over))? {
                     End::Failed(_) => spend(job, trace, restarts, &gang, &reason),
-                    lost => Some(lost),
+                    ended => Some(ended),
                 });
             }
             // The member that knows why is not always the first to leave: a hub member that
@@ -1053,10 +1060,12 @@ impl Running {
             Some(cause) => format!("{cause}; {badly}"),
             None => badly,
         };
+        // What a refused member said is a line whichever way the gang ends.
+        let refused = self.refused();
         if let Some(lost) = lost {
             return Ok(End::Lost(format!("{lost}; the gang was ending over: {reason}").into()));
         }
-        if let Some(slot) = self.refused() {
+        if let Some(slot) = refused {
             let gang = self.gang.gang;
             return Ok(End::Refused { gang, slot });
         }

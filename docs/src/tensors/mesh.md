@@ -242,17 +242,23 @@ it found: committed, or skipped when it vetoes. Its notes are held to the
 lengths they have in a job of one gang for each replica, so a program that
 runs alone says nothing a job could not. A note that is longer, or a record
 that fails, ends its windows as it ends a member's attempt: the window stays
-undecided and every later call returns the cause. `world.replicas(&window)`
+undecided and every later call to open, await or close one returns the cause.
+`world.replicas(&window)`
 says which replicas a window has terms of: every one alone, and those of the
 gangs that stand in a job.
 
-A program handles its windows the same way alone and in a job, and what it
-gets wrong there it gets wrong in every attempt. So the process is refused,
-with status 78 and no restart, when it opens or awaits a window, or parts,
-with one still open, when it closes a window that is not the open one, and in
-a job when it adds a cotangent across the gangs outside the window of that
-number. A process whose attempt has ended leaves with what ended it instead:
-a window whose close failed stays open.
+What a program gets wrong about its windows it gets wrong in every attempt,
+so the process is refused, with status 78 and no restart, alone and in a job
+alike: when it opens or awaits a window, or parts, with one still open, and
+when it closes a window that is not the open one. A job refuses what takes
+another process to get wrong as well: a window opened or awaited before the
+World has started, a second start, a window opened by a process that is to
+await it or awaited by the one that opens them, and a cotangent added across
+the gangs outside the window of that number. A process whose attempt has
+ended leaves with what ended it instead, since a window whose close failed
+stays open. A process alone whose windows have ended was told the cause when
+they did, and parts without a refusal. A program whose step failed leaves
+with that error, and does not finish first.
 
 A window is committed when every process holds its results, computed from the
 window's version, and only a committed window is applied. A gang that is lost

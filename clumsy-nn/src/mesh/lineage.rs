@@ -304,9 +304,6 @@ pub(super) struct Taken {
     pub digests: Box<[(MeshCoord, [u8; 32])]>,
 }
 
-/// Read what `seats` hold for the checkpoint `identity`: the parts of the coordinates of
-/// replica 0 among them, and the hash of what each coordinate holds. Every value is copied
-/// to host memory and hashed on this thread.
 /// Whether a checkpoint can cut what `seat` holds, which it can of dense values only. A
 /// program that holds a value that is encoded and described as held of a value holds it in
 /// every attempt, so that seat is [refused](gang::Refusal).
@@ -325,6 +322,9 @@ pub(super) fn cuts<T>(seat: &Seat<T>) -> Result<()> {
     Ok(())
 }
 
+/// Read what `seats` hold for the checkpoint `identity`: the parts of the coordinates of
+/// replica 0 among them, and the hash of what each coordinate holds. Every value is copied
+/// to host memory and hashed on this thread.
 pub(super) async fn take<T>(seats: &[Seat<T>], identity: &Identity) -> Result<Taken> {
     let mut files = Vec::new();
     let mut digests = Vec::with_capacity(seats.len());

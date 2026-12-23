@@ -289,8 +289,8 @@ struct Admits {
 
 impl Admits {
     /// A try to take gangs back has ended, and `took` one or none. After one that took a gang
-    /// back the next try that takes none waits one step. After one that took none the next
-    /// try waits as long as the gap is, and the gap doubles.
+    /// back the gap is one step again. After one that took none, as many steps as the gap is
+    /// pass before the next try, and the gap doubles.
     fn tried(&mut self, took: bool) {
         if took {
             self.gap = 1;
@@ -644,12 +644,13 @@ impl<'w, T: OptimizerElement + Serialize + DeserializeOwned> Trainer<'w, T> {
     /// its driver meets, and takes the step with every other process. What it loaded when it
     /// was built is replaced.
     ///
-    /// A checkpoint that gets no mark takes nobody back. A window that takes a gang back and
-    /// comes out void may not have either, as when the gang is lost again or was not there
-    /// in every slot: a gang that stands after such a window stays, whatever voided it.
-    /// Either way the next try waits one step, and twice as many after each further try in a
-    /// row that ends this way. Every process stands still for the checkpoint, and for the
-    /// restore: a process that is taken back restores and computes its part of the step
+    /// A checkpoint that gets no mark takes nobody back, and neither does one whose askers
+    /// are gone by the time it is marked. A window that takes a gang back and comes out void
+    /// may not have either, as when the gang is lost again or was not there in every slot: a
+    /// gang that stands after such a window stays, whatever voided it. A window in which none
+    /// of the gangs it named stands took none back. After each of these the next try waits
+    /// one step, and twice as many after each further try in a row that ends this way. Every process stands still for
+    /// the checkpoint, and for the restore: a process that is taken back restores and computes its part of the step
     /// within the [deadline of a pass](World::pass_deadline) of the others, or the window is
     /// void and its gang is lost again, which costs the job a restart.
     ///
@@ -734,7 +735,7 @@ impl<'w, T: OptimizerElement + Serialize + DeserializeOwned> Trainer<'w, T> {
     /// that opens the windows and just before it opens one for a step. The answer is what
     /// the note of that window says of them. Nothing when the program did not say so, when
     /// nobody asks, while a try that failed is waited out, and when the checkpoint got no
-    /// mark.
+    /// mark or whoever asked is gone by it.
     async fn taken_back(&mut self) -> Result<Option<Joined>> {
         let world = self.world;
         let Some(admits) = &mut self.admits else {

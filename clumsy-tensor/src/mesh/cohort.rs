@@ -130,8 +130,14 @@ impl CohortExchange {
     }
 
     fn part(&self) -> Result<&Part> {
-        let started = self.part.get();
-        started.ok_or_else(|| refused("the gangs of this World have not joined each other: the World has not started"))
+        if let Some(part) = self.part.get() {
+            return Ok(part);
+        }
+        // A start that failed left no part, and its attempt says why.
+        self.gang.attempt().check()?;
+        Err(refused(
+            "the gangs of this World have not joined each other: the World has not started",
+        ))
     }
 
     /// Check with the other members of this gang that they follow `plan`, and with the other
@@ -293,8 +299,8 @@ impl CohortExchange {
     }
 
     /// No window is open, as it is before one is opened or awaited and when the member parts.
-    /// A window that was left open is [refused](gang::Refusal): the program would leave it
-    /// open in every attempt. An attempt that has ended answers with what ended it instead,
+    /// A window that was left open is [refused](gang::Refusal): going on with one open is
+    /// the program's doing, whatever left it open. An attempt that has ended answers with what ended it instead,
     /// since a window whose close failed stays open.
     fn closed(&self) -> Result<()> {
         let Some(open) = self.window.borrow().as_ref().map(|open| open.number) else {

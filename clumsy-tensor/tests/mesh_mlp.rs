@@ -1682,6 +1682,14 @@ fn a_member_of_a_job_of_gangs() {
             _ => replicated_row(RANK, dtype).await?,
         };
         world.agree(&plan).await?;
+        // What a job has its program get wrong, in every member and in every attempt alike.
+        let misuse = bootstrap.job.get("misuse");
+        // A window is opened or awaited once the World has started.
+        match misuse {
+            Some("early") if world.opens() => drop(world.open(0, b"").await?),
+            Some("early") => drop(world.opened().await?),
+            _ => {}
+        }
         world.start().await?;
         let [coord] = *world.coords() else {
             panic!("a member runs one coordinate");
@@ -1693,8 +1701,6 @@ fn a_member_of_a_job_of_gangs() {
         // The gang a job names loses its last member inside the first window.
         let lost = bootstrap.job.get("dies").map(|gang| gang.parse::<u32>().unwrap());
         let dies = lost == Some(replica) && bootstrap.slot + 1 == bootstrap.gang.slots;
-        // What a job has its program get wrong, in every member and in every attempt alike.
-        let misuse = bootstrap.job.get("misuse");
 
         let (wholes, seed) = sampled_wholes(RANK, dtype).await?;
         let (mut voided, mut committed) = (0, 0);
@@ -1718,6 +1724,12 @@ fn a_member_of_a_job_of_gangs() {
                 Some("opens") if world.opens() => drop(world.open(committed, b"").await?),
                 Some("opens") => drop(world.opened().await?),
                 Some("parts") => world.finish().await?,
+                // The process that opens the windows does not await them, and no other
+                // opens one.
+                Some("swaps") if world.opens() => drop(world.opened().await?),
+                Some("swaps") => drop(world.open(committed, b"").await?),
+                // A World starts once.
+                Some("starts") => world.start().await?,
                 _ => {}
             }
             // A sum crosses the gangs inside the window of its number.
@@ -1834,9 +1846,11 @@ fn the_gangs_of_a_job_compute_what_the_replicas_of_one_thread_do() {
 
     // A mesh of more replicas than the job has gangs is refused, and so are a row of such a
     // mesh and a row that adds anything along the replicas on the way forward. So is what a
-    // program gets wrong about its windows: one that it opens or awaits, or parts, with a
-    // window open, one that it closes twice, and a sum across the gangs outside the window of
-    // its number. The member the job ends for says which of them it was refused for.
+    // program gets wrong about its windows: one that it opens or awaits before the World
+    // has started, or with a window open, a member that parts with one open, one that opens a
+    // window it is to await or awaits one it is to open, a second start, a window that is
+    // closed twice, and a sum across the gangs outside the window of its number. The member
+    // the job ends for says which of them it was refused for.
     let refused = [
         ("replicas", "4", "the mesh has 4 replicas and the job has 3 gangs"),
         (
@@ -1845,7 +1859,14 @@ fn the_gangs_of_a_job_compute_what_the_replicas_of_one_thread_do() {
             "the row is of a mesh of 4x1x2 and the World is of a mesh of 3x1x2",
         ),
         ("row", "reduced", "along the replica axis on the way forward"),
+        ("misuse", "early", "the World has not started"),
         ("misuse", "opens", "window 0 is open and was not closed"),
+        (
+            "misuse",
+            "swaps",
+            "the member in slot 0 of gang 0 opens the windows of a job",
+        ),
+        ("misuse", "starts", "a World starts once"),
         ("misuse", "parts", "window 0 is open and was not closed"),
         ("misuse", "closes", "window 0 is not the window that is open"),
         (

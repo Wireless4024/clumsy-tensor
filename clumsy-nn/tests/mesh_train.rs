@@ -590,7 +590,6 @@ fn alone_on(
     })
 }
 
-/// An empty directory of this test process under `name`.
 /// An encoded value: a matrix of FP8 codes with the scales of its blocks.
 async fn coded(device: &Device) -> Result<Tensor> {
     use clumsy_compute::encoding::{
@@ -610,6 +609,7 @@ async fn coded(device: &Device) -> Result<Tensor> {
     coded.with_dequant_dtype(DType::BF16)?.reshape(&[4, 64])
 }
 
+/// An empty directory of this test process under `name`.
 fn scratch(name: &str) -> PathBuf {
     let directory = std::env::temp_dir().join(format!("clumsy-train-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&directory);
