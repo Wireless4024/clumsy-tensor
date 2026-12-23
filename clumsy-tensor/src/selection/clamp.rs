@@ -36,9 +36,8 @@ impl Tensor {
     /// to `lo` on `x < lo && lo < hi`, and to `hi` on `x > hi || hi < lo`.
     /// Each gradient sums its broadcast axes. BF16 comparisons and broadcast
     /// sums use F32; each contribution converts to its BF16 or F32 gradient
-    /// destination type before addition. WGPU supports F64 gradients only
-    /// when they need no broadcast reduction. Capture, retained derivatives,
-    /// JVP and Taylor are not supported for tensor bounds.
+    /// destination type before addition. Capture, retained
+    /// derivatives, JVP and Taylor are not supported for tensor bounds.
     pub fn clamp(&self, min: &Self, max: &Self) -> impl Future<Output = Result<Self>> {
         clamp(self, min, max)
     }
