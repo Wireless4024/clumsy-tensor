@@ -33,7 +33,6 @@ use clumsy_tensor::operation::creation;
 use clumsy_tensor::operation::reduction;
 use clumsy_tensor::{
     DType,
-    DeviceRef,
     DynLayout,
     GradientSpec,
     OutputSpec,
@@ -105,6 +104,8 @@ async fn fused_norm(input: &Tensor) -> Result<Option<Tensor>> {
     let owner = device.to_owned();
     let kernel = Kernel::new(&owner, &TRANSFORMER, &clumsy_delta_norm128_bf16_f32::TYPED);
     let output = if input.requires_grad() {
+        // Dynamic axis sums are indexed, not the consecutive-four column
+        // tree required by this fused forward and adjoint.
         let Some(gpu) = device.native_gpu() else {
             return Ok(None);
         };
@@ -180,22 +181,18 @@ pub(crate) async fn gated_norm(input: &Tensor, weight: &Tensor, gate: &Tensor, e
 }
 
 async fn fused_gated_norm(input: &Tensor, weight: &Tensor, gate: &Tensor, epsilon: f32) -> Result<Option<Tensor>> {
-    let device = input.device();
-    if input.layout().dim(1) != 128 || (!matches!(device, DeviceRef::Cpu) && !super::gpu_fusion(device)) {
-        return Ok(None);
-    }
     let Ok(rows) = u32::try_from(input.layout().dim(0)) else {
         return Ok(None);
     };
     let inputs = [input, weight, gate];
-    if input.dtype() != DType::BF16
+    if input.layout().dim(1) != 128
+        || input.dtype() != DType::BF16
         || weight.dtype() != DType::F32
-        || inputs.iter().any(|t| !t.layout().is_contiguous() || t.requires_grad())
-        || clumsy_tensor::capture::if_capture(|| Ok(()))?.is_some()
+        || !super::untracked_fusion(&inputs)?
     {
         return Ok(None);
     }
-    let owner = device.to_owned();
+    let owner = input.device().to_owned();
     let kernel = Kernel::new(&owner, &TRANSFORMER, &clumsy_delta_gated_norm128_bf16::TYPED);
     // SAFETY: dense bindings include the view origins. Each subgroup reads
     // one full row and the shared weight vector, and initializes a disjoint

@@ -488,11 +488,87 @@ async fn check_gated_norm(device: &Device) -> Result<()> {
     Ok(())
 }
 
-#[clumsy_compute_macros::test]
-#[ignore = "set CLUMSY_DEVICE to a shader provider with Fast transformer, reduce, data, binary and unary images"]
-async fn shader_delta_inference() -> Result<()> {
+fn shader_device() -> Result<Device> {
+    use clumsy_kernels::{
+        BackendKey,
+        TRANSFORMER,
+        Variant,
+        catalogue,
+    };
+    use sha2::{
+        Digest,
+        Sha256,
+    };
+
     let device = Device::from_env()?;
+    clumsy_tensor::transfer::set_auto_transfer(false);
     assert!(device.as_ref().native_gpu().is_none() && super::gpu_fusion(device.as_ref()));
+    assert!(!delta::slots::available(&device)?);
+    if let Some(shaders) = catalogue::with_variant(&TRANSFORMER, BackendKey::WGPU, |_, v| v.and_then(Variant::shaders))
+    {
+        eprintln!(
+            "{device:?} transformer spirv_sha256={:02x?}",
+            &Sha256::digest(shaders.spirv)[..]
+        );
+    }
+    Ok(device)
+}
+
+async fn exact(actual: &Tensor, expected: &Tensor, device: &Device) -> Result<()> {
+    assert!(actual.device().same_device(&device.as_ref()));
+    assert_eq!(actual.shape(), expected.shape());
+    assert_eq!(actual.dtype(), expected.dtype());
+    assert_eq!(to_le_bytes(actual).await?, to_le_bytes(expected).await?);
+    Ok(())
+}
+
+#[clumsy_compute_macros::test]
+#[ignore = "requires a Fast shader provider and the transformer image"]
+async fn shader_delta_projections() -> Result<()> {
+    let device = shader_device()?;
+    conv::check(&device).await?;
+
+    // Unequal key/value widths and both head orders, starting one BF16 into storage.
+    let values: Vec<_> = (0..326).map(|i| BF16::from_f32((i % 17) as f32 * 0.25 - 2.)).collect();
+    let host = Tensor::from_slice(&values, &[values.len()])?;
+    let gpu = host.to_device(&device).await?;
+    for groups in [[3, 1, 7], [1, 3, 7]] {
+        let split = async |x: &Tensor| {
+            let x = x.narrow(0, 1, 324)?.reshape(&[1, 3, 108])?;
+            delta::split_qkv(&x, groups, [6, 11], Some(Default::default())).await
+        };
+        let (q, k, v) = split(&gpu).await?;
+        let (cq, ck, cv) = split(&host).await?;
+        for (actual, expected) in [(&q, &cq), (&k, &ck), (&v, &cv)] {
+            exact(actual, expected, &device).await?;
+        }
+    }
+
+    // Bias rounds through BF16; cross the softplus threshold with a signed rate.
+    let gates = async |x: &Tensor| {
+        let owner = x.device().to_owned();
+        let a = x.narrow(0, 1, 162)?.reshape(&[27, 6])?;
+        let b = x.narrow(0, 164, 162)?.reshape(&[27, 6])?;
+        let bias = Tensor::from_slice_on(&[0.11f32, -0.17, 0., 19., 20., 100.], &[6], &owner).await?;
+        let rate = Tensor::from_slice_on(&[-1f32, -2., -0.5, -0.25, -4., -8.], &[6], &owner).await?;
+        delta::gates(&a, &b, &bias, &rate).await
+    };
+    let (g, beta) = gates(&gpu).await?;
+    let (expected, update) = gates(&host).await?;
+    exact(&beta, &update, &device).await?;
+    assert!(g.device().same_device(&device.as_ref()));
+    assert_eq!(g.shape(), expected.shape());
+    let g = g.to_device(&Device::Cpu).await?;
+    for (&x, &y) in g.as_slice::<f32>()?.iter().zip(expected.as_slice::<f32>()?.iter()) {
+        assert!((x - y).abs() <= 1e-6 * y.abs().max(1.), "decay {x} vs {y}");
+    }
+    Ok(())
+}
+
+#[clumsy_compute_macros::test]
+#[ignore = "requires a Fast shader provider and the transformer and data images"]
+async fn shader_delta_inference() -> Result<()> {
+    let device = shader_device()?;
 
     // Two distinct token-major rows per head. With one ±8 per row, adding
     // epsilon to the square rounds back to 64. The normalized key and query
@@ -527,14 +603,55 @@ async fn shader_delta_inference() -> Result<()> {
     let decay = Tensor::from_slice_on(&[0.5f32; 16], &[1, heads, 1, 1], &device).await?;
     let beta = Tensor::from_slice_on(&[0.25f32; 16], &[1, heads, 1, 1], &device).await?;
     let (out, next) = delta::step(&state, &key, &query, &value, &decay, &beta).await?;
+    assert!(out.device().same_device(&device.as_ref()) && next.device().same_device(&device.as_ref()));
     assert!(!next.shares_storage(&state) && !out.shares_storage(&next));
     let next = next.to_device(&Device::Cpu).await?;
-    for (i, row) in next.as_slice::<f32>()?.chunks_exact(W).enumerate() {
+    for (i, row) in next.as_slice::<f32>()?.as_chunks::<W>().0.iter().enumerate() {
         let expected = if i % W == i / W { 3. } else { 1. };
         assert_eq!(row, &[expected; W]);
     }
     let out = out.to_device(&Device::Cpu).await?;
     assert!(out.as_slice::<f32>()?.iter().all(|&x| x == -3.));
+    let gated = async |x: &Tensor| {
+        let x = x.reshape(&[2 * heads, W])?;
+        let weight = Tensor::from_slice_on(&[1f32; W], &[W], &x.device().to_owned()).await?;
+        delta::gated_norm(&x, &weight, &x, 1e-6).await
+    };
+    let expected = gated(&input.to_device(&Device::Cpu).await?).await?;
+    exact(&gated(&input).await?, &expected, &device).await
+}
+
+#[clumsy_compute_macros::test]
+#[ignore = "requires Fast transformer, reduce, data, binary and unary shader images"]
+async fn shader_delta_eager() -> Result<()> {
+    let device = shader_device()?;
+    // The standalone adjoint does not make tracked Q/K normalization eligible.
+    // A seed in a different column from the nonzero input has zero row dot.
+    let mut data = [BF16::from_f32(0.); 16 * W];
+    for row in data.as_chunks_mut::<W>().0 {
+        row[0] = BF16::from_f32(8.);
+    }
+    let x = Tensor::from_slice_on(&data, &[1, 2, 8, W], &device)
+        .await?
+        .with_grad()?;
+    let y = delta::normalize(&x).await?;
+    let mut seed = [0f32; 16 * W];
+    for (i, row) in seed.as_chunks_mut::<W>().0.iter_mut().enumerate() {
+        row[1] = (i + 1) as f32;
+    }
+    let dy = Tensor::from_slice_on(&seed, &[1, 8, 2, W], &device).await?;
+    let gradients = backward(&y, Some(&dy), BackwardMode::Detached).await?;
+    let expected = Tensor::from_slice(&seed.map(|g| g / 8.), &[1, 8, 2, W])?.transpose(1, 2)?;
+    exact(gradients.get(&x)?.unwrap(), &expected, &device).await?;
+
+    // Two copies of each query times SiLU'(0) = 1. K and V get no seed.
+    let packed = Tensor::from_slice_on(&[BF16::from_f32(0.); 6], &[1, 1, 6], &device)
+        .await?
+        .with_grad()?;
+    let (q, _, _) = delta::split_qkv(&packed, [1, 1, 2], [2, 1], Some(Default::default())).await?;
+    let gradients = backward(&q, None, BackwardMode::Detached).await?;
+    let expected = Tensor::from_slice(&[1f32, 1., 0., 0., 0., 0.], &[1, 1, 6])?;
+    exact(gradients.get(&packed)?.unwrap(), &expected, &device).await?;
     check_gated_norm(&device).await
 }
 

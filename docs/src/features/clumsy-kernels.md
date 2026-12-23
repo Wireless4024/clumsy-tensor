@@ -246,10 +246,13 @@ Bind every packet view, even an unused input such as the weights in QK.
 | `transformer` | Gated output RMS normalization: matching 128-wide BF16 input, gate and output rows, one F32 weight vector, epsilon and SiLU evaluator. | 32 |
 | `transformer` | Single-token F32 gated delta: key-major 128×128 state per head. Bind separate outputs for the new state and readout. Requires nine storage bindings including metadata. | 32 |
 
-For [WGPU inference](../backends/wgpu.md#qwen35-text-inference), host admission
-counts one 32-lane workgroup per 128-wide query/key or gated output row and
-sixteen per head for the recurrent step. The normalization backward entry
-remains a standalone shader.
+For [Fast WGPU inference](../backends/wgpu.md#qwen35-text-inference), count
+one invocation per token and channel for convolution, per packed input element
+for QKV (before repetition), and per token and head for gates. Count one
+32-lane workgroup per 128-wide query/key or gated output row and sixteen per
+head for the recurrent step. The normalization backward entry remains standalone:
+tracked fusion requires the eager column-sum reduction order, while WGPU uses
+indexed axis sums. The two paired-slot replay packets have no shader form.
 
 For split combine, select the smallest covering dimension bucket (32, 64,
 256 or 512) and round the split count **up** to a power of two for the

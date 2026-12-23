@@ -188,7 +188,8 @@ inputs are therefore not established on a Mac by either route.
 
 Build the families below without entry filters. Include `indexing` for sorted
 values, `max_with_index` and mean cross-entropy. The tests `unary::inventory`,
-`pointwise::inventory`, `reduce::inventory`, `data::inventory`, `indexing::inventory`, `conv::inventory`, `optim::inventory` and `nn::inventory`
+`pointwise::inventory`, `reduce::inventory`, `data::inventory`, `indexing::inventory`,
+`conv::inventory`, `optim::inventory`, `nn::inventory` and `nn::transformer_inventory`
 compare each generated inventory under `target/kernels/spirv` with the receipt,
 embedded SPIR-V archive and typed cases. They need no adapter. Native
 alternatives, blocked signatures, exclusions and unavailable packets are reported separately.
@@ -198,7 +199,7 @@ for both `SPIRV_OPT` and `SPIRV_VAL`, even if you only run F32 cases.
 Compare public operations and first-order gradients with the CPU on Vulkan:
 
 ```sh
-cargo xtask spirv --locked --family unary,binary,ternary,reduce,data,indexing,conv,optim,nn --verify --store "$CLUMSY_KERNEL_BUNDLE"
+cargo xtask spirv --locked --family unary,binary,ternary,reduce,data,indexing,conv,optim,nn,transformer --verify --store "$CLUMSY_KERNEL_BUNDLE"
 CLUMSY_AUTO_TRANSFER=0 CLUMSY_DEVICE_LOCK=wait CLUMSY_DEVICE='wgpu(adapter=0)' \
   cargo test --locked -p clumsy-tensor --no-default-features --features wgpu \
   --test wgpu_backend --test rng --test indexing --test adamw --test spectral \
@@ -342,12 +343,30 @@ on-device indices, including for the checkpoint's multi-token prediction head.
 Tokenization and reading back the chosen IDs are host work.
 
 With `clumsy.numerical.policy=Fast`, the `transformer` shaders can fuse
-DeltaNet query/key normalization, the single-token state update and gated
-output normalization. These [128-wide forward paths](../features/clumsy-kernels.md#attention-and-recurrent-shader-builds)
-require contiguous, untracked operands outside capture. Each falls back to
-ordinary operations if the device declines the entry. For example, eight
-storage bindings suffice for the norms but not the state update. The fused
-reductions can round differently from separate operations.
+DeltaNet four-tap convolution with history update, SiLU with Q/K/V splitting,
+and decay with update gate preparation. The [128-wide stages](../features/clumsy-kernels.md#attention-and-recurrent-shader-builds)
+also cover query/key normalization, a single-token state update and gated output
+normalization. All six require contiguous, untracked operands outside capture.
+If the device declines a particular entry, that stage uses ordinary operations.
+Eight storage bindings suffice for the norms but not the state update. The
+fused reductions can round differently from separate operations.
+
+To check these stages without a checkpoint, build **both** shaders and host
+with `CLUMSY_CONFIG_SET=clumsy.numerical.policy=Fast`. Use only `transformer`
+and `data` in the store to rule out a pass through ordinary arithmetic:
+
+```sh
+CLUMSY_CONFIG_SET=clumsy.numerical.policy=Fast CLUMSY_AUTO_TRANSFER=0 \
+  CLUMSY_DEVICE_LOCK=wait CLUMSY_DEVICE='wgpu(adapter=0)' \
+  cargo test --locked -p clumsy-transformer --no-default-features --features clumsy-nn/wgpu \
+  --lib -- --ignored --exact gated_delta::tests::shader_delta_projections \
+  gated_delta::tests::shader_delta_inference --test-threads=1 --nocapture
+```
+
+With `unary`, `binary`, `ternary` and `reduce` also present, run
+`gated_delta::tests::shader_delta_eager` to check first-order gradients through
+ordinary SiLU/QKV splitting and query/key normalization, and compare gated
+output normalization with ordinary operations on the same device.
 
 To check a five-token prefill and three cached steps, run:
 

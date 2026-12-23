@@ -29,12 +29,17 @@ pub struct DeltaQkvArgs {
 }
 
 #[clumsy_compute::kernel(plan)]
+fn admit(args: &DeltaQkvArgs) -> Result<u64, clumsy_compute::launch::LaunchError> {
+    Ok(u64::from(args.tokens) * u64::from(args.width))
+}
+
+#[clumsy_compute::kernel(plan)]
 fn plan(
     args: &DeltaQkvArgs,
     _: &(),
     context: &clumsy_compute::launch::LaunchContext<'_>,
 ) -> clumsy_compute::launch::PlanResult {
-    clumsy_compute::launch::LaunchPlan::linear(u64::from(args.tokens) * u64::from(args.width), 128, 8, context)
+    clumsy_compute::launch::LaunchPlan::linear(admit(args)?, 128, 8, context)
 }
 
 /// Each worker evaluates one packed input, not one expanded output.
@@ -47,7 +52,7 @@ fn plan(
 /// All widths and copies are positive, extents fit `usize`, inputs are initialized,
 /// and the three outputs are exclusively writable and disjoint from all other
 /// buffers. Launch a one-dimensional grid.
-#[clumsy_compute::kernel(launch=plan, shader_workgroup=[128,1,1])]
+#[clumsy_compute::kernel(launch=plan, admit=admit, shader_workgroup=[128,1,1])]
 pub unsafe fn clumsy_delta_silu_qkv_bf16(args: DeltaQkvArgs) {
     let k = args.key_width as usize;
     let width = args.width as usize;

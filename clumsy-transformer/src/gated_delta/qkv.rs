@@ -98,11 +98,7 @@ async fn fused(
     [k, group_width, copies]: [usize; 3],
     silu: Silu,
 ) -> Result<Option<(Tensor, Tensor, Tensor)>> {
-    if input.dtype() != DType::BF16
-        || !input.layout().is_contiguous()
-        || input.requires_grad()
-        || clumsy_tensor::capture::if_capture(|| Ok(()))?.is_some()
-    {
+    if input.dtype() != DType::BF16 || !super::untracked_fusion(&[input])? {
         return Ok(None);
     }
     let [Ok(tokens), Ok(key_width), Ok(width), Ok(copies)] =
@@ -112,15 +108,12 @@ async fn fused(
     };
     let owner = input.device().to_owned();
     let kernel = Kernel::new(&owner, &TRANSFORMER, &clumsy_delta_silu_qkv_bf16::TYPED);
-    if !kernel.native_available()? {
-        return Ok(None);
-    }
     let qk = ValueSpec::dense::<BF16>(&qk, owner.clone())?;
     let value = ValueSpec::dense::<BF16>(&value, owner.clone())?;
     // SAFETY: each packed row splits exactly into Q, K and V channels.
     // The group width is a positive divisor of k, so repeating each group
     // fills every Q/K output position once. All three outputs are fresh.
-    let [q, k, v] = unsafe {
+    let result = unsafe {
         kernel
             .allocate(&[input], [qk.clone(), qk, value], &[], &(), |i, o, _| {
                 Ok(DeltaQkvArgs {
@@ -137,6 +130,10 @@ async fn fused(
                 })
             })
             .await
-    }?;
-    Ok(Some((q, k, v)))
+    };
+    match result {
+        Ok([q, k, v]) => Ok(Some((q, k, v))),
+        Err(e) if kernel.unavailable(&e) => Ok(None),
+        Err(e) => Err(e),
+    }
 }

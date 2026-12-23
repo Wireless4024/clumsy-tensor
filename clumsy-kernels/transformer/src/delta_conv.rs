@@ -23,12 +23,17 @@ pub struct DeltaConv4Args {
 }
 
 #[clumsy_compute::kernel(plan)]
+fn admit(args: &DeltaConv4Args) -> Result<u64, clumsy_compute::launch::LaunchError> {
+    Ok(u64::from(args.tokens) * u64::from(args.channels))
+}
+
+#[clumsy_compute::kernel(plan)]
 fn plan(
     args: &DeltaConv4Args,
     _: &(),
     context: &clumsy_compute::launch::LaunchContext<'_>,
 ) -> clumsy_compute::launch::PlanResult {
-    clumsy_compute::launch::LaunchPlan::linear(u64::from(args.tokens) * u64::from(args.channels), 128, 8, context)
+    clumsy_compute::launch::LaunchPlan::linear(admit(args)?, 128, 8, context)
 }
 
 /// Adjacent workers read adjacent channels, without transposing the full prompt.
@@ -40,7 +45,7 @@ fn plan(
 /// nonzero and is unused otherwise. Extents fit `usize`. Inputs are initialized;
 /// outputs are exclusively writable and disjoint from each other and the inputs.
 /// Launch a one-dimensional grid.
-#[clumsy_compute::kernel(launch=plan, shader_workgroup=[128,1,1])]
+#[clumsy_compute::kernel(launch=plan, admit=admit, shader_workgroup=[128,1,1])]
 pub unsafe fn clumsy_delta_conv4_bf16(a: DeltaConv4Args) {
     unsafe { convolve(a) }
 }

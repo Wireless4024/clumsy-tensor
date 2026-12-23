@@ -40,6 +40,15 @@ fn gpu_fusion(device: DeviceRef<'_>) -> bool {
         || (!matches!(device, DeviceRef::Cpu) && NumericalPolicy::default() == NumericalPolicy::Fast)
 }
 
+// These stages have no fused derivative. Keep tracked inputs and capture
+// on the ordinary operations, even when the forward entry is present.
+fn untracked_fusion(inputs: &[&Tensor]) -> Result<bool> {
+    let device = inputs[0].device();
+    Ok((matches!(device, DeviceRef::Cpu) || gpu_fusion(device))
+        && inputs.iter().all(|t| t.layout().is_contiguous() && !t.requires_grad())
+        && clumsy_tensor::capture::if_capture(|| Ok(()))?.is_none())
+}
+
 fn dimensions<const N: usize>(input: &Tensor) -> Result<[usize; N]> {
     ensure!(
         input.rank() == N

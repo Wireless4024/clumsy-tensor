@@ -122,28 +122,19 @@ async fn fused(input: &Tensor, weight: &Tensor, past: Option<&Tensor>) -> Result
     let (Ok(tokens), Ok(channels)) = (u32::try_from(n), u32::try_from(c)) else {
         return Ok(None);
     };
-    if input.dtype() != DType::BF16
-        || weight.dtype() != DType::F32
-        || [input, weight]
-            .into_iter()
-            .chain(past)
-            .any(|t| !t.layout().is_contiguous() || t.requires_grad())
-        || clumsy_tensor::capture::if_capture(|| Ok(()))?.is_some()
-    {
+    let inputs = [input, weight, past.unwrap_or(input)];
+    if input.dtype() != DType::BF16 || weight.dtype() != DType::F32 || !super::untracked_fusion(&inputs)? {
         return Ok(None);
     }
     let owner = input.device().to_owned();
     let kernel = Kernel::new(&owner, &TRANSFORMER, &clumsy_delta_conv4_bf16::TYPED);
-    if !kernel.native_available()? {
-        return Ok(None);
-    }
     // SAFETY: the contiguous shapes cover every access after applying view
     // offsets. Without history the third input is unused. Both fresh outputs
     // are fully initialized and neither can overwrite a committed state.
-    let [output, next] = unsafe {
+    let result = unsafe {
         kernel
             .allocate(
-                &[input, weight, past.unwrap_or(input)],
+                &inputs,
                 [
                     ValueSpec::dense::<BF16>(&[1, n, c], owner.clone())?,
                     ValueSpec::dense::<BF16>(&[1, c, 4], owner.clone())?,
@@ -164,6 +155,10 @@ async fn fused(input: &Tensor, weight: &Tensor, past: Option<&Tensor>) -> Result
                 },
             )
             .await
-    }?;
-    Ok(Some((output, next)))
+    };
+    match result {
+        Ok([output, next]) => Ok(Some((output, next))),
+        Err(e) if kernel.unavailable(&e) => Ok(None),
+        Err(e) => Err(e),
+    }
 }

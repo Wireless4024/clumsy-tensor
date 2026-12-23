@@ -14,6 +14,35 @@ use clumsy_tensor::{
 use coverage::Routes;
 
 #[test]
+#[ignore = "requires the all-generated transformer inventory and embedded bundle"]
+fn transformer_inventory() -> Result<()> {
+    use clumsy_kernels::transformer::{
+        delta_conv,
+        delta_gates,
+        delta_norm,
+        delta_qkv,
+        gated_delta,
+    };
+    let routes = Routes::from([
+        (delta_conv::clumsy_delta_conv4_bf16::TYPED.name(), "conv"),
+        (delta_qkv::clumsy_delta_silu_qkv_bf16::TYPED.name(), "split_qkv"),
+        (delta_gates::clumsy_delta_gates_bf16::TYPED.name(), "gates"),
+        (delta_norm::clumsy_delta_norm128_bf16_f32::TYPED.name(), "normalize"),
+        (
+            delta_norm::clumsy_delta_norm128_bf16_f32_backward::TYPED.name(),
+            "blocked: tracked normalize needs the eager column-sum tree, not indexed sums",
+        ),
+        (delta_norm::clumsy_delta_gated_norm128_bf16::TYPED.name(), "gated_norm"),
+        (gated_delta::clumsy_gated_delta_step128_f32::TYPED.name(), "step"),
+    ]);
+    let slots = [
+        delta_conv::clumsy_delta_conv4_slots_bf16::TYPED.name(),
+        gated_delta::clumsy_gated_delta_slots128_f32::TYPED.name(),
+    ];
+    coverage::verify(&clumsy_kernels::TRANSFORMER, routes, &slots, Routes::new())
+}
+
+#[test]
 #[ignore = "requires the all-generated NN inventory and embedded bundle"]
 fn inventory() -> Result<()> {
     use clumsy_kernels::nn::{
