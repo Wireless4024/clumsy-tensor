@@ -5,7 +5,8 @@
 //! incarnation began with, so what a member does goes under the incarnation it is a member
 //! of. A member that announces a pass does so in a span, and the announcement carries its
 //! context, so what every member does of the pass in a [span of that pass](pass_span) goes
-//! under that one span.
+//! under that one span. A window of a job of several gangs is opened in a span the same
+//! way, and carries it to every member of every gang it is sealed with.
 //!
 //! A context that crosses to another process is that of a span that ends at once or soon:
 //! the one a job or an incarnation began with, an announcement. The span another process
@@ -71,6 +72,7 @@ use fastrace::{
 use super::{
     Bootstrap,
     Identity,
+    Window,
     lifeline,
     route::{
         Above,
@@ -84,8 +86,13 @@ pub const SPANS_ENV: &str = "CLUMSY_GANG_SPANS";
 /// How long a span that has ended waits to be written, at most.
 const REPORTED: Duration = Duration::from_millis(50);
 
-/// How long a process waits for its spans to be written before it goes on.
+/// How long a process that leaves waits for its spans to be written before it goes on.
 const FLUSHED: Duration = Duration::from_secs(1);
+
+/// How long a member whose work is done waits for its spans to be written, at most. The
+/// trace of a whole run takes longer to write than what a member that leaves has left, and
+/// the wait only has to end.
+const ENDED: Duration = Duration::from_secs(30);
 
 /// How long a process waits for the file of its spans to be made before it goes on without.
 const OPENED: Duration = Duration::from_secs(1);
@@ -363,6 +370,35 @@ impl Drop for Announcing {
     }
 }
 
+/// The opening of a window of a job of several gangs, which its span says once every gang
+/// the window is sealed with was handed it.
+pub(super) struct Opening {
+    span: Span,
+}
+
+impl Opening {
+    /// The opening of `window`, which begins now. From here on what this process does of
+    /// the window, under the window's number as a [pass](pass_span), is under its span.
+    pub fn begin(window: &Window) -> Self {
+        let span = span("gang.window").with_properties(|| {
+            [
+                ("window", window.number.to_string()),
+                ("generation", window.generation.to_string()),
+                ("state", window.state.to_string()),
+                ("gangs", window.sealed.len().to_string()),
+                ("bytes", window.note.len().to_string()),
+            ]
+        });
+        announced(window.number, SpanContext::from_span(&span));
+        Self { span }
+    }
+
+    /// The span, as the window carries it to the gangs it is sealed with.
+    pub fn above(&self) -> Above {
+        SpanContext::from_span(&self.span).map_or(Above::NONE, Above::of)
+    }
+}
+
 /// What one exchange with a peer over a route did, which its span says once the exchange has
 /// ended or was dropped.
 pub(super) struct Exchange {
@@ -492,7 +528,7 @@ pub fn report_spans_from_env() -> io::Result<Option<Box<Path>>> {
 ///
 /// The file is made on a thread of its own and waited for a second at most. A directory
 /// that has not answered by then is an error, the process reports no spans, and a file that
-/// is made after all is taken away again.
+/// is made after all is taken away again if the process still runs.
 ///
 /// A process has one reporter: this one takes the place of any the program chose before,
 /// and one chosen later takes its place. Choosing it is a program's to do, and no library
@@ -502,7 +538,9 @@ pub fn report_spans_into(directory: &Path) -> io::Result<Box<Path>> {
         let told = format!("the spans in {}: {error}", directory.display());
         io::Error::new(error.kind(), told)
     };
-    let (made, opened) = mpsc::channel();
+    // Nothing is kept between the two ends: the file is either taken here or still with the
+    // thread that made it.
+    let (made, opened) = mpsc::sync_channel(0);
     let within: Box<Path> = directory.into();
     let open = thread::Builder::new().name("clumsy-spans".into()).spawn(move || {
         // Nobody waits for a file that comes late, and it would stay empty.
@@ -511,7 +549,12 @@ pub fn report_spans_into(directory: &Path) -> io::Result<Box<Path>> {
         }
     });
     open.map_err(at)?;
-    let slow = |_| io::Error::new(io::ErrorKind::TimedOut, format!("no answer within {OPENED:?}"));
+    let slow = |gone| match gone {
+        mpsc::RecvTimeoutError::Timeout => {
+            io::Error::new(io::ErrorKind::TimedOut, format!("no answer within {OPENED:?}"))
+        }
+        mpsc::RecvTimeoutError::Disconnected => io::Error::other("nothing came of making the file"),
+    };
     let (path, file) = opened.recv_timeout(OPENED).map_err(slow).flatten().map_err(at)?;
     let lines = Lines {
         file: Some(BufWriter::new(file)),
@@ -541,9 +584,30 @@ fn open(directory: &Path) -> io::Result<(Box<Path>, File)> {
 /// A span whose collection has not ended stays behind, and so does what a file system that
 /// does not answer keeps waiting.
 ///
+/// A member calls this or [`flush_spans_when_done`], and not `fastrace::flush`, which waits
+/// until the spans are written however long that takes. A launcher does not hang up on a
+/// member that has [finished](super::Attempt::finish) and still shows signs of life, so a
+/// member that waited without end would hold its job without end.
+///
 /// A member that leaves over an error tells its launcher why [first](super::leaving): the
 /// launcher counts the time until it hears.
 pub fn flush_spans() {
+    flush_within(FLUSHED);
+}
+
+/// Have every span that may be written by now written, as a program does once its work is
+/// done and the trace of a whole run may be waiting. A process that no launcher seated
+/// waits until that is done. A member waits thirty seconds at most, for the reason
+/// [`flush_spans`] gives, and what is not written by then stays behind.
+pub fn flush_spans_when_done() {
+    match lifeline::standing() {
+        Some(_) => flush_within(ENDED),
+        None => fastrace::flush(),
+    }
+}
+
+/// Flush on a thread of its own and wait for it, `longest` at most.
+fn flush_within(longest: Duration) {
     let (done, flushed) = mpsc::channel();
     let flush = thread::Builder::new().name("clumsy-spans".into()).spawn(move || {
         fastrace::flush();
@@ -552,7 +616,7 @@ pub fn flush_spans() {
     // A thread that did not start writes nothing, and one that ends without a word leaves
     // nothing to wait for.
     if flush.is_ok() {
-        let _ = flushed.recv_timeout(FLUSHED);
+        let _ = flushed.recv_timeout(longest);
     }
 }
 

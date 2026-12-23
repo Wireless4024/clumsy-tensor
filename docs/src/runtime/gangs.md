@@ -359,7 +359,9 @@ status 75 if that does not show it gone.
 
 The launcher answers every sign from a thread of its own. A member that finds
 its lifeline closed, or that has heard no answer to a sign it sent in the last
-two seconds it ran, leaves at once: nobody stands by it any more. That is
+two seconds it ran, leaves at once, or after the second at most it
+[waits for its spans](#what-a-set-of-files-does-not-tell) when it writes any:
+nobody stands by it any more. That is
 also how the launcher ends a member, on whichever host the member runs: it
 hangs up. Neither side holds against the other the time it did not run
 itself. A process learns of that time from the thread of its lifeline, which
@@ -702,8 +704,9 @@ The file holds every span its process collects, those below among them.
 | `gang.join` | Each member | The `gang.incarnation.begins` of the incarnation it was seated in | The same and the slot, from the call of `join` until the member is in session with every other member, or `join` fails |
 | `gang.agree` | Both ends | [Where the caller is](#where-a-span-goes) | One agreement with one peer: `what` is compared and how many `bytes` of it |
 | `gang.send`, `gang.receive` | The end that sends, the end that receives | Where the caller is | One transfer with one peer: its `label`, the `bytes` asked for and how many `moved` |
-| `gang.announce` | The member that announces | Where the caller is | One call of `begin`, until the announcement is handed over for every other member, which is before they hear it: the `pass` and the `bytes` of its note |
-| `mesh.forward`, `mesh.backward` | Each member | The `gang.announce` of the pass, and where the caller is for a pass no member announced | One direction of a pass of a [region](../tensors/mesh.md) at one coordinate: `pass` and `coord` |
+| `gang.announce` | The member that announces | Where the caller is | One call of `begin`, until the announcement is handed over for every other member, which does not say that they heard it: the `pass` and the `bytes` of its note |
+| `gang.window` | The member of the hub that opens a window | Where the caller is | One call of `open` in a [job of several gangs](#run-several-gangs-as-one-job), until the window is handed over for every gang it is sealed with: the `window`, its `generation` and `state`, how many `gangs` it is sealed with and the `bytes` of its note |
+| `mesh.forward`, `mesh.backward` | Each member | The `gang.announce` of the pass or the `gang.window` of the window it runs under, and where the caller is for a pass with neither | One direction of a pass of a [region](../tensors/mesh.md) at one coordinate: `pass` and `coord` |
 | `mesh.transition` | Each member | The direction it belongs to | One exchanging transition of that pass: `pass`, `coord`, the `entry` of the row and its `kind` |
 
 An event has the time the launcher wrote it. Where the launcher's trace has
@@ -769,8 +772,16 @@ announcing. A span of a program's own for its part of a pass is made with
 `clumsy_runtime::gang::pass_span`, and what the program moves inside it goes
 under it.
 
-A process knows the span of the last 64 passes it announced or took, by their
-numbers, and the last announcement of a number is the one that counts. A pass
+A window of a job of several gangs is such a tree across the gangs. The
+member of the hub that opens it does so in a span, `gang.window`, and the
+window carries the context of that span to every member of every gang it is
+sealed with. What a member does of the window under the window's number goes
+under it: `pass_span` with that number, and so each direction of a region
+that is followed under it.
+
+A process knows the span of the last 64 passes and windows it announced,
+opened or took, by their numbers, and the last of a number is the one that
+counts. A pass
 that takes the number of an earlier one and is not announced itself goes
 under the earlier announcement: give it a number no announced pass had.
 
@@ -812,9 +823,10 @@ builds its examples and tests with the collector on.
 
 - A span is written within 50 ms of its end, and not before. A process that
   is killed loses the spans it was still in and those that ended in its last
-  50 ms. A member that its launcher hangs up on, or that finds its launcher
-  gone, writes what had ended before it leaves, waits a second for that at
-  most, and loses the spans it was still in.
+  50 ms, and so does a member its launcher hangs up on: it leaves the moment
+  it hears. A member that finds its launcher gone writes what had ended
+  before it leaves, waits a second for that at most, and loses the spans it
+  was still in.
 - A launcher that is killed or interrupted has written `gang.job.begins` and
   the `gang.incarnation.begins` of every incarnation it started more than
   50 ms before, so what its members wrote is under spans its file holds. It
@@ -828,15 +840,20 @@ builds its examples and tests with the collector on.
   answer has not taken by then is lost, and a line that could not be written
   ends the file: one line on standard error says so.
 - A member tells its launcher why it leaves before it waits for its spans.
-  `clumsy_tensor::block_on` flushes as it returns and waits until that is
-  done, so a program that leaves over an error tells its launcher inside
-  what it hands to `block_on`, as `mesh_mlp` does. The launcher hangs up on
-  what is left of a gang two seconds after its members have finished or it
-  has failed.
+  `clumsy_tensor::block_on` flushes as it returns, so a program that leaves
+  over an error tells its launcher inside what it hands to `block_on`, as
+  `mesh_mlp` does.
+- The flush of `clumsy_tensor::block_on` waits until the trace is written in
+  a process that no launcher seated, and thirty seconds at most in a member.
+  A gang that has failed is hung up on two seconds later, but a member that
+  has finished is [left alone](#what-ends-a-gang) while it shows signs of
+  life, so one that waited without end for a directory that does not answer
+  would hold its job without end. What is not written by then is lost.
 - The times are those of each host's clock. Nothing here orders what
   happened on one host against what happened on another.
-- A window of a job of several gangs and what a replica does with it have no
-  spans of their own. They are
+- What a window comes to has no span of its own: the verdict it is decided
+  with, the checkpoint a training job publishes after it, and a gang that is
+  taken back. They are
   [further work](https://github.com/Wireless4024/clumsy-tensor/issues/89).
 
 Nothing the launcher or a member decides reads a span.

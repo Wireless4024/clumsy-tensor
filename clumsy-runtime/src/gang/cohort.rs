@@ -298,7 +298,9 @@ struct End {
     slot: u32,
     kind: Peer,
     lost: OnceCell<Box<str>>,
-    said: RefCell<VecDeque<Announced>>,
+    /// What the peer has said and nobody has heard yet, each word with the span it was said
+    /// under.
+    said: RefCell<VecDeque<(Announced, Above)>>,
     parted: Cell<bool>,
     waiting: RefCell<Option<Waker>>,
 }
@@ -360,7 +362,7 @@ impl End {
 
     /// What the peer says next, or nothing once it has said goodbye. What it said before the
     /// session ended is still heard.
-    async fn next(&self) -> io::Result<Option<Announced>> {
+    async fn next(&self) -> io::Result<Option<(Announced, Above)>> {
         poll_fn(|cx| {
             if let Some(said) = self.said.borrow_mut().pop_front() {
                 return Poll::Ready(Ok(Some(said)));
@@ -423,8 +425,8 @@ impl Scope for End {
         self.own.received(bytes);
     }
 
-    fn announce(&self, pass: Announced, _above: Above) {
-        self.said.borrow_mut().push_back(pass);
+    fn announce(&self, pass: Announced, above: Above) {
+        self.said.borrow_mut().push_back((pass, above));
         self.wake();
     }
 
@@ -442,6 +444,9 @@ struct Link {
     /// hold the same order.
     told: Cell<u64>,
     heard: Cell<u64>,
+    /// The span the word last heard was said under. A window is opened under one, in a
+    /// build that has spans, and no other word is under any.
+    above: Cell<Above>,
     /// The gang is expelled: the member here has closed its session with it, or parted from
     /// it when it had said goodbye.
     expelled: Cell<bool>,
@@ -485,6 +490,7 @@ impl Link {
             end,
             told: Cell::new(0),
             heard: Cell::new(0),
+            above: Cell::new(Above::NONE),
             expelled: Cell::new(false),
             left: Cell::new(false),
             agreed: Cell::new(0),
@@ -494,15 +500,21 @@ impl Link {
 
     /// Say `said`, which [fits](fits) one word, to the peer.
     async fn say(&self, said: Vec<u8>) -> io::Result<()> {
+        self.say_under(said, &Above::NONE).await
+    }
+
+    /// Say `said`, which [fits](fits) one word, to the peer, as said under the span `above`.
+    async fn say_under(&self, said: Vec<u8>, above: &Above) -> io::Result<()> {
         let number = self.told.replace(self.told.get() + 1);
-        self.route.announce(number, &Above::NONE, &said).await
+        self.route.announce(number, above, &said).await
     }
 
     /// What the peer says next, or nothing once it has said goodbye.
     async fn hear(&self) -> io::Result<Option<Box<[u8]>>> {
-        let Some(said) = self.end.next().await? else {
+        let Some((said, above)) = self.end.next().await? else {
             return Ok(None);
         };
+        self.above.set(above);
         if said.pass != self.heard.replace(self.heard.get() + 1) {
             return Err(self.end.failed(malformed("a cohort session lost its order")));
         }
@@ -1168,10 +1180,10 @@ impl Column {
         join_all(stand.map(|link| link.say(expel(member)))).await;
     }
 
-    /// Say `said` to every gang of `window`.
-    async fn tell(&self, window: &Window, said: &[u8]) {
+    /// Say `said` to every gang of `window`, as said under the span `above`.
+    async fn tell(&self, window: &Window, said: &[u8], above: &Above) {
         let sealed = self.sealed(window);
-        join_all(sealed.iter().map(|link| link.say(said.to_vec()))).await;
+        join_all(sealed.iter().map(|link| link.say_under(said.to_vec(), above))).await;
     }
 
     async fn reduce(
@@ -1357,8 +1369,8 @@ impl Publisher {
     }
 
     /// Say `said` to every relay. A relay that cannot be told ends this member's attempt.
-    async fn relay(&self, said: &[u8]) {
-        join_all(self.relays.iter().map(|relay| relay.say(said.to_vec()))).await;
+    async fn relay(&self, said: &[u8], above: &Above) {
+        join_all(self.relays.iter().map(|relay| relay.say_under(said.to_vec(), above))).await;
     }
 
     /// Open the next window on the state of version `state`, with a `note` on it.
@@ -1389,7 +1401,7 @@ impl Publisher {
             for member in lost {
                 self.expelled.borrow_mut().push(member);
                 // A gang that cannot be told is lost as well, and is expelled in the next round.
-                both(self.column.expel(member), self.relay(&expel(member))).await;
+                both(self.column.expel(member), self.relay(&expel(member), &Above::NONE)).await;
             }
         }
         own.check()?;
@@ -1414,7 +1426,15 @@ impl Publisher {
         // The note fits by its bound. The gangs of a job too large to name in one word do not.
         fits(&said, "a window with its gangs").map_err(|error| own.failed(error))?;
         self.next.set(window.number + 1);
-        both(self.column.tell(&window, &said), self.relay(&said)).await;
+        // The window is opened in a span that ends here, and every member of every gang it is
+        // sealed with is handed that span with the window.
+        #[cfg(feature = "fastrace")]
+        let opening = super::tracing::Opening::begin(&window);
+        #[cfg(feature = "fastrace")]
+        let above = opening.above();
+        #[cfg(not(feature = "fastrace"))]
+        let above = Above::NONE;
+        both(self.column.tell(&window, &said, &above), self.relay(&said, &above)).await;
         own.check()?;
         Ok(window)
     }
@@ -1528,7 +1548,11 @@ impl Publisher {
             note: note.into(),
         };
         let said = outcome(&decided);
-        both(self.column.tell(window, &said), self.relay(&said)).await;
+        both(
+            self.column.tell(window, &said, &Above::NONE),
+            self.relay(&said, &Above::NONE),
+        )
+        .await;
         me.check()?;
         Ok(decided)
     }
@@ -1659,8 +1683,12 @@ impl Relay {
             };
             match word {
                 Word::Open(window) => {
+                    // The span the publisher opened the window under goes on as it came.
+                    let above = self.publisher.link.above.get();
+                    #[cfg(feature = "fastrace")]
+                    super::tracing::taken(window.number, &above);
                     self.absent.replace(self.column.join(&window).await);
-                    self.column.tell(&window, &open(&window)).await;
+                    self.column.tell(&window, &open(&window), &above).await;
                     self.column.own.check()?;
                     return Ok(Some(window));
                 }
@@ -1731,7 +1759,7 @@ impl Relay {
                     .out(format!("the publisher did not decide window {number} next")));
             }
         };
-        self.column.tell(window, &outcome(&decided)).await;
+        self.column.tell(window, &outcome(&decided), &Above::NONE).await;
         self.column.own.check()?;
         Ok(decided)
     }
@@ -1831,7 +1859,11 @@ impl Spoke {
     pub async fn opened(&self) -> io::Result<Option<Window>> {
         match self.next().await? {
             None => Ok(None),
-            Some(Word::Open(window)) if window.sealed.contains(&self.me()) => Ok(Some(window)),
+            Some(Word::Open(window)) if window.sealed.contains(&self.me()) => {
+                #[cfg(feature = "fastrace")]
+                super::tracing::taken(window.number, &self.hub.link.above.get());
+                Ok(Some(window))
+            }
             Some(Word::Open(window)) => {
                 let without = format!("window {} is sealed without this gang", window.number);
                 Err(self.hub.out(without))

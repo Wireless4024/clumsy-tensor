@@ -211,7 +211,7 @@ async fn serves(attempt: &Attempt) -> io::Result<()> {
                 }
                 io::Result::Ok(())
             };
-            of_pass(pass, told).await?;
+            of_pass("serves.pass", pass, told).await?;
         }
         return attempt.finish().await;
     }
@@ -222,23 +222,23 @@ async fn serves(attempt: &Attempt) -> io::Result<()> {
             route.receive(b"pass", announced.note.len(), &mut landing).await?;
             io::Result::Ok(landing.into_bytes())
         };
-        if of_pass(announced.pass, heard).await? != announced.pass.to_be_bytes() {
+        if of_pass("serves.pass", announced.pass, heard).await? != announced.pass.to_be_bytes() {
             return Err(io::Error::other("a pass is not the one that was announced"));
         }
     }
     attempt.finish().await
 }
 
-/// Run `part`, what this member does of the pass `pass`, under a span of that pass in a build
-/// that has spans.
-async fn of_pass<T>(pass: u64, part: impl Future<Output = T>) -> T {
+/// Run `part`, what this member does of the pass `pass`, under a span `name` of that pass in
+/// a build that has spans.
+async fn of_pass<T>(name: &'static str, pass: u64, part: impl Future<Output = T>) -> T {
     #[cfg(feature = "fastrace")]
     let part = {
         use fastrace::future::FutureExt as _;
-        part.in_span(clumsy_runtime::gang::pass_span("serves.pass", pass))
+        part.in_span(clumsy_runtime::gang::pass_span(name, pass))
     };
     #[cfg(not(feature = "fastrace"))]
-    let _ = pass;
+    let _ = (name, pass);
     part.await
 }
 
@@ -305,6 +305,20 @@ fn a_member_the_launcher_started() {
     #[cfg(feature = "fastrace")]
     clumsy_runtime::gang::report_spans_from_env().unwrap();
     let role = bootstrap.member.get("role").unwrap_or("member");
+    // A member whose spans go to a reporter that takes the first of them and never answers,
+    // as a file system that has stopped answering does.
+    #[cfg(feature = "fastrace")]
+    if role == "spans-stall" {
+        struct Stalled;
+        impl fastrace::collector::Reporter for Stalled {
+            fn report(&mut self, _: Vec<fastrace::collector::SpanRecord>) {
+                loop {
+                    std::thread::park();
+                }
+            }
+        }
+        fastrace::set_reporter(Stalled, fastrace::collector::Config::default());
+    }
     println!("slot {} is process {}", bootstrap.slot, std::process::id());
     if let Some(lineage) = &bootstrap.lineage {
         println!("epoch {} is handed the lineage at {lineage}", bootstrap.gang.epoch);
@@ -546,6 +560,51 @@ fn a_gang_is_one_trace_across_its_processes() {
     std::fs::remove_dir_all(&spans).unwrap();
 }
 
+/// A window of a job of several gangs is one span tree across the gangs. The member of the
+/// hub that opens it does so in a span, and what every member of every gang does of the
+/// window is under that span, in the file of the member that did it.
+#[cfg(all(unix, feature = "fastrace-enable"))]
+#[test]
+fn a_window_is_under_the_span_it_was_opened_under() {
+    let spans = std::env::temp_dir().join(format!("clumsy-gang-spans-window-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&spans);
+    let launcher = Command::new(env!("CARGO_BIN_EXE_clumsy-gang"))
+        .args(["--slots", "2", "--gangs", "3", "--setting", "cohort=window"])
+        .arg("--")
+        .arg(std::env::current_exe().unwrap())
+        .args(["--exact", MEMBER, "--nocapture"])
+        .env(clumsy_runtime::gang::SPANS_ENV, &spans)
+        .output()
+        .unwrap();
+    let (said, told) = (written(&launcher.stdout), written(&launcher.stderr));
+    assert!(launcher.status.success(), "{said}{told}");
+
+    let files = span_files(&spans);
+    assert_eq!(files.len(), 7, "{files:?}");
+    let named = |name: &str| -> Vec<&str> {
+        let lines = files.iter().flat_map(|file| file.lines());
+        lines.filter(|span| field(span, "name") == name).collect()
+    };
+    let [window] = *named("gang.window") else {
+        panic!("not one window: {files:?}");
+    };
+    assert_eq!(
+        (property(window, "window"), property(window, "gangs")),
+        ("0", "3"),
+        "{window}"
+    );
+    // Each of the six members did its part of the window under the span it was opened under.
+    let parts = named("cohort.share");
+    let mut members = std::collections::HashSet::new();
+    for part in &parts {
+        assert_eq!(field(part, "trace_id"), field(window, "trace_id"), "{part}");
+        assert_eq!(field(part, "parent_id"), field(window, "span_id"), "{part}");
+        members.insert((property(part, "gang"), property(part, "slot")));
+    }
+    assert_eq!((parts.len(), members.len()), (6, 6), "{parts:?}");
+    std::fs::remove_dir_all(&spans).unwrap();
+}
+
 /// A gang that starts again is in the trace of its launcher: the incarnation that failed
 /// with what it failed over, the job's word that the gang starts again, and the incarnation
 /// after it. The members of each are under the span their own incarnation began with.
@@ -653,8 +712,10 @@ fn a_killed_launcher_has_written_what_its_members_are_under() {
     let files = span_files(&spans);
     assert_eq!(files.len(), 3, "{files:?}");
     let named = |name: &str| -> Vec<&str> {
+        // The last line of a process that was killed may be part-way written.
         let lines = files.iter().flat_map(|file| file.lines());
-        lines.filter(|span| field(span, "name") == name).collect()
+        let whole = lines.filter(|span| span.ends_with('}'));
+        whole.filter(|span| field(span, "name") == name).collect()
     };
     let ([launch], [start]) = (&*named("gang.job.begins"), &*named("gang.incarnation.begins")) else {
         panic!("the launcher did not write what its job and its gang began with: {files:?}");
@@ -670,6 +731,42 @@ fn a_killed_launcher_has_written_what_its_members_are_under() {
         assert_eq!(field(join, "trace_id"), field(launch, "trace_id"), "{join}");
         assert_eq!(field(join, "parent_id"), field(start, "span_id"), "{join}");
     }
+    std::fs::remove_dir_all(&spans).unwrap();
+}
+
+/// A member whose spans are never taken does not hold its job: it waits a second for them
+/// and leaves, and the launcher ends as it does for any gang that has finished.
+#[cfg(all(unix, feature = "fastrace-enable"))]
+#[test]
+fn a_member_whose_spans_are_not_taken_does_not_hold_its_job() {
+    let spans = std::env::temp_dir().join(format!("clumsy-gang-spans-stalled-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&spans);
+    let began = Instant::now();
+    let mut launcher = Command::new(env!("CARGO_BIN_EXE_clumsy-gang"))
+        .args(["--slots", "2", "--member", "1:role=spans-stall"])
+        .arg("--")
+        .arg(std::env::current_exe().unwrap())
+        .args(["--exact", MEMBER, "--nocapture"])
+        .env(clumsy_runtime::gang::SPANS_ENV, &spans)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let until = began + Duration::from_secs(20);
+    let status = loop {
+        if let Some(status) = launcher.try_wait().unwrap() {
+            break status;
+        }
+        if Instant::now() >= until {
+            launcher.kill().unwrap();
+            panic!("the job is held by a member that waits for its spans");
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    let took = began.elapsed();
+    assert!(status.success(), "{status}");
+    // The member did wait: its reporter had not answered.
+    assert!(took >= Duration::from_secs(1), "{took:?}");
     std::fs::remove_dir_all(&spans).unwrap();
 }
 
@@ -1497,7 +1594,8 @@ async fn cohort(bootstrap: &Bootstrap, part: &str) -> io::Result<()> {
                 _ => {}
             }
         }
-        let sum = spoke.share(&window, 0, &share).await?;
+        let shared = spoke.share(&window, 0, &share);
+        let sum = of_pass("cohort.share", window.number, shared).await?;
         spoke.report(&window, window.state, Finding::Holds, b"").await?;
         let outcome = spoke.outcome(&window).await?;
         spoke.finish().await?;
@@ -1539,7 +1637,8 @@ async fn cohort(bootstrap: &Bootstrap, part: &str) -> io::Result<()> {
             "hub-stops-briefly" => stop_briefly(),
             _ => {}
         }
-        let sum = hub.reduce(&window, 0, share.len(), add).await?;
+        let reduced = hub.reduce(&window, 0, share.len(), add);
+        let sum = of_pass("cohort.share", window.number, reduced).await?;
         let outcome = hub
             .decide(&window, Finding::Holds, b"", async |_| Ok(Vec::new()))
             .await?;
@@ -1558,7 +1657,8 @@ async fn cohort(bootstrap: &Bootstrap, part: &str) -> io::Result<()> {
         if part == "relay-dies-once" && last && first {
             signal_self(libc::SIGKILL);
         }
-        let sum = relay.reduce(&window, 0, share.len(), add).await?;
+        let reduced = relay.reduce(&window, 0, share.len(), add);
+        let sum = of_pass("cohort.share", window.number, reduced).await?;
         relay.report(&window, window.state, Finding::Holds, b"").await?;
         let outcome = relay.outcome(&window).await?;
         relay.finish().await?;

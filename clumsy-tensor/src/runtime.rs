@@ -10,9 +10,11 @@ use std::future::Future;
 /// With `fastrace`, this enters a `clumsy_tensor::block_on` child of the current
 /// local parent, preserving its sampling decision, or creates a root when no
 /// parent exists. The parent is installed only during each future poll. After
-/// runtime teardown it collects ready GPU intervals and flushes fastrace. A
-/// workload panic still propagates; tracing cleanup during unwinding is best
-/// effort and does not replace that panic.
+/// runtime teardown it collects ready GPU intervals and flushes fastrace with
+/// `clumsy_runtime::gang::flush_spans_when_done`, which waits until the trace
+/// is written except in a member of a gang. A workload panic still propagates;
+/// tracing cleanup during unwinding is best effort and does not replace that
+/// panic.
 ///
 /// Applications enable `fastrace/enable` and install their reporter explicitly,
 /// for example a `profiling::TraceProbe::from_env` clone. This function neither
@@ -70,12 +72,13 @@ impl Drop for FlushOnExit {
     fn drop(&mut self) {
         // This guard outlives Runtime::block_on, including cancellation and its
         // safety drain. No async drain extends the lifetime of detached tasks.
+        use clumsy_runtime::gang::flush_spans_when_done;
         if std::thread::panicking() {
             let _ = std::panic::catch_unwind(crate::profiling::probe_gpu);
-            let _ = std::panic::catch_unwind(fastrace::flush);
+            let _ = std::panic::catch_unwind(flush_spans_when_done);
         } else {
             crate::profiling::probe_gpu();
-            fastrace::flush();
+            flush_spans_when_done();
         }
     }
 }
