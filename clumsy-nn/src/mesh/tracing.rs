@@ -31,27 +31,36 @@ pub(super) fn kept(kept: &Outcome<Box<str>, Box<str>>) -> Vec<(&'static str, Str
 }
 
 /// Take `step` under `span`. The span is the local parent while the step runs, and says
-/// what the step came to in the words of `came_to`, or the error it failed with. A step
-/// that is dropped says neither.
+/// how the step `ended`: `done`, with what it came to in the words of `came_to`, `failed:`
+/// with the error, or `dropped` for a step that was given up before it ended.
 pub(super) async fn under<T>(
     span: Span,
     step: impl Future<Output = Result<T>>,
     came_to: impl FnOnce(&T) -> Vec<(&'static str, String)>,
 ) -> Result<T> {
+    /// Says how the step ended as it goes: nothing was said of one that was dropped.
+    struct Ended(Span, Option<Vec<(&'static str, String)>>);
+    impl Drop for Ended {
+        fn drop(&mut self) {
+            let said = self.1.take();
+            let said = said.unwrap_or_else(|| vec![("ended", "dropped".to_owned())]);
+            self.0.add_properties(|| said);
+        }
+    }
+    let mut ended = Ended(span, None);
     let mut step = pin!(step);
-    let ended = poll_fn(|context| {
-        let _under = span.set_local_parent();
+    let done = poll_fn(|context| {
+        let _under = ended.0.set_local_parent();
         step.as_mut().poll(context)
     })
     .await;
-    let said = match &ended {
+    ended.1 = Some(match &done {
         Ok(done) => {
             let mut said = came_to(done);
             said.push(("ended", "done".to_owned()));
             said
         }
         Err(error) => vec![("ended", format!("failed: {error:#}"))],
-    };
-    span.add_properties(|| said);
-    ended
+    });
+    done
 }

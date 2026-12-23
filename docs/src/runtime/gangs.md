@@ -709,7 +709,7 @@ The file holds every span its process collects, those below among them.
 | `gang.window` | The member of the hub that opens a window | Where the caller is | The opening of a window, from when its gangs are sealed until that member has handed it to the gangs in its own slot and to the other members of the hub, or has lost the ones it could not reach: the `window`, its `generation` and `state`, how many `gangs` it is sealed with, the gangs that are `taken_back` with it and the `bytes` of its note |
 | `gang.report` | Every member but the one that opened the window | The `gang.window` of the window | One call of `report`: the `window`, its `generation`, the member's own `finding` and the `bytes` of its note. A member of the hub hears the gangs in its slot first |
 | `gang.decide` | The member that opened the window | The `gang.window` of the window | One call of `decide`, from the wait for the reports until the outcome is handed on: the member's own `finding`, the `verdict` (`commit`, `skip` or `void`) and the `bytes` of the note on it |
-| `gang.outcome` | Every member but the one that opened the window | The `gang.window` of the window | One call of `outcome`, the wait for the decision: the `verdict` and the `bytes` of its note |
+| `gang.outcome` | Every member but the one that opened the window | The `gang.window` of the window | One call of `outcome`, the wait for the decision: the `verdict` and the `bytes` of its note. A member of the hub hands the decision on to the gangs in its slot before the call ends |
 | `mesh.forward`, `mesh.backward` | Each member | The `gang.announce` of the pass or the `gang.window` of the window it runs under, and where the caller is for a pass with neither | One direction of a pass of a [region](../tensors/mesh.md) at one coordinate: `pass` and `coord` |
 | `mesh.transition` | Each member | The direction it belongs to | One exchanging transition of that pass: `pass`, `coord`, the `entry` of the row and its `kind` |
 | `mesh.checkpoint` | Each process that stands | The `gang.window` of the window | Its part of a [checkpoint](../training/mesh-training.md#take-a-checkpoint), from reading its stores until it has the decision: the `window`, the `version` and `cursor` it is of, and whether it was `kept`, with the `cause` when it was not |
@@ -787,8 +787,14 @@ under it: `pass_span` with that number, and so each direction of a region
 that is followed under it, each member's report on the window, its decision
 and the wait for it, and in a job that
 [trains](../training/mesh-training.md) the parts of a checkpoint, its
-publication and the restore of a gang that is taken back. A span of these
-says how its step `ended`: `done`, `failed:` with the error, or `dropped`.
+publication and the restore of a gang that is taken back.
+
+The span of a step that can fail says how it `ended`: `done`, `failed:` with
+the error, or `dropped` for a step that was given up before it ended. Those
+are `gang.announce`, `gang.gather`, `gang.call`, `gang.window`,
+`gang.report`, `gang.decide`, `gang.outcome`, the three of an exchange with a
+peer, and `mesh.checkpoint`, `mesh.publish` and `mesh.restore`. The other
+spans say nothing of it.
 
 A process knows the span of the last 64 passes and windows it announced,
 opened or took, by their numbers, and the last of a number is the one that

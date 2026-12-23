@@ -370,10 +370,10 @@ while trainer.step(until, &each).await?.is_some() {}
 A program built with the `fastrace` feature of `clumsy-nn`, in a job whose
 launcher and members write
 [spans of one trace](../runtime/gangs.md#follow-a-job-across-its-processes),
-has each window as one span with what every process did of it under it: the
-directions of the step, each report and the decision, a process's part of a
-checkpoint and its publication, and the restore of a gang that is taken
-back. The table there lists them.
+has each window as one span, with these under it: the directions of the
+step, each report and the decision, a process's part of a checkpoint and its
+publication, and the restore of a gang that is taken back. The table there
+lists them.
 
 ## Limits
 
