@@ -951,7 +951,8 @@ impl Checkpoint {
     /// Restore the checkpoint into `seats`, the seats of one process: every value of both
     /// stores of each, whatever part of it the seat holds, and the host metadata of the
     /// stores. A value comes from the parts that were written of it, cut to what the seat
-    /// holds, and every value that is read is checked against its hash.
+    /// holds, and every value that is read is checked against its hash. A part that holds
+    /// nothing a seat does is not read for it.
     ///
     /// Nothing is written unless every seat [fits](Self::fits). A failure after that may
     /// leave some values restored and others not.
@@ -1038,7 +1039,8 @@ impl Parts<'_> {
     }
 
     /// The bytes of the value `live` of a store `kind`, as a tensor that holds what `live`
-    /// says of the value lists them: from the first part that holds each range of it.
+    /// says of the value lists them: from the first part that holds each range of it. Only
+    /// the parts that hold some of it are read and hashed.
     async fn value(&mut self, kind: Kind, live: &StateInfo) -> Result<Vec<u8>> {
         let name = &*live.name;
         let checkpoint = self.checkpoint;
@@ -1056,8 +1058,13 @@ impl Parts<'_> {
         let mut filled = 0;
         let mut read: Vec<&Option<crate::Held>> = Vec::new();
         for (index, info, hash) in holders {
-            // A part that holds what another did is a copy of it.
-            if read.contains(&&info.held) {
+            // A part that holds nothing this process does is not read, and neither is one
+            // that holds what another did: it is a copy of it.
+            let shares = match (wanted, &info.held) {
+                (Some(wanted), Some(held)) => wanted.overlaps(held),
+                _ => true,
+            };
+            if !shares || read.contains(&&info.held) {
                 continue;
             }
             read.push(&info.held);

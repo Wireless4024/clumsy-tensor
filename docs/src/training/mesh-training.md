@@ -190,8 +190,9 @@ the same names, element types and roles, each described as held of a whole of
 the same dims. What part of a value a seat holds is free, so the checkpoint of
 one mesh loads on another that cuts the values differently. A mesh of one
 coordinate holds every value whole, and says so with `Held::entire`. A value
-nobody describes is restored whole into a tensor of its shape. Every value
-that is read is checked against its hash in the manifest.
+nobody describes is restored whole into a tensor of its shape. A process
+reads a value only from the parts that hold some of what its seats hold of
+it, and every value that is read is checked against its hash in the manifest.
 
 Seats that hold other values than the checkpoint are refused, and nothing is
 written: a value under another name or description, a value the checkpoint
@@ -468,7 +469,17 @@ lists them.
   they hold, range by range. Restoring one puts a store of a seat together
   in host memory before it writes any of it: all the values the seat holds
   of that store, beside the largest value read from each file it has opened.
-  No list of elements is kept. Only small models have been through either.
+  No list of elements is kept.
+- A process reads, hashes and serializes its stores on the thread that
+  serves its routes, and only the writing leaves that thread. The largest
+  checkpoint that has been taken and restored holds 1,073,741,824 F32
+  parameters and the moments of their AdamW: 12 GiB over 8 slices, in one
+  process on a HIP card, by
+  [mesh_checkpoint.rs](https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-nn/examples/mesh_checkpoint.rs)
+  in a release build. Its stores were read, hashed and serialized in 16.4 s,
+  written in 3.3 s and published in 0.9 s, and the process held 13.2 GiB of
+  host memory at the most. It was restored in 16.1 s with 9.7 GiB. No larger
+  one has been through either, and none of that size in a job.
 - What a process says of a window is shorter the more replicas a mesh has: a
   report holds 4078 bytes divided by the replicas, less 20. The loss of a
   step takes up to 56 bytes, so a driver is refused where it is built on a
@@ -505,5 +516,6 @@ lists them.
   else from the start.
 - A window carries one run of one row at each coordinate.
 - Checkpoints have been taken in F64 and F32, on the CPU and with
-  [replicas on a CUDA card and on a HIP card](#replicas-on-other-devices), and
-  restored in F64, on one local filesystem and on meshes of one stage.
+  [replicas on a CUDA card and on a HIP card](#replicas-on-other-devices).
+  They have been restored in F64, and in F32 on the CPU and on a HIP card,
+  on one local filesystem and on meshes of one stage.
