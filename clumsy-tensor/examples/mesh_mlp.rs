@@ -94,8 +94,17 @@ async fn block([x, gate, up, down]: [MeshValue; 4]) -> Result<[RegionOutput; 1]>
 }
 
 fn main() -> ExitCode {
+    // Asked to with `CLUMSY_GANG_SPANS`, this process writes its spans to a file of its own.
+    #[cfg(feature = "fastrace")]
+    if let Err(error) = clumsy_runtime::gang::report_spans_from_env() {
+        eprintln!("its spans are not written: {error}");
+    }
     // A refusal leaves with a status of its own, so a launcher does not start the gang again.
-    leave(clumsy_tensor::block_on(program()))
+    // The launcher is told why inside the program, before anything waits for spans.
+    let left = clumsy_tensor::block_on(async { leave(program().await) });
+    #[cfg(feature = "fastrace")]
+    clumsy_runtime::gang::flush_spans();
+    left
 }
 
 async fn program() -> Result<()> {

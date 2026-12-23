@@ -53,6 +53,8 @@ use super::log::{
     Record,
     Writer,
 };
+#[cfg(feature = "fastrace")]
+use super::tracing;
 use crate::optim::all_finite;
 use crate::{
     AdamW,
@@ -686,6 +688,13 @@ impl<'w, T: OptimizerElement + Serialize + DeserializeOwned> Trainer<'w, T> {
             checkpoint.restore(seats, false).await?;
             Ok::<_, Error>(checkpoint.position())
         };
+        #[cfg(feature = "fastrace")]
+        let read = {
+            let span = tracing::of_window("mesh.restore", number).with_property(|| ("base", base.to_string()));
+            tracing::under(span, read, |at: &Position| {
+                vec![("version", at.version.to_string()), ("cursor", at.cursor.to_string())]
+            })
+        };
         let at = self.world.idle(read).await??;
         let cursor = serde_json::from_slice::<Opened>(&window.note).map(|opened| opened.cursor)?;
         ensure!(
@@ -860,6 +869,20 @@ impl<'w, T: OptimizerElement + Serialize + DeserializeOwned> Trainer<'w, T> {
     /// Serve `window`, which takes a checkpoint: write what this process writes of it, say
     /// so, and take what the window came to.
     async fn served(&mut self, window: Rc<gang::Window>, within: Duration) -> Result<Saved> {
+        #[cfg(feature = "fastrace")]
+        let span = {
+            let at = self.at;
+            tracing::of_window("mesh.checkpoint", window.number)
+                .with_properties(|| [("version", at.version.to_string()), ("cursor", at.cursor.to_string())])
+        };
+        let serving = self.serving(window, within);
+        #[cfg(feature = "fastrace")]
+        let serving = tracing::under(span, serving, |saved: &Saved| tracing::kept(&saved.kept));
+        serving.await
+    }
+
+    /// [`served`](Self::served), which the span of the checkpoint is around.
+    async fn serving(&mut self, window: Rc<gang::Window>, within: Duration) -> Result<Saved> {
         let world = self.world;
         let number = window.number;
         let keeps = self.kept.as_ref().ok_or_else(|| {
@@ -906,7 +929,13 @@ impl<'w, T: OptimizerElement + Serialize + DeserializeOwned> Trainer<'w, T> {
                 _ if decided.verdict() == gang::Verdict::Skip => {
                     Err("a process holds another version of the state than the window was opened on".into())
                 }
-                Ok(said) => lineage::publish(world, &identity, mesh, &said, own, world.pass_deadline()).await?,
+                Ok(said) => {
+                    let publishing = lineage::publish(world, &identity, mesh, &said, own, world.pass_deadline());
+                    #[cfg(feature = "fastrace")]
+                    let publishing =
+                        tracing::under(tracing::of_window("mesh.publish", number), publishing, tracing::kept);
+                    publishing.await?
+                }
                 Err(cause) => Err(cause),
             };
             // The log says the whole cause, and the outcome what a note holds of it.

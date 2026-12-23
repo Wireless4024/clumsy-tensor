@@ -18,6 +18,8 @@ use clumsy_tensor::mesh::{
 
 mod lineage;
 mod log;
+#[cfg(feature = "fastrace")]
+mod tracing;
 mod train;
 
 pub use lineage::{

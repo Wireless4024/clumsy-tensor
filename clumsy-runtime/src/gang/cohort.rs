@@ -59,6 +59,7 @@ use super::{
     },
     refuse,
     route::{
+        Above,
         CHUNK,
         NOTE_MAX,
         Scope,
@@ -297,7 +298,9 @@ struct End {
     slot: u32,
     kind: Peer,
     lost: OnceCell<Box<str>>,
-    said: RefCell<VecDeque<Announced>>,
+    /// What the peer has said and nobody has heard yet, each word with the span it was said
+    /// under.
+    said: RefCell<VecDeque<(Announced, Above)>>,
     parted: Cell<bool>,
     waiting: RefCell<Option<Waker>>,
 }
@@ -359,7 +362,7 @@ impl End {
 
     /// What the peer says next, or nothing once it has said goodbye. What it said before the
     /// session ended is still heard.
-    async fn next(&self) -> io::Result<Option<Announced>> {
+    async fn next(&self) -> io::Result<Option<(Announced, Above)>> {
         poll_fn(|cx| {
             if let Some(said) = self.said.borrow_mut().pop_front() {
                 return Poll::Ready(Ok(Some(said)));
@@ -422,8 +425,8 @@ impl Scope for End {
         self.own.received(bytes);
     }
 
-    fn announce(&self, pass: Announced) {
-        self.said.borrow_mut().push_back(pass);
+    fn announce(&self, pass: Announced, above: Above) {
+        self.said.borrow_mut().push_back((pass, above));
         self.wake();
     }
 
@@ -441,6 +444,9 @@ struct Link {
     /// hold the same order.
     told: Cell<u64>,
     heard: Cell<u64>,
+    /// The span the word last heard was said under. A window is opened under one, in a
+    /// build that has spans, and no other word is under any.
+    above: Cell<Above>,
     /// The gang is expelled: the member here has closed its session with it, or parted from
     /// it when it had said goodbye.
     expelled: Cell<bool>,
@@ -484,6 +490,7 @@ impl Link {
             end,
             told: Cell::new(0),
             heard: Cell::new(0),
+            above: Cell::new(Above::NONE),
             expelled: Cell::new(false),
             left: Cell::new(false),
             agreed: Cell::new(0),
@@ -493,15 +500,21 @@ impl Link {
 
     /// Say `said`, which [fits](fits) one word, to the peer.
     async fn say(&self, said: Vec<u8>) -> io::Result<()> {
+        self.say_under(said, &Above::NONE).await
+    }
+
+    /// Say `said`, which [fits](fits) one word, to the peer, as said under the span `above`.
+    async fn say_under(&self, said: Vec<u8>, above: &Above) -> io::Result<()> {
         let number = self.told.replace(self.told.get() + 1);
-        self.route.announce(number, &said).await
+        self.route.announce(number, above, &said).await
     }
 
     /// What the peer says next, or nothing once it has said goodbye.
     async fn hear(&self) -> io::Result<Option<Box<[u8]>>> {
-        let Some(said) = self.end.next().await? else {
+        let Some((said, above)) = self.end.next().await? else {
             return Ok(None);
         };
+        self.above.set(above);
         if said.pass != self.heard.replace(self.heard.get() + 1) {
             return Err(self.end.failed(malformed("a cohort session lost its order")));
         }
@@ -1167,10 +1180,10 @@ impl Column {
         join_all(stand.map(|link| link.say(expel(member)))).await;
     }
 
-    /// Say `said` to every gang of `window`.
-    async fn tell(&self, window: &Window, said: &[u8]) {
+    /// Say `said` to every gang of `window`, as said under the span `above`.
+    async fn tell(&self, window: &Window, said: &[u8], above: &Above) {
         let sealed = self.sealed(window);
-        join_all(sealed.iter().map(|link| link.say(said.to_vec()))).await;
+        join_all(sealed.iter().map(|link| link.say_under(said.to_vec(), above))).await;
     }
 
     async fn reduce(
@@ -1281,6 +1294,14 @@ impl Publisher {
     /// The member is the one in slot 0 of the hub, gang 0 of a job of several, and gathers
     /// once: any other is [refused](super::Refusal).
     pub async fn gather(attempt: &Attempt) -> io::Result<Self> {
+        let gathering = Self::gathering(attempt);
+        #[cfg(feature = "fastrace")]
+        let gathering = super::tracing::Step::joining("gang.gather").over(gathering);
+        gathering.await
+    }
+
+    /// [`gather`](Self::gather), which the span of the step is around.
+    async fn gathering(attempt: &Attempt) -> io::Result<Self> {
         let own = attempt.shared().clone();
         own.check()?;
         if own.slot != 0 {
@@ -1356,8 +1377,8 @@ impl Publisher {
     }
 
     /// Say `said` to every relay. A relay that cannot be told ends this member's attempt.
-    async fn relay(&self, said: &[u8]) {
-        join_all(self.relays.iter().map(|relay| relay.say(said.to_vec()))).await;
+    async fn relay(&self, said: &[u8], above: &Above) {
+        join_all(self.relays.iter().map(|relay| relay.say_under(said.to_vec(), above))).await;
     }
 
     /// Open the next window on the state of version `state`, with a `note` on it.
@@ -1388,18 +1409,15 @@ impl Publisher {
             for member in lost {
                 self.expelled.borrow_mut().push(member);
                 // A gang that cannot be told is lost as well, and is expelled in the next round.
-                both(self.column.expel(member), self.relay(&expel(member))).await;
+                both(self.column.expel(member), self.relay(&expel(member), &Above::NONE)).await;
             }
         }
         own.check()?;
         // The gangs that are taken back join under a generation of their own.
         let seats = &self.column.seats;
-        let joined = self
-            .admitted
-            .take()
-            .into_iter()
-            .filter(|member| seats.take_back(*member));
-        if joined.count() > 0 {
+        let back = self.admitted.take().into_iter();
+        let back: Box<[Member]> = back.filter(|member| seats.take_back(*member)).collect();
+        if !back.is_empty() {
             self.generation.set(self.generation.get() + 1);
         }
         let window = Window {
@@ -1413,8 +1431,19 @@ impl Publisher {
         // The note fits by its bound. The gangs of a job too large to name in one word do not.
         fits(&said, "a window with its gangs").map_err(|error| own.failed(error))?;
         self.next.set(window.number + 1);
-        both(self.column.tell(&window, &said), self.relay(&said)).await;
-        own.check()?;
+        // The window is opened in a span that ends here, and every member of every gang it is
+        // sealed with is handed that span with the window.
+        #[cfg(feature = "fastrace")]
+        let opening = super::tracing::Opening::begin(&window, &back);
+        #[cfg(feature = "fastrace")]
+        let above = opening.above();
+        #[cfg(not(feature = "fastrace"))]
+        let above = Above::NONE;
+        both(self.column.tell(&window, &said, &above), self.relay(&said, &above)).await;
+        let told = own.check();
+        #[cfg(feature = "fastrace")]
+        opening.ended(&told);
+        told?;
         Ok(window)
     }
 
@@ -1475,6 +1504,22 @@ impl Publisher {
         note: &[u8],
         record: impl AsyncFnOnce(&Reports<'_>) -> io::Result<Vec<u8>>,
     ) -> io::Result<Outcome> {
+        let deciding = self.deciding(window, own, note, record);
+        #[cfg(feature = "fastrace")]
+        let deciding = super::tracing::Step::closing("gang.decide", window)
+            .found(own)
+            .decided(deciding);
+        deciding.await
+    }
+
+    /// [`decide`](Self::decide), which the span of the step is around.
+    async fn deciding(
+        &self,
+        window: &Window,
+        own: Finding,
+        note: &[u8],
+        record: impl AsyncFnOnce(&Reports<'_>) -> io::Result<Vec<u8>>,
+    ) -> io::Result<Outcome> {
         let me = &self.column.own;
         me.check()?;
         let gangs = self.column.gangs;
@@ -1527,7 +1572,11 @@ impl Publisher {
             note: note.into(),
         };
         let said = outcome(&decided);
-        both(self.column.tell(window, &said), self.relay(&said)).await;
+        both(
+            self.column.tell(window, &said, &Above::NONE),
+            self.relay(&said, &Above::NONE),
+        )
+        .await;
         me.check()?;
         Ok(decided)
     }
@@ -1609,6 +1658,14 @@ impl Relay {
     /// The member is one of the hub, gang 0 of a job of several, in another slot than 0, and
     /// gathers once: any other is [refused](super::Refusal).
     pub async fn gather(attempt: &Attempt) -> io::Result<Self> {
+        let gathering = Self::gathering(attempt);
+        #[cfg(feature = "fastrace")]
+        let gathering = super::tracing::Step::joining("gang.gather").over(gathering);
+        gathering.await
+    }
+
+    /// [`gather`](Self::gather), which the span of the step is around.
+    async fn gathering(attempt: &Attempt) -> io::Result<Self> {
         let own = attempt.shared().clone();
         own.check()?;
         if own.slot == 0 {
@@ -1658,8 +1715,12 @@ impl Relay {
             };
             match word {
                 Word::Open(window) => {
+                    // The span the publisher opened the window under goes on as it came.
+                    let above = self.publisher.link.above.get();
+                    #[cfg(feature = "fastrace")]
+                    super::tracing::taken(window.number, &above);
                     self.absent.replace(self.column.join(&window).await);
-                    self.column.tell(&window, &open(&window)).await;
+                    self.column.tell(&window, &open(&window), &above).await;
                     self.column.own.check()?;
                     return Ok(Some(window));
                 }
@@ -1696,6 +1757,17 @@ impl Relay {
     /// this one with `note`. Each sealed gang's report is awaited for the deadline of a pass.
     /// A note longer than [a report carries](report_note_max) ends this member's attempt.
     pub async fn report(&self, window: &Window, state: u64, finding: Finding, note: &[u8]) -> io::Result<()> {
+        let reporting = self.reporting(window, state, finding, note);
+        #[cfg(feature = "fastrace")]
+        let reporting = super::tracing::Step::closing("gang.report", window)
+            .found(finding)
+            .noted(note.len())
+            .over(reporting);
+        reporting.await
+    }
+
+    /// [`report`](Self::report), which the span of the step is around.
+    async fn reporting(&self, window: &Window, state: u64, finding: Finding, note: &[u8]) -> io::Result<()> {
         let own = &self.column.own;
         own.check()?;
         let gangs = self.column.gangs;
@@ -1716,6 +1788,14 @@ impl Relay {
     /// Wait for the publisher's decision on `window`, as long as that takes, and pass it on
     /// to the gangs the window is sealed with. Any other word ends this member's attempt.
     pub async fn outcome(&self, window: &Window) -> io::Result<Outcome> {
+        let hearing = self.hearing(window);
+        #[cfg(feature = "fastrace")]
+        let hearing = super::tracing::Step::closing("gang.outcome", window).decided(hearing);
+        hearing.await
+    }
+
+    /// [`outcome`](Self::outcome), which the span of the step is around.
+    async fn hearing(&self, window: &Window) -> io::Result<Outcome> {
         let number = window.number;
         let Some(word) = self.publisher.next().await? else {
             return Err(self
@@ -1730,7 +1810,7 @@ impl Relay {
                     .out(format!("the publisher did not decide window {number} next")));
             }
         };
-        self.column.tell(window, &outcome(&decided)).await;
+        self.column.tell(window, &outcome(&decided), &Above::NONE).await;
         self.column.own.check()?;
         Ok(decided)
     }
@@ -1770,6 +1850,14 @@ impl Spoke {
     ///
     /// The member passes the [point](Attempt::point) `cohort.call.before` before it calls.
     pub async fn call(attempt: &Attempt) -> io::Result<Self> {
+        let calling = Self::calling(attempt);
+        #[cfg(feature = "fastrace")]
+        let calling = super::tracing::Step::joining("gang.call").over(calling);
+        calling.await
+    }
+
+    /// [`call`](Self::call), which the span of the step is around.
+    async fn calling(attempt: &Attempt) -> io::Result<Self> {
         let own = attempt.shared().clone();
         own.check()?;
         let among = attempt.among();
@@ -1830,7 +1918,11 @@ impl Spoke {
     pub async fn opened(&self) -> io::Result<Option<Window>> {
         match self.next().await? {
             None => Ok(None),
-            Some(Word::Open(window)) if window.sealed.contains(&self.me()) => Ok(Some(window)),
+            Some(Word::Open(window)) if window.sealed.contains(&self.me()) => {
+                #[cfg(feature = "fastrace")]
+                super::tracing::taken(window.number, &self.hub.link.above.get());
+                Ok(Some(window))
+            }
             Some(Word::Open(window)) => {
                 let without = format!("window {} is sealed without this gang", window.number);
                 Err(self.hub.out(without))
@@ -1868,6 +1960,17 @@ impl Spoke {
     /// program is handed every note when the window is decided. A note longer than
     /// [a report carries](report_note_max) ends this member's attempt.
     pub async fn report(&self, window: &Window, state: u64, finding: Finding, note: &[u8]) -> io::Result<()> {
+        let reporting = self.reporting(window, state, finding, note);
+        #[cfg(feature = "fastrace")]
+        let reporting = super::tracing::Step::closing("gang.report", window)
+            .found(finding)
+            .noted(note.len())
+            .over(reporting);
+        reporting.await
+    }
+
+    /// [`report`](Self::report), which the span of the step is around.
+    async fn reporting(&self, window: &Window, state: u64, finding: Finding, note: &[u8]) -> io::Result<()> {
         short(&self.hub.own, "a report", self.gangs, report_note_max(self.gangs), note)?;
         self.hub.link.say(report(window.number, state, finding, note)).await
     }
@@ -1878,6 +1981,14 @@ impl Spoke {
     /// The member passes the [point](Attempt::point) `window.outcome.after` once it has the
     /// decision.
     pub async fn outcome(&self, window: &Window) -> io::Result<Outcome> {
+        let hearing = self.hearing(window);
+        #[cfg(feature = "fastrace")]
+        let hearing = super::tracing::Step::closing("gang.outcome", window).decided(hearing);
+        hearing.await
+    }
+
+    /// [`outcome`](Self::outcome), which the span of the step is around.
+    async fn hearing(&self, window: &Window) -> io::Result<Outcome> {
         let number = window.number;
         let decided = match self.next().await? {
             Some(Word::Outcome(decided)) if decided.window == number => decided,

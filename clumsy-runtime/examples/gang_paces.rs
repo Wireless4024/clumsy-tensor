@@ -88,12 +88,22 @@ fn main() -> ExitCode {
             return ExitCode::from(if refusal(&error).is_some() { EXIT_REFUSED } else { 1 });
         }
     };
+    #[cfg(feature = "fastrace")]
+    if let Err(error) = clumsy_runtime::gang::report_spans_from_env() {
+        // A member that cannot report its spans still runs.
+        eprintln!("slot {}: its spans are not reported: {error}", bootstrap.slot);
+    }
     let Err(error) = clumsy_runtime::run(member(&bootstrap)) else {
+        #[cfg(feature = "fastrace")]
+        clumsy_runtime::gang::flush_spans();
         return ExitCode::SUCCESS;
     };
     eprintln!("slot {}: {error}", bootstrap.slot);
     // The launcher hears how this member leaves from the member, wherever it runs.
     let refused = refusal(&error).is_some();
     leaving(refused, &error.to_string());
+    // The launcher has heard why before this process waits for its spans to be written.
+    #[cfg(feature = "fastrace")]
+    clumsy_runtime::gang::flush_spans();
     ExitCode::from(if refused { EXIT_REFUSED } else { 1 })
 }

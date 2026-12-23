@@ -81,6 +81,21 @@ pub(super) async fn exchange(
     to: &ValueLabel,
     source: Option<&Tensor>,
 ) -> Result<Option<Tensor>> {
+    let exchanged = exchanged(seat, entry, transition, from, to, source);
+    #[cfg(feature = "fastrace")]
+    let exchanged = super::tracing::transition(seat, entry, transition, exchanged);
+    exchanged.await
+}
+
+/// What [`exchange`] carries out.
+async fn exchanged(
+    seat: &Seat,
+    entry: u32,
+    transition: &Transition,
+    from: &ValueLabel,
+    to: &ValueLabel,
+    source: Option<&Tensor>,
+) -> Result<Option<Tensor>> {
     let Some(dims) = to.local_dims(seat.coord) else {
         return Ok(None);
     };

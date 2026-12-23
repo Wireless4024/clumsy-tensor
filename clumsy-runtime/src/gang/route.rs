@@ -1,6 +1,8 @@
 //! A route moves the bytes of a transfer over one session: one transfer each way at a time,
 //! chunk by chunk, and never a chunk the receiver has not asked for.
 
+#[cfg(feature = "fastrace")]
+use super::tracing;
 use super::{
     attempt::{
         Announced,
@@ -58,10 +60,23 @@ pub(super) const CHUNK: usize = 4 << 20;
 const LABEL_MAX: usize = 256;
 const AGREE_MAX: usize = 1 << 16;
 const GOODBYE: &[u8] = b"goodbye";
-/// What announces a pass, before its number and its note.
+/// What announces a pass, before its number, the span it is announced under and its note.
 const BEGIN: &[u8] = b"begin";
 /// The longest note a pass is announced with, in bytes.
 pub const NOTE_MAX: usize = 1 << 12;
+
+/// The span a pass is announced under, as the announcement carries it: the trace in sixteen
+/// bytes, the span in eight and whether it is sampled in one, each number big-endian. All
+/// zero when no span stands for the announcement, which is what a build that collects no
+/// spans says of every pass. Every build carries it, so members of two builds are one gang.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) struct Above(pub [u8; Self::BYTES]);
+
+impl Above {
+    pub const BYTES: usize = 16 + 8 + 1;
+    /// No span stands for the announcement.
+    pub const NONE: Self = Self([0; Self::BYTES]);
+}
 
 /// Where one transfer lands. The route asks for the destination of each chunk in order and
 /// hands it back once it holds its bytes, before it asks for the next.
@@ -179,8 +194,8 @@ pub(super) trait Scope {
     fn sent(&self, bytes: usize);
     /// A chunk of `bytes` of a transfer has landed from the peer.
     fn received(&self, bytes: usize);
-    /// The peer has announced a pass.
-    fn announce(&self, pass: Announced);
+    /// The peer has announced a pass under the span `above`.
+    fn announce(&self, pass: Announced, above: Above);
     /// The peer has said goodbye.
     fn part(&self);
 }
@@ -226,8 +241,8 @@ impl Scope for Shared {
         Shared::received(self, bytes);
     }
 
-    fn announce(&self, pass: Announced) {
-        Shared::announce(self, pass);
+    fn announce(&self, pass: Announced, above: Above) {
+        Shared::announce(self, pass, above);
     }
 
     fn part(&self) {
@@ -280,8 +295,12 @@ impl Route {
     /// another label or length ends the attempt with a [`Mismatch`], and so does every other
     /// failure, a wait past the deadline and a send dropped part-way.
     pub async fn send(&self, label: &[u8], source: &impl ByteSource) -> io::Result<()> {
-        let _turn = self.sending.acquire().await;
         let total = source.byte_len();
+        #[cfg(feature = "fastrace")]
+        let traced = tracing::Exchange::begin("gang.send", &*self.scope, self.peer, "label", label, total);
+        let _turn = self.sending.acquire().await;
+        #[cfg(feature = "fastrace")]
+        traced.turned();
         let chunks = async {
             named(label)?;
             let mut report = TransferReport {
@@ -295,7 +314,10 @@ impl Route {
                     let (read, credit) = self.endpoint.recv_tagged(CREDIT, space).await;
                     read.map(|_| credit)
                 };
-                let asked = self.within("to be asked for a chunk", asked).await?;
+                let asked = self.within("to be asked for a chunk", asked);
+                #[cfg(feature = "fastrace")]
+                let asked = traced.waiting(asked);
+                let asked = asked.await?;
                 let Some((lengths, asked_label)) = asked.split_at_checked(16) else {
                     return Err(io::Error::other("a credit is too short"));
                 };
@@ -316,13 +338,18 @@ impl Route {
                 };
                 self.within("to hand over a chunk", chunk).await?;
                 self.scope.sent(length);
+                #[cfg(feature = "fastrace")]
+                traced.moved(length);
                 report.completed_bytes += length;
                 if report.completed_bytes >= total {
                     return Ok(());
                 }
             }
         };
-        self.guarded("sending to", chunks).await
+        let sent = self.guarded("sending to", chunks).await;
+        #[cfg(feature = "fastrace")]
+        traced.ended(&sent);
+        sent
     }
 
     /// Receive the transfer `label` of exactly `bytes` into `landing`.
@@ -331,7 +358,11 @@ impl Route {
     /// flight that has nowhere to land. Every failure, a wait past the deadline and a receive
     /// dropped part-way end the attempt.
     pub async fn receive(&self, label: &[u8], bytes: usize, landing: &mut impl Landing) -> io::Result<()> {
+        #[cfg(feature = "fastrace")]
+        let traced = tracing::Exchange::begin("gang.receive", &*self.scope, self.peer, "label", label, bytes);
         let _turn = self.receiving.acquire().await;
+        #[cfg(feature = "fastrace")]
+        traced.turned();
         let chunks = async {
             named(label)?;
             let mut offset = 0;
@@ -345,34 +376,50 @@ impl Route {
                 // The receive is polled first, so it waits before the credit leaves.
                 let posted = self.endpoint.recv_into(DATA, length, destination);
                 let asked = self.endpoint.send_tagged(CREDIT, credit);
-                let (landed, asked) = self
-                    .within("for a chunk it asked for", join(posted, asked).map(Ok))
-                    .await?;
+                let chunk = self.within("for a chunk it asked for", join(posted, asked).map(Ok));
+                #[cfg(feature = "fastrace")]
+                let chunk = traced.waiting(chunk);
+                let (landed, asked) = chunk.await?;
                 asked.0?;
                 landed.result?;
                 landing.landed(landed.destination)?;
                 self.scope.received(length);
+                #[cfg(feature = "fastrace")]
+                traced.moved(length);
                 offset += length;
                 if offset >= bytes {
                     return Ok(());
                 }
             }
         };
-        self.guarded("receiving from", chunks).await
+        let received = self.guarded("receiving from", chunks).await;
+        #[cfg(feature = "fastrace")]
+        traced.ended(&received);
+        received
     }
 
     /// Check that the peer holds the same bytes under the name `what`: a digest of a plan,
     /// for one. Both ends call it in the same order. A peer that holds other bytes is
     /// [refused](super::Refusal), and the attempt ends.
     pub async fn agree(&self, what: &str, ours: &[u8]) -> io::Result<()> {
+        #[cfg(feature = "fastrace")]
+        let traced = {
+            let (what, bytes) = (what.as_bytes(), ours.len());
+            tracing::Exchange::begin("gang.agree", &*self.scope, self.peer, "what", what, bytes)
+        };
         let _turn = self.agreeing.acquire().await;
+        #[cfg(feature = "fastrace")]
+        traced.turned();
         let compared = async {
             if ours.len() > AGREE_MAX {
                 return Err(io::Error::other(format!("the {what} is too long to agree on")));
             }
             let said = self.endpoint.send_tagged(AGREE, ours.to_vec());
             let heard = self.endpoint.recv_tagged(AGREE, Vec::with_capacity(AGREE_MAX));
-            let ((said, _), (heard, theirs)) = self.within("to agree", join(said, heard).map(Ok)).await?;
+            let both = self.within("to agree", join(said, heard).map(Ok));
+            #[cfg(feature = "fastrace")]
+            let both = traced.waiting(both);
+            let ((said, _), (heard, theirs)) = both.await?;
             said?;
             heard?;
             if *theirs != *ours {
@@ -381,16 +428,20 @@ impl Route {
             }
             Ok(())
         };
-        self.guarded("agreeing with", compared).await
+        let agreed = self.guarded("agreeing with", compared).await;
+        #[cfg(feature = "fastrace")]
+        traced.ended(&agreed);
+        agreed
     }
 
-    /// Tell the peer that the pass `pass` begins, with `note`, which is no longer than
-    /// [`NOTE_MAX`].
-    pub(super) async fn announce(&self, pass: u64, note: &[u8]) -> io::Result<()> {
+    /// Tell the peer that the pass `pass` begins under the span `above`, with `note`, which
+    /// is no longer than [`NOTE_MAX`].
+    pub(super) async fn announce(&self, pass: u64, above: &Above, note: &[u8]) -> io::Result<()> {
         let told = async {
-            let mut begin = Vec::with_capacity(BEGIN.len() + 8 + note.len());
+            let mut begin = Vec::with_capacity(BEGIN.len() + 8 + Above::BYTES + note.len());
             begin.extend(BEGIN);
             begin.extend(pass.to_be_bytes());
+            begin.extend(above.0);
             begin.extend(note);
             let sent = self.endpoint.send_tagged(CONTROL, begin).map(|(sent, _)| sent);
             self.within("to announce a pass", sent).await
@@ -499,7 +550,7 @@ impl Drop for Route {
 /// what the route answers to, whether or not anything waits on it at the time.
 async fn watch(endpoint: Rc<TaggedEndpoint>, scope: Rc<dyn Scope>, peer: u32, heard: oneshot::Sender<()>) {
     let cause = loop {
-        let space = Vec::with_capacity(BEGIN.len() + 8 + NOTE_MAX);
+        let space = Vec::with_capacity(BEGIN.len() + 8 + Above::BYTES + NOTE_MAX);
         let (read, said) = endpoint.recv_tagged(CONTROL, space).await;
         if let Err(error) = read {
             let there = scope.there(peer);
@@ -512,14 +563,16 @@ async fn watch(endpoint: Rc<TaggedEndpoint>, scope: Rc<dyn Scope>, peer: u32, he
             return;
         }
         let begun = said.strip_prefix(BEGIN).and_then(|begun| begun.split_first_chunk());
-        let Some((pass, note)) = begun else {
+        let begun = begun.and_then(|(pass, begun)| Some((pass, begun.split_first_chunk()?)));
+        let Some((pass, (above, note))) = begun else {
             break format!("{} said something no route knows", scope.there(peer));
         };
-        scope.announce(Announced {
+        let pass = Announced {
             pass: u64::from_be_bytes(*pass),
             from: peer,
             note: note.into(),
-        });
+        };
+        scope.announce(pass, Above(*above));
     };
     scope.poison(&cause);
 }

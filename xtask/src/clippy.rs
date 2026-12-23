@@ -141,7 +141,7 @@ impl Case {
                         "-p",
                         "clumsy-wgpu-backend",
                         "--features",
-                        "clumsy-nn/wgpu,clumsy-transformer/ggml,clumsy-transformer/fastrace,clumsy-gpu-driver/profiling",
+                        "clumsy-nn/wgpu,clumsy-transformer/ggml,clumsy-transformer/fastrace,clumsy-runtime/fastrace-enable,clumsy-gpu-driver/profiling",
                     ]);
                 }
             }

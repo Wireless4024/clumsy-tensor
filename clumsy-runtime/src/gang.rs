@@ -51,6 +51,8 @@ mod ledger;
 mod lifeline;
 mod meeting;
 mod route;
+#[cfg(feature = "fastrace")]
+mod tracing;
 mod wire;
 
 pub use attempt::{
@@ -104,6 +106,16 @@ pub use route::{
     Mismatch,
     NOTE_MAX,
     Route,
+};
+#[cfg(feature = "fastrace")]
+pub use tracing::{
+    SPANS_ENV,
+    flush_spans,
+    flush_spans_when_done,
+    pass_span,
+    report_spans_from_env,
+    report_spans_into,
+    span,
 };
 
 /// The exit status of a program that was [refused](Refusal), and of a launcher whose job

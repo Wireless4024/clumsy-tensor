@@ -173,8 +173,10 @@ pub async fn follow<const I: usize, const O: usize>(
     region: impl AsyncFnOnce([MeshValue; I]) -> crate::Result<[RegionOutput; O]>,
 ) -> crate::Result<Run<I, O>> {
     let underway = Underway::new(exchange.clone());
-    let run = seat_and_run(plan, coord, pass, device, exchange, inputs, region).await;
-    underway.end(run)
+    let run = seat_and_run(plan, coord, pass, device, exchange, inputs, region);
+    #[cfg(feature = "fastrace")]
+    let run = super::tracing::pass("mesh.forward", pass, coord, run);
+    underway.end(run.await)
 }
 
 async fn seat_and_run<const I: usize, const O: usize>(
