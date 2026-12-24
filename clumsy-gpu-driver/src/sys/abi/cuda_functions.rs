@@ -56,6 +56,31 @@ native_api! {
     fn cuGraphExecDestroy(hGraphExec:CUgraphExec)->CUresult;
     fn cuGraphDestroy(hGraph:CUgraph)->CUresult;
     fn cuOccupancyMaxActiveBlocksPerMultiprocessor(numBlocks:*mut core::ffi::c_int,func:CUfunction,blockSize:core::ffi::c_int,dynamicSMemSize:usize)->CUresult;
+    // Device memory lent to another process travels as a file descriptor, so these are bound on Linux only.
+    #[cfg(target_os = "linux")]
+    fn cuDeviceGetUuid_v2(uuid:*mut CUuuid,dev:CUdevice)->CUresult;
+    #[cfg(target_os = "linux")]
+    fn cuMemcpyDtoDAsync_v2(dstDevice:CUdeviceptr,srcDevice:CUdeviceptr,ByteCount:usize,hStream:CUstream)->CUresult;
+    #[cfg(target_os = "linux")]
+    fn cuMemGetAllocationGranularity(granularity:*mut usize,prop:*const CUmemAllocationProp,option:CUmemAllocationGranularity_flags)->CUresult;
+    #[cfg(target_os = "linux")]
+    fn cuMemCreate(handle:*mut CUmemGenericAllocationHandle,size:usize,prop:*const CUmemAllocationProp,flags:core::ffi::c_ulonglong)->CUresult;
+    #[cfg(target_os = "linux")]
+    fn cuMemRelease(handle:CUmemGenericAllocationHandle)->CUresult;
+    #[cfg(target_os = "linux")]
+    fn cuMemAddressReserve(ptr:*mut CUdeviceptr,size:usize,alignment:usize,addr:CUdeviceptr,flags:core::ffi::c_ulonglong)->CUresult;
+    #[cfg(target_os = "linux")]
+    fn cuMemAddressFree(ptr:CUdeviceptr,size:usize)->CUresult;
+    #[cfg(target_os = "linux")]
+    fn cuMemMap(ptr:CUdeviceptr,size:usize,offset:usize,handle:CUmemGenericAllocationHandle,flags:core::ffi::c_ulonglong)->CUresult;
+    #[cfg(target_os = "linux")]
+    fn cuMemUnmap(ptr:CUdeviceptr,size:usize)->CUresult;
+    #[cfg(target_os = "linux")]
+    fn cuMemSetAccess(ptr:CUdeviceptr,size:usize,desc:*const CUmemAccessDesc,count:usize)->CUresult;
+    #[cfg(target_os = "linux")]
+    fn cuMemExportToShareableHandle(shareableHandle:*mut core::ffi::c_void,handle:CUmemGenericAllocationHandle,handleType:CUmemAllocationHandleType,flags:core::ffi::c_ulonglong)->CUresult;
+    #[cfg(target_os = "linux")]
+    fn cuMemImportFromShareableHandle(handle:*mut CUmemGenericAllocationHandle,osHandle:*mut core::ffi::c_void,shHandleType:CUmemAllocationHandleType)->CUresult;
     // Drivers older than the one that introduced the `_v2` name export only the original.
     or_older:
     fn cuEventElapsedTime_v2(pMilliseconds:*mut f32,hStart:CUevent,hEnd:CUevent)->CUresult=cuEventElapsedTime;

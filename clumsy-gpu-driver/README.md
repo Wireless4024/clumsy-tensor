@@ -165,8 +165,10 @@ when the driver lacks the new one, and it loads without `cuFuncGetParamInfo`,
 in which case a kernel's parameter list is not checked against the host
 signature when the kernel is resolved. NVIDIA driver 580 (CUDA 13.0) exports
 both newer symbols and driver 535 (CUDA 12.2) exports neither. A
-`vendor-header` build requires both, like every symbol it generates. Only the
-subset used by Clumsy is exposed; this is not a complete SDK binding crate.
+`vendor-header` build requires both, like every symbol it generates. The calls
+that lend device memory to another process pass a file descriptor, so only the
+Linux tables select them. Only the subset used by Clumsy is exposed; this is
+not a complete SDK binding crate.
 
 ```sh
 # Runtime libraries are needed when used, but this build needs no SDK headers.

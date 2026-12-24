@@ -27,6 +27,70 @@ pub type CUstreamCaptureStatus = CUstreamCaptureStatus_enum;
 pub type CUstreamCaptureMode = CUstreamCaptureMode_enum;
 pub type CUresult = cudaError_enum;
 pub type CUmemPool_attribute = CUmemPool_attribute_enum;
+pub type CUuuid = CUuuid_st;
+pub type CUmemGenericAllocationHandle_v1 = core::ffi::c_ulonglong;
+pub type CUmemGenericAllocationHandle = CUmemGenericAllocationHandle_v1;
+pub type CUmemAllocationHandleType_enum = core::ffi::c_uint;
+pub type CUmemAccess_flags_enum = core::ffi::c_uint;
+pub type CUmemLocationType_enum = core::ffi::c_uint;
+pub type CUmemAllocationType_enum = core::ffi::c_uint;
+pub type CUmemAllocationGranularity_flags_enum = core::ffi::c_uint;
+pub type CUmemAllocationHandleType = CUmemAllocationHandleType_enum;
+pub type CUmemAccess_flags = CUmemAccess_flags_enum;
+pub type CUmemLocationType = CUmemLocationType_enum;
+pub type CUmemAllocationType = CUmemAllocationType_enum;
+pub type CUmemAllocationGranularity_flags = CUmemAllocationGranularity_flags_enum;
+pub type CUmemLocation_v1 = CUmemLocation_st;
+pub type CUmemLocation = CUmemLocation_v1;
+pub type CUmemAllocationProp_v1 = CUmemAllocationProp_st;
+pub type CUmemAllocationProp = CUmemAllocationProp_v1;
+pub type CUmemAccessDesc_v1 = CUmemAccessDesc_st;
+pub type CUmemAccessDesc = CUmemAccessDesc_v1;
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct CUuuid_st {
+    pub bytes: [core::ffi::c_char; 16],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub union CUmemLocation_st__bindgen_ty_1 {
+    pub id: core::ffi::c_int,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct CUmemLocation_st {
+    pub type_: CUmemLocationType,
+    pub __bindgen_anon_1: CUmemLocation_st__bindgen_ty_1,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct CUmemAllocationProp_st__bindgen_ty_1 {
+    pub compressionType: core::ffi::c_uchar,
+    pub gpuDirectRDMACapable: core::ffi::c_uchar,
+    pub usage: core::ffi::c_ushort,
+    pub reserved: [core::ffi::c_uchar; 4],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct CUmemAllocationProp_st {
+    pub type_: CUmemAllocationType,
+    pub requestedHandleTypes: CUmemAllocationHandleType,
+    pub location: CUmemLocation,
+    pub win32HandleMetaData: *mut core::ffi::c_void,
+    pub allocFlags: CUmemAllocationProp_st__bindgen_ty_1,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct CUmemAccessDesc_st {
+    pub location: CUmemLocation,
+    pub flags: CUmemAccess_flags,
+}
 
 #[repr(C)]
 #[derive(Debug)]
@@ -118,5 +182,11 @@ pub const cudaError_enum_CUDA_ERROR_NOT_READY: cudaError_enum = 600;
 pub const CUmemPool_attribute_enum_CU_MEMPOOL_ATTR_RELEASE_THRESHOLD: CUmemPool_attribute_enum = 4;
 pub const CUmemPool_attribute_enum_CU_MEMPOOL_ATTR_RESERVED_MEM_CURRENT: CUmemPool_attribute_enum = 5;
 pub const CUmemPool_attribute_enum_CU_MEMPOOL_ATTR_USED_MEM_CURRENT: CUmemPool_attribute_enum = 7;
+pub const CUmemAllocationHandleType_enum_CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR: CUmemAllocationHandleType_enum = 1;
+pub const CUmemAccess_flags_enum_CU_MEM_ACCESS_FLAGS_PROT_READWRITE: CUmemAccess_flags_enum = 3;
+pub const CUmemLocationType_enum_CU_MEM_LOCATION_TYPE_DEVICE: CUmemLocationType_enum = 1;
+pub const CUmemAllocationType_enum_CU_MEM_ALLOCATION_TYPE_PINNED: CUmemAllocationType_enum = 1;
+pub const CUmemAllocationGranularity_flags_enum_CU_MEM_ALLOC_GRANULARITY_MINIMUM: CUmemAllocationGranularity_flags_enum =
+    0;
 
 include!("cuda_functions.rs");

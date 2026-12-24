@@ -51,7 +51,8 @@ driver path still loads the host's `libcuda` at run time.
 | [`TransferPool::destination`](../runtime/file-io.md#file-to-gpu) | Embedded bytes or files through one pooled host slot | The same, with automatic native DMA-BUF reads on eligible Linux targets |
 | [Tagged send and receive](../runtime/index.md#tagged-device-messages) | One pooled slot per message, or opt-in CUDA `FI_HMEM` registration on 64-bit Linux | The same staging, ROCr `FI_HMEM` or `FI_MR_DMABUF` registration on 64-bit Linux, or explicit staged receive through a writable DMA-BUF mapping |
 | `Buffer<u8>::export_dma_buf` | No | Linux only. Owned, exclusive ROCr export via `libhsa-runtime64.so.1`. Host writes require a writable CPU mapping |
-| Device to device | No native device or peer copy. `TransferPool::copy_to` goes through one registered host slot, across devices and across backends alike | The same |
+| Device to device | Linux only: `Stream::copy` between two extents one device addresses. `TransferPool::copy_to` goes through one registered host slot, across devices and across backends alike | The same |
+| Memory lent to another process | Linux only. `Stream::lend` makes a slab with a file descriptor; `Stream::borrow` maps it in the other process. Run with two processes on one card | Linux only. The slab is exported as a DMA-BUF through ROCr and imported as external memory. Run with two processes on one card |
 | Fill | 8-bit and 32-bit asynchronous memset | The same |
 | Events | Completion events from a per-device idle pool, with timing on request | The same |
 | Completion mode | Cooperative by default, or blocking, from `CLUMSY_GPU_COMPLETION` or `DeviceOptions` | The same |

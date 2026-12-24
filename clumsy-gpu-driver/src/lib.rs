@@ -56,6 +56,8 @@ pub use options::{
     CompletionMode,
     DeviceOptions,
 };
+#[cfg(all(target_os = "linux", any(feature = "cuda", feature = "hip")))]
+pub use resource::Lent;
 pub use resource::{
     Allocation,
     Buffer,

@@ -124,7 +124,8 @@ pub(crate) mod sealed {
 // The only implementations are this crate's native leaves. No raw ABI signatures
 // are reproduced here: these are our resource operations over the selected ABI.
 macro_rules! operations {
-    ($($name:ident($($arg:ident:$ty:ty),*) -> $out:ty;)+) => {$(
+    ($($(#[$meta:meta])* $name:ident($($arg:ident:$ty:ty),*) -> $out:ty;)+) => {$(
+        $(#[$meta])*
         #[doc(hidden)]
         /// # Safety
         /// Handles and memory must belong to this backend's retained device;
@@ -201,5 +202,29 @@ pub trait GpuBackend: sealed::Sealed + fmt::Debug + 'static {
         module_load(device:&Self::Native,image:*const c_void)->Result<Self::RawModule>;
         module_unload(device:&Self::Native,module:Self::RawModule)->Result<()>;
         function(device:&Self::Native,module:Self::RawModule,name:&CStr)->Result<Self::RawFunction>;
+        #[cfg(target_os = "linux")]
+        dtod(device:&Self::Native,stream:Self::RawStream,dst:u64,src:u64,bytes:usize)->Result<()>;
+        #[cfg(target_os = "linux")]
+        lend(device:&Self::Native,bytes:usize)->Result<Loan>;
+        #[cfg(target_os = "linux")]
+        borrow(device:&Self::Native,descriptor:std::os::fd::BorrowedFd<'_>,offset:u64,bytes:usize)->Result<(u64,u64)>;
+        #[cfg(target_os = "linux")]
+        unshare(device:&Self::Native,base:u64,bytes:usize,owner:u64)->Result<()>;
+        #[cfg(target_os = "linux")]
+        card(device:&Self::Native)->Result<[u8;16]>;
     }
+}
+/// Device memory a backend made for another process on this host to map, as `lend` returns it.
+#[cfg(target_os = "linux")]
+#[doc(hidden)]
+pub struct Loan {
+    pub base: u64,
+    /// The whole extent, which a backend may have rounded up from the request.
+    pub bytes: usize,
+    /// The word `unshare` takes when the backend releases this memory by unmapping it. `None`
+    /// is memory that `free` releases as a synchronous allocation.
+    pub mapping: Option<u64>,
+    pub descriptor: std::os::fd::OwnedFd,
+    /// Where the extent starts in what the descriptor names.
+    pub offset: u64,
 }

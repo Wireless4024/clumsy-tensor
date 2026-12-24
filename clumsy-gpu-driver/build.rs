@@ -113,6 +113,31 @@ fn generate(name: &str, header: &str, sdk: &environment::Sdk, functions: &[&str]
     if name == "hip" {
         functions.extend(["hipHostRegister", "hipHostUnregister"]);
     }
+    // Device memory is lent to another process through a file descriptor, so these are bound on Linux only.
+    if name == "cuda" && !windows {
+        functions.extend([
+            "cuDeviceGetUuid_v2",
+            "cuMemcpyDtoDAsync_v2",
+            "cuMemGetAllocationGranularity",
+            "cuMemCreate",
+            "cuMemRelease",
+            "cuMemAddressReserve",
+            "cuMemAddressFree",
+            "cuMemMap",
+            "cuMemUnmap",
+            "cuMemSetAccess",
+            "cuMemExportToShareableHandle",
+            "cuMemImportFromShareableHandle",
+        ]);
+    }
+    if name == "hip" && !windows {
+        functions.extend([
+            "hipMemcpyDtoDAsync",
+            "hipImportExternalMemory",
+            "hipExternalMemoryGetMappedBuffer",
+            "hipDestroyExternalMemory",
+        ]);
+    }
     let bindings=std::panic::catch_unwind(||bindgen::Builder::default().header(header.to_string_lossy())
         .clang_args(includes.iter().map(|p|format!("-I{}",p.display()))).clang_args(clang)
         .allowlist_function(format!("^({})$",functions.join("|"))).allowlist_var(macros)
