@@ -80,9 +80,14 @@ async fn member(bootstrap: &Bootstrap) -> io::Result<()> {
     let peers = || (0..attempt.gang().slots).filter(move |peer| *peer != slot);
     attempt.start().await?;
     if slot != 0 {
-        match attempt.route(0)?.staged() {
-            None => println!("slot {slot}: chunks from slot 0 cross in memory both map"),
-            Some(why) => println!("slot {slot}: chunks from slot 0 cross the session as bytes: {why}"),
+        let route = attempt.route(0)?;
+        match (route.staged(), route.fabric()) {
+            (None, _) => println!("slot {slot}: chunks from slot 0 cross in memory both map"),
+            (Some(why), None) => println!("slot {slot}: chunks from slot 0 cross as bytes in the session: {why}"),
+            (Some(why), Some(fabric)) => println!(
+                "slot {slot}: chunks from slot 0 cross as bytes over the fabric {}: {why}",
+                fabric.provider
+            ),
         }
     }
     for (index, bytes) in sizes.iter().copied().enumerate() {

@@ -64,6 +64,8 @@ struct State {
     waiters: Vec<(u64, u64, Waker)>,
     next: u64,
     error: Option<String>,
+    /// Why the session is [ending](Tcp::end), while frames may still be unread.
+    ending: Option<String>,
 }
 pub(super) struct Tcp {
     socket: TcpStream,
@@ -82,15 +84,31 @@ impl Tcp {
                 waiters: Vec::new(),
                 next: 0,
                 error: None,
+                ending: None,
             }),
         })
     }
+    /// End the session for `cause` once what the peer has already written is read. This end writes no more, which
+    /// the peer answers by closing, and the reader [fails](Self::fail) the session with `cause` when it reaches
+    /// the end: a frame that waits unread in the socket is still taken. A wait for a frame lasts until the peer
+    /// has answered, so a peer that does not run keeps it.
+    pub fn end(&self, cause: String) {
+        let mut s = self.state.borrow_mut();
+        if s.error.is_some() || s.ending.is_some() {
+            return;
+        }
+        s.ending = Some(cause);
+        drop(s);
+        let _ = self.socket.shutdown(Shutdown::Write);
+    }
+    /// End the session now. Frames that were read stay to be taken, and every wait past them gives the cause:
+    /// the one the session was [ending](Self::end) for, when there is one, and `msg` otherwise.
     pub fn fail(&self, msg: String) {
         let mut s = self.state.borrow_mut();
         if s.error.is_some() {
             return;
         }
-        s.error = Some(msg);
+        s.error = Some(s.ending.take().unwrap_or(msg));
         let wakes = std::mem::take(&mut s.waiters);
         drop(s);
         let _ = self.socket.shutdown(Shutdown::Both);
@@ -160,6 +178,15 @@ impl Tcp {
     }
     pub async fn send<B: IoBuf>(&self, tag: u64, data: B) -> BufResult<(), B> {
         let _permit = self.writes.acquire().await;
+        // A session that is ending or has ended writes no more, and says why. What the peer of an ending one had
+        // written is still to be read, so the refusal leaves the session as it is.
+        let over = {
+            let s = self.state.borrow();
+            s.ending.clone().or_else(|| s.error.clone())
+        };
+        if let Some(cause) = over {
+            return (Err(io::Error::other(cause)), data);
+        }
         let mut header = [0; 12];
         header[..8].copy_from_slice(&tag.to_be_bytes());
         header[8..].copy_from_slice(&(data.bytes_init() as u32).to_be_bytes());
@@ -167,7 +194,10 @@ impl Tcp {
         struct Frame<'a>(Option<&'a Tcp>);
         impl Drop for Frame<'_> {
             fn drop(&mut self) {
-                if let Some(t) = self.0 {
+                // A session that is ending has closed this half already, and still reads what its peer wrote.
+                if let Some(t) = self.0
+                    && t.state.borrow().ending.is_none()
+                {
                     t.fail("incomplete tagged TCP frame".into())
                 }
             }

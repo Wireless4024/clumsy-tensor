@@ -272,12 +272,27 @@ cross in. `clumsy.gang.route` selects whether the routes of a program may:
 
 | Value | Selection |
 | --- | --- |
-| `Shared` (default) | A pair whose session joins one address shares slots of memory. Every other pair carries its chunks through its session as bytes |
-| `Staged` | Every pair carries its chunks through its session as bytes |
+| `Shared` (default) | A pair whose session joins one address shares slots of memory. Every other pair carries its chunks as bytes |
+| `Staged` | Every pair carries its chunks as bytes |
 
 `clumsy-runtime` owns the choice, and the build of the program decides it. A
 pair of two builds that chose differently carries bytes: the end that may not
 share offers nothing.
+
+`clumsy.gang.transport` selects what carries the chunks of a pair that shares
+no slots:
+
+| Value | Selection |
+| --- | --- |
+| `Tcp` (default) | The pair's session carries each chunk as a frame of its stream |
+| `Ofi` | [An endpoint of a fabric](../runtime/gangs.md#carry-chunks-over-a-fabric), which libfabric opens for the session, carries each chunk as a tagged message, and the receiver's request for it. The session's stream still carries the goodbye, the announcement of a pass and what two members agree on |
+
+A pair that shares its slots hands no chunk to either and opens no endpoint,
+whatever the value. Both ends of a pair must be built with the same value: a
+pair of two builds that chose differently is
+[refused](../runtime/gangs.md#what-ends-a-gang). So is a pair built with
+`Ofi` whose ends have no fabric in common, or one whose messages hold less
+than a chunk. Neither end takes its stream instead.
 
 ## Resolution and scopes
 

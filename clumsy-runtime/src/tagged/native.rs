@@ -194,7 +194,29 @@ pub(super) struct Native {
     pub identity: Box<[u8]>,
     pub limit: usize,
     pub tag_bits: u8,
+    /// The session's stamps, each already above the caller's tag: what this end receives under, and what its
+    /// peer receives under. Zero until [`Native::stamps`] sets them.
+    ours: u64,
+    theirs: u64,
     next_key: u64,
+}
+/// Bits of a posted tag that hold the caller's tag. The session's stamp sits above them.
+const CALLER_BITS: u8 = 16;
+/// How many low bits of a tag a provider compares, out of the format it reports.
+fn tag_width(format: u64) -> u8 {
+    (u64::BITS - format.leading_zeros()) as u8
+}
+/// How many bits the stamp of a session has on a provider with `width` usable tag bits: what the width leaves
+/// above the caller's tag, at most 32. `None` when fewer than 16 are left, which is too few to keep a stray out.
+pub fn stamp_bits(width: u8) -> Option<u8> {
+    let bits = width.checked_sub(CALLER_BITS)?.min(32);
+    (bits >= 16).then_some(bits)
+}
+/// The stamp a session posts under, out of the 32 random bits one end drew and the bits the session has for it.
+/// It is never zero, so nothing that posts a small plain tag to this endpoint can match a receive of the session.
+pub fn stamp(drawn: u32, bits: u8) -> u64 {
+    let kept = u64::from(drawn) & (u64::MAX >> (u64::BITS - u32::from(bits)));
+    kept.max(1) << CALLER_BITS
 }
 impl Drop for Native {
     fn drop(&mut self) {
@@ -231,6 +253,8 @@ impl Native {
                 (*(*h.0).ep_attr).type_ = FI_EP_RDM;
                 (*(*h.0).domain_attr).threading = model;
                 (*(*h.0).domain_attr).mr_mode = request.modes;
+                (*(*h.0).tx_attr).msg_order = FI_ORDER_SAS;
+                (*(*h.0).rx_attr).msg_order = FI_ORDER_SAS;
                 let mut list = null_mut();
                 let rc = (api.get)(request.version, node.as_ptr(), c"0".as_ptr(), FI_SOURCE, h.0, &mut list);
                 if rc < 0 {
@@ -255,7 +279,8 @@ impl Native {
                                 | FI_THREAD_ENDPOINT
                         )
                         && i.mode & !FI_CONTEXT == 0
-                        && attrs.mem_tag_format != 0
+                        && stamp_bits(tag_width(attrs.mem_tag_format)).is_some()
+                        && (*i.tx_attr).msg_order & (*i.rx_attr).msg_order & FI_ORDER_SAS != 0
                         && matches!(i.addr_format, FI_SOCKADDR_IN | FI_SOCKADDR_IN6)
                     {
                         match Self::from_info(api.clone(), list, registration) {
@@ -292,6 +317,7 @@ impl Native {
                 },
                 api_version: ((api.version >> 16) as u16, api.version as u16),
                 device_registration: registration,
+                stamp_bits: 0,
             };
             let mut id = name.to_vec();
             for n in [i.addr_format, a.protocol, a.protocol_version] {
@@ -311,7 +337,9 @@ impl Native {
                 identity: id.into(),
                 limit: a.max_msg_size,
                 // Internal zeros delimit fields; exact receives ignore no fields.
-                tag_bits: (u64::BITS - a.mem_tag_format.leading_zeros()) as u8,
+                tag_bits: tag_width(a.mem_tag_format),
+                ours: 0,
+                theirs: 0,
                 next_key: u64::from((*i.domain_attr).mr_mode & memory::FI_MR_PROV_KEY == 0),
             };
             check((s.api.fabric)(i.fabric_attr, &mut s.fabric, null_mut()))?;
@@ -385,6 +413,15 @@ impl Native {
             Ok(s)
         }
     }
+    /// Give the session its stamps: the 32 bits this end drew for what it receives, the 32 its peer drew, and the
+    /// tag width the two ends agreed on.
+    pub fn stamps(&mut self, ours: u32, theirs: u32, width: u8) -> io::Result<()> {
+        let bits = stamp_bits(width).ok_or_else(|| io::Error::other("too few tag bits for a session stamp"))?;
+        self.ours = stamp(ours, bits);
+        self.theirs = stamp(theirs, bits);
+        self.info.stamp_bits = bits;
+        Ok(())
+    }
     pub fn insert(&mut self, addr: &[u8]) -> bool {
         if addr.len() != self.addr.len()
             || addr.len() > mem::size_of::<libc::sockaddr_storage>()
@@ -414,7 +451,11 @@ impl Native {
         }
     }
     // The caller pins the context and byte allocation until a terminal CQ event or successful endpoint close.
-    pub unsafe fn post(&self, tag: u64, payload: &Payload, ctx: *mut fi_context) -> io::Result<bool> {
+    //
+    // Every message of the session is posted here and nowhere else, under the session's stamp above the caller's
+    // tag, with every bit compared. A receive matches any source: an address can be taken over by a later endpoint
+    // and a provider may not keep a source filter, so the stamp alone decides what belongs to the session.
+    pub unsafe fn post(&self, tag: u16, payload: &Payload, ctx: *mut fi_context) -> io::Result<bool> {
         unsafe {
             let ops = &*(*self.ep).tagged;
             let Payload {
@@ -424,8 +465,12 @@ impl Native {
                 direction,
             } = *payload;
             let r = match direction {
-                Direction::Send => (ops.send.unwrap())(self.ep, address, len, descriptor, self.peer, tag, ctx.cast()),
+                Direction::Send => {
+                    let tag = self.theirs | u64::from(tag);
+                    (ops.send.unwrap())(self.ep, address, len, descriptor, self.peer, tag, ctx.cast())
+                }
                 Direction::Receive => {
+                    let tag = self.ours | u64::from(tag);
                     (ops.recv.unwrap())(self.ep, address, len, descriptor, u64::MAX, tag, 0, ctx.cast())
                 }
             };
@@ -508,4 +553,229 @@ fn error_counts_only_reported_receive_bytes_within_capacity() {
     let mut completed = 0;
     assert!(Completion::error(&entry).received(1, &mut completed).is_err());
     assert_eq!(completed, 0);
+}
+
+#[cfg(test)]
+mod session {
+    use std::{
+        io,
+        time::Duration,
+    };
+
+    use super::Native;
+    use crate::{
+        net::{
+            TcpListener,
+            TcpStream,
+        },
+        tagged::{
+            MAX_MESSAGE,
+            PROTOCOL,
+            Policy,
+            TaggedEndpoint,
+            read_exact,
+            tests::{
+                heard,
+                pair,
+            },
+        },
+        time::timeout,
+    };
+
+    const TAG: u16 = 7;
+
+    /// Run `crossed` over the two ends of one session on the fabric. A session that stalls fails the test.
+    fn fabric<T>(crossed: impl AsyncFnOnce(TaggedEndpoint, TaggedEndpoint) -> io::Result<T>) -> io::Result<T> {
+        crate::run(async {
+            let crossed = async {
+                let (one, other) = pair(Policy::RequireOfi).await?;
+                crossed(one, other).await
+            };
+            timeout(Duration::from_secs(20), crossed)
+                .await
+                .expect("the session stalled")
+        })
+    }
+    async fn take(end: &TaggedEndpoint) -> io::Result<Vec<u8>> {
+        let (taken, bytes) = end.recv_tagged(TAG, Vec::with_capacity(8)).await;
+        taken.map(|_| bytes)
+    }
+    fn stamp(end: &TaggedEndpoint) -> u64 {
+        end.queue().unwrap().native.borrow().ours
+    }
+
+    // The sender of another session reaches this session's endpoint when that endpoint took over the address its
+    // own peer had, and its message is under the caller's tag this session waits on. That sender then sends a
+    // second message under this session's stamp, and messages of one sender arrive in the order it sent them: a
+    // receive that took the first one that fits the caller's tag would take the earlier session's. The stamp is
+    // what a message must carry to be taken, and one that carries it is taken whoever sent it: it keeps an
+    // accident out, not an attacker.
+    #[test]
+    #[ignore = "requires libfabric with FI_TAGGED and FI_WAIT_FD"]
+    fn a_message_of_an_earlier_session_is_not_taken() -> io::Result<()> {
+        fabric(async |live, live_peer| {
+            let (earlier, earlier_peer) = pair(Policy::RequireOfi).await?;
+            let (old, new) = (stamp(&earlier), stamp(&live));
+            assert_ne!(old, new, "two sessions drew one stamp");
+            let reached = live.queue().unwrap().native.borrow().addr.clone();
+            let stray = earlier_peer.queue().unwrap();
+            assert!(stray.native.borrow_mut().insert(&reached));
+            earlier_peer.send_tagged(TAG, b"old".to_vec()).await.0?;
+            stray.native.borrow_mut().theirs = new;
+            earlier_peer.send_tagged(TAG, b"late".to_vec()).await.0?;
+            assert_eq!(take(&live).await?, b"late");
+            // Under the earlier session's stamp the same endpoint finds the message it left alone.
+            live.queue().unwrap().native.borrow_mut().ours = old;
+            assert_eq!(take(&live).await?, b"old");
+            live.queue().unwrap().native.borrow_mut().ours = new;
+            // The earlier session hangs up, and the live one carries on.
+            drop((earlier, earlier_peer));
+            live_peer.send_tagged(TAG, b"live".to_vec()).await.0?;
+            assert_eq!(take(&live).await?, b"live");
+            Ok(())
+        })
+    }
+
+    // Two ends that agreed on a tag of 32 bits keep 16 of what each drew. A width under that leaves too few.
+    #[test]
+    #[ignore = "requires libfabric with FI_TAGGED and FI_WAIT_FD"]
+    fn a_session_on_a_narrow_tag_keeps_its_stamp_in_sixteen_bits() -> io::Result<()> {
+        fabric(async |one, other| {
+            let (ours, theirs) = (0xdead_beef, 0x1234_5678);
+            let (sender, receiver) = (one.queue().unwrap(), other.queue().unwrap());
+            assert!(sender.native.borrow_mut().stamps(ours, theirs, 31).is_err());
+            sender.native.borrow_mut().stamps(ours, theirs, 32)?;
+            receiver.native.borrow_mut().stamps(theirs, ours, 32)?;
+            assert_eq!(other.ofi_info().unwrap().stamp_bits, 16);
+            assert_eq!(stamp(&other), 0x5678 << 16);
+            // The stamp beside it, then the session's own: the first is left alone and the second taken.
+            sender.native.borrow_mut().theirs = 0x5679 << 16;
+            one.send_tagged(TAG, b"beside".to_vec()).await.0?;
+            sender.native.borrow_mut().theirs = 0x5678 << 16;
+            one.send_tagged(TAG, b"narrow".to_vec()).await.0?;
+            assert_eq!(take(&other).await?, b"narrow");
+            Ok(())
+        })
+    }
+
+    // A word and a message under one tag do not meet on a fabric: each is taken from its own carrier.
+    #[test]
+    #[ignore = "requires libfabric with FI_TAGGED and FI_WAIT_FD"]
+    fn words_cross_the_stream_beside_a_fabric() -> io::Result<()> {
+        fabric(async |one, other| {
+            one.say(TAG, b"word".to_vec()).await.0?;
+            one.send_tagged(TAG, b"message".to_vec()).await.0?;
+            assert_eq!(take(&other).await?, b"message");
+            assert_eq!(heard(&other, TAG).await?, b"word");
+            // An end that leaves is heard out, and then both carriers of the other end have ended.
+            one.say(TAG, b"goodbye".to_vec()).await.0?;
+            drop(one);
+            assert_eq!(heard(&other, TAG).await?, b"goodbye");
+            assert!(heard(&other, TAG).await.is_err());
+            assert!(take(&other).await.is_err());
+            Ok(())
+        })
+    }
+
+    // The word is written before the fabric stops and read after: nothing has taken it off the stream yet when
+    // the queue ends. The session ends for the fabric's sake once the peer has closed in answer.
+    #[test]
+    #[ignore = "requires libfabric with FI_TAGGED and FI_WAIT_FD"]
+    fn a_fabric_that_stops_ends_the_session_after_the_words_already_said() -> io::Result<()> {
+        fabric(async |one, other| {
+            other.say(TAG, b"last".to_vec()).await.0?;
+            one.queue().unwrap().shutdown();
+            assert_eq!(heard(&one, TAG).await?, b"last");
+            // The task that saw the fabric stop has marked the session by the time this one runs again. This
+            // end then says no more, and is told why without the stream being cut for it.
+            crate::yield_now().await;
+            let refused = one.say(TAG, b"more".to_vec()).await.0.unwrap_err();
+            assert!(refused.to_string().contains("fabric stopped"), "{refused}");
+            let ended = heard(&one, TAG).await.unwrap_err();
+            assert!(ended.to_string().contains("fabric stopped"), "{ended}");
+            assert!(take(&other).await.is_err());
+            assert!(heard(&other, TAG).await.is_err());
+            Ok(())
+        })
+    }
+
+    // The handshake of a peer written by hand: it requires a fabric, offers the provider `identity` with messages
+    // of `limit` bytes at `address`, takes the real end's offer and votes `bits`. Gives the real end's vote.
+    async fn greet(stream: &TcpStream, identity: &[u8], limit: usize, address: &[u8], bits: u8) -> io::Result<u8> {
+        let mut offer = vec![identity.len() as u8];
+        offer.extend(identity);
+        offer.extend((limit as u32).to_be_bytes());
+        offer.extend(7u32.to_be_bytes());
+        offer.extend(address);
+        let mut hello = PROTOCOL.to_vec();
+        hello.push(1);
+        hello.extend((offer.len() as u16).to_be_bytes());
+        hello.extend(offer);
+        stream.write_all(hello).await.0?;
+        let header = read_exact(stream, 8).await?;
+        read_exact(stream, u16::from_be_bytes([header[6], header[7]]) as usize).await?;
+        stream.write_all(vec![bits]).await.0?;
+        Ok(read_exact(stream, 1).await?[0])
+    }
+
+    // A fabric whose messages hold less than the session needs is none the two ends have in common. The end
+    // that needs more says so in its vote, before any message of the fabric, so its peer is told the same and
+    // neither waits for an opening message.
+    #[test]
+    #[ignore = "requires libfabric with FI_TAGGED and FI_WAIT_FD"]
+    fn a_fabric_whose_messages_are_too_short_is_voted_out() -> io::Result<()> {
+        crate::run(async {
+            let listener = TcpListener::bind("127.0.0.1:0").await?;
+            let called = listener.local_addr()?;
+            let other = Native::open(called.ip(), None)?;
+            let peer = async {
+                let (stream, _) = listener.accept().await?;
+                let vote = greet(&stream, &other.identity, 4096, &other.addr, other.tag_bits).await?;
+                assert_eq!(vote, 0, "an end voted for a fabric whose messages are too short for it");
+                io::Result::Ok(())
+            };
+            let opened = async {
+                let stream = TcpStream::connect(called).await?;
+                io::Result::Ok(TaggedEndpoint::open_for(stream, Policy::RequireOfi, 4097).await)
+            };
+            let (opened, ()) = futures_util::future::try_join(opened, peer).await?;
+            let refused = opened
+                .err()
+                .expect("a session opened on messages shorter than it needs");
+            assert_eq!(refused.kind(), io::ErrorKind::Unsupported, "{refused}");
+            assert!(refused.to_string().contains("holds 4096 bytes"), "{refused}");
+            Ok(())
+        })
+    }
+
+    // A peer that keeps to the handshake, offers the address of an endpoint that is gone and then hangs up, as an
+    // end does whose own open was given up at its caller's deadline. This end's opening message cannot be
+    // delivered and none comes for it, and a provider may report nothing for either. The stream's end is then what
+    // ends the open.
+    #[test]
+    #[ignore = "requires libfabric with FI_TAGGED and FI_WAIT_FD"]
+    fn an_opening_that_cannot_cross_ends_when_the_peer_hangs_up() -> io::Result<()> {
+        crate::run(async {
+            let listener = TcpListener::bind("127.0.0.1:0").await?;
+            let called = listener.local_addr()?;
+            let gone = Native::open(called.ip(), None)?;
+            let (identity, address, bits) = (gone.identity.clone(), gone.addr.clone(), gone.tag_bits);
+            drop(gone);
+            let peer = async {
+                let (stream, _) = listener.accept().await?;
+                // The real end votes for the fabric too, so what follows is its opening and not a refusal.
+                assert_eq!(greet(&stream, &identity, MAX_MESSAGE, &address, bits).await?, bits);
+                io::Result::Ok(())
+            };
+            let opened = async {
+                let stream = TcpStream::connect(called).await?;
+                io::Result::Ok(TaggedEndpoint::open(stream, Policy::RequireOfi).await)
+            };
+            let (opened, ()) = timeout(Duration::from_secs(20), futures_util::future::try_join(opened, peer))
+                .await
+                .expect("the open outlasted its session's stream")?;
+            assert!(opened.is_err());
+            Ok(())
+        })
+    }
 }

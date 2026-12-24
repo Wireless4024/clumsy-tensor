@@ -66,7 +66,7 @@ impl<B: GpuBackend> TransferPool<B> {
     pub async fn send_device(
         &self,
         endpoint: &TaggedEndpoint,
-        tag: u64,
+        tag: u16,
         source: Buffer<B, u8>,
         options: IoOptions,
     ) -> TransferCompletion<Buffer<B, u8>, ()> {
@@ -76,7 +76,7 @@ impl<B: GpuBackend> TransferPool<B> {
             ..Default::default()
         };
         let result = async {
-            endpoint.check_message(tag, bytes)?;
+            endpoint.check_message(bytes)?;
             if !Rc::ptr_eq(self.stream(), source.stream()) {
                 return Err(io::Error::new(io::ErrorKind::InvalidInput, "source stream mismatch"));
             }
@@ -115,7 +115,7 @@ impl<B: GpuBackend> TransferPool<B> {
 // MR release failure after a successful CQ event, are always terminal.
 async fn registered_message<B: GpuBackend>(
     endpoint: &TaggedEndpoint,
-    tag: u64,
+    tag: u16,
     buffer: &Buffer<B, u8>,
     direction: Direction,
     options: IoOptions,
@@ -234,7 +234,7 @@ impl<B: GpuBackend> MessageDestination for DeviceDestination<'_, B> {
     async fn receive_message(
         self,
         endpoint: &TaggedEndpoint,
-        tag: u64,
+        tag: u16,
         report: &mut TransferReport,
     ) -> BufResult<(), Self> {
         let result = async {

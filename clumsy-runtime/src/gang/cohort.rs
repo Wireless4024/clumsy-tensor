@@ -66,7 +66,10 @@ use super::{
         NOTE_MAX,
         Scope,
     },
-    slots::RouteChoice,
+    slots::{
+        RouteChoice,
+        TransportChoice,
+    },
     wire::{
         Reader,
         Writer,
@@ -120,7 +123,7 @@ use std::{
     time::Duration,
 };
 
-const PREAMBLE: &str = "clumsy cohort session 3";
+const PREAMBLE: &str = "clumsy cohort session 4";
 
 // What one end says to the other, ahead of its fields.
 const OPEN: u8 = 1;
@@ -513,7 +516,14 @@ impl Link {
             waiting: RefCell::default(),
         });
         Ok(Self {
-            route: Route::over(end.clone(), slot, session, RouteChoice::default()).await?,
+            route: Route::over(
+                end.clone(),
+                slot,
+                session,
+                RouteChoice::default(),
+                TransportChoice::default(),
+            )
+            .await?,
             end,
             told: Cell::new(0),
             above: Cell::new(Above::NONE),

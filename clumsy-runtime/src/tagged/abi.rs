@@ -5,6 +5,8 @@ pub const FI_RECV: u32 = 1024;
 pub const FI_SEND: u32 = 2048;
 pub const FI_SOURCE: u64 = 144115188075855872;
 pub const FI_CONTEXT: u64 = 576460752303423488;
+/// Messages of one sender arrive in the order it sent them.
+pub const FI_ORDER_SAS: u64 = 1 << 8;
 #[repr(C)]
 pub struct iovec {
     pub iov_base: *mut ::std::os::raw::c_void,

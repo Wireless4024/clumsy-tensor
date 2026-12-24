@@ -10,7 +10,8 @@
 //! session joins one address offers the name of a socket that only its own network namespace
 //! reaches; each end hands the descriptor of its file to the other's socket, maps what it was
 //! handed and says whether that holds. Only two ends that both say yes share. Every other
-//! pair carries its chunks in the session, and no transfer finds out part-way.
+//! pair carries its chunks as bytes, over what its [build](TransportChoice) chose, and no
+//! transfer finds out part-way.
 
 use super::wire::{
     Reader,
@@ -42,13 +43,44 @@ pub(super) enum RouteChoice {
     Staged,
 }
 
+/// What carries the chunks of a session whose two ends share no slots. `clumsy.gang.transport`
+/// selects it when this crate is built, and the two ends of a session must have been built
+/// with the same choice.
+#[clumsy_compute_macros::clumsy_config("clumsy.gang.transport")]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(super) enum TransportChoice {
+    /// The session's own stream, as frames.
+    #[default]
+    Tcp,
+    /// A libfabric endpoint that the session opens for its chunks. A pair that cannot open
+    /// one is refused: nothing falls back to the stream.
+    Ofi,
+}
+
+/// Say what carries the chunks of this end of `session`, and take what the other end says.
+/// Both ends call it once they have [agreed](agree) on their slots.
+pub(super) async fn carried(session: &TcpStream, ours: TransportChoice) -> io::Result<TransportChoice> {
+    let mut said = Writer::default();
+    said.u8(ours as u8);
+    send_frame(session, said.frame()).await?;
+    let fields = receive_frame(session).await?;
+    let mut heard = Reader(&fields);
+    let theirs = heard.u8()?;
+    heard.end()?;
+    [TransportChoice::Tcp, TransportChoice::Ofi]
+        .into_iter()
+        .find(|choice| *choice as u8 == theirs)
+        .ok_or_else(|| malformed("a session names something else than a stream or a fabric for its chunks"))
+}
+
 /// What the two ends of a session agreed their chunks cross in.
 pub(super) enum Agreed {
     /// Memory both ends map: the slots this end made, which it receives in, and the slots
     /// the other end made, which it sends in.
     Shared { inward: ReadBuffers, outward: ReadBuffers },
-    /// The session, as bytes, and why. `failed` when this end set out to share and could
-    /// not: the pair is slower than its place allows, which its operator is told.
+    /// Bytes, over what the build chose for them, and why. `failed` when this end set out to
+    /// share and could not: the pair is slower than its place allows, which its operator is
+    /// told.
     Staged { why: Box<str>, failed: bool },
 }
 
@@ -101,7 +133,7 @@ pub(super) async fn agree(session: &TcpStream, choice: RouteChoice) -> io::Resul
     // host and one network namespace, which is as far as the name of a door reaches. A
     // pair that a cable or two namespaces join has two, and its bytes stay on its link.
     let own: Result<linux::Own, (Box<str>, bool)> = match choice {
-        RouteChoice::Staged => Err(("this build carries every chunk in its session".into(), false)),
+        RouteChoice::Staged => Err(("this build hands no chunk over in memory".into(), false)),
         RouteChoice::Shared if session.local_addr()?.ip() != session.peer_addr()?.ip() => {
             Err(("the session joins two addresses".into(), false))
         }
@@ -152,23 +184,40 @@ pub(super) async fn agree(session: &TcpStream, choice: RouteChoice) -> io::Resul
 
 #[cfg(test)]
 mod built {
-    use super::RouteChoice;
+    use super::{
+        RouteChoice,
+        TransportChoice,
+    };
 
-    #[test]
-    fn the_build_says_whether_a_route_may_share() {
+    /// Check that the build chose `built` for the setting `name`, whose source default is
+    /// `default`.
+    fn chosen(name: &str, built: String, default: &str) {
         let set = std::env::var("CLUMSY_CONFIG_SET").unwrap_or_default();
         let asked = (set.split(',').filter_map(|setting| setting.trim().split_once('=')))
-            .find(|(key, _)| key.trim() == "clumsy.gang.route")
+            .find(|(key, _)| key.trim() == name)
             .map(|(_, choice)| choice.trim().trim_matches(['"', '\'']).to_owned());
-        let built = format!("{:?}", RouteChoice::default());
         // The test reads the environment it runs in, which is the one its crate was built in
         // when Cargo runs it. A choice of null is no choice.
         match asked.as_deref().filter(|asked| *asked != "null") {
-            Some(asked) => assert_eq!(built, asked, "CLUMSY_CONFIG_SET must rebuild what a route may do"),
+            Some(asked) => assert_eq!(built, asked, "CLUMSY_CONFIG_SET must rebuild what {name} chose"),
             // A file may choose as well. Without one the source says.
-            None if std::env::var_os("CLUMSY_CONFIG").is_none() => assert_eq!(built, "Shared"),
+            None if std::env::var_os("CLUMSY_CONFIG").is_none() => assert_eq!(built, default),
             None => {}
         }
+    }
+
+    #[test]
+    fn the_build_says_whether_a_route_may_share() {
+        chosen("clumsy.gang.route", format!("{:?}", RouteChoice::default()), "Shared");
+    }
+
+    #[test]
+    fn the_build_says_what_carries_the_chunks_of_a_pair_that_shares_none() {
+        chosen(
+            "clumsy.gang.transport",
+            format!("{:?}", TransportChoice::default()),
+            "Tcp",
+        );
     }
 }
 

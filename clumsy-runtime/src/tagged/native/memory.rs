@@ -13,7 +13,6 @@ use crate::{
         CompletionQueue,
         DeviceRegistration,
         Direction,
-        Path,
         TaggedEndpoint,
         abi::{
             FI_RECV,
@@ -296,7 +295,7 @@ impl Drop for Region {
 /// before execution to release it without posting any payload.
 pub struct RegisteredMessage<'a> {
     queue: &'a CompletionQueue,
-    tag: u64,
+    tag: u16,
     payload: Payload,
     region: Region,
     registration: DeviceRegistration,
@@ -314,18 +313,18 @@ impl TaggedEndpoint {
     /// or managed storage. Registration may reject the device interface.
     pub unsafe fn prepare_device(
         &self,
-        tag: u64,
+        tag: u16,
         direction: Direction,
         memory: DeviceMemory,
         address: u64,
         len: usize,
         owner: impl Any,
     ) -> io::Result<RegisteredMessage<'_>> {
-        self.check_message(tag, len)?;
+        self.check_message(len)?;
         if address == 0 || len == 0 || address.checked_add(len as u64).is_none() {
             return Err(io::ErrorKind::InvalidInput.into());
         }
-        let Path::Ofi(queue) = &self.path else {
+        let Some(queue) = self.queue() else {
             return Err(io::ErrorKind::Unsupported.into());
         };
         let mut native = queue.native.borrow_mut();
