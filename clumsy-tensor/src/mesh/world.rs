@@ -359,11 +359,11 @@ impl World {
     /// In a job the window is sealed with the gangs this process knows to stand and those it
     /// [took back](Self::admit) since the last one. A gang it knows to be lost is left out,
     /// and the sums of the window have no term of its replica: [`replicas`](Self::replicas)
-    /// says which it has. A loss that another slot of gang 0 found, and whose word has
-    /// not reached this process yet, is not known here: the window is still sealed with that
-    /// gang, and is void as well. The gangs are sealed after the note is taken, so a note cannot say which
-    /// they are. It can name the gangs the process took back, of which one that has gone
-    /// since is not sealed.
+    /// says which it has. A loss that another slot of gang 0 found, and whose word has not
+    /// reached this process yet, is not known here: the window is still sealed with that
+    /// gang, and is void as well. The gangs are sealed after the note is taken, so a note
+    /// cannot say which they are. It can name the gangs the process took back, of which one
+    /// that has gone since is not sealed.
     ///
     /// A note is no longer than [`gang::window_note_max`] allows the job, and a longer one
     /// ends this member's attempt.

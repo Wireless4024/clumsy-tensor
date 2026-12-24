@@ -679,7 +679,7 @@ impl<'w, T: OptimizerElement + Serialize + DeserializeOwned> Trainer<'w, T> {
     ///
     /// A checkpoint that gets no mark takes nobody back, and neither does one whose askers
     /// are gone by the time it is marked. A window that takes a gang back and comes out void
-    /// may not have either, as when the gang is lost again as the window opens: a
+    /// may not have either, as when the gang is lost again inside that window: a
     /// gang that stands after such a window stays, whatever voided it. A window in which none
     /// of the gangs it named stands took none back. After each of these the next try waits
     /// one step, and twice as many after each further try in a row that ends this way. Every process stands still for

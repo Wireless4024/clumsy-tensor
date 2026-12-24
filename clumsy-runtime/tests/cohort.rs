@@ -33,6 +33,7 @@ use futures_util::future::{
     try_join3,
 };
 use std::{
+    cell::Cell,
     io,
     thread::JoinHandle,
     time::{
@@ -839,9 +840,10 @@ struct Wide {
     attempts: Vec<Vec<Attempt>>,
 }
 
-/// Run `windows` on a cohort of gangs of two that is in session, with a deadline on the waits
-/// of the hub gang.
-fn wide<T>(hub_deadline: Duration, windows: impl AsyncFnOnce(Wide) -> T) -> T {
+/// Run `gathers` on the members of three gangs of two that have started and whose cohort has
+/// yet to gather, with a deadline on the waits of the hub gang. `attempts[gang][slot]` is a
+/// member of any gang.
+fn started<T>(hub_deadline: Duration, gathers: impl AsyncFnOnce(Vec<Vec<Attempt>>) -> T) -> T {
     let mut hosts = Vec::new();
     let done = clumsy_runtime::run(async {
         let mut attempts: Vec<Vec<Attempt>> = Vec::new();
@@ -851,6 +853,18 @@ fn wide<T>(hub_deadline: Duration, windows: impl AsyncFnOnce(Wide) -> T) -> T {
             attempts.push(members);
             hosts.push(host);
         }
+        gathers(attempts).await
+    });
+    for host in hosts {
+        host.join().unwrap().unwrap();
+    }
+    done
+}
+
+/// Run `windows` on a cohort of gangs of two that is in session, with a deadline on the waits
+/// of the hub gang.
+fn wide<T>(hub_deadline: Duration, windows: impl AsyncFnOnce(Wide) -> T) -> T {
+    started(hub_deadline, async |attempts| {
         // Either member of the hub has one part, and the other is not its to take.
         let [publisher, relay] = &attempts[0][..] else {
             unreachable!("the hub has two members");
@@ -882,11 +896,7 @@ fn wide<T>(hub_deadline: Duration, windows: impl AsyncFnOnce(Wide) -> T) -> T {
             attempts,
         })
         .await
-    });
-    for host in hosts {
-        host.join().unwrap().unwrap();
-    }
-    done
+    })
 }
 
 /// What the member in `slot` of `gang` adds to a window: the slots reduce numbers of their
@@ -1159,10 +1169,10 @@ const LATER: Member = Member {
     incarnation: 50,
 };
 
-/// End gang 1 of `cast` and start the gang of two that is its `incarnation`, as a launcher
-/// does once it has seen every member of the earlier one gone.
-async fn again(cast: &Wide, incarnation: u64) -> (Vec<Attempt>, JoinHandle<io::Result<()>>) {
-    for attempt in &cast.attempts[1] {
+/// End gang 1 of the job whose members are `attempts` and start the gang of two that is its
+/// `incarnation`, as a launcher does once it has seen every member of the earlier one gone.
+async fn again(attempts: &[Vec<Attempt>], incarnation: u64) -> (Vec<Attempt>, JoinHandle<io::Result<()>>) {
+    for attempt in &attempts[1] {
         attempt.poison("killed");
     }
     let identity = Identity {
@@ -1170,11 +1180,11 @@ async fn again(cast: &Wide, incarnation: u64) -> (Vec<Attempt>, JoinHandle<io::R
         incarnation,
         ..identity(1)
     };
-    pair_as(identity, Some(&cast.attempts[0]), LONG).await
+    pair_as(identity, Some(&attempts[0]), LONG).await
 }
 
 /// Wait until the gangs that ask the publisher are `asking`: it holds a caller once the task
-/// that answers has run.
+/// that answers has run, and knows whom a relay holds once that relay's word has come.
 async fn asked(hub: &Publisher, asking: &[Member]) {
     let began = Instant::now();
     while *hub.asking() != *asking {
@@ -1204,7 +1214,7 @@ fn a_gang_that_calls_again_is_taken_back_in_the_order_of_the_gangs() {
         let silent: Vec<_> = listens
             .map(|listens| std::net::TcpStream::connect(&*listens).unwrap())
             .collect();
-        let (members, host) = again(&cast, LATER.incarnation).await;
+        let (members, host) = again(&cast.attempts, LATER.incarnation).await;
         let called = try_join_all(members.iter().map(Spoke::call)).await.unwrap();
         let agreed = try_join_all(called.iter().map(|spoke| spoke.agree("plan", b"one")));
         agreed.await.unwrap();
@@ -1241,7 +1251,7 @@ fn a_gang_asks_once_every_slot_of_the_hub_holds_its_caller() {
         // Only the member in slot 0 of the next incarnation calls. The publisher holds it and
         // the relay holds nobody of its gang, so the gang does not ask, for longer here than
         // half the deadline of a pass.
-        let (members, host) = again(&cast, LATER.incarnation).await;
+        let (members, host) = again(&cast.attempts, LATER.incarnation).await;
         let first = Spoke::call(&members[0]).await.unwrap();
         round(&cast, &mut states, &[2], None).await;
         let began = Instant::now();
@@ -1279,7 +1289,7 @@ fn a_gang_asks_once_every_slot_of_the_hub_holds_its_caller() {
 fn a_gang_that_is_gone_in_one_slot_asks_no_longer() {
     let host = wide(LONG, async |cast| {
         let mut states = [[State::default(); 2]; 3];
-        let (members, host) = again(&cast, LATER.incarnation).await;
+        let (members, host) = again(&cast.attempts, LATER.incarnation).await;
         let mut called = try_join_all(members.iter().map(Spoke::call)).await.unwrap();
         asked(&cast.hub, &[LATER]).await;
         assert!(cast.hub.admit(LATER));
@@ -1307,7 +1317,7 @@ fn a_gang_lost_as_it_is_taken_back_voids_its_window_and_nobody_waits_for_it() {
     let deadline = Duration::from_secs(4);
     let host = wide(deadline, async |cast| {
         let mut states = [[State::default(); 2]; 3];
-        let (members, host) = again(&cast, LATER.incarnation).await;
+        let (members, host) = again(&cast.attempts, LATER.incarnation).await;
         let called = try_join_all(members.iter().map(Spoke::call)).await.unwrap();
         asked(&cast.hub, &[LATER]).await;
         round(&cast, &mut states, &[2], None).await;
@@ -1339,6 +1349,138 @@ fn a_gang_lost_as_it_is_taken_back_voids_its_window_and_nobody_waits_for_it() {
     host.join().unwrap().unwrap();
 }
 
+#[test]
+fn a_publisher_gathers_until_a_relay_that_has_gathered_holds_what_it_seated() {
+    let host = started(LONG, async |attempts| {
+        let gathered = Cell::new(false);
+        let gathers = async {
+            let hub = Publisher::gather(&attempts[0][0]).await;
+            gathered.set(true);
+            hub
+        };
+        let calls = async {
+            // The relay gathers gang 1 and gang 2 and says so. Gang 1 ends, and its next
+            // incarnation and gang 2 call the publisher.
+            let lower = try_join(Spoke::call(&attempts[1][1]), Spoke::call(&attempts[2][1]));
+            let (relay, (_, lower)) = try_join(Relay::gather(&attempts[0][1]), lower).await.unwrap();
+            let (later, host) = again(&attempts, LATER.incarnation).await;
+            // Time for the relay's word to reach the publisher before its last place is taken.
+            // Nothing shows that it has: were this too short, the gather would end as these
+            // calls are answered.
+            sleep(Duration::from_millis(200)).await;
+            let upper = try_join(Spoke::call(&later[0]), Spoke::call(&attempts[2][0]));
+            let (upper, second) = upper.await.unwrap();
+            // Every place of the publisher is taken, one by a later incarnation of gang 1 than
+            // the relay says it holds: the gather is not whole.
+            sleep(Duration::from_millis(300)).await;
+            assert!(!gathered.get());
+            // The member in slot 1 of that incarnation calls the relay, which says so, and the
+            // gather ends.
+            let last = Spoke::call(&later[1]).await.unwrap();
+            (relay, vec![vec![upper, last], vec![second, lower]], later, host)
+        };
+        let (hub, (relay, spokes, later, host)) = both(gathers, calls).await;
+        let cast = Wide {
+            hub: hub.unwrap(),
+            relay,
+            spokes,
+            attempts,
+        };
+        // The first window is sealed with that incarnation in both slots, and commits.
+        let mut states = [[State::default(); 2]; 3];
+        let [first, second] = round(&cast, &mut states, &[1, 2], None).await;
+        assert_eq!(
+            (first.0.number, &*first.0.sealed),
+            (0, &[member(0), LATER, member(2)][..])
+        );
+        assert_eq!((first.1, second.1), ((6, 3), (36, 3)));
+        assert_eq!(first.2.verdict, Verdict::Commit);
+        (later, host).1
+    });
+    host.join().unwrap().unwrap();
+}
+
+#[test]
+fn a_relay_that_gathers_late_waits_for_no_gang_its_first_window_is_sealed_with() {
+    let deadline = Duration::from_secs(4);
+    let host = started(deadline, async |attempts| {
+        // The relay answers gang 1, which then ends, and goes on gathering: gang 2 has yet to
+        // call it. Once it has gathered it takes the window the publisher opened meanwhile.
+        let relays = async {
+            let relay = Relay::gather(&attempts[0][1]).await?;
+            let began = Instant::now();
+            let window = relay.opened().await?.expect("the publisher parted");
+            let waited = began.elapsed();
+            let sum = read(&relay.reduce(&window, 0, SHARE, add(part_of(0, 1))).await?);
+            relay.report(&window, 0, Finding::Holds, &says(0, 1)).await?;
+            let outcome = relay.outcome(&window).await?;
+            io::Result::Ok((relay, waited, (window, sum, outcome)))
+        };
+        let leads = async {
+            let _gone = Spoke::call(&attempts[1][1]).await?;
+            let (later, host) = again(&attempts, LATER.incarnation).await;
+            // The publisher gathers the next incarnation of gang 1 and gang 2 while the relay
+            // has said nothing, and seals its first window with them.
+            let calls = try_join(Spoke::call(&later[0]), Spoke::call(&attempts[2][0]));
+            let (hub, (first, second)) = try_join(Publisher::gather(&attempts[0][0]), calls).await?;
+            let window = hub.open(0, b"go").await?;
+            // Only now does gang 2 call the relay, whose gather ends without the incarnation of
+            // gang 1 that the window is sealed with.
+            let lower = Spoke::call(&attempts[2][1]).await?;
+            let follows = [(&first, 1, 0), (&second, 2, 0), (&lower, 2, 1)].map(|(spoke, gang, slot)| async move {
+                let window = spoke.opened().await?.expect("the hub parted");
+                spoke.share(&window, 0, &part_of(gang, slot)).await?;
+                spoke.report(&window, 0, Finding::Holds, &says(gang, slot)).await?;
+                spoke.outcome(&window).await
+            });
+            let decides = async {
+                let sum = read(&hub.reduce(&window, 0, SHARE, add(share(0))).await?);
+                let outcome = hub.decide(&window, Finding::Holds, &says(0, 0), noted).await?;
+                io::Result::Ok((sum, outcome))
+            };
+            let (decided, followed) = both(decides, join_all(follows)).await;
+            let (sum, outcome) = decided?;
+            for followed in followed {
+                assert_eq!(followed?, outcome);
+            }
+            io::Result::Ok((hub, (window, sum, outcome), later, host))
+        };
+        let (relayed, led) = both(relays, leads).await;
+        let (_relay, waited, passed) = relayed.unwrap();
+        let (_hub, led, later, host) = led.unwrap();
+        // The relay waited for nobody, and reported the gang out of the cohort in its slot,
+        // where the window has no term of it. The window is void in both slots.
+        assert!(waited < deadline / 4, "{waited:?}");
+        assert_eq!(*led.0.sealed, [member(0), LATER, member(2)]);
+        assert_eq!((led.1, passed.1), ((6, 3), (24, 2)));
+        assert_eq!((led.2.verdict, &passed.2, &passed.0), (Verdict::Void, &led.2, &led.0));
+        (later, host).1
+    });
+    host.join().unwrap().unwrap();
+}
+
+#[test]
+fn a_gang_that_a_relay_holds_no_longer_is_expelled_before_the_next_window() {
+    wide(LONG, async |mut cast| {
+        let mut states = [[State::default(); 2]; 3];
+        // The member of gang 1 in slot 1 alone says goodbye, with no window open. The relay
+        // says that it holds the gang no longer, so the gang stands no longer for the
+        // publisher, whose own session with it stands.
+        let second = cast.spokes[0].pop().unwrap();
+        let leaving = clumsy_runtime::spawn(async move { second.finish().await });
+        noticed(&cast.hub, 2).await;
+        assert_eq!(*cast.hub.standing(), [member(0), member(2)]);
+        // The next window expels the gang in every slot, and is that of the gangs that stand.
+        let [seen, _] = round(&cast, &mut states, &[2], None).await;
+        assert_eq!(
+            (seen.0.generation, seen.0.number, &*seen.0.sealed, seen.2.verdict),
+            (1, 0, &[member(0), member(2)][..], Verdict::Commit)
+        );
+        assert!(cast.spokes[0][0].opened().await.is_err());
+        drop(leaving);
+    });
+}
+
 /// Let the other tasks of the runtime run `times` times.
 async fn turns(times: u32) {
     for _ in 0..times {
@@ -1357,11 +1499,11 @@ async fn turns(times: u32) {
 #[test]
 fn a_hub_finishes_well_while_a_relay_says_whom_it_holds() {
     // The relay says whom it holds as a caller comes, by a task of its own. Wherever that
-    // task is when the hub finishes, the goodbye is the last word on the relay's session and
-    // both members of the hub finish well.
+    // task is when the hub finishes, both members of the hub and the gang that stands finish
+    // well.
     for wait in 0..8 {
         let host = wide(LONG, async |cast| {
-            let (members, host) = again(&cast, LATER.incarnation).await;
+            let (members, host) = again(&cast.attempts, LATER.incarnation).await;
             let called = try_join_all(members.iter().map(Spoke::call)).await.unwrap();
             turns(wait).await;
             let spokes = cast.spokes[1].iter().map(Spoke::finish);
@@ -1390,7 +1532,7 @@ fn a_caller_that_holds_other_bytes_or_is_gone_when_its_window_opens_is_not_seale
 
         // A later incarnation that holds something else than the hub agreed is refused at
         // its own end, where the refusal of one member ends its gang, and never asks.
-        let (members, first) = again(&cast, LATER.incarnation).await;
+        let (members, first) = again(&cast.attempts, LATER.incarnation).await;
         let called = try_join_all(members.iter().map(Spoke::call)).await.unwrap();
         let refused = called[0].agree("plan", b"two").await.unwrap_err();
         assert!(refusal(&refused).is_some(), "{refused}");
@@ -1405,7 +1547,7 @@ fn a_caller_that_holds_other_bytes_or_is_gone_when_its_window_opens_is_not_seale
             gang: 1,
             incarnation: 60,
         };
-        let (members, second) = again(&cast, last.incarnation).await;
+        let (members, second) = again(&cast.attempts, last.incarnation).await;
         let called = try_join_all(members.iter().map(Spoke::call)).await.unwrap();
         let agreed = try_join_all(called.iter().map(|spoke| spoke.agree("plan", b"one")));
         agreed.await.unwrap();
@@ -1417,6 +1559,44 @@ fn a_caller_that_holds_other_bytes_or_is_gone_when_its_window_opens_is_not_seale
         assert_eq!((seen.0.generation, &*seen.0.sealed), (1, &[member(0), member(2)][..]));
         assert_eq!(seen.2.verdict, Verdict::Commit);
         [first, second]
+    });
+    for host in hosts {
+        host.join().unwrap().unwrap();
+    }
+}
+
+#[test]
+fn a_caller_that_a_later_incarnation_overtook_as_it_was_held_to_the_agreements_never_asks() {
+    let hosts = cohort(LONG, LONG, async |cast| {
+        let agreed = try_join_all(cast.spokes.iter().map(|spoke| spoke.agree("plan", b"one")));
+        let (hub, spokes) = both(cast.hub.agree("plan", b"one"), agreed).await;
+        hub.unwrap();
+        spokes.unwrap();
+        let of = |incarnation: u64| Identity {
+            incarnation,
+            ..identity(1)
+        };
+        let hub = || hub_of(&cast.attempts[0], member(0).incarnation);
+        // One incarnation calls and has yet to make the agreement, so the hub still holds it
+        // to that. The next one calls and agrees, and is the one the hub holds.
+        let (first, one) = seated(of(50), Some(hub()), LONG).await;
+        let slow = Spoke::call(&first).await.unwrap();
+        let last = Member {
+            gang: 1,
+            incarnation: 60,
+        };
+        let (second, two) = seated(of(60), Some(hub()), LONG).await;
+        let held = Spoke::call(&second).await.unwrap();
+        held.agree("plan", b"one").await.unwrap();
+        asked(&cast.hub, &[last]).await;
+        // The earlier one agrees at last. It was overtaken meanwhile: it never asks, and the
+        // hub ends its session. The wait gives a hub that held it time to show that.
+        drop(slow.agree("plan", b"one").await);
+        sleep(Duration::from_millis(100)).await;
+        assert_eq!(*cast.hub.asking(), [last]);
+        assert!(slow.opened().await.is_err());
+        drop((first, second, held));
+        [one, two]
     });
     for host in hosts {
         host.join().unwrap().unwrap();

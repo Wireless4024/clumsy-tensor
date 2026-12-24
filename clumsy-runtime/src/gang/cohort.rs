@@ -42,11 +42,10 @@
 //! generation of its own, and each member of the hub makes the caller it holds a session of
 //! that window. Nobody waits for a caller there: a gang that was lost in a slot since the
 //! member there said that it holds it is out of the cohort, which voids the window and puts
-//! the gang out
-//! again. The cohort checks nothing of what a gang that comes back holds: to bring it to
-//! the state the next window opens on is the program's. A gang that asks waits as long as
-//! the hub's end of the cohort stands. A hub that finishes without it closes its session
-//! with no goodbye, and its attempt fails.
+//! the gang out again. The cohort checks nothing of what a gang that comes back holds: to
+//! bring it to the state the next window opens on is the program's. A gang that asks waits
+//! as long as the hub's end of the cohort stands. A hub that finishes without it closes its
+//! session with no goodbye, and its attempt fails.
 //!
 //! What crosses holds no tensor: counters, a verdict, notes and bytes whose meaning is the
 //! program's.
@@ -1219,11 +1218,12 @@ impl Column {
 
     /// Make a session of the column of every caller this member holds that `window` is sealed
     /// with. The answer names the gangs the window is sealed with that this member holds no
-    /// session to: each was taken back and is not there in this slot.
+    /// session to: each is not there in this slot, and nobody is waited for.
     ///
-    /// The publisher seals a window with a gang only while every member of the hub has said
-    /// that it holds it. So a gang that is not there was lost since this member last said
-    /// whom it holds, and nobody is waited for.
+    /// The publisher seals a window with a gang only while every member of the hub that has
+    /// said whom it holds names it. So a gang that is not there was lost since this member
+    /// last said whom it holds, or the window was sealed while this member still gathered,
+    /// with a later incarnation of the gang than the one that called here.
     fn join(&self, window: &Window) -> Box<[Member]> {
         let (own, seats) = (&self.own, &self.seats);
         let held = |member: &Member| seats.links.borrow().iter().any(|link| link.end.peer == *member);
@@ -1301,10 +1301,10 @@ impl Column {
     }
 
     /// Check that every gang that stands holds `ours` under the name `what` in this slot,
-    /// and every caller this member holds that has been held to all that was agreed before.
-    /// A gang that holds other bytes is lost here and [refused](super::Refusal) at its own
-    /// end. The agreement is kept: a caller that is still being held to the earlier ones, and
-    /// a gang that calls later, are held to it in their turn.
+    /// and every caller this member holds. A gang that holds other bytes is lost here and
+    /// [refused](super::Refusal) at its own end. The agreement is kept: a caller that is
+    /// still being held to the earlier ones, and a gang that calls later, are held to it in
+    /// their turn.
     async fn agree(&self, what: &str, ours: &[u8]) -> io::Result<()> {
         self.own.check()?;
         let seats = &self.seats;
@@ -1376,9 +1376,9 @@ impl Publisher {
     /// its session stands, is left out, and whoever it stood for may call again. A gang that
     /// is lost and started again meanwhile is seated as the incarnation that called last. The
     /// gather lasts until every relay that has gathered holds each gang this member seated,
-    /// so that the first window is sealed with gangs that are there in every slot. A gather
-    /// that is not whole within the job's rendezvous deadline, counted from here, ends this
-    /// member's attempt.
+    /// so that the first window is sealed with no gang such a relay does not hold. A relay
+    /// that still gathers is not waited for. A gather that is not whole within the job's
+    /// rendezvous deadline, counted from here, ends this member's attempt.
     ///
     /// The member is the one in slot 0 of the hub, gang 0 of a job of several, and gathers
     /// once: any other is [refused](super::Refusal).
@@ -1873,11 +1873,11 @@ impl Relay {
 
     /// Wait for the publisher to open a window, as long as that takes, and pass it on to the
     /// gangs it is sealed with. Nothing once the publisher has said goodbye. A gang the
-    /// publisher expels meanwhile is expelled in this slot too. A gang the window
-    /// [takes back](Publisher::admit) becomes a session of this slot when this member holds
-    /// its caller, and is [reported](Self::report) out of the cohort here when it does not.
-    /// The publisher took the gang back on this member's word that it holds the caller, so a
-    /// caller that is not there was lost since, and nobody is waited for.
+    /// publisher expels meanwhile is expelled in this slot too. A gang the window is sealed
+    /// with and this member holds as a [caller](Publisher::asking) becomes a session of this
+    /// slot, and one it holds no session to is [reported](Self::report) out of the cohort
+    /// here. Nobody is waited for: the publisher sealed the window on what this member said
+    /// it holds, or while this member still gathered.
     pub async fn opened(&self) -> io::Result<Option<Window>> {
         loop {
             let Some(word) = self.publisher.next().await? else {

@@ -248,11 +248,10 @@ opened without them. A relay tells the publisher which gangs it holds
 whenever that changes, so a loss a relay finds after it reported on a window
 has that gang out before the next one. Only when the relay's word is still on
 its way as that window opens is it opened with the gang, and void as well. A
-spoke waits for its hub as
-long as the hub lives, idle to the launcher as a member
-[between requests](#serve-requests) is, and ends its own attempt when the hub
-is gone. The publisher and a relay wait for each other the same way, at the
-end of the job too.
+spoke waits for its hub as long as the hub lives, idle to the launcher as a
+member [between requests](#serve-requests) is, and ends its own attempt when
+the hub is gone. The publisher and a relay wait for each other the same way,
+at the end of the job too.
 
 A gang that was lost and [started again](#what-ends-a-gang) calls
 the hub as the first incarnation did, and every member of the hub that still
@@ -1272,8 +1271,13 @@ which holds directories and links and no file: `docker image rm` removes it.
   the pass deadline, since the members of the gang that were taken may wait
   for the one that was not. The gang is then expelled, which ends its attempt
   and costs the job another restart. The first window can come to the same
-  when a relay still gathered as the publisher sealed it, and ends its gather
-  with an earlier incarnation of a gang than the publisher seated.
+  though nobody was lost in between: the publisher's gather does not wait for
+  a relay that still gathers, and that relay can end its gather with an
+  earlier incarnation of a gang than the publisher seated. Unless the later
+  one calls that relay in time, the first window is void when the publisher
+  has sealed it by then, and otherwise the publisher expels the gang it
+  seated before it opens the window. Either way the gang is lost again, at
+  the cost of another restart.
 - **Agreements come before the first window.** A gang that asks is held to
   them in order as it makes its own. One that already waits for a window
   answers no agreement made later, and is lost to it at the pass deadline,

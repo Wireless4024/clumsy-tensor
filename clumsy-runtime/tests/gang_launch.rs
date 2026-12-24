@@ -2267,6 +2267,32 @@ fn a_spoke_gang_that_starts_again_is_taken_back_into_the_next_window() {
     assert_eq!(holders(&launcher, "Commit"), 6, "{said}");
 }
 
+/// A gang that starts again with its members calling the hub further apart than half the
+/// deadline of a pass: the gang asks once the last of them has called, and the window that
+/// takes it back holds it in both slots.
+#[cfg(unix)]
+#[test]
+fn a_spoke_gang_whose_members_call_far_apart_is_taken_back_in_one_window() {
+    // Every member in slot 1 of a spoke gang holds before it calls its hub, for three quarters
+    // of the deadline of a pass. The member in slot 0 calls at once.
+    let more = [
+        "--restarts",
+        "1",
+        "--pass-deadline-ms",
+        "2000",
+        "--hold",
+        "1:cohort.call.before=1500",
+    ];
+    let (launcher, _) = gang(&job("cohort=spoke-comes-back", &more));
+    let (said, told) = (written(&launcher.stdout), written(&launcher.stderr));
+    assert!(launcher.status.success(), "{said}{told}");
+    assert_eq!(told.matches(" failed and starts again: ").count(), 1, "{told}");
+    let void = |line: &&str| !line.starts_with("gang 1 ") && line.ends_with(" of window 0 as Void");
+    assert_eq!(said.lines().filter(void).count(), 4, "{said}{told}");
+    assert_eq!(holders(&launcher, " holds 6 of window 1 as Commit"), 6, "{said}{told}");
+    assert_eq!(holders(&launcher, "Commit"), 6, "{said}");
+}
+
 #[cfg(unix)]
 #[test]
 fn a_spoke_gang_that_is_not_taken_back_waits_and_ends_the_job_with_the_hub() {
@@ -2751,8 +2777,8 @@ fn a_gang_stopped_while_it_is_taken_back_voids_the_window_it_is_taken_into() {
         &["--restarts", "2", "--hold", "0:the.taking"],
     );
     let (mut launcher, trace) = tracing("taken-back", &options);
-    // The publisher holds once the gang that started again asks: its member in the
-    // publisher's slot has called, and waits for a window.
+    // The publisher holds once the gang that started again asks: every member of the hub
+    // holds its caller, and the gang's members wait for a window.
     let (launcher, told, rest) = told_until(&mut launcher, " holds at the.taking", 1);
     signal(seated(&trace, 1, 0), libc::SIGSTOP);
     signal(launcher.id(), libc::SIGUSR1);

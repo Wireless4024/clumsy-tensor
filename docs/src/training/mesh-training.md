@@ -250,7 +250,7 @@ What it costs, and where it stops:
 - A checkpoint without a mark takes nobody back, and neither does one whose
   askers have all gone again by the time it has its mark. A window that takes
   a gang back and comes out void may not have either: the gang was lost
-  again as the window opened. A gang that stands after such a window stays,
+  again inside it. A gang that stands after such a window stays,
   whatever voided it. A window that none of the gangs it names stands in took
   nobody back. In each case the next try waits one step, and twice as many
   after each further try in a row that ends this way. A gang whose restore fails
