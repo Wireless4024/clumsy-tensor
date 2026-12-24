@@ -99,8 +99,10 @@ const DIMS: [&[usize]; 5] = [
 ];
 /// The tensor axis of each input that runs along the inner axis.
 const CUT: [Option<usize>; 5] = [None, None, Some(0), Some(0), Some(1)];
-/// More F32 elements than the slots of a route hold twice over, and a few that fill no chunk.
-const LONG: usize = (33 << 20) / 4 + 3;
+/// The bytes of F32 elements that fill the slots of a route twice over.
+const FULL: usize = 32 << 20;
+/// As many F32 elements, and three more: a last chunk too short for the memory of a card.
+const LONG: usize = FULL / 4 + 3;
 /// The element types the block is checked in, each with how far a sum split between owners may
 /// land from the same sum added by one.
 const CASES: [(DType, f64); 2] = [(DType::F64, 1e-12), (DType::F32, 1e-5)];
@@ -561,7 +563,8 @@ fn a_member_of_a_gang_of_processes() {
         // more chunks than their route has slots, both ways at once: each lends every slot
         // of its card's memory ahead and again, and what lands is the value bit for bit.
         if world.setting("cards") == Some("linked") {
-            let crossed = world.card_bytes();
+            // The values of the block are too short for the memory of a card.
+            assert_eq!(world.card_bytes(), 0, "a short value crossed from card to card");
             let other = mesh.coords().find(|other| *other != coord).expect("another slice");
             let long = |slice: u32| -> Vec<f32> {
                 let sign = if slice == 0 { 1. } else { -1. };
@@ -583,8 +586,9 @@ fn a_member_of_a_gang_of_processes() {
                 theirs.as_slice::<f32>()? == long(other.index(SLICE)),
                 "the long value differs"
             );
-            // All of it went into card memory at this end and came out of it at this end.
-            assert_eq!(world.card_bytes() - crossed, 2 * (LONG * size_of::<f32>()) as u64);
+            // Its full chunks went into card memory at this end and came out of it at this
+            // end, and its last three elements crossed in a slot.
+            assert_eq!(world.card_bytes(), 2 * FULL as u64);
         }
         world.finish().await?;
         // A job says whether the cards of its members lend each other memory, and then what

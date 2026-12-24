@@ -1270,7 +1270,8 @@ check a pattern that was written through the mapping. A chunk of a tensor on
 the sender's card that lands in a tensor on the receiver's then crosses in
 that memory: the sender's card copies it in and the receiver's card copies it
 out, and no host memory is in between. Every other chunk of the pair crosses
-in a slot as before.
+in a slot as before, and so does a chunk shorter than 1 MiB, which lands
+sooner there.
 
 Two members on one card can link. Two CUDA cards link where the driver
 lets one reach the other. On HIP only two members on one card do. A CUDA and
@@ -1530,18 +1531,17 @@ one once for each attempt.
   cards of one vendor, and cards behind an NVSwitch, have not been run
   ([#128](https://github.com/Wireless4024/clumsy-tensor/issues/128)). Two
   HIP cards do not link. With ROCm 7.2 a HIP member keeps the 16 MiB it
-  borrowed from a peer until its process ends.
-- **Two members on one CUDA card are slower from card to card below about
-  1 MiB.** `mesh_rate` in the default profile on an RTX 4080 (`sm_89`) landed
-  a tensor of 64 KiB in 0.22 ms from card to card and in 0.09 ms through the
-  slots of host memory, one of 1 MiB in 0.19 ms against 0.26 ms, and from
-  4 MiB up landed it two to four times faster from card to card. A copy of
-  64 KiB between two stretches of that card's memory took 0.02 ms while one
-  process had the card and 0.11 ms while two processes made such copies at
-  once. On one `gfx1201` card a tensor was no slower from card to card at any
-  size measured, 0.12 ms against 0.13 ms at 64 KiB and 0.13 ms against
-  0.18 ms at 1 MiB, and two to three times as fast from 4 MiB up. A card that
-  one member has to itself was not measured.
+  borrowed from a peer until its process ends
+  ([#129](https://github.com/Wireless4024/clumsy-tensor/issues/129)).
+- **Card to card is measured with two members on one card.** `mesh_rate` in
+  the release profile landed a tensor of 4 MiB and more three to five times
+  sooner from card to card than through the slots of host memory: one of
+  256 MiB at 29 GiB/s against 10 GiB/s on an RTX 4080 (`sm_89`), and at 34 to
+  58 GiB/s against 12 to 13 GiB/s on a `gfx1201` card. A chunk shorter than
+  1 MiB crosses in a slot because it landed sooner there on both cards: one
+  of 64 KiB took 0.13 ms from card to card and 0.03 ms through a slot on the
+  RTX 4080. A hand-over between two cards was not measured
+  ([#128](https://github.com/Wireless4024/clumsy-tensor/issues/128)).
 - **One gang is tested on cards.** A gated feed-forward block in F32, with
   CUDA at slot 0 and HIP at slot 1, agrees with the CPU within the
   [F32 reference bound](../development/testing.md#non-text-bf16-and-f32-references),

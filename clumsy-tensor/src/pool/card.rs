@@ -230,6 +230,14 @@ fn read<B: GpuBackend>(memory: &Buffer<B, u8>, bytes: usize) -> Result<Box<[u8]>
     Ok(memory.stream().clone_dtoh(&memory.slice(0..bytes)?)?.into())
 }
 
+/// The shortest chunk that crosses in the memory of a card. A shorter one crosses in a slot of
+/// host memory, where it lands sooner: a card takes longer to set off a copy between two
+/// stretches of its memory than a short transfer between it and host memory takes. Between
+/// two members on one card, a chunk of 512 KiB still landed sooner through a slot on CUDA and
+/// one of 1 MiB sooner through the card's memory, on CUDA and on HIP
+/// ([#124](https://github.com/Wireless4024/clumsy-tensor/issues/124)).
+pub(crate) const SHORTEST: usize = 1 << 20;
+
 /// Memory of a card with a slot for every slot of a lane, as the process that lent it and
 /// the process that borrowed it each hold it. A slot is the stretch of `slot_bytes` at its
 /// number.
