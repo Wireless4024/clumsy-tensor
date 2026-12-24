@@ -244,14 +244,13 @@ What it costs, and where it stops:
   within the [pass deadline](../runtime/gangs.md#options) of the others. That
   deadline is also every wait inside a gang and the time after which a member
   is taken for stuck, so raising it for a long restore slows the detection of
-  every lost member. A process of the gang that calls the hub after the
-  window has opened is waited for, up to half that deadline, and the processes
-  in its slot start the step that much later.
+  every lost member. A gang asks only once every one of its processes has
+  called the hub, however far apart they call, and nobody waits for a process
+  as the window opens.
 - A checkpoint without a mark takes nobody back, and neither does one whose
   askers have all gone again by the time it has its mark. A window that takes
   a gang back and comes out void may not have either: the gang was lost
-  again, or one of its processes had not called the hub half a pass deadline
-  after the window opened. A gang that stands after such a window stays,
+  again as the window opened. A gang that stands after such a window stays,
   whatever voided it. A window that none of the gangs it names stands in took
   nobody back. In each case the next try waits one step, and twice as many
   after each further try in a row that ends this way. A gang whose restore fails

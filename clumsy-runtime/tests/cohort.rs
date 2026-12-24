@@ -1234,95 +1234,147 @@ fn a_gang_that_calls_again_is_taken_back_in_the_order_of_the_gangs() {
 }
 
 #[test]
-fn a_gang_taken_back_that_is_not_there_in_a_slot_voids_its_window() {
-    let deadline = Duration::from_secs(2);
-    let host = wide(deadline, async |cast| {
+fn a_gang_asks_once_every_slot_of_the_hub_holds_its_caller() {
+    let deadline = Duration::from_secs(1);
+    let host = wide(deadline, async |mut cast| {
         let mut states = [[State::default(); 2]; 3];
-        // Only the member in slot 0 of the next incarnation calls.
+        // Only the member in slot 0 of the next incarnation calls. The publisher holds it and
+        // the relay holds nobody of its gang, so the gang does not ask, for longer here than
+        // half the deadline of a pass.
         let (members, host) = again(&cast, LATER.incarnation).await;
-        let called = Spoke::call(&members[0]).await.unwrap();
-        asked(&cast.hub, &[LATER]).await;
+        let first = Spoke::call(&members[0]).await.unwrap();
         round(&cast, &mut states, &[2], None).await;
-
-        // The publisher seals the gang, and the relay holds no session to it. It waits half
-        // the deadline of a pass for a caller that does not come, and the window is void for
-        // every member, the one that came back among them.
-        assert!(cast.hub.admit(LATER));
-        let mut back = State {
-            version: 1,
-            ..State::default()
-        };
         let began = Instant::now();
-        let stand = round(&cast, &mut states, &[2], None);
-        let ([first, second], came) = both(stand, follow(&called, 1, &mut back, Finding::Holds)).await;
-        assert!(began.elapsed() >= deadline / 2, "{:?}", began.elapsed());
-        assert_eq!(*first.0.sealed, [member(0), LATER, member(2)]);
-        assert_eq!((first.1, second.1), ((6, 3), (24, 2)));
-        assert_eq!((first.2.verdict, came.unwrap()), (Verdict::Void, first.clone()));
-
-        // The gang is expelled before the next window, in the slot where it was there too,
-        // and the publisher goes on with those that stand.
-        for number in 2..4 {
-            let [first, _] = round(&cast, &mut states, &[2], None).await;
-            assert_eq!(
-                (first.0.number, &*first.0.sealed),
-                (number, &[member(0), member(2)][..])
-            );
-            assert_eq!(first.2.verdict, Verdict::Commit);
+        while began.elapsed() < deadline * 4 / 5 {
+            assert!(cast.hub.asking().is_empty() && !cast.hub.admit(LATER));
+            sleep(Duration::from_millis(20)).await;
         }
-        let ended = called.opened().await.unwrap_err().to_string();
-        assert!(ended.contains("the hub is gone"), "{ended}");
-        assert!(cast.hub.asking().is_empty());
+        // A window meanwhile is that of the gangs that stand.
+        let [seen, _] = round(&cast, &mut states, &[2], None).await;
+        assert_eq!(
+            (&*seen.0.sealed, seen.2.verdict),
+            (&[member(0), member(2)][..], Verdict::Commit)
+        );
+
+        // The member in slot 1 calls, and the gang asks. Taken back, it is in the next window
+        // in both slots, which no member of the hub opens any later for it.
+        let second = Spoke::call(&members[1]).await.unwrap();
+        asked(&cast.hub, &[LATER]).await;
+        assert!(cast.hub.admit(LATER));
+        cast.spokes[0] = vec![first, second];
+        states[1] = states[0];
+        let began = Instant::now();
+        let [first, second] = round(&cast, &mut states, &[1, 2], None).await;
+        assert!(began.elapsed() < deadline / 2, "{:?}", began.elapsed());
+        assert_eq!(*first.0.sealed, [member(0), LATER, member(2)]);
+        assert_eq!((first.1, second.1), ((6, 3), (36, 3)));
+        assert_eq!(first.2.verdict, Verdict::Commit);
+        assert_eq!(states[1], states[0]);
         (members, host).1
     });
     host.join().unwrap().unwrap();
-}
-
-/// A spoke's part of `window` once it was told of it, as the member in `slot` of `gang`.
-async fn told(spoke: &Spoke, window: &Window, gang: u32, slot: u32, state: &mut State) -> io::Result<Seen> {
-    let sum = read(&spoke.share(window, 0, &part_of(gang, slot)).await?);
-    spoke
-        .report(window, state.version, Finding::Holds, &says(gang, slot))
-        .await?;
-    let outcome = spoke.outcome(window).await?;
-    state.apply(&outcome, sum);
-    Ok((window.clone(), sum, outcome))
 }
 
 #[test]
-fn a_relay_waits_for_a_gang_taken_back_that_has_yet_to_call_in_its_slot() {
+fn a_gang_that_is_gone_in_one_slot_asks_no_longer() {
     let host = wide(LONG, async |cast| {
         let mut states = [[State::default(); 2]; 3];
-        // Only the member in slot 0 of the next incarnation has called when the publisher
-        // takes its gang back.
         let (members, host) = again(&cast, LATER.incarnation).await;
-        let first = Spoke::call(&members[0]).await.unwrap();
+        let mut called = try_join_all(members.iter().map(Spoke::call)).await.unwrap();
         asked(&cast.hub, &[LATER]).await;
-        round(&cast, &mut states, &[2], None).await;
         assert!(cast.hub.admit(LATER));
 
-        // The member in slot 1 calls once the window is open. The relay waits for it, and
-        // the window is whole in both slots.
-        let [mut zero, mut one] = states[0];
-        let came = async {
-            let window = first.opened().await?.expect("the hub parted");
-            let second = Spoke::call(&members[1]).await?;
-            let other = async {
-                let window = second.opened().await?.expect("the hub parted");
-                told(&second, &window, 1, 1, &mut one).await
-            };
-            try_join(told(&first, &window, 1, 0, &mut zero), other).await
-        };
-        let (stand, came) = both(round(&cast, &mut states, &[2], None), came).await;
-        assert_eq!(*stand[0].0.sealed, [member(0), LATER, member(2)]);
-        assert_eq!((stand[0].1, stand[1].1), ((6, 3), (36, 3)));
-        assert_eq!(stand[0].2.verdict, Verdict::Commit);
-        let (first, second) = came.unwrap();
-        assert_eq!([first, second], stand);
-        assert_eq!([zero, one], states[0]);
+        // Its member in slot 1 alone says goodbye. The one in slot 0 stands, and the publisher
+        // holds it. The relay says that it holds the gang no longer, so the gang asks no
+        // longer and the window it was taken back for is sealed without it.
+        let second = called.pop().unwrap();
+        let leaving = clumsy_runtime::spawn(async move { second.finish().await });
+        asked(&cast.hub, &[]).await;
+        assert!(!cast.hub.admit(LATER));
+        let [seen, _] = round(&cast, &mut states, &[2], None).await;
+        assert_eq!(
+            (seen.0.generation, &*seen.0.sealed, seen.2.verdict),
+            (1, &[member(0), member(2)][..], Verdict::Commit)
+        );
+        drop((leaving, called));
         (members, host).1
     });
     host.join().unwrap().unwrap();
+}
+
+#[test]
+fn a_gang_lost_as_it_is_taken_back_voids_its_window_and_nobody_waits_for_it() {
+    let deadline = Duration::from_secs(4);
+    let host = wide(deadline, async |cast| {
+        let mut states = [[State::default(); 2]; 3];
+        let (members, host) = again(&cast, LATER.incarnation).await;
+        let called = try_join_all(members.iter().map(Spoke::call)).await.unwrap();
+        asked(&cast.hub, &[LATER]).await;
+        round(&cast, &mut states, &[2], None).await;
+
+        // The gang asks, is taken back, and is lost before any member of the hub has heard of
+        // it: the window is sealed with it on what every slot said last. It is void for the
+        // gangs that stand, at once: a member of the hub that holds no caller of the gang as
+        // the window opens waits for none.
+        assert!(cast.hub.admit(LATER));
+        members[1].poison("killed");
+        let began = Instant::now();
+        let [first, second] = round(&cast, &mut states, &[2], None).await;
+        assert!(began.elapsed() < deadline / 2, "{:?}", began.elapsed());
+        assert_eq!(*first.0.sealed, [member(0), LATER, member(2)]);
+        assert_eq!((first.2.verdict, second.2.verdict), (Verdict::Void, Verdict::Void));
+
+        // The gang is expelled before the next window, and the cohort goes on.
+        for number in 2..4 {
+            let [first, _] = round(&cast, &mut states, &[2], None).await;
+            assert_eq!(
+                (first.0.number, &*first.0.sealed, first.2.verdict),
+                (number, &[member(0), member(2)][..], Verdict::Commit)
+            );
+        }
+        assert!(cast.hub.asking().is_empty());
+        drop(called);
+        (members, host).1
+    });
+    host.join().unwrap().unwrap();
+}
+
+/// Let the other tasks of the runtime run `times` times.
+async fn turns(times: u32) {
+    for _ in 0..times {
+        let mut turned = false;
+        std::future::poll_fn(|cx| {
+            if std::mem::replace(&mut turned, true) {
+                return std::task::Poll::Ready(());
+            }
+            cx.waker().wake_by_ref();
+            std::task::Poll::Pending
+        })
+        .await;
+    }
+}
+
+#[test]
+fn a_hub_finishes_well_while_a_relay_says_whom_it_holds() {
+    // The relay says whom it holds as a caller comes, by a task of its own. Wherever that
+    // task is when the hub finishes, the goodbye is the last word on the relay's session and
+    // both members of the hub finish well.
+    for wait in 0..8 {
+        let host = wide(LONG, async |cast| {
+            let (members, host) = again(&cast, LATER.incarnation).await;
+            let called = try_join_all(members.iter().map(Spoke::call)).await.unwrap();
+            turns(wait).await;
+            let spokes = cast.spokes[1].iter().map(Spoke::finish);
+            let hub = both(cast.hub.finish(), cast.relay.finish());
+            let ((publisher, relay), spokes) = both(hub, join_all(spokes)).await;
+            publisher.unwrap();
+            relay.unwrap();
+            assert!(spokes.iter().all(Result::is_ok), "after {wait} turns: {spokes:?}");
+            drop(called);
+            (members, host).1
+        });
+        host.join().unwrap().unwrap();
+    }
 }
 
 #[test]

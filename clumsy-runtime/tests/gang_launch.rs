@@ -1972,8 +1972,7 @@ async fn windows(bootstrap: &Bootstrap, takes: bool, dies: bool) -> io::Result<(
                 }
                 // A job that asks for it holds the publisher here, with a gang that asks.
                 attempt.point("the.taking").await?;
-                // The publisher holds the caller of its own slot, and a relay waits for the
-                // one of its own when the window opens before that one has called.
+                // The gang asks once every member of the hub holds the caller of its slot.
                 if takes {
                     assert!(hub.asking().iter().all(|member| hub.admit(*member)));
                 }

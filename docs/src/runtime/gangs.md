@@ -244,9 +244,11 @@ lost gang's share left out, and the window is void in every slot, also where
 the gang's share was reduced. A gang that is lost in one slot is out in all:
 before the publisher opens a window, every member of the hub closes its
 session with each gang the publisher knows to be lost, and the window is
-opened without them. A loss a relay finds after it reported on a window
-reaches the publisher with the relay's next report, so the next window is
-still opened with that gang and is void as well. A spoke waits for its hub as
+opened without them. A relay tells the publisher which gangs it holds
+whenever that changes, so a loss a relay finds after it reported on a window
+has that gang out before the next one. Only when the relay's word is still on
+its way as that window opens is it opened with the gang, and void as well. A
+spoke waits for its hub as
 long as the hub lives, idle to the launcher as a member
 [between requests](#serve-requests) is, and ends its own attempt when the hub
 is gone. The publisher and a relay wait for each other the same way, at the
@@ -261,10 +263,13 @@ gathered holds the caller to what the cohort agreed before. The members of
 the hub gather each on their own, and what becomes of the gang is the
 publisher's to say, since the publisher seals the windows. A gang the
 publisher seats while it still gathers is one of the cohort, and the first
-window is sealed with it, whatever another member of the hub made of its
-caller. A gang the publisher holds *asks*: it is part of no window, and
-waits as a spoke waits for its hub, also in a slot whose member still
-gathered and seated it. Taking it back is the publisher's program's call:
+window is sealed with it: the publisher's gather lasts until every relay that
+has gathered holds that gang as well. A gang the publisher holds after it
+gathered *asks* once every relay has told the publisher that it holds the
+gang too, however far apart the gang's processes call. It is part of no
+window, and waits as a spoke waits for its hub, also in a slot whose member
+still gathered and seated it. Taking it back is the publisher's program's
+call:
 
 ```rust,ignore
 for member in hub.asking() {
@@ -276,10 +281,10 @@ let window = hub.open(state, note).await?;
 
 `Publisher::asking` names the gangs that ask, in the order of their numbers,
 and `Publisher::admit` has the next window sealed with one of them. Each
-member of the hub then makes the caller it holds a session of that window. A
-member whose caller has yet to come waits for it, up to half the pass
-deadline, and then says that it holds none: the window is void, and the gang
-is out again before the next one. The cohort checks nothing of what the gang
+member of the hub then makes the caller it holds a session of that window,
+and waits for none. A gang that was lost in a slot since the member there
+said that it holds it is not there: the window is void, and the gang is out
+again before the next one. The cohort checks nothing of what the gang
 holds, so a program takes a gang back only into a window whose state the gang
 can come by, and says how in the note of that window. A program that never
 calls `admit` leaves the gang waiting: the job goes on without it, and when
@@ -1259,14 +1264,16 @@ which holds directories and links and no file: `docker image rm` removes it.
   restart. So with `--restarts` above 0 a job whose program takes no gang
   back runs to its end without the gang and then ends with status 1. With
   `--restarts 0` it ends when the gang is lost.
-- **A gang is taken back in every slot or not at all.** The publisher sees
-  the caller of its own slot only. Another member of the hub that holds no
-  caller of the gang as the window opens waits for one, up to half the pass
-  deadline, and every member in its slot is told of the window that much
-  later. When none comes that window is void, and it can take as long as the
-  pass deadline: the members of the gang that were taken may wait for the
-  one that was not. The gang is then expelled, which ends its attempt and
-  costs the job another restart.
+- **A gang is taken back in every slot or not at all.** A gang asks only
+  while every member of the hub holds its caller, by what each relay told
+  the publisher last. One that is lost in a slot after that and before the
+  window opens there is sealed into the window all the same. No member of
+  the hub waits for a caller: the window is void, and it can take as long as
+  the pass deadline, since the members of the gang that were taken may wait
+  for the one that was not. The gang is then expelled, which ends its attempt
+  and costs the job another restart. The first window can come to the same
+  when a relay still gathered as the publisher sealed it, and ends its gather
+  with an earlier incarnation of a gang than the publisher seated.
 - **Agreements come before the first window.** A gang that asks is held to
   them in order as it makes its own. One that already waits for a window
   answers no agreement made later, and is lost to it at the pass deadline,
