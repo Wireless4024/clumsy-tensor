@@ -153,6 +153,9 @@ impl TaggedEndpoint {
     /// ends have agreed on the fabric by that point. Like the rest of the handshake it waits on the peer for as
     /// long as the stream stands, so a caller that cannot wait bounds `open` with a deadline of its own: a fabric
     /// that drops a message in silence, or a provider that keeps a send waiting, is otherwise a wait.
+    ///
+    /// Two ends that have no fabric in common, where one of them requires one, both fail with
+    /// [`Unsupported`](io::ErrorKind::Unsupported), which says why at the end that could open none.
     pub async fn open(stream: TcpStream, policy: Policy) -> io::Result<Self> {
         Self::negotiate(stream, policy, None).await
     }
@@ -282,9 +285,9 @@ impl TaggedEndpoint {
             }
         }
         if required {
-            return Err(
-                why.unwrap_or_else(|| io::Error::new(io::ErrorKind::Unsupported, "no common tagged OFI provider"))
-            );
+            let none = "no common tagged OFI provider";
+            let none = why.map_or_else(|| none.to_owned(), |why| format!("{none}: {why}"));
+            return Err(io::Error::new(io::ErrorKind::Unsupported, none));
         }
         let words = tcp::Tcp::new(stream.clone());
         let reader = words.clone();
@@ -365,6 +368,29 @@ impl TaggedEndpoint {
         self.recv_counted(tag, buffer, &mut 0).await
     }
 
+    /// Post a receive of one message under `tag` into `buffer` and return once the fabric holds it, so that a
+    /// message the peer sends from then on finds it waiting. Only a session whose messages cross a fabric has
+    /// something to hand a buffer to: on framed TCP this is [`Unsupported`](io::ErrorKind::Unsupported).
+    pub(crate) async fn post_recv<B: IoBufMut>(
+        &self,
+        tag: u16,
+        mut buffer: B,
+    ) -> Result<PostedReceive<'_, B>, (io::Error, B)> {
+        let cap = buffer.bytes_total().min(self.limit);
+        #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+        if let Some(q) = self.queue() {
+            return match q.post_recv(tag, buffer, cap).await {
+                Ok(posted) => Ok(PostedReceive { posted, cap }),
+                Err((refused, buffer)) => {
+                    let error = refused.result.err();
+                    Err((error.unwrap_or_else(|| invalid("a receive was not posted")), buffer))
+                }
+            };
+        }
+        let _ = (tag, cap);
+        Err((io::ErrorKind::Unsupported.into(), buffer))
+    }
+
     async fn recv_counted<B: IoBufMut>(&self, tag: u16, mut buffer: B, completed: &mut usize) -> BufResult<usize, B> {
         let cap = buffer.bytes_total().min(self.limit);
         #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
@@ -400,6 +426,35 @@ impl TaggedEndpoint {
             unsafe { buffer.set_init(n) };
         }
         (result, buffer)
+    }
+}
+/// A receive that the fabric of a session holds for one message: what [`TaggedEndpoint::post_recv`] posted.
+/// Dropping it asks the provider to cancel, and the session keeps the buffer until its fabric lets go of it.
+pub(crate) struct PostedReceive<'a, B> {
+    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+    posted: queue::Posted<'a, B>,
+    #[cfg(not(all(target_os = "linux", target_pointer_width = "64")))]
+    posted: (std::convert::Infallible, std::marker::PhantomData<&'a B>),
+    cap: usize,
+}
+impl<B: IoBufMut> PostedReceive<'_, B> {
+    /// Wait for the message: its byte count and the buffer, as [`TaggedEndpoint::recv_tagged`] gives them.
+    pub(crate) async fn taken(self) -> BufResult<usize, B> {
+        #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+        {
+            let (event, mut buffer) = self.posted.done().await;
+            let taken = event.received(self.cap, &mut 0);
+            if let Ok(n) = taken {
+                // SAFETY: the completed receive initialized exactly this bounded prefix.
+                unsafe { buffer.set_init(n) };
+            }
+            (taken, buffer)
+        }
+        #[cfg(not(all(target_os = "linux", target_pointer_width = "64")))]
+        {
+            let _ = self.cap;
+            match self.posted.0 {}
+        }
     }
 }
 impl Drop for TaggedEndpoint {

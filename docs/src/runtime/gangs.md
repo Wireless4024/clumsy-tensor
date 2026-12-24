@@ -1186,7 +1186,7 @@ error, once for its process and with the reason, because nothing else would
 show that it is slower than where it runs allows:
 
 ```text
-clumsy gang: slot 1 and slot 0 are joined by one address and share no memory, so their chunks cross the session as bytes: it could not take the other end's slots: a file of slots is not sealed in its length
+clumsy gang: slot 1 and slot 0 are joined by one address and share no memory, so their chunks cross as bytes: it could not take the other end's slots: a file of slots is not sealed in its length
 ```
 
 `Route::staged()` tells a program which way a route carries its chunks, and
@@ -1197,8 +1197,64 @@ A route keeps its slots for as long as it stands, 16 MiB each way, of which a
 page counts once it was written. A session that carries chunks as bytes keeps
 up to 32 MiB of buffers for the frames it reads besides.
 
+### Carry chunks over a fabric
+
+A program built with
+[`clumsy.gang.transport`](../kernels/build-configuration.md#how-a-route-carries-its-chunks)
+set to `Ofi` carries the chunks of every pair that shares no slots over
+[tagged messages](index.md#tagged-host-messages) of libfabric, and not through
+the pair's session:
+
+```console
+$ CLUMSY_CONFIG_SET=clumsy.gang.route=Staged,clumsy.gang.transport=Ofi \
+    cargo build -p clumsy-runtime --bin clumsy-gang --example gang_rate
+$ target/debug/clumsy-gang --slots 2 -- target/debug/examples/gang_rate
+```
+
+Two members on one address share their slots, so a trial on one machine also
+sets `clumsy.gang.route` to `Staged`, as this one does. Members on two
+addresses need only the transport.
+
+Each such pair opens one endpoint a member while its session opens, and sends
+one empty message each way before the route stands. The session stays, and
+carries every word about a transfer: what is sent, how long it is and how it
+ended. The fabric carries the receiver's requests and the chunks. A receiver
+hands a slot of its own to the fabric before it asks for the chunk that lands
+there, so a chunk never waits in the provider's memory for someone to take
+it. A landing that keeps memory of its own takes the chunk out of that slot
+with one copy, as it does from a slot that two members share.
+
+A pair that shares its slots has no chunk to carry and opens no endpoint. A
+member is [refused](#what-ends-a-gang), and its gang ends with status 78, when
+it meets a member built with the other value, when the two can open no fabric
+between them, or when theirs holds less than a chunk in one message. No pair
+falls back to its stream: a job that asked for a fabric and runs without one
+would be slower than it was built to be, and nothing would show it.
+
+The session and the fabric end each other. Once either stops, every transfer
+of the route fails with the first cause, and the member ends as it does
+[when a session is lost](#what-ends-a-gang).
+
+An endpoint has a price. With the provider `tcp;ofi_rxm` of libfabric 1.17 a
+member keeps about 68 MiB for each, which is one for every other member it
+shares no slots with, and `FI_OFI_RXM_MSG_RX_SIZE=128` in the environment of
+the job brings that to about 18 MiB. An endpoint that opens while its process
+holds no other takes about a quarter of a second, which is libfabric looking
+for its providers, and about 20 ms beside one that stands. A member pays the
+longer one once for each attempt.
+
 ## Limits
 
+- **Chunks over a fabric have run on one software provider.** A gang built to
+  [carry its chunks over a fabric](#carry-chunks-over-a-fabric) has run with
+  libfabric 1.17 and its provider `tcp;ofi_rxm`, on one machine over loopback,
+  and with nothing else: no hardware provider, no second host. That provider
+  is TCP underneath, so the run shows that the route works over a fabric and
+  not that one is faster. The endpoint takes a provider with tagged messages,
+  in send order, with tags of 32 bits or more and an address that is an IP
+  address; here `sockets` and `udp;ofi_rxd` do not open under it. A message
+  that a fabric drops in silence is a chunk that does not come: the member
+  that asked for it waits, and its attempt fails at the pass deadline.
 - **Members on several hosts are tested on one machine.** The launcher, the
   members and every listener between them stay inside the job's `--fabric`,
   and a member is seated and takes its part whoever started it. What a

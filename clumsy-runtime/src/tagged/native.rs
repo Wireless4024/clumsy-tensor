@@ -686,6 +686,9 @@ mod session {
             other.say(TAG, b"last".to_vec()).await.0?;
             one.queue().unwrap().shutdown();
             assert_eq!(heard(&one, TAG).await?, b"last");
+            // This end says no more, and is told why without the stream being cut for it.
+            let refused = one.say(TAG, b"more".to_vec()).await.0.unwrap_err();
+            assert!(refused.to_string().contains("fabric stopped"), "{refused}");
             let ended = heard(&one, TAG).await.unwrap_err();
             assert!(ended.to_string().contains("fabric stopped"), "{ended}");
             assert!(take(&other).await.is_err());
@@ -722,7 +725,8 @@ mod session {
                 let header = read_exact(&stream, 8).await?;
                 read_exact(&stream, u16::from_be_bytes([header[6], header[7]]) as usize).await?;
                 stream.write_all(vec![bits]).await.0?;
-                read_exact(&stream, 1).await?;
+                // The real end votes for the fabric too, so what follows is its opening and not a refusal.
+                assert_eq!(read_exact(&stream, 1).await?, [bits]);
                 io::Result::Ok(())
             };
             let opened = async {

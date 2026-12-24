@@ -178,9 +178,13 @@ impl Tcp {
     }
     pub async fn send<B: IoBuf>(&self, tag: u64, data: B) -> BufResult<(), B> {
         let _permit = self.writes.acquire().await;
-        // A session that is ending writes no more, and what its peer had written is still to be read: the
-        // refusal leaves the session as it is.
-        if let Some(cause) = self.state.borrow().ending.clone() {
+        // A session that is ending or has ended writes no more, and says why. What the peer of an ending one had
+        // written is still to be read, so the refusal leaves the session as it is.
+        let over = {
+            let s = self.state.borrow();
+            s.ending.clone().or_else(|| s.error.clone())
+        };
+        if let Some(cause) = over {
             return (Err(io::Error::other(cause)), data);
         }
         let mut header = [0; 12];
@@ -190,7 +194,10 @@ impl Tcp {
         struct Frame<'a>(Option<&'a Tcp>);
         impl Drop for Frame<'_> {
             fn drop(&mut self) {
-                if let Some(t) = self.0 {
+                // A session that is ending has closed this half already, and still reads what its peer wrote.
+                if let Some(t) = self.0
+                    && t.state.borrow().ending.is_none()
+                {
                     t.fail("incomplete tagged TCP frame".into())
                 }
             }

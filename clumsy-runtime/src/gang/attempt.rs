@@ -22,7 +22,10 @@ use super::{
         Above,
         NOTE_MAX,
     },
-    slots::RouteChoice,
+    slots::{
+        RouteChoice,
+        TransportChoice,
+    },
     wire::{
         Reader,
         Writer,
@@ -605,7 +608,14 @@ async fn gather(bootstrap: &Bootstrap, published: &Entries, until: Instant) -> i
         waits: Cell::new(0),
     });
     let opened = sessions.into_iter().map(|(peer, session)| {
-        Route::over(shared.clone(), peer, session, RouteChoice::default()).map_ok(move |route| (peer, route))
+        Route::over(
+            shared.clone(),
+            peer,
+            session,
+            RouteChoice::default(),
+            TransportChoice::default(),
+        )
+        .map_ok(move |route| (peer, route))
     });
     let mut routes: Vec<Option<Route>> = (0..gang.slots).map(|_| None).collect();
     for (peer, route) in try_join_all(opened).await? {

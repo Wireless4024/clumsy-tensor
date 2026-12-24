@@ -82,7 +82,7 @@ async fn member(bootstrap: &Bootstrap) -> io::Result<()> {
     if slot != 0 {
         match attempt.route(0)?.staged() {
             None => println!("slot {slot}: chunks from slot 0 cross in memory both map"),
-            Some(why) => println!("slot {slot}: chunks from slot 0 cross the session as bytes: {why}"),
+            Some(why) => println!("slot {slot}: chunks from slot 0 cross as bytes: {why}"),
         }
     }
     for (index, bytes) in sizes.iter().copied().enumerate() {

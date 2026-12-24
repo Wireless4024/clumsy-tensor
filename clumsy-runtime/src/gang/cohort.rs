@@ -66,7 +66,10 @@ use super::{
         NOTE_MAX,
         Scope,
     },
-    slots::RouteChoice,
+    slots::{
+        RouteChoice,
+        TransportChoice,
+    },
     wire::{
         Reader,
         Writer,
@@ -513,7 +516,14 @@ impl Link {
             waiting: RefCell::default(),
         });
         Ok(Self {
-            route: Route::over(end.clone(), slot, session, RouteChoice::default()).await?,
+            route: Route::over(
+                end.clone(),
+                slot,
+                session,
+                RouteChoice::default(),
+                TransportChoice::default(),
+            )
+            .await?,
             end,
             told: Cell::new(0),
             above: Cell::new(Above::NONE),

@@ -34,6 +34,40 @@ struct Op {
     buffer: Rc<dyn std::any::Any>,
     tx: oneshot::Sender<Completion>,
 }
+/// An operation that the provider holds. Dropping it asks the provider to cancel, which releases nothing by
+/// itself: the queue keeps the buffer until the provider reports the operation's end or the endpoint closes.
+pub(super) struct Posted<'a, B> {
+    pending: Cancel<'a>,
+    buffer: Rc<B>,
+}
+struct Cancel<'a> {
+    queue: &'a CompletionQueue,
+    id: usize,
+    rx: oneshot::Receiver<Completion>,
+}
+impl Drop for Cancel<'_> {
+    fn drop(&mut self) {
+        // A completed context's address can be reused before its future is polled again.
+        if let Some(op) = self.queue.ops.borrow().get(&self.id)
+            && op.tx.is_connected_to(&self.rx)
+        {
+            self.queue.native.borrow().cancel(self.id)
+        }
+    }
+}
+impl<B> Posted<'_, B> {
+    /// Wait for the operation's end, and take the buffer back with it.
+    pub(super) async fn done(self) -> (Completion, B) {
+        let Self { mut pending, buffer } = self;
+        let result = (&mut pending.rx)
+            .await
+            .unwrap_or_else(|_| io::Error::from(io::ErrorKind::BrokenPipe).into());
+        // A failed provider close without a CQ event is not a release barrier.
+        // The retained reference prevents even an error return from aliasing it.
+        let buffer = Rc::into_inner(buffer).expect("OFI failed to release the submitted buffer on shutdown");
+        (result, buffer)
+    }
+}
 /// The table, not the awaiting task, owns every submitted context and byte allocation.
 /// Closing the endpoint is the final discard barrier when a peer/session disappears.
 pub(crate) struct CompletionQueue {
@@ -144,15 +178,28 @@ impl CompletionQueue {
         cap: usize,
         completed: &mut usize,
     ) -> BufResult<usize, B> {
-        let mut buffer = Rc::new(buffer);
-        let ptr = Rc::get_mut(&mut buffer).unwrap().write_ptr();
-        // SAFETY: the only caller bounds cap by bytes_total; neither Rc owner
-        // accesses the allocation between submission and terminal completion.
-        let (event, buffer) = unsafe {
-            self.transfer(tag, buffer, Payload::host(ptr, cap, Direction::Receive))
-                .await
+        let (event, buffer) = match self.post_recv(tag, buffer, cap).await {
+            Ok(posted) => posted.done().await,
+            Err(refused) => refused,
         };
         (event.received(cap, completed), buffer)
+    }
+    /// Post a receive of at most `cap` bytes into `buffer`, which has room for them, and return once the provider
+    /// holds it: a message that is sent from then on finds it waiting.
+    pub(super) async fn post_recv<B: IoBufMut>(
+        &self,
+        tag: u16,
+        buffer: B,
+        cap: usize,
+    ) -> Result<Posted<'_, B>, (Completion, B)> {
+        let mut buffer = Rc::new(buffer);
+        let ptr = Rc::get_mut(&mut buffer).unwrap().write_ptr();
+        // SAFETY: every caller bounds cap by bytes_total; neither Rc owner
+        // accesses the allocation between submission and terminal completion.
+        unsafe {
+            self.post(tag, buffer, Payload::host(ptr, cap, Direction::Receive))
+                .await
+        }
     }
     // The submitted range must belong to buffer and be readable for sends or
     // exclusively writable for receives. Never hand that range back on cancel.
@@ -162,15 +209,29 @@ impl CompletionQueue {
         buffer: Rc<B>,
         payload: Payload,
     ) -> (Completion, B) {
+        // SAFETY: the caller keeps to the contract, which is the one of `post`.
+        match unsafe { self.post(tag, buffer, payload).await } {
+            Ok(posted) => posted.done().await,
+            Err(refused) => refused,
+        }
+    }
+    /// Hand `payload` to the provider under `tag`, and return once the provider holds it. The contract for the
+    /// submitted range is [`transfer`](Self::transfer)'s.
+    pub(super) async unsafe fn post<B: 'static>(
+        &self,
+        tag: u16,
+        buffer: Rc<B>,
+        payload: Payload,
+    ) -> Result<Posted<'_, B>, (Completion, B)> {
         let mut context = Box::new(unsafe { mem::zeroed::<fi_context>() });
         let id = (&raw mut *context) as usize;
         let (tx, rx) = oneshot::channel();
         loop {
             if self.dead.get() {
-                return (
+                return Err((
                     io::Error::from(io::ErrorKind::BrokenPipe).into(),
                     Rc::into_inner(buffer).unwrap(),
-                );
+                ));
             }
             // SAFETY: the table retains the context and a separate strong
             // reference to the same allocation even if the future disappears.
@@ -181,7 +242,7 @@ impl CompletionQueue {
                 Err(error) => Err(error),
             };
             if let Err(error) = progress {
-                return (error.into(), Rc::into_inner(buffer).unwrap());
+                return Err((error.into(), Rc::into_inner(buffer).unwrap()));
             }
             crate::yield_now().await;
         }
@@ -193,29 +254,10 @@ impl CompletionQueue {
                 tx,
             },
         );
-        struct Cancel<'a> {
-            queue: &'a CompletionQueue,
-            id: usize,
-            rx: oneshot::Receiver<Completion>,
-        }
-        impl Drop for Cancel<'_> {
-            fn drop(&mut self) {
-                // A completed context's address can be reused before its future is polled again.
-                if let Some(op) = self.queue.ops.borrow().get(&self.id)
-                    && op.tx.is_connected_to(&self.rx)
-                {
-                    self.queue.native.borrow().cancel(self.id)
-                }
-            }
-        }
-        let mut pending = Cancel { queue: self, id, rx };
-        let result = (&mut pending.rx)
-            .await
-            .unwrap_or_else(|_| io::Error::from(io::ErrorKind::BrokenPipe).into());
-        // A failed provider close without a CQ event is not a release barrier.
-        // The retained reference prevents even an error return from aliasing it.
-        let buffer = Rc::into_inner(buffer).expect("OFI failed to release the submitted buffer on shutdown");
-        (result, buffer)
+        Ok(Posted {
+            pending: Cancel { queue: self, id, rx },
+            buffer,
+        })
     }
     pub(super) fn shutdown(&self) {
         if self.dead.replace(true) {
