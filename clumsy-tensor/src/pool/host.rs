@@ -44,6 +44,16 @@ pub(crate) enum Slot {
     ),
 }
 impl Slot {
+    /// The lease by itself, for the owner that [lent](HostBuffers::lend) it.
+    pub(crate) fn into_buffer(self) -> ReadBuffer {
+        match self {
+            Self::Cpu(slot) => slot,
+            #[cfg(feature = "cuda")]
+            Self::Cuda(slot, _) => slot.into_buffer(),
+            #[cfg(feature = "hip")]
+            Self::Hip(slot, _) => slot.into_buffer(),
+        }
+    }
     pub(crate) fn len(&self) -> usize {
         match self {
             Self::Cpu(slot) => slot.len(),
@@ -140,18 +150,43 @@ impl HostBuffers {
     /// The returned slot keeps the original reusable mapping until its consumer
     /// retires. No tensor-storage borrow crosses a native completion.
     pub(crate) async fn download_slot(&self, source: &crate::ReadRange) -> Result<Slot> {
+        let slot = match &self.kind {
+            Buffers::Cpu(pool) => Slot::Cpu(pool.acquire(source.len())?),
+            #[cfg(feature = "cuda")]
+            Buffers::Cuda(pool) => Slot::Cuda(pool.acquire(source.len())?, pool.clone()),
+            #[cfg(feature = "hip")]
+            Buffers::Hip(pool) => Slot::Hip(pool.acquire(source.len())?, pool.clone()),
+        };
+        self.download_into(slot, source).await
+    }
+    /// A slot of these buffers that its owner holds, as the host side of one
+    /// transfer. [`Slot::into_buffer`] gives the lease back afterwards.
+    pub(crate) fn lend(&self, buffer: ReadBuffer) -> Result<Slot> {
+        Ok(match &self.kind {
+            Buffers::Cpu(pool) => {
+                ensure!(pool.owns(&buffer), "host slot does not share these buffers' memory");
+                Slot::Cpu(buffer)
+            }
+            #[cfg(feature = "cuda")]
+            Buffers::Cuda(pool) => Slot::Cuda(pool.lend(buffer)?, pool.clone()),
+            #[cfg(feature = "hip")]
+            Buffers::Hip(pool) => Slot::Hip(pool.lend(buffer)?, pool.clone()),
+        })
+    }
+    /// Read `source` into the whole of `slot`, which comes back filled. No
+    /// tensor-storage borrow crosses a native completion.
+    pub(crate) async fn download_into(&self, slot: Slot, source: &crate::ReadRange) -> Result<Slot> {
         use crate::storage::{
             Allocation,
             ReadPermission,
         };
         ensure!(
-            source.device().same_device(&self.device()),
-            "range download owner mismatch"
+            source.device().same_device(&self.device()) && slot.len() == source.len(),
+            "range download owner or extent mismatch"
         );
         let source = source.slice(0..source.len())?;
-        Ok(match (&self.kind, &source.permission) {
-            (Buffers::Cpu(pool), ReadPermission::Cpu(_)) => {
-                let mut slot = pool.acquire(source.len())?;
+        Ok(match (slot, &source.permission) {
+            (Slot::Cpu(mut slot), ReadPermission::Cpu(_)) => {
                 let allocation = source.owner.storage().read_unchecked_ranges()?;
                 match &*allocation {
                     Allocation::Cpu(data) => {
@@ -167,28 +202,28 @@ impl HostBuffers {
                 Slot::Cpu(slot)
             }
             #[cfg(feature = "cuda")]
-            (Buffers::Cuda(pool), ReadPermission::Cuda(lease)) => {
+            (Slot::Cuda(host, pool), ReadPermission::Cuda(lease)) => {
                 let (host, _) = pool
                     .download_leased(
-                        pool.acquire(source.len())?,
+                        host,
                         lease
                             .slice(source.range.clone())?
                             .keep_alive((source.owner.clone(), source.retained.clone())),
                     )?
                     .await?;
-                Slot::Cuda(host, pool.clone())
+                Slot::Cuda(host, pool)
             }
             #[cfg(feature = "hip")]
-            (Buffers::Hip(pool), ReadPermission::Hip(lease)) => {
+            (Slot::Hip(host, pool), ReadPermission::Hip(lease)) => {
                 let (host, _) = pool
                     .download_leased(
-                        pool.acquire(source.len())?,
+                        host,
                         lease
                             .slice(source.range.clone())?
                             .keep_alive((source.owner.clone(), source.retained.clone())),
                     )?
                     .await?;
-                Slot::Hip(host, pool.clone())
+                Slot::Hip(host, pool)
             }
             #[allow(unreachable_patterns)]
             _ => anyhow::bail!("range download backend mismatch"),

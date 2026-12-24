@@ -51,6 +51,7 @@ mod ledger;
 mod lifeline;
 mod meeting;
 mod route;
+mod slots;
 #[cfg(feature = "fastrace")]
 mod tracing;
 mod wire;
@@ -101,11 +102,14 @@ pub use meeting::{
     serve,
 };
 pub use route::{
+    Chunk,
     HostLanding,
     Landing,
+    Lane,
     Mismatch,
     NOTE_MAX,
     Route,
+    Source,
 };
 #[cfg(feature = "fastrace")]
 pub use tracing::{

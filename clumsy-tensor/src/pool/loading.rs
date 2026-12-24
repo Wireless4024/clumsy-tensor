@@ -422,6 +422,26 @@ impl HostBuffers {
             kind,
         })
     }
+    /// Slots that another owner made and keeps the leases of, such as the ones a
+    /// gang route shares with its peer: a card registers them once here, and a
+    /// transfer takes the slot its owner [lends](Self::lend). Nothing is
+    /// acquired from these buffers while their owner holds every lease.
+    pub(crate) fn over(upload: &UploadStream, memory: ReadBuffers) -> Result<Self> {
+        let (slot_bytes, slots) = (memory.slot_bytes(), memory.slots());
+        let kind = match &upload.kind {
+            UploadKind::Cpu => Buffers::Cpu(memory),
+            #[cfg(feature = "cuda")]
+            UploadKind::Cuda(stream) => Buffers::Cuda(clumsy_gpu_driver::TransferPool::over(stream.clone(), memory)?),
+            #[cfg(feature = "hip")]
+            UploadKind::Hip(stream) => Buffers::Hip(clumsy_gpu_driver::TransferPool::over(stream.clone(), memory)?),
+        };
+        Ok(Self {
+            device: upload.device.clone(),
+            slot_bytes,
+            slots,
+            kind,
+        })
+    }
     fn upload_stream(&self) -> UploadStream {
         let kind = match &self.kind {
             Buffers::Cpu(_) => UploadKind::Cpu,

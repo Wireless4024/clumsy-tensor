@@ -38,7 +38,8 @@ impl BufferAllocation {
 }
 struct Buffers {
     memory: Vec<Rc<Memory>>,
-    available: Pool<Rc<Memory>>,
+    /// The slots to lease. A view that [leases none](ReadBuffers::unleased) has no pool.
+    available: Option<Pool<Rc<Memory>>>,
     bytes: usize,
 }
 /// Requested allocation accounting, not RSS, page rounding or GPU registration.
@@ -57,7 +58,7 @@ pub struct ReadBuffers {
     inner: Rc<Buffers>,
 }
 impl ReadBuffers {
-    pub fn new(slot_bytes: usize, slots: usize) -> io::Result<Self> {
+    fn sized(slot_bytes: usize, slots: usize) -> io::Result<()> {
         if slot_bytes == 0
             || slots == 0
             || slots > 1024
@@ -68,6 +69,10 @@ impl ReadBuffers {
                 "read buffers require checked nonempty slots, at most 1024",
             ));
         }
+        Ok(())
+    }
+    pub fn new(slot_bytes: usize, slots: usize) -> io::Result<Self> {
+        Self::sized(slot_bytes, slots)?;
         let mut memory = Vec::with_capacity(slots);
         for _ in 0..slots {
             let mut mapping = memmap2::MmapOptions::new().len(slot_bytes).map_anon()?;
@@ -78,7 +83,7 @@ impl ReadBuffers {
                 length: slot_bytes,
             }));
         }
-        let available = Pool::new(memory.iter().cloned());
+        let available = Some(Pool::new(memory.iter().cloned()));
         Ok(Self {
             inner: Rc::new(Buffers {
                 memory,
@@ -86,6 +91,67 @@ impl ReadBuffers {
                 bytes: slot_bytes,
             }),
         })
+    }
+    /// Slots that are views of one file which another process maps too: slot `i` is the bytes
+    /// `i * slot_bytes..(i + 1) * slot_bytes` of `file`, which holds at least all of them.
+    /// `slot_bytes` is a multiple of the page size.
+    ///
+    /// # Safety
+    /// The other process writes the bytes of a slot only while no lease of that slot is read or
+    /// written here, and reads them only while none is written here. The file keeps its length
+    /// for as long as a slot is mapped.
+    #[cfg(target_os = "linux")]
+    pub unsafe fn mapped(file: &std::fs::File, slot_bytes: usize, slots: usize) -> io::Result<Self> {
+        Self::sized(slot_bytes, slots)?;
+        // SAFETY: the page size is asked of the system and changes nothing.
+        let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as usize;
+        if !slot_bytes.is_multiple_of(page) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "a slot of a mapped file is a whole number of pages",
+            ));
+        }
+        let mut memory = Vec::with_capacity(slots);
+        for slot in 0..slots {
+            let mut options = memmap2::MmapOptions::new();
+            options.offset((slot * slot_bytes) as u64).len(slot_bytes);
+            // SAFETY: the caller keeps the file's length and the other process out of a leased slot.
+            let mut mapping = unsafe { options.map_mut(file)? };
+            let pointer = mapping.as_mut_ptr();
+            memory.push(Rc::new(Memory {
+                _mapping: mapping,
+                pointer,
+                length: slot_bytes,
+            }));
+        }
+        let available = Some(Pool::new(memory.iter().cloned()));
+        Ok(Self {
+            inner: Rc::new(Buffers {
+                memory,
+                available,
+                bytes: slot_bytes,
+            }),
+        })
+    }
+    /// The same slots with none to acquire: for an owner that registers their memory once or
+    /// tells whether a lease is of them, while every lease is still made by `self` and goes
+    /// back to it. Every slot counts as checked out there, and an acquisition fails.
+    pub fn unleased(&self) -> Self {
+        Self {
+            inner: Rc::new(Buffers {
+                memory: self.inner.memory.clone(),
+                available: None,
+                bytes: self.inner.bytes,
+            }),
+        }
+    }
+    /// Which slot `buffer` is a region of, counted as the slots were made. `None` for a
+    /// buffer of other slots.
+    pub fn number(&self, buffer: &ReadBuffer) -> Option<usize> {
+        self.inner
+            .memory
+            .iter()
+            .position(|memory| Rc::ptr_eq(memory, &buffer.lease))
     }
     pub fn slot_bytes(&self) -> usize {
         self.inner.bytes
@@ -111,11 +177,8 @@ impl ReadBuffers {
     }
     pub fn try_acquire(&self, bytes: usize) -> io::Result<Option<ReadBuffer>> {
         self.check(bytes)?;
-        Ok(self
-            .inner
-            .available
-            .try_acquire()
-            .map(|lease| self.leased(lease, bytes)))
+        let lease = self.inner.available.as_ref().and_then(Pool::try_acquire);
+        Ok(lease.map(|lease| self.leased(lease, bytes)))
     }
     pub fn acquire(&self, bytes: usize) -> io::Result<ReadBuffer> {
         self.try_acquire(bytes)?
@@ -123,14 +186,21 @@ impl ReadBuffers {
     }
     pub async fn acquire_async(&self, bytes: usize) -> io::Result<ReadBuffer> {
         self.check(bytes)?;
-        Ok(self.leased(self.inner.available.acquire().await, bytes))
+        let Some(available) = &self.inner.available else {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "read buffer slots are leased by their owner alone",
+            ));
+        };
+        Ok(self.leased(available.acquire().await, bytes))
     }
     pub fn stats(&self) -> ReadBufferStats {
+        let available = self.inner.available.as_ref();
         ReadBufferStats {
             allocated_bytes: self.slot_bytes() * self.slots(),
             slots: self.slots(),
-            checked_out: self.inner.available.checked_out(),
-            peak_checked_out: self.inner.available.peak_checked_out(),
+            checked_out: available.map_or(self.slots(), Pool::checked_out),
+            peak_checked_out: available.map_or(self.slots(), Pool::peak_checked_out),
         }
     }
     pub fn shares_memory(&self, other: &Self) -> bool {
@@ -214,8 +284,10 @@ impl ReadBuffer {
         BufferAllocation((**self.lease).clone())
     }
     pub fn as_bytes(&self) -> ReadBytes<'_> {
-        // The lease owns these initialized bytes exclusively; siblings have
-        // disjoint bounds and cannot mutate or widen into this borrowed region.
+        // The lease owns these initialized bytes exclusively in this process; siblings
+        // have disjoint bounds and cannot mutate or widen into this borrowed region. Where
+        // another process maps them too, the contract of `ReadBuffers::mapped` keeps it
+        // from writing them while a lease is read.
         unsafe { std::slice::from_raw_parts(self.lease.pointer.add(self.range.start), self.len()) }
     }
     pub fn as_bytes_mut(&mut self) -> ReadBytesMut<'_> {
@@ -227,8 +299,10 @@ impl AsRef<[u8]> for ReadBuffer {
         self.as_bytes()
     }
 }
-// Anonymous backing starts initialized and is never resized. A region owns its
-// bounds until returned by the backend or released after real I/O completion.
+// The backing starts initialized and is never resized: anonymous memory by itself, and a
+// file by the contract of `ReadBuffers::mapped`, which also says when another process may
+// write it. A region owns its bounds until returned by the backend or released after real
+// I/O completion.
 unsafe impl IoBuf for ReadBuffer {
     fn read_ptr(&self) -> *const u8 {
         unsafe { self.lease.pointer.add(self.range.start) }
@@ -268,6 +342,67 @@ mod tests {
         assert!(pool.owns(&whole));
         drop(whole);
         assert!(pool.acquire_async(16).now_or_never().unwrap().is_ok());
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn slots_with_none_to_acquire_know_the_leases_of_their_owner() -> io::Result<()> {
+        let owner = ReadBuffers::new(4096, 2)?;
+        let view = owner.unleased();
+        assert_eq!((view.slots(), view.slot_bytes()), (2, 4096));
+        assert!(view.try_acquire(1)?.is_none() && view.acquire(1).is_err());
+        assert!(crate::block_on(view.acquire_async(1)).is_err());
+        assert_eq!(view.stats().checked_out, 2);
+        let lease = owner.acquire(4096)?;
+        assert!(view.owns(&lease) && view.number(&lease) == owner.number(&lease));
+        assert!(
+            view.allocations()
+                .zip(owner.allocations())
+                .all(|(seen, made)| seen.same_allocation(&made))
+        );
+        // The lease goes back to its owner, whose slots the view never held.
+        drop(lease);
+        assert_eq!(owner.stats().checked_out, 0);
+        assert!(!view.owns(&ReadBuffers::new(4096, 1)?.acquire(1)?));
+        Ok(())
+    }
+
+    #[test]
+    fn slots_of_one_file_are_numbered_and_seen_through_another_mapping() -> io::Result<()> {
+        use std::os::fd::FromRawFd;
+        const SLOT: usize = 1 << 16;
+        // SAFETY: the name is a C string, and the new descriptor is owned by the file alone.
+        let file = unsafe {
+            let made = libc::memfd_create(c"clumsy-slots".as_ptr(), libc::MFD_CLOEXEC);
+            assert!(made >= 0, "{}", io::Error::last_os_error());
+            std::fs::File::from_raw_fd(made)
+        };
+        file.set_len(3 * SLOT as u64)?;
+        // SAFETY: both pools are this test's, which touches a slot through one of them at a time.
+        let (ours, theirs) = unsafe {
+            (
+                ReadBuffers::mapped(&file, SLOT, 3)?,
+                ReadBuffers::mapped(&file, SLOT, 3)?,
+            )
+        };
+        let mut held: Vec<ReadBuffer> = (0..3).map(|_| ours.acquire(SLOT)).collect::<io::Result<_>>()?;
+        held.sort_by_key(|slot| ours.number(slot));
+        assert_eq!(
+            held.iter().map(|slot| ours.number(slot)).collect::<Vec<_>>(),
+            [Some(0), Some(1), Some(2)]
+        );
+        assert_eq!(theirs.number(&held[1]), None);
+        held[1].as_bytes_mut().fill(7);
+        held[2].as_bytes_mut()[0] = 9;
+        drop(held);
+        let mut seen: Vec<ReadBuffer> = (0..3).map(|_| theirs.acquire(SLOT)).collect::<io::Result<_>>()?;
+        seen.sort_by_key(|slot| theirs.number(slot));
+        assert!(seen[0].as_bytes().iter().all(|byte| *byte == 0));
+        assert!(seen[1].as_bytes().iter().all(|byte| *byte == 7));
+        assert_eq!(seen[2].as_bytes()[..2], [9, 0]);
+        // A slot that does not start on a page is no mapping.
+        assert!(unsafe { ReadBuffers::mapped(&file, 1000, 3) }.is_err());
         Ok(())
     }
 

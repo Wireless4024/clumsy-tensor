@@ -34,6 +34,7 @@ mod handoff;
 mod identity;
 mod joined;
 mod layout;
+mod payload;
 mod pieces;
 mod plan;
 mod refusal;

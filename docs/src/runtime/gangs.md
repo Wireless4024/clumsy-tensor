@@ -1161,6 +1161,42 @@ which is out of reach of a command that runs in a container. Under
 for afterwards. `containers` and `slurm` keep their image, `clumsy-gang-fault-root`,
 which holds directories and links and no file: `docker image rm` removes it.
 
+## How a payload crosses
+
+A transfer crosses in chunks of 4 MiB, and a receiver asks for four ahead, so
+the next chunks are on their way while one lands.
+
+Two members whose session joins **one address** are on one host and in one
+network namespace. Each lends the other four slots of memory that both map,
+made once while the session opens. A chunk is written into a slot and read
+from it, and only the words that ask for it and say it is filled cross the
+session. Every other pair carries each chunk through its session as bytes:
+two hosts, and two members that a `--wire` or two network namespaces join,
+whose payload so stays on their link.
+
+A pair decides while its session opens, before any payload, and no transfer
+is tried again another way. The slots are memory that is written again for
+the next chunk. The order of the route alone keeps a writer out of a slot
+that is read: the file behind the slots is sealed in its length and in
+nothing else.
+
+A pair on one address that cannot share its slots carries bytes like any
+other pair. The end whose own step failed says so in one line on standard
+error, once for its process and with the reason, because nothing else would
+show that it is slower than where it runs allows:
+
+```text
+clumsy gang: slot 1 and slot 0 are joined by one address and share no memory, so their chunks cross the session as bytes: it could not take the other end's slots: a file of slots is not sealed in its length
+```
+
+`Route::staged()` tells a program which way a route carries its chunks, and
+why. [`clumsy.gang.route`](../kernels/build-configuration.md#how-a-route-carries-its-chunks)
+builds a program whose routes all carry bytes.
+
+A route keeps its slots for as long as it stands, 16 MiB each way, of which a
+page counts once it was written. A session that carries chunks as bytes keeps
+up to 32 MiB of buffers for the frames it reads besides.
+
 ## Limits
 
 - **Members on several hosts are tested on one machine.** The launcher, the
@@ -1296,10 +1332,12 @@ which holds directories and links and no file: `docker image rm` removes it.
 - **A session between every pair.** Each member opens a session with every
   other one, so a gang of `n` members holds `n(n-1)/2` of them. Nothing routes
   a payload through a third member.
-- **Host bytes over framed TCP.** A payload is read back from the sender's
-  device and crosses the job's `--fabric`, which is the loopback interface
-  unless another is named, also between two cards: no memory is registered
-  with a device or shared between the members.
+- **Host bytes between the members.** A payload is read back from the
+  sender's device into host memory and uploaded again by the receiver, also
+  between two cards. The host memory a card reads into and uploads from is
+  the slots of the route, which it registers once; no device memory is
+  shared or reached from the other process. Where the two are decides
+  [how it crosses](#how-a-payload-crosses) from one process to the other.
 - **One gang is tested on cards.** A gated feed-forward block in F32, with
   CUDA at slot 0 and HIP at slot 1, agrees with the CPU within the
   [F32 reference bound](../development/testing.md#non-text-bf16-and-f32-references),
