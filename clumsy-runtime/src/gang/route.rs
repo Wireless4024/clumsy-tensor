@@ -1424,6 +1424,43 @@ mod tests {
     /// and takes back its slots as it does where a chunk comes off the stream: a slot that is
     /// held is in no receive, a shorter chunk lands in a receive of its own length, and a
     /// chunk that its landing gives up ends the receive.
+    /// A fabric that stops under a route ends what the route answers to, and the receive it held and the scope
+    /// both name what stopped the fabric.
+    #[test]
+    #[ignore = "requires libfabric with FI_TAGGED and FI_WAIT_FD"]
+    fn a_fabric_that_stops_is_the_cause_its_scope_ends_over() -> io::Result<()> {
+        crate::run(async {
+            let gone = "tagged fabric stopped: its provider is gone";
+            let (caller, answerer) = session().await?;
+            let scope = end();
+            let (here, there) = try_join(
+                Route::over(end(), 1, caller, RouteChoice::Staged, TransportChoice::Ofi),
+                Route::over(scope.clone(), 0, answerer, RouteChoice::Staged, TransportChoice::Ofi),
+            )
+            .await?;
+            // No send answers the receive, so its chunk waits on the fabric when the fabric stops.
+            let mut landing = HostLanding::new(CHUNK);
+            let receiving = there.receive(b"lost", CHUNK, &mut landing);
+            let stopping = async {
+                sleep(Duration::from_millis(20)).await;
+                there.endpoint.stop_fabric(gone);
+            };
+            let (received, ()) = join(receiving, stopping).await;
+            let received = received.expect_err("a receive outlived its fabric");
+            assert!(received.to_string().contains(gone), "{received}");
+            // The session's stream ends for the fabric's sake, which is what the scope hears of.
+            let ended = loop {
+                match scope.check() {
+                    Err(ended) => break ended,
+                    Ok(()) => sleep(Duration::from_millis(1)).await,
+                }
+            };
+            assert!(ended.to_string().contains(gone), "{ended}");
+            drop(here);
+            Ok(())
+        })
+    }
+
     #[test]
     #[ignore = "requires libfabric with FI_TAGGED and FI_WAIT_FD"]
     fn a_fabric_is_handed_only_the_slots_that_are_free() -> io::Result<()> {

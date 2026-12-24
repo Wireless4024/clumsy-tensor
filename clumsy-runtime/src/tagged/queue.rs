@@ -17,6 +17,7 @@ use futures_channel::oneshot;
 use std::{
     cell::{
         Cell,
+        OnceCell,
         RefCell,
     },
     collections::HashMap,
@@ -59,9 +60,7 @@ impl<B> Posted<'_, B> {
     /// Wait for the operation's end, and take the buffer back with it.
     pub(super) async fn done(self) -> (Completion, B) {
         let Self { mut pending, buffer } = self;
-        let result = (&mut pending.rx)
-            .await
-            .unwrap_or_else(|_| io::Error::from(io::ErrorKind::BrokenPipe).into());
+        let result = (&mut pending.rx).await.unwrap_or_else(|_| pending.queue.over().into());
         // A failed provider close without a CQ event is not a release barrier.
         // The retained reference prevents even an error return from aliasing it.
         let buffer = Rc::into_inner(buffer).expect("OFI failed to release the submitted buffer on shutdown");
@@ -77,7 +76,8 @@ pub(crate) struct CompletionQueue {
     pub(super) native: RefCell<Native>,
     ops: RefCell<HashMap<usize, Op>>,
     armed: RefCell<Option<Waker>>,
-    dead: Cell<bool>,
+    /// Why the queue stopped. The first cause stays, and it is the error of every operation from then on.
+    stopped: OnceCell<Box<str>>,
 }
 impl CompletionQueue {
     pub(super) fn info(&self) -> super::OfiInfo {
@@ -92,10 +92,15 @@ impl CompletionQueue {
             native: RefCell::new(n),
             ops: RefCell::default(),
             armed: RefCell::default(),
-            dead: Cell::new(false),
+            stopped: OnceCell::new(),
         });
         q.reg.watch_fabric(Rc::downgrade(&q));
         Ok(q)
+    }
+    /// The error of an operation the queue carries no more: why it stopped. A queue lets go of an operation only
+    /// as it stops, and it records the cause first.
+    pub(super) fn over(&self) -> io::Error {
+        io::Error::other(self.stopped.get().map_or("tagged fabric stopped", |cause| &**cause))
     }
     fn progress(&self) -> io::Result<()> {
         for _ in 0..256 {
@@ -115,7 +120,7 @@ impl CompletionQueue {
         Ok(())
     }
     pub(crate) fn prepare_wait(&self) -> bool {
-        if self.dead.get() || self.armed.borrow().is_none() {
+        if self.stopped.get().is_some() || self.armed.borrow().is_none() {
             return true;
         }
         let r = self.native.borrow().prepare_wait();
@@ -127,21 +132,22 @@ impl CompletionQueue {
                 }
                 false
             }
-            Err(_) => {
-                self.shutdown();
+            Err(error) => {
+                self.stop(format!("tagged fabric stopped: {error}"));
                 false
             }
         }
     }
     fn poll_events(&self, cx: &mut Context<'_>) -> Poll<()> {
-        if self.dead.get() {
+        if self.stopped.get().is_some() {
             return Poll::Ready(());
         }
-        if self.progress().is_err()
-            || self.reg.register_read(cx, &self.wait).is_err()
-            || self.reg.register_write(cx, &self.writable).is_err()
-        {
-            self.shutdown();
+        let turned = self
+            .progress()
+            .and_then(|()| self.reg.register_read(cx, &self.wait))
+            .and_then(|()| self.reg.register_write(cx, &self.writable));
+        if let Err(error) = turned {
+            self.stop(format!("tagged fabric stopped: {error}"));
             return Poll::Ready(());
         }
         self.armed.replace(Some(cx.waker().clone()));
@@ -151,7 +157,7 @@ impl CompletionQueue {
         struct Session(Rc<CompletionQueue>);
         impl Drop for Session {
             fn drop(&mut self) {
-                self.0.shutdown()
+                self.0.stop("tagged fabric events stopped")
             }
         }
         let session = Session(self);
@@ -227,11 +233,8 @@ impl CompletionQueue {
         let id = (&raw mut *context) as usize;
         let (tx, rx) = oneshot::channel();
         loop {
-            if self.dead.get() {
-                return Err((
-                    io::Error::from(io::ErrorKind::BrokenPipe).into(),
-                    Rc::into_inner(buffer).unwrap(),
-                ));
+            if self.stopped.get().is_some() {
+                return Err((self.over().into(), Rc::into_inner(buffer).unwrap()));
             }
             // SAFETY: the table retains the context and a separate strong
             // reference to the same allocation even if the future disappears.
@@ -259,8 +262,10 @@ impl CompletionQueue {
             buffer,
         })
     }
-    pub(super) fn shutdown(&self) {
-        if self.dead.replace(true) {
+    /// Stop the queue for `cause`, unless it has stopped: the first cause is the one that stays. Every operation
+    /// it held ends with that cause, and so does every one that comes after.
+    pub(super) fn stop(&self, cause: impl Into<Box<str>>) {
+        if self.stopped.get().is_some() || self.stopped.set(cause.into()).is_err() {
             return;
         }
         self.reg.clear_read(&self.wait);
@@ -283,6 +288,6 @@ impl CompletionQueue {
 }
 impl Drop for CompletionQueue {
     fn drop(&mut self) {
-        self.shutdown()
+        self.stop("tagged queue dropped")
     }
 }

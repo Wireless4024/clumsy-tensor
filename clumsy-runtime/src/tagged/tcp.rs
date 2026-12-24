@@ -116,6 +116,10 @@ impl Tcp {
             w.wake()
         }
     }
+    /// Why the session ended, once it has.
+    pub fn ended(&self) -> Option<String> {
+        self.state.borrow().error.clone()
+    }
     pub fn run(self: Rc<Self>) -> impl Future<Output = ()> {
         struct Reader(Rc<Tcp>);
         impl Drop for Reader {

@@ -583,6 +583,8 @@ mod session {
     };
 
     const TAG: u16 = 7;
+    /// What a fabric that these tests stop gives as its cause.
+    const GONE: &str = "tagged fabric stopped: its provider is gone";
 
     /// Run `crossed` over the two ends of one session on the fabric. A session that stalls fails the test.
     fn fabric<T>(crossed: impl AsyncFnOnce(TaggedEndpoint, TaggedEndpoint) -> io::Result<T>) -> io::Result<T> {
@@ -671,8 +673,10 @@ mod session {
             one.say(TAG, b"goodbye".to_vec()).await.0?;
             drop(one);
             assert_eq!(heard(&other, TAG).await?, b"goodbye");
-            assert!(heard(&other, TAG).await.is_err());
-            assert!(take(&other).await.is_err());
+            // The stream ended first, and the fabric gives the stream's cause for its own end.
+            let words = heard(&other, TAG).await.unwrap_err();
+            let messages = take(&other).await.unwrap_err();
+            assert_eq!(messages.to_string(), words.to_string());
             Ok(())
         })
     }
@@ -684,17 +688,43 @@ mod session {
     fn a_fabric_that_stops_ends_the_session_after_the_words_already_said() -> io::Result<()> {
         fabric(async |one, other| {
             other.say(TAG, b"last".to_vec()).await.0?;
-            one.queue().unwrap().shutdown();
+            one.stop_fabric(GONE);
             assert_eq!(heard(&one, TAG).await?, b"last");
             // The task that saw the fabric stop has marked the session by the time this one runs again. This
             // end then says no more, and is told why without the stream being cut for it.
             crate::yield_now().await;
             let refused = one.say(TAG, b"more".to_vec()).await.0.unwrap_err();
-            assert!(refused.to_string().contains("fabric stopped"), "{refused}");
+            assert_eq!(refused.to_string(), GONE);
             let ended = heard(&one, TAG).await.unwrap_err();
-            assert!(ended.to_string().contains("fabric stopped"), "{ended}");
+            assert_eq!(ended.to_string(), GONE);
             assert!(take(&other).await.is_err());
             assert!(heard(&other, TAG).await.is_err());
+            Ok(())
+        })
+    }
+
+    // The receive was posted before the fabric stopped and the others come after: each is told what stopped it.
+    #[test]
+    #[ignore = "requires libfabric with FI_TAGGED and FI_WAIT_FD"]
+    fn a_fabric_that_stops_tells_every_operation_why() -> io::Result<()> {
+        fabric(async |one, _other| {
+            let held = one.post_recv(TAG, Vec::<u8>::with_capacity(8)).await;
+            let held = held.map_err(|(refused, _)| refused)?;
+            one.stop_fabric(GONE);
+            let pending = held.taken().await.0.unwrap_err();
+            assert_eq!(pending.to_string(), GONE);
+            let sent = one.send_tagged(TAG, b"late".to_vec()).await.0.unwrap_err();
+            assert_eq!(sent.to_string(), GONE);
+            let taken = take(&one).await.unwrap_err();
+            assert_eq!(taken.to_string(), GONE);
+            let Err((posted, _)) = one.post_recv(TAG, Vec::<u8>::with_capacity(8)).await else {
+                panic!("a fabric that stopped took a receive");
+            };
+            assert_eq!(posted.to_string(), GONE);
+            // A second cause changes nothing: the first is the one that stays.
+            one.stop_fabric("another cause");
+            let sent = one.send_tagged(TAG, b"later".to_vec()).await.0.unwrap_err();
+            assert_eq!(sent.to_string(), GONE);
             Ok(())
         })
     }
