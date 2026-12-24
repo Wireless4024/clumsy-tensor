@@ -1195,7 +1195,7 @@ builds a program whose routes all carry bytes.
 
 A route keeps its slots for as long as it stands, 16 MiB each way, of which a
 page counts once it was written. A session that carries chunks as bytes keeps
-up to 16 MiB of buffers for the frames it reads besides.
+up to 32 MiB of buffers for the frames it reads besides.
 
 ## Limits
 

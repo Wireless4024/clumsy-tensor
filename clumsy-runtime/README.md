@@ -223,8 +223,9 @@ local reuse, not a claim that the peer consumed the data. A session belongs to i
 runtime invocation. TCP buffers up to 1024 unconsumed frames or 32 MiB of payload,
 including frames for posted receives. Exceeding either bound fails the session.
 A frame of 128 KiB or more is read into a buffer the session keeps for the frames
-to come: up to 16 MiB of them stay with the session between frames, and a frame
-that waits unread holds at most twice its own length.
+to come: up to 32 MiB of them stay with the session between frames, the ones
+kept longest ago making room for new ones, and a frame that waits unread holds
+at most twice its own length.
 
 Name resolution is synchronous; TLS is outside this crate. Unix signal handling and its process
 effects are documented in [the signal owner](src/signal.rs).

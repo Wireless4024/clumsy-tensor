@@ -1084,7 +1084,10 @@ mod tests {
         crate::block_on(async {
             for choice in [RouteChoice::Shared, RouteChoice::Staged] {
                 let (caller, answerer) = session().await?;
-                let scope = end();
+                // No deadline of the scope ends the wait within this test.
+                let mut scope = Shared::alone();
+                scope.pass_deadline = Duration::from_secs(3600);
+                let scope = Rc::new(scope);
                 let (here, there) = try_join(
                     Route::over(end(), 1, caller, choice),
                     Route::over(scope.clone(), 0, answerer, choice),

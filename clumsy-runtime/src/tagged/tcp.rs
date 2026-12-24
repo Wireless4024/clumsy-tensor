@@ -25,13 +25,41 @@ use std::{
 /// that size is new to the process each time it is allocated, and its pages cost more to
 /// take and give back than the frame costs to read.
 const KEPT_FRAME: usize = 128 << 10;
-/// The most bytes of buffers a session keeps between frames.
-const KEPT_BYTES: usize = MAX_MESSAGE;
+/// The most bytes of frames that wait unread in a session's inbox.
+const INBOX_BYTES: usize = MAX_MESSAGE * 2;
+/// The most bytes of buffers a session keeps between frames: as many as may wait in its
+/// inbox, so that the frames of one burst all find the buffers of the burst before.
+const KEPT_BYTES: usize = INBOX_BYTES;
+
+/// Take from `spare` a buffer for a frame of `len` bytes: one that holds the frame and is at
+/// most twice as long. The inbox counts what its frames carry, so the frames that wait in it
+/// hold no more than twice the bytes it is bounded by.
+fn kept(spare: &mut VecDeque<Vec<u8>>, len: usize) -> Option<Vec<u8>> {
+    let fits = |spare: &Vec<u8>| spare.capacity() >= len && spare.capacity() / 2 <= len;
+    let fits = spare.iter().position(fits)?;
+    spare.remove(fits)
+}
+
+/// Keep `frame` in `spare` for the frames to come, in place of the buffers kept longest ago
+/// when there is no room for it beside them: a session keeps buffers for the frames it reads
+/// now, not for the ones it read once.
+fn keep(spare: &mut VecDeque<Vec<u8>>, frame: Vec<u8>) {
+    if !(KEPT_FRAME..=KEPT_BYTES).contains(&frame.capacity()) {
+        return;
+    }
+    let mut held: usize = spare.iter().map(Vec::capacity).sum();
+    while held + frame.capacity() > KEPT_BYTES {
+        let Some(oldest) = spare.pop_front() else { break };
+        held -= oldest.capacity();
+    }
+    spare.push_back(frame);
+}
 struct State {
     messages: VecDeque<(u64, Vec<u8>)>,
     size: usize,
-    /// The buffers of large frames that were taken, for the frames to come.
-    spare: Vec<Vec<u8>>,
+    /// The buffers of large frames that were taken, for the frames to come: the one kept
+    /// last is at the back.
+    spare: VecDeque<Vec<u8>>,
     waiters: Vec<(u64, u64, Waker)>,
     next: u64,
     error: Option<String>,
@@ -49,7 +77,7 @@ impl Tcp {
             state: RefCell::new(State {
                 messages: VecDeque::new(),
                 size: 0,
-                spare: Vec::new(),
+                spare: VecDeque::new(),
                 waiters: Vec::new(),
                 next: 0,
                 error: None,
@@ -94,7 +122,7 @@ impl Tcp {
             }
             {
                 let s = self.state.borrow();
-                if s.messages.len() >= 1024 || s.size + len > MAX_MESSAGE * 2 {
+                if s.messages.len() >= 1024 || s.size + len > INBOX_BYTES {
                     return Err(invalid("tagged inbox full"));
                 }
             }
@@ -114,31 +142,20 @@ impl Tcp {
             }
         }
     }
-    /// Read the `len` bytes of a frame, into a kept buffer when the frame is large. The buffer
-    /// is at most twice as long as the frame: the inbox counts what its frames carry, so the
-    /// frames that wait in it hold no more than twice the bytes it is bounded by.
+    /// Read the `len` bytes of a frame, into a [kept](kept) buffer when the frame is large.
     async fn frame(&self, len: usize) -> io::Result<Vec<u8>> {
         if len < KEPT_FRAME {
             return read_exact(&self.socket, len).await;
         }
-        let kept = {
-            let mut s = self.state.borrow_mut();
-            let fits = |spare: &Vec<u8>| spare.capacity() >= len && spare.capacity() / 2 <= len;
-            let fits = s.spare.iter().position(fits);
-            fits.map(|fits| s.spare.swap_remove(fits))
-        };
+        let kept = kept(&mut self.state.borrow_mut().spare, len);
         let mut data = kept.unwrap_or_default();
         data.resize(len, 0);
         fill(&self.socket, &mut data).await?;
         Ok(data)
     }
-    /// Keep the buffer of a large frame that was taken, as far as the session keeps any.
+    /// [Keep](keep) the buffer of a large frame that was taken.
     pub fn spare(&self, frame: Vec<u8>) {
-        let mut s = self.state.borrow_mut();
-        let kept: usize = s.spare.iter().map(Vec::capacity).sum();
-        if frame.capacity() >= KEPT_FRAME && kept + frame.capacity() <= KEPT_BYTES {
-            s.spare.push(frame);
-        }
+        keep(&mut self.state.borrow_mut().spare, frame);
     }
     pub async fn send<B: IoBuf>(&self, tag: u64, data: B) -> BufResult<(), B> {
         let _permit = self.writes.acquire().await;
@@ -216,5 +233,45 @@ impl Tcp {
             Poll::Pending
         })
         .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn lengths(spare: &VecDeque<Vec<u8>>) -> Vec<usize> {
+        spare.iter().map(Vec::capacity).collect()
+    }
+
+    #[test]
+    fn a_session_keeps_buffers_for_the_frames_it_reads_now() {
+        const MIB: usize = 1 << 20;
+        let mut spare = VecDeque::new();
+        // A burst of frames as long as an inbox holds leaves all its buffers behind.
+        for _ in 0..INBOX_BYTES / (4 * MIB) {
+            keep(&mut spare, Vec::with_capacity(4 * MIB));
+        }
+        assert_eq!(lengths(&spare), [4 * MIB; INBOX_BYTES / (4 * MIB)]);
+        // A shorter frame takes none of them, since it would hold four times its bytes, and
+        // its own buffer is kept in place of the one kept longest ago.
+        assert!(kept(&mut spare, MIB).is_none());
+        keep(&mut spare, Vec::with_capacity(MIB));
+        assert_eq!(spare.len(), INBOX_BYTES / (4 * MIB));
+        assert_eq!(spare.back().map(Vec::capacity), Some(MIB));
+        // The next frame of that length finds it, and so does one a little shorter.
+        let found = kept(&mut spare, MIB).unwrap();
+        assert_eq!(found.capacity(), MIB);
+        keep(&mut spare, found);
+        assert_eq!(kept(&mut spare, MIB - MIB / 4).map(|found| found.capacity()), Some(MIB));
+        // A frame takes a buffer at most twice its length, and never a shorter one.
+        assert_eq!(kept(&mut spare, 2 * MIB).map(|found| found.capacity()), Some(4 * MIB));
+        assert!(kept(&mut spare, 2 * MIB - 1).is_none());
+        assert!(kept(&mut spare, 4 * MIB + 1).is_none());
+        // A small frame's buffer is not kept, and neither is one longer than all that is.
+        let before = lengths(&spare);
+        keep(&mut spare, Vec::with_capacity(KEPT_FRAME - 1));
+        keep(&mut spare, Vec::with_capacity(KEPT_BYTES + 1));
+        assert_eq!(lengths(&spare), before);
     }
 }
