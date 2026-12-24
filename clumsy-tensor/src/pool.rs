@@ -34,6 +34,8 @@ pub(crate) use scope::{
 mod pinned;
 #[cfg(any(feature = "cuda", feature = "hip"))]
 pub use pinned::PinnedTensor;
+#[cfg(all(target_os = "linux", any(feature = "cuda", feature = "hip")))]
+pub(crate) mod card;
 pub(crate) mod host;
 mod loading;
 pub use cache::PoolCache;

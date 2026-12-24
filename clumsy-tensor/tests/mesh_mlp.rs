@@ -503,7 +503,7 @@ fn a_member_of_a_gang_of_processes() {
         fastrace::set_reporter(Stalled, fastrace::collector::Config::default());
         let ((mesh, _), _) = gang_case(bootstrap.gang.slots);
         let parted = clumsy_tensor::block_on(async {
-            let world = World::enter(mesh).await?;
+            let world = World::enter(mesh, &Device::Cpu).await?;
             world.start().await?;
             world.finish().await
         });
@@ -513,11 +513,12 @@ fn a_member_of_a_gang_of_processes() {
     let seats = bootstrap.job.get("seats").map(|seats| seats.parse().unwrap());
     let ((mesh, pieces), dtype) = gang_case(seats.unwrap_or(bootstrap.gang.slots));
     let member = async {
-        let world = World::enter(mesh).await?;
-        // A member its launcher named a device runs its slice there. It is held against the
-        // slices of one thread on the CPU, a reference from another backend, and the approved
-        // bound for such a reference is the F32 one.
-        let named = world.setting("device").map(str::parse::<Device>).transpose()?;
+        // A member its launcher named a device runs its slice there, and names it as it
+        // enters. It is held against the slices of one thread on the CPU, a reference from
+        // another backend, and the approved bound for such a reference is the F32 one.
+        let named = World::told("device")?.map(|device| device.parse::<Device>());
+        let named = named.transpose()?;
+        let world = World::enter(mesh, named.as_ref().unwrap_or(&Device::Cpu)).await?;
         let dtype = if named.is_some() { DType::F32 } else { dtype };
         let alone = on_one_thread(mesh, &pieces, dtype).await?;
 
@@ -554,6 +555,13 @@ fn a_member_of_a_gang_of_processes() {
         }
         let seen = slice(&plan, &pieces, &wholes, &seed, at, device, world.exchange()).await?;
         world.finish().await?;
+        // A job says whether the cards of its members lend each other memory, and then what
+        // they handed over crossed there or did not.
+        match world.setting("cards") {
+            Some("linked") => assert!(world.card_bytes() > 0, "nothing crossed from card to card"),
+            Some(_) => assert_eq!(world.card_bytes(), 0),
+            None => {}
+        }
         // What the slice computed and what came back to it are where the launcher said.
         for tensor in core::iter::once(&seen.0).chain(&seen.1) {
             let host = matches!(tensor.device(), clumsy_tensor::DeviceRef::Cpu);
@@ -878,7 +886,7 @@ fn a_process_alone_opens_and_decides_its_windows() {
     }
     let alone = async {
         let (mesh, _, _) = replicas();
-        let world = World::enter(mesh).await?;
+        let world = World::enter(mesh, &Device::Cpu).await?;
         assert!(world.opens());
         assert_eq!(world.epoch(), 0);
         let found = [
@@ -947,7 +955,7 @@ fn a_process_alone_opens_and_decides_its_windows() {
 
         // So does a note that a job could not say: of a window, of a report or of an outcome.
         for long in 0..3 {
-            let world = World::enter(mesh).await?;
+            let world = World::enter(mesh, &Device::Cpu).await?;
             let over = |note: usize| vec![0; longest[note] + usize::from(note == long)];
             let closed = match world.open(0, &over(0)).await {
                 Ok(window) => {
@@ -980,7 +988,8 @@ fn a_gang_on_two_kinds_of_card_computes_what_the_slices_of_one_thread_do() {
         name: "mesh block on two cards".into(),
         rendezvous_deadline: Duration::from_secs(300),
         pass_deadline: Duration::from_secs(60),
-        settings: Entries::default(),
+        // Cards of two vendors lend each other nothing.
+        settings: Entries::new([("cards", "apart")]).unwrap(),
         members: [on("cuda"), on("hip")].into(),
         gangs: 1,
         starts: None,
@@ -1000,7 +1009,7 @@ fn a_gang_on_two_kinds_of_card_computes_what_the_slices_of_one_thread_do() {
     // The member on either card is killed while it holds an input there. The gang ends, and
     // started again on the same two cards it computes the same.
     for dies in ["0", "1"] {
-        let settings = Entries::new([("dies", dies)]).unwrap();
+        let settings = Entries::new([("cards", "apart"), ("dies", dies)]).unwrap();
         let job = Job {
             settings,
             ..job.clone()
@@ -1019,6 +1028,52 @@ fn a_gang_on_two_kinds_of_card_computes_what_the_slices_of_one_thread_do() {
             "slot {dies} was killed"
         );
     }
+}
+
+/// Both slices run on the one card `device` names, each in a process of its own. The two
+/// lend each other memory of that card, and what one hands the other crosses from its tensor
+/// into that memory and out into the other's tensor.
+///
+/// Two processes open the card at once, so neither takes the development lock: whoever runs
+/// this holds it around the run.
+#[cfg(all(target_os = "linux", any(feature = "cuda", feature = "hip")))]
+fn two_members_on_one_card(device: &str) {
+    let on = || Entries::new([("device", device)]).unwrap();
+    let job = Job {
+        name: "mesh block on one card".into(),
+        rendezvous_deadline: Duration::from_secs(300),
+        pass_deadline: Duration::from_secs(60),
+        settings: Entries::new([("cards", "linked")]).unwrap(),
+        members: [on(), on()].into(),
+        gangs: 1,
+        starts: None,
+        memory_node_per_run: false,
+        fabric: Fabric::LOOPBACK,
+        record: false,
+        restarts: 0,
+        lineage: None,
+        base: None,
+        holds: Box::default(),
+        trace: None,
+    };
+    let mut program = Command::new(std::env::current_exe().unwrap());
+    program.args(["--exact", MEMBER, "--nocapture"]).stdout(Stdio::null());
+    program.env("CLUMSY_DEVICE_LOCK", "off");
+    assert_eq!(launch(&job, &mut program).unwrap(), End::Finished);
+}
+
+#[cfg(all(target_os = "linux", feature = "cuda"))]
+#[test]
+#[ignore = "requires a CUDA owner that the runner holds the lock of, and matching images"]
+fn two_members_on_one_cuda_card_hand_over_in_its_memory() {
+    two_members_on_one_card("cuda");
+}
+
+#[cfg(all(target_os = "linux", feature = "hip"))]
+#[test]
+#[ignore = "requires a HIP owner that the runner holds the lock of, and matching images"]
+fn two_members_on_one_hip_card_hand_over_in_its_memory() {
+    two_members_on_one_card("hip");
 }
 
 /// The test a launcher runs this binary for, once per member of a gang that serves requests.
@@ -1163,14 +1218,15 @@ fn a_member_of_a_gang_that_serves_requests() {
     };
     let ((mesh, pieces), dtype) = gang_case(bootstrap.gang.slots);
     let member = async {
-        let world = World::enter(mesh).await?;
+        let named = World::told("device")?.map(|device| device.parse::<Device>());
+        let named = named.transpose()?;
+        let world = World::enter(mesh, named.as_ref().unwrap_or(&Device::Cpu)).await?;
         // The test finds the member it kills by the process each says it is.
         let own = world.setting("processes");
         let own = own.map(|seen| format!("{seen}/{}-{}", bootstrap.gang.incarnation, bootstrap.slot));
         if let Some(own) = &own {
             std::fs::write(own, std::process::id().to_string())?;
         }
-        let named = world.setting("device").map(str::parse::<Device>).transpose()?;
         let dtype = if named.is_some() { DType::F32 } else { dtype };
         let device = named.as_ref().unwrap_or(&Device::Cpu);
         let plan = declared(mesh, &pieces, dtype, false).await?;
@@ -1666,7 +1722,7 @@ fn a_member_of_a_job_of_gangs() {
         // A job may seat another number of replicas than it has gangs.
         let seats = bootstrap.job.get("replicas").map(|seats| seats.parse().unwrap());
         let mesh = seats.map_or(mesh, |seats| MeshShape::new(seats, 1, 2).unwrap());
-        let world = World::enter(mesh).await?;
+        let world = World::enter(mesh, &Device::Cpu).await?;
         let plan = match bootstrap.job.get("row") {
             Some("reduced") => {
                 let label = samples_of(2, dtype);

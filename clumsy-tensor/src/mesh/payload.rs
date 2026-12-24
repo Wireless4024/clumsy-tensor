@@ -6,6 +6,11 @@
 //! crossed in to where the tensor will be: the payload passes through no host buffer of its
 //! own. A card registers the slots of a lane once, with the first chunk it moves there.
 //!
+//! Where the two ends of a route lend each other memory of their cards, a chunk whose source
+//! and landing both lie on those cards crosses in that memory, and through no host memory at
+//! all: the sender's card copies it into what the receiver lent, and the receiver's card
+//! copies it out. Every other chunk of such a route crosses in a slot as before.
+//!
 //! Every other payload crosses as [`crate::bytes::to_le_bytes`] gives it and lands through
 //! [`crate::bytes::from_le_bytes`], which is the same bytes in the same order: the two ends
 //! of a transfer choose for themselves.
@@ -15,10 +20,14 @@ use std::{
     rc::Rc,
 };
 
+#[cfg(all(target_os = "linux", any(feature = "cuda", feature = "hip")))]
+use anyhow::Context as _;
+
 use clumsy_runtime::{
     buf::ReadBuffer,
     gang::{
         Chunk,
+        Crossed,
         Landing,
         Lane,
         Source,
@@ -48,6 +57,14 @@ fn staging(lane: &Lane, device: DeviceRef<'_>) -> Result<Rc<HostBuffers>> {
         |kept: &HostBuffers| kept.device().same_device(&device),
         || HostBuffers::over(&UploadStream::new(device.to_owned(), true)?, lane.slots().clone()),
     )
+}
+
+/// The memory of the card `device` that the chunks of `lane` may cross in: what the two ends
+/// of its route lent each other, when this end named `device` as the card it runs on.
+#[cfg(all(target_os = "linux", any(feature = "cuda", feature = "hip")))]
+fn twins(lane: &Lane, device: DeviceRef<'_>) -> Option<Rc<crate::pool::card::CardSlots>> {
+    let card = lane.card::<crate::pool::card::CardSlots>()?;
+    card.device().as_ref().same_device(&device).then_some(card)
 }
 
 /// Whether the dense little-endian bytes of a value of `dtype` are its storage as it is, and
@@ -110,6 +127,15 @@ impl Source for Outgoing {
         };
         filled.await.map_err(io::Error::other)
     }
+
+    #[cfg(all(target_os = "linux", any(feature = "cuda", feature = "hip")))]
+    async fn fill_card(&self, lane: &Lane, offset: usize, number: usize, length: usize) -> io::Result<bool> {
+        let Some(card) = twins(lane, self.bytes.device()) else {
+            return Ok(false);
+        };
+        let filled = async { card.fill(number, &self.bytes.slice(offset..offset + length)?).await };
+        filled.await.map_err(io::Error::other)
+    }
 }
 
 /// A tensor that a transfer lands in where it will be, chunk by chunk from the slots they
@@ -144,15 +170,34 @@ impl Incoming {
 }
 
 impl Landing for Incoming {
+    #[cfg(all(target_os = "linux", any(feature = "cuda", feature = "hip")))]
+    fn on_card(&self, lane: &Lane) -> bool {
+        twins(lane, self.target.as_tensor().device()).is_some()
+    }
+
     async fn land(&mut self, lane: &Lane, offset: usize, chunk: Chunk<'_>) -> io::Result<()> {
         let landed = async {
+            let device = self.target.as_tensor().device();
             // SAFETY: the chunks of a transfer are disjoint ranges of this private dense
             // allocation, whose element type takes any bytes as a value, and the tensor is
             // published only once all of them have landed.
             let range = unsafe { self.target.lease_write_bytes(offset..offset + chunk.len())? };
-            let staging = staging(lane, self.target.as_tensor().device())?;
-            let slot = staging.lend(chunk.slot().await?)?;
-            staging.upload_slot(slot, range).await
+            let slot = match chunk.crossed().await? {
+                Crossed::Slot(slot) => slot,
+                // The slot is kept until this card has copied the chunk out of its twin: the
+                // peer writes neither before.
+                #[cfg(all(target_os = "linux", any(feature = "cuda", feature = "hip")))]
+                Crossed::Card(slot) => {
+                    let twin = lane.number(&slot).zip(twins(lane, device));
+                    let (number, card) =
+                        twin.context("a chunk crossed in memory of a card that this landing is not on")?;
+                    return card.land(number, range).await;
+                }
+                #[cfg(not(all(target_os = "linux", any(feature = "cuda", feature = "hip"))))]
+                Crossed::Card(_) => anyhow::bail!("a chunk crossed in memory of a card, and this build reaches none"),
+            };
+            let staging = staging(lane, device)?;
+            staging.upload_slot(staging.lend(slot)?, range).await
         };
         landed.await.map_err(io::Error::other)
     }

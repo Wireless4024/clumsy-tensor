@@ -196,7 +196,7 @@ a version of the state, every process follows its row with the window's
 number as the pass, and each closes the window with what it found:
 
 ```rust,ignore
-let world = World::enter(mesh).await?;
+let world = World::enter(mesh, &device).await?;
 world.agree(&plan).await?;
 world.start().await?;
 loop {

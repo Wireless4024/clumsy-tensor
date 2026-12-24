@@ -260,7 +260,7 @@ fn another_plan_is_refused_before_the_gang_starts() {
 #[clumsy_compute_macros::test]
 async fn a_process_alone_is_a_world_of_its_own() -> Result<()> {
     // No launcher handed the tests a bootstrap.
-    let world = World::enter(two()).await?;
+    let world = World::enter(two(), &Device::Cpu).await?;
     assert_eq!(world.coords().len(), 2);
     let plan = Rc::new(dry_run(two(), [pinned()], handed_over).await?);
     world.agree(&plan).await?;

@@ -147,7 +147,7 @@ async fn main() -> Result<()> {
     // No step is taken here, so what the driver counts as samples is of no matter: the rows
     // of the matrix stand in for them.
     let began = Instant::now();
-    let world = World::enter(mesh).await?;
+    let world = World::enter(mesh, &device).await?;
     let init = Init::Normal { mean: 0., std: 0.02 };
     let lineage = Lineage::enter(&world, Some(&directory))?;
     let mut trainer = Trainer::resume(&world, seats(&world, &label, &device, init).await?, &label, 0, &lineage).await?;
@@ -193,7 +193,7 @@ async fn main() -> Result<()> {
     world.finish().await?;
 
     // The next epoch of the lineage resumes from the checkpoint, into seats that hold zeros.
-    let world = World::enter(mesh).await?;
+    let world = World::enter(mesh, &device).await?;
     let empty = seats(&world, &label, &device, Init::Zeros).await?;
     peak();
     let began = Instant::now();

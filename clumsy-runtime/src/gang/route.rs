@@ -358,7 +358,10 @@ impl Chunk<'_> {
             match lent {
                 Lent::Posted(posted) => landed(posted, length).await.map(Crossed::Slot),
                 Lent::Slot(slot) if route.staged.is_none() => Ok(match filled(route, twin).await? {
-                    true => Crossed::Card(slot),
+                    true => {
+                        route.in_cards.set(route.in_cards.get() + length as u64);
+                        Crossed::Card(slot)
+                    }
                     false => Crossed::Slot(slot),
                 }),
                 Lent::Slot(slot) => {
@@ -602,6 +605,8 @@ pub struct Route {
     staged: Option<Box<str>>,
     /// Why no chunk crosses in the memory of a card, when none does.
     apart: Option<Box<str>>,
+    /// The bytes of the chunks this end sent into and took out of the memory of a card.
+    in_cards: Cell<u64>,
     sending: LocalSemaphore,
     receiving: LocalSemaphore,
     agreeing: LocalSemaphore,
@@ -702,6 +707,7 @@ impl Route {
             free: RefCell::new(free),
             staged,
             apart,
+            in_cards: Cell::new(0),
             sending: LocalSemaphore::new(1),
             receiving: LocalSemaphore::new(1),
             agreeing: LocalSemaphore::new(1),
@@ -727,6 +733,12 @@ impl Route {
     /// are both on those cards crosses there.
     pub fn apart(&self) -> Option<&str> {
         self.apart.as_deref()
+    }
+
+    /// How many bytes of its transfers this end has sent into and taken out of the memory of
+    /// a card. Every other byte crossed in a slot or as bytes.
+    pub fn card_bytes(&self) -> u64 {
+        self.in_cards.get()
     }
 
     /// The fabric that carries the chunks of this route, with the provider libfabric chose for
@@ -810,6 +822,9 @@ impl Route {
                         None => {
                             let word = if in_card { vec![IN_CARD] } else { Vec::new() };
                             self.endpoint.send_tagged(DATA, word).await.0?;
+                            if in_card {
+                                self.in_cards.set(self.in_cards.get() + length as u64);
+                            }
                             slot
                         }
                         Some(_) => {
@@ -1554,6 +1569,10 @@ mod tests {
             .await?;
             assert!(landing.into_bytes() == bytes);
             assert_eq!(source.1.get(), (0, chunks));
+            // Each end counts what it sent into a card's memory and what it took out of one:
+            // the two transfers that crossed there, and neither of the others.
+            let crossed = 2 * bytes.len() as u64;
+            assert_eq!((here.card_bytes(), there.card_bytes()), (crossed, crossed));
             Ok(())
         })
     }

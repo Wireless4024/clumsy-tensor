@@ -294,6 +294,17 @@ pair of two builds that chose differently is
 `Ofi` whose ends have no fabric in common, or one whose messages hold less
 than a chunk. Neither end takes its stream instead.
 
+`clumsy.gang.cards` selects whether two members that share their slots may
+also [lend each other memory of their cards](../runtime/gangs.md#how-a-payload-crosses):
+
+| Value | Selection |
+| --- | --- |
+| `Linked` (default) | Two members that share their slots and each named a card lend each other memory of it, where the cards can. A tensor on one card then lands on the other through no host memory |
+| `Apart` | Every chunk crosses in host memory |
+
+A pair of two builds that chose differently stays in host memory: the end
+that may not lend offers nothing.
+
 ## Resolution and scopes
 
 A consumer declares its own ordered fallback paths. The first present,

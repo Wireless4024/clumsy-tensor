@@ -361,7 +361,6 @@ mod linux {
                 AsFd,
                 AsRawFd,
                 FromRawFd,
-                OwnedFd,
             },
             linux::net::SocketAddrExt,
             unix::net::{
@@ -501,26 +500,28 @@ mod linux {
             return Err(malformed("an end lends memory of its card and names no pattern for it"));
         };
 
-        // A card that reaches the memory and then cannot write it has failed, whatever it says.
-        let mut could = true;
+        // What this end says of the step it could not take, and whether it failed there.
         let borrowed = async {
-            let descriptor = OwnedFd::from(taken(here)?);
-            let outward =
-                (lender.borrow(descriptor, words, CHUNK, SLOTS)).inspect_err(|error| could = !never(error))?;
-            lender.write(&outward, pattern(their_seed, bytes)).await?;
-            Ok::<_, io::Error>(outward)
+            let descriptor = taken(here).map_err(|error| (format!("it was not handed the memory: {error}"), true))?;
+            let outward = (lender.borrow(descriptor.into(), words, CHUNK, SLOTS)).map_err(|error| {
+                let why = format!("its card does not reach the memory lent to it: {error}");
+                (why, !never(&error))
+            })?;
+            // A card that reaches the memory and cannot write it has failed, whatever it says.
+            let written = lender.write(&outward, pattern(their_seed, bytes)).await;
+            written.map_err(|error| (format!("its card could not write the memory lent to it: {error}"), true))?;
+            Ok::<_, (String, bool)>(outward)
         };
         let borrowed = borrowed.await;
         let said: Word = match &borrowed {
             Ok(_) => Ok(Box::default()),
-            Err(error) => Err(format!("its card does not reach the memory lent to it: {error}").into()),
+            Err((why, _)) => Err(why.as_str().into()),
         };
         let heard = exchange(session, &said).await?;
-        let outward = match (borrowed, said, heard) {
-            (Ok(outward), _, Ok(_)) => outward,
-            (_, Err(why), _) => return apart(why, could),
-            (_, Ok(_), Err(why)) => return apart(theirs(&why), false),
-            (Err(error), Ok(_), Ok(_)) => return Err(error),
+        let outward = match (borrowed, heard) {
+            (Err((why, failed)), _) => return apart(why.into(), failed),
+            (Ok(_), Err(why)) => return apart(theirs(&why), false),
+            (Ok(outward), Ok(_)) => outward,
         };
 
         // The other end has said that its card finished writing, so what it wrote is here.
@@ -706,6 +707,9 @@ mod linux {
             pub refuses: Option<(io::ErrorKind, &'static str)>,
             /// The kind of error this lender's card lends no memory with, when it lends none.
             pub lends_none: Option<io::ErrorKind>,
+            /// The kind of error this lender's card writes no memory it borrowed with, when it
+            /// writes none.
+            pub writes_none: Option<io::ErrorKind>,
             /// Whether what this lender writes arrives changed.
             pub garbles: bool,
         }
@@ -750,6 +754,9 @@ mod linux {
 
             fn write<'a>(&'a self, borrowed: &'a Rc<dyn Any>, mut bytes: Box<[u8]>) -> CardWait<'a, ()> {
                 Box::pin(async move {
+                    if let Some(kind) = self.writes_none {
+                        return Err(io::Error::new(kind, "nothing is written"));
+                    }
                     if self.garbles {
                         let middle = bytes.len() / 2;
                         bytes[middle] ^= 1;
@@ -974,6 +981,19 @@ mod linux {
                     assert!(why.starts_with("the other end says: its card does not reach"), "{why}");
                     assert!(!failed);
                 }
+                // One whose card reaches the memory and cannot write it has failed, whatever
+                // its lender says of it.
+                let mute = Plain {
+                    writes_none: Some(io::ErrorKind::Unsupported),
+                    ..Plain::default()
+                };
+                let (_, mute) = carded(linked, (CardChoice::Linked, Some(&mute))).await?;
+                let (why, failed) = apart(mute);
+                assert!(
+                    why.starts_with("its card could not write the memory lent to it: "),
+                    "{why}"
+                );
+                assert!(failed);
                 // The end that reads other bytes than it asked for is the one that finds out.
                 let garbles = Plain {
                     garbles: true,

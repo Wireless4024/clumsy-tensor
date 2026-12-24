@@ -158,7 +158,7 @@ one CPU fallback, for a dynamic-provider device such as WGPU, is off until you
   [inference limitations](docs/src/inference/limitations.md) page keeps the
   table by model.
 - **End-to-end multi-node execution.** Two processes on one host have exchanged
-  data over OFI using host staging for CUDA and HIP. Separately, `io_uring`
+  data over OFI using host staging for CUDA and HIP. Two members of a gang that share one card hand tensors over [from card to card](docs/src/runtime/gangs.md#how-a-payload-crosses), on CUDA and on HIP; two cards of one vendor have not been run. Separately, `io_uring`
   can read from a supported local block device into a HIP DMA-BUF without a
   host staging buffer. The runtime can request [GPU memory registration with
   libfabric](docs/src/runtime/index.md#tagged-device-messages), but neither
