@@ -99,7 +99,7 @@ impl Invitation {
     /// Tell `program`, in its environment as `CLUMSY_GANG`, which gang of the job its run
     /// starts the members of. It is for a run that chooses where its members start: a host
     /// for each gang, say. A member is answered its gang and does not read the variable.
-    pub fn name_gang(program: &mut Command, gang: u32) {
+    pub(super) fn name_gang(program: &mut Command, gang: u32) {
         program.env(GANG, gang.to_string());
     }
 

@@ -337,12 +337,16 @@ first of them window 38. In F64 the loss of every window was the same.
   0 wrote, and so does every replica of a later epoch that starts from a
   checkpoint.
 - The numbers are of dense F32 and F64 values under AdamW, with every member
-  one default build. Not measured: BF16 parameters, a build with another
+  one default build. The replicas held one state as well with the replica on
+  CUDA in one container, those on HIP and on the CPU in a second, and a cable
+  between two ports of the machine as the only way between them: after 64 F32
+  windows, and in F64 after the replica on HIP was lost, started in its
+  container again and restored the checkpoint the replica on CUDA wrote. Not
+  measured: BF16 parameters, a build with another
   [arithmetic policy](../kernels/arithmetic-policy.md), the `vendor-math`
-  feature, other cards, replicas on several hosts, a replay on a card, a job
-  that resumes an epoch with a replica on a card, a checkpoint that a replica
-  on a card wrote and another restores, and the restore of an F32 checkpoint
-  in a job or on a CUDA card.
+  feature, other cards, replicas on separate machines, a replay on a card, a
+  job that resumes an epoch with a replica on a card, and the restore of an
+  F32 checkpoint in a job or on a CUDA card.
 
 ## What ends a process
 

@@ -516,7 +516,9 @@ and learns the rest from the answer.
 
 A run is also told in `CLUMSY_GANG` which gang of the job it starts the members
 of, counted from 0. It is for a run that chooses where they start, a host for
-each gang, say. A member does not read it: the launcher answers it its gang.
+each gang, say. A gang that starts again has a new incarnation and keeps its
+number, so its run places it where it was. A member does not read it: the
+launcher answers it its gang.
 
 With the default `--starts`, the program is run once per slot and each run is
 a member, which is a gang on one host. With `--starts 1` the program is run
@@ -533,8 +535,8 @@ words instead, `env CLUMSY_INVITATION=... program`.
 - **A run lasts as long as the members it started.** The launcher reads a run
   that ends before the gang has started as a gang that will not start, and a
   run that ends badly after every member has finished fails the gang.
-- **A program that was not invited is alone.** With neither variable a process
-  runs every coordinate itself. A program started beside a gang without its
+- **A program that was not invited is alone.** With neither `CLUMSY_INVITATION`
+  nor `CLUMSY_SLOT` a process runs every coordinate itself. A program started beside a gang without its
   invitation is therefore no member: the launcher says that its run ended and
   no member arrived.
 - **Every start claims a slot, or none does.** A claim to a slot that is
@@ -1169,7 +1171,12 @@ which holds directories and links and no file: `docker image rm` removes it.
   second namespace the launcher fails the gang and records that slot as not
   taken. The same holds with a member in each of two containers, which
   `docker exec` starts the second of, and with a cable between two ports of
-  the machine as the only way from one member to the other.
+  the machine as the only way from one member to the other. A
+  [job that trains](../training/mesh-training.md#replicas-on-other-devices)
+  ran so by hand as three gangs, its program placing each gang in a container
+  by `CLUMSY_GANG`, with a card of another vendor in each container and one
+  directory that both hold for the spans: the launcher and every member wrote
+  one trace, and a gang that was lost came back in its own container.
   Each of those places ends as this page says under every
   [fault of the harness](#hurt-a-gang-on-purpose).
   Two such containers have also run

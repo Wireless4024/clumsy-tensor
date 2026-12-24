@@ -2028,6 +2028,22 @@ fn several_gangs_join_a_cohort_and_reduce_a_window() {
 }
 
 #[test]
+fn a_run_for_each_gang_starts_the_members_of_the_gang_it_is_told() {
+    // A run says which gang it is told and starts both members of it. A member seated in
+    // another gang than its run was told leaves badly.
+    let options = ["--gangs", "3", "--setting", "cohort=window"];
+    let script = r#"echo "a run of gang $CLUMSY_GANG"; "$@" & "$@" & wait"#;
+    let launcher = started_by("2", &options, script);
+    let (said, told) = (written(&launcher.stdout), written(&launcher.stderr));
+    assert!(launcher.status.success(), "{said}{told}");
+    for gang in 0..3 {
+        let run = format!("a run of gang {gang}\n");
+        assert_eq!(said.matches(&run).count(), 1, "{said}");
+    }
+    assert_eq!(holders(&launcher, "of epoch 1 holds 6 as Commit"), 6, "{said}");
+}
+
+#[test]
 fn a_spoke_that_waits_for_its_hub_is_not_taken_for_stuck() {
     let slow = [
         "--slots",
