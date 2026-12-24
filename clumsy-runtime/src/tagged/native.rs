@@ -590,7 +590,7 @@ mod session {
     fn fabric<T>(crossed: impl AsyncFnOnce(TaggedEndpoint, TaggedEndpoint) -> io::Result<T>) -> io::Result<T> {
         crate::run(over_fabric(crossed))
     }
-    /// [`fabric`], in a runtime whose sockets are io_uring's and nothing else's.
+    /// [`fabric`], in a runtime that is built on io_uring or not at all: its owned writes go through the ring.
     fn fabric_on_a_ring<T>(
         crossed: impl AsyncFnOnce(TaggedEndpoint, TaggedEndpoint) -> io::Result<T>,
     ) -> io::Result<T> {
