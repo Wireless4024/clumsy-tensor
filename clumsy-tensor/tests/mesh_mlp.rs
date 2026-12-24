@@ -108,6 +108,13 @@ const TAIL: usize = 4 * LONG - FULL;
 /// The shortest chunk this build sends through the memory of a card.
 const SHORTEST: usize =
     clumsy_compute::clumsy_config_literal!("clumsy.mesh.card.min_chunk_bytes", [0..=9223372036854775807], 1048576);
+
+/// Whether this build sends a chunk of `length` bytes through the memory of a card.
+// A build may set the length to 0, and it sends every chunk there then.
+#[allow(clippy::absurd_extreme_comparisons)]
+const fn carded(length: usize) -> bool {
+    length >= SHORTEST
+}
 /// The element types the block is checked in, each with how far a sum split between owners may
 /// land from the same sum added by one.
 const CASES: [(DType, f64); 2] = [(DType::F64, 1e-12), (DType::F32, 1e-5)];
@@ -571,9 +578,9 @@ fn a_member_of_a_gang_of_processes() {
             // The values of the block are far shorter than a page: a card takes them only in
             // a build that sends it chunks that short.
             let short = world.card_bytes();
-            if SHORTEST == 0 {
+            if carded(0) {
                 assert!(short > 0, "no short value crossed from card to card");
-            } else if SHORTEST >= 4096 {
+            } else if !carded(4095) {
                 assert_eq!(short, 0, "a short value crossed from card to card");
             }
             let other = mesh.coords().find(|other| *other != coord).expect("another slice");
@@ -600,7 +607,7 @@ fn a_member_of_a_gang_of_processes() {
             // Its full chunks went into card memory at this end and came out of it at this
             // end. Its last three elements crossed in a slot, unless the build sends a card
             // a chunk that short.
-            let tail = if TAIL >= SHORTEST { TAIL } else { 0 };
+            let tail = if carded(TAIL) { TAIL } else { 0 };
             assert_eq!(world.card_bytes() - short, 2 * (FULL + tail) as u64);
         }
         world.finish().await?;
@@ -1084,7 +1091,8 @@ fn a_gang_on_two_kinds_of_card_computes_what_the_slices_of_one_thread_do() {
 /// memory. A value of several chunks that each then hands the other crosses from its tensor
 /// into that memory and out into the other's tensor, all but its short tail. A build that
 /// sends a card every chunk (`clumsy.mesh.card.min_chunk_bytes=0`) moves the short values
-/// and the tail there too, and the counts follow the build.
+/// and the tail there too, and the counts follow the build. A build whose length no chunk
+/// of a route reaches sends a card nothing, and this test is not for it.
 ///
 /// Two processes open the card at once, so neither takes the development lock: whoever runs
 /// this holds it around the run.

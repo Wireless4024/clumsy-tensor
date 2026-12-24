@@ -242,11 +242,19 @@ fn read<B: GpuBackend>(memory: &Buffer<B, u8>, bytes: usize) -> Result<Box<[u8]>
 /// and 512 KiB, so a chunk of 512 KiB lands later in a slot there than it would through the
 /// card. Between two cards neither path was timed
 /// ([#128](https://github.com/Wireless4024/clumsy-tensor/issues/128)).
-pub(crate) const SHORTEST: usize = clumsy_compute_macros::clumsy_config_literal!(
+const SHORTEST: usize = clumsy_compute_macros::clumsy_config_literal!(
     "clumsy.mesh.card.min_chunk_bytes",
     [0..=9223372036854775807],
     1048576
 );
+
+/// Whether a chunk of `length` bytes is shorter than the build sends through the memory of
+/// a card.
+// A build may set the length to 0, and no chunk is short then.
+#[allow(clippy::absurd_extreme_comparisons)]
+pub(crate) const fn short(length: usize) -> bool {
+    length < SHORTEST
+}
 
 /// Memory of a card with a slot for every slot of a lane, as the process that lent it and
 /// the process that borrowed it each hold it. A slot is the stretch of `slot_bytes` at its

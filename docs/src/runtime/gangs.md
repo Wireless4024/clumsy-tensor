@@ -1545,10 +1545,10 @@ one once for each attempt.
   58 GiB/s against 12 to 13 GiB/s on a `gfx1201` card. A chunk shorter than
   1 MiB crosses in a slot. One length serves both cards, and the RTX 4080 set
   it: built with `clumsy.mesh.card.min_chunk_bytes=0`, a tensor of 64 KiB took
-  134 µs from card to card against 32 µs through a slot there, one of
-  512 KiB 135 µs against 102 µs, and one of 1 MiB 135 µs against 191 µs. The
-  `gfx1201` card crossed over lower, between 256 KiB (63 µs against 58 µs)
-  and 512 KiB (62 µs against 81 µs), so the default costs it about 20 µs for
+  133 µs from card to card against 32 µs through a slot there, one of
+  512 KiB 134 µs against 108 µs, and one of 1 MiB 134 µs against 188 µs. The
+  `gfx1201` card crossed over lower, between 256 KiB (60 µs against 58 µs)
+  and 512 KiB (61 µs against 81 µs), so the default costs it about 20 µs for
   a chunk of 512 KiB. Neither a hand-over between two cards nor the length
   that suits one was measured
   ([#128](https://github.com/Wireless4024/clumsy-tensor/issues/128)).

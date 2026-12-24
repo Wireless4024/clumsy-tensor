@@ -132,7 +132,7 @@ impl Source for Outgoing {
 
     #[cfg(all(target_os = "linux", any(feature = "cuda", feature = "hip")))]
     async fn fill_card(&self, lane: &Lane, offset: usize, number: usize, length: usize) -> io::Result<bool> {
-        if length < crate::pool::card::SHORTEST {
+        if crate::pool::card::short(length) {
             return Ok(false);
         }
         let Some(card) = twins(lane, self.bytes.device()) else {
