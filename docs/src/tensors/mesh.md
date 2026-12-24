@@ -270,9 +270,9 @@ and the program computes the window again under the next number. A window
 that is opened without the lost gang has the sums of the replicas that are
 left: what an owner of everything computes when the lost replica's samples
 send nothing back. That is the next window when the process that opens it
-knows of the loss by then, and the one after when another slot found the
-loss only [after it reported on the void
-window](../runtime/gangs.md#run-several-gangs-as-one-job). A mean over the
+knows of the loss by then, and the one after when the word of another slot
+that found the loss [was still on its
+way](../runtime/gangs.md#run-several-gangs-as-one-job). A mean over the
 samples is the program's to divide by what is left, which
 `world.replicas(&window)` tells it. The gangs of a window are sealed after its
 note is taken, so the note cannot say which they are. A program that trains

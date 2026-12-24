@@ -244,13 +244,14 @@ lost gang's share left out, and the window is void in every slot, also where
 the gang's share was reduced. A gang that is lost in one slot is out in all:
 before the publisher opens a window, every member of the hub closes its
 session with each gang the publisher knows to be lost, and the window is
-opened without them. A loss a relay finds after it reported on a window
-reaches the publisher with the relay's next report, so the next window is
-still opened with that gang and is void as well. A spoke waits for its hub as
-long as the hub lives, idle to the launcher as a member
-[between requests](#serve-requests) is, and ends its own attempt when the hub
-is gone. The publisher and a relay wait for each other the same way, at the
-end of the job too.
+opened without them. A relay tells the publisher which gangs it holds
+whenever that changes, so a loss a relay finds after it reported on a window
+has that gang out before the next one. Only when the relay's word is still on
+its way as that window opens is it opened with the gang, and void as well. A
+spoke waits for its hub as long as the hub lives, idle to the launcher as a
+member [between requests](#serve-requests) is, and ends its own attempt when
+the hub is gone. The publisher and a relay wait for each other the same way,
+at the end of the job too.
 
 A gang that was lost and [started again](#what-ends-a-gang) calls
 the hub as the first incarnation did, and every member of the hub that still
@@ -261,10 +262,13 @@ gathered holds the caller to what the cohort agreed before. The members of
 the hub gather each on their own, and what becomes of the gang is the
 publisher's to say, since the publisher seals the windows. A gang the
 publisher seats while it still gathers is one of the cohort, and the first
-window is sealed with it, whatever another member of the hub made of its
-caller. A gang the publisher holds *asks*: it is part of no window, and
-waits as a spoke waits for its hub, also in a slot whose member still
-gathered and seated it. Taking it back is the publisher's program's call:
+window is sealed with it: the publisher's gather lasts until every relay that
+has gathered holds that gang as well. A gang the publisher holds after it
+gathered *asks* once every relay has told the publisher that it holds the
+gang too, however far apart the gang's processes call. It is part of no
+window, and waits as a spoke waits for its hub, also in a slot whose member
+still gathered and seated it. Taking it back is the publisher's program's
+call:
 
 ```rust,ignore
 for member in hub.asking() {
@@ -276,10 +280,10 @@ let window = hub.open(state, note).await?;
 
 `Publisher::asking` names the gangs that ask, in the order of their numbers,
 and `Publisher::admit` has the next window sealed with one of them. Each
-member of the hub then makes the caller it holds a session of that window. A
-member whose caller has yet to come waits for it, up to half the pass
-deadline, and then says that it holds none: the window is void, and the gang
-is out again before the next one. The cohort checks nothing of what the gang
+member of the hub then makes the caller it holds a session of that window,
+and waits for none. A gang that was lost in a slot since the member there
+said that it holds it is not there: the window is void, and the gang is out
+again before the next one. The cohort checks nothing of what the gang
 holds, so a program takes a gang back only into a window whose state the gang
 can come by, and says how in the note of that window. A program that never
 calls `admit` leaves the gang waiting: the job goes on without it, and when
@@ -514,6 +518,12 @@ and learns the rest from the answer.
 | `CLUMSY_INVITATION` | `ADDRESS:PORT,INCARNATION,CREDENTIAL`: where the launcher listens, which incarnation of the gang the run is for, and the word of the job. One value, to pass on whole |
 | `CLUMSY_SLOT` | Optional. The slot this process claims. Without it the launcher gives it the lowest slot that is free when it arrives |
 
+A run is also told in `CLUMSY_GANG` which gang of the job it starts the members
+of, counted from 0. It is for a run that chooses where they start, a host for
+each gang, say. A gang that starts again has a new incarnation and keeps its
+number, so its run places it where it was. A member does not read it: the
+launcher answers it its gang.
+
 With the default `--starts`, the program is run once per slot and each run is
 a member, which is a gang on one host. With `--starts 1` the program is run
 once and starts every member itself, wherever it likes:
@@ -529,8 +539,8 @@ words instead, `env CLUMSY_INVITATION=... program`.
 - **A run lasts as long as the members it started.** The launcher reads a run
   that ends before the gang has started as a gang that will not start, and a
   run that ends badly after every member has finished fails the gang.
-- **A program that was not invited is alone.** With neither variable a process
-  runs every coordinate itself. A program started beside a gang without its
+- **A program that was not invited is alone.** With neither `CLUMSY_INVITATION`
+  nor `CLUMSY_SLOT` a process runs every coordinate itself. A program started beside a gang without its
   invitation is therefore no member: the launcher says that its run ended and
   no member arrived.
 - **Every start claims a slot, or none does.** A claim to a slot that is
@@ -1171,7 +1181,13 @@ which holds directories and links and no file: `docker image rm` removes it.
   Two such containers have also run
   [the example of this page](#write-a-program-for-a-gang) as one gang with a
   card each, an NVIDIA card that only the first could see and an AMD card
-  that only the second could, over a virtual pair.
+  that only the second could, over a virtual pair. A
+  [job that trains](../training/mesh-training.md#replicas-on-other-devices)
+  ran in two such containers by hand as well, over a virtual pair and over
+  the cable, as three gangs, its program placing each gang in a container by
+  `CLUMSY_GANG`, with one directory of the machine that both containers hold
+  for the spans and the checkpoints: the launcher and every member wrote one
+  trace, and a gang that was lost came back in its own container.
   A [Slurm job](#under-slurm) has run a gang, and the feed-forward block of
   [the example](#write-a-program-for-a-gang) as one, over two nodes that are
   two containers of one machine, and its step ends as this page says under
@@ -1247,14 +1263,21 @@ which holds directories and links and no file: `docker image rm` removes it.
   restart. So with `--restarts` above 0 a job whose program takes no gang
   back runs to its end without the gang and then ends with status 1. With
   `--restarts 0` it ends when the gang is lost.
-- **A gang is taken back in every slot or not at all.** The publisher sees
-  the caller of its own slot only. Another member of the hub that holds no
-  caller of the gang as the window opens waits for one, up to half the pass
-  deadline, and every member in its slot is told of the window that much
-  later. When none comes that window is void, and it can take as long as the
-  pass deadline: the members of the gang that were taken may wait for the
-  one that was not. The gang is then expelled, which ends its attempt and
-  costs the job another restart.
+- **A gang is taken back in every slot or not at all.** A gang asks only
+  while every member of the hub holds its caller, by what each relay told
+  the publisher last. One that is lost in a slot after that and before the
+  window opens there is sealed into the window all the same. No member of
+  the hub waits for a caller: the window is void, and it can take as long as
+  the pass deadline, since the members of the gang that were taken may wait
+  for the one that was not. The gang is then expelled, which ends its attempt
+  and costs the job another restart. The first window can come to the same
+  though nobody was lost in between: the publisher's gather does not wait for
+  a relay that still gathers, and that relay can end its gather with an
+  earlier incarnation of a gang than the publisher seated. Unless the later
+  one calls that relay in time, the first window is void when the publisher
+  has sealed it by then, and otherwise the publisher expels the gang it
+  seated before it opens the window. Either way the gang is lost again, at
+  the cost of another restart.
 - **Agreements come before the first window.** A gang that asks is held to
   them in order as it makes its own. One that already waits for a window
   answers no agreement made later, and is lost to it at the pass deadline,

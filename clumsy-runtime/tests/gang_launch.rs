@@ -315,6 +315,16 @@ fn a_member_the_launcher_started() {
             })
         }
     };
+    // A run is told the gang it starts the members of, which is the gang its member sits in.
+    let told = std::env::var("CLUMSY_GANG").ok();
+    if told.as_deref() != Some(&*bootstrap.gang.gang.to_string()) {
+        let line = format!(
+            "a run told gang {told:?} has a member in gang {}\n",
+            bootstrap.gang.gang
+        );
+        io::stderr().write_all(line.as_bytes()).unwrap();
+        exit(1);
+    }
     #[cfg(feature = "fastrace")]
     clumsy_runtime::gang::report_spans_from_env().unwrap();
     let role = bootstrap.member.get("role").unwrap_or("member");
@@ -1962,8 +1972,7 @@ async fn windows(bootstrap: &Bootstrap, takes: bool, dies: bool) -> io::Result<(
                 }
                 // A job that asks for it holds the publisher here, with a gang that asks.
                 attempt.point("the.taking").await?;
-                // The publisher holds the caller of its own slot, and a relay waits for the
-                // one of its own when the window opens before that one has called.
+                // The gang asks once every member of the hub holds the caller of its slot.
                 if takes {
                     assert!(hub.asking().iter().all(|member| hub.admit(*member)));
                 }
@@ -2015,6 +2024,22 @@ fn several_gangs_join_a_cohort_and_reduce_a_window() {
         "{}",
         written(&launcher.stdout)
     );
+}
+
+#[test]
+fn a_run_for_each_gang_starts_the_members_of_the_gang_it_is_told() {
+    // A run says which gang it is told and starts both members of it. A member seated in
+    // another gang than its run was told leaves badly.
+    let options = ["--gangs", "3", "--setting", "cohort=window"];
+    let script = r#"echo "a run of gang $CLUMSY_GANG"; "$@" & "$@" & wait"#;
+    let launcher = started_by("2", &options, script);
+    let (said, told) = (written(&launcher.stdout), written(&launcher.stderr));
+    assert!(launcher.status.success(), "{said}{told}");
+    for gang in 0..3 {
+        let run = format!("a run of gang {gang}\n");
+        assert_eq!(said.matches(&run).count(), 1, "{said}");
+    }
+    assert_eq!(holders(&launcher, "of epoch 1 holds 6 as Commit"), 6, "{said}");
 }
 
 #[test]
@@ -2238,6 +2263,32 @@ fn a_spoke_gang_that_starts_again_is_taken_back_into_the_next_window() {
     assert_eq!(said.lines().filter(void).count(), 4, "{said}{told}");
     // The next one holds the share of every gang in both slots, that of the gang that came
     // back included.
+    assert_eq!(holders(&launcher, " holds 6 of window 1 as Commit"), 6, "{said}{told}");
+    assert_eq!(holders(&launcher, "Commit"), 6, "{said}");
+}
+
+/// A gang that starts again with its members calling the hub further apart than half the
+/// deadline of a pass: the gang asks once the last of them has called, and the window that
+/// takes it back holds it in both slots.
+#[cfg(unix)]
+#[test]
+fn a_spoke_gang_whose_members_call_far_apart_is_taken_back_in_one_window() {
+    // Every member in slot 1 of a spoke gang holds before it calls its hub, for three quarters
+    // of the deadline of a pass. The member in slot 0 calls at once.
+    let more = [
+        "--restarts",
+        "1",
+        "--pass-deadline-ms",
+        "2000",
+        "--hold",
+        "1:cohort.call.before=1500",
+    ];
+    let (launcher, _) = gang(&job("cohort=spoke-comes-back", &more));
+    let (said, told) = (written(&launcher.stdout), written(&launcher.stderr));
+    assert!(launcher.status.success(), "{said}{told}");
+    assert_eq!(told.matches(" failed and starts again: ").count(), 1, "{told}");
+    let void = |line: &&str| !line.starts_with("gang 1 ") && line.ends_with(" of window 0 as Void");
+    assert_eq!(said.lines().filter(void).count(), 4, "{said}{told}");
     assert_eq!(holders(&launcher, " holds 6 of window 1 as Commit"), 6, "{said}{told}");
     assert_eq!(holders(&launcher, "Commit"), 6, "{said}");
 }
@@ -2726,8 +2777,8 @@ fn a_gang_stopped_while_it_is_taken_back_voids_the_window_it_is_taken_into() {
         &["--restarts", "2", "--hold", "0:the.taking"],
     );
     let (mut launcher, trace) = tracing("taken-back", &options);
-    // The publisher holds once the gang that started again asks: its member in the
-    // publisher's slot has called, and waits for a window.
+    // The publisher holds once the gang that started again asks: every member of the hub
+    // holds its caller, and the gang's members wait for a window.
     let (launcher, told, rest) = told_until(&mut launcher, " holds at the.taking", 1);
     signal(seated(&trace, 1, 0), libc::SIGSTOP);
     signal(launcher.id(), libc::SIGUSR1);

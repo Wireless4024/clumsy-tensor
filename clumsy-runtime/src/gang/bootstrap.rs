@@ -18,6 +18,7 @@ use std::{
 
 const INVITATION: &str = "CLUMSY_INVITATION";
 const SLOT: &str = "CLUMSY_SLOT";
+const GANG: &str = "CLUMSY_GANG";
 
 /// What a launcher hands every program it starts for one gang incarnation, the same for each
 /// of them: where it listens and the words to say there.
@@ -93,6 +94,13 @@ impl Invitation {
     pub fn hand_to(&self, program: &mut Command) {
         program.env_remove(INVITATION).env_remove(SLOT);
         program.envs(self.variables());
+    }
+
+    /// Tell `program`, in its environment as `CLUMSY_GANG`, which gang of the job its run
+    /// starts the members of. It is for a run that chooses where its members start: a host
+    /// for each gang, say. A member is answered its gang and does not read the variable.
+    pub(super) fn name_gang(program: &mut Command, gang: u32) {
+        program.env(GANG, gang.to_string());
     }
 
     /// Arrive at the launcher: say the words of this invitation, be seated and take what the

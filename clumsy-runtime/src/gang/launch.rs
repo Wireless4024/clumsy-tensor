@@ -291,6 +291,10 @@ pub enum End {
 /// Run `program` for each gang of `job`, with an [`Invitation`] in its environment, and stand
 /// by until the job has ended.
 ///
+/// A run is told in `CLUMSY_GANG` as well which gang of the job it starts the members of. The
+/// number is the same in every incarnation of that gang, so a run can choose by it where its
+/// members start, the first time and each time the gang starts again.
+///
 /// The program is run [`starts`](Job::starts) times for each gang incarnation, as processes
 /// of this host that inherit standard output and error and read nothing from standard input.
 /// Whatever they start, on this host or on another inside the job's [fabric](Job::fabric),
@@ -350,7 +354,7 @@ pub enum End {
 /// what a refused member said is a line on standard error as well. A member of a gang that has not ended may have said
 /// so when another gang's failure ends the job, or the hub's failure its epoch: the job then ends as refused too,
 /// and no restart is spent. `program` keeps the invitation of the last gang incarnation in its
-/// environment.
+/// environment, and the number of its gang.
 ///
 /// On Linux the host kills a run of `program` that is still there when the thread that called
 /// is gone, as it is once the launcher was killed. `program` keeps that request as well. It
@@ -807,6 +811,7 @@ impl Running {
             slot: None,
         };
         invitation.hand_to(program);
+        Invitation::name_gang(program, gang.gang);
 
         let runs = job.starts.unwrap_or(gang.slots);
         let mut starts = Starts {

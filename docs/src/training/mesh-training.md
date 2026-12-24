@@ -244,14 +244,13 @@ What it costs, and where it stops:
   within the [pass deadline](../runtime/gangs.md#options) of the others. That
   deadline is also every wait inside a gang and the time after which a member
   is taken for stuck, so raising it for a long restore slows the detection of
-  every lost member. A process of the gang that calls the hub after the
-  window has opened is waited for, up to half that deadline, and the processes
-  in its slot start the step that much later.
+  every lost member. A gang asks only once every one of its processes has
+  called the hub, however far apart they call, and nobody waits for a process
+  as the window opens.
 - A checkpoint without a mark takes nobody back, and neither does one whose
   askers have all gone again by the time it has its mark. A window that takes
   a gang back and comes out void may not have either: the gang was lost
-  again, or one of its processes had not called the hub half a pass deadline
-  after the window opened. A gang that stands after such a window stays,
+  again inside it. A gang that stands after such a window stays,
   whatever voided it. A window that none of the gangs it names stands in took
   nobody back. In each case the next try waits one step, and twice as many
   after each further try in a row that ends this way. A gang whose restore fails
@@ -279,7 +278,7 @@ What it costs, and where it stops:
   ran is another build, which the hub
   [refuses](../runtime/gangs.md#what-ends-a-gang), and a refusal ends the
   job.
-- Taking a gang back has run in F64, on one host and one local filesystem,
+- Taking a gang back has run in F64, on one machine and one local filesystem,
   as three gangs of two members: with every gang on the CPU, and with the
   gang that comes back on a CUDA card or on a HIP card.
 
@@ -337,12 +336,17 @@ first of them window 38. In F64 the loss of every window was the same.
   0 wrote, and so does every replica of a later epoch that starts from a
   checkpoint.
 - The numbers are of dense F32 and F64 values under AdamW, with every member
-  one default build. Not measured: BF16 parameters, a build with another
+  one default build. The replicas held one state as well with the replica on
+  CUDA in one container and those on HIP and on the CPU in a second, a cable
+  between two ports of the machine as the only network between them and one
+  directory of the machine that both hold for the checkpoints: after 64 F32
+  windows, and in F64 after the replica on HIP was lost, started in its
+  container again and restored from that directory the checkpoint the replica
+  on CUDA wrote. Not measured: BF16 parameters, a build with another
   [arithmetic policy](../kernels/arithmetic-policy.md), the `vendor-math`
-  feature, other cards, replicas on several hosts, a replay on a card, a job
-  that resumes an epoch with a replica on a card, a checkpoint that a replica
-  on a card wrote and another restores, and the restore of an F32 checkpoint
-  in a job or on a CUDA card.
+  feature, other cards, replicas on separate machines, a replay on a card, a
+  job that resumes an epoch with a replica on a card, and the restore of an
+  F32 checkpoint in a job or on a CUDA card.
 
 ## What ends a process
 
