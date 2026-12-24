@@ -478,6 +478,7 @@ has the rules for names and for what counts as newest.
 | `--slots N` | required | The number of members of a gang |
 | `--gangs N` | 1 | The number of gangs, each with the same members. Gang 0 is the [hub](#run-several-gangs-as-one-job) the others join |
 | `--starts N` | the number of slots | How many times the program is run for each gang, each run [starting one member or several](#start-the-members-anywhere) |
+| `--memory-node-per-run` | off | Keep each run of the program, and all it starts, to [a memory node of its own](#keep-each-member-to-a-memory-node): the node's CPUs and its memory |
 | `--fabric NETWORK` | `127.0.0.0/8` | The network the members reach each other and the launcher over, as `ADDRESS/PREFIX`. Every host of the job has exactly one address inside it, and a member that listens outside it is refused |
 | `--job NAME` | `gang` | The name the members know the job by |
 | `--setting NAME=VALUE` | none | A setting every member is handed alike. Repeatable |
@@ -619,6 +620,74 @@ over, and the launcher listens on the first node's address in it.
 - **What a member writes comes through `srun`.** The last line of a member
   is lost when `srun` goes with a launcher that was killed, and when the
   node is cut off.
+
+## Keep each member to a memory node
+
+A host with several memory nodes is several small machines on one board:
+each node has CPUs and memory of its own, and reaching the memory of another
+costs more. With `--memory-node-per-run` the launcher starts each run of the
+program on a node of its own, so a gang with a member for each node computes
+as it would on as many hosts:
+
+```console
+$ CLUMSY_DEVICE=cpu clumsy-gang --slots 2 --memory-node-per-run --trace job.trace -- target/debug/examples/mesh_mlp
+$ grep 'kept to' job.trace
+0.004485 job gang epoch 1 gang 0 incarnation 1: run 0 of its program is process 1499168, kept to memory node 0 and CPUs 0-7,16-23
+0.004730 job gang epoch 1 gang 0 incarnation 1: run 1 of its program is process 1499169, kept to memory node 1 and CPUs 8-15,24-31
+```
+
+A run has the CPUs of its node that the launcher itself may use, and every
+page it is first to write is on the node and on no other. The launcher starts
+the run so, and everything the run starts inherits both. The program needs no
+change: a member counts the CPUs of its node as all there are, and its pages
+are on the node whichever of its threads writes them first.
+
+Two kinds of memory are not a run's own. A page of a file that was in memory
+before the run came to it stays where it is, so two runs of one program share
+its text and a data file both read. And one member writes a
+[slot of their route](#how-a-payload-crosses) and the other reads it, so a
+page of it is on the node of one of the two.
+
+- **The runs take the nodes in order.** Run 0 of gang 0 has the first node,
+  and the runs of each gang after it follow. An incarnation of a gang that
+  starts again has the nodes its gang had.
+- **A node counts when the launcher can use it.** It has memory, the
+  launcher's control group may allocate from it, and the launcher's own CPUs
+  hold one of the node's. A memory policy the launcher runs under itself, as
+  `numactl --membind` gives one, does not count: a run is put under its own. A
+  launcher that was itself moved to one node has that one node to give,
+  whether `taskset`, a batch system or a daemon such as `numad` moved it.
+  Start it with the CPUs the gang is to have, as `taskset -c 0-31
+  clumsy-gang ...` does on a machine of 32.
+- **A job with more runs than nodes is refused**, before anything starts and
+  with status 78. No two runs of a job share a node, and two jobs on one host
+  both begin at its first node unless each launcher is started on other CPUs:
+
+  ```text
+  clumsy-gang: the job has 2 runs of its program to keep to a memory node each, and its launcher has one memory node to give: node 1 with CPUs 8-15,24-31
+  ```
+
+- **A member that fills its node is out of memory.** The kernel reclaims
+  memory on the node, and failing that ends a process, rather than place a
+  page on another node: what [`PagePolicy::Bind`](index.md#where-a-domains-memory-goes)
+  is for one block, for everything the member allocates.
+- **A slot is on no chosen node.** A run takes its slot when it arrives, so
+  a `--member SLOT:NAME=VALUE` does not say which node that member is on.
+- **What is kept is a run.** With `--starts 1` the one run of a gang has one
+  node, and so has what it starts itself. A member that another service
+  starts for it, as a step of a batch system is started, is no child of the
+  run and keeps to what that service gives it.
+- **A run is started on its node and not fenced in.** Whatever may set the
+  CPUs of a process later can move it, a daemon that balances memory nodes
+  for one, and so can the program itself.
+- **Linux only**, and where a thread may set its CPUs and its memory policy.
+  Elsewhere a job that asks for it is refused before anything starts. A
+  Docker container with the default profile refuses it until it is given
+  `--cap-add SYS_NICE`:
+
+  ```text
+  clumsy-gang: the launcher cannot keep a thread to memory node 0 and CPUs 0-7,16-23, as it would each run: Operation not permitted (os error 1)
+  ```
 
 ## Read the record
 
@@ -1401,8 +1470,12 @@ one once for each attempt.
 - **Serving is the program's.** A gang has its idle time and its announced
   passes from the library, and no more. One member announces, and the gang
   runs one pass at a time. `clumsy-inference` does not run as a gang.
-- **Every member uses every core.** The launcher gives the members no CPU
-  sets of their own.
+- **A host is divided by whole memory nodes or not at all.** Without
+  [`--memory-node-per-run`](#keep-each-member-to-a-memory-node) every member
+  uses every core the launcher may. With it a run has one node, and the
+  launcher gives no smaller set of CPUs, puts no two runs on one node and
+  seats no slot on a node of the job's choosing. Runs on the two nodes of one
+  machine are what was tested.
 - **A session between every pair.** Each member opens a session with every
   other one, so a gang of `n` members holds `n(n-1)/2` of them. Nothing routes
   a payload through a third member.

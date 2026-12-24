@@ -36,7 +36,6 @@ impl core::ops::Deref for TensorMut {
 impl TensorMut {
     /// Explicit mutation owns the write. Detach only the local kernel binding,
     /// keeping the caller's leaf identity and storage intact.
-    #[cfg(any(feature = "cuda", feature = "hip", feature = "dynamic"))]
     pub(crate) fn untracked_alias(&mut self) -> Self {
         Self(self.0.detach())
     }

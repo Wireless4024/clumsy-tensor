@@ -68,6 +68,80 @@ fn node_mask(nodes: &[u32]) -> io::Result<Vec<c_ulong>> {
     Ok(mask)
 }
 
+/// The memory policy a thread runs under: where the kernel puts a page the
+/// thread is first to write, in a range that has no policy of its own. A
+/// thread hands its policy on to the threads and the processes it starts,
+/// and a program keeps the policy it was started under.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct ThreadPolicy {
+    /// The mode with the flags it carries, as the kernel says it.
+    mode: c_int,
+    mask: [c_ulong; MOST_NODES / LONG_BITS],
+}
+
+impl ThreadPolicy {
+    /// The policy the calling thread runs under.
+    pub(crate) fn current() -> io::Result<Self> {
+        let mut policy = Self {
+            mode: 0,
+            mask: [0; MOST_NODES / LONG_BITS],
+        };
+        let (no_address, of_the_thread): (*const c_void, c_ulong) = (core::ptr::null(), 0);
+        // SAFETY: the mode is one integer and the mask has room for the bits
+        // it is said to.
+        let failed = unsafe {
+            libc::syscall(
+                libc::SYS_get_mempolicy,
+                &raw mut policy.mode,
+                policy.mask.as_mut_ptr(),
+                (MOST_NODES + 1) as c_ulong,
+                no_address,
+                of_the_thread,
+            )
+        };
+        if failed == 0 {
+            Ok(policy)
+        } else {
+            Err(io::Error::last_os_error())
+        }
+    }
+
+    /// The memory of `nodes` and no other, as [`PagePolicy::Bind`] is for a
+    /// block.
+    pub(crate) fn bound_to(nodes: &[u32]) -> io::Result<Self> {
+        let named = node_mask(nodes)?;
+        if named.is_empty() {
+            return Err(invalid("a placement names at least one memory node"));
+        }
+        let mut mask = [0; MOST_NODES / LONG_BITS];
+        mask[..named.len()].copy_from_slice(&named);
+        Ok(Self {
+            mode: libc::MPOL_BIND,
+            mask,
+        })
+    }
+
+    /// Have the calling thread run under this policy from here on.
+    pub(crate) fn apply(&self) -> io::Result<()> {
+        // SAFETY: the mask holds the bits it is said to, and the call only
+        // reads them. The kernel reads one bit fewer than the count it is
+        // given.
+        let failed = unsafe {
+            libc::syscall(
+                libc::SYS_set_mempolicy,
+                c_long::from(self.mode),
+                self.mask.as_ptr(),
+                (MOST_NODES + 1) as c_ulong,
+            )
+        };
+        if failed == 0 {
+            Ok(())
+        } else {
+            Err(io::Error::last_os_error())
+        }
+    }
+}
+
 /// A block of whole pages that no other block shares: an anonymous mapping
 /// of its own, unmapped when dropped. Its pages are placed as its
 /// [`PagePolicy`] asked when they are first written, whichever thread writes.

@@ -73,27 +73,6 @@ fn halves() -> Option<(CpuSet, CpuSet)> {
     (!left.is_empty()).then(|| (union(left), union(right)))
 }
 
-/// Each memory node a domain here can place pages on, with the allowed CPUs
-/// local to it: a node the process may allocate from that has memory.
-fn placeable() -> Vec<(u32, CpuSet)> {
-    let topology = Topology::snapshot();
-    topology
-        .memory_nodes
-        .iter()
-        .filter(|node| {
-            node.bytes != Some(0)
-                && topology
-                    .allowed_memory_nodes
-                    .as_ref()
-                    .is_none_or(|allowed| allowed.contains(&node.id))
-        })
-        .filter_map(|node| {
-            let cpus = node.cpus.as_ref()?.intersection(&topology.allowed);
-            (!cpus.is_empty()).then_some((node.id, cpus))
-        })
-        .collect()
-}
-
 fn ramp(len: usize) -> Vec<f32> {
     (0..len).map(|index| (index % 251) as f32).collect()
 }
@@ -229,7 +208,7 @@ fn results_are_the_same_bits_under_every_pool_arrangement() -> Result<()> {
 
     // A domain that places its memory maps each of these outputs as pages of
     // its own. Where a value is kept changes no value.
-    if let Some((_, cpus)) = placeable().into_iter().next() {
+    if let Some((_, cpus)) = Topology::snapshot().usable_memory_nodes().first() {
         for policy in [PagePolicy::Prefer, PagePolicy::Bind] {
             let mut runtime = domain(cpus.clone()).memory_policy(policy).build()?;
             let placed = PagePlacement {
@@ -318,7 +297,7 @@ fn a_binding_domain_keeps_its_large_blocks_on_its_own_memory_nodes() -> Result<(
     // the pages are agrees with it and proves less: the workers that write a
     // forked output are local to the node already, and the thread that
     // writes the smaller one may be.
-    for (node, cpus) in placeable() {
+    for (node, cpus) in Topology::snapshot().usable_memory_nodes() {
         let mut runtime = domain(cpus).memory_policy(PagePolicy::Bind).build()?;
         let nodes = runtime.domain().expect("a domain").memory_nodes().to_vec();
         assert!(nodes.contains(&node), "{nodes:?}");
@@ -364,8 +343,8 @@ fn a_binding_domain_keeps_its_large_blocks_on_its_own_memory_nodes() -> Result<(
 #[test]
 fn a_bound_block_first_written_from_another_node_stays_on_its_own() -> Result<()> {
     let _turn = turn();
-    let nodes = placeable();
-    let [(node, near), (_, far), ..] = nodes.as_slice() else {
+    let nodes = Topology::snapshot().usable_memory_nodes();
+    let [(node, near), (_, far), ..] = &*nodes else {
         // One node leaves no other to write from.
         return Ok(());
     };

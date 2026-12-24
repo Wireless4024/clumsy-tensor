@@ -92,6 +92,31 @@ fn a_bound_block_lands_on_its_node_whichever_thread_writes_it() {
 }
 
 #[test]
+fn a_thread_bound_to_a_node_first_writes_its_pages_there() {
+    for node in usable_nodes() {
+        // A thread of its own: the policy is the thread's, and no other test runs under it.
+        let bound = move || {
+            let before = ThreadPolicy::current().unwrap();
+            let bound = ThreadPolicy::bound_to(&[node]).unwrap();
+            bound.apply().unwrap();
+            assert_eq!(ThreadPolicy::current().unwrap(), bound);
+            // The block asks for nothing, so the thread's policy places its pages.
+            let pages = Pages::map(64 * page_size(), 1, PagePolicy::FirstTouch, &[]).unwrap();
+            write_every_page(&pages);
+            let seen = residency(pages.as_ptr(), pages.bytes()).unwrap();
+            assert!(seen.iter().all(|&seen| seen == Some(node)), "node {node}: {seen:?}");
+            before.apply().unwrap();
+            assert_eq!(ThreadPolicy::current().unwrap(), before);
+        };
+        std::thread::spawn(bound).join().unwrap();
+    }
+    assert_eq!(
+        ThreadPolicy::bound_to(&[]).unwrap_err().kind(),
+        io::ErrorKind::InvalidInput
+    );
+}
+
+#[test]
 fn a_preferred_block_keeps_every_node_it_prefers() {
     let nodes = usable_nodes();
     let Some(&first) = nodes.first() else {

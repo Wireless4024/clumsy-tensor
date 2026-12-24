@@ -1,4 +1,9 @@
 //! Gangs whose members are processes: this test binary, started by the `clumsy-gang` launcher.
+#[cfg(target_os = "linux")]
+use clumsy_runtime::topology::{
+    CpuSet,
+    Topology,
+};
 use clumsy_runtime::{
     gang::{
         Attempt,
@@ -324,6 +329,41 @@ fn runs(process: u32) -> bool {
         .is_some_and(|rest| rest.trim_start().starts_with(['Z', 'X']))
 }
 
+/// The CPUs the calling thread may run on, and the memory policy the kernel says it runs
+/// under.
+#[cfg(target_os = "linux")]
+fn kept_to() -> (CpuSet, String) {
+    // A mapping with no policy of its own is listed under the policy of the thread asked of.
+    let maps = std::fs::read_to_string("/proc/thread-self/numa_maps").unwrap();
+    let policy = maps.lines().next().and_then(|line| line.split(' ').nth(1)).unwrap();
+    (CpuSet::of_current_thread().unwrap(), policy.into())
+}
+
+/// What a thread this process starts keeps to: its CPUs, the memory nodes it first writes
+/// its pages on, and its memory policy.
+#[cfg(target_os = "linux")]
+fn home() -> String {
+    use clumsy_runtime::pages::{
+        PagePolicy,
+        Pages,
+        page_size,
+        residency,
+    };
+    let started = || {
+        let pages = Pages::map(64 * page_size(), 1, PagePolicy::FirstTouch, &[]).unwrap();
+        for offset in (0..pages.bytes()).step_by(page_size()) {
+            // SAFETY: the offset is inside the mapping, which nothing else uses.
+            unsafe { pages.as_ptr().add(offset).write(1) };
+        }
+        let written = residency(pages.as_ptr(), pages.bytes()).unwrap();
+        let mut nodes: Vec<u32> = written.iter().map(|node| node.expect("a written page")).collect();
+        nodes.dedup();
+        (kept_to(), nodes)
+    };
+    let ((cpus, policy), nodes) = std::thread::spawn(started).join().unwrap();
+    format!("CPUs {cpus}, writes its pages on nodes {nodes:?} and runs under {policy}")
+}
+
 #[test]
 fn a_member_the_launcher_started() {
     // The program of one gang incarnation leaves before a member of it arrives.
@@ -378,6 +418,10 @@ fn a_member_the_launcher_started() {
         fastrace::set_reporter(Stalled, fastrace::collector::Config::default());
     }
     println!("slot {} is process {}", bootstrap.slot, std::process::id());
+    #[cfg(target_os = "linux")]
+    if bootstrap.job.get("says") == Some("home") {
+        println!("process {} keeps to {}", std::process::id(), home());
+    }
     if let Some(lineage) = &bootstrap.lineage {
         println!("epoch {} is handed the lineage at {lineage}", bootstrap.gang.epoch);
     }
@@ -1488,6 +1532,220 @@ fn a_program_is_seated_in_the_slot_it_claims() {
         told.contains(" arrived and was turned away: every slot of the gang is taken"),
         "{told}"
     );
+}
+
+/// Whether this host lets a thread set the CPUs it runs on and the memory policy it runs
+/// under. A sandbox may deny either.
+#[cfg(target_os = "linux")]
+fn may_keep_a_thread() -> bool {
+    let asked = || {
+        let size = size_of::<libc::cpu_set_t>();
+        let (nothing, default) = (0usize, libc::c_long::from(libc::MPOL_DEFAULT));
+        // SAFETY: the first call fills the mask and the second reads it. The policy calls
+        // name no address, no mask and no node.
+        unsafe {
+            let mut cpus: libc::cpu_set_t = core::mem::zeroed();
+            libc::sched_getaffinity(0, size, &raw mut cpus) == 0
+                && libc::sched_setaffinity(0, size, &raw const cpus) == 0
+                && libc::syscall(libc::SYS_get_mempolicy, nothing, nothing, nothing, nothing, nothing) == 0
+                && libc::syscall(libc::SYS_set_mempolicy, default, nothing, nothing) == 0
+        }
+    };
+    // A thread of its own, which alone is left with what it asked for.
+    std::thread::spawn(asked).join().unwrap()
+}
+
+/// Whether this host lets a process ask which memory node a page of its own is on, which is
+/// how a member here says where its pages are. A sandbox may deny that and still let a
+/// thread be kept to a node.
+#[cfg(target_os = "linux")]
+fn may_see_its_pages() -> bool {
+    let written = 1u8;
+    clumsy_runtime::pages::residency(&raw const written, 1).is_ok()
+}
+
+/// The memory nodes a launcher here keeps runs to, with the CPUs it gives each. None on a
+/// system that describes no node, and none on a host that lets no thread be kept to one,
+/// where the launcher refuses a job that asks for it.
+#[cfg(target_os = "linux")]
+fn kept_nodes() -> Box<[(u32, CpuSet)]> {
+    let nodes = Topology::snapshot().usable_memory_nodes();
+    if nodes.is_empty() || may_keep_a_thread() {
+        return nodes;
+    }
+    let (launcher, _) = gang(&["--slots", "1", "--memory-node-per-run"]);
+    let (said, told) = (written(&launcher.stdout), written(&launcher.stderr));
+    assert_eq!(launcher.status.code(), Some(EXIT_REFUSED.into()), "{said}{told}");
+    assert_eq!(said, "");
+    let (node, cpus) = &nodes[0];
+    let cannot = format!("clumsy-gang: the launcher cannot keep a thread to memory node {node} and CPUs {cpus}, ");
+    assert!(told.starts_with(&cannot), "{told}");
+    Box::default()
+}
+
+/// What the member that is `process` says it keeps to, when the launcher kept the process
+/// to `node` and `cpus`.
+#[cfg(target_os = "linux")]
+fn at_home(process: &str, node: u32, cpus: &CpuSet) -> String {
+    format!("process {process} keeps to CPUs {cpus}, writes its pages on nodes [{node}] and runs under bind:{node}\n")
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_run_keeps_to_the_memory_node_its_launcher_gave_it() {
+    let nodes = kept_nodes();
+    if nodes.is_empty() || !may_see_its_pages() {
+        return;
+    }
+    let count = nodes.len().to_string();
+    // The runs take the nodes in order, gang by gang: all in one gang, and one in each gang.
+    let mut layouts = vec![("1", &*count)];
+    if nodes.len() > 1 {
+        layouts.push((&*count, "1"));
+    }
+    for (gangs, slots) in layouts {
+        let options = ["--gangs", gangs, "--slots", slots];
+        let homes = ["--memory-node-per-run", "--setting", "says=home"];
+        let (mut launcher, trace) = tracing(&format!("homes-{gangs}"), &[&options[..], &homes[..]].concat());
+        let launcher = launcher.output().unwrap();
+        let (said, told) = (written(&launcher.stdout), written(&launcher.stderr));
+        assert!(launcher.status.success(), "{said}{told}");
+        let lines = std::fs::read_to_string(&trace).unwrap();
+        std::fs::remove_file(&trace).unwrap();
+        let runs = nodes.len() / gangs.parse::<usize>().unwrap();
+        for (at, (node, cpus)) in nodes.iter().enumerate() {
+            let (of, run) = (
+                format!(" gang {} incarnation ", at / runs),
+                format!(": run {} of its program is process ", at % runs),
+            );
+            let kept = format!(", kept to memory node {node} and CPUs {cpus}");
+            let started = |line: &&str| line.contains(&of) && line.contains(&run) && line.ends_with(&kept);
+            let started = lines.lines().find(started).unwrap_or_else(|| panic!("{lines}"));
+            let process = started.split(" is process ").nth(1).unwrap().split(',').next().unwrap();
+            // The member that the run is finds itself where its launcher says it put the run.
+            assert!(said.contains(&at_home(process, *node, cpus)), "{said}{lines}");
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_gang_that_starts_again_has_the_memory_nodes_it_had() {
+    let nodes = kept_nodes();
+    if nodes.is_empty() {
+        return;
+    }
+    // The member in the last slot is killed in the first incarnation of its gang.
+    let (slots, dies) = (nodes.len().to_string(), format!("{}:role=dies-once", nodes.len() - 1));
+    let again = ["--slots", &slots, "--member", &dies, "--restarts", "1"];
+    let (mut launcher, trace) = tracing("homes-again", &[&again[..], &["--memory-node-per-run"]].concat());
+    let launcher = launcher.output().unwrap();
+    let told = written(&launcher.stderr);
+    assert!(launcher.status.success(), "{told}");
+    let lines = std::fs::read_to_string(&trace).unwrap();
+    std::fs::remove_file(&trace).unwrap();
+    for (run, (node, cpus)) in nodes.iter().enumerate() {
+        let kept = format!(", kept to memory node {node} and CPUs {cpus}");
+        for incarnation in [1, 2] {
+            let started = format!(" gang 0 incarnation {incarnation}: run {run} of its program is process ");
+            let started = |line: &str| line.contains(&started) && line.ends_with(&kept);
+            assert!(lines.lines().any(started), "incarnation {incarnation}: {lines}");
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn what_a_run_starts_keeps_to_the_memory_node_of_the_run() {
+    let nodes = kept_nodes();
+    let Some((node, cpus)) = nodes.first().filter(|_| may_see_its_pages()) else {
+        return;
+    };
+    // One run, and both members are of its starting.
+    let homes = ["--memory-node-per-run", "--setting", "says=home"];
+    let launcher = started_by("2", &homes, r#""$@" & "$@" & wait"#);
+    let (said, told) = (written(&launcher.stdout), written(&launcher.stderr));
+    assert!(launcher.status.success(), "{said}{told}");
+    let processes = processes(&launcher);
+    assert_eq!(processes.len(), 2, "{said}");
+    for (_, process) in processes {
+        assert!(said.contains(&at_home(&process.to_string(), *node, cpus)), "{said}");
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_launcher_has_its_own_cpus_and_memory_back_once_a_run_has_started() {
+    use clumsy_runtime::gang::{
+        End,
+        Fabric,
+        Job,
+        launch,
+    };
+    if kept_nodes().is_empty() {
+        return;
+    }
+    let job = Job {
+        name: "home".into(),
+        rendezvous_deadline: Duration::from_secs(60),
+        pass_deadline: Duration::from_secs(60),
+        settings: Entries::default(),
+        members: [Entries::default()].into(),
+        gangs: 1,
+        starts: None,
+        memory_node_per_run: true,
+        fabric: Fabric::LOOPBACK,
+        record: false,
+        restarts: 0,
+        lineage: None,
+        base: None,
+        holds: Box::default(),
+        trace: None,
+    };
+    let mut program = Command::new(std::env::current_exe().unwrap());
+    program.args(["--exact", MEMBER, "--nocapture"]);
+    program.stdout(std::process::Stdio::null());
+    // The thread that launches is the one that was kept to the node of the run.
+    let before = kept_to();
+    assert_eq!(launch(&job, &mut program).unwrap(), End::Finished);
+    assert_eq!(kept_to(), before);
+}
+
+#[test]
+fn a_job_with_more_runs_than_memory_nodes_to_keep_them_to_is_refused() {
+    #[cfg(target_os = "linux")]
+    let nodes = Topology::snapshot().usable_memory_nodes().len();
+    // Nowhere else is there a node to keep a run to.
+    #[cfg(not(target_os = "linux"))]
+    let nodes = 0;
+    let more = (nodes + 1).to_string();
+    let runs = if nodes == 0 {
+        "1 run".to_owned()
+    } else {
+        format!("{more} runs")
+    };
+    let trace = std::env::temp_dir().join(format!("clumsy-gang-trace-homeless-{}", std::process::id()));
+    let asked = ["--memory-node-per-run", "--trace", trace.to_str().unwrap()];
+    // The runs of every gang count, and a job says with `--starts` how many a gang has.
+    for options in [
+        ["--gangs", "1", "--slots", &*more],
+        ["--gangs", &*more, "--slots", "1"],
+        ["--starts", &*more, "--slots", "1"],
+    ] {
+        let (launcher, _) = gang(&[&options[..], &asked[..]].concat());
+        let (said, told) = (written(&launcher.stdout), written(&launcher.stderr));
+        assert_eq!(launcher.status.code(), Some(EXIT_REFUSED.into()), "{said}{told}");
+        // Nothing started, and the launcher had not begun the job.
+        assert_eq!(said, "");
+        assert!(!trace.exists(), "{told}");
+        #[cfg(target_os = "linux")]
+        assert!(
+            told.starts_with(&format!(
+                "clumsy-gang: the job has {runs} of its program to keep to a memory node each, and its launcher has "
+            )),
+            "{told}"
+        );
+    }
 }
 
 #[test]

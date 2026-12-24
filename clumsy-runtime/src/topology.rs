@@ -500,6 +500,26 @@ impl Topology {
             .collect()
     }
 
+    /// Each memory node the process can keep a thread to, with the allowed
+    /// CPUs local to the node, in node order: a node that has memory, that
+    /// the process may allocate from and that has an allowed CPU. Empty when
+    /// no node says which CPUs are local to it.
+    pub fn usable_memory_nodes(&self) -> Box<[(u32, CpuSet)]> {
+        let may_allocate = |node: u32| {
+            self.allowed_memory_nodes
+                .as_ref()
+                .is_none_or(|allowed| allowed.contains(&node))
+        };
+        self.memory_nodes
+            .iter()
+            .filter(|node| node.bytes != Some(0) && may_allocate(node.id))
+            .filter_map(|node| {
+                let cpus = node.cpus.as_ref()?.intersection(&self.allowed);
+                (!cpus.is_empty()).then_some((node.id, cpus))
+            })
+            .collect()
+    }
+
     /// Read the machine from a tree laid out as `/sys`, for `process`.
     ///
     /// A part the tree does not hold, or holds malformed, is left empty or

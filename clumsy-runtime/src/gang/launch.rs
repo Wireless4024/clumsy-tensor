@@ -28,6 +28,12 @@ use super::{
     },
     refuse,
 };
+#[cfg(target_os = "linux")]
+use crate::pages::ThreadPolicy;
+use crate::topology::{
+    CpuSet,
+    Topology,
+};
 use std::{
     fmt,
     fs::{
@@ -226,6 +232,19 @@ pub struct Job {
     /// that starts every member of a gang itself, a step of a batch system for one, is run
     /// once.
     pub starts: Option<u32>,
+    /// Whether each run of the program keeps to a memory node of its own: it runs on the
+    /// CPUs of the node that the launcher's process may use, and a page it is first to write
+    /// is on the node and on no other. A run is started so and hands it on to all it starts,
+    /// so a member is on its node as on a machine that has nothing else: it counts the node's
+    /// CPUs as all there are, and a member that runs out of the node's memory is short of
+    /// memory. A page of a file that was in memory before stays where it is, so the runs of
+    /// one program share its text. The runs take the
+    /// [nodes](Topology::usable_memory_nodes) in order, gang by gang, and an incarnation of
+    /// a gang that starts again takes the nodes its gang had. A job with more runs than the
+    /// launcher has such nodes is [refused](super::Refusal), as is one on a system that is
+    /// not Linux and one on a host that does not let a thread set its CPUs and its memory
+    /// policy. Without this a run may use what the launcher may.
+    pub memory_node_per_run: bool,
     /// The network the members reach each other and the launcher over. The launcher listens
     /// at the one address this host has inside it, and a member that listens for its sessions
     /// outside it is [refused](super::Refusal).
@@ -370,9 +389,10 @@ pub enum End {
 /// see one gone, or read or write the ledger of its lineage, and says nothing about how the
 /// job would have ended. It ends the job: a launcher that does not know what it left behind
 /// starts nothing more. An error that is a [refusal](super::refusal) is of what the job was
-/// given, before anything started: a [fabric](Job::fabric) this host has no one address in, a
-/// lineage whose path is not UTF-8, or a base that the lineage holds no mark of or that came
-/// without a lineage.
+/// given, before anything started: a [fabric](Job::fabric) this host has no one address in,
+/// more runs than the launcher has [memory nodes](Job::memory_node_per_run) to keep each to
+/// its own or a host that lets it keep no thread to one, a lineage whose path is not UTF-8,
+/// or a base that the lineage holds no mark of or that came without a lineage.
 pub fn launch(job: &Job, program: &mut Command) -> io::Result<End> {
     let slots = u32::try_from(job.members.len()).ok().filter(|slots| *slots > 0);
     let slots =
@@ -385,16 +405,109 @@ pub fn launch(job: &Job, program: &mut Command) -> io::Result<End> {
             "a gang takes at least one run of its program to start",
         ));
     }
-    // A fabric this host has no one address in is refused before anything starts.
+    // A job with more runs than there are memory nodes to keep each to its own is refused
+    // before anything starts, and so is a fabric this host has no one address in.
+    let homes = homes(job, slots)?;
     job.fabric.local()?;
     let trace = Trace::open(job)?;
     trace.say(format_args!("begins: gangs {}, slots {slots}", job.gangs));
-    let ended = epochs(job, slots, &trace, program);
+    let ended = epochs(job, slots, homes.as_deref(), &trace, program);
     match &ended {
         Ok(ended) => trace.say(format_args!("ends: {}", Told(ended))),
         Err(error) => trace.say(format_args!("ends over an error of its launcher: {error}")),
     }
     ended
+}
+
+/// The memory node each run of `job` keeps to, with the CPUs of the node the run may use:
+/// the runs of gang 0 first, then those of each gang after it, so run `run` of gang `gang`
+/// has entry `gang * runs + run` where a gang has `runs` runs. Nothing when the job keeps
+/// its runs to no node. A job with more runs than nodes is refused, and so is one whose
+/// launcher the host does not let keep a thread to the first of them.
+fn homes(job: &Job, slots: u32) -> io::Result<Option<Box<[(u32, CpuSet)]>>> {
+    if !job.memory_node_per_run {
+        return Ok(None);
+    }
+    if !cfg!(target_os = "linux") {
+        return Err(refuse("keeping a run to a memory node of its own takes Linux"));
+    }
+    let nodes = Topology::snapshot().usable_memory_nodes();
+    let runs = u64::from(job.gangs) * u64::from(job.starts.unwrap_or(slots));
+    if runs > nodes.len() as u64 {
+        let given = nodes.iter().map(|(node, cpus)| format!("node {node} with CPUs {cpus}"));
+        let given = given.collect::<Vec<_>>().join(", ");
+        let has = match nodes.len() {
+            0 => "no memory node that it may use a CPU of".to_owned(),
+            1 => format!("one memory node to give: {given}"),
+            nodes => format!("{nodes} memory nodes to give: {given}"),
+        };
+        let counted = if runs == 1 {
+            "1 run".to_owned()
+        } else {
+            format!("{runs} runs")
+        };
+        return Err(refuse(format!(
+            "the job has {counted} of its program to keep to a memory node each, and its launcher has {has}"
+        )));
+    }
+    // A host that lets no thread be kept to a node says so here, where nothing has started.
+    #[cfg(target_os = "linux")]
+    if let Some((node, cpus)) = nodes.first() {
+        Kept::to(*node, cpus).map_err(|error| {
+            refuse(format!(
+                "the launcher cannot keep a thread to memory node {node} and CPUs {cpus}, as it would each run: {error}"
+            ))
+        })?;
+    }
+    Ok(Some(nodes))
+}
+
+/// The calling thread kept to one memory node until this is dropped: to the CPUs it is
+/// handed, and to the memory of the node. A process the thread starts meanwhile is born so,
+/// and stays so whatever becomes of the thread.
+#[cfg(target_os = "linux")]
+struct Kept {
+    /// The CPUs the thread had, once it has been moved off them.
+    cpus: Option<CpuSet>,
+    /// The memory policy the thread ran under, once it has been put under another.
+    memory: Option<ThreadPolicy>,
+}
+
+#[cfg(target_os = "linux")]
+impl Kept {
+    fn to(node: u32, cpus: &CpuSet) -> io::Result<Self> {
+        let (had, under) = (CpuSet::of_current_thread()?, ThreadPolicy::current()?);
+        let mut kept = Self {
+            cpus: None,
+            memory: None,
+        };
+        // A step that fails leaves the one before it to be given back, and no other.
+        cpus.pin_current_thread()?;
+        kept.cpus = Some(had);
+        ThreadPolicy::bound_to(&[node])?.apply()?;
+        kept.memory = Some(under);
+        Ok(kept)
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for Kept {
+    fn drop(&mut self) {
+        // Each is given back on its own: one that the host keeps does not hold the other.
+        let cpus = self.cpus.as_ref().and_then(|cpus| {
+            let error = cpus.pin_current_thread().err()?;
+            Some(format!("the CPUs {cpus} it had: {error}"))
+        });
+        let memory = self.memory.as_ref().and_then(|memory| {
+            let error = memory.apply().err()?;
+            Some(format!("the memory policy it had: {error}"))
+        });
+        for kept in [cpus, memory].into_iter().flatten() {
+            // One write: the members share this standard error.
+            let line = format!("clumsy gang: the launcher's thread did not get back {kept}\n");
+            let _ = io::stderr().write_all(line.as_bytes());
+        }
+    }
 }
 
 /// How a job or a gang ended, as a trace says it.
@@ -411,8 +524,15 @@ impl fmt::Display for Told<'_> {
     }
 }
 
-/// Run the epochs of `job`, whose gangs have `slots` members, to the end of the job.
-fn epochs(job: &Job, slots: u32, trace: &Trace, program: &mut Command) -> io::Result<End> {
+/// Run the epochs of `job`, whose gangs have `slots` members, to the end of the job. Each
+/// run keeps to its entry of `homes` when the job has them.
+fn epochs(
+    job: &Job,
+    slots: u32,
+    homes: Option<&[(u32, CpuSet)]>,
+    trace: &Trace,
+    program: &mut Command,
+) -> io::Result<End> {
     #[cfg(target_os = "linux")]
     tie(program);
     let mut ledger = None;
@@ -463,7 +583,7 @@ fn epochs(job: &Job, slots: u32, trace: &Trace, program: &mut Command) -> io::Re
             None => first.epoch + 1,
         };
         trace.say(format_args!("epoch {} begins", first.epoch));
-        if let Some(ended) = epoch(job, trace, &mut first, &mut restarts, &mut again, program)? {
+        if let Some(ended) = epoch(job, homes, trace, &mut first, &mut restarts, &mut again, program)? {
             return Ok(ended);
         }
     }
@@ -536,6 +656,7 @@ fn begin(job: &Job, trace: &Trace, ledger: &mut Ledger, base: Option<(u64, u64)>
 /// handed out last: no two gangs of a job are of one incarnation.
 fn epoch(
     job: &Job,
+    homes: Option<&[(u32, CpuSet)]>,
     trace: &Trace,
     last: &mut Identity,
     restarts: &mut u32,
@@ -558,7 +679,7 @@ fn epoch(
     // which every gang starts again, or the first attempt when none had.
     let mut after: Box<[Option<Box<str>>]> = gangs.iter().map(|_| again.clone()).collect();
     let hub = next(0);
-    gangs[0] = Some(Running::start(job, trace, hub.clone(), None, program)?);
+    gangs[0] = Some(Running::start(job, homes, trace, hub.clone(), None, program)?);
     // Where the members of the hub listen for the other gangs, by slot, once all have said.
     let mut counterparts: Option<Box<[Box<str>]>> = (job.gangs == 1).then(Box::default);
     loop {
@@ -633,7 +754,7 @@ fn epoch(
             }
             let addresses = counterparts.as_deref().expect("a gang that ran was handed its hub");
             let hub = Some((hub.incarnation, addresses));
-            let started = Running::start(job, trace, next(number), hub, program)?;
+            let started = Running::start(job, homes, trace, next(number), hub, program)?;
             gangs[number as usize] = Some(started);
         }
         // A hub that is failing ends its epoch: the gangs that would call it are not started.
@@ -643,7 +764,7 @@ fn epoch(
                 let addresses: Box<[Box<str>]> = table.seats().iter().map(counterpart).collect::<io::Result<_>>()?;
                 for number in 1..job.gangs {
                     let hub = Some((hub.incarnation, &*addresses));
-                    let started = Running::start(job, trace, next(number), hub, program)?;
+                    let started = Running::start(job, homes, trace, next(number), hub, program)?;
                     gangs[number as usize] = Some(started);
                 }
                 counterparts = Some(addresses);
@@ -762,9 +883,11 @@ struct Running {
 impl Running {
     /// Run the program for `gang`, which is one incarnation of a gang of `job`. A gang
     /// other than the hub is handed `hub`: the hub's incarnation, and where its members
-    /// listen for the other gangs, by slot.
+    /// listen for the other gangs, by slot. Each run keeps to its entry of `homes`, which
+    /// [`homes`] made for the job, when the job has them.
     fn start(
         job: &Job,
+        homes: Option<&[(u32, CpuSet)]>,
         trace: &Trace,
         gang: Identity,
         hub: Option<(u64, &[Box<str>])>,
@@ -821,12 +944,18 @@ impl Running {
             trace: trace.clone(),
         };
         for run in 0..runs {
+            let home = homes.map(|homes| &homes[(gang.gang * runs + run) as usize]);
             // A gang started in part is no gang: the runs that did start go with the error.
-            let child = program.stdin(Stdio::null()).spawn();
-            let child = child.map_err(|error| {
+            let child = Self::run(program, home).map_err(|error| {
                 io::Error::new(error.kind(), format!("run {run} of the program did not start: {error}"))
             })?;
-            trace.say(format_args!("run {run} of its program is process {}", child.id()));
+            match home {
+                Some((node, cpus)) => trace.say(format_args!(
+                    "run {run} of its program is process {}, kept to memory node {node} and CPUs {cpus}",
+                    child.id()
+                )),
+                None => trace.say(format_args!("run {run} of its program is process {}", child.id())),
+            }
             starts.runs.push(Start {
                 child,
                 left: None,
@@ -850,6 +979,24 @@ impl Running {
             released: RELEASES.load(Relaxed),
             trace,
         })
+    }
+
+    /// Start one run of `program`, kept to the memory node and the CPUs of `home` when it
+    /// has one. The run takes what the thread that starts it has, so the thread is kept to
+    /// the node for as long as the start takes.
+    fn run(program: &mut Command, home: Option<&(u32, CpuSet)>) -> io::Result<Child> {
+        #[cfg(target_os = "linux")]
+        let _kept = match home {
+            Some((node, cpus)) => Some(Kept::to(*node, cpus).map_err(|error| {
+                let told = format!("its launcher was not kept to memory node {node} and CPUs {cpus}: {error}");
+                io::Error::new(error.kind(), told)
+            })?),
+            None => None,
+        };
+        // No job keeps a run to a node anywhere else.
+        #[cfg(not(target_os = "linux"))]
+        let _ = home;
+        program.stdin(Stdio::null()).spawn()
     }
 
     /// Have the members go on whose hold has lasted or was released, then take in what the
