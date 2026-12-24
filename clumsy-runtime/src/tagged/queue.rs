@@ -97,8 +97,8 @@ impl CompletionQueue {
         q.reg.watch_fabric(Rc::downgrade(&q));
         Ok(q)
     }
-    /// The error of an operation the queue carries no more: why it stopped. A queue lets go of an operation only
-    /// as it stops, and it records the cause first.
+    /// The error of an operation the queue carries no more: why it stopped. Only a queue that stops lets go of
+    /// an operation without the provider's answer, and it records the cause first.
     pub(super) fn over(&self) -> io::Error {
         io::Error::other(self.stopped.get().map_or("tagged fabric stopped", |cause| &**cause))
     }
@@ -262,12 +262,15 @@ impl CompletionQueue {
             buffer,
         })
     }
-    /// Stop the queue for `cause`, unless it has stopped: the first cause is the one that stays. Every operation
-    /// it held ends with that cause, and so does every one that comes after.
+    /// Stop the queue for `cause`, unless it has stopped: the first cause is the one that stays. It is the error
+    /// of every operation that comes after, and of each one the queue held once the endpoint has closed and let
+    /// go of its buffer.
     pub(super) fn stop(&self, cause: impl Into<Box<str>>) {
-        if self.stopped.get().is_some() || self.stopped.set(cause.into()).is_err() {
+        // A later cause is not even made into text.
+        if self.stopped.get().is_some() {
             return;
         }
+        let _ = self.stopped.set(cause.into());
         self.reg.clear_read(&self.wait);
         self.reg.clear_write(&self.writable);
         let ops = self.ops.take();

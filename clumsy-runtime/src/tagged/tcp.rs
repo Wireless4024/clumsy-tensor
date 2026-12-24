@@ -116,9 +116,10 @@ impl Tcp {
             w.wake()
         }
     }
-    /// Why the session ended, once it has.
-    pub fn ended(&self) -> Option<String> {
-        self.state.borrow().error.clone()
+    /// Why the session writes no more, once it is ending or has ended.
+    pub fn over(&self) -> Option<String> {
+        let s = self.state.borrow();
+        s.ending.clone().or_else(|| s.error.clone())
     }
     pub fn run(self: Rc<Self>) -> impl Future<Output = ()> {
         struct Reader(Rc<Tcp>);
@@ -184,11 +185,7 @@ impl Tcp {
         let _permit = self.writes.acquire().await;
         // A session that is ending or has ended writes no more, and says why. What the peer of an ending one had
         // written is still to be read, so the refusal leaves the session as it is.
-        let over = {
-            let s = self.state.borrow();
-            s.ending.clone().or_else(|| s.error.clone())
-        };
-        if let Some(cause) = over {
+        if let Some(cause) = self.over() {
             return (Err(io::Error::other(cause)), data);
         }
         let mut header = [0; 12];
@@ -207,14 +204,17 @@ impl Tcp {
             }
         }
         let mut guard = Frame(Some(self));
+        // A write that fails once the session is ending or has ended met a socket the session itself closed:
+        // why the session ends is the answer, and what the socket says of a closed half is not.
+        let cut = |error: io::Error| self.over().map_or(error, io::Error::other);
         if let Err(error) = self.socket.write_all(Box::<[u8]>::from(header)).await.0 {
-            return (Err(error), data);
+            return (Err(cut(error)), data);
         }
-        let result = self.socket.write_all(data).await;
-        if result.0.is_ok() {
+        let (written, data) = self.socket.write_all(data).await;
+        if written.is_ok() {
             guard.0 = None;
         }
-        result
+        (written.map_err(cut), data)
     }
     pub async fn recv(&self, tag: u64, capacity: usize) -> io::Result<Vec<u8>> {
         struct Wait<'a>(&'a Tcp, u64);

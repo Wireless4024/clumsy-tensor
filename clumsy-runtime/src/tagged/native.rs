@@ -703,6 +703,19 @@ mod session {
         })
     }
 
+    // The word starts before anything has marked the session, and the session closes its writing half under it:
+    // what the socket says of a closed half is not the answer.
+    #[test]
+    #[ignore = "requires libfabric with FI_TAGGED and FI_WAIT_FD"]
+    fn a_word_under_way_when_the_fabric_stops_is_told_why() -> io::Result<()> {
+        fabric(async |one, _other| {
+            one.stop_fabric(GONE);
+            let cut = one.say(TAG, b"more".to_vec()).await.0.unwrap_err();
+            assert_eq!(cut.to_string(), GONE);
+            Ok(())
+        })
+    }
+
     // The receive was posted before the fabric stopped and the others come after: each is told what stopped it.
     #[test]
     #[ignore = "requires libfabric with FI_TAGGED and FI_WAIT_FD"]

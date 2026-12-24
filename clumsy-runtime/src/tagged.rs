@@ -279,7 +279,7 @@ impl TaggedEndpoint {
                 let (reader, ended) = (words.clone(), q.clone());
                 let stream_end = crate::spawn(async move {
                     reader.clone().run().await;
-                    ended.stop(reader.ended().unwrap_or_else(|| "tagged reader stopped".into()))
+                    ended.stop(reader.over().unwrap_or_else(|| "tagged reader stopped".into()))
                 });
                 let session = Self {
                     words,
