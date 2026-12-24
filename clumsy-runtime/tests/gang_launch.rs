@@ -315,6 +315,16 @@ fn a_member_the_launcher_started() {
             })
         }
     };
+    // A run is told the gang it starts the members of, which is the gang its member sits in.
+    let told = std::env::var("CLUMSY_GANG").ok();
+    if told.as_deref() != Some(&*bootstrap.gang.gang.to_string()) {
+        let line = format!(
+            "a run told gang {told:?} has a member in gang {}\n",
+            bootstrap.gang.gang
+        );
+        io::stderr().write_all(line.as_bytes()).unwrap();
+        exit(1);
+    }
     #[cfg(feature = "fastrace")]
     clumsy_runtime::gang::report_spans_from_env().unwrap();
     let role = bootstrap.member.get("role").unwrap_or("member");

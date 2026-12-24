@@ -807,6 +807,7 @@ impl Running {
             slot: None,
         };
         invitation.hand_to(program);
+        Invitation::name_gang(program, gang.gang);
 
         let runs = job.starts.unwrap_or(gang.slots);
         let mut starts = Starts {

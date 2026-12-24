@@ -514,6 +514,10 @@ and learns the rest from the answer.
 | `CLUMSY_INVITATION` | `ADDRESS:PORT,INCARNATION,CREDENTIAL`: where the launcher listens, which incarnation of the gang the run is for, and the word of the job. One value, to pass on whole |
 | `CLUMSY_SLOT` | Optional. The slot this process claims. Without it the launcher gives it the lowest slot that is free when it arrives |
 
+A run is also told in `CLUMSY_GANG` which gang of the job it starts the members
+of, counted from 0. It is for a run that chooses where they start, a host for
+each gang, say. A member does not read it: the launcher answers it its gang.
+
 With the default `--starts`, the program is run once per slot and each run is
 a member, which is a gang on one host. With `--starts 1` the program is run
 once and starts every member itself, wherever it likes:
