@@ -414,7 +414,10 @@ thread narrows its own affinity. The mask says where threads may run and the
 quota says how much; a container can have a wide mask and a small quota.
 A value the system does not report stays unknown: a device without a memory
 node has `None`, not node 0, and a system that does not describe its caches has
-no cache groups.
+no cache groups. `topology.usable_memory_nodes()` lists each memory node a
+thread of the process can be kept to, with the allowed CPUs local to it: a
+node that has memory, that the process may allocate from and that has an
+allowed CPU.
 
 Every field is plain data. Build a `Topology` by hand to describe a machine
 that is not there, or read a saved tree with `Topology::read_from` on Linux.

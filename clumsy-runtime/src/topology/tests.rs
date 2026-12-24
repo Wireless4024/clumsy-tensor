@@ -245,3 +245,32 @@ fn a_system_tree_is_read_into_plain_data() {
     assert!(empty.memory_nodes.is_empty() && empty.attachments.is_empty());
     std::fs::remove_dir_all(&root).unwrap();
 }
+
+#[test]
+fn a_usable_memory_node_has_memory_an_allowed_cpu_and_leave_to_allocate() {
+    let node = |id, cpus: Option<&str>, bytes| MemoryNode {
+        id,
+        cpus: cpus.map(set),
+        bytes,
+        distances: Box::default(),
+    };
+    let mut topology = Topology {
+        allowed: set("0-1,4,8"),
+        memory_nodes: [
+            node(0, Some("0-1,4-5"), Some(1 << 30)),
+            // No memory.
+            node(1, Some("2-3,8"), Some(0)),
+            // No allowed CPU.
+            node(2, Some("6-7"), Some(1 << 30)),
+            // A node that does not say how much memory it has is taken to have some.
+            node(3, Some("8-9"), None),
+            // No word on which CPUs are local to it.
+            node(4, None, Some(1 << 30)),
+        ]
+        .into(),
+        ..Topology::default()
+    };
+    assert_eq!(&*topology.usable_memory_nodes(), [(0, set("0-1,4")), (3, set("8"))]);
+    topology.allowed_memory_nodes = Some([0, 1, 2].into());
+    assert_eq!(&*topology.usable_memory_nodes(), [(0, set("0-1,4"))]);
+}

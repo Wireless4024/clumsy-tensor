@@ -44,6 +44,11 @@ with 2 when this command line does not read.
                                run starting one member or several [--slots]
   --gangs N                    the number of gangs, each with the same
                                members. Gang 0 is the hub the others join [1]
+  --memory-node-per-run        keep each run of PROGRAM, and all it starts, to
+                               a memory node of its own: the CPUs of the node
+                               that this launcher may use, and its memory and
+                               no other. A job with more runs than there are
+                               such nodes is refused
   --job NAME                   the name the members know the job by [gang]
   --setting NAME=VALUE         a setting every member is handed alike
   --member SLOT:NAME=VALUE     a setting of one member, published to the others
@@ -202,6 +207,7 @@ fn command_line(mut arguments: impl Iterator<Item = OsString>) -> Result<(Job, C
     let mut slots: Option<u32> = None;
     let mut gangs = 1u32;
     let mut starts: Option<u32> = None;
+    let mut memory_node_per_run = false;
     let mut name = "gang".to_owned();
     let mut settings = Vec::new();
     let mut of_members = Vec::new();
@@ -223,6 +229,10 @@ fn command_line(mut arguments: impl Iterator<Item = OsString>) -> Result<(Job, C
         }
         if option == "--record" {
             record = true;
+            continue;
+        }
+        if option == "--memory-node-per-run" {
+            memory_node_per_run = true;
             continue;
         }
         let value = arguments.next().and_then(|value| value.into_string().ok());
@@ -292,6 +302,7 @@ fn command_line(mut arguments: impl Iterator<Item = OsString>) -> Result<(Job, C
         members: (0..slots).map(of_member).collect::<Result<_, _>>()?,
         gangs,
         starts,
+        memory_node_per_run,
         fabric,
         record,
         restarts,

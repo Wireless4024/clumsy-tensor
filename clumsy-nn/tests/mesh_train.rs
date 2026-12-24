@@ -1084,6 +1084,7 @@ fn job_traced(
         members: vec![Entries::default(); 2].into(),
         gangs: 3,
         starts: None,
+        memory_node_per_run: false,
         fabric: Fabric::LOOPBACK,
         record: false,
         restarts,
