@@ -102,8 +102,9 @@ pub type CardWait<'a, T> = Pin<Box<dyn Future<Output = io::Result<T>> + 'a>>;
 ///
 /// An error of the kind [`Unsupported`](io::ErrorKind::Unsupported) from [`lend`](Self::lend)
 /// or [`borrow`](Self::borrow) says that the two cards never lend each other memory, by what
-/// they are or by their vendor's rules: the pair stays in its slots and nobody is told. Any
-/// other error says that they set out to and could not, which the operator is told.
+/// they are or by their vendor's rules: the pair stays in its slots, and the operator is not
+/// told. Any other error, and every error of a later step, says that they set out to and could
+/// not, which the operator is told.
 pub trait Lender {
     /// Memory on this member's card for `slots` slots of `slot_bytes`, slot after slot from
     /// its start: the memory, the descriptor that names it to another process, and the words
@@ -117,10 +118,10 @@ pub trait Lender {
 
     /// Write `bytes` over the start of memory this member [borrowed](Self::borrow), the way a
     /// chunk crosses: out of memory of its own card.
-    fn write<'a>(&'a self, borrowed: &'a Rc<dyn Any>, bytes: Vec<u8>) -> CardWait<'a, ()>;
+    fn write<'a>(&'a self, borrowed: &'a Rc<dyn Any>, bytes: Box<[u8]>) -> CardWait<'a, ()>;
 
     /// The first `bytes` bytes of memory this member [lent](Self::lend).
-    fn read<'a>(&'a self, lent: &'a Rc<dyn Any>, bytes: usize) -> CardWait<'a, Vec<u8>>;
+    fn read<'a>(&'a self, lent: &'a Rc<dyn Any>, bytes: usize) -> CardWait<'a, Box<[u8]>>;
 }
 
 /// Say what carries the chunks of this end of `session`, and take what the other end says.
@@ -433,8 +434,8 @@ mod linux {
 
     /// The bytes an end writes over the whole of what it borrowed when the other end said
     /// `seed`, and that end looks for in what it lent.
-    fn pattern(seed: u64, bytes: usize) -> Vec<u8> {
-        let mut pattern = vec![0; bytes];
+    fn pattern(seed: u64, bytes: usize) -> Box<[u8]> {
+        let mut pattern = vec![0; bytes].into_boxed_slice();
         let mut word = seed;
         for part in pattern.chunks_mut(8) {
             // A step of SplitMix64: no two parts of a slab repeat, whatever the seed.
@@ -466,19 +467,25 @@ mod linux {
         let apart = |why: Box<str>, failed| Ok(Cards::Apart { why, failed });
         let theirs = |why: &str| -> Box<str> { format!("the other end says: {why}").into() };
         // A lender that says its card never could has not failed.
-        let failed = |error: &io::Error| error.kind() != io::ErrorKind::Unsupported;
+        let never = |error: &io::Error| error.kind() == io::ErrorKind::Unsupported;
         let (bytes, seed) = (CHUNK * SLOTS, word());
 
-        let lent: Result<(&dyn Lender, Rc<dyn Any>, Box<str>), (Box<str>, bool)> = match (choice, lender) {
-            (CardChoice::Apart, _) => Err(("this build lends no memory of a card".into(), false)),
-            (CardChoice::Linked, None) => Err(("it was handed nothing that lends memory of a card".into(), false)),
-            (CardChoice::Linked, Some(lender)) => (lender.lend(CHUNK, SLOTS))
-                .and_then(|(memory, descriptor, words)| {
-                    hand(there, &descriptor)?;
-                    Ok((lender, memory, words))
-                })
-                .map_err(|error| (format!("its card lends no memory: {error}").into(), failed(&error))),
-        };
+        let lent: Result<(&dyn Lender, Rc<dyn Any>, Box<str>), (Box<str>, bool)> =
+            match (choice, lender) {
+                (CardChoice::Apart, _) => Err(("this build lends no memory of a card".into(), false)),
+                (CardChoice::Linked, None) => Err(("it was handed nothing that lends memory of a card".into(), false)),
+                (CardChoice::Linked, Some(lender)) => match lender.lend(CHUNK, SLOTS) {
+                    Ok((memory, descriptor, words)) => hand(there, &descriptor)
+                        .map(|()| (lender, memory, words))
+                        .map_err(|error| {
+                            (
+                                format!("it could not hand the memory of its card over: {error}").into(),
+                                true,
+                            )
+                        }),
+                    Err(error) => Err((format!("its card lends no memory: {error}").into(), !never(&error))),
+                },
+            };
         let offer: Word = match &lent {
             Ok((_, _, words)) => Ok(format!("{seed:016x} {words}").into()),
             Err((why, _)) => Err(why.clone()),
@@ -494,9 +501,12 @@ mod linux {
             return Err(malformed("an end lends memory of its card and names no pattern for it"));
         };
 
+        // A card that reaches the memory and then cannot write it has failed, whatever it says.
+        let mut could = true;
         let borrowed = async {
             let descriptor = OwnedFd::from(taken(here)?);
-            let outward = lender.borrow(descriptor, words, CHUNK, SLOTS)?;
+            let outward =
+                (lender.borrow(descriptor, words, CHUNK, SLOTS)).inspect_err(|error| could = !never(error))?;
             lender.write(&outward, pattern(their_seed, bytes)).await?;
             Ok::<_, io::Error>(outward)
         };
@@ -508,8 +518,7 @@ mod linux {
         let heard = exchange(session, &said).await?;
         let outward = match (borrowed, said, heard) {
             (Ok(outward), _, Ok(_)) => outward,
-            (Err(error), Err(why), _) => return apart(why, failed(&error)),
-            (Ok(_), Err(why), _) => return apart(why, true),
+            (_, Err(why), _) => return apart(why, could),
             (_, Ok(_), Err(why)) => return apart(theirs(&why), false),
             (Err(error), Ok(_), Ok(_)) => return Err(error),
         };
@@ -695,6 +704,8 @@ mod linux {
             /// The error this lender's card reaches no memory another lent with, when it
             /// reaches none.
             pub refuses: Option<(io::ErrorKind, &'static str)>,
+            /// The kind of error this lender's card lends no memory with, when it lends none.
+            pub lends_none: Option<io::ErrorKind>,
             /// Whether what this lender writes arrives changed.
             pub garbles: bool,
         }
@@ -713,6 +724,9 @@ mod linux {
 
         impl Lender for Plain {
             fn lend(&self, slot_bytes: usize, count: usize) -> io::Result<(Rc<dyn Any>, Descriptor, Box<str>)> {
+                if let Some(kind) = self.lends_none {
+                    return Err(io::Error::new(kind, "no memory to lend"));
+                }
                 let file = make(slot_bytes, count)?;
                 // SAFETY: a test is both ends, and writes a twin only as the route orders.
                 let memory = unsafe { slots(&file, slot_bytes, count)? };
@@ -734,7 +748,7 @@ mod linux {
                 Ok(Rc::new(unsafe { slots(&File::from(descriptor), slot_bytes, count)? }))
             }
 
-            fn write<'a>(&'a self, borrowed: &'a Rc<dyn Any>, mut bytes: Vec<u8>) -> CardWait<'a, ()> {
+            fn write<'a>(&'a self, borrowed: &'a Rc<dyn Any>, mut bytes: Box<[u8]>) -> CardWait<'a, ()> {
                 Box::pin(async move {
                     if self.garbles {
                         let middle = bytes.len() / 2;
@@ -748,14 +762,14 @@ mod linux {
                 })
             }
 
-            fn read<'a>(&'a self, lent: &'a Rc<dyn Any>, bytes: usize) -> CardWait<'a, Vec<u8>> {
+            fn read<'a>(&'a self, lent: &'a Rc<dyn Any>, bytes: usize) -> CardWait<'a, Box<[u8]>> {
                 Box::pin(async move {
                     let mut read = Vec::with_capacity(bytes);
                     for slot in whole(mine(lent))? {
                         read.extend_from_slice(slot.as_bytes());
                     }
                     read.truncate(bytes);
-                    Ok(read)
+                    Ok(read.into())
                 })
             }
         }
@@ -916,6 +930,23 @@ mod linux {
                     assert_eq!(&*why, says);
                     assert!(!failed);
                 }
+                // One whose card never lends has not failed, and one whose card should have has.
+                for (kind, fails) in [(io::ErrorKind::Other, true), (io::ErrorKind::Unsupported, false)] {
+                    let none = Plain {
+                        lends_none: Some(kind),
+                        ..Plain::default()
+                    };
+                    let (lends, lends_none) = carded(linked, (CardChoice::Linked, Some(&none))).await?;
+                    let (why, failed) = apart(lends_none);
+                    assert!(why.starts_with("its card lends no memory: "), "{why}");
+                    assert_eq!(failed, fails);
+                    let (why, failed) = apart(lends);
+                    assert!(
+                        why.starts_with("the other end says: its card lends no memory: "),
+                        "{why}"
+                    );
+                    assert!(!failed);
+                }
                 Ok(())
             })
         }
@@ -925,7 +956,7 @@ mod linux {
             crate::block_on(async {
                 let honest = Plain::default();
                 let linked = (CardChoice::Linked, Some(&honest as &dyn Lender));
-                // The end whose card reaches nothing is the one that failed, and says so.
+                // The end whose card reaches nothing is the one that says so.
                 // One whose card never could has not failed, and one whose card could have has.
                 for (kind, fails) in [(io::ErrorKind::Other, true), (io::ErrorKind::Unsupported, false)] {
                     let far = Plain {

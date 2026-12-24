@@ -221,7 +221,7 @@ pub trait Source {
     /// once the card has finished. A source whose bytes are not on the card that reaches
     /// that memory says no and writes nothing, and is asked to [fill](Self::fill) the slot.
     /// The route keeps the slot meanwhile, and a wait that is dropped early leaves the card
-    /// writing: what it writes [keeps the memory](Lane::card) until then.
+    /// writing: whatever writes there [keeps the memory](Lane::card) until the card has finished.
     fn fill_card(
         &self,
         _lane: &Lane,

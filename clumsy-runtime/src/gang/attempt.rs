@@ -99,9 +99,6 @@ pub(super) struct Shared {
     pub gang: Identity,
     pub slot: u32,
     pub pass_deadline: Duration,
-    /// What lends memory of the card this member runs on, to its route with every other
-    /// member of its gang.
-    pub lender: Option<Rc<dyn Lender>>,
     poisoned: OnceCell<Box<str>>,
     /// Every session that ends with the attempt.
     sessions: RefCell<Vec<TcpStream>>,
@@ -159,7 +156,6 @@ impl Shared {
             },
             slot: 0,
             pass_deadline: Duration::from_secs(1),
-            lender: None,
             poisoned: OnceCell::new(),
             sessions: RefCell::default(),
             lifeline: None,
@@ -615,7 +611,6 @@ async fn gather(
         gang: gang.clone(),
         slot,
         pass_deadline: bootstrap.pass_deadline,
-        lender,
         poisoned: OnceCell::new(),
         sessions: RefCell::new(sessions.iter().map(|(_, session)| session.clone()).collect()),
         lifeline,
@@ -633,7 +628,7 @@ async fn gather(
             RouteChoice::default(),
             TransportChoice::default(),
             CardChoice::default(),
-            shared.lender.clone(),
+            lender.clone(),
         )
         .map_ok(move |route| (peer, route))
     });
