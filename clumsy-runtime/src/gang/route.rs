@@ -1,5 +1,12 @@
 //! A route moves the bytes of a transfer over one session: one transfer each way at a time,
 //! chunk by chunk, and never a chunk the receiver has not asked for.
+//!
+//! A chunk crosses in a slot. The receiver asks for a chunk with a credit that names the slot
+//! it lends for it, the sender fills that slot and says so, and the receiver lends the slot
+//! again once what landed the chunk has let go of it. On a route whose two ends
+//! [share](super::slots) their slots, the word that a slot is filled is all that crosses the
+//! session. On every other route that word carries the chunk's bytes, from the sender's slot
+//! of that number to the receiver's.
 
 #[cfg(feature = "fastrace")]
 use super::tracing;
@@ -10,16 +17,26 @@ use super::{
         within,
     },
     refuse,
+    slots::{
+        Agreed,
+        RouteChoice,
+        SLOTS,
+        agree,
+    },
 };
 use crate::{
     IoBufMut,
     JoinHandle,
-    Slice,
-    buf::ReadBuffers,
+    buf::{
+        ReadBuffer,
+        ReadBuffers,
+    },
+    net::TcpStream,
     sync::LocalSemaphore,
     tagged::{
-        MessageDestination,
+        Policy,
         TaggedEndpoint,
+        Transport,
     },
     transfer::{
         ByteSource,
@@ -33,13 +50,21 @@ use futures_util::{
     future::join,
 };
 use std::{
-    cell::Cell,
+    cell::{
+        Cell,
+        RefCell,
+    },
+    collections::VecDeque,
     fmt,
     future::Future,
-    io,
+    io::{
+        self,
+        Write as _,
+    },
     ops::Range,
     pin::pin,
     rc::Rc,
+    sync::Once,
     time::{
         Duration,
         Instant,
@@ -54,9 +79,12 @@ const DATA: u64 = 3;
 /// The largest tag a route uses.
 pub(super) const TAGS: u64 = DATA;
 
-/// The most bytes that cross in one chunk, and so the most that are in flight to a receiver
-/// that does not read: a session's inbox holds several chunks.
+/// The most bytes that cross in one chunk, and the size of a slot. A receiver asks for
+/// [`SLOTS`] chunks ahead at most, which a session's inbox holds.
 pub(super) const CHUNK: usize = 4 << 20;
+/// What a credit says before the label: the length of the transfer and where the chunk
+/// begins, in eight bytes each, and the number of the slot that is lent for it, in four.
+const ASKED: usize = 8 + 8 + 4;
 const LABEL_MAX: usize = 256;
 const AGREE_MAX: usize = 1 << 16;
 const GOODBYE: &[u8] = b"goodbye";
@@ -78,16 +106,127 @@ impl Above {
     pub const NONE: Self = Self([0; Self::BYTES]);
 }
 
-/// Where one transfer lands. The route asks for the destination of each chunk in order and
-/// hands it back once it holds its bytes, before it asks for the next.
+/// One direction of a route: the slots its chunks cross in.
+pub struct Lane {
+    memory: ReadBuffers,
+}
+
+impl Lane {
+    /// The slots, which are the same mappings for as long as the route stands: what is set
+    /// up for them once holds for every chunk.
+    pub fn memory(&self) -> &ReadBuffers {
+        &self.memory
+    }
+}
+
+/// Where one transfer comes from. The route asks for each chunk in order, into the slot the
+/// receiver lends for it.
+pub trait Source {
+    /// How many bytes the transfer has.
+    fn bytes(&self) -> usize;
+
+    /// Write the bytes from `offset` of the transfer on over the whole of `slot`, a slot of
+    /// `lane`, and give it back once nothing writes it any more: from then on the receiver
+    /// reads it.
+    fn fill(&self, lane: &Lane, offset: usize, slot: ReadBuffer) -> impl Future<Output = io::Result<ReadBuffer>>;
+}
+
+impl<S: ByteSource> Source for S {
+    fn bytes(&self) -> usize {
+        self.byte_len()
+    }
+
+    async fn fill(&self, _: &Lane, offset: usize, slot: ReadBuffer) -> io::Result<ReadBuffer> {
+        let mut report = TransferReport {
+            requested_bytes: self.byte_len(),
+            completed_bytes: offset,
+            ..Default::default()
+        };
+        report.stage(self, slot).await
+    }
+}
+
+/// Where one transfer lands. The route hands over each chunk in order, on its way.
 pub trait Landing {
-    type Chunk: MessageDestination;
+    /// Take `chunk`, whose bytes begin at `offset` of the transfer, [as a slot](Chunk::slot)
+    /// of `lane` or [into memory](Chunk::into) of the landing's own. A landing takes every
+    /// chunk it is handed.
+    fn land(&mut self, lane: &Lane, offset: usize, chunk: Chunk<'_>) -> impl Future<Output = io::Result<()>>;
+}
 
-    /// The destination of the bytes `range` of the transfer.
-    fn chunk(&mut self, range: Range<usize>) -> io::Result<Self::Chunk>;
+/// One chunk of a transfer that the peer was asked for, on its way to where it lands: in
+/// the slot that was lent for it, where the two ends share their slots, and in the session
+/// where they do not. The landing says where it takes it, so no chunk passes through memory
+/// that its landing has no use for.
+pub struct Chunk<'a> {
+    route: &'a Route,
+    slot: ReadBuffer,
+    taken: &'a Cell<bool>,
+    #[cfg(feature = "fastrace")]
+    traced: &'a tracing::Exchange,
+}
 
-    /// `chunk` holds its bytes.
-    fn landed(&mut self, chunk: Self::Chunk) -> io::Result<()>;
+impl Chunk<'_> {
+    /// How many bytes the chunk has.
+    pub fn len(&self) -> usize {
+        self.slot.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.slot.is_empty()
+    }
+
+    /// The chunk in the slot that was lent for it, a slot of the lane it lands from. The
+    /// peer is lent the slot again once it is dropped, so whatever still reads it keeps it
+    /// until then.
+    pub async fn slot(self) -> io::Result<ReadBuffer> {
+        let (route, slot) = (self.route, self.slot);
+        self.taken.set(true);
+        let (length, shared) = (slot.len(), route.staged.is_none());
+        let crossed = async {
+            if shared {
+                route.endpoint.recv_tagged(DATA, Vec::new()).await.0?;
+                return Ok(slot);
+            }
+            let crossed = route.endpoint.recv_into(DATA, length, slot).await;
+            crossed.result.map(|()| crossed.destination)
+        };
+        let crossed = route.within("for a chunk it asked for", crossed);
+        #[cfg(feature = "fastrace")]
+        let crossed = self.traced.waiting(crossed);
+        crossed.await
+    }
+
+    /// The chunk in `into`, which has room for exactly its bytes. The slot that was lent for
+    /// it is free again with that, and on a route that shares none of its slots the bytes go
+    /// from the session to `into` and through no slot.
+    pub async fn into<B: IoBufMut>(self, mut into: B) -> io::Result<B> {
+        let (route, slot) = (self.route, self.slot);
+        self.taken.set(true);
+        let (length, shared) = (slot.len(), route.staged.is_none());
+        if into.bytes_total() != length {
+            return Err(io::Error::other("a chunk is taken into memory of another length"));
+        }
+        let crossed = async {
+            if !shared {
+                let crossed = route.endpoint.recv_into(DATA, length, into).await;
+                return crossed.result.map(|()| crossed.destination);
+            }
+            route.endpoint.recv_tagged(DATA, Vec::new()).await.0?;
+            // SAFETY: `into` has room for `length` bytes, the slot holds as many, and the
+            // peer has said that it writes them no more.
+            unsafe {
+                into.write_ptr()
+                    .copy_from_nonoverlapping(slot.as_bytes().as_ptr(), length);
+                into.set_init(length);
+            }
+            Ok(into)
+        };
+        let crossed = route.within("for a chunk it asked for", crossed);
+        #[cfg(feature = "fastrace")]
+        let crossed = self.traced.waiting(crossed);
+        crossed.await
+    }
 }
 
 /// Lands a transfer in one host buffer.
@@ -105,21 +244,14 @@ impl HostLanding {
 }
 
 impl Landing for HostLanding {
-    type Chunk = Slice<Vec<u8>>;
-
-    fn chunk(&mut self, range: Range<usize>) -> io::Result<Self::Chunk> {
-        let mut buffer = self
-            .0
-            .take()
-            .ok_or_else(|| io::Error::other("a chunk of the buffer is still out"))?;
+    async fn land(&mut self, _: &Lane, offset: usize, chunk: Chunk<'_>) -> io::Result<()> {
+        let gone = || io::Error::other("a chunk before this one did not land");
+        let mut buffer = self.0.take().ok_or_else(gone)?;
+        let range: Range<usize> = offset..offset + chunk.len();
         if range.start != buffer.len() || range.end > buffer.bytes_total() {
             return Err(io::Error::other("a chunk does not follow the bytes that have landed"));
         }
-        Ok(buffer.slice_mut(range))
-    }
-
-    fn landed(&mut self, chunk: Self::Chunk) -> io::Result<()> {
-        self.0 = Some(chunk.into_inner());
+        self.0 = Some(chunk.into(buffer.slice_mut(range)).await?.into_inner());
         Ok(())
     }
 }
@@ -256,8 +388,16 @@ pub struct Route {
     peer: u32,
     endpoint: Rc<TaggedEndpoint>,
     chunk: usize,
-    /// Where a chunk waits between its source and the session.
-    staging: ReadBuffers,
+    /// The slots this end lends, a credit each, and lands from.
+    inward: Lane,
+    /// The slots the peer lends: its memory on a route that shares, this end's on one that
+    /// does not.
+    outward: Lane,
+    /// The slots of `outward` that no chunk is in, by their number. A credit takes the one it
+    /// names, and the word that it is filled puts it back.
+    free: RefCell<Box<[Option<ReadBuffer>]>>,
+    /// Why the chunks cross the session as bytes, when they do.
+    staged: Option<Box<str>>,
     sending: LocalSemaphore,
     receiving: LocalSemaphore,
     agreeing: LocalSemaphore,
@@ -266,22 +406,65 @@ pub struct Route {
 }
 
 impl Route {
-    pub(super) fn open(scope: Rc<dyn Scope>, peer: u32, endpoint: TaggedEndpoint, staging: ReadBuffers) -> Self {
+    /// Open the route to the slot `peer` over `session`, which has shown whose it is and has
+    /// carried nothing else. The two ends first [agree](super::slots) on what its chunks
+    /// cross in, as far as `choice` lets this end, so no transfer finds out later.
+    pub(super) async fn over(
+        scope: Rc<dyn Scope>,
+        peer: u32,
+        session: TcpStream,
+        choice: RouteChoice,
+    ) -> io::Result<Self> {
+        let agreed = agree(&session, choice).await?;
+        // The transport is pinned: every member must pick the same one, and a session that
+        // could match traffic from anywhere would let an earlier incarnation in.
+        let endpoint = TaggedEndpoint::open(session, Policy::TcpOnly).await?;
+        let there = scope.there(peer);
+        if endpoint.transport() != Transport::Tcp {
+            return Err(io::Error::other(format!(
+                "the session with {there} did not open over framed TCP"
+            )));
+        }
+        if endpoint.max_tag() < TAGS {
+            return Err(refuse(format!("the session with {there} has too few tags for a route")));
+        }
+        let (inward, outward, staged) = match agreed {
+            Agreed::Shared { inward, outward } => (inward, outward, None),
+            Agreed::Staged { why, failed } => {
+                if failed {
+                    slower(&scope.here(), &there, &why);
+                }
+                (
+                    ReadBuffers::new(CHUNK, SLOTS)?,
+                    ReadBuffers::new(CHUNK, SLOTS)?,
+                    Some(why),
+                )
+            }
+        };
+        let mut free: Box<[Option<ReadBuffer>]> = (0..outward.slots()).map(|_| None).collect();
+        for _ in 0..outward.slots() {
+            let slot = outward.acquire(outward.slot_bytes())?;
+            let number = outward.number(&slot).expect("a slot of its own pool");
+            free[number] = Some(slot);
+        }
         let endpoint = Rc::new(endpoint);
         let (heard, goodbye) = oneshot::channel();
         let watcher = crate::spawn(watch(endpoint.clone(), scope.clone(), peer, heard));
-        Self {
-            chunk: CHUNK.min(endpoint.max_message()).min(staging.slot_bytes()),
+        Ok(Self {
+            chunk: CHUNK.min(endpoint.max_message()),
             scope,
             peer,
             endpoint,
-            staging,
+            inward: Lane { memory: inward },
+            outward: Lane { memory: outward },
+            free: RefCell::new(free),
+            staged,
             sending: LocalSemaphore::new(1),
             receiving: LocalSemaphore::new(1),
             agreeing: LocalSemaphore::new(1),
             watcher,
             goodbye: Cell::new(Some(goodbye)),
-        }
+        })
     }
 
     /// The slot at the other end.
@@ -289,13 +472,30 @@ impl Route {
         self.peer
     }
 
+    /// Why the chunks of this route cross its session as bytes. `None` on a route whose two
+    /// ends share the memory a chunk crosses in.
+    pub fn staged(&self) -> Option<&str> {
+        self.staged.as_deref()
+    }
+
+    /// The slot a credit names, for a chunk of `length` bytes. A peer that keeps to the
+    /// route names a slot only while no chunk of this end is in it.
+    fn lent(&self, number: u32, length: usize) -> io::Result<ReadBuffer> {
+        let mut free = self.free.borrow_mut();
+        let slot = free.get_mut(number as usize).and_then(Option::take);
+        let mut slot =
+            slot.ok_or_else(|| io::Error::other(format!("a credit names slot {number}, which is not there to lend")))?;
+        slot.set_range(0..length)?;
+        Ok(slot)
+    }
+
     /// Send the whole of `source` as the transfer `label`.
     ///
     /// The peer names the transfer it waits for before each chunk. A peer that waits for
     /// another label or length ends the attempt with a [`Mismatch`], and so does every other
     /// failure, a wait past the deadline and a send dropped part-way.
-    pub async fn send(&self, label: &[u8], source: &impl ByteSource) -> io::Result<()> {
-        let total = source.byte_len();
+    pub async fn send(&self, label: &[u8], source: &impl Source) -> io::Result<()> {
+        let total = source.bytes();
         #[cfg(feature = "fastrace")]
         let traced = tracing::Exchange::begin("gang.send", &*self.scope, self.peer, "label", label, total);
         let _turn = self.sending.acquire().await;
@@ -303,14 +503,10 @@ impl Route {
         traced.turned();
         let chunks = async {
             named(label)?;
-            let mut report = TransferReport {
-                requested_bytes: total,
-                ..Default::default()
-            };
+            let mut offset = 0;
             loop {
-                let offset = report.completed_bytes;
                 let asked = async {
-                    let space = Vec::with_capacity(16 + LABEL_MAX);
+                    let space = Vec::with_capacity(ASKED + LABEL_MAX);
                     let (read, credit) = self.endpoint.recv_tagged(CREDIT, space).await;
                     read.map(|_| credit)
                 };
@@ -318,11 +514,12 @@ impl Route {
                 #[cfg(feature = "fastrace")]
                 let asked = traced.waiting(asked);
                 let asked = asked.await?;
-                let Some((lengths, asked_label)) = asked.split_at_checked(16) else {
+                let Some((fields, asked_label)) = asked.split_at_checked(ASKED) else {
                     return Err(io::Error::other("a credit is too short"));
                 };
-                let asked_total = u64::from_be_bytes(lengths[..8].try_into().unwrap());
-                let asked_offset = u64::from_be_bytes(lengths[8..].try_into().unwrap());
+                let asked_total = u64::from_be_bytes(fields[..8].try_into().unwrap());
+                let asked_offset = u64::from_be_bytes(fields[8..16].try_into().unwrap());
+                let number = u32::from_be_bytes(fields[16..].try_into().unwrap());
                 if (asked_label, asked_total, asked_offset) != (label, total as u64, offset as u64) {
                     return Err(io::Error::other(Mismatch {
                         receiver: self.peer,
@@ -332,16 +529,32 @@ impl Route {
                 }
                 let length = self.chunk.min(total - offset);
                 let chunk = async {
-                    let slot = self.staging.acquire_async(length).await?;
-                    let slot = report.stage(source, slot).await?;
-                    self.endpoint.send_tagged(DATA, slot).await.0
+                    let slot = source.fill(&self.outward, offset, self.lent(number, length)?).await?;
+                    if self.outward.memory.number(&slot) != Some(number as usize) || slot.len() != length {
+                        return Err(io::Error::other("a source gave back another slot than it was to fill"));
+                    }
+                    // Nothing of this end writes the slot from here on. Where the two ends
+                    // share it, that is all the peer has to hear.
+                    let slot = match self.staged {
+                        None => {
+                            self.endpoint.send_tagged(DATA, Vec::new()).await.0?;
+                            slot
+                        }
+                        Some(_) => {
+                            let (sent, slot) = self.endpoint.send_tagged(DATA, slot).await;
+                            sent?;
+                            slot
+                        }
+                    };
+                    self.free.borrow_mut()[number as usize] = Some(slot);
+                    Ok(())
                 };
                 self.within("to hand over a chunk", chunk).await?;
                 self.scope.sent(length);
                 #[cfg(feature = "fastrace")]
                 traced.moved(length);
-                report.completed_bytes += length;
-                if report.completed_bytes >= total {
+                offset += length;
+                if offset >= total {
                     return Ok(());
                 }
             }
@@ -354,9 +567,10 @@ impl Route {
 
     /// Receive the transfer `label` of exactly `bytes` into `landing`.
     ///
-    /// Each chunk is asked for only once its destination waits for it, so nothing is in
-    /// flight that has nowhere to land. Every failure, a wait past the deadline and a receive
-    /// dropped part-way end the attempt.
+    /// Each chunk is asked for only once a slot is free for it, so no more is in flight than
+    /// this end has room for, and a slot is lent only while nothing of this end holds it.
+    /// Every failure, a wait past the deadline and a receive dropped part-way end the
+    /// attempt.
     pub async fn receive(&self, label: &[u8], bytes: usize, landing: &mut impl Landing) -> io::Result<()> {
         #[cfg(feature = "fastrace")]
         let traced = tracing::Exchange::begin("gang.receive", &*self.scope, self.peer, "label", label, bytes);
@@ -365,31 +579,56 @@ impl Route {
         traced.turned();
         let chunks = async {
             named(label)?;
-            let mut offset = 0;
+            let slots = &self.inward.memory;
+            // The chunks that are asked for and have not landed, in order: where each begins,
+            // and the slot that is lent for it.
+            let mut lent = VecDeque::with_capacity(slots.slots());
+            // Where the next chunk to ask for begins, and whether there is one. A transfer
+            // of no bytes is one chunk of none.
+            let (mut next, mut more) = (0, true);
             loop {
-                let length = self.chunk.min(bytes - offset);
-                let destination = landing.chunk(offset..offset + length)?;
-                let mut credit = Vec::with_capacity(16 + label.len());
-                credit.extend((bytes as u64).to_be_bytes());
-                credit.extend((offset as u64).to_be_bytes());
-                credit.extend(label);
-                // The receive is polled first, so it waits before the credit leaves.
-                let posted = self.endpoint.recv_into(DATA, length, destination);
-                let asked = self.endpoint.send_tagged(CREDIT, credit);
-                let chunk = self.within("for a chunk it asked for", join(posted, asked).map(Ok));
-                #[cfg(feature = "fastrace")]
-                let chunk = traced.waiting(chunk);
-                let (landed, asked) = chunk.await?;
-                asked.0?;
-                landed.result?;
-                landing.landed(landed.destination)?;
+                // Ask for a chunk for every slot that is free, so that the peer fills the
+                // next ones while one lands. With none on its way, wait for the slot that
+                // something still holds of an earlier chunk.
+                while more {
+                    let length = self.chunk.min(bytes - next);
+                    let slot = match slots.try_acquire(length)? {
+                        Some(slot) => slot,
+                        None if !lent.is_empty() => break,
+                        None => slots.acquire_async(length).await?,
+                    };
+                    let number = slots.number(&slot).expect("a slot of its own pool") as u32;
+                    let mut credit = Vec::with_capacity(ASKED + label.len());
+                    credit.extend((bytes as u64).to_be_bytes());
+                    credit.extend((next as u64).to_be_bytes());
+                    credit.extend(number.to_be_bytes());
+                    credit.extend(label);
+                    let asked = self.endpoint.send_tagged(CREDIT, credit).map(|(sent, _)| sent);
+                    self.within("to ask for a chunk", asked).await?;
+                    lent.push_back((next, slot));
+                    next += length;
+                    more = next < bytes;
+                }
+                let Some((offset, slot)) = lent.pop_front() else {
+                    return Ok(());
+                };
+                let length = slot.len();
+                // What crosses comes in the order of the credits, so the next is this chunk.
+                let taken = Cell::new(false);
+                let chunk = Chunk {
+                    route: self,
+                    slot,
+                    taken: &taken,
+                    #[cfg(feature = "fastrace")]
+                    traced: &traced,
+                };
+                landing.land(&self.inward, offset, chunk).await?;
+                if !taken.get() {
+                    return Err(io::Error::other("a landing left a chunk where it was"));
+                }
                 self.scope.received(length);
                 #[cfg(feature = "fastrace")]
                 traced.moved(length);
-                offset += length;
-                if offset >= bytes {
-                    return Ok(());
-                }
             }
         };
         let received = self.guarded("receiving from", chunks).await;
@@ -546,6 +785,20 @@ impl Drop for Route {
     }
 }
 
+/// Tell whoever reads this process's standard error that two ends on one address share no
+/// memory, once for the process: their transfers are slower than where they run allows, and
+/// nothing else would show it.
+fn slower(here: &str, there: &str, why: &str) {
+    static SAID: Once = Once::new();
+    SAID.call_once(|| {
+        let line = format!(
+            "clumsy gang: {here} and {there} are joined by one address and share no memory, so their chunks cross the \
+             session as bytes: {why}\n"
+        );
+        let _ = io::stderr().write_all(line.as_bytes());
+    });
+}
+
 /// Take the passes the peer announces until its goodbye. A session that ends without one ends
 /// what the route answers to, whether or not anything waits on it at the time.
 async fn watch(endpoint: Rc<TaggedEndpoint>, scope: Rc<dyn Scope>, peer: u32, heard: oneshot::Sender<()>) {
@@ -575,4 +828,226 @@ async fn watch(endpoint: Rc<TaggedEndpoint>, scope: Rc<dyn Scope>, peer: u32, he
         scope.announce(pass, Above(*above));
     };
     scope.poison(&cause);
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+    use crate::{
+        net::TcpListener,
+        time::sleep,
+    };
+    use futures_util::future::{
+        try_join,
+        try_join4,
+    };
+
+    async fn session() -> io::Result<(TcpStream, TcpStream)> {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let called = listener.local_addr()?;
+        let (caller, (answerer, _)) = try_join(TcpStream::connect(called), listener.accept()).await?;
+        caller.set_nodelay(true)?;
+        answerer.set_nodelay(true)?;
+        Ok((caller, answerer))
+    }
+
+    fn end() -> Rc<Shared> {
+        Rc::new(Shared::alone())
+    }
+
+    /// The two ends of a route that `choice` lets share.
+    async fn pair(choice: RouteChoice) -> io::Result<(Route, Route)> {
+        let (caller, answerer) = session().await?;
+        let (here, there) = try_join(
+            Route::over(end(), 1, caller, choice),
+            Route::over(end(), 0, answerer, choice),
+        )
+        .await?;
+        for route in [&here, &there] {
+            assert_eq!(route.staged().is_none(), choice == RouteChoice::Shared);
+        }
+        Ok((here, there))
+    }
+
+    fn payload(bytes: usize, salt: u32) -> Vec<u8> {
+        let byte = |at: u32| (at.wrapping_add(salt).wrapping_mul(2_654_435_761) >> 24) as u8;
+        (0..bytes as u32).map(byte).collect()
+    }
+
+    #[test]
+    fn transfers_of_every_length_cross_both_ways_in_memory_and_in_the_session() -> io::Result<()> {
+        crate::block_on(async {
+            let (out, back) = (payload(9 * CHUNK + 5, 1), payload(9 * CHUNK + 5, 2));
+            for choice in [RouteChoice::Shared, RouteChoice::Staged] {
+                let (here, there) = pair(choice).await?;
+                for (round, bytes) in [0, 1, CHUNK - 1, CHUNK, CHUNK + 1, 9 * CHUNK + 5]
+                    .into_iter()
+                    .enumerate()
+                {
+                    let (out, back) = (&out[..bytes], &back[..bytes]);
+                    let (mut landed, mut returned) = (HostLanding::new(bytes), HostLanding::new(bytes));
+                    let label = [round as u8];
+                    try_join4(
+                        here.send(&label, &out),
+                        there.receive(&label, bytes, &mut landed),
+                        there.send(&label, &back),
+                        here.receive(&label, bytes, &mut returned),
+                    )
+                    .await?;
+                    assert!(landed.into_bytes() == out, "{bytes} bytes out, {choice:?}");
+                    assert!(returned.into_bytes() == back, "{bytes} bytes back, {choice:?}");
+                }
+                // Every slot is where a later transfer finds it.
+                for route in [&here, &there] {
+                    assert_eq!(route.inward.memory.stats().checked_out, 0);
+                    assert!(route.free.borrow().iter().all(Option::is_some));
+                }
+            }
+            Ok(())
+        })
+    }
+
+    /// Counts the chunks it was asked for, and which slot each went into.
+    struct Counted<'a>(&'a [u8], RefCell<Vec<usize>>);
+
+    impl Source for Counted<'_> {
+        fn bytes(&self) -> usize {
+            self.0.len()
+        }
+
+        async fn fill(&self, lane: &Lane, offset: usize, slot: ReadBuffer) -> io::Result<ReadBuffer> {
+            self.1.borrow_mut().push(lane.memory().number(&slot).unwrap());
+            self.0.fill(lane, offset, slot).await
+        }
+    }
+
+    /// Keeps the slot of every chunk it lands, as something that still reads it does.
+    struct Holding(Rc<RefCell<Vec<(usize, usize, ReadBuffer)>>>);
+
+    impl Landing for Holding {
+        async fn land(&mut self, lane: &Lane, offset: usize, chunk: Chunk<'_>) -> io::Result<()> {
+            let slot = chunk.slot().await?;
+            let number = lane.memory().number(&slot).unwrap();
+            self.0.borrow_mut().push((offset, number, slot));
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_slot_that_a_landing_holds_is_not_lent() -> io::Result<()> {
+        crate::block_on(async {
+            for choice in [RouteChoice::Shared, RouteChoice::Staged] {
+                let (here, there) = pair(choice).await?;
+                let bytes = payload((SLOTS + 2) * CHUNK, 3);
+                let source = Counted(&bytes, RefCell::default());
+                let held = Rc::new(RefCell::new(Vec::new()));
+                let mut landing = Holding(held.clone());
+                let moved = try_join(
+                    here.send(b"held", &source),
+                    there.receive(b"held", bytes.len(), &mut landing),
+                );
+                let watched = async {
+                    while held.borrow().len() < SLOTS {
+                        sleep(Duration::from_millis(1)).await;
+                    }
+                    // Every slot is held, so the sender is asked for nothing more, however
+                    // long it waits.
+                    sleep(Duration::from_millis(50)).await;
+                    assert_eq!(source.1.borrow().len(), SLOTS);
+                    assert_eq!(held.borrow().len(), SLOTS);
+                    // What is held is what was sent, while later chunks cross.
+                    let whole = |held: &[(usize, usize, ReadBuffer)]| {
+                        (held.iter()).all(|(offset, _, slot)| slot.as_bytes() == &bytes[*offset..*offset + slot.len()])
+                    };
+                    assert!(whole(&held.borrow()));
+                    // The slot that is let go is the one the next chunk is asked for in.
+                    let (_, freed, slot) = held.borrow_mut().remove(1);
+                    drop(slot);
+                    while source.1.borrow().len() <= SLOTS {
+                        sleep(Duration::from_millis(1)).await;
+                    }
+                    assert_eq!(source.1.borrow()[SLOTS], freed);
+                    while held.borrow().len() < SLOTS {
+                        sleep(Duration::from_millis(1)).await;
+                    }
+                    assert!(whole(&held.borrow()));
+                    let (_, freed, slot) = held.borrow_mut().remove(0);
+                    drop(slot);
+                    while held.borrow().len() < SLOTS {
+                        sleep(Duration::from_millis(1)).await;
+                    }
+                    assert_eq!(source.1.borrow()[SLOTS + 1], freed);
+                    assert!(whole(&held.borrow()));
+                    io::Result::Ok(())
+                };
+                try_join(moved, watched).await?;
+                assert_eq!(source.1.borrow().len(), SLOTS + 2);
+            }
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn a_credit_for_a_slot_that_is_not_there_ends_the_send() -> io::Result<()> {
+        crate::block_on(async {
+            let (caller, answerer) = session().await?;
+            let own = end();
+            // The other end keeps to the session and not to the route.
+            let stray = async {
+                agree(&answerer, RouteChoice::Staged).await?;
+                let endpoint = TaggedEndpoint::open(answerer, Policy::TcpOnly).await?;
+                let mut credit = Vec::new();
+                credit.extend(8u64.to_be_bytes());
+                credit.extend(0u64.to_be_bytes());
+                credit.extend((SLOTS as u32).to_be_bytes());
+                credit.extend(b"label");
+                endpoint.send_tagged(CREDIT, credit).await.0?;
+                Ok(endpoint)
+            };
+            let route = Route::over(own.clone(), 1, caller, RouteChoice::Shared);
+            let (route, _stray) = try_join(route, stray).await?;
+            let error = route.send(b"label", &[7u8; 8]).await.unwrap_err();
+            assert!(error.to_string().contains("not there to lend"), "{error}");
+            assert!(Scope::check(&*own).is_err());
+            Ok(())
+        })
+    }
+
+    /// Writes over slots of a session that is gone, each time it is asked for a chunk.
+    struct Scribbling<'a>(&'a [u8], RefCell<Vec<ReadBuffer>>);
+
+    impl Source for Scribbling<'_> {
+        fn bytes(&self) -> usize {
+            self.0.len()
+        }
+
+        async fn fill(&self, lane: &Lane, offset: usize, slot: ReadBuffer) -> io::Result<ReadBuffer> {
+            for stale in &mut *self.1.borrow_mut() {
+                stale.as_bytes_mut().fill(0xee);
+            }
+            self.0.fill(lane, offset, slot).await
+        }
+    }
+
+    #[test]
+    fn what_a_lost_peer_writes_late_reaches_no_other_session() -> io::Result<()> {
+        crate::block_on(async {
+            // A peer is lost, and keeps the slots it sent in mapped and writes them.
+            let (kept, lost) = pair(RouteChoice::Shared).await?;
+            let stale: Vec<ReadBuffer> = lost.free.borrow_mut().iter_mut().filter_map(Option::take).collect();
+            assert_eq!(stale.len(), SLOTS);
+            drop((kept, lost));
+            let (here, there) = pair(RouteChoice::Shared).await?;
+            let bytes = payload(3 * SLOTS * CHUNK, 5);
+            let source = Scribbling(&bytes, RefCell::new(stale));
+            let mut landing = HostLanding::new(bytes.len());
+            try_join(
+                there.send(b"late", &source),
+                here.receive(b"late", bytes.len(), &mut landing),
+            )
+            .await?;
+            assert!(landing.into_bytes() == bytes);
+            Ok(())
+        })
+    }
 }

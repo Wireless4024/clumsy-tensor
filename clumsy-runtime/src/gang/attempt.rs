@@ -20,10 +20,9 @@ use super::{
     refuse,
     route::{
         Above,
-        CHUNK,
         NOTE_MAX,
-        TAGS,
     },
+    slots::RouteChoice,
     wire::{
         Reader,
         Writer,
@@ -33,17 +32,11 @@ use super::{
     },
 };
 use crate::{
-    buf::ReadBuffers,
     net::{
         TcpListener,
         TcpStream,
     },
     sync::LocalSemaphore,
-    tagged::{
-        Policy,
-        TaggedEndpoint,
-        Transport,
-    },
     time::{
         sleep,
         timeout,
@@ -52,6 +45,7 @@ use crate::{
 };
 use futures_util::{
     StreamExt,
+    TryFutureExt as _,
     future::{
         Either,
         select,
@@ -91,9 +85,7 @@ use std::{
     },
 };
 
-/// How many chunks may wait between their sources and the sessions at once.
-pub(super) const STAGING_SLOTS: usize = 2;
-const PREAMBLE: &str = "clumsy gang session 1";
+const PREAMBLE: &str = "clumsy gang session 2";
 /// How often a member that holds at a point looks whether its launcher has released it.
 const HELD: Duration = Duration::from_millis(10);
 
@@ -612,24 +604,12 @@ async fn gather(bootstrap: &Bootstrap, published: &Entries, until: Instant) -> i
         waiting: RefCell::default(),
         waits: Cell::new(0),
     });
-    let opened = sessions.into_iter().map(|(peer, session)| async move {
-        // The transport is pinned: every member must pick the same one, and a session that
-        // could match traffic from anywhere would let an earlier incarnation in.
-        let endpoint = TaggedEndpoint::open(session, Policy::TcpOnly).await?;
-        if endpoint.transport() != Transport::Tcp {
-            return Err(io::Error::other("a session did not open over framed TCP"));
-        }
-        if endpoint.max_tag() < TAGS {
-            return Err(refuse(format!(
-                "the session with slot {peer} has too few tags for a route"
-            )));
-        }
-        Ok((peer, endpoint))
+    let opened = sessions.into_iter().map(|(peer, session)| {
+        Route::over(shared.clone(), peer, session, RouteChoice::default()).map_ok(move |route| (peer, route))
     });
-    let staging = ReadBuffers::new(CHUNK, STAGING_SLOTS)?;
     let mut routes: Vec<Option<Route>> = (0..gang.slots).map(|_| None).collect();
-    for (peer, endpoint) in try_join_all(opened).await? {
-        routes[peer as usize] = Some(Route::open(shared.clone(), peer, endpoint, staging.clone()));
+    for (peer, route) in try_join_all(opened).await? {
+        routes[peer as usize] = Some(route);
     }
     Ok(Attempt {
         shared,

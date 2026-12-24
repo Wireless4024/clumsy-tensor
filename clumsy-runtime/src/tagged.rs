@@ -76,17 +76,22 @@ fn invalid(s: &'static str) -> io::Error {
 }
 const PROTOCOL: &[u8; 5] = b"CTAG\x02";
 pub(crate) async fn read_exact(s: &TcpStream, n: usize) -> io::Result<Vec<u8>> {
-    let r = s.clone();
     let mut out = vec![0; n];
+    fill(s, &mut out).await?;
+    Ok(out)
+}
+/// Read as many bytes as `out` holds.
+async fn fill(s: &TcpStream, out: &mut [u8]) -> io::Result<()> {
+    let r = s.clone();
     let mut at = 0;
-    while at < n {
+    while at < out.len() {
         let k = std::future::poll_fn(|cx| r.poll_read(cx, &mut out[at..])).await?;
         if k == 0 {
             return Err(io::ErrorKind::UnexpectedEof.into());
         }
         at += k;
     }
-    Ok(out)
+    Ok(())
 }
 // A zero vote declines OFI. Otherwise each peer votes with its usable exact-tag width.
 async fn agree_max_tag(stream: &TcpStream, local_bits: u8) -> io::Result<u64> {
@@ -317,11 +322,13 @@ impl TaggedEndpoint {
         let (result, mut buffer) = match &self.path {
             Path::Tcp(t) => {
                 let result = t.recv(tag, cap).await.map(|data| {
+                    let count = data.len();
                     // SAFETY: recv rejected truncation. The inbox frame is a distinct
                     // allocation and IoBufMut grants exclusive access including spare space.
-                    unsafe { std::ptr::copy_nonoverlapping(data.as_ptr(), buffer.write_ptr(), data.len()) };
-                    *completed = data.len();
-                    data.len()
+                    unsafe { std::ptr::copy_nonoverlapping(data.as_ptr(), buffer.write_ptr(), count) };
+                    *completed = count;
+                    t.spare(data);
+                    count
                 });
                 (result, buffer)
             }

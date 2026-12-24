@@ -58,17 +58,15 @@ use super::{
     Route,
     attempt::{
         Announced,
-        STAGING_SLOTS,
         Shared,
     },
     refuse,
     route::{
         Above,
-        CHUNK,
         NOTE_MAX,
         Scope,
-        TAGS,
     },
+    slots::RouteChoice,
     wire::{
         Reader,
         Writer,
@@ -79,15 +77,9 @@ use super::{
 };
 use crate::{
     JoinHandle,
-    buf::ReadBuffers,
     net::{
         TcpListener,
         TcpStream,
-    },
-    tagged::{
-        Policy,
-        TaggedEndpoint,
-        Transport,
     },
 };
 use futures_util::{
@@ -128,7 +120,7 @@ use std::{
     time::Duration,
 };
 
-const PREAMBLE: &str = "clumsy cohort session 2";
+const PREAMBLE: &str = "clumsy cohort session 3";
 
 // What one end says to the other, ahead of its fields.
 const OPEN: u8 = 1;
@@ -500,7 +492,7 @@ struct Link {
 
 impl Link {
     /// Open the session with the member in `slot` of the gang `peer`, which is `kind` to this
-    /// one. Each session stages its chunks apart, so a peer that takes nothing holds up no
+    /// one. Each session has the slots of its own, so a peer that takes nothing holds up no
     /// other.
     async fn open(own: &Rc<Shared>, session: TcpStream, peer: Member, slot: u32, kind: Peer) -> io::Result<Self> {
         let end = Rc::new(End {
@@ -516,19 +508,8 @@ impl Link {
             parted: Cell::new(false),
             waiting: RefCell::default(),
         });
-        let endpoint = TaggedEndpoint::open(session, Policy::TcpOnly).await?;
-        if endpoint.transport() != Transport::Tcp {
-            return Err(io::Error::other("a cohort session did not open over framed TCP"));
-        }
-        if endpoint.max_tag() < TAGS {
-            return Err(refuse(format!(
-                "the session with {} has too few tags for a route",
-                end.there()
-            )));
-        }
-        let staging = ReadBuffers::new(CHUNK, STAGING_SLOTS)?;
         Ok(Self {
-            route: Route::open(end.clone(), slot, endpoint, staging),
+            route: Route::over(end.clone(), slot, session, RouteChoice::default()).await?,
             end,
             told: Cell::new(0),
             above: Cell::new(Above::NONE),

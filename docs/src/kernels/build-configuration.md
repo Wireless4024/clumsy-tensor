@@ -264,6 +264,21 @@ compared, and the member leaves with the first cause. Unless another member
 of the gang is refused, the gang fails with status 1, and the next attempt is
 refused if it finds out in time.
 
+## How a route carries its chunks
+
+Two members of a gang whose session joins one address
+[share the memory](../runtime/gangs.md#how-a-payload-crosses) their chunks
+cross in. `clumsy.gang.route` selects whether the routes of a program may:
+
+| Value | Selection |
+| --- | --- |
+| `Shared` (default) | A pair whose session joins one address shares slots of memory. Every other pair carries its chunks through its session as bytes |
+| `Staged` | Every pair carries its chunks through its session as bytes |
+
+`clumsy-runtime` owns the choice, and the build of the program decides it. A
+pair of two builds that chose differently carries bytes: the end that may not
+share offers nothing.
+
 ## Resolution and scopes
 
 A consumer declares its own ordered fallback paths. The first present,

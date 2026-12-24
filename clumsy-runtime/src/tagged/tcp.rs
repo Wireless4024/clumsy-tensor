@@ -1,5 +1,6 @@
 use super::{
     MAX_MESSAGE,
+    fill,
     invalid,
     read_exact,
 };
@@ -20,9 +21,17 @@ use std::{
         Waker,
     },
 };
+/// A frame of this many bytes or more is read into a buffer the session keeps. Memory of
+/// that size is new to the process each time it is allocated, and its pages cost more to
+/// take and give back than the frame costs to read.
+const KEPT_FRAME: usize = 128 << 10;
+/// The most bytes of buffers a session keeps between frames.
+const KEPT_BYTES: usize = MAX_MESSAGE;
 struct State {
     messages: VecDeque<(u64, Vec<u8>)>,
     size: usize,
+    /// The buffers of large frames that were taken, for the frames to come.
+    spare: Vec<Vec<u8>>,
     waiters: Vec<(u64, u64, Waker)>,
     next: u64,
     error: Option<String>,
@@ -40,6 +49,7 @@ impl Tcp {
             state: RefCell::new(State {
                 messages: VecDeque::new(),
                 size: 0,
+                spare: Vec::new(),
                 waiters: Vec::new(),
                 next: 0,
                 error: None,
@@ -88,7 +98,7 @@ impl Tcp {
                     return Err(invalid("tagged inbox full"));
                 }
             }
-            let data = read_exact(&self.socket, len).await?;
+            let data = self.frame(len).await?;
             let mut s = self.state.borrow_mut();
             s.size += len;
             s.messages.push_back((tag, data));
@@ -102,6 +112,29 @@ impl Tcp {
             for w in wakes {
                 w.wake()
             }
+        }
+    }
+    /// Read the `len` bytes of a frame, into a kept buffer when the frame is large.
+    async fn frame(&self, len: usize) -> io::Result<Vec<u8>> {
+        if len < KEPT_FRAME {
+            return read_exact(&self.socket, len).await;
+        }
+        let kept = {
+            let mut s = self.state.borrow_mut();
+            let fits = s.spare.iter().position(|spare| spare.capacity() >= len);
+            fits.map(|fits| s.spare.swap_remove(fits))
+        };
+        let mut data = kept.unwrap_or_default();
+        data.resize(len, 0);
+        fill(&self.socket, &mut data).await?;
+        Ok(data)
+    }
+    /// Keep the buffer of a large frame that was taken, as far as the session keeps any.
+    pub fn spare(&self, frame: Vec<u8>) {
+        let mut s = self.state.borrow_mut();
+        let kept: usize = s.spare.iter().map(Vec::capacity).sum();
+        if frame.capacity() >= KEPT_FRAME && kept + frame.capacity() <= KEPT_BYTES {
+            s.spare.push(frame);
         }
     }
     pub async fn send<B: IoBuf>(&self, tag: u64, data: B) -> BufResult<(), B> {

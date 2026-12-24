@@ -57,7 +57,7 @@ pub struct ReadBuffers {
     inner: Rc<Buffers>,
 }
 impl ReadBuffers {
-    pub fn new(slot_bytes: usize, slots: usize) -> io::Result<Self> {
+    fn sized(slot_bytes: usize, slots: usize) -> io::Result<()> {
         if slot_bytes == 0
             || slots == 0
             || slots > 1024
@@ -68,6 +68,10 @@ impl ReadBuffers {
                 "read buffers require checked nonempty slots, at most 1024",
             ));
         }
+        Ok(())
+    }
+    pub fn new(slot_bytes: usize, slots: usize) -> io::Result<Self> {
+        Self::sized(slot_bytes, slots)?;
         let mut memory = Vec::with_capacity(slots);
         for _ in 0..slots {
             let mut mapping = memmap2::MmapOptions::new().len(slot_bytes).map_anon()?;
@@ -86,6 +90,55 @@ impl ReadBuffers {
                 bytes: slot_bytes,
             }),
         })
+    }
+    /// Slots that are views of one file which another process maps too: slot `i` is the bytes
+    /// `i * slot_bytes..(i + 1) * slot_bytes` of `file`, which holds at least all of them.
+    /// `slot_bytes` is a multiple of the page size.
+    ///
+    /// # Safety
+    /// The other process writes the bytes of a slot only while no lease of that slot is read or
+    /// written here, and reads them only while none is written here. The file keeps its length
+    /// for as long as a slot is mapped.
+    #[cfg(target_os = "linux")]
+    pub unsafe fn mapped(file: &std::fs::File, slot_bytes: usize, slots: usize) -> io::Result<Self> {
+        Self::sized(slot_bytes, slots)?;
+        // SAFETY: the page size is asked of the system and changes nothing.
+        let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as usize;
+        if !slot_bytes.is_multiple_of(page) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "a slot of a mapped file is a whole number of pages",
+            ));
+        }
+        let mut memory = Vec::with_capacity(slots);
+        for slot in 0..slots {
+            let mut options = memmap2::MmapOptions::new();
+            options.offset((slot * slot_bytes) as u64).len(slot_bytes);
+            // SAFETY: the caller keeps the file's length and the other process out of a leased slot.
+            let mut mapping = unsafe { options.map_mut(file)? };
+            let pointer = mapping.as_mut_ptr();
+            memory.push(Rc::new(Memory {
+                _mapping: mapping,
+                pointer,
+                length: slot_bytes,
+            }));
+        }
+        let available = Pool::new(memory.iter().cloned());
+        Ok(Self {
+            inner: Rc::new(Buffers {
+                memory,
+                available,
+                bytes: slot_bytes,
+            }),
+        })
+    }
+    /// Which slot `buffer` is a region of, counted as the slots were made. `None` for a
+    /// buffer of other slots.
+    pub fn number(&self, buffer: &ReadBuffer) -> Option<usize> {
+        self.inner
+            .memory
+            .iter()
+            .position(|memory| Rc::ptr_eq(memory, &buffer.lease))
     }
     pub fn slot_bytes(&self) -> usize {
         self.inner.bytes
@@ -268,6 +321,45 @@ mod tests {
         assert!(pool.owns(&whole));
         drop(whole);
         assert!(pool.acquire_async(16).now_or_never().unwrap().is_ok());
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn slots_of_one_file_are_numbered_and_seen_through_another_mapping() -> io::Result<()> {
+        use std::os::fd::FromRawFd;
+        const SLOT: usize = 1 << 16;
+        // SAFETY: the name is a C string, and the new descriptor is owned by the file alone.
+        let file = unsafe {
+            let made = libc::memfd_create(c"clumsy-slots".as_ptr(), libc::MFD_CLOEXEC);
+            assert!(made >= 0, "{}", io::Error::last_os_error());
+            std::fs::File::from_raw_fd(made)
+        };
+        file.set_len(3 * SLOT as u64)?;
+        // SAFETY: both pools are this test's, which touches a slot through one of them at a time.
+        let (ours, theirs) = unsafe {
+            (
+                ReadBuffers::mapped(&file, SLOT, 3)?,
+                ReadBuffers::mapped(&file, SLOT, 3)?,
+            )
+        };
+        let mut held: Vec<ReadBuffer> = (0..3).map(|_| ours.acquire(SLOT)).collect::<io::Result<_>>()?;
+        held.sort_by_key(|slot| ours.number(slot));
+        assert_eq!(
+            held.iter().map(|slot| ours.number(slot)).collect::<Vec<_>>(),
+            [Some(0), Some(1), Some(2)]
+        );
+        assert_eq!(theirs.number(&held[1]), None);
+        held[1].as_bytes_mut().fill(7);
+        held[2].as_bytes_mut()[0] = 9;
+        drop(held);
+        let mut seen: Vec<ReadBuffer> = (0..3).map(|_| theirs.acquire(SLOT)).collect::<io::Result<_>>()?;
+        seen.sort_by_key(|slot| theirs.number(slot));
+        assert!(seen[0].as_bytes().iter().all(|byte| *byte == 0));
+        assert!(seen[1].as_bytes().iter().all(|byte| *byte == 7));
+        assert_eq!(seen[2].as_bytes()[..2], [9, 0]);
+        // A slot that does not start on a page is no mapping.
+        assert!(unsafe { ReadBuffers::mapped(&file, 1000, 3) }.is_err());
         Ok(())
     }
 

@@ -48,6 +48,8 @@ use std::{
 
 /// The test the launcher runs this binary for.
 const MEMBER: &str = "a_member_the_launcher_started";
+/// The length of a transfer that takes more chunks than a route has slots.
+const MUCH: usize = (20 << 20) + 5;
 /// A deadline no test here waits out.
 const LONG: &str = "60000";
 /// The gang incarnation whose program leaves before a member of it arrives, in the
@@ -153,6 +155,38 @@ async fn member(bootstrap: &Bootstrap, role: &str) -> io::Result<()> {
         }
         // A point its job may hold it at, between the start and what it tells its peers.
         "passes-a-point" => attempt.point("the.point").await?,
+        // A transfer of many chunks to and from every peer, which each end can tell from any
+        // other.
+        "moves-much" => {
+            let block = |from: u32| -> Vec<u8> {
+                let byte = |at: u32| (at.wrapping_add(from * 7919).wrapping_mul(2_654_435_761) >> 24) as u8;
+                (0..MUCH as u32).map(byte).collect()
+            };
+            let own = block(slot);
+            let sent = try_join_all(peers().map(|peer| {
+                let (attempt, own) = (&attempt, &own);
+                async move { attempt.route(peer)?.send(b"much", own).await }
+            }));
+            let taken = async {
+                for peer in peers() {
+                    let route = attempt.route(peer)?;
+                    let mut landing = HostLanding::new(MUCH);
+                    route.receive(b"much", MUCH, &mut landing).await?;
+                    if landing.into_bytes() != block(peer) {
+                        return Err(io::Error::other(format!(
+                            "slot {slot} took other bytes than slot {peer} sent"
+                        )));
+                    }
+                    println!("slot {slot} took {MUCH} bytes of slot {peer}");
+                    match route.staged() {
+                        None => println!("slot {slot} shares memory with slot {peer}"),
+                        Some(why) => println!("slot {slot} shares no memory with slot {peer}: {why}"),
+                    }
+                }
+                io::Result::Ok(())
+            };
+            try_join(sent, taken).await?;
+        }
         _ => {}
     }
     let own = std::process::id().to_be_bytes();
@@ -411,6 +445,43 @@ fn processes_meet_move_bytes_and_part() {
             assert_eq!(met, slot != peer, "{said}");
         }
     }
+}
+
+/// Whether the routes of this build may share memory, when the environment of the build says:
+/// a file of choices may say otherwise, and is not read here.
+fn may_share() -> Option<bool> {
+    let set = std::env::var("CLUMSY_CONFIG_SET").unwrap_or_default();
+    let asked = (set.split(',').filter_map(|setting| setting.trim().split_once('=')))
+        .find(|(key, _)| key.trim() == "clumsy.gang.route")
+        .map(|(_, choice)| choice.trim().trim_matches(['"', '\'']).to_owned());
+    match asked.as_deref().filter(|asked| *asked != "null") {
+        Some(asked) => Some(asked == "Shared"),
+        None => std::env::var_os("CLUMSY_CONFIG").is_none().then_some(true),
+    }
+}
+
+/// Two processes that one address joins hand their chunks over in memory both map, where the
+/// build lets them, and in their session where it does not: the bytes are the same.
+#[cfg(target_os = "linux")]
+#[test]
+fn processes_on_one_address_move_many_chunks_as_the_build_lets_them() {
+    let options = ["--slots", "2", "--pass-deadline-ms", LONG];
+    let members = ["--member", "0:role=moves-much", "--member", "1:role=moves-much"];
+    let (launcher, _) = gang(&[options.as_slice(), &members].concat());
+    let (said, told) = (written(&launcher.stdout), written(&launcher.stderr));
+    assert!(launcher.status.success(), "{said}{told}");
+    for (slot, peer) in [(0, 1), (1, 0)] {
+        assert!(
+            said.contains(&format!("slot {slot} took {MUCH} bytes of slot {peer}")),
+            "{said}{told}"
+        );
+        if let Some(shares) = may_share() {
+            let shared = said.contains(&format!("slot {slot} shares memory with slot {peer}"));
+            assert_eq!(shared, shares, "{said}{told}");
+        }
+    }
+    // A pair that could not share where it may says so; this one could, or was not to.
+    assert!(!told.contains("share no memory"), "{told}");
 }
 
 /// The text of the field `key` in `span`, one line of a file of spans.
