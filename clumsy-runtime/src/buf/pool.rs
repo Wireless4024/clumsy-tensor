@@ -267,8 +267,10 @@ impl ReadBuffer {
         BufferAllocation((**self.lease).clone())
     }
     pub fn as_bytes(&self) -> ReadBytes<'_> {
-        // The lease owns these initialized bytes exclusively; siblings have
-        // disjoint bounds and cannot mutate or widen into this borrowed region.
+        // The lease owns these initialized bytes exclusively in this process; siblings
+        // have disjoint bounds and cannot mutate or widen into this borrowed region. Where
+        // another process maps them too, the contract of `ReadBuffers::mapped` keeps it
+        // from writing them while a lease is read.
         unsafe { std::slice::from_raw_parts(self.lease.pointer.add(self.range.start), self.len()) }
     }
     pub fn as_bytes_mut(&mut self) -> ReadBytesMut<'_> {
@@ -280,8 +282,10 @@ impl AsRef<[u8]> for ReadBuffer {
         self.as_bytes()
     }
 }
-// Anonymous backing starts initialized and is never resized. A region owns its
-// bounds until returned by the backend or released after real I/O completion.
+// The backing starts initialized and is never resized: anonymous memory by itself, and a
+// file by the contract of `ReadBuffers::mapped`, which also says when another process may
+// write it. A region owns its bounds until returned by the backend or released after real
+// I/O completion.
 unsafe impl IoBuf for ReadBuffer {
     fn read_ptr(&self) -> *const u8 {
         unsafe { self.lease.pointer.add(self.range.start) }

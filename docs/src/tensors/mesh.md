@@ -16,7 +16,8 @@ coordinate, and `GangExchange` hands bytes over the sessions between the
 members. Started as one of several gangs, its gang runs
 [one replica](#replicas-in-gangs). The module settles what a split
 computation means and computes it, forward and backward. It does not make
-anything faster yet: a gang's payloads cross framed TCP through host memory.
+anything faster yet: a gang's payloads are host bytes, which cross
+[as a route carries them](../runtime/gangs.md#how-a-payload-crosses).
 
 ## Split a feed-forward block over two slices
 
@@ -315,10 +316,12 @@ value would find there, however the value is cut.
 
 ## Limits
 
-- **Host bytes, in memory or over TCP.** `LocalExchange` and `GangExchange`
-  are the hand-offs, and between the gangs of a job the sessions of their
-  cohort. All carry little-endian bytes that the sender reads back from its
-  device, and the receiver lands them on its own. A gang's members are
+- **Host bytes, in memory or between processes.** `LocalExchange` and
+  `GangExchange` are the hand-offs, and between the gangs of a job the
+  sessions of their cohort. All carry little-endian bytes that the sender
+  reads back from its device, and the receiver lands them on its own. Between
+  processes they cross [as a route carries them](../runtime/gangs.md#how-a-payload-crosses):
+  through memory the two share on one address, and over framed TCP otherwise. A gang's members are
   processes that reach each other over the job's network, and they have run
   on [one machine](../runtime/gangs.md#limits). Each opens the device
   its program chooses, and a launcher's setting

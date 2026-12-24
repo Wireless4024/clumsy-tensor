@@ -409,6 +409,10 @@ impl Scope for End {
         self.standing()
     }
 
+    fn ended(&self) -> super::route::Ended<'_> {
+        Box::pin(self.own.until(|_| self.standing().err()))
+    }
+
     fn poison(&self, cause: &str) {
         self.lose(cause);
     }

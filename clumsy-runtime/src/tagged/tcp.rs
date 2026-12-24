@@ -114,14 +114,17 @@ impl Tcp {
             }
         }
     }
-    /// Read the `len` bytes of a frame, into a kept buffer when the frame is large.
+    /// Read the `len` bytes of a frame, into a kept buffer when the frame is large. The buffer
+    /// is at most twice as long as the frame: the inbox counts what its frames carry, so the
+    /// frames that wait in it hold no more than twice the bytes it is bounded by.
     async fn frame(&self, len: usize) -> io::Result<Vec<u8>> {
         if len < KEPT_FRAME {
             return read_exact(&self.socket, len).await;
         }
         let kept = {
             let mut s = self.state.borrow_mut();
-            let fits = s.spare.iter().position(|spare| spare.capacity() >= len);
+            let fits = |spare: &Vec<u8>| spare.capacity() >= len && spare.capacity() / 2 <= len;
+            let fits = s.spare.iter().position(fits);
             fits.map(|fits| s.spare.swap_remove(fits))
         };
         let mut data = kept.unwrap_or_default();

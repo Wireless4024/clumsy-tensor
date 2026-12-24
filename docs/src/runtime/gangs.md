@@ -1181,9 +1181,9 @@ that is read: the file behind the slots is sealed in its length and in
 nothing else.
 
 A pair on one address that cannot share its slots carries bytes like any
-other pair. The first such pair of a process says so in one line on standard
-error, with the reason, because nothing else would show that it is slower
-than where it runs allows:
+other pair. The end whose own step failed says so in one line on standard
+error, once for its process and with the reason, because nothing else would
+show that it is slower than where it runs allows:
 
 ```text
 clumsy gang: slot 1 and slot 0 are joined by one address and share no memory, so their chunks cross the session as bytes: it could not take the other end's slots: a file of slots is not sealed in its length

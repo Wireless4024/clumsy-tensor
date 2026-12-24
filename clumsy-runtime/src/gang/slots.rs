@@ -212,16 +212,23 @@ mod linux {
         pub name: Box<str>,
     }
 
+    /// A door that takes one file, under a name that nothing else on the host has. Nothing
+    /// waits at it: an end takes what was handed there once it is told that it was.
+    fn door() -> io::Result<(UnixListener, Box<str>)> {
+        let word = || RandomState::new().build_hasher().finish();
+        let name: Box<str> = format!("clumsy-gang-slots-{:016x}{:016x}", word(), word()).into();
+        let door = UnixListener::bind_addr(&SocketAddr::from_abstract_name(&*name)?)?;
+        door.set_nonblocking(true)?;
+        Ok((door, name))
+    }
+
     impl Own {
         pub fn make() -> io::Result<Self> {
             let file = make(CHUNK, SLOTS)?;
             // SAFETY: the other end writes these slots as the route orders, which is what
             // its end of the session is held to.
             let slots = unsafe { slots(&file, CHUNK, SLOTS)? };
-            let word = || RandomState::new().build_hasher().finish();
-            let name: Box<str> = format!("clumsy-gang-slots-{:016x}{:016x}", word(), word()).into();
-            let door = UnixListener::bind_addr(&SocketAddr::from_abstract_name(&*name)?)?;
-            door.set_nonblocking(true)?;
+            let (door, name) = door()?;
             Ok(Self {
                 file,
                 slots,
@@ -247,7 +254,7 @@ mod linux {
     }
 
     /// The seals of a file of slots: its length stays what it is, so no access to a mapping of it
-    /// can fault, and the seals stay what they are.
+    /// is past its end, and the seals stay what they are.
     const SEALS: libc::c_int = libc::F_SEAL_SHRINK | libc::F_SEAL_GROW | libc::F_SEAL_SEAL;
 
     /// A new file of `slots` slots of `slot_bytes`, which no path names and which lives as long
@@ -293,6 +300,21 @@ mod linux {
         unsafe { ReadBuffers::mapped(file, slot_bytes, slots) }
     }
 
+    /// Room for the control message of one descriptor, aligned as its header is.
+    #[repr(C, align(8))]
+    struct Control([u8; 32]);
+
+    impl Control {
+        /// The room, and how much of it a message of one descriptor takes with its padding.
+        fn new() -> (Self, usize) {
+            // SAFETY: the length of a control message that carries one descriptor is a constant.
+            let space = unsafe { libc::CMSG_SPACE(size_of::<libc::c_int>() as u32) } as usize;
+            let control = Self([0; 32]);
+            assert!(space <= control.0.len() && align_of::<libc::cmsghdr>() <= align_of::<Self>());
+            (control, space)
+        }
+    }
+
     /// Hand the descriptor of `file` to the other end of `socket`, beside one byte.
     fn hand(socket: &UnixStream, file: &File) -> io::Result<()> {
         let mut byte = [1u8];
@@ -300,16 +322,15 @@ mod linux {
             iov_base: byte.as_mut_ptr().cast(),
             iov_len: 1,
         };
-        // SAFETY: the length of a control message that carries one descriptor is a constant.
-        let space = unsafe { libc::CMSG_SPACE(size_of::<libc::c_int>() as u32) } as usize;
-        let mut control = vec![0u8; space];
+        let (mut control, space) = Control::new();
         // SAFETY: an all-zero message header is valid, and every pointer set below outlives the call.
         let mut message: libc::msghdr = unsafe { std::mem::zeroed() };
         message.msg_iov = &mut part;
         message.msg_iovlen = 1;
-        message.msg_control = control.as_mut_ptr().cast();
+        message.msg_control = control.0.as_mut_ptr().cast();
         message.msg_controllen = space as _;
-        // SAFETY: the control buffer holds one header and one descriptor, as its length says.
+        // SAFETY: the control buffer is aligned for its header and holds one header and one
+        // descriptor, as its length says.
         unsafe {
             let header = libc::CMSG_FIRSTHDR(&message);
             (*header).cmsg_level = libc::SOL_SOCKET;
@@ -333,21 +354,29 @@ mod linux {
             iov_base: byte.as_mut_ptr().cast(),
             iov_len: 1,
         };
-        // SAFETY: as in `hand`.
-        let space = unsafe { libc::CMSG_SPACE(size_of::<libc::c_int>() as u32) } as usize;
-        let mut control = vec![0u8; space];
+        let (mut control, _) = Control::new();
         // SAFETY: as in `hand`.
         let mut message: libc::msghdr = unsafe { std::mem::zeroed() };
         message.msg_iov = &mut part;
         message.msg_iovlen = 1;
-        message.msg_control = control.as_mut_ptr().cast();
-        message.msg_controllen = space as _;
+        message.msg_control = control.0.as_mut_ptr().cast();
+        // The room is for one descriptor and no padding, so a second one that was sent beside
+        // it is installed nowhere.
+        // SAFETY: the length of a control message that carries one descriptor is a constant.
+        message.msg_controllen = unsafe { libc::CMSG_LEN(size_of::<libc::c_int>() as u32) } as _;
         let flags = libc::MSG_DONTWAIT | libc::MSG_CMSG_CLOEXEC;
-        // SAFETY: the buffers are as long as the header says, and a descriptor that came is owned
-        // by the file made of it alone.
+        // SAFETY: the buffers are as long as the header says and the control buffer is aligned
+        // for its header, and a descriptor that came is owned by the file made of it alone.
         unsafe {
-            if libc::recvmsg(socket.as_raw_fd(), &mut message, flags) != 1 {
-                return Err(io::Error::last_os_error());
+            match libc::recvmsg(socket.as_raw_fd(), &mut message, flags) {
+                1 => {}
+                0 => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "the other end closed and handed nothing over",
+                    ));
+                }
+                _ => return Err(io::Error::last_os_error()),
             }
             let header = libc::CMSG_FIRSTHDR(&message);
             if header.is_null() || (*header).cmsg_level != libc::SOL_SOCKET || (*header).cmsg_type != libc::SCM_RIGHTS {
@@ -476,10 +505,8 @@ mod linux {
         async fn lied_to(handed: Option<File>, says: bool) -> io::Result<(Box<str>, bool)> {
             let (honest, liar) = session("127.0.0.1").await?;
             let lies = async {
-                let door = UnixListener::bind_addr(&SocketAddr::from_abstract_name("clumsy-gang-slots-of-a-liar")?)?;
-                let theirs = exchange(&liar, &Ok("clumsy-gang-slots-of-a-liar".into()))
-                    .await?
-                    .unwrap();
+                let (door, name) = door()?;
+                let theirs = exchange(&liar, &Ok(name)).await?.unwrap();
                 let there = UnixStream::connect_addr(&SocketAddr::from_abstract_name(&*theirs)?)?;
                 if let Some(handed) = &handed {
                     hand(&there, handed)?;

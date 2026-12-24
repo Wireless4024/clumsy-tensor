@@ -28,6 +28,7 @@ use crate::{
     IoBufMut,
     JoinHandle,
     buf::{
+        BufferAllocation,
         ReadBuffer,
         ReadBuffers,
     },
@@ -47,7 +48,11 @@ use futures_channel::oneshot;
 use futures_util::{
     FutureExt as _,
     TryFutureExt as _,
-    future::join,
+    future::{
+        Either,
+        join,
+        select,
+    },
 };
 use std::{
     cell::{
@@ -62,7 +67,10 @@ use std::{
         Write as _,
     },
     ops::Range,
-    pin::pin,
+    pin::{
+        Pin,
+        pin,
+    },
     rc::Rc,
     sync::Once,
     time::{
@@ -82,6 +90,12 @@ pub(super) const TAGS: u64 = DATA;
 /// The most bytes that cross in one chunk, and the size of a slot. A receiver asks for
 /// [`SLOTS`] chunks ahead at most, which a session's inbox holds.
 pub(super) const CHUNK: usize = 4 << 20;
+// A chunk crosses a session as one frame, and the chunks that are asked for ahead wait in an
+// inbox of twice the largest frame, beside the few small frames of the route.
+const _: () = {
+    let frame = crate::tagged::MAX_MESSAGE;
+    assert!(CHUNK <= frame && SLOTS * CHUNK < 2 * frame);
+};
 /// What a credit says before the label: the length of the transfer and where the chunk
 /// begins, in eight bytes each, and the number of the slot that is lent for it, in four.
 const ASKED: usize = 8 + 8 + 4;
@@ -112,10 +126,17 @@ pub struct Lane {
 }
 
 impl Lane {
-    /// The slots, which are the same mappings for as long as the route stands: what is set
-    /// up for them once holds for every chunk.
-    pub fn memory(&self) -> &ReadBuffers {
-        &self.memory
+    /// The mappings of the slots, which stay the same for as long as the route stands: what
+    /// is set up for them once holds for every chunk. A mapping gives no access to its
+    /// bytes, which only the slot of a chunk does: the peer may write whatever no chunk of
+    /// this end is in.
+    pub fn allocations(&self) -> impl Iterator<Item = BufferAllocation> + '_ {
+        self.memory.allocations()
+    }
+
+    /// Which slot of the lane `slot` is, counted as its mappings are, when it is one.
+    pub fn number(&self, slot: &ReadBuffer) -> Option<usize> {
+        self.memory.number(slot)
     }
 }
 
@@ -180,8 +201,7 @@ impl Chunk<'_> {
     /// peer is lent the slot again once it is dropped, so whatever still reads it keeps it
     /// until then.
     pub async fn slot(self) -> io::Result<ReadBuffer> {
-        let (route, slot) = (self.route, self.slot);
-        self.taken.set(true);
+        let (route, slot, taken) = (self.route, self.slot, self.taken);
         let (length, shared) = (slot.len(), route.staged.is_none());
         let crossed = async {
             if shared {
@@ -194,15 +214,16 @@ impl Chunk<'_> {
         let crossed = route.within("for a chunk it asked for", crossed);
         #[cfg(feature = "fastrace")]
         let crossed = self.traced.waiting(crossed);
-        crossed.await
+        let slot = crossed.await?;
+        taken.set(true);
+        Ok(slot)
     }
 
     /// The chunk in `into`, which has room for exactly its bytes. The slot that was lent for
     /// it is free again with that, and on a route that shares none of its slots the bytes go
     /// from the session to `into` and through no slot.
     pub async fn into<B: IoBufMut>(self, mut into: B) -> io::Result<B> {
-        let (route, slot) = (self.route, self.slot);
-        self.taken.set(true);
+        let (route, slot, taken) = (self.route, self.slot, self.taken);
         let (length, shared) = (slot.len(), route.staged.is_none());
         if into.bytes_total() != length {
             return Err(io::Error::other("a chunk is taken into memory of another length"));
@@ -225,7 +246,9 @@ impl Chunk<'_> {
         let crossed = route.within("for a chunk it asked for", crossed);
         #[cfg(feature = "fastrace")]
         let crossed = self.traced.waiting(crossed);
-        crossed.await
+        let into = crossed.await?;
+        taken.set(true);
+        Ok(into)
     }
 }
 
@@ -303,6 +326,9 @@ fn named(label: &[u8]) -> io::Result<()> {
     Ok(())
 }
 
+/// A wait for the end of what a route answers to, which gives what ended it.
+pub(super) type Ended<'a> = Pin<Box<dyn Future<Output = io::Error> + 'a>>;
+
 /// What a route answers to: who ends when an exchange fails, and how long a wait on the peer
 /// may take.
 pub(super) trait Scope {
@@ -312,6 +338,9 @@ pub(super) trait Scope {
     fn there(&self, slot: u32) -> String;
     /// Whether the scope still carries anything.
     fn check(&self) -> io::Result<()>;
+    /// Wait until the scope carries nothing any more. A wait on something of this end, which
+    /// no session ends, is raced with it.
+    fn ended(&self) -> Ended<'_>;
     /// End the scope for `cause`.
     fn poison(&self, cause: &str);
     /// End the scope over `error`, and give the error to report.
@@ -343,6 +372,10 @@ impl Scope for Shared {
 
     fn check(&self) -> io::Result<()> {
         Shared::check(self)
+    }
+
+    fn ended(&self) -> Ended<'_> {
+        Box::pin(self.until(|shared| shared.check().err()))
     }
 
     fn poison(&self, cause: &str) {
@@ -393,8 +426,10 @@ pub struct Route {
     /// The slots the peer lends: its memory on a route that shares, this end's on one that
     /// does not.
     outward: Lane,
-    /// The slots of `outward` that no chunk is in, by their number. A credit takes the one it
-    /// names, and the word that it is filled puts it back.
+    /// The slots of `outward` that this end is not filling, by their number. A credit takes
+    /// the one it names, and the word that it is filled puts it back, while the peer may
+    /// still read it: that a slot is lent only once nothing holds it is the receiver's rule
+    /// to keep, and nothing here can tell a credit that breaks it.
     free: RefCell<Box<[Option<ReadBuffer>]>>,
     /// Why the chunks cross the session as bytes, when they do.
     staged: Option<Box<str>>,
@@ -595,7 +630,15 @@ impl Route {
                     let slot = match slots.try_acquire(length)? {
                         Some(slot) => slot,
                         None if !lent.is_empty() => break,
-                        None => slots.acquire_async(length).await?,
+                        None => {
+                            // No session ends this wait, so the scope's end does.
+                            let freed =
+                                self.within("for a slot that a landing still holds", slots.acquire_async(length));
+                            match select(pin!(freed), self.scope.ended()).await {
+                                Either::Left((freed, _)) => freed?,
+                                Either::Right((ended, _)) => return Err(ended),
+                            }
+                        }
                     };
                     let number = slots.number(&slot).expect("a slot of its own pool") as u32;
                     let mut credit = Vec::with_capacity(ASKED + label.len());
@@ -907,6 +950,55 @@ mod tests {
         })
     }
 
+    #[test]
+    fn an_end_that_would_share_carries_bytes_with_one_that_shares_none() -> io::Result<()> {
+        crate::block_on(async {
+            let (caller, answerer) = session().await?;
+            let (here, there) = try_join(
+                Route::over(end(), 1, caller, RouteChoice::Shared),
+                Route::over(end(), 0, answerer, RouteChoice::Staged),
+            )
+            .await?;
+            assert!(
+                here.staged()
+                    .is_some_and(|why| why.contains("the other end shares none"))
+            );
+            assert!(there.staged().is_some());
+            let bytes = 2 * CHUNK + 3;
+            let (out, back) = (payload(bytes, 5), payload(bytes, 6));
+            let (mut landed, mut returned) = (HostLanding::new(bytes), HostLanding::new(bytes));
+            try_join4(
+                here.send(b"out", &out),
+                there.receive(b"out", bytes, &mut landed),
+                there.send(b"back", &back),
+                here.receive(b"back", bytes, &mut returned),
+            )
+            .await?;
+            assert!(landed.into_bytes() == out && returned.into_bytes() == back);
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn a_shorter_transfer_after_a_longer_one_carries_only_its_own_bytes() -> io::Result<()> {
+        crate::block_on(async {
+            for choice in [RouteChoice::Shared, RouteChoice::Staged] {
+                let (here, there) = pair(choice).await?;
+                // Each length finds the memory of the longer one before it: a slot on a
+                // route that shares them, and what the session kept of a frame on one that
+                // does not.
+                for (round, bytes) in [CHUNK, CHUNK - CHUNK / 4, CHUNK / 4, 1].into_iter().enumerate() {
+                    let out = payload(bytes, 7 + round as u32);
+                    let mut landed = HostLanding::new(bytes);
+                    let label = [round as u8];
+                    try_join(here.send(&label, &out), there.receive(&label, bytes, &mut landed)).await?;
+                    assert!(landed.into_bytes() == out, "{bytes} bytes, {choice:?}");
+                }
+            }
+            Ok(())
+        })
+    }
+
     /// Counts the chunks it was asked for, and which slot each went into.
     struct Counted<'a>(&'a [u8], RefCell<Vec<usize>>);
 
@@ -916,7 +1008,7 @@ mod tests {
         }
 
         async fn fill(&self, lane: &Lane, offset: usize, slot: ReadBuffer) -> io::Result<ReadBuffer> {
-            self.1.borrow_mut().push(lane.memory().number(&slot).unwrap());
+            self.1.borrow_mut().push(lane.number(&slot).unwrap());
             self.0.fill(lane, offset, slot).await
         }
     }
@@ -927,7 +1019,7 @@ mod tests {
     impl Landing for Holding {
         async fn land(&mut self, lane: &Lane, offset: usize, chunk: Chunk<'_>) -> io::Result<()> {
             let slot = chunk.slot().await?;
-            let number = lane.memory().number(&slot).unwrap();
+            let number = lane.number(&slot).unwrap();
             self.0.borrow_mut().push((offset, number, slot));
             Ok(())
         }
@@ -982,6 +1074,87 @@ mod tests {
                 };
                 try_join(moved, watched).await?;
                 assert_eq!(source.1.borrow().len(), SLOTS + 2);
+            }
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn a_wait_for_a_held_slot_ends_with_what_the_route_answers_to() -> io::Result<()> {
+        crate::block_on(async {
+            for choice in [RouteChoice::Shared, RouteChoice::Staged] {
+                let (caller, answerer) = session().await?;
+                let scope = end();
+                let (here, there) = try_join(
+                    Route::over(end(), 1, caller, choice),
+                    Route::over(scope.clone(), 0, answerer, choice),
+                )
+                .await?;
+                // One chunk more than there are slots, into a landing that lets go of none.
+                let slots = there.inward.memory.slots();
+                let out = payload((slots + 1) * CHUNK, 3);
+                let held = Rc::new(RefCell::new(Vec::new()));
+                let mut landing = Holding(held.clone());
+                let waits = async {
+                    let receiving = there.receive(b"held", out.len(), &mut landing);
+                    let ending = async {
+                        while held.borrow().len() < slots {
+                            sleep(Duration::from_millis(1)).await;
+                        }
+                        // The last chunk waits for a slot by now, on nothing a session ends.
+                        sleep(Duration::from_millis(20)).await;
+                        scope.poison("it is told to end");
+                    };
+                    join(receiving, ending).await.0
+                };
+                let sending = here.send(b"held", &out);
+                let received = match select(pin!(waits), pin!(sending)).await {
+                    Either::Left((received, _)) => received,
+                    Either::Right((sent, _)) => panic!("the send ended first: {sent:?}, {choice:?}"),
+                };
+                let ended = received.unwrap_err().to_string();
+                assert!(ended.contains("it is told to end"), "{ended}, {choice:?}");
+            }
+            Ok(())
+        })
+    }
+
+    /// Says that a chunk landed which it let go of: it begins to take it and gives up before
+    /// the chunk came, or fails to take it and keeps the failure to itself.
+    struct Careless(bool);
+
+    impl Landing for Careless {
+        async fn land(&mut self, _: &Lane, _: usize, chunk: Chunk<'_>) -> io::Result<()> {
+            if self.0 {
+                assert!(chunk.slot().now_or_never().is_none());
+            } else {
+                let longer = vec![0u8; chunk.len() + 1];
+                assert!(chunk.into(longer).await.is_err());
+            }
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_chunk_that_its_landing_let_go_of_ends_the_receive() -> io::Result<()> {
+        crate::block_on(async {
+            for choice in [RouteChoice::Shared, RouteChoice::Staged] {
+                for begins in [true, false] {
+                    // The peer sends nothing, so the chunk has not come when the landing lets go.
+                    let (_here, there) = pair(choice).await?;
+                    let ended = there
+                        .receive(b"let go", 5, &mut Careless(begins))
+                        .await
+                        .unwrap_err()
+                        .to_string();
+                    assert!(
+                        ended.contains("a landing left a chunk where it was"),
+                        "{ended}, {choice:?}"
+                    );
+                    // Nothing later takes a chunk one word early: the session carries no more.
+                    let after = there.receive(b"after", 5, &mut HostLanding::new(5)).await;
+                    assert!(after.is_err(), "{choice:?}");
+                }
             }
             Ok(())
         })
