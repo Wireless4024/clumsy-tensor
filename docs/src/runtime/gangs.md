@@ -643,10 +643,10 @@ change: a member counts the CPUs of its node as all there are, and its pages
 are on the node whichever of its threads writes them first.
 
 Two kinds of memory are not a run's own. A page of a file that was in memory
-before the run stays where it is, so two runs of one program share its text
-and a data file both read. And two members write the
-[slots of their route](#how-a-payload-crosses) in turn, so a page of a slot
-is on the node of one of the two.
+before the run came to it stays where it is, so two runs of one program share
+its text and a data file both read. And one member writes a
+[slot of their route](#how-a-payload-crosses) and the other reads it, so a
+page of it is on the node of one of the two.
 
 - **The runs take the nodes in order.** Run 0 of gang 0 has the first node,
   and the runs of each gang after it follow. An incarnation of a gang that
@@ -682,7 +682,8 @@ is on the node of one of the two.
   for one, and so can the program itself.
 - **Linux only**, and where a thread may set its CPUs and its memory policy.
   Elsewhere a job that asks for it is refused before anything starts. A
-  Docker container is such a place until it is given `--cap-add SYS_NICE`:
+  Docker container with the default profile refuses it until it is given
+  `--cap-add SYS_NICE`:
 
   ```text
   clumsy-gang: the launcher cannot keep a thread to memory node 0 and CPUs 0-7,16-23, as it would each run: Operation not permitted (os error 1)

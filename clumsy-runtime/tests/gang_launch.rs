@@ -1534,6 +1534,55 @@ fn a_program_is_seated_in_the_slot_it_claims() {
     );
 }
 
+/// Whether this host lets a thread set the CPUs it runs on and the memory policy it runs
+/// under. A sandbox may deny either.
+#[cfg(target_os = "linux")]
+fn may_keep_a_thread() -> bool {
+    let asked = || {
+        let size = size_of::<libc::cpu_set_t>();
+        let (nothing, default) = (0usize, libc::c_long::from(libc::MPOL_DEFAULT));
+        // SAFETY: the first call fills the mask and the second reads it. The policy calls
+        // name no address, no mask and no node.
+        unsafe {
+            let mut cpus: libc::cpu_set_t = core::mem::zeroed();
+            libc::sched_getaffinity(0, size, &raw mut cpus) == 0
+                && libc::sched_setaffinity(0, size, &raw const cpus) == 0
+                && libc::syscall(libc::SYS_get_mempolicy, nothing, nothing, nothing, nothing, nothing) == 0
+                && libc::syscall(libc::SYS_set_mempolicy, default, nothing, nothing) == 0
+        }
+    };
+    // A thread of its own, which alone is left with what it asked for.
+    std::thread::spawn(asked).join().unwrap()
+}
+
+/// Whether this host lets a process ask which memory node a page of its own is on, which is
+/// how a member here says where its pages are. A sandbox may deny that and still let a
+/// thread be kept to a node.
+#[cfg(target_os = "linux")]
+fn may_see_its_pages() -> bool {
+    let written = 1u8;
+    clumsy_runtime::pages::residency(&raw const written, 1).is_ok()
+}
+
+/// The memory nodes a launcher here keeps runs to, with the CPUs it gives each. None on a
+/// system that describes no node, and none on a host that lets no thread be kept to one,
+/// where the launcher refuses a job that asks for it.
+#[cfg(target_os = "linux")]
+fn kept_nodes() -> Box<[(u32, CpuSet)]> {
+    let nodes = Topology::snapshot().usable_memory_nodes();
+    if nodes.is_empty() || may_keep_a_thread() {
+        return nodes;
+    }
+    let (launcher, _) = gang(&["--slots", "1", "--memory-node-per-run"]);
+    let (said, told) = (written(&launcher.stdout), written(&launcher.stderr));
+    assert_eq!(launcher.status.code(), Some(EXIT_REFUSED.into()), "{said}{told}");
+    assert_eq!(said, "");
+    let (node, cpus) = &nodes[0];
+    let cannot = format!("clumsy-gang: the launcher cannot keep a thread to memory node {node} and CPUs {cpus}, ");
+    assert!(told.starts_with(&cannot), "{told}");
+    Box::default()
+}
+
 /// What the member that is `process` says it keeps to, when the launcher kept the process
 /// to `node` and `cpus`.
 #[cfg(target_os = "linux")]
@@ -1544,9 +1593,8 @@ fn at_home(process: &str, node: u32, cpus: &CpuSet) -> String {
 #[cfg(target_os = "linux")]
 #[test]
 fn a_run_keeps_to_the_memory_node_its_launcher_gave_it() {
-    let nodes = Topology::snapshot().usable_memory_nodes();
-    if nodes.is_empty() {
-        // A system that names no memory node has none to give.
+    let nodes = kept_nodes();
+    if nodes.is_empty() || !may_see_its_pages() {
         return;
     }
     let count = nodes.len().to_string();
@@ -1583,7 +1631,7 @@ fn a_run_keeps_to_the_memory_node_its_launcher_gave_it() {
 #[cfg(target_os = "linux")]
 #[test]
 fn a_gang_that_starts_again_has_the_memory_nodes_it_had() {
-    let nodes = Topology::snapshot().usable_memory_nodes();
+    let nodes = kept_nodes();
     if nodes.is_empty() {
         return;
     }
@@ -1609,8 +1657,8 @@ fn a_gang_that_starts_again_has_the_memory_nodes_it_had() {
 #[cfg(target_os = "linux")]
 #[test]
 fn what_a_run_starts_keeps_to_the_memory_node_of_the_run() {
-    let nodes = Topology::snapshot().usable_memory_nodes();
-    let Some((node, cpus)) = nodes.first() else {
+    let nodes = kept_nodes();
+    let Some((node, cpus)) = nodes.first().filter(|_| may_see_its_pages()) else {
         return;
     };
     // One run, and both members are of its starting.
@@ -1634,7 +1682,7 @@ fn a_launcher_has_its_own_cpus_and_memory_back_once_a_run_has_started() {
         Job,
         launch,
     };
-    if Topology::snapshot().usable_memory_nodes().is_empty() {
+    if kept_nodes().is_empty() {
         return;
     }
     let job = Job {
