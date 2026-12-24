@@ -28,7 +28,6 @@ use crate::{
     IoBufMut,
     JoinHandle,
     buf::{
-        BufferAllocation,
         ReadBuffer,
         ReadBuffers,
     },
@@ -55,6 +54,7 @@ use futures_util::{
     },
 };
 use std::{
+    any::Any,
     cell::{
         Cell,
         RefCell,
@@ -123,20 +123,49 @@ impl Above {
 /// One direction of a route: the slots its chunks cross in.
 pub struct Lane {
     memory: ReadBuffers,
+    /// The same slots with none to acquire, which is all of them that leaves the route.
+    slots: ReadBuffers,
+    kept: RefCell<Vec<Rc<dyn Any>>>,
 }
 
 impl Lane {
-    /// The mappings of the slots, which stay the same for as long as the route stands: what
-    /// is set up for them once holds for every chunk. A mapping gives no access to its
-    /// bytes, which only the slot of a chunk does: the peer may write whatever no chunk of
-    /// this end is in.
-    pub fn allocations(&self) -> impl Iterator<Item = BufferAllocation> + '_ {
-        self.memory.allocations()
+    fn over(memory: ReadBuffers) -> Self {
+        Self {
+            slots: memory.unleased(),
+            memory,
+            kept: RefCell::default(),
+        }
     }
 
-    /// Which slot of the lane `slot` is, counted as its mappings are, when it is one.
+    /// The slots as memory, which stays the same for as long as the route stands: what is
+    /// set up for it once holds for every chunk. None of them can be acquired here. Their
+    /// bytes are reached through the slot of a chunk and no other way, since the peer may
+    /// write whatever no chunk of this end is in.
+    pub fn slots(&self) -> &ReadBuffers {
+        &self.slots
+    }
+
+    /// Which slot of the lane `slot` is, counted as the slots were made, when it is one.
     pub fn number(&self, slot: &ReadBuffer) -> Option<usize> {
         self.memory.number(slot)
+    }
+
+    /// Something that is set up once for the slots of this lane and lasts as long as the
+    /// route does, such as a card's registration of their memory: the one of its type that
+    /// `is` accepts, and what `make` gives when there is none yet.
+    pub fn kept<T: 'static, E>(
+        &self,
+        is: impl Fn(&T) -> bool,
+        make: impl FnOnce() -> Result<T, E>,
+    ) -> Result<Rc<T>, E> {
+        let kept = |kept: &Rc<dyn Any>| kept.clone().downcast::<T>().ok().filter(|kept| is(kept));
+        let found = self.kept.borrow().iter().find_map(kept);
+        if let Some(found) = found {
+            return Ok(found);
+        }
+        let made = Rc::new(make()?);
+        self.kept.borrow_mut().push(made.clone());
+        Ok(made)
     }
 }
 
@@ -490,8 +519,8 @@ impl Route {
             scope,
             peer,
             endpoint,
-            inward: Lane { memory: inward },
-            outward: Lane { memory: outward },
+            inward: Lane::over(inward),
+            outward: Lane::over(outward),
             free: RefCell::new(free),
             staged,
             sending: LocalSemaphore::new(1),
@@ -946,6 +975,33 @@ mod tests {
                     assert!(route.free.borrow().iter().all(Option::is_some));
                 }
             }
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn what_is_set_up_for_a_lane_is_made_once_and_its_slots_lend_nothing() -> io::Result<()> {
+        crate::block_on(async {
+            let (here, _there) = pair(RouteChoice::Shared).await?;
+            let lane = &here.inward;
+            let made = Cell::new(0);
+            let make = |key: u32| {
+                made.set(made.get() + 1);
+                io::Result::Ok(key)
+            };
+            let first = lane.kept(|kept: &u32| *kept == 7, || make(7))?;
+            let again = lane.kept(|kept: &u32| *kept == 7, || make(7))?;
+            let other = lane.kept(|kept: &u32| *kept == 8, || make(8))?;
+            assert!(Rc::ptr_eq(&first, &again) && *other == 8 && made.get() == 2);
+            // Another type is another thing, and a set-up that fails leaves nothing behind.
+            assert_eq!(*lane.kept(|_: &u64| true, || io::Result::Ok(9u64))?, 9);
+            let failed = lane.kept(|_: &i8| true, || Err::<i8, _>(io::Error::other("no")));
+            assert!(failed.is_err() && *lane.kept(|_: &i8| true, || io::Result::Ok(1i8))? == 1);
+            // The slots are the lane's own memory, and none of them is acquired through it.
+            assert_eq!(lane.slots().slots(), here.inward.memory.slots());
+            assert!(lane.slots().try_acquire(1)?.is_none());
+            let lease = here.inward.memory.acquire(1)?;
+            assert!(lane.slots().owns(&lease) && lane.number(&lease).is_some());
             Ok(())
         })
     }

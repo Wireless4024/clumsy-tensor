@@ -21,9 +21,10 @@ use std::{
         Waker,
     },
 };
-/// A frame of this many bytes or more is read into a buffer the session keeps. Memory of
-/// that size is new to the process each time it is allocated, and its pages cost more to
-/// take and give back than the frame costs to read.
+/// A frame of this many bytes or more is read into a buffer the session keeps. An allocator
+/// may hand memory of that size out as new pages each time and give them back when it is
+/// freed, depending on what the process allocated before, and such pages cost more to take
+/// and give back than the frame costs to read.
 const KEPT_FRAME: usize = 128 << 10;
 /// The most bytes of frames that wait unread in a session's inbox.
 const INBOX_BYTES: usize = MAX_MESSAGE * 2;

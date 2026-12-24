@@ -321,7 +321,12 @@ value would find there, however the value is cut.
   sessions of their cohort. All carry little-endian bytes that the sender
   reads back from its device, and the receiver lands them on its own. Between
   processes they cross [as a route carries them](../runtime/gangs.md#how-a-payload-crosses):
-  through memory the two share on one address, and over framed TCP otherwise. A gang's members are
+  through memory the two share on one address, and over framed TCP otherwise.
+  A member of a gang reads a contiguous value chunk by chunk into the slots
+  of the route, from the CPU or from its card, and each chunk lands from its
+  slot where the tensor will be, so the value passes through no other host
+  buffer. A view that is not contiguous is copied out first, and so are FP4,
+  U24 and decimal values, which also land through a buffer of their own. A gang's members are
   processes that reach each other over the job's network, and they have run
   on [one machine](../runtime/gangs.md#limits). Each opens the device
   its program chooses, and a launcher's setting
@@ -366,8 +371,9 @@ value would find there, however the value is cut.
   owner while it chooses, and `reduce_scatter` of a maximum sends what
   `all_reduce` sends before each coordinate keeps its pieces. The maximum uses
   only operations the CPU, CUDA and HIP have, and has run on the CPU.
-- **Checked on the CPU**, with F64, F32 and BF16 values. On cards two cases
+- **Checked on the CPU**, with F64, F32 and BF16 values. On cards three cases
   are tested: a block like the one above in F32 as a
   [gang](../runtime/gangs.md#limits), with CUDA at slot 0 and HIP at slot 1,
+  a value of several chunks handed between those two cards either way,
   and a job that trains such a block in F32 and F64 with
   [a device for each replica](../training/mesh-training.md#replicas-on-other-devices).

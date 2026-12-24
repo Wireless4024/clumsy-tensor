@@ -129,6 +129,32 @@ impl<B: GpuBackend> TransferPool<B> {
         let memory = &self.inner.memory;
         (0..memory.slots()).map(|_| self.acquire(memory.slot_bytes())).collect()
     }
+    /// Register memory that another owner made and keeps the leases of, such as
+    /// the slots a route shares with its peer. The pool hands out none of them
+    /// by itself while they stay checked out: a transfer takes the slot its
+    /// owner [lends](Self::lend).
+    pub fn over(stream: Rc<Stream<B>>, memory: ReadBuffers) -> Result<Self> {
+        if stream.is_capturing()? {
+            return Err(Error::Unsupported("staging setup during capture"));
+        }
+        Self::register(stream, memory)
+    }
+    /// A lease of this pool's memory that its owner holds, as the host side of
+    /// one transfer. [`HostSlot::into_buffer`] gives it back after the
+    /// completion.
+    pub fn lend(&self, buffer: ReadBuffer) -> Result<HostSlot<B>> {
+        if self.inner.failure.get() {
+            return Err(Error::Invalid("transfer pool has a failed submission"));
+        }
+        if !self.inner.memory.owns(&buffer) {
+            return Err(Error::Invalid("host slot does not share this pool's memory"));
+        }
+        self.inner.stream.context().bind_to_thread()?;
+        Ok(HostSlot {
+            buffer,
+            pool: self.inner.clone(),
+        })
+    }
     fn register(stream: Rc<Stream<B>>, memory: ReadBuffers) -> Result<Self> {
         let mut registered = Vec::with_capacity(memory.slots());
         for allocation in memory.allocations() {
@@ -175,18 +201,7 @@ impl<B: GpuBackend> TransferPool<B> {
     /// allocation. An in-flight completion cannot expose its slot for adoption.
     /// Dropping either pool handle does not invalidate the other's registration.
     pub fn adopt<C: GpuBackend>(&self, host: HostSlot<C>) -> Result<HostSlot<B>> {
-        if self.inner.failure.get() {
-            return Err(Error::Invalid("transfer pool has a failed submission"));
-        }
-        if !self.inner.memory.owns(&host.buffer) {
-            return Err(Error::Invalid("host slot does not share this pool's memory"));
-        }
-        self.inner.stream.context().bind_to_thread()?;
-        let HostSlot { buffer, pool: _ } = host;
-        Ok(HostSlot {
-            buffer,
-            pool: self.inner.clone(),
-        })
+        self.lend(host.into_buffer())
     }
     /// Original stable mappings, without byte access or another staging budget.
     /// These handles can also be registered for owned native file operations.
@@ -576,6 +591,10 @@ pub struct HostSlot<B: GpuBackend> {
     pool: Rc<Pool<B>>,
 }
 impl<B: GpuBackend> HostSlot<B> {
+    /// The lease by itself, for the owner that [lent](TransferPool::lend) it.
+    pub fn into_buffer(self) -> ReadBuffer {
+        self.buffer
+    }
     pub fn allocation(&self) -> BufferAllocation {
         self.buffer.allocation()
     }

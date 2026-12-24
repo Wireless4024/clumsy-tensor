@@ -38,7 +38,8 @@ impl BufferAllocation {
 }
 struct Buffers {
     memory: Vec<Rc<Memory>>,
-    available: Pool<Rc<Memory>>,
+    /// The slots to lease. A view that [leases none](ReadBuffers::unleased) has no pool.
+    available: Option<Pool<Rc<Memory>>>,
     bytes: usize,
 }
 /// Requested allocation accounting, not RSS, page rounding or GPU registration.
@@ -82,7 +83,7 @@ impl ReadBuffers {
                 length: slot_bytes,
             }));
         }
-        let available = Pool::new(memory.iter().cloned());
+        let available = Some(Pool::new(memory.iter().cloned()));
         Ok(Self {
             inner: Rc::new(Buffers {
                 memory,
@@ -123,7 +124,7 @@ impl ReadBuffers {
                 length: slot_bytes,
             }));
         }
-        let available = Pool::new(memory.iter().cloned());
+        let available = Some(Pool::new(memory.iter().cloned()));
         Ok(Self {
             inner: Rc::new(Buffers {
                 memory,
@@ -131,6 +132,18 @@ impl ReadBuffers {
                 bytes: slot_bytes,
             }),
         })
+    }
+    /// The same slots with none to acquire: for an owner that registers their memory once or
+    /// tells whether a lease is of them, while every lease is still made by `self` and goes
+    /// back to it. Every slot counts as checked out there, and an acquisition fails.
+    pub fn unleased(&self) -> Self {
+        Self {
+            inner: Rc::new(Buffers {
+                memory: self.inner.memory.clone(),
+                available: None,
+                bytes: self.inner.bytes,
+            }),
+        }
     }
     /// Which slot `buffer` is a region of, counted as the slots were made. `None` for a
     /// buffer of other slots.
@@ -164,11 +177,8 @@ impl ReadBuffers {
     }
     pub fn try_acquire(&self, bytes: usize) -> io::Result<Option<ReadBuffer>> {
         self.check(bytes)?;
-        Ok(self
-            .inner
-            .available
-            .try_acquire()
-            .map(|lease| self.leased(lease, bytes)))
+        let lease = self.inner.available.as_ref().and_then(Pool::try_acquire);
+        Ok(lease.map(|lease| self.leased(lease, bytes)))
     }
     pub fn acquire(&self, bytes: usize) -> io::Result<ReadBuffer> {
         self.try_acquire(bytes)?
@@ -176,14 +186,21 @@ impl ReadBuffers {
     }
     pub async fn acquire_async(&self, bytes: usize) -> io::Result<ReadBuffer> {
         self.check(bytes)?;
-        Ok(self.leased(self.inner.available.acquire().await, bytes))
+        let Some(available) = &self.inner.available else {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "read buffer slots are leased by their owner alone",
+            ));
+        };
+        Ok(self.leased(available.acquire().await, bytes))
     }
     pub fn stats(&self) -> ReadBufferStats {
+        let available = self.inner.available.as_ref();
         ReadBufferStats {
             allocated_bytes: self.slot_bytes() * self.slots(),
             slots: self.slots(),
-            checked_out: self.inner.available.checked_out(),
-            peak_checked_out: self.inner.available.peak_checked_out(),
+            checked_out: available.map_or(self.slots(), Pool::checked_out),
+            peak_checked_out: available.map_or(self.slots(), Pool::peak_checked_out),
         }
     }
     pub fn shares_memory(&self, other: &Self) -> bool {
@@ -329,6 +346,28 @@ mod tests {
     }
 
     #[cfg(target_os = "linux")]
+    #[test]
+    fn slots_with_none_to_acquire_know_the_leases_of_their_owner() -> io::Result<()> {
+        let owner = ReadBuffers::new(4096, 2)?;
+        let view = owner.unleased();
+        assert_eq!((view.slots(), view.slot_bytes()), (2, 4096));
+        assert!(view.try_acquire(1)?.is_none() && view.acquire(1).is_err());
+        assert!(crate::block_on(view.acquire_async(1)).is_err());
+        assert_eq!(view.stats().checked_out, 2);
+        let lease = owner.acquire(4096)?;
+        assert!(view.owns(&lease) && view.number(&lease) == owner.number(&lease));
+        assert!(
+            view.allocations()
+                .zip(owner.allocations())
+                .all(|(seen, made)| seen.same_allocation(&made))
+        );
+        // The lease goes back to its owner, whose slots the view never held.
+        drop(lease);
+        assert_eq!(owner.stats().checked_out, 0);
+        assert!(!view.owns(&ReadBuffers::new(4096, 1)?.acquire(1)?));
+        Ok(())
+    }
+
     #[test]
     fn slots_of_one_file_are_numbered_and_seen_through_another_mapping() -> io::Result<()> {
         use std::os::fd::FromRawFd;

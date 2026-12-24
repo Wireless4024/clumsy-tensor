@@ -20,6 +20,10 @@ use futures_util::{
     TryFutureExt as _,
 };
 
+use super::payload::{
+    Incoming,
+    Outgoing,
+};
 use super::{
     Exchange,
     ExchangeKey,
@@ -223,6 +227,9 @@ impl Exchange for GangExchange {
     fn send<'a>(&'a self, key: ExchangeKey, payload: &'a Tensor) -> LocalBoxFuture<'a, Result<()>> {
         async move {
             let route = self.route(key.receiver())?;
+            if let Some(payload) = Outgoing::of(payload)? {
+                return route.send(&label(key), &payload).await.map_err(told);
+            }
             let bytes = to_le_bytes(payload).await?;
             route.send(&label(key), &bytes).await.map_err(told)
         }
@@ -234,6 +241,10 @@ impl Exchange for GangExchange {
             let route = self.route(key.sender())?;
             let bytes = landing.bytes();
             let bytes = bytes.ok_or_else(|| anyhow::anyhow!("the landing of {key:?} is larger than memory"))?;
+            if let Some(mut room) = Incoming::room(bytes, landing.dtype, landing.device).await? {
+                route.receive(&label(key), bytes, &mut room).await.map_err(told)?;
+                return room.landed(landing.dims);
+            }
             let mut host = HostLanding::new(bytes);
             route.receive(&label(key), bytes, &mut host).await.map_err(told)?;
             from_le_bytes(&host.into_bytes(), landing.dtype, landing.dims, landing.device).await
