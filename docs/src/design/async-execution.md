@@ -60,7 +60,7 @@ Tensor handle and does not wait for prior work.
 | --- | --- |
 | Ordinary same-owner CUDA/HIP arithmetic | Work has been validated and submitted; there is no unconditional completion wait after every kernel. |
 | GPU-to-CPU `to_device` | Readback is complete and the resulting CPU values can be read. |
-| CUDA/HIP `Tensor::from_slice_on` | Borrowed values have been copied through owned staging and the upload is complete, following the owner's completion policy. |
+| CUDA/HIP `Tensor::from_slice_on` and `bytes::from_le_bytes` | Borrowed values have been copied through owned staging and the upload is complete, following the owner's completion policy. |
 | Owned upload through `HostBuffer::upload` | DMA has finished using the host lease; the slot can be reused. |
 | CPU arithmetic [forked across Rayon](#forked-cpu-arithmetic) | Every output value has been written; the executor could run other tasks meanwhile. |
 | `device.cooperate().await` | A CPU scheduling checkpoint has completed; GPU owners complete immediately without waiting for submitted work. |
@@ -69,7 +69,9 @@ Tensor handle and does not wait for prior work.
 Small constructor uploads, existing-allocation writes, readbacks and CUDA binary
 layout tables share 32 registered 64 KiB host slots per GPU owner. The slots remain warm
 until that owner is released; larger transfers or requests beyond the slot limit
-use temporary staging. Admission for resident models and image phases reserves
+use temporary staging, except that `bytes::to_le_bytes` and
+`bytes::read_le_bytes` have the card write a contiguous value straight into the
+buffer they return. Admission for resident models and image phases reserves
 the 2 MiB retained capacity once per distinct execution owner.
 See [borrowed transfers](../runtime/completion.md#borrowed-transfers) for the
 driver APIs and cancellation lifetime rules.

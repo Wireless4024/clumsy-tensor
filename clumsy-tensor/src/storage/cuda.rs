@@ -149,6 +149,49 @@ impl CudaAllocation {
         );
         work.await
     }
+    /// Read `count` bytes of this allocation from `start` on into the room of
+    /// `into`, which comes back holding them and nothing else. A value that a
+    /// free retained staging slot holds crosses that slot. Any other is read
+    /// straight into the room, which the driver registers for the read. A range
+    /// that passes the allocation, or the room, is refused before anything is
+    /// read. The room is not given back when the read fails.
+    /// # Safety
+    /// As [`Self::download`] for the bytes read.
+    pub(crate) async unsafe fn read_into(&self, start: usize, count: usize, mut into: Vec<u8>) -> Result<Vec<u8>> {
+        let end = start.checked_add(count).context("range passes the address space")?;
+        into.clear();
+        anyhow::ensure!(into.capacity() >= count, "room is shorter than the range");
+        let Some(data) = &self.data else {
+            anyhow::ensure!(end == 0, "range outside empty allocation");
+            return Ok(into);
+        };
+        let data = data.slice(start..end)?;
+        let pool = self.device.staging_pool(count)?;
+        let work = async {
+            let read: Result<Vec<u8>> = match pool {
+                Some(pool) => {
+                    let bytes = core::ptr::from_mut(&mut into.spare_capacity_mut()[..count]) as *mut [u8];
+                    // SAFETY: the caller answers for the source. The room is
+                    // this future's own and holds `count` bytes, which the
+                    // completed read initialized.
+                    unsafe {
+                        pool.download_raw_async(data, bytes).await?;
+                        into.set_len(count);
+                    }
+                    Ok(into)
+                }
+                None => Ok(self.device.stream().read_into(data, into).await?),
+            };
+            read.context("copy tensor bytes from CUDA")
+        };
+        // Instrument the future directly to preserve the unsafe async signature.
+        #[cfg(feature = "fastrace")]
+        let work = fastrace::future::FutureExt::in_span(
+            work,
+            fastrace::Span::enter_with_local_parent("clumsy_tensor::storage::cuda::download"),
+        );
+        work.await
+    }
 }
 impl core::fmt::Debug for CudaAllocation {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {

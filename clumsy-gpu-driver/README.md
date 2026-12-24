@@ -69,6 +69,8 @@ already-completed ticket without creating an event. Resource retention, stream
 ordering and pending-drop cleanup are the same in both modes. `clone_htod_async`,
 `memcpy_dtoh_async`, `clone_dtoh_async`, and `download_raw_async` use owned staging
 with that policy. Their synchronous counterparts remain explicit blocking calls.
+`read_into` has the card write the spare capacity of a `Vec<u8>` it owns for
+the read, with no staging, and has no synchronous counterpart.
 The policy does not select a file I/O backend or change native context flags or
 allocation behavior. See [borrowed transfers](../docs/src/runtime/completion.md#borrowed-transfers)
 for destination lifetime and native setup/cleanup limits.

@@ -118,7 +118,7 @@ fn reusable<B: GpuBackend>(image: &str, launch: Launch<B>) -> Result<()> {
     let mut output = [0u8; 4];
     // SAFETY: output remains writable for the full owned source view throughout
     // this readback; the retained pool stages DMA separately from output.
-    let mut download = Box::pin(unsafe { pool.download_raw_async(bytes, output.as_mut_ptr()) });
+    let mut download = Box::pin(unsafe { pool.download_raw_async(bytes, &raw mut output) });
     let mut wait = Box::pin(futures_util::future::poll_fn(|cx| {
         let result = download.as_mut().poll(cx);
         if result.is_pending() {
@@ -142,8 +142,7 @@ fn reusable<B: GpuBackend>(image: &str, launch: Launch<B>) -> Result<()> {
     let mut untouched = [0xa5u8; 4];
     // SAFETY: the initialized source is four bytes; untouched stays writable
     // until cancellation finishes draining the owned staging transfer.
-    let mut cancelled =
-        Box::pin(unsafe { pool.download_raw_async(buffer.reinterpret::<u8>()?, untouched.as_mut_ptr()) });
+    let mut cancelled = Box::pin(unsafe { pool.download_raw_async(buffer.reinterpret::<u8>()?, &raw mut untouched) });
     assert!(
         cancelled
             .as_mut()

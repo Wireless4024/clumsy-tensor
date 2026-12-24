@@ -691,8 +691,9 @@ fn bytes<T: TensorElement>(values: &[T]) -> &[u8] {
     unsafe { core::slice::from_raw_parts(values.as_ptr().cast(), size_of_val(values)) }
 }
 
-// Readback uses an available small owner-local staging slot, otherwise a
-// request-sized slot. The driver retains staging and source through completion. No borrowed
+// Readback uses an available small owner-local staging slot, otherwise staging
+// the driver registers for the transfer, which a long one crosses an extent at a
+// time. The driver retains staging and source through completion. No borrowed
 // destination pointer is handed to DMA, including when this future is forgotten.
 #[cfg(any(feature = "cuda", feature = "hip"))]
 async fn download_native<B: clumsy_gpu_driver::GpuBackend>(
@@ -707,12 +708,32 @@ async fn download_native<B: clumsy_gpu_driver::GpuBackend>(
     // SAFETY: callers pass initialized storage on its owner stream. The fresh
     // output is writable for the full byte extent and is published only on success.
     unsafe {
-        match pool {
-            Some(pool) => pool.download_raw_async(data.clone(), output.as_mut_ptr()).await?,
-            None => stream.download_raw_async(data.clone(), output.as_mut_ptr()).await?,
-        }
+        let bytes = core::ptr::slice_from_raw_parts_mut(output.as_mut_ptr(), data.len());
+        read_native(data, stream, pool, bytes).await?;
     }
     Ok(output)
+}
+
+/// Read `data` into `dst` through the staging [`download_native`] describes.
+/// A `dst` that is not as long as `data` is refused before anything is read.
+/// # Safety
+/// `data` is initialized storage on its owner stream, and every byte of `dst`
+/// is writable whenever the returned future is polled.
+#[cfg(any(feature = "cuda", feature = "hip"))]
+async unsafe fn read_native<B: clumsy_gpu_driver::GpuBackend>(
+    data: &clumsy_gpu_driver::Buffer<B, u8>,
+    stream: &std::rc::Rc<clumsy_gpu_driver::Stream<B>>,
+    pool: Option<clumsy_gpu_driver::TransferPool<B>>,
+    dst: *mut [u8],
+) -> Result<()> {
+    // SAFETY: the caller's contract is the driver's.
+    unsafe {
+        match pool {
+            Some(pool) => pool.download_raw_async(data.clone(), dst).await?,
+            None => stream.download_raw_async(data.clone(), dst).await?,
+        }
+    }
+    Ok(())
 }
 
 // Ordinary transfers use the same copy owner as reusable buffers, but pay for

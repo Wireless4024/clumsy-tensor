@@ -226,8 +226,9 @@ the verdict stands and before any member hears it, with the verdict and the
 note of every member of a sealed gang that stands, by gang and then by slot.
 What it returns is the note on the outcome. A record that fails ends the publisher's attempt
 with nothing said, so no member applies a window whose record was not made.
-The publisher runs meanwhile, and a launcher ends a running member that has
-moved nothing for longer than a pass may take. A window ends in one of three
+The publisher runs meanwhile, unless its record has it wait idle, and a
+launcher ends a running member that has moved nothing for longer than a pass
+may take. A window ends in one of three
 ways, the same for every member of every gang it was opened with:
 
 | Verdict | When | What a member does |

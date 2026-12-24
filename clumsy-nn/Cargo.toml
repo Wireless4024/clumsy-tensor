@@ -24,6 +24,7 @@ serde_json = { workspace = true, features = ["float_roundtrip"] }
 schemars = { workspace = true, optional = true }
 safetensors.workspace = true
 sha2.workspace = true
+twox-hash = { workspace = true, features = ["std", "xxhash3_128"] }
 futures-util = { workspace = true, features = ["std", "async-await"] }
 
 [dev-dependencies]

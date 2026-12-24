@@ -14,6 +14,7 @@ use crate::{
     WriteLease,
 };
 use alloc::{
+    collections::VecDeque,
     rc::Rc,
     vec::Vec,
 };
@@ -35,6 +36,20 @@ mod destination;
 pub use destination::DeviceDestination;
 
 pub type OwnedTransfer<B> = Completion<B, (HostSlot<B>, Buffer<B, u8>)>;
+/// The longest slot of staging registered for one transfer.
+const TEMPORARY_SLOT_BYTES: usize = 8 << 20;
+/// How much of a caller's memory a read into it registers at a time. The first
+/// extent is longer by what it takes to reach the next boundary.
+/// Registering new memory takes the host longer than the card takes to fill it,
+/// so a short extent lets the two overlap sooner.
+const DIRECT_EXTENT_BYTES: usize = 32 << 20;
+/// Where the extents of a read into a caller's memory meet: an address that
+/// pages of up to 2 MiB divide, so that no two registrations of one read share
+/// such a page.
+const DIRECT_BOUNDARY: usize = 2 << 20;
+/// How many extents of one read into a caller's memory are in flight: the one the
+/// card fills and the one registered meanwhile.
+const DIRECT_WINDOW: usize = 2;
 struct Registration<B: GpuBackend> {
     memory: BufferAllocation,
     pointer: *mut u8,
@@ -98,6 +113,21 @@ impl<B: GpuBackend> TransferPool<B> {
         let memory =
             ReadBuffers::new(slot_bytes, slots).map_err(|_| Error::Invalid("invalid or unavailable staging memory"))?;
         Self::register(stream, memory)
+    }
+    /// Staging for one transfer of `bytes` whose caller retains none: a slot no
+    /// longer than [`TEMPORARY_SLOT_BYTES`], and a second one when the transfer
+    /// takes more than the first holds and its completions are awaited, so that
+    /// one extent crosses while the other is copied. A longer transfer registers
+    /// no more.
+    pub(crate) fn temporary(stream: Rc<Stream<B>>, bytes: usize) -> Result<Self> {
+        let overlaps = stream.context().completion_mode() == CompletionMode::Cooperative;
+        let slots = if bytes > TEMPORARY_SLOT_BYTES && overlaps { 2 } else { 1 };
+        Self::new(stream, bytes.min(TEMPORARY_SLOT_BYTES), slots)
+    }
+    /// Every slot of staging that [`Self::temporary`] made, whole.
+    pub(crate) fn lanes(&self) -> Result<Vec<HostSlot<B>>> {
+        let memory = &self.inner.memory;
+        (0..memory.slots()).map(|_| self.acquire(memory.slot_bytes())).collect()
     }
     fn register(stream: Rc<Stream<B>>, memory: ReadBuffers) -> Result<Self> {
         let mut registered = Vec::with_capacity(memory.slots());
@@ -226,14 +256,15 @@ impl<B: GpuBackend> TransferPool<B> {
     /// No DMA writes to dst; it is touched only after completion. Source and slot
     /// owners survive cancellation or a forgotten future, and a completed slot
     /// returns to this retained pool without unregistering its backing.
-    /// Oversized requests and slot exhaustion fail without growing the pool.
+    /// Oversized requests and slot exhaustion fail without growing the pool, and
+    /// a dst that is not as long as the source is refused before anything is read.
     /// Pending-drop cleanup still drains submitted work.
     ///
     /// # Safety
-    /// The source must contain initialized bytes. If this future completes, dst
-    /// must be writable for source.len() bytes, and the bytes must satisfy any
+    /// The source must contain initialized bytes. Whenever this future is polled,
+    /// every byte of dst must be writable, and the bytes must satisfy any
     /// subsequently exposed type. No typed reference to dst is constructed here.
-    pub async unsafe fn download_raw_async(&self, source: Buffer<B, u8>, dst: *mut u8) -> Result<()> {
+    pub async unsafe fn download_raw_async(&self, source: Buffer<B, u8>, dst: *mut [u8]) -> Result<()> {
         // SAFETY: the caller supplies this source's initialization and the full
         // writable destination required by the shared staged readback path.
         unsafe { self.stream().download_raw_staged(source, dst, Some(self)).await }
@@ -304,7 +335,8 @@ impl<B: GpuBackend> TransferPool<B> {
         };
         let mut pending = Submitted {
             value: Some((host, device, permission)),
-            pool: self.inner.clone(),
+            stream: stream.clone(),
+            pool: Some(self.inner.clone()),
             enqueued: None,
         };
         let result = (|| {
@@ -357,9 +389,13 @@ impl<B: GpuBackend> TransferPool<B> {
         Ok(completion)
     }
 }
+/// What a transfer owns while it is being submitted. If the submission fails the
+/// stream is synchronized before any of it is released, and it is kept when that
+/// fails too. A pool is told of a failed submission.
 struct Submitted<'a, B: GpuBackend, T> {
     value: Option<T>,
-    pool: Rc<Pool<B>>,
+    stream: Rc<Stream<B>>,
+    pool: Option<Rc<Pool<B>>>,
     enqueued: Option<(&'a mut usize, usize)>,
 }
 impl<B: GpuBackend, T> Drop for Submitted<'_, B, T> {
@@ -367,13 +403,164 @@ impl<B: GpuBackend, T> Drop for Submitted<'_, B, T> {
         if self.value.is_none() {
             return;
         }
-        if let Err(error) = self.pool.stream.synchronize_raw() {
-            self.pool.failure.set(true);
-            self.pool.stream.context().record_err::<()>(Err(error));
+        if let Err(error) = self.stream.synchronize_raw() {
+            if let Some(pool) = &self.pool {
+                pool.failure.set(true);
+            }
+            self.stream.context().record_err::<()>(Err(error));
             core::mem::forget(self.value.take());
         } else if let Some((completed, bytes)) = self.enqueued.take() {
             *completed += bytes;
         }
+    }
+}
+/// One extent of a caller's memory, registered while a read fills it. It shares
+/// the owner of that memory, which is therefore released only after every
+/// registration of it has ended.
+struct Registered<B: GpuBackend> {
+    pointer: *mut u8,
+    device: Rc<Device<B>>,
+    host: Option<Rc<Vec<u8>>>,
+}
+impl<B: GpuBackend> Drop for Registered<B> {
+    fn drop(&mut self) {
+        let result = self
+            .device
+            .bind_raw()
+            .and_then(|()| unsafe { B::host_unregister(&self.device.native, self.pointer.cast()) });
+        if let Err(error) = result {
+            self.device.record_err::<()>(Err(error));
+            // Memory whose registration may still stand is never released.
+            core::mem::forget(self.host.take());
+            let _ = Rc::into_raw(self.device.clone());
+        }
+    }
+}
+impl<B: GpuBackend> Stream<B> {
+    /// Read `source` straight into the spare capacity of `host`, with no
+    /// staging in between: that memory is registered an extent at a time, DMA
+    /// writes it, and the next extent is registered while the card fills this
+    /// one. `host` comes back with the bytes after what it held.
+    ///
+    /// The read owns `host` until it is over, and the source is leased whole
+    /// before the first extent is read. A future that is dropped waits for the
+    /// card before the memory is released, and one that is forgotten keeps it.
+    /// So does a read whose completion could not be proved. A read that fails
+    /// does not give `host` back. Spare capacity shorter than the source is
+    /// refused before anything is read.
+    ///
+    /// Registration pins the memory and gives every page of it a frame, which
+    /// blocks for as long as writing the pages would. Memory that was used
+    /// before is pinned in a small part of that time. All of it stays pinned
+    /// until the last extent is read.
+    pub async fn read_into(self: &Rc<Self>, source: Buffer<B, u8>, host: Vec<u8>) -> Result<Vec<u8>> {
+        source.check_stream(self)?;
+        let bytes = source.len();
+        let held = host.len();
+        if host.capacity() - held < bytes {
+            return Err(Error::Invalid("GPU readback destination is shorter than its source"));
+        }
+        if bytes == 0 {
+            return Ok(host);
+        }
+        if self.is_capturing()? {
+            return Err(Error::Unsupported(
+                "host readback during native graph capture is not supported",
+            ));
+        }
+        let mut host = Rc::new(host);
+        // SAFETY: the spare capacity begins `held` bytes into the allocation.
+        let pointer = unsafe { Rc::get_mut(&mut host).expect("sole owner").as_mut_ptr().add(held) };
+        drop(source.device_ptr(self)?);
+        let lease = source.lease_read(core::slice::from_ref(&(0..bytes)))?;
+        let extent = DIRECT_EXTENT_BYTES;
+        let mut reading = VecDeque::with_capacity(DIRECT_WINDOW);
+        // Ending a registration can wait for every stream of the device, which
+        // would hold up the extent in flight, so all of them end after the last.
+        let mut read = Vec::new();
+        let mut next = 0;
+        loop {
+            while next < bytes && reading.len() < DIRECT_WINDOW {
+                let lead = if next == 0 {
+                    pointer.align_offset(DIRECT_BOUNDARY)
+                } else {
+                    0
+                };
+                let range = next..bytes.min(next.saturating_add(lead).saturating_add(extent));
+                // SAFETY: the range lies inside the allocation of `host`, which
+                // holds at least `bytes` and stays where it is while owned.
+                let target = unsafe { pointer.add(range.start) };
+                reading.push_back(self.read_extent(lease.slice(range.clone())?, target, &host)?);
+                next = range.end;
+            }
+            let Some(oldest) = reading.pop_front() else {
+                break;
+            };
+            read.push(oldest.await?);
+            self.context().check_err()?;
+        }
+        drop(read);
+        drop(lease);
+        let mut host = Rc::try_unwrap(host)
+            .map_err(|_| Error::Invalid("host memory of a read is retained by a registration that did not end"))?;
+        // SAFETY: the completed extents wrote the `bytes` bytes after the
+        // `held` the allocation had, and it holds that many.
+        unsafe { host.set_len(held + bytes) };
+        Ok(host)
+    }
+    /// Register `source.len()` bytes at `target` and submit the read that fills
+    /// them. The completion ends the registration once the card is done with it.
+    fn read_extent(
+        self: &Rc<Self>,
+        source: ReadLease<B>,
+        target: *mut u8,
+        host: &Rc<Vec<u8>>,
+    ) -> Result<Completion<B, Registered<B>>> {
+        // A capture begun since the extent before would record this copy.
+        if self.is_capturing()? {
+            return Err(Error::Unsupported(
+                "host readback during native graph capture is not supported",
+            ));
+        }
+        let (device, permission) = source.into_parts();
+        let bytes = device.len();
+        let pointer = permission.prepare(&device, self, false)?;
+        self.context().bind_to_thread()?;
+        // SAFETY: the caller owns `bytes` writable bytes at `target` through
+        // `host`, whose allocation neither moves nor is accessed while it is
+        // owned here. The registration ends before the last owner lets go.
+        unsafe { B::host_register(&self.context().native, target.cast(), bytes)? };
+        let registered = Registered {
+            pointer: target,
+            device: self.context().clone(),
+            host: Some(host.clone()),
+        };
+        let mut event = match self.context().completion_mode() {
+            CompletionMode::Cooperative => Some(self.context().acquire_completion_event()?),
+            CompletionMode::Blocking => None,
+        };
+        let mut pending = Submitted {
+            value: Some((registered, device, permission)),
+            stream: self.clone(),
+            pool: None,
+            enqueued: None,
+        };
+        crate::profiling::copy(self, false, bytes, || unsafe {
+            B::dtoh(&self.context().native, self.raw(), target.cast(), pointer, bytes)
+        })
+        .and_then(|()| match event.as_mut() {
+            Some(event) => event.record(self),
+            None => self.synchronize(),
+        })?;
+        let (registered, device, permission) = pending.value.take().expect("submitted payload");
+        let completion = match event {
+            Some(event) => Completion::new(event).retain(registered),
+            None => Completion::completed(registered),
+        }
+        .keep_alive((device, permission));
+        #[cfg(feature = "fastrace")]
+        let completion = completion.trace_transfer(self, "d2h", bytes);
+        Ok(completion)
     }
 }
 /// Local GPU registration plus an exclusive runtime-owned byte region. File I/O
@@ -519,7 +706,8 @@ impl<B: GpuBackend> PinnedHost<B> {
         };
         let mut pending = Submitted {
             value: Some((self.clone(), device, permission)),
-            pool: pool.clone(),
+            stream: stream.clone(),
+            pool: Some(pool.clone()),
             enqueued: None,
         };
         let result = (|| {

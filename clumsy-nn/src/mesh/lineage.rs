@@ -5,7 +5,7 @@
 //! of replica 0 writes two parts there, `model-<stage>-<slice>.safetensors` and
 //! `state-<stage>-<slice>.safetensors`: the two stores of its [seat](Seat), as
 //! [`VarStore::to_safetensors`] writes them, with one more header entry that says which
-//! window, coordinate and position the part is of, and the SHA-256 of the bytes of each
+//! window, coordinate and position the part is of, and the XXH128 of the bytes of each
 //! value. The other replicas hold copies of the same values and write nothing.
 //! `manifest.json` lists the parts. A checkpoint is complete when the
 //! [ledger](gang::Ledger) of the lineage holds the mark of its window, whose token is the
@@ -61,9 +61,12 @@ use sha2::{
 
 use super::log::Position;
 use super::train::Seat;
+pub(super) use crate::checkpoint::Room;
 use crate::checkpoint::{
     SavedValues,
+    Staged,
     saved_state,
+    value_hash,
     write_values,
 };
 use crate::model::archive::SourceArchive;
@@ -75,7 +78,7 @@ use crate::{
 };
 
 const FORMAT: &str = "clumsy.checkpoint";
-const VERSION: u32 = 1;
+const VERSION: u32 = 2;
 /// The header entry of a part that says what the part is of.
 const PART_KEY: &str = "clumsy.checkpoint.part";
 const MANIFEST: &str = "manifest.json";
@@ -214,7 +217,7 @@ struct Described {
     stage: u32,
     slice: u32,
     at: Position,
-    /// The SHA-256 of the bytes of each value, by its name.
+    /// The XXH128 of the bytes of each value, by its name.
     hashes: BTreeMap<Box<str>, Box<str>>,
 }
 
@@ -299,7 +302,7 @@ impl Manifest {
 /// What one process holds in a checkpoint window, read once.
 pub(super) struct Taken {
     /// The files of the parts this process writes, by name.
-    files: Vec<(String, Vec<u8>)>,
+    files: Vec<(String, Staged)>,
     /// What each coordinate of the process holds, as one hash.
     pub digests: Box<[(MeshCoord, [u8; 32])]>,
 }
@@ -322,12 +325,32 @@ pub(super) fn cuts<T>(seat: &Seat<T>) -> Result<()> {
     Ok(())
 }
 
+/// What a process does, once its parts of a checkpoint are written, with the host memory
+/// they were read into. `clumsy.mesh.checkpoint.room` selects it when this crate is built.
+#[clumsy_compute_macros::clumsy_config("clumsy.mesh.checkpoint.room")]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+enum CheckpointRoom {
+    /// It keeps it, and the next checkpoint is read into it. A card fills memory that was
+    /// used before at the rate of its link, so every checkpoint after the first is read
+    /// in a fraction of the time. Between two checkpoints the process holds as much host
+    /// memory as it does while it takes one.
+    #[default]
+    Kept,
+    /// It gives it back. Every checkpoint is read into new memory, which has to be given
+    /// its frames while the card waits.
+    Released,
+}
+
 /// Read what `seats` hold for the checkpoint `identity`: the parts of the coordinates of
 /// replica 0 among them, and the hash of what each coordinate holds. Every value is copied
-/// to host memory and hashed on this thread.
-pub(super) async fn take<T>(seats: &[Seat<T>], identity: &Identity) -> Result<Taken> {
+/// to host memory, into the buffers `room` has for it, and hashed on this thread. Under
+/// [`CheckpointRoom::Kept`], what is hashed and not written leaves its buffers to the values
+/// read after it.
+pub(super) async fn take<T>(seats: &[Seat<T>], identity: &Identity, room: &mut Room) -> Result<Taken> {
     let mut files = Vec::new();
     let mut digests = Vec::with_capacity(seats.len());
+    let kept = CheckpointRoom::default() == CheckpointRoom::Kept;
+    room.begin();
     for seat in seats {
         let coord = seat.coord();
         let [stage, slice] = [MeshAxis::Stage, MeshAxis::Slice].map(|axis| coord.index(axis));
@@ -336,7 +359,7 @@ pub(super) async fn take<T>(seats: &[Seat<T>], identity: &Identity) -> Result<Ta
         let mut digest = Sha256::new();
         for kind in Kind::ALL {
             let store = kind.of(seat);
-            let mut snapshot = store.snapshot().await?;
+            let mut snapshot = store.snapshot(room).await?;
             let hashes: BTreeMap<Box<str>, Box<str>> = (snapshot.hashes().iter())
                 .map(|(name, hash)| ((**name).into(), hex(hash)))
                 .collect();
@@ -356,11 +379,14 @@ pub(super) async fn take<T>(seats: &[Seat<T>], identity: &Identity) -> Result<Ta
                     hashes,
                 };
                 snapshot.describe(PART_KEY, serde_json::to_string(&described)?);
-                files.push((kind.file([stage, slice]), snapshot.serialize()?));
+                files.push((kind.file([stage, slice]), snapshot.into_staged()));
+            } else if kept {
+                room.keep(snapshot.into_buffers());
             }
         }
         digests.push((coord, digest.finalize().into()));
     }
+    room.end();
     Ok(Taken {
         files,
         digests: digests.into(),
@@ -368,42 +394,61 @@ pub(super) async fn take<T>(seats: &[Seat<T>], identity: &Identity) -> Result<Ta
 }
 
 /// Write `files` into `directory`, each under a name nobody holds, durably.
-fn write(directory: &Path, files: &[(String, Vec<u8>)]) -> io::Result<()> {
+fn write(directory: &Path, files: &[(String, Staged)]) -> io::Result<()> {
     match fs::create_dir(directory) {
         // Whoever writes first makes the directory: nobody knows the window's number sooner.
         Err(error) if error.kind() != io::ErrorKind::AlreadyExists => return Err(error),
         _ => {}
     }
-    for (name, bytes) in files {
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(directory.join(name))?;
-        file.write_all(bytes)?;
-        file.sync_all()?;
+    for (name, staged) in files {
+        // A part goes to its file a value at a time, under a name of this process's own, and
+        // is linked to its name once it is whole and on disk: a name that is held stays held.
+        // The file keeps the permissions this process gives a file it creates. The writer
+        // fills a temporary file beside it first, which stays behind if the process is killed.
+        let own = directory.join(format!(".{name}.{}", std::process::id()));
+        let created = OpenOptions::new().write(true).create_new(true).open(&own)?;
+        let permissions = created.metadata()?.permissions();
+        drop(created);
+        let written = (staged.write(&own).map_err(io::Error::other))
+            .and_then(|()| match fs::metadata(&own)?.permissions() == permissions {
+                true => Ok(()),
+                false => fs::set_permissions(&own, permissions),
+            })
+            .and_then(|()| File::open(&own)?.sync_all())
+            .and_then(|()| fs::hard_link(&own, directory.join(name)));
+        let removed = fs::remove_file(&own);
+        written?;
+        removed?;
     }
     File::open(directory)?.sync_all()
 }
 
 /// Write the parts `taken` holds, off this thread, within `within`. A process is idle for
 /// the World while it writes, so a slow disk is not taken for a process that is stuck. What
-/// went wrong is what the process says of the window.
+/// went wrong is what the process says of the window. The memory the parts were read into
+/// comes back to `room` with the thread that wrote them, where [`CheckpointRoom`] keeps it.
 pub(super) async fn put(
     world: &World,
     identity: &Identity,
     taken: &mut Taken,
     within: Duration,
+    room: &mut Room,
 ) -> Result<Outcome<(), Box<str>>> {
     let files = core::mem::take(&mut taken.files);
     if files.is_empty() {
         return Ok(Ok(()));
     }
     let directory = identity.directory();
-    let written = clumsy_runtime::run_blocking(move || write(&directory, &files));
+    let kept = CheckpointRoom::default() == CheckpointRoom::Kept;
+    // Memory that is given back is given back by the thread that wrote from it.
+    let written = clumsy_runtime::run_blocking(move || (write(&directory, &files), kept.then_some(files)));
     Ok(match world.idle(world.within(within, written)).await? {
         None => Err(format!("a part was not written within {within:?}").into()),
-        Some(Err(error)) | Some(Ok(Err(error))) => Err(format!("a part was not written: {error}").into()),
-        Some(Ok(Ok(()))) => Ok(()),
+        Some(Err(error)) => Err(format!("a part was not written: {error}").into()),
+        Some(Ok((written, files))) => {
+            room.keep((files.into_iter().flatten()).flat_map(|(_, staged)| staged.into_buffers()));
+            written.map_err(|error| format!("a part was not written: {error}").into())
+        }
     })
 }
 
@@ -419,10 +464,8 @@ pub(super) struct Said {
     pub failed: Option<Box<str>>,
 }
 
-/// How many digits of the hash of what a coordinate holds a note says when it has the room.
+/// How many digits of the hash of what a coordinate holds a note says.
 const SAID: usize = 32;
-/// The fewest digits that tell two states apart. A note with room for fewer says none.
-const SAID_LEAST: usize = 16;
 
 /// The note `said` makes of `cause`, with the cause cut until the note takes at most `longest`
 /// bytes, whatever its escapes take.
@@ -445,10 +488,22 @@ pub(super) fn fitted(
 }
 
 impl Said {
-    /// The note of a process whose write came to `written`, on what it `taken` holds, in at
-    /// most `longest` bytes. A process that runs one coordinate says the hash of it, for the
-    /// process that publishes to compare with the part of that stage and slice: as many of
-    /// its digits as the note has room for, which shrinks as a job has more gangs.
+    /// How many bytes the note that says what a coordinate holds takes at most in a mesh of
+    /// `stages` stages and `slices` slices.
+    pub(super) fn longest(stages: u32, slices: u32) -> usize {
+        let at = [stages.saturating_sub(1), slices.saturating_sub(1)];
+        let whole = Self {
+            held: Some((at, "0".repeat(SAID).into())),
+            failed: None,
+        };
+        serde_json::to_vec(&whole).map_or(usize::MAX, |note| note.len())
+    }
+
+    /// The note of a process whose write came to `written`, on what it `taken` holds. A
+    /// process that runs one coordinate says the hash of it, for the process that publishes
+    /// to compare with the part of that stage and slice. A driver that keeps a lineage is
+    /// built only on a mesh whose reports hold [that note](Self::longest). The cause of a
+    /// write that failed is cut until the note takes at most `longest` bytes.
     pub(super) fn note(taken: &Taken, written: &Outcome<(), Box<str>>, longest: usize) -> Result<Vec<u8>> {
         if let Err(cause) = written {
             let said = |cause: &str| {
@@ -463,17 +518,10 @@ impl Said {
             return Ok(serde_json::to_vec(&Self::default())?);
         };
         let at = [MeshAxis::Stage, MeshAxis::Slice].map(|axis| coord.index(axis));
-        let said = |digits: usize| {
-            serde_json::to_vec(&Self {
-                held: Some((at, hex(digest)[..digits].into())),
-                failed: None,
-            })
-        };
-        let room = longest.saturating_sub(said(0)?.len()).min(SAID);
-        Ok(match room < SAID_LEAST {
-            true => serde_json::to_vec(&Self::default())?,
-            false => said(room)?,
-        })
+        Ok(serde_json::to_vec(&Self {
+            held: Some((at, hex(digest)[..SAID].into())),
+            failed: None,
+        })?)
     }
 }
 
@@ -694,8 +742,8 @@ fn one_state(manifest: &Manifest) -> Outcome<(), Box<str>> {
         for (name, holders) in values {
             let (first, _) = holders[0];
             let whole = |info: &StateInfo| info.held.as_ref().map(|held| held.whole().to_vec());
-            let mut covered = 0;
-            let mut seen: Vec<(&StateInfo, &str, Box<[usize]>)> = Vec::new();
+            let mut covered = Some(0usize);
+            let mut seen: Vec<(&StateInfo, &str)> = Vec::new();
             for (info, hash) in &holders {
                 let same = (
                     info.role,
@@ -715,38 +763,35 @@ fn one_state(manifest: &Manifest) -> Outcome<(), Box<str>> {
                 if !same || (info.held.is_none() && info.shape != first.shape) {
                     return Err(format!("{name} of the {store} stores is not described alike by every holder").into());
                 }
-                if let Some((_, other, _)) = seen.iter().find(|(known, ..)| known.held == info.held) {
+                if let Some((_, other)) = seen.iter().find(|(known, _)| known.held == info.held) {
                     if other != hash {
                         return Err(format!("the copies of {name} of the {store} stores differ").into());
                     }
                     continue;
                 }
-                let places = info.held.as_ref().map_or_else(Box::default, |held| held.places());
-                if seen.iter().any(|(.., known)| overlap(known, &places)) {
-                    return Err(format!("{name} of the {store} stores is held twice in parts that differ").into());
+                // Parts that differ hold no element twice, so what they hold adds up to no
+                // more than the whole.
+                if let Some(held) = &info.held {
+                    let known = seen.iter().filter_map(|(known, _)| known.held.as_ref());
+                    if known.into_iter().any(|known| known.overlaps(held)) {
+                        return Err(format!("{name} of the {store} stores is held twice in parts that differ").into());
+                    }
+                    covered = covered
+                        .zip(held.elements())
+                        .and_then(|(covered, held)| covered.checked_add(held));
                 }
-                covered += places.len();
-                seen.push((info, hash, places));
+                seen.push((info, hash));
             }
-            if whole(first).is_some_and(|whole| covered != whole.iter().product::<usize>()) {
+            if first
+                .held
+                .as_ref()
+                .is_some_and(|held| covered.is_none() || covered != held.elements_of_whole())
+            {
                 return Err(format!("the parts of {name} of the {store} stores do not cover it").into());
             }
         }
     }
     Ok(())
-}
-
-/// Whether two ascending lists of places share one.
-fn overlap(one: &[usize], other: &[usize]) -> bool {
-    let (mut at, mut with) = (0, 0);
-    while at < one.len() && with < other.len() {
-        match one[at].cmp(&other[with]) {
-            core::cmp::Ordering::Less => at += 1,
-            core::cmp::Ordering::Greater => with += 1,
-            core::cmp::Ordering::Equal => return true,
-        }
-    }
-    false
 }
 
 /// Whether every replica holds what replica 0 wrote: each coordinate another process spoke
@@ -760,8 +805,8 @@ fn copies(manifest: &Manifest, said: &[(u32, u32, Said)], held: &[(MeshCoord, [u
         let Some((at, digest)) = &said.held else {
             continue;
         };
-        // A process says the first digits of its hash, as many as its note had room for.
-        let same = digest.len() >= SAID_LEAST && written(*at).is_some_and(|written| written.starts_with(&**digest));
+        // A process says the first digits of its hash.
+        let same = digest.len() == SAID && written(*at).is_some_and(|written| written.starts_with(&**digest));
         if !same {
             let [stage, slice] = at;
             return Err(format!(
@@ -860,7 +905,7 @@ impl Checkpoint {
     /// It is the SHA-256 over the parts, ascending by stage and then by slice, of the SHA-256
     /// of each part. The hash of a part is over its model store and then its state store, and
     /// in each over the values in the order of the store: the name of the store, a zero byte,
-    /// the name of the value, a zero byte, the SHA-256 of the value's little-endian bytes in
+    /// the name of the value, a zero byte, the XXH128 of the value's little-endian bytes in
     /// lower-case hexadecimal, and a zero byte.
     pub fn digest(&self) -> Box<str> {
         let mut digest = Sha256::new();
@@ -951,7 +996,8 @@ impl Checkpoint {
     /// Restore the checkpoint into `seats`, the seats of one process: every value of both
     /// stores of each, whatever part of it the seat holds, and the host metadata of the
     /// stores. A value comes from the parts that were written of it, cut to what the seat
-    /// holds, and every value that is read is checked against its hash.
+    /// holds, and every value that is read is checked against its hash. A part that holds
+    /// nothing a seat does is not read for it.
     ///
     /// Nothing is written unless every seat [fits](Self::fits). A failure after that may
     /// leave some values restored and others not.
@@ -965,14 +1011,18 @@ impl Checkpoint {
             checkpoint: self,
             open: BTreeMap::new(),
         };
+        let mut scratch = Scratch::default();
         for seat in seats {
             for kind in Kind::ALL {
                 let store = kind.of(seat);
-                let mut values = Assembled(BTreeMap::new());
-                for info in store.info() {
-                    let bytes = parts.value(kind, &info).await?;
-                    values.0.insert(info.name.clone(), bytes);
-                }
+                let mut values = Listed {
+                    parts: &mut parts,
+                    scratch: &mut scratch,
+                    kind,
+                    live: (store.info().into_iter())
+                        .map(|info| (info.name.clone(), info))
+                        .collect(),
+                };
                 write_values(store, &mut values).await?;
                 let archive = parts.any(kind).await?;
                 store.restore_metadata(self.manifest.metadata(kind).clone(), archive.metadata())?;
@@ -982,16 +1032,32 @@ impl Checkpoint {
     }
 }
 
-/// The bytes of the values of one store, as its tensors hold them.
-struct Assembled(BTreeMap<Rc<str>, Vec<u8>>);
+/// The bytes a restore reads values into. They are kept from one value to the next, so a
+/// restore holds one value at a time: the largest it has read, and beside it the largest
+/// it has put together.
+#[derive(Default)]
+struct Scratch {
+    /// What a part holds of the value last read.
+    read: Vec<u8>,
+    /// The value last put together from more than one part.
+    joined: Vec<u8>,
+}
 
-impl SavedValues for Assembled {
+/// The values of one store as its tensors hold them, each read from the parts of a
+/// checkpoint when it is asked for.
+struct Listed<'a, 'c> {
+    parts: &'a mut Parts<'c>,
+    scratch: &'a mut Scratch,
+    kind: Kind,
+    /// What the store says of each of its values.
+    live: BTreeMap<Rc<str>, StateInfo>,
+}
+
+impl SavedValues for Listed<'_, '_> {
     async fn saved(&mut self, name: &str) -> Result<&[u8]> {
-        let bytes = self
-            .0
-            .get(name)
-            .with_context(|| format!("{name} was not read from the checkpoint"))?;
-        Ok(bytes)
+        let live = self.live.get(name);
+        let live = live.with_context(|| format!("{name} is not a value of the store being restored"))?;
+        self.parts.value(self.kind, live, self.scratch).await
     }
 }
 
@@ -1032,35 +1098,56 @@ impl Parts<'_> {
         Ok(self.open.get_mut(&(index, kind)).expect("opened above"))
     }
 
+    /// Fill `into` with what the part at `index` holds of the value `name` of a store `kind`.
+    async fn read(&mut self, index: usize, kind: Kind, name: &str, into: &mut Vec<u8>) -> Result<()> {
+        let archive = self.archive(index, kind).await?;
+        let range = archive.range(name)?;
+        // The read fills all of `into` or fails, so only what the buffer grows by is zeroed.
+        (into.try_reserve_exact(range.len().saturating_sub(into.len())))
+            .with_context(|| format!("{name} is larger than memory"))?;
+        into.resize(range.len(), 0);
+        archive.read_owned_range(&range, into).await
+    }
+
     /// Any part of the store `kind`.
     async fn any(&mut self, kind: Kind) -> Result<&SourceArchive<'static>> {
         Ok(&*self.archive(0, kind).await?)
     }
 
     /// The bytes of the value `live` of a store `kind`, as a tensor that holds what `live`
-    /// says of the value lists them: from the first part that holds each range of it.
-    async fn value(&mut self, kind: Kind, live: &StateInfo) -> Result<Vec<u8>> {
+    /// says of the value lists them: from the first part that holds each range of it. Only
+    /// the parts that hold some of it are read and hashed.
+    ///
+    /// What a part holds of it that is the whole of it as `live` holds it is lent as it was
+    /// read. A value that takes several parts is put together first.
+    async fn value<'s>(&mut self, kind: Kind, live: &StateInfo, scratch: &'s mut Scratch) -> Result<&'s [u8]> {
+        let Scratch { read, joined } = scratch;
         let name = &*live.name;
         let checkpoint = self.checkpoint;
-        let holders = checkpoint.manifest.parts.iter().enumerate();
-        let holders = holders.filter_map(|(index, part)| {
+        let wanted = live.held.as_ref();
+        let listed = |held: &crate::Held| {
+            (held.elements()).with_context(|| format!("{name} is described with more elements than this host counts"))
+        };
+        let mut holders: Vec<(usize, &StateInfo, &str)> = Vec::new();
+        for (index, part) in checkpoint.manifest.parts.iter().enumerate() {
             let stored = part.stored(kind);
-            let info = stored.state.iter().find(|info| &*info.name == name)?;
-            Some((index, info, stored.hashes.get(name)?))
-        });
-        let wanted = live.held.as_ref().map(|held| held.places());
-        let mut bytes: Option<Vec<u8>> = None;
-        let mut filled = 0;
-        let mut read: Vec<&Option<crate::Held>> = Vec::new();
-        for (index, info, hash) in holders {
-            // A part that holds what another did is a copy of it.
-            if read.contains(&&info.held) {
+            let held = stored.state.iter().find(|info| &*info.name == name);
+            let (Some(info), Some(hash)) = (held, stored.hashes.get(name)) else {
                 continue;
+            };
+            // A part that holds nothing `live` does is not read, and neither is one that
+            // holds what another did: it is a copy of it.
+            let shares = match (wanted, &info.held) {
+                (Some(wanted), Some(held)) => wanted.overlaps(held),
+                _ => true,
+            };
+            if shares && holders.iter().all(|(_, read, _)| read.held != info.held) {
+                holders.push((index, info, &**hash));
             }
-            read.push(&info.held);
-            let saved = self.archive(index, kind).await?.bytes(name).await?;
+        }
+        let listed_as = |saved: &[u8], index: usize, hash: &str| {
             ensure!(
-                *hex(&Sha256::digest(saved)) == **hash,
+                *hex(&value_hash(saved)) == *hash,
                 "{name} in {} of {} is not the value its manifest lists",
                 kind.file([
                     checkpoint.manifest.parts[index].stage,
@@ -1068,44 +1155,76 @@ impl Parts<'_> {
                 ]),
                 checkpoint.directory.display()
             );
-            let (Some(wanted), Some(held)) = (&wanted, &info.held) else {
-                // A value nobody cut is whole in every part that holds it.
-                return Ok(saved.to_vec());
+            Ok(())
+        };
+        // A value nobody cut is whole in every part that holds it, and so is one that the
+        // only part to read cut as `live` does.
+        let uncut = holders
+            .iter()
+            .find(|(_, info, _)| wanted.is_none() || info.held.is_none());
+        let whole = uncut.or(match &holders[..] {
+            [only] if only.1.held.as_ref() == wanted => Some(only),
+            _ => None,
+        });
+        if let Some(&(index, _, hash)) = whole {
+            self.read(index, kind, name, read).await?;
+            listed_as(read, index, hash)?;
+            return Ok(read);
+        }
+        joined.clear();
+        let mut filled = 0;
+        for &(index, info, hash) in &holders {
+            self.read(index, kind, name, read).await?;
+            let saved = &read[..];
+            listed_as(saved, index, hash)?;
+            let (Some(wanted), Some(held)) = (wanted, &info.held) else {
+                unreachable!("an uncut value is whole in one part");
             };
-            let places = held.places();
-            if places.is_empty() {
+            let elements = listed(held)?;
+            if elements == 0 {
                 continue;
             }
-            let width = saved.len() / places.len();
-            let into = bytes.get_or_insert_with(|| vec![0; wanted.len() * width]);
-            let (mut at, mut from) = (0, 0);
-            while at < wanted.len() && from < places.len() {
-                match wanted[at].cmp(&places[from]) {
-                    core::cmp::Ordering::Less => at += 1,
-                    core::cmp::Ordering::Greater => from += 1,
-                    core::cmp::Ordering::Equal => {
-                        into[at * width..][..width].copy_from_slice(&saved[from * width..][..width]);
-                        filled += 1;
-                        (at, from) = (at + 1, from + 1);
-                    }
-                }
+            let width = saved.len() / elements;
+            let room = listed(wanted)?.checked_mul(width);
+            let room = room.with_context(|| format!("{name} is larger than memory"))?;
+            if joined.is_empty() {
+                (joined.try_reserve_exact(room)).with_context(|| format!("{name} is larger than memory"))?;
+                joined.resize(room, 0);
             }
+            // What both hold is copied a stretch at a time, as the ranges of the two say.
+            wanted.runs(held, |at, from, len| {
+                joined[at * width..][..len * width].copy_from_slice(&saved[from * width..][..len * width]);
+                filled += len;
+            });
         }
-        let wanted = wanted.map_or(0, |wanted| wanted.len());
+        let wanted = wanted.map(listed).transpose()?.unwrap_or(0);
         ensure!(
             filled == wanted,
             "the checkpoint holds {filled} of the {wanted} elements this process holds of {name}"
         );
-        Ok(bytes.unwrap_or_default())
+        Ok(joined)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{
+        DType,
+        Held,
+        Role,
+    };
 
     #[test]
-    fn a_note_says_what_it_has_room_for() {
+    fn the_hash_of_a_value_is_the_xxh128_of_its_bytes() {
+        // What `xxhsum -H2` prints of no bytes.
+        let hash = value_hash(b"");
+        assert_eq!(&*hex(&hash), "99aa06d3014798d86001c324468d497f");
+        assert_ne!(hash, value_hash(&[0]));
+    }
+
+    #[test]
+    fn a_note_says_what_a_coordinate_holds_or_why_nothing_was_written() {
         let taken = Taken {
             files: Vec::new(),
             digests: [(MeshCoord::new(1, 0, 1), [0xab; 32])].into(),
@@ -1114,17 +1233,116 @@ mod tests {
         let read = |note: &[u8]| serde_json::from_slice::<Said>(note).unwrap();
         let whole = note(Ok(()), gang::NOTE_MAX);
         assert_eq!(read(&whole).held, Some(([0, 1], "ab".repeat(SAID / 2).into())));
-        // A shorter note says fewer digits of the hash, and none once they would not tell two
-        // states apart.
-        let fewer = note(Ok(()), whole.len() - 10);
-        assert_eq!(fewer.len(), whole.len() - 10);
-        assert_eq!(read(&fewer).held, Some(([0, 1], "ab".repeat((SAID - 10) / 2).into())));
-        let none = read(&note(Ok(()), whole.len() - SAID + SAID_LEAST - 1));
-        assert!(none.held.is_none() && none.failed.is_none());
+        // It is as long as a mesh is counted to need, and longer with the digits of a stage
+        // or a slice.
+        assert_eq!(whole.len(), Said::longest(1, 2));
+        assert_eq!(Said::longest(11, 101), whole.len() + 3);
         // A cause is cut to what fits, with what its escapes take.
         let cause = "\"\u{1}\u{e9}".repeat(100);
         let failed = note(Err(cause.as_str().into()), 64);
         let said = read(&failed).failed.expect("the note says why");
         assert!(failed.len() <= 64 && !said.is_empty() && cause.starts_with(&*said));
+    }
+
+    /// A manifest of one stage, with a part per slice that holds `held` of the one value of
+    /// its model store under `hash`.
+    fn of_parts(parts: &[(&Held, &str)]) -> Manifest {
+        let none = || Stored {
+            state: Vec::new(),
+            aliases: StateAliases::new(),
+            hashes: BTreeMap::new(),
+        };
+        let part = |slice: usize, (held, hash): &(&Held, &str)| Part {
+            stage: 0,
+            slice: slice as u32,
+            model: Stored {
+                state: vec![StateInfo {
+                    name: "w".into(),
+                    role: Role::Parameter,
+                    dtype: DType::F32,
+                    shape: held.dims(),
+                    encoding: None,
+                    policy: None,
+                    gradient_dtype: None,
+                    held: Some((*held).clone()),
+                }],
+                hashes: [("w".into(), (*hash).into())].into(),
+                ..none()
+            },
+            state: none(),
+        };
+        Manifest {
+            format: FORMAT.into(),
+            version: VERSION,
+            epoch: 0,
+            window: 0,
+            mesh: [1, 1, parts.len() as u32],
+            at: Position { version: 0, cursor: 0 },
+            model: BTreeMap::new(),
+            state: BTreeMap::new(),
+            parts: parts
+                .iter()
+                .enumerate()
+                .map(|(slice, held)| part(slice, held))
+                .collect(),
+        }
+    }
+
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    fn the_parts_of_a_value_hold_each_place_of_it_once() {
+        let rows = |whole: &[usize], rows: core::ops::Range<usize>| Held::new(whole, [(0, rows)]).unwrap();
+        let state = |parts: &[(&Held, &str)]| one_state(&of_parts(parts)).map_err(String::from);
+        let refused = |parts: &[(&Held, &str)], text: &str| assert_eq!(state(parts), Err(text.into()));
+        let [low, high, across, last] = [0..3, 3..6, 2..5, 4..6].map(|held| rows(&[6, 2], held));
+        assert_eq!(state(&[(&low, "a"), (&high, "b")]), Ok(()));
+        // Parts that share a place are refused though what they hold adds up to the whole.
+        refused(
+            &[(&low, "a"), (&across, "b")],
+            "w of the model stores is held twice in parts that differ",
+        );
+        refused(
+            &[(&low, "a"), (&last, "b")],
+            "the parts of w of the model stores do not cover it",
+        );
+        // Holders of the same part are copies of it.
+        assert_eq!(state(&[(&low, "a"), (&high, "b"), (&low, "a")]), Ok(()));
+        refused(
+            &[(&low, "a"), (&high, "b"), (&low, "c")],
+            "the copies of w of the model stores differ",
+        );
+        // What the parts hold is compared by their ranges, whatever the value has of elements.
+        let large = [1 << 31, 1 << 31];
+        let [half, other, more] = [0..1 << 30, 1 << 30..1 << 31, (1 << 30) - 1..1 << 31].map(|held| rows(&large, held));
+        assert_eq!(state(&[(&half, "a"), (&other, "b")]), Ok(()));
+        refused(
+            &[(&half, "a"), (&more, "b")],
+            "w of the model stores is held twice in parts that differ",
+        );
+        refused(&[(&half, "a")], "the parts of w of the model stores do not cover it");
+        let whole = Held::entire(&large);
+        assert_eq!(state(&[(&whole, "a"), (&whole, "a")]), Ok(()));
+    }
+
+    #[test]
+    fn a_copy_is_the_part_of_its_stage_and_slice_by_every_digit_a_note_says() {
+        let held = Held::entire(&[2]);
+        let manifest = of_parts(&[(&held, "a")]);
+        let written = hex(&manifest.parts[0].digest());
+        let told = |at: [u32; 2], digest: &str| {
+            let said = Said {
+                held: Some((at, digest.into())),
+                failed: None,
+            };
+            copies(&manifest, &[(1, 0, said)], &[]).map_err(String::from)
+        };
+        assert_eq!(told([0, 0], &written[..SAID]), Ok(()));
+        let other = "gang 1, slot 0 holds another state at stage 0, slice 0 than replica 0 wrote";
+        // Fewer digits than a note says are of no copy, and neither is a hash of another state.
+        for digest in ["", &written[..SAID - 1], &"0".repeat(SAID)] {
+            assert_eq!(told([0, 0], digest), Err(other.into()), "{digest}");
+        }
+        let nowhere = "gang 1, slot 0 holds another state at stage 0, slice 1 than replica 0 wrote";
+        assert_eq!(told([0, 1], &written[..SAID]), Err(nowhere.into()));
     }
 }

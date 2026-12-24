@@ -6,7 +6,12 @@ when both owners refer to the same physical GPU ordinal.
 
 For **logical dense values**, `clumsy_tensor::bytes::to_le_bytes(&input).await?`
 packs the view in row-major order; `bytes::from_le_bytes(&data, dtype, &dims, &device).await?`
-creates independent storage. Neither serializes gradient history. For physical
+creates independent storage. Neither serializes gradient history.
+`bytes::read_le_bytes(&input, room).await?` packs into the allocation of `room`,
+a `Vec<u8>` whose contents it discards, and returns it. A card
+[fills memory that was used before](completion.md#borrowed-transfers) several
+times as fast as new memory, so a caller that reads values of one size again
+and again hands the buffer of the read before to the next. For physical
 encoded blocks use [`quantized::encoded_bytes`](../tensors/quantization.md).
 To count the allocations retained by a set of views, use
 `clumsy_tensor::memory::retained_bytes([&input, &view])?`.

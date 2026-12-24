@@ -128,10 +128,10 @@ the last step is one every process calls.
    has it judge the read. A replica above 0 has that
    deadline to say its hash once the process of replica 0 in its slot has
    written its part, and the publication of the next step is held to it too.
-2. The process that decides the window reads what was written, sees that it
-   is one state, lists it in `manifest.json`, and marks the window in the
-   ledger of the lineage. The token of the mark is the SHA-256 of the
-   manifest.
+2. The process that decides the window reads the headers of what was
+   written, sees that it is one state, lists it in `manifest.json`, and marks
+   the window in the ledger of the lineage. The token of the mark is the
+   SHA-256 of the manifest.
 3. Every process that asked is told the token, or why the window has no mark,
    in `Saved::kept`. The run goes on either way.
 
@@ -140,7 +140,10 @@ Between the manifest and the mark the deciding process passes the
 `checkpoint.manifest.after`. A process that is lost there leaves the parts
 and the manifest of a window that no run resumes from: the next epoch starts
 from the last window that was marked. A hold at the point is a part of the
-publication, and counts to the pass deadline as the rest of step 2 does.
+publication, and counts to the pass deadline as the rest of step 2 does. The
+deciding process gives the publication up at that deadline itself and is idle
+to its launcher until then, so the line it writes in the log afterwards has
+the time of a pass of its own.
 
 Only the newest run of a lineage marks windows in it. When another run has
 begun an epoch in the directory, a second launcher or a process alone that
@@ -187,8 +190,12 @@ the same names, element types and roles, each described as held of a whole of
 the same dims. What part of a value a seat holds is free, so the checkpoint of
 one mesh loads on another that cuts the values differently. A mesh of one
 coordinate holds every value whole, and says so with `Held::entire`. A value
-nobody describes is restored whole into a tensor of its shape. Every value
-that is read is checked against its hash in the manifest.
+nobody describes is restored whole into a tensor of its shape. A process
+reads a value only from the parts that hold some of what its seats hold of
+it, and every value that is read is checked against its hash in the manifest.
+The hash is the XXH128 of the value's bytes, which costs a small part of what
+reading them does. It finds a value that decayed where it was kept and a copy that
+differs from another, and is no guard against bytes that were forged.
 
 Seats that hold other values than the checkpoint are refused, and nothing is
 written: a value under another name or description, a value the checkpoint
@@ -196,9 +203,10 @@ lacks, an optimizer whose options are not those of the saved record, and, in
 a process that runs every coordinate, a value of the checkpoint that no seat
 holds. A manifest that is not the one its mark names, a part that is not what
 the manifest lists, a value that is not what its hash says and a part that
-cannot be read are refused the same way: another attempt would be given the
+cannot be read end the run the same way: another attempt would be given the
 same base, so the job ends with the cause, and `clumsy-gang --base` names
-another one.
+another one. A process finds the last three as it reads, so it may have
+written other values by then.
 
 `Checkpoint::latest(directory)` is the checkpoint an epoch that began now
 would resume from, and `Checkpoint::open(directory, epoch, window)` the one of
@@ -322,18 +330,19 @@ first of them window 38. In F64 the loss of every window was the same.
   not reproduce bit for bit a job with a replica on another device. How far a
   replay ends from one has not been measured.
 - Where a step does round otherwise on one device, that replica holds another
-  state than the others. A checkpoint that [compares the copies](#limits)
-  then has no mark and says which coordinate differs, nobody is taken back on
-  it, and the run goes on. A replica that stands is not brought back to the
+  state than the others. A checkpoint compares the copies, so it then has no
+  mark and says which coordinate differs, nobody is taken back on it, and the
+  run goes on. A replica that stands is not brought back to the
   state of the others. One that is lost and taken back restores what replica
   0 wrote, and so does every replica of a later epoch that starts from a
   checkpoint.
 - The numbers are of dense F32 and F64 values under AdamW, with every member
   one default build. Not measured: BF16 parameters, a build with another
   [arithmetic policy](../kernels/arithmetic-policy.md), the `vendor-math`
-  feature, other cards, replicas on several hosts, a replay on a card, an
-  epoch that resumes with a replica on a card, a checkpoint that a replica on
-  a card wrote and another restores, and the restore of an F32 checkpoint.
+  feature, other cards, replicas on several hosts, a replay on a card, a job
+  that resumes an epoch with a replica on a card, a checkpoint that a replica
+  on a card wrote and another restores, and the restore of an F32 checkpoint
+  in a job or on a CUDA card.
 
 ## What ends a process
 
@@ -344,6 +353,8 @@ window, and a launcher ends the job without starting a gang again:
 - what the driver is built from: a coordinate with no seat or a seat with no
   coordinate, an optimizer that updates nothing or has taken another number of
   steps than the start has versions, samples the replicas do not cut;
+- a mesh of more replicas than leave a process
+  [room for what it says of a window](#limits): more than 53;
 - a seat whose optimizer updates a tensor its model store does not hold under
   the parameter's name, or keeps a moment outside its state store;
 - a lineage the run cannot enter: a job that was launched without one, an
@@ -459,20 +470,45 @@ lists them.
   weight is, and described as held of a value, whole or in part, is refused
   where the driver that keeps a lineage is built, before a window is run. A
   driver that keeps none trains with it.
-- Publishing a checkpoint and restoring one list where every element of a
-  described value is in its whole: 8 bytes of host memory for each element
-  of each part, beside the values. Only small models have been through
-  either.
+- Publishing a checkpoint reads no value: it compares what the parts say
+  they hold, range by range. Restoring one has a value at a time in host
+  memory: what a part holds of the value it is writing, beside it the value
+  put together when several parts hold pieces of it, and on the CPU the value
+  once more while it is written. It keeps the room of the largest of each of
+  the first two until it is done. No list of elements is kept.
+- A process reads and hashes its stores on the thread that serves its routes.
+  A card writes a dense value of more than 64 KiB straight into the host
+  memory that keeps it, and the process keeps that memory for its next
+  checkpoint: between two checkpoints it holds as much host memory as it does
+  while it takes one. A build with
+  [`clumsy.mesh.checkpoint.room=Released`](../kernels/build-configuration.md#where-the-memory-of-a-checkpoint-goes)
+  gives the memory back instead. The writing leaves that thread and puts a
+  part in its file a value at a time.
+- The largest checkpoint that has been taken and restored holds 1,073,741,824
+  F32 parameters and the moments of their AdamW: 12 GiB over 8 slices, in one
+  process on a HIP card, by
+  [mesh_checkpoint.rs](https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-nn/examples/mesh_checkpoint.rs)
+  in a release build, which takes two. The stores were read and hashed in 1.7
+  to 1.9 s for the first and in 0.8 s for the second, of which the hash takes
+  0.3 to 0.4 s. New memory is given its frames while the card waits, which is
+  more than half of what the first reading took; the second went into the
+  memory of the first at the rate of the card's link. Each was written and
+  published in 3.1 to 3.2 s, and the process held 12.2 GiB of host memory at
+  the most. The second was restored in 2.1 to 2.5 s with 0.7 GiB. No step had
+  been taken, so the moments, two thirds of the bytes, were zeros, and the
+  parts were restored right after they were written, on the overlay filesystem
+  of a container, where zeros are written faster than other bytes. Neither a
+  trained model nor parts read from a cold disk have been measured, no larger
+  checkpoint has been taken or restored, and none of that size in a job or on
+  a CUDA card.
 - What a process says of a window is shorter the more replicas a mesh has: a
   report holds 4078 bytes divided by the replicas, less 20. The loss of a
-  step takes up to 56 bytes, which 53 replicas always leave room for; with
-  more, a process whose loss takes more than its report holds ends with an
-  error. A member of a job says fewer digits of the hash of what it holds
-  in a checkpoint's report, and from 75 replicas on none, or from a few
-  replicas fewer where a stage or a slice has a number of two digits or
-  more: the
-  copies above replica 0 are then not compared with what replica 0 wrote. A
-  process alone compares every copy itself.
+  step takes up to 56 bytes, so a driver is refused where it is built on a
+  mesh of more than 53 replicas, in a job and alone alike. A replay says
+  nothing and is not refused. The report of a checkpoint, in which a member
+  of a job says the hash of what it holds, takes no more bytes than that
+  unless the numbers of its stage and its slice have eight digits or more
+  between them.
 - A process that stalls while it reads its stores for a checkpoint is idle
   to its launcher, which does not end it. The processes of the gang that
   opens the windows wait within the pass deadline for what another gang says,
@@ -481,7 +517,9 @@ lists them.
   [`clumsy.mesh.checkpoint.read=Running`](../kernels/build-configuration.md#how-a-checkpoint-is-read)
   has the launcher judge the read instead: it ends the gang of a process that
   stalls, and of one whose stores take longer to read than the pass deadline
-  and two seconds.
+  and two seconds. The process that publishes is idle to its launcher too. It
+  gives the publication up at the pass deadline itself, which it cannot do
+  while its own thread is blocked, and then nobody ends it.
 - Nobody removes a checkpoint. By hand, the directory of a window with no
   mark may go once a later epoch has begun, and the base of the newest epoch
   never. When a base cannot be loaded, `clumsy-gang --base` names another.
@@ -499,5 +537,6 @@ lists them.
   else from the start.
 - A window carries one run of one row at each coordinate.
 - Checkpoints have been taken in F64 and F32, on the CPU and with
-  [replicas on a CUDA card and on a HIP card](#replicas-on-other-devices), and
-  restored in F64, on one local filesystem and on meshes of one stage.
+  [replicas on a CUDA card and on a HIP card](#replicas-on-other-devices).
+  They have been restored in F64, and in F32 on the CPU and on a HIP card,
+  on local filesystems and on meshes of one stage.

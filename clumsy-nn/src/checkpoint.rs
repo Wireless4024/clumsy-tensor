@@ -21,7 +21,7 @@ use anyhow::{
 };
 use clumsy_tensor::bytes::{
     from_le_bytes,
-    to_le_bytes,
+    read_le_bytes,
 };
 use safetensors::{
     Dtype,
@@ -31,7 +31,6 @@ use serde::{
     Deserialize,
     Serialize,
 };
-use sha2::Digest as _;
 use std::{
     collections::{
         BTreeMap,
@@ -198,6 +197,15 @@ pub(crate) fn saved_state(archive: &SourceArchive<'_>) -> Result<SavedState> {
         metadata,
     })
 }
+/// The hash a checkpoint keeps of the bytes of a value: XXH3 of 128 bits, which `xxhsum`
+/// calls XXH128, in its canonical byte order. It costs a small part of what copying the
+/// bytes does.
+///
+/// It tells a value that decayed where it was kept, or that is not the copy another holds.
+/// It is not a cryptographic hash: bytes can be made to collide on purpose.
+pub(crate) fn value_hash(bytes: &[u8]) -> [u8; 16] {
+    twox_hash::XxHash3_128::oneshot(bytes).to_be_bytes()
+}
 /// The values of a store, read once: what [`VarStore::to_safetensors`] writes, before it is
 /// written.
 pub(crate) struct Snapshot {
@@ -205,27 +213,89 @@ pub(crate) struct Snapshot {
     data: Vec<NamedBytes>,
 }
 impl Snapshot {
-    /// The SHA-256 of the bytes of each value, by its name, in the order of the store.
-    pub(crate) fn hashes(&self) -> Vec<(Rc<str>, [u8; 32])> {
-        let hash = |value: &NamedBytes| (value.name.clone(), sha2::Sha256::digest(&value.bytes).into());
+    /// The [hash](value_hash) of the bytes of each value, by its name, in the order of the
+    /// store.
+    pub(crate) fn hashes(&self) -> Vec<(Rc<str>, [u8; 16])> {
+        let hash = |value: &NamedBytes| (value.name.clone(), value_hash(&value.bytes));
         self.data.iter().map(hash).collect()
     }
     /// Put one more entry in the header of the file.
     pub(crate) fn describe(&mut self, key: &str, value: String) {
         self.header.insert(key.to_owned(), value);
     }
-    /// The bytes of the file.
-    pub(crate) fn serialize(&self) -> Result<Vec<u8>> {
-        Ok(safetensors::serialize(views(&self.data)?, Some(self.header.clone()))?)
+    /// The buffers the values were read into, for a snapshot that was only hashed.
+    pub(crate) fn into_buffers(self) -> impl Iterator<Item = Vec<u8>> {
+        self.data.into_iter().map(|value| value.bytes)
+    }
+    /// The values and the header, free of the store they were read from, for the thread that
+    /// writes the file.
+    pub(crate) fn into_staged(self) -> Staged {
+        let value = |value: NamedBytes| ((*value.name).into(), value.dtype, value.shape, value.bytes);
+        Staged {
+            header: self.header,
+            values: self.data.into_iter().map(value).collect(),
+        }
+    }
+}
+/// The buffers that held the values of a checkpoint, for the next one to be read into. A
+/// card fills memory that was used before at the rate of its link; new memory has to be
+/// given its frames first, which takes longer than the card does.
+#[derive(Default)]
+pub(crate) struct Room {
+    buffers: Vec<Vec<u8>>,
+    /// How many of them, from the front, were held before the reading under way began.
+    before: usize,
+}
+impl Room {
+    /// The smallest buffer that holds `bytes`, or a new one when none does.
+    fn lend(&mut self, bytes: usize) -> Vec<u8> {
+        let fits = (self.buffers.iter().enumerate()).filter(|(_, buffer)| buffer.capacity() >= bytes);
+        let Some((at, _)) = fits.min_by_key(|(_, buffer)| buffer.capacity()) else {
+            return Vec::new();
+        };
+        self.before -= usize::from(at < self.before);
+        self.buffers.remove(at)
+    }
+    /// Begin the reading of a checkpoint.
+    pub(crate) fn begin(&mut self) {
+        self.before = self.buffers.len();
+    }
+    /// End the reading of a checkpoint: the buffers it found here and did not take are
+    /// released, so that no more is held than one checkpoint reads.
+    pub(crate) fn end(&mut self) {
+        self.buffers.drain(..core::mem::take(&mut self.before));
+    }
+    /// Hold `read` as well, the buffers of values that are needed no more.
+    pub(crate) fn keep(&mut self, read: impl IntoIterator<Item = Vec<u8>>) {
+        self.buffers.extend(read);
+    }
+}
+/// A file of values that was read and is not yet written.
+pub(crate) struct Staged {
+    header: std::collections::HashMap<String, String>,
+    values: Box<[(Box<str>, Dtype, Vec<usize>, Vec<u8>)]>,
+}
+impl Staged {
+    /// The buffers the values were read into, for a file that is written.
+    pub(crate) fn into_buffers(self) -> impl Iterator<Item = Vec<u8>> {
+        self.values.into_vec().into_iter().map(|(.., bytes)| bytes)
+    }
+    /// Write the file at `path` a value at a time, so that no second copy of it is in memory. A
+    /// file that is there is replaced, and nothing is synced.
+    pub(crate) fn write(&self, path: &std::path::Path) -> Result<()> {
+        let views = (self.values.iter())
+            .map(|(name, dtype, shape, bytes)| Ok((&**name, TensorView::new(*dtype, shape.clone(), bytes)?)))
+            .collect::<Result<Vec<_>>>()?;
+        Ok(safetensors::serialize_to_file(views, Some(self.header.clone()), path)?)
     }
 }
 impl VarStore {
     /// Read every value once, with the header [`to_safetensors`](Self::to_safetensors)
-    /// writes.
-    pub(crate) async fn snapshot(&self) -> Result<Snapshot> {
+    /// writes, into the buffers `room` has for them.
+    pub(crate) async fn snapshot(&self, room: &mut Room) -> Result<Snapshot> {
         Ok(Snapshot {
             header: self.safetensors_metadata(STATE_METADATA_KEY, &Manifest::snapshot(self))?,
-            data: snapshot_values(self).await?,
+            data: snapshot_values(self, room).await?,
         })
     }
     pub(crate) fn safetensors_metadata(
@@ -244,7 +314,7 @@ impl VarStore {
     /// forward recipe. A separate optimizer store saves only its own state.
     pub async fn to_safetensors(&self) -> Result<Vec<u8>> {
         let metadata = self.safetensors_metadata(STATE_METADATA_KEY, &Manifest::snapshot(self))?;
-        let data = snapshot_values(self).await?;
+        let data = snapshot_values(self, &mut Room::default()).await?;
         Ok(safetensors::serialize(views(&data)?, Some(metadata))?)
     }
     /// Save a complete state snapshot through safetensors' same-directory
@@ -254,7 +324,7 @@ impl VarStore {
     #[cfg_attr(feature = "fastrace", fastrace::trace(name = "checkpoint.save"))]
     pub async fn save(&self, path: impl AsRef<Path>) -> Result<()> {
         let metadata = self.safetensors_metadata(STATE_METADATA_KEY, &Manifest::snapshot(self))?;
-        let data = snapshot_values(self).await?;
+        let data = snapshot_values(self, &mut Room::default()).await?;
         safetensors::serialize_to_file(views(&data)?, Some(metadata), path.as_ref()).context("save state safetensors")
     }
     /// Materialize a single-file or sharded state source with its Clumsy schema.
@@ -429,7 +499,7 @@ pub(crate) async fn write_values(store: &VarStore, tensors: &mut impl SavedValue
             || entry.tensor().storage().is_read_only()
         {
             ensure!(
-                state_bytes(entry.tensor()).await? == tensors.saved(name).await?,
+                state_bytes(entry.tensor(), &mut Room::default()).await? == tensors.saved(name).await?,
                 "restore would replace immutable state {name}"
             );
         }
@@ -453,12 +523,12 @@ pub(crate) async fn write_values(store: &VarStore, tensors: &mut impl SavedValue
     }
     Ok(())
 }
-pub(crate) async fn snapshot_values(store: &VarStore) -> Result<Vec<NamedBytes>> {
+pub(crate) async fn snapshot_values(store: &VarStore, room: &mut Room) -> Result<Vec<NamedBytes>> {
     let entries = store.entries();
     let mut data = Vec::with_capacity(entries.len());
     for (name, entry) in entries {
         let tensor = entry.tensor();
-        let bytes = state_bytes(tensor).await?;
+        let bytes = state_bytes(tensor, room).await?;
         let (dtype, shape) = if let Some(format) = tensor.quantization() {
             let shape: Vec<_> = tensor.layout().dims().collect();
             ensure!(
@@ -478,11 +548,14 @@ pub(crate) async fn snapshot_values(store: &VarStore) -> Result<Vec<NamedBytes>>
     }
     Ok(data)
 }
-async fn state_bytes(tensor: &Tensor) -> Result<Vec<u8>> {
+/// The bytes a file keeps of `tensor`. Those of a dense value are read into a buffer of
+/// `room`.
+async fn state_bytes(tensor: &Tensor, room: &mut Room) -> Result<Vec<u8>> {
     if tensor.quantization().is_some() {
         clumsy_tensor::quantized::encoded_bytes(tensor).await
     } else {
-        to_le_bytes(tensor).await
+        let bytes = tensor.numel().saturating_mul(tensor.dtype().size_in_bytes());
+        read_le_bytes(tensor, room.lend(bytes)).await
     }
 }
 pub(crate) struct NamedBytes {
@@ -562,6 +635,29 @@ pub(crate) fn file_dtype(dtype: DType) -> Result<Dtype> {
 #[cfg(test)]
 mod tests {
     use core::num::NonZeroU32;
+    #[test]
+    fn a_room_lends_the_smallest_buffer_and_releases_what_a_reading_left() {
+        let held = [64, 16, 32].map(Vec::<u8>::with_capacity);
+        let [_, _, middle] = held.each_ref().map(|buffer| buffer.as_ptr());
+        let mut room = super::Room::default();
+        room.keep(held);
+        room.begin();
+        let fits = room.lend(20);
+        assert_eq!(fits.as_ptr(), middle);
+        assert_eq!(room.lend(100).capacity(), 0);
+        // What is kept while a checkpoint is read is there for its next value, and after it.
+        let hashed = Vec::with_capacity(8);
+        let again = hashed.as_ptr();
+        room.keep([hashed]);
+        let lent = room.lend(8);
+        assert_eq!(lent.as_ptr(), again);
+        room.keep([lent]);
+        room.end();
+        // The buffers of 64 and of 16 bytes were found and not taken.
+        let left = room.lend(1);
+        assert_eq!(left.as_ptr(), again);
+        assert_eq!(room.lend(1).capacity(), 0);
+    }
     #[test]
     fn safetensors_rejects_composite_descriptors() {
         for dtype in [

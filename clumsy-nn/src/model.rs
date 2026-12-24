@@ -472,7 +472,7 @@ async fn snapshot(spec: &ModelSpec, store: &VarStore) -> Result<(Manifest, Vec<N
     if let Some(plan) = &spec.lora {
         plan.check_store(store)?;
     }
-    let data = snapshot_values(store).await?;
+    let data = snapshot_values(store, &mut crate::checkpoint::Room::default()).await?;
     Ok((
         Manifest {
             model: spec.clone(),

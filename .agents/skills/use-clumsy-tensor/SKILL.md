@@ -75,7 +75,7 @@ that every operation is nonblocking.
 | Remove derivative history | `detach()`; still shares numerical storage |
 | Obtain independent writable values | `TensorMut::copy(&value).await`; detached storage |
 | Read local data | `as_slice::<T>()` returns a guard for compatible contiguous CPU values |
-| Serialize values | `bytes::{to_le_bytes, from_le_bytes}` for logical dense order without history; `quantized::encoded_bytes` for physical encoded blocks |
+| Serialize values | `bytes::{to_le_bytes, from_le_bytes}` for logical dense order without history, `bytes::read_le_bytes(&x, room)` to read into a buffer used before; `quantized::encoded_bytes` for physical encoded blocks |
 | Count retained storage | `memory::retained_bytes([&x, &view])?` counts distinct root allocations |
 | Move to another owner | `to_device(&device).await`; same owner can reuse storage |
 | Stage CUDA/HIP data | [Transfers](../../../docs/src/runtime/transfers.md): `HostBuffer::upload`, `HostBuffers::{download, transfer}` or `PinnedTensor::from_tensor` for an immutable CPU snapshot |

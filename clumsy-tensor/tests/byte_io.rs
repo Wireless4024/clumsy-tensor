@@ -1,5 +1,6 @@
 use clumsy_tensor::bytes::{
     from_le_bytes,
+    read_le_bytes,
     to_le_bytes,
 };
 use clumsy_tensor::{
@@ -73,6 +74,37 @@ async fn byte_export_handles_offsets_strides_and_empty_shapes() -> Result<()> {
     assert_eq!(to_le_bytes(&view).await?, expected);
     let empty = from_le_bytes(&[], DType::F64, &[0, 7], &Device::Cpu).await?;
     assert!(to_le_bytes(&empty).await?.is_empty());
+    Ok(())
+}
+/// On a card the value is longer than the staging one transfer registers, twice
+/// over, and each view begins and ends inside it.
+#[clumsy_compute_macros::test]
+async fn bytes_of_a_long_value_and_of_views_inside_it_cross_a_device_whole() -> Result<()> {
+    let device = Device::from_env()?;
+    let bytes: Vec<_> = (0..(40usize << 20) + 4100).map(|i| (i % 251) as u8).collect();
+    let value = from_le_bytes(&bytes, DType::U32, &[bytes.len() / 4], &device).await?;
+    let mut room = to_le_bytes(&value).await?;
+    assert!(room == bytes);
+    // Each view is read into the room of the read before it, which is longer
+    // than a view and held other bytes.
+    for (start, count) in [(3, 5), (1, (33 << 20) / 4 + 1), ((8 << 20) / 4 - 1, (8 << 20) / 4 + 7)] {
+        let view = value.view(DynLayout::contiguous(&[count])?, start)?;
+        assert!(to_le_bytes(&view).await? == bytes[start * 4..(start + count) * 4]);
+        room = read_le_bytes(&view, room).await?;
+        assert!(room == bytes[start * 4..(start + count) * 4]);
+    }
+    assert!(read_le_bytes(&value, room).await? == bytes);
+    assert!(
+        read_le_bytes(&value, vec![1; 7]).await? == bytes,
+        "a room that is too short grows"
+    );
+    let rows = value.view(DynLayout::strided(&[3, 2], &[5, 2])?, 7)?;
+    let expected: Vec<_> = [7usize, 9, 12, 14, 17, 19]
+        .into_iter()
+        .flat_map(|at| bytes[at * 4..at * 4 + 4].to_vec())
+        .collect();
+    assert_eq!(to_le_bytes(&rows).await?, expected);
+    assert_eq!(read_le_bytes(&rows, vec![9; 64]).await?, expected);
     Ok(())
 }
 #[clumsy_compute_macros::test]

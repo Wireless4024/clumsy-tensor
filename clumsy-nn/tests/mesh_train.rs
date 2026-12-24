@@ -1,4 +1,9 @@
 //! The step driver of a mesh program, in a process alone and in the gangs of a job.
+use std::alloc::{
+    GlobalAlloc,
+    Layout,
+    System,
+};
 use std::ops::Range;
 use std::path::PathBuf;
 use std::process::{
@@ -8,6 +13,8 @@ use std::process::{
 use std::rc::Rc;
 use std::sync::atomic::{
     AtomicBool,
+    AtomicU64,
+    AtomicUsize,
     Ordering,
 };
 use std::sync::{
@@ -48,9 +55,11 @@ use clumsy_runtime::time::sleep;
 use clumsy_tensor::mesh::{
     Declared,
     MeshCoord,
+    MeshLayout,
     MeshShape,
     PieceMap,
     SemanticPlan,
+    ValueLabel,
     World,
     dry_run,
     exit_status,
@@ -81,6 +90,66 @@ const UNTIL: Position = Position {
 /// How long a member waits for what its job is set up to bring: a mark, or a gang that asks
 /// to be taken back. A job that does not bring it fails its test and does not hang it.
 const AWAITED: Duration = Duration::from_secs(60);
+
+/// The system's allocator, which holds up the thread that asks it for a marked number of
+/// bytes, once. A checkpoint copies each value it reads into as many bytes as the value
+/// has, so a value of a size nothing else in a run has makes its read take as long as a
+/// test likes, on the thread that reads it.
+struct Lingering;
+
+/// The number of bytes that is marked, or zero, which nobody asks for.
+static MARKED_BYTES: AtomicUsize = AtomicUsize::new(0);
+/// How many milliseconds the thread that asks for them is held up.
+static LINGERS: AtomicU64 = AtomicU64::new(0);
+/// Whether a thread was held up since this process began.
+static LINGERED: AtomicBool = AtomicBool::new(false);
+
+/// The elements of the value a process that [lingers](Asked::lingers) holds beside what it
+/// trains.
+const MARKED: usize = 4099;
+
+impl Lingering {
+    /// Hold up, for `lasts`, the next thread that asks for `bytes` bytes.
+    fn arm(bytes: usize, lasts: Duration) {
+        LINGERS.store(lasts.as_millis() as u64, Ordering::SeqCst);
+        MARKED_BYTES.store(bytes, Ordering::SeqCst);
+    }
+
+    fn asked(bytes: usize) {
+        if bytes == MARKED_BYTES.load(Ordering::Relaxed) && MARKED_BYTES.swap(0, Ordering::SeqCst) == bytes {
+            std::thread::sleep(Duration::from_millis(LINGERS.load(Ordering::SeqCst)));
+            LINGERED.store(true, Ordering::SeqCst);
+        }
+    }
+}
+
+// SAFETY: every call is handed to the system's allocator as it came.
+unsafe impl GlobalAlloc for Lingering {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        Self::asked(layout.size());
+        // SAFETY: the caller keeps the contract of the system's allocator.
+        unsafe { System.alloc(layout) }
+    }
+
+    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+        Self::asked(layout.size());
+        // SAFETY: the caller keeps the contract of the system's allocator.
+        unsafe { System.alloc_zeroed(layout) }
+    }
+
+    unsafe fn realloc(&self, pointer: *mut u8, layout: Layout, size: usize) -> *mut u8 {
+        // SAFETY: the caller keeps the contract of the system's allocator.
+        unsafe { System.realloc(pointer, layout, size) }
+    }
+
+    unsafe fn dealloc(&self, pointer: *mut u8, layout: Layout) {
+        // SAFETY: the caller keeps the contract of the system's allocator.
+        unsafe { System.dealloc(pointer, layout) }
+    }
+}
+
+#[global_allocator]
+static ALLOCATOR: Lingering = Lingering;
 
 /// What a run is asked for beside training.
 #[derive(Clone, Default)]
@@ -124,6 +193,10 @@ struct Asked {
     followed: Option<u64>,
     /// What each coordinate holds beside what is trained.
     odd: Option<Odd>,
+    /// How many milliseconds the read of one value takes when the process takes a checkpoint:
+    /// every coordinate holds one value more, of [`MARKED`] elements, and the thread that
+    /// copies it for the checkpoint is [held up](Lingering) that long.
+    lingers: Option<u64>,
     /// Whether the stores say nothing of what their values are parts of.
     undescribed: bool,
     /// Whether the model of every coordinate holds a value more that is encoded and described
@@ -246,7 +319,8 @@ fn digest(parts: &[&Vec<Value>]) -> String {
         let mut one = Sha256::new();
         for (store, name, _, bits) in part.iter() {
             let bytes: Vec<u8> = bits.iter().flat_map(|bits| bits.to_le_bytes()).collect();
-            for text in [store, name, &hex(&Sha256::digest(&bytes))] {
+            let hash = twox_hash::XxHash3_128::oneshot(&bytes).to_be_bytes();
+            for text in [store, name, &hex(&hash)] {
                 one.update(text.as_bytes());
                 one.update([0]);
             }
@@ -323,6 +397,10 @@ async fn train<T: Real>(world: &World, asked: &Asked, until: Position, replay: V
             if odd == Odd::Known && coord.index(SLICE) == 0 {
                 model.alias("other", "odd")?;
             }
+        }
+        if asked.lingers.is_some() {
+            let values = wave(&[MARKED], 0.3);
+            model.insert_buffer("marked", placed::<T>(&values, &[MARKED], &device).await?)?;
         }
         let odd = Some(coord) == coords.last();
         let mut schedules = StepSchedules::default();
@@ -530,7 +608,15 @@ async fn train<T: Real>(world: &World, asked: &Asked, until: Position, replay: V
                     let lineage = world.lineage().or(asked.log.as_deref());
                     Ledger::open(lineage.expect("a run that keeps a lineage"))?.mint(None)?;
                 }
+                // Nothing but the read of the checkpoint copies the marked value from here on.
+                if let Some(lingers) = asked.lingers {
+                    Lingering::arm(MARKED * size_of::<T>(), Duration::from_millis(lingers));
+                }
                 let taken = trainer.checkpoint(Duration::from_secs(30)).await?;
+                anyhow::ensure!(
+                    asked.lingers.is_none() || LINGERED.load(Ordering::SeqCst),
+                    "the checkpoint read no value of the marked size"
+                );
                 if falls(true) {
                     die();
                 }
@@ -853,6 +939,7 @@ fn a_member_of_a_job_that_trains() {
             slow: world.setting("slow").is_some() && bootstrap.gang.incarnation == 4 && bootstrap.slot == 1,
             unrecorded: world.setting("unrecorded").is_some(),
             miscounts: strays || world.setting("counts").is_some_and(|counts| numbers(counts)[0] == gang),
+            lingers: world.setting("lingers").map(|lingers| numbers(lingers)[0]),
             poison,
             dies,
             falls,
@@ -1816,6 +1903,52 @@ fn a_checkpoint_that_was_changed_is_not_loaded() {
     assert!(told.contains("state-0-0.safetensors"), "{told}");
 }
 
+/// What `CLUMSY_CONFIG_SET` chooses for `key` in the environment of this test, which is the
+/// one its crates were built in when Cargo runs it. A choice of null is no choice.
+fn chosen(key: &str) -> Option<String> {
+    let set = std::env::var("CLUMSY_CONFIG_SET").unwrap_or_default();
+    let choice = (set.split(',').filter_map(|setting| setting.trim().split_once('=')))
+        .find(|(name, _)| name.trim() == key)
+        .map(|(_, choice)| choice.trim().trim_matches(['"', '\'']).to_owned());
+    choice.filter(|choice| choice != "null")
+}
+
+#[test]
+fn a_checkpoint_whose_stores_take_longer_to_read_than_a_pass_may_is_taken() {
+    // Every process reads for longer than its launcher lets a member that runs move nothing:
+    // the deadline of a pass and two seconds.
+    let (deadline, lingers) = (Duration::from_secs(3), Duration::from_secs(7));
+    let kept = scratch("lingers-kept");
+    let settings = [
+        ("log", kept.to_str().unwrap().to_owned()),
+        ("checkpoint", "2".to_owned()),
+        ("lingers", lingers.as_millis().to_string()),
+    ];
+    let began = Instant::now();
+    let (ended, seen) = job_within("lingers", &settings, 0, deadline);
+    // A build that has the launcher judge the read ends the gang of the first process it
+    // finds there. A file may choose as well, and then either build is the one that ran.
+    let judged = match chosen("clumsy.mesh.checkpoint.read") {
+        Some(choice) => Some(choice == "Running"),
+        None if std::env::var_os("CLUMSY_CONFIG").is_none() => Some(false),
+        None => None,
+    };
+    if let End::Failed(told) = &ended {
+        assert!(judged != Some(false), "{told}");
+        assert!(told.contains(" runs and has moved nothing for 5s"), "{told}");
+        return;
+    }
+    assert!(judged != Some(true), "{ended:?}");
+    assert_eq!(ended, End::Finished);
+    assert!(began.elapsed() >= lingers);
+    let taken = Checkpoint::latest(&kept).unwrap().expect("the job took a checkpoint");
+    let at = Position { version: 2, cursor: 12 };
+    for (gang, slot) in (0..3).flat_map(|gang| [(gang, 0), (gang, 1)]) {
+        let saved = [(2, at, Ok(taken.token().to_owned()))];
+        assert_eq!(member(&seen, gang, slot).saved, saved, "gang {gang} slot {slot}");
+    }
+}
+
 #[test]
 fn the_gangs_of_a_job_take_the_checkpoint_a_process_alone_takes() {
     let (kept, own) = (scratch("job-kept"), scratch("own-kept"));
@@ -2536,6 +2669,54 @@ fn what_a_lineage_cannot_give_a_run_is_refused() {
     // What was refused wrote nothing, and the lineage still loads.
     let left = alone(loads(&more, Some(Odd::Same), false), UNTIL, Vec::new()).unwrap();
     assert_eq!(left.settled.last().map(|window| window.2.version), Some(4));
+}
+
+#[test]
+fn a_mesh_whose_reports_have_no_room_is_refused_where_its_driver_is_built() {
+    // A driver of no seats on a mesh of these extents, which keeps a lineage in `kept` when
+    // it is given one. It is refused either way: for its mesh, or else for what it was
+    // handed.
+    let built = |[replicas, stages, slices]: [u32; 3], kept: Option<PathBuf>| {
+        let made: Result<()> = clumsy_runtime::run(async {
+            let world = World::enter(MeshShape::new(replicas, stages, slices)?).await?;
+            let samples = ValueLabel {
+                layout: MeshLayout::at(world.mesh(), MeshCoord::ORIGIN)?,
+                dims: DIMS[0].into(),
+                format: clumsy_tensor::StorageFormat::Dense(DType::F64),
+            };
+            match kept {
+                Some(directory) => {
+                    let lineage = Lineage::enter(&world, Some(&directory))?;
+                    Trainer::<f64>::resume(&world, Vec::new(), &samples, 0, &lineage).await?;
+                }
+                None => {
+                    Trainer::<f64>::new(&world, Vec::new(), &samples, 0, UNTIL)?;
+                }
+            }
+            Ok(())
+        });
+        let error = made.expect_err("a driver of no seats");
+        (exit_status(&error), format!("{error:#}"))
+    };
+    // What a driver says of a window fits the reports of 53 replicas, and not those of 54.
+    let narrow = "a mesh of 54 replicas leaves what a process says of a window 55 bytes, and this driver says up to 56";
+    // A driver that keeps a lineage also says the hash of what a coordinate holds, with the
+    // numbers of its stage and its slice.
+    let numbered =
+        "a mesh of 53 replicas leaves what a process says of a window 56 bytes, and this driver says up to 57";
+    let unseated = "this process was given no seat";
+    let uncut = "the samples are not cut along the replica axis, which has 53";
+    for keeps in [false, true] {
+        let kept = |name: &str| keeps.then(|| scratch(name));
+        let (status, told) = built([54, 1, 1], kept("narrow"));
+        assert!(status == 78 && told.contains(narrow), "{keeps}: {status}, {told}");
+        let (status, told) = built([53, 1, 1], kept("roomy"));
+        let handed = if keeps { unseated } else { uncut };
+        assert!(status == 78 && told.contains(handed), "{keeps}: {status}, {told}");
+        let (status, told) = built([53, 10_000_000, 10], kept("numbered"));
+        let handed = if keeps { numbered } else { uncut };
+        assert!(status == 78 && told.contains(handed), "{keeps}: {status}, {told}");
+    }
 }
 
 #[test]

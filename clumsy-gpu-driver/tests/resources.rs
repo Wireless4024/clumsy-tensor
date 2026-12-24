@@ -236,17 +236,11 @@ fn async_readback_capture<B: GpuBackend>() -> clumsy_gpu_driver::Result<()> {
         let mut raw = [0xa5u8; 8];
         // SAFETY: raw is writable for the exact eight-byte source view for the
         // entire call, including cleanup of this rejected capture-time readback.
-        assert!(unsafe { stream.download_raw_async(bytes, raw.as_mut_ptr()).await }.is_err());
+        assert!(unsafe { stream.download_raw_async(bytes, &raw mut raw).await }.is_err());
         assert_eq!(raw, [0xa5u8; 8]);
         // SAFETY: source contains initialized bytes and raw remains writable for
         // its eight-byte view throughout this rejected readback.
-        assert!(
-            unsafe {
-                pool.download_raw_async(source.reinterpret::<u8>()?, raw.as_mut_ptr())
-                    .await
-            }
-            .is_err()
-        );
+        assert!(unsafe { pool.download_raw_async(source.reinterpret::<u8>()?, &raw mut raw).await }.is_err());
         assert_eq!(raw, [0xa5u8; 8]);
         assert_eq!(pool.stats().checked_out, 0);
         drop(frame);
