@@ -1171,18 +1171,19 @@ which holds directories and links and no file: `docker image rm` removes it.
   second namespace the launcher fails the gang and records that slot as not
   taken. The same holds with a member in each of two containers, which
   `docker exec` starts the second of, and with a cable between two ports of
-  the machine as the only way from one member to the other. A
-  [job that trains](../training/mesh-training.md#replicas-on-other-devices)
-  ran so by hand as three gangs, its program placing each gang in a container
-  by `CLUMSY_GANG`, with a card of another vendor in each container and one
-  directory that both hold for the spans: the launcher and every member wrote
-  one trace, and a gang that was lost came back in its own container.
+  the machine as the only way from one member to the other.
   Each of those places ends as this page says under every
   [fault of the harness](#hurt-a-gang-on-purpose).
   Two such containers have also run
   [the example of this page](#write-a-program-for-a-gang) as one gang with a
   card each, an NVIDIA card that only the first could see and an AMD card
-  that only the second could, over a virtual pair.
+  that only the second could, over a virtual pair. A
+  [job that trains](../training/mesh-training.md#replicas-on-other-devices)
+  ran in two such containers by hand as well, over a virtual pair and over
+  the cable, as three gangs, its program placing each gang in a container by
+  `CLUMSY_GANG`, with one directory of the machine that both containers hold
+  for the spans and the checkpoints: the launcher and every member wrote one
+  trace, and a gang that was lost came back in its own container.
   A [Slurm job](#under-slurm) has run a gang, and the feed-forward block of
   [the example](#write-a-program-for-a-gang) as one, over two nodes that are
   two containers of one machine, and its step ends as this page says under

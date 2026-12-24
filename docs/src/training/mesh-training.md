@@ -279,7 +279,7 @@ What it costs, and where it stops:
   ran is another build, which the hub
   [refuses](../runtime/gangs.md#what-ends-a-gang), and a refusal ends the
   job.
-- Taking a gang back has run in F64, on one host and one local filesystem,
+- Taking a gang back has run in F64, on one machine and one local filesystem,
   as three gangs of two members: with every gang on the CPU, and with the
   gang that comes back on a CUDA card or on a HIP card.
 
@@ -338,11 +338,12 @@ first of them window 38. In F64 the loss of every window was the same.
   checkpoint.
 - The numbers are of dense F32 and F64 values under AdamW, with every member
   one default build. The replicas held one state as well with the replica on
-  CUDA in one container, those on HIP and on the CPU in a second, and a cable
-  between two ports of the machine as the only way between them: after 64 F32
+  CUDA in one container and those on HIP and on the CPU in a second, a cable
+  between two ports of the machine as the only network between them and one
+  directory of the machine that both hold for the checkpoints: after 64 F32
   windows, and in F64 after the replica on HIP was lost, started in its
-  container again and restored the checkpoint the replica on CUDA wrote. Not
-  measured: BF16 parameters, a build with another
+  container again and restored from that directory the checkpoint the replica
+  on CUDA wrote. Not measured: BF16 parameters, a build with another
   [arithmetic policy](../kernels/arithmetic-policy.md), the `vendor-math`
   feature, other cards, replicas on separate machines, a replay on a card, a
   job that resumes an epoch with a replica on a card, and the restore of an
