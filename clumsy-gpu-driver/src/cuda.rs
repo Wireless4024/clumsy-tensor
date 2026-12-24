@@ -333,13 +333,8 @@ impl GpuBackend for Cuda {
         unsafe { shared::lend(d, bytes) }
     }
     #[cfg(target_os = "linux")]
-    unsafe fn borrow(
-        d: &Native,
-        descriptor: std::os::fd::BorrowedFd<'_>,
-        offset: u64,
-        bytes: usize,
-    ) -> Result<(u64, u64)> {
-        unsafe { shared::borrow(d, descriptor, offset, bytes) }
+    unsafe fn borrow(d: &Native, descriptor: std::os::fd::BorrowedFd<'_>, bytes: usize) -> Result<(u64, u64)> {
+        unsafe { shared::borrow(d, descriptor, bytes) }
     }
     #[cfg(target_os = "linux")]
     unsafe fn unshare(d: &Native, base: u64, bytes: usize, _: u64) -> Result<()> {

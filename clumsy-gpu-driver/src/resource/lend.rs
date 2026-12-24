@@ -6,6 +6,9 @@
 //! as [`Stream::copy`]. Either may drop its end first: a mapping keeps the memory, and neither
 //! learns from the driver that the other has gone. The driver orders nothing between the two
 //! processes, so who writes which bytes and when is theirs to agree.
+//!
+//! The memory goes back to the card once both have let go. With ROCm 7.2 a HIP borrower
+//! that lets go still holds it until its process ends.
 use super::*;
 use std::os::fd::{
     AsFd,
@@ -14,9 +17,8 @@ use std::os::fd::{
 
 /// What names lent memory to the process that borrows it.
 pub struct Lent {
+    /// Names the memory from its first byte.
     pub descriptor: OwnedFd,
-    /// Where the memory starts in what the descriptor names.
-    pub offset: u64,
     pub bytes: usize,
 }
 
@@ -33,14 +35,13 @@ impl<B: GpuBackend> Device<B> {
 impl<B: GpuBackend> Stream<B> {
     /// Allocate device memory that another process on this host can map, and what names it to
     /// that process. The buffer is at least `bytes` long: a card shares whole units of its own
-    /// granularity. Its bytes are not initialized.
+    /// granularity. Its bytes are not initialized, and any bytes are a value of theirs.
     pub fn lend(self: &Rc<Self>, bytes: usize) -> Result<(Buffer<B, u8>, Lent)> {
         self.shareable(bytes)?;
         // SAFETY: the retained device is current.
         let loan = unsafe { B::lend(&self.device.native, bytes)? };
         let lent = Lent {
             descriptor: loan.descriptor,
-            offset: loan.offset,
             bytes: loan.bytes,
         };
         Ok((self.mapped(loan.base, loan.bytes, loan.mapping), lent))
@@ -50,12 +51,13 @@ impl<B: GpuBackend> Stream<B> {
     /// memory as it is.
     /// # Safety
     /// `lent` is what [`Self::lend`] returned in a process using this backend, with the
-    /// descriptor that process passed on. The backend maps the stated extent unchecked.
+    /// descriptor that process passed on. The backend maps the stated extent unchecked. The
+    /// leases of this buffer know nothing of the lender's mapping, or of another mapping of
+    /// the same memory in this process.
     pub unsafe fn borrow(self: &Rc<Self>, lent: &Lent) -> Result<Buffer<B, u8>> {
         self.shareable(lent.bytes)?;
         // SAFETY: the retained device is current; the caller vouches for the description.
-        let (base, owner) =
-            unsafe { B::borrow(&self.device.native, lent.descriptor.as_fd(), lent.offset, lent.bytes)? };
+        let (base, owner) = unsafe { B::borrow(&self.device.native, lent.descriptor.as_fd(), lent.bytes)? };
         Ok(self.mapped(base, lent.bytes, Some(owner)))
     }
     fn shareable(&self, bytes: usize) -> Result<()> {

@@ -207,7 +207,7 @@ pub trait GpuBackend: sealed::Sealed + fmt::Debug + 'static {
         #[cfg(target_os = "linux")]
         lend(device:&Self::Native,bytes:usize)->Result<Loan>;
         #[cfg(target_os = "linux")]
-        borrow(device:&Self::Native,descriptor:std::os::fd::BorrowedFd<'_>,offset:u64,bytes:usize)->Result<(u64,u64)>;
+        borrow(device:&Self::Native,descriptor:std::os::fd::BorrowedFd<'_>,bytes:usize)->Result<(u64,u64)>;
         #[cfg(target_os = "linux")]
         unshare(device:&Self::Native,base:u64,bytes:usize,owner:u64)->Result<()>;
         #[cfg(target_os = "linux")]
@@ -224,7 +224,6 @@ pub struct Loan {
     /// The word `unshare` takes when the backend releases this memory by unmapping it. `None`
     /// is memory that `free` releases as a synchronous allocation.
     pub mapping: Option<u64>,
+    /// Names the extent, from its first byte, to another process.
     pub descriptor: std::os::fd::OwnedFd,
-    /// Where the extent starts in what the descriptor names.
-    pub offset: u64,
 }

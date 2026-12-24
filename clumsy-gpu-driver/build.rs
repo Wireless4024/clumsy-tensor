@@ -113,7 +113,7 @@ fn generate(name: &str, header: &str, sdk: &environment::Sdk, functions: &[&str]
     if name == "hip" {
         functions.extend(["hipHostRegister", "hipHostUnregister"]);
     }
-    // Device memory is lent to another process through a file descriptor, so these are bound on Linux only.
+    // What lends device memory to another process is built on Linux alone, and these are its calls.
     if name == "cuda" && !windows {
         functions.extend([
             "cuDeviceGetUuid_v2",

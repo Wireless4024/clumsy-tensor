@@ -56,7 +56,7 @@ native_api! {
     fn cuGraphExecDestroy(hGraphExec:CUgraphExec)->CUresult;
     fn cuGraphDestroy(hGraph:CUgraph)->CUresult;
     fn cuOccupancyMaxActiveBlocksPerMultiprocessor(numBlocks:*mut core::ffi::c_int,func:CUfunction,blockSize:core::ffi::c_int,dynamicSMemSize:usize)->CUresult;
-    // Device memory lent to another process travels as a file descriptor, so these are bound on Linux only.
+    // What lends device memory to another process is built on Linux alone, and these are its calls.
     #[cfg(target_os = "linux")]
     fn cuDeviceGetUuid_v2(uuid:*mut CUuuid,dev:CUdevice)->CUresult;
     #[cfg(target_os = "linux")]

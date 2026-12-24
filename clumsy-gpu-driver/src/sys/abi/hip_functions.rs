@@ -49,7 +49,7 @@ native_api! {
     fn hipGraphLaunch(graphExec:hipGraphExec_t,stream:hipStream_t)->hipError_t;
     fn hipGraphUpload(graphExec:hipGraphExec_t,stream:hipStream_t)->hipError_t;
     fn hipGraphExecDestroy(graphExec:hipGraphExec_t)->hipError_t;
-    // Device memory lent to another process travels as a file descriptor, so these are bound on Linux only.
+    // What lends device memory to another process is built on Linux alone, and these are its calls.
     #[cfg(target_os = "linux")]
     fn hipMemcpyDtoDAsync(dst:hipDeviceptr_t,src:hipDeviceptr_t,sizeBytes:usize,stream:hipStream_t)->hipError_t;
     #[cfg(target_os = "linux")]

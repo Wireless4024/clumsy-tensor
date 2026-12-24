@@ -7,6 +7,11 @@ use std::{
     os::fd::OwnedFd,
 };
 
+/// ROCr serves an allocation of up to this many bytes as a fragment of a block that it keeps
+/// and reuses once the fragment is freed. A larger one has a block of its own, which goes
+/// back to the kernel when it is freed and stays what it was under every mapping of it.
+const FRAGMENT_BLOCK: usize = 2 << 20;
+
 impl Buffer<u8> {
     /// Export this nonempty view for exclusive writes. Synchronizes its stream
     /// once, then retains a write lease until ROCr closes the export. Overlapping
@@ -15,6 +20,13 @@ impl Buffer<u8> {
     pub fn export_dma_buf(&self) -> io::Result<DmaBuf> {
         if self.is_empty() {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "empty HIP DMA-BUF"));
+        }
+        // ROCr has no region of its own behind memory it imported, and exports none.
+        if self.allocation().is_mapping() {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "memory borrowed from another process has no DMA-BUF export of its own",
+            ));
         }
         let lease = self.lease_write(0..self.len()).map_err(io::Error::other)?;
         let destination = lease.device_ptr(self.stream()).map_err(io::Error::other)?;
@@ -34,9 +46,13 @@ impl Buffer<u8> {
     }
 }
 
+/// A slab that another process may keep mapped after this one has freed it. It is larger than
+/// a [fragment block](FRAGMENT_BLOCK), so nothing this process allocates later is the memory
+/// a borrower still writes.
 /// # Safety
 /// The device is current.
 pub(super) unsafe fn lend(d: &super::Native, bytes: usize) -> crate::Result<crate::backend::Loan> {
+    let bytes = bytes.max(FRAGMENT_BLOCK + 1);
     let mut pointer = std::ptr::null_mut();
     unsafe {
         super::check(d.api.hipMalloc(&mut pointer, bytes))?;
@@ -46,17 +62,18 @@ pub(super) unsafe fn lend(d: &super::Native, bytes: usize) -> crate::Result<crat
     let shared = unsafe { crate::sys::rocr::export_dma_buf(pointer, bytes) }.and_then(|(descriptor, offset, close)| {
         let shared = descriptor.try_clone();
         close(descriptor)?;
-        shared
-            .map(|descriptor| (descriptor, offset))
-            .map_err(|_| crate::Error::Invalid("the exported DMA-BUF descriptor could not be duplicated"))
+        // A block of its own starts where its descriptor does.
+        if offset != 0 {
+            return Err(crate::Error::Unsupported("ROCr lent a slab out of a block it shares"));
+        }
+        shared.map_err(|_| crate::Error::Invalid("the exported DMA-BUF descriptor could not be duplicated"))
     });
     match shared {
-        Ok((descriptor, offset)) => Ok(crate::backend::Loan {
+        Ok(descriptor) => Ok(crate::backend::Loan {
             base: pointer as u64,
             bytes,
             mapping: None,
             descriptor,
-            offset,
         }),
         Err(error) => {
             let _ = unsafe { d.api.hipFree(pointer) };

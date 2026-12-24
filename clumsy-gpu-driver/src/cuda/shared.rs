@@ -112,16 +112,12 @@ pub(super) unsafe fn lend(d: &Native, bytes: usize) -> Result<Loan> {
         bytes,
         mapping: Some(0),
         descriptor,
-        offset: 0,
     })
 }
 
 /// # Safety
 /// The device is current and `descriptor` names `bytes` of memory that `lend` made.
-pub(super) unsafe fn borrow(d: &Native, descriptor: BorrowedFd<'_>, offset: u64, bytes: usize) -> Result<(u64, u64)> {
-    if offset != 0 {
-        return Err(Error::Invalid("a CUDA descriptor names a whole shared allocation"));
-    }
+pub(super) unsafe fn borrow(d: &Native, descriptor: BorrowedFd<'_>, bytes: usize) -> Result<(u64, u64)> {
     let mut handle = 0;
     // The driver takes the descriptor's number in place of a pointer and leaves it open.
     // Number zero would read as a null pointer, so a duplicate with another number stands in.

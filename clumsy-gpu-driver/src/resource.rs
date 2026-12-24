@@ -777,8 +777,9 @@ pub struct Allocation<B: GpuBackend> {
     base: u64,
     bytes: usize,
     kind: AllocationKind,
-    /// Set for memory mapped to be [shared with another process](Stream::lend): the backend
-    /// unmaps it with this word instead of freeing it.
+    /// Set for memory the backend releases by unmapping it, with this word, instead of
+    /// freeing it: what [another process lent](Stream::borrow), and on CUDA what this one
+    /// [lends](Stream::lend).
     #[cfg(target_os = "linux")]
     mapping: Option<u64>,
     stream: Rc<Stream<B>>,
@@ -793,6 +794,13 @@ impl<B: GpuBackend> Allocation<B> {
     }
     pub fn kind(&self) -> AllocationKind {
         self.kind
+    }
+}
+#[cfg(target_os = "linux")]
+impl<B: GpuBackend> Allocation<B> {
+    /// Whether the backend releases this memory by unmapping it.
+    pub(crate) fn is_mapping(&self) -> bool {
+        self.mapping.is_some()
     }
 }
 impl<B: GpuBackend> Drop for Allocation<B> {
