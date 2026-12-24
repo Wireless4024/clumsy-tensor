@@ -796,7 +796,7 @@ impl<B: GpuBackend> Allocation<B> {
         self.kind
     }
 }
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", feature = "hip"))]
 impl<B: GpuBackend> Allocation<B> {
     /// Whether the backend releases this memory by unmapping it.
     pub(crate) fn is_mapping(&self) -> bool {

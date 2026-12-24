@@ -47,8 +47,9 @@ impl<B: GpuBackend> Stream<B> {
         Ok((self.mapped(loan.base, loan.bytes, loan.mapping), lent))
     }
     /// Map memory that another process lent. The driver refuses a card that cannot reach the
-    /// one holding the memory. The buffer is released by unmapping, which leaves the lender's
-    /// memory as it is.
+    /// one holding the memory. Dropping the buffer unmaps it and leaves the lender's memory as
+    /// it is. With ROCm 7.2 the memory still counts as held by this process until it ends,
+    /// so a process on HIP keeps what it borrowed rather than borrowing again.
     /// # Safety
     /// `lent` is what [`Self::lend`] returned in a process using this backend, with the
     /// descriptor that process passed on. The backend maps the stated extent unchecked. The

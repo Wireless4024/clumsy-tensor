@@ -46,13 +46,13 @@ impl Buffer<u8> {
     }
 }
 
-/// A slab that another process may keep mapped after this one has freed it. It is larger than
-/// a [fragment block](FRAGMENT_BLOCK), so nothing this process allocates later is the memory
-/// a borrower still writes.
+/// A slab that another process may keep mapped after this one has freed it. It is at least
+/// two [fragment blocks](FRAGMENT_BLOCK) long, so nothing this process allocates later is
+/// the memory a borrower still writes.
 /// # Safety
 /// The device is current.
 pub(super) unsafe fn lend(d: &super::Native, bytes: usize) -> crate::Result<crate::backend::Loan> {
-    let bytes = bytes.max(FRAGMENT_BLOCK + 1);
+    let bytes = bytes.max(2 * FRAGMENT_BLOCK);
     let mut pointer = std::ptr::null_mut();
     unsafe {
         super::check(d.api.hipMalloc(&mut pointer, bytes))?;
