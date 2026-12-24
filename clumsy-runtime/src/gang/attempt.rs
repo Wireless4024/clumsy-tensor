@@ -23,6 +23,8 @@ use super::{
         NOTE_MAX,
     },
     slots::{
+        CardChoice,
+        Lender,
         RouteChoice,
         TransportChoice,
     },
@@ -88,7 +90,7 @@ use std::{
     },
 };
 
-const PREAMBLE: &str = "clumsy gang session 3";
+const PREAMBLE: &str = "clumsy gang session 4";
 /// How often a member that holds at a point looks whether its launcher has released it.
 const HELD: Duration = Duration::from_millis(10);
 
@@ -97,6 +99,8 @@ pub(super) struct Shared {
     pub gang: Identity,
     pub slot: u32,
     pub pass_deadline: Duration,
+    /// What lends memory of the card this member runs on, to every route it opens.
+    pub lender: Option<Rc<dyn Lender>>,
     poisoned: OnceCell<Box<str>>,
     /// Every session that ends with the attempt.
     sessions: RefCell<Vec<TcpStream>>,
@@ -154,6 +158,7 @@ impl Shared {
             },
             slot: 0,
             pass_deadline: Duration::from_secs(1),
+            lender: None,
             poisoned: OnceCell::new(),
             sessions: RefCell::default(),
             lifeline: None,
@@ -524,12 +529,16 @@ pub struct Attempt {
 /// identity of its build for one. A member whose job-wide settings are not those of every
 /// other member is [refused](super::Refusal). The whole rendezvous, up to the word to go, has
 /// the bootstrap's deadline.
-pub async fn join(bootstrap: &Bootstrap, published: &Entries) -> io::Result<Attempt> {
+///
+/// A program that runs on a card hands in the `lender` of its memory. Two members on one
+/// host that both did then [lend each other](Lender) memory of their cards, and a transfer
+/// between those cards passes through no host memory.
+pub async fn join(bootstrap: &Bootstrap, published: &Entries, lender: Option<Rc<dyn Lender>>) -> io::Result<Attempt> {
     // The span is held, not entered: nothing below runs under it as a local parent.
     #[cfg(feature = "fastrace")]
     let _joining = super::tracing::joining("gang.join", bootstrap);
     let until = Instant::now() + bootstrap.rendezvous_deadline;
-    match timeout_at(until, gather(bootstrap, published, until)).await {
+    match timeout_at(until, gather(bootstrap, published, until, lender)).await {
         Ok(joined) => joined,
         Err(_) => Err(late(bootstrap.slot, "the gang was not complete and in session")),
     }
@@ -542,7 +551,12 @@ fn late(slot: u32, what: &str) -> io::Error {
     )
 }
 
-async fn gather(bootstrap: &Bootstrap, published: &Entries, until: Instant) -> io::Result<Attempt> {
+async fn gather(
+    bootstrap: &Bootstrap,
+    published: &Entries,
+    until: Instant,
+    lender: Option<Rc<dyn Lender>>,
+) -> io::Result<Attempt> {
     let Bootstrap { gang, slot, .. } = bootstrap;
     let slot = *slot;
     // A member that arrived at a launcher reports to it from here on.
@@ -598,6 +612,7 @@ async fn gather(bootstrap: &Bootstrap, published: &Entries, until: Instant) -> i
         gang: gang.clone(),
         slot,
         pass_deadline: bootstrap.pass_deadline,
+        lender,
         poisoned: OnceCell::new(),
         sessions: RefCell::new(sessions.iter().map(|(_, session)| session.clone()).collect()),
         lifeline,
@@ -614,6 +629,8 @@ async fn gather(bootstrap: &Bootstrap, published: &Entries, until: Instant) -> i
             session,
             RouteChoice::default(),
             TransportChoice::default(),
+            CardChoice::default(),
+            shared.lender.clone(),
         )
         .map_ok(move |route| (peer, route))
     });

@@ -180,7 +180,7 @@ impl World {
         let settings = [("mesh", extents(mesh)), ("build", build()?)];
         let alike: [u8; 32] = Sha256::digest(format!("{settings:?}")).into();
         let published = Entries::new(settings)?;
-        let attempt = Rc::new(gang::join(&bootstrap, &published).await?);
+        let attempt = Rc::new(gang::join(&bootstrap, &published, None).await?);
         let exchange = GangExchange::new(attempt, seating)?;
         let carrier = if several {
             Carrier::Among(Rc::new(CohortExchange::new(exchange, alike)))

@@ -75,7 +75,7 @@ async fn member(bootstrap: &Bootstrap) -> io::Result<()> {
         "kept" => true,
         other => return Err(io::Error::other(format!("the setting landing holds `{other}`"))),
     };
-    let attempt = join(bootstrap, &Entries::default()).await?;
+    let attempt = join(bootstrap, &Entries::default(), None).await?;
     let slot = attempt.slot();
     let peers = || (0..attempt.gang().slots).filter(move |peer| *peer != slot);
     attempt.start().await?;

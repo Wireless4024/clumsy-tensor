@@ -96,7 +96,7 @@ async fn seated(
         holds: Box::default(),
     };
     let host = std::thread::spawn(move || serve(listener, identity, LONG));
-    let attempt = join(&bootstrap, &Entries::default()).await.unwrap();
+    let attempt = join(&bootstrap, &Entries::default(), None).await.unwrap();
     attempt.start().await.unwrap();
     (attempt, host)
 }
@@ -824,7 +824,7 @@ async fn pair_as(
     let bootstraps: Vec<Bootstrap> = (0..SLOTS).map(bootstrap).collect();
     let host = std::thread::spawn(move || serve(listener, identity, LONG));
     let published = Entries::default();
-    let joins = bootstraps.iter().map(|bootstrap| join(bootstrap, &published));
+    let joins = bootstraps.iter().map(|bootstrap| join(bootstrap, &published, None));
     let attempts = try_join_all(joins).await.unwrap();
     try_join_all(attempts.iter().map(Attempt::start)).await.unwrap();
     (attempts, host)

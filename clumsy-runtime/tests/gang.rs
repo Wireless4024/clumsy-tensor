@@ -85,7 +85,7 @@ fn pair<T>(pass_deadline: Duration, passes: impl AsyncFnOnce(Attempt, Attempt) -
             pass_deadline,
             ..bootstrap(&gang, slot, &rendezvous)
         };
-        let attempt = join(&bootstrap, &Entries::default()).await?;
+        let attempt = join(&bootstrap, &Entries::default(), None).await?;
         attempt.start().await?;
         io::Result::Ok(attempt)
     };
@@ -377,12 +377,12 @@ fn a_member_of_an_earlier_incarnation_is_turned_away() {
         ..gang.clone()
     };
     clumsy_runtime::run(async {
-        let turned_away = join(&bootstrap(&ghost, 0, &rendezvous), &Entries::default()).await;
+        let turned_away = join(&bootstrap(&ghost, 0, &rendezvous), &Entries::default(), None).await;
         let told = refused(&turned_away.err().expect("the ghost is no member"));
         assert!(told.contains("the gang incarnation is not that of job tests"), "{told}");
         // The slot it asked for is still free, and the gang meets, starts and parts.
         let member = async |slot| {
-            let attempt = join(&bootstrap(&gang, slot, &rendezvous), &Entries::default()).await?;
+            let attempt = join(&bootstrap(&gang, slot, &rendezvous), &Entries::default(), None).await?;
             attempt.start().await?;
             attempt.finish().await
         };
@@ -397,7 +397,7 @@ fn three_members_meet_move_bytes_and_part() {
     let (rendezvous, host) = meeting(&gang, LONG);
     let member = async |slot: u32| {
         let build = Entries::new([("build", "abc")])?;
-        let attempt = join(&bootstrap(&gang, slot, &rendezvous), &build).await?;
+        let attempt = join(&bootstrap(&gang, slot, &rendezvous), &build, None).await?;
         assert_eq!(attempt.table().seats().len(), 3);
         let peers = || (0..3).filter(|peer| *peer != slot);
         for peer in peers() {
@@ -471,7 +471,7 @@ fn a_setting_or_a_plan_that_differs_is_refused_by_name() {
     let (rendezvous, host) = meeting(&gang, LONG);
     let member = async |slot: u32| {
         let build = Entries::new([("build", format!("build{slot}"))])?;
-        join(&bootstrap(&gang, slot, &rendezvous), &build).await.map(drop)
+        join(&bootstrap(&gang, slot, &rendezvous), &build, None).await.map(drop)
     };
     let (first, second) = clumsy_runtime::run(both(member(0), member(1)));
     for refusal in [first.unwrap_err(), second.unwrap_err()] {
@@ -483,7 +483,7 @@ fn a_setting_or_a_plan_that_differs_is_refused_by_name() {
 
     let (rendezvous, host) = meeting(&gang, LONG);
     let member = async |slot: u32| {
-        let attempt = join(&bootstrap(&gang, slot, &rendezvous), &Entries::default()).await?;
+        let attempt = join(&bootstrap(&gang, slot, &rendezvous), &Entries::default(), None).await?;
         attempt.route(1 - slot)?.agree("plan digest", &[slot as u8]).await
     };
     let (first, second) = clumsy_runtime::run(both(member(0), member(1)));
@@ -507,7 +507,7 @@ fn a_gang_that_is_not_complete_ends_at_its_deadline() {
             rendezvous_deadline,
             ..bootstrap(&gang, 0, rendezvous)
         };
-        join(&bootstrap, &Entries::default()).await.map(drop)
+        join(&bootstrap, &Entries::default(), None).await.map(drop)
     };
 
     // The meeting point gives up first. Two members came for one slot and nobody for the other;
@@ -575,7 +575,7 @@ fn another_transfer_is_named_and_ends_the_attempt() {
 fn an_attempt_that_ended_does_not_start() {
     let gang = identity(2);
     let (rendezvous, host) = meeting(&gang, LONG);
-    let joined = async |slot| join(&bootstrap(&gang, slot, &rendezvous), &Entries::default()).await;
+    let joined = async |slot| join(&bootstrap(&gang, slot, &rendezvous), &Entries::default(), None).await;
     let told = clumsy_runtime::run(async {
         let (first, second) = try_join(joined(0), joined(1)).await.unwrap();
         // The first member's attempt ends while it waits for the word to go, which still comes.

@@ -103,6 +103,7 @@ pub use meeting::{
 };
 pub use route::{
     Chunk,
+    Crossed,
     HostLanding,
     Landing,
     Lane,
@@ -110,6 +111,11 @@ pub use route::{
     NOTE_MAX,
     Route,
     Source,
+};
+pub use slots::{
+    CardWait,
+    Descriptor,
+    Lender,
 };
 #[cfg(feature = "fastrace")]
 pub use tracing::{

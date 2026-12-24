@@ -41,7 +41,7 @@ fn setting(bootstrap: &Bootstrap, name: &str, default: u64) -> io::Result<u64> {
 async fn member(bootstrap: &Bootstrap) -> io::Result<()> {
     let rounds = setting(bootstrap, "rounds", 50)?;
     let pause = Duration::from_millis(setting(bootstrap, "pause-ms", 100)?);
-    let attempt = join(bootstrap, &Entries::default()).await?;
+    let attempt = join(bootstrap, &Entries::default(), None).await?;
     let slot = attempt.slot();
     let peers = || (0..attempt.gang().slots).filter(move |peer| *peer != slot);
     for peer in peers() {

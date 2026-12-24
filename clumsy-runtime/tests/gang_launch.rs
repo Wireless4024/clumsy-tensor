@@ -99,7 +99,7 @@ fn processes(output: &Output) -> Vec<(u32, u32)> {
 /// A member's part: it meets its gang, tells every peer which process it is and parts.
 async fn member(bootstrap: &Bootstrap, role: &str) -> io::Result<()> {
     let build = if role == "other-build" { "other" } else { "this" };
-    let attempt = join(bootstrap, &Entries::new([("build", build)])?).await?;
+    let attempt = join(bootstrap, &Entries::new([("build", build)])?, None).await?;
     let slot = attempt.slot();
     let peers = || (0..attempt.gang().slots).filter(move |peer| *peer != slot);
     for peer in peers() {
@@ -2115,7 +2115,7 @@ fn total(own: &[u8], shares: &[(u32, Vec<u8>)]) -> Vec<u8> {
 /// A member of a job of several gangs: it meets its gang, joins the cohort and takes part in
 /// one window, to which each gang gives its number and one more.
 async fn cohort(bootstrap: &Bootstrap, part: &str) -> io::Result<()> {
-    let attempt = join(bootstrap, &Entries::default()).await?;
+    let attempt = join(bootstrap, &Entries::default(), None).await?;
     attempt.start().await?;
     let gang = attempt.gang().clone();
     // The gangs of a job's first epoch are its first incarnations.
@@ -2264,7 +2264,7 @@ async fn cohort(bootstrap: &Bootstrap, part: &str) -> io::Result<()> {
 /// again has called: with that gang when it `takes` it back, and without it otherwise.
 #[cfg(unix)]
 async fn windows(bootstrap: &Bootstrap, takes: bool, dies: bool) -> io::Result<()> {
-    let attempt = join(bootstrap, &Entries::default()).await?;
+    let attempt = join(bootstrap, &Entries::default(), None).await?;
     attempt.start().await?;
     let gang = attempt.gang().clone();
     let slot = attempt.slot();
