@@ -273,13 +273,13 @@ impl TaggedEndpoint {
                 let words = tcp::Tcp::new(stream.clone());
                 let (poll, ended) = (q.clone(), words.clone());
                 let events = crate::spawn(async move {
-                    poll.run().await;
-                    ended.end("tagged fabric stopped".into())
+                    poll.clone().run().await;
+                    ended.end(poll.over().to_string())
                 });
                 let (reader, ended) = (words.clone(), q.clone());
                 let stream_end = crate::spawn(async move {
-                    reader.run().await;
-                    ended.shutdown()
+                    reader.clone().run().await;
+                    ended.stop(reader.over().unwrap_or_else(|| "tagged reader stopped".into()))
                 });
                 let session = Self {
                     words,
@@ -319,6 +319,13 @@ impl TaggedEndpoint {
     #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
     fn queue(&self) -> Option<&Rc<CompletionQueue>> {
         self.queue.as_ref()
+    }
+    /// Stop the session's fabric for `cause`, as a provider that fails stops it.
+    #[cfg(all(test, target_os = "linux", target_pointer_width = "64"))]
+    pub(crate) fn stop_fabric(&self, cause: &str) {
+        self.queue()
+            .expect("the session's messages cross no fabric")
+            .stop(cause)
     }
     /// What carries the session's messages. Its words cross the stream either way.
     pub fn transport(&self) -> Transport {
@@ -480,7 +487,7 @@ impl Drop for TaggedEndpoint {
         self.words.fail("tagged session closed".into());
         #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
         if let Some(q) = self.queue() {
-            q.shutdown()
+            q.stop("tagged session closed")
         }
     }
 }

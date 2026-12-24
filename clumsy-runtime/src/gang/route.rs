@@ -980,7 +980,10 @@ mod tests {
     use crate::{
         net::TcpListener,
         tagged::Transport,
-        time::sleep,
+        time::{
+            sleep,
+            timeout,
+        },
     };
     use futures_util::future::{
         try_join,
@@ -1415,6 +1418,56 @@ mod tests {
                     let (_here, there) = pair(choice).await?;
                     let_go_ends_the_receive(&there, begins, &format!("{choice:?}")).await;
                 }
+            }
+            Ok(())
+        })
+    }
+
+    /// A fabric that stops under a route ends what the route answers to, over what stopped the fabric: a
+    /// receive that waits on the fabric fails with it, and with no transfer under way the session's stream
+    /// brings it.
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    #[ignore = "requires libfabric with FI_TAGGED and FI_WAIT_FD"]
+    fn a_fabric_that_stops_is_the_cause_its_scope_ends_over() -> io::Result<()> {
+        crate::run(async {
+            let gone = "tagged fabric stopped: its provider is gone";
+            for receives in [true, false] {
+                let (caller, answerer) = session().await?;
+                let scope = end();
+                let (here, there) = try_join(
+                    Route::over(end(), 1, caller, RouteChoice::Staged, TransportChoice::Ofi),
+                    Route::over(scope.clone(), 0, answerer, RouteChoice::Staged, TransportChoice::Ofi),
+                )
+                .await?;
+                if receives {
+                    // No send answers the receive, so its chunk waits on the fabric when the fabric stops.
+                    let mut landing = HostLanding::new(CHUNK);
+                    let receiving = there.receive(b"lost", CHUNK, &mut landing);
+                    let stopping = async {
+                        sleep(Duration::from_millis(20)).await;
+                        there.endpoint.stop_fabric(gone);
+                    };
+                    let (received, ()) = join(receiving, stopping).await;
+                    let received = received.expect_err("a receive outlived its fabric");
+                    assert!(received.to_string().contains(gone), "{received}");
+                } else {
+                    there.endpoint.stop_fabric(gone);
+                }
+                let ended = async {
+                    loop {
+                        match scope.check() {
+                            Err(ended) => break ended.to_string(),
+                            Ok(()) => sleep(Duration::from_millis(1)).await,
+                        }
+                    }
+                };
+                let ended = timeout(Duration::from_secs(20), ended).await;
+                let ended = ended.expect("the scope did not hear of its fabric's stop");
+                assert!(ended.contains(gone), "{ended}");
+                // Only the stream tells a member that carries nothing of its fabric's stop.
+                assert!(receives || ended.contains("ended before its goodbye"), "{ended}");
+                drop(here);
             }
             Ok(())
         })

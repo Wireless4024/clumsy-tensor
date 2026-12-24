@@ -310,7 +310,8 @@ fn stop_for(seconds: &str) {
     waker.wait().unwrap();
 }
 
-/// Whether process `process` still runs. One that has ended and waits to be reaped does not.
+/// Whether process `process` still runs. One that has ended does not: the host shows it as `Z` until it is
+/// reaped, and as `X` for the instant the reaping takes.
 #[cfg(target_os = "linux")]
 fn runs(process: u32) -> bool {
     let Ok(stat) = std::fs::read_to_string(format!("/proc/{process}/stat")) else {
@@ -320,7 +321,7 @@ fn runs(process: u32) -> bool {
     !stat
         .rsplit(')')
         .next()
-        .is_some_and(|rest| rest.trim_start().starts_with('Z'))
+        .is_some_and(|rest| rest.trim_start().starts_with(['Z', 'X']))
 }
 
 #[test]

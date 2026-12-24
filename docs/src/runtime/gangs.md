@@ -1247,7 +1247,9 @@ would be slower than it was built to be, and nothing would show it.
 
 The session and the fabric end each other. Once either stops, every transfer
 of the route fails with the first cause, and the member ends as it does
-[when a session is lost](#what-ends-a-gang).
+[when a session is lost](#what-ends-a-gang). When the fabric is what stopped,
+the member's line gives what its provider reported, after
+`tagged fabric stopped:`.
 
 An endpoint has a price. With the provider `tcp;ofi_rxm` of libfabric 1.17 a
 member keeps about 68 MiB for each, which is one for every other member it
