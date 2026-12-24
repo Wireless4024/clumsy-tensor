@@ -166,8 +166,8 @@ impl Lender for Card {
             #[cfg(feature = "cuda")]
             Streams::Cuda(stream) if vendor == "cuda" => {
                 // A CUDA card maps what another lent as it maps its own, so whose memory it
-                // is decides nothing here. Its driver's refusal does not say whether the two
-                // cards ever could, so it is told as a failure.
+                // is decides nothing here. What its driver answers for two cards it keeps
+                // apart is not established, so every refusal is told as a failure.
                 let _ = card;
                 Memory::Cuda(borrow(stream, descriptor, bytes)?)
             }

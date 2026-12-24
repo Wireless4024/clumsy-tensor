@@ -1277,8 +1277,8 @@ lets one reach the other. On HIP only two members on one card do. A CUDA and
 a HIP card never do, and neither do two HIP cards, which is no failure and
 prints nothing. A pair that set out to link and could not says so in one line
 on standard error, once for its process. Two CUDA cards that their driver
-keeps apart are such a pair: what the driver answers does not tell that from
-a failure. `World::card_bytes()` counts what crossed from card to card,
+keeps apart are told so too: what the driver answers for such a pair has not
+been seen, so nothing tells it from a failure. `World::card_bytes()` counts what crossed from card to card,
 `Route::apart()` says why nothing does, and
 [`clumsy.gang.cards`](../kernels/build-configuration.md#how-a-route-carries-its-chunks)
 builds a program that never links.
@@ -1532,13 +1532,16 @@ one once for each attempt.
   HIP cards do not link. With ROCm 7.2 a HIP member keeps the 16 MiB it
   borrowed from a peer until its process ends.
 - **Two members on one CUDA card are slower from card to card below about
-  1 MiB.** A card that two processes copy on switches between them for every
-  copy, which costs more than a small copy takes. `mesh_rate` in the default
-  profile on an RTX 4080 (`sm_89`) landed a tensor of 64 KiB in 0.22 ms from
-  card to card and in 0.09 ms through the slots of host memory, and from
-  4 MiB up landed it two to four times faster from card to card. On one
-  `gfx1201` card it was no slower at any size, and two to three times as fast
-  from 4 MiB up. A card that one member has to itself was not measured.
+  1 MiB.** `mesh_rate` in the default profile on an RTX 4080 (`sm_89`) landed
+  a tensor of 64 KiB in 0.22 ms from card to card and in 0.09 ms through the
+  slots of host memory, one of 1 MiB in 0.19 ms against 0.26 ms, and from
+  4 MiB up landed it two to four times faster from card to card. A copy of
+  64 KiB between two stretches of that card's memory took 0.02 ms while one
+  process had the card and 0.11 ms while two processes made such copies at
+  once. On one `gfx1201` card a tensor was no slower from card to card at any
+  size measured, 0.12 ms against 0.13 ms at 64 KiB and 0.13 ms against
+  0.18 ms at 1 MiB, and two to three times as fast from 4 MiB up. A card that
+  one member has to itself was not measured.
 - **One gang is tested on cards.** A gated feed-forward block in F32, with
   CUDA at slot 0 and HIP at slot 1, agrees with the CPU within the
   [F32 reference bound](../development/testing.md#non-text-bf16-and-f32-references),

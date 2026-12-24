@@ -10,6 +10,10 @@
 //! the bytes that cross for each. With `enters=host` a member names no card as it enters its
 //! World, so the same tensors cross in the host memory of its routes: what card memory is
 //! held against, in one build.
+//!
+//! The time of a landing includes the memory it lands in, which its device allocates and
+//! zeroes for it. The check at the end of a size is of its last tensor against the value
+//! every tensor of that size holds, so it does not tell one round of a size from another.
 use std::process::ExitCode;
 use std::time::{
     Duration,
