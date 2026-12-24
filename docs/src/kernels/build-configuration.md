@@ -299,11 +299,23 @@ also [lend each other memory of their cards](../runtime/gangs.md#how-a-payload-c
 
 | Value | Selection |
 | --- | --- |
-| `Linked` (default) | Two members that share their slots and each named a card lend each other memory of it, where the cards can. A tensor on one card then lands on the other through no host memory |
+| `Linked` (default) | Two members that share their slots and each named a card lend each other memory of it, where the cards can. A chunk of a tensor on one card can then land on the other through no host memory |
 | `Apart` | Every chunk crosses in host memory |
 
 A pair of two builds that chose differently stays in host memory: the end
 that may not lend offers nothing.
+
+`clumsy.mesh.short_chunks` selects where a chunk shorter than 1 MiB crosses
+between two cards that lend each other memory. Tensor reads it, for the
+chunks a member sends:
+
+| Value | Selection |
+| --- | --- |
+| `Slots` (default) | In a slot of host memory, as between two members that did not link. [Two members on one card](../runtime/gangs.md#limits) landed such a chunk sooner there |
+| `Cards` | In the memory of the cards, as every longer chunk does |
+
+Each end decides for what it sends, so a pair of two builds that chose
+differently still hands over: each chunk says where it crossed.
 
 ## Resolution and scopes
 

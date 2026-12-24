@@ -1270,8 +1270,11 @@ check a pattern that was written through the mapping. A chunk of a tensor on
 the sender's card that lands in a tensor on the receiver's then crosses in
 that memory: the sender's card copies it in and the receiver's card copies it
 out, and no host memory is in between. Every other chunk of the pair crosses
-in a slot as before, and so does a chunk shorter than 1 MiB, which lands
-sooner there.
+in a slot as before. So does a chunk shorter than 1 MiB, unless the program
+was built with
+[`clumsy.mesh.short_chunks=Cards`](../kernels/build-configuration.md#how-a-route-carries-its-chunks).
+A pair that linked and hands over short tensors alone therefore moves nothing
+from card to card, and nothing is wrong with it.
 
 Two members on one card can link. Two CUDA cards link where the driver
 lets one reach the other. On HIP only two members on one card do. A CUDA and
@@ -1280,7 +1283,7 @@ prints nothing. A pair that set out to link and could not says so in one line
 on standard error, once for its process. Two CUDA cards that their driver
 keeps apart are told so too: what the driver answers for such a pair has not
 been seen, so nothing tells it from a failure. `World::card_bytes()` counts what crossed from card to card,
-`Route::apart()` says why nothing does, and
+`Route::apart()` says why a pair did not link, and
 [`clumsy.gang.cards`](../kernels/build-configuration.md#how-a-route-carries-its-chunks)
 builds a program that never links.
 
@@ -1288,7 +1291,9 @@ The example `mesh_rate` times it. Its first slice sends the second tensors of
 one size after another, and the second prints how fast they landed and how
 many of their bytes crossed from card to card. With `enters=host` its members
 name no card as they enter, so the same tensors cross in the host memory of
-the route, in the same build:
+the route, in the same build. A tensor shorter than 1 MiB crosses there in
+both runs unless the example was built with
+`CLUMSY_CONFIG_SET=clumsy.mesh.short_chunks=Cards`:
 
 ```console
 $ cargo build --locked -p clumsy-runtime --bin clumsy-gang
@@ -1538,9 +1543,14 @@ one once for each attempt.
   sooner from card to card than through the slots of host memory: one of
   256 MiB at 29 GiB/s against 10 GiB/s on an RTX 4080 (`sm_89`), and at 34 to
   58 GiB/s against 12 to 13 GiB/s on a `gfx1201` card. A chunk shorter than
-  1 MiB crosses in a slot because it landed sooner there on both cards: one
-  of 64 KiB took 0.13 ms from card to card and 0.03 ms through a slot on the
-  RTX 4080. A hand-over between two cards was not measured
+  1 MiB crosses in a slot. One length serves both cards, and the RTX 4080 set
+  it: built with `clumsy.mesh.short_chunks=Cards`, a tensor of 64 KiB took
+  134 µs from card to card against 32 µs through a slot there, one of
+  512 KiB 135 µs against 102 µs, and one of 1 MiB 135 µs against 191 µs. The
+  `gfx1201` card crossed over lower, between 256 KiB (63 µs against 58 µs)
+  and 512 KiB (62 µs against 81 µs), so the default costs it about 20 µs for
+  a chunk of 512 KiB. Neither a hand-over between two cards nor the length
+  that suits one was measured
   ([#128](https://github.com/Wireless4024/clumsy-tensor/issues/128)).
 - **One gang is tested on cards.** A gated feed-forward block in F32, with
   CUDA at slot 0 and HIP at slot 1, agrees with the CPU within the
@@ -1549,7 +1559,8 @@ one once for each attempt.
   in one run and in the middle of a request it served. The example above ran
   on the two cards by hand. The same block is tested with both members on one
   CUDA card and on one HIP card, where they also hand each other a value of
-  nine chunks from card to card. No other element type and no other seating of
+  nine chunks: eight from card to card, and a tail of 12 bytes through a slot.
+  No other element type and no other seating of
   cards is tested in a job of one gang. The gangs of a job that trains have run with
   [a card for each replica](../training/mesh-training.md#replicas-on-other-devices).
 - **The example opens its device before the gang starts**, inside the

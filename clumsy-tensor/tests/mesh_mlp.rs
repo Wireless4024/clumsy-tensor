@@ -1067,8 +1067,10 @@ fn a_gang_on_two_kinds_of_card_computes_what_the_slices_of_one_thread_do() {
 }
 
 /// Both slices run on the one card `device` names, each in a process of its own. The two
-/// lend each other memory of that card, and what one hands the other crosses from its tensor
-/// into that memory and out into the other's tensor.
+/// lend each other memory of that card. The values of the block are short and cross in host
+/// memory. A value of several chunks that each then hands the other crosses from its tensor
+/// into that memory and out into the other's tensor, all but its short tail. The counts are
+/// those of a build that keeps short chunks in host memory, as the source chooses.
 ///
 /// Two processes open the card at once, so neither takes the development lock: whoever runs
 /// this holds it around the run.

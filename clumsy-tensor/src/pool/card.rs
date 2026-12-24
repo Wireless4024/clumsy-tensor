@@ -230,13 +230,37 @@ fn read<B: GpuBackend>(memory: &Buffer<B, u8>, bytes: usize) -> Result<Box<[u8]>
     Ok(memory.stream().clone_dtoh(&memory.slice(0..bytes)?)?.into())
 }
 
-/// The shortest chunk that crosses in the memory of a card. A shorter one crosses in a slot of
-/// host memory, where it lands sooner: a card takes longer to set off a copy between two
-/// stretches of its memory than a short transfer between it and host memory takes. Between
-/// two members on one card, a chunk of 512 KiB still landed sooner through a slot on CUDA and
-/// one of 1 MiB sooner through the card's memory, on CUDA and on HIP
-/// ([#124](https://github.com/Wireless4024/clumsy-tensor/issues/124)).
-pub(crate) const SHORTEST: usize = 1 << 20;
+/// Where a chunk shorter than [`SHORTEST`] crosses between two cards that lend each other
+/// memory. `clumsy.mesh.short_chunks` selects it when this crate is built. Each end decides
+/// for the chunks it sends, so two builds that chose differently still hand over.
+#[clumsy_compute_macros::clumsy_config("clumsy.mesh.short_chunks")]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) enum ShortChunks {
+    /// In a slot of host memory.
+    #[default]
+    Slots,
+    /// In the memory of the cards, as every longer chunk does.
+    Cards,
+}
+
+impl ShortChunks {
+    /// Whether a chunk of `length` bytes crosses in the memory two cards lend each other,
+    /// when its source and its landing are on those cards.
+    pub(crate) fn crosses(self, length: usize) -> bool {
+        match self {
+            Self::Slots => length >= SHORTEST,
+            Self::Cards => true,
+        }
+    }
+}
+
+/// The length under which a chunk is short. One length serves both vendors, and two members
+/// on one RTX 4080 set it: there a chunk of 512 KiB landed sooner through a slot of host
+/// memory, and one of 1 MiB sooner through the memory of the card. Two members on one
+/// `gfx1201` card crossed over between 256 KiB and 512 KiB, so a chunk of 512 KiB lands
+/// later in a slot there than it would through the card. Between two cards neither path was
+/// timed ([#128](https://github.com/Wireless4024/clumsy-tensor/issues/128)).
+const SHORTEST: usize = 1 << 20;
 
 /// Memory of a card with a slot for every slot of a lane, as the process that lent it and
 /// the process that borrowed it each hold it. A slot is the stretch of `slot_bytes` at its
@@ -342,5 +366,39 @@ impl CardSlots {
             #[cfg(feature = "hip")]
             Memory::Hip(memory) => read(memory, bytes),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        SHORTEST,
+        ShortChunks,
+    };
+
+    #[test]
+    fn the_build_says_where_a_short_chunk_crosses() {
+        let set = std::env::var("CLUMSY_CONFIG_SET").unwrap_or_default();
+        let asked = (set.split(',').filter_map(|setting| setting.trim().split_once('=')))
+            .find(|(key, _)| key.trim() == "clumsy.mesh.short_chunks")
+            .map(|(_, choice)| choice.trim().trim_matches(['"', '\'']).to_owned());
+        let built = format!("{:?}", ShortChunks::default());
+        // The test reads the environment it runs in, which is the one its crate was built in
+        // when Cargo runs it. A choice of null is no choice.
+        match asked.as_deref().filter(|asked| *asked != "null") {
+            Some(asked) => assert_eq!(
+                built, asked,
+                "CLUMSY_CONFIG_SET must rebuild where a short chunk crosses"
+            ),
+            // A file may choose as well. Without one the source says.
+            None if std::env::var_os("CLUMSY_CONFIG").is_none() => assert_eq!(built, "Slots"),
+            None => {}
+        }
+    }
+
+    #[test]
+    fn each_choice_sends_a_short_chunk_its_own_way() {
+        assert!(!ShortChunks::Slots.crosses(SHORTEST - 1) && ShortChunks::Slots.crosses(SHORTEST));
+        assert!(ShortChunks::Cards.crosses(1) && ShortChunks::Cards.crosses(SHORTEST));
     }
 }

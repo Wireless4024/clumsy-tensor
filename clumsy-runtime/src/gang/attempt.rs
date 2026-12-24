@@ -529,9 +529,9 @@ pub struct Attempt {
 ///
 /// A program that runs on a card hands in the `lender` of its memory. Two members of the gang
 /// that both did and that share the slots of their route then try to [lend each other](Lender)
-/// memory of their cards. Where they can, a transfer whose [source](super::Source) and
-/// [landing](super::Landing) are on those cards passes through no host memory, and a
-/// [route](super::Route::apart) says why where they cannot.
+/// memory of their cards. Where they can, a chunk that its [source](super::Source::fill_card)
+/// and its [landing](super::Landing::on_card) both take on those cards passes through no
+/// host memory, and a [route](super::Route::apart) says why where they cannot.
 pub async fn join(bootstrap: &Bootstrap, published: &Entries, lender: Option<Rc<dyn Lender>>) -> io::Result<Attempt> {
     // The span is held, not entered: nothing below runs under it as a local parent.
     #[cfg(feature = "fastrace")]

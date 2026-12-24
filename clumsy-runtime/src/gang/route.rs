@@ -10,9 +10,10 @@
 //!
 //! Where the two ends also [lend each other](super::slots) memory of their cards, every slot
 //! has a twin there. A receiver whose landing is on its card lends both with one credit, the
-//! sender fills the twin when its source is on its card and the slot when it is not, and the
-//! word that the chunk is filled says which. So a chunk that leaves one card for the other
-//! passes through no host memory, and every other chunk crosses as it does without cards.
+//! sender fills the twin where its [source](Source::fill_card) takes the chunk there and the
+//! slot where it does not, and the word that the chunk is filled says which. So a chunk that
+//! leaves one card for the other can pass through no host memory, and every other chunk
+//! crosses as it does without cards.
 
 #[cfg(feature = "fastrace")]
 use super::tracing;
@@ -218,8 +219,9 @@ pub trait Source {
 
     /// Write the `length` bytes from `offset` of the transfer on over the start of the twin
     /// of the slot numbered `number` in the [card memory](Lane::card) of `lane`, and say so
-    /// once the card has finished. A source whose bytes are not on the card that reaches
-    /// that memory says no and writes nothing, and is asked to [fill](Self::fill) the slot.
+    /// once the card has finished. A source may say no to any chunk, and one whose bytes are
+    /// not on the card that reaches that memory does: it writes nothing then, and is asked
+    /// to [fill](Self::fill) the slot.
     /// The route keeps the slot meanwhile, and a wait that is dropped early leaves the card
     /// writing: whatever writes there [keeps the memory](Lane::card) until the card has finished.
     fn fill_card(
@@ -351,7 +353,7 @@ impl Chunk<'_> {
 
     /// The chunk where it crossed: in the slot that was lent for it, or in the twin of that
     /// slot when the landing [takes](Landing::on_card) a chunk from there and the peer's
-    /// source was on its card.
+    /// source [filled](Source::fill_card) it.
     pub async fn crossed(self) -> io::Result<Crossed> {
         let (route, lent, twin, length, taken) = (self.route, self.lent, self.twin, self.length, self.taken);
         let crossed = async {
@@ -729,8 +731,9 @@ impl Route {
     }
 
     /// Why no chunk of this route crosses in the memory of a card. `None` on a route whose
-    /// two ends lend each other memory of their cards, where a chunk whose source and landing
-    /// are both on those cards crosses there.
+    /// two ends lend each other memory of their cards, where a chunk crosses there when its
+    /// landing [takes](Landing::on_card) it there and its source [fills](Source::fill_card)
+    /// it there. A route may give no reason and still carry no chunk that way.
     pub fn apart(&self) -> Option<&str> {
         self.apart.as_deref()
     }
@@ -1483,8 +1486,9 @@ mod tests {
         Ok(plain::whole(&memory)?.swap_remove(number))
     }
 
-    /// Bytes on a card. A chunk goes into the twin of its slot wherever one was lent, and
-    /// how many went into twins and how many into slots is counted.
+    /// Bytes on a card. A chunk that fills its slot goes into the twin wherever one was
+    /// lent, a shorter one is kept off the card as a source may, and how many went into
+    /// twins and how many into slots is counted.
     struct OnCard<'a>(&'a [u8], Cell<(usize, usize)>);
 
     impl Source for OnCard<'_> {
@@ -1499,6 +1503,9 @@ mod tests {
         }
 
         async fn fill_card(&self, lane: &Lane, offset: usize, number: usize, length: usize) -> io::Result<bool> {
+            if length < CHUNK {
+                return Ok(false);
+            }
             let (twins, slots) = self.1.get();
             self.1.set((twins + 1, slots));
             let mut twin = twin(lane, number)?;
@@ -1537,8 +1544,11 @@ mod tests {
         crate::block_on(async {
             let (here, there) = carded().await?;
             assert!(here.staged().is_none() && here.apart().is_none() && there.apart().is_none());
-            let bytes = payload((SLOTS + 2) * CHUNK + 5, 9);
-            let chunks = SLOTS + 3;
+            let whole = SLOTS + 2;
+            let bytes = payload(whole * CHUNK + 5, 9);
+            let chunks = whole + 1;
+            // The whole chunks cross in the twins, and the tail the source keeps off the card
+            // crosses in a slot of the same transfer.
             for (from, to) in [(&here, &there), (&there, &here)] {
                 let source = OnCard(&bytes, Cell::default());
                 let mut landing = OntoCard(Vec::new(), 0);
@@ -1548,7 +1558,7 @@ mod tests {
                 )
                 .await?;
                 assert!(landing.0 == bytes);
-                assert_eq!((source.1.get(), landing.1), ((chunks, 0), chunks));
+                assert_eq!((source.1.get(), landing.1), ((whole, 1), whole));
             }
             // A source in host memory fills the slots, whatever its landing takes.
             let mut landing = OntoCard(Vec::new(), 0);
@@ -1570,8 +1580,9 @@ mod tests {
             assert!(landing.into_bytes() == bytes);
             assert_eq!(source.1.get(), (0, chunks));
             // Each end counts what it sent into a card's memory and what it took out of one:
-            // the two transfers that crossed there, and neither of the others.
-            let crossed = 2 * bytes.len() as u64;
+            // the whole chunks of the two transfers that crossed there, and nothing of the
+            // others.
+            let crossed = 2 * (whole * CHUNK) as u64;
             assert_eq!((here.card_bytes(), there.card_bytes()), (crossed, crossed));
             Ok(())
         })

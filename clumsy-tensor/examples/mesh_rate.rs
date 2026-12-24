@@ -11,6 +11,11 @@
 //! World, so the same tensors cross in the host memory of its routes: what card memory is
 //! held against, in one build.
 //!
+//! A tensor shorter than 1 MiB crosses in host memory either way, and adds nothing to the
+//! bytes counted from card to card, unless this example was built with
+//! `CLUMSY_CONFIG_SET=clumsy.mesh.short_chunks=Cards`. That build is the one that times a
+//! short tensor through the memory of a card.
+//!
 //! The time of a landing includes the memory it lands in, which its device allocates and
 //! zeroes for it. The check at the end of a size is of its last tensor against the value
 //! every tensor of that size holds, so it does not tell one round of a size from another.

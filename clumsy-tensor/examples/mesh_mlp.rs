@@ -113,8 +113,9 @@ async fn program() -> Result<()> {
     // gang and runs the slice of its slot, in session with the other member.
     // A launcher can name a device for each member, which the program asks before it enters:
     // it names the device it runs on as it does. Two members whose cards lend each other
-    // memory hand their tensors over from card to card. What any other member sends leaves
-    // its device for host memory, and lands on the device of the member that receives it.
+    // memory hand chunks of 1 MiB or more over from card to card. Everything else, and so
+    // each short tensor of this block, leaves its device for host memory and lands on the
+    // device of the member that receives it.
     let device = match World::told("device")? {
         // Opened as the environment's device is, with the kernel images it names.
         Some(device) => device.parse::<DeviceSelector>()?.open_with_env_images()?,

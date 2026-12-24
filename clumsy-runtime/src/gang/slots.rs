@@ -15,8 +15,8 @@
 //!
 //! Two ends that share their slots and each run on a card go one step further, when what
 //! [lends](Lender) the memory of their cards lets them: each lends the other memory of its
-//! card, a twin for every slot, and a chunk that leaves one card for the other crosses there
-//! and through no host memory. Each end writes a pattern over what it borrowed and the lender
+//! card, a twin for every slot, and a chunk that leaves one card for the other can cross
+//! there, through no host memory. Each end writes a pattern over what it borrowed and the lender
 //! reads it back, at every session, so a pair whose cards do not reach each other as they
 //! claim stays in the slots both ends map.
 
