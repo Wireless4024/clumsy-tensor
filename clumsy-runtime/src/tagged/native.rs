@@ -563,25 +563,30 @@ mod session {
     };
 
     use crate::{
-        net::{
-            TcpListener,
-            TcpStream,
-        },
         tagged::{
             Policy,
             TaggedEndpoint,
+            tests::{
+                heard,
+                pair,
+            },
         },
         time::timeout,
     };
 
     const TAG: u16 = 7;
 
-    async fn open() -> io::Result<(TaggedEndpoint, TaggedEndpoint)> {
-        let listener = TcpListener::bind("127.0.0.1:0").await?;
-        let addr = listener.local_addr()?;
-        let accepted = async { TaggedEndpoint::open(listener.accept().await?.0, Policy::RequireOfi).await };
-        let connected = async { TaggedEndpoint::open(TcpStream::connect(addr).await?, Policy::RequireOfi).await };
-        futures_util::future::try_join(accepted, connected).await
+    /// Run `crossed` over the two ends of one session on the fabric. A session that stalls fails the test.
+    fn fabric<T>(crossed: impl AsyncFnOnce(TaggedEndpoint, TaggedEndpoint) -> io::Result<T>) -> io::Result<T> {
+        crate::run(async {
+            let crossed = async {
+                let (one, other) = pair(Policy::RequireOfi).await?;
+                crossed(one, other).await
+            };
+            timeout(Duration::from_secs(20), crossed)
+                .await
+                .expect("the session stalled")
+        })
     }
     async fn take(end: &TaggedEndpoint) -> io::Result<Vec<u8>> {
         let (taken, bytes) = end.recv_tagged(TAG, Vec::with_capacity(8)).await;
@@ -600,32 +605,84 @@ mod session {
     #[test]
     #[ignore = "requires libfabric with FI_TAGGED and FI_WAIT_FD"]
     fn a_message_of_an_earlier_session_is_not_taken() -> io::Result<()> {
-        crate::run(async {
-            let crossed = async {
-                let (earlier, earlier_peer) = open().await?;
-                let (live, live_peer) = open().await?;
-                let (old, new) = (stamp(&earlier), stamp(&live));
-                assert_ne!(old, new, "two sessions drew one stamp");
-                let reached = live.queue().unwrap().native.borrow().addr.clone();
-                let stray = earlier_peer.queue().unwrap();
-                assert!(stray.native.borrow_mut().insert(&reached));
-                earlier_peer.send_tagged(TAG, b"old".to_vec()).await.0?;
-                stray.native.borrow_mut().theirs = new;
-                earlier_peer.send_tagged(TAG, b"late".to_vec()).await.0?;
-                assert_eq!(take(&live).await?, b"late");
-                // Under the earlier session's stamp the same endpoint finds the message it left alone.
-                live.queue().unwrap().native.borrow_mut().ours = old;
-                assert_eq!(take(&live).await?, b"old");
-                live.queue().unwrap().native.borrow_mut().ours = new;
-                // The earlier session hangs up, and the live one carries on.
-                drop((earlier, earlier_peer));
-                live_peer.send_tagged(TAG, b"live".to_vec()).await.0?;
-                assert_eq!(take(&live).await?, b"live");
-                io::Result::Ok(())
-            };
-            timeout(Duration::from_secs(20), crossed)
-                .await
-                .expect("the sessions stalled")
+        fabric(async |live, live_peer| {
+            let (earlier, earlier_peer) = pair(Policy::RequireOfi).await?;
+            let (old, new) = (stamp(&earlier), stamp(&live));
+            assert_ne!(old, new, "two sessions drew one stamp");
+            let reached = live.queue().unwrap().native.borrow().addr.clone();
+            let stray = earlier_peer.queue().unwrap();
+            assert!(stray.native.borrow_mut().insert(&reached));
+            earlier_peer.send_tagged(TAG, b"old".to_vec()).await.0?;
+            stray.native.borrow_mut().theirs = new;
+            earlier_peer.send_tagged(TAG, b"late".to_vec()).await.0?;
+            assert_eq!(take(&live).await?, b"late");
+            // Under the earlier session's stamp the same endpoint finds the message it left alone.
+            live.queue().unwrap().native.borrow_mut().ours = old;
+            assert_eq!(take(&live).await?, b"old");
+            live.queue().unwrap().native.borrow_mut().ours = new;
+            // The earlier session hangs up, and the live one carries on.
+            drop((earlier, earlier_peer));
+            live_peer.send_tagged(TAG, b"live".to_vec()).await.0?;
+            assert_eq!(take(&live).await?, b"live");
+            Ok(())
+        })
+    }
+
+    // Two ends that agreed on a tag of 32 bits keep 16 of what each drew. A width under that leaves too few.
+    #[test]
+    #[ignore = "requires libfabric with FI_TAGGED and FI_WAIT_FD"]
+    fn a_session_on_a_narrow_tag_keeps_its_stamp_in_sixteen_bits() -> io::Result<()> {
+        fabric(async |one, other| {
+            let (ours, theirs) = (0xdead_beef, 0x1234_5678);
+            let (sender, receiver) = (one.queue().unwrap(), other.queue().unwrap());
+            assert!(sender.native.borrow_mut().stamps(ours, theirs, 31).is_err());
+            sender.native.borrow_mut().stamps(ours, theirs, 32)?;
+            receiver.native.borrow_mut().stamps(theirs, ours, 32)?;
+            assert_eq!(other.ofi_info().unwrap().stamp_bits, 16);
+            assert_eq!(stamp(&other), 0x5678 << 16);
+            // The stamp beside it, then the session's own: the first is left alone and the second taken.
+            sender.native.borrow_mut().theirs = 0x5679 << 16;
+            one.send_tagged(TAG, b"beside".to_vec()).await.0?;
+            sender.native.borrow_mut().theirs = 0x5678 << 16;
+            one.send_tagged(TAG, b"narrow".to_vec()).await.0?;
+            assert_eq!(take(&other).await?, b"narrow");
+            Ok(())
+        })
+    }
+
+    // A word and a message under one tag do not meet on a fabric: each is taken from its own carrier.
+    #[test]
+    #[ignore = "requires libfabric with FI_TAGGED and FI_WAIT_FD"]
+    fn words_cross_the_stream_beside_a_fabric() -> io::Result<()> {
+        fabric(async |one, other| {
+            one.say(TAG, b"word".to_vec()).await.0?;
+            one.send_tagged(TAG, b"message".to_vec()).await.0?;
+            assert_eq!(take(&other).await?, b"message");
+            assert_eq!(heard(&other, TAG).await?, b"word");
+            // An end that leaves is heard out, and then both carriers of the other end have ended.
+            one.say(TAG, b"goodbye".to_vec()).await.0?;
+            drop(one);
+            assert_eq!(heard(&other, TAG).await?, b"goodbye");
+            assert!(heard(&other, TAG).await.is_err());
+            assert!(take(&other).await.is_err());
+            Ok(())
+        })
+    }
+
+    // The word is written before the fabric stops and read after: nothing has taken it off the stream yet when
+    // the queue ends. The session ends for the fabric's sake once the peer has closed in answer.
+    #[test]
+    #[ignore = "requires libfabric with FI_TAGGED and FI_WAIT_FD"]
+    fn a_fabric_that_stops_ends_the_session_after_the_words_already_said() -> io::Result<()> {
+        fabric(async |one, other| {
+            other.say(TAG, b"last".to_vec()).await.0?;
+            one.queue().unwrap().shutdown();
+            assert_eq!(heard(&one, TAG).await?, b"last");
+            let ended = heard(&one, TAG).await.unwrap_err();
+            assert!(ended.to_string().contains("fabric stopped"), "{ended}");
+            assert!(take(&other).await.is_err());
+            assert!(heard(&other, TAG).await.is_err());
+            Ok(())
         })
     }
 }

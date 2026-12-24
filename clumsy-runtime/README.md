@@ -209,14 +209,21 @@ process of an earlier session that still reaches this endpoint's address waits
 there unread. The stamp takes what the agreed tag width leaves above the tag, up
 to 32 bits; `ofi_info()` reports it as `stamp_bits`, and a provider whose tags
 are narrower than 32 bits is not used. It keeps an accident out, not an attacker.
-OFI peers exchange one empty message each way before `open` returns, so a fabric
-that cannot carry a message between them fails there.
+OFI peers exchange one empty message each way before `open` returns. A failure
+the provider reports for either ends `open` with that error, and no policy falls
+back to framed TCP at that point. A fabric that drops a message in silence is a
+wait, as a silent peer is anywhere in the handshake: bound `open` with a deadline
+of your own.
 
 `say` and `hear` carry *words* on the session's stream whatever carries its
 messages. Words arrive in the order they were said, and one said before the
 session closed is still heard: use them for what steers or ends a session. On
-framed TCP, words and messages share one tag space. Either carrier ending ends
-the other. Both peers must speak the same tagged protocol version.
+framed TCP, words and messages share one tag space and one order. On OFI they
+have no order between them: a word said after a message was sent may be heard
+first, so do not close on a word while a message is still to be taken. Either
+carrier ending ends the other, and a fabric that stops still lets the words the
+peer had already said be heard. Both peers must speak the same tagged protocol
+version.
 
 The OFI path requires an IP-addressed RDM provider with an fd-backed completion
 queue, messages of one sender delivered in the order it sent them (`FI_ORDER_SAS`)
@@ -233,8 +240,10 @@ alone does not release posted storage.
 The session's stream stays open beside the fabric: it carries the words, and its end
 is how a session learns that its peer is gone. A send completion permits
 local reuse, not a claim that the peer consumed the data. A session belongs to its
-runtime invocation. TCP buffers up to 1024 unconsumed frames or 32 MiB of payload,
-including frames for posted receives. Exceeding either bound fails the session.
+runtime invocation. The stream buffers up to 1024 unconsumed frames or 32 MiB of
+payload, including frames for posted receives: the messages of a framed TCP session,
+and the words of every session. Exceeding either bound fails the session, its
+fabric included, and so does dropping a send or a `say` part-way through a frame.
 A frame of 128 KiB or more is read into a buffer the session keeps for the frames
 to come: up to 32 MiB of them stay with the session between frames, the ones
 kept longest ago making room for new ones, and a frame that waits unread holds

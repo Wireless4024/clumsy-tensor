@@ -10,7 +10,6 @@ use crate::{
 };
 use std::{
     io,
-    net::Shutdown,
     rc::Rc,
 };
 mod tcp;
@@ -70,9 +69,10 @@ pub struct OfiInfo {
     /// Available for registration attempts, not proof that a particular
     /// allocation or interface will be accepted.
     pub device_registration: Option<DeviceRegistration>,
-    /// Bits of the random stamp that every message of the session carries above its tag: 32 where the provider's
-    /// tag is 48 bits or wider, down to 16 on a tag of 32. A message that carries another stamp matches nothing,
-    /// and the chance that a stray carries the same one is one in two to this power.
+    /// Bits of the random stamp that every message of the session carries above its tag: 32 where the tag width
+    /// the two ends agreed on, the narrower of their providers', is 48 bits or wider, down to 16 on a width of 32.
+    /// A message that carries another stamp matches nothing, and the chance that a stray carries the same one is
+    /// one in two to this power.
     pub stamp_bits: u8,
 }
 fn invalid(s: &'static str) -> io::Error {
@@ -125,8 +125,13 @@ fn draw() -> u32 {
 /// A session has two carriers. Its *words* ([`say`](Self::say), [`hear`](Self::hear)) always cross the stream it
 /// was opened on, the one whose peer the caller verified. Its *messages* ([`send_tagged`](Self::send_tagged),
 /// [`recv_tagged`](Self::recv_tagged)) cross the fabric when the peers agreed on one, and the stream otherwise.
-/// On the stream both share one tag space, so give a tag to words or to messages, not to both. Either carrier
-/// ending ends the other: the stream is how a session learns that its peer is gone.
+/// On the stream both share one tag space, so give a tag to words or to messages, not to both. On a fabric a word
+/// and a message have no order between them: a word said after a message was sent may be heard first, so do not
+/// close on a word while a message is still to be taken.
+///
+/// Either carrier ending ends the other: the stream is how a session learns that its peer is gone. A fabric that
+/// stops closes this end's half of the stream, and the session ends once the words the peer had already said
+/// are read.
 ///
 /// Cancellation requests do not release posted OFI buffers. If the provider
 /// fails to close with operations still outstanding, those allocations are
@@ -135,12 +140,17 @@ pub struct TaggedEndpoint {
     words: Rc<tcp::Tcp>,
     #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
     queue: Option<Rc<CompletionQueue>>,
-    stream: TcpStream,
     tasks: Box<[JoinHandle<()>]>,
     limit: usize,
 }
 impl TaggedEndpoint {
     /// Negotiate over a connected, exclusively owned bootstrap stream on both peers.
+    ///
+    /// Two ends that agree on a fabric then send one empty message each way, and `open` returns once both have
+    /// crossed. A failure the provider reports for either ends it with that error, and no policy falls back to
+    /// framed TCP then: both ends have agreed on the fabric by that point. Like the rest of the handshake it waits
+    /// on the peer for as long as the stream stands, so a caller that cannot wait bounds `open` with a deadline of
+    /// its own: a fabric that drops a message in silence is otherwise a wait.
     pub async fn open(stream: TcpStream, policy: Policy) -> io::Result<Self> {
         Self::negotiate(stream, policy, None).await
     }
@@ -244,7 +254,7 @@ impl TaggedEndpoint {
                 let (poll, ended) = (q.clone(), words.clone());
                 let events = crate::spawn(async move {
                     poll.run().await;
-                    ended.fail("tagged fabric stopped".into())
+                    ended.end("tagged fabric stopped".into())
                 });
                 let (reader, ended) = (words.clone(), q.clone());
                 let stream_end = crate::spawn(async move {
@@ -254,21 +264,18 @@ impl TaggedEndpoint {
                 let session = Self {
                     words,
                     queue: Some(q.clone()),
-                    stream,
                     tasks: Box::new([events, stream_end]),
                     limit,
                 };
-                // One empty message each way before the session is handed out: a fabric that cannot carry a
-                // message between these two endpoints fails here, not under the caller's first transfer. It
-                // proves the path and nothing else. What keeps another sender out is the stamp.
+                // One empty message each way before the session is handed out, so that a fabric that cannot
+                // carry a message between these two endpoints shows here and not under the caller's first
+                // transfer. It proves the path and nothing else: what keeps another sender out is the stamp.
+                // The first failure ends the opening. The other half is then dropped with the session, whose
+                // queue takes back what it had posted, and the peer finds the stream closed.
                 let mut taken = 0;
-                let (heard, said) = futures_util::future::join(
-                    q.recv(OPENING, Vec::<u8>::new(), 0, &mut taken),
-                    q.send(OPENING, Vec::<u8>::new()),
-                )
-                .await;
-                heard.0?;
-                said.0?;
+                let heard = async { q.recv(OPENING, Vec::<u8>::new(), 0, &mut taken).await.0 };
+                let said = async { q.send(OPENING, Vec::<u8>::new()).await.0 };
+                futures_util::future::try_join(heard, said).await?;
                 return Ok(session);
             }
         }
@@ -284,7 +291,6 @@ impl TaggedEndpoint {
             words,
             #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
             queue: None,
-            stream,
             tasks: Box::new([task]),
             limit: MAX_MESSAGE,
         })
@@ -334,6 +340,9 @@ impl TaggedEndpoint {
     }
     /// Send the initialized prefix as one word on the session's stream, whatever carries its messages. Words of
     /// one session arrive in the order they were said, and one said before the session closed is still heard.
+    ///
+    /// The stream's bounds are the session's: dropping this future part-way through a word, or a peer that leaves
+    /// more words unheard than a session holds, ends the session and its fabric with it.
     pub async fn say<B: IoBuf>(&self, tag: u16, buffer: B) -> BufResult<(), B> {
         if buffer.bytes_init() > MAX_MESSAGE {
             return (Err(invalid("tagged message too large")), buffer);
@@ -401,7 +410,6 @@ impl Drop for TaggedEndpoint {
         if let Some(q) = self.queue() {
             q.shutdown()
         }
-        let _ = self.stream.shutdown(Shutdown::Both);
     }
 }
 
@@ -409,6 +417,32 @@ impl Drop for TaggedEndpoint {
 mod tests {
     use super::*;
     use crate::net::TcpListener;
+
+    /// The two ends of one session over a stream of this host, each opened under `policy`.
+    pub(super) async fn pair(policy: Policy) -> io::Result<(TaggedEndpoint, TaggedEndpoint)> {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let accepted = async { TaggedEndpoint::open(listener.accept().await?.0, policy).await };
+        let connected = async { TaggedEndpoint::open(TcpStream::connect(addr).await?, policy).await };
+        futures_util::future::try_join(accepted, connected).await
+    }
+    /// What `end` hears next under `tag`.
+    pub(super) async fn heard(end: &TaggedEndpoint, tag: u16) -> io::Result<Vec<u8>> {
+        let (read, word) = end.hear(tag, Vec::with_capacity(16)).await;
+        read.map(|_| word)
+    }
+
+    #[test]
+    fn a_word_said_before_the_close_is_heard() -> io::Result<()> {
+        crate::run(async {
+            let (leaving, staying) = pair(Policy::TcpOnly).await?;
+            leaving.say(1, b"goodbye".to_vec()).await.0?;
+            drop(leaving);
+            assert_eq!(heard(&staying, 1).await?, b"goodbye");
+            assert!(heard(&staying, 1).await.is_err());
+            Ok(())
+        })
+    }
 
     #[test]
     fn asymmetric_votes_agree_on_the_narrower_width() -> io::Result<()> {

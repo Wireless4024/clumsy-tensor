@@ -64,6 +64,8 @@ struct State {
     waiters: Vec<(u64, u64, Waker)>,
     next: u64,
     error: Option<String>,
+    /// Why the session is [ending](Tcp::end), while frames may still be unread.
+    ending: Option<String>,
 }
 pub(super) struct Tcp {
     socket: TcpStream,
@@ -82,15 +84,30 @@ impl Tcp {
                 waiters: Vec::new(),
                 next: 0,
                 error: None,
+                ending: None,
             }),
         })
     }
+    /// End the session for `cause` once what the peer has already written is read. This end writes no more, which
+    /// the peer answers by closing, and the reader [fails](Self::fail) the session with `cause` when it reaches
+    /// the end: a frame that waits unread in the socket is still taken.
+    pub fn end(&self, cause: String) {
+        let mut s = self.state.borrow_mut();
+        if s.error.is_some() || s.ending.is_some() {
+            return;
+        }
+        s.ending = Some(cause);
+        drop(s);
+        let _ = self.socket.shutdown(Shutdown::Write);
+    }
+    /// End the session now. Frames that were read stay to be taken, and every wait past them gives the cause:
+    /// the one the session was [ending](Self::end) for, when there is one, and `msg` otherwise.
     pub fn fail(&self, msg: String) {
         let mut s = self.state.borrow_mut();
         if s.error.is_some() {
             return;
         }
-        s.error = Some(msg);
+        s.error = Some(s.ending.take().unwrap_or(msg));
         let wakes = std::mem::take(&mut s.waiters);
         drop(s);
         let _ = self.socket.shutdown(Shutdown::Both);
