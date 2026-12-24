@@ -305,17 +305,19 @@ also [lend each other memory of their cards](../runtime/gangs.md#how-a-payload-c
 A pair of two builds that chose differently stays in host memory: the end
 that may not lend offers nothing.
 
-`clumsy.mesh.short_chunks` selects where a chunk shorter than 1 MiB crosses
-between two cards that lend each other memory. Tensor reads it, for the
-chunks a member sends:
+Set `clumsy.mesh.card.min_chunk_bytes` to the length in bytes of the shortest
+chunk that crosses in the memory two cards lend each other. Tensor reads it:
+a shorter chunk of a tensor crosses in a slot of host memory, as between two
+members that did not link. Absent or null it is `1048576`. `0` sends every
+chunk through the memory of the cards, and a length above the 4 MiB of a
+chunk sends none, for which `clumsy.gang.cards=Apart` is the build that also
+lends nothing. [Two members on one RTX 4080](../runtime/gangs.md#limits)
+landed a chunk shorter than 1 MiB sooner through a slot, and two on one
+`gfx1201` card did so up to 256 KiB.
 
-| Value | Selection |
-| --- | --- |
-| `Slots` (default) | In a slot of host memory, as between two members that did not link. [Two members on one card](../runtime/gangs.md#limits) landed such a chunk sooner there |
-| `Cards` | In the memory of the cards, as every longer chunk does |
-
-Each end decides for what it sends, so a pair of two builds that chose
-differently still hands over: each chunk says where it crossed.
+The build of a program sets the length for every member of its gang: members
+of two builds are [refused](../runtime/gangs.md#what-ends-a-gang) when they
+enter a World.
 
 ## Resolution and scopes
 

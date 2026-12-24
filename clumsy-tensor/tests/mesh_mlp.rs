@@ -101,8 +101,13 @@ const DIMS: [&[usize]; 5] = [
 const CUT: [Option<usize>; 5] = [None, None, Some(0), Some(0), Some(1)];
 /// The bytes of F32 elements that fill the slots of a route twice over.
 const FULL: usize = 32 << 20;
-/// As many F32 elements, and three more: a last chunk too short for the memory of a card.
+/// As many F32 elements, and three more: a last chunk of [`TAIL`] bytes.
 const LONG: usize = FULL / 4 + 3;
+/// The bytes of the last chunk of [`LONG`] elements.
+const TAIL: usize = 4 * LONG - FULL;
+/// The shortest chunk this build sends through the memory of a card.
+const SHORTEST: usize =
+    clumsy_compute::clumsy_config_literal!("clumsy.mesh.card.min_chunk_bytes", [0..=9223372036854775807], 1048576);
 /// The element types the block is checked in, each with how far a sum split between owners may
 /// land from the same sum added by one.
 const CASES: [(DType, f64); 2] = [(DType::F64, 1e-12), (DType::F32, 1e-5)];
@@ -563,8 +568,14 @@ fn a_member_of_a_gang_of_processes() {
         // more chunks than their route has slots, both ways at once: each lends every slot
         // of its card's memory ahead and again, and what lands is the value bit for bit.
         if world.setting("cards") == Some("linked") {
-            // The values of the block are too short for the memory of a card.
-            assert_eq!(world.card_bytes(), 0, "a short value crossed from card to card");
+            // The values of the block are far shorter than a page: a card takes them only in
+            // a build that sends it chunks that short.
+            let short = world.card_bytes();
+            if SHORTEST == 0 {
+                assert!(short > 0, "no short value crossed from card to card");
+            } else if SHORTEST >= 4096 {
+                assert_eq!(short, 0, "a short value crossed from card to card");
+            }
             let other = mesh.coords().find(|other| *other != coord).expect("another slice");
             let long = |slice: u32| -> Vec<f32> {
                 let sign = if slice == 0 { 1. } else { -1. };
@@ -587,8 +598,10 @@ fn a_member_of_a_gang_of_processes() {
                 "the long value differs"
             );
             // Its full chunks went into card memory at this end and came out of it at this
-            // end, and its last three elements crossed in a slot.
-            assert_eq!(world.card_bytes(), 2 * FULL as u64);
+            // end. Its last three elements crossed in a slot, unless the build sends a card
+            // a chunk that short.
+            let tail = if TAIL >= SHORTEST { TAIL } else { 0 };
+            assert_eq!(world.card_bytes() - short, 2 * (FULL + tail) as u64);
         }
         world.finish().await?;
         // A job says whether the cards of its members lend each other memory, and then what
@@ -1069,8 +1082,9 @@ fn a_gang_on_two_kinds_of_card_computes_what_the_slices_of_one_thread_do() {
 /// Both slices run on the one card `device` names, each in a process of its own. The two
 /// lend each other memory of that card. The values of the block are short and cross in host
 /// memory. A value of several chunks that each then hands the other crosses from its tensor
-/// into that memory and out into the other's tensor, all but its short tail. The counts are
-/// those of a build that keeps short chunks in host memory, as the source chooses.
+/// into that memory and out into the other's tensor, all but its short tail. A build that
+/// sends a card every chunk (`clumsy.mesh.card.min_chunk_bytes=0`) moves the short values
+/// and the tail there too, and the counts follow the build.
 ///
 /// Two processes open the card at once, so neither takes the development lock: whoever runs
 /// this holds it around the run.

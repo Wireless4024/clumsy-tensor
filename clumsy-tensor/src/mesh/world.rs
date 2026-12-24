@@ -165,8 +165,9 @@ impl World {
     /// of at most 4 MiB. Where both named a card and the cards can, they lend each other
     /// memory of them, and a chunk of 1 MiB or more that one sends from a tensor on its card
     /// to a tensor on the other's passes through no host memory. A shorter chunk crosses in
-    /// host memory unless the build chose `clumsy.mesh.short_chunks=Cards`, so a pair that
-    /// hands over short tensors alone counts no [card bytes](Self::card_bytes). A tensor on
+    /// host memory, so a pair that hands over short tensors alone counts no
+    /// [card bytes](Self::card_bytes); `clumsy.mesh.card.min_chunk_bytes` sets that length
+    /// when the program is built. A tensor on
     /// another device than the one named crosses in host memory too, as every tensor of a
     /// pair whose cards cannot. A program that is told its device by its launcher asks
     /// [`told`](Self::told) before it enters. A process alone opens no route, and its device

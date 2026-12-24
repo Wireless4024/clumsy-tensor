@@ -10,8 +10,8 @@
 //! and landing both lie on those cards crosses in that memory, and through no host memory at
 //! all: the sender's card copies it into what the receiver lent, and the receiver's card
 //! copies it out. Every other chunk of such a route crosses in a slot as before, and so
-//! does a chunk shorter than 1 MiB where the build keeps those in host memory
-//! (`clumsy.mesh.short_chunks`).
+//! does a chunk shorter than the build sends through the memory of a card
+//! (`clumsy.mesh.card.min_chunk_bytes`, 1 MiB unless it is set).
 //!
 //! Every other payload crosses as [`crate::bytes::to_le_bytes`] gives it and lands through
 //! [`crate::bytes::from_le_bytes`], which is the same bytes in the same order: the two ends
@@ -132,7 +132,7 @@ impl Source for Outgoing {
 
     #[cfg(all(target_os = "linux", any(feature = "cuda", feature = "hip")))]
     async fn fill_card(&self, lane: &Lane, offset: usize, number: usize, length: usize) -> io::Result<bool> {
-        if !crate::pool::card::ShortChunks::default().crosses(length) {
+        if length < crate::pool::card::SHORTEST {
             return Ok(false);
         }
         let Some(card) = twins(lane, self.bytes.device()) else {

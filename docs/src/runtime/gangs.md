@@ -1270,11 +1270,11 @@ check a pattern that was written through the mapping. A chunk of a tensor on
 the sender's card that lands in a tensor on the receiver's then crosses in
 that memory: the sender's card copies it in and the receiver's card copies it
 out, and no host memory is in between. Every other chunk of the pair crosses
-in a slot as before. So does a chunk shorter than 1 MiB, unless the program
-was built with
-[`clumsy.mesh.short_chunks=Cards`](../kernels/build-configuration.md#how-a-route-carries-its-chunks).
-A pair that linked and hands over short tensors alone therefore moves nothing
-from card to card, and nothing is wrong with it.
+in a slot as before. So does a chunk shorter than 1 MiB, a length that
+[`clumsy.mesh.card.min_chunk_bytes`](../kernels/build-configuration.md#how-a-route-carries-its-chunks)
+sets when the program is built. A pair that linked and hands over short
+tensors alone therefore moves nothing from card to card, and nothing is wrong
+with it.
 
 Two members on one card can link. Two CUDA cards link where the driver
 lets one reach the other. On HIP only two members on one card do. A CUDA and
@@ -1293,7 +1293,7 @@ many of their bytes crossed from card to card. With `enters=host` its members
 name no card as they enter, so the same tensors cross in the host memory of
 the route, in the same build. A tensor shorter than 1 MiB crosses there in
 both runs unless the example was built with
-`CLUMSY_CONFIG_SET=clumsy.mesh.short_chunks=Cards`:
+`CLUMSY_CONFIG_SET=clumsy.mesh.card.min_chunk_bytes=0`:
 
 ```console
 $ cargo build --locked -p clumsy-runtime --bin clumsy-gang
@@ -1544,7 +1544,7 @@ one once for each attempt.
   256 MiB at 29 GiB/s against 10 GiB/s on an RTX 4080 (`sm_89`), and at 34 to
   58 GiB/s against 12 to 13 GiB/s on a `gfx1201` card. A chunk shorter than
   1 MiB crosses in a slot. One length serves both cards, and the RTX 4080 set
-  it: built with `clumsy.mesh.short_chunks=Cards`, a tensor of 64 KiB took
+  it: built with `clumsy.mesh.card.min_chunk_bytes=0`, a tensor of 64 KiB took
   134 µs from card to card against 32 µs through a slot there, one of
   512 KiB 135 µs against 102 µs, and one of 1 MiB 135 µs against 191 µs. The
   `gfx1201` card crossed over lower, between 256 KiB (63 µs against 58 µs)
