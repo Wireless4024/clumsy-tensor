@@ -134,7 +134,7 @@ impl Source for Outgoing {
             return Ok(false);
         };
         let filled = async { card.fill(number, &self.bytes.slice(offset..offset + length)?).await };
-        filled.await.map_err(io::Error::other)
+        filled.await.map(|()| true).map_err(io::Error::other)
     }
 }
 

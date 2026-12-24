@@ -68,8 +68,9 @@ slice 0 holds an output that sums to 5.2799754
 ...
 ```
 
-What a member sends is read back from its device into host memory, and lands on
-the device of the member that receives it. The sum differs from the CPU's in
+Between these two cards, what a member sends is read back from its device into
+host memory and lands on the device of the member that receives it: a CUDA and
+a HIP card [lend each other no memory](#how-a-payload-crosses). The sum differs from the CPU's in
 its last digits: each backend rounds in its own order, and
 [normal draws](../tensors/mesh.md#random-values) agree across backends only within
 rounding.
@@ -1271,14 +1272,30 @@ that memory: the sender's card copies it in and the receiver's card copies it
 out, and no host memory is in between. Every other chunk of the pair crosses
 in a slot as before.
 
-Two members on one card always link. Two CUDA cards link where the driver
+Two members on one card can link. Two CUDA cards link where the driver
 lets one reach the other. On HIP only two members on one card do. A CUDA and
-a HIP card never do, which is no failure and prints nothing. A pair that set
-out to link and could not says so in one line on standard error, once for its
-process. `World::card_bytes()` counts what crossed from card to card,
+a HIP card never do, and neither do two HIP cards, which is no failure and
+prints nothing. A pair that set out to link and could not says so in one line
+on standard error, once for its process. Two CUDA cards that their driver
+keeps apart are such a pair: what the driver answers does not tell that from
+a failure. `World::card_bytes()` counts what crossed from card to card,
 `Route::apart()` says why nothing does, and
 [`clumsy.gang.cards`](../kernels/build-configuration.md#how-a-route-carries-its-chunks)
 builds a program that never links.
+
+The example `mesh_rate` times it. Its first slice sends the second tensors of
+one size after another, and the second prints how fast they landed and how
+many of their bytes crossed from card to card. With `enters=host` its members
+name no card as they enter, so the same tensors cross in the host memory of
+the route, in the same build:
+
+```console
+$ cargo build --locked -p clumsy-runtime --bin clumsy-gang
+$ cargo build --locked -p clumsy-tensor --features cuda --example mesh_rate
+$ target/debug/clumsy-gang --slots 2 --setting device=cuda -- target/debug/examples/mesh_rate
+$ target/debug/clumsy-gang --slots 2 --setting device=cuda --setting enters=host \
+    -- target/debug/examples/mesh_rate
+```
 
 `Route::staged()` tells a program whether a route carries its chunks as
 bytes, and why, and `Route::fabric()` names the fabric that carries them when
@@ -1286,7 +1303,9 @@ one does. [`clumsy.gang.route`](../kernels/build-configuration.md#how-a-route-ca
 builds a program whose routes all carry bytes.
 
 A route keeps its slots for as long as it stands, 16 MiB each way, of which a
-page counts once it was written. A session that carries chunks as bytes in
+page counts once it was written. A pair that linked keeps the 16 MiB each
+member allocated on its card for as long too, whether or not a tensor ever
+crosses there, and outside the pool its tensors come from. A session that carries chunks as bytes in
 its stream keeps up to 32 MiB of buffers for the frames it reads besides.
 
 ### Carry chunks over a fabric
@@ -1512,12 +1531,22 @@ one once for each attempt.
   ([#128](https://github.com/Wireless4024/clumsy-tensor/issues/128)). Two
   HIP cards do not link. With ROCm 7.2 a HIP member keeps the 16 MiB it
   borrowed from a peer until its process ends.
+- **Two members on one CUDA card are slower from card to card below about
+  1 MiB.** A card that two processes copy on switches between them for every
+  copy, which costs more than a small copy takes. `mesh_rate` in the default
+  profile on an RTX 4080 (`sm_89`) landed a tensor of 64 KiB in 0.22 ms from
+  card to card and in 0.09 ms through the slots of host memory, and from
+  4 MiB up landed it two to four times faster from card to card. On one
+  `gfx1201` card it was no slower at any size, and two to three times as fast
+  from 4 MiB up. A card that one member has to itself was not measured.
 - **One gang is tested on cards.** A gated feed-forward block in F32, with
   CUDA at slot 0 and HIP at slot 1, agrees with the CPU within the
   [F32 reference bound](../development/testing.md#non-text-bf16-and-f32-references),
   also after the member on either card was killed and the gang started again,
   in one run and in the middle of a request it served. The example above ran
-  on the two cards by hand. No other element type and no other seating of
+  on the two cards by hand. The same block is tested with both members on one
+  CUDA card and on one HIP card, where they also hand each other a value of
+  nine chunks from card to card. No other element type and no other seating of
   cards is tested in a job of one gang. The gangs of a job that trains have run with
   [a card for each replica](../training/mesh-training.md#replicas-on-other-devices).
 - **The example opens its device before the gang starts**, inside the

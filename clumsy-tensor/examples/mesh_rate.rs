@@ -1,0 +1,135 @@
+//! Two members of a gang time how tensors cross between them. The member at the first slice
+//! sends the other tensors of one size after another from its device, and the other lands
+//! each on its own, then prints how fast they landed and how many of their bytes crossed
+//! from card to card.
+//! As a gang on one card, once it and `clumsy-gang` are built with that backend:
+//! target/debug/clumsy-gang --slots 2 --setting device=cuda -- target/debug/examples/mesh_rate
+//!
+//! The setting `device` names the device a member's tensors lie on, for the whole job or for
+//! one member. `sizes` names the lengths in bytes, with a colon between them, and `budget`
+//! the bytes that cross for each. With `enters=host` a member names no card as it enters its
+//! World, so the same tensors cross in the host memory of its routes: what card memory is
+//! held against, in one build.
+use std::process::ExitCode;
+use std::time::{
+    Duration,
+    Instant,
+};
+
+use anyhow::{
+    Context as _,
+    bail,
+    ensure,
+};
+use clumsy_tensor::mesh::{
+    ExchangeKey,
+    Landing,
+    MeshAxis,
+    MeshShape,
+    World,
+    leave,
+};
+use clumsy_tensor::operation::creation;
+use clumsy_tensor::{
+    DType,
+    Device,
+    DeviceSelector,
+    Result,
+};
+
+/// The sizes a gang times when the launcher names none, in bytes.
+const SIZES: &str = "65536:1048576:4194304:33554432:268435456";
+/// The bytes that cross for each size when the launcher sets no `budget`.
+const BUDGET: u64 = 2 << 30;
+
+fn number(text: &str, name: &str) -> Result<u64> {
+    text.parse()
+        .with_context(|| format!("the setting {name} holds `{text}`, which is no number"))
+}
+
+/// How many transfers of `bytes` a size is timed over.
+fn rounds(budget: u64, bytes: u64) -> u64 {
+    (budget / bytes.max(1)).clamp(8, 2000)
+}
+
+fn micros(time: Duration) -> f64 {
+    time.as_secs_f64() * 1e6
+}
+
+async fn program() -> Result<()> {
+    let device = match World::told("device")? {
+        Some(device) => device.parse::<DeviceSelector>()?.open_with_env_images()?,
+        None => Device::from_env()?,
+    };
+    // The device a member names as it enters decides what its routes may cross in, and the
+    // tensors lie on `device` either way.
+    let named = match World::told("enters")?.as_deref() {
+        None | Some("card") => device.clone(),
+        Some("host") => Device::Cpu,
+        Some(other) => bail!("the setting enters holds `{other}`"),
+    };
+    let mesh = MeshShape::new(1, 1, 2)?;
+    let world = World::enter(mesh, &named).await?;
+    let [coord] = *world.coords() else {
+        println!("no launcher invited this process: it is alone and times nothing");
+        return Ok(());
+    };
+    world.start().await?;
+    let sizes = world.setting("sizes").unwrap_or(SIZES).split(':');
+    let sizes = sizes.map(|size| number(size, "sizes")).collect::<Result<Vec<_>>>()?;
+    let budget = world.setting("budget");
+    let budget = budget.map_or(Ok(BUDGET), |budget| number(budget, "budget"))?;
+    let slice = coord.index(MeshAxis::Slice);
+    let other = mesh.coords().find(|other| *other != coord);
+    let other = other.context("the mesh has one slice")?;
+    let (sender, receiver) = if slice == 0 { (coord, other) } else { (other, coord) };
+    let exchange = world.exchange();
+    for (index, bytes) in sizes.iter().copied().enumerate() {
+        ensure!(bytes > 0 && bytes % 4 == 0, "{bytes} bytes are no F32 tensor");
+        let (rounds, elements) = (rounds(budget, bytes), (bytes / 4) as usize);
+        let key = |round| ExchangeKey::new(round, index as u32, sender, receiver);
+        // Every element of a size says which size it is of.
+        let marked = index as f32 + 1.;
+        if slice == 0 {
+            let block = creation::full(marked, &[elements], &device).await?;
+            for round in 0..rounds {
+                exchange.send(key(round), &block).await?;
+            }
+            continue;
+        }
+        let landing = Landing {
+            dtype: DType::F32,
+            dims: &[elements],
+            device: &device,
+        };
+        let mut took = Vec::with_capacity(rounds as usize);
+        let mut last = None;
+        for round in 0..rounds {
+            let began = Instant::now();
+            let landed = exchange.receive(key(round), landing).await?;
+            took.push(began.elapsed());
+            last = Some(landed);
+        }
+        let last = last.context("a size is timed over no transfer")?;
+        let last = last.to_device(&Device::Cpu).await?;
+        let whole = last.as_slice::<f32>()?.iter().all(|value| *value == marked);
+        ensure!(whole, "a tensor of {bytes} bytes is not the one the first slice sends");
+        took.sort_unstable();
+        let (least, median) = (took[0], took[took.len() / 2]);
+        let rate = bytes as f64 / median.as_secs_f64() / (1u64 << 30) as f64;
+        println!(
+            "slice {slice}: {rounds} tensors of {bytes} bytes: {:.1} us at least, {:.1} us at the median, {rate:.2} GiB/s",
+            micros(least),
+            micros(median),
+        );
+    }
+    world.finish().await?;
+    let crossed = world.card_bytes();
+    println!("slice {slice}: {crossed} bytes crossed from card to card at this end");
+    Ok(())
+}
+
+fn main() -> ExitCode {
+    // A refusal leaves with a status of its own, so a launcher does not start the gang again.
+    clumsy_tensor::block_on(async { leave(program().await) })
+}

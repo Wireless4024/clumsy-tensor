@@ -76,6 +76,7 @@ use clumsy_tensor::{
 use futures_util::FutureExt as _;
 use futures_util::future::{
     LocalBoxFuture,
+    try_join,
     try_join_all,
 };
 
@@ -98,6 +99,8 @@ const DIMS: [&[usize]; 5] = [
 ];
 /// The tensor axis of each input that runs along the inner axis.
 const CUT: [Option<usize>; 5] = [None, None, Some(0), Some(0), Some(1)];
+/// More F32 elements than the slots of a route hold twice over, and a few that fill no chunk.
+const LONG: usize = (33 << 20) / 4 + 3;
 /// The element types the block is checked in, each with how far a sum split between owners may
 /// land from the same sum added by one.
 const CASES: [(DType, f64); 2] = [(DType::F64, 1e-12), (DType::F32, 1e-5)];
@@ -554,6 +557,35 @@ fn a_member_of_a_gang_of_processes() {
             None => {}
         }
         let seen = slice(&plan, &pieces, &wholes, &seed, at, device, world.exchange()).await?;
+        // Two members whose cards lend each other memory also hand each other a value of
+        // more chunks than their route has slots, both ways at once: each lends every slot
+        // of its card's memory ahead and again, and what lands is the value bit for bit.
+        if world.setting("cards") == Some("linked") {
+            let crossed = world.card_bytes();
+            let other = mesh.coords().find(|other| *other != coord).expect("another slice");
+            let long = |slice: u32| -> Vec<f32> {
+                let sign = if slice == 0 { 1. } else { -1. };
+                (1..=LONG).map(|at| sign * at as f32).collect()
+            };
+            let mine = Tensor::from_vec(long(at), &[LONG])?.to_device(device).await?;
+            let exchange = world.exchange();
+            let landing = Landing {
+                dtype: DType::F32,
+                dims: &[LONG],
+                device,
+            };
+            let sent = exchange.send(ExchangeKey::new(PASS + 1, 0, coord, other), &mine);
+            let came = exchange.receive(ExchangeKey::new(PASS + 1, 0, other, coord), landing);
+            let ((), theirs) = try_join(sent, came).await?;
+            assert!(theirs.device().same_device(&device.as_ref()), "{:?}", theirs.device());
+            let theirs = theirs.to_device(&Device::Cpu).await?;
+            assert!(
+                theirs.as_slice::<f32>()? == long(other.index(SLICE)),
+                "the long value differs"
+            );
+            // All of it went into card memory at this end and came out of it at this end.
+            assert_eq!(world.card_bytes() - crossed, 2 * (LONG * size_of::<f32>()) as u64);
+        }
         world.finish().await?;
         // A job says whether the cards of its members lend each other memory, and then what
         // they handed over crossed there or did not.

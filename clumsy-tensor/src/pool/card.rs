@@ -165,6 +165,9 @@ impl Lender for Card {
         let memory = match &self.stream {
             #[cfg(feature = "cuda")]
             Streams::Cuda(stream) if vendor == "cuda" => {
+                // A CUDA card maps what another lent as it maps its own, so whose memory it
+                // is decides nothing here. Its driver's refusal does not say whether the two
+                // cards ever could, so it is told as a failure.
                 let _ = card;
                 Memory::Cuda(borrow(stream, descriptor, bytes)?)
             }
@@ -259,13 +262,13 @@ impl CardSlots {
         Ok(start..start + length)
     }
 
-    /// Copy `source` over the start of the slot numbered `number`, when it lies on the card
-    /// that reaches this memory. A source that lies elsewhere is left alone, and the answer
-    /// is no.
-    pub(crate) async fn fill(&self, number: usize, source: &ReadRange) -> Result<bool> {
-        if !source.device().same_device(&self.device.as_ref()) {
-            return Ok(false);
-        }
+    /// Copy `source`, which lies on the card that reaches this memory, over the start of the
+    /// slot numbered `number`.
+    pub(crate) async fn fill(&self, number: usize, source: &ReadRange) -> Result<()> {
+        ensure!(
+            source.device().same_device(&self.device.as_ref()),
+            "a chunk on another device is copied into the memory of a card"
+        );
         let range = self.slot(number, source.len())?;
         // A lease may hold several ranges with holes between them: this checks the one span.
         let source = source.slice(0..source.len())?;
@@ -282,7 +285,7 @@ impl CardSlots {
             #[allow(unreachable_patterns)]
             _ => anyhow::bail!("a range and the slots of a card are of two backends"),
         }
-        Ok(true)
+        Ok(())
     }
 
     /// Copy the start of the slot numbered `number` over the whole of `target`, which lies

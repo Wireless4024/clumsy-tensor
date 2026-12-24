@@ -104,7 +104,8 @@ pub type CardWait<'a, T> = Pin<Box<dyn Future<Output = io::Result<T>> + 'a>>;
 /// or [`borrow`](Self::borrow) says that the two cards never lend each other memory, by what
 /// they are or by their vendor's rules: the pair stays in its slots, and the operator is not
 /// told. Any other error, and every error of a later step, says that they set out to and could
-/// not, which the operator is told.
+/// not, which the operator is told. A lender that cannot tell which of the two it met answers
+/// with another kind.
 pub trait Lender {
     /// Memory on this member's card for `slots` slots of `slot_bytes`, slot after slot from
     /// its start: the memory, the descriptor that names it to another process, and the words
