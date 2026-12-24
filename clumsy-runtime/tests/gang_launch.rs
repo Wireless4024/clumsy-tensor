@@ -1582,6 +1582,32 @@ fn a_run_keeps_to_the_memory_node_its_launcher_gave_it() {
 
 #[cfg(target_os = "linux")]
 #[test]
+fn a_gang_that_starts_again_has_the_memory_nodes_it_had() {
+    let nodes = Topology::snapshot().usable_memory_nodes();
+    if nodes.is_empty() {
+        return;
+    }
+    // The member in the last slot is killed in the first incarnation of its gang.
+    let (slots, dies) = (nodes.len().to_string(), format!("{}:role=dies-once", nodes.len() - 1));
+    let again = ["--slots", &slots, "--member", &dies, "--restarts", "1"];
+    let (mut launcher, trace) = tracing("homes-again", &[&again[..], &["--memory-node-per-run"]].concat());
+    let launcher = launcher.output().unwrap();
+    let told = written(&launcher.stderr);
+    assert!(launcher.status.success(), "{told}");
+    let lines = std::fs::read_to_string(&trace).unwrap();
+    std::fs::remove_file(&trace).unwrap();
+    for (run, (node, cpus)) in nodes.iter().enumerate() {
+        let kept = format!(", kept to memory node {node} and CPUs {cpus}");
+        for incarnation in [1, 2] {
+            let started = format!(" gang 0 incarnation {incarnation}: run {run} of its program is process ");
+            let started = |line: &str| line.contains(&started) && line.ends_with(&kept);
+            assert!(lines.lines().any(started), "incarnation {incarnation}: {lines}");
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
 fn what_a_run_starts_keeps_to_the_memory_node_of_the_run() {
     let nodes = Topology::snapshot().usable_memory_nodes();
     let Some((node, cpus)) = nodes.first() else {
@@ -1645,21 +1671,29 @@ fn a_job_with_more_runs_than_memory_nodes_to_keep_them_to_is_refused() {
     #[cfg(not(target_os = "linux"))]
     let nodes = 0;
     let more = (nodes + 1).to_string();
+    let runs = if nodes == 0 {
+        "1 run".to_owned()
+    } else {
+        format!("{more} runs")
+    };
+    let trace = std::env::temp_dir().join(format!("clumsy-gang-trace-homeless-{}", std::process::id()));
+    let asked = ["--memory-node-per-run", "--trace", trace.to_str().unwrap()];
     // The runs of every gang count, and a job says with `--starts` how many a gang has.
     for options in [
         ["--gangs", "1", "--slots", &*more],
         ["--gangs", &*more, "--slots", "1"],
         ["--starts", &*more, "--slots", "1"],
     ] {
-        let (launcher, _) = gang(&[&options[..], &["--memory-node-per-run"]].concat());
+        let (launcher, _) = gang(&[&options[..], &asked[..]].concat());
         let (said, told) = (written(&launcher.stdout), written(&launcher.stderr));
         assert_eq!(launcher.status.code(), Some(EXIT_REFUSED.into()), "{said}{told}");
-        // Nothing started.
+        // Nothing started, and the launcher had not begun the job.
         assert_eq!(said, "");
+        assert!(!trace.exists(), "{told}");
         #[cfg(target_os = "linux")]
         assert!(
             told.starts_with(&format!(
-                "clumsy-gang: the job has {more} runs of its program to keep to a memory node each, and its launcher has "
+                "clumsy-gang: the job has {runs} of its program to keep to a memory node each, and its launcher has "
             )),
             "{told}"
         );

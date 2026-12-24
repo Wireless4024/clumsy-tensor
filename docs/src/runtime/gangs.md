@@ -636,24 +636,32 @@ $ grep 'kept to' job.trace
 0.004730 job gang epoch 1 gang 0 incarnation 1: run 1 of its program is process 1499169, kept to memory node 1 and CPUs 8-15,24-31
 ```
 
-A run has the CPUs of its node that the launcher itself may use, and the
-node's memory and no other. The launcher starts the run so, and everything
-the run starts inherits both. The program needs no change: a member counts
-the CPUs of its node as all there are, its threads stay on them, and a page
-is on the node whichever thread writes it first. Between two members only the
-[slots of their route](#how-a-payload-crosses) are memory that both reach.
+A run has the CPUs of its node that the launcher itself may use, and every
+page it is first to write is on the node and on no other. The launcher starts
+the run so, and everything the run starts inherits both. The program needs no
+change: a member counts the CPUs of its node as all there are, and its pages
+are on the node whichever of its threads writes them first.
+
+Two kinds of memory are not a run's own. A page of a file that was in memory
+before the run stays where it is, so two runs of one program share its text
+and a data file both read. And two members write the
+[slots of their route](#how-a-payload-crosses) in turn, so a page of a slot
+is on the node of one of the two.
 
 - **The runs take the nodes in order.** Run 0 of gang 0 has the first node,
   and the runs of each gang after it follow. An incarnation of a gang that
   starts again has the nodes its gang had.
-- **A node counts when the launcher can use it.** It has memory, the launcher
-  may allocate from it, and the launcher's own CPUs hold one of the node's. A
+- **A node counts when the launcher can use it.** It has memory, the
+  launcher's control group may allocate from it, and the launcher's own CPUs
+  hold one of the node's. A memory policy the launcher runs under itself, as
+  `numactl --membind` gives one, does not count: a run is put under its own. A
   launcher that was itself moved to one node has that one node to give,
   whether `taskset`, a batch system or a daemon such as `numad` moved it.
   Start it with the CPUs the gang is to have, as `taskset -c 0-31
   clumsy-gang ...` does on a machine of 32.
 - **A job with more runs than nodes is refused**, before anything starts and
-  with status 78. No two runs share a node:
+  with status 78. No two runs of a job share a node, and two jobs on one host
+  both begin at its first node unless each launcher is started on other CPUs:
 
   ```text
   clumsy-gang: the job has 2 runs of its program to keep to a memory node each, and its launcher has one memory node to give: node 1 with CPUs 8-15,24-31
@@ -665,13 +673,20 @@ is on the node whichever thread writes it first. Between two members only the
   is for one block, for everything the member allocates.
 - **A slot is on no chosen node.** A run takes its slot when it arrives, so
   a `--member SLOT:NAME=VALUE` does not say which node that member is on.
-- **What is kept is a run.** With `--starts 1` the one run has the first
+- **What is kept is a run.** With `--starts 1` the one run of a gang has one
   node, and so has what it starts itself. A member that another service
   starts for it, as a step of a batch system is started, is no child of the
   run and keeps to what that service gives it.
-- **Linux only.** Elsewhere a job that asks for it is refused. A sandbox
-  that denies a thread its CPU mask or its memory policy ends the job at its
-  first run, with the kernel's word for it.
+- **A run is started on its node and not fenced in.** Whatever may set the
+  CPUs of a process later can move it, a daemon that balances memory nodes
+  for one, and so can the program itself.
+- **Linux only**, and where a thread may set its CPUs and its memory policy.
+  Elsewhere a job that asks for it is refused before anything starts. A
+  Docker container is such a place until it is given `--cap-add SYS_NICE`:
+
+  ```text
+  clumsy-gang: the launcher cannot keep a thread to memory node 0 and CPUs 0-7,16-23, as it would each run: Operation not permitted (os error 1)
+  ```
 
 ## Read the record
 

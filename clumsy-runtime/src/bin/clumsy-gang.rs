@@ -46,9 +46,9 @@ with 2 when this command line does not read.
                                members. Gang 0 is the hub the others join [1]
   --memory-node-per-run        keep each run of PROGRAM, and all it starts, to
                                a memory node of its own: the CPUs of the node
-                               that this launcher may use, and its memory and
-                               no other. A job with more runs than there are
-                               such nodes is refused
+                               that this launcher may use, and the node's
+                               memory for the pages it writes. A job with more
+                               runs than there are such nodes is refused
   --job NAME                   the name the members know the job by [gang]
   --setting NAME=VALUE         a setting every member is handed alike
   --member SLOT:NAME=VALUE     a setting of one member, published to the others
