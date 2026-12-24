@@ -461,7 +461,7 @@ fn may_share() -> Option<bool> {
 }
 
 /// Two processes that one address joins hand their chunks over in memory both map, where the
-/// build lets them, and in their session where it does not: the bytes are the same.
+/// build lets them, and as bytes where it does not: the bytes are the same.
 #[cfg(target_os = "linux")]
 #[test]
 fn processes_on_one_address_move_many_chunks_as_the_build_lets_them() {

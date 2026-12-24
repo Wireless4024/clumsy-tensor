@@ -543,8 +543,7 @@ impl Route {
             // may not meet.
             Err(error) if fabric && error.kind() == io::ErrorKind::Unsupported => {
                 return Err(refuse(format!(
-                    "{here} and {there} were built to carry their chunks over a fabric and have none in common: \
-                     {error}"
+                    "{here} and {there} were built to carry their chunks over a fabric and none joins them: {error}"
                 )));
             }
             Err(error) => return Err(error),
@@ -1066,7 +1065,7 @@ mod tests {
             let (route, bare) = join(route, bare).await;
             let refusal = route.err().expect("a route opened over a fabric that one end has not");
             assert!(refused(&refusal), "{refusal}");
-            assert!(refusal.to_string().contains("none in common"), "{refusal}");
+            assert!(refusal.to_string().contains("none joins them"), "{refusal}");
             let bare = bare?
                 .err()
                 .expect("an end that offered no fabric took its stream instead");
