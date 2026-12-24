@@ -588,15 +588,25 @@ mod session {
 
     /// Run `crossed` over the two ends of one session on the fabric. A session that stalls fails the test.
     fn fabric<T>(crossed: impl AsyncFnOnce(TaggedEndpoint, TaggedEndpoint) -> io::Result<T>) -> io::Result<T> {
-        crate::run(async {
-            let crossed = async {
-                let (one, other) = pair(Policy::RequireOfi).await?;
-                crossed(one, other).await
-            };
-            timeout(Duration::from_secs(20), crossed)
-                .await
-                .expect("the session stalled")
-        })
+        crate::run(over_fabric(crossed))
+    }
+    /// [`fabric`], in a runtime whose sockets are io_uring's and nothing else's.
+    fn fabric_on_a_ring<T>(
+        crossed: impl AsyncFnOnce(TaggedEndpoint, TaggedEndpoint) -> io::Result<T>,
+    ) -> io::Result<T> {
+        let mut runtime = crate::Runtime::builder().backend(crate::Backend::IoUring).build()?;
+        runtime.block_on(over_fabric(crossed))
+    }
+    async fn over_fabric<T>(
+        crossed: impl AsyncFnOnce(TaggedEndpoint, TaggedEndpoint) -> io::Result<T>,
+    ) -> io::Result<T> {
+        let crossed = async {
+            let (one, other) = pair(Policy::RequireOfi).await?;
+            crossed(one, other).await
+        };
+        timeout(Duration::from_secs(20), crossed)
+            .await
+            .expect("the session stalled")
     }
     async fn take(end: &TaggedEndpoint) -> io::Result<Vec<u8>> {
         let (taken, bytes) = end.recv_tagged(TAG, Vec::with_capacity(8)).await;
@@ -704,11 +714,13 @@ mod session {
     }
 
     // The word starts before anything has marked the session, and the session closes its writing half under it:
-    // what the socket says of a closed half is not the answer.
+    // what the socket says of a closed half is not the answer. A ring takes the word on the turn after the one
+    // it starts in, which is when the half is closed already; a socket that is written at once has sent a word
+    // of this length by then.
     #[test]
-    #[ignore = "requires libfabric with FI_TAGGED and FI_WAIT_FD"]
+    #[ignore = "requires libfabric with FI_TAGGED, FI_WAIT_FD and io_uring"]
     fn a_word_under_way_when_the_fabric_stops_is_told_why() -> io::Result<()> {
-        fabric(async |one, _other| {
+        fabric_on_a_ring(async |one, _other| {
             one.stop_fabric(GONE);
             let cut = one.say(TAG, b"more".to_vec()).await.0.unwrap_err();
             assert_eq!(cut.to_string(), GONE);

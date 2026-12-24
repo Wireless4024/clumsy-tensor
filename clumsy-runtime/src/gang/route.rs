@@ -980,7 +980,10 @@ mod tests {
     use crate::{
         net::TcpListener,
         tagged::Transport,
-        time::sleep,
+        time::{
+            sleep,
+            timeout,
+        },
     };
     use futures_util::future::{
         try_join,
@@ -1451,12 +1454,16 @@ mod tests {
                 } else {
                     there.endpoint.stop_fabric(gone);
                 }
-                let ended = loop {
-                    match scope.check() {
-                        Err(ended) => break ended.to_string(),
-                        Ok(()) => sleep(Duration::from_millis(1)).await,
+                let ended = async {
+                    loop {
+                        match scope.check() {
+                            Err(ended) => break ended.to_string(),
+                            Ok(()) => sleep(Duration::from_millis(1)).await,
+                        }
                     }
                 };
+                let ended = timeout(Duration::from_secs(20), ended).await;
+                let ended = ended.expect("the scope did not hear of its fabric's stop");
                 assert!(ended.contains(gone), "{ended}");
                 // Only the stream tells a member that carries nothing of its fabric's stop.
                 assert!(receives || ended.contains("ended before its goodbye"), "{ended}");
