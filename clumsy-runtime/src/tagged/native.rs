@@ -194,7 +194,29 @@ pub(super) struct Native {
     pub identity: Box<[u8]>,
     pub limit: usize,
     pub tag_bits: u8,
+    /// The session's stamps, each already above the caller's tag: what this end receives under, and what its
+    /// peer receives under. Zero until [`Native::stamps`] sets them.
+    ours: u64,
+    theirs: u64,
     next_key: u64,
+}
+/// Bits of a posted tag that hold the caller's tag. The session's stamp sits above them.
+const CALLER_BITS: u8 = 16;
+/// How many low bits of a tag a provider compares, out of the format it reports.
+fn tag_width(format: u64) -> u8 {
+    (u64::BITS - format.leading_zeros()) as u8
+}
+/// How many bits the stamp of a session has on a provider with `width` usable tag bits: what the width leaves
+/// above the caller's tag, at most 32. `None` when fewer than 16 are left, which is too few to keep a stray out.
+pub fn stamp_bits(width: u8) -> Option<u8> {
+    let bits = width.checked_sub(CALLER_BITS)?.min(32);
+    (bits >= 16).then_some(bits)
+}
+/// The stamp a session posts under, out of the 32 random bits one end drew and the bits the session has for it.
+/// It is never zero, so nothing that posts a small plain tag to this endpoint can match a receive of the session.
+pub fn stamp(drawn: u32, bits: u8) -> u64 {
+    let kept = u64::from(drawn) & (u64::MAX >> (u64::BITS - u32::from(bits)));
+    kept.max(1) << CALLER_BITS
 }
 impl Drop for Native {
     fn drop(&mut self) {
@@ -231,6 +253,8 @@ impl Native {
                 (*(*h.0).ep_attr).type_ = FI_EP_RDM;
                 (*(*h.0).domain_attr).threading = model;
                 (*(*h.0).domain_attr).mr_mode = request.modes;
+                (*(*h.0).tx_attr).msg_order = FI_ORDER_SAS;
+                (*(*h.0).rx_attr).msg_order = FI_ORDER_SAS;
                 let mut list = null_mut();
                 let rc = (api.get)(request.version, node.as_ptr(), c"0".as_ptr(), FI_SOURCE, h.0, &mut list);
                 if rc < 0 {
@@ -255,7 +279,8 @@ impl Native {
                                 | FI_THREAD_ENDPOINT
                         )
                         && i.mode & !FI_CONTEXT == 0
-                        && attrs.mem_tag_format != 0
+                        && stamp_bits(tag_width(attrs.mem_tag_format)).is_some()
+                        && (*i.tx_attr).msg_order & (*i.rx_attr).msg_order & FI_ORDER_SAS != 0
                         && matches!(i.addr_format, FI_SOCKADDR_IN | FI_SOCKADDR_IN6)
                     {
                         match Self::from_info(api.clone(), list, registration) {
@@ -292,6 +317,7 @@ impl Native {
                 },
                 api_version: ((api.version >> 16) as u16, api.version as u16),
                 device_registration: registration,
+                stamp_bits: 0,
             };
             let mut id = name.to_vec();
             for n in [i.addr_format, a.protocol, a.protocol_version] {
@@ -311,7 +337,9 @@ impl Native {
                 identity: id.into(),
                 limit: a.max_msg_size,
                 // Internal zeros delimit fields; exact receives ignore no fields.
-                tag_bits: (u64::BITS - a.mem_tag_format.leading_zeros()) as u8,
+                tag_bits: tag_width(a.mem_tag_format),
+                ours: 0,
+                theirs: 0,
                 next_key: u64::from((*i.domain_attr).mr_mode & memory::FI_MR_PROV_KEY == 0),
             };
             check((s.api.fabric)(i.fabric_attr, &mut s.fabric, null_mut()))?;
@@ -385,6 +413,15 @@ impl Native {
             Ok(s)
         }
     }
+    /// Give the session its stamps: the 32 bits this end drew for what it receives, the 32 its peer drew, and the
+    /// tag width the two ends agreed on.
+    pub fn stamps(&mut self, ours: u32, theirs: u32, width: u8) -> io::Result<()> {
+        let bits = stamp_bits(width).ok_or_else(|| io::Error::other("too few tag bits for a session stamp"))?;
+        self.ours = stamp(ours, bits);
+        self.theirs = stamp(theirs, bits);
+        self.info.stamp_bits = bits;
+        Ok(())
+    }
     pub fn insert(&mut self, addr: &[u8]) -> bool {
         if addr.len() != self.addr.len()
             || addr.len() > mem::size_of::<libc::sockaddr_storage>()
@@ -414,7 +451,11 @@ impl Native {
         }
     }
     // The caller pins the context and byte allocation until a terminal CQ event or successful endpoint close.
-    pub unsafe fn post(&self, tag: u64, payload: &Payload, ctx: *mut fi_context) -> io::Result<bool> {
+    //
+    // Every message of the session is posted here and nowhere else, under the session's stamp above the caller's
+    // tag, with every bit compared. A receive matches any source: an address can be taken over by a later endpoint
+    // and a provider may not keep a source filter, so the stamp alone decides what belongs to the session.
+    pub unsafe fn post(&self, tag: u16, payload: &Payload, ctx: *mut fi_context) -> io::Result<bool> {
         unsafe {
             let ops = &*(*self.ep).tagged;
             let Payload {
@@ -424,8 +465,12 @@ impl Native {
                 direction,
             } = *payload;
             let r = match direction {
-                Direction::Send => (ops.send.unwrap())(self.ep, address, len, descriptor, self.peer, tag, ctx.cast()),
+                Direction::Send => {
+                    let tag = self.theirs | u64::from(tag);
+                    (ops.send.unwrap())(self.ep, address, len, descriptor, self.peer, tag, ctx.cast())
+                }
                 Direction::Receive => {
+                    let tag = self.ours | u64::from(tag);
                     (ops.recv.unwrap())(self.ep, address, len, descriptor, u64::MAX, tag, 0, ctx.cast())
                 }
             };
@@ -508,4 +553,79 @@ fn error_counts_only_reported_receive_bytes_within_capacity() {
     let mut completed = 0;
     assert!(Completion::error(&entry).received(1, &mut completed).is_err());
     assert_eq!(completed, 0);
+}
+
+#[cfg(test)]
+mod session {
+    use std::{
+        io,
+        time::Duration,
+    };
+
+    use crate::{
+        net::{
+            TcpListener,
+            TcpStream,
+        },
+        tagged::{
+            Policy,
+            TaggedEndpoint,
+        },
+        time::timeout,
+    };
+
+    const TAG: u16 = 7;
+
+    async fn open() -> io::Result<(TaggedEndpoint, TaggedEndpoint)> {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let accepted = async { TaggedEndpoint::open(listener.accept().await?.0, Policy::RequireOfi).await };
+        let connected = async { TaggedEndpoint::open(TcpStream::connect(addr).await?, Policy::RequireOfi).await };
+        futures_util::future::try_join(accepted, connected).await
+    }
+    async fn take(end: &TaggedEndpoint) -> io::Result<Vec<u8>> {
+        let (taken, bytes) = end.recv_tagged(TAG, Vec::with_capacity(8)).await;
+        taken.map(|_| bytes)
+    }
+    fn stamp(end: &TaggedEndpoint) -> u64 {
+        end.queue().unwrap().native.borrow().ours
+    }
+
+    // The sender of another session reaches this session's endpoint when that endpoint took over the address its
+    // own peer had, and its message is under the caller's tag this session waits on. That sender then sends a
+    // second message under this session's stamp, and messages of one sender arrive in the order it sent them: a
+    // receive that took the first one that fits the caller's tag would take the earlier session's. The stamp is
+    // what a message must carry to be taken, and one that carries it is taken whoever sent it: it keeps an
+    // accident out, not an attacker.
+    #[test]
+    #[ignore = "requires libfabric with FI_TAGGED and FI_WAIT_FD"]
+    fn a_message_of_an_earlier_session_is_not_taken() -> io::Result<()> {
+        crate::run(async {
+            let crossed = async {
+                let (earlier, earlier_peer) = open().await?;
+                let (live, live_peer) = open().await?;
+                let (old, new) = (stamp(&earlier), stamp(&live));
+                assert_ne!(old, new, "two sessions drew one stamp");
+                let reached = live.queue().unwrap().native.borrow().addr.clone();
+                let stray = earlier_peer.queue().unwrap();
+                assert!(stray.native.borrow_mut().insert(&reached));
+                earlier_peer.send_tagged(TAG, b"old".to_vec()).await.0?;
+                stray.native.borrow_mut().theirs = new;
+                earlier_peer.send_tagged(TAG, b"late".to_vec()).await.0?;
+                assert_eq!(take(&live).await?, b"late");
+                // Under the earlier session's stamp the same endpoint finds the message it left alone.
+                live.queue().unwrap().native.borrow_mut().ours = old;
+                assert_eq!(take(&live).await?, b"old");
+                live.queue().unwrap().native.borrow_mut().ours = new;
+                // The earlier session hangs up, and the live one carries on.
+                drop((earlier, earlier_peer));
+                live_peer.send_tagged(TAG, b"live".to_vec()).await.0?;
+                assert_eq!(take(&live).await?, b"live");
+                io::Result::Ok(())
+            };
+            timeout(Duration::from_secs(20), crossed)
+                .await
+                .expect("the sessions stalled")
+        })
+    }
 }

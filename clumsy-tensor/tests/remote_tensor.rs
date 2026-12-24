@@ -46,22 +46,22 @@ use std::{
 
 const SMALL: usize = 4096;
 const LARGE: usize = 2 * 1024 * 1024;
-const HEADER: u64 = 1;
-const ACK: u64 = 2;
-const REJECT: u64 = 3;
+const HEADER: u16 = 1;
+const ACK: u16 = 2;
+const REJECT: u16 = 3;
 const ADDRESS: &str = "CLUMSY_REMOTE_TENSOR_SENDER";
 
 // An exact allowlist for a smoke, not a general-purpose tensor wire format.
 // Start with a short message and then reuse the same slots for both sizes.
-fn cases(amd: bool) -> impl Iterator<Item = (u64, usize)> {
+fn cases(amd: bool) -> impl Iterator<Item = (u16, usize)> {
     [(10, SMALL), (11, SMALL), (12, LARGE), (13, SMALL), (14, LARGE)]
         .into_iter()
         .take(if amd { 5 } else { 3 })
 }
-fn header(tag: u64, bytes: usize) -> String {
+fn header(tag: u16, bytes: usize) -> String {
     format!("{tag} U8 {} 256 {bytes}", bytes / 256)
 }
-fn pattern(tag: u64, index: usize) -> u8 {
+fn pattern(tag: u16, index: usize) -> u8 {
     (index ^ (index >> 8) ^ (index >> 16) ^ (tag as usize * 17)) as u8
 }
 async fn open(stream: TcpStream) -> Result<TaggedEndpoint> {
@@ -140,7 +140,7 @@ fn dma_buf(device: &Device, bytes: &[u8], dims: &[usize]) -> Result<Tensor> {
     Tensor::from_storage(storage, DynLayout::contiguous(dims)?, 0)
 }
 
-async fn receive(ep: &TaggedEndpoint, slot: HostBuffer<u8>, tag: u64, len: usize) -> Result<Option<HostBuffer<u8>>> {
+async fn receive(ep: &TaggedEndpoint, slot: HostBuffer<u8>, tag: u16, len: usize) -> Result<Option<HostBuffer<u8>>> {
     let (n, metadata) = ep.recv_tagged(HEADER, Vec::with_capacity(64)).await;
     assert_eq!(&metadata[..n?], header(tag, len).as_bytes());
     assert!(slot.is_empty());

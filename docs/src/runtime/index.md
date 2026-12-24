@@ -434,7 +434,7 @@ to distinguish a libfabric provider such as `tcp;ofi_rxm` from Clumsy's TCP
 framing.
 
 Use `send_tagged(tag, bytes)` and `recv_tagged(tag, buffer)` with owned host
-buffers and exact tags in `0..=endpoint.max_tag()`. Both return `(result, buffer)`.
+buffers and an exact `u16` tag. Both return `(result, buffer)`.
 Send uses the initialized prefix. Receive returns the actual byte count; it
 doesn't shrink a previously initialized slot. See
 [direct producer uploads](transfers.md#direct-producer-uploads) for receiving into
@@ -442,6 +442,20 @@ a registered `HostBuffer<u8>`. The endpoint belongs
 to its creating runtime; keep its operations in that runtime's session. Transport
 selection happens during setup, with no live failover or replay of an ambiguous
 send on another transport.
+
+A session takes only what was sent to it. On OFI each end draws a random stamp
+for what it receives and tells its peer in the handshake; every message carries
+the stamp above its tag, and one under another stamp matches nothing, whoever
+reaches the endpoint's address. `ofi_info()` reports the stamp's width as
+`stamp_bits`: 32 bits where the provider's tag is 48 bits or wider, down to 16 on
+a tag of 32, and a narrower provider is not used. The stamp guards against an
+accident, such as a process of an earlier session that is still alive. It is no
+secret.
+
+`say(tag, bytes)` and `hear(tag, buffer)` carry words on the session's stream
+whatever carries its messages. They arrive in order, and a word said before the
+session closed is still heard, so a goodbye or an acknowledgement that ends a
+session belongs there. On framed TCP, words and messages share one tag space.
 
 To send a file extent and upload it on the peer, agree on the tag and byte
 count. Each side needs one free slot large enough for the entire message:

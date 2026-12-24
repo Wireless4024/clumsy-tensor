@@ -202,13 +202,25 @@ consumes one message, even for `len == 0`. A short message is an error, not the
 first chunk of the next one. Check the returned `result` before using the
 destination. See the [file-to-peer example](../docs/src/runtime/index.md#tagged-host-messages).
 
-Tags match exactly in `0..=endpoint.max_tag()`. At setup, OFI peers agree on the
-smaller of their providers' usable tag widths; framed TCP accepts all 64 bits.
-An out-of-range tag returns `InvalidInput` before posting, without truncation.
-Both peers must speak the same tagged protocol version.
+A tag is a `u16` and matches exactly. On OFI every message also carries, above
+its tag, a random stamp that the receiving end drew for the session and told its
+peer in the handshake. A message under another stamp matches nothing: one from a
+process of an earlier session that still reaches this endpoint's address waits
+there unread. The stamp takes what the agreed tag width leaves above the tag, up
+to 32 bits; `ofi_info()` reports it as `stamp_bits`, and a provider whose tags
+are narrower than 32 bits is not used. It keeps an accident out, not an attacker.
+OFI peers exchange one empty message each way before `open` returns, so a fabric
+that cannot carry a message between them fails there.
+
+`say` and `hear` carry *words* on the session's stream whatever carries its
+messages. Words arrive in the order they were said, and one said before the
+session closed is still heard: use them for what steers or ends a session. On
+framed TCP, words and messages share one tag space. Either carrier ending ends
+the other. Both peers must speak the same tagged protocol version.
 
 The OFI path requires an IP-addressed RDM provider with an fd-backed completion
-queue and no mandatory application registration for CPU buffers. For
+queue, messages of one sender delivered in the order it sent them (`FI_ORDER_SAS`)
+and no mandatory application registration for CPU buffers. For
 [device messages](../docs/src/runtime/index.md#tagged-device-messages),
 `TaggedEndpoint::open_with_device_memory` first requests `FI_HMEM`. It can
 still select ordinary host OFI. `device_registration()` reports the local
@@ -218,7 +230,8 @@ must not stage, use `IoPolicy::DirectRequired` and check the returned result.
 The [registration owner](src/tagged/native/memory.rs) retains the allocation
 and any export until the provider releases the memory region. Cancellation
 alone does not release posted storage.
-The control connection stays open for peer shutdown. A send completion permits
+The session's stream stays open beside the fabric: it carries the words, and its end
+is how a session learns that its peer is gone. A send completion permits
 local reuse, not a claim that the peer consumed the data. A session belongs to its
 runtime invocation. TCP buffers up to 1024 unconsumed frames or 32 MiB of payload,
 including frames for posted receives. Exceeding either bound fails the session.

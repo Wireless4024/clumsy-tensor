@@ -126,7 +126,7 @@ impl CompletionQueue {
             drop(session);
         }
     }
-    pub(super) async fn send<B: IoBuf>(&self, tag: u64, buffer: B) -> BufResult<(), B> {
+    pub(super) async fn send<B: IoBuf>(&self, tag: u16, buffer: B) -> BufResult<(), B> {
         let buffer = Rc::new(buffer);
         let ptr = buffer.read_ptr().cast_mut();
         let len = buffer.bytes_init();
@@ -139,7 +139,7 @@ impl CompletionQueue {
     }
     pub(super) async fn recv<B: IoBufMut>(
         &self,
-        tag: u64,
+        tag: u16,
         buffer: B,
         cap: usize,
         completed: &mut usize,
@@ -158,7 +158,7 @@ impl CompletionQueue {
     // exclusively writable for receives. Never hand that range back on cancel.
     pub(super) async unsafe fn transfer<B: 'static>(
         &self,
-        tag: u64,
+        tag: u16,
         buffer: Rc<B>,
         payload: Payload,
     ) -> (Completion, B) {

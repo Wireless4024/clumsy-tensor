@@ -37,7 +37,7 @@ use std::{
 type Test = Result<(), Box<dyn Error>>;
 const ADDRESS: &str = "CLUMSY_TEST_TRANSFER_PEER";
 const BYTES: usize = 2 << 20;
-const TAG: u64 = 7;
+const TAG: u16 = 7;
 const REGISTRATION: &str = "CLUMSY_TEST_TRANSFER_REGISTRATION";
 
 fn payload() -> Vec<u8> {

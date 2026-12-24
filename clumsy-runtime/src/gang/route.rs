@@ -79,13 +79,14 @@ use std::{
     },
 };
 
-// The tags of a session, in each direction. One transfer at a time each way keeps them few.
-const CONTROL: u64 = 0;
-const AGREE: u64 = 1;
-const CREDIT: u64 = 2;
-const DATA: u64 = 3;
-/// The largest tag a route uses.
-pub(super) const TAGS: u64 = DATA;
+// The tags of a session, in each direction. One transfer at a time each way keeps them few. The first two are
+// words: the goodbye, the announcements and what is agreed on cross the session's stream whatever carries its
+// chunks, so that a session's end is read where its peer was verified, and in order with what was said before it.
+// The other two are messages, a credit and the chunk it asked for.
+const CONTROL: u16 = 0;
+const AGREE: u16 = 1;
+const CREDIT: u16 = 2;
+const DATA: u16 = 3;
 
 /// The most bytes that cross in one chunk, and the size of a slot. A receiver asks for
 /// [`SLOTS`] chunks ahead at most, which a session's inbox holds.
@@ -480,17 +481,13 @@ impl Route {
         choice: RouteChoice,
     ) -> io::Result<Self> {
         let agreed = agree(&session, choice).await?;
-        // The transport is pinned: every member must pick the same one, and a session that
-        // could match traffic from anywhere would let an earlier incarnation in.
+        // The transport is pinned: every member must pick the same one.
         let endpoint = TaggedEndpoint::open(session, Policy::TcpOnly).await?;
         let there = scope.there(peer);
         if endpoint.transport() != Transport::Tcp {
             return Err(io::Error::other(format!(
                 "the session with {there} did not open over framed TCP"
             )));
-        }
-        if endpoint.max_tag() < TAGS {
-            return Err(refuse(format!("the session with {there} has too few tags for a route")));
         }
         let (inward, outward, staged) = match agreed {
             Agreed::Shared { inward, outward } => (inward, outward, None),
@@ -725,8 +722,8 @@ impl Route {
             if ours.len() > AGREE_MAX {
                 return Err(io::Error::other(format!("the {what} is too long to agree on")));
             }
-            let said = self.endpoint.send_tagged(AGREE, ours.to_vec());
-            let heard = self.endpoint.recv_tagged(AGREE, Vec::with_capacity(AGREE_MAX));
+            let said = self.endpoint.say(AGREE, ours.to_vec());
+            let heard = self.endpoint.hear(AGREE, Vec::with_capacity(AGREE_MAX));
             let both = self.within("to agree", join(said, heard).map(Ok));
             #[cfg(feature = "fastrace")]
             let both = traced.waiting(both);
@@ -754,7 +751,7 @@ impl Route {
             begin.extend(pass.to_be_bytes());
             begin.extend(above.0);
             begin.extend(note);
-            let sent = self.endpoint.send_tagged(CONTROL, begin).map(|(sent, _)| sent);
+            let sent = self.endpoint.say(CONTROL, begin).map(|(sent, _)| sent);
             self.within("to announce a pass", sent).await
         };
         self.guarded("announcing a pass to", told).await
@@ -765,7 +762,7 @@ impl Route {
         let goodbye = self.goodbye.take();
         let parted = async {
             let goodbye = goodbye.ok_or_else(|| io::Error::other("goodbye was said before"))?;
-            self.endpoint.send_tagged(CONTROL, GOODBYE.to_vec()).await.0?;
+            self.endpoint.say(CONTROL, GOODBYE.to_vec()).await.0?;
             let early = |_| io::Error::other("the session ended before its goodbye");
             self.within("for its goodbye", goodbye.map_err(early)).await
         };
@@ -876,7 +873,7 @@ fn slower(here: &str, there: &str, why: &str) {
 async fn watch(endpoint: Rc<TaggedEndpoint>, scope: Rc<dyn Scope>, peer: u32, heard: oneshot::Sender<()>) {
     let cause = loop {
         let space = Vec::with_capacity(BEGIN.len() + 8 + Above::BYTES + NOTE_MAX);
-        let (read, said) = endpoint.recv_tagged(CONTROL, space).await;
+        let (read, said) = endpoint.hear(CONTROL, space).await;
         if let Err(error) = read {
             let there = scope.there(peer);
             break format!("the session with {there} ended before its goodbye: {error}");

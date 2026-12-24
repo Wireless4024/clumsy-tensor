@@ -110,7 +110,7 @@ impl<B: GpuBackend> Buffer<B, u8> {
     pub(crate) fn register_message<'a>(
         &self,
         endpoint: &'a clumsy_runtime::tagged::TaggedEndpoint,
-        tag: u64,
+        tag: u16,
         direction: clumsy_runtime::tagged::Direction,
     ) -> std::io::Result<clumsy_runtime::tagged::RegisteredMessage<'a>> {
         use clumsy_runtime::tagged::{

@@ -25,10 +25,8 @@ use std::{
     },
     time::Duration,
 };
-// Equal low 32 bits on wide providers; the highest usable bit distinguishes the messages.
-fn match_tags(max: u64) -> (u64, u64) {
-    (max ^ (1 << max.ilog2()), max)
-}
+// Two tags that differ in the highest bit a caller has.
+const TAGS: (u16, u16) = (u16::MAX >> 1, u16::MAX);
 fn run(backend: Backend, policy: Policy, child_policy: Policy, transport: Transport, nested: bool) -> io::Result<()> {
     let mut rt = Runtime::builder().backend(backend).build()?;
     struct Peer(Child);
@@ -69,28 +67,17 @@ fn run(backend: Backend, policy: Policy, child_policy: Policy, transport: Transp
                 TaggedEndpoint::open_with_device_memory(stream, policy, kind).await?
             };
             assert_eq!(ep.transport(), transport);
-            eprintln!("{transport:?}: max_tag = {:#x}", ep.max_tag());
             if transport == Transport::Tcp {
-                assert_eq!(ep.max_tag(), u64::MAX);
                 assert!(ep.ofi_info().is_none());
             } else {
                 let info = ep.ofi_info().unwrap();
                 eprintln!("{info:?}");
+                assert!((16..=32).contains(&info.stamp_bits));
                 if info.api_version < (1, 20) {
                     assert_ne!(info.device_registration, Some(DeviceRegistration::DmaBuf));
                 }
             }
-            if let Some(too_large) = ep.max_tag().checked_add(1) {
-                assert_eq!(
-                    ep.send_tagged(too_large, vec![]).await.0.unwrap_err().kind(),
-                    io::ErrorKind::InvalidInput
-                );
-                assert_eq!(
-                    ep.recv_tagged(too_large, vec![]).await.0.unwrap_err().kind(),
-                    io::ErrorKind::InvalidInput
-                );
-            }
-            let (a, b) = match_tags(ep.max_tag());
+            let (a, b) = TAGS;
             let slots = ReadBuffers::new(8, 1)?;
             let slot = slots.acquire(8)?;
             let ptr = slot.read_ptr();
@@ -235,7 +222,7 @@ fn peer() -> io::Result<()> {
             );
             e.recv_tagged(0, vec![]).await.0?;
             clumsy_runtime::time::sleep(Duration::from_millis(25)).await;
-            let (a, b) = match_tags(e.max_tag());
+            let (a, b) = TAGS;
             e.send_tagged(b, &b"second"[..]).await.0?;
             e.send_tagged(a, &b"first"[..]).await.0?;
             let (n, echo) = e.recv_tagged(7, Vec::with_capacity(5)).await;

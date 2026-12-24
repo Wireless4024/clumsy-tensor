@@ -20,15 +20,14 @@ pub trait MessageDestination: Sized {
     fn receive_message(
         self,
         endpoint: &TaggedEndpoint,
-        tag: u64,
+        tag: u16,
         report: &mut TransferReport,
     ) -> impl Future<Output = BufResult<(), Self>>;
 }
 
 impl TaggedEndpoint {
     /// Validate the negotiated bounds before preparing a message payload.
-    pub fn check_message(&self, tag: u64, bytes: usize) -> io::Result<()> {
-        self.check_tag(tag)?;
+    pub fn check_message(&self, bytes: usize) -> io::Result<()> {
         if bytes > self.max_message() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -42,7 +41,7 @@ impl TaggedEndpoint {
     /// source sends a message. Success means local completion, not a peer ACK.
     pub async fn send_from<S: ByteSource>(
         &self,
-        tag: u64,
+        tag: u16,
         source: S,
         buffers: &ReadBuffers,
     ) -> TransferCompletion<S, ()> {
@@ -52,7 +51,7 @@ impl TaggedEndpoint {
             ..Default::default()
         };
         let result = async {
-            self.check_message(tag, bytes)?;
+            self.check_message(bytes)?;
             let slot = report.stage(&source, buffers.acquire(bytes)?).await?;
             self.send_tagged(tag, slot).await.0?;
             report.completed_bytes = bytes;
@@ -72,7 +71,7 @@ impl TaggedEndpoint {
     /// prefix, including registered device bytes. Never retry to fill it.
     pub async fn recv_into<D: MessageDestination>(
         &self,
-        tag: u64,
+        tag: u16,
         bytes: usize,
         destination: D,
     ) -> TransferCompletion<(), D> {
@@ -80,7 +79,7 @@ impl TaggedEndpoint {
             requested_bytes: bytes,
             ..Default::default()
         };
-        let (result, destination) = match self.check_message(tag, bytes) {
+        let (result, destination) = match self.check_message(bytes) {
             Ok(()) => destination.receive_message(self, tag, &mut report).await,
             Err(e) => (Err(e), destination),
         };
@@ -95,7 +94,7 @@ impl TaggedEndpoint {
 
     /// Receive into an intermediate slot. Only a complete message can be
     /// forwarded. Partial progress is staging, not delivery to the final owner.
-    pub async fn stage_message<B: IoBufMut>(&self, tag: u64, slot: B, report: &mut TransferReport) -> io::Result<B> {
+    pub async fn stage_message<B: IoBufMut>(&self, tag: u16, slot: B, report: &mut TransferReport) -> io::Result<B> {
         let done = self.recv_into(tag, report.requested_bytes, slot).await;
         report.staged_bytes = done.report.completed_bytes;
         done.result?;
@@ -117,7 +116,7 @@ impl<B: IoBufMut> MessageDestination for B {
     async fn receive_message(
         mut self,
         endpoint: &TaggedEndpoint,
-        tag: u64,
+        tag: u16,
         report: &mut TransferReport,
     ) -> BufResult<(), Self> {
         let bytes = report.requested_bytes;

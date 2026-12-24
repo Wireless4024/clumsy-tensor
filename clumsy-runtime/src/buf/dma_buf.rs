@@ -145,7 +145,7 @@ impl MessageDestination for MappedDestination<'_> {
     async fn receive_message(
         mut self,
         endpoint: &TaggedEndpoint,
-        tag: u64,
+        tag: u16,
         report: &mut TransferReport,
     ) -> BufResult<(), Self> {
         let result = async {
