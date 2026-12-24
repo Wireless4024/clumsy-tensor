@@ -686,13 +686,64 @@ mod session {
             other.say(TAG, b"last".to_vec()).await.0?;
             one.queue().unwrap().shutdown();
             assert_eq!(heard(&one, TAG).await?, b"last");
-            // This end says no more, and is told why without the stream being cut for it.
+            // The task that saw the fabric stop has marked the session by the time this one runs again. This
+            // end then says no more, and is told why without the stream being cut for it.
+            crate::yield_now().await;
             let refused = one.say(TAG, b"more".to_vec()).await.0.unwrap_err();
             assert!(refused.to_string().contains("fabric stopped"), "{refused}");
             let ended = heard(&one, TAG).await.unwrap_err();
             assert!(ended.to_string().contains("fabric stopped"), "{ended}");
             assert!(take(&other).await.is_err());
             assert!(heard(&other, TAG).await.is_err());
+            Ok(())
+        })
+    }
+
+    // The handshake of a peer written by hand: it requires a fabric, offers the provider `identity` with messages
+    // of `limit` bytes at `address`, takes the real end's offer and votes `bits`. Gives the real end's vote.
+    async fn greet(stream: &TcpStream, identity: &[u8], limit: usize, address: &[u8], bits: u8) -> io::Result<u8> {
+        let mut offer = vec![identity.len() as u8];
+        offer.extend(identity);
+        offer.extend((limit as u32).to_be_bytes());
+        offer.extend(7u32.to_be_bytes());
+        offer.extend(address);
+        let mut hello = PROTOCOL.to_vec();
+        hello.push(1);
+        hello.extend((offer.len() as u16).to_be_bytes());
+        hello.extend(offer);
+        stream.write_all(hello).await.0?;
+        let header = read_exact(stream, 8).await?;
+        read_exact(stream, u16::from_be_bytes([header[6], header[7]]) as usize).await?;
+        stream.write_all(vec![bits]).await.0?;
+        Ok(read_exact(stream, 1).await?[0])
+    }
+
+    // A fabric whose messages hold less than the session needs is none the two ends have in common. The end
+    // that needs more says so in its vote, before any message of the fabric, so its peer is told the same and
+    // neither waits for an opening message.
+    #[test]
+    #[ignore = "requires libfabric with FI_TAGGED and FI_WAIT_FD"]
+    fn a_fabric_whose_messages_are_too_short_is_voted_out() -> io::Result<()> {
+        crate::run(async {
+            let listener = TcpListener::bind("127.0.0.1:0").await?;
+            let called = listener.local_addr()?;
+            let other = Native::open(called.ip(), None)?;
+            let peer = async {
+                let (stream, _) = listener.accept().await?;
+                let vote = greet(&stream, &other.identity, 4096, &other.addr, other.tag_bits).await?;
+                assert_eq!(vote, 0, "an end voted for a fabric whose messages are too short for it");
+                io::Result::Ok(())
+            };
+            let opened = async {
+                let stream = TcpStream::connect(called).await?;
+                io::Result::Ok(TaggedEndpoint::open_for(stream, Policy::RequireOfi, 4097).await)
+            };
+            let (opened, ()) = futures_util::future::try_join(opened, peer).await?;
+            let refused = opened
+                .err()
+                .expect("a session opened on messages shorter than it needs");
+            assert_eq!(refused.kind(), io::ErrorKind::Unsupported, "{refused}");
+            assert!(refused.to_string().contains("holds 4096 bytes"), "{refused}");
             Ok(())
         })
     }
@@ -712,21 +763,8 @@ mod session {
             drop(gone);
             let peer = async {
                 let (stream, _) = listener.accept().await?;
-                let mut offer = vec![identity.len() as u8];
-                offer.extend(&*identity);
-                offer.extend((MAX_MESSAGE as u32).to_be_bytes());
-                offer.extend(7u32.to_be_bytes());
-                offer.extend(&*address);
-                let mut hello = PROTOCOL.to_vec();
-                hello.push(1);
-                hello.extend((offer.len() as u16).to_be_bytes());
-                hello.extend(offer);
-                stream.write_all(hello).await.0?;
-                let header = read_exact(&stream, 8).await?;
-                read_exact(&stream, u16::from_be_bytes([header[6], header[7]]) as usize).await?;
-                stream.write_all(vec![bits]).await.0?;
                 // The real end votes for the fabric too, so what follows is its opening and not a refusal.
-                assert_eq!(read_exact(&stream, 1).await?, [bits]);
+                assert_eq!(greet(&stream, &identity, MAX_MESSAGE, &address, bits).await?, bits);
                 io::Result::Ok(())
             };
             let opened = async {

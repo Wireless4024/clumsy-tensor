@@ -123,7 +123,7 @@ use std::{
     time::Duration,
 };
 
-const PREAMBLE: &str = "clumsy cohort session 3";
+const PREAMBLE: &str = "clumsy cohort session 4";
 
 // What one end says to the other, ahead of its fields.
 const OPEN: u8 = 1;

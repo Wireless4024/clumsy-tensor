@@ -10,7 +10,8 @@
 //! session joins one address offers the name of a socket that only its own network namespace
 //! reaches; each end hands the descriptor of its file to the other's socket, maps what it was
 //! handed and says whether that holds. Only two ends that both say yes share. Every other
-//! pair carries its chunks in the session, and no transfer finds out part-way.
+//! pair carries its chunks as bytes, over what its [build](TransportChoice) chose, and no
+//! transfer finds out part-way.
 
 use super::wire::{
     Reader,
@@ -77,8 +78,9 @@ pub(super) enum Agreed {
     /// Memory both ends map: the slots this end made, which it receives in, and the slots
     /// the other end made, which it sends in.
     Shared { inward: ReadBuffers, outward: ReadBuffers },
-    /// The session, as bytes, and why. `failed` when this end set out to share and could
-    /// not: the pair is slower than its place allows, which its operator is told.
+    /// Bytes, over what the build chose for them, and why. `failed` when this end set out to
+    /// share and could not: the pair is slower than its place allows, which its operator is
+    /// told.
     Staged { why: Box<str>, failed: bool },
 }
 

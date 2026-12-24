@@ -154,10 +154,18 @@ impl TaggedEndpoint {
     /// long as the stream stands, so a caller that cannot wait bounds `open` with a deadline of its own: a fabric
     /// that drops a message in silence, or a provider that keeps a send waiting, is otherwise a wait.
     ///
-    /// Two ends that have no fabric in common, where one of them requires one, both fail with
-    /// [`Unsupported`](io::ErrorKind::Unsupported), which says why at the end that could open none.
+    /// Two ends that end up with no fabric between them, where one of them requires one, both fail with
+    /// [`Unsupported`](io::ErrorKind::Unsupported): they have no provider in common, or one end could open none
+    /// of its own for any reason, which that end's error says.
     pub async fn open(stream: TcpStream, policy: Policy) -> io::Result<Self> {
-        Self::negotiate(stream, policy, None).await
+        Self::negotiate(stream, policy, None, 0).await
+    }
+    /// [`open`](Self::open) a session whose messages must hold `least` bytes each. A fabric whose messages hold
+    /// less is no fabric the two ends have in common: both know its limit before either votes, so both decide
+    /// the same and neither waits on the other's opening message.
+    pub(crate) async fn open_for(stream: TcpStream, policy: Policy, least: usize) -> io::Result<Self> {
+        debug_assert!(least <= MAX_MESSAGE);
+        Self::negotiate(stream, policy, None, least).await
     }
     /// Prefer a tagged `FI_HMEM` provider with the requested local registration
     /// ABI. If local discovery fails, try ordinary host OFI under the same
@@ -168,12 +176,13 @@ impl TaggedEndpoint {
         policy: Policy,
         registration: DeviceRegistration,
     ) -> io::Result<Self> {
-        Self::negotiate(stream, policy, Some(registration)).await
+        Self::negotiate(stream, policy, Some(registration), 0).await
     }
     async fn negotiate(
         stream: TcpStream,
         policy: Policy,
         registration: Option<DeviceRegistration>,
+        least: usize,
     ) -> io::Result<Self> {
         #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
         let ours = draw();
@@ -197,7 +206,7 @@ impl TaggedEndpoint {
             (Vec::new(), None, None)
         };
         #[cfg(not(all(target_os = "linux", target_pointer_width = "64")))]
-        let _ = registration;
+        let _ = (registration, least);
         #[cfg(not(all(target_os = "linux", target_pointer_width = "64")))]
         let (offer, why) = (Vec::<u8>::new(), None::<io::Error>);
         let mut hello = PROTOCOL.to_vec();
@@ -230,7 +239,13 @@ impl TaggedEndpoint {
                 .limit
                 .min(u32::from_be_bytes(remote[end..end + 4].try_into().unwrap()) as usize)
                 .min(MAX_MESSAGE);
-            if remote[1..end] == *n.identity && n.insert(&remote[end + 8..]) {
+            if remote[1..end] != *n.identity {
+                None
+            } else if limit < least {
+                let short = format!("a message of the fabric holds {limit} bytes, and the session needs {least}");
+                why = Some(io::Error::other(short));
+                None
+            } else if n.insert(&remote[end + 8..]) {
                 let bits = n.tag_bits;
                 match CompletionQueue::new(n) {
                     Ok(q) => Some((q, bits, theirs)),

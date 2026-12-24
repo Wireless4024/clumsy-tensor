@@ -431,8 +431,10 @@ through dynamically loaded libfabric on 64-bit Linux, then agrees on framed TCP
 when OFI is unavailable. Two peers that agreed on OFI send one empty message each
 way before `open` returns; a failure there is an error under every policy, not a
 fallback. `Policy::RequireOfi` refuses the fallback to framed TCP: when either
-peer requires OFI and the two have no provider in common, `open` fails at both
-with `ErrorKind::Unsupported`, which tells that case from a session that broke.
+peer requires OFI and the two end up with no provider between them, `open`
+fails at both with `ErrorKind::Unsupported`, which tells that case from a
+session that broke. It covers two peers with no provider in common and a peer
+that could open none of its own for any reason, which that peer's error says.
 `Policy::TcpOnly` selects framed TCP. Inspect `transport()` and `ofi_info()`
 to distinguish a libfabric provider such as `tcp;ofi_rxm` from Clumsy's TCP
 framing.

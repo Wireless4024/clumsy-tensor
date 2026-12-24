@@ -321,12 +321,14 @@ value would find there, however the value is cut.
   sessions of their cohort. All carry little-endian bytes that the sender
   reads back from its device, and the receiver lands them on its own. Between
   processes they cross [as a route carries them](../runtime/gangs.md#how-a-payload-crosses):
-  through memory the two share on one address, and over framed TCP otherwise.
+  through memory the two share on one address, and as bytes otherwise, in
+  the session's framed TCP or over a fabric the program was built for.
   A member of a gang reads a contiguous value chunk by chunk into the slots
   of the route, from the CPU or from its card, and each chunk lands from its
   slot where the tensor will be. Where two members share their slots the
   value passes through no other host buffer; over framed TCP each chunk also
-  passes through the buffers of the session. A view that is not contiguous is
+  passes through the buffers of the session, and over a fabric through what
+  its provider keeps. A view that is not contiguous is
   copied out first, and so are FP4, U24 and decimal values and whatever a
   dynamic provider holds, which also land through a buffer of their own. A gang's members are
   processes that reach each other over the job's network, and they have run

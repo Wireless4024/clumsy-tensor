@@ -36,6 +36,7 @@ use crate::{
     net::TcpStream,
     sync::LocalSemaphore,
     tagged::{
+        OfiInfo,
         Policy,
         PostedReceive,
         TaggedEndpoint,
@@ -222,6 +223,17 @@ pub struct Chunk<'a> {
     traced: &'a tracing::Exchange,
 }
 
+/// Wait for the chunk of `length` bytes that the fabric lands in the slot it was handed.
+async fn landed(posted: PostedReceive<'_, ReadBuffer>, length: usize) -> io::Result<ReadBuffer> {
+    let (crossed, slot) = posted.taken().await;
+    if crossed? != length {
+        return Err(io::Error::other(
+            "a chunk crossed with another length than it was asked for",
+        ));
+    }
+    Ok(slot)
+}
+
 /// The slot that is lent for a chunk. A fabric is handed the slot before the credit for the
 /// chunk goes, so the chunk finds its receive waiting and is never early: the slot is then
 /// inside that receive until the chunk has crossed.
@@ -247,7 +259,7 @@ impl Chunk<'_> {
         let (route, lent, length, taken) = (self.route, self.lent, self.length, self.taken);
         let crossed = async {
             match lent {
-                Lent::Posted(posted) => route.landed(posted, length).await,
+                Lent::Posted(posted) => landed(posted, length).await,
                 Lent::Slot(slot) if route.staged.is_none() => {
                     route.endpoint.recv_tagged(DATA, Vec::new()).await.0?;
                     Ok(slot)
@@ -277,7 +289,7 @@ impl Chunk<'_> {
         }
         let crossed = async {
             let slot = match lent {
-                Lent::Posted(posted) => route.landed(posted, length).await?,
+                Lent::Posted(posted) => landed(posted, length).await?,
                 Lent::Slot(slot) if route.staged.is_none() => {
                     route.endpoint.recv_tagged(DATA, Vec::new()).await.0?;
                     slot
@@ -500,8 +512,8 @@ impl Route {
     ///
     /// A pair that shares no slots carries its chunks over what `transport` says, which both
     /// ends must have been built with. Two ends that were built with another choice each, or
-    /// with a fabric that they cannot open between them, are [refused](super::Refusal): a
-    /// pair never falls back to its stream.
+    /// with a fabric that they cannot open between them or whose messages hold less than a
+    /// chunk, are [refused](super::Refusal): a pair never falls back to its stream.
     pub(super) async fn over(
         scope: Rc<dyn Scope>,
         peer: u32,
@@ -521,9 +533,14 @@ impl Route {
         // slot cross its stream, and it opens no endpoint for them.
         let fabric = transport == TransportChoice::Ofi && matches!(agreed, Agreed::Staged { .. });
         let policy = if fabric { Policy::RequireOfi } else { Policy::TcpOnly };
-        let endpoint = match TaggedEndpoint::open(session, policy).await {
+        // The carrier decides before either end sends a message whether a fabric joins the two
+        // and holds a chunk in one, so both ends are told the same.
+        let endpoint = match TaggedEndpoint::open_for(session, policy, CHUNK).await {
             Ok(endpoint) => endpoint,
-            // Every other failure is of the session, which the next attempt may not meet.
+            // The two ends ended up with no fabric between them: they have none in common, its
+            // messages hold less than a chunk, or one end could open none of its own, whatever
+            // kept it from that. Every other failure is of the session, which the next attempt
+            // may not meet.
             Err(error) if fabric && error.kind() == io::ErrorKind::Unsupported => {
                 return Err(refuse(format!(
                     "{here} and {there} were built to carry their chunks over a fabric and have none in common: \
@@ -532,17 +549,11 @@ impl Route {
             }
             Err(error) => return Err(error),
         };
-        if endpoint.max_message() < CHUNK {
-            return Err(refuse(format!(
-                "what joins {here} and {there} carries {} bytes in one message, and a chunk has {CHUNK}",
-                endpoint.max_message()
-            )));
-        }
         let (inward, outward, staged) = match agreed {
             Agreed::Shared { inward, outward } => (inward, outward, None),
             Agreed::Staged { why, failed } => {
                 if failed {
-                    slower(&scope.here(), &there, &why);
+                    slower(&here, &there, &why);
                 }
                 (
                     ReadBuffers::new(CHUNK, SLOTS)?,
@@ -581,21 +592,18 @@ impl Route {
         self.peer
     }
 
-    /// Why the chunks of this route cross as bytes, in its session's stream or over the fabric
-    /// its build chose. `None` on a route whose two ends share the memory a chunk crosses in.
+    /// Why the chunks of this route cross as bytes, in its session's stream or over the
+    /// [fabric](Self::fabric) its build chose. `None` on a route whose two ends share the
+    /// memory a chunk crosses in.
     pub fn staged(&self) -> Option<&str> {
         self.staged.as_deref()
     }
 
-    /// Wait for the chunk of `length` bytes that the fabric lands in the slot it was handed.
-    async fn landed(&self, posted: PostedReceive<'_, ReadBuffer>, length: usize) -> io::Result<ReadBuffer> {
-        let (crossed, slot) = posted.taken().await;
-        if crossed? != length {
-            return Err(io::Error::other(
-                "a chunk crossed with another length than it was asked for",
-            ));
-        }
-        Ok(slot)
+    /// The fabric that carries the chunks of this route, with the provider libfabric chose for
+    /// it. `None` on a route whose chunks cross in memory its two ends share or in its
+    /// session's stream.
+    pub fn fabric(&self) -> Option<OfiInfo> {
+        self.endpoint.ofi_info()
     }
 
     /// The slot a credit names, for a chunk of `length` bytes. A peer that keeps to the
@@ -1019,20 +1027,24 @@ mod tests {
         error.get_ref().is_some_and(|inner| inner.is::<super::super::Refusal>())
     }
 
+    /// The builds are compared whether or not the pair shares its slots: a pair that shares
+    /// today is one that may not tomorrow.
     #[test]
     fn ends_built_for_two_transports_refuse_each_other() -> io::Result<()> {
         crate::block_on(async {
-            let (caller, answerer) = session().await?;
-            let (stream, fabric) = join(
-                Route::over(end(), 1, caller, RouteChoice::Staged, TransportChoice::Tcp),
-                Route::over(end(), 0, answerer, RouteChoice::Staged, TransportChoice::Ofi),
-            )
-            .await;
-            for refusal in [stream.err(), fabric.err()] {
-                let refusal = refusal.expect("two ends that carry their chunks differently opened a route");
-                assert!(refused(&refusal), "{refusal}");
-                let said = refusal.to_string();
-                assert!(said.contains("Tcp") && said.contains("Ofi"), "{said}");
+            for choice in [RouteChoice::Shared, RouteChoice::Staged] {
+                let (caller, answerer) = session().await?;
+                let (stream, fabric) = join(
+                    Route::over(end(), 1, caller, choice, TransportChoice::Tcp),
+                    Route::over(end(), 0, answerer, choice, TransportChoice::Ofi),
+                )
+                .await;
+                for refusal in [stream.err(), fabric.err()] {
+                    let refusal = refusal.expect("two ends that carry their chunks differently opened a route");
+                    assert!(refused(&refusal), "{refusal}, {choice:?}");
+                    let said = refusal.to_string();
+                    assert!(said.contains("Tcp") && said.contains("Ofi"), "{said}");
+                }
             }
             Ok(())
         })
@@ -1071,6 +1083,7 @@ mod tests {
             let (here, there) = pair_over(RouteChoice::Shared, TransportChoice::Ofi).await?;
             for route in [&here, &there] {
                 assert_eq!(route.endpoint.transport(), Transport::Tcp);
+                assert!(route.fabric().is_none());
             }
             let (out, mut landed) = (payload(CHUNK + 1, 3), HostLanding::new(CHUNK + 1));
             try_join(
@@ -1084,7 +1097,7 @@ mod tests {
     }
 
     /// A pair that shares no slots and was built for a fabric: each chunk crosses it into the
-    /// slot its credit names, both ways at once, and the words about them cross the stream.
+    /// slot its credit names, both ways at once, and the goodbye crosses the stream.
     #[test]
     #[ignore = "requires libfabric with FI_TAGGED and FI_WAIT_FD"]
     fn transfers_of_every_length_cross_a_fabric() -> io::Result<()> {
@@ -1093,6 +1106,7 @@ mod tests {
             let (here, there) = pair_over(RouteChoice::Staged, TransportChoice::Ofi).await?;
             for route in [&here, &there] {
                 assert_eq!(route.endpoint.transport(), Transport::Ofi);
+                assert!(route.fabric().is_some());
             }
             for (round, bytes) in [0, 1, CHUNK - 1, CHUNK, CHUNK + 1, 9 * CHUNK + 5]
                 .into_iter()
@@ -1410,7 +1424,7 @@ mod tests {
     /// A fabric is handed each slot before its chunk is asked for, and the route lends, keeps
     /// and takes back its slots as it does where a chunk comes off the stream: a slot that is
     /// held is in no receive, a shorter chunk lands in a receive of its own length, and a
-    /// receive that its landing gives up is taken back from the provider.
+    /// chunk that its landing gives up ends the receive.
     #[test]
     #[ignore = "requires libfabric with FI_TAGGED and FI_WAIT_FD"]
     fn a_fabric_is_handed_only_the_slots_that_are_free() -> io::Result<()> {

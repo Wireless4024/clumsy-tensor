@@ -1170,9 +1170,11 @@ Two members whose session joins **one address** are on one host and in one
 network namespace. Each lends the other four slots of memory that both map,
 made once while the session opens. A chunk is written into a slot and read
 from it, and only the words that ask for it and say it is filled cross the
-session. Every other pair carries each chunk through its session as bytes:
-two hosts, and two members that a `--wire` or two network namespaces join,
-whose payload so stays on their link.
+session. Every other pair carries each chunk as bytes, through its session
+unless the program was [built to carry them over a
+fabric](#carry-chunks-over-a-fabric): two hosts, and two members that a
+`--wire` or two network namespaces join, whose payload so stays on their
+link.
 
 A pair decides while its session opens, before any payload, and no transfer
 is tried again another way. The slots are memory that is written again for
@@ -1189,13 +1191,14 @@ show that it is slower than where it runs allows:
 clumsy gang: slot 1 and slot 0 are joined by one address and share no memory, so their chunks cross as bytes: it could not take the other end's slots: a file of slots is not sealed in its length
 ```
 
-`Route::staged()` tells a program which way a route carries its chunks, and
-why. [`clumsy.gang.route`](../kernels/build-configuration.md#how-a-route-carries-its-chunks)
+`Route::staged()` tells a program whether a route carries its chunks as
+bytes, and why, and `Route::fabric()` names the fabric that carries them when
+one does. [`clumsy.gang.route`](../kernels/build-configuration.md#how-a-route-carries-its-chunks)
 builds a program whose routes all carry bytes.
 
 A route keeps its slots for as long as it stands, 16 MiB each way, of which a
-page counts once it was written. A session that carries chunks as bytes keeps
-up to 32 MiB of buffers for the frames it reads besides.
+page counts once it was written. A session that carries chunks as bytes in
+its stream keeps up to 32 MiB of buffers for the frames it reads besides.
 
 ### Carry chunks over a fabric
 
@@ -1215,10 +1218,19 @@ Two members on one address share their slots, so a trial on one machine also
 sets `clumsy.gang.route` to `Staged`, as this one does. Members on two
 addresses need only the transport.
 
+The second member then prints what carries its chunks, with the provider
+libfabric chose:
+
+```text
+slot 1: chunks from slot 0 cross as bytes over the fabric tcp;ofi_rxm: this build hands no chunk over in memory
+```
+
 Each such pair opens one endpoint a member while its session opens, and sends
-one empty message each way before the route stands. The session stays, and
-carries every word about a transfer: what is sent, how long it is and how it
-ended. The fabric carries the receiver's requests and the chunks. A receiver
+one empty message each way before the route stands. The fabric carries the
+chunks and the receiver's request for each, which names the transfer, its
+length, where the chunk begins and the slot it lands in. The session stays
+for what is neither: the goodbye, the announcement of a pass and what two
+members [agree](#write-a-program-for-a-gang) on. A receiver
 hands a slot of its own to the fabric before it asks for the chunk that lands
 there, so a chunk never waits in the provider's memory for someone to take
 it. A landing that keeps memory of its own takes the chunk out of that slot
@@ -1226,8 +1238,10 @@ with one copy, as it does from a slot that two members share.
 
 A pair that shares its slots has no chunk to carry and opens no endpoint. A
 member is [refused](#what-ends-a-gang), and its gang ends with status 78, when
-it meets a member built with the other value, when the two can open no fabric
-between them, or when theirs holds less than a chunk in one message. No pair
+it meets a member built with the other value, when the two end up with no
+fabric between them, or when theirs holds less than a chunk in one message.
+An end that could open no endpoint of its own, whatever kept it from that, is
+told the same way, with the reason in its line. No pair
 falls back to its stream: a job that asked for a fabric and runs without one
 would be slower than it was built to be, and nothing would show it.
 
@@ -1239,9 +1253,9 @@ An endpoint has a price. With the provider `tcp;ofi_rxm` of libfabric 1.17 a
 member keeps about 68 MiB for each, which is one for every other member it
 shares no slots with, and `FI_OFI_RXM_MSG_RX_SIZE=128` in the environment of
 the job brings that to about 18 MiB. An endpoint that opens while its process
-holds no other takes about a quarter of a second, which is libfabric looking
-for its providers, and about 20 ms beside one that stands. A member pays the
-longer one once for each attempt.
+holds no other takes about half a second, which is libfabric looking for its
+providers, and about 13 ms beside one that stands. A member pays the longer
+one once for each attempt.
 
 ## Limits
 
@@ -1254,7 +1268,9 @@ longer one once for each attempt.
   in send order, with tags of 32 bits or more and an address that is an IP
   address; here `sockets` and `udp;ofi_rxd` do not open under it. A message
   that a fabric drops in silence is a chunk that does not come: the member
-  that asked for it waits, and its attempt fails at the pass deadline.
+  that asked for it waits as it does for a peer that says nothing. Inside a
+  gang its attempt fails at the pass deadline, and between the gangs of a job
+  the hub's end of the session is the one that gives up.
 - **Members on several hosts are tested on one machine.** The launcher, the
   members and every listener between them stay inside the job's `--fabric`,
   and a member is seated and takes its part whoever started it. What a

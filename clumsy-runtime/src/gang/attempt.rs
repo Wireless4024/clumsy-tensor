@@ -88,7 +88,7 @@ use std::{
     },
 };
 
-const PREAMBLE: &str = "clumsy gang session 2";
+const PREAMBLE: &str = "clumsy gang session 3";
 /// How often a member that holds at a point looks whether its launcher has released it.
 const HELD: Duration = Duration::from_millis(10);
 
