@@ -118,6 +118,11 @@ fn a_value_is_handed_over_whatever_its_storage_is() {
     let of = |bytes: &[u8], dtype, elements| {
         clumsy_tensor::block_on(from_le_bytes(bytes, dtype, &[elements], &Device::Cpu)).unwrap()
     };
+    let two_limbs = std::num::NonZeroU32::new(2).unwrap();
+    let limbs: Vec<u8> = [1.5f64, 1e-20, -2., 0., 0.25, -1e-30]
+        .iter()
+        .flat_map(|limb| limb.to_le_bytes())
+        .collect();
     let cases = [
         // A contiguous view that begins inside its storage.
         whole.narrow(0, 1, 1).unwrap(),
@@ -127,6 +132,9 @@ fn a_value_is_handed_over_whatever_its_storage_is() {
         // storage is read as.
         of(&[1, 15, 0, 9], DType::F4E2M1FN, 4),
         of(&[1, 2, 3, 250, 251, 252], DType::U24, 2),
+        // Bytes, and an element of several limbs.
+        Tensor::from_slice(&[7u8, 0, 255], &[3]).unwrap(),
+        of(&limbs, DType::FloatExpansion64 { limbs: two_limbs }, 3),
     ];
     for value in cases {
         let sent = clumsy_tensor::block_on(to_le_bytes(&value)).unwrap();
@@ -150,6 +158,8 @@ fn a_value_is_handed_over_whatever_its_storage_is() {
             let [handed] = run.into_outputs();
             let handed = handed.expect("the value lives at both slices");
             assert_eq!((handed.dtype(), handed.shape()), (value.dtype(), value.shape()));
+            // What landed is storage of its own element type, as an import of bytes gives.
+            assert_eq!(handed.storage().format(), StorageFormat::Dense(value.dtype()));
             to_le_bytes(&handed).await
         });
         assert_eq!(handed.len(), 2);

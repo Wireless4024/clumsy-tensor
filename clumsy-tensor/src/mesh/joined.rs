@@ -241,9 +241,9 @@ impl Exchange for GangExchange {
             let route = self.route(key.sender())?;
             let bytes = landing.bytes();
             let bytes = bytes.ok_or_else(|| anyhow::anyhow!("the landing of {key:?} is larger than memory"))?;
-            if let Some(mut room) = Incoming::room(bytes, landing.dtype, landing.device).await? {
+            if let Some(mut room) = Incoming::room(bytes, landing.dtype, landing.dims, landing.device)? {
                 route.receive(&label(key), bytes, &mut room).await.map_err(told)?;
-                return room.landed(landing.dims);
+                return Ok(room.landed());
             }
             let mut host = HostLanding::new(bytes);
             route.receive(&label(key), bytes, &mut host).await.map_err(told)?;

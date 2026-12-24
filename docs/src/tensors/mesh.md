@@ -324,9 +324,11 @@ value would find there, however the value is cut.
   through memory the two share on one address, and over framed TCP otherwise.
   A member of a gang reads a contiguous value chunk by chunk into the slots
   of the route, from the CPU or from its card, and each chunk lands from its
-  slot where the tensor will be, so the value passes through no other host
-  buffer. A view that is not contiguous is copied out first, and so are FP4,
-  U24 and decimal values, which also land through a buffer of their own. A gang's members are
+  slot where the tensor will be. Where two members share their slots the
+  value passes through no other host buffer; over framed TCP each chunk also
+  passes through the buffers of the session. A view that is not contiguous is
+  copied out first, and so are FP4, U24 and decimal values and whatever a
+  dynamic provider holds, which also land through a buffer of their own. A gang's members are
   processes that reach each other over the job's network, and they have run
   on [one machine](../runtime/gangs.md#limits). Each opens the device
   its program chooses, and a launcher's setting

@@ -86,7 +86,8 @@ pub struct TransferStats {
     pub peak_checked_out: usize,
     pub failed: bool,
 }
-/// Allocate anonymous host mappings and register them once with CUDA/HIP.
+/// Host mappings registered once with CUDA/HIP: anonymous ones this pool allocates and
+/// leases, or ones [another owner](Self::over) made and leases.
 /// Registration and buffer owners stay local. Native io_uring reads can fill a
 /// lease directly; the asynchronous file fallback copies from worker-owned
 /// staging. DMA completion retains the host lease and its registration. No

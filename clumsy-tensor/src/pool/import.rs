@@ -160,6 +160,27 @@ impl TensorPool {
     }
 }
 
+/// Dense storage of `bytes` zero bytes for values of `dtype` on `device`, from the pool
+/// selected there: room that range writes then fill, with no host bytes staged to
+/// initialize it.
+///
+/// # Safety
+/// Zero bytes must be values of `dtype`.
+pub(crate) unsafe fn zeroed(dtype: crate::DType, bytes: usize, device: crate::DeviceRef<'_>) -> Result<Storage> {
+    let mut block = super::allocate(bytes, device)?;
+    ensure!(
+        StorageFormat::Dense(dtype).storage_alignment() <= block.alignment(),
+        "zeroed storage requires stronger representation alignment"
+    );
+    if let Err(error) = zero_range(&mut block, 0..bytes) {
+        block.recycler = std::rc::Weak::new();
+        return Err(error);
+    }
+    // SAFETY: every byte is zero on the CPU, and on a card its zeroing is enqueued on the
+    // owner stream; the caller says zero bytes are values of `dtype`.
+    Ok(unsafe { Storage::pooled(dtype, block) })
+}
+
 /// Initialize packing gaps/capacity tails without staging zero-filled host bytes.
 pub(super) fn zero_range(block: &mut crate::PooledAllocation, range: core::ops::Range<usize>) -> Result<()> {
     ensure!(

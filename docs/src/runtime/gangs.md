@@ -1334,9 +1334,10 @@ up to 32 MiB of buffers for the frames it reads besides.
   a payload through a third member.
 - **Host bytes between the members.** A payload is read back from the
   sender's device into host memory and uploaded again by the receiver, also
-  between two cards: no memory is registered with a device. Where the two
-  are decides [how it crosses](#how-a-payload-crosses) from one process to
-  the other.
+  between two cards. The host memory a card reads into and uploads from is
+  the slots of the route, which it registers once; no device memory is
+  shared or reached from the other process. Where the two are decides
+  [how it crosses](#how-a-payload-crosses) from one process to the other.
 - **One gang is tested on cards.** A gated feed-forward block in F32, with
   CUDA at slot 0 and HIP at slot 1, agrees with the CPU within the
   [F32 reference bound](../development/testing.md#non-text-bf16-and-f32-references),

@@ -116,14 +116,14 @@ impl Source for Outgoing {
 /// cross in.
 pub(super) struct Incoming {
     target: TensorMut,
-    dtype: DType,
 }
 
 impl Incoming {
-    /// Room on `device` for a payload of `bytes` bytes of `dtype`, or `None` where a payload
-    /// lands through host memory of its own: a value whose bytes are checked or reordered on
-    /// the way or that has none, and a backend that leases no range.
-    pub(super) async fn room(bytes: usize, dtype: DType, device: &Device) -> Result<Option<Self>> {
+    /// Room on `device` for a payload of `bytes` bytes that is a value of `dtype` and
+    /// `dims`, or `None` where a payload lands through host memory of its own: a value
+    /// whose bytes are checked or reordered on the way or that has none, and a backend that
+    /// leases no range.
+    pub(super) fn room(bytes: usize, dtype: DType, dims: &[usize], device: &Device) -> Result<Option<Self>> {
         if !plain(dtype) || bytes == 0 {
             return Ok(None);
         }
@@ -131,13 +131,15 @@ impl Incoming {
         if matches!(device, Device::Dynamic(_)) {
             return Ok(None);
         }
-        let target = TensorMut::full(0u8, &[bytes], device).await?;
-        Ok(Some(Self { target, dtype }))
+        // SAFETY: any bytes of its extent are a value of a plain element type, zero ones too.
+        let storage = unsafe { crate::pool::zeroed(dtype, bytes, device.as_ref())? };
+        let target = TensorMut::from_storage(storage, dims)?;
+        Ok(Some(Self { target }))
     }
 
-    /// The tensor of `dims` that landed, once every chunk has.
-    pub(super) fn landed(self, dims: &[usize]) -> Result<Tensor> {
-        self.target.to_tensor().reinterpret_with_shape(self.dtype, dims)
+    /// The tensor that landed, once every chunk has.
+    pub(super) fn landed(self) -> Tensor {
+        self.target.into_tensor()
     }
 }
 
@@ -145,8 +147,8 @@ impl Landing for Incoming {
     async fn land(&mut self, lane: &Lane, offset: usize, chunk: Chunk<'_>) -> io::Result<()> {
         let landed = async {
             // SAFETY: the chunks of a transfer are disjoint ranges of this private dense
-            // allocation, each written with the sender's bytes of the same representation,
-            // and the value is published only once all of them have landed.
+            // allocation, whose element type takes any bytes as a value, and the tensor is
+            // published only once all of them have landed.
             let range = unsafe { self.target.lease_write_bytes(offset..offset + chunk.len())? };
             let staging = staging(lane, self.target.as_tensor().device())?;
             let slot = staging.lend(chunk.slot().await?)?;
