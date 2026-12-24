@@ -1370,8 +1370,8 @@ fn a_publisher_gathers_until_a_relay_that_has_gathered_holds_what_it_seated() {
             sleep(Duration::from_millis(200)).await;
             let upper = try_join(Spoke::call(&later[0]), Spoke::call(&attempts[2][0]));
             let (upper, second) = upper.await.unwrap();
-            // Every place of the publisher is taken, one by a later incarnation of gang 1 than
-            // the relay says it holds: the gather is not whole.
+            // Every place of the publisher is taken, one by an incarnation of gang 1 that the
+            // relay does not say it holds: the gather is not whole.
             sleep(Duration::from_millis(300)).await;
             assert!(!gathered.get());
             // The member in slot 1 of that incarnation calls the relay, which says so, and the

@@ -1223,7 +1223,7 @@ impl Column {
     /// The publisher seals a window with a gang only while every member of the hub that has
     /// said whom it holds names it. So a gang that is not there was lost since this member
     /// last said whom it holds, or the window was sealed while this member still gathered,
-    /// with a later incarnation of the gang than the one that called here.
+    /// with another incarnation of the gang than the one that called here.
     fn join(&self, window: &Window) -> Box<[Member]> {
         let (own, seats) = (&self.own, &self.seats);
         let held = |member: &Member| seats.links.borrow().iter().any(|link| link.end.peer == *member);
