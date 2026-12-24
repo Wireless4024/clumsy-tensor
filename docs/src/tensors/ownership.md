@@ -62,8 +62,10 @@ Exact self-assignment is a no-op; other overlapping source/destination layouts
 require an explicit independent source copy. In-place accumulation is supported
 for BF16, F32, F64, DECIMAL128 and DECIMAL512; exact self-add doubles the values. Mixed-owner `set`/`add_assign`
 require automatic-transfer permission and move only the source, never the destination.
-CPU, CUDA and HIP accumulation update the destination directly; a dynamic
-provider's device computes an independent Add result and copies it back.
+CPU, CUDA and HIP accumulation update the destination directly. WGPU can
+do the same for disjoint sources with flat or inline axes. Dynamic devices
+use an independent Add and copy it back for exact self-add, external axes
+or an unavailable accumulation entry.
 DECIMAL128 and DECIMAL512 accumulate on the CPU only. The short-lived storage borrow protects actual slice access,
 not the lifetime of every readable handle.
 

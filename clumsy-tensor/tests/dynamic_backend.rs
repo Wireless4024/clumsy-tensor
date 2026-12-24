@@ -200,11 +200,11 @@ async fn fp8_import_keeps_validated_scales_until_copy_or_cancellation() -> Resul
 }
 
 #[clumsy_compute_macros::test]
-async fn refused_fp8_encoders_do_not_pack_fit_or_allocate() -> Result<()> {
+async fn refused_encoders_do_not_pack_fit_or_allocate() -> Result<()> {
     use clumsy_compute::encoding::ScaledF8E4M3FN;
     use clumsy_tensor::Fp8Scale;
     let owner = device()?;
-    let source = Tensor::from_slice_on(&[1f32; 6], &[2, 3], &owner)
+    let source = Tensor::from_slice_on(&[1f32; 64], &[32, 2], &owner)
         .await?
         .permute(&[1, 0])?;
     for permission in [false, true] {
@@ -215,6 +215,10 @@ async fn refused_fp8_encoders_do_not_pack_fit_or_allocate() -> Result<()> {
                 .await
                 .unwrap_err(),
             clumsy_tensor::quantized::quantize_fp8_blockwise(&source)
+                .await
+                .unwrap_err(),
+            #[cfg(feature = "ggml")]
+            clumsy_tensor::quantized::quantize::<clumsy_compute::encoding::Q8_0>(&source)
                 .await
                 .unwrap_err(),
         ] {
@@ -568,6 +572,12 @@ async fn a_standing_refusal_moves_nothing_and_a_permitted_one_goes_to_the_cpu() 
     let error = tracked.add(&right).await.unwrap_err();
     assert!(error.downcast_ref::<UnsupportedOperation>().is_some(), "{error:#}");
     assert_eq!(counts(), before, "unsupported Add must not transfer or allocate");
+    let error = tracked.silu().await.unwrap_err();
+    assert_eq!(
+        error.downcast_ref::<UnsupportedOperation>().unwrap().operation,
+        "clumsy_silu_f32_backward"
+    );
+    assert_eq!(counts(), before, "a missing unary VJP must precede the forward launch");
     // Otherwise the CPU computes what the provider declines, and the result
     // returns to the provider's device.
     let sum = left.add(&right).await?;
@@ -776,13 +786,16 @@ async fn declined_operations_are_computed_by_the_cpu_when_transfers_are_permitte
         moved.sum(1, false).await.unwrap_err(),
         moved.max(1, false).await.unwrap_err(),
         moved.argmin(1).await.unwrap_err(),
+        cross_entropy(&moved, &moved_rows, -1, Reduction::None)
+            .await
+            .unwrap_err(),
     ] {
         assert!(refusal.downcast_ref::<UnsupportedOperation>().is_some(), "{refusal:#}");
     }
     assert_eq!(
         counts(),
         before,
-        "a refused reduction must not upload axes or allocate output"
+        "a refused reduction must not upload axes or allocate output or label status"
     );
     falls_back!("sum", |x, _rows, _weight| x.sum(1, false));
     falls_back!("max", |x, _rows, _weight| x.max(1, false));
@@ -838,9 +851,17 @@ async fn declined_operations_are_computed_by_the_cpu_when_transfers_are_permitte
             to_le_bytes(&rms_norm(&narrow, &narrow_weight, 1e-5).await?).await?
         );
         let tracked = moved_narrow.clone().with_grad()?;
+        let before = counts();
         let refusal = rms_norm(&tracked, &moved_narrow_weight, 1e-5).await.unwrap_err();
-        assert!(refusal.downcast_ref::<UnsupportedOperation>().is_some(), "{refusal:#}");
-        assert!(format!("{refusal:#}").contains("tracked input"), "{refusal:#}");
+        assert_eq!(
+            refusal.downcast_ref::<UnsupportedOperation>().unwrap().operation,
+            "clumsy_rmsnorm_stats_bf16"
+        );
+        assert_eq!(
+            counts(),
+            before,
+            "a missing RMSNorm VJP must precede transfers and allocations"
+        );
     }
     // A fill has no input to move: the CPU fills and the values move to the device.
     let refusal = creation::full(7f32, &[2, 2], &owner).await.unwrap_err();

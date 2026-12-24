@@ -42,6 +42,23 @@ fn hardware() -> (clumsy_compute::launch::Gpu, clumsy_compute::launch::KernelRes
 }
 
 #[test]
+fn shader_fill_preserves_the_high_word_only_for_the_value() {
+    use clumsy_compute::shader_arg::ShaderArg;
+
+    let value = f64::from_bits(0xfff8_1234_5678_0001);
+    let mut args = FillArgs::new(core::ptr::null_mut(), 17, value);
+    let form = args.kernel().shader_form().unwrap();
+    let mut bytes = [0; size_of::<FillArgs<u64>>()];
+    args.encode(bytes.as_mut_slice(), 0);
+    let offset = core::mem::offset_of!(FillArgs<u64>, value);
+    assert_eq!(&bytes[offset..offset + 8], &value.to_bits().to_le_bytes());
+    assert!(form.decodes(&bytes));
+    args.len = 1 << 32;
+    args.encode(bytes.as_mut_slice(), 0);
+    assert!(!form.decodes(&bytes));
+}
+
+#[test]
 fn cpu_fill_and_copy_share_exported_entries() {
     let mut filled = [0u32; 17];
     let args = FillArgs::new(filled.as_mut_ptr(), filled.len(), 0x7fc1_2345);

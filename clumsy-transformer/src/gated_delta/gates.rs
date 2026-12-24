@@ -68,22 +68,15 @@ async fn fused(a: &Tensor, b: &Tensor, dt_bias: &Tensor, rate: &Tensor) -> Resul
         return Ok(None);
     };
     let inputs = [a, b, dt_bias, rate];
-    if a.dtype() != DType::BF16
-        || dt_bias.dtype() != DType::F32
-        || inputs.iter().any(|t| !t.layout().is_contiguous() || t.requires_grad())
-        || clumsy_tensor::capture::if_capture(|| Ok(()))?.is_some()
-    {
+    if a.dtype() != DType::BF16 || dt_bias.dtype() != DType::F32 || !super::untracked_fusion(&inputs)? {
         return Ok(None);
     }
     let owner = a.device().to_owned();
     let kernel = Kernel::new(&owner, &TRANSFORMER, &clumsy_delta_gates_bf16::TYPED);
-    if !kernel.native_available()? {
-        return Ok(None);
-    }
     // SAFETY: dense bindings include view offsets. Each worker reads one
     // projection pair and its head's parameters, initializing the same
     // unique position in both disjoint, fresh outputs.
-    let [g, beta] = unsafe {
+    let result = unsafe {
         kernel
             .allocate(
                 &inputs,
@@ -108,6 +101,10 @@ async fn fused(a: &Tensor, b: &Tensor, dt_bias: &Tensor, rate: &Tensor) -> Resul
                 },
             )
             .await
-    }?;
-    Ok(Some((g, beta)))
+    };
+    match result {
+        Ok([g, beta]) => Ok(Some((g, beta))),
+        Err(e) if kernel.unavailable(&e) => Ok(None),
+        Err(e) => Err(e),
+    }
 }

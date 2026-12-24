@@ -182,6 +182,7 @@ async fn check(device: Device) -> Result<()> {
             let b = if needed[1] { b.with_grad()? } else { b };
             let g = input(&seed, case, cols, &device).await?;
             let output = solve_lower_unit(&a, &b).await?;
+            assert!(output.device().same_device(&device.as_ref()));
             let host = output.to_device(&Device::Cpu).await?;
             for (&actual, &expected) in host.as_slice::<f32>()?.iter().zip(expected_output.iter()) {
                 assert!((f64::from(actual) - expected).abs() <= 1e-5 * expected.abs().max(1.));
@@ -216,6 +217,7 @@ async fn check(device: Device) -> Result<()> {
                     continue;
                 }
                 let gradient = gradient.expect("requested gradient");
+                assert!(gradient.device().same_device(&device.as_ref()));
                 assert_eq!(gradient.dtype(), DType::F32);
                 assert_eq!(gradient.shape(), tensor.shape());
                 let host = gradient.to_device(&Device::Cpu).await?;
@@ -256,6 +258,16 @@ async fn check(device: Device) -> Result<()> {
 #[clumsy_compute_macros::test]
 async fn cpu_triangular_adjoint_requested_layouts_and_empty_domains() -> Result<()> {
     check(Device::Cpu).await
+}
+
+#[cfg(feature = "wgpu")]
+#[clumsy_compute_macros::test]
+#[ignore = "requires WGPU and the NN, indexing, data, unary and ternary shaders"]
+async fn wgpu_triangular_adjoint_requested_layouts_and_empty_domains() -> Result<()> {
+    let device = Device::from_env()?;
+    clumsy_tensor::transfer::set_auto_transfer(false);
+    anyhow::ensure!(matches!(&device, Device::Dynamic(d) if d.erased().backend().name() == "wgpu"));
+    check(device).await
 }
 
 #[cfg(feature = "cuda")]

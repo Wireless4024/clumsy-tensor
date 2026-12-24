@@ -11,6 +11,7 @@ use crate::row_execution::{
 #[cfg(clumsy_host)]
 use clumsy_compute::launch::{
     LaunchContext,
+    LaunchError,
     LaunchPlan,
     PlanResult,
 };
@@ -102,6 +103,18 @@ impl ClassIndex for i64 {
             None
         }
     }
+}
+#[clumsy_compute::kernel(plan)]
+fn admit_validation<I>(a: &ClassArgs<I>) -> Result<u64, LaunchError> {
+    // One invocation publishes the status even when there are no labels.
+    if a.rows > i32::MAX as u64 {
+        return Err(LaunchError::InvalidWork("too many class labels"));
+    }
+    Ok(1)
+}
+#[clumsy_compute::kernel(plan)]
+fn admit_loss<T, I>(a: &CrossEntropyArgs<T, I>) -> Result<u64, LaunchError> {
+    row_execution::admit(a.rows, a.cols)
 }
 #[clumsy_compute::kernel(plan)]
 pub fn validate_plan<I>(_: &ClassArgs<I>, _: &(), context: &LaunchContext<'_>) -> PlanResult {
@@ -540,7 +553,7 @@ where
 }
 macro_rules! exports {
     ($($name:ident=>$ty:ty),+)=>{paste::paste! {$(
-        #[clumsy_compute::kernel(launch=validate_plan, shader_workgroup=[1,1,1])]
+        #[clumsy_compute::kernel(launch=validate_plan, admit=admit_validation, shader_workgroup=[1,1,1])]
         /// # Safety
         /// See validate's dense class-index/status contract.
         pub unsafe fn [<clumsy_class_validate_ $name>](a:ClassArgs<$ty>) {validate(&a);}
@@ -551,11 +564,11 @@ macro_rules! exports {
 }
 macro_rules! values {
     ($index:ident,$I:ty,$value:ident,$T:ty)=>{paste::paste! {
-        #[clumsy_compute::kernel(launch=forward_plan, shader_workgroup=[32,1,1])]
+        #[clumsy_compute::kernel(launch=forward_plan, admit=admit_loss, shader_workgroup=[32,1,1])]
         /// # Safety
         /// See forward's dense logits/labels contract.
         pub unsafe fn [<clumsy_cross_entropy_ $index _ $value>](a:CrossEntropyArgs<$T,$I>) {forward(&a);}
-        #[clumsy_compute::kernel(launch=backward_plan, shader_workgroup=[32,1,1])]
+        #[clumsy_compute::kernel(launch=backward_plan, admit=admit_loss, shader_workgroup=[32,1,1])]
         /// # Safety
         /// See backward's dense per-row cotangent contract.
         pub unsafe fn [<clumsy_cross_entropy_backward_ $index _ $value>](a:CrossEntropyArgs<$T,$I>) {backward(&a);}

@@ -124,30 +124,20 @@ impl<const N: usize> SingleRule<N> for Index {
 }
 pub(super) fn record(
     output: Tensor,
-    source: &Tensor,
-    indices: &Tensor,
-    base: Option<&Tensor>,
+    inputs: &[&Tensor],
     axis: usize,
     op: IndexOp,
     name: &'static str,
+    gradient: &'static crate::spec::GradientServices,
 ) -> Result<Tensor> {
-    let narrow = source.dtype() == DType::BF16;
-    let gradient = if narrow {
-        let values: &[&Tensor] = match base {
-            Some(base) => &[source, base],
-            None => &[source],
-        };
-        family::bf16_gradient(values, name)?
-    } else {
-        family::float_gradient(output.dtype(), name)?
-    };
+    let (source, indices) = (inputs[0], inputs[1]);
     let rule = Index {
         axis,
         op,
         name,
-        graph: !narrow,
+        graph: source.dtype() != DType::BF16,
     };
-    if let Some(base) = base {
+    if let Some(&base) = inputs.get(2) {
         record_single(output, [source.clone(), indices.clone(), base.clone()], rule, gradient)
     } else {
         record_single(output, [source.clone(), indices.clone()], rule, gradient)
@@ -311,6 +301,122 @@ async fn gradients(
     };
     Ok((source_grad, base_grad))
 }
+fn source_mode(op: IndexOp) -> u32 {
+    match op {
+        IndexOp::IndexSelect | IndexOp::Gather => 0,
+        IndexOp::Scatter => 2,
+        IndexOp::IndexAdd | IndexOp::ScatterAdd => 1,
+    }
+}
+
+// Admission and execution must choose the same entry, including when a BF16
+// update has a different cotangent precision on each side.
+macro_rules! adjoint_types {
+    ($seed:expr, $target:expr, $run:ident) => {
+        match ($seed, $target) {
+            (DType::BF16, DType::BF16) => $run!(crate::BF16, crate::BF16),
+            (DType::BF16, DType::F32) => $run!(crate::BF16, f32),
+            (DType::F32, DType::BF16) => $run!(f32, crate::BF16),
+            (DType::F32, DType::F32) => $run!(f32, f32),
+            (DType::F64, DType::F64) => $run!(f64, f64),
+            _ => Err(TensorError::UnsupportedOperation {
+                operation: "index backward",
+                dtype: $seed,
+            }
+            .into()),
+        }
+    };
+}
+
+#[cfg(feature = "dynamic")]
+pub(super) fn offered<I>(
+    device: &crate::DynamicDevice,
+    inputs: &[&Tensor],
+    prepared: &PreparedIndex,
+    axis: usize,
+    checked: bool,
+    seed: DType,
+) -> Result<()>
+where
+    I: TensorElement
+        + ValidateKernel
+        + FlatKernel<f32>
+        + FlatKernel<f64>
+        + FlatKernel<crate::BF16>
+        + FlatKernel<crate::BF16, f32>
+        + FlatKernel<f32, crate::BF16>,
+{
+    use crate::execution::dynamic::planned_kernel;
+    use clumsy_kernels::indexing::backward::IndexBackwardKernel;
+    let indices = inputs[1];
+    let ids = core::ptr::null::<I>().wrapping_add(indices.start_offset());
+    // Even an unchecked selection revalidates its saved IDs in backward.
+    if !checked && prepared.needs_validation() && indices.numel() != 0 {
+        let args = ValidateArgs::new(
+            ids,
+            core::ptr::null_mut(),
+            core::ptr::null(),
+            indices.layout().rank(),
+            indices.numel(),
+            prepared.index_bound(),
+        );
+        planned_kernel::<u64, _>(
+            device,
+            &clumsy_kernels::INDEXING,
+            I::VALIDATE,
+            args,
+            &[0, 1, 2],
+            clumsy_kernels::indexing::arguments::validation_status_count(indices.numel()),
+        )?;
+    }
+    let op = prepared.operation();
+    let vector = op.vector_indices();
+    let count = index_count(indices, axis, vector);
+    let check = |target: &Tensor, mode| -> Result<()> {
+        if target.numel() == 0 {
+            return Ok(());
+        }
+        macro_rules! offer {
+            ($G:ty, $O:ty) => {
+                planned_kernel::<$O, _>(
+                    device,
+                    &clumsy_kernels::INDEXING,
+                    <I as IndexBackwardKernel<$G, $O>>::BACKWARD,
+                    adjoint_args(
+                        target.layout(),
+                        axis,
+                        mode,
+                        vector,
+                        count,
+                        [ids as usize, 0, 0, 0],
+                    ),
+                    &[0, 1, 2, 3],
+                    target.numel(),
+                )
+            };
+        }
+        adjoint_types!(
+            seed,
+            target.gradient_spec().expect("tracked index value").dtype(),
+            offer
+        )
+    };
+    if inputs[0].requires_grad() {
+        check(inputs[0], source_mode(op))?;
+    }
+    if let Some(&base) = inputs.get(2)
+        && let Some(gradient) = base.gradient_spec()
+    {
+        if op == IndexOp::Scatter {
+            check(base, 3)?;
+        } else if gradient.dtype() != seed {
+            // Additive updates return the seed itself, narrowed only at the base boundary.
+            crate::cast::contiguous_cast_offered::<f32, crate::BF16>(device, 0, base.numel())?;
+        }
+    }
+    Ok(())
+}
+
 #[allow(clippy::await_holding_refcell_ref)] // Hold saved IDs across validation and both gradient writes.
 async fn typed<I>(
     source: &Tensor,
@@ -367,34 +473,14 @@ where
                 run_adjoint::<I, $G, $O>(indices, grad, target.layout(), axis, mode, op.vector_indices()).await
             };
         }
-        match (
+        adjoint_types!(
             grad.dtype(),
             target.gradient_spec().expect("tracked index value").dtype(),
-        ) {
-            (DType::BF16, DType::BF16) => run!(crate::BF16, crate::BF16),
-            (DType::BF16, DType::F32) => run!(crate::BF16, f32),
-            (DType::F32, DType::BF16) => run!(f32, crate::BF16),
-            (DType::F32, DType::F32) => run!(f32, f32),
-            (DType::F64, DType::F64) => run!(f64, f64),
-            _ => Err(TensorError::UnsupportedOperation {
-                operation: "index backward",
-                dtype: grad.dtype(),
-            }
-            .into()),
-        }
+            run
+        )
     };
     let source_grad = if source.requires_grad() {
-        Some(
-            run(
-                source,
-                match op {
-                    IndexOp::IndexSelect | IndexOp::Gather => 0,
-                    IndexOp::Scatter => 2,
-                    _ => 1,
-                },
-            )
-            .await?,
-        )
+        Some(run(source, source_mode(op)).await?)
     } else {
         None
     };
@@ -411,6 +497,35 @@ where
     };
     Ok((source_grad, base_grad))
 }
+fn index_count(indices: &Tensor, axis: usize, vector: bool) -> usize {
+    if vector {
+        indices.numel()
+    } else {
+        indices.layout().dim(axis)
+    }
+}
+
+fn adjoint_args<I, T, O>(
+    target: &DynLayout,
+    axis: usize,
+    mode: u32,
+    vector: bool,
+    count: usize,
+    [ids, grad, out, metadata]: [usize; 4],
+) -> IndexBackwardArgs<I, T, O> {
+    IndexBackwardArgs {
+        indices: Global::new(ids as *const I),
+        gradient: Global::new(grad as *const T),
+        output: Global::new_mut(out as *mut O),
+        axes: clumsy_compute::element::packet::Axes::external(Global::new(metadata as *const u64), target.rank()),
+        len: target.numel() as u64,
+        axis: axis as u64,
+        index_count: count as u64,
+        mode,
+        vector_indices: u32::from(vector),
+    }
+}
+
 async fn run_adjoint<
     I: TensorElement + FlatKernel<T, O>,
     T: TensorElement + IndexValue,
@@ -423,11 +538,7 @@ async fn run_adjoint<
     mode: u32,
     vector: bool,
 ) -> Result<Tensor> {
-    let count = if vector {
-        indices.numel()
-    } else {
-        indices.layout().dim(axis)
-    };
+    let count = index_count(indices, axis, vector);
     let rank = target.rank();
     let mut axes = Vec::with_capacity(rank * 4);
     axes.extend(target.dims().map(|n| n as u64));
@@ -451,17 +562,8 @@ async fn run_adjoint<
         }
     }));
     let bytes = family::output_bytes(target.numel(), size_of::<O>())?;
-    let bind = |p: &[usize], out: usize, metadata: usize| IndexBackwardArgs {
-        indices: Global::new(p[0] as *const I),
-        gradient: Global::new(p[1] as *const T),
-        output: Global::new_mut(out as *mut O),
-        axes: clumsy_compute::element::packet::Axes::external(Global::new(metadata as *const u64), rank),
-        len: target.numel() as u64,
-
-        axis: axis as u64,
-        index_count: count as u64,
-        mode,
-        vector_indices: u32::from(vector),
+    let bind = |p: &[usize], out: usize, metadata: usize| {
+        adjoint_args::<I, T, O>(target, axis, mode, vector, count, [p[0], p[1], out, metadata])
     };
     let use_flat = if mode == 0 && vector && target.numel() != 0 {
         let shared_bytes = match grad.device() {

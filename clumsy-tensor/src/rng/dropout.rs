@@ -149,13 +149,6 @@ impl DropoutReplay {
             return Ok((input.clone(), *self));
         }
         let gradient = if crate::autograd::recording() && input.requires_grad() {
-            #[cfg(feature = "dynamic")]
-            if let crate::DeviceRef::Dynamic(device) = input.device() {
-                return Err(crate::execution::dynamic::unsupported(
-                    device,
-                    "dropout of a tracked input",
-                ));
-            }
             let gradient = if input.dtype() == DType::F64 {
                 crate::spec::services::<f64>()
             } else {
@@ -169,6 +162,22 @@ impl DropoutReplay {
                     actual,
                 }
                 .into());
+            }
+            // A narrow forward needs a separate F32 replay entry. Check it
+            // before packing or reserving a stream, not on the first backward.
+            #[cfg(feature = "dynamic")]
+            if let crate::DeviceRef::Dynamic(device) = input.device()
+                && self.len != 0
+                && gradient.dtype != input.dtype()
+            {
+                crate::execution::dynamic::planned_kernel::<f32, _>(
+                    device,
+                    &clumsy_kernels::DATA,
+                    f32::KERNEL,
+                    self.packet::<f32>(core::ptr::null(), core::ptr::null_mut(), self.stream),
+                    &[0, 1],
+                    self.len,
+                )?;
             }
             Some(gradient)
         } else {
@@ -294,8 +303,12 @@ impl crate::operation::record::SingleRule<1> for DropoutBackward {
         }
     }
     async fn backward(&self, _: &[Tensor; 1], _: &Tensor, grad: &Tensor, sink: &mut GradientSink<'_>) -> Result<()> {
-        if crate::autograd::recording() {
-            // Recorded replay must retain the seed's history.
+        // Recorded replay must retain the seed's history. Dynamic devices
+        // have the forward replay packet, not the native add/strided packet.
+        let composed = crate::autograd::recording();
+        #[cfg(feature = "dynamic")]
+        let composed = composed || matches!(grad.device(), crate::DeviceRef::Dynamic(_));
+        if composed {
             return sink
                 .contribute(0, Contribution::Value(self.replay.apply(grad).await?))
                 .await;
@@ -326,8 +339,8 @@ impl Rng {
     /// for nonempty 0<p<1 after validation/input preparation/output allocation.
     /// Empty inputs and p=0/1 consume none. A failed submission may consume its
     /// reservation. Evaluation mode should skip this call; no global train flag.
-    /// On dynamic providers, non-identity dropout and replay require an
-    /// untracked input or `no_grad` and the corresponding DATA entry.
+    /// Dynamic providers replay the saved stream on the cotangent. Tracked
+    /// F16/BF16 inputs also require the F32 DATA entry for that replay.
     pub async fn dropout(&self, input: &Tensor, probability: f64) -> Result<(Tensor, DropoutReplay)> {
         DropoutReplay::new(self.seed(), 0, input.numel(), probability)?
             .apply_with(input, Some(self))

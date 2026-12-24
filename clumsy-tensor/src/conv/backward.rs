@@ -9,25 +9,12 @@ use crate::operation::{
     },
 };
 use clumsy_compute::memory::Global;
-use clumsy_kernels::conv::backward::ConvBackwardArgs;
+use clumsy_kernels::conv::backward::{
+    ConvBackwardArgs,
+    Input,
+    Weight,
+};
 
-#[derive(Clone, Copy, Debug)]
-pub(super) enum Kind {
-    Ordinary1(Conv1dConfig),
-    Ordinary2(Conv2dConfig),
-    Transposed1(ConvTranspose1dConfig),
-    Transposed2(ConvTranspose2dConfig),
-}
-impl Kind {
-    async fn apply(self, input: &Tensor, weight: &Tensor) -> Result<Tensor> {
-        match self {
-            Self::Ordinary1(c) => conv1d(input, weight, c).await,
-            Self::Ordinary2(c) => conv2d(input, weight, c).await,
-            Self::Transposed1(c) => conv_transpose1d(input, weight, c).await,
-            Self::Transposed2(c) => conv_transpose2d(input, weight, c).await,
-        }
-    }
-}
 async fn combine(left: Option<Tensor>, right: Option<Tensor>) -> Result<Option<Tensor>> {
     match (left, right) {
         (Some(a), Some(b)) => Ok(Some(a.add(&b).await?)),
@@ -83,7 +70,7 @@ impl SingleRule<2> for Kind {
         sink.contribute(
             0,
             if dx {
-                Contribution::Value(adjoint(input, weight, grad, *self, true)?)
+                Contribution::Value(adjoint(input, weight, grad, *self, true).await?)
             } else {
                 Contribution::Unrequested
             },
@@ -92,7 +79,7 @@ impl SingleRule<2> for Kind {
         sink.contribute(
             1,
             if dw {
-                Contribution::Value(adjoint(input, weight, grad, *self, false)?)
+                Contribution::Value(adjoint(input, weight, grad, *self, false).await?)
             } else {
                 Contribution::Unrequested
             },
@@ -133,9 +120,9 @@ impl SingleRule<2> for Adjoint {
     ) -> Result<Option<Tensor>> {
         let apply = async |value: &Tensor, grad: &Tensor| {
             if self.input {
-                adjoint(output, value, grad, self.kind, true)
+                adjoint(output, value, grad, self.kind, true).await
             } else {
-                adjoint(value, output, grad, self.kind, false)
+                adjoint(value, output, grad, self.kind, false).await
             }
         };
         let dv = match dv {
@@ -163,9 +150,9 @@ impl SingleRule<2> for Adjoint {
             Contribution::Unrequested
         } else {
             Contribution::Value(if self.input {
-                adjoint(grad, opposite, seed, self.kind, false)?
+                adjoint(grad, opposite, seed, self.kind, false).await?
             } else {
-                adjoint(opposite, grad, seed, self.kind, true)?
+                adjoint(opposite, grad, seed, self.kind, true).await?
             })
         };
         sink.contribute(0, value).await?;
@@ -181,12 +168,16 @@ impl SingleRule<2> for Adjoint {
         sink.contribute(1, value).await
     }
 }
-pub(super) fn record(output: Tensor, input: &Tensor, weight: &Tensor, kind: Kind) -> Result<Tensor> {
+pub(super) fn record(
+    output: Tensor,
+    input: &Tensor,
+    weight: &Tensor,
+    kind: Kind,
+    gradient: &'static GradientServices,
+) -> Result<Tensor> {
     if matches!(input.dtype(), DType::F16 | DType::BF16) {
-        let gradient = super::narrow_gradient(&[input, weight], kind.key())?;
         return record_single(output, [input.clone(), weight.clone()], Narrow(kind), gradient);
     }
-    let gradient = family::float_gradient(output.dtype(), kind.key())?;
     record_single(output, [input.clone(), weight.clone()], kind, gradient)
 }
 
@@ -210,7 +201,7 @@ impl SingleRule<2> for Narrow {
     ) -> Result<()> {
         for (index, needed) in sink.needed::<2>()?.into_iter().enumerate() {
             let contribution = if needed {
-                Contribution::Value(adjoint(input, weight, grad, self.0, index == 0)?)
+                Contribution::Value(adjoint(input, weight, grad, self.0, index == 0).await?)
             } else {
                 Contribution::Unrequested
             };
@@ -220,19 +211,126 @@ impl SingleRule<2> for Narrow {
     }
 }
 
-pub(super) fn tracked(source: &Tensor, weight: &Tensor) -> Result<bool> {
-    let tracked = crate::autograd::recording() && (source.requires_grad() || weight.requires_grad());
-    if tracked {
-        if matches!(source.dtype(), DType::F16 | DType::BF16) {
-            super::narrow_gradient(&[source, weight], "convolution")?;
-        } else {
-            family::check_same_dtype(source, "convolution")?;
-            family::check_same_dtype(weight, "convolution")?;
+pub(super) fn gradient(source: &Tensor, weight: &Tensor) -> Result<Option<&'static GradientServices>> {
+    if !crate::autograd::recording() || !(source.requires_grad() || weight.requires_grad()) {
+        return Ok(None);
+    }
+    if matches!(source.dtype(), DType::F16 | DType::BF16) {
+        return super::narrow_gradient(&[source, weight], "convolution").map(Some);
+    }
+    family::check_same_dtype(source, "convolution")?;
+    family::check_same_dtype(weight, "convolution")?;
+    family::float_gradient(source.dtype(), "convolution").map(Some)
+}
+
+macro_rules! adjoint_types {
+    ($value:expr, $seed:expr, $out:expr, $run:ident) => {
+        match ($value, $seed, $out) {
+            (DType::F16, DType::F32, DType::F32) => $run!(crate::F16, f32, f32),
+            (DType::F32, DType::F32, DType::F32) => $run!(f32, f32, f32),
+            (DType::F64, DType::F64, DType::F64) => $run!(f64, f64, f64),
+            (DType::BF16, DType::BF16, DType::BF16) => $run!(crate::BF16, crate::BF16, crate::BF16),
+            (DType::BF16, DType::F32, DType::F32) => $run!(crate::BF16, f32, f32),
+            (DType::BF16, DType::F32, DType::BF16) => $run!(crate::BF16, f32, crate::BF16),
+            (dtype, _, _) => {
+                return Err(TensorError::UnsupportedOperation {
+                    operation: "convolution backward",
+                    dtype,
+                }
+                .into())
+            }
+        }
+    };
+}
+
+fn entry<T, G, O>(input: bool) -> clumsy_compute::TypedKernel<ConvBackwardArgs<T, G, O>>
+where
+    ConvBackwardArgs<T, G, O>: Entry<Input> + Entry<Weight>,
+{
+    if input {
+        <ConvBackwardArgs<T, G, O> as Entry<Input>>::KERNEL
+    } else {
+        <ConvBackwardArgs<T, G, O> as Entry<Weight>>::KERNEL
+    }
+}
+
+impl Window {
+    fn args<T, G, O>(
+        &self,
+        source: &Tensor,
+        weight: &Tensor,
+        grad: &DynLayout,
+        input: bool,
+        [x, w, g, out]: [usize; 4],
+    ) -> ConvBackwardArgs<T, G, O> {
+        ConvBackwardArgs {
+            source: Global::new(x as *const T),
+            weight: Global::new(w as *const T),
+            gradient: Global::new(g as *const G),
+            output: Global::new_mut(out as *mut O),
+            len: if input { source.numel() } else { weight.numel() } as u64,
+            batch: source.layout().dim(0) as u64,
+            input_channels: source.layout().dim(1) as u64,
+            output_channels: grad.dim(1) as u64,
+            groups: self.groups as u64,
+            input_size: spatial_size(source.layout()),
+            output_size: spatial_size(grad),
+            kernel_size: spatial_size(weight.layout()),
+            stride: self.stride.map(|n| n as u64),
+            dilation: self.dilation.map(|n| n as u64),
+            padding_before: self.padding.map(|p| p[0] as u64),
+            source_strides: spatial_strides(source.layout()),
+            weight_strides: spatial_strides(weight.layout()),
+            gradient_strides: spatial_strides(grad),
+            transposed: u32::from(self.transposed),
+            reserved: 0,
         }
     }
-    Ok(tracked)
+
+    #[cfg(feature = "dynamic")]
+    pub(super) fn offered(
+        &self,
+        device: &crate::DynamicDevice,
+        source: &Tensor,
+        weight: &Tensor,
+        output: &DynLayout,
+        seed: DType,
+    ) -> Result<()> {
+        // Plan against a dense future seed. Submission rechecks the actual
+        // cotangent view. An empty forward may still need nonempty zero VJPs.
+        for (input, target) in [(true, source), (false, weight)] {
+            let Some(destination) = target.gradient_spec() else {
+                continue;
+            };
+            if target.numel() == 0 {
+                continue;
+            }
+            macro_rules! offer {
+                ($ty:ty, $grad:ty, $out:ty) => {{
+                    let offset = |t: &Tensor| core::ptr::null::<$ty>().wrapping_add(t.start_offset()) as usize;
+                    crate::execution::dynamic::planned_kernel::<$out, _>(
+                        device,
+                        &clumsy_kernels::CONV,
+                        entry::<$ty, $grad, $out>(input),
+                        self.args(
+                            source,
+                            weight,
+                            output,
+                            input,
+                            [offset(source), offset(weight), 0, 0],
+                        ),
+                        &[0, 1, 2, 3],
+                        target.numel(),
+                    )?
+                }};
+            }
+            adjoint_types!(source.dtype(), seed, destination.dtype(), offer);
+        }
+        Ok(())
+    }
 }
-fn adjoint(source: &Tensor, weight: &Tensor, grad: &Tensor, kind: Kind, input: bool) -> Result<Tensor> {
+
+async fn adjoint(source: &Tensor, weight: &Tensor, grad: &Tensor, kind: Kind, input: bool) -> Result<Tensor> {
     let gradient_dtype = match source.dtype() {
         DType::F16 => DType::F32,
         DType::BF16 if grad.dtype() == DType::F32 => DType::F32,
@@ -261,45 +359,8 @@ fn adjoint(source: &Tensor, weight: &Tensor, grad: &Tensor, kind: Kind, input: b
         family::check_same_dtype(grad, "convolution adjoint")?;
     }
     let tracked = crate::autograd::recording() && (opposite.requires_grad() || grad.requires_grad());
-    let (expected, stride, dilation, padding, groups, transposed) = match kind {
-        Kind::Ordinary1(c) => {
-            let p = PreparedConv1d::new(source.layout(), weight.layout(), c)?;
-            let pad = p.padding();
-            (
-                p.into_output_layout(),
-                [1, c.stride],
-                [1, c.dilation],
-                [0, pad[0]],
-                c.groups,
-                false,
-            )
-        }
-        Kind::Ordinary2(c) => (
-            PreparedConv2d::new(source.layout(), weight.layout(), c)?.into_output_layout(),
-            c.stride,
-            c.dilation,
-            c.padding.map(|p| p[0]),
-            c.groups,
-            false,
-        ),
-        Kind::Transposed1(c) => (
-            PreparedConvTranspose1d::new(source.layout(), weight.layout(), c)?.into_output_layout(),
-            [1, c.stride],
-            [1, c.dilation],
-            [0, c.padding[0]],
-            c.groups,
-            true,
-        ),
-        Kind::Transposed2(c) => (
-            PreparedConvTranspose2d::new(source.layout(), weight.layout(), c)?.into_output_layout(),
-            c.stride,
-            c.dilation,
-            c.padding.map(|p| p[0]),
-            c.groups,
-            true,
-        ),
-    };
-    if !expected.dims().eq(grad.layout().dims()) {
+    let (prepared, window) = kind.prepare(source, weight)?;
+    if !prepared.output_layout().dims().eq(grad.layout().dims()) {
         return Err(TensorError::ShapeMismatch.into());
     }
     let target = if input { source } else { weight };
@@ -314,54 +375,12 @@ fn adjoint(source: &Tensor, weight: &Tensor, grad: &Tensor, kind: Kind, input: b
     let layout = crate::DynLayout::contiguous(target.layout())?;
     macro_rules! launch {
         ($ty:ty,$grad:ty,$out:ty) => {{
-            let bytes = family::output_bytes(layout.numel(), size_of::<$out>())?;
-            crate::execution::conv::launch(
-                &[source, weight, grad],
-                bytes,
-                if input {
-                    <ConvBackwardArgs<$ty, $grad, $out> as clumsy_compute::Entry<
-                        clumsy_kernels::conv::backward::Input,
-                    >>::KERNEL
-                } else {
-                    <ConvBackwardArgs<$ty, $grad, $out> as clumsy_compute::Entry<
-                        clumsy_kernels::conv::backward::Weight,
-                    >>::KERNEL
-                },
-                "convolution backward",
-                |p, out| ConvBackwardArgs {
-                    source: Global::new(p[0] as *const $ty),
-                    weight: Global::new(p[1] as *const $ty),
-                    gradient: Global::new(p[2] as *const $grad),
-                    output: Global::new_mut(out as *mut $out),
-                    len: layout.numel() as u64,
-                    batch: source.layout().dim(0) as u64,
-                    input_channels: source.layout().dim(1) as u64,
-                    output_channels: grad.layout().dim(1) as u64,
-                    groups: groups as u64,
-                    input_size: spatial_size(source),
-                    output_size: spatial_size(grad),
-                    kernel_size: spatial_size(weight),
-                    stride: stride.map(|n| n as u64),
-                    dilation: dilation.map(|n| n as u64),
-                    padding_before: padding.map(|n| n as u64),
-                    source_strides: spatial_strides(source),
-                    weight_strides: spatial_strides(weight),
-                    gradient_strides: spatial_strides(grad),
-                    transposed: u32::from(transposed),
-                    reserved: 0,
-                },
-            )?
+            window
+                .launch::<$ty, $grad, $out>(source, weight, grad, &layout, input)
+                .await?
         }};
     }
-    let allocation = match (source.dtype(), gradient_dtype, dtype) {
-        (DType::F16, DType::F32, DType::F32) => launch!(crate::F16, f32, f32),
-        (DType::F32, DType::F32, DType::F32) => launch!(f32, f32, f32),
-        (DType::F64, DType::F64, DType::F64) => launch!(f64, f64, f64),
-        (DType::BF16, DType::BF16, DType::BF16) => launch!(crate::BF16, crate::BF16, crate::BF16),
-        (DType::BF16, DType::F32, DType::F32) => launch!(crate::BF16, f32, f32),
-        (DType::BF16, DType::F32, DType::BF16) => launch!(crate::BF16, f32, crate::BF16),
-        _ => unreachable!("tracked floating convolution"),
-    };
+    let allocation = adjoint_types!(source.dtype(), gradient_dtype, dtype, launch);
     // SAFETY: each launch! arm allocates target numel values of exactly `dtype`; the conv backward entry
     // writes all len outputs (zero for degenerate geometry) inline on CPU or enqueued on the source
     // owner's stream.
@@ -377,24 +396,68 @@ fn adjoint(source: &Tensor, weight: &Tensor, grad: &Tensor, kind: Kind, input: b
         Ok(output)
     }
 }
-fn spatial_size(t: &Tensor) -> [u64; 2] {
-    if t.layout().rank() == 3 {
-        [1, t.layout().dim(2) as u64]
-    } else {
-        [t.layout().dim(2) as u64, t.layout().dim(3) as u64]
+
+impl Window {
+    async fn launch<T: TensorElement, G: TensorElement, O: TensorElement>(
+        &self,
+        source: &Tensor,
+        weight: &Tensor,
+        grad: &Tensor,
+        layout: &DynLayout,
+        input: bool,
+    ) -> Result<crate::storage::Allocation>
+    where
+        ConvBackwardArgs<T, G, O>: Entry<Input> + Entry<Weight>,
+    {
+        let kernel = entry::<T, G, O>(input);
+        let inputs = &[source, weight, grad];
+        let bind = |p| self.args::<T, G, O>(source, weight, grad.layout(), input, p);
+        #[cfg(feature = "dynamic")]
+        if let crate::DeviceRef::Dynamic(device) = source.device() {
+            // SAFETY: the checked geometry binds both saved operands and the
+            // actual seed. Each destination gathers once, writing zero for an
+            // empty contraction.
+            let ([output], _) = unsafe {
+                family::launch_dynamic(
+                    family::Family::Conv,
+                    device,
+                    inputs,
+                    [(O::DTYPE, layout)],
+                    (O::DTYPE, &[]),
+                    |i, o, _| {
+                        let args = bind([
+                            i[0].dense::<T>()? as usize,
+                            i[1].dense::<T>()? as usize,
+                            i[2].dense::<G>()? as usize,
+                            o[0].dense::<O>()? as usize,
+                        ]);
+                        Ok(clumsy_compute::Passes::new((kernel, args), None))
+                    },
+                )
+                .await?
+            };
+            return Ok(output);
+        }
+        let bytes = family::output_bytes(layout.numel(), size_of::<O>())?;
+        crate::execution::conv::launch(inputs, bytes, kernel, "convolution backward", |p, out| {
+            bind([p[0], p[1], p[2], out])
+        })
     }
 }
-fn spatial_strides(t: &Tensor) -> [u64; 4] {
+
+fn spatial_size(t: &DynLayout) -> [u64; 2] {
+    if t.rank() == 3 {
+        [1, t.dim(2) as u64]
+    } else {
+        [t.dim(2) as u64, t.dim(3) as u64]
+    }
+}
+fn spatial_strides(t: &DynLayout) -> [u64; 4] {
     if t.numel() == 0 {
         [0; 4]
-    } else if t.layout().rank() == 3 {
-        [
-            t.layout().stride(0) as u64,
-            t.layout().stride(1) as u64,
-            0,
-            t.layout().stride(2) as u64,
-        ]
+    } else if t.rank() == 3 {
+        [t.stride(0) as u64, t.stride(1) as u64, 0, t.stride(2) as u64]
     } else {
-        core::array::from_fn(|a| t.layout().stride(a) as u64)
+        core::array::from_fn(|a| t.stride(a) as u64)
     }
 }

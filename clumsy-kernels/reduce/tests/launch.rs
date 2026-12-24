@@ -98,6 +98,30 @@ fn shader_row_admission_counts_invocations_without_reading_pointers() {
 }
 
 #[test]
+fn shader_normalization_adjoints_count_output_rows_or_columns() {
+    use clumsy_kernels_reduce::backward::{
+        NormGradArgs,
+        RowBackwardKernel,
+    };
+    let mut packet = NormGradArgs::<f64> {
+        source: Global::new(core::ptr::null()),
+        weight: Global::new(core::ptr::null()),
+        grad: Global::new(core::ptr::null()),
+        stats: Global::new(core::ptr::null()),
+        output: Global::new_mut(core::ptr::null_mut()),
+        rows: 7,
+        cols: 513,
+    };
+    let input = f64::RMS_INPUT.admission().unwrap();
+    let weight = f64::NORM_WEIGHT.admission().unwrap();
+    assert_eq!(input(&packet), Ok(7 * 32));
+    assert_eq!(weight(&packet), Ok(513 * 32));
+    packet.rows = 1 << 22;
+    assert!(input(&packet).is_err());
+    assert!(weight(&packet).is_err());
+}
+
+#[test]
 fn layernorm_shader_admission_follows_the_bound_row_plan() {
     use clumsy_kernels_reduce::LayerNormPlan;
     let vector = f32::LAYERNORM_VECTOR.unwrap();

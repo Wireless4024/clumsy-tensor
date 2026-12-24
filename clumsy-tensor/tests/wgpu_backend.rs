@@ -2,8 +2,29 @@
 //! family entries (`cargo xtask spirv`).
 #![cfg(feature = "wgpu")]
 
+#[path = "wgpu_backend/conv.rs"]
+mod conv;
+#[path = "wgpu_backend/coverage.rs"]
+mod coverage;
+#[path = "wgpu_backend/data.rs"]
+mod data;
+#[cfg(feature = "ggml")]
+#[path = "wgpu_backend/ggml.rs"]
+mod ggml;
+#[path = "wgpu_backend/indexing.rs"]
+mod indexing;
+#[path = "wgpu_backend/nn.rs"]
+mod nn;
+#[path = "wgpu_backend/optim.rs"]
+mod optim;
+#[path = "wgpu_backend/pointwise.rs"]
+mod pointwise;
+#[path = "wgpu_backend/reduce.rs"]
+mod reduce;
 #[path = "wgpu_backend/timing.rs"]
 mod timing;
+#[path = "wgpu_backend/unary.rs"]
+mod unary;
 
 use clumsy_compute::{
     BF16,
@@ -111,6 +132,20 @@ use std::{
 };
 
 const LENGTHS: [usize; 5] = [0, 1, 17, 73, 257];
+
+fn vulkan(families: &[&'static str]) -> Result<Device> {
+    let owner = device()?;
+    let Device::Dynamic(dynamic) = &owner else {
+        unreachable!()
+    };
+    assert!(
+        clumsy_wgpu_backend::device_features(dynamic.erased())
+            .unwrap()
+            .contains(clumsy_wgpu_backend::SHADER_PASSTHROUGH)
+    );
+    log_shaders(&owner, families);
+    Ok(owner)
+}
 
 fn device() -> Result<Device> {
     let owner = Device::from_env()?;
@@ -1101,9 +1136,9 @@ async fn wgpu_dense_attention_streams_visible_keys_on_owner() -> Result<()> {
         sdpa_masked_noncausal,
         sdpa_masked_window,
         sdpa_noncausal,
+        sdpa_padded_prefix,
     };
-    let owner = device()?;
-    log_shaders(&owner, &["nn", "data"]);
+    let owner = vulkan(&["nn", "data"])?;
     let rows = async |tokens: usize, phase: f32| -> Result<Tensor> {
         let values = (0..tokens * 2 * 64)
             .map(|index| (index as f32 * 0.37 + phase).sin())
@@ -1131,16 +1166,21 @@ async fn wgpu_dense_attention_streams_visible_keys_on_owner() -> Result<()> {
             sdpa_masked_window(&q, &k, &v, 0.125, 4).await?,
             sdpa_noncausal(&q, &k, &v, 0.125).await?,
             sdpa_masked_noncausal(&q, &k, &v, 0.125).await?,
+            sdpa_padded_prefix(&q, &k, &v, 0.125).await?,
         ])
     };
     for (actual, expected) in run(&owner).await?.iter().zip(run(&Device::Cpu).await?) {
         assert!(actual.device().same_device(&owner.as_ref()));
         assert_eq!(to_le_bytes(actual).await?, to_le_bytes(&expected).await?);
     }
-    let refusal = sdpa(&moved[0].with_grad()?, &moved[1], &moved[2], 8, 0.125, None)
-        .await
-        .unwrap_err();
-    assert!(refusal.downcast_ref::<UnsupportedOperation>().is_some(), "{refusal:#}");
+    for result in [
+        sdpa(&moved[0].with_grad()?, &moved[1], &moved[2], 8, 0.125, None).await,
+        sdpa_noncausal(&moved[0], &moved[1].with_grad()?, &moved[2], 0.125).await,
+        sdpa_padded_prefix(&moved[0], &moved[1], &moved[2].with_grad()?, 0.125).await,
+    ] {
+        let error = result.unwrap_err();
+        assert!(error.is::<UnsupportedOperation>(), "{error:#}");
+    }
     owner.synchronize().await?;
     Ok(())
 }
@@ -1194,6 +1234,7 @@ async fn wgpu_paged_attention_appends_and_decodes_on_owner() -> Result<()> {
             .await?;
         let q = rows(&[0., 0., 1.]).await?;
         let result = cache.attention(1, &batch, &q, 1., BF.then_some(2)).await?;
+        assert!(result.device().same_device(&owner.as_ref()));
         let actual = f32_values(&result.to_dtype(DType::F32).await?).await?;
         let e = 1f32.exp();
         let base = if BF {
@@ -1207,10 +1248,15 @@ async fn wgpu_paged_attention_appends_and_decodes_on_owner() -> Result<()> {
                 "{actual:?}"
             );
         }
+        if BF && dtype == DType::BF16 {
+            let error = cache.attention(1, &batch, &q.with_grad()?, 1., None).await.unwrap_err();
+            assert!(error.is::<UnsupportedOperation>(), "{error:#}");
+        } else if !BF {
+            assert!(cache.attention(1, &batch, &q, 1., Some(2)).await.is_err());
+        }
         Ok(())
     }
-    let owner = device()?;
-    log_shaders(&owner, &["nn", "reduce", "data"]);
+    let owner = vulkan(&["nn", "reduce", "data"])?;
     run::<false>(&owner, DType::F32).await?;
     run::<true>(&owner, DType::BF16).await?;
     run::<true>(&owner, DType::F32).await
@@ -1365,6 +1411,8 @@ async fn wgpu_fill_and_copy_cover_every_word_width() -> Result<()> {
     fill_and_copy_match(&owner, &shorts, same).await?;
     let words: Vec<i32> = (0..73).map(|at| at * 29_000_001 - 1_000_000_000).collect();
     fill_and_copy_match(&owner, &words, same).await?;
+    let doubles: Vec<_> = (0..73).map(|at| f64::from_bits(0xfff8_1234_5678_0000 + at)).collect();
+    fill_and_copy_match(&owner, &doubles, f64::to_bits).await?;
     let halves: Vec<F16> = (0..73).map(|at| F16::from_bits(0x3c00 + at * 257)).collect();
     fill_and_copy_match(&owner, &halves, F16::to_bits).await?;
     let brains: Vec<BF16> = (0..73).map(|at| BF16::from_bits(0x3c00 + at * 257)).collect();
@@ -1502,16 +1550,23 @@ async fn wgpu_random_constructors_and_dropout_share_full_width_streams() -> Resu
     assert!(rng.dropout(&empty, 0.3).await?.1.is_empty());
     let constant = rng.normal(&[3], DType::F32, &owner, 2., 0.).await?;
     assert_eq!(f32_values(&constant).await?, [2.; 3]);
-    let error = rng.dropout(&source.with_grad()?, 0.3).await.unwrap_err();
-    assert!(error.downcast_ref::<UnsupportedOperation>().is_some(), "{error:#}");
+    let tracked = replay.apply(&source.with_grad()?).await?;
+    assert!(tracked.requires_grad());
+    assert_eq!(to_le_bytes(&tracked.detach()).await?, to_le_bytes(&expected).await?);
     let features = clumsy_wgpu_backend::device_features(dynamic.erased()).unwrap();
     if !features.intersects(clumsy_wgpu_backend::OPTIONAL_SHADER_FEATURES) {
-        // A published entry with no runnable record is refused at preparation,
-        // after allocation but before the stream is reserved.
+        // Even a published entry needs a runnable record. This includes
+        // the reverse conversion for a tracked F32 -> BF16 cast.
         let wide = Tensor::from_slice_on(&[1f64; 3], &[3], &owner).await?;
         for error in [
+            source
+                .with_grad_dtype(DType::F64)?
+                .to_dtype(DType::BF16)
+                .await
+                .unwrap_err(),
             rng.normal(&[3], DType::F64, &owner, 0., 1.).await.unwrap_err(),
             rng.dropout(&wide, 0.5).await.unwrap_err(),
+            rng.dropout(&wide.with_grad()?, 0.5).await.unwrap_err(),
         ] {
             assert!(error.downcast_ref::<UnsupportedOperation>().is_some(), "{error:#}");
         }
@@ -1699,26 +1754,15 @@ async fn unsupported_wgpu_traversals_and_operations_return_capability_errors() -
         .view(DynLayout::strided(&[2; 7], &[8192, 2048, 512, 128, 32, 8, 2])?, 0)?;
     for error in [
         mask.where_cond(&scalar, &scalar).await.unwrap_err(),
-        // Full sums still carry at most six axes inline. Tensor doesn't
-        // dispatch F64 softmax even on adapters with optional F64 support.
+        // Full sums still carry at most six axes inline.
         stepped.sum(.., false).await.unwrap_err(),
-        Tensor::from_slice_on(&[BF16::from_f32(1.); 4], &[4], &owner)
-            .await?
-            .softmax(-1)
-            .await
-            .unwrap_err(),
-        Tensor::from_slice_on(&[1f64; 4], &[4], &owner)
-            .await?
-            .softmax(-1)
-            .await
-            .unwrap_err(),
+        scalar.broadcast_as(&[4])?.softmax(-1).await.unwrap_err(),
     ] {
         assert!(error.downcast_ref::<UnsupportedOperation>().is_some(), "{error:#}");
     }
-    // Tensor refuses a tracked input for want of a backward entry; the
-    // error's type depends on the build's native features.
+    // A published forward-only entry is not a derivative.
     let tracked = Tensor::from_slice_on(&[1f32, 2.], &[2], &owner).await?.with_grad()?;
-    let error = tracked.apply(Erf).await.unwrap_err();
+    let error = tracked.apply(Log10).await.unwrap_err();
     assert!(
         matches!(
             error.downcast_ref::<TensorError>(),
@@ -1726,18 +1770,40 @@ async fn unsupported_wgpu_traversals_and_operations_return_capability_errors() -
         ) || error.downcast_ref::<UnsupportedOperation>().is_some(),
         "{error:#}"
     );
-    // A BF16 input has backward kernels on the native devices and none here.
+    let erf = tracked.apply(Erf).await?;
+    let error = backward(&erf, None, BackwardMode::Recorded).await.unwrap_err();
+    assert!(
+        matches!(
+            error.downcast_ref::<TensorError>(),
+            Some(TensorError::HigherOrderNotSupported { .. })
+        ),
+        "{error:#}"
+    );
+    let Device::Dynamic(dynamic) = &owner else {
+        unreachable!()
+    };
+    if !clumsy_wgpu_backend::device_features(dynamic.erased())
+        .unwrap()
+        .intersects(clumsy_wgpu_backend::OPTIONAL_SHADER_FEATURES)
+    {
+        let wide = Tensor::from_slice_on(&[1f64, 2.], &[2], &owner).await?.with_grad()?;
+        let error = wide.silu().await.unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<UnsupportedOperation>().unwrap().operation,
+            "clumsy_silu_f64_backward"
+        );
+    }
     let narrow = Tensor::from_slice(&[1f32, 2.], &[2])?
         .to_dtype(DType::BF16)
         .await?
         .to_device(&owner)
         .await?
         .with_grad()?;
-    let error = narrow.apply(Silu::default()).await.unwrap_err();
-    assert!(error.downcast_ref::<UnsupportedOperation>().is_some(), "{error:#}");
     {
         let _scope = clumsy_tensor::transfer::auto_transfer_scope(true);
-        let error = narrow.softmax(0).await.unwrap_err();
+        // No implicit transfer of a tracked operand, even when its shader
+        // extent is too large. Refuse before packing this broadcast.
+        let error = narrow.broadcast_as(&[1 << 30, 2])?.softmax(-1).await.unwrap_err();
         assert!(error.downcast_ref::<UnsupportedOperation>().is_some(), "{error:#}");
     }
     assert_eq!(f32_values(&dense).await?, [1., 2., 3., 4., 5., 6.]);
@@ -2324,12 +2390,16 @@ async fn wgpu_fp8_encodes_and_decodes_on_owner() -> Result<()> {
     for peak in [36f32, 1e-37] {
         let cpu = Tensor::from_slice(&[peak, -peak / 2., -0.], &[1, 3])?;
         let gpu = cpu.to_device(&owner).await?;
-        compare(
-            clumsy_tensor::quantized::quantize_with::<ScaledF8E4M3FN>(&cpu, Fp8Scale::AbsMax).await?,
-            clumsy_tensor::quantized::quantize_with::<ScaledF8E4M3FN>(&gpu, Fp8Scale::AbsMax).await?,
-            &owner,
-        )
-        .await?;
+        for scale in [Fp8Scale::Value(peak / 448.), Fp8Scale::AbsMax] {
+            eprintln!("WGPU_FP8 peak={peak:e} {scale:?}");
+            compare(
+                clumsy_tensor::quantized::quantize_with::<ScaledF8E4M3FN>(&cpu, scale).await?,
+                clumsy_tensor::quantized::quantize_with::<ScaledF8E4M3FN>(&gpu, scale).await?,
+                &owner,
+            )
+            .await?;
+        }
+        eprintln!("WGPU_FP8 peak={peak:e} blockwise");
         compare(
             clumsy_tensor::quantized::quantize_fp8_blockwise(&cpu).await?,
             clumsy_tensor::quantized::quantize_fp8_blockwise(&gpu).await?,
@@ -2440,35 +2510,20 @@ async fn wgpu_grouped_causal_conv1d_preserves_bf16_views() -> Result<()> {
     assert!(result.device().same_device(&owner.as_ref()));
     assert_eq!(result.shape(), expected.shape());
     assert_eq!(to_le_bytes(&result).await?, to_le_bytes(&expected).await?);
-    assert!(
-        conv1d(&input.with_grad()?, &weight, config)
-            .await
-            .unwrap_err()
-            .is::<UnsupportedOperation>()
-    );
+    let tracked = conv1d(&input.with_grad()?, &weight, config).await?;
+    assert_eq!(tracked.gradient_spec().unwrap().dtype(), DType::F32);
+    assert_eq!(to_le_bytes(&tracked).await?, to_le_bytes(&expected).await?);
     Ok(())
 }
 
 #[clumsy_compute_macros::test]
 #[ignore = "requires a hardware WGPU adapter and CLUMSY_DEVICE=wgpu"]
-async fn wgpu_scan_and_unit_lower_solve_on_owner() -> Result<()> {
+async fn wgpu_unit_lower_solve_on_owner() -> Result<()> {
     use clumsy_tensor::operation::linalg::solve_lower_unit;
 
     let owner = device()?;
-    log_shaders(&owner, &["reduce", "nn"]);
+    log_shaders(&owner, &["nn"]);
     let rows = (0..33 * 64).map(|i| (i % 11) as f32 - 5.).collect::<Vec<_>>();
-    let input = Tensor::from_slice(&rows, &[33, 64])?;
-    let gpu = input.to_device(&owner).await?;
-    let sums = gpu.cumsum(-1).await?;
-    assert!(sums.device().same_device(&owner.as_ref()));
-    assert_eq!(f32_values(&sums).await?, f32_values(&input.cumsum(-1).await?).await?);
-    assert!(
-        gpu.with_grad()?
-            .cumsum(-1)
-            .await
-            .unwrap_err()
-            .is::<UnsupportedOperation>()
-    );
 
     // Cross the fine band's eight-column boundary and the local row limit.
     for (n, k) in [(64, 11), (257, 2)] {
@@ -2485,12 +2540,6 @@ async fn wgpu_scan_and_unit_lower_solve_on_owner() -> Result<()> {
         let x = solve_lower_unit(&a, &b).await?;
         assert!(x.device().same_device(&owner.as_ref()));
         assert_eq!(f32_values(&x).await?, f32_values(&expected).await?);
-        assert!(
-            solve_lower_unit(&a, &b.with_grad()?)
-                .await
-                .unwrap_err()
-                .is::<UnsupportedOperation>()
-        );
     }
     Ok(())
 }
@@ -2897,17 +2946,12 @@ async fn wgpu_layer_norm_binds_independent_statistics_and_packs_views() -> Resul
             );
         }
     }
+    // With only the bias tracked, no statistics save is required.
     let narrow = Tensor::from_slice_on(&[BF16::from_f32(1.); 4], &[4], &owner).await?;
-    let wide = Tensor::from_slice_on(&[1f64; 4], &[4], &owner).await?;
-    for refusal in [
-        layer_norm(&narrow, &narrow, &narrow.with_grad()?, 1e-6)
-            .await
-            .unwrap_err(),
-        layer_norm(&narrow, &narrow, &narrow, 1e-6).await.unwrap_err(),
-        layer_norm(&wide, &wide, &wide, 1e-6).await.unwrap_err(),
-    ] {
-        assert!(refusal.downcast_ref::<UnsupportedOperation>().is_some(), "{refusal:#}");
-    }
+    let bias = narrow.with_grad()?;
+    let result = layer_norm(&narrow, &narrow, &bias, 1e-6).await?;
+    let gradients = backward(&result, None, BackwardMode::Detached).await?;
+    assert_eq!(f32_values(gradients.get(&bias)?.unwrap()).await?, [1.; 4]);
     Ok(())
 }
 
@@ -3206,9 +3250,7 @@ async fn wgpu_rms_norm_runs_the_reduce_family_entries() -> Result<()> {
             );
         }
     }
-    // Rows below the workgroup entry's minimum width and a tracked BF16 input have no entry:
-    // the device declines them, and the CPU computes the short rows where
-    // transfers are permitted.
+    // Short rows use the regular entry. Unit-offset stays in F32 until the final cast.
     let short = narrow((0..3 * 127).map(|at| (at as f32 * 0.11).cos()).collect(), &[3, 127]).await?;
     let scale = narrow(vec![1.25; 127], &[127]).await?;
     let wide = Tensor::from_slice(&[0.5f32; 254], &[2, 127])?;
@@ -3241,14 +3283,21 @@ async fn wgpu_rms_norm_runs_the_reduce_family_entries() -> Result<()> {
             .iter()
             .any(|n| n.operation.kind == "clumsy.function.rms_norm")
     );
-    for refusal in [
-        rms_norm(&moved[0], &moved[1], 1e-6).await.unwrap_err(),
-        rms_norm_unit_offset(&moved[0], &moved[1], 1e-6).await.unwrap_err(),
-        rms_norm(&moved[2], &moved[3], 1e-6).await.unwrap_err(),
-        rms_norm(&tracked, &weight, 1e-6).await.unwrap_err(),
-    ] {
-        assert!(refusal.downcast_ref::<UnsupportedOperation>().is_some(), "{refusal:#}");
-    }
+    assert!(rms_norm(&tracked, &weight, 1e-6).await?.requires_grad());
+    coverage::compare(
+        &rms_norm(&moved[2], &moved[3], 1e-6).await?,
+        &rms_norm(&wide, &ones, 1e-6).await?,
+        &owner,
+        false,
+    )
+    .await?;
+    coverage::compare(
+        &rms_norm_unit_offset(&moved[0], &moved[1], 1e-6).await?,
+        &rms_norm_unit_offset(&short, &scale, 1e-6).await?,
+        &owner,
+        false,
+    )
+    .await?;
     let computed = {
         let _scope = clumsy_tensor::transfer::auto_transfer_scope(true);
         rms_norm(&moved[0], &moved[1], 1e-6).await?
@@ -3854,38 +3903,26 @@ fn arbitrary_blocks(bytes: usize) -> Vec<u8> {
     payload
 }
 
-/// A GGML weight on the device decodes to dense BF16 there, through the
-/// format's own entry, into the bits the CPU decodes: the whole weight and a
-/// slab of its rows as runs of blocks, and a column slice and a transposed
-/// view through the axes their packet carries.
+/// Compare F32, F16 and BF16 reconstruction bit for bit with the CPU,
+/// both for runs of whole blocks and for views that need explicit axes.
 #[cfg(feature = "ggml")]
 #[clumsy_compute_macros::test]
 #[ignore = "requires a WGPU adapter"]
 async fn wgpu_dequantize_decodes_ggml_weights_like_the_cpu() -> Result<()> {
-    use clumsy_tensor::QuantizedFormat;
-    let owner = device()?;
+    async fn compare<T: TensorElement>(cpu: &Tensor, gpu: &Tensor, owner: &Device) -> Result<()> {
+        let expected = clumsy_tensor::quantized::dequantize::<T>(cpu).await?;
+        let decoded = clumsy_tensor::quantized::dequantize::<T>(gpu).await?;
+        assert!(decoded.quantization().is_none());
+        coverage::exact(&expected, &decoded, owner).await
+    }
+    let owner = vulkan(&["ggml"])?;
     // A row of a weight is whole blocks of 256 values, or of Q8_0's 32.
     let (out, hidden) = (6usize, 256usize);
-    for format in [
-        QuantizedFormat::Q8_0,
-        QuantizedFormat::IQ1_S,
-        QuantizedFormat::IQ1_M,
-        QuantizedFormat::IQ2_XXS,
-        QuantizedFormat::IQ2_XS,
-        QuantizedFormat::IQ2_S,
-        QuantizedFormat::IQ3_XXS,
-        QuantizedFormat::IQ3_S,
-        QuantizedFormat::IQ4_XS,
-        QuantizedFormat::Q2_K,
-        QuantizedFormat::Q4_K,
-        QuantizedFormat::Q5_K,
-        QuantizedFormat::Q6_K,
-    ] {
+    for format in ggml::formats() {
         let bytes = arbitrary_blocks(format.bytes_for_shape(&[out, hidden])?);
         let encoded = clumsy_tensor::quantized::from_encoded_format(format, &bytes, &Device::Cpu)
             .await?
-            .reshape(&[out, hidden])?
-            .with_dequant_dtype(DType::BF16)?;
+            .reshape(&[out, hidden])?;
         let moved = encoded.to_device(&owner).await?;
         let views: [(&str, fn(&Tensor) -> Result<Tensor>); 5] = [
             ("whole", |weight| Ok(weight.clone())),
@@ -3896,19 +3933,12 @@ async fn wgpu_dequantize_decodes_ggml_weights_like_the_cpu() -> Result<()> {
             ("transposed", |weight| weight.permute(&[1, 0])),
         ];
         for (name, view) in views {
-            let expected = clumsy_tensor::quantized::dequantize::<BF16>(&view(&encoded)?).await?;
-            let decoded = clumsy_tensor::quantized::dequantize::<BF16>(&view(&moved)?).await?;
-            assert!(decoded.device().same_device(&owner.as_ref()));
-            assert!(decoded.quantization().is_none());
-            assert_eq!(
-                decoded.layout().dims().collect::<Vec<_>>(),
-                expected.layout().dims().collect::<Vec<_>>()
-            );
-            let host = decoded.to_device(&Device::Cpu).await?;
-            let bits = |tensor: &Tensor| -> Result<Vec<u16>> {
-                Ok(tensor.as_slice::<BF16>()?.iter().map(|value| value.to_bits()).collect())
-            };
-            assert_eq!(bits(&host)?, bits(&expected)?, "{} {name}", format.name());
+            let cpu = view(&encoded)?;
+            let gpu = view(&moved)?;
+            eprintln!("{} {name}", format.name());
+            compare::<f32>(&cpu, &gpu, &owner).await?;
+            compare::<F16>(&cpu, &gpu, &owner).await?;
+            compare::<BF16>(&cpu, &gpu, &owner).await?;
         }
     }
     Ok(())
@@ -3919,8 +3949,7 @@ async fn wgpu_dequantize_decodes_ggml_weights_like_the_cpu() -> Result<()> {
 #[ignore = "requires a WGPU adapter"]
 async fn wgpu_ggml_reconstruction_and_mixed_products() -> Result<()> {
     use clumsy_tensor::QuantizedFormat;
-    let owner = device()?;
-    log_shaders(&owner, &["ggml", "data", "nn"]);
+    let owner = vulkan(&["ggml", "data", "nn"])?;
     let (out, hidden) = (6usize, 256usize);
     let bytes = arbitrary_blocks(QuantizedFormat::Q4_K.bytes_for_shape(&[out, hidden])?);
     let encoded = clumsy_tensor::quantized::from_encoded_format(QuantizedFormat::Q4_K, &bytes, &Device::Cpu)
@@ -3960,6 +3989,11 @@ async fn wgpu_ggml_reconstruction_and_mixed_products() -> Result<()> {
         .await?
         .reshape(&[out, hidden])?;
     let moved = host.to_device(&owner).await?.permute(&[1, 0])?;
+    let tracked = Tensor::from_slice_on(&[1f32; 256], &[1, hidden], &owner)
+        .await?
+        .with_grad()?;
+    let error = tracked.matmul(&moved, None).await.unwrap_err();
+    assert!(error.is::<UnsupportedOperation>(), "{error:#}");
     // Compare against the dense reconstruction. An encoded CPU product can
     // additionally quantize the activation to Q8_1, unlike this route.
     for (activation, reconstruction) in [(DType::F32, DType::BF16), (DType::BF16, DType::F32)] {
@@ -4003,8 +4037,7 @@ async fn wgpu_ggml_reconstruction_and_mixed_products() -> Result<()> {
 #[clumsy_compute_macros::test]
 #[ignore = "requires a WGPU adapter"]
 async fn wgpu_bf16_products_decode_ggml_weights() -> Result<()> {
-    use clumsy_tensor::QuantizedFormat;
-    let owner = device()?;
+    let owner = vulkan(&["ggml", "nn"])?;
     let value = |seed: usize| BF16::from_f32(((seed * 7 + 3) % 33) as f32 * 0.25 - 4.);
     async fn bits(tensor: &Tensor) -> Result<Vec<u16>> {
         let host = tensor.to_device(&Device::Cpu).await?;
@@ -4014,41 +4047,10 @@ async fn wgpu_bf16_products_decode_ggml_weights() -> Result<()> {
         let values: Vec<BF16> = (0..dims.iter().product()).map(|at| value(at * seed + 1)).collect();
         Tensor::from_slice(&values, dims)
     };
-    // Arbitrary blocks in which no pair of bytes reads as an infinite or NaN
-    // half, which is all the formats' validation asks.
-    let blocks = |bytes: usize| {
-        let mut state = 0x9e37_79b9u32;
-        let mut payload: Vec<u8> = (0..bytes)
-            .map(|_| {
-                state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-                (state >> 24) as u8
-            })
-            .collect();
-        for pair in payload.as_chunks_mut::<2>().0 {
-            if pair[1] & 0x7c == 0x7c {
-                pair[1] &= !0x40;
-            }
-        }
-        payload
-    };
     // A row of a weight is whole blocks of 256 values, or of Q8_0's 32.
     let (out, hidden) = (8usize, 256usize);
-    for format in [
-        QuantizedFormat::Q8_0,
-        QuantizedFormat::IQ1_S,
-        QuantizedFormat::IQ1_M,
-        QuantizedFormat::IQ2_XXS,
-        QuantizedFormat::IQ2_XS,
-        QuantizedFormat::IQ2_S,
-        QuantizedFormat::IQ3_XXS,
-        QuantizedFormat::IQ3_S,
-        QuantizedFormat::IQ4_XS,
-        QuantizedFormat::Q2_K,
-        QuantizedFormat::Q4_K,
-        QuantizedFormat::Q5_K,
-        QuantizedFormat::Q6_K,
-    ] {
-        let bytes = blocks(format.bytes_for_shape(&[out, hidden])?);
+    for format in ggml::formats() {
+        let bytes = arbitrary_blocks(format.bytes_for_shape(&[out, hidden])?);
         let encoded = clumsy_tensor::quantized::from_encoded_format(format, &bytes, &Device::Cpu)
             .await?
             .with_dequant_dtype(DType::BF16)?;

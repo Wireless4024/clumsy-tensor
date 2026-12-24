@@ -3,6 +3,7 @@ pub mod backward;
 #[cfg(clumsy_host)]
 use clumsy_compute::launch::{
     LaunchContext,
+    LaunchError,
     LaunchPlan,
     PlanResult,
 };
@@ -36,6 +37,16 @@ pub trait ClampKernel: MemoryValue {
 #[clumsy_compute::kernel(plan)]
 pub fn plan<T: Copy>(args: &ClampArgs<T>, _: &(), context: &LaunchContext<'_>) -> PlanResult {
     LaunchPlan::linear(args.len, 256, 4, context)
+}
+/// The shader reads flat or prepared inline axes; it has no external metadata binding.
+#[clumsy_compute::kernel(plan)]
+pub(crate) fn admit<T: Copy>(args: &ClampArgs<T>) -> Result<u64, LaunchError> {
+    if !args.axes.is_contiguous() && !args.axes.has_narrow_dividers() {
+        return Err(LaunchError::InvalidWork(
+            "tensor clamp shader requires flat or prepared axes",
+        ));
+    }
+    Ok(args.len)
 }
 // A device build compiles only the entries its features select, so without
 // the clamp kernel nothing there calls this.
@@ -99,7 +110,7 @@ unsafe fn map<T: MemoryValue + clumsy_compute::FloatBits + PartialOrd>(args: &im
     }
 }
 macro_rules! entries {($($tag:ident => $ty:ty),+) => {$(paste::paste! {
-    #[clumsy_compute::kernel(launch=plan,selection=[<clumsy_clamp_tensor_ $tag>])]
+    #[clumsy_compute::kernel(launch=plan,admit=admit,selection=[<clumsy_clamp_tensor_ $tag>])]
     /// # Safety
     /// The three inputs and axes cover all projected offsets. The disjoint output
     /// covers `len` elements. All buffers remain valid through execution.

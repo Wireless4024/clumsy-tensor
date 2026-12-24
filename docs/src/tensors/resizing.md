@@ -2,7 +2,8 @@
 
 `spatial::upsample_nearest2d(&image, [height, width])` and
 `spatial::upsample_bilinear2d(&image, [height, width], align_corners)` resize rank-four NCHW tensors
-on their current CPU, CUDA or HIP owner. Both shrinking and enlarging are allowed.
+on their current CPU, CUDA, HIP or [WGPU/Vulkan SPIR-V](../backends/wgpu.md) owner.
+Both shrinking and enlarging are allowed.
 The result is independent dense storage; strided/broadcast inputs and nonzero
 offsets are sampled directly, with no intermediate image or host transfer.
 For a separable antialiased filter, use
@@ -65,7 +66,7 @@ of Pillow's rounding policy. Unsupported dtypes return an error.
 
 Floating blends evaluate both weighted products, including zero-weight NaNs and
 infinities, using fused multiply-add for the left product. CPU duplicates the
-neighbor index on an unchanged axis; CUDA/HIP copy values for a full spatial
+neighbor index on an unchanged axis; CUDA, HIP and Vulkan copy values for a full spatial
 identity. These reference-backend distinctions can affect nonfinite results.
 Integer blends retain direct endpoint selection at weights zero and one.
 Bilinear does not promise NaN-payload preservation or bit equality across every
@@ -79,6 +80,11 @@ Shapes, output bytes and nearest coordinate products are checked; nonempty
 bilinear spatial dimensions retain the `2^53` limit. Coordinates round in their
 working type; this limit does not promise exact F32 integer representation.
 Empty unused strides are not evaluated. These checks happen before allocation.
+
+On Vulkan, dimensions and nearest coordinate products must fit U32. F64
+nearest sampling copies bits without Float64 arithmetic. Its gradient, F64
+interpolation and U8/U32 bilinear sampling require Float64 and its float
+controls. Tracking checks the gradient path before returning a result.
 
 Each nonempty nearest/bilinear operation uses one kernel and its final output allocation, without
 atomics, scratch or hidden format conversion. It is a reference sampler, not a
@@ -94,8 +100,8 @@ Nearest backward sums cotangents for every output selecting an input position.
 Bilinear backward reuses the forward's working-type coordinates, fractions and
 edge clamping. Spatial weights are multiplied before the cotangent, including
 zero-weight products; a zero weight does not mask a NaN cotangent. Contributions
-to clamped duplicate neighbors are summed. CUDA/HIP full identity resizing
-copies the cotangent.
+to clamped duplicate neighbors are summed. CUDA, HIP and Vulkan full identity resizes
+copy the cotangent.
 
 Each input gradient gathers output contributions in row-major order without
 atomics or a gradient scratch image. This is a serial correctness reference,
@@ -130,10 +136,10 @@ coefficient preparation and numerical launches.
 
 | Input | Arithmetic |
 | --- | --- |
-| F32/F64 | Working-type weights and sequential FMA accumulation on CPU/CUDA/HIP |
+| F32/F64 | Working-type weights and sequential FMA accumulation on CPU, CUDA, HIP and Vulkan |
 | U8 | F64 coefficient preparation, per-axis I16 quantization, checked I32 accumulation, rounding and saturation after **each** axis |
 
-U8 intentionally keeps ATen CPU-style fixed-point semantics across CPU/CUDA/HIP.
+U8 intentionally keeps ATen CPU-style fixed-point semantics on all four backends.
 Torchvision CUDA instead resizes converted floating pixels and rounds once at
 the end; those two integer contracts are not interchangeable.
 

@@ -18,7 +18,7 @@ use clumsy_tensor::{
     Tensor,
 };
 
-async fn check(device: &Device) -> Result<()> {
+pub(super) async fn check(device: &Device) -> Result<()> {
     // An odd width and nonzero origins exercise partial workgroups and views.
     let c = 67;
     let taps: Vec<_> = (0..4 * c + 1).map(|i| (i % 19) as f32 / 11. - 0.7).collect();
@@ -72,6 +72,7 @@ async fn check(device: &Device) -> Result<()> {
             let state = source.narrow(2, len - 4, 4)?.contiguous().await?;
             let (output, next) = conv(&input, &weights, past.as_ref(), History::Last).await?;
             for (actual, reference) in [(&output, &expected), (&next, &state)] {
+                assert!(actual.device().same_device(&device.as_ref()));
                 assert!(actual.layout().is_contiguous());
                 assert!(actual.layout().dims().eq(reference.layout().dims()));
                 let actual = actual.to_device(&Device::Cpu).await?;

@@ -1,13 +1,16 @@
 # Convolution
 
 `spatial::conv1d(&input, &weight, config)` and `spatial::conv2d(&input, &weight, config)` perform
-forward cross-correlation on CPU, CUDA or HIP. Each returns a fresh dense tensor
+forward cross-correlation on CPU, CUDA, HIP or Vulkan SPIR-V. Each returns a fresh dense tensor
 on the input owner and does not modify either operand. Kernel taps are not reversed.
 `spatial::conv_transpose1d(&input, &weight, config)` and `spatial::conv_transpose2d(&input, &weight, config)`
 supply transposed operations with the same ownership and arithmetic policies.
-[WGPU](../features/clumsy-tensor.md#convolution-family) also runs untracked BF16
-`conv1d` with both operands on the same device. The packet dimensions, strides
-and padded input length must fit in 32 bits.
+
+On [WGPU](../features/clumsy-tensor.md#convolution-family), put both operands
+on the same device. Dimensions, strides and padded spatial extents must fit
+in 32 bits. For transpose, count the expanded extent **before** cropping.
+Tracked calls require the input or weight gradient entry for each trainable
+operand. Freezing one operand removes the need for its adjoint, not its values.
 
 ## One-dimensional shapes and configuration
 

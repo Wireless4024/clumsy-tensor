@@ -2,8 +2,8 @@
 
 `spatial::unfold1d` and `spatial::unfold2d` (im2col) copy sliding patches into an independent dense column
 tensor. `spatial::fold1d` and `spatial::fold2d` (col2im) sum those patches into an image of an explicit
-size. Overlapping patches are **summed, not averaged**. These operations use the
-CPU/CUDA/HIP convolution family and retain their input's dtype and execution owner.
+size. Overlapping patches are **summed, not averaged**. Both operations retain
+the input's dtype and execution owner.
 
 | Function | Input | Output |
 | --- | --- | --- |
@@ -78,7 +78,11 @@ do not automatically switch to im2col plus matmul.
 F32, F64, F16, BF16, U8, U16, U32, and I64 forward values are supported; F32/F64
 add graph VJP and direct JVP with matching cotangents. Capture and encoded storage
 remain unsupported and fail explicitly.
-The shared native exports serve both spatial ranks, without duplicate 1D bodies.
+CPU, CUDA, HIP and [Vulkan SPIR-V](../backends/wgpu.md) use the same pair of
+operations for both ranks. Vulkan requires U32 window coordinates, tap offsets
+and flattened column indices. F64 extraction copies bits; folding needs
+Float64 arithmetic. Tracking checks the opposite entry before launch, even
+when an empty window grid has a nonempty input gradient.
 The low-level contracts are in `clumsy-kernels/conv/src/columns.rs`.
 
 For external terminology, see [PyTorch Unfold](https://docs.pytorch.org/docs/stable/generated/torch.nn.Unfold.html)

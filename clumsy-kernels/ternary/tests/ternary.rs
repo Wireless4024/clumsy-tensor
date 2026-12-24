@@ -431,6 +431,21 @@ fn layout_entries_admit_only_the_packets_they_index() {
     let axes = [3u64, 5, 5, 1, 0, 1, 5, 1];
     let inline = Axes::<6>::try_prepared::<3>(&axes, 2, 15).unwrap();
     assert!(inline.has_narrow_dividers());
+    // Tensor clamp uses one entry for flat and prepared axes. Its native plan
+    // also accepts external axes; only the shader must refuse them.
+    let clamp = <f32 as ClampKernel>::KERNEL.admission().unwrap();
+    let packet = |axes| ClampArgs {
+        input: Global::new(core::ptr::null()),
+        min: Global::new(core::ptr::null()),
+        max: Global::new(core::ptr::null()),
+        output: Global::new_mut(core::ptr::null_mut()),
+        axes,
+        len: 15,
+    };
+    assert_eq!(clamp(&packet(Axes::flat())), Ok(15));
+    assert_eq!(clamp(&packet(inline)), Ok(15));
+    assert!(clamp(&packet(inline.without_dividers())).is_err());
+    assert!(clamp(&packet(Axes::external(Global::new(core::ptr::null()), 2))).is_err());
     let not_flat = LaunchError::InvalidWork("contiguous entry requires contiguous inputs");
     let not_inline = LaunchError::InvalidWork("inline-strided entry requires prepared bounded axes");
     macro_rules! admits {

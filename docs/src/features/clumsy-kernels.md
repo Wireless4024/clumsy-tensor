@@ -59,7 +59,7 @@ does not qualify Tensor admission.
 
 | Entry group | Values and operations | Exports | Workgroup X |
 | --- | --- | --- | --- |
-| Flat unary backward | Selected rules with F32 values/gradients, or BF16 values with BF16/F32 gradients | 94 | 64 |
+| Flat unary backward | 34 F32 and 33 F64 rules with same-type gradients; 30 BF16 rules each with BF16 and F32 gradients | 127 | 64 |
 | [Flat unary backward](../kernels/unary-backward.md) with F32 gradients | 30 F16 operations; `sqr`, `cube`, `powf` and `powi` on raw E4M3FN and E5M2 | 38 | 64 |
 | Grouped unary | Selected F32 operations, including grouped contiguous `abs` | 35 | 64 |
 | Full affine | F16, contiguous and strided; native Float64 intermediates required | 2 | 64 |
@@ -89,7 +89,17 @@ Dispatch along X. Prepared `Tiles2` shaders stride over pairs of workgroup
 widths, so a capped grid can cover the full input. Transpose shaders reuse
 a padded 32-by-33 workgroup tile and require 256 workers. Grouped and
 packet128 entries retain their packet alignment and planner requirements.
-Flat unary backward packets reject external metadata.
+Flat unary backward packets reject external metadata. [Tensor](clumsy-tensor.md#backends)
+packs non-contiguous inputs and seeds on WGPU. The grouped entries are alternatives
+for the native grouped planner, not extra Tensor operations.
+
+WGPU uses the flat and `GridStride1` entries for binary maps, `where_cond`
+and FMA. Tensor-bound clamp accepts flat and prepared axes in the same
+entry. [Accumulation](#initialized-accumulation), multiplication and right-hand
+division gradients, and clamp gradients use flat and prepared `Tiles2`
+entries. For these gradients, wide axes require packing the non-contiguous
+sources on the device instead of binding native metadata. Packet, transpose
+and other traversal choices remain alternatives for the native planners.
 
 Check the receipt for a record without optional capabilities: F64 arithmetic
 requires native Float64. Full F16 affine preserves its rounding contract with
@@ -97,8 +107,8 @@ internal F64 arithmetic; it has no portable record or WGSL translation. Other
 entries may also lack WGSL, as each build receipt reports. FloatExpansion and
 BigDecimal remain excluded. F64 SiLU and affine standalone entries retain F64
 arithmetic and scalar packet values; they require Float64, SZN64 and RTE64,
-without Int64 or F64 denormal preservation. This does not establish Tensor
-WGPU admission for F64.
+without Int64 or F64 denormal preservation. Tensor checks the backward entry's
+requirements before recording a nonempty tracked launch.
 
 F64 ELU and Tanh also compile as standalone contiguous and strided entries.
 Their F64 `copysign` legalization uses U32 words and changes only the sign bit,
@@ -127,7 +137,7 @@ including padding, and keep output storage disjoint from all inputs.
 | Validate indices | One 32-lane workgroup per active row, grid-striding over 1,024-index chunks. Even empty input writes one U64 status. |
 | Gather, index-select | U8, U16, U32, I64, F16, BF16, F32, F64. Scalar and contiguous slice reads; one Y group covers slice tiles by striding. |
 | Scatter, scatter-add, index-add | Same values. One writer per axis lane, in source order, with `update_phase = 0`. No dynamic scratch. The two-phase floating-point atomic exports are excluded. |
-| Index backward | F32, F64, BF16 and BF16↔F32. Each destination gathers its contributions without launch-owned scratch. |
+| Index backward | Seed → destination: F32 → F32, F64 → F64, BF16 → BF16 and F32 → BF16. Each destination gathers its contributions without launch-owned scratch. BF16 → F32 also compiles for all five index widths, but [Tensor](../tensors/indexing.md#value-gradients) requires an F32 seed for an F32 destination. |
 
 These are low-level SPIR-V exports, not Tensor dispatch guarantees. Check the
 record's device requirements, including Float64 where needed.
@@ -138,8 +148,21 @@ Build the `conv` family for standalone SPIR-V and dispatch along X with
 `[64, 1, 1]` workgroups. Use the prepared shapes and element strides, with
 byte origins in the buffer fields. Keep each dense output disjoint from
 its inputs. These entries use the direct workers, not the CUDA/HIP
-pointwise matrix schedule. For Tensor dispatch see the
-[convolution family](clumsy-tensor.md#convolution-family).
+pointwise matrix schedule. The [Tensor convolution routes](clumsy-tensor.md#convolution-family)
+use all 32 ordinary and transposed forward entries and all 12 input and weight
+adjoints. Each padded input axis (expanded axis before cropping for transpose)
+must fit U32, not just the individual packet fields.
+
+Tensor also uses all 32 [pooling entries](../tensors/pooling.md): 16 plain
+forwards, four with saved winners, ten adjoints and two max tangents. Bind
+the winner slot even for a plain forward. Only the paired max entries write
+it, one byte per output for tracked windows of 2–256 elements.
+
+The remaining 37 entries serve [columns](../tensors/image-columns.md) and
+[resize](../tensors/resizing.md). The 16 im2col and col2im entries cover
+both spatial ranks and are each other's floating adjoints. Nearest and
+bilinear use 14 forward and four backward entries. The three bicubic entries
+run one axis at a time; floating backward reuses them with transposed rows.
 
 | Entry | Stored values and constraints |
 | --- | --- |
@@ -158,13 +181,18 @@ Float64 even when 64-bit integer operations use software.
 Use the workgroup `[X, 1, 1]` declared by each entry and dispatch along X.
 Check device limits first: even a record without optional capabilities can
 require 1,024 invocations. F64 arithmetic requires native Float64 and the
-record's float controls, not native Int64. The sum-to-shape, tiled extrema,
-softmax, forward row scan and forward LayerNorm entries report shader invocation counts through
-`TypedKernel::admission`. For extrema this admits a single pass over fewer
+record's float controls, not native Int64. Sum-to-shape, inline full sum, tiled extrema,
+the row extrema mask, both unpartitioned row scans, softmax, normalization,
+class validation and cross-entropy report shader invocation counts through
+`TypedKernel::admission`. Regular row
+adjoints use 32 invocations per row (per column for weight gradients). BF16
+RMSNorm terms and input gradients and the BF16 softmax F32 finalizer use one
+logical invocation per element. For extrema this admits a single pass over fewer
 than 2^31 nonempty input values. Use `PreparedReduce::shader_extreme_plan`
 for scalar-width tiles and keep the unused partials binding distinct.
 For the subset exposed through Tensor, see
-[reductions and normalization](clumsy-tensor.md#reductions-and-normalization).
+[reductions and normalization](clumsy-tensor.md#reductions-and-normalization)
+and [class loss](clumsy-tensor.md#sorting-indexing-and-loss).
 
 | Entry | Values and packet contract | X |
 | --- | --- | --- |
@@ -172,7 +200,7 @@ For the subset exposed through Tensor, see
 | Column sum | F32, F64. Batched workgroup-Y tiles or logical 32-lane inputs. Height is `16 / output_vec`. | 512 |
 | Minimum, maximum, argmin, argmax | BF16, F32, F64. Use the prepared dimensions, physical strides and logical strides. Match `V` to the output vector width (1, 2 or 4). Index outputs are U32; strict entries select the first logical tie or NaN. | 512 / V; 1,024 for simple indices |
 | Full sum; sum of squares | F32/F64 full sum with inline or external axes; contiguous BF16/F32 squares widened to F64. Keep the logical worker count across passes. | 512 |
-| Class validation; cross entropy and backward | U8/U16/U24/U32/I64 labels. Validate the U64 status even for empty input. F32/F64 loss per row or gradient per logit. | 1; 32 |
+| Class validation; cross-entropy and backward | U8/U16/U24/U32/I64 labels. One invocation writes the U64 status even for zero labels. For fewer than 2^31 logits, one workgroup per row writes an F32/F64 loss or a gradient per logit. | 1; 32 |
 | Softmax | Dense F32, F64. Select a subgroup or register entry covering the entire row, or the streaming entry. | 128; 1,024; 1,024 |
 | Inclusive cumulative sum | F32 rows, forward and reverse. Partitioned scans use at most 512 totals, one per contiguous partition in scan order. | 512 |
 | RMSNorm and RMS statistics | BF16 with F32 accumulation, F32, F64. The wide-row entries cover BF16, F32 and BF16 with unit-offset scaling in F32. | 32; 256 |
@@ -210,7 +238,7 @@ Bind every packet view, even an unused input such as the weights in QK.
 | `nn` | Attention backward finalization: optionally scale each physical K or V gradient and round to BF16 before summing groups of 1–127 query heads. | 32 |
 | `nn` | TurboQuant query and output transforms: row-major F32 rotation, strided BF16 queries to F32, or F32 values through the transpose to BF16. | 64 |
 | `nn` | Rotary on the first 64 of 256 channels: BF16 forward, F32 backward with saved BF16 factors. | 64 |
-| `nn` | Strided complex F32 magnitude or power. Requires Float64 and its float controls. | 64 |
+| `nn` | Strided complex F32 [magnitude or power](../tensors/spectral.md), forward only. Requires Float64 and its float controls. | 64 |
 | `transformer` | Four-tap causal delta convolution: token-major BF16 input and output, F32 weights and separate BF16 history buffers in channel-major order. Bind the past buffer even when `has_past` is zero. | 128 |
 | `transformer` | Delta SiLU and QKV split: packed BF16 rows, three distinct BF16 outputs, Q/K group width and repetition count, SiLU evaluator. | 128 |
 | `transformer` | Delta gates: token-major BF16 projections, per-head F32 bias and signed rate, sigmoid evaluator and separate F32 decay and BF16 update outputs. | 128 |
@@ -218,10 +246,13 @@ Bind every packet view, even an unused input such as the weights in QK.
 | `transformer` | Gated output RMS normalization: matching 128-wide BF16 input, gate and output rows, one F32 weight vector, epsilon and SiLU evaluator. | 32 |
 | `transformer` | Single-token F32 gated delta: key-major 128×128 state per head. Bind separate outputs for the new state and readout. Requires nine storage bindings including metadata. | 32 |
 
-For [WGPU inference](../backends/wgpu.md#qwen35-text-inference), host admission
-counts one 32-lane workgroup per 128-wide query/key or gated output row and
-sixteen per head for the recurrent step. The normalization backward entry
-remains a standalone shader.
+For [Fast WGPU inference](../backends/wgpu.md#qwen35-text-inference), count
+one invocation per token and channel for convolution, per packed input element
+for QKV (before repetition), and per token and head for gates. Count one
+32-lane workgroup per 128-wide query/key or gated output row and sixteen per
+head for the recurrent step. The normalization backward entry remains standalone:
+tracked fusion requires the eager column-sum reduction order, while WGPU uses
+indexed axis sums. The two paired-slot replay packets have no shader form.
 
 For split combine, select the smallest covering dimension bucket (32, 64,
 256 or 512) and round the split count **up** to a power of two for the
@@ -247,7 +278,7 @@ strides count decoded elements, not compressed bytes.
 | MMA three-stage: Compact (64×64), Wide and Deep (64×128), Large (128×128) | TF32 and BF16 with F32 accumulation; F16, E4M3FN and E5M2 with F32 or F16 accumulation. | 128 |
 | MMA Wide single-stage (64×128) | BF16 or F16 with F32 accumulation. | 128 |
 | Split-K: partials, then reduction | Aligned row-major F32. Full 64×128 tiles, 1–32 equal partitions of whole K16 panels. Make all partial planes visible before the second dispatch. | 256; 64 |
-| Unit-lower solve | Dense F32, implicit diagonal. Reserve 16 KiB per workgroup. Shader admission counts one group per eight RHS columns per batch through 256 rows, then one invocation per column per batch. | 256 |
+| Unit-lower solve | Dense F32, implicit diagonal. Reserve 16 KiB per workgroup. Shader admission counts one group per eight RHS columns per batch through 256 rows, then one invocation per column per batch. [Tensor's adjoint](clumsy-tensor.md#matmul-routes) reuses this entry. | 256 |
 
 The MMA entries use software matrix arithmetic, not a hardware matrix
 instruction. Supply one nonempty, dense product with 16-byte-aligned inputs,
@@ -264,20 +295,19 @@ route remains excluded because it needs device-wide completion ordering.
 
 ## Optimizer shader builds
 
-Build `optim` for standalone SPIR-V. Pass coefficients from
+Build `optim` for [AdamW on Vulkan SPIR-V](../backends/wgpu.md#first-order-training).
+For standalone launches, pass coefficients from
 `AdamWConfig::prepare` for the current step, including the Nesterov flag.
-Use disjoint initialized buffers and dispatch along X.
-Dense AdamW admits one shader invocation per value for the
-[WGPU Tensor update](../backends/wgpu.md#first-order-training). The BNB8
-entries below are standalone shader builds, not WGPU Tensor updates.
+Use disjoint initialized buffers and dispatch one invocation per value along X,
+rounding up to complete workgroups.
 
 | Entry | State | Workgroup X |
 | --- | --- | --- |
 | AdamW | F32 parameters, gradients and two F32 moment arrays | 64 |
 | BNB8 AdamW | F32 or BF16 parameters, optional F32 master, BF16 or F32 gradients, two byte-code arrays and F32 scales | 256 |
 
-BNB8 needs nine storage bindings including metadata. Bind the master view
-even when unused. For every 256 elements or partial block, supply one scale
+Dense AdamW needs five storage bindings and BNB8 needs nine, including metadata.
+Bind a separate master view even when unused. For every 256 elements or partial block, supply one scale
 per moment and one writable status byte. Reject the update if any status
 is nonzero: a failed block may already have changed some parameters.
 
@@ -302,7 +332,7 @@ decoding a shader packet does not replace the host algorithm's validation.
 | Shared FMA matrix product | F32; matrix edges, K tails and declared external batch metadata | 256 |
 | Wide-stride ALU matrix products | BF16/F32 BT, F16/F32, F16/F16 BT, and E4M3FN/E5M2 with F32 or F16 accumulation BT | 256 |
 | Small transposed ALU matrix product | BF16 storage, F32 accumulation | 32 |
-| Real FFT/STFT | F32; supported radix lengths through 1024 | 128 |
+| [Real FFT/STFT](../tensors/spectral.md) | F32 forward; supported radix lengths through 1024. One workgroup per frame with 16 KiB of scratch. | 128 |
 | Heap argsort | U8, U16, F16, BF16, U32 and I64 keys, U32 indices | 64 |
 | Heap keys-only sort | U32, I64 | 64 |
 
@@ -311,8 +341,9 @@ scratch while preserving ownership. LayerNorm's moments entry still requires
 a device admitting 512 invocations. FFT uses 16 KiB of shared storage and
 requires validated framing and radix factors. Narrow keys-only sorting and
 the tiled/radix sorting routes remain excluded from shader exports because
-their write ownership or launch-sized scratch contracts differ. These
-standalone builds do not by themselves enable Tensor's WGPU routes.
+their write ownership or launch-sized scratch contracts differ. Tensor uses
+[heap argsort and checked gather](../tensors/sorting.md#layouts-and-execution-costs)
+for narrow sorted values on WGPU.
 
 The F64 ALU and F32 overlap shaders each use 12,544 bytes of workgroup storage.
 Their K8 panels keep the ordered contraction and fit the 16 KiB default;
@@ -392,10 +423,12 @@ describes its separate execution coverage.
 ## GGML shader entries
 
 Build `ggml` with `--features ggml`. All thirteen weight formats have F32,
-F16 and BF16 decode entries. For standalone Q8_0 encoding, supply
+F16 and BF16 decode entries. Tensor [Q8_0 encoding](clumsy-tensor.md#quantized-storage)
+and standalone launches use one job per block. Supply
 complete blocks of 32 F32, F16 or BF16 values. Each 64-worker group strides
 over blocks. The payload contains a binary16 scale and 32 signed bytes per
-block. No header is read; the payload and status retain bindings 2 and 3.
+block. Bind the read-only source again for the unused header view; the
+payload and status retain bindings 2 and 3.
 IQ4_XS, Q4_K, Q5_K and Q6_K encoding still require private byte arrays
 outside the shader profile. Their decoders are separate entries.
 
@@ -424,8 +457,9 @@ requires an F32 output plane per part; Stream-K requires two writable F32 tile
 slots per worker after the pack. Finish only after the product writes are
 visible. Check the device's [workgroup storage grant](../backends/wgpu.md#device-limits)
 against the record, even for 64-row tiles. For example, Q8_0 needs 23.5 KiB
-at 64×32 and 42.5 KiB at 128×32. These standalone exports do not enable
-Tensor dispatch.
+at 64×32 and 42.5 KiB at 128×32. These packed products quantize the
+activation as well. Tensor WGPU instead multiplies the original activation
+by the [reconstructed weight](clumsy-tensor.md#matmul-routes).
 
 ## Initialized accumulation
 
@@ -436,7 +470,9 @@ disjoint or have the exact identity mapping of the destination; arbitrary
 overlap is unsupported. Each element uses the configured Add operation and
 stores its result before another invocation. These entries are separate from
 ordinary binary mapping, whose output must be disjoint from both inputs.
-Rank-two transposed sources with two tile-sized axes use a shared-memory
+On WGPU the source must be disjoint; exact self-add uses Add and a copy
+because one buffer cannot be both a read-only and writable binding.
+On CUDA and HIP, rank-two transposed sources with two tile-sized axes use a shared-memory
 exchange to keep source reads and destination updates coalesced; partial
 edge tiles and padded source columns are supported.
 
@@ -449,6 +485,9 @@ axes when the element count and maximum relative element offset fit `i32`.
 Strides affect only the seed address, not the random word. Overwrite never
 reads the destination. Accumulation adds the rounded product (positive zero
 for discarded lanes) to the initialized destination in the same precision.
+
+WGPU reuses the forward F32 or F64 entry on the cotangent. Tensor packs
+strided seeds when needed and accumulates the replayed contribution separately.
 
 ## Multiplication gradient destinations
 
@@ -485,7 +524,7 @@ read storage, but all must be disjoint from the dense writable destination.
 
 The ternary family's tensor-clamp backward entries read the seed and three
 saved operands, then publish one requested parent's contribution directly on
-CPU/CUDA/HIP. F32/F64 keep their working precision. BF16 operands compare in
+CPU, CUDA, HIP and WGPU. F32/F64 keep their working precision. BF16 operands compare in
 F32 and accept BF16 or F32 cotangents; the selected contribution converts to
 its declared destination dtype before Add. Rejected predicates publish positive
 zero, including when the seed is NaN. Add still performs the zero contribution;

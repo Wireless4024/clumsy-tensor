@@ -65,7 +65,9 @@ impl Fp8Header {
         // Nonfinite peaks use a valid provisional header; the checked payload
         // encoder reports the invalid source, including during graph replay.
         let scale = if peak.is_finite() && peak > 0. {
-            scale_div(peak, maximum).max(f32::from_bits(1))
+            // Positive floats sort by bits. A shader's floating max can flush
+            // both a valid subnormal quotient and its lower bound to zero.
+            f32::from_bits(scale_div(peak, maximum).to_bits().max(1))
         } else {
             1.
         };

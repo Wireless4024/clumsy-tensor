@@ -82,22 +82,29 @@ fn phased_native_algorithm_updates_from_fresh_moments_and_encodes_new_scales() {
                 let decoded_m: Vec<_> = (0..len).map(|i| decode_signed(first[i], sm[i / BLOCK])).collect();
                 let decoded_v: Vec<_> = (0..len).map(|i| decode_unsigned(second[i], sv[i / BLOCK])).collect();
                 let coefficients = config.prepare(step).unwrap();
+                let mut args = Bnb8Args {
+                    parameter: Global::new_mut(parameter.as_mut_ptr()),
+                    master: Global::new_mut(core::ptr::null_mut()),
+                    gradient: Global::new(gradient.as_ptr().cast()),
+                    first: Global::new_mut(first.as_mut_ptr()),
+                    second: Global::new_mut(second.as_mut_ptr()),
+                    first_scale: Global::new_mut(sm.as_mut_ptr()),
+                    second_scale: Global::new_mut(sv.as_mut_ptr()),
+                    status: Global::new_mut(status.as_mut_ptr()),
+                    len: len as u64,
+                    use_master: 0,
+                    gradient_bf16: 0,
+                    coefficients,
+                };
+                let admit = args.kernel().admission().unwrap();
+                assert_eq!(admit(&args), Ok(len as u64));
+                if len > 0 {
+                    args.gradient_bf16 = 2;
+                    assert!(admit(&args).is_err());
+                    args.gradient_bf16 = 0;
+                }
                 unsafe {
-                    Bnb8Args {
-                        parameter: Global::new_mut(parameter.as_mut_ptr()),
-                        master: Global::new_mut(core::ptr::null_mut()),
-                        gradient: Global::new(gradient.as_ptr().cast()),
-                        first: Global::new_mut(first.as_mut_ptr()),
-                        second: Global::new_mut(second.as_mut_ptr()),
-                        first_scale: Global::new_mut(sm.as_mut_ptr()),
-                        second_scale: Global::new_mut(sv.as_mut_ptr()),
-                        status: Global::new_mut(status.as_mut_ptr()),
-                        len: len as u64,
-                        use_master: 0,
-                        gradient_bf16: 0,
-                        coefficients,
-                    }
-                    .dispatch();
+                    args.dispatch();
                 }
                 assert!(status.iter().all(|&v| v == 0));
                 if len >= 255 && step == 1 {

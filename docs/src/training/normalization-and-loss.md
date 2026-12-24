@@ -126,7 +126,13 @@ cotangent. Labels are not differentiable. Empty and fully ignored batches have
 a zero sum, a NaN mean and zero logits gradients. Nonempty batches require at
 least one class.
 
-With matching F32/F64 gradients, all three reductions support graph-building
+On Vulkan SPIR-V, keep logits and targets on one device. All three reductions
+support first-order logits gradients; see the [device limits](../backends/wgpu.md#supported-execution).
+The class validator scans nonempty labels on their owner. On CUDA, HIP and
+Vulkan it waits for one eight-byte status, not the labels or logits. Mean
+also uses checked indexing to count supervised targets.
+
+On CPU, CUDA and HIP with matching F32/F64 gradients, all three reductions support graph-building
 backward, joint Hessian-vector products and repeated differentiation. The first
 backward still uses the fused class kernel. Its recorded derivative reuses the
 shared softmax rule and a unit-seed class gradient, retaining the original
@@ -143,19 +149,15 @@ seed value, including when that old value is zero or nonfinite. Labels remain
 nondifferentiable. An empty mean tangent follows the same `0/0` arithmetic as
 the empty mean value; its input derivatives are empty.
 
-The current bounds validator scans labels on their owner and, on CUDA/HIP, reads
-one eight-byte status back to the host. This validation wait is synchronous. It
-does not download label or logit payloads or deliberately trigger a device
-fault.
-
 ## Dropout with explicit replay
 
 `Rng::dropout(&input, probability)` returns `(output, DropoutReplay)`. It uses
 inverted dropout: retained values are multiplied by `1 / (1 - probability)`.
 F32/F64 retain their arithmetic dtype. F16/BF16 multiply in F32 and round once
 to the input dtype. Their cotangents use F32; F64 inputs use F64 cotangents.
-On [WGPU](../features/clumsy-tensor.md#random-numbers), use dropout and replay
-for forward execution only. The differentiation rules below apply to CPU, CUDA and HIP.
+On [WGPU](../features/clumsy-tensor.md#random-numbers), first-order backward
+replays the saved stream on the cotangent. F16/BF16 training needs the F32
+dropout entry as well as the input's entry. F64 needs native shader support.
 
 ```rust
 use clumsy_tensor::{Result, Rng, Tensor, bytes::to_le_bytes};
@@ -175,12 +177,12 @@ async fn run() -> Result<()> {
 The descriptor retains the seed, stream, element count and probability, not a mask
 Tensor or device pointer. `replay.apply(&tensor)` accepts the same element count
 in any shape and consumes no random stream. Backward applies that exact mask and
-scale to its cotangent without advancing the RNG. Detached backward can write
-directly into [gradient storage](../features/clumsy-tensor.md#random-numbers).
+scale to its cotangent without advancing the RNG. On CPU, CUDA and HIP, detached
+backward writes directly into [gradient storage](../features/clumsy-tensor.md#random-numbers).
 Application-managed recomputation can keep the descriptor and replay it directly.
 
-Matching F32/F64 dropout supports graph-building backward. The saved mask and
-scale are fixed decisions; the actual cotangent retains its history for seed
+Matching F32/F64 dropout on those three backends supports graph-building backward.
+The saved mask and scale are fixed; the actual cotangent retains its history for seed
 derivatives and later chain-rule terms. Each reverse order replays the mask,
 so discarded NaN/infinite cotangents still contribute positive zero and no
 new random stream is reserved. An isolated replay has a constant derivative;

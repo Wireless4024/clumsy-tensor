@@ -216,9 +216,10 @@ uses the same forward row entries as CPU/CUDA/HIP. An F32 sum with
 multiple outputs binds its dimensions and strides as an initialized input
 on the source device, uploaded only after the provider offers the entry.
 A full F32 sum carries axes inline; an F32 sum over no elements fills the
-outputs it has with positive zero instead. For BF16 or F32,
-`rms_norm` selects the reduce family's workgroup entry for that type. Its packet
-is the native one without the bias. F32 `layer_norm` takes the
+outputs it has with positive zero instead. For BF16 or F32 rows of at least
+128 values, `rms_norm` tries the workgroup entry without a bias slot. For
+shorter rows, F64, or an unavailable workgroup entry, it uses the regular
+entry and binds the read-only weight to the unused bias slot. F32 `layer_norm` takes the
 input, weight and bias on one owner. For nonempty rows the device must offer
 all entries selected by the [row layout](wgpu.md#supported-execution): the
 vector entry or both moments and affine. In the two-pass case Tensor checks
@@ -318,10 +319,11 @@ cargo test --locked --release -p clumsy-tensor --no-default-features \
 Provider registration does not imply support for every Tensor operation. The
 semantic bridge exposes binary and matmul descriptions. Built-in unary
 operations, fills and copies, selections, fused multiply-adds, casts, random
-fills, dropout of untracked inputs, indexing, and a binary operation the
+fills, dropout and replay gradients, row sorting, indexing, and a binary operation the
 provider does not declare run through their family's kernel entries where
 the provider's module publishes them. The same applies to the
 [supported reductions and normalization](../features/clumsy-tensor.md#reductions-and-normalization),
+[class-index cross-entropy](../features/clumsy-tensor.md#sorting-indexing-and-loss),
 [dense matrix products](../features/clumsy-tensor.md#matmul-routes),
 including products of decoded weights, FP8 encoding and
 [quantized decoding](../features/clumsy-tensor.md#quantized-storage), cached

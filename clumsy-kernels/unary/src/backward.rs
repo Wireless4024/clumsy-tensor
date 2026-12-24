@@ -3,6 +3,7 @@ use crate::unary::UnaryKernel;
 #[cfg(clumsy_host)]
 use clumsy_compute::launch::{
     LaunchContext,
+    LaunchError,
     LaunchPlan,
     PlanResult,
 };
@@ -100,6 +101,15 @@ pub trait BackwardKernel<T, G = T>: UnaryKernel<T> {
 #[clumsy_compute::kernel(plan)]
 pub fn plan<T, P, G>(args: &BackwardArgs<T, P, G>, _: &(), context: &LaunchContext<'_>) -> PlanResult {
     LaunchPlan::linear(args.len, 128, 4, context)
+}
+
+/// The shader has only the four value bindings. Native plans also accept external axes.
+#[clumsy_compute::kernel(plan)]
+pub(crate) fn admit<T, P, G>(args: &BackwardArgs<T, P, G>) -> Result<u64, LaunchError> {
+    if !args.axes.is_contiguous() {
+        return Err(LaunchError::InvalidWork("unary backward shader requires flat axes"));
+    }
+    Ok(args.len)
 }
 
 /// Evaluate the supplied saved output/configuration directly, without running

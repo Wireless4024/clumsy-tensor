@@ -270,9 +270,9 @@ a sample of that kind, not its whole list.
 
 | Shader entry | Packet |
 | --- | --- |
-| `clumsy_copy_<W>` for the words `u8`, `u16`, `u32` | `CopyArgs<W>` |
+| `clumsy_copy_<W>` for the words `u8`, `u16`, `u32`, `u64` | `CopyArgs<W>` |
 | `clumsy_copy_<W>_inline` for the same words | `CopyArgs<W, Axes<2, 4>>` |
-| `clumsy_fill_<W>` for the same words | `FillArgs<W>` |
+| `clumsy_fill_<W>` for the same words | `FillArgs<W>`; the fill value keeps all storage bits, including both halves of a `u64`. The length and byte origin stay bounded. |
 | `clumsy_<op>_f32_contiguous` for `abs`, `affine`, `ceil`, `clamp`, `cos`, `cube`, `derivative_exp`, `derivative_sign`, `elu`, `erf`, `exp`, `floor`, `gelu`, `identity`, `log`, `log10`, `log1p`, `neg`, `normcdf`, `powf`, `powi`, `recip`, `relu`, `round`, `rsqrt`, `sigmoid`, `sign`, `silu`, `sin`, `sqr`, `sqrt`, `tanh`, `uadd`, `udiv`, `umul`, `usub` | `UnaryArgs<f32, P>`; `P` is the operation's parameter: the operation itself, a scalar or `()` |
 | `clumsy_<op>_f32_strided` for the same operations | The same `UnaryArgs<f32, P>` with flat or inline axes; external axes have no shader form |
 | `clumsy_<op>_bf16_contiguous` and `clumsy_<op>_bf16_strided` for the F32 list without `cos`, `derivative_exp`, `derivative_sign`, `log10`, `log1p` and `sin` | `UnaryArgs<BF16, P>`, flat for the first and with flat or inline axes for the second |
@@ -1026,7 +1026,7 @@ into scoped atomic instructions.
 | Full/Approx F32 transcendental selection | Supported leaves use native shader semantics |
 | F32 fused multiply-add | The shader's `Fma` under both policies. A shader environment may evaluate it as a multiplication and an addition, so whether it rounds once is the device's choice |
 | Static `shared_memory!` and `workgroup::barrier()` | A workgroup variable of packed U32 words and a workgroup barrier; see [workgroup memory](#workgroup-memory-and-barriers) |
-| Row sort | Heap argsort to U32 indices and wide-key keys-only sorting as [standalone entries](../features/clumsy-kernels.md#shared-execution-shader-builds). The F32/F64 tile path needs one workgroup per row and is not built for shaders, and narrow keys-only sorting is excluded because it re-reads packed output words that another row's invocation may be writing. These entries do not by themselves enable Tensor WGPU routes |
+| Row sort | [Heap argsort and wide-key keys-only sorting](../features/clumsy-kernels.md#shared-execution-shader-builds) back [Tensor sorting](../tensors/sorting.md). Narrow keys use checked gather rather than re-reading packed output words another row may be writing. The F32/F64 tile path needs one workgroup per row and is not built for shaders. |
 | `Memory` atomics on U32 words | Load, store and read-modify-write on writable storage and workgroup words; see [atomics](#atomics) |
 | `SubgroupValue` collectives | 32 logical lanes: hardware subgroup operations in the record lowered for `subgroup`, workgroup memory and barriers in the portable record; see [logical and hardware subgroups](#logical-and-hardware-subgroups) |
 | `workgroup::Workgroup` and `WorkgroupValue` | One item's state, or one logical subgroup's local value, in each invocation; see [work-items and workgroup values](#work-items-and-workgroup-values) |

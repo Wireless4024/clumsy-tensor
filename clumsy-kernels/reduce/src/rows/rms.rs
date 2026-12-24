@@ -61,6 +61,11 @@ pub(crate) fn rms_plan<T, A>(args: &NormArgs<T, A>, _: &(), context: &LaunchCont
     super::norm_plan(args, &(), context)
 }
 
+#[clumsy_compute::kernel(plan)]
+pub(crate) fn admit_rows<T, A>(args: &NormArgs<T, A>) -> Result<u64, LaunchError> {
+    crate::row_execution::admit(args.rows, args.cols)
+}
+
 /// The metadata predicate of a launcher whose device cannot run [`rms_plan`],
 /// a shader's. It admits the workgroup form only, rows of at least the width
 /// [`rms_workgroup`] names, and returns the invocations the launch asks for:

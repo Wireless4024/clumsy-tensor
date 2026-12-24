@@ -92,7 +92,7 @@ where
         overhead: Option<Duration>,
     ) -> Result<UnaryOutput<'a>> {
         <Self as UnaryOp<T>>::validate_config(&self).map_err(anyhow::Error::msg)?;
-        let backward = crate::autograd::unary_rule::<T, Op>(input)?;
+        let backward = crate::autograd::unary_rule::<T, Op>(input, &self)?;
         let prepared = unary::prepare(input.layout()).map_err(TensorError::from)?;
         if let Some(rule) = &backward {
             crate::spec::extent(prepared.output_layout(), rule.output.dtype)?;

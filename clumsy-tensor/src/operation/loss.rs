@@ -1,12 +1,11 @@
 //! Stable, unweighted class-index cross-entropy; explicit axis and label bounds errors.
 use crate::execution::family;
 use crate::operation::creation;
+use crate::reduce::row_output;
 use crate::{
     DType,
     Device,
-    DynLayout,
     Result,
-    Storage,
     Tensor,
     TensorElement,
 };
@@ -36,6 +35,8 @@ pub enum Reduction {
 /// The target dtype's maximum is ignored (zero loss and gradient); every
 /// other label must be in `[0, classes)`. With no supervised targets, the
 /// sum is zero and the mean is NaN, both with zero logits gradients.
+/// Vulkan SPIR-V supports the loss and first-order logits gradients on
+/// one device. Validation reads back a single status word, not the labels.
 /// Matching F32/F64 logits gradients can retain a graph for repeated
 /// differentiation on CPU, CUDA and HIP.
 pub async fn cross_entropy(
@@ -97,36 +98,11 @@ async fn rows_on_owner(logits: &Tensor, targets: &Tensor) -> Result<Tensor> {
     );
     crate::capture::reject("cross entropy capture")?;
     let tracked = family::track_values(&[logits], "cross entropy")?;
-    macro_rules! run {
-        ($T:ty,$I:ty) => {{
-            let moved = family::prepare(
-                family::Family::Reduce,
-                logits,
-                &[logits, targets],
-                family::output_bytes(rows, size_of::<$T>())?,
-                <$T as CrossEntropyKernel<$I>>::FORWARD,
-                "cross entropy",
-            )
-            .await?;
-            let (source, targets) = moved
-                .as_ref()
-                .map_or((logits, targets), |values| (&values[0], &values[1]));
-            let source = source.contiguous().await?;
-            let targets = targets.contiguous().await?;
-            let result = forward::<$T, $I>(&source, &targets, &shape, rows, cols).await?;
-            let result = if tracked {
-                vjp::record(result, source, targets)?
-            } else {
-                result
-            };
-            Ok(result)
-        }};
-    }
     macro_rules! values {
         ($I:ty) => {
             match logits.dtype() {
-                DType::F32 => run!(f32, $I),
-                DType::F64 => run!(f64, $I),
+                DType::F32 => forward::<f32, $I>(logits, targets, &shape, rows, cols, tracked).await,
+                DType::F64 => forward::<f64, $I>(logits, targets, &shape, rows, cols, tracked).await,
                 _ => unreachable!(),
             }
         };
@@ -150,103 +126,131 @@ async fn supervised_rows(x: &Tensor, labels: &Tensor) -> Result<Tensor> {
     let indices = labels.contiguous().await?.reshape(&[labels.numel()])?;
     ones.index_select(&indices, 0).await?.reshape(labels.layout())
 }
+#[allow(clippy::await_holding_refcell_ref)] // Keep labels stable from validation through submission.
 async fn forward<T: TensorElement + CrossEntropyKernel<I>, I: TensorElement + ClassKernel>(
-    x: &Tensor,
-    labels: &Tensor,
+    logits: &Tensor,
+    targets: &Tensor,
     shape: &[usize],
     rows: usize,
     cols: usize,
+    tracked: bool,
 ) -> Result<Tensor> {
+    let moved = family::prepare(
+        family::Family::Reduce,
+        logits,
+        &[logits, targets],
+        family::output_bytes(rows, size_of::<T>())?,
+        T::FORWARD,
+        "cross entropy",
+    )
+    .await?;
+    let (x, labels) = moved
+        .as_ref()
+        .map_or((logits, targets), |values| (&values[0], &values[1]));
+    #[cfg(feature = "dynamic")]
+    if let crate::DeviceRef::Dynamic(device) = x.device()
+        && rows != 0
+    {
+        // Check the packed extents before materializing a broadcast, and don't
+        // record a forward-only bundle. Submission checks the actual offsets.
+        use crate::execution::dynamic::planned_kernel;
+        use clumsy_kernels::REDUCE;
+        let args = CrossEntropyArgs {
+            logits: Global::new(core::ptr::null()),
+            labels: Global::new(core::ptr::null()),
+            grad: Global::new(core::ptr::null()),
+            output: Global::new_mut(core::ptr::null_mut()),
+            rows: rows as u64,
+            cols: cols as u64,
+        };
+        planned_kernel::<T, _>(device, &REDUCE, T::FORWARD, args, &[0, 1, 0, 2], rows)?;
+        if tracked {
+            planned_kernel::<T, _>(device, &REDUCE, T::BACKWARD, args, &[0, 1, 2, 3], x.numel())?;
+        }
+    }
+    let x = x.contiguous().await?;
+    let labels = labels.contiguous().await?;
+    let guard = labels.storage().read()?;
     if rows != 0 {
-        let status = family::launch(
-            family::Family::Reduce,
-            &[labels],
-            8,
-            &[],
-            I::VALIDATE,
-            "cross entropy labels",
-            |p, out, _| ClassArgs {
-                labels: Global::new(p[0] as *const I),
-                output: Global::new_mut(out as *mut u64),
-                rows: rows as u64,
-                cols: cols as u64,
-            },
-        )?;
-        let status = Tensor::from_storage(
-            // SAFETY: the single-thread label validator stores the one u64 status this 8-byte allocation holds,
-            // ordered on the labels' owner stream before the CPU readback below.
-            unsafe { Storage::initialized(DType::U64, status) },
-            DynLayout::contiguous(&[1])?,
-            0,
-        )?
+        // SAFETY: one dense label per row, one fully written U64 status.
+        let status = unsafe {
+            row_output::<u64, _>(&[&labels], &[1], I::VALIDATE, |i, out| {
+                Ok(ClassArgs {
+                    labels: Global::new(i[0].dense::<I>()?),
+                    output: Global::new_mut(out),
+                    rows: rows as u64,
+                    cols: cols as u64,
+                })
+            })
+            .await?
+        }
         .to_device(&Device::Cpu)
         .await?;
         if let Some(position) = clumsy_compute::KernelStatus::from_raw(status.as_slice::<u64>()?[0]).position() {
             anyhow::bail!("cross entropy label at row {position} is outside [0, {cols})");
         }
     }
-    let allocation = family::launch(
-        family::Family::Reduce,
-        &[x, labels],
-        family::output_bytes(rows, size_of::<T>())?,
-        &[],
-        T::FORWARD,
-        "cross entropy",
-        |p, out, _| CrossEntropyArgs {
-            logits: Global::new(p[0] as *const T),
-            labels: Global::new(p[1] as *const I),
-            grad: Global::new(core::ptr::null()),
-            output: Global::new_mut(out as *mut T),
-            rows: rows as u64,
-            cols: cols as u64,
-        },
-    )?;
-    Tensor::from_storage(
-        // SAFETY: the allocation holds rows T values and the forward entry writes one loss per row (zero for
-        // masked labels, NaN for raw invalid ones), inline on CPU or enqueued on the logits owner's stream;
-        unsafe { Storage::initialized(T::DTYPE, allocation) },
-        DynLayout::contiguous(shape)?,
-        0,
-    )
+    // SAFETY: packed rows × cols logits and one label per row. Forward writes
+    // every loss and binds the unused seed slot to the read-only logits.
+    let result = unsafe {
+        row_output::<T, _>(&[&x.detach(), &labels], shape, T::FORWARD, |i, out| {
+            let logits = Global::new(i[0].dense::<T>()?);
+            Ok(CrossEntropyArgs {
+                logits,
+                labels: Global::new(i[1].dense::<I>()?),
+                grad: logits,
+                output: Global::new_mut(out),
+                rows: rows as u64,
+                cols: cols as u64,
+            })
+        })
+        .await?
+    };
+    drop(guard);
+    if tracked {
+        vjp::record(result, x, labels)
+    } else {
+        Ok(result)
+    }
 }
 async fn backward(x: &Tensor, labels: &Tensor, grad: &Tensor) -> Result<Tensor> {
     let tracked = family::track_values(&[x, grad], "cross entropy backward")?;
     let grad = grad.contiguous().await?;
     let rows = labels.numel();
     let cols = x.layout().dim(x.layout().rank() - 1);
-    fn run<T: TensorElement + CrossEntropyKernel<I>, I: TensorElement + ClassKernel>(
+    async fn run<T: TensorElement + CrossEntropyKernel<I>, I: TensorElement + ClassKernel>(
         x: &Tensor,
         labels: &Tensor,
         grad: &Tensor,
         rows: usize,
         cols: usize,
     ) -> Result<Tensor> {
-        let a = family::launch(
-            family::Family::Reduce,
-            &[x, labels, grad],
-            family::output_bytes(x.numel(), size_of::<T>())?,
-            &[],
-            T::BACKWARD,
-            "cross entropy backward",
-            |p, out, _| CrossEntropyArgs {
-                logits: Global::new(p[0] as *const T),
-                labels: Global::new(p[1] as *const I),
-                grad: Global::new(p[2] as *const T),
-                output: Global::new_mut(out as *mut T),
-                rows: rows as u64,
-                cols: cols as u64,
-            },
-        )?;
-        // SAFETY: the allocation holds x.numel() = rows*cols T values and the backward entry writes every
-        // column of every row (zero or NaN for unsupervised rows), inline on CPU or enqueued on the logits
-        // owner's stream.
-        Tensor::from_storage(unsafe { Storage::initialized(T::DTYPE, a) }, x.layout().clone(), 0)
+        // SAFETY: saved dense logits and labels, one packed seed per loss.
+        // Backward writes every logit, including zeros for masked rows.
+        unsafe {
+            row_output::<T, _>(
+                &[&x.detach(), labels, &grad.detach()],
+                &x.shape(),
+                T::BACKWARD,
+                |i, out| {
+                    Ok(CrossEntropyArgs {
+                        logits: Global::new(i[0].dense::<T>()?),
+                        labels: Global::new(i[1].dense::<I>()?),
+                        grad: Global::new(i[2].dense::<T>()?),
+                        output: Global::new_mut(out),
+                        rows: rows as u64,
+                        cols: cols as u64,
+                    })
+                },
+            )
+            .await
+        }
     }
     macro_rules! values {
         ($I:ty) => {
             match x.dtype() {
-                DType::F32 => run::<f32, $I>(x, labels, &grad, rows, cols),
-                DType::F64 => run::<f64, $I>(x, labels, &grad, rows, cols),
+                DType::F32 => run::<f32, $I>(x, labels, &grad, rows, cols).await,
+                DType::F64 => run::<f64, $I>(x, labels, &grad, rows, cols).await,
                 _ => unreachable!(),
             }
         };

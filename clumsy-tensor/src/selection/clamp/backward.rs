@@ -28,17 +28,7 @@ use clumsy_kernels::ternary::clamp::backward::{
 };
 
 pub(super) fn admitted(inputs: &[Tensor; 3], grad: &Tensor) -> bool {
-    let owner = match grad.device() {
-        DeviceRef::Cpu => true,
-        #[cfg(feature = "cuda")]
-        DeviceRef::Cuda(_) => true,
-        #[cfg(feature = "hip")]
-        DeviceRef::Hip(_) => true,
-        #[cfg(feature = "dynamic")]
-        DeviceRef::Dynamic(_) => false,
-    };
-    owner
-        && !crate::autograd::recording()
+    !crate::autograd::recording()
         && !crate::capture::is_recording_session()
         && inputs.iter().all(|input| {
             input.device().same_device(&grad.device())
@@ -57,28 +47,13 @@ pub(super) fn admitted(inputs: &[Tensor; 3], grad: &Tensor) -> bool {
 }
 
 pub(super) async fn run(inputs: &[Tensor; 3], grad: &Tensor, sink: &mut GradientSink<'_>) -> Result<()> {
-    let sources = [grad, &inputs[0], &inputs[1], &inputs[2]];
-    let rank = grad.layout().rank();
-    let len = grad.numel();
-    let mut words = Vec::new();
-    let axes = if sources.iter().all(|source| source.layout().is_contiguous()) {
-        Axes::<7>::flat()
-    } else {
-        words.extend(grad.layout().dims().map(|d| d as u64));
-        for source in sources {
-            words.extend((0..rank).map(|axis| source.layout().stride(axis) as u64));
-        }
-        Axes::<7>::try_prepared::<4>(&words, rank, len)
-            .unwrap_or_else(|| Axes::external(Global::new(core::ptr::null()), rank))
+    let mut values = [grad.clone(), inputs[0].clone(), inputs[1].clone(), inputs[2].clone()];
+    let (axes, metadata) = crate::execution::family::gradient_axes(&mut values).await?;
+    let [seed, x, lo, hi] = values.each_ref();
+    let sources: &[&Tensor] = match &metadata {
+        Some(table) => &[seed, x, lo, hi, table],
+        None => &[seed, x, lo, hi],
     };
-    let words = if axes.is_indirect() {
-        words.into_boxed_slice()
-    } else {
-        Box::default()
-    };
-    let owner = grad.device().to_owned();
-    let metadata = Tensor::from_slice_on(&words, &[words.len()], &owner).await?;
-    let sources = [sources[0], sources[1], sources[2], sources[3], &metadata];
     for (parent, needed) in sink.needed::<3>()?.into_iter().enumerate() {
         if !needed {
             sink.contribute(parent, Contribution::Unrequested).await?;
@@ -87,19 +62,19 @@ pub(super) async fn run(inputs: &[Tensor; 3], grad: &Tensor, sink: &mut Gradient
         sink.write(parent, async |target, mode| {
             match (inputs[0].dtype(), grad.dtype(), target.dtype()) {
                 (DType::F32, DType::F32, DType::F32) => {
-                    write::<f32, f32, f32>(&sources, axes, parent, target, mode).await
+                    write::<f32, f32, f32>(sources, axes, parent, target, mode).await
                 }
                 (DType::F64, DType::F64, DType::F64) => {
-                    write::<f64, f64, f64>(&sources, axes, parent, target, mode).await
+                    write::<f64, f64, f64>(sources, axes, parent, target, mode).await
                 }
                 (DType::BF16, DType::BF16, DType::BF16) => {
-                    write::<BF16, BF16, BF16>(&sources, axes, parent, target, mode).await
+                    write::<BF16, BF16, BF16>(sources, axes, parent, target, mode).await
                 }
                 (DType::BF16, DType::F32, DType::F32) => {
-                    write::<BF16, f32, f32>(&sources, axes, parent, target, mode).await
+                    write::<BF16, f32, f32>(sources, axes, parent, target, mode).await
                 }
                 (DType::BF16, DType::F32, DType::BF16) => {
-                    write::<BF16, f32, BF16>(&sources, axes, parent, target, mode).await
+                    write::<BF16, f32, BF16>(sources, axes, parent, target, mode).await
                 }
                 _ => unreachable!("admitted clamp gradient signature"),
             }
@@ -109,7 +84,7 @@ pub(super) async fn run(inputs: &[Tensor; 3], grad: &Tensor, sink: &mut Gradient
     Ok(())
 }
 
-fn transposed_layout(sources: &[&Tensor; 5]) -> bool {
+fn transposed_layout(sources: &[&Tensor]) -> bool {
     let seed = sources[0];
     seed.layout().rank() == 2
         && sources[..4]
@@ -140,7 +115,7 @@ fn transposed_layout(sources: &[&Tensor; 5]) -> bool {
 }
 
 async fn write<S: TensorElement, G: TensorElement, D: TensorElement + TransposeClampKernel<S, G>>(
-    sources: &[&Tensor; 5],
+    sources: &[&Tensor],
     axes: Axes<7>,
     parent: usize,
     target: &mut TensorMut,
@@ -204,7 +179,10 @@ async fn write<S: TensorElement, G: TensorElement, D: TensorElement + TransposeC
                         min: Global::new(inputs[2].dense::<S>()?),
                         max: Global::new(inputs[3].dense::<S>()?),
                         output: Global::new_mut(outputs[0].dense::<D>()?),
-                        axes: axes.with_metadata(Global::new(inputs[4].dense::<u64>()?)),
+                        axes: match inputs.get(4) {
+                            Some(table) => axes.with_metadata(Global::new(table.dense::<u64>()?)),
+                            None => axes,
+                        },
                         ..descriptor
                     })
                 },

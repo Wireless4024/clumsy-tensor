@@ -441,9 +441,12 @@ unsafe fn encode_geometry<X: crate::memory::MemoryValue + crate::CastImpl<f32>, 
                     } else {
                         super::scale_div(peak, 448.)
                     };
+                    // Fitted scales are nonnegative. Test the bit range so a shader
+                    // comparison cannot flush a valid subnormal scale to zero.
+                    let bits = scale.to_bits();
                     let error = if !peak.is_finite() {
                         1
-                    } else if !scale.is_finite() || scale < 0. || (scale == 0. && !full_rows) {
+                    } else if bits >= f32::INFINITY.to_bits() || (!full_rows && bits == 0) {
                         2
                     } else {
                         0

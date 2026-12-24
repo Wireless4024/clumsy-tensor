@@ -377,7 +377,7 @@ pub unsafe fn clumsy_cumsum_rows_f32(args: RowArgs<f32>) {
 /// executing clumsy_cumsum_rows_f32, and reversing each output row.
 /// # Safety
 /// The forward entry's disjoint extents and 512-work-item launch contract apply.
-#[clumsy_compute::kernel(launch=plan, shader_workgroup=[512,1,1])]
+#[clumsy_compute::kernel(launch=plan, admit=admit, shader_workgroup=[512,1,1])]
 pub unsafe fn clumsy_reverse_cumsum_rows_f32(args: RowArgs<f32>) {
     row_scan::<true>(args);
 }

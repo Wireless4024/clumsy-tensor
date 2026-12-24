@@ -17,9 +17,41 @@ use clumsy_compute::{
     memory::Global,
 };
 
+/// Equal-shape gradient workers read the seed and saved values in one pass.
+/// External axes have no shader binding: materialize just the non-dense views
+/// on that owner instead of uploading a table the shader can't use.
+pub(crate) async fn gradient_axes<const N: usize, const ROWS: usize>(
+    sources: &mut [Tensor; N],
+) -> Result<(Axes<ROWS>, Option<Tensor>)> {
+    if sources.iter().all(|x| x.layout().is_contiguous()) {
+        return Ok((Axes::flat(), None));
+    }
+    let layout = sources[0].layout();
+    let rank = layout.rank();
+    let mut words = Vec::with_capacity((N + 1) * rank);
+    words.extend(layout.dims().map(|d| d as u64));
+    for source in sources.iter() {
+        words.extend((0..rank).map(|axis| source.layout().stride(axis) as u64));
+    }
+    if let Some(axes) = Axes::try_prepared::<N>(&words, rank, layout.numel()) {
+        return Ok((axes, None));
+    }
+    #[cfg(feature = "dynamic")]
+    if matches!(sources[0].device(), crate::DeviceRef::Dynamic(_)) {
+        for source in sources {
+            *source = crate::data::packed(source).await?;
+        }
+        return Ok((Axes::flat(), None));
+    }
+    let owner = sources[0].device().to_owned();
+    let table = Tensor::from_slice_on(&words, &[words.len()], &owner).await?;
+    Ok((Axes::external(Global::new(core::ptr::null()), rank), Some(table)))
+}
+
 /// The built-in family whose image holds the entry on a GPU backend.
 #[derive(Clone, Copy)]
 pub(crate) enum Family {
+    #[cfg(feature = "dynamic")]
     Nn,
     Ternary,
     Data,
@@ -31,6 +63,7 @@ pub(crate) enum Family {
 impl Family {
     fn module(self) -> &'static clumsy_kernels::Module {
         match self {
+            #[cfg(feature = "dynamic")]
             Family::Nn => &clumsy_kernels::NN,
             Family::Ternary => &clumsy_kernels::TERNARY,
             Family::Data => &clumsy_kernels::DATA,

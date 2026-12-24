@@ -17,41 +17,29 @@ use clumsy_kernels::reduce::backward::bf16::{
     },
 };
 
-fn native(source: &Tensor) -> bool {
-    match source.device() {
-        #[cfg(feature = "cuda")]
-        crate::DeviceRef::Cuda(_) => true,
-        #[cfg(feature = "hip")]
-        crate::DeviceRef::Hip(_) => true,
-        _ => false,
-    }
-}
-
-fn softmax_output(probabilities: &Tensor, terms: &Tensor, dot: &Tensor) -> Result<Tensor> {
+async fn softmax_output(probabilities: &Tensor, terms: &Tensor, dot: &Tensor) -> Result<Option<Tensor>> {
     let (rows, cols) = rows_and_cols(probabilities);
-    let allocation = family::launch(
-        family::Family::Reduce,
-        &[probabilities, terms, dot],
-        output_bytes(terms.numel(), size_of::<f32>())?,
-        &[],
-        clumsy_softmax_backward_bf16_f32_output::TYPED,
-        "BF16 softmax F32 gradient output",
-        |p, out, _| SoftmaxOutputArgs {
-            values: Global::new(p[0] as *const f32),
-            terms: Global::new(p[1] as *const f32),
-            dot: Global::new(p[2] as *const f32),
-            output: Global::new_mut(out as *mut f32),
-            rows: rows as u64,
-            cols: cols as u64,
-        },
-    )?;
+    let entry = clumsy_softmax_backward_bf16_f32_output::TYPED;
     // SAFETY: casts, binary terms and the reduction are dense; the finalizer
     // initializes every value of the fresh dense F32 output, including tails.
-    Tensor::from_storage(
-        unsafe { Storage::initialized(DType::F32, allocation) },
-        terms.layout().clone(),
-        0,
-    )
+    let result = unsafe {
+        row_output::<f32, _>(&[probabilities, terms, dot], &terms.shape(), entry, |i, out| {
+            Ok(SoftmaxOutputArgs {
+                values: Global::new(i[0].dense::<f32>()?),
+                terms: Global::new(i[1].dense::<f32>()?),
+                dot: Global::new(i[2].dense::<f32>()?),
+                output: Global::new_mut(out),
+                rows: rows as u64,
+                cols: cols as u64,
+            })
+        })
+        .await
+    };
+    match result {
+        #[cfg(feature = "dynamic")]
+        Err(error) if declined(probabilities, entry, &error) => Ok(None),
+        result => result.map(Some),
+    }
 }
 
 fn fused_rows(source: &Tensor) -> Result<bool> {
@@ -106,8 +94,27 @@ fn softmax_fused(values: &Tensor, grad: &Tensor) -> Result<Tensor> {
     )
 }
 
+#[cfg(feature = "dynamic")]
+fn offer_row_sum(device: &crate::DynamicDevice, layout: &crate::DynLayout) -> Result<()> {
+    let mut shape = layout.dims().collect::<crate::ShapeVec>();
+    *shape.last_mut().expect("ranked rows") = 1;
+    sum_to_offered(
+        device,
+        &crate::DynLayout::contiguous(layout)?,
+        &crate::DynLayout::contiguous(shape.as_slice())?,
+    )
+}
+
 pub(crate) async fn bf16_softmax_rows(source: &Tensor) -> Result<Tensor> {
     let gradient = family::bf16_gradient(&[source], "BF16 softmax")?;
+    #[cfg(feature = "dynamic")]
+    if let crate::DeviceRef::Dynamic(device) = source.device()
+        && crate::autograd::recording()
+        && source.requires_grad()
+        && !source.is_empty()
+    {
+        offer_row_sum(device, source.layout())?;
+    }
     let (rows, cols) = rows_and_cols(source);
     let wide = crate::no_grad(source.to_dtype(DType::F32)).await?;
     let output = real_softmax::<f32>(&wide, rows, cols)
@@ -148,8 +155,10 @@ impl SingleRule<1> for Bf16Softmax {
         let probabilities = output.to_dtype(grad.dtype()).await?;
         let terms = probabilities.mul(grad).await?.to_dtype(DType::F32).await?;
         let dot = terms.sum(crate::D::Minus1, true).await?;
-        if grad.dtype() == DType::F32 && native(output) {
-            let dx = softmax_output(&probabilities, &terms, &dot)?;
+        if grad.dtype() == DType::F32
+            && !matches!(output.device(), crate::DeviceRef::Cpu)
+            && let Some(dx) = softmax_output(&probabilities, &terms, &dot).await?
+        {
             return sink.contribute(0, Contribution::Value(dx)).await;
         }
         let dx = terms
@@ -159,6 +168,81 @@ impl SingleRule<1> for Bf16Softmax {
             .await?;
         sink.contribute(0, Contribution::Value(dx)).await
     }
+}
+
+// Unlike the real row VJP, the BF16 rounding boundaries need these stages.
+// Admit only requested destinations, before accepting a tracked forward.
+#[cfg(feature = "dynamic")]
+pub(in crate::reduce) fn admit_rms_bf16<G: TensorElement + BackwardKernel>(
+    device: &crate::DynamicDevice,
+    layout: &crate::DynLayout,
+    input: Option<&crate::GradientSpec>,
+    weight_needed: bool,
+) -> Result<()> {
+    use crate::execution::dynamic::planned_kernel;
+    use clumsy_kernels::REDUCE;
+    use core::ptr::{
+        null,
+        null_mut,
+    };
+    let cols = layout.dim(layout.rank() - 1) as u64;
+    let rows = layout.numel() as u64 / cols;
+    planned_kernel::<f32, _>(
+        device,
+        &REDUCE,
+        clumsy_rmsnorm_stats_bf16::TYPED,
+        NormStatsArgs {
+            source: Global::new(null()),
+            output: Global::new_mut(null_mut()),
+            rows,
+            cols,
+            eps: 0.,
+        },
+        &[0, 1],
+        rows as usize * 2,
+    )?;
+    fn stage<G: TensorElement, O: TensorElement>(
+        device: &crate::DynamicDevice,
+        rows: u64,
+        cols: u64,
+        entry: TypedKernel<Args<G, O>>,
+    ) -> Result<()> {
+        planned_kernel::<O, _>(
+            device,
+            &REDUCE,
+            entry,
+            Args {
+                source: Global::new(null()),
+                weight: Global::new(null()),
+                grad: Global::new(null()),
+                stats: Global::new(null()),
+                projection: Global::new(null()),
+                output: Global::new_mut(null_mut()),
+                rows,
+                cols,
+            },
+            &[0, 1, 2, 3, 4, 5],
+            (rows * cols) as usize,
+        )
+    }
+    if weight_needed {
+        stage(device, rows, cols, G::WEIGHT_TERMS)?;
+        sum_to_offered(
+            device,
+            &crate::DynLayout::contiguous(layout)?,
+            &crate::DynLayout::contiguous(&[cols as usize])?,
+        )?;
+    }
+    if let Some(input) = input {
+        stage(device, rows, cols, G::PROJECTION_TERMS)?;
+        offer_row_sum(device, layout)?;
+        if input.dtype() == DType::F32 {
+            stage(device, rows, cols, G::INPUT_F32)?;
+        } else {
+            stage(device, rows, cols, G::INPUT_BF16)?;
+        }
+    }
+    Ok(())
 }
 
 pub(crate) async fn rms_bf16(
@@ -175,26 +259,7 @@ pub(crate) async fn rms_bf16(
     let x = input.contiguous().await?;
     let w = weight.contiguous().await?;
     let g = grad.contiguous().await?;
-    let (rows, cols) = rows_and_cols(&x);
-    let layout = crate::DynLayout::contiguous(&[rows, 2])?;
-    let allocation = family::launch(
-        family::Family::Reduce,
-        &[&x],
-        output_bytes(layout.numel(), size_of::<f32>())?,
-        &[],
-        clumsy_rmsnorm_stats_bf16::TYPED,
-        "BF16 RMSNorm statistics",
-        |p, out, _| NormStatsArgs {
-            source: Global::new(p[0] as *const BF16),
-            output: Global::new_mut(out as *mut f32),
-            rows: rows as u64,
-            cols: cols as u64,
-            eps: eps as f32,
-        },
-    )?;
-    // SAFETY: the allocation holds the [rows, 2] F32 statistics, and the BF16 stats entry writes both
-    // values of every row, inline on CPU or enqueued on the input owner's stream.
-    let stats = Tensor::from_storage(unsafe { Storage::initialized(DType::F32, allocation) }, layout, 0)?;
+    let stats = rms_statistics::<f32, BF16>(&x, eps as f32, clumsy_rmsnorm_stats_bf16::TYPED).await?;
     // Bind dense copies for execution, but keep the original leaf contracts.
     match grad.dtype() {
         DType::BF16 => run::<BF16>(input, weight, [&x, &w, &g, &stats], input_needed, weight_needed).await,
@@ -203,37 +268,30 @@ pub(crate) async fn rms_bf16(
     }
 }
 
-fn launch<G: TensorElement, O: TensorElement>(
+async fn launch<G: TensorElement, O: TensorElement>(
     [x, w, g, stats]: [&Tensor; 4],
     projection: &Tensor,
     kernel: TypedKernel<Args<G, O>>,
 ) -> Result<Tensor> {
     let (rows, cols) = rows_and_cols(x);
-    let allocation = family::launch(
-        family::Family::Reduce,
-        &[x, w, g, stats, projection],
-        output_bytes(x.numel(), size_of::<O>())?,
-        &[],
-        kernel,
-        "BF16 RMSNorm backward",
-        |p, out, _| Args {
-            source: Global::new(p[0] as *const BF16),
-            weight: Global::new(p[1] as *const BF16),
-            grad: Global::new(p[2] as *const G),
-            stats: Global::new(p[3] as *const f32),
-            projection: Global::new(p[4] as *const f32),
-            output: Global::new_mut(out as *mut O),
-            rows: rows as u64,
-            cols: cols as u64,
-        },
-    )?;
-    Tensor::from_storage(
-        // SAFETY: the allocation holds x.numel() = rows*cols O values of the contiguous input, and every
-        // BF16 RMSNorm term or input entry generates each of them, inline on CPU or enqueued on the owner stream.
-        unsafe { Storage::initialized(O::DTYPE, allocation) },
-        x.layout().clone(),
-        0,
-    )
+    // SAFETY: dense x and g cover rows*cols, w covers cols, stats holds
+    // two values per row. Only dx reads the per-row projection. All three
+    // stages initialize a full dense result in the shape of x.
+    unsafe {
+        row_output::<O, _>(&[x, w, g, stats, projection], &x.shape(), kernel, |i, out| {
+            Ok(Args {
+                source: Global::new(i[0].dense::<BF16>()?),
+                weight: Global::new(i[1].dense::<BF16>()?),
+                grad: Global::new(i[2].dense::<G>()?),
+                stats: Global::new(i[3].dense::<f32>()?),
+                projection: Global::new(i[4].dense::<f32>()?),
+                output: Global::new_mut(out),
+                rows: rows as u64,
+                cols: cols as u64,
+            })
+        })
+        .await
+    }
 }
 
 async fn run<G: TensorElement + BackwardKernel>(
@@ -252,7 +310,7 @@ async fn run<G: TensorElement + BackwardKernel>(
         let fused = None;
         let sum = match fused {
             Some(sum) => sum,
-            None => crate::reduce::sum_to_shape(&launch(values, values[3], G::WEIGHT_TERMS)?, &[cols]).await?,
+            None => crate::reduce::sum_to_shape(&launch(values, values[3], G::WEIGHT_TERMS).await?, &[cols]).await?,
         };
         Some(
             sum.to_dtype(weight.gradient_spec().expect("requested RMSNorm weight").dtype())
@@ -264,10 +322,11 @@ async fn run<G: TensorElement + BackwardKernel>(
     let dx = if input_needed {
         let mut rows = input.layout().dims().collect::<Vec<_>>();
         *rows.last_mut().unwrap() = 1;
-        let projection = crate::reduce::sum_to_shape(&launch(values, values[3], G::PROJECTION_TERMS)?, &rows).await?;
+        let projection =
+            crate::reduce::sum_to_shape(&launch(values, values[3], G::PROJECTION_TERMS).await?, &rows).await?;
         Some(match input.gradient_spec().expect("requested RMSNorm input").dtype() {
-            DType::BF16 => launch(values, &projection, G::INPUT_BF16)?,
-            DType::F32 => launch(values, &projection, G::INPUT_F32)?,
+            DType::BF16 => launch(values, &projection, G::INPUT_BF16).await?,
+            DType::F32 => launch(values, &projection, G::INPUT_F32).await?,
             _ => unreachable!("BF16 RMSNorm input gradient contract"),
         })
     } else {

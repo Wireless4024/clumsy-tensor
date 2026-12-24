@@ -52,7 +52,7 @@ over it.
 | CUDA | The main optimization target. |
 | HIP | Works for the supported operations, with less performance tuning. |
 | CPU | An unoptimized correctness oracle. It runs the same algorithms the devices do. |
-| WGPU | A prototype provider with its own narrower [shader profile](docs/src/backends/spirv.md#current-profile-and-numerical-policy). [F32 sums, means, extrema, softmax, LayerNorm and RMSNorm](docs/src/features/clumsy-tensor.md#reductions-and-normalization) and [dense matrix products](docs/src/features/clumsy-tensor.md#matmul-routes) support backward, including broadcast gradients. [Indexing](docs/src/features/clumsy-tensor.md#sorting-indexing-and-loss) includes embedding lookup and value gradients. F16, BF16 and FP8 matrix products are first-order only and require F32 accumulation. Cached BF16 rotary supports F32 input gradients. Encoded products, BF16 RMSNorm and [dense and paged attention](docs/src/features/clumsy-tensor.md#paged-attention) are forward only. This is not a qualified training workload. |
+| WGPU | A prototype provider with its own narrower [shader profile](docs/src/backends/spirv.md#current-profile-and-numerical-policy). [First-order gradients](docs/src/features/clumsy-tensor.md#backends) include unary operations, arithmetic, selection, tensor clamp, FMA and [dropout replay](docs/src/features/clumsy-tensor.md#random-numbers). [F32/F64 sums, means and extrema, F32 cumulative sums, and F32/F64/BF16 softmax, LayerNorm and RMSNorm](docs/src/features/clumsy-tensor.md#reductions-and-normalization) and [dense matrix products](docs/src/features/clumsy-tensor.md#matmul-routes) support backward. F64 arithmetic requires the adapter's Float64 controls. [Sorting, indexing and cross-entropy](docs/src/features/clumsy-tensor.md#sorting-indexing-and-loss) include BF16 sorted value gradients, embedding value gradients and F32/F64 logits gradients. F16, BF16 and FP8 matrix products are first-order only and require F32 accumulation. On Vulkan SPIR-V, [ordinary and transposed convolution](docs/src/features/clumsy-tensor.md#convolution-family) support first-order input and weight gradients. [Pooling](docs/src/tensors/pooling.md#gradients), [resize](docs/src/tensors/resizing.md) and [column transforms](docs/src/tensors/image-columns.md) support F32/F64 input gradients and tangents. [Dense and BNB8 AdamW](docs/src/features/clumsy-tensor.md#optimizers) update parameters and moments in place on Vulkan SPIR-V. On Vulkan SPIR-V the [F32 unit-lower solve](docs/src/features/clumsy-tensor.md#matmul-routes) supports both input gradients and [F32 spectral transforms](docs/src/tensors/spectral.md) run forward only. Cached BF16 rotary supports F32 input gradients. On Vulkan SPIR-V, [GGML](docs/src/features/clumsy-tensor.md#quantized-storage) supports Q8_0 encoding and all thirteen decoders. Encoded products and [dense and paged attention](docs/src/features/clumsy-tensor.md#paged-attention) are forward only. This is not a qualified training workload. |
 
 Support depends on the operation, the element type and the differentiation
 mode, so check the operation before assuming a backend has it.
@@ -73,6 +73,7 @@ which is not evidence that it fails.
 | HIP, the other 27 released processors from `gfx1010` to `gfx1310` | Nothing | Compiled; runtime untested |
 | WGPU, Vulkan SPIR-V | RTX 4080 and Apple M4 (MoltenVK) | [Qwen3.5-0.8B text inference](docs/src/backends/wgpu.md#qwen35-text-inference) with resident BF16 weights and KV, automatic transfers off. Cached replay and greedy token checks pass. Logits and layer states miss strict HF CUDA parity. |
 | WGPU, Vulkan SPIR-V | Linux, adapter 0 | [F32 linear regression](docs/src/backends/wgpu.md#first-order-training): two microbatches, first-order gradients and a dense AdamW step with automatic transfers off. |
+| WGPU, Vulkan SPIR-V | RTX 4080 and RX 9070 XT | [F32 classifier](docs/src/backends/wgpu.md#first-order-training): two linear layers, SiLU, cross-entropy and a dense AdamW step. Accumulated gradients, parameters and both moments match the CPU within tolerance with automatic transfers off. |
 
 The NVIDIA runs used drivers 535, 570, 580, 595 and 620; the
 [driver each image needs](docs/src/backends/cuda.md#driver-versions-for-the-released-images)
@@ -150,7 +151,7 @@ one CPU fallback, for a dynamic-provider device such as WGPU, is off until you
 - **Every derivative for every operation.** Some operations have no derivative rule, some only first-order rules and some no Taylor rules; support also depends on the element type.
   The [Tensor capability page](docs/src/features/clumsy-tensor.md#differentiation)
   includes first-order F16 and raw FP8 unary gradients, plus F16 convolution
-  and F16/BF16 max pooling on CPU, CUDA and HIP. See also [backward coverage](docs/src/tensors/backward-coverage.md),
+  and F16/BF16 max pooling on CPU, CUDA, HIP and Vulkan SPIR-V. See also [backward coverage](docs/src/tensors/backward-coverage.md),
   [derivative support](docs/src/tensors/derivative-transforms.md) and
   [precision contracts](docs/src/tensors/precision-contracts.md).
 - **Every model feature on every architecture.** The

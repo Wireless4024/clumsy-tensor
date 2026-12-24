@@ -199,7 +199,7 @@ fn admit(device: &DynamicDevice, operation: &Operation<'_>) -> Result<()> {
 pub(crate) fn planned_kernel<T: TensorElement, A: clumsy_compute::shader_arg::ShaderArg>(
     device: &DynamicDevice,
     module: &clumsy_kernels::Module,
-    entry: clumsy_compute::TypedKernel<A>,
+    entry: clumsy_compute::TypedKernel<A, impl Sized>,
     args: A,
     resources: &[usize],
     elements: usize,

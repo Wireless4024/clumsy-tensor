@@ -31,18 +31,21 @@ fn gradient(inputs: &[&Tensor], operation: &'static str) -> Result<Option<&'stat
 }
 
 fn broadcast(inputs: &[&Tensor; 3]) -> Result<(crate::DynLayout, Vec<u64>)> {
-    let pair = prepare(inputs[1].layout(), inputs[2].layout())?;
-    let output = prepare(inputs[0].layout(), pair.output_layout())?.into_output_layout();
+    broadcast_layouts(inputs.map(Tensor::layout))
+}
+
+pub(crate) fn broadcast_layouts(inputs: [&crate::DynLayout; 3]) -> Result<(crate::DynLayout, Vec<u64>)> {
+    let pair = prepare(inputs[1], inputs[2])?;
+    let output = prepare(inputs[0], pair.output_layout())?.into_output_layout();
     let rank = output.rank();
     let mut axes = Vec::new();
     if output.numel() != 0
         && !inputs
             .iter()
-            .all(|input| input.layout().is_contiguous() && input.layout().dims().eq(output.dims()))
+            .all(|layout| layout.is_contiguous() && layout.dims().eq(output.dims()))
     {
         axes.extend(output.dims().map(|v| v as u64));
-        for input in inputs {
-            let layout = input.layout();
+        for layout in inputs {
             let leading = rank - layout.rank();
             axes.extend((0..rank).map(|axis| {
                 if axis < leading || layout.dim(axis - leading) == 1 {
@@ -179,8 +182,7 @@ async fn select_values(mask: &Tensor, on_true: &Tensor, on_false: &Tensor) -> Re
 #[cfg(feature = "dynamic")]
 enum Dynamic {
     Selected(Tensor),
-    /// The inputs on the true values' device, which their owners did not
-    /// share; the selection runs again from these.
+    /// Retry with the transferred operands so the rule saves values on the executing device.
     Moved(Vec<Tensor>),
 }
 /// Selection through the ternary family's entries on a dynamic device. With
@@ -209,10 +211,27 @@ async fn select_dynamic<I: TensorElement + WhereKernel<T>, T: TensorElement>(
             None => args,
         })
     };
-    let target = inputs[1];
+    // SAFETY: the where entries initialize every output value from the selected operand.
+    unsafe { launch_dynamic::<T, _>(device, "where_cond", inputs[1], inputs, layout, &plan, bind).await }
+}
+
+/// # Safety
+/// `bind` describes the prepared operands of `plan.entry`, which must initialize
+/// the full dense output of type T for every admitted layout.
+#[cfg(feature = "dynamic")]
+async unsafe fn launch_dynamic<T: TensorElement, A>(
+    device: &crate::DynamicDevice,
+    operation: &'static str,
+    target: &Tensor,
+    inputs: &[&Tensor; 3],
+    layout: &crate::DynLayout,
+    plan: &crate::execution::dynamic::TernaryPlan<A>,
+    bind: impl FnOnce(&[crate::operation::kernel::Input<'_>], &[crate::operation::kernel::Output<'_>]) -> Result<A>,
+) -> Result<Dynamic> {
+    use crate::execution::dynamic;
     if !inputs.iter().all(|value| value.device().same_device(&target.device())) {
-        crate::transfer::check_implicit_inputs("where_cond", target, inputs)?;
-        dynamic::ternary_preflight::<_, T>(device, inputs, layout, &plan, bind)?;
+        crate::transfer::check_implicit_inputs(operation, target, inputs)?;
+        dynamic::ternary_preflight::<_, T>(device, inputs, layout, plan, bind)?;
         let mut moved = Vec::with_capacity(inputs.len());
         for value in inputs {
             moved.push(
@@ -223,10 +242,8 @@ async fn select_dynamic<I: TensorElement + WhereKernel<T>, T: TensorElement>(
         }
         return Ok(Dynamic::Moved(moved));
     }
-    // SAFETY: the where entries write every output value from the selected
-    // operand, and the packet is the one the native devices bind for these
-    // validated layouts.
-    let allocation = unsafe { dynamic::ternary::<_, T>(device, inputs, layout, &plan, bind).await? };
+    // SAFETY: the caller supplied the checked entry and packet for this layout.
+    let allocation = unsafe { dynamic::ternary::<_, T>(device, inputs, layout, plan, bind).await? };
     // SAFETY: the launch above initialized all `len` values of its fresh output.
     let storage = unsafe { Storage::initialized(T::DTYPE, allocation) };
     Tensor::from_storage(storage, layout.clone(), 0).map(Dynamic::Selected)

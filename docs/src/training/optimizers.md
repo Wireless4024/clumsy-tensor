@@ -107,8 +107,10 @@ retained representation independently of the update coefficients.
   meeting the threshold must support BNB8.
 
 For [first-order training on WGPU](../backends/wgpu.md#first-order-training),
-use `AdamW::new_with_options` with `MomentPolicy::Dense` and F32 parameters.
-`Auto` selects by format, not by the availability of a BNB8 device kernel.
+`Auto` selects by format, not by device limits. Vulkan SPIR-V needs nine
+storage bindings for BNB8 even without master weights. If the adapter has
+fewer, choose `MomentPolicy::Dense` explicitly with `AdamW::new_with_options`
+and F32 parameters. A refused update does not change the moment format.
 
 Use dense moments for an inspectable baseline; consider BNB8 when optimizer
 state materially affects the memory budget. Measure training quality and the

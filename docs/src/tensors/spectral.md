@@ -1,7 +1,7 @@
 # Real Fourier transforms and audio framing
 
 `clumsy_tensor::spectral` implements bounded F32 real FFT and short-time Fourier
-transform operations with one shared CPU/CUDA/HIP algorithm. Complex values are
+transform operations on CPU, CUDA, HIP and Vulkan SPIR-V. Complex values are
 interleaved real/imaginary pairs in a final size-two F32 axis; this does not add a
 complex dtype. `clumsy_nn::spectral` re-exports the same API.
 
@@ -42,18 +42,22 @@ the same device owner. Shape/stride products and allocation extents are checked
 before dispatch. Capture and recorded-gradient paths are unsupported.
 
 The plan owns host-constructed twiddle constants transferred once to its owner.
-Waveforms are not copied to the host for FFT execution. CPU and native entries
-call the same Stockham stages. Each native block uses 128 threads and `4*N` F32
-scratch values; a 400-point transform therefore needs 6400 shared bytes.
+Waveforms are not copied to the host for FFT execution. All backends call
+the same Stockham stages. CUDA and HIP use 128 threads and `4*N` F32 scratch
+values per block (6400 bytes for 400 points). Vulkan uses 128 invocations
+and a fixed 16 KiB per workgroup. The last padded coordinate visited by
+the shader must fit in U32, even when the signal is a broadcast view.
 DC and even-length Nyquist imaginary outputs are zero.
 
 `magnitude` uses the selected F32 hypot leaf. `power` performs that rounded
 magnitude then square, matching the intended complex-absolute power contract.
+On Vulkan these two operations need shader Float64 and its float controls;
+RFFT and STFT themselves do not.
 The Whisper frontend exposes those two boundaries separately. F32 `log10`
 has a direct scalar/native leaf; it is not implemented as `ln(x)/ln(10)`.
 
 The transforms are forward-only and unnormalized. They do not provide inverse
 transforms, arbitrary primes, complex-input FFT, streaming overlap state, audio
 resampling or codec decoding. `clumsy-tensor/tests/spectral.rs` checks the same
-reference contract on the CPU and, as ignored tests that need rebuilt NN and
-unary images, on CUDA and HIP; shared source alone does not qualify HIP.
+reference contract on CPU and, as ignored tests with the corresponding
+kernel images, on CUDA, HIP and WGPU.

@@ -271,7 +271,7 @@ These keep the refusal under either setting:
 - random numbers, dropout, the spectral transforms and explicit index selection
   (`operation::reduction::extreme_index` and `extreme_index_on_owner`);
 - an operation that reports something other than a capability refusal, such as
-  dense BF16 `matmul` with bias, `linalg::scaled_mm`, `quantize` or an F64 sum.
+  dense BF16 `matmul` with bias, `linalg::scaled_mm` or `quantize`.
 
 The [helper](https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-tensor/src/execution/dynamic.rs)
 `last_resort` states the rule.

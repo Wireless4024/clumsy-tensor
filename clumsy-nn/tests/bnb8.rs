@@ -285,7 +285,17 @@ async fn resolved_threshold_and_failed_updates_preserve_the_checkpoint_contract(
     );
     Ok(())
 }
-#[cfg(any(feature = "cuda", feature = "hip"))]
+#[cfg(feature = "wgpu")]
+#[clumsy_compute_macros::test]
+#[ignore = "set CLUMSY_DEVICE to a Vulkan adapter and CLUMSY_AUTO_TRANSFER=0"]
+async fn wgpu_bnb8() -> Result<()> {
+    let device = Device::from_env()?;
+    assert!(matches!(&device, Device::Dynamic(d) if d.erased().backend().name() == "wgpu"));
+    assert!(!clumsy_tensor::transfer::auto_transfer_enabled());
+    native_physical_reference(&device).await
+}
+
+#[cfg(any(feature = "cuda", feature = "hip", feature = "wgpu"))]
 async fn native_physical_reference(device: &Device) -> Result<()> {
     use clumsy_compute::{
         BF16,

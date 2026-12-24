@@ -29,12 +29,16 @@ pub struct Args {
 }
 
 #[clumsy_compute::kernel(plan)]
-pub fn plan(a: &Args, _: &(), context: &LaunchContext<'_>) -> PlanResult {
+fn admit(a: &Args) -> Result<u64, LaunchError> {
     let len = a.rows.checked_mul(a.cols).ok_or(LaunchError::ArithmeticOverflow)?;
     if len > (isize::MAX as usize / size_of::<f32>()) as u64 || (a.rows != 0 && a.cols == 0) {
         return Err(LaunchError::InvalidWork("invalid softmax gradient extent"));
     }
-    LaunchPlan::linear(len, 256, 4, context)
+    Ok(len)
+}
+#[clumsy_compute::kernel(plan)]
+pub fn plan(a: &Args, _: &(), context: &LaunchContext<'_>) -> PlanResult {
+    LaunchPlan::linear(admit(a)?, 256, 4, context)
 }
 
 /// # Safety
@@ -57,7 +61,7 @@ pub unsafe fn map(a: &Args) {
     );
 }
 
-#[clumsy_compute::kernel(launch=plan)]
+#[clumsy_compute::kernel(launch=plan, admit=admit)]
 /// # Safety
 /// See map's dense, disjoint finalization contract.
 pub unsafe fn clumsy_softmax_backward_bf16_f32_output(a: Args) {

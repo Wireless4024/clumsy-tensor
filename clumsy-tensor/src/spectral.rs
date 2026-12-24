@@ -1,20 +1,20 @@
 //! Forward-only F32 real transforms and configurable short-time framing.
 //! Complex results use a final `[real,imaginary]` axis, without a complex dtype.
-use crate::execution::family::{
-    self,
-    Family,
+//! Vulkan SPIR-V transforms need 128 invocations and 16 KiB of shared storage
+//! per workgroup. Magnitude and power also require shader Float64 for hypot.
+use crate::operation::{
+    creation,
+    kernel::Kernel,
 };
-use crate::operation::creation;
 use crate::{
     DType,
     Device,
     DeviceRef,
-    DynLayout,
     LayoutError,
     Result,
-    Storage,
     Tensor,
     TensorError,
+    ValueSpec,
 };
 use anyhow::ensure;
 use clumsy_compute::{
@@ -171,8 +171,8 @@ impl RfftPlan {
         } else {
             vec![bins, frames, 2]
         };
-        let layout = DynLayout::contiguous(&shape)?;
-        let bytes = family::output_bytes(layout.numel(), size_of::<f32>())?;
+        let owner = self.device().to_owned();
+        let kernel = Kernel::new(&owner, &clumsy_kernels::NN, &clumsy_rfft_stft_f32::TYPED);
         let source_strides = if batches == 0 {
             [0, 0]
         } else {
@@ -181,43 +181,40 @@ impl RfftPlan {
                 audio.layout().stride(audio.rank() - 1) as u64,
             ]
         };
-        let mut inputs = vec![audio, &self.twiddles];
-        if let Some(window) = window {
-            inputs.push(window);
-        }
-        let allocation = family::launch(
-            Family::Nn,
-            &inputs,
-            bytes,
-            &[],
-            clumsy_rfft_stft_f32::TYPED,
-            "stft",
-            |p, out, _| TransformArgs {
-                source: Global::new(p[0] as *const f32),
-                window: Global::new(if window.is_some() {
-                    p[2] as *const f32
-                } else {
-                    core::ptr::null()
-                }),
-                twiddles: Global::new(p[1] as *const f32),
-                output: Global::new_mut(out as *mut f32),
-                n_fft: self.n_fft as u64,
-                batches: batches as u64,
-                samples: samples as u64,
-                frames: frames as u64,
-                hop: config.hop_length as u64,
-                padding: padding as u64,
-                source_strides,
-                window_stride: window.map_or(0, |w| w.layout().stride(0) as u64),
-                radices: self.radices,
-                stages: self.stages as u32,
-                reflect: u32::from(reflect),
-                windowed: u32::from(window.is_some()),
-            },
-        )?;
-        // SAFETY: validated framing and retained inputs bind the shared entry;
-        // it initializes every element of this fresh output on its owner stream.
-        Tensor::from_storage(unsafe { Storage::initialized(DType::F32, allocation) }, layout, 0)
+        // SAFETY: validated frames read the strided signal, N window values
+        // and 2*N twiddle scalars. Each writes both components of every bin.
+        // RFFT never reads its window, but shaders still need a bound view.
+        let [output] = unsafe {
+            kernel
+                .allocate(
+                    &[audio, window.unwrap_or(audio), &self.twiddles],
+                    [ValueSpec::dense::<f32>(&shape, owner.clone())?],
+                    &[],
+                    &(),
+                    |inputs, outputs, _| {
+                        Ok(TransformArgs {
+                            source: Global::new(inputs[0].dense::<f32>()?),
+                            window: Global::new(inputs[1].dense::<f32>()?),
+                            twiddles: Global::new(inputs[2].dense::<f32>()?),
+                            output: Global::new_mut(outputs[0].dense::<f32>()?),
+                            n_fft: self.n_fft as u64,
+                            batches: batches as u64,
+                            samples: samples as u64,
+                            frames: frames as u64,
+                            hop: config.hop_length as u64,
+                            padding: padding as u64,
+                            source_strides,
+                            window_stride: window.map_or(0, |w| w.layout().stride(0) as u64),
+                            radices: self.radices,
+                            stages: self.stages as u32,
+                            reflect: u32::from(reflect),
+                            windowed: u32::from(window.is_some()),
+                        })
+                    },
+                )
+                .await?
+        };
+        Ok(output)
     }
 }
 
@@ -258,8 +255,6 @@ async fn complex_values(input: &Tensor, squared: bool) -> Result<Tensor> {
     );
     let mut shape = input.shape();
     shape.pop();
-    let layout = DynLayout::contiguous(&shape)?;
-    let bytes = family::output_bytes(layout.numel(), size_of::<f32>())?;
     let mut dims = [1usize; 3];
     let mut strides = [0u64; 4];
     let lead = 4 - input.rank();
@@ -273,26 +268,32 @@ async fn complex_values(input: &Tensor, squared: bool) -> Result<Tensor> {
             dims[lead + axis] = input.layout().dim(axis);
         }
     }
-    let allocation = family::launch(
-        Family::Nn,
-        &[input],
-        bytes,
-        &[],
-        clumsy_complex_power_f32::TYPED,
-        "complex magnitude",
-        |p, out, _| PowerArgs {
-            source: Global::new(p[0] as *const f32),
-            output: Global::new_mut(out as *mut f32),
-            batches: dims[0] as u64,
-            bins: dims[1] as u64,
-            frames: dims[2] as u64,
-            source_strides: strides,
-            squared: u32::from(squared),
-        },
-    )?;
-    // SAFETY: the checked complex view and its retained storage cover all reads;
-    // the entry initializes every element of the fresh dense output allocation.
-    Tensor::from_storage(unsafe { Storage::initialized(DType::F32, allocation) }, layout, 0)
+    let owner = input.device().to_owned();
+    let kernel = Kernel::new(&owner, &clumsy_kernels::NN, &clumsy_complex_power_f32::TYPED);
+    // SAFETY: the checked complex view covers both strided components of
+    // each pair. The kernel writes one scalar per pair to the fresh output.
+    let [output] = unsafe {
+        kernel
+            .allocate(
+                &[input],
+                [ValueSpec::dense::<f32>(&shape, owner.clone())?],
+                &[],
+                &(),
+                |inputs, outputs, _| {
+                    Ok(PowerArgs {
+                        source: Global::new(inputs[0].dense::<f32>()?),
+                        output: Global::new_mut(outputs[0].dense::<f32>()?),
+                        batches: dims[0] as u64,
+                        bins: dims[1] as u64,
+                        frames: dims[2] as u64,
+                        source_strides: strides,
+                        squared: u32::from(squared),
+                    })
+                },
+            )
+            .await?
+    };
+    Ok(output)
 }
 
 /// Periodic or symmetric F32 Hann window. The arithmetic sequence is arange,

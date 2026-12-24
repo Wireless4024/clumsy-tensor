@@ -1,9 +1,9 @@
 # Pooling images
 
 `spatial::avg_pool2d` and `spatial::max_pool2d` read full rectangular windows from NCHW tensors and
-return independent dense outputs on the same CPU, CUDA or HIP owner. Input
-strides, broadcast views and nonzero offsets are read directly. No numerical
-payload is downloaded or materialized into a contiguous input first.
+return independent dense outputs on the same CPU, CUDA, HIP or
+[WGPU/Vulkan SPIR-V](../backends/wgpu.md#supported-execution) owner. These
+kernels read input strides, broadcast views and nonzero offsets directly.
 
 ## Windows and shapes
 
@@ -66,9 +66,15 @@ elements saves one byte per output for backward: the winner's offset within
 its window. Other forwards allocate only the result. No indices are returned.
 Capture and encoded tensors remain unsupported.
 
+On Vulkan, each nonempty forward needs input height and width that fit U32.
+F64 needs Float64 and its float controls. A tracked call checks for the
+matching backward entry before running, even for an empty output when the
+input still needs a nonempty zero gradient. Only untracked calls can use
+the opt-in [CPU fallback](../runtime/transfers.md#automatic-input-transfers).
+
 ## Gradients
 
-On CPU, CUDA and HIP, both operations accept matching F32 or F64 gradients.
+On CPU, CUDA, HIP and Vulkan SPIR-V, both operations accept matching F32 or F64 gradients.
 Max pooling also supports first-order F16 with F32 gradients and BF16 with
 F32 or explicit BF16 gradients. Both narrow cases sum overlaps in F32 and
 convert once per input element.

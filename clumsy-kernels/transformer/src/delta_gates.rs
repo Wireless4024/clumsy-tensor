@@ -30,12 +30,17 @@ pub struct DeltaGatesArgs {
 }
 
 #[clumsy_compute::kernel(plan)]
+fn admit(args: &DeltaGatesArgs) -> Result<u64, clumsy_compute::launch::LaunchError> {
+    Ok(u64::from(args.tokens) * u64::from(args.heads))
+}
+
+#[clumsy_compute::kernel(plan)]
 fn plan(
     args: &DeltaGatesArgs,
     _: &(),
     context: &clumsy_compute::launch::LaunchContext<'_>,
 ) -> clumsy_compute::launch::PlanResult {
-    clumsy_compute::launch::LaunchPlan::linear(u64::from(args.tokens) * u64::from(args.heads), 128, 8, context)
+    clumsy_compute::launch::LaunchPlan::linear(admit(args)?, 128, 8, context)
 }
 
 /// Compute both gates from the projections and per-head bias and signed rate.
@@ -45,7 +50,7 @@ fn plan(
 /// and `rate` cover `[heads]`. Inputs are initialized and the two outputs are
 /// exclusively writable and disjoint from each other and the inputs. Extents
 /// fit `usize`. Launch a one-dimensional grid.
-#[clumsy_compute::kernel(launch=plan, shader_workgroup=[128,1,1])]
+#[clumsy_compute::kernel(launch=plan, admit=admit, shader_workgroup=[128,1,1])]
 pub unsafe fn clumsy_delta_gates_bf16(args: DeltaGatesArgs) {
     let heads = args.heads as usize;
     // No heads means no work. Returning also keeps the remainder below free

@@ -25,9 +25,9 @@ fn shader_backward_packets_validate_modes_and_bounded_flat_views() {
     macro_rules! dtype {
         ($input:ty, $gradient:ty) => {{
             type Packet = BackwardArgs<$input, (), $gradient>;
-            let form = <Relu as BackwardKernel<$input, $gradient>>::BACKWARD
-                .shader_form()
-                .expect("backward shader packet form");
+            let entry = <Relu as BackwardKernel<$input, $gradient>>::BACKWARD;
+            let form = entry.shader_form().expect("backward shader packet form");
+            let admit = entry.admission().expect("backward shader admission");
             assert_eq!(form.views(), 4);
             for len in [0, 17, u32::MAX as u64] {
                 for mode in [WriteMode::Overwrite, WriteMode::Add] {
@@ -41,6 +41,7 @@ fn shader_backward_packets_validate_modes_and_bounded_flat_views() {
                         parameter: (),
                         mode,
                     };
+                    assert_eq!(admit(&packet).unwrap(), len);
                     let mut bytes = vec![0xa5; size_of::<Packet>().next_multiple_of(4)];
                     packet.encode(bytes.as_mut_slice(), 0);
                     assert!(form.decodes(&bytes), "len={len} mode={mode:?}");
@@ -74,6 +75,7 @@ fn shader_backward_packets_validate_modes_and_bounded_flat_views() {
                         axes: Axes::external(Global::new(core::ptr::without_provenance(80)), 2),
                         ..packet
                     };
+                    assert!(admit(&external).is_err());
                     external.encode(bytes.as_mut_slice(), 0);
                     assert!(!form.decodes(&bytes), "external axes have no shader metadata binding");
                 }

@@ -385,6 +385,8 @@ fn spectral_frames_use_independent_blocks_with_checked_limits() {
         windowed: 1,
     };
     let entry = clumsy_rfft_stft_f32::TYPED;
+    let admit = entry.admission().unwrap();
+    assert_eq!(admit(&args), Ok(6002 * WORKGROUP_SIZE as u64));
     let function = resources();
     let plan = |args: &TransformArgs, gpu: &Gpu, function: &KernelResources| {
         entry.plan(args, &(), &LaunchContext { gpu, function })
@@ -449,6 +451,15 @@ fn spectral_frames_use_independent_blocks_with_checked_limits() {
     assert_eq!(plan(&args, &facts, &function), Err(LaunchError::ArithmeticOverflow));
     args.frames = 0;
     assert_eq!(plan(&args, &facts, &function), Ok(LaunchDecision::Skip));
+    assert_eq!(admit(&args), Ok(0));
+    // Each packet field fits u32, but the last padded sample may not.
+    args.frames = 2;
+    args.samples = u64::from(u32::MAX);
+    args.source_strides = [0, 0];
+    args.hop = args.samples - (args.n_fft - 1);
+    assert_eq!(admit(&args), Ok(2 * WORKGROUP_SIZE as u64));
+    args.hop += 1;
+    assert_eq!(admit(&args), Err(LaunchError::ArithmeticOverflow));
     args.hop = 0;
     assert!(matches!(
         plan(&args, &facts, &function),

@@ -8,7 +8,7 @@ preserves axis order and may return strided views.
 | Function | Result |
 | --- | --- |
 | `argsort(&x, dim, options)` | U32 indices along `dim` with the same shape as `x`. |
-| `sort_values(&x, dim, options)` | Sorted values only; untracked execution allocates no index tensor. |
+| `sort_values(&x, dim, options)` | Sorted values only. See [when it also needs indices](#layouts-and-execution-costs). |
 | `sort(&x, dim, options)` | `(sorted_values, indices)`, using argsort followed by checked gather. |
 
 ```rust
@@ -40,6 +40,8 @@ not rely on the current reference implementation's particular permutation.
 ## Datatypes and ordering
 
 CPU, CUDA and HIP support U8, U16, U32, I64, F16, BF16, F32 and F64 values.
+On [WGPU](../features/clumsy-tensor.md#sorting-indexing-and-loss), use U8, U16,
+U32, I64, F16 or BF16. F32 and F64 require tile kernels unavailable on WGPU.
 Integer comparison is exact, including I64 values outside F64's exact-integer
 range. Floating comparison uses an injective bit-key transform equivalent to
 Rust's [total comparison](https://doc.rust-lang.org/std/primitive.f32.html#method.total_cmp),
@@ -82,13 +84,12 @@ Stable argsort preserves original column order for equal keys. Unstable sorting
 permits equal-key reordering; the tile and merge paths keep column order when
 they carry indices. Keys-only sorting writes just values.
 
-For contiguous untracked rows, `argsort` and `sort_values` submit
-these numerical passes without downloading the values. Rows outside the wide
-F32/F64 path each need one kernel dispatch. `sort` also
-uses [checked gather](indexing.md). On native GPUs, the host reads one bounds
-status per nonempty chunk of indices. Untracked `sort_values` avoids the index
-allocation and that validation wait. Strided inputs can add a device copy before
-sorting. No hidden CPU sorting fallback is used: the one CPU route is a WGPU
+`argsort` needs one dispatch outside the wide F32/F64 path. `sort` also
+uses [checked gather](indexing.md), which reads back bounds status on GPUs.
+Untracked `sort_values` avoids the index allocation and that validation wait
+except on WGPU for U8, U16, F16 and BF16. There it uses `sort` because
+neighboring rows can share an output word and cannot safely rearrange it in place.
+Strided inputs can add a device copy before sorting. The one CPU fallback is a WGPU
 owner's opt-in [last resort](../runtime/transfers.md#automatic-input-transfers),
 which logs a warning.
 

@@ -205,8 +205,8 @@ owner outside Auto as well.
 For resident Qwen3.5-0.8B BF16 text generation on Vulkan, use the
 [WGPU example and cached-state check](../backends/wgpu.md#qwen35-text-inference).
 Select individual weights and BF16 KV. Under `Fast`, WGPU can use the untracked
-DeltaNet normalization, recurrent step and gated output kernels below. It
-does not need native CUDA/HIP replay or gradient support.
+DeltaNet forward kernels below. It does not use paired-slot replay or fused
+gradients.
 
 On CUDA or HIP, Qwen3.5 single-token decode can rotate and assemble each BF16 query
 or key in one launch for 256-channel heads with a 64-channel rotary prefix
@@ -226,12 +226,13 @@ initialized writable rows; only the decoder publishes the new state.
 
 The model uses the private
 [`gated_delta` module](https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-transformer/src/gated_delta.rs)
-for one lane at a time. Missing optional transformer entries or images select
-ordinary operations. Corrupt images and execution failures propagate.
+for one lane at a time. Missing native images or individual entries select
+ordinary operations. A missing WGPU module, corrupt images and execution
+failures are errors.
 
 For Qwen DeltaNet prefill and cached decode, `gated_delta::conv` can
 produce the token-major convolution output and the next four history rows
-together on CPU, CUDA or HIP. It rounds dense F32 weights to BF16 before
+together on CPU, CUDA, HIP or Fast WGPU. It rounds dense F32 weights to BF16 before
 accumulating in F32. Tracked inputs, speculative blocks that retain each
 prefix, other kernel widths or weight types, and missing native entries
 use the ordinary convolution path.
@@ -251,7 +252,7 @@ combine RMS normalization, scaling and the SiLU gate in one operation.
 The normalized values and affine product still round to BF16 before gating.
 Tracked inputs use the original differentiable operations.
 
-On CUDA and HIP, `gated_delta::normalize` can normalize a BF16 query or key
+On CUDA, HIP or Fast WGPU, `gated_delta::normalize` can normalize a BF16 query or key
 block of sixteen or more 128-wide rows in one launch. `gated_delta::step`
 can update a cached lane with dense F32 state matrices of size 128×128.
 Tracked calls use these kernels only when the native reduction plan matches

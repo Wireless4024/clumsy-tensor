@@ -1,11 +1,23 @@
 //! Row traversal and phased workgroup reductions over subgroups and their partials.
 #[cfg(clumsy_host)]
+use clumsy_compute::launch::LaunchError;
+#[cfg(clumsy_host)]
 pub(crate) use clumsy_compute::row::plan;
 pub(crate) use clumsy_compute::row::{
     Row,
     Value,
     each_row,
 };
+
+/// `each_row` uses one logical subgroup per shader workgroup. Capped grids
+/// stride over the remaining rows; column adjoints exchange the two axes.
+#[clumsy_compute::kernel(plan)]
+pub(crate) fn admit(rows: u64, cols: u64) -> Result<u64, LaunchError> {
+    if rows.checked_mul(cols).is_none_or(|n| n > i32::MAX as u64) || (rows != 0 && cols == 0) {
+        return Err(LaunchError::InvalidWork("invalid shader row extent"));
+    }
+    Ok(rows * 32)
+}
 
 pub(crate) mod phased {
     #[cfg(any(clumsy_cuda, clumsy_hip, clumsy_spirv))]

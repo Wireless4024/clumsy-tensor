@@ -103,7 +103,7 @@ async fn quantize_fp8_grid(input: &Tensor, grid: Fp8Grid) -> Result<Tensor> {
         match input.device() {
             #[cfg(feature = "dynamic")]
             crate::DeviceRef::Dynamic(_) => {
-                super::super::dispatch::shader::encode(&source, &_header, format, &mut output).await?;
+                super::super::dispatch::shader::encode(&source, Some(&_header), format, &mut output).await?;
             }
             _ => super::super::dispatch::encode_fp8_grid(&source, layout, &mut output)?,
         }

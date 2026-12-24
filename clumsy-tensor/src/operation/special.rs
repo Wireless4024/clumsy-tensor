@@ -157,12 +157,12 @@ async fn coefficients(input: &Tensor, first: u32, end: u32, zeta: Option<bool>) 
     macro_rules! run {
         ($ty:ty,$a:literal) => {{
             let gamma = if zeta.is_none() {
-                crate::autograd::unary_rule::<$ty, LogGammaCoefficient>(input)?
+                crate::autograd::unary_rule::<$ty, _>(input, &LogGammaCoefficient(end))?
             } else {
                 None
             };
-            let zeta_rule = if zeta.is_some() {
-                crate::autograd::unary_rule::<$ty, ZetaCoefficient>(input)?
+            let zeta_rule = if let Some(deflated) = zeta {
+                crate::autograd::unary_rule::<$ty, _>(input, &ZetaCoefficient { order: end, deflated })?
             } else {
                 None
             };
