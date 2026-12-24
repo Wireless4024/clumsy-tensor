@@ -524,7 +524,8 @@ impl Link {
                 RouteChoice::default(),
                 TransportChoice::default(),
                 CardChoice::default(),
-                own.lender.clone(),
+                // What a cohort carries lies in host memory at both of its ends.
+                None,
             )
             .await?,
             end,

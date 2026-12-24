@@ -165,7 +165,10 @@ impl Lane {
     /// The twin of the slot numbered `n` is the `n`th stretch of a slot's size in it. Its
     /// bytes are the route's to order as a slot's are: a source writes a twin only inside
     /// [`Source::fill_card`], and a landing reads one only while it holds the
-    /// [chunk](Crossed::Card) that crossed there.
+    /// [chunk](Crossed::Card) that crossed there. A slot orders its twin and does not keep
+    /// it: the memory lasts as long as the route or any handle this gave, so a copy that a
+    /// card may still run after its wait is dropped keeps the handle until the card has
+    /// finished.
     pub fn card<T: 'static>(&self) -> Option<Rc<T>> {
         self.card.clone()?.downcast().ok()
     }
@@ -217,6 +220,8 @@ pub trait Source {
     /// of the slot numbered `number` in the [card memory](Lane::card) of `lane`, and say so
     /// once the card has finished. A source whose bytes are not on the card that reaches
     /// that memory says no and writes nothing, and is asked to [fill](Self::fill) the slot.
+    /// The route keeps the slot meanwhile, and a wait that is dropped early leaves the card
+    /// writing: what it writes [keeps the memory](Lane::card) until then.
     fn fill_card(
         &self,
         _lane: &Lane,
@@ -253,14 +258,16 @@ pub trait Landing {
     }
 
     /// Take `chunk`, whose bytes begin at `offset` of the transfer, [as a slot](Chunk::slot)
-    /// of `lane` or [into memory](Chunk::into) of the landing's own. A landing takes every
-    /// chunk it is handed.
+    /// of `lane` or [into memory](Chunk::into) of the landing's own, or [where it
+    /// crossed](Chunk::crossed) when this landing takes one [from a card](Self::on_card). A
+    /// landing takes every chunk it is handed.
     fn land(&mut self, lane: &Lane, offset: usize, chunk: Chunk<'_>) -> impl Future<Output = io::Result<()>>;
 }
 
 /// One chunk of a transfer that the peer was asked for, on its way to where it lands: in
 /// the slot that was lent for it, where the two ends share their slots or a fabric carries
-/// the chunk, and in the session's stream otherwise. The landing says where it takes it, so
+/// the chunk, in the twin of that slot where it was lent as well and the peer's source wrote
+/// there, and in the session's stream otherwise. The landing says where it takes it, so
 /// a chunk that comes off the stream passes through no memory that its landing has no use
 /// for.
 pub struct Chunk<'a> {
@@ -306,7 +313,8 @@ pub enum Crossed {
     Slot(ReadBuffer),
     /// In the twin of this slot in the [card memory](Lane::card) of the lane, from the
     /// twin's start. The slot itself holds nothing of the chunk. The peer is lent both again
-    /// once the slot is dropped, so whatever still reads the twin keeps the slot until then.
+    /// once the slot is dropped, so whatever still reads the twin keeps the slot until then,
+    /// and [the memory](Lane::card) for as long as its card may read.
     Card(ReadBuffer),
 }
 
@@ -330,7 +338,8 @@ impl Chunk<'_> {
 
     /// The chunk in the slot that was lent for it, a slot of the lane it lands from. The
     /// peer is lent the slot again once it is dropped, so whatever still reads it keeps it
-    /// until then.
+    /// until then. A chunk that crossed in the memory of a card is in no slot, which is an
+    /// error here: only a landing that [takes one from there](Landing::on_card) is sent one.
     pub async fn slot(self) -> io::Result<ReadBuffer> {
         match self.crossed().await? {
             Crossed::Slot(slot) => Ok(slot),
@@ -369,7 +378,8 @@ impl Chunk<'_> {
     /// The chunk in `into`, which has room for exactly its bytes. The slot that was lent for
     /// it is free again with that. A chunk that comes off the session's stream goes to `into`
     /// and through no slot. One that crossed in its slot, shared or handed to a fabric, is
-    /// copied out of it.
+    /// copied out of it. One that crossed in the memory of a card is an error here, as it is
+    /// [taken as a slot](Self::slot).
     pub async fn into<B: IoBufMut>(self, mut into: B) -> io::Result<B> {
         let (route, lent, twin, length, taken) = (self.route, self.lent, self.twin, self.length, self.taken);
         if into.bytes_total() != length {
@@ -726,15 +736,23 @@ impl Route {
         self.endpoint.ofi_info()
     }
 
-    /// The slot a credit names, for a chunk of `length` bytes. A peer that keeps to the
-    /// route names a slot only while no chunk of this end is in it.
-    fn lent(&self, number: u32, length: usize) -> io::Result<ReadBuffer> {
-        let mut free = self.free.borrow_mut();
-        let slot = free.get_mut(number as usize).and_then(Option::take);
+    /// The slot a credit lends for a chunk of `length` bytes, with its number, and whether
+    /// the twin of the slot is lent with it: a number past the slots names both. A peer that
+    /// keeps to the route names a slot only while no chunk of this end is in it, and a twin
+    /// only where the two ends lend each other memory of their cards.
+    fn lent(&self, credit: u32, length: usize) -> io::Result<(usize, ReadBuffer, bool)> {
+        let twin = credit as usize >= SLOTS;
+        if twin && self.outward.card.is_none() {
+            return Err(io::Error::other(
+                "a credit lends memory of a card, and this route has none",
+            ));
+        }
+        let number = credit as usize - if twin { SLOTS } else { 0 };
+        let slot = self.free.borrow_mut().get_mut(number).and_then(Option::take);
         let mut slot =
-            slot.ok_or_else(|| io::Error::other(format!("a credit names slot {number}, which is not there to lend")))?;
+            slot.ok_or_else(|| io::Error::other(format!("a credit names slot {credit}, which is not there to lend")))?;
         slot.set_range(0..length)?;
-        Ok(slot)
+        Ok((number, slot, twin))
     }
 
     /// Send the whole of `source` as the transfer `label`.
@@ -776,20 +794,12 @@ impl Route {
                     }));
                 }
                 let length = CHUNK.min(total - offset);
-                // A number past the slots lends the twin of a slot with it.
-                let twin = number as usize >= SLOTS;
-                let number = if twin { number - SLOTS as u32 } else { number };
-                if twin && self.outward.card.is_none() {
-                    return Err(io::Error::other(
-                        "a credit lends memory of a card, and this route has none",
-                    ));
-                }
                 let chunk = async {
-                    let mut slot = self.lent(number, length)?;
-                    let in_card = twin && (source.fill_card(&self.outward, offset, number as usize, length)).await?;
+                    let (number, mut slot, twin) = self.lent(number, length)?;
+                    let in_card = twin && (source.fill_card(&self.outward, offset, number, length)).await?;
                     if !in_card {
                         slot = source.fill(&self.outward, offset, slot).await?;
-                        if self.outward.memory.number(&slot) != Some(number as usize) || slot.len() != length {
+                        if self.outward.memory.number(&slot) != Some(number) || slot.len() != length {
                             return Err(io::Error::other("a source gave back another slot than it was to fill"));
                         }
                     }
@@ -808,7 +818,7 @@ impl Route {
                             slot
                         }
                     };
-                    self.free.borrow_mut()[number as usize] = Some(slot);
+                    self.free.borrow_mut()[number] = Some(slot);
                     Ok(())
                 };
                 self.within("to hand over a chunk", chunk).await?;
@@ -1553,7 +1563,7 @@ mod tests {
     fn a_pair_whose_cards_are_apart_lends_no_twin() -> io::Result<()> {
         crate::block_on(async {
             let (here, there) = pair(RouteChoice::Shared).await?;
-            assert_eq!(here.apart(), Some("it runs on no card"));
+            assert_eq!(here.apart(), Some("it was handed nothing that lends memory of a card"));
             let bytes = payload(2 * CHUNK, 4);
             let source = OnCard(&bytes, Cell::default());
             let mut landing = OntoCard(Vec::new(), 0);
@@ -1836,7 +1846,7 @@ mod tests {
     }
 
     #[test]
-    fn a_credit_for_a_slot_that_is_not_there_ends_the_send() -> io::Result<()> {
+    fn a_credit_for_a_twin_ends_the_send_of_a_route_without_cards() -> io::Result<()> {
         crate::block_on(async {
             let (caller, answerer) = session().await?;
             let own = end();
@@ -1867,6 +1877,48 @@ mod tests {
             // on no card.
             let error = route.send(b"label", &[7u8; 8]).await.unwrap_err();
             assert!(error.to_string().contains("this route has none"), "{error}");
+            assert!(Scope::check(&*own).is_err());
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn a_credit_for_a_slot_that_is_not_there_ends_the_send() -> io::Result<()> {
+        crate::block_on(async {
+            let (caller, answerer) = session().await?;
+            let own = end();
+            let lender = || Rc::new(plain::Plain::default());
+            // The other end keeps to the session and to the agreement, and not to the route.
+            let stray = async {
+                let theirs = lender();
+                let agreed = agree(&answerer, RouteChoice::Shared, CardChoice::Linked, Some(&*theirs)).await?;
+                carried(&answerer, TransportChoice::Tcp).await?;
+                let endpoint = TaggedEndpoint::open(answerer, Policy::TcpOnly).await?;
+                let mut credit = Vec::new();
+                credit.extend(8u64.to_be_bytes());
+                credit.extend(0u64.to_be_bytes());
+                credit.extend((2 * SLOTS as u32).to_be_bytes());
+                credit.extend(b"label");
+                endpoint.send_tagged(CREDIT, credit).await.0?;
+                Ok((endpoint, agreed))
+            };
+            let (choice, transport) = (RouteChoice::Shared, TransportChoice::Tcp);
+            let route = Route::over(
+                own.clone(),
+                1,
+                caller,
+                choice,
+                transport,
+                CardChoice::Linked,
+                Some(lender()),
+            );
+            let (route, _stray) = try_join(route, stray).await?;
+            assert_eq!(route.apart(), None);
+            // The numbers past the slots and their twins name nothing, and the peer is told
+            // the number it sent.
+            let error = route.send(b"label", &[7u8; 8]).await.unwrap_err();
+            let named = format!("a credit names slot {}, which is not there to lend", 2 * SLOTS);
+            assert!(error.to_string().contains(&named), "{error}");
             assert!(Scope::check(&*own).is_err());
             Ok(())
         })

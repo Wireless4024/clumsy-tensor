@@ -99,7 +99,8 @@ pub(super) struct Shared {
     pub gang: Identity,
     pub slot: u32,
     pub pass_deadline: Duration,
-    /// What lends memory of the card this member runs on, to every route it opens.
+    /// What lends memory of the card this member runs on, to its route with every other
+    /// member of its gang.
     pub lender: Option<Rc<dyn Lender>>,
     poisoned: OnceCell<Box<str>>,
     /// Every session that ends with the attempt.
@@ -530,9 +531,11 @@ pub struct Attempt {
 /// other member is [refused](super::Refusal). The whole rendezvous, up to the word to go, has
 /// the bootstrap's deadline.
 ///
-/// A program that runs on a card hands in the `lender` of its memory. Two members on one
-/// host that both did then [lend each other](Lender) memory of their cards, and a transfer
-/// between those cards passes through no host memory.
+/// A program that runs on a card hands in the `lender` of its memory. Two members of the gang
+/// that both did and that share the slots of their route then try to [lend each other](Lender)
+/// memory of their cards. Where they can, a transfer whose [source](super::Source) and
+/// [landing](super::Landing) are on those cards passes through no host memory, and a
+/// [route](super::Route::apart) says why where they cannot.
 pub async fn join(bootstrap: &Bootstrap, published: &Entries, lender: Option<Rc<dyn Lender>>) -> io::Result<Attempt> {
     // The span is held, not entered: nothing below runs under it as a local parent.
     #[cfg(feature = "fastrace")]

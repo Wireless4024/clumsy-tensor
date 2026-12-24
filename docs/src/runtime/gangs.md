@@ -167,7 +167,7 @@ found, and before anyone hears the decision the publisher's program is handed
 the verdict and every note.
 
 ```rust,ignore
-let attempt = join(&bootstrap, &entries).await?;
+let attempt = join(&bootstrap, &entries, None).await?;
 attempt.start().await?;
 if attempt.gang().gang != 0 {
     let spoke = Spoke::call(&attempt).await?;

@@ -90,7 +90,8 @@ pub type Descriptor = std::os::fd::OwnedFd;
 #[cfg(not(unix))]
 pub enum Descriptor {}
 
-/// A wait on a card, which ends once the card has finished.
+/// A wait on a card, which ends once the card has finished. One that is dropped earlier keeps
+/// the memory it reads and writes until the card has.
 pub type CardWait<'a, T> = Pin<Box<dyn Future<Output = io::Result<T>> + 'a>>;
 
 /// What lends memory of the card a member runs on to the other end of a session on its
@@ -98,6 +99,11 @@ pub type CardWait<'a, T> = Pin<Box<dyn Future<Output = io::Result<T>> + 'a>>;
 /// [joins](super::join). The gang knows no card: it passes on what a lender gives it, keeps
 /// the memory for as long as the route stands, and hands it back to the
 /// [source](super::Source) and the [landing](super::Landing) of each transfer.
+///
+/// An error of the kind [`Unsupported`](io::ErrorKind::Unsupported) from [`lend`](Self::lend)
+/// or [`borrow`](Self::borrow) says that the two cards never lend each other memory, by what
+/// they are or by their vendor's rules: the pair stays in its slots and nobody is told. Any
+/// other error says that they set out to and could not, which the operator is told.
 pub trait Lender {
     /// Memory on this member's card for `slots` slots of `slot_bytes`, slot after slot from
     /// its start: the memory, the descriptor that names it to another process, and the words
@@ -458,18 +464,20 @@ mod linux {
         here: &UnixStream,
     ) -> io::Result<Cards> {
         let apart = |why: Box<str>, failed| Ok(Cards::Apart { why, failed });
-        let theirs = |why: &str| -> Box<str> { format!("the other end lends none: {why}").into() };
+        let theirs = |why: &str| -> Box<str> { format!("the other end says: {why}").into() };
+        // A lender that says its card never could has not failed.
+        let failed = |error: &io::Error| error.kind() != io::ErrorKind::Unsupported;
         let (bytes, seed) = (CHUNK * SLOTS, word());
 
         let lent: Result<(&dyn Lender, Rc<dyn Any>, Box<str>), (Box<str>, bool)> = match (choice, lender) {
             (CardChoice::Apart, _) => Err(("this build lends no memory of a card".into(), false)),
-            (CardChoice::Linked, None) => Err(("it runs on no card".into(), false)),
+            (CardChoice::Linked, None) => Err(("it was handed nothing that lends memory of a card".into(), false)),
             (CardChoice::Linked, Some(lender)) => (lender.lend(CHUNK, SLOTS))
                 .and_then(|(memory, descriptor, words)| {
                     hand(there, &descriptor)?;
                     Ok((lender, memory, words))
                 })
-                .map_err(|error| (format!("its card lends no memory: {error}").into(), true)),
+                .map_err(|error| (format!("its card lends no memory: {error}").into(), failed(&error))),
         };
         let offer: Word = match &lent {
             Ok((_, _, words)) => Ok(format!("{seed:016x} {words}").into()),
@@ -495,12 +503,13 @@ mod linux {
         let borrowed = borrowed.await;
         let said: Word = match &borrowed {
             Ok(_) => Ok(Box::default()),
-            Err(error) => Err(format!("its card does not reach the memory the other end lent: {error}").into()),
+            Err(error) => Err(format!("its card does not reach the memory lent to it: {error}").into()),
         };
         let heard = exchange(session, &said).await?;
         let outward = match (borrowed, said, heard) {
             (Ok(outward), _, Ok(_)) => outward,
-            (_, Err(why), _) => return apart(why, true),
+            (Err(error), Err(why), _) => return apart(why, failed(&error)),
+            (Ok(_), Err(why), _) => return apart(why, true),
             (_, Ok(_), Err(why)) => return apart(theirs(&why), false),
             (Err(error), Ok(_), Ok(_)) => return Err(error),
         };
@@ -508,7 +517,7 @@ mod linux {
         // The other end has said that its card finished writing, so what it wrote is here.
         let said: Word = match lender.read(&inward, bytes).await {
             Ok(read) if read == pattern(seed, bytes) => Ok(Box::default()),
-            Ok(_) => Err("what the other end wrote into the memory of its card is not what arrived".into()),
+            Ok(_) => Err("what was written into the memory its card lent is not what arrived".into()),
             Err(error) => Err(format!("it could not read the memory of its card: {error}").into()),
         };
         let heard = exchange(session, &said).await?;
@@ -683,8 +692,9 @@ mod linux {
 
         #[derive(Default)]
         pub struct Plain {
-            /// Why this lender's card reaches no memory another lent, when it reaches none.
-            pub refuses: Option<&'static str>,
+            /// The error this lender's card reaches no memory another lent with, when it
+            /// reaches none.
+            pub refuses: Option<(io::ErrorKind, &'static str)>,
             /// Whether what this lender writes arrives changed.
             pub garbles: bool,
         }
@@ -717,8 +727,8 @@ mod linux {
                 count: usize,
             ) -> io::Result<Rc<dyn Any>> {
                 assert_eq!(words, "plain");
-                if let Some(why) = self.refuses {
-                    return Err(io::Error::other(why));
+                if let Some((kind, why)) = self.refuses {
+                    return Err(io::Error::new(kind, why));
                 }
                 // SAFETY: as in `lend`.
                 Ok(Rc::new(unsafe { slots(&File::from(descriptor), slot_bytes, count)? }))
@@ -823,7 +833,7 @@ mod linux {
                 assert!(!outward.shares_memory(&inward));
                 // Neither runs on a card, which is nothing an operator is told.
                 let (why, failed) = apart(cards);
-                assert_eq!(&*why, "it runs on no card");
+                assert_eq!(&*why, "it was handed nothing that lends memory of a card");
                 assert!(!failed);
                 Ok(())
             })
@@ -889,7 +899,10 @@ mod linux {
                 let lender = Plain::default();
                 let linked = (CardChoice::Linked, Some(&lender as &dyn Lender));
                 for (other, says) in [
-                    ((CardChoice::Linked, None), "it runs on no card"),
+                    (
+                        (CardChoice::Linked, None),
+                        "it was handed nothing that lends memory of a card",
+                    ),
                     (
                         (CardChoice::Apart, Some(&lender as &dyn Lender)),
                         "this build lends no memory of a card",
@@ -897,7 +910,7 @@ mod linux {
                 ] {
                     let (lends, lends_none) = carded(linked, other).await?;
                     let (why, failed) = apart(lends);
-                    assert_eq!(*why, format!("the other end lends none: {says}"));
+                    assert_eq!(*why, format!("the other end says: {says}"));
                     assert!(!failed);
                     let (why, failed) = apart(lends_none);
                     assert_eq!(&*why, says);
@@ -913,23 +926,23 @@ mod linux {
                 let honest = Plain::default();
                 let linked = (CardChoice::Linked, Some(&honest as &dyn Lender));
                 // The end whose card reaches nothing is the one that failed, and says so.
-                let far = Plain {
-                    refuses: Some("another kind of card"),
-                    ..Plain::default()
-                };
-                let (near, far) = carded(linked, (CardChoice::Linked, Some(&far))).await?;
-                let (why, failed) = apart(far);
-                assert!(
-                    why.contains("does not reach") && why.contains("another kind of card"),
-                    "{why}"
-                );
-                assert!(failed);
-                let (why, failed) = apart(near);
-                assert!(
-                    why.starts_with("the other end lends none: its card does not reach"),
-                    "{why}"
-                );
-                assert!(!failed);
+                // One whose card never could has not failed, and one whose card could have has.
+                for (kind, fails) in [(io::ErrorKind::Other, true), (io::ErrorKind::Unsupported, false)] {
+                    let far = Plain {
+                        refuses: Some((kind, "another kind of card")),
+                        ..Plain::default()
+                    };
+                    let (near, far) = carded(linked, (CardChoice::Linked, Some(&far))).await?;
+                    let (why, failed) = apart(far);
+                    assert!(
+                        why.contains("does not reach") && why.contains("another kind of card"),
+                        "{why}"
+                    );
+                    assert_eq!(failed, fails);
+                    let (why, failed) = apart(near);
+                    assert!(why.starts_with("the other end says: its card does not reach"), "{why}");
+                    assert!(!failed);
+                }
                 // The end that reads other bytes than it asked for is the one that finds out.
                 let garbles = Plain {
                     garbles: true,
@@ -941,7 +954,7 @@ mod linux {
                 assert!(failed);
                 let (why, failed) = apart(wrote);
                 assert!(
-                    why.starts_with("the other end lends none: what the other end wrote"),
+                    why.starts_with("the other end says: what was written into the memory its card lent"),
                     "{why}"
                 );
                 assert!(!failed);
