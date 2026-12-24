@@ -211,9 +211,9 @@ to 32 bits; `ofi_info()` reports it as `stamp_bits`, and a provider whose tags
 are narrower than 32 bits is not used. It keeps an accident out, not an attacker.
 OFI peers exchange one empty message each way before `open` returns. A failure
 the provider reports for either ends `open` with that error, and no policy falls
-back to framed TCP at that point. A fabric that drops a message in silence is a
-wait, as a silent peer is anywhere in the handshake: bound `open` with a deadline
-of your own.
+back to framed TCP at that point. A fabric that drops a message in silence, or a
+provider that keeps a send waiting, is a wait, as a silent peer is anywhere in the
+handshake: bound `open` with a deadline of your own.
 
 `say` and `hear` carry *words* on the session's stream whatever carries its
 messages. Words arrive in the order they were said, and one said before the
@@ -221,9 +221,10 @@ session closed is still heard: use them for what steers or ends a session. On
 framed TCP, words and messages share one tag space and one order. On OFI they
 have no order between them: a word said after a message was sent may be heard
 first, so do not close on a word while a message is still to be taken. Either
-carrier ending ends the other, and a fabric that stops still lets the words the
-peer had already said be heard. Both peers must speak the same tagged protocol
-version.
+carrier ending ends the other. A fabric that stops fails every message at once
+and closes this end's half of the stream; the words the peer had already said are
+still heard, and a `hear` waits until the peer has closed its half in answer.
+Both peers must speak the same tagged protocol version.
 
 The OFI path requires an IP-addressed RDM provider with an fd-backed completion
 queue, messages of one sender delivered in the order it sent them (`FI_ORDER_SAS`)

@@ -90,7 +90,8 @@ impl Tcp {
     }
     /// End the session for `cause` once what the peer has already written is read. This end writes no more, which
     /// the peer answers by closing, and the reader [fails](Self::fail) the session with `cause` when it reaches
-    /// the end: a frame that waits unread in the socket is still taken.
+    /// the end: a frame that waits unread in the socket is still taken. A wait for a frame lasts until the peer
+    /// has answered, so a peer that does not run keeps it.
     pub fn end(&self, cause: String) {
         let mut s = self.state.borrow_mut();
         if s.error.is_some() || s.ending.is_some() {
@@ -177,6 +178,11 @@ impl Tcp {
     }
     pub async fn send<B: IoBuf>(&self, tag: u64, data: B) -> BufResult<(), B> {
         let _permit = self.writes.acquire().await;
+        // A session that is ending writes no more, and what its peer had written is still to be read: the
+        // refusal leaves the session as it is.
+        if let Some(cause) = self.state.borrow().ending.clone() {
+            return (Err(io::Error::other(cause)), data);
+        }
         let mut header = [0; 12];
         header[..8].copy_from_slice(&tag.to_be_bytes());
         header[8..].copy_from_slice(&(data.bytes_init() as u32).to_be_bytes());

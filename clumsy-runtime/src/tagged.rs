@@ -130,8 +130,9 @@ fn draw() -> u32 {
 /// close on a word while a message is still to be taken.
 ///
 /// Either carrier ending ends the other: the stream is how a session learns that its peer is gone. A fabric that
-/// stops closes this end's half of the stream, and the session ends once the words the peer had already said
-/// are read.
+/// stops fails every message at once and closes this end's half of the stream, so this end says no more. The
+/// peer's session ends on that and closes its half, and the words it had already said are heard before this end's
+/// words end too. Until the peer has answered, a [`hear`](Self::hear) keeps waiting.
 ///
 /// Cancellation requests do not release posted OFI buffers. If the provider
 /// fails to close with operations still outstanding, those allocations are
@@ -146,11 +147,12 @@ pub struct TaggedEndpoint {
 impl TaggedEndpoint {
     /// Negotiate over a connected, exclusively owned bootstrap stream on both peers.
     ///
-    /// Two ends that agree on a fabric then send one empty message each way, and `open` returns once both have
-    /// crossed. A failure the provider reports for either ends it with that error, and no policy falls back to
-    /// framed TCP then: both ends have agreed on the fabric by that point. Like the rest of the handshake it waits
-    /// on the peer for as long as the stream stands, so a caller that cannot wait bounds `open` with a deadline of
-    /// its own: a fabric that drops a message in silence is otherwise a wait.
+    /// Two ends that agree on a fabric then send one empty message each way, and `open` returns once it has taken
+    /// the peer's and the provider has completed its own, which is not yet the peer taking it. A failure the
+    /// provider reports for either ends it with that error, and no policy falls back to framed TCP then: both
+    /// ends have agreed on the fabric by that point. Like the rest of the handshake it waits on the peer for as
+    /// long as the stream stands, so a caller that cannot wait bounds `open` with a deadline of its own: a fabric
+    /// that drops a message in silence, or a provider that keeps a send waiting, is otherwise a wait.
     pub async fn open(stream: TcpStream, policy: Policy) -> io::Result<Self> {
         Self::negotiate(stream, policy, None).await
     }

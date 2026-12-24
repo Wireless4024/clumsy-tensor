@@ -562,10 +562,18 @@ mod session {
         time::Duration,
     };
 
+    use super::Native;
     use crate::{
+        net::{
+            TcpListener,
+            TcpStream,
+        },
         tagged::{
+            MAX_MESSAGE,
+            PROTOCOL,
             Policy,
             TaggedEndpoint,
+            read_exact,
             tests::{
                 heard,
                 pair,
@@ -682,6 +690,49 @@ mod session {
             assert!(ended.to_string().contains("fabric stopped"), "{ended}");
             assert!(take(&other).await.is_err());
             assert!(heard(&other, TAG).await.is_err());
+            Ok(())
+        })
+    }
+
+    // A peer that keeps to the handshake, offers the address of an endpoint that is gone and then hangs up, as an
+    // end does whose own open was given up at its caller's deadline. This end's opening message cannot be
+    // delivered and none comes for it, and a provider may report nothing for either. The stream's end is then what
+    // ends the open.
+    #[test]
+    #[ignore = "requires libfabric with FI_TAGGED and FI_WAIT_FD"]
+    fn an_opening_that_cannot_cross_ends_when_the_peer_hangs_up() -> io::Result<()> {
+        crate::run(async {
+            let listener = TcpListener::bind("127.0.0.1:0").await?;
+            let called = listener.local_addr()?;
+            let gone = Native::open(called.ip(), None)?;
+            let (identity, address, bits) = (gone.identity.clone(), gone.addr.clone(), gone.tag_bits);
+            drop(gone);
+            let peer = async {
+                let (stream, _) = listener.accept().await?;
+                let mut offer = vec![identity.len() as u8];
+                offer.extend(&*identity);
+                offer.extend((MAX_MESSAGE as u32).to_be_bytes());
+                offer.extend(7u32.to_be_bytes());
+                offer.extend(&*address);
+                let mut hello = PROTOCOL.to_vec();
+                hello.push(1);
+                hello.extend((offer.len() as u16).to_be_bytes());
+                hello.extend(offer);
+                stream.write_all(hello).await.0?;
+                let header = read_exact(&stream, 8).await?;
+                read_exact(&stream, u16::from_be_bytes([header[6], header[7]]) as usize).await?;
+                stream.write_all(vec![bits]).await.0?;
+                read_exact(&stream, 1).await?;
+                io::Result::Ok(())
+            };
+            let opened = async {
+                let stream = TcpStream::connect(called).await?;
+                io::Result::Ok(TaggedEndpoint::open(stream, Policy::RequireOfi).await)
+            };
+            let (opened, ()) = timeout(Duration::from_secs(20), futures_util::future::try_join(opened, peer))
+                .await
+                .expect("the open outlasted its session's stream")?;
+            assert!(opened.is_err());
             Ok(())
         })
     }
