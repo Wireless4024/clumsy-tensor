@@ -672,11 +672,13 @@ pub struct Route {
     /// The slots the peer lends: its memory on a route that shares, this end's on one that
     /// does not.
     outward: Lane,
-    /// The slots of `outward` that this end is not filling, by their number. A credit takes
-    /// the one it names, and the word that it is filled puts it back, while the peer may
-    /// still read it: that a slot is lent only once nothing holds it is the receiver's rule
-    /// to keep, and nothing here can tell a credit that breaks it for a slot that was put
-    /// back. A credit for a slot that is still being filled finds none and ends the send.
+    /// The slots of `outward` that this end holds no chunk in, by their number. A credit
+    /// takes the one it names, and the word of its chunk puts it back once it has crossed,
+    /// while the peer may still read it: that a slot is lent only once nothing holds it is
+    /// the receiver's rule to keep, and nothing here can tell a credit that breaks it for a
+    /// slot that was put back. A credit for a slot that is being filled, or is filled and
+    /// waits for its word, finds none and ends the send. One for the slot of the word on its
+    /// way waits for that word.
     free: RefCell<Box<[Option<ReadBuffer>]>>,
     /// Why the chunks cross as bytes, when they do.
     staged: Option<Box<str>>,
@@ -913,7 +915,7 @@ impl Route {
             // begins, how long it is and the number the credit names. One that names the slot
             // of the word on its way waits for that word, and no later credit is heard before
             // then: a fabric may say that a word has crossed after the peer has answered it.
-            let mut heard: Option<(usize, usize, usize)> = None;
+            let mut heard: Option<(usize, usize, u32)> = None;
             enum Next {
                 Heard(io::Result<Vec<u8>>),
                 Filled(io::Result<(usize, ReadBuffer, bool, usize)>),
@@ -926,9 +928,9 @@ impl Route {
                     crossing = Some(chunk.0);
                     word.set(Some(say(chunk)));
                 }
-                if let Some((offset, length, number)) = heard.take_if(|(.., number)| crossing != Some(*number % SLOTS))
+                if let Some((offset, length, number)) =
+                    heard.take_if(|(.., number)| crossing != Some(*number as usize % SLOTS))
                 {
-                    let number = number as u32;
                     let fill = async move {
                         let (number, mut slot, twin) = self.lent(number, length.min(CHUNK))?;
                         let in_card = twin && (source.fill_card(&self.outward, offset, number, length)).await?;
@@ -987,7 +989,7 @@ impl Route {
                             return Err(io::Error::other("a credit is too short"));
                         };
                         let (asked_total, asked_offset) = (fields.total.get(), fields.offset.get());
-                        let (asked_length, number) = (fields.length.get(), fields.slot.get() as usize);
+                        let (asked_length, number) = (fields.length.get(), fields.slot.get());
                         if (asked_label, asked_total, asked_offset) != (label, total as u64, asked_to as u64) {
                             return Err(io::Error::other(Mismatch {
                                 receiver: self.peer,
@@ -995,7 +997,7 @@ impl Route {
                                 asked: (asked_label.into(), asked_total, asked_offset),
                             }));
                         }
-                        let length = asked_for(asked_length, number >= SLOTS, total - asked_to)?;
+                        let length = asked_for(asked_length, number as usize >= SLOTS, total - asked_to)?;
                         heard = Some((asked_to, length, number));
                         asked_to += length;
                     }
@@ -2249,6 +2251,20 @@ mod tests {
         })
     }
 
+    /// The credit for `length` bytes at `offset` of the transfer `label` of `total` bytes, in
+    /// the slot or twin that `number` names.
+    fn credit(total: usize, offset: usize, length: u64, number: u32) -> Vec<u8> {
+        let fields = Asked {
+            total: U64::new(total as u64),
+            offset: U64::new(offset as u64),
+            length: U64::new(length),
+            slot: U32::new(number),
+        };
+        let mut credit = fields.as_bytes().to_vec();
+        credit.extend(b"label");
+        credit
+    }
+
     /// What ends the send of `total` bytes on a route between two cards whose other end keeps
     /// to the session and to the agreement, and asks for a first chunk of `length` bytes in
     /// the slot or twin that `number` names.
@@ -2261,13 +2277,7 @@ mod tests {
             let agreed = agree(&answerer, RouteChoice::Shared, CardChoice::Linked, Some(&*theirs)).await?;
             carried(&answerer, TransportChoice::Tcp).await?;
             let endpoint = TaggedEndpoint::open(answerer, Policy::TcpOnly).await?;
-            let mut credit = Vec::new();
-            credit.extend((total as u64).to_be_bytes());
-            credit.extend(0u64.to_be_bytes());
-            credit.extend(length.to_be_bytes());
-            credit.extend(number.to_be_bytes());
-            credit.extend(b"label");
-            endpoint.send_tagged(CREDIT, credit).await.0?;
+            endpoint.send_tagged(CREDIT, credit(total, 0, length, number)).await.0?;
             Ok((endpoint, agreed))
         };
         let (choice, transport) = (RouteChoice::Shared, TransportChoice::Tcp);
@@ -2296,6 +2306,45 @@ mod tests {
             let error = stray(8, 8, 2 * SLOTS as u32).await?;
             let named = format!("a credit names slot {}, which is not there to lend", 2 * SLOTS);
             assert!(error.to_string().contains(&named), "{error}");
+            Ok(())
+        })
+    }
+
+    /// A fabric may say that a word has crossed after the peer has answered it, so a credit
+    /// may name the slot of the word that is on its way. It waits for that word, and its
+    /// chunk follows in the same slot.
+    #[test]
+    fn a_credit_for_the_slot_of_the_word_on_its_way_waits_for_it() -> io::Result<()> {
+        crate::block_on(async {
+            let (caller, answerer) = session().await?;
+            let total = 2 * CHUNK;
+            let (choice, transport) = (RouteChoice::Staged, TransportChoice::Tcp);
+            // The other end keeps to the session and to the agreement, and asks for both
+            // chunks in the first slot before it takes either.
+            let eager = async {
+                agree(&answerer, choice, CardChoice::Linked, None).await?;
+                carried(&answerer, transport).await?;
+                let endpoint = TaggedEndpoint::open_for(answerer, Policy::TcpOnly, CHUNK).await?;
+                for offset in [0, CHUNK] {
+                    let asked = credit(total, offset, CHUNK as u64, 0);
+                    endpoint.send_tagged(CREDIT, asked).await.0?;
+                }
+                Ok(endpoint)
+            };
+            let route = Route::over(end(), 1, caller, choice, transport, CardChoice::Linked, None);
+            let (route, endpoint) = try_join(route, eager).await?;
+            let bytes = payload(total, 17);
+            let take = async {
+                let mut taken = Vec::with_capacity(total);
+                for _ in 0..2 {
+                    let (read, chunk) = endpoint.recv_tagged(DATA, Vec::with_capacity(CHUNK)).await;
+                    read?;
+                    taken.extend(chunk);
+                }
+                Ok::<_, io::Error>(taken)
+            };
+            let ((), taken) = try_join(route.send(b"label", &&bytes[..]), take).await?;
+            assert!(taken == bytes);
             Ok(())
         })
     }
