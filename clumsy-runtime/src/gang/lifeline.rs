@@ -1343,8 +1343,6 @@ mod tests {
         assert_eq!(awake.away(long + AWAY / 2), AWAY * 3);
     }
 
-    /// A beat that comes after a silence is of a member that did not run meanwhile: the
-    /// silence is not counted to the time the member has moved nothing for.
     #[test]
     fn the_bytes_of_a_beat_are_its_fields_in_order() {
         let beat = Beat {
@@ -1365,6 +1363,8 @@ mod tests {
         assert!(Beat::read_from_prefix(&bytes[..BEAT_BYTES - 1]).is_err());
     }
 
+    /// A beat that comes after a silence is of a member that did not run meanwhile: the
+    /// silence is not counted to the time the member has moved nothing for.
     #[test]
     fn a_member_that_was_away_is_not_stuck_for_that_time() {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();

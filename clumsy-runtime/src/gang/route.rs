@@ -1263,7 +1263,7 @@ fn unlinked(here: &str, there: &str, why: &str) {
 /// what the route answers to, whether or not anything waits on it at the time.
 async fn watch(endpoint: Rc<TaggedEndpoint>, scope: Rc<dyn Scope>, peer: u32, heard: oneshot::Sender<()>) {
     let cause = loop {
-        let space = Vec::with_capacity(BEGIN.len() + 8 + Above::BYTES + NOTE_MAX);
+        let space = Vec::with_capacity(BEGIN.len() + size_of::<Begun>() + NOTE_MAX);
         let (read, said) = endpoint.hear(CONTROL, space).await;
         if let Err(error) = read {
             let there = scope.there(peer);
@@ -1838,8 +1838,6 @@ mod tests {
         })
     }
 
-    /// A credit crosses as big-endian fields with nothing between them and the label behind
-    /// them, and one that ends within its fields is not read.
     #[test]
     fn the_bytes_of_an_announcement_are_the_pass_and_then_the_span() {
         let span: [u8; Above::BYTES] = std::array::from_fn(|at| at as u8 + 1);
@@ -1862,6 +1860,8 @@ mod tests {
         assert!(Begun::read_from_prefix(&bytes[..8 + Above::BYTES - 1]).is_err());
     }
 
+    /// A credit crosses as big-endian fields with nothing between them and the label behind
+    /// them, and one that ends within its fields is not read.
     #[test]
     fn the_bytes_of_a_credit_are_its_fields_and_then_its_label() {
         let fields = Asked {

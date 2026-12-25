@@ -88,7 +88,7 @@ fn invalid(s: &'static str) -> io::Error {
 }
 const PROTOCOL: &[u8; 5] = b"CTAG\x03";
 /// How a handshake begins, as it crosses: big-endian fields with nothing between them. What the
-/// end offers the fabric follows, `offered` bytes of it.
+/// end offers its peer of its fabric follows, `offered` bytes of it.
 #[derive(FromBytes, IntoBytes, Immutable)]
 #[repr(C)]
 struct Hello {
