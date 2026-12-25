@@ -310,7 +310,7 @@ chunk that crosses in the memory two cards lend each other. Tensor reads it:
 a shorter chunk of a tensor crosses in a slot of host memory, as between two
 members that did not link. Absent or null it is `1048576`. `0` sends every
 chunk through the memory of the cards, and a length above the 4 MiB of a
-transfer's first chunks sends none, for which `clumsy.gang.cards=Apart` is the build that also
+transfer's first chunk sends none, for which `clumsy.gang.cards=Apart` is the build that also
 lends nothing. [Two members on one RTX 4080](../runtime/gangs.md#limits)
 landed a chunk shorter than 1 MiB sooner through a slot, and two on one
 `gfx1201` card did so up to 256 KiB.
@@ -318,10 +318,14 @@ landed a chunk shorter than 1 MiB sooner through a slot, and two on one
 Set `clumsy.gang.card.chunk_bytes` to the most bytes of one chunk in that
 memory, from `4194304` to `1073741824`. Absent or null it is `33554432`. A
 chunk in the memory of a card crosses in no frame, so it may be longer than
-a slot of host memory, and each chunk costs a credit and a wait: two A100
-over NVLink landed 256 MiB at 43 to 70 GiB/s in chunks of 4 MiB and at 161
-to 164 GiB/s with the default. Each end of a linked pair lends four such chunks of its card,
-so the default takes 128 MiB of each card for each pair it links.
+a slot of host memory. A longer chunk means fewer credits and words, and
+less that lands while another chunk is filled. Past the default that gains
+little or loses: two A100 over NVLink landed 256 MiB at 179 to 181 GiB/s
+with the default, at 176 to 182 GiB/s with `67108864`, at 167 to 168 GiB/s
+with `134217728` and at 147 to 150 GiB/s with `268435456`. Lengths below the
+default were not timed there. Each end of a linked pair lends four such
+chunks of its card, so the default takes 128 MiB of each card for each pair
+it links.
 
 The build of a program sets both lengths for every member of its gang: members
 of two builds are [refused](../runtime/gangs.md#what-ends-a-gang) when they

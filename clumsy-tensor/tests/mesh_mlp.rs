@@ -107,10 +107,10 @@ const LONG: usize = FULL / 4 + 3;
 const CARD_CHUNK: usize =
     clumsy_compute::clumsy_config_literal!("clumsy.gang.card.chunk_bytes", [4194304..=1073741824], 33554432);
 /// The bytes of the last chunk of [`LONG`] elements between two cards that lend each other
-/// memory. A receiver asks for the first half of [`FULL`] in chunks that a slot holds, and
-/// one of them has crossed in the memory of a card before it asks for more, so the rest
+/// memory. A receiver asks for a first chunk that a slot holds, an eighth of [`FULL`], and
+/// that one has crossed in the memory of a card before it asks for more, so the rest
 /// crosses in chunks as long as that memory holds.
-const TAIL: usize = match (4 * LONG - FULL / 2) % CARD_CHUNK {
+const TAIL: usize = match (4 * LONG - FULL / 8) % CARD_CHUNK {
     0 => CARD_CHUNK,
     tail => tail,
 };
@@ -581,8 +581,9 @@ fn a_member_of_a_gang_of_processes() {
         }
         let seen = slice(&plan, &pieces, &wholes, &seed, at, device, world.exchange()).await?;
         // Two members whose cards lend each other memory also hand each other a value of
-        // more chunks than their route has slots, both ways at once: each lends every slot
-        // of its card's memory ahead and again, and what lands is the value bit for bit.
+        // more than one chunk, both ways at once: each asks for a first chunk that a slot
+        // would hold and then for the rest in chunks as long as the memory of a card
+        // carries, and what lands is the value bit for bit.
         if world.setting("cards") == Some("linked") {
             // The values of the block are far shorter than a page: a card takes them only in
             // a build that sends it chunks that short.

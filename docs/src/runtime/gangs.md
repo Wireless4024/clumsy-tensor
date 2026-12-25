@@ -1239,7 +1239,12 @@ the next chunks are on their way while one lands. Once a chunk of a transfer
 has crossed in the memory two cards lend each other, its next chunks are as
 long as that memory holds: 32 MiB, or what
 [`clumsy.gang.card.chunk_bytes`](../kernels/build-configuration.md#how-a-route-carries-its-chunks)
-set when the program was built.
+set when the program was built. A receiver that may be sent such chunks asks
+for the first chunk alone when what follows it is longer than a slot, since
+where that one crossed says how long the next may be. A sender hears what
+it is asked for whenever it has no finished chunk to hand over, and a card
+copies the chunks it has heard of one behind the other; they land in the
+order they were asked for.
 
 Two members whose session joins **one address** are on one host and in one
 network namespace. Each lends the other four slots of memory that both map,
@@ -1550,22 +1555,26 @@ one once for each attempt.
 - **Card to card is measured on one card and between two A100.** With both
   members on one card, `mesh_rate` in the release profile landed a tensor of
   4 MiB three to five times sooner from card to card than through the slots
-  of host memory, and one of 256 MiB at 72 to 73 GiB/s against 10 GiB/s on an
-  RTX 4080 (`sm_89`), and at 31 to 86 GiB/s against 12 GiB/s on a `gfx1201`
-  card. The first 16 MiB of a tensor cross in chunks of 4 MiB, which a
-  receiver asks for before it knows that the source is on a card, so one of
-  32 MiB gains less: 0.64 ms against 0.97 ms on the RTX 4080, where it would
-  take 0.36 ms as one chunk. A chunk shorter than
+  of host memory, and one of 256 MiB at 82 to 90 GiB/s against 10 GiB/s on an
+  RTX 4080 (`sm_89`), and at 90 to 91 GiB/s against 12 GiB/s on a `gfx1201`
+  card. The first chunk of a tensor is one that a slot would hold, which a
+  receiver asks for before it knows that the source is on a card, so a tensor
+  of 32 MiB crosses in two chunks: 0.39 to 0.40 ms on the `gfx1201` card,
+  and 0.45 to 0.46 ms on the RTX 4080, where it would take 0.36 ms as one
+  chunk. A chunk shorter than
   1 MiB crosses in a slot. One length serves both cards, and the RTX 4080 set
   it: built with `clumsy.mesh.card.min_chunk_bytes=0`, a tensor of 64 KiB took
   133 µs from card to card against 32 µs through a slot there, one of
   512 KiB 134 µs against 108 µs, and one of 1 MiB 134 µs against 188 µs. The
   `gfx1201` card crossed over lower, between 256 KiB (60 µs against 58 µs)
   and 512 KiB (61 µs against 81 µs), so the default costs it about 20 µs for
-  a chunk of 512 KiB. Two A100 joined by NVLink landed 256 MiB at 161 to
-  164 GiB/s, against 43 to 70 GiB/s in a build whose chunks there are 4 MiB
-  (`clumsy.gang.card.chunk_bytes=4194304`) and 250 GiB/s for the driver's
-  own copy from one to the other. Two joined by PCIe alone landed it at 16 to
+  a chunk of 512 KiB. Two A100 joined by NVLink landed 256 MiB at 179 to
+  181 GiB/s and 1 GiB at 194 to 196 GiB/s, against 251 GiB/s for the driver's
+  own copy of 256 MiB from one to the other. Builds whose chunks there are up
+  to 64, 128 and 256 MiB long (`clumsy.gang.card.chunk_bytes`) landed
+  256 MiB at most 2% sooner, and the last of them a fifth later, at 147 to
+  150 GiB/s; they landed 1 GiB at most 4% sooner. Two joined by PCIe alone
+  landed 256 MiB at 16 to
   18 GiB/s in chunks of 4 MiB, which is what the driver's copy ran at there;
   the longer chunks were not timed on that pair. Between two cards the
   memory of the cards won from a chunk of 256 KiB over NVLink and from one
@@ -1578,7 +1587,7 @@ one once for each attempt.
   in one run and in the middle of a request it served. The example above ran
   on the two cards by hand. The same block is tested with both members on one
   CUDA card and on one HIP card, where they also hand each other a value of
-  32 MiB and 12 bytes in five chunks, all from card to card: four that a slot
+  32 MiB and 12 bytes in two chunks, both from card to card: one that a slot
   would hold and one for the rest.
   No other element type and no other seating of
   cards is tested in a job of one gang. The gangs of a job that trains have run with
