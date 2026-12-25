@@ -60,7 +60,7 @@ fn domain(cpus: CpuSet) -> clumsy_runtime::RuntimeBuilder {
 /// The memory nodes a domain here can place its blocks on, with the CPUs of each. None on
 /// a system that describes no node, and none where the kernel denies this process the calls
 /// that place a page, as a sandbox may: a domain that asks for a placement is refused there
-/// when it is built.
+/// when it is built, and as a denial.
 fn placed_nodes() -> Box<[(u32, CpuSet)]> {
     let nodes = Topology::snapshot().usable_memory_nodes();
     let Some((node, cpus)) = nodes.first() else {
@@ -70,7 +70,11 @@ fn placed_nodes() -> Box<[(u32, CpuSet)]> {
         Ok(_) => nodes,
         Err(denied) => {
             assert_eq!(denied.kind(), std::io::ErrorKind::PermissionDenied, "{denied}");
-            assert!(domain(cpus.clone()).memory_policy(PagePolicy::Bind).build().is_err());
+            let refused = domain(cpus.clone()).memory_policy(PagePolicy::Bind).build().err();
+            assert_eq!(
+                refused.map(|refused| refused.kind()),
+                Some(std::io::ErrorKind::PermissionDenied)
+            );
             Box::default()
         }
     }

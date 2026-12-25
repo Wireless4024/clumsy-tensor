@@ -224,6 +224,16 @@ mod tests {
             residency,
         };
         let page = page_size();
+        // A sandbox may deny the call that tells which node a page is on. It is told as
+        // a denial, and the block is then checked without it.
+        let written = 1u8;
+        let shown = match residency(&raw const written, 1) {
+            Ok(_) => true,
+            Err(denied) => {
+                assert_eq!(denied.kind(), std::io::ErrorKind::PermissionDenied, "{denied}");
+                false
+            }
+        };
         for alignment in [page, 4 * page] {
             let mut value = CpuAllocation::new(2 * page + 3, alignment).unwrap();
             assert!(value.owns_pages());
@@ -231,14 +241,18 @@ mod tests {
             assert_eq!(value.as_ptr().addr() % alignment, 0);
             // Fresh pages: none exists until it is written, and the tail of
             // the last page is the block's too.
-            assert_eq!(*residency(value.as_ptr(), value.num_bytes()).unwrap(), [None; 3]);
+            if shown {
+                assert_eq!(*residency(value.as_ptr(), value.num_bytes()).unwrap(), [None; 3]);
+            }
             // SAFETY: the offsets are inside the block.
             unsafe {
                 value.as_mut_ptr().write(1);
                 value.as_mut_ptr().add(2 * page + 2).write(1);
             }
-            let seen = residency(value.as_ptr(), value.num_bytes()).unwrap();
-            assert!(seen[0].is_some() && seen[1].is_none() && seen[2].is_some(), "{seen:?}");
+            if shown {
+                let seen = residency(value.as_ptr(), value.num_bytes()).unwrap();
+                assert!(seen[0].is_some() && seen[1].is_none() && seen[2].is_some(), "{seen:?}");
+            }
             // A copy asks for the same alignment, so it owns its pages too.
             // SAFETY: only the bytes written above are read back.
             let copy = CpuAllocation::copy(unsafe { &value.slice::<u8>()[..1] }, alignment).unwrap();

@@ -511,17 +511,25 @@ fn a_domain_names_its_memory_nodes_and_the_policy_it_asks_of_them() {
         (PagePolicy::FirstTouch, &*local)
     );
     drop(plain);
-    let may_place = !local.is_empty()
+    let named = !local.is_empty()
         && topology
             .allowed_memory_nodes
             .as_ref()
-            .is_none_or(|allowed| local.iter().all(|node| allowed.contains(node)))
-        && kernel_places(local[0]);
+            .is_none_or(|allowed| local.iter().all(|node| allowed.contains(node)));
+    let placed = named && kernel_places(local[0]);
     for policy in [PagePolicy::Prefer, PagePolicy::Bind] {
         let built = builder().cpus(core.clone()).memory_policy(policy).build();
-        if !may_place {
-            // Nodes it cannot name, may not use, or may not ask for: refused when it is made.
+        if !named {
+            // Nodes it cannot name or may not use: refused when it is made.
             assert!(built.is_err());
+            continue;
+        }
+        if !placed {
+            // A placement the kernel denies: refused when it is made, and as a denial.
+            assert_eq!(
+                built.err().map(|refused| refused.kind()),
+                Some(std::io::ErrorKind::PermissionDenied)
+            );
             continue;
         }
         let runtime = built.unwrap();

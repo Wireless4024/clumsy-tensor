@@ -151,7 +151,7 @@ async fn a_held_range_lease_does_not_refuse_the_alignment_of_its_storage() -> Re
     assert!(slab.narrow(0, 48, 8)?.copy().await.is_err());
     drop(lease);
     let host = wide.to_device(&Device::Cpu).await?;
-    assert_eq!(host.as_slice::<u64>()?[0], u64::from_le_bytes([0, 1, 2, 3, 4, 5, 6, 7]));
+    assert_eq!(host.as_slice::<u64>()?[0], u64::from_ne_bytes([0, 1, 2, 3, 4, 5, 6, 7]));
     Ok(())
 }
 
