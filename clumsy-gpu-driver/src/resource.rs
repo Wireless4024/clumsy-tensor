@@ -38,11 +38,15 @@ mod capture;
 #[cfg(all(test, any(feature = "cuda", feature = "hip")))]
 mod event_pool_tests;
 mod host_upload;
+#[cfg(all(target_os = "linux", any(feature = "cuda", feature = "hip")))]
+mod lend;
 mod ranges;
 pub use capture::{
     CaptureFrame,
     CapturedGraph,
 };
+#[cfg(all(target_os = "linux", any(feature = "cuda", feature = "hip")))]
+pub use lend::Lent;
 #[cfg(any(feature = "cuda", feature = "hip"))]
 pub(crate) use ranges::TransferPermission;
 pub use ranges::{
@@ -395,6 +399,8 @@ impl<B: GpuBackend> Stream<B> {
             base,
             bytes,
             kind,
+            #[cfg(target_os = "linux")]
+            mapping: None,
             stream: self.clone(),
         });
         if bytes != 0 && (base % align_of::<T>() as u64 != 0 || base.checked_add(bytes as u64).is_none()) {
@@ -771,6 +777,11 @@ pub struct Allocation<B: GpuBackend> {
     base: u64,
     bytes: usize,
     kind: AllocationKind,
+    /// Set for memory the backend releases by unmapping it, with this word, instead of
+    /// freeing it: what [another process lent](Stream::borrow), and on CUDA what this one
+    /// [lends](Stream::lend).
+    #[cfg(target_os = "linux")]
+    mapping: Option<u64>,
     stream: Rc<Stream<B>>,
     access: RangeAccess,
 }
@@ -783,6 +794,13 @@ impl<B: GpuBackend> Allocation<B> {
     }
     pub fn kind(&self) -> AllocationKind {
         self.kind
+    }
+}
+#[cfg(all(target_os = "linux", feature = "hip"))]
+impl<B: GpuBackend> Allocation<B> {
+    /// Whether the backend releases this memory by unmapping it.
+    pub(crate) fn is_mapping(&self) -> bool {
+        self.mapping.is_some()
     }
 }
 impl<B: GpuBackend> Drop for Allocation<B> {
@@ -803,7 +821,14 @@ impl<B: GpuBackend> Drop for Allocation<B> {
                 Ok(())
             }
         });
-        let result = prepare.and_then(|()| unsafe { B::free(&device.native, self.stream.raw, self.base, self.kind) });
+        let result = prepare.and_then(|()| {
+            #[cfg(target_os = "linux")]
+            if let Some(owner) = self.mapping {
+                // SAFETY: the mapping is this allocation's own and its stream has drained.
+                return unsafe { B::unshare(&device.native, self.base, self.bytes, owner) };
+            }
+            unsafe { B::free(&device.native, self.stream.raw, self.base, self.kind) }
+        });
         if let Err(error) = result {
             device.record_err::<()>(Err(error));
             let _ = Rc::into_raw(self.stream.clone());

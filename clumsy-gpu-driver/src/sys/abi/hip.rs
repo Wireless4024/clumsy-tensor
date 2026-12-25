@@ -17,6 +17,45 @@ pub type hipGraph_t = *mut ihipGraph;
 pub type hipGraphExec_t = *mut hipGraphExec;
 pub type hipStreamCaptureMode = core::ffi::c_uint;
 pub type hipStreamCaptureStatus = core::ffi::c_uint;
+pub type hipExternalMemoryHandleType_enum = core::ffi::c_uint;
+pub type hipExternalMemoryHandleType = hipExternalMemoryHandleType_enum;
+pub type hipExternalMemoryHandleDesc = hipExternalMemoryHandleDesc_st;
+pub type hipExternalMemoryBufferDesc = hipExternalMemoryBufferDesc_st;
+pub type hipExternalMemory_t = *mut core::ffi::c_void;
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct hipExternalMemoryHandleDesc_st__bindgen_ty_1__bindgen_ty_1 {
+    pub handle: *mut core::ffi::c_void,
+    pub name: *const core::ffi::c_void,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub union hipExternalMemoryHandleDesc_st__bindgen_ty_1 {
+    pub fd: core::ffi::c_int,
+    pub win32: hipExternalMemoryHandleDesc_st__bindgen_ty_1__bindgen_ty_1,
+    pub nvSciBufObject: *const core::ffi::c_void,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct hipExternalMemoryHandleDesc_st {
+    pub type_: hipExternalMemoryHandleType,
+    pub handle: hipExternalMemoryHandleDesc_st__bindgen_ty_1,
+    pub size: core::ffi::c_ulonglong,
+    pub flags: core::ffi::c_uint,
+    pub reserved: [core::ffi::c_uint; 16],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct hipExternalMemoryBufferDesc_st {
+    pub offset: core::ffi::c_ulonglong,
+    pub size: core::ffi::c_ulonglong,
+    pub flags: core::ffi::c_uint,
+    pub reserved: [core::ffi::c_uint; 16],
+}
 
 // The architecture capability bitfield is retained as uninterpreted storage.
 #[repr(C)]
@@ -227,5 +266,6 @@ pub const hipMemPoolAttr_hipMemPoolAttrReservedMemCurrent: hipMemPoolAttr = 5;
 pub const hipMemPoolAttr_hipMemPoolAttrUsedMemCurrent: hipMemPoolAttr = 7;
 pub const hipStreamCaptureMode_hipStreamCaptureModeThreadLocal: hipStreamCaptureMode = 1;
 pub const hipStreamCaptureStatus_hipStreamCaptureStatusNone: hipStreamCaptureStatus = 0;
+pub const hipExternalMemoryHandleType_enum_hipExternalMemoryHandleTypeOpaqueFd: hipExternalMemoryHandleType_enum = 1;
 
 include!("hip_functions.rs");

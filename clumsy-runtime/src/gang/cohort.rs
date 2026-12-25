@@ -67,6 +67,7 @@ use super::{
         Scope,
     },
     slots::{
+        CardChoice,
         RouteChoice,
         TransportChoice,
     },
@@ -123,7 +124,7 @@ use std::{
     time::Duration,
 };
 
-const PREAMBLE: &str = "clumsy cohort session 4";
+const PREAMBLE: &str = "clumsy cohort session 5";
 
 // What one end says to the other, ahead of its fields.
 const OPEN: u8 = 1;
@@ -522,6 +523,9 @@ impl Link {
                 session,
                 RouteChoice::default(),
                 TransportChoice::default(),
+                CardChoice::default(),
+                // What a cohort carries lies in host memory at both of its ends.
+                None,
             )
             .await?,
             end,

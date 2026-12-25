@@ -23,6 +23,8 @@ use super::{
         NOTE_MAX,
     },
     slots::{
+        CardChoice,
+        Lender,
         RouteChoice,
         TransportChoice,
     },
@@ -88,7 +90,7 @@ use std::{
     },
 };
 
-const PREAMBLE: &str = "clumsy gang session 3";
+const PREAMBLE: &str = "clumsy gang session 4";
 /// How often a member that holds at a point looks whether its launcher has released it.
 const HELD: Duration = Duration::from_millis(10);
 
@@ -524,12 +526,18 @@ pub struct Attempt {
 /// identity of its build for one. A member whose job-wide settings are not those of every
 /// other member is [refused](super::Refusal). The whole rendezvous, up to the word to go, has
 /// the bootstrap's deadline.
-pub async fn join(bootstrap: &Bootstrap, published: &Entries) -> io::Result<Attempt> {
+///
+/// A program that runs on a card hands in the `lender` of its memory. Two members of the gang
+/// that both did and that share the slots of their route then try to [lend each other](Lender)
+/// memory of their cards. Where they can, a chunk that its [source](super::Source::fill_card)
+/// and its [landing](super::Landing::on_card) both take on those cards passes through no
+/// host memory, and a [route](super::Route::apart) says why where they cannot.
+pub async fn join(bootstrap: &Bootstrap, published: &Entries, lender: Option<Rc<dyn Lender>>) -> io::Result<Attempt> {
     // The span is held, not entered: nothing below runs under it as a local parent.
     #[cfg(feature = "fastrace")]
     let _joining = super::tracing::joining("gang.join", bootstrap);
     let until = Instant::now() + bootstrap.rendezvous_deadline;
-    match timeout_at(until, gather(bootstrap, published, until)).await {
+    match timeout_at(until, gather(bootstrap, published, until, lender)).await {
         Ok(joined) => joined,
         Err(_) => Err(late(bootstrap.slot, "the gang was not complete and in session")),
     }
@@ -542,7 +550,12 @@ fn late(slot: u32, what: &str) -> io::Error {
     )
 }
 
-async fn gather(bootstrap: &Bootstrap, published: &Entries, until: Instant) -> io::Result<Attempt> {
+async fn gather(
+    bootstrap: &Bootstrap,
+    published: &Entries,
+    until: Instant,
+    lender: Option<Rc<dyn Lender>>,
+) -> io::Result<Attempt> {
     let Bootstrap { gang, slot, .. } = bootstrap;
     let slot = *slot;
     // A member that arrived at a launcher reports to it from here on.
@@ -614,6 +627,8 @@ async fn gather(bootstrap: &Bootstrap, published: &Entries, until: Instant) -> i
             session,
             RouteChoice::default(),
             TransportChoice::default(),
+            CardChoice::default(),
+            lender.clone(),
         )
         .map_ok(move |route| (peer, route))
     });

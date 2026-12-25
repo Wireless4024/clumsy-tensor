@@ -89,6 +89,48 @@ mod cuda {
         layout!(CUgraph_st);
         layout!(CUgraphExec_st);
         layout!(CUmemPoolHandle_st);
+        // The generated bindings declare what lends device memory on Linux alone.
+        #[cfg(target_os = "linux")]
+        {
+            layout!(CUuuid);
+            layout!(CUuuid_st, bytes);
+            layout!(CUmemGenericAllocationHandle_v1);
+            layout!(CUmemGenericAllocationHandle);
+            layout!(CUmemAllocationHandleType_enum);
+            layout!(CUmemAccess_flags_enum);
+            layout!(CUmemLocationType_enum);
+            layout!(CUmemAllocationType_enum);
+            layout!(CUmemAllocationGranularity_flags_enum);
+            layout!(CUmemAllocationHandleType);
+            layout!(CUmemAccess_flags);
+            layout!(CUmemLocationType);
+            layout!(CUmemAllocationType);
+            layout!(CUmemAllocationGranularity_flags);
+            layout!(CUmemLocation_st__bindgen_ty_1, id);
+            layout!(CUmemLocation_st, type_, __bindgen_anon_1);
+            layout!(CUmemLocation_v1);
+            layout!(CUmemLocation);
+            layout!(
+                CUmemAllocationProp_st__bindgen_ty_1,
+                compressionType,
+                gpuDirectRDMACapable,
+                usage,
+                reserved
+            );
+            layout!(
+                CUmemAllocationProp_st,
+                type_,
+                requestedHandleTypes,
+                location,
+                win32HandleMetaData,
+                allocFlags
+            );
+            layout!(CUmemAllocationProp_v1);
+            layout!(CUmemAllocationProp);
+            layout!(CUmemAccessDesc_st, location, flags);
+            layout!(CUmemAccessDesc_v1);
+            layout!(CUmemAccessDesc);
+        }
         assert_eq!(
             selected::CUstream_flags_enum_CU_STREAM_NON_BLOCKING,
             header::CUstream_flags_enum_CU_STREAM_NON_BLOCKING,
@@ -282,6 +324,35 @@ mod cuda {
             selected::CUmemPool_attribute_enum_CU_MEMPOOL_ATTR_USED_MEM_CURRENT,
             header::CUmemPool_attribute_enum_CU_MEMPOOL_ATTR_USED_MEM_CURRENT
         );
+        // The generated bindings declare what lends device memory on Linux alone.
+        #[cfg(target_os = "linux")]
+        {
+            assert_eq!(
+                selected::CUmemAllocationHandleType_enum_CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR,
+                header::CUmemAllocationHandleType_enum_CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR,
+                "CUmemAllocationHandleType_enum_CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR"
+            );
+            assert_eq!(
+                selected::CUmemAccess_flags_enum_CU_MEM_ACCESS_FLAGS_PROT_READWRITE,
+                header::CUmemAccess_flags_enum_CU_MEM_ACCESS_FLAGS_PROT_READWRITE,
+                "CUmemAccess_flags_enum_CU_MEM_ACCESS_FLAGS_PROT_READWRITE"
+            );
+            assert_eq!(
+                selected::CUmemLocationType_enum_CU_MEM_LOCATION_TYPE_DEVICE,
+                header::CUmemLocationType_enum_CU_MEM_LOCATION_TYPE_DEVICE,
+                "CUmemLocationType_enum_CU_MEM_LOCATION_TYPE_DEVICE"
+            );
+            assert_eq!(
+                selected::CUmemAllocationType_enum_CU_MEM_ALLOCATION_TYPE_PINNED,
+                header::CUmemAllocationType_enum_CU_MEM_ALLOCATION_TYPE_PINNED,
+                "CUmemAllocationType_enum_CU_MEM_ALLOCATION_TYPE_PINNED"
+            );
+            assert_eq!(
+                selected::CUmemAllocationGranularity_flags_enum_CU_MEM_ALLOC_GRANULARITY_MINIMUM,
+                header::CUmemAllocationGranularity_flags_enum_CU_MEM_ALLOC_GRANULARITY_MINIMUM,
+                "CUmemAllocationGranularity_flags_enum_CU_MEM_ALLOC_GRANULARITY_MINIMUM"
+            );
+        }
     }
 }
 
@@ -445,6 +516,19 @@ mod hip {
         layout!(ihipEvent_t);
         layout!(ihipGraph);
         layout!(hipGraphExec);
+        // The generated bindings declare what lends device memory on Linux alone.
+        #[cfg(target_os = "linux")]
+        {
+            layout!(hipExternalMemoryHandleType_enum);
+            layout!(hipExternalMemoryHandleType);
+            layout!(hipExternalMemory_t);
+            layout!(hipExternalMemoryHandleDesc_st__bindgen_ty_1__bindgen_ty_1, handle, name);
+            layout!(hipExternalMemoryHandleDesc_st__bindgen_ty_1, fd, win32, nvSciBufObject);
+            layout!(hipExternalMemoryHandleDesc_st, type_, handle, size, flags, reserved);
+            layout!(hipExternalMemoryHandleDesc);
+            layout!(hipExternalMemoryBufferDesc_st, offset, size, flags, reserved);
+            layout!(hipExternalMemoryBufferDesc);
+        }
         assert_eq!(
             selected::hipStreamNonBlocking,
             header::hipStreamNonBlocking,
@@ -642,6 +726,15 @@ mod hip {
             header::hipStreamCaptureStatus_hipStreamCaptureStatusNone,
             "hipStreamCaptureStatus_hipStreamCaptureStatusNone"
         );
+        // The generated bindings declare what lends device memory on Linux alone.
+        #[cfg(target_os = "linux")]
+        {
+            assert_eq!(
+                selected::hipExternalMemoryHandleType_enum_hipExternalMemoryHandleTypeOpaqueFd,
+                header::hipExternalMemoryHandleType_enum_hipExternalMemoryHandleTypeOpaqueFd,
+                "hipExternalMemoryHandleType_enum_hipExternalMemoryHandleTypeOpaqueFd"
+            );
+        }
     }
 }
 

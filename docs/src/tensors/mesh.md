@@ -16,8 +16,10 @@ coordinate, and `GangExchange` hands bytes over the sessions between the
 members. Started as one of several gangs, its gang runs
 [one replica](#replicas-in-gangs). The module settles what a split
 computation means and computes it, forward and backward. It does not make
-anything faster yet: a gang's payloads are host bytes, which cross
-[as a route carries them](../runtime/gangs.md#how-a-payload-crosses).
+anything faster yet: a gang's payloads cross
+[as a route carries them](../runtime/gangs.md#how-a-payload-crosses), as host
+bytes but for the chunks of 1 MiB or more between two members whose cards
+lend each other memory.
 
 ## Split a feed-forward block over two slices
 
@@ -196,7 +198,7 @@ a version of the state, every process follows its row with the window's
 number as the pass, and each closes the window with what it found:
 
 ```rust,ignore
-let world = World::enter(mesh).await?;
+let world = World::enter(mesh, &device).await?;
 world.agree(&plan).await?;
 world.start().await?;
 loop {
@@ -319,7 +321,11 @@ value would find there, however the value is cut.
 - **Host bytes, in memory or between processes.** `LocalExchange` and
   `GangExchange` are the hand-offs, and between the gangs of a job the
   sessions of their cohort. All carry little-endian bytes that the sender
-  reads back from its device, and the receiver lands them on its own. Between
+  reads back from its device, and the receiver lands them on its own, but
+  for one pair: two members of a gang on one host whose cards
+  [lend each other memory](../runtime/gangs.md#how-a-payload-crosses) hand a
+  contiguous value from card to card in chunks of 1 MiB or more, which pass
+  through no host memory. A shorter chunk of theirs is host bytes too. Between
   processes they cross [as a route carries them](../runtime/gangs.md#how-a-payload-crosses):
   through memory the two share on one address, and as bytes otherwise, in
   the session's framed TCP or over a fabric the program was built for.

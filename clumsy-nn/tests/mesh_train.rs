@@ -671,7 +671,8 @@ fn alone_on(
     replay: Vec<Log<f64>>,
 ) -> Result<Left> {
     clumsy_runtime::run(async {
-        let world = World::enter(MeshShape::new(replicas, stages, slices)?).await?;
+        let device = asked.device.as_ref().unwrap_or(&Device::Cpu);
+        let world = World::enter(MeshShape::new(replicas, stages, slices)?, device).await?;
         train(&world, &asked, until, replay).await
     })
 }
@@ -879,7 +880,15 @@ fn a_member_of_a_job_that_trains() {
         std::fs::write(format!("{seen}/gang-{gang}-slot-{slot}"), said).unwrap();
     };
     let member = async {
-        let world = World::enter(MeshShape::new(3, 1, 2)?).await?;
+        // The device of each gang, in the order of their numbers and with a `+` between two:
+        // the replicas of a job can be of several numerical classes. A member opens its device
+        // before it enters, and names it as it does.
+        let device = World::told("devices")?.map(|devices| {
+            let named = devices.split('+').nth(bootstrap.gang.gang as usize);
+            named.expect("a device for each gang").parse::<Device>()
+        });
+        let device = device.transpose()?;
+        let world = World::enter(MeshShape::new(3, 1, 2)?, device.as_ref().unwrap_or(&Device::Cpu)).await?;
         let numbers = |text: &str| -> Vec<u64> { text.split(':').map(|part| part.parse().unwrap()).collect() };
         // Each kill as an epoch, a replica and a window, with a `+` between two.
         let dies = world.setting("dies").map_or_else(Vec::new, |dies| {
@@ -913,14 +922,6 @@ fn a_member_of_a_job_that_trains() {
             let mut rate = || rates.next().unwrap().parse::<f64>().unwrap();
             (gang == bootstrap.gang.gang).then(|| [rate(), rate()])
         });
-        // The device of each gang, in the order of their numbers and with a `+` between two:
-        // the replicas of a job can be of several numerical classes. A member opens its device
-        // before the gang starts.
-        let device = world.setting("devices").map(|devices| {
-            let named = devices.split('+').nth(gang as usize);
-            named.expect("a device for each gang").parse::<Device>()
-        });
-        let device = device.transpose()?;
         // The gang that its launcher started again first comes back counting other samples
         // to the replicas than the run does, as it [spoils](Asked::spoils) a checkpoint: no
         // other strays. What a checkpoint holds cannot differ so, since the gang restores it.
@@ -2679,7 +2680,7 @@ fn a_mesh_whose_reports_have_no_room_is_refused_where_its_driver_is_built() {
     // handed.
     let built = |[replicas, stages, slices]: [u32; 3], kept: Option<PathBuf>| {
         let made: Result<()> = clumsy_runtime::run(async {
-            let world = World::enter(MeshShape::new(replicas, stages, slices)?).await?;
+            let world = World::enter(MeshShape::new(replicas, stages, slices)?, &Device::Cpu).await?;
             let samples = ValueLabel {
                 layout: MeshLayout::at(world.mesh(), MeshCoord::ORIGIN)?,
                 dims: DIMS[0].into(),

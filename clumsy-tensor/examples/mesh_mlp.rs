@@ -111,14 +111,17 @@ async fn program() -> Result<()> {
     // Started on its own, this process runs both slices as tasks of one thread, which hand
     // bytes to each other in memory. Started by `clumsy-gang --slots 2`, it is one member of a
     // gang and runs the slice of its slot, in session with the other member.
-    let world = World::enter(mesh()).await?;
-    // A launcher can name a device for each member. What one member sends leaves its device
-    // for host memory, and lands on the device of the member that receives it.
-    let device = match world.setting("device") {
+    // A launcher can name a device for each member, which the program asks before it enters:
+    // it names the device it runs on as it does. Two members whose cards lend each other
+    // memory hand chunks of 1 MiB or more over from card to card. Everything else, and so
+    // each short tensor of this block, leaves its device for host memory and lands on the
+    // device of the member that receives it.
+    let device = match World::told("device")? {
         // Opened as the environment's device is, with the kernel images it names.
         Some(device) => device.parse::<DeviceSelector>()?.open_with_env_images()?,
         None => Device::from_env()?,
     };
+    let world = World::enter(mesh(), &device).await?;
 
     // A dry run computes nothing: it checks the region on labels and gives the row that every
     // slice follows.

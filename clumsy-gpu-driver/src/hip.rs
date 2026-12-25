@@ -294,6 +294,61 @@ impl GpuBackend for Hip {
         }
         Ok(v)
     }
+    #[cfg(target_os = "linux")]
+    unsafe fn dtod(d: &Native, s: Self::RawStream, dst: u64, src: u64, n: usize) -> Result<()> {
+        unsafe { check(d.api.hipMemcpyDtoDAsync(dst as *mut c_void, src as *mut c_void, n, s)) }
+    }
+    #[cfg(target_os = "linux")]
+    unsafe fn lend(d: &Native, bytes: usize) -> Result<crate::backend::Loan> {
+        unsafe { dma_buf::lend(d, bytes) }
+    }
+    /// The descriptor is a DMA-BUF. HIP maps its first `bytes` without comparing that with
+    /// what the descriptor holds.
+    #[cfg(target_os = "linux")]
+    unsafe fn borrow(d: &Native, descriptor: std::os::fd::BorrowedFd<'_>, bytes: usize) -> Result<(u64, u64)> {
+        use std::os::fd::AsRawFd;
+        // SAFETY: both descriptions hold integers and pointers, for which zero is valid.
+        let mut memory: sys::hipExternalMemoryHandleDesc = unsafe { core::mem::zeroed() };
+        memory.type_ = sys::hipExternalMemoryHandleType_enum_hipExternalMemoryHandleTypeOpaqueFd;
+        memory.handle.fd = descriptor.as_raw_fd();
+        memory.size = bytes as u64;
+        let mut range: sys::hipExternalMemoryBufferDesc = unsafe { core::mem::zeroed() };
+        range.size = bytes as u64;
+        let mut owner = std::ptr::null_mut();
+        let mut base = std::ptr::null_mut();
+        unsafe {
+            check(d.api.hipImportExternalMemory(&mut owner, &memory))?;
+            if let Err(error) = check(d.api.hipExternalMemoryGetMappedBuffer(&mut base, owner, &range)) {
+                let _ = d.api.hipDestroyExternalMemory(owner);
+                return Err(error);
+            }
+        }
+        Ok((base as u64, owner as u64))
+    }
+    /// The mapped pointer is freed and then the import destroyed, which is every reference
+    /// a process can give back. ROCm 7.2 keeps one more for the mapped buffer, so there the
+    /// memory stays allocated until the borrowing process ends: with ROCm 7.2.4 the lender of
+    /// a slab has it back from a borrower that left and not from one that let go and stayed,
+    /// which is what `cuda_has_back_what_a_staying_borrower_let_go` measures for CUDA.
+    #[cfg(target_os = "linux")]
+    unsafe fn unshare(d: &Native, base: u64, _: usize, owner: u64) -> Result<()> {
+        unsafe {
+            check(d.api.hipFree(base as *mut c_void))?;
+            check(d.api.hipDestroyExternalMemory(owner as sys::hipExternalMemory_t))
+        }
+    }
+    /// The card's PCI address, which every process on a host reads alike.
+    #[cfg(target_os = "linux")]
+    unsafe fn card(d: &Native) -> Result<[u8; 16]> {
+        let mut address = [0u8; 16];
+        unsafe {
+            check(
+                d.api
+                    .hipDeviceGetPCIBusId(address.as_mut_ptr().cast(), address.len() as i32, d.ordinal),
+            )?;
+        }
+        Ok(address)
+    }
 }
 // Explicit opt-in, sampled once per execution owner; it is not qualification.
 fn allocation_policy(memory_pools: bool, force: Option<&str>) -> Result<AllocationKind> {

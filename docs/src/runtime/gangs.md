@@ -27,9 +27,9 @@ program is the [example of the mesh guide](../tensors/mesh.md#split-a-feed-forwa
 A program enters a `clumsy_tensor::mesh::World` and never asks which kind it
 is in:
 
-1. **`World::enter(mesh)`** joins the gang when a launcher
+1. **`World::enter(mesh, &device)`** joins the gang when a launcher
    [invited](#start-the-members-anywhere) the process, and is a World of this
-   process alone otherwise.
+   process alone otherwise. The program names the device it runs on.
 2. **Dry-run the regions and `agree` on each row.** Every member derives its
    rows itself. `agree` compares a row's digest with every other member, and
    every member calls it for the same rows in the same order.
@@ -52,9 +52,10 @@ A gang carries [one run at a time](../tensors/mesh.md#limits).
 whole job. A process on its own was told nothing. The members of one program
 differ only by these settings and by their slots.
 
-A `World` opens no device: the program chooses one. The example reads the
-setting `device` for it, so each member can run on a device of its own. In a
-build with both backends, CUDA runs one slice and HIP the other:
+A `World` opens no device: the program chooses one and names it as it enters.
+`World::told(name)` reads a setting before that, and the example asks it for
+`device`, so each member can run on a device of its own. In a build with both
+backends, CUDA runs one slice and HIP the other:
 
 ```console
 $ cargo build --locked -p clumsy-tensor --features cuda,hip --example mesh_mlp
@@ -67,8 +68,9 @@ slice 0 holds an output that sums to 5.2799754
 ...
 ```
 
-What a member sends is read back from its device into host memory, and lands on
-the device of the member that receives it. The sum differs from the CPU's in
+Between these two cards, what a member sends is read back from its device into
+host memory and lands on the device of the member that receives it: a CUDA and
+a HIP card [lend each other no memory](#how-a-payload-crosses). The sum differs from the CPU's in
 its last digits: each backend rounds in its own order, and
 [normal draws](../tensors/mesh.md#random-values) agree across backends only within
 rounding.
@@ -167,7 +169,7 @@ found, and before anyone hears the decision the publisher's program is handed
 the verdict and every note.
 
 ```rust,ignore
-let attempt = join(&bootstrap, &entries).await?;
+let attempt = join(&bootstrap, &entries, None).await?;
 attempt.start().await?;
 if attempt.gang().gang != 0 {
     let spoke = Spoke::call(&attempt).await?;
@@ -1260,13 +1262,56 @@ show that it is slower than where it runs allows:
 clumsy gang: slot 1 and slot 0 are joined by one address and share no memory, so their chunks cross as bytes: it could not take the other end's slots: a file of slots is not sealed in its length
 ```
 
+Two members that share their slots and each named a card as they
+[entered](#write-a-program-for-a-gang) also try to lend each other memory of
+those cards while the session opens. Each allocates 16 MiB on its card and
+hands the other a descriptor for it, each maps what it was handed, and both
+check a pattern that was written through the mapping. A chunk of a tensor on
+the sender's card that lands in a tensor on the receiver's then crosses in
+that memory: the sender's card copies it in and the receiver's card copies it
+out, and no host memory is in between. Every other chunk of the pair crosses
+in a slot as before. So does a chunk shorter than 1 MiB, a length that
+[`clumsy.mesh.card.min_chunk_bytes`](../kernels/build-configuration.md#how-a-route-carries-its-chunks)
+sets when the program is built. A pair that linked and hands over short
+tensors alone therefore moves nothing from card to card, and nothing is wrong
+with it.
+
+Two members on one card can link. Two CUDA cards link where the driver
+lets one reach the other. On HIP only two members on one card do. A CUDA and
+a HIP card never do, and neither do two HIP cards, which is no failure and
+prints nothing. A pair that set out to link and could not says so in one line
+on standard error, once for its process. Two CUDA cards that their driver
+keeps apart are told so too: what the driver answers for such a pair has not
+been seen, so nothing tells it from a failure. `World::card_bytes()` counts what crossed from card to card,
+`Route::apart()` says why a pair did not link, and
+[`clumsy.gang.cards`](../kernels/build-configuration.md#how-a-route-carries-its-chunks)
+builds a program that never links.
+
+The example `mesh_rate` times it. Its first slice sends the second tensors of
+one size after another, and the second prints how fast they landed and how
+many of their bytes crossed from card to card. With `enters=host` its members
+name no card as they enter, so the same tensors cross in the host memory of
+the route, in the same build. A tensor shorter than 1 MiB crosses there in
+both runs unless the example was built with
+`CLUMSY_CONFIG_SET=clumsy.mesh.card.min_chunk_bytes=0`:
+
+```console
+$ cargo build --locked -p clumsy-runtime --bin clumsy-gang
+$ cargo build --locked -p clumsy-tensor --features cuda --example mesh_rate
+$ target/debug/clumsy-gang --slots 2 --setting device=cuda -- target/debug/examples/mesh_rate
+$ target/debug/clumsy-gang --slots 2 --setting device=cuda --setting enters=host \
+    -- target/debug/examples/mesh_rate
+```
+
 `Route::staged()` tells a program whether a route carries its chunks as
 bytes, and why, and `Route::fabric()` names the fabric that carries them when
 one does. [`clumsy.gang.route`](../kernels/build-configuration.md#how-a-route-carries-its-chunks)
 builds a program whose routes all carry bytes.
 
 A route keeps its slots for as long as it stands, 16 MiB each way, of which a
-page counts once it was written. A session that carries chunks as bytes in
+page counts once it was written. A pair that linked keeps the 16 MiB each
+member allocated on its card for as long too, whether or not a tensor ever
+crosses there, and outside the pool its tensors come from. A session that carries chunks as bytes in
 its stream keeps up to 32 MiB of buffers for the frames it reads besides.
 
 ### Carry chunks over a fabric
@@ -1479,18 +1524,43 @@ one once for each attempt.
 - **A session between every pair.** Each member opens a session with every
   other one, so a gang of `n` members holds `n(n-1)/2` of them. Nothing routes
   a payload through a third member.
-- **Host bytes between the members.** A payload is read back from the
-  sender's device into host memory and uploaded again by the receiver, also
-  between two cards. The host memory a card reads into and uploads from is
-  the slots of the route, which it registers once; no device memory is
-  shared or reached from the other process. Where the two are decides
+- **Host bytes between most members.** A payload is read back from the
+  sender's device into host memory and uploaded again by the receiver. The
+  host memory a card reads into and uploads from is the slots of the route,
+  which it registers once. Where the two are decides
   [how it crosses](#how-a-payload-crosses) from one process to the other.
+  Only two members on one host whose cards lend each other memory hand a
+  tensor over from card to card.
+- **Card to card has run on one card.** Two members that share one CUDA card
+  and two that share one HIP card have handed tensors over this way. Two
+  cards of one vendor, and cards behind an NVSwitch, have not been run
+  ([#128](https://github.com/Wireless4024/clumsy-tensor/issues/128)). Two
+  HIP cards do not link. With ROCm 7.2 a HIP member keeps the 16 MiB it
+  borrowed from a peer until its process ends
+  ([#129](https://github.com/Wireless4024/clumsy-tensor/issues/129)).
+- **Card to card is measured with two members on one card.** `mesh_rate` in
+  the release profile landed a tensor of 4 MiB and more three to five times
+  sooner from card to card than through the slots of host memory: one of
+  256 MiB at 29 GiB/s against 10 GiB/s on an RTX 4080 (`sm_89`), and at 34 to
+  58 GiB/s against 12 to 13 GiB/s on a `gfx1201` card. A chunk shorter than
+  1 MiB crosses in a slot. One length serves both cards, and the RTX 4080 set
+  it: built with `clumsy.mesh.card.min_chunk_bytes=0`, a tensor of 64 KiB took
+  133 µs from card to card against 32 µs through a slot there, one of
+  512 KiB 134 µs against 108 µs, and one of 1 MiB 134 µs against 188 µs. The
+  `gfx1201` card crossed over lower, between 256 KiB (60 µs against 58 µs)
+  and 512 KiB (61 µs against 81 µs), so the default costs it about 20 µs for
+  a chunk of 512 KiB. Neither a hand-over between two cards nor the length
+  that suits one was measured
+  ([#128](https://github.com/Wireless4024/clumsy-tensor/issues/128)).
 - **One gang is tested on cards.** A gated feed-forward block in F32, with
   CUDA at slot 0 and HIP at slot 1, agrees with the CPU within the
   [F32 reference bound](../development/testing.md#non-text-bf16-and-f32-references),
   also after the member on either card was killed and the gang started again,
   in one run and in the middle of a request it served. The example above ran
-  on the two cards by hand. No other element type and no other seating of
+  on the two cards by hand. The same block is tested with both members on one
+  CUDA card and on one HIP card, where they also hand each other a value of
+  nine chunks: eight from card to card, and a tail of 12 bytes through a slot.
+  No other element type and no other seating of
   cards is tested in a job of one gang. The gangs of a job that trains have run with
   [a card for each replica](../training/mesh-training.md#replicas-on-other-devices).
 - **The example opens its device before the gang starts**, inside the

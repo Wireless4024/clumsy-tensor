@@ -47,6 +47,7 @@ use super::{
     SemanticPlan,
 };
 use crate::{
+    Device,
     Error,
     Result,
 };
@@ -125,13 +126,25 @@ pub struct World {
     ended: OnceCell<Box<str>>,
 }
 
+/// What lends memory of `device` to the other members of a gang on this host, when it is a
+/// card this build lends memory of.
+fn lender(device: &Device) -> Result<Option<Rc<dyn gang::Lender>>> {
+    #[cfg(all(target_os = "linux", any(feature = "cuda", feature = "hip")))]
+    if let Some(card) = crate::pool::card::Card::of(device)? {
+        return Ok(Some(Rc::new(card)));
+    }
+    let _ = device;
+    Ok(None)
+}
+
 /// The extents of `mesh` in the order of its axes, as the members of a job publish them.
 fn extents(mesh: MeshShape) -> String {
     MeshAxis::ALL.map(|axis| mesh.extent(axis).to_string()).join("x")
 }
 
 impl World {
-    /// Enter the World of `mesh` this process was started into.
+    /// Enter the World of `mesh` this process was started into, as a program that runs on
+    /// `device`.
     ///
     /// A process a launcher invited is a member of its gang: it [arrives](gang::arrive) at the
     /// launcher, which answers with its [`Bootstrap`](gang::Bootstrap). It joins the gang
@@ -146,7 +159,20 @@ impl World {
     /// [`Seating::column`]. A mesh with another number of replicas than the job has gangs is
     /// refused. The gangs join each other when the World [starts](Self::start), and a gang
     /// that holds another mesh or another build than gang 0 is refused there.
-    pub async fn enter(mesh: MeshShape) -> Result<Self> {
+    ///
+    /// A member names the device it runs on as it enters, since two members of a gang on one
+    /// host settle what their route crosses in while they join. A tensor crosses in chunks
+    /// of at most 4 MiB. Where both named a card and the cards can, they lend each other
+    /// memory of them, and a chunk of 1 MiB or more that one sends from a tensor on its card
+    /// to a tensor on the other's passes through no host memory. A shorter chunk crosses in
+    /// host memory, so a pair that hands over short tensors alone counts no
+    /// [card bytes](Self::card_bytes); `clumsy.mesh.card.min_chunk_bytes` sets that length
+    /// when the program is built. A tensor on
+    /// another device than the one named crosses in host memory too, as every tensor of a
+    /// pair whose cards cannot. A program that is told its device by its launcher asks
+    /// [`told`](Self::told) before it enters. A process alone opens no route, and its device
+    /// decides nothing here.
+    pub async fn enter(mesh: MeshShape, device: &Device) -> Result<Self> {
         let Some(bootstrap) = gang::arrive()? else {
             return Ok(Self {
                 mesh,
@@ -180,7 +206,7 @@ impl World {
         let settings = [("mesh", extents(mesh)), ("build", build()?)];
         let alike: [u8; 32] = Sha256::digest(format!("{settings:?}")).into();
         let published = Entries::new(settings)?;
-        let attempt = Rc::new(gang::join(&bootstrap, &published).await?);
+        let attempt = Rc::new(gang::join(&bootstrap, &published, lender(device)?).await?);
         let exchange = GangExchange::new(attempt, seating)?;
         let carrier = if several {
             Carrier::Among(Rc::new(CohortExchange::new(exchange, alike)))
@@ -230,6 +256,24 @@ impl World {
     /// device each runs on. A process alone was told nothing.
     pub fn setting(&self, name: &str) -> Option<&str> {
         self.told.iter().find_map(|entries| entries.get(name))
+    }
+
+    /// What the launcher told this process under `name`, for a program that asks before it
+    /// [enters](Self::enter): the same as [`setting`](Self::setting) gives afterwards. A
+    /// process alone was told nothing.
+    pub fn told(name: &str) -> Result<Option<Box<str>>> {
+        let Some(bootstrap) = gang::arrive()? else {
+            return Ok(None);
+        };
+        let told = [&bootstrap.member, &bootstrap.job];
+        Ok(told.into_iter().find_map(|entries| entries.get(name)).map(Box::from))
+    }
+
+    /// How many bytes this process has sent into and taken out of memory that its card and
+    /// another member's lend each other: what crossed between the two cards and through no
+    /// host memory. A process alone hands its tensors over as they are, and counts none.
+    pub fn card_bytes(&self) -> u64 {
+        self.carrier.gang().map_or(0, GangExchange::card_bytes)
     }
 
     /// The coordinates this process runs: every one when it is alone, its own as a member.

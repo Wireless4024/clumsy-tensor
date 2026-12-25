@@ -14,6 +14,8 @@ use std::ffi::{
     c_void,
 };
 mod gpu;
+#[cfg(target_os = "linux")]
+mod shared;
 #[derive(Debug)]
 pub struct Cuda;
 impl crate::backend::sealed::Sealed for Cuda {}
@@ -321,6 +323,26 @@ impl GpuBackend for Cuda {
             check(d.api.cuModuleGetFunction(&mut v, m, n.as_ptr()))?;
         }
         Ok(v)
+    }
+    #[cfg(target_os = "linux")]
+    unsafe fn dtod(d: &Native, s: Self::RawStream, dst: u64, src: u64, n: usize) -> Result<()> {
+        unsafe { check(d.api.cuMemcpyDtoDAsync_v2(dst, src, n, s)) }
+    }
+    #[cfg(target_os = "linux")]
+    unsafe fn lend(d: &Native, bytes: usize) -> Result<crate::backend::Loan> {
+        unsafe { shared::lend(d, bytes) }
+    }
+    #[cfg(target_os = "linux")]
+    unsafe fn borrow(d: &Native, descriptor: std::os::fd::BorrowedFd<'_>, bytes: usize) -> Result<(u64, u64)> {
+        unsafe { shared::borrow(d, descriptor, bytes) }
+    }
+    #[cfg(target_os = "linux")]
+    unsafe fn unshare(d: &Native, base: u64, bytes: usize, _: u64) -> Result<()> {
+        unsafe { shared::unshare(d, base, bytes) }
+    }
+    #[cfg(target_os = "linux")]
+    unsafe fn card(d: &Native) -> Result<[u8; 16]> {
+        shared::card(d)
     }
 }
 impl Context {

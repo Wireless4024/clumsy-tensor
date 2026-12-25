@@ -175,6 +175,17 @@ impl GangExchange {
         self.attempt.finish().err_into()
     }
 
+    /// The bytes this member's routes moved in the memory of a card, as [`Route::card_bytes`]
+    /// counts them.
+    pub fn card_bytes(&self) -> u64 {
+        let slot = self.attempt.slot();
+        let peers = (0..self.seating.slots()).filter(|peer| *peer != slot);
+        peers
+            .filter_map(|peer| self.attempt.route(peer).ok())
+            .map(Route::card_bytes)
+            .sum()
+    }
+
     fn route(&self, peer: MeshCoord) -> Result<&Route> {
         let slot = self.seating.slot(peer);
         let slot = slot.ok_or_else(|| anyhow::anyhow!("no slot of the gang runs {peer:?}"))?;

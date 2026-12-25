@@ -430,6 +430,59 @@ impl<B: GpuBackend, T> Drop for Submitted<'_, B, T> {
         }
     }
 }
+#[cfg(target_os = "linux")]
+impl<B: GpuBackend> Stream<B> {
+    /// Copy `source` into `destination` on this stream, device memory to device memory, with
+    /// no host bytes in between. Both belong to this stream's device, and either may be memory
+    /// [another process lent](Self::lend). Each is ordered after its lease's producer. The
+    /// completion owns both leases until the card has finished and then returns their
+    /// buffers; a submission that fails drains the stream before it lets go of them.
+    pub fn copy(
+        self: &Rc<Self>,
+        source: ReadLease<B>,
+        destination: WriteLease<B>,
+    ) -> Result<Completion<B, (Buffer<B, u8>, Buffer<B, u8>)>> {
+        if source.len() != destination.len() {
+            return Err(Error::Invalid("device copy extents differ"));
+        }
+        if self.is_capturing()? {
+            return Err(Error::Unsupported("owned transfer during capture"));
+        }
+        let (source, reading) = source.into_parts();
+        let (destination, writing) = destination.into_parts();
+        let from = reading.prepare(&source, self, false)?;
+        let to = writing.prepare(&destination, self, true)?;
+        let bytes = source.len();
+        let mut event = match self.context().completion_mode() {
+            CompletionMode::Cooperative => Some(self.context().acquire_completion_event()?),
+            CompletionMode::Blocking => None,
+        };
+        let mut pending = Submitted {
+            value: Some((source, destination, reading, writing)),
+            stream: self.clone(),
+            pool: None,
+            enqueued: None,
+        };
+        if bytes != 0 {
+            // SAFETY: both extents are live on this device and held by their leases, which
+            // the payload keeps until the stream has passed this copy.
+            unsafe { B::dtod(&self.context().native, self.raw(), to, from, bytes)? };
+        }
+        match event.as_mut() {
+            Some(event) => event.record(self)?,
+            None => self.synchronize()?,
+        }
+        let (source, destination, reading, writing) = pending.value.take().expect("submitted payload");
+        let completion = match event {
+            Some(event) => Completion::new(event).retain((source, destination)),
+            None => Completion::completed((source, destination)),
+        }
+        .keep_alive((reading, writing));
+        #[cfg(feature = "fastrace")]
+        let completion = completion.trace_transfer(self, "d2d", bytes);
+        Ok(completion)
+    }
+}
 /// One extent of a caller's memory, registered while a read fills it. It shares
 /// the owner of that memory, which is therefore released only after every
 /// registration of it has ended.

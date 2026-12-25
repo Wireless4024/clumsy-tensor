@@ -49,4 +49,13 @@ native_api! {
     fn hipGraphLaunch(graphExec:hipGraphExec_t,stream:hipStream_t)->hipError_t;
     fn hipGraphUpload(graphExec:hipGraphExec_t,stream:hipStream_t)->hipError_t;
     fn hipGraphExecDestroy(graphExec:hipGraphExec_t)->hipError_t;
+    // What lends device memory to another process is built on Linux alone, and these are its calls.
+    #[cfg(target_os = "linux")]
+    fn hipMemcpyDtoDAsync(dst:hipDeviceptr_t,src:hipDeviceptr_t,sizeBytes:usize,stream:hipStream_t)->hipError_t;
+    #[cfg(target_os = "linux")]
+    fn hipImportExternalMemory(extMem_out:*mut hipExternalMemory_t,memHandleDesc:*const hipExternalMemoryHandleDesc)->hipError_t;
+    #[cfg(target_os = "linux")]
+    fn hipExternalMemoryGetMappedBuffer(devPtr:*mut *mut core::ffi::c_void,extMem:hipExternalMemory_t,bufferDesc:*const hipExternalMemoryBufferDesc)->hipError_t;
+    #[cfg(target_os = "linux")]
+    fn hipDestroyExternalMemory(extMem:hipExternalMemory_t)->hipError_t;
 }
