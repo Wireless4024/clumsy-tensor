@@ -133,13 +133,14 @@ const _: () = {
 /// the size of a twin. `clumsy.gang.card.chunk_bytes` sets it when this crate is built, to no
 /// less than a slot holds. Such a chunk crosses in no frame, so it need not fit one. A
 /// longer chunk means fewer exchanges between the two ends, and less that lands while
-/// another chunk is filled. Past this default that gains little or loses: between two A100
-/// cards joined by NVLink, 256 MiB crossed at 179 to 181 GiB/s with this default, at 176 to
-/// 182 GiB/s in chunks of up to 64 MiB, at 167 to 168 GiB/s in chunks of up to 128 MiB and at
-/// 147 to 150 GiB/s in chunks of up to 256 MiB, where the driver's own copy ran at
-/// 251 GiB/s. Lengths below the default were not timed there, and the rates of the chunks
-/// include zeroing the memory a tensor lands in, which a landing does not do. A linked pair
-/// keeps [`SLOTS`] twins of this size on the card of each end.
+/// another chunk is filled. Between two A100 cards joined by NVLink, 256 MiB crossed at 180
+/// to 184 GiB/s with this default, at 192 to 194 GiB/s in chunks of up to 64 MiB, at 168 to
+/// 183 GiB/s in chunks of up to 128 MiB, at 157 GiB/s in chunks of up to 256 MiB and at 73 to
+/// 78 GiB/s in chunks of 4 MiB, where the driver's own copy ran at 247 GiB/s. A linked pair
+/// keeps [`SLOTS`] twins of this size on the card of each end, and takes longer to link the
+/// more they hold: 0.6 to 0.75 s with this default there, and 5.6 to 6.5 s with twins of
+/// 256 MiB. This default takes half the memory of twins of 64 MiB for a few percent less of
+/// their rate.
 pub(super) const CARD_CHUNK: usize =
     clumsy_compute_macros::clumsy_config_literal!("clumsy.gang.card.chunk_bytes", [4194304..=1073741824], 33554432);
 const _: () = assert!(CARD_CHUNK >= CHUNK);
@@ -1373,7 +1374,7 @@ mod tests {
 
     /// A session whose sockets hold less than a chunk between them, however much room a socket
     /// of this host begins with: a word that carries a chunk has not crossed before the other
-    /// end has read of it.
+    /// end has read some of it.
     fn narrow() -> io::Result<(TcpStream, TcpStream)> {
         let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
         let caller = std::net::TcpStream::connect(listener.local_addr()?)?;

@@ -320,14 +320,15 @@ Set `clumsy.gang.card.chunk_bytes` to the most bytes of one chunk in that
 memory, from `4194304` to `1073741824`. Absent or null it is `33554432`. A
 chunk in the memory of a card crosses in no frame, so it may be longer than
 a slot of host memory. A longer chunk means fewer credits and words, and
-less that lands while another chunk is filled. Past the default that gains
-little or loses: two A100 over NVLink landed 256 MiB at 179 to 181 GiB/s
-with the default, at 176 to 182 GiB/s with `67108864`, at 167 to 168 GiB/s
-with `134217728` and at 147 to 150 GiB/s with `268435456`. Lengths below the
-default were not timed there, and these rates include zeroing the memory a
-tensor lands in, which a landing does not do. Each end of a linked pair lends four such
-chunks of its card, so the default takes 128 MiB of each card for each pair
-it links.
+less that lands while another chunk is filled. Two A100 over NVLink landed
+256 MiB at 180 to 184 GiB/s with the default, at 192 to 194 GiB/s with
+`67108864`, at 168 to 183 GiB/s with `134217728`, at 157 GiB/s with
+`268435456` and at 73 to 78 GiB/s with `4194304`; 1 GiB landed at 210 to
+221 GiB/s with the default and at 230 to 233 GiB/s with `67108864`. Each end
+of a linked pair lends four such chunks of its card, so the default takes
+128 MiB of each card for each pair it links, and a pair that lends more
+takes longer to link: 0.6 to 0.75 s with the default between those two
+cards, and 5.6 to 6.5 s with `268435456`.
 
 The build of a program sets both lengths for every member of its gang: members
 of two builds are [refused](../runtime/gangs.md#what-ends-a-gang) when they
