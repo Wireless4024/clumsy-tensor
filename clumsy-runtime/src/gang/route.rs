@@ -919,10 +919,10 @@ impl Route {
             let mut lent = VecDeque::with_capacity(slots.slots());
             // Whether a chunk of this transfer has crossed in the twin of its slot.
             let carded = Cell::new(false);
-            // A transfer that may go on in longer chunks asks for its first chunk alone: where
-            // that one crossed says how long the next may be, and a chunk that is asked for
-            // before then is as short as a slot.
-            let (alone, mut landed) = (twin && CARD_CHUNK > CHUNK && bytes > CHUNK, false);
+            // A transfer whose second chunk may be longer than a slot asks for its first chunk
+            // alone: where that one crossed says how long the next may be, and a chunk that
+            // is asked for before then is as short as a slot.
+            let (alone, mut landed) = (twin && CARD_CHUNK > CHUNK && bytes > 2 * CHUNK, false);
             // Where the next chunk to ask for begins, and whether there is one. A transfer
             // of no bytes is one chunk of none.
             let (mut next, mut more) = (0, true);

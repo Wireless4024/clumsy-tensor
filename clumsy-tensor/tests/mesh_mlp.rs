@@ -581,8 +581,9 @@ fn a_member_of_a_gang_of_processes() {
         }
         let seen = slice(&plan, &pieces, &wholes, &seed, at, device, world.exchange()).await?;
         // Two members whose cards lend each other memory also hand each other a value of
-        // more chunks than their route has slots, both ways at once: each lends every slot
-        // of its card's memory ahead and again, and what lands is the value bit for bit.
+        // more than one chunk, both ways at once: each asks for a first chunk that a slot
+        // would hold and then for the rest in chunks as long as the memory of a card
+        // carries, and what lands is the value bit for bit.
         if world.setting("cards") == Some("linked") {
             // The values of the block are far shorter than a page: a card takes them only in
             // a build that sends it chunks that short.

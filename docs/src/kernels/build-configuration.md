@@ -310,7 +310,7 @@ chunk that crosses in the memory two cards lend each other. Tensor reads it:
 a shorter chunk of a tensor crosses in a slot of host memory, as between two
 members that did not link. Absent or null it is `1048576`. `0` sends every
 chunk through the memory of the cards, and a length above the 4 MiB of a
-transfer's first chunks sends none, for which `clumsy.gang.cards=Apart` is the build that also
+transfer's first chunk sends none, for which `clumsy.gang.cards=Apart` is the build that also
 lends nothing. [Two members on one RTX 4080](../runtime/gangs.md#limits)
 landed a chunk shorter than 1 MiB sooner through a slot, and two on one
 `gfx1201` card did so up to 256 KiB.

@@ -40,7 +40,7 @@ use std::{
 };
 
 /// How many chunks one direction of a route holds between their source and where they land.
-/// A receiver asks for that many ahead, so the next chunk is filled while one lands.
+/// A receiver asks for at most that many ahead, so the next chunk is filled while one lands.
 pub(super) const SLOTS: usize = 4;
 
 /// Whether a route may hand its chunks over in memory. `clumsy.gang.route` selects it when
