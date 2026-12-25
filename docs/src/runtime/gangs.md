@@ -1241,10 +1241,9 @@ long as that memory holds: 32 MiB, or what
 [`clumsy.gang.card.chunk_bytes`](../kernels/build-configuration.md#how-a-route-carries-its-chunks)
 set when the program was built. A receiver that may be sent such chunks asks
 for the first chunk alone when what follows it is longer than a slot, since
-where that one crossed says how long the next may be. A sender begins to
-fill each chunk when it is asked for it, so the chunks a receiver asked for
-ahead are copied one behind the other, and they land in the order they were
-asked for.
+where that one crossed says how long the next may be. A sender hears what
+it is asked for between the chunks it hands over and fills the chunks it was
+asked for ahead together; they land in the order they were asked for.
 
 Two members whose session joins **one address** are on one host and in one
 network namespace. Each lends the other four slots of memory that both map,

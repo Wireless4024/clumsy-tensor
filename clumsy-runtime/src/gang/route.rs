@@ -238,8 +238,8 @@ impl Lane {
 }
 
 /// Where one transfer comes from. The route asks for each chunk in order, into the slot the
-/// receiver lends for it, and it asks for a chunk while the ones before it are still being
-/// written: each has a slot of its own, and no chunk waits for the one in front of it.
+/// receiver lends for it, and it may ask for a chunk while the ones before it are still
+/// being written: each has a slot of its own.
 pub trait Source {
     /// How many bytes the transfer has.
     fn bytes(&self) -> usize;
@@ -641,7 +641,8 @@ pub struct Route {
     /// The slots of `outward` that this end is not filling, by their number. A credit takes
     /// the one it names, and the word that it is filled puts it back, while the peer may
     /// still read it: that a slot is lent only once nothing holds it is the receiver's rule
-    /// to keep, and nothing here can tell a credit that breaks it.
+    /// to keep, and nothing here can tell a credit that breaks it for a slot that was put
+    /// back. A credit for a slot that is still being filled finds none and ends the send.
     free: RefCell<Box<[Option<ReadBuffer>]>>,
     /// Why the chunks cross as bytes, when they do.
     staged: Option<Box<str>>,
@@ -828,8 +829,8 @@ impl Route {
             let mut asked_to = 0;
             // The chunks that are being filled, in the order they were asked for. Their words
             // go out in that order, since a word does not say which chunk it is of. A chunk
-            // begins to fill when its credit is heard, so the chunks a receiver asked for ahead
-            // are copied one behind the other with no wait for this end between them.
+            // begins to fill when its credit is heard, and a credit is heard between two words:
+            // the chunks a receiver asked for ahead are then being filled together.
             let mut filling = FuturesOrdered::new();
             let hear = || {
                 let asked = async {
@@ -837,17 +838,21 @@ impl Route {
                     let (read, credit) = self.endpoint.recv_tagged(CREDIT, space).await;
                     read.map(|_| credit)
                 };
-                let asked = self.within("to be asked for a chunk", asked);
-                #[cfg(feature = "fastrace")]
-                let asked = traced.waiting(asked);
                 asked.boxed_local()
             };
-            // The wait for the next credit, while the transfer has one to come. It is kept
+            // The receive of the next credit, while the transfer has one to come. It is kept
             // until the credit is heard: a chunk that is filled first does not end it.
             let mut credit = Some(hear());
             loop {
                 let next = match (credit.as_mut(), filling.is_empty()) {
-                    (Some(asked), true) => Either::Left(asked.await),
+                    // Only now is this a wait on the peer, with a deadline: while a chunk is
+                    // being filled, the peer may be waiting for this end.
+                    (Some(asked), true) => {
+                        let asked = self.within("to be asked for a chunk", asked);
+                        #[cfg(feature = "fastrace")]
+                        let asked = traced.waiting(asked);
+                        Either::Left(asked.await)
+                    }
                     (Some(asked), false) => match select(filling.next(), asked).await {
                         Either::Left((filled, _)) => Either::Right(filled),
                         Either::Right((asked, _)) => Either::Left(asked),
@@ -1707,8 +1712,8 @@ mod tests {
         })
     }
 
-    /// Fills its first chunk only once it was asked for the next, as a copy that a card is
-    /// slow with ends after one it began later.
+    /// Fills its first chunk only once it was asked for as many as a receiver asks for ahead,
+    /// as a copy that a card is slow with ends after the ones it began later.
     struct Lagging<'a>(&'a [u8], Cell<usize>);
 
     impl Source for Lagging<'_> {
@@ -1718,11 +1723,63 @@ mod tests {
 
         async fn fill(&self, lane: &Lane, offset: usize, slot: ReadBuffer) -> io::Result<ReadBuffer> {
             self.1.set(self.1.get() + 1);
-            while offset == 0 && self.1.get() < 2 {
+            while offset == 0 && self.1.get() < SLOTS {
                 sleep(Duration::from_millis(1)).await;
             }
             self.0.fill(lane, offset, slot).await
         }
+    }
+
+    /// Takes a while to fill its first chunk.
+    struct Slow<'a>(&'a [u8], Duration);
+
+    impl Source for Slow<'_> {
+        fn bytes(&self) -> usize {
+            self.0.len()
+        }
+
+        async fn fill(&self, lane: &Lane, offset: usize, slot: ReadBuffer) -> io::Result<ReadBuffer> {
+            if offset == 0 {
+                sleep(self.1).await;
+            }
+            self.0.fill(lane, offset, slot).await
+        }
+    }
+
+    /// Takes a while over its first chunk once that has landed, and so asks for no chunk
+    /// after the ones it asked for ahead until then.
+    struct Slowly(HostLanding, Duration);
+
+    impl Landing for Slowly {
+        async fn land(&mut self, lane: &Lane, offset: usize, chunk: Chunk<'_>) -> io::Result<()> {
+            self.0.land(lane, offset, chunk).await?;
+            if offset == 0 {
+                sleep(self.1).await;
+            }
+            Ok(())
+        }
+    }
+
+    /// The deadline of a wait for a credit counts the time the sender waits on its peer, not
+    /// the time it fills chunks in: a fill and a landing that each stay within the deadline
+    /// are no stall, though the credit after them comes later than one deadline after the
+    /// credit before it.
+    #[test]
+    fn a_wait_for_a_credit_does_not_count_what_the_sender_fills_meanwhile() -> io::Result<()> {
+        crate::block_on(async {
+            let (here, there) = pair(RouteChoice::Shared).await?;
+            let bytes = payload((SLOTS + 1) * CHUNK, 12);
+            let pause = Duration::from_millis(650);
+            let source = Slow(&bytes, pause);
+            let mut landing = Slowly(HostLanding::new(bytes.len()), pause);
+            try_join(
+                here.send(b"slow", &source),
+                there.receive(b"slow", bytes.len(), &mut landing),
+            )
+            .await?;
+            assert!(landing.0.into_bytes() == bytes);
+            Ok(())
+        })
     }
 
     /// A sender begins to fill each chunk it was asked for ahead before the one in front of
