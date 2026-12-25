@@ -324,7 +324,7 @@ less that lands while another chunk is filled. Two A100 over NVLink landed
 256 MiB at 180 to 184 GiB/s with the default, at 192 to 194 GiB/s with
 `67108864`, at 168 to 183 GiB/s with `134217728`, at 157 GiB/s with
 `268435456` and at 73 to 78 GiB/s with `4194304`. `67108864` was the fastest
-length timed there: it landed 256 MiB up to 7% sooner than the default and
+length timed there: it landed 256 MiB up to 7.5% sooner than the default and
 1 GiB 3 to 10% sooner. Each end of a linked pair lends four such chunks of
 its card, so the default takes 128 MiB of each card for each pair it links
 and `67108864` takes 256 MiB. A pair that lends more also takes longer to

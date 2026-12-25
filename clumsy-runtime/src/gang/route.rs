@@ -140,7 +140,7 @@ const _: () = {
 /// keeps [`SLOTS`] twins of this size on the card of each end, and takes longer to link the
 /// more they hold: 0.6 to 0.75 s with this default there, and 5.7 to 6.5 s with twins of
 /// 256 MiB. This default takes half the memory of twins of 64 MiB, which landed 256 MiB up
-/// to 7% sooner there and 1 GiB 3 to 10% sooner.
+/// to 7.5% sooner there and 1 GiB 3 to 10% sooner.
 pub(super) const CARD_CHUNK: usize =
     clumsy_compute_macros::clumsy_config_literal!("clumsy.gang.card.chunk_bytes", [4194304..=1073741824], 33554432);
 const _: () = assert!(CARD_CHUNK >= CHUNK);
