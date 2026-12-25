@@ -1360,6 +1360,7 @@ mod tests {
         try_join,
         try_join4,
     };
+    use socket2::SockRef;
 
     async fn session() -> io::Result<(TcpStream, TcpStream)> {
         let listener = TcpListener::bind("127.0.0.1:0").await?;
@@ -1368,6 +1369,22 @@ mod tests {
         caller.set_nodelay(true)?;
         answerer.set_nodelay(true)?;
         Ok((caller, answerer))
+    }
+
+    /// A session whose sockets hold less than a chunk between them, however much room a socket
+    /// of this host begins with: a word that carries a chunk has not crossed before the other
+    /// end has read of it.
+    fn narrow() -> io::Result<(TcpStream, TcpStream)> {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+        let caller = std::net::TcpStream::connect(listener.local_addr()?)?;
+        let (answerer, _) = listener.accept()?;
+        for end in [&caller, &answerer] {
+            let socket = SockRef::from(end);
+            socket.set_send_buffer_size(CHUNK / 16)?;
+            socket.set_recv_buffer_size(CHUNK / 16)?;
+            end.set_nodelay(true)?;
+        }
+        Ok((TcpStream::from_std(caller)?, TcpStream::from_std(answerer)?))
     }
 
     fn end() -> Rc<Shared> {
@@ -2223,13 +2240,7 @@ mod tests {
                 agree(&answerer, RouteChoice::Staged, CardChoice::Linked, None).await?;
                 carried(&answerer, TransportChoice::Tcp).await?;
                 let endpoint = TaggedEndpoint::open(answerer, Policy::TcpOnly).await?;
-                let mut credit = Vec::new();
-                credit.extend(8u64.to_be_bytes());
-                credit.extend(0u64.to_be_bytes());
-                credit.extend(8u64.to_be_bytes());
-                credit.extend((SLOTS as u32).to_be_bytes());
-                credit.extend(b"label");
-                endpoint.send_tagged(CREDIT, credit).await.0?;
+                endpoint.send_tagged(CREDIT, credit(8, 0, 8, SLOTS as u32)).await.0?;
                 Ok(endpoint)
             };
             let route = Route::over(
@@ -2316,7 +2327,7 @@ mod tests {
     #[test]
     fn a_credit_for_the_slot_of_the_word_on_its_way_waits_for_it() -> io::Result<()> {
         crate::block_on(async {
-            let (caller, answerer) = session().await?;
+            let (caller, answerer) = narrow()?;
             let total = 2 * CHUNK;
             let (choice, transport) = (RouteChoice::Staged, TransportChoice::Tcp);
             // The other end keeps to the session and to the agreement, and asks for both
@@ -2607,7 +2618,7 @@ mod tests {
     #[test]
     fn a_sender_fills_the_next_chunk_while_a_word_is_on_its_way() -> io::Result<()> {
         crate::block_on(async {
-            let (caller, answerer) = session().await?;
+            let (caller, answerer) = narrow()?;
             let own = Rc::new(Tally(end(), Cell::default()));
             let (choice, transport) = (RouteChoice::Staged, TransportChoice::Tcp);
             let (here, there) = try_join(
