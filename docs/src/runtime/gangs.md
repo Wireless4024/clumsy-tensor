@@ -1569,11 +1569,12 @@ one once for each attempt.
   `gfx1201` card crossed over lower, between 256 KiB (60 µs against 58 µs)
   and 512 KiB (61 µs against 81 µs), so the default costs it about 20 µs for
   a chunk of 512 KiB. Two A100 joined by NVLink landed 256 MiB at 179 to
-  181 GiB/s and 1 GiB at 194 to 196 GiB/s, against 250 GiB/s for the driver's
-  own copy of 256 MiB from one to the other. Builds whose chunks there are
-  64, 128 and 256 MiB long (`clumsy.gang.card.chunk_bytes`) landed 256 MiB no
-  sooner, the last at 147 to 150 GiB/s, and 1 GiB at most 4% sooner. Two
-  joined by PCIe alone landed it at 16 to
+  181 GiB/s and 1 GiB at 194 to 196 GiB/s, against 251 GiB/s for the driver's
+  own copy of 256 MiB from one to the other. Builds whose chunks there are up
+  to 64, 128 and 256 MiB long (`clumsy.gang.card.chunk_bytes`) landed
+  256 MiB at most 2% sooner, and the last of them a fifth later, at 147 to
+  150 GiB/s; they landed 1 GiB at most 4% sooner. Two joined by PCIe alone
+  landed 256 MiB at 16 to
   18 GiB/s in chunks of 4 MiB, which is what the driver's copy ran at there;
   the longer chunks were not timed on that pair. Between two cards the
   memory of the cards won from a chunk of 256 KiB over NVLink and from one

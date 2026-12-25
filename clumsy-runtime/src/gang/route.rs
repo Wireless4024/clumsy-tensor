@@ -118,13 +118,14 @@ const _: () = {
 };
 /// The most bytes that cross in one chunk through the memory two cards lend each other, and
 /// the size of a twin. `clumsy.gang.card.chunk_bytes` sets it when this crate is built, to no
-/// less than a slot holds. Such a chunk crosses in no frame, so it need not fit one. Each
-/// chunk costs an exchange between the two ends, and a chunk lands while the next is filled,
-/// so a longer chunk is not a quicker one: between two A100 cards joined by NVLink, 256 MiB
-/// crossed at 179 to 181 GiB/s with this default, at 176 to 182 GiB/s in chunks of 64 MiB, at
-/// 167 to 168 GiB/s in chunks of 128 MiB and at 147 to 150 GiB/s in chunks of 256 MiB, where
-/// the driver's own copy ran at 250 GiB/s. A linked pair keeps [`SLOTS`] twins of this size
-/// on the card of each end.
+/// less than a slot holds. Such a chunk crosses in no frame, so it need not fit one. A
+/// longer chunk means fewer exchanges between the two ends, and less that lands while
+/// another chunk is filled. Past this default that gains little or loses: between two A100
+/// cards joined by NVLink, 256 MiB crossed at 179 to 181 GiB/s with this default, at 176 to
+/// 182 GiB/s in chunks of up to 64 MiB, at 167 to 168 GiB/s in chunks of up to 128 MiB and at
+/// 147 to 150 GiB/s in chunks of up to 256 MiB, where the driver's own copy ran at
+/// 251 GiB/s. Lengths below the default were not timed there. A linked pair keeps [`SLOTS`]
+/// twins of this size on the card of each end.
 pub(super) const CARD_CHUNK: usize =
     clumsy_compute_macros::clumsy_config_literal!("clumsy.gang.card.chunk_bytes", [4194304..=1073741824], 33554432);
 const _: () = assert!(CARD_CHUNK >= CHUNK);
