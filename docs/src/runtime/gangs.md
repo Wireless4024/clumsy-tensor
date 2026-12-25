@@ -1268,7 +1268,10 @@ clumsy gang: slot 1 and slot 0 are joined by one address and share no memory, so
 
 Two members that share their slots and each named a card as they
 [entered](#write-a-program-for-a-gang) also try to lend each other memory of
-those cards while the session opens. Each allocates 16 MiB on its card and
+those cards while the session opens. Each allocates room for four chunks on
+its card, 128 MiB unless
+[`clumsy.gang.card.chunk_bytes`](../kernels/build-configuration.md#how-a-route-carries-its-chunks)
+set another length, and
 hands the other a descriptor for it, each maps what it was handed, and both
 check a pattern that was written through the mapping. A chunk of a tensor on
 the sender's card that lands in a tensor on the receiver's then crosses in
@@ -1313,7 +1316,7 @@ one does. [`clumsy.gang.route`](../kernels/build-configuration.md#how-a-route-ca
 builds a program whose routes all carry bytes.
 
 A route keeps its slots for as long as it stands, 16 MiB each way, of which a
-page counts once it was written. A pair that linked keeps the 16 MiB each
+page counts once it was written. A pair that linked keeps the 128 MiB each
 member allocated on its card for as long too, whether or not a tensor ever
 crosses there, and outside the pool its tensors come from. A session that carries chunks as bytes in
 its stream keeps up to 32 MiB of buffers for the frames it reads besides.
@@ -1346,7 +1349,7 @@ slot 1: chunks from slot 0 cross as bytes over the fabric tcp;ofi_rxm: this buil
 Each such pair opens one endpoint a member while its session opens, and sends
 one empty message each way before the route stands. The fabric carries the
 chunks and the receiver's request for each, which names the transfer, its
-length, where the chunk begins and the slot it lands in. The session stays
+length, where the chunk begins, how long it is and the slot it lands in. The session stays
 for what is neither: the goodbye, the announcement of a pass and what two
 members [agree](#write-a-program-for-a-gang) on. A receiver
 hands a slot of its own to the fabric before it asks for the chunk that lands
@@ -1575,7 +1578,8 @@ one once for each attempt.
   in one run and in the middle of a request it served. The example above ran
   on the two cards by hand. The same block is tested with both members on one
   CUDA card and on one HIP card, where they also hand each other a value of
-  nine chunks: eight from card to card, and a tail of 12 bytes through a slot.
+  32 MiB and 12 bytes in five chunks, all from card to card: four that a slot
+  would hold and one for the rest.
   No other element type and no other seating of
   cards is tested in a job of one gang. The gangs of a job that trains have run with
   [a card for each replica](../training/mesh-training.md#replicas-on-other-devices).

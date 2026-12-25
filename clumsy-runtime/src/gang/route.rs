@@ -102,8 +102,9 @@ const AGREE: u16 = 1;
 const CREDIT: u16 = 2;
 const DATA: u16 = 3;
 
-/// The most bytes that cross in one chunk, and the size of a slot. A receiver asks for
-/// [`SLOTS`] chunks ahead at most, which a session's inbox holds.
+/// The most bytes of a chunk that crosses in a slot or in a frame, and the size of a slot. A
+/// chunk in the memory of a card may be [longer](CARD_CHUNK). A receiver asks for [`SLOTS`]
+/// chunks ahead at most, which a session's inbox holds.
 pub(super) const CHUNK: usize = 4 << 20;
 // A chunk crosses a session as one frame, and the chunks that are asked for ahead wait in an
 // inbox of twice the largest frame, beside the few small frames of the route.
@@ -187,7 +188,9 @@ impl Lane {
 
     /// The memory of the receiver's card that this lane's chunks may cross in, when the two
     /// ends lend each other such memory and this end's [lender](Lender) gave a `T` for it.
-    /// The twin of the slot numbered `n` is the `n`th stretch of a slot's size in it. Its
+    /// The twin of the slot numbered `n` is the `n`th stretch in it of the length that the
+    /// lender was [asked](Lender::lend) to give a slot, which is how long a chunk in it may
+    /// be and more than a slot of host memory holds. Its
     /// bytes are the route's to order as a slot's are: a source writes a twin only inside
     /// [`Source::fill_card`], and a landing reads one only while it holds the
     /// [chunk](Crossed::Card) that crossed there. A slot orders its twin and does not keep
@@ -245,7 +248,9 @@ pub trait Source {
     /// of the slot numbered `number` in the [card memory](Lane::card) of `lane`, and say so
     /// once the card has finished. A source may say no to any chunk, and one whose bytes are
     /// not on the card that reaches that memory does: it writes nothing then, and is asked
-    /// to [fill](Self::fill) the slot.
+    /// to [fill](Self::fill) the slot. A chunk longer than a slot has no slot to fall back
+    /// to. It is asked only of a transfer whose source has filled a twin before, and a
+    /// source that says no to it ends the transfer in an error.
     /// The route keeps the slot meanwhile, and a wait that is dropped early leaves the card
     /// writing: whatever writes there [keeps the memory](Lane::card) until the card has finished.
     fn fill_card(
@@ -320,13 +325,14 @@ async fn landed(posted: PostedReceive<'_, ReadBuffer>, length: usize) -> io::Res
     Ok(slot)
 }
 
-/// Take the word that a chunk is filled on a route whose two ends share their slots, and
-/// whether it says that the chunk is in the twin of its slot. Only a chunk whose `twin` was
-/// lent may be there.
-async fn filled(route: &Route, twin: bool) -> io::Result<bool> {
+/// Take the word that a chunk of `length` bytes is filled on a route whose two ends share
+/// their slots, and whether it says that the chunk is in the twin of its slot. Only a chunk
+/// whose `twin` was lent may be there, and only a chunk that a slot holds may be in its slot.
+async fn filled(route: &Route, twin: bool, length: usize) -> io::Result<bool> {
     let (read, word) = route.endpoint.recv_tagged(DATA, Vec::with_capacity(1)).await;
     match (word.get(..read?), twin) {
-        (Some([]), _) => Ok(false),
+        (Some([]), _) if length <= CHUNK => Ok(false),
+        (Some([]), _) => Err(io::Error::other("a chunk longer than a slot is said to be in its slot")),
         (Some([IN_CARD]), true) => Ok(true),
         _ => Err(io::Error::other(
             "a chunk is said to be in memory that was not lent for it",
@@ -340,7 +346,8 @@ pub enum Crossed {
     /// In the slot that was lent for it, as [`Chunk::slot`] gives it.
     Slot(ReadBuffer),
     /// In the twin of this slot in the [card memory](Lane::card) of the lane, from the
-    /// twin's start. The slot itself holds nothing of the chunk. The peer is lent both again
+    /// twin's start. The slot itself holds nothing of the chunk, which may be longer than
+    /// the slot. The peer is lent both again
     /// once the slot is dropped, so whatever still reads the twin keeps the slot until then,
     /// and [the memory](Lane::card) for as long as its card may read.
     Card(ReadBuffer),
@@ -386,17 +393,14 @@ impl Chunk<'_> {
         let crossed = async {
             match lent {
                 Lent::Posted(posted) => landed(posted, length).await.map(Crossed::Slot),
-                Lent::Slot(slot) if route.staged.is_none() => match filled(route, twin).await? {
+                Lent::Slot(slot) if route.staged.is_none() => Ok(match filled(route, twin, length).await? {
                     true => {
                         route.in_cards.set(route.in_cards.get() + length as u64);
                         carded.set(true);
-                        Ok(Crossed::Card(slot))
+                        Crossed::Card(slot)
                     }
-                    false if length > CHUNK => {
-                        Err(io::Error::other("a chunk longer than a slot is said to be in its slot"))
-                    }
-                    false => Ok(Crossed::Slot(slot)),
-                },
+                    false => Crossed::Slot(slot),
+                }),
                 Lent::Slot(slot) => {
                     let crossed = route.endpoint.recv_into(DATA, length, slot).await;
                     crossed.result.map(|()| Crossed::Slot(crossed.destination))
@@ -425,7 +429,7 @@ impl Chunk<'_> {
             let slot = match lent {
                 Lent::Posted(posted) => landed(posted, length).await?,
                 Lent::Slot(slot) if route.staged.is_none() => {
-                    if filled(route, twin).await? {
+                    if filled(route, twin, length).await? {
                         return Err(io::Error::other(
                             "a chunk that crossed in the memory of a card is taken into host memory",
                         ));
@@ -2031,6 +2035,123 @@ mod tests {
                 let refused = "a chunk longer than a slot is asked of a source that fills no twin";
                 assert!(error.to_string().contains(refused), "{error}");
             }
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn a_credit_asks_for_no_more_than_a_twin_holds() {
+        let (most, left) = (CARD_CHUNK as u64, usize::MAX);
+        assert_eq!(asked_for(most, true, left).ok(), Some(CARD_CHUNK));
+        assert!(asked_for(most + 1, true, left).is_err());
+        assert_eq!(asked_for(most, false, left).is_ok(), CARD_CHUNK == CHUNK);
+        assert_eq!(asked_for(CHUNK as u64, false, left).ok(), Some(CHUNK));
+    }
+
+    /// On a card for the chunks a slot would hold, and off it for a longer one.
+    struct Leaving<'a>(&'a [u8]);
+
+    impl Source for Leaving<'_> {
+        fn bytes(&self) -> usize {
+            self.0.len()
+        }
+
+        async fn fill(&self, lane: &Lane, offset: usize, slot: ReadBuffer) -> io::Result<ReadBuffer> {
+            self.0.fill(lane, offset, slot).await
+        }
+
+        async fn fill_card(&self, lane: &Lane, offset: usize, number: usize, length: usize) -> io::Result<bool> {
+            if length > CHUNK {
+                return Ok(false);
+            }
+            let mut twin = twin(lane, number)?;
+            twin.as_bytes_mut()[..length].copy_from_slice(&self.0[offset..offset + length]);
+            Ok(true)
+        }
+    }
+
+    /// A chunk longer than a slot has no slot to cross in, so a source that filled twins and
+    /// then fills none ends its send.
+    #[test]
+    fn a_source_that_leaves_its_card_ends_the_send_of_a_long_chunk() -> io::Result<()> {
+        if CARD_CHUNK == CHUNK {
+            return Ok(());
+        }
+        crate::block_on(async {
+            let (here, there) = carded().await?;
+            let bytes = payload(SLOTS * CHUNK + CARD_CHUNK, 9);
+            let (source, mut landing) = (Leaving(&bytes), OntoCard(Vec::new(), 0));
+            let sent = here.send(b"cards", &source);
+            let received = there.receive(b"cards", bytes.len(), &mut landing);
+            let error = match select(pin!(sent), pin!(received)).await {
+                Either::Left((sent, _)) => sent.unwrap_err(),
+                Either::Right((received, _)) => panic!("the receive ended first: {received:?}"),
+            };
+            let refused = "a chunk longer than a slot is asked of a source that fills no twin";
+            assert!(error.to_string().contains(refused), "{error}");
+            Ok(())
+        })
+    }
+
+    /// A peer that says a chunk longer than a slot is in its slot ends the receive, whichever
+    /// way the landing takes the chunk.
+    #[test]
+    fn a_long_chunk_that_is_said_to_be_in_its_slot_ends_the_receive() -> io::Result<()> {
+        if CARD_CHUNK == CHUNK {
+            return Ok(());
+        }
+        crate::block_on(async {
+            let (caller, answerer) = session().await?;
+            let own = end();
+            let lender = || Rc::new(plain::Plain::default());
+            let stray = async {
+                let theirs = lender();
+                let agreed = agree(&answerer, RouteChoice::Shared, CardChoice::Linked, Some(&*theirs)).await?;
+                carried(&answerer, TransportChoice::Tcp).await?;
+                let endpoint = TaggedEndpoint::open(answerer, Policy::TcpOnly).await?;
+                Ok((endpoint, agreed))
+            };
+            let (choice, transport) = (RouteChoice::Shared, TransportChoice::Tcp);
+            let route = Route::over(
+                own.clone(),
+                1,
+                caller,
+                choice,
+                transport,
+                CardChoice::Linked,
+                Some(lender()),
+            );
+            let (route, (endpoint, _agreed)) = try_join(route, stray).await?;
+            assert_eq!(route.apart(), None);
+            // Says of every chunk a slot holds that it is in its twin, and of a longer one
+            // that it is in its slot.
+            let answers = async {
+                loop {
+                    let (read, credit) = endpoint
+                        .recv_tagged(CREDIT, Vec::with_capacity(ASKED + LABEL_MAX))
+                        .await;
+                    if read.is_err() {
+                        break;
+                    }
+                    let length = u64::from_be_bytes(credit[16..24].try_into().unwrap());
+                    let word = if length > CHUNK as u64 {
+                        Vec::new()
+                    } else {
+                        vec![IN_CARD]
+                    };
+                    if endpoint.send_tagged(DATA, word).await.0.is_err() {
+                        break;
+                    }
+                }
+            };
+            let mut landing = OntoCard(Vec::new(), 0);
+            let received = route.receive(b"label", SLOTS * CHUNK + CARD_CHUNK, &mut landing);
+            let error = match select(pin!(received), pin!(answers)).await {
+                Either::Left((received, _)) => received.unwrap_err(),
+                Either::Right(_) => panic!("the peer ended first"),
+            };
+            let refused = "a chunk longer than a slot is said to be in its slot";
+            assert!(error.to_string().contains(refused), "{error}");
             Ok(())
         })
     }

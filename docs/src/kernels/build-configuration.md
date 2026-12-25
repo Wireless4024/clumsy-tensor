@@ -321,12 +321,13 @@ chunk in the memory of a card crosses in no frame, so it may be longer than
 a slot of host memory, and each chunk costs a credit and a wait: two A100
 over NVLink landed 256 MiB at 70 GiB/s in chunks of 4 MiB and at 178 GiB/s
 in chunks of 32 MiB. Each end of a linked pair lends four such chunks of its card,
-so the default takes 128 MiB of each card for each pair it links. Both ends of a
-route must be built with one value.
+so the default takes 128 MiB of each card for each pair it links.
 
-The build of a program sets the length for every member of its gang: members
+The build of a program sets both lengths for every member of its gang: members
 of two builds are [refused](../runtime/gangs.md#what-ends-a-gang) when they
-enter a World.
+enter a World. Two ends of a route that were built with different values of
+`clumsy.gang.card.chunk_bytes` and enter no World do not link, and their
+chunks cross in host memory.
 
 ## Resolution and scopes
 

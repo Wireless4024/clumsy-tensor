@@ -161,8 +161,8 @@ impl World {
     /// that holds another mesh or another build than gang 0 is refused there.
     ///
     /// A member names the device it runs on as it enters, since two members of a gang on one
-    /// host settle what their route crosses in while they join. A tensor crosses in chunks
-    /// of at most 4 MiB. Where both named a card and the cards can, they lend each other
+    /// host settle what their route crosses in while they join. A tensor crosses in chunks,
+    /// of at most 4 MiB in host memory. Where both named a card and the cards can, they lend each other
     /// memory of them, and a chunk of 1 MiB or more that one sends from a tensor on its card
     /// to a tensor on the other's passes through no host memory; after the first such
     /// chunk of a tensor its next are as long as that memory holds
