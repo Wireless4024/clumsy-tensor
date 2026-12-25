@@ -237,6 +237,8 @@ wgpu = { version = "30.0.1", default-features = false }
 ash = "0.38.0"
 tar = "0.4.46"
 ureq = { version = "3.5", default-features = false }
+# The derives name their helpers in common characters from 0.8.65 on, as the lints here require.
+zerocopy = { version = "0.8.65", default-features = false }
 
 [patch.crates-io]
 # Local development uses workspace sources and forks; downstream workspaces resolve published crates.
