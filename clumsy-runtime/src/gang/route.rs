@@ -79,7 +79,10 @@ use std::{
     },
     collections::VecDeque,
     fmt,
-    future::Future,
+    future::{
+        Future,
+        poll_fn,
+    },
     io::{
         self,
         Write as _,
@@ -91,6 +94,7 @@ use std::{
     },
     rc::Rc,
     sync::Once,
+    task::Poll,
     time::{
         Duration,
         Instant,
@@ -859,9 +863,8 @@ impl Route {
             let mut asked_to = 0;
             // The chunks that are being filled, in the order they were asked for. Their words
             // go out in that order, since a word does not say which chunk it is of. A chunk
-            // begins to fill when its credit is heard, and a credit is heard whenever no filled
-            // chunk waits for its word: a card then copies the chunks it has heard of one
-            // behind the other.
+            // begins to fill when its credit is heard, so a card copies the chunks it has heard
+            // of one behind the other.
             let mut filling = FuturesOrdered::new();
             let hear = || {
                 let asked = async {
@@ -874,72 +877,16 @@ impl Route {
             // The receive of the next credit, while the transfer has one to come. It is kept
             // until the credit is heard: a chunk that is filled first does not end it.
             let mut credit = Some(hear());
-            loop {
-                let next = match (credit.as_mut(), filling.is_empty()) {
-                    // Only now is this a wait on the peer, with a deadline: while a chunk is
-                    // being filled, the peer may be waiting for this end.
-                    (Some(asked), true) => {
-                        let asked = self.within("to be asked for a chunk", asked);
-                        #[cfg(feature = "fastrace")]
-                        let asked = traced.waiting(asked);
-                        Either::Left(asked.await)
-                    }
-                    (Some(asked), false) => match select(filling.next(), asked).await {
-                        Either::Left((filled, _)) => Either::Right(filled),
-                        Either::Right((asked, _)) => Either::Left(asked),
-                    },
-                    (None, false) => Either::Right(filling.next().await),
-                    (None, true) => return Ok(()),
-                };
-                let filled = match next {
-                    Either::Left(asked) => {
-                        let asked = asked?;
-                        let Ok((fields, asked_label)) = Asked::read_from_prefix(&asked[..]) else {
-                            return Err(io::Error::other("a credit is too short"));
-                        };
-                        let (asked_total, asked_offset) = (fields.total.get(), fields.offset.get());
-                        let (asked_length, number) = (fields.length.get(), fields.slot.get());
-                        if (asked_label, asked_total, asked_offset) != (label, total as u64, asked_to as u64) {
-                            return Err(io::Error::other(Mismatch {
-                                receiver: self.peer,
-                                sent: (label.into(), total as u64),
-                                asked: (asked_label.into(), asked_total, asked_offset),
-                            }));
-                        }
-                        let length = asked_for(asked_length, number as usize >= SLOTS, total - asked_to)?;
-                        let offset = asked_to;
-                        asked_to += length;
-                        credit = (asked_to < total).then(&hear);
-                        let fill = async move {
-                            let (number, mut slot, twin) = self.lent(number, length.min(CHUNK))?;
-                            let in_card = twin && (source.fill_card(&self.outward, offset, number, length)).await?;
-                            if !in_card {
-                                if length > CHUNK {
-                                    return Err(io::Error::other(
-                                        "a chunk longer than a slot is asked of a source that fills no twin",
-                                    ));
-                                }
-                                slot = source.fill(&self.outward, offset, slot).await?;
-                                if self.outward.memory.number(&slot) != Some(number) || slot.len() != length {
-                                    return Err(io::Error::other(
-                                        "a source gave back another slot than it was to fill",
-                                    ));
-                                }
-                            }
-                            Ok((number, slot, in_card, length))
-                        };
-                        filling.push_back(self.within("to hand over a chunk", fill));
-                        continue;
-                    }
-                    Either::Right(filled) => filled.transpose()?,
-                };
-                let Some((number, slot, in_card, length)) = filled else {
-                    continue;
-                };
-                // Nothing of this end writes the slot or its twin from here on. Where the two
-                // ends share them, which of the two holds the chunk is all the peer has to hear.
-                let word = async {
-                    Ok(match self.staged {
+            // The chunks that are filled and wait for their word, in order. One word crosses
+            // at a time, and the next credit is heard and its chunk filled meanwhile: where a
+            // word carries the bytes of its chunk, that is while the chunk before crosses.
+            let mut filled = VecDeque::<(usize, ReadBuffer, bool, usize)>::with_capacity(SLOTS);
+            // Nothing of this end writes a slot or its twin once its word is on its way. Where
+            // the two ends share them, which of the two holds the chunk is all the peer has
+            // to hear.
+            let say = |(number, slot, in_card, length): (usize, ReadBuffer, bool, usize)| {
+                let said = async move {
+                    let slot = match self.staged {
                         None => {
                             let word = if in_card { vec![IN_CARD] } else { Vec::new() };
                             self.endpoint.send_tagged(DATA, word).await.0?;
@@ -953,13 +900,116 @@ impl Route {
                             sent?;
                             slot
                         }
-                    })
+                    };
+                    Ok((number, slot, length))
                 };
-                let slot = self.within("to hand over a chunk", word).await?;
-                self.free.borrow_mut()[number] = Some(slot);
-                self.scope.sent(length);
-                #[cfg(feature = "fastrace")]
-                traced.moved(length);
+                self.within("to hand over a chunk", said)
+            };
+            // The word that is on its way, and the number of the slot it holds until it has
+            // crossed.
+            let mut word = pin!(None);
+            let mut crossing = None;
+            // The credit that was heard last, until its chunk begins to fill: where the chunk
+            // begins, how long it is and the number the credit names. One that names the slot
+            // of the word on its way waits for that word, and no later credit is heard before
+            // then: a fabric may say that a word has crossed after the peer has answered it.
+            let mut heard: Option<(usize, usize, usize)> = None;
+            enum Next {
+                Heard(io::Result<Vec<u8>>),
+                Filled(io::Result<(usize, ReadBuffer, bool, usize)>),
+                Said(io::Result<(usize, ReadBuffer, usize)>),
+            }
+            loop {
+                if word.is_none()
+                    && let Some(chunk) = filled.pop_front()
+                {
+                    crossing = Some(chunk.0);
+                    word.set(Some(say(chunk)));
+                }
+                if let Some((offset, length, number)) = heard.take_if(|(.., number)| crossing != Some(*number % SLOTS))
+                {
+                    let number = number as u32;
+                    let fill = async move {
+                        let (number, mut slot, twin) = self.lent(number, length.min(CHUNK))?;
+                        let in_card = twin && (source.fill_card(&self.outward, offset, number, length)).await?;
+                        if !in_card {
+                            if length > CHUNK {
+                                return Err(io::Error::other(
+                                    "a chunk longer than a slot is asked of a source that fills no twin",
+                                ));
+                            }
+                            slot = source.fill(&self.outward, offset, slot).await?;
+                            if self.outward.memory.number(&slot) != Some(number) || slot.len() != length {
+                                return Err(io::Error::other("a source gave back another slot than it was to fill"));
+                            }
+                        }
+                        Ok((number, slot, in_card, length))
+                    };
+                    filling.push_back(self.within("to hand over a chunk", fill));
+                    credit = (asked_to < total).then(&hear);
+                }
+                let next = if word.is_none() && filling.is_empty() {
+                    let Some(asked) = credit.as_mut() else {
+                        return Ok(());
+                    };
+                    // Only now is this a wait on the peer, with a deadline: while a chunk is
+                    // being filled or crosses, the peer may be waiting for this end.
+                    let asked = self.within("to be asked for a chunk", asked);
+                    #[cfg(feature = "fastrace")]
+                    let asked = traced.waiting(asked);
+                    Next::Heard(asked.await)
+                } else {
+                    let underway = poll_fn(|cx| {
+                        if let Some(said) = word.as_mut().as_pin_mut()
+                            && let Poll::Ready(said) = said.poll(cx)
+                        {
+                            return Poll::Ready(Next::Said(said));
+                        }
+                        if !filling.is_empty()
+                            && let Poll::Ready(Some(chunk)) = filling.poll_next_unpin(cx)
+                        {
+                            return Poll::Ready(Next::Filled(chunk));
+                        }
+                        if let Some(asked) = credit.as_mut()
+                            && let Poll::Ready(asked) = asked.poll_unpin(cx)
+                        {
+                            return Poll::Ready(Next::Heard(asked));
+                        }
+                        Poll::Pending
+                    });
+                    underway.await
+                };
+                match next {
+                    Next::Heard(asked) => {
+                        credit = None;
+                        let asked = asked?;
+                        let Ok((fields, asked_label)) = Asked::read_from_prefix(&asked[..]) else {
+                            return Err(io::Error::other("a credit is too short"));
+                        };
+                        let (asked_total, asked_offset) = (fields.total.get(), fields.offset.get());
+                        let (asked_length, number) = (fields.length.get(), fields.slot.get() as usize);
+                        if (asked_label, asked_total, asked_offset) != (label, total as u64, asked_to as u64) {
+                            return Err(io::Error::other(Mismatch {
+                                receiver: self.peer,
+                                sent: (label.into(), total as u64),
+                                asked: (asked_label.into(), asked_total, asked_offset),
+                            }));
+                        }
+                        let length = asked_for(asked_length, number >= SLOTS, total - asked_to)?;
+                        heard = Some((asked_to, length, number));
+                        asked_to += length;
+                    }
+                    Next::Filled(chunk) => filled.push_back(chunk?),
+                    Next::Said(said) => {
+                        word.set(None);
+                        crossing = None;
+                        let (number, slot, length) = said?;
+                        self.free.borrow_mut()[number] = Some(slot);
+                        self.scope.sent(length);
+                        #[cfg(feature = "fastrace")]
+                        traced.moved(length);
+                    }
+                }
             }
         };
         let sent = self.guarded("sending to", chunks).await;
@@ -2426,6 +2476,108 @@ mod tests {
             )
             .await?;
             assert!(landing.into_bytes() == bytes);
+            Ok(())
+        })
+    }
+
+    /// A scope that counts the bytes whose words have crossed.
+    struct Tally(Rc<Shared>, Cell<usize>);
+
+    impl Scope for Tally {
+        fn here(&self) -> String {
+            Scope::here(&*self.0)
+        }
+
+        fn there(&self, slot: u32) -> String {
+            Scope::there(&*self.0, slot)
+        }
+
+        fn check(&self) -> io::Result<()> {
+            Scope::check(&*self.0)
+        }
+
+        fn ended(&self) -> Ended<'_> {
+            Scope::ended(&*self.0)
+        }
+
+        fn poison(&self, cause: &str) {
+            Scope::poison(&*self.0, cause);
+        }
+
+        fn failed(&self, error: io::Error) -> io::Error {
+            Scope::failed(&*self.0, error)
+        }
+
+        fn deadline(&self) -> Option<Duration> {
+            Scope::deadline(&*self.0)
+        }
+
+        fn moved(&self) {
+            Scope::moved(&*self.0);
+        }
+
+        fn away(&self) -> Duration {
+            Scope::away(&*self.0)
+        }
+
+        fn sent(&self, bytes: usize) {
+            self.1.set(self.1.get() + bytes);
+            Scope::sent(&*self.0, bytes);
+        }
+
+        fn received(&self, bytes: usize) {
+            Scope::received(&*self.0, bytes);
+        }
+
+        fn announce(&self, pass: Announced, above: Above) {
+            Scope::announce(&*self.0, pass, above);
+        }
+
+        fn part(&self) {
+            Scope::part(&*self.0);
+        }
+    }
+
+    /// Notes how many bytes had crossed when each of its chunks began to fill.
+    struct Noting<'a>(&'a [u8], &'a Tally, RefCell<Vec<usize>>);
+
+    impl Source for Noting<'_> {
+        fn bytes(&self) -> usize {
+            self.0.len()
+        }
+
+        async fn fill(&self, lane: &Lane, offset: usize, slot: ReadBuffer) -> io::Result<ReadBuffer> {
+            self.2.borrow_mut().push(self.1.1.get());
+            self.0.fill(lane, offset, slot).await
+        }
+    }
+
+    /// Where a word carries the bytes of its chunk, a sender hears the next credit and fills
+    /// its chunk while that word is on its way: the second chunk begins to fill before the
+    /// first has crossed.
+    #[test]
+    fn a_sender_fills_the_next_chunk_while_a_word_is_on_its_way() -> io::Result<()> {
+        crate::block_on(async {
+            let (caller, answerer) = session().await?;
+            let own = Rc::new(Tally(end(), Cell::default()));
+            let (choice, transport) = (RouteChoice::Staged, TransportChoice::Tcp);
+            let (here, there) = try_join(
+                Route::over(own.clone(), 1, caller, choice, transport, CardChoice::Linked, None),
+                Route::over(end(), 0, answerer, choice, transport, CardChoice::Linked, None),
+            )
+            .await?;
+            let bytes = payload(SLOTS * CHUNK, 13);
+            let source = Noting(&bytes, &own, RefCell::default());
+            let mut landing = HostLanding::new(bytes.len());
+            try_join(
+                here.send(b"beside", &source),
+                there.receive(b"beside", bytes.len(), &mut landing),
+            )
+            .await?;
+            assert!(landing.into_bytes() == bytes);
+            let crossed = source.2.into_inner();
+            assert_eq!(crossed.len(), SLOTS);
+            assert_eq!(crossed[1], 0, "the second chunk waited for the first to cross");
             Ok(())
         })
     }
