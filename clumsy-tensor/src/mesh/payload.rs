@@ -144,8 +144,8 @@ impl Source for Outgoing {
 }
 
 /// A tensor that a transfer lands in where it will be, chunk by chunk from the slots they
-/// cross in. Nothing writes its memory before the chunks do, so it is this landing's alone
-/// until all of them have landed: [`landed`](Self::landed) hands out no tensor before.
+/// cross in. Nothing writes its memory before the chunks do, so nothing reads it until all of
+/// them have landed: [`landed`](Self::landed) hands out no tensor before.
 pub(super) struct Incoming {
     target: TensorMut,
     /// The bytes that have not landed yet.
@@ -165,9 +165,9 @@ impl Incoming {
         if matches!(device, Device::Dynamic(_)) {
             return Ok(None);
         }
-        // SAFETY: the storage stays with this landing, which reads none of it, writes each
-        // chunk through a range of its own and hands the tensor out only once no byte is
-        // missing. Any bytes of its extent are a value of a plain element type.
+        // SAFETY: this landing reads none of the storage, writes each chunk through a range
+        // of its own and hands the tensor out only once no byte is missing. Any bytes of its
+        // extent are a value of a plain element type.
         let storage = unsafe { crate::pool::unwritten(dtype, bytes, device.as_ref())? };
         let target = TensorMut::from_storage(storage, dims)?;
         Ok(Some(Self { target, missing: bytes }))
@@ -193,7 +193,7 @@ impl Landing for Incoming {
             // SAFETY: the chunks of a transfer are disjoint ranges of this private dense
             // allocation, whose element type takes any bytes as a value, and the tensor is
             // published only once all of them have landed.
-            let range = unsafe { self.target.lease_write_bytes(offset..offset + chunk.len())? };
+            let range = unsafe { self.target.lease_write_bytes(offset..offset + length)? };
             let slot = match chunk.crossed().await? {
                 Crossed::Slot(slot) => slot,
                 // The slot is kept until this card has copied the chunk out of its twin: the

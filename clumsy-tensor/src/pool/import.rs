@@ -165,15 +165,15 @@ impl TensorPool {
 /// block held before, which on the CPU may be no value at all.
 ///
 /// # Safety
-/// The caller reads none of the storage and hands it to nobody before range writes have
-/// filled every byte of it with values of `dtype`.
+/// The caller reads none of the storage and lets nothing else read it before range writes
+/// have filled every byte of it with values of `dtype`.
 pub(crate) unsafe fn unwritten(dtype: crate::DType, bytes: usize, device: crate::DeviceRef<'_>) -> Result<Storage> {
     let block = super::allocate(bytes, device)?;
     ensure!(
         StorageFormat::Dense(dtype).storage_alignment() <= block.alignment(),
         "unwritten storage requires stronger representation alignment"
     );
-    // SAFETY: the caller keeps the storage to itself until every byte of it is written.
+    // SAFETY: the caller lets nothing read the storage until every byte of it is written.
     Ok(unsafe { Storage::pooled(dtype, block) })
 }
 

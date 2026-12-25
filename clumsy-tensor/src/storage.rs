@@ -60,8 +60,9 @@ cfg_if::cfg_if! {
 
 /// Fixed-size numerical storage, shared independently of Tensor views.
 /// Scalar/encoded format is stored once. Byte extent belongs to the allocation, never a second
-/// length/capacity field. CPU payload is fully initialized; GPU initialization
-/// is ordered before all subsequent reads on its owning execution stream.
+/// length/capacity field. Once a storage is read, its CPU payload is fully initialized and its
+/// GPU initialization is ordered before all subsequent reads on its owning execution stream;
+/// until then its owner may still be filling it.
 #[derive(Debug)]
 pub struct Storage {
     format: StorageFormat,
@@ -346,10 +347,10 @@ impl Storage {
         }
     }
     /// # Safety
-    /// Before anything reads the storage or it is handed on, every byte must be
-    /// initialized with a valid dtype representation, or its full GPU initialization
-    /// must be successfully enqueued on the owner stream. A caller that builds it over
-    /// bytes not yet written keeps it to itself until then.
+    /// Before anything reads the storage, every byte must be initialized with a valid
+    /// dtype representation, or its full GPU initialization must be successfully
+    /// enqueued on the owner stream. A caller that builds it over bytes not yet written
+    /// lets nothing read it until then.
     pub(crate) unsafe fn initialized(dtype: DType, allocation: Allocation) -> Self {
         Self::new(dtype, allocation)
     }
@@ -587,8 +588,9 @@ impl Storage {
                 .await
             }
             #[cfg(feature = "hip")]
-            // SAFETY: `slice::<u8>` needs only initialized bytes: Storage keeps CPU payloads fully initialized, and
-            // the `read_encoded` guard held for this match (or read-only region backing) excludes writers.
+            // SAFETY: `slice::<u8>` needs only initialized bytes: the CPU payload of a Storage that is read is
+            // fully initialized, and the `read_encoded` guard held for this match (or read-only region backing)
+            // excludes writers.
             (Allocation::Cpu(value), Device::Hip(device)) => Ok(Self::with_format(
                 self.format,
                 Allocation::Hip(HipAllocation::copy(unsafe { value.slice::<u8>() }, device)?),
@@ -633,8 +635,9 @@ impl Storage {
                     }),
                 ))
             }
-            // SAFETY: `slice::<u8>` needs only initialized bytes: Storage keeps CPU payloads fully initialized, and
-            // the `read_encoded` guard held for this match (or read-only region backing) excludes writers.
+            // SAFETY: `slice::<u8>` needs only initialized bytes: the CPU payload of a Storage that is read is
+            // fully initialized, and the `read_encoded` guard held for this match (or read-only region backing)
+            // excludes writers.
             (Allocation::Cpu(value), Device::Cpu) => Ok(Self::with_format(
                 self.format,
                 Allocation::Cpu(CpuAllocation::copy(
@@ -643,8 +646,9 @@ impl Storage {
                 )?),
             )),
             #[cfg(feature = "cuda")]
-            // SAFETY: `slice::<u8>` needs only initialized bytes: Storage keeps CPU payloads fully initialized, and
-            // the `read_encoded` guard held for this match (or read-only region backing) excludes writers.
+            // SAFETY: `slice::<u8>` needs only initialized bytes: the CPU payload of a Storage that is read is
+            // fully initialized, and the `read_encoded` guard held for this match (or read-only region backing)
+            // excludes writers.
             (Allocation::Cpu(value), Device::Cuda(device)) => Ok(Self::with_format(
                 self.format,
                 Allocation::Cuda(CudaAllocation::copy(unsafe { value.slice::<u8>() }, device)?),
