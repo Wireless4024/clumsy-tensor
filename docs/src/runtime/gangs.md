@@ -1553,22 +1553,23 @@ one once for each attempt.
   HIP member keeps the 128 MiB it borrowed from a peer until its process ends
   ([#129](https://github.com/Wireless4024/clumsy-tensor/issues/129)).
 - **Card to card is measured on one card and between two A100.** With both
-  members on one card, `mesh_rate` in the release profile landed a tensor of
-  4 MiB three to five times sooner from card to card than through the slots
-  of host memory, and one of 256 MiB at 82 to 90 GiB/s against 10 GiB/s on an
-  RTX 4080 (`sm_89`), and at 90 to 91 GiB/s against 12 GiB/s on a `gfx1201`
-  card. The first chunk of a tensor is one that a slot would hold, which a
-  receiver asks for before it knows that the source is on a card, so a tensor
-  of 32 MiB crosses in two chunks: 0.39 to 0.40 ms on the `gfx1201` card,
-  and 0.45 to 0.46 ms on the RTX 4080, where it would take 0.36 ms as one
-  chunk. A chunk shorter than
-  1 MiB crosses in a slot. One length serves both cards, and the RTX 4080 set
-  it: built with `clumsy.mesh.card.min_chunk_bytes=0`, a tensor of 64 KiB took
-  133 µs from card to card against 32 µs through a slot there, one of
-  512 KiB 134 µs against 108 µs, and one of 1 MiB 134 µs against 188 µs. The
-  `gfx1201` card crossed over lower, between 256 KiB (60 µs against 58 µs)
-  and 512 KiB (61 µs against 81 µs), so the default costs it about 20 µs for
-  a chunk of 512 KiB. Two A100 joined by NVLink landed 256 MiB at 179 to
+  members on one card, `mesh_rate` in the release profile landed a tensor of 4
+  MiB four to five times sooner from card to card than through the slots of
+  host memory, and one of 256 MiB at 108 GiB/s against 10 GiB/s on an RTX 4080
+  (`sm_89`), and at 110 to 111 GiB/s against 12 GiB/s on a `gfx1201` card. The
+  first chunk of a tensor is one that a slot would hold, which a receiver asks
+  for before it knows that the source is on a card, so a tensor of 32 MiB
+  crosses in two chunks: 0.31 to 0.32 ms on the `gfx1201` card, and 0.40 ms on
+  the RTX 4080. A chunk shorter than 1 MiB crosses in a slot. One length serves
+  both cards: built with `clumsy.mesh.card.min_chunk_bytes=0`, a tensor of 64
+  KiB took 136 µs from card to card against 31 to 35 µs through a slot on the
+  RTX 4080, one of 512 KiB 137 µs against 105 µs, and one of 1 MiB 138 µs
+  against 188 to 198 µs. The `gfx1201` card crossed over between the same two
+  lengths: 92 to 93 µs against 83 µs at 512 KiB, and 93 to 94 µs against 119 µs
+  at 1 MiB. What ran before moves its short chunks: after tensors that crossed
+  in slots, one of 1 MiB took 66 to 76 µs through the card. The figures of two
+  A100 that follow were taken while a landing still zeroed the memory it lands
+  in. Two A100 joined by NVLink landed 256 MiB at 179 to
   181 GiB/s and 1 GiB at 194 to 196 GiB/s, against 251 GiB/s for the driver's
   own copy of 256 MiB from one to the other. Builds whose chunks there are up
   to 64, 128 and 256 MiB long (`clumsy.gang.card.chunk_bytes`) landed
