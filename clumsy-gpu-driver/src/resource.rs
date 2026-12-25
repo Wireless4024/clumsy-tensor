@@ -966,6 +966,12 @@ impl<B: GpuBackend, T: MemoryValue> Buffer<B, T> {
             self.allocation.base + self.offset as u64
         }
     }
+    /// The largest power of two that divides the device address of this view. It tells
+    /// where the view lies and reads nothing of it, so it takes no access and no lease on
+    /// the bytes refuses it. A view without an address is aligned for everything.
+    pub fn alignment(&self) -> usize {
+        1 << self.address().trailing_zeros().min(usize::BITS - 1)
+    }
     pub(crate) fn check_stream(&self, stream: &Rc<Stream<B>>) -> Result<()> {
         if Rc::ptr_eq(&self.allocation.stream, stream) {
             Ok(())

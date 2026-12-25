@@ -177,7 +177,7 @@ impl Allocation {
             Self::Cuda(_) => 256,
             #[cfg(feature = "hip")]
             // Qualify the retained address rather than imposing a scalar-only cap.
-            Self::Hip(value) => 1usize << value.read().0.trailing_zeros().min(usize::BITS - 1),
+            Self::Hip(value) => value.alignment(),
             #[cfg(feature = "dynamic")]
             Self::Dynamic(value) => value.alignment(),
         }

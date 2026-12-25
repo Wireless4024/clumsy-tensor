@@ -1,4 +1,5 @@
 use clumsy_tensor::{
+    DType,
     Device,
     Result,
     Tensor,
@@ -124,6 +125,33 @@ async fn range_jobs_preserve_sparse_nested_views_and_disjoint_writes() -> Result
     let empty = TensorMut::full(0u8, &[0], &device).await?;
     // SAFETY: no bytes are read or written.
     queue.upload(&[], unsafe { empty.lease_write_bytes(0..0)? }).await?;
+    Ok(())
+}
+
+/// Where a tensor's bytes lie is not an access to them: a lease on part of them changes
+/// neither the alignment its storage answers nor whether it can be read as wider elements.
+#[clumsy_compute_macros::test]
+async fn a_held_range_lease_does_not_refuse_the_alignment_of_its_storage() -> Result<()> {
+    let device = Device::from_env()?;
+    let bytes = (0..64u8).collect::<Vec<_>>();
+    let slab = TensorMut::from_slice_on(&bytes, &[64], &device).await?;
+    let free = slab.storage().alignment();
+    assert!(
+        free >= align_of::<u64>(),
+        "a fresh allocation is aligned for u64: {free}"
+    );
+    // SAFETY: nothing is written through the lease; it is held to refuse accesses.
+    let lease = unsafe { slab.lease_write_bytes(48..56)? };
+    assert_eq!(slab.storage().alignment(), free);
+    let wide = slab.reinterpret_with_shape(DType::U64, &[8])?;
+    assert_eq!(wide.shape(), [8]);
+    // An offset that the wider element does not divide is still refused, lease or none.
+    assert!(slab.narrow(0, 4, 8)?.reinterpret_with_shape(DType::U64, &[1]).is_err());
+    // The leased bytes themselves stay refused to a reader.
+    assert!(slab.narrow(0, 48, 8)?.copy().await.is_err());
+    drop(lease);
+    let host = wide.to_device(&Device::Cpu).await?;
+    assert_eq!(host.as_slice::<u64>()?[0], u64::from_le_bytes([0, 1, 2, 3, 4, 5, 6, 7]));
     Ok(())
 }
 
