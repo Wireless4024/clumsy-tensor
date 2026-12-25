@@ -1554,22 +1554,24 @@ one once for each attempt.
   ([#129](https://github.com/Wireless4024/clumsy-tensor/issues/129)).
 - **Card to card is measured on one card and between two A100.** With both
   members on one card, `mesh_rate` in the release profile landed a tensor of 4
-  MiB four to five times sooner from card to card than through the slots of
-  host memory, and one of 256 MiB at 108 GiB/s against 10 GiB/s on an RTX 4080
+  MiB 3.4 to 4.7 times sooner from card to card than through the slots of host
+  memory, and one of 256 MiB at 108 GiB/s against 10 GiB/s on an RTX 4080
   (`sm_89`), and at 110 to 111 GiB/s against 12 GiB/s on a `gfx1201` card. The
   first chunk of a tensor is one that a slot would hold, which a receiver asks
   for before it knows that the source is on a card, so a tensor of 32 MiB
-  crosses in two chunks: 0.31 to 0.32 ms on the `gfx1201` card, and 0.40 ms on
+  crosses in two chunks: 0.31 to 0.33 ms on the `gfx1201` card, and 0.40 ms on
   the RTX 4080. A chunk shorter than 1 MiB crosses in a slot. One length serves
   both cards: built with `clumsy.mesh.card.min_chunk_bytes=0`, a tensor of 64
   KiB took 136 µs from card to card against 31 to 35 µs through a slot on the
-  RTX 4080, one of 512 KiB 137 µs against 105 µs, and one of 1 MiB 138 µs
-  against 188 to 198 µs. The `gfx1201` card crossed over between the same two
-  lengths: 92 to 93 µs against 83 µs at 512 KiB, and 93 to 94 µs against 119 µs
-  at 1 MiB. What ran before moves its short chunks: after tensors that crossed
-  in slots, one of 1 MiB took 66 to 76 µs through the card. The figures of two
-  A100 that follow were taken while a landing still zeroed the memory it lands
-  in. Two A100 joined by NVLink landed 256 MiB at 179 to
+  RTX 4080, one of 512 KiB 137 µs against 105 to 106 µs, and one of 1 MiB 138
+  µs against 188 to 198 µs. On the `gfx1201` card a tensor of 256 KiB, of 512
+  KiB and of 1 MiB took one time from card to card within a run, and another
+  from one run to the next: between 62 and 100 µs in eight runs. Through a slot
+  they took 57 to 63 µs, 78 to 83 µs and 115 to 119 µs, so there a chunk of 256
+  KiB lands sooner through a slot, one of 512 KiB goes either way and one of 1
+  MiB lands sooner through the card. The A100 figures that follow include
+  zeroing the memory a tensor lands in, which a landing does not do. Two A100
+  joined by NVLink landed 256 MiB at 179 to
   181 GiB/s and 1 GiB at 194 to 196 GiB/s, against 251 GiB/s for the driver's
   own copy of 256 MiB from one to the other. Builds whose chunks there are up
   to 64, 128 and 256 MiB long (`clumsy.gang.card.chunk_bytes`) landed
