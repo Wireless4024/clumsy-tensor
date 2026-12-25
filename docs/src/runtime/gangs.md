@@ -1239,7 +1239,9 @@ the next chunks are on their way while one lands. Once a chunk of a transfer
 has crossed in the memory two cards lend each other, its next chunks are as
 long as that memory holds: 32 MiB, or what
 [`clumsy.gang.card.chunk_bytes`](../kernels/build-configuration.md#how-a-route-carries-its-chunks)
-set when the program was built.
+set when the program was built. A receiver that may be sent such chunks asks
+for the first chunk of a longer transfer alone, since where that one crossed
+says how long the next may be.
 
 Two members whose session joins **one address** are on one host and in one
 network namespace. Each lends the other four slots of memory that both map,
@@ -1552,10 +1554,11 @@ one once for each attempt.
   4 MiB three to five times sooner from card to card than through the slots
   of host memory, and one of 256 MiB at 72 to 73 GiB/s against 10 GiB/s on an
   RTX 4080 (`sm_89`), and at 31 to 86 GiB/s against 12 GiB/s on a `gfx1201`
-  card. The first 16 MiB of a tensor cross in chunks of 4 MiB, which a
-  receiver asks for before it knows that the source is on a card, so one of
-  32 MiB gains less: 0.64 ms against 0.97 ms on the RTX 4080, where it would
-  take 0.36 ms as one chunk. A chunk shorter than
+  card. The first chunk of a tensor is one that a slot would hold, which a
+  receiver asks for before it knows that the source is on a card, so a tensor
+  of 32 MiB crosses in two chunks: 0.39 to 0.41 ms on the `gfx1201` card,
+  and 0.46 to 0.51 ms on the RTX 4080 while another load ran on it, where it
+  would take 0.36 ms as one chunk. A chunk shorter than
   1 MiB crosses in a slot. One length serves both cards, and the RTX 4080 set
   it: built with `clumsy.mesh.card.min_chunk_bytes=0`, a tensor of 64 KiB took
   133 µs from card to card against 32 µs through a slot there, one of
@@ -1578,7 +1581,7 @@ one once for each attempt.
   in one run and in the middle of a request it served. The example above ran
   on the two cards by hand. The same block is tested with both members on one
   CUDA card and on one HIP card, where they also hand each other a value of
-  32 MiB and 12 bytes in five chunks, all from card to card: four that a slot
+  32 MiB and 12 bytes in two chunks, both from card to card: one that a slot
   would hold and one for the rest.
   No other element type and no other seating of
   cards is tested in a job of one gang. The gangs of a job that trains have run with

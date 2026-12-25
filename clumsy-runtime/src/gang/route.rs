@@ -919,6 +919,10 @@ impl Route {
             let mut lent = VecDeque::with_capacity(slots.slots());
             // Whether a chunk of this transfer has crossed in the twin of its slot.
             let carded = Cell::new(false);
+            // A transfer that may go on in longer chunks asks for its first chunk alone: where
+            // that one crossed says how long the next may be, and a chunk that is asked for
+            // before then is as short as a slot.
+            let (alone, mut landed) = (twin && CARD_CHUNK > CHUNK && bytes > CHUNK, false);
             // Where the next chunk to ask for begins, and whether there is one. A transfer
             // of no bytes is one chunk of none.
             let (mut next, mut more) = (0, true);
@@ -927,6 +931,9 @@ impl Route {
                 // next ones while one lands. With none on its way, wait for the slot that
                 // something still holds of an earlier chunk.
                 while more {
+                    if alone && !landed && !lent.is_empty() {
+                        break;
+                    }
                     // A chunk is longer than a slot once the peer's source has filled a twin
                     // for this transfer: the twin holds it, and its slot is lent beside it.
                     let most = if twin && carded.get() { CARD_CHUNK } else { CHUNK };
@@ -988,6 +995,7 @@ impl Route {
                     return Err(io::Error::other("a landing left a chunk where it was"));
                 }
                 self.scope.received(length);
+                landed = true;
                 #[cfg(feature = "fastrace")]
                 traced.moved(length);
             }
@@ -1594,12 +1602,12 @@ mod tests {
         crate::block_on(async {
             let (here, there) = carded().await?;
             assert!(here.staged().is_none() && here.apart().is_none() && there.apart().is_none());
-            // As many chunks as are asked for ahead fill a slot's worth of their twins. The
-            // source has filled a twin by then, so the next chunk is as long as a twin, and
-            // the tail the source keeps off the card crosses in a slot of the same transfer.
-            let carded = SLOTS * CHUNK + CARD_CHUNK;
+            // The first chunk is asked for alone and fills the twin of its slot. The source
+            // has filled a twin by then, so the next chunk is as long as a twin, and the tail
+            // the source keeps off the card crosses in a slot of the same transfer.
+            let carded = CHUNK + CARD_CHUNK;
             let bytes = payload(carded + 5, 9);
-            let (twins, chunks) = (SLOTS + 1, carded / CHUNK + 1);
+            let (twins, chunks) = (2, carded / CHUNK + 1);
             for (from, to) in [(&here, &there), (&there, &here)] {
                 let source = OnCard(&bytes, Cell::default());
                 let mut landing = OntoCard(Vec::new(), 0);

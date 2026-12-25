@@ -107,10 +107,10 @@ const LONG: usize = FULL / 4 + 3;
 const CARD_CHUNK: usize =
     clumsy_compute::clumsy_config_literal!("clumsy.gang.card.chunk_bytes", [4194304..=1073741824], 33554432);
 /// The bytes of the last chunk of [`LONG`] elements between two cards that lend each other
-/// memory. A receiver asks for the first half of [`FULL`] in chunks that a slot holds, and
-/// one of them has crossed in the memory of a card before it asks for more, so the rest
+/// memory. A receiver asks for a first chunk that a slot holds, an eighth of [`FULL`], and
+/// that one has crossed in the memory of a card before it asks for more, so the rest
 /// crosses in chunks as long as that memory holds.
-const TAIL: usize = match (4 * LONG - FULL / 2) % CARD_CHUNK {
+const TAIL: usize = match (4 * LONG - FULL / 8) % CARD_CHUNK {
     0 => CARD_CHUNK,
     tail => tail,
 };
