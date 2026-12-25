@@ -96,6 +96,15 @@ use std::{
         Instant,
     },
 };
+use zerocopy::{
+    FromBytes,
+    Immutable,
+    IntoBytes,
+    byteorder::big_endian::{
+        U32,
+        U64,
+    },
+};
 
 // The tags of a session, in each direction. One transfer at a time each way keeps them few. The first two are
 // words: the goodbye, the announcements and what is agreed on cross the session's stream whatever carries its
@@ -129,12 +138,20 @@ const _: () = {
 pub(super) const CARD_CHUNK: usize =
     clumsy_compute_macros::clumsy_config_literal!("clumsy.gang.card.chunk_bytes", [4194304..=1073741824], 33554432);
 const _: () = assert!(CARD_CHUNK >= CHUNK);
-/// What a credit says before the label: the length of the transfer, where the chunk begins
-/// and how long it is, in eight bytes each, and the number of the slot that is lent for it,
-/// in four. A number from [`SLOTS`] on lends the slot that many below it together with its
-/// twin in the memory of the receiver's card, and only such a credit asks for more than a
-/// slot holds.
-const ASKED: usize = 8 + 8 + 8 + 4;
+/// What a credit says before the label, as it crosses: big-endian fields with nothing between
+/// them. They are the length of the transfer, where the chunk begins and how long it is, and the
+/// number of the slot that is lent for it. A number from [`SLOTS`] on lends the slot that many
+/// below it together with its twin in the memory of the receiver's card, and only such a credit
+/// asks for more than a slot holds.
+#[derive(FromBytes, IntoBytes, Immutable)]
+#[repr(C)]
+struct Asked {
+    total: U64,
+    offset: U64,
+    length: U64,
+    slot: U32,
+}
+const ASKED: usize = size_of::<Asked>();
 /// What the word that a chunk is filled carries when the chunk is in the twin of its slot.
 /// The word of a chunk that is in the slot itself carries nothing.
 const IN_CARD: u8 = 1;
@@ -170,6 +187,15 @@ impl Above {
     pub const BYTES: usize = 16 + 8 + 1;
     /// No span stands for the announcement.
     pub const NONE: Self = Self([0; Self::BYTES]);
+}
+
+/// What the announcement of a pass says between [`BEGIN`] and its note, as it crosses: the
+/// number of the pass, big-endian, and the span the announcement stands under.
+#[derive(FromBytes, IntoBytes, Immutable)]
+#[repr(C)]
+struct Begun {
+    pass: U64,
+    above: [u8; Above::BYTES],
 }
 
 /// One direction of a route: the slots its chunks cross in.
@@ -867,13 +893,11 @@ impl Route {
                 let filled = match next {
                     Either::Left(asked) => {
                         let asked = asked?;
-                        let Some((fields, asked_label)) = asked.split_at_checked(ASKED) else {
+                        let Ok((fields, asked_label)) = Asked::read_from_prefix(&asked[..]) else {
                             return Err(io::Error::other("a credit is too short"));
                         };
-                        let asked_total = u64::from_be_bytes(fields[..8].try_into().unwrap());
-                        let asked_offset = u64::from_be_bytes(fields[8..16].try_into().unwrap());
-                        let asked_length = u64::from_be_bytes(fields[16..24].try_into().unwrap());
-                        let number = u32::from_be_bytes(fields[24..].try_into().unwrap());
+                        let (asked_total, asked_offset) = (fields.total.get(), fields.offset.get());
+                        let (asked_length, number) = (fields.length.get(), fields.slot.get());
                         if (asked_label, asked_total, asked_offset) != (label, total as u64, asked_to as u64) {
                             return Err(io::Error::other(Mismatch {
                                 receiver: self.peer,
@@ -1001,12 +1025,15 @@ impl Route {
                         }
                     };
                     let number = slots.number(&slot).expect("a slot of its own pool") as u32;
-                    let mut credit = Vec::with_capacity(ASKED + label.len());
-                    credit.extend((bytes as u64).to_be_bytes());
-                    credit.extend((next as u64).to_be_bytes());
-                    credit.extend((length as u64).to_be_bytes());
                     let named = if twin { number + SLOTS as u32 } else { number };
-                    credit.extend(named.to_be_bytes());
+                    let fields = Asked {
+                        total: U64::new(bytes as u64),
+                        offset: U64::new(next as u64),
+                        length: U64::new(length as u64),
+                        slot: U32::new(named),
+                    };
+                    let mut credit = Vec::with_capacity(ASKED + label.len());
+                    credit.extend(fields.as_bytes());
                     credit.extend(label);
                     // Chunks cross in the order of their credits and receives are matched in the
                     // order they were posted, so each chunk lands in the slot its credit names.
@@ -1093,10 +1120,13 @@ impl Route {
     /// is no longer than [`NOTE_MAX`].
     pub(super) async fn announce(&self, pass: u64, above: &Above, note: &[u8]) -> io::Result<()> {
         let told = async {
-            let mut begin = Vec::with_capacity(BEGIN.len() + 8 + Above::BYTES + note.len());
+            let begun = Begun {
+                pass: U64::new(pass),
+                above: above.0,
+            };
+            let mut begin = Vec::with_capacity(BEGIN.len() + size_of::<Begun>() + note.len());
             begin.extend(BEGIN);
-            begin.extend(pass.to_be_bytes());
-            begin.extend(above.0);
+            begin.extend(begun.as_bytes());
             begin.extend(note);
             let sent = self.endpoint.say(CONTROL, begin).map(|(sent, _)| sent);
             self.within("to announce a pass", sent).await
@@ -1233,7 +1263,7 @@ fn unlinked(here: &str, there: &str, why: &str) {
 /// what the route answers to, whether or not anything waits on it at the time.
 async fn watch(endpoint: Rc<TaggedEndpoint>, scope: Rc<dyn Scope>, peer: u32, heard: oneshot::Sender<()>) {
     let cause = loop {
-        let space = Vec::with_capacity(BEGIN.len() + 8 + Above::BYTES + NOTE_MAX);
+        let space = Vec::with_capacity(BEGIN.len() + size_of::<Begun>() + NOTE_MAX);
         let (read, said) = endpoint.hear(CONTROL, space).await;
         if let Err(error) = read {
             let there = scope.there(peer);
@@ -1245,17 +1275,16 @@ async fn watch(endpoint: Rc<TaggedEndpoint>, scope: Rc<dyn Scope>, peer: u32, he
             let _ = heard.send(());
             return;
         }
-        let begun = said.strip_prefix(BEGIN).and_then(|begun| begun.split_first_chunk());
-        let begun = begun.and_then(|(pass, begun)| Some((pass, begun.split_first_chunk()?)));
-        let Some((pass, (above, note))) = begun else {
+        let begun = said.strip_prefix(BEGIN).map(Begun::read_from_prefix);
+        let Some(Ok((begun, note))) = begun else {
             break format!("{} said something no route knows", scope.there(peer));
         };
         let pass = Announced {
-            pass: u64::from_be_bytes(*pass),
+            pass: begun.pass.get(),
             from: peer,
             note: note.into(),
         };
-        scope.announce(pass, Above(*above));
+        scope.announce(pass, Above(begun.above));
     };
     scope.poison(&cause);
 }
@@ -1809,6 +1838,63 @@ mod tests {
         })
     }
 
+    #[test]
+    fn the_bytes_of_an_announcement_are_the_pass_and_then_the_span() {
+        let span: [u8; Above::BYTES] = std::array::from_fn(|at| at as u8 + 1);
+        let begun = Begun {
+            pass: U64::new(0x0102_0304_0506_0708),
+            above: span,
+        };
+        let mut bytes = 0x0102_0304_0506_0708_u64.to_be_bytes().to_vec();
+        bytes.extend(span);
+        assert_eq!(begun.as_bytes(), bytes);
+        assert_eq!((size_of::<Begun>(), align_of::<Begun>()), (8 + Above::BYTES, 1));
+        bytes.extend(b"note");
+        let Ok((read, note)) = Begun::read_from_prefix(&bytes[..]) else {
+            panic!("a whole announcement is read");
+        };
+        assert_eq!(
+            (read.pass.get(), read.above, note),
+            (0x0102_0304_0506_0708, span, &b"note"[..])
+        );
+        assert!(Begun::read_from_prefix(&bytes[..8 + Above::BYTES - 1]).is_err());
+    }
+
+    /// A credit crosses as big-endian fields with nothing between them and the label behind
+    /// them, and one that ends within its fields is not read.
+    #[test]
+    fn the_bytes_of_a_credit_are_its_fields_and_then_its_label() {
+        let fields = Asked {
+            total: U64::new(0x0102_0304_0506_0708),
+            offset: U64::new(0x1112_1314_1516_1718),
+            length: U64::new(0x2122_2324_2526_2728),
+            slot: U32::new(0x3132_3334),
+        };
+        let mut credit = fields.as_bytes().to_vec();
+        let mut plain = Vec::new();
+        plain.extend(0x0102_0304_0506_0708u64.to_be_bytes());
+        plain.extend(0x1112_1314_1516_1718u64.to_be_bytes());
+        plain.extend(0x2122_2324_2526_2728u64.to_be_bytes());
+        plain.extend(0x3132_3334u32.to_be_bytes());
+        assert_eq!((credit.len(), &credit), (ASKED, &plain));
+        assert_eq!(ASKED, 28);
+        credit.extend(b"label");
+        let Ok((read, label)) = Asked::read_from_prefix(&credit[..]) else {
+            panic!("a whole credit is not read");
+        };
+        assert_eq!(
+            (read.total.get(), read.offset.get()),
+            (fields.total.get(), fields.offset.get())
+        );
+        assert_eq!(
+            (read.length.get(), read.slot.get(), label),
+            (fields.length.get(), fields.slot.get(), &b"label"[..])
+        );
+        assert!(Asked::read_from_prefix(&credit[..ASKED - 1]).is_err());
+        // The fields have no alignment of their own: a credit is read wherever it lies.
+        assert_eq!(align_of::<Asked>(), 1);
+    }
+
     /// Counts the chunks it was asked for, and which slot each went into.
     struct Counted<'a>(&'a [u8], RefCell<Vec<usize>>);
 
@@ -2280,8 +2366,10 @@ mod tests {
                     if read.is_err() {
                         break;
                     }
-                    let length = u64::from_be_bytes(credit[16..24].try_into().unwrap());
-                    let word = if length > CHUNK as u64 {
+                    let Ok((fields, _)) = Asked::read_from_prefix(&credit[..]) else {
+                        break;
+                    };
+                    let word = if fields.length.get() > CHUNK as u64 {
                         Vec::new()
                     } else {
                         vec![IN_CARD]

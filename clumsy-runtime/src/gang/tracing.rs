@@ -54,6 +54,14 @@ use std::{
         UNIX_EPOCH,
     },
 };
+use zerocopy::{
+    FromBytes,
+    IntoBytes,
+    byteorder::big_endian::{
+        U64,
+        U128,
+    },
+};
 
 use fastrace::{
     Event,
@@ -283,22 +291,31 @@ fn above(pass: u64) -> Option<SpanContext> {
     known.map(|(_, above)| *above)
 }
 
+/// What an [`Above`] holds, as it crosses: big-endian fields with nothing between them. The
+/// lowest bit of `sampled` says whether the span is.
+#[derive(FromBytes, IntoBytes)]
+#[repr(C)]
+struct Spanned {
+    trace: U128,
+    span: U64,
+    sampled: u8,
+}
+
 impl Above {
     fn of(span: SpanContext) -> Self {
-        let mut above = Self::NONE;
-        above.0[..16].copy_from_slice(&span.trace_id.0.to_be_bytes());
-        above.0[16..24].copy_from_slice(&span.span_id.0.to_be_bytes());
-        above.0[24] = span.sampled.into();
-        above
+        Self(zerocopy::transmute!(Spanned {
+            trace: U128::new(span.trace_id.0),
+            span: U64::new(span.span_id.0),
+            sampled: span.sampled.into(),
+        }))
     }
 
     /// The span, when the announcement names one: no trace has the number zero.
     fn context(&self) -> Option<SpanContext> {
-        let (trace, rest) = self.0.split_first_chunk()?;
-        let (span, flags) = rest.split_first_chunk()?;
-        let trace = u128::from_be_bytes(*trace);
-        let span = SpanContext::new(TraceId(trace), SpanId(u64::from_be_bytes(*span)));
-        (trace != 0).then_some(span.sampled(flags[0] & 1 == 1))
+        let spanned: Spanned = zerocopy::transmute!(self.0);
+        let trace = spanned.trace.get();
+        let span = SpanContext::new(TraceId(trace), SpanId(spanned.span.get()));
+        (trace != 0).then_some(span.sampled(spanned.sampled & 1 == 1))
     }
 }
 
@@ -922,5 +939,24 @@ mod tests {
                 "\"span_id\":\"0000000000000002\",\"sampled\":true}]}\n",
             )
         );
+    }
+
+    #[test]
+    fn the_bytes_of_a_span_above_are_its_fields_in_order() {
+        let (trace, span) = (
+            0x0102_0304_0506_0708_090a_0b0c_0d0e_0f10_u128,
+            0x1112_1314_1516_1718_u64,
+        );
+        let above = Above::of(SpanContext::new(TraceId(trace), SpanId(span)).sampled(true));
+        let mut bytes = trace.to_be_bytes().to_vec();
+        bytes.extend(span.to_be_bytes());
+        bytes.push(1);
+        assert_eq!(above.0[..], bytes[..]);
+        assert_eq!(align_of::<Spanned>(), 1);
+        let read = above
+            .context()
+            .map(|read| (read.trace_id.0, read.span_id.0, read.sampled));
+        assert_eq!(read, Some((trace, span, true)));
+        assert!(Above::NONE.context().is_none());
     }
 }

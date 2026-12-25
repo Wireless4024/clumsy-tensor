@@ -123,6 +123,13 @@ use std::{
     },
     time::Duration,
 };
+use zerocopy::{
+    IntoBytes,
+    byteorder::big_endian::{
+        U32,
+        U64,
+    },
+};
 
 const PREAMBLE: &str = "clumsy cohort session 5";
 
@@ -640,12 +647,24 @@ fn fits(said: &[u8], what: &str) -> io::Result<()> {
     Ok(())
 }
 
+/// The bytes that name one entry of a window on a route, one way: big-endian fields with nothing
+/// between them.
+#[derive(IntoBytes)]
+#[repr(C)]
+struct Label {
+    way: u8,
+    generation: U64,
+    number: U64,
+    entry: U32,
+}
+
 fn label(way: u8, window: &Window, entry: u32) -> [u8; 21] {
-    let mut label = [way; 21];
-    label[1..9].copy_from_slice(&window.generation.to_be_bytes());
-    label[9..17].copy_from_slice(&window.number.to_be_bytes());
-    label[17..].copy_from_slice(&entry.to_be_bytes());
-    label
+    zerocopy::transmute!(Label {
+        way,
+        generation: U64::new(window.generation),
+        number: U64::new(window.number),
+        entry: U32::new(entry),
+    })
 }
 
 fn expel(member: Member) -> Vec<u8> {
@@ -2292,5 +2311,22 @@ mod tests {
             };
             assert_eq!(outcome(&decided).len(), NOTE_MAX);
         }
+    }
+
+    #[test]
+    fn the_bytes_of_a_label_are_the_way_and_then_its_window_and_entry() {
+        let window = Window {
+            generation: 0x0102_0304_0506_0708,
+            number: 0x1112_1314_1516_1718,
+            sealed: [].into(),
+            state: 0,
+            note: [].into(),
+        };
+        let mut bytes = vec![TO_HUB];
+        bytes.extend(0x0102_0304_0506_0708_u64.to_be_bytes());
+        bytes.extend(0x1112_1314_1516_1718_u64.to_be_bytes());
+        bytes.extend(0x2122_2324_u32.to_be_bytes());
+        assert_eq!(label(TO_HUB, &window, 0x2122_2324)[..], bytes[..]);
+        assert_eq!(align_of::<Label>(), 1);
     }
 }

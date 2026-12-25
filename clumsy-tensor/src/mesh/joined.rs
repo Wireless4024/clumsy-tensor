@@ -2,6 +2,15 @@
 
 use std::rc::Rc;
 use std::time::Duration;
+use zerocopy::{
+    FromBytes,
+    Immutable,
+    IntoBytes,
+    byteorder::big_endian::{
+        U32,
+        U64,
+    },
+};
 
 use clumsy_runtime::gang::{
     Announced,
@@ -193,27 +202,37 @@ impl GangExchange {
     }
 }
 
-/// The bytes that name `key` on a route.
-fn label(key: ExchangeKey) -> [u8; 36] {
-    let mut label = [0; 36];
-    label[..8].copy_from_slice(&key.pass().to_be_bytes());
-    label[8..12].copy_from_slice(&key.entry().to_be_bytes());
-    let coords = [key.sender(), key.receiver()];
-    let indices = coords
-        .iter()
-        .flat_map(|coord| MeshAxis::ALL.map(|axis| coord.index(axis)));
-    for (index, bytes) in indices.zip(label[12..].as_chunks_mut::<4>().0) {
-        *bytes = index.to_be_bytes();
+/// The bytes that name an exchange on a route: big-endian fields with nothing between them. The
+/// coordinates of the two ends follow the pass and the entry, an index for each axis in the order
+/// of [`MeshAxis::ALL`].
+#[derive(FromBytes, IntoBytes, Immutable)]
+#[repr(C)]
+struct Label {
+    pass: U64,
+    entry: U32,
+    sender: [U32; 3],
+    receiver: [U32; 3],
+}
+
+fn label(key: ExchangeKey) -> Label {
+    let indices = |coord: MeshCoord| MeshAxis::ALL.map(|axis| U32::new(coord.index(axis)));
+    Label {
+        pass: U64::new(key.pass()),
+        entry: U32::new(key.entry()),
+        sender: indices(key.sender()),
+        receiver: indices(key.receiver()),
     }
-    label
 }
 
 fn key(label: &[u8]) -> Option<ExchangeKey> {
-    let label: &[u8; 36] = label.try_into().ok()?;
-    let word = |at: usize| u32::from_be_bytes(label[at..at + 4].try_into().unwrap());
-    let coord = |at: usize| MeshCoord::new(word(at), word(at + 4), word(at + 8));
-    let pass = u64::from_be_bytes(label[..8].try_into().unwrap());
-    Some(ExchangeKey::new(pass, word(8), coord(12), coord(24)))
+    let label = Label::read_from_bytes(label).ok()?;
+    let coord = |[replica, stage, slice]: [U32; 3]| MeshCoord::new(replica.get(), stage.get(), slice.get());
+    Some(ExchangeKey::new(
+        label.pass.get(),
+        label.entry.get(),
+        coord(label.sender),
+        coord(label.receiver),
+    ))
 }
 
 /// A route's failure in the words of the mesh: a transfer the two ends name differently is
@@ -239,10 +258,10 @@ impl Exchange for GangExchange {
         async move {
             let route = self.route(key.receiver())?;
             if let Some(payload) = Outgoing::of(payload)? {
-                return route.send(&label(key), &payload).await.map_err(told);
+                return route.send(label(key).as_bytes(), &payload).await.map_err(told);
             }
             let bytes = to_le_bytes(payload).await?;
-            route.send(&label(key), &bytes).await.map_err(told)
+            route.send(label(key).as_bytes(), &bytes).await.map_err(told)
         }
         .boxed_local()
     }
@@ -253,11 +272,17 @@ impl Exchange for GangExchange {
             let bytes = landing.bytes();
             let bytes = bytes.ok_or_else(|| anyhow::anyhow!("the landing of {key:?} is larger than memory"))?;
             if let Some(mut room) = Incoming::room(bytes, landing.dtype, landing.dims, landing.device)? {
-                route.receive(&label(key), bytes, &mut room).await.map_err(told)?;
+                route
+                    .receive(label(key).as_bytes(), bytes, &mut room)
+                    .await
+                    .map_err(told)?;
                 return Ok(room.landed());
             }
             let mut host = HostLanding::new(bytes);
-            route.receive(&label(key), bytes, &mut host).await.map_err(told)?;
+            route
+                .receive(label(key).as_bytes(), bytes, &mut host)
+                .await
+                .map_err(told)?;
             from_le_bytes(&host.into_bytes(), landing.dtype, landing.dims, landing.device).await
         }
         .boxed_local()
@@ -265,5 +290,29 @@ impl Exchange for GangExchange {
 
     fn poison(&self, cause: &str) {
         self.attempt.poison(cause);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_bytes_of_a_label_are_its_fields_in_order() {
+        let named = ExchangeKey::new(
+            0x0102_0304_0506_0708,
+            9,
+            MeshCoord::new(10, 11, 12),
+            MeshCoord::new(13, 14, 15),
+        );
+        let mut bytes = 0x0102_0304_0506_0708_u64.to_be_bytes().to_vec();
+        for word in 9..=15_u32 {
+            bytes.extend(word.to_be_bytes());
+        }
+        assert_eq!(label(named).as_bytes(), bytes);
+        assert_eq!((size_of::<Label>(), align_of::<Label>()), (36, 1));
+        let read = key(&bytes).map(|read| label(read).as_bytes().to_vec());
+        assert_eq!(read, Some(bytes.clone()));
+        assert!(key(&bytes[..35]).is_none());
     }
 }

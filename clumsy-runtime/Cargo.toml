@@ -22,6 +22,7 @@ futures-util = { workspace = true, features = ["std"] }
 futures-channel = { workspace = true, features = ["std"] }
 rayon.workspace = true
 smallvec = { workspace = true }
+zerocopy = { workspace = true, features = ["derive"] }
 memmap2 = { workspace = true }
 polling.workspace = true
 quanta.workspace = true
