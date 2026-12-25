@@ -829,8 +829,9 @@ impl Route {
             let mut asked_to = 0;
             // The chunks that are being filled, in the order they were asked for. Their words
             // go out in that order, since a word does not say which chunk it is of. A chunk
-            // begins to fill when its credit is heard, and a credit is heard between two words:
-            // the chunks a receiver asked for ahead are then being filled together.
+            // begins to fill when its credit is heard, and a credit is heard whenever no filled
+            // chunk waits for its word: a card then copies the chunks it has heard of one
+            // behind the other.
             let mut filling = FuturesOrdered::new();
             let hear = || {
                 let asked = async {
@@ -1782,9 +1783,9 @@ mod tests {
         })
     }
 
-    /// A sender begins to fill each chunk it was asked for ahead before the one in front of
-    /// it is filled, and the chunks land in the order they were asked for whichever was
-    /// filled first.
+    /// A sender begins to fill every chunk it was asked for ahead before the first of them
+    /// is filled, and the chunks land in the order they were asked for whichever was filled
+    /// first.
     #[test]
     fn a_sender_fills_the_chunks_it_was_asked_for_ahead_together() -> io::Result<()> {
         crate::block_on(async {

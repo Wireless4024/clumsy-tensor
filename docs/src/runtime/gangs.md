@@ -1242,8 +1242,9 @@ long as that memory holds: 32 MiB, or what
 set when the program was built. A receiver that may be sent such chunks asks
 for the first chunk alone when what follows it is longer than a slot, since
 where that one crossed says how long the next may be. A sender hears what
-it is asked for between the chunks it hands over and fills the chunks it was
-asked for ahead together; they land in the order they were asked for.
+it is asked for whenever it has no finished chunk to hand over, and a card
+copies the chunks it has heard of one behind the other; they land in the
+order they were asked for.
 
 Two members whose session joins **one address** are on one host and in one
 network namespace. Each lends the other four slots of memory that both map,
