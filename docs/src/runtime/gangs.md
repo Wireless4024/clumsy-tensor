@@ -1578,9 +1578,9 @@ one once for each attempt.
   landed about what the default did, chunks of up to 256 MiB landed 256 MiB
   at 157 GiB/s, and chunks of 4 MiB landed it at 73 to 78 GiB/s. Two joined
   by PCIe alone landed 256 MiB at 16 to 18 GiB/s in chunks of 4 MiB, which is
-  what the driver's copy ran at there; that figure includes zeroing the
-  memory a tensor lands in, which a landing does not do, and the longer
-  chunks were not timed on that pair. Between two cards the
+  what the driver's copy ran at there; the rate that pair landed at includes
+  zeroing the memory a tensor lands in, which a landing does not do, and the
+  longer chunks were not timed on it. Between two cards the
   memory of the cards won from a chunk of 256 KiB over NVLink and from one
   of 512 KiB over PCIe
   ([#128](https://github.com/Wireless4024/clumsy-tensor/issues/128)).
