@@ -346,8 +346,10 @@ impl Storage {
         }
     }
     /// # Safety
-    /// Every byte must be initialized with a valid dtype representation, or its
-    /// full GPU initialization must be successfully enqueued on the owner stream.
+    /// Before anything reads the storage or it is handed on, every byte must be
+    /// initialized with a valid dtype representation, or its full GPU initialization
+    /// must be successfully enqueued on the owner stream. A caller that builds it over
+    /// bytes not yet written keeps it to itself until then.
     pub(crate) unsafe fn initialized(dtype: DType, allocation: Allocation) -> Self {
         Self::new(dtype, allocation)
     }

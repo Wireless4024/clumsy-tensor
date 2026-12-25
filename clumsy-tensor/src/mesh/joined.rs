@@ -276,7 +276,7 @@ impl Exchange for GangExchange {
                     .receive(label(key).as_bytes(), bytes, &mut room)
                     .await
                     .map_err(told)?;
-                return Ok(room.landed());
+                return room.landed();
             }
             let mut host = HostLanding::new(bytes);
             route
