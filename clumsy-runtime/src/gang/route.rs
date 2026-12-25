@@ -1830,7 +1830,7 @@ mod tests {
     /// A credit crosses as big-endian fields with nothing between them and the label behind
     /// them, and one that ends within its fields is not read.
     #[test]
-    fn a_credit_crosses_as_its_fields_and_then_its_label() {
+    fn the_bytes_of_a_credit_are_its_fields_and_then_its_label() {
         let fields = Asked {
             total: U64::new(0x0102_0304_0506_0708),
             offset: U64::new(0x1112_1314_1516_1718),
@@ -1859,7 +1859,7 @@ mod tests {
         );
         assert!(Asked::read_from_prefix(&credit[..ASKED - 1]).is_err());
         // The fields have no alignment of their own: a credit is read wherever it lies.
-        assert!(Asked::read_from_prefix(&credit[1..]).is_ok());
+        assert_eq!(align_of::<Asked>(), 1);
     }
 
     /// Counts the chunks it was asked for, and which slot each went into.
