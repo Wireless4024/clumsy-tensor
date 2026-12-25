@@ -482,6 +482,22 @@ fn a_runtime_refuses_cpus_and_workers_it_cannot_have() {
     drop(managed(core));
 }
 
+/// Whether the kernel lets this process place a block on `node`. A sandbox may deny the
+/// calls, and a domain that asks for a placement is then refused when it is built.
+fn kernel_places(node: u32) -> bool {
+    use clumsy_runtime::pages::{
+        Pages,
+        page_size,
+    };
+    match Pages::map(page_size(), 1, PagePolicy::Bind, &[node]) {
+        Ok(_) => true,
+        Err(denied) => {
+            assert_eq!(denied.kind(), std::io::ErrorKind::PermissionDenied, "{denied}");
+            false
+        }
+    }
+}
+
 #[test]
 fn a_domain_names_its_memory_nodes_and_the_policy_it_asks_of_them() {
     let _turn = turn();
@@ -495,16 +511,25 @@ fn a_domain_names_its_memory_nodes_and_the_policy_it_asks_of_them() {
         (PagePolicy::FirstTouch, &*local)
     );
     drop(plain);
-    let may_place = !local.is_empty()
+    let named = !local.is_empty()
         && topology
             .allowed_memory_nodes
             .as_ref()
             .is_none_or(|allowed| local.iter().all(|node| allowed.contains(node)));
+    let placed = named && kernel_places(local[0]);
     for policy in [PagePolicy::Prefer, PagePolicy::Bind] {
         let built = builder().cpus(core.clone()).memory_policy(policy).build();
-        if !may_place {
-            // Nodes it cannot name, or may not use: refused when it is made.
+        if !named {
+            // Nodes it cannot name or may not use: refused when it is made.
             assert!(built.is_err());
+            continue;
+        }
+        if !placed {
+            // A placement the kernel denies: refused when it is made, and as a denial.
+            assert_eq!(
+                built.err().map(|refused| refused.kind()),
+                Some(std::io::ErrorKind::PermissionDenied)
+            );
             continue;
         }
         let runtime = built.unwrap();

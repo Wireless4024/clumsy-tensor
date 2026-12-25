@@ -47,6 +47,23 @@ fn resources<B: GpuBackend>() {
     drop(float);
     drop(bytes);
     assert_eq!(stream.clone_dtoh(&tail).unwrap(), [2f32, 3.]);
+    // The alignment of a view is that of the address a kernel is given for it. Telling
+    // it is no access: a write lease on the bytes refuses the address and not the answer.
+    let bytes = stream.clone_htod(&[0u8; 64]).unwrap();
+    let views = [0..64, 4..8, 1..2, 24..40].map(|range| bytes.slice(range).unwrap());
+    let lies = views
+        .each_ref()
+        .map(|view| 1usize << view.device_ptr(&stream).unwrap().0.trailing_zeros());
+    assert!(lies[0] >= 8, "{lies:?}");
+    assert_eq!(lies[1..3], [4, 1]);
+    assert_eq!(views.each_ref().map(|view| view.alignment()), lies);
+    let lease = bytes.lease_write(0..64).unwrap();
+    assert!(views[1].device_ptr(&stream).is_err());
+    assert_eq!(views.each_ref().map(|view| view.alignment()), lies);
+    drop(lease);
+    // A buffer of no bytes has no address, and is aligned for everything.
+    let empty = stream.clone_htod::<u8>(&[]).unwrap();
+    assert_eq!(empty.alignment(), 1 << (usize::BITS - 1));
     assert!(unsafe { stream.alloc::<u32>(usize::MAX) }.is_err());
     assert!(unsafe { stream.alloc::<[u8; 0]>(0) }.is_err());
     let event = stream.record_event().unwrap();

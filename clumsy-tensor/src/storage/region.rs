@@ -76,23 +76,25 @@ impl Storage {
             }
             #[cfg(feature = "cuda")]
             Allocation::Cuda(value) => {
+                let data = value.data.as_ref().map(|data| data.slice(range.clone())).transpose()?;
                 ensure!(
-                    range.is_empty() || (value.read().0 + range.start as u64).is_multiple_of(required as u64),
+                    range.is_empty() || data.as_ref().is_none_or(|data| data.alignment() >= required),
                     "unaligned CUDA region"
                 );
                 Allocation::Cuda(super::CudaAllocation {
-                    data: value.data.as_ref().map(|data| data.slice(range.clone())).transpose()?,
+                    data,
                     device: value.device.clone(),
                 })
             }
             #[cfg(feature = "hip")]
             Allocation::Hip(value) => {
+                let data = value.data.as_ref().map(|data| data.slice(range.clone())).transpose()?;
                 ensure!(
-                    range.is_empty() || (value.read().0 + range.start as u64).is_multiple_of(required as u64),
+                    range.is_empty() || data.as_ref().is_none_or(|data| data.alignment() >= required),
                     "unaligned HIP region"
                 );
                 Allocation::Hip(super::HipAllocation {
-                    data: value.data.as_ref().map(|data| data.slice(range.clone())).transpose()?,
+                    data,
                     device: value.device.clone(),
                 })
             }

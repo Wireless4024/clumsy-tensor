@@ -74,6 +74,14 @@ required by the [CUDA debugging](../development/cuda-debugging.md) or
 machine's broad capabilities, private mounts and personal setup scripts are not
 part of these images.
 
+Docker's default profile denies a process the calls that place a page on a
+memory node, and the call that tells which node a page is on. `CAP_SYS_NICE`
+allows the first and not the second. The tests of page placement, of CPU
+domains that place their memory and of a gang kept to memory nodes ask the
+kernel first: where it refuses, they check that the refusal is told as one and
+check nothing about where a page went. Such a container therefore cannot show
+that a placement works; a host that allows the calls can.
+
 ## Process lifetime
 
 The default command is one `sleep infinity` process to keep the editor's container

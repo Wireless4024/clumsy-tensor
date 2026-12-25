@@ -19,6 +19,38 @@ fn usable_nodes() -> Vec<u32> {
         .collect()
 }
 
+/// Whether the kernel took a call that a sandbox may deny. What it denies is told as a
+/// denial; any other failure fails the test that asked.
+fn allowed<T>(asked: io::Result<T>) -> bool {
+    match asked {
+        Ok(_) => true,
+        Err(denied) => {
+            assert_eq!(denied.kind(), io::ErrorKind::PermissionDenied, "{denied}");
+            false
+        }
+    }
+}
+
+/// Whether the kernel lets this process place a block.
+fn may_place() -> bool {
+    usable_nodes()
+        .first()
+        .is_none_or(|&node| allowed(Pages::map(page_size(), 1, PagePolicy::Bind, &[node])))
+}
+
+/// Whether the kernel lets a thread read its memory policy and set it: asked by setting
+/// the policy the thread already runs under.
+fn may_bind() -> bool {
+    allowed(ThreadPolicy::current().and_then(|now| now.apply()))
+}
+
+/// Whether the kernel tells this process which memory node a page of its own is on. A
+/// sandbox may deny that and still let a block be placed.
+fn may_see() -> bool {
+    let written = 1u8;
+    allowed(residency(&raw const written, 1))
+}
+
 fn write_every_page(pages: &Pages) {
     for offset in (0..pages.bytes()).step_by(page_size()) {
         // SAFETY: the offset is inside the mapping, which nothing else uses.
@@ -53,6 +85,11 @@ fn a_block_is_whole_zeroed_pages_at_its_alignment() {
 fn a_page_has_a_node_once_it_is_written() {
     let page = page_size();
     let pages = Pages::map(4 * page, page, PagePolicy::FirstTouch, &[]).unwrap();
+    // A range of no bytes touches no page, and the kernel is not asked about it.
+    assert!(residency(pages.as_ptr(), 0).unwrap().is_empty());
+    if !may_see() {
+        return;
+    }
     assert_eq!(*residency(pages.as_ptr(), pages.bytes()).unwrap(), [None; 4]);
     // SAFETY: the offset is inside the mapping.
     unsafe { pages.as_ptr().add(2 * page + 5).write(1) };
@@ -61,7 +98,6 @@ fn a_page_has_a_node_once_it_is_written() {
     assert_eq!([seen[0], seen[1], seen[3]], [None; 3]);
 
     // A range is the pages it touches, whole or not.
-    assert!(residency(pages.as_ptr(), 0).unwrap().is_empty());
     assert_eq!(
         *residency(pages.as_ptr().wrapping_add(2 * page + 1), 1).unwrap(),
         [seen[2]]
@@ -76,7 +112,13 @@ fn a_page_has_a_node_once_it_is_written() {
 fn a_bound_block_lands_on_its_node_whichever_thread_writes_it() {
     // With two nodes the writing thread is local to one at most, so the
     // other shows that the policy placed the pages and the first write did not.
-    for node in usable_nodes() {
+    if !may_place() {
+        return;
+    }
+    // A kernel that describes no node is asked nothing about one.
+    let nodes = usable_nodes();
+    let see = !nodes.is_empty() && may_see();
+    for node in nodes {
         let pages = Pages::map(64 * page_size(), 1, PagePolicy::Bind, &[node]).unwrap();
         assert_eq!(
             placement(pages.as_ptr()).unwrap(),
@@ -86,14 +128,26 @@ fn a_bound_block_lands_on_its_node_whichever_thread_writes_it() {
             }
         );
         write_every_page(&pages);
-        let seen = residency(pages.as_ptr(), pages.bytes()).unwrap();
-        assert!(seen.iter().all(|&seen| seen == Some(node)), "node {node}: {seen:?}");
+        if see {
+            let seen = residency(pages.as_ptr(), pages.bytes()).unwrap();
+            assert!(seen.iter().all(|&seen| seen == Some(node)), "node {node}: {seen:?}");
+        }
     }
 }
 
 #[test]
 fn a_thread_bound_to_a_node_first_writes_its_pages_there() {
-    for node in usable_nodes() {
+    // A kernel that describes no node is asked nothing about one. Elsewhere the policy
+    // applies and comes back wherever a thread may set one, and where the pages went is
+    // shown only where the kernel tells it.
+    let nodes = usable_nodes();
+    let nodes = if nodes.is_empty() || may_bind() {
+        nodes
+    } else {
+        Vec::new()
+    };
+    let see = !nodes.is_empty() && may_see();
+    for node in nodes {
         // A thread of its own: the policy is the thread's, and no other test runs under it.
         let bound = move || {
             let before = ThreadPolicy::current().unwrap();
@@ -103,8 +157,10 @@ fn a_thread_bound_to_a_node_first_writes_its_pages_there() {
             // The block asks for nothing, so the thread's policy places its pages.
             let pages = Pages::map(64 * page_size(), 1, PagePolicy::FirstTouch, &[]).unwrap();
             write_every_page(&pages);
-            let seen = residency(pages.as_ptr(), pages.bytes()).unwrap();
-            assert!(seen.iter().all(|&seen| seen == Some(node)), "node {node}: {seen:?}");
+            if see {
+                let seen = residency(pages.as_ptr(), pages.bytes()).unwrap();
+                assert!(seen.iter().all(|&seen| seen == Some(node)), "node {node}: {seen:?}");
+            }
             before.apply().unwrap();
             assert_eq!(ThreadPolicy::current().unwrap(), before);
         };
@@ -122,6 +178,9 @@ fn a_preferred_block_keeps_every_node_it_prefers() {
     let Some(&first) = nodes.first() else {
         return;
     };
+    if !may_place() {
+        return;
+    }
     let one = Pages::map(page_size(), 1, PagePolicy::Prefer, &[first]).unwrap();
     assert_eq!(
         placement(one.as_ptr()).unwrap(),

@@ -66,6 +66,11 @@ impl HipAllocation {
     pub fn device(&self) -> &HipDevice {
         &self.device
     }
+    /// The alignment of the device address these bytes start at. An empty allocation is
+    /// aligned for everything.
+    pub fn alignment(&self) -> usize {
+        self.data.as_ref().map_or(1 << (usize::BITS - 1), HipSlice::alignment)
+    }
     /// Export the entire allocation for exclusive writes on Linux. Close the
     /// returned owner before publishing initialized storage or using the GPU.
     #[cfg(target_os = "linux")]
