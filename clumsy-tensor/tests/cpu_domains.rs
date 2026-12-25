@@ -11,6 +11,8 @@ use clumsy_runtime::{
     pages::{
         PagePlacement,
         PagePolicy,
+        Pages,
+        page_size,
         placement,
         residency,
     },
@@ -53,6 +55,38 @@ fn turn() -> MutexGuard<'static, ()> {
 
 fn domain(cpus: CpuSet) -> clumsy_runtime::RuntimeBuilder {
     Runtime::builder().backend(Backend::Poll).cpus(cpus)
+}
+
+/// The memory nodes a domain here can place its blocks on, with the CPUs of each. None on
+/// a system that describes no node, and none where the kernel denies this process the calls
+/// that place a page, as a sandbox may: a domain that asks for a placement is refused there
+/// when it is built.
+fn placed_nodes() -> Box<[(u32, CpuSet)]> {
+    let nodes = Topology::snapshot().usable_memory_nodes();
+    let Some((node, cpus)) = nodes.first() else {
+        return nodes;
+    };
+    match Pages::map(page_size(), 1, PagePolicy::Bind, &[*node]) {
+        Ok(_) => nodes,
+        Err(denied) => {
+            assert_eq!(denied.kind(), std::io::ErrorKind::PermissionDenied, "{denied}");
+            assert!(domain(cpus.clone()).memory_policy(PagePolicy::Bind).build().is_err());
+            Box::default()
+        }
+    }
+}
+
+/// Whether the kernel tells this process which memory node a page of its own is on. A
+/// sandbox may deny that and still let a block be placed.
+fn shown() -> bool {
+    let written = 1u8;
+    match residency(&raw const written, 1) {
+        Ok(_) => true,
+        Err(denied) => {
+            assert_eq!(denied.kind(), std::io::ErrorKind::PermissionDenied, "{denied}");
+            false
+        }
+    }
 }
 
 /// The allowed CPUs as two sets that share no core, when there are two cores.
@@ -208,7 +242,7 @@ fn results_are_the_same_bits_under_every_pool_arrangement() -> Result<()> {
 
     // A domain that places its memory maps each of these outputs as pages of
     // its own. Where a value is kept changes no value.
-    if let Some((_, cpus)) = Topology::snapshot().usable_memory_nodes().first() {
+    if let Some((_, cpus)) = placed_nodes().first() {
         for policy in [PagePolicy::Prefer, PagePolicy::Bind] {
             let mut runtime = domain(cpus.clone()).memory_policy(policy).build()?;
             let placed = PagePlacement {
@@ -297,7 +331,8 @@ fn a_binding_domain_keeps_its_large_blocks_on_its_own_memory_nodes() -> Result<(
     // the pages are agrees with it and proves less: the workers that write a
     // forked output are local to the node already, and the thread that
     // writes the smaller one may be.
-    for (node, cpus) in Topology::snapshot().usable_memory_nodes() {
+    let shown = shown();
+    for (node, cpus) in placed_nodes() {
         let mut runtime = domain(cpus).memory_policy(PagePolicy::Bind).build()?;
         let nodes = runtime.domain().expect("a domain").memory_nodes().to_vec();
         assert!(nodes.contains(&node), "{nodes:?}");
@@ -325,11 +360,13 @@ fn a_binding_domain_keeps_its_large_blocks_on_its_own_memory_nodes() -> Result<(
                     let values = sum.as_slice::<f32>()?;
                     let address = values.as_ptr().cast::<u8>();
                     assert_eq!(placement(address)?, bound, "{len} values");
-                    let seen = residency(address, size_of_val(&values[..]))?;
-                    assert!(
-                        seen.iter().all(|seen| seen.is_some_and(|seen| nodes.contains(&seen))),
-                        "{len} values on memory nodes {seen:?}, outside {nodes:?}"
-                    );
+                    if shown {
+                        let seen = residency(address, size_of_val(&values[..]))?;
+                        assert!(
+                            seen.iter().all(|seen| seen.is_some_and(|seen| nodes.contains(&seen))),
+                            "{len} values on memory nodes {seen:?}, outside {nodes:?}"
+                        );
+                    }
                     assert_eq!(*first.get_or_insert(address), address, "round {round} of {len} values");
                 }
             }
@@ -343,11 +380,15 @@ fn a_binding_domain_keeps_its_large_blocks_on_its_own_memory_nodes() -> Result<(
 #[test]
 fn a_bound_block_first_written_from_another_node_stays_on_its_own() -> Result<()> {
     let _turn = turn();
-    let nodes = Topology::snapshot().usable_memory_nodes();
+    let nodes = placed_nodes();
     let [(node, near), (_, far), ..] = &*nodes else {
         // One node leaves no other to write from.
         return Ok(());
     };
+    if !shown() {
+        // Nothing says where the pages went.
+        return Ok(());
+    }
     let home = domain(near.clone()).memory_policy(PagePolicy::Bind).build()?;
     let away = domain(far.clone()).build()?;
     let at_home = PoolSelector::Bound(home.domain().expect("a domain").clone());
@@ -391,7 +432,7 @@ fn forked_output_stays_on_the_memory_nodes_of_the_allowed_cpus() -> Result<()> {
     // the whole machine every node is allowed and this asks nothing.
     let topology = Topology::snapshot();
     let nodes = topology.memory_nodes_over(&topology.allowed);
-    if nodes.is_empty() {
+    if nodes.is_empty() || !shown() {
         return Ok(());
     }
     let mut runtime = domain(topology.allowed.clone()).build()?;
