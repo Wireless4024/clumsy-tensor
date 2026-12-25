@@ -1565,13 +1565,13 @@ one once for each attempt.
   KiB took 136 µs from card to card against 31 to 35 µs through a slot on the
   RTX 4080, one of 512 KiB 137 µs against 105 to 106 µs, and one of 1 MiB 138
   µs against 188 to 198 µs. On the `gfx1201` card a tensor of 256 KiB, of 512
-  KiB and of 1 MiB took one time from card to card within a run, and another
-  from one run to the next: between 62 and 100 µs in eight runs. Through a slot
-  they took 57 to 63 µs, 78 to 83 µs and 115 to 119 µs, so there a chunk of 256
-  KiB lands sooner through a slot, one of 512 KiB goes either way and one of 1
-  MiB lands sooner through the card. The A100 figures that follow include
-  zeroing the memory a tensor lands in, which a landing does not do. Two A100
-  joined by NVLink landed 256 MiB at 179 to
+  KiB and of 1 MiB took about one time from card to card within a run, and
+  another from one run to the next: between 62 and 100 µs in eight runs.
+  Through a slot they took 57 to 63 µs, 78 to 83 µs and 115 to 119 µs, so there
+  a chunk of 256 KiB lands sooner through a slot, one of 512 KiB goes either
+  way and one of 1 MiB lands sooner through the card. What two A100 landed, in
+  the figures that follow, includes zeroing the memory a tensor lands in, which
+  a landing does not do. Two A100 joined by NVLink landed 256 MiB at 179 to
   181 GiB/s and 1 GiB at 194 to 196 GiB/s, against 251 GiB/s for the driver's
   own copy of 256 MiB from one to the other. Builds whose chunks there are up
   to 64, 128 and 256 MiB long (`clumsy.gang.card.chunk_bytes`) landed
