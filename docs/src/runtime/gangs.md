@@ -1287,7 +1287,7 @@ Two members on one card can link. Two CUDA cards link where the driver
 lets one reach the other. On HIP only two members on one card do. A CUDA and
 a HIP card never do, and neither do two HIP cards or two CUDA cards that
 their driver keeps apart, which is no failure and prints nothing: two
-RTX 4090 under one host bridge were such a pair. A pair that set out to link
+pairs of RTX 4090 were such, one under a host bridge and one across two. A pair that set out to link
 and could not says so in one line on standard error, once for its process.
 `World::card_bytes()` counts what crossed from card to card,
 `Route::apart()` says why a pair did not link, and
@@ -1562,14 +1562,14 @@ one once for each attempt.
   512 KiB 134 µs against 108 µs, and one of 1 MiB 134 µs against 188 µs. The
   `gfx1201` card crossed over lower, between 256 KiB (60 µs against 58 µs)
   and 512 KiB (61 µs against 81 µs), so the default costs it about 20 µs for
-  a chunk of 512 KiB. Two A100 joined by NVLink landed 256 MiB at 70 GiB/s
-  in chunks of 4 MiB and at 178 GiB/s where every chunk was 32 MiB, against
-  247 GiB/s for the driver's own copy from one to the other, and two joined
-  by PCIe alone at 16 to 18 GiB/s, which is what the driver's copy ran at
-  there. Between two cards the memory of the cards won from a chunk of
-  256 KiB over NVLink and from one of 512 KiB over PCIe. A build that starts
-  a tensor in chunks of 4 MiB and goes on in chunks of 32 MiB has been timed
-  on one card only
+  a chunk of 512 KiB. Two A100 joined by NVLink landed 256 MiB at 161 to
+  164 GiB/s, against 43 to 70 GiB/s in a build whose chunks there are 4 MiB
+  (`clumsy.gang.card.chunk_bytes=4194304`) and 250 GiB/s for the driver's
+  own copy from one to the other. Two joined by PCIe alone landed it at 16 to
+  18 GiB/s in chunks of 4 MiB, which is what the driver's copy ran at there;
+  the longer chunks were not timed on that pair. Between two cards the
+  memory of the cards won from a chunk of 256 KiB over NVLink and from one
+  of 512 KiB over PCIe
   ([#128](https://github.com/Wireless4024/clumsy-tensor/issues/128)).
 - **One gang is tested on cards.** A gated feed-forward block in F32, with
   CUDA at slot 0 and HIP at slot 1, agrees with the CPU within the

@@ -319,8 +319,8 @@ Set `clumsy.gang.card.chunk_bytes` to the most bytes of one chunk in that
 memory, from `4194304` to `1073741824`. Absent or null it is `33554432`. A
 chunk in the memory of a card crosses in no frame, so it may be longer than
 a slot of host memory, and each chunk costs a credit and a wait: two A100
-over NVLink landed 256 MiB at 70 GiB/s in chunks of 4 MiB and at 178 GiB/s
-in chunks of 32 MiB. Each end of a linked pair lends four such chunks of its card,
+over NVLink landed 256 MiB at 43 to 70 GiB/s in chunks of 4 MiB and at 161
+to 164 GiB/s with the default. Each end of a linked pair lends four such chunks of its card,
 so the default takes 128 MiB of each card for each pair it links.
 
 The build of a program sets both lengths for every member of its gang: members
