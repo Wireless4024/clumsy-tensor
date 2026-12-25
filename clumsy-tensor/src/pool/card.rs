@@ -165,11 +165,23 @@ impl Lender for Card {
         let memory = match &self.stream {
             #[cfg(feature = "cuda")]
             Streams::Cuda(stream) if vendor == "cuda" => {
-                // A CUDA card maps what another lent as it maps its own, so whose memory it
-                // is decides nothing here. What its driver answers for two cards it keeps
-                // apart is not established, so every refusal is told as a failure.
-                let _ = card;
-                Memory::Cuda(borrow(stream, descriptor, bytes)?)
+                // A CUDA card maps what another lent as it maps its own. Its driver refuses
+                // the map with `CUDA_ERROR_INVALID_DEVICE` for two cards it keeps apart, so
+                // that answer for memory of another card is the pair never lending. The same
+                // answer for its own memory, and every other refusal, is a failure.
+                const KEPT_APART: u32 = 101;
+                // SAFETY: as in `borrow`: the words beside the descriptor say a card of this
+                // vendor lent memory of this length under it, and both come from a member
+                // that runs this program.
+                match unsafe { stream.borrow(&Lent { descriptor, bytes }) } {
+                    Ok(memory) => Memory::Cuda(memory),
+                    Err(clumsy_gpu_driver::Error::Native { code: KEPT_APART, .. })
+                        if identity(stream).map_err(io::Error::other)? != card =>
+                    {
+                        return Err(never("the CUDA driver keeps the two cards apart".to_owned()));
+                    }
+                    Err(error) => return Err(io::Error::other(error)),
+                }
             }
             #[cfg(feature = "hip")]
             Streams::Hip(stream) if vendor == "hip" => {
@@ -240,7 +252,9 @@ fn read<B: GpuBackend>(memory: &Buffer<B, u8>, bytes: usize) -> Result<Box<[u8]>
 /// of 512 KiB landed sooner through a slot of host memory, and one of 1 MiB sooner through
 /// the memory of the card. Two members on one `gfx1201` card crossed over between 256 KiB
 /// and 512 KiB, so a chunk of 512 KiB lands later in a slot there than it would through the
-/// card. Between two cards neither path was timed
+/// card. Between two A100 the memory of the cards won from between 64 KiB and
+/// 256 KiB over NVLink; over PCIe alone a chunk of 256 KiB went either way and one of
+/// 512 KiB landed sooner through the cards
 /// ([#128](https://github.com/Wireless4024/clumsy-tensor/issues/128)).
 const SHORTEST: usize = clumsy_compute_macros::clumsy_config_literal!(
     "clumsy.mesh.card.min_chunk_bytes",

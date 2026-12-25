@@ -316,6 +316,15 @@ mod built {
     }
 
     #[test]
+    fn the_build_says_how_long_a_chunk_in_card_memory_may_be() {
+        chosen(
+            "clumsy.gang.card.chunk_bytes",
+            crate::gang::route::CARD_CHUNK.to_string(),
+            "33554432",
+        );
+    }
+
+    #[test]
     fn the_build_says_whether_cards_may_lend_each_other_memory() {
         chosen("clumsy.gang.cards", format!("{:?}", CardChoice::default()), "Linked");
     }
@@ -334,7 +343,10 @@ mod built {
 mod linux {
     use super::{
         super::{
-            route::CHUNK,
+            route::{
+                CARD_CHUNK,
+                CHUNK,
+            },
             wire::malformed,
         },
         CardChoice,
@@ -468,13 +480,13 @@ mod linux {
         let theirs = |why: &str| -> Box<str> { format!("the other end says: {why}").into() };
         // A lender that says its card never could has not failed.
         let never = |error: &io::Error| error.kind() == io::ErrorKind::Unsupported;
-        let (bytes, seed) = (CHUNK * SLOTS, word());
+        let (bytes, seed) = (CARD_CHUNK * SLOTS, word());
 
         let lent: Result<(&dyn Lender, Rc<dyn Any>, Box<str>), (Box<str>, bool)> =
             match (choice, lender) {
                 (CardChoice::Apart, _) => Err(("this build lends no memory of a card".into(), false)),
                 (CardChoice::Linked, None) => Err(("it was handed nothing that lends memory of a card".into(), false)),
-                (CardChoice::Linked, Some(lender)) => match lender.lend(CHUNK, SLOTS) {
+                (CardChoice::Linked, Some(lender)) => match lender.lend(CARD_CHUNK, SLOTS) {
                     Ok((memory, descriptor, words)) => hand(there, &descriptor)
                         .map(|()| (lender, memory, words))
                         .map_err(|error| {
@@ -504,7 +516,7 @@ mod linux {
         // What this end says of the step it could not take, and whether it failed there.
         let borrowed = async {
             let descriptor = taken(here).map_err(|error| (format!("it was not handed the memory: {error}"), true))?;
-            let outward = (lender.borrow(descriptor.into(), words, CHUNK, SLOTS)).map_err(|error| {
+            let outward = (lender.borrow(descriptor.into(), words, CARD_CHUNK, SLOTS)).map_err(|error| {
                 let why = format!("its card does not reach the memory lent to it: {error}");
                 (why, !never(&error))
             })?;
