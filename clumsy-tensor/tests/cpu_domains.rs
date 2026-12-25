@@ -335,8 +335,9 @@ fn a_binding_domain_keeps_its_large_blocks_on_its_own_memory_nodes() -> Result<(
     // the pages are agrees with it and proves less: the workers that write a
     // forked output are local to the node already, and the thread that
     // writes the smaller one may be.
-    let shown = shown();
-    for (node, cpus) in placed_nodes() {
+    let nodes = placed_nodes();
+    let shown = !nodes.is_empty() && shown();
+    for (node, cpus) in nodes {
         let mut runtime = domain(cpus).memory_policy(PagePolicy::Bind).build()?;
         let nodes = runtime.domain().expect("a domain").memory_nodes().to_vec();
         assert!(nodes.contains(&node), "{nodes:?}");

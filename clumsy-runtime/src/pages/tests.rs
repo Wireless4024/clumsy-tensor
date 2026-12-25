@@ -115,8 +115,10 @@ fn a_bound_block_lands_on_its_node_whichever_thread_writes_it() {
     if !may_place() {
         return;
     }
-    let see = may_see();
-    for node in usable_nodes() {
+    // A kernel that describes no node is asked nothing about one.
+    let nodes = usable_nodes();
+    let see = !nodes.is_empty() && may_see();
+    for node in nodes {
         let pages = Pages::map(64 * page_size(), 1, PagePolicy::Bind, &[node]).unwrap();
         assert_eq!(
             placement(pages.as_ptr()).unwrap(),
@@ -135,10 +137,16 @@ fn a_bound_block_lands_on_its_node_whichever_thread_writes_it() {
 
 #[test]
 fn a_thread_bound_to_a_node_first_writes_its_pages_there() {
-    // The policy applies and comes back wherever a thread may set one. Where the pages
-    // went is shown only where the kernel tells it.
-    let nodes = if may_bind() { usable_nodes() } else { Vec::new() };
-    let see = may_see();
+    // A kernel that describes no node is asked nothing about one. Elsewhere the policy
+    // applies and comes back wherever a thread may set one, and where the pages went is
+    // shown only where the kernel tells it.
+    let nodes = usable_nodes();
+    let nodes = if nodes.is_empty() || may_bind() {
+        nodes
+    } else {
+        Vec::new()
+    };
+    let see = !nodes.is_empty() && may_see();
     for node in nodes {
         // A thread of its own: the policy is the thread's, and no other test runs under it.
         let bound = move || {
