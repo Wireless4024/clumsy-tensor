@@ -81,6 +81,12 @@ use std::{
         Instant,
     },
 };
+use zerocopy::{
+    FromBytes,
+    Immutable,
+    IntoBytes,
+    byteorder::big_endian::U64,
+};
 
 /// What a program says first when it arrives.
 const OPENING: &str = "clumsy arrival 1";
@@ -90,8 +96,20 @@ const SEATED: u8 = 1;
 const BEAT_TAG: u8 = 1;
 const WORD_TAG: u8 = 2;
 const HOLD_TAG: u8 = 3;
-/// A tag, a stage, a count, the bytes sent and received, and the number of the beat.
-const BEAT_BYTES: usize = 1 + 1 + 8 + 8 + 8 + 8;
+/// A beat as it crosses: big-endian fields with nothing between them. They are its tag, the
+/// stage of the member, a count of what it moved, the bytes it sent and received, and the number
+/// of the beat.
+#[derive(FromBytes, IntoBytes, Immutable)]
+#[repr(C)]
+struct Beat {
+    tag: u8,
+    stage: u8,
+    moved: U64,
+    sent: U64,
+    received: U64,
+    number: U64,
+}
+const BEAT_BYTES: usize = size_of::<Beat>();
 /// No arrival and no last word is longer.
 const SAID_MAX: usize = 1 << 16;
 /// How much of why it leaves a member says.
@@ -213,17 +231,19 @@ impl Pulse {
         let mut line = self.line();
         line.number += 1;
         let number = line.number;
-        let mut beat = [BEAT_TAG; BEAT_BYTES];
-        beat[1] = self.stage.load(Relaxed);
-        beat[2..10].copy_from_slice(&self.moved.load(Relaxed).to_be_bytes());
-        beat[10..18].copy_from_slice(&self.bytes_out.load(Relaxed).to_be_bytes());
-        beat[18..26].copy_from_slice(&self.bytes_in.load(Relaxed).to_be_bytes());
-        beat[26..].copy_from_slice(&number.to_be_bytes());
+        let beat = Beat {
+            tag: BEAT_TAG,
+            stage: self.stage.load(Relaxed),
+            moved: U64::new(self.moved.load(Relaxed)),
+            sent: U64::new(self.bytes_out.load(Relaxed)),
+            received: U64::new(self.bytes_in.load(Relaxed)),
+            number: U64::new(number),
+        };
         if line.sent.len() == UNECHOED {
             line.sent.pop_front();
         }
         line.sent.push_back((number, Instant::now()));
-        line.launcher.write_all(&beat)
+        line.launcher.write_all(beat.as_bytes())
     }
 
     /// When beat `number` was sent, if its echo was still out. The beats before it are not
@@ -1205,11 +1225,10 @@ fn heard(known: &mut Known, lifeline: &TcpStream, said: &mut Vec<u8>, now: Insta
         match rest.first() {
             None => break true,
             Some(&BEAT_TAG) => {
-                let Some(beat) = rest.first_chunk::<BEAT_BYTES>() else {
+                let Ok((beat, _)) = Beat::read_from_prefix(rest) else {
                     break true;
                 };
-                let stage = beat[1];
-                let moved = u64::from_be_bytes(beat[2..10].try_into().expect("a count"));
+                let (stage, moved) = (beat.stage, beat.moved.get());
                 // A member that sent no beat for a while did not run, and counts none of that
                 // time against a wait of its own: the wait ends that much later, and is not
                 // held against the member before it does.
@@ -1221,9 +1240,8 @@ fn heard(known: &mut Known, lifeline: &TcpStream, said: &mut Vec<u8>, now: Insta
                     known.moved_at = now;
                 }
                 (known.stage, known.moved, known.heard_at) = (stage, moved, now);
-                known.sent = u64::from_be_bytes(beat[10..18].try_into().expect("a count"));
-                known.received = u64::from_be_bytes(beat[18..26].try_into().expect("a count"));
-                newest = Some(&beat[26..]);
+                (known.sent, known.received) = (beat.sent.get(), beat.received.get());
+                newest = Some(beat.number);
                 taken += BEAT_BYTES;
             }
             Some(&(WORD_TAG | HOLD_TAG)) => {
@@ -1261,7 +1279,7 @@ fn heard(known: &mut Known, lifeline: &TcpStream, said: &mut Vec<u8>, now: Insta
     // A member that does not read is one that does not run: its echo is not owed.
     if let Some(number) = newest {
         let mut lifeline = lifeline;
-        let _ = lifeline.write(number);
+        let _ = lifeline.write(number.as_bytes());
     }
     said.drain(..taken);
     whole
@@ -1327,6 +1345,26 @@ mod tests {
 
     /// A beat that comes after a silence is of a member that did not run meanwhile: the
     /// silence is not counted to the time the member has moved nothing for.
+    #[test]
+    fn the_bytes_of_a_beat_are_its_fields_in_order() {
+        let beat = Beat {
+            tag: BEAT_TAG,
+            stage: 7,
+            moved: U64::new(0x0102_0304_0506_0708),
+            sent: U64::new(0x1112_1314_1516_1718),
+            received: U64::new(0x2122_2324_2526_2728),
+            number: U64::new(0x3132_3334_3536_3738),
+        };
+        let mut bytes = vec![BEAT_TAG, 7];
+        bytes.extend(0x0102_0304_0506_0708_u64.to_be_bytes());
+        bytes.extend(0x1112_1314_1516_1718_u64.to_be_bytes());
+        bytes.extend(0x2122_2324_2526_2728_u64.to_be_bytes());
+        bytes.extend(0x3132_3334_3536_3738_u64.to_be_bytes());
+        assert_eq!(beat.as_bytes(), bytes);
+        assert_eq!((BEAT_BYTES, align_of::<Beat>()), (34, 1));
+        assert!(Beat::read_from_prefix(&bytes[..BEAT_BYTES - 1]).is_err());
+    }
+
     #[test]
     fn a_member_that_was_away_is_not_stuck_for_that_time() {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();

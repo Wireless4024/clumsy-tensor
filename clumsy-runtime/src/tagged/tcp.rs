@@ -21,6 +21,24 @@ use std::{
         Waker,
     },
 };
+use zerocopy::{
+    FromBytes,
+    Immutable,
+    IntoBytes,
+    byteorder::big_endian::{
+        U32,
+        U64,
+    },
+};
+/// What comes before the bytes of a frame, as it crosses: big-endian fields with nothing between
+/// them.
+#[derive(FromBytes, IntoBytes, Immutable)]
+#[repr(C)]
+struct Header {
+    tag: U64,
+    length: U32,
+}
+const HEADER: usize = size_of::<Header>();
 /// A frame of this many bytes or more is read into a buffer the session keeps. An allocator
 /// may hand memory of that size out as new pages each time and give them back when it is
 /// freed, depending on what the process allocated before, and such pages cost more to take
@@ -138,9 +156,10 @@ impl Tcp {
     }
     async fn reader(&self) -> io::Result<()> {
         loop {
-            let header = read_exact(&self.socket, 12).await?;
-            let tag = u64::from_be_bytes(header[..8].try_into().unwrap());
-            let len = u32::from_be_bytes(header[8..].try_into().unwrap()) as usize;
+            let Ok(header) = Header::read_from_bytes(&read_exact(&self.socket, HEADER).await?) else {
+                return Err(invalid("a tagged TCP frame header is cut short"));
+            };
+            let (tag, len) = (header.tag.get(), header.length.get() as usize);
             if len > MAX_MESSAGE {
                 return Err(invalid("tagged message too large"));
             }
@@ -188,9 +207,10 @@ impl Tcp {
         if let Some(cause) = self.over() {
             return (Err(io::Error::other(cause)), data);
         }
-        let mut header = [0; 12];
-        header[..8].copy_from_slice(&tag.to_be_bytes());
-        header[8..].copy_from_slice(&(data.bytes_init() as u32).to_be_bytes());
+        let header = Header {
+            tag: U64::new(tag),
+            length: U32::new(data.bytes_init() as u32),
+        };
         // Cancelling a partially written frame invalidates the session; never reuse the suffix as a header.
         struct Frame<'a>(Option<&'a Tcp>);
         impl Drop for Frame<'_> {
@@ -207,7 +227,7 @@ impl Tcp {
         // A write that fails once the session is ending or has ended met a socket the session itself closed:
         // why the session ends is the answer, and what the socket says of a closed half is not.
         let cut = |error: io::Error| self.over().map_or(error, io::Error::other);
-        if let Err(error) = self.socket.write_all(Box::<[u8]>::from(header)).await.0 {
+        if let Err(error) = self.socket.write_all(Box::<[u8]>::from(header.as_bytes())).await.0 {
             return (Err(cut(error)), data);
         }
         let (written, data) = self.socket.write_all(data).await;
@@ -274,6 +294,24 @@ impl Tcp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_bytes_of_a_header_are_the_tag_and_then_the_length() {
+        let header = Header {
+            tag: U64::new(0x0102_0304_0506_0708),
+            length: U32::new(0x090a_0b0c),
+        };
+        assert_eq!(header.as_bytes(), [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]);
+        assert_eq!((HEADER, align_of::<Header>()), (12, 1));
+        let Ok(read) = Header::read_from_bytes(header.as_bytes()) else {
+            panic!("a whole header is read");
+        };
+        assert_eq!(
+            (read.tag.get(), read.length.get()),
+            (0x0102_0304_0506_0708, 0x090a_0b0c)
+        );
+        assert!(Header::read_from_bytes(&header.as_bytes()[..HEADER - 1]).is_err());
+    }
 
     fn lengths(spare: &VecDeque<Vec<u8>>) -> Vec<usize> {
         spare.iter().map(Vec::capacity).collect()

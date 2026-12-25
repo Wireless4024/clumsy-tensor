@@ -995,6 +995,7 @@ dependencies = [
  "sha2",
  "smallvec",
  "thiserror",
+ "zerocopy",
 ]
 
 [[package]]

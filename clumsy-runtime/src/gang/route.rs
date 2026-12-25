@@ -189,6 +189,15 @@ impl Above {
     pub const NONE: Self = Self([0; Self::BYTES]);
 }
 
+/// What the announcement of a pass says between [`BEGIN`] and its note, as it crosses: the
+/// number of the pass, big-endian, and the span the announcement stands under.
+#[derive(FromBytes, IntoBytes, Immutable)]
+#[repr(C)]
+struct Begun {
+    pass: U64,
+    above: [u8; Above::BYTES],
+}
+
 /// One direction of a route: the slots its chunks cross in.
 pub struct Lane {
     memory: ReadBuffers,
@@ -1111,10 +1120,13 @@ impl Route {
     /// is no longer than [`NOTE_MAX`].
     pub(super) async fn announce(&self, pass: u64, above: &Above, note: &[u8]) -> io::Result<()> {
         let told = async {
-            let mut begin = Vec::with_capacity(BEGIN.len() + 8 + Above::BYTES + note.len());
+            let begun = Begun {
+                pass: U64::new(pass),
+                above: above.0,
+            };
+            let mut begin = Vec::with_capacity(BEGIN.len() + size_of::<Begun>() + note.len());
             begin.extend(BEGIN);
-            begin.extend(pass.to_be_bytes());
-            begin.extend(above.0);
+            begin.extend(begun.as_bytes());
             begin.extend(note);
             let sent = self.endpoint.say(CONTROL, begin).map(|(sent, _)| sent);
             self.within("to announce a pass", sent).await
@@ -1263,17 +1275,16 @@ async fn watch(endpoint: Rc<TaggedEndpoint>, scope: Rc<dyn Scope>, peer: u32, he
             let _ = heard.send(());
             return;
         }
-        let begun = said.strip_prefix(BEGIN).and_then(|begun| begun.split_first_chunk());
-        let begun = begun.and_then(|(pass, begun)| Some((pass, begun.split_first_chunk()?)));
-        let Some((pass, (above, note))) = begun else {
+        let begun = said.strip_prefix(BEGIN).map(Begun::read_from_prefix);
+        let Some(Ok((begun, note))) = begun else {
             break format!("{} said something no route knows", scope.there(peer));
         };
         let pass = Announced {
-            pass: u64::from_be_bytes(*pass),
+            pass: begun.pass.get(),
             from: peer,
             note: note.into(),
         };
-        scope.announce(pass, Above(*above));
+        scope.announce(pass, Above(begun.above));
     };
     scope.poison(&cause);
 }
@@ -1829,6 +1840,28 @@ mod tests {
 
     /// A credit crosses as big-endian fields with nothing between them and the label behind
     /// them, and one that ends within its fields is not read.
+    #[test]
+    fn the_bytes_of_an_announcement_are_the_pass_and_then_the_span() {
+        let span: [u8; Above::BYTES] = std::array::from_fn(|at| at as u8 + 1);
+        let begun = Begun {
+            pass: U64::new(0x0102_0304_0506_0708),
+            above: span,
+        };
+        let mut bytes = 0x0102_0304_0506_0708_u64.to_be_bytes().to_vec();
+        bytes.extend(span);
+        assert_eq!(begun.as_bytes(), bytes);
+        assert_eq!((size_of::<Begun>(), align_of::<Begun>()), (8 + Above::BYTES, 1));
+        bytes.extend(b"note");
+        let Ok((read, note)) = Begun::read_from_prefix(&bytes[..]) else {
+            panic!("a whole announcement is read");
+        };
+        assert_eq!(
+            (read.pass.get(), read.above, note),
+            (0x0102_0304_0506_0708, span, &b"note"[..])
+        );
+        assert!(Begun::read_from_prefix(&bytes[..8 + Above::BYTES - 1]).is_err());
+    }
+
     #[test]
     fn the_bytes_of_a_credit_are_its_fields_and_then_its_label() {
         let fields = Asked {

@@ -12,6 +12,14 @@ use std::{
     io,
     rc::Rc,
 };
+#[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+use zerocopy::byteorder::big_endian::U32;
+use zerocopy::{
+    FromBytes,
+    Immutable,
+    IntoBytes,
+    byteorder::big_endian::U16,
+};
 mod tcp;
 mod transfer;
 pub use transfer::MessageDestination;
@@ -79,6 +87,26 @@ fn invalid(s: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, s)
 }
 const PROTOCOL: &[u8; 5] = b"CTAG\x03";
+/// How a handshake begins, as it crosses: big-endian fields with nothing between them. What the
+/// end offers the fabric follows, `offered` bytes of it.
+#[derive(FromBytes, IntoBytes, Immutable)]
+#[repr(C)]
+struct Hello {
+    protocol: [u8; 5],
+    /// One when the end refuses a session without the fabric, and zero otherwise.
+    required: u8,
+    offered: U16,
+}
+const HELLO: usize = size_of::<Hello>();
+/// What an offer says between the identity of its fabric and the address of its end, as it
+/// crosses: the longest message the end takes, and the number it drew for the session.
+#[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+#[derive(FromBytes, IntoBytes, Immutable)]
+#[repr(C)]
+struct Offered {
+    limit: U32,
+    drawn: U32,
+}
 /// The tag of the one empty message each end sends as a fabric session opens.
 #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
 const OPENING: u16 = 0;
@@ -195,8 +223,11 @@ impl TaggedEndpoint {
                     }
                     let mut offer = vec![n.identity.len() as u8];
                     offer.extend(&*n.identity);
-                    offer.extend((n.limit.min(MAX_MESSAGE) as u32).to_be_bytes());
-                    offer.extend(ours.to_be_bytes());
+                    let offered = Offered {
+                        limit: U32::new(n.limit.min(MAX_MESSAGE) as u32),
+                        drawn: U32::new(ours),
+                    };
+                    offer.extend(offered.as_bytes());
                     offer.extend(&*n.addr);
                     (offer, None, Some(n))
                 }
@@ -209,17 +240,21 @@ impl TaggedEndpoint {
         let _ = (registration, least);
         #[cfg(not(all(target_os = "linux", target_pointer_width = "64")))]
         let (offer, why) = (Vec::<u8>::new(), None::<io::Error>);
-        let mut hello = PROTOCOL.to_vec();
-        hello.push(u8::from(policy == Policy::RequireOfi));
-        hello.extend((offer.len() as u16).to_be_bytes());
+        let hello = Hello {
+            protocol: *PROTOCOL,
+            required: u8::from(policy == Policy::RequireOfi),
+            offered: U16::new(offer.len() as u16),
+        };
+        let mut hello = hello.as_bytes().to_vec();
         hello.extend(offer);
         stream.write_all(hello).await.0?;
-        let header = read_exact(&stream, 8).await?;
-        if &header[..5] != PROTOCOL || header[5] > 1 {
+        let header = read_exact(&stream, HELLO).await?;
+        let header = Hello::read_from_bytes(&header).ok();
+        let Some(header) = header.filter(|h| h.protocol == *PROTOCOL && h.required <= 1) else {
             return Err(invalid("incompatible tagged handshake"));
-        }
-        let required = header[5] != 0 || policy == Policy::RequireOfi;
-        let count = u16::from_be_bytes(header[6..].try_into().unwrap()) as usize;
+        };
+        let required = header.required != 0 || policy == Policy::RequireOfi;
+        let count = header.offered.get() as usize;
         if count > 392 {
             return Err(invalid("oversized tagged handshake"));
         }
@@ -231,21 +266,18 @@ impl TaggedEndpoint {
         #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
         let cq = if let (Some(mut n), Some(&size)) = (native, remote.first()) {
             let end = 1 + size as usize;
-            if remote.len() < end + 8 {
+            let Some(Ok((offered, addr))) = remote.get(end..).map(Offered::read_from_prefix) else {
                 return Err(invalid("invalid OFI handshake"));
-            }
-            let theirs = u32::from_be_bytes(remote[end + 4..end + 8].try_into().unwrap());
-            limit = n
-                .limit
-                .min(u32::from_be_bytes(remote[end..end + 4].try_into().unwrap()) as usize)
-                .min(MAX_MESSAGE);
+            };
+            let theirs = offered.drawn.get();
+            limit = n.limit.min(offered.limit.get() as usize).min(MAX_MESSAGE);
             if remote[1..end] != *n.identity {
                 None
             } else if limit < least {
                 let short = format!("a message of the fabric holds {limit} bytes, and the session needs {least}");
                 why = Some(io::Error::other(short));
                 None
-            } else if n.insert(&remote[end + 8..]) {
+            } else if n.insert(addr) {
                 let bits = n.tag_bits;
                 match CompletionQueue::new(n) {
                     Ok(q) => Some((q, bits, theirs)),
@@ -496,6 +528,39 @@ impl Drop for TaggedEndpoint {
 mod tests {
     use super::*;
     use crate::net::TcpListener;
+
+    #[test]
+    fn the_bytes_of_a_handshake_are_its_fields_in_order() {
+        let hello = Hello {
+            protocol: *PROTOCOL,
+            required: 1,
+            offered: U16::new(0x0102),
+        };
+        assert_eq!(hello.as_bytes(), [b'C', b'T', b'A', b'G', 3, 1, 1, 2]);
+        assert_eq!((HELLO, align_of::<Hello>()), (8, 1));
+        assert!(Hello::read_from_bytes(&hello.as_bytes()[..HELLO - 1]).is_err());
+    }
+
+    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+    #[test]
+    fn the_bytes_of_an_offer_are_the_limit_and_then_the_drawn_number() {
+        let offered = Offered {
+            limit: U32::new(0x0102_0304),
+            drawn: U32::new(0x0506_0708),
+        };
+        let mut offer = offered.as_bytes().to_vec();
+        assert_eq!(offer, [1, 2, 3, 4, 5, 6, 7, 8]);
+        assert_eq!(align_of::<Offered>(), 1);
+        offer.extend(b"address");
+        let Ok((read, address)) = Offered::read_from_prefix(&offer[..]) else {
+            panic!("a whole offer is read");
+        };
+        assert_eq!(
+            (read.limit.get(), read.drawn.get(), address),
+            (0x0102_0304, 0x0506_0708, &b"address"[..])
+        );
+        assert!(Offered::read_from_prefix(&offer[..7]).is_err());
+    }
 
     /// The two ends of one session over a stream of this host, each opened under `policy`.
     pub(super) async fn pair(policy: Policy) -> io::Result<(TaggedEndpoint, TaggedEndpoint)> {
