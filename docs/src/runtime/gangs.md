@@ -1235,7 +1235,11 @@ which holds directories and links and no file: `docker image rm` removes it.
 ## How a payload crosses
 
 A transfer crosses in chunks of 4 MiB, and a receiver asks for four ahead, so
-the next chunks are on their way while one lands.
+the next chunks are on their way while one lands. Once a chunk of a transfer
+has crossed in the memory two cards lend each other, its next chunks are as
+long as that memory holds: 32 MiB, or what
+[`clumsy.gang.card.chunk_bytes`](../kernels/build-configuration.md#how-a-route-carries-its-chunks)
+set when the program was built.
 
 Two members whose session joins **one address** are on one host and in one
 network namespace. Each lends the other four slots of memory that both map,
@@ -1264,7 +1268,10 @@ clumsy gang: slot 1 and slot 0 are joined by one address and share no memory, so
 
 Two members that share their slots and each named a card as they
 [entered](#write-a-program-for-a-gang) also try to lend each other memory of
-those cards while the session opens. Each allocates 16 MiB on its card and
+those cards while the session opens. Each allocates room for four chunks on
+its card, 128 MiB unless
+[`clumsy.gang.card.chunk_bytes`](../kernels/build-configuration.md#how-a-route-carries-its-chunks)
+set another length, and
 hands the other a descriptor for it, each maps what it was handed, and both
 check a pattern that was written through the mapping. A chunk of a tensor on
 the sender's card that lands in a tensor on the receiver's then crosses in
@@ -1278,11 +1285,11 @@ with it.
 
 Two members on one card can link. Two CUDA cards link where the driver
 lets one reach the other. On HIP only two members on one card do. A CUDA and
-a HIP card never do, and neither do two HIP cards, which is no failure and
-prints nothing. A pair that set out to link and could not says so in one line
-on standard error, once for its process. Two CUDA cards that their driver
-keeps apart are told so too: what the driver answers for such a pair has not
-been seen, so nothing tells it from a failure. `World::card_bytes()` counts what crossed from card to card,
+a HIP card never do, and neither do two HIP cards or two CUDA cards that
+their driver keeps apart, which is no failure and prints nothing: two
+pairs of RTX 4090 were such, one under a host bridge and one across two. A pair that set out to link
+and could not says so in one line on standard error, once for its process.
+`World::card_bytes()` counts what crossed from card to card,
 `Route::apart()` says why a pair did not link, and
 [`clumsy.gang.cards`](../kernels/build-configuration.md#how-a-route-carries-its-chunks)
 builds a program that never links.
@@ -1309,8 +1316,8 @@ one does. [`clumsy.gang.route`](../kernels/build-configuration.md#how-a-route-ca
 builds a program whose routes all carry bytes.
 
 A route keeps its slots for as long as it stands, 16 MiB each way, of which a
-page counts once it was written. A pair that linked keeps the 16 MiB each
-member allocated on its card for as long too, whether or not a tensor ever
+page counts once it was written. A pair that linked keeps what each
+member allocated on its card, 128 MiB by default, for as long too, whether or not a tensor ever
 crosses there, and outside the pool its tensors come from. A session that carries chunks as bytes in
 its stream keeps up to 32 MiB of buffers for the frames it reads besides.
 
@@ -1342,7 +1349,7 @@ slot 1: chunks from slot 0 cross as bytes over the fabric tcp;ofi_rxm: this buil
 Each such pair opens one endpoint a member while its session opens, and sends
 one empty message each way before the route stands. The fabric carries the
 chunks and the receiver's request for each, which names the transfer, its
-length, where the chunk begins and the slot it lands in. The session stays
+length, where the chunk begins, how long it is and the slot it lands in. The session stays
 for what is neither: the goodbye, the announcement of a pass and what two
 members [agree](#write-a-program-for-a-gang) on. A receiver
 hands a slot of its own to the fabric before it asks for the chunk that lands
@@ -1531,26 +1538,38 @@ one once for each attempt.
   [how it crosses](#how-a-payload-crosses) from one process to the other.
   Only two members on one host whose cards lend each other memory hand a
   tensor over from card to card.
-- **Card to card has run on one card.** Two members that share one CUDA card
-  and two that share one HIP card have handed tensors over this way. Two
-  cards of one vendor, and cards behind an NVSwitch, have not been run
+- **Card to card has run on one card and between two CUDA cards.** Two
+  members that share one CUDA card and two that share one HIP card have
+  handed tensors over this way, and so have two A100 over NVLink and two over
+  PCIe alone, on rented machines
   ([#128](https://github.com/Wireless4024/clumsy-tensor/issues/128)). Two
-  HIP cards do not link. With ROCm 7.2 a HIP member keeps the 16 MiB it
-  borrowed from a peer until its process ends
+  RTX 4090 that their driver kept apart crossed in host memory. Cards behind
+  an NVSwitch have not been run. Two HIP cards do not link. With ROCm 7.2 a
+  HIP member keeps the 128 MiB it borrowed from a peer until its process ends
   ([#129](https://github.com/Wireless4024/clumsy-tensor/issues/129)).
-- **Card to card is measured with two members on one card.** `mesh_rate` in
-  the release profile landed a tensor of 4 MiB and more three to five times
-  sooner from card to card than through the slots of host memory: one of
-  256 MiB at 29 GiB/s against 10 GiB/s on an RTX 4080 (`sm_89`), and at 34 to
-  58 GiB/s against 12 to 13 GiB/s on a `gfx1201` card. A chunk shorter than
+- **Card to card is measured on one card and between two A100.** With both
+  members on one card, `mesh_rate` in the release profile landed a tensor of
+  4 MiB three to five times sooner from card to card than through the slots
+  of host memory, and one of 256 MiB at 72 to 73 GiB/s against 10 GiB/s on an
+  RTX 4080 (`sm_89`), and at 31 to 86 GiB/s against 12 GiB/s on a `gfx1201`
+  card. The first 16 MiB of a tensor cross in chunks of 4 MiB, which a
+  receiver asks for before it knows that the source is on a card, so one of
+  32 MiB gains less: 0.64 ms against 0.97 ms on the RTX 4080, where it would
+  take 0.36 ms as one chunk. A chunk shorter than
   1 MiB crosses in a slot. One length serves both cards, and the RTX 4080 set
   it: built with `clumsy.mesh.card.min_chunk_bytes=0`, a tensor of 64 KiB took
   133 µs from card to card against 32 µs through a slot there, one of
   512 KiB 134 µs against 108 µs, and one of 1 MiB 134 µs against 188 µs. The
   `gfx1201` card crossed over lower, between 256 KiB (60 µs against 58 µs)
   and 512 KiB (61 µs against 81 µs), so the default costs it about 20 µs for
-  a chunk of 512 KiB. Neither a hand-over between two cards nor the length
-  that suits one was measured
+  a chunk of 512 KiB. Two A100 joined by NVLink landed 256 MiB at 161 to
+  164 GiB/s, against 43 to 70 GiB/s in a build whose chunks there are 4 MiB
+  (`clumsy.gang.card.chunk_bytes=4194304`) and 250 GiB/s for the driver's
+  own copy from one to the other. Two joined by PCIe alone landed it at 16 to
+  18 GiB/s in chunks of 4 MiB, which is what the driver's copy ran at there;
+  the longer chunks were not timed on that pair. Between two cards the
+  memory of the cards won from a chunk of 256 KiB over NVLink and from one
+  of 512 KiB over PCIe
   ([#128](https://github.com/Wireless4024/clumsy-tensor/issues/128)).
 - **One gang is tested on cards.** A gated feed-forward block in F32, with
   CUDA at slot 0 and HIP at slot 1, agrees with the CPU within the
@@ -1559,7 +1578,8 @@ one once for each attempt.
   in one run and in the middle of a request it served. The example above ran
   on the two cards by hand. The same block is tested with both members on one
   CUDA card and on one HIP card, where they also hand each other a value of
-  nine chunks: eight from card to card, and a tail of 12 bytes through a slot.
+  32 MiB and 12 bytes in five chunks, all from card to card: four that a slot
+  would hold and one for the rest.
   No other element type and no other seating of
   cards is tested in a job of one gang. The gangs of a job that trains have run with
   [a card for each replica](../training/mesh-training.md#replicas-on-other-devices).

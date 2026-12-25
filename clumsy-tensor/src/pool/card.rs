@@ -121,12 +121,16 @@ fn stated(words: &str) -> Option<(&str, u128, usize)> {
 }
 
 /// What a card of `stream`'s vendor lent as `descriptor` and `bytes` bytes, mapped on
-/// `stream`'s card. A card its driver lets reach none of that memory is an error here.
-fn borrow<B: GpuBackend>(stream: &Rc<Stream<B>>, descriptor: Descriptor, bytes: usize) -> io::Result<Buffer<B, u8>> {
+/// `stream`'s card, or what its driver answers for a card that reaches none of that memory.
+fn borrow<B: GpuBackend>(
+    stream: &Rc<Stream<B>>,
+    descriptor: Descriptor,
+    bytes: usize,
+) -> core::result::Result<Buffer<B, u8>, clumsy_gpu_driver::Error> {
     // SAFETY: the words beside the descriptor say that a card of this vendor lent memory of
     // this length under it, and a gang takes both from the other end of one session, which is
     // a member that runs this program.
-    unsafe { stream.borrow(&Lent { descriptor, bytes }) }.map_err(io::Error::other)
+    unsafe { stream.borrow(&Lent { descriptor, bytes }) }
 }
 
 impl Lender for Card {
@@ -165,11 +169,20 @@ impl Lender for Card {
         let memory = match &self.stream {
             #[cfg(feature = "cuda")]
             Streams::Cuda(stream) if vendor == "cuda" => {
-                // A CUDA card maps what another lent as it maps its own, so whose memory it
-                // is decides nothing here. What its driver answers for two cards it keeps
-                // apart is not established, so every refusal is told as a failure.
-                let _ = card;
-                Memory::Cuda(borrow(stream, descriptor, bytes)?)
+                // A CUDA card maps what another lent as it maps its own. Its driver refuses
+                // the map with `CUDA_ERROR_INVALID_DEVICE` for two cards it keeps apart, so
+                // that answer for memory of another card is the pair never lending. The same
+                // answer for its own memory, and every other refusal, is a failure.
+                const KEPT_APART: u32 = 101;
+                match borrow(stream, descriptor, bytes) {
+                    Ok(memory) => Memory::Cuda(memory),
+                    Err(error @ clumsy_gpu_driver::Error::Native { code: KEPT_APART, .. })
+                        if identity(stream).map_err(io::Error::other)? != card =>
+                    {
+                        return Err(never(format!("the CUDA driver keeps the two cards apart: {error}")));
+                    }
+                    Err(error) => return Err(io::Error::other(error)),
+                }
             }
             #[cfg(feature = "hip")]
             Streams::Hip(stream) if vendor == "hip" => {
@@ -178,7 +191,7 @@ impl Lender for Card {
                         "another hip card lent it, and a hip card maps its own memory alone".into(),
                     ));
                 }
-                Memory::Hip(borrow(stream, descriptor, bytes)?)
+                Memory::Hip(borrow(stream, descriptor, bytes).map_err(io::Error::other)?)
             }
             #[cfg(feature = "cuda")]
             Streams::Cuda(_) => return Err(never(format!("a {vendor} card lent it, and this one is a cuda card"))),
@@ -240,7 +253,9 @@ fn read<B: GpuBackend>(memory: &Buffer<B, u8>, bytes: usize) -> Result<Box<[u8]>
 /// of 512 KiB landed sooner through a slot of host memory, and one of 1 MiB sooner through
 /// the memory of the card. Two members on one `gfx1201` card crossed over between 256 KiB
 /// and 512 KiB, so a chunk of 512 KiB lands later in a slot there than it would through the
-/// card. Between two cards neither path was timed
+/// card. Between two A100 the memory of the cards won from between 64 KiB and
+/// 256 KiB over NVLink; over PCIe alone a chunk of 256 KiB went either way and one of
+/// 512 KiB landed sooner through the cards
 /// ([#128](https://github.com/Wireless4024/clumsy-tensor/issues/128)).
 const SHORTEST: usize = clumsy_compute_macros::clumsy_config_literal!(
     "clumsy.mesh.card.min_chunk_bytes",

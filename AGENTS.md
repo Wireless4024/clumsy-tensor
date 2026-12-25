@@ -142,6 +142,14 @@ Spend time on the requested deliverable and its correctness. Delete unused build
 
 If selective cleanup would take more than five steps, stop sorting files. Once no build is using the target, run `cargo clean` in the selected checkout and use `rm -r -- <dir>` on large regenerable directories unrelated to the current task. Leave source, unique inputs or results, and other sessions' active work alone. Measure once after cleanup and return to the task as soon as there is room. Do not move caches outside the checkout.
 
+## Rented machines
+
+Renting costs money. Rent only on the operator's word for that run, and destroy each instance when its run ends.
+
+**The agent that rents an instance inspects it itself, at least every two minutes, for as long as it is up. There is no exception.** Each inspection reads the instance's status, the run's progress since the last inspection and the cost so far. Destroy the instance when an inspection shows no progress since the one before. Do not hand the inspection to a sub-agent, script, watchdog, background timer or scheduled job, whatever it checks.
+
+Prove the mechanics before the clock runs. Rehearse the package locally. Build it for a CPU the rented machine has: [`.cargo/config.toml`](.cargo/config.toml) defaults to the build machine's own, and [`xtask dist`](docs/src/development/distribution.md#building-with-xtask-dist) defaults to `x86-64-v3`. Send large files through a link the instance downloads, not over SSH from here. Attach the SSH key and confirm that the instance answers. Finish by listing the account's instances and confirming that none of yours is left. Report an instance you did not rent; do not destroy it.
+
 ## Local task state
 
 Follow [Tracking a task](CONTRIBUTING.md#tracking-a-task) and use [github-development](.agents/skills/github-development/SKILL.md) when opening an issue and at selection, ownership changes and publication.
