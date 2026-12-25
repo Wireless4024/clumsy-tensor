@@ -1316,8 +1316,8 @@ one does. [`clumsy.gang.route`](../kernels/build-configuration.md#how-a-route-ca
 builds a program whose routes all carry bytes.
 
 A route keeps its slots for as long as it stands, 16 MiB each way, of which a
-page counts once it was written. A pair that linked keeps the 128 MiB each
-member allocated on its card for as long too, whether or not a tensor ever
+page counts once it was written. A pair that linked keeps what each
+member allocated on its card, 128 MiB by default, for as long too, whether or not a tensor ever
 crosses there, and outside the pool its tensors come from. A session that carries chunks as bytes in
 its stream keeps up to 32 MiB of buffers for the frames it reads besides.
 

@@ -190,7 +190,7 @@ impl Lane {
     /// ends lend each other such memory and this end's [lender](Lender) gave a `T` for it.
     /// The twin of the slot numbered `n` is the `n`th stretch in it of the length that the
     /// lender was [asked](Lender::lend) to give a slot, which is how long a chunk in it may
-    /// be and more than a slot of host memory holds. Its
+    /// be, and may be more than a slot of host memory holds. Its
     /// bytes are the route's to order as a slot's are: a source writes a twin only inside
     /// [`Source::fill_card`], and a landing reads one only while it holds the
     /// [chunk](Crossed::Card) that crossed there. A slot orders its twin and does not keep
@@ -2093,8 +2093,7 @@ mod tests {
         })
     }
 
-    /// A peer that says a chunk longer than a slot is in its slot ends the receive, whichever
-    /// way the landing takes the chunk.
+    /// A peer that says a chunk longer than a slot is in its slot ends the receive.
     #[test]
     fn a_long_chunk_that_is_said_to_be_in_its_slot_ends_the_receive() -> io::Result<()> {
         if CARD_CHUNK == CHUNK {
