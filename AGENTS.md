@@ -144,21 +144,11 @@ If selective cleanup would take more than five steps, stop sorting files. Once n
 
 ## Rented machines
 
-Renting costs money. Rent only on the operator's word for that run, and destroy
-each instance when its run ends.
+Renting costs money. Rent only on the operator's word for that run, and destroy each instance when its run ends.
 
-**Whoever rents an instance inspects it at least every two minutes for as long
-as it is up. There is no exception.** Each inspection reads the instance's
-status, how far the run has got since the last inspection, and what the instance
-has cost so far. Destroy the instance when an inspection shows no progress since
-the one before. A script, a background timer or a scheduled job is not a
-substitute: none of them notices a run that is wrong rather than stopped.
+**The agent that rents an instance inspects it itself, at least every two minutes, for as long as it is up. There is no exception.** Each inspection reads the instance's status, the run's progress since the last inspection and the cost so far. Destroy the instance when an inspection shows no progress since the one before. Do not hand the inspection to a sub-agent, script, watchdog, background timer or scheduled job, whatever it checks.
 
-Prove the mechanics before the clock runs. Rehearse the package locally. Build
-it for a CPU the rented machine has: the checkout's default is the build
-machine's own. Send large files through a link the instance downloads, not over
-SSH from here. Attach the SSH key and confirm that the instance answers. Finish
-by listing the account's instances and confirming that none is left.
+Prove the mechanics before the clock runs. Rehearse the package locally. Build it for a CPU the rented machine has: [`.cargo/config.toml`](.cargo/config.toml) defaults to the build machine's own, and [`xtask dist`](docs/src/development/distribution.md#building-with-xtask-dist) defaults to `x86-64-v3`. Send large files through a link the instance downloads, not over SSH from here. Attach the SSH key and confirm that the instance answers. Finish by listing the account's instances and confirming that none of yours is left. Report an instance you did not rent; do not destroy it.
 
 ## Local task state
 
