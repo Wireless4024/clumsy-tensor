@@ -16,9 +16,10 @@
 //! `CLUMSY_CONFIG_SET=clumsy.mesh.card.min_chunk_bytes=0`. That build is the one that times
 //! a short tensor through the memory of a card.
 //!
-//! The time of a landing includes the memory it lands in, which its device allocates and
-//! zeroes for it. The check at the end of a size is of its last tensor against the value
-//! every tensor of that size holds, so it does not tell one round of a size from another.
+//! The time of a landing includes the memory it lands in, which its device allocates for it
+//! and does not write first. The check at the end of a size is of its last tensor, which holds
+//! another value than the tensors of that size before it: bytes that an earlier one left in
+//! the memory it lands in do not pass for it.
 use std::process::ExitCode;
 use std::time::{
     Duration,
@@ -97,12 +98,14 @@ async fn program() -> Result<()> {
         ensure!(bytes > 0 && bytes % 4 == 0, "{bytes} bytes are no F32 tensor");
         let (rounds, elements) = (rounds(budget, bytes), (bytes / 4) as usize);
         let key = |round| ExchangeKey::new(round, index as u32, sender, receiver);
-        // Every element of a size says which size it is of.
-        let marked = index as f32 + 1.;
+        // Every element of a size says which size it is of, and whether its tensor is the last.
+        let (marked, closing) = (index as f32 + 1., index as f32 + 1.5);
         if slice == 0 {
             let block = creation::full(marked, &[elements], &device).await?;
+            let last = creation::full(closing, &[elements], &device).await?;
             for round in 0..rounds {
-                exchange.send(key(round), &block).await?;
+                let sent = if round + 1 == rounds { &last } else { &block };
+                exchange.send(key(round), sent).await?;
             }
             continue;
         }
@@ -121,8 +124,11 @@ async fn program() -> Result<()> {
         }
         let last = last.context("a size is timed over no transfer")?;
         let last = last.to_device(&Device::Cpu).await?;
-        let whole = last.as_slice::<f32>()?.iter().all(|value| *value == marked);
-        ensure!(whole, "a tensor of {bytes} bytes is not the one the first slice sends");
+        let whole = last.as_slice::<f32>()?.iter().all(|value| *value == closing);
+        ensure!(
+            whole,
+            "a tensor of {bytes} bytes is not the last one the first slice sends"
+        );
         took.sort_unstable();
         let (least, median) = (took[0], took[took.len() / 2]);
         let rate = bytes as f64 / median.as_secs_f64() / (1u64 << 30) as f64;

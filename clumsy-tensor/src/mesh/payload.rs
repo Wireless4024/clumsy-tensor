@@ -144,9 +144,12 @@ impl Source for Outgoing {
 }
 
 /// A tensor that a transfer lands in where it will be, chunk by chunk from the slots they
-/// cross in.
+/// cross in. Nothing writes its memory before the chunks do, so nothing reads it until all of
+/// them have landed: [`landed`](Self::landed) hands out no tensor before.
 pub(super) struct Incoming {
     target: TensorMut,
+    /// The bytes that have not landed yet.
+    missing: usize,
 }
 
 impl Incoming {
@@ -162,15 +165,18 @@ impl Incoming {
         if matches!(device, Device::Dynamic(_)) {
             return Ok(None);
         }
-        // SAFETY: any bytes of its extent are a value of a plain element type, zero ones too.
-        let storage = unsafe { crate::pool::zeroed(dtype, bytes, device.as_ref())? };
+        // SAFETY: this landing reads none of the storage, writes each chunk through a range
+        // of its own and hands the tensor out only once no byte is missing. Any bytes of its
+        // extent are a value of a plain element type.
+        let storage = unsafe { crate::pool::unwritten(dtype, bytes, device.as_ref())? };
         let target = TensorMut::from_storage(storage, dims)?;
-        Ok(Some(Self { target }))
+        Ok(Some(Self { target, missing: bytes }))
     }
 
-    /// The tensor that landed, once every chunk has.
-    pub(super) fn landed(self) -> Tensor {
-        self.target.into_tensor()
+    /// The tensor that landed. An error while a byte of it has not.
+    pub(super) fn landed(self) -> Result<Tensor> {
+        anyhow::ensure!(self.missing == 0, "{} bytes of a landing have not landed", self.missing);
+        Ok(self.target.into_tensor())
     }
 }
 
@@ -181,12 +187,13 @@ impl Landing for Incoming {
     }
 
     async fn land(&mut self, lane: &Lane, offset: usize, chunk: Chunk<'_>) -> io::Result<()> {
+        let length = chunk.len();
         let landed = async {
             let device = self.target.as_tensor().device();
             // SAFETY: the chunks of a transfer are disjoint ranges of this private dense
             // allocation, whose element type takes any bytes as a value, and the tensor is
             // published only once all of them have landed.
-            let range = unsafe { self.target.lease_write_bytes(offset..offset + chunk.len())? };
+            let range = unsafe { self.target.lease_write_bytes(offset..offset + length)? };
             let slot = match chunk.crossed().await? {
                 Crossed::Slot(slot) => slot,
                 // The slot is kept until this card has copied the chunk out of its twin: the
@@ -204,6 +211,23 @@ impl Landing for Incoming {
             let staging = staging(lane, device)?;
             staging.upload_slot(staging.lend(slot)?, range).await
         };
-        landed.await.map_err(io::Error::other)
+        landed.await.map_err(io::Error::other)?;
+        let missing = self.missing.checked_sub(length);
+        self.missing = missing.ok_or_else(|| io::Error::other("a landing was handed more bytes than it holds"))?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_landing_hands_out_no_tensor_while_bytes_are_missing() {
+        let room = Incoming::room(16, DType::F32, &[4], &Device::Cpu);
+        let Ok(Some(room)) = room else {
+            panic!("a plain value lands in room of its own on the CPU");
+        };
+        assert!(room.landed().is_err());
     }
 }

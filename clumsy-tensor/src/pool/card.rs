@@ -251,11 +251,11 @@ fn read<B: GpuBackend>(memory: &Buffer<B, u8>, bytes: usize) -> Result<Box<[u8]>
 ///
 /// One default serves both vendors, and two members on one RTX 4080 set it: there a chunk
 /// of 512 KiB landed sooner through a slot of host memory, and one of 1 MiB sooner through
-/// the memory of the card. Two members on one `gfx1201` card crossed over between 256 KiB
-/// and 512 KiB, so a chunk of 512 KiB lands later in a slot there than it would through the
-/// card. Between two A100 the memory of the cards won from between 64 KiB and
-/// 256 KiB over NVLink; over PCIe alone a chunk of 256 KiB went either way and one of
-/// 512 KiB landed sooner through the cards
+/// the memory of the card. With two members on one `gfx1201` card a chunk of 256 KiB landed
+/// sooner through a slot and one of 1 MiB sooner through the card; one of 512 KiB went
+/// either way from one run to the next. Between two A100 the memory of the cards won from
+/// between 64 KiB and 256 KiB over NVLink; over PCIe alone a chunk of 256 KiB went either
+/// way and one of 512 KiB landed sooner through the cards
 /// ([#128](https://github.com/Wireless4024/clumsy-tensor/issues/128)).
 const SHORTEST: usize = clumsy_compute_macros::clumsy_config_literal!(
     "clumsy.mesh.card.min_chunk_bytes",

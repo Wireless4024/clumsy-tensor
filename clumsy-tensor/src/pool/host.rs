@@ -251,10 +251,17 @@ impl HostBuffers {
                 let mut allocation = owner.storage().write_unchecked_ranges()?;
                 match &mut *allocation {
                     Allocation::Cpu(data) => {
-                        // SAFETY: the exclusive destination claim covers this
-                        // initialized byte representation; publication is later.
-                        unsafe { core::slice::from_raw_parts_mut(data.as_mut_ptr().add(range.start), range.len()) }
-                            .copy_from_slice(slot.as_bytes());
+                        // SAFETY: the exclusive destination claim covers this range of the
+                        // allocation, and the slot is other memory of the same length (checked
+                        // above). The destination may hold no value yet, so the bytes are
+                        // copied in without a slice over it; publication is later.
+                        unsafe {
+                            core::ptr::copy_nonoverlapping(
+                                slot.as_bytes().as_ptr(),
+                                data.as_mut_ptr().add(range.start),
+                                range.len(),
+                            );
+                        }
                     }
                     #[cfg(any(feature = "cuda", feature = "hip", feature = "dynamic"))]
                     _ => anyhow::bail!("CPU range has non-CPU backing"),

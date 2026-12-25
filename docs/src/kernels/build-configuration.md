@@ -313,7 +313,8 @@ chunk through the memory of the cards, and a length above the 4 MiB of a
 transfer's first chunk sends none, for which `clumsy.gang.cards=Apart` is the build that also
 lends nothing. [Two members on one RTX 4080](../runtime/gangs.md#limits)
 landed a chunk shorter than 1 MiB sooner through a slot, and two on one
-`gfx1201` card did so up to 256 KiB.
+`gfx1201` card did so up to 256 KiB; one of 512 KiB went either way there
+from one run to the next.
 
 Set `clumsy.gang.card.chunk_bytes` to the most bytes of one chunk in that
 memory, from `4194304` to `1073741824`. Absent or null it is `33554432`. A
@@ -323,7 +324,8 @@ less that lands while another chunk is filled. Past the default that gains
 little or loses: two A100 over NVLink landed 256 MiB at 179 to 181 GiB/s
 with the default, at 176 to 182 GiB/s with `67108864`, at 167 to 168 GiB/s
 with `134217728` and at 147 to 150 GiB/s with `268435456`. Lengths below the
-default were not timed there. Each end of a linked pair lends four such
+default were not timed there, and these rates include zeroing the memory a
+tensor lands in, which a landing does not do. Each end of a linked pair lends four such
 chunks of its card, so the default takes 128 MiB of each card for each pair
 it links.
 

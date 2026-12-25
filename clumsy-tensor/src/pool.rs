@@ -20,7 +20,7 @@ use std::{
 
 mod cache;
 mod import;
-pub(crate) use import::zeroed;
+pub(crate) use import::unwritten;
 mod scope;
 #[cfg(any(feature = "cuda", feature = "hip"))]
 pub(crate) use scope::upload_metadata;
