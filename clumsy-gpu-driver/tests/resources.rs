@@ -90,8 +90,11 @@ fn resources<B: GpuBackend>() {
     }
     let metadata = stream.clone_htod(&[7u64, 9]).unwrap();
     assert!(Rc::ptr_eq(&metadata_weak.upgrade().unwrap(), metadata.allocation()));
+    assert!(!external.allocation().captured());
     drop(external.device_ptr(&stream).unwrap());
     let graph = frame.finish().unwrap();
+    // What the graph reads at a later launch is marked as its own, whoever allocated it.
+    assert!(external.allocation().captured() && metadata.allocation().captured());
     drop(external);
     drop(metadata);
     assert!(external_weak.upgrade().is_some());

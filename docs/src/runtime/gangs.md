@@ -1309,7 +1309,8 @@ the sender has unmapped it, which the sender does with the next tensor it
 sends that way. A sender whose card set out to map what it was lent and
 could not says so in one line on standard error, once for its process, and
 its tensors land through the memory the pair lent each other when it linked,
-as a shorter tensor does.
+as a shorter tensor does. So does a member whose card set out to lend memory
+for a tensor and could not.
 
 Two members on one card can link. Two CUDA cards link where the driver
 lets one reach the other. On HIP only two members on one card do. A CUDA and

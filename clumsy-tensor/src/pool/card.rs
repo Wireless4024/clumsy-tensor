@@ -549,16 +549,19 @@ impl<B: GpuBackend> Pool<B> {
         let length = kept.whole.len();
         // The peer's card writes a block that is lent again, and knows nothing of what this
         // process does with it. What this card was told to do with the block is on its
-        // stream by now, and the lane waits for that. A block that something else can
-        // still reach is not lent again. A stream that captures records no point.
-        let alone = super::unshared(&kept.whole);
+        // stream by now, and the lane waits for that. Whatever else holds the block's
+        // memory, as a captured graph holds what it reads, may tell the card more at any
+        // later time, and a range that is still leased may be on no stream yet: such a block is
+        // not lent again. A stream that captures records no point.
+        let alone = Rc::strong_count(kept.whole.allocation()) == 1 && !kept.whole.allocation().access().has_leases();
         let after = if finished && alone {
             // What earlier work on the card left to report is not this drop's to take: it
-            // stays for the next call that can pass it on.
+            // stays for the next call that can pass it on, before anything that recording
+            // the point leaves.
             let card = self.stream.context();
             let earlier = card.check_err();
             let after = self.stream.record_event().ok();
-            card.record_err(earlier);
+            card.record_err(earlier.and(card.check_err()));
             after
         } else {
             None

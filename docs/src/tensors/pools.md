@@ -137,8 +137,8 @@ caches. Their separate controls and safety rationale live with
 
 Implicit selection bypasses the pool during native graph resource recording and
 capture, preserving the driver's allocation sequence even with a warm pool.
-Backing that a captured graph reads or writes goes back to no pool when its
-tensor is released: the graph holds it until the graph is dropped.
+Backing that a captured graph does hold goes back to no pool when its tensor
+is released.
 Explicit pooled allocations and previously pooled addresses remain outside the
 native graph capture/replay contract. See the
 [`TensorPool` contract][pool] before integrating a custom allocator or launcher.

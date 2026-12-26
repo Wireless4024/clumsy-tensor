@@ -222,9 +222,9 @@ async fn warm_scope_preserves_native_recording_capture_and_functional_backward()
     Ok(())
 }
 
-/// A captured graph holds the memory its launches read. Such memory goes to no other
-/// tensor when the tensor it was allocated for is dropped, so a later launch reads the
-/// values that were captured.
+/// A captured graph holds the memory its launches read. Where that is backing of a pool,
+/// it goes to no other tensor when the tensor it was allocated for is dropped, so a later
+/// launch reads the values that were captured.
 #[cfg(any(feature = "cuda", feature = "hip"))]
 #[clumsy_compute_macros::test]
 async fn backing_that_a_captured_graph_reads_is_not_reused_under_it() -> Result<()> {

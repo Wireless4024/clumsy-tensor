@@ -201,10 +201,9 @@ impl State {
 /// Checkout does not clear memory. Initialize all values before publishing a
 /// Storage. A pool hit retains the GPU allocation owner and adds no host wait.
 /// Native graphs must not use pooled addresses: acquire rejects a capturing
-/// stream, and backing that a captured graph holds when its tensor is released
-/// is not kept: it is freed with the graph. Implicit scope selection bypasses
-/// the pool during native resource recording and capture, preserving the
-/// driver's direct allocation sequence.
+/// stream. Backing that a captured graph does hold is not kept when its tensor
+/// is released. Implicit scope selection bypasses the pool during native resource
+/// recording and capture, preserving the driver's direct allocation sequence.
 ///
 /// ```
 /// use clumsy_tensor::{TensorPool,Device,Tensor,DynLayout};
@@ -562,27 +561,25 @@ impl Drop for PooledAllocation {
     }
 }
 
-/// Whether nothing but its owner can reach this memory of a card from now on, so that
-/// another tensor may have it. A read or write that still holds a range of it is on no
-/// stream yet, as one whose native drain is uncertain keeps its permission. Whatever else
-/// holds the memory, as a captured graph holds what its launches read and write, may use
-/// it at any later time.
-#[cfg(any(feature = "cuda", feature = "hip"))]
-fn unshared<B: clumsy_gpu_driver::GpuBackend>(memory: &clumsy_gpu_driver::Buffer<B, u8>) -> bool {
-    Rc::strong_count(memory.allocation()) == 1 && !memory.allocation().access().has_leases()
-}
-
 fn recycle(recycler: &Weak<RefCell<State>>, allocation: Allocation, home: u64) {
-    // Card memory that something else can still reach is not handed to another tensor,
-    // even after the last Tensor dies.
+    // Card memory goes to the next tensor on its stream, behind whatever that stream was
+    // already given. A range of it that is still leased is not ordered so, as one whose
+    // native drain is uncertain keeps its permission, and a captured graph reads and writes
+    // what it holds at every later launch: neither is kept, even after the last Tensor dies.
     let pending = match &allocation {
         Allocation::Cpu(_) => false,
         #[cfg(feature = "dynamic")]
         Allocation::Dynamic(_) => return,
         #[cfg(feature = "cuda")]
-        Allocation::Cuda(value) => value.data.as_ref().is_some_and(|data| !unshared(data)),
+        Allocation::Cuda(value) => value.data.as_ref().is_some_and(|data| {
+            let memory = data.allocation();
+            memory.captured() || memory.access().has_leases()
+        }),
         #[cfg(feature = "hip")]
-        Allocation::Hip(value) => value.data.as_ref().is_some_and(|data| !unshared(data)),
+        Allocation::Hip(value) => value.data.as_ref().is_some_and(|data| {
+            let memory = data.allocation();
+            memory.captured() || memory.access().has_leases()
+        }),
     };
     if pending {
         return;

@@ -29,6 +29,15 @@ async fn immutable_snapshot_queues_exact_uploads_into_reused_storage() -> Result
         }
     }
     assert!(pool.stats().hits >= 2);
+    // Backing whose upload is still queued is ordered on its stream, and waits for the next
+    // tensor as soon as its own is dropped.
+    let queued = pool.load_pinned(&pinned, 16)?;
+    let idle = pool.stats().cached_blocks;
+    drop(queued);
+    assert_eq!(pool.stats().cached_blocks, idle + 1);
+    while !pinned.is_unique() {
+        clumsy_runtime::yield_now().await;
+    }
     assert_eq!(&*source.as_tensor().as_slice::<f32>()?, &[9f32; 4]);
     let empty = PinnedTensor::from_tensor(&Tensor::from_slice::<f32>(&[], &[0])?, &device).await?;
     assert_eq!(empty.to_device()?.numel(), 0);
