@@ -1309,14 +1309,15 @@ the sender has unmapped it, which the sender does with the next tensor it
 sends that way.
 
 So for each direction of a pair a CUDA member's card holds lent, at rest, the
-memory that waits: up to 1 GiB. At its peak it holds the memory of every
-tensor that landed so and is still alive, the memory that waits, and what the
-member let go of and the sender has not unmapped yet. No setting bounds the
-first or the last of these: a program that keeps the tensors it receives
-keeps their memory lent. A HIP member's card holds lent all that it ever lent
-for that direction, at rest and at its peak, and lends no more once a tensor
-would take that past 1 GiB. A card lends whole units of its own, so memory
-may be longer than its tensor. Beside this each end holds the memory
+memory that waits, up to 1 GiB, and what the member let go of and the sender
+has not unmapped yet. At its peak it holds the memory of every live tensor
+that landed so as well. No setting bounds what live tensors hold or what
+waits for the sender to unmap it: a program that keeps the tensors it
+receives keeps their memory lent, and one that drops them and is sent no more
+that way keeps what it let go of until the route ends. A HIP member's card
+holds all that it ever lent for that direction, at rest as at its peak. A
+card lends whole units of its own, so memory may be longer than its tensor.
+Beside this each end holds the memory
 [it lent as the pair linked](../kernels/build-configuration.md#how-a-route-carries-its-chunks),
 128 MiB unless the build set another length.
 
