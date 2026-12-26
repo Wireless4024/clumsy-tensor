@@ -524,9 +524,13 @@ LLVM's encoder would mark it `SaturatedConversion`, a decoration only OpenCL
 environments accept. Unchecked casts such as
 `to_int_unchecked`, which rustc writes for WASM as trapping `llvm.wasm.trunc`
 calls with no shader form, first become LLVM's ordinary conversions, which
-Rust's out-of-range rule permits. Before Naga reads a translation candidate,
-the builder scans its optimized SPIR-V and refuses that translation if a
-misread signed instruction remains. Native SPIR-V remains publishable.
+Rust's out-of-range rule permits.
+
+Private array indexing can introduce another arithmetic right shift after
+that pass. In the WGSL translation input only, the builder bitcasts the
+scalar U32 value to I32 before the shift and the result back to U32. The
+count stays unsigned. Other signed instructions that Naga would misread
+still prevent translation. Neither case changes the published SPIR-V.
 
 Native signed arithmetic uses opcode-defined signedness and the ordinary
 type/capability requirements. With `--int64 native`, ordinary I64 absolute

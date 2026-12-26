@@ -557,14 +557,13 @@ fn restrict_storage_access(module: &mut naga::Module, info: &ModuleInfo) {
 /// each of these would compute its U32 meaning. The `clumsy-spirv-signed-ops`
 /// stage rewrites the LLVM operations that encode as them; this list also
 /// covers anything code generation or SPIRV-Tools forms afterwards.
-const SIGNED_INSTRUCTIONS: [(u32, &str); 10] = [
+const SIGNED_INSTRUCTIONS: [(u32, &str); 9] = [
     (110, "OpConvertFToS"),
     (111, "OpConvertSToF"),
     (114, "OpSConvert"),
     (135, "OpSDiv"),
     (138, "OpSRem"),
     (139, "OpSMod"),
-    (195, "OpShiftRightArithmetic"),
     (202, "OpBitFieldSExtract"),
     (236, "OpAtomicSMin"),
     (238, "OpAtomicSMax"),
@@ -593,11 +592,15 @@ const MISREAD_COMPARISONS: [(u32, &str); 7] = [
     (191, "OpFUnordGreaterThanEqual"),
 ];
 
-/// Check the instructions Naga will read and, only for WGSL, lower ordered
-/// equality with an F32 infinity. Each sign has one bit pattern, so comparing
-/// the bits also rejects every NaN. This is not true of general float equality
-/// (in particular, the two zeros compare equal).
-fn wgsl_input(bytes: &[u8]) -> Result<Option<Vec<u8>>> {
+#[derive(Debug)]
+struct WgslInput {
+    bytes: Box<[u8]>,
+    prune_constants: bool,
+}
+
+/// Check the instructions Naga will read. Only make a private copy for WGSL
+/// if a signed shift or an infinity comparison needs rewriting.
+fn wgsl_input(bytes: &[u8]) -> Result<Option<WgslInput>> {
     const MAGIC: u32 = 0x0723_0203;
     const EXT_INST_IMPORT: u32 = 11;
     const EXT_INST: u32 = 12;
@@ -608,6 +611,7 @@ fn wgsl_input(bytes: &[u8]) -> Result<Option<Vec<u8>>> {
     const BITCAST: u32 = 124;
     const I_EQUAL: u32 = 170;
     const F_ORD_EQUAL: u32 = 180;
+    const SHIFT_RIGHT_ARITHMETIC: u32 = 195;
     let (chunks, rest) = bytes.as_chunks::<4>();
     let words = chunks.iter().map(|&word| u32::from_le_bytes(word)).collect::<Vec<_>>();
     ensure!(
@@ -615,10 +619,12 @@ fn wgsl_input(bytes: &[u8]) -> Result<Option<Vec<u8>>> {
         "generated SPIR-V has no little-endian module header"
     );
     let mut glsl = None;
-    let (mut uint, mut float) = (None, None);
+    let (mut uint, mut sint, mut float) = (None, None, None);
     let mut infinities = std::collections::BTreeMap::new();
     let mut functions = words.len();
-    let mut comparisons = Vec::new();
+    let mut rewrites = Vec::new();
+    let mut shifts = false;
+    let mut comparisons = false;
     let mut at = 5;
     while at < words.len() {
         let count = (words[at] >> 16) as usize;
@@ -653,24 +659,29 @@ fn wgsl_input(bytes: &[u8]) -> Result<Option<Vec<u8>>> {
         }
         match (opcode, operands) {
             (TYPE_INT, &[id, 32, 0]) => uint = Some(id),
+            (TYPE_INT, &[id, 32, 1]) => sint = Some(id),
             (TYPE_FLOAT, &[id, 32]) => float = Some(id),
             (CONSTANT, &[ty, id, bits]) if Some(ty) == float && f32::from_bits(bits).is_infinite() => {
                 infinities.insert(id, bits);
             }
             (FUNCTION, _) => functions = functions.min(at),
+            (SHIFT_RIGHT_ARITHMETIC, &[ty, _, _, _]) if Some(ty) == uint => {
+                shifts = true;
+                rewrites.push(at);
+            }
+            (SHIFT_RIGHT_ARITHMETIC, _) => bail!("expected scalar U32 OpShiftRightArithmetic"),
             (F_ORD_EQUAL, &[_, _, a, b]) if infinities.contains_key(&a) || infinities.contains_key(&b) => {
-                comparisons.push(at);
+                comparisons = true;
+                rewrites.push(at);
             }
             _ => {}
         }
         at += count;
     }
-    if comparisons.is_empty() {
+    if rewrites.is_empty() {
         return Ok(None);
     }
 
-    // Give the integer constants fresh IDs. The float constants must stay
-    // available to any other users, including OpPhi and constant composites.
     let mut bound = words[3];
     let mut fresh = || -> Result<u32> {
         let id = bound;
@@ -678,40 +689,64 @@ fn wgsl_input(bytes: &[u8]) -> Result<Option<Vec<u8>>> {
         Ok(id)
     };
     let mut lowered = words[..functions].to_vec();
-    let uint = match uint {
-        Some(id) => id,
-        None => {
-            let id = fresh()?;
-            lowered.extend([(4 << 16) | TYPE_INT, id, 32, 0]);
-            id
+    let mut integer = |existing, signed| -> Result<u32> {
+        if let Some(id) = existing {
+            return Ok(id);
         }
+        let id = fresh()?;
+        lowered.extend([(4 << 16) | TYPE_INT, id, 32, signed]);
+        Ok(id)
     };
+    let uint = integer(uint, 0)?;
+    let sint = shifts.then(|| integer(sint, 1)).transpose()?;
+    // Keep the float constants available to other users, including OpPhi
+    // and constant composites. Only comparisons can make them dead.
     let mut constants = std::collections::BTreeMap::new();
-    for (id, bits) in infinities {
-        let constant = fresh()?;
-        lowered.extend([(4 << 16) | CONSTANT, uint, constant, bits]);
-        constants.insert(id, constant);
+    if comparisons {
+        for (id, bits) in infinities {
+            let constant = fresh()?;
+            lowered.extend([(4 << 16) | CONSTANT, uint, constant, bits]);
+            constants.insert(id, constant);
+        }
     }
     let mut start = functions;
-    for at in comparisons {
-        ensure!(start <= at, "SPIR-V comparison outside a function");
+    for at in rewrites {
+        ensure!(start <= at, "SPIR-V operation outside a function");
         lowered.extend_from_slice(&words[start..at]);
-        let mut args = [words[at + 3], words[at + 4]];
-        for arg in &mut args {
-            if let Some(&constant) = constants.get(arg) {
-                *arg = constant;
-            } else {
-                let cast = fresh()?;
-                lowered.extend([(4 << 16) | BITCAST, uint, cast, *arg]);
-                *arg = cast;
+        let (ty, result, a, b) = (words[at + 1], words[at + 2], words[at + 3], words[at + 4]);
+        if words[at] & 0xffff == SHIFT_RIGHT_ARITHMETIC {
+            // Private word indexing can introduce an arithmetic shift after
+            // SignedOps. Make only the shifted value signed, not the count
+            // or any user of the original U32 result.
+            let sint = sint.expect("a shift needs the signed type");
+            let value = fresh()?;
+            let shifted = fresh()?;
+            lowered.extend([(4 << 16) | BITCAST, sint, value, a]);
+            lowered.extend([(5 << 16) | SHIFT_RIGHT_ARITHMETIC, sint, shifted, value, b]);
+            lowered.extend([(4 << 16) | BITCAST, uint, result, shifted]);
+        } else {
+            // Each infinity has one bit pattern. Bit equality rejects every
+            // NaN too, but isn't general float equality (consider ±0).
+            let mut args = [a, b];
+            for arg in &mut args {
+                if let Some(&constant) = constants.get(arg) {
+                    *arg = constant;
+                } else {
+                    let cast = fresh()?;
+                    lowered.extend([(4 << 16) | BITCAST, uint, cast, *arg]);
+                    *arg = cast;
+                }
             }
+            lowered.extend([(5 << 16) | I_EQUAL, ty, result, args[0], args[1]]);
         }
-        lowered.extend([(5 << 16) | I_EQUAL, words[at + 1], words[at + 2], args[0], args[1]]);
         start = at + 5;
     }
     lowered.extend_from_slice(&words[start..]);
     lowered[3] = bound;
-    Ok(Some(lowered.into_iter().flat_map(u32::to_le_bytes).collect()))
+    Ok(Some(WgslInput {
+        bytes: lowered.into_iter().flat_map(u32::to_le_bytes).collect(),
+        prune_constants: comparisons,
+    }))
 }
 
 /// Drop `OpCapability Int8` from a module that declares no 8-bit integer type.
@@ -1015,8 +1050,9 @@ mod capability_tests {
 
     #[test]
     fn wgsl_compares_infinity_bits_without_retyping_other_uses() {
-        let bytes = super::wgsl_input(&infinity_comparisons(true)).unwrap().unwrap();
-        let words = u32s(&bytes);
+        let input = super::wgsl_input(&infinity_comparisons(true)).unwrap().unwrap();
+        assert!(input.prune_constants);
+        let words = u32s(&input.bytes);
         assert_eq!(words[3], 23); // new U32 type, two constants and two bitcasts
         for expected in [
             instruction(21, &[18, 32, 0]),
@@ -1044,6 +1080,86 @@ mod capability_tests {
         let error = super::portable_shader(&infinity_comparisons(true), &stage).unwrap_err();
         assert!(format!("{error:#}").contains("Float literal is infinite"), "{error:#}");
         std::fs::remove_dir_all(stage).unwrap();
+    }
+
+    #[test]
+    fn wgsl_shifts_the_word_as_i32_and_keeps_the_count_and_result_unsigned() {
+        // A compute shader with a two-word storage block: x >>= count.
+        let bytes = [
+            vec![0x0723_0203, 0x0001_0400, 0, 17, 0],
+            instruction(17, &[1]),
+            instruction(14, &[0, 1]),
+            instruction(15, &[5, 10, u32::from_le_bytes(*b"main"), 0, 9]),
+            instruction(16, &[10, 17, 1, 1, 1]),
+            instruction(71, &[4, 2]),
+            instruction(72, &[4, 0, 35, 0]),
+            instruction(72, &[4, 1, 35, 4]),
+            instruction(71, &[9, 34, 0]),
+            instruction(71, &[9, 33, 0]),
+            instruction(19, &[1]),
+            instruction(33, &[2, 1]),
+            instruction(21, &[3, 32, 0]),
+            instruction(30, &[4, 3, 3]),
+            instruction(32, &[5, 12, 4]),
+            instruction(32, &[6, 12, 3]),
+            instruction(43, &[3, 7, 0]),
+            instruction(43, &[3, 8, 1]),
+            instruction(59, &[5, 9, 12]),
+            instruction(54, &[1, 10, 0, 2]),
+            instruction(248, &[11]),
+            instruction(65, &[6, 12, 9, 7]),
+            instruction(65, &[6, 13, 9, 8]),
+            instruction(61, &[3, 14, 12]),
+            instruction(61, &[3, 15, 13]),
+            instruction(195, &[3, 16, 14, 15]),
+            instruction(62, &[12, 16]),
+            instruction(253, &[]),
+            instruction(56, &[]),
+        ]
+        .into_iter()
+        .flatten()
+        .flat_map(u32::to_le_bytes)
+        .collect::<Vec<_>>();
+        let (text, bindings, _) = super::portable_shader(&bytes, &std::env::temp_dir()).unwrap();
+        assert_eq!(bindings, reflect(&bytes).unwrap().1);
+        assert!(
+            text.contains("bitcast<i32>") && text.contains(" >> ") && text.contains("bitcast<u32>"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn wgsl_reuses_one_signed_type_for_shifts_around_an_infinity_comparison() {
+        let bytes = [
+            vec![0x0723_0203, 0x0001_0400, 0, 14, 0],
+            instruction(21, &[1, 32, 0]),
+            instruction(21, &[2, 32, 1]),
+            instruction(22, &[3, 32]),
+            instruction(43, &[3, 4, f32::INFINITY.to_bits()]),
+            instruction(54, &[5, 6, 0, 7]),
+            instruction(195, &[1, 10, 8, 9]),
+            instruction(180, &[11, 12, 4, 4]),
+            instruction(195, &[1, 13, 10, 9]),
+        ]
+        .into_iter()
+        .flatten()
+        .flat_map(u32::to_le_bytes)
+        .collect::<Vec<_>>();
+        let input = super::wgsl_input(&bytes).unwrap().unwrap();
+        assert!(input.prune_constants);
+        let words = u32s(&input.bytes);
+        assert_eq!(words[3], 19);
+        let expected = [
+            instruction(124, &[2, 15, 8]),
+            instruction(195, &[2, 16, 15, 9]),
+            instruction(124, &[1, 10, 16]),
+            instruction(170, &[11, 12, 14, 14]),
+            instruction(124, &[2, 17, 10]),
+            instruction(195, &[2, 18, 17, 9]),
+            instruction(124, &[1, 13, 18]),
+        ]
+        .concat();
+        assert!(words.ends_with(&expected));
     }
 
     #[test]
@@ -1238,9 +1354,11 @@ fn portable_shader(bytes: &[u8], stage: &Path) -> Result<Translation> {
     // SPIRV-Tools remove only dead constants: a remaining value use still
     // reaches Naga's normal validation. Never edit the published record.
     let cleaned;
-    let bytes = if let Some(input) = wgsl_input(bytes)? {
+    let input = wgsl_input(bytes)?;
+    let bytes = input.as_ref().map_or(bytes, |input| &input.bytes);
+    let bytes = if input.as_ref().is_some_and(|input| input.prune_constants) {
         let path = stage.join("wgsl-input.spv");
-        fs::write(&path, input)?;
+        fs::write(&path, bytes)?;
         cleaned = capture(
             Command::new(tool("SPIRV_OPT", "spirv-opt"))
                 .arg("--eliminate-dead-const")
@@ -2600,6 +2718,7 @@ mod tests {
         for body in [
             binary(134),
             binary(137),
+            binary(194), // OpShiftRightLogical
             binary(180),
             binary(190),
             extended(1, 38),
@@ -2611,6 +2730,11 @@ mod tests {
         for (body, name) in [
             (binary(135), "OpSDiv"),
             (binary(195), "OpShiftRightArithmetic"),
+            (vec![0x40015, 2, 32, 0, 0x400c3, 2, 3, 4], "OpShiftRightArithmetic"),
+            (
+                vec![0x40015, 1, 32, 0, 0x40017, 2, 1, 2, 0x500c3, 2, 3, 4, 5],
+                "OpShiftRightArithmetic",
+            ),
             (extended(1, 39), "SMin"),
             (extended(1, 5), "SAbs"),
             (binary(191), "OpFUnordGreaterThanEqual"),

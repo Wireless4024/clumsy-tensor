@@ -40,6 +40,7 @@ tail padding, must be allocated and initialized.
 | Wide integer and float casts | Scalar U64/I64 conversions to/from F32/F64 work with software or native integers. Integer-to-float rounds once, ties to even; Rust float-to-integer casts saturate and map NaN to zero. Raw LLVM conversions retain their defined input domain. F64 endpoints require Float64 admission independently of Int64; constrained and vector conversion forms are not covered. |
 | F64 to narrow integer casts | Direct F64→I8/U8/I16/U16 saturation preserves F64 boundaries without rounding through F32. NaNs become zero and out-of-range values clamp to the destination range. Float64 is required; Int64 is not. |
 | [WGSL float comparisons](../backends/spirv.md#float-comparisons) | Ordered equality with either F32 infinity translates when the literal is used only for equality. This covers the Accurate SiLU limit in unary and DeltaNet shaders, not arithmetic with infinite literals. |
+| [WGSL arithmetic shifts](../backends/spirv.md#signed-integer-operations) | A scalar `OpShiftRightArithmetic` on a U32 word preserves its sign bit, including private array indexing in packed GGML products. Vector and other-width arithmetic shifts are not translated. |
 
 Partial writes preserve neighboring bytes owned by other invocations; the
 complete logical value is not atomic. A Float64 record also supports ordinary
@@ -462,6 +463,13 @@ against the record, even for 64-row tiles. For example, Q8_0 needs 23.5 KiB
 at 64×32 and 42.5 KiB at 128×32. These packed products quantize the
 activation as well. Tensor WGPU instead multiplies the original activation
 by the [reconstructed weight](clumsy-tensor.md#matmul-routes).
+
+WGSL translations of whole-K and Split-K MMQ can exceed the
+[WGSL limits](../backends/spirv.md#entry-records)
+on function variables (notably Q4_K and Q5_K at 128×32) or both function
+variables and array constructors (IQ1_S). Check `SPIRV_BUILD_WGSL_LIMIT`
+before relying on them outside Naga. Stream-K can still lack WGSL when
+the shader uses `OpUMulExtended`.
 
 ## Initialized accumulation
 
