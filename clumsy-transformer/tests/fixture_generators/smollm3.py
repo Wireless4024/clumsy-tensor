@@ -238,9 +238,26 @@ def write_training_fixture(directory, output, device):
                    labels=torch.tensor([labels], device=device), use_cache=False)
     result.loss.backward()
     tensors = {"logits": result.logits[0].detach().cpu().contiguous(), "loss": result.loss.detach().cpu()}
+    masters = {}
     for name, parameter in model.named_parameters():
         assert parameter.dtype == torch.bfloat16 and parameter.grad is not None, name
+        assert parameter.grad.dtype == torch.bfloat16, name
         tensors[f"grad.{name}"] = parameter.grad.detach().cpu().contiguous()
+        master = parameter.detach().float()
+        master.grad = parameter.grad.detach().float()
+        masters[name] = master
+
+    # Match AdamWConfig<f32> before PyTorch computes 1 - beta in Python precision.
+    lr, beta1, beta2, eps, decay = torch.tensor([1e-3, 0.9, 0.999, 1e-8, 0.01], dtype=torch.float32).tolist()
+    optimizer = torch.optim.AdamW(masters.values(), lr=lr, betas=(beta1, beta2), eps=eps,
+                                  weight_decay=decay, foreach=False, fused=False)
+    optimizer.step()
+    for name, master in masters.items():
+        state = optimizer.state[master]
+        tensors[f"weight.{name}"] = master.bfloat16().cpu().contiguous()
+        tensors[f"master.{name}"] = master.cpu().contiguous()
+        tensors[f"exp_avg.{name}"] = state["exp_avg"].cpu().contiguous()
+        tensors[f"exp_avg_sq.{name}"] = state["exp_avg_sq"].cpu().contiguous()
     save_file(tensors, str(output.with_suffix(".safetensors")))
     import transformers
     metadata = {"torch": torch.__version__, "revision": torch.version.git_version,
@@ -420,7 +437,7 @@ def main():
     mode.add_argument("--fixture", type=Path)
     mode.add_argument("--checkpoint", type=Path)
     mode.add_argument("--bf16-fixture", type=Path, help="read an existing tiny fixture and write BF16-attention reference logits")
-    mode.add_argument("--training-fixture", type=Path, help="read a tiny fixture and write BF16 SFT loss/parameter gradients")
+    mode.add_argument("--training-fixture", type=Path, help="read a tiny fixture and write BF16 SFT and dense AdamW references")
     mode.add_argument("--fp8-training-fixture", type=Path, help="read a tiny fixture and write FP8-linear/BF16-attention SFT reference values")
     parser.add_argument("--output", type=Path)
     parser.add_argument("--device", default="cpu", help="checkpoint reference backend, e.g. cpu or cuda:0")

@@ -43,7 +43,11 @@ fn query_gradient_reordered_pages_and_strided_query() {
             }
         }
         let lse = [8f32.ln(); 4];
-        for entry in [clumsy_paged_backward_bf16::TYPED, clumsy_masked_backward_bf16::TYPED] {
+        for entry in [
+            Some(clumsy_paged_backward_bf16::TYPED),
+            Some(clumsy_masked_backward_bf16::TYPED),
+            None,
+        ] {
             let mut dq = vec![123f32; 4 * dim + 8].into_boxed_slice();
             let mut dk = vec![0f32; 18 * dim].into_boxed_slice();
             let mut dv = vec![0f32; 18 * dim].into_boxed_slice();
@@ -82,7 +86,13 @@ fn query_gradient_reordered_pages_and_strided_query() {
             // Q is zero, so P=1/8. Alternating V gives O=0 and dP=±dim.
             // dS and K have the same position sign, hence dQ=±dim/16.
             // Each query head receives two tokens' dV contributions.
-            unsafe { prepared_dispatch(entry, args) };
+            if let Some(entry) = entry {
+                unsafe { prepared_dispatch(entry, args) };
+            } else {
+                unsafe {
+                    clumsy_kernels_nn::paged::portable::clumsy_attention_stream_backward_bf16(args.stream(false))
+                };
+            }
             assert_eq!(&dq[..4], &[123.0; 4]);
             assert_eq!(&dq[4 + 4 * dim..], &[123.0; 4]);
             for (index, value) in dq[4..4 + 4 * dim].iter().enumerate() {

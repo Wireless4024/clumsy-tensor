@@ -80,14 +80,16 @@ is separate from the decode scales stored with quantized data. See the [shared A
 with every query attending to every key. Query and key lengths may differ;
 both must be positive. Keys and values are dense BF16, queries are dense BF16
 or F32 (F32 queries use BF16 working values and return BF16-rounded F32).
-On CPU, CUDA and HIP it supports first-order BF16/F32 cotangents; a tracked
+On CPU, CUDA, HIP and Vulkan SPIR-V it supports first-order BF16/F32 cotangents; a tracked
 query must be BF16. There is no causal offset, sliding window, append operation
 or encoded-input dispatch in this API.
 
 On Vulkan SPIR-V, [dense and paged attention](../features/clumsy-tensor.md#paged-attention)
-are forward only. BF16 attention streams visible keys without storing a full
-score matrix. The F32 cache does allocate scores and needs both the `nn` and
-`reduce` shader families.
+stream visible BF16 keys without storing a full score matrix. To train, use BF16
+queries, keys and values. Forward saves one F32 log-sum-exp per row. Backward
+reconstructs probabilities from those statistics and visits all queries for a
+head together, so shared pages need no floating-point atomics. The F32 cache is
+forward only, allocates scores and needs both the `nn` and `reduce` shader families.
 
 On CPU, CUDA and HIP the BF16 path uses tiled online softmax and F32 accumulation.
 Dense attention chooses its split count before creating query-tile metadata and
@@ -203,7 +205,7 @@ through backward; retained history can therefore require additional storage.
 The FP8 path likewise retains its forward versions for its first-order rule.
 The fixed-slab inference footprint is not a bound on a retained training graph.
 
-The build-time [numerical policy](../kernels/build-configuration.md#numerical-algorithm-policy)
+On CPU, CUDA and HIP the build-time [numerical policy](../kernels/build-configuration.md#numerical-algorithm-policy)
 selects a tiled BF16 matrix backward under `Fast` for head dimensions 1–128.
 It keeps F32 gradient accumulators, separate BF16 probability and score-gradient
 rounding, and the caller's per-head BF16 rounding before GQA reduction. Logical

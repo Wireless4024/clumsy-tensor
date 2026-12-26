@@ -71,6 +71,14 @@ fn inventory() -> Result<()> {
             paged::portable::clumsy_attention_stream_bf16::TYPED.name(),
             "dense and paged BF16 streaming attention",
         ),
+        (
+            paged::portable::clumsy_attention_stream_training_bf16::TYPED.name(),
+            "tracked BF16 streaming attention and LSE",
+        ),
+        (
+            paged::portable::clumsy_attention_stream_backward_bf16::TYPED.name(),
+            "dense and paged BF16 streaming gradients",
+        ),
         (paged::clumsy_paged_qk_f32::TYPED.name(), "F32PagedKv attention scores"),
         (paged::clumsy_paged_av_f32::TYPED.name(), "F32PagedKv attention values"),
         (paged::clumsy_kv_append_bf16::TYPED.name(), "F32 to BF16 KV append"),
@@ -78,11 +86,11 @@ fn inventory() -> Result<()> {
         (paged::clumsy_kv_append_native_bf16::TYPED.name(), "BF16 KV append"),
         (
             "clumsy_attention_backward_prepare",
-            "blocked: no main attention adjoint",
+            "blocked: tiled backward only; streaming computes its own delta",
         ),
         (
-            "clumsy_attention_backward_finalize",
-            "blocked: no main attention adjoint",
+            paged::flash::finalize::clumsy_attention_backward_finalize::TYPED.name(),
+            "round and reduce streaming KV gradients",
         ),
         (
             "clumsy_turboquant_query",

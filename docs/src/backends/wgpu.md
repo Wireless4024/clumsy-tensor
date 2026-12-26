@@ -140,10 +140,10 @@ The copy and the contiguous operation both need runnable shader records.
 | AdamW | [Dense F32 and BNB8](#first-order-training) update the parameter and moments in place on one owner. BNB8 requires Vulkan SPIR-V and nine storage bindings. |
 | Tensor sorting | [Row sorting](../tensors/sorting.md) on U8, U16, U32, I64, F16 and BF16. BF16 backward scatters through the saved permutation with F32 or BF16 cotangents. |
 | Tensor indexing | [Selection, gather and updates](../features/clumsy-tensor.md#sorting-indexing-and-loss), including dense `clumsy-nn` embedding lookup and weight gradients with its `wgpu` feature. Use same-owner inputs with fewer than 2^31 logical elements per tensor and per axis. Bounds checking reads back one U64 status per 1,024 IDs, not the table or the IDs. Updates preserve source order. Tracked calls check the required [value gradient](../tensors/indexing.md#value-gradients) shaders before dispatch. |
-| Rotary and attention | The cached [`rotary_split_half`](../features/clumsy-tensor.md#split-half-rotary) kernel supports BF16 forward and F32 input gradients with frozen factors. [Dense and paged attention](../features/clumsy-tensor.md#paged-attention) support grouped heads, forward only. Vulkan SPIR-V streams BF16 attention and runs F32 paged attention through QK, softmax and AV. KV append accepts independent K/V strides. |
+| Rotary and attention | The cached [`rotary_split_half`](../features/clumsy-tensor.md#split-half-rotary) kernel supports BF16 forward and F32 input gradients with frozen factors. [Dense and paged attention](../features/clumsy-tensor.md#paged-attention) support grouped heads and first-order BF16 attention gradients on Vulkan SPIR-V. F32 paged attention runs QK, softmax and AV forward only. KV append accepts independent K/V strides. |
 | Kernel entries | An embedded family entry with a shader form and an `admit` predicate, through `Operation::Kernel`, with the packet Tensor's `Kernel` binding callback builds. Tensor refuses an entry without them before binding its packet. Each device extracts the module's archive once and compiles only the entries it uses. Later launches reuse the pipelines. |
 | Prepared kernel work | Retained typed pipeline, bindings and resources; replay enqueues without provider, module or resource rediscovery. |
-| Unsupported operations | Capability errors for semantic operations, of which the provider implements none, a binary operation without a published entry for its dtypes, a selection, FMA or cast without a published entry for its dtypes, a dequantize of another format or reconstruction than the listed ones or of a view past six axes, 32-bit extents and strides or a value index of 2^31 or more in its storage, a unary operation without a published entry, fills and copies without a matching data entry, packing or copying outside shader addressing limits, a sum outside the index limits above, decimal softmax, softmax or normalization of 2^31 or more values, a matrix product outside the [matmul routes](../features/clumsy-tensor.md#matmul-routes) and packet limits above, and tracked `sdpa` attention. A declined operation without a tracked input is the CPU's to compute when [implicit transfers are permitted](../runtime/transfers.md#automatic-input-transfers), which lists the operations that take that last resort and those that keep the refusal. An F64 sum requires a compatible Float64 record; decimal sums are not supported. Other reduction shaders may be published without a corresponding Tensor route. The provider answers a kernel launch from its module's embedded entry table, without loading or compiling the module, so Tensor refuses an entry the module does not publish where it [asks the provider](dynamic.md#semantic-operations-and-kernel-entries). Ordinary launches report incompatible entries at preparation. Tracked matmul checks the required backward entries against device limits before recording, including the 512-invocation workgroup required for a full sum. |
+| Unsupported operations | Capability errors for semantic operations, of which the provider implements none, a binary operation without a published entry for its dtypes, a selection, FMA or cast without a published entry for its dtypes, a dequantize of another format or reconstruction than the listed ones or of a view past six axes, 32-bit extents and strides or a value index of 2^31 or more in its storage, a unary operation without a published entry, fills and copies without a matching data entry, packing or copying outside shader addressing limits, a sum outside the index limits above, decimal softmax, softmax or normalization of 2^31 or more values, a matrix product outside the [matmul routes](../features/clumsy-tensor.md#matmul-routes) and packet limits above, and attention outside the [supported projection and gradient types](../features/clumsy-tensor.md#paged-attention). A declined operation without a tracked input is the CPU's to compute when [implicit transfers are permitted](../runtime/transfers.md#automatic-input-transfers), which lists the operations that take that last resort and those that keep the refusal. An F64 sum requires a compatible Float64 record; decimal sums are not supported. Other reduction shaders may be published without a corresponding Tensor route. The provider answers a kernel launch from its module's embedded entry table, without loading or compiling the module, so Tensor refuses an entry the module does not publish where it [asks the provider](dynamic.md#semantic-operations-and-kernel-entries). Ordinary launches report incompatible entries at preparation. Tracked matmul checks the required backward entries against device limits before recording, including the 512-invocation workgroup required for a full sum. |
 
 Check each [shader record](spirv.md#entry-records) against the device's
 capabilities. For example, in a build with `--int64 native` the strided unary entries can use 64-bit
@@ -328,6 +328,32 @@ adapter that supports [the launch and binding limits](../features/clumsy-kernels
 The step keeps both moments encoded on the device, optionally updates an F32
 master and reads back one status byte per block. A numerical error can follow
 partial writes: restore the complete checkpoint before continuing.
+
+### One BF16 SmolLM3 step
+
+Run a single supervised fine-tuning step on Vulkan SPIR-V. Prepare the
+[generated fixtures](../development/testing.md#generated-binary-fixtures) with
+`cargo xtask fixture` on a CUDA machine with BF16 FlashAttention. The test uses
+those saved answers, not a live CUDA device. Build the [shader store](#enable-and-select)
+with the [BF16 paged attention entries](../features/clumsy-tensor.md#paged-attention).
+
+```sh
+CLUMSY_DEVICE='wgpu(adapter=0)' CLUMSY_AUTO_TRANSFER=0 \
+  cargo test --locked -p clumsy-transformer --no-default-features --features clumsy-nn/wgpu \
+  --test smollm3_training -- --ignored --exact bf16_sft_matches_hf_cuda_loss_gradients_and_adamw_step --nocapture
+```
+
+The tiny four-layer model uses BF16 RMSNorm and paged attention with four query
+heads and two KV heads. It sees all six tokens; the first three labels are
+masked. The test compares logits, F32 loss and all 38 BF16 parameter gradients
+with Hugging Face on CUDA at `3e-5 + 3e-5 * abs(expected)`.
+
+AdamW uses `MomentPolicy::Dense` and `MasterWeights::Working`. One step updates
+F32 masters and both moments on the same device and publishes BF16 weights.
+The test reads back all four tensors per parameter and compares them with
+PyTorch CUDA at `1e-6 + 1e-6 * abs(expected)`. It prints the device, loss and
+embedded SPIR-V archive digests. This is a first-order check on a seeded model,
+not a training run on SmolLM3-3B or a check of compressed optimizer state.
 
 ## Qwen3.5 text inference
 

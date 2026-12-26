@@ -1,4 +1,4 @@
-"""Offline source selection regressions for full checkpoint fixtures."""
+"""Offline source selection and reference reuse regressions."""
 import argparse
 import contextlib
 import io
@@ -7,7 +7,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import numpy as np
 from safetensors.numpy import save_file
@@ -29,6 +29,39 @@ def prepare_answers(checkpoint):
     results(directory / "answers.safetensors", "cached.2.logits", "flash.cached.2.logits")
     (directory / "trace.safetensors").touch()
     return directory
+
+
+def offline_cuda():
+    # Restoring sys.modules after importing torch would unload its native extension from the cache.
+    torch = Mock()
+    torch.cuda.is_available.return_value = True
+    torch.cuda.get_device_name.return_value = "test"
+    return patch.dict(sys.modules, {"torch": torch, "huggingface_hub": None})
+
+
+class TinyFixtureTest(unittest.TestCase):
+    def test_gradient_only_answers_refresh_just_smollm3_training(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(fixture, "ROOT", Path(tmp)), \
+                patch.object(fixture, "has_qwen_reference", return_value=True), \
+                offline_cuda(), patch.object(fixture, "run") as generate:
+            for marker in ("cpu.json", "cuda.json"):
+                (fixture.ROOT / marker).touch()
+            visual = fixture.ROOT / "gemma4-image-smoke"
+            visual.mkdir()
+            for name in ("model.safetensors", "config.json", "processor_config.json"):
+                (visual / name).touch()
+            model = fixture.ROOT / "smollm3"
+            model.mkdir()
+            (model / "training.json").write_text(json.dumps({"parameters": ["p"]}))
+            tensors = model / "training.safetensors"
+            original = ("logits", "loss", "grad.p")
+            results(tensors, *original)
+            fixture.tiny()
+            generate.assert_called_once()
+            results(tensors, *original, "weight.p", "master.p", "exp_avg.p", "exp_avg_sq.p")
+            fixture.tiny()
+            generate.assert_called_once_with("smollm3", "--training-fixture", model, "--device", "cuda:0",
+                                             "--output", model / "training.json")
 
 
 class FullFixtureTest(unittest.TestCase):
@@ -80,7 +113,7 @@ class FullFixtureTest(unittest.TestCase):
 
     def test_missing_flash_answer_regenerates_from_prepared_weights(self):
         with tempfile.TemporaryDirectory() as tmp, patch.object(fixture, "ROOT", Path(tmp) / "generated"), \
-                patch.dict(sys.modules, {"huggingface_hub": None}):
+                offline_cuda():
             model = fixture.ROOT / fixture.MODELS["qwen3_5"]
             model.mkdir(parents=True)
             (model / "config.json").write_text('{"model_type":"qwen3_5"}')
@@ -92,9 +125,7 @@ class FullFixtureTest(unittest.TestCase):
                 self.assertEqual((kind, checkpoint.resolve()), ("qwen3_5", model))
                 results(tensor, *stock, *(f"flash.{key}" for key in stock))
 
-            with patch("torch.cuda.is_available", return_value=True), \
-                    patch("torch.cuda.get_device_name", return_value="test"), \
-                    patch.object(fixture, "run", side_effect=generate) as generator:
+            with patch.object(fixture, "run", side_effect=generate) as generator:
                 for _ in range(2):
                     fixture.full(str(model), argparse.ArgumentParser())
                 generator.assert_called_once()

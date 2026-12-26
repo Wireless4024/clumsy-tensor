@@ -1,6 +1,10 @@
 //! Persistent page values carry K/V producer edges. Copies are limited to
 //! tracked execution: inference retains the mutable slab and its launch path.
 use super::*;
+use crate::operation::kernel::{
+    Input,
+    Output,
+};
 use crate::operation::shape;
 use crate::operation::{
     self,
@@ -35,6 +39,8 @@ use clumsy_kernels::nn::paged::flash::prepare::{
     PrepareArgs,
     clumsy_attention_backward_prepare,
 };
+#[cfg(feature = "dynamic")]
+use clumsy_kernels::nn::paged::portable::clumsy_attention_stream_backward_bf16;
 
 pub(super) async fn copy_page<const B: bool>(cache: &mut PagedKv<B>, source: u32, destination: u32) -> Result<()> {
     if cache.history.iter().all(Option::is_none) {
@@ -204,15 +210,16 @@ impl TensorOperation<3, 1> for Attention {
             self.tracked,
         )
         .await?;
-        cx.finish(output, |save| {
+        cx.finish(output.clone(), |save| {
             let flash = self.batch.flash.as_ref().context("missing attention metadata")?;
-            Ok(Backward {
+            let lse = lse.context("tracked attention needs final LSE")?;
+            let backward = Backward {
                 query: save.input(0)?,
                 keys: save.input(1)?,
                 values: save.input(2)?,
                 output: save.output(0)?,
                 cache: save.auxiliary(&cache),
-                lse: save.auxiliary(&lse.context("tracked attention needs final LSE")?),
+                lse: save.auxiliary(&lse),
                 tables: save.auxiliary(&self.batch.tables),
                 queries: save.auxiliary(&self.batch.queries),
                 tiles: save.auxiliary(&flash.tiles),
@@ -230,7 +237,43 @@ impl TensorOperation<3, 1> for Attention {
                 round_probability: self.round_probability,
                 causal: flash.causal,
                 key_length: self.batch.max_len,
-            })
+            };
+            #[cfg(feature = "dynamic")]
+            if let Device::Dynamic(provider) = query.device().to_owned() {
+                // Check the adjoint before publishing a tracked result. The new
+                // dense BF16 output also models the eventual packed BF16 seed.
+                let device = query.device().to_owned();
+                let shape = [self.batch.tokens, heads as usize, self.dim as usize];
+                let expanded = [self.capacity, shape[1], shape[2]];
+                let dq = ValueSpec::dense::<f32>(&shape, device.clone())?;
+                let kv = ValueSpec::dense::<f32>(&expanded, device.clone())?;
+                Kernel::new(&device, &MODULE, &clumsy_attention_stream_backward_bf16::TYPED).offered_fresh(
+                    &provider,
+                    &[
+                        query,
+                        &cache,
+                        &output,
+                        &output,
+                        &lse,
+                        &self.batch.tables,
+                        &self.batch.queries,
+                    ],
+                    &[dq, kv.clone(), kv.clone()],
+                    |i, o, _| Ok(backward.packet(i, o, None, [true; 3])?.stream(self.round_probability)),
+                )?;
+                let group = heads as usize / self.kv_heads as usize;
+                if (keys.requires_grad() || values.requires_grad()) && use_finalize(group, keys.numel()) {
+                    let shape = [self.capacity, self.kv_heads as usize, self.dim as usize];
+                    let result = ValueSpec::dense::<BF16>(&shape, device.clone())?;
+                    Kernel::new(&device, &MODULE, &clumsy_attention_backward_finalize::TYPED).offered_fresh(
+                        &provider,
+                        &[],
+                        &[kv, result],
+                        |_, o, _| finalize_packet(o[0].dense::<f32>()?, &o[1], group, Some(self.scale)),
+                    )?;
+                }
+            }
+            Ok(backward)
         })
     }
 }
@@ -255,6 +298,78 @@ struct Backward {
     round_probability: bool,
     key_length: u32,
 }
+impl Backward {
+    fn packet(
+        &self,
+        input: &[Input<'_>],
+        output: &[Output<'_>],
+        schedule: Option<u32>,
+        needed: [bool; 3],
+    ) -> Result<BackwardArgs> {
+        let prepared = schedule.is_some();
+        let q = input[0].layout();
+        let cache = input[1].layout();
+        Ok(BackwardArgs {
+            query: Global::new(input[0].dense()?),
+            cache: Global::new(input[1].dense()?),
+            output: Global::new(input[2].dense()?),
+            grad: Global::new(input[3].dense()?),
+            lse: Global::new(input[4].dense()?),
+            tables: Global::new(input[5].dense()?),
+            queries: Global::new(input[6].dense()?),
+            dq: Global::new_mut(if prepared {
+                core::ptr::null_mut()
+            } else {
+                output[0].dense()?
+            }),
+            dk: Global::new_mut(output[1].dense()?),
+            dv: Global::new_mut(output[2].dense()?),
+            query_strides: std::array::from_fn(|i| q.stride(i) as u64),
+            value_offset: (cache.numel() / 2) as u64,
+            tokens: u32::try_from(q.dim(0))?,
+            heads: u32::try_from(q.dim(1))?,
+            kv_heads: u32::try_from(cache.dim(1))?,
+            dim: u32::try_from(q.dim(2))?,
+            block_size: self.block_size,
+            scale: self.scale,
+            window: self.window.unwrap_or(0),
+            causal: u32::from(self.causal),
+            key_length: self.key_length,
+            schedule: schedule.unwrap_or(0),
+            tiles: Global::new(if prepared { input[7].dense()? } else { core::ptr::null() }),
+            tile_count: if prepared { self.tile_count } else { 0 },
+            group_count: if prepared { self.group_count } else { 0 },
+            groups: Global::new(if prepared { input[8].dense()? } else { core::ptr::null() }),
+            delta: Global::new(if prepared { input[9].dense()? } else { core::ptr::null() }),
+            dq_accum: Global::new_mut(if prepared {
+                output[0].dense()?
+            } else {
+                core::ptr::null_mut()
+            }),
+            tile_rows: self.tile_rows,
+            requested: u32::from(needed[0]) | (u32::from(needed[1]) << 1) | (u32::from(needed[2]) << 2),
+        })
+    }
+}
+
+fn use_finalize(group: usize, elements: usize) -> bool {
+    // Larger groups may select the column tree; a single retained element
+    // selects the native full-sum tree. Preserve those routes.
+    group == 1 || ((2..128).contains(&group) && elements != 1)
+}
+
+fn finalize_packet(source: *const f32, output: &Output<'_>, group: usize, scale: Option<f32>) -> Result<FinalizeArgs> {
+    Ok(FinalizeArgs {
+        source: Global::new(source),
+        output: Global::new_mut(output.dense()?),
+        elements: u64::try_from(output.layout().numel())?,
+        dim: u32::try_from(output.layout().dim(2))?,
+        group: u32::try_from(group)?,
+        scale: scale.unwrap_or(1.0),
+        scaled: u32::from(scale.is_some()),
+    })
+}
+
 impl Vjp<3, 1> for Backward {
     async fn gradients(
         &self,
@@ -279,8 +394,6 @@ impl Vjp<3, 1> for Backward {
         let lse = cx.value(&self.lse)?;
         let tables = cx.value(&self.tables)?;
         let queries = cx.value(&self.queries)?;
-        let tiles = cx.value(&self.tiles)?;
-        let groups = cx.value(&self.groups)?;
         let grad = grad.to_dtype(DType::BF16).await?.contiguous().await?;
         let device = query.device().to_owned();
         let shape = query.layout().dims().collect::<Vec<_>>();
@@ -292,38 +405,45 @@ impl Vjp<3, 1> for Backward {
         } else {
             &clumsy_paged_backward_bf16::TYPED
         };
-        let prepared = clumsy_kernels::nn::paged::backward::shared_bytes(dim, 0) != 0
+        let schedule = if clumsy_kernels::nn::paged::backward::shared_bytes(dim, 0) != 0
             && shape[0] != 0
             && self.tile_count != 0
-            && self.group_count != 0;
-        let schedule = if prepared {
+            && self.group_count != 0
+        {
             let available = match &device {
-                Device::Cpu => usize::MAX,
+                Device::Cpu => Some(usize::MAX),
                 #[cfg(feature = "cuda")]
                 Device::Cuda(device) => {
                     let resources = device.modules().borrow_mut().resources(&MODULE, entry)?;
-                    device
-                        .gpu()
-                        .shared_bytes_per_workgroup_optin
-                        .saturating_sub(resources.static_shared_bytes)
-                }
-                #[cfg(feature = "hip")]
-                Device::Hip(device) => {
-                    let resources = device.modules().borrow_mut().resources(&MODULE, entry)?;
-                    resources.max_dynamic_shared_bytes.min(
+                    Some(
                         device
                             .gpu()
                             .shared_bytes_per_workgroup_optin
                             .saturating_sub(resources.static_shared_bytes),
                     )
                 }
+                #[cfg(feature = "hip")]
+                Device::Hip(device) => {
+                    let resources = device.modules().borrow_mut().resources(&MODULE, entry)?;
+                    Some(
+                        resources.max_dynamic_shared_bytes.min(
+                            device
+                                .gpu()
+                                .shared_bytes_per_workgroup_optin
+                                .saturating_sub(resources.static_shared_bytes),
+                        ),
+                    )
+                }
                 #[cfg(feature = "dynamic")]
-                Device::Dynamic(_) => anyhow::bail!("dynamic backend does not provide native paged attention"),
+                Device::Dynamic(_) => None,
             };
-            select_schedule(dim, available).context("insufficient shared memory for FA2 backward")?
+            available
+                .map(|bytes| select_schedule(dim, bytes).context("insufficient shared memory for FA2 backward"))
+                .transpose()?
         } else {
-            0
+            None
         };
+        let prepared = schedule.is_some();
         let dq_elements = if prepared {
             accumulator_elements(self.tile_count, u32::try_from(shape[1])?, dim, self.tile_rows)
                 .context("FA2 gradient accumulator extent overflow")?
@@ -370,72 +490,45 @@ impl Vjp<3, 1> for Backward {
         // forward's saved snapshot.
         unsafe {
             #[cfg(feature = "cuda")]
-            if let Device::Cuda(device) = &device {
+            if let (Device::Cuda(device), Some(schedule)) = (&device, schedule) {
                 let shared = clumsy_kernels::nn::paged::backward::shared_bytes(dim, schedule);
                 if shared != 0 {
                     device.set_max_dynamic_shared_bytes(&MODULE, entry, shared)?;
                 }
             }
-            let mut inputs = vec![&query, &cache, &output, &grad, &lse, &tables, &queries, &tiles, &groups];
+            let mut inputs = vec![&query, &cache, &output, &grad, &lse, &tables, &queries];
+            let (tiles, groups);
             if let Some(delta) = &delta {
+                tiles = cx.value(&self.tiles)?;
+                groups = cx.value(&self.groups)?;
+                inputs.extend([&tiles, &groups]);
                 inputs.push(delta);
             }
-            Kernel::new(&device, &MODULE, entry)
-                .write_into(
-                    &inputs,
-                    &mut [&mut dq, &mut dk, &mut dv],
-                    &[],
-                    &(),
-                    |input, output, _| {
-                        Ok(BackwardArgs {
-                            query: Global::new(input[0].dense()?),
-                            cache: Global::new(input[1].dense()?),
-                            output: Global::new(input[2].dense()?),
-                            grad: Global::new(input[3].dense()?),
-                            lse: Global::new(input[4].dense()?),
-                            tables: Global::new(input[5].dense()?),
-                            queries: Global::new(input[6].dense()?),
-                            dq: Global::new_mut(if prepared {
-                                core::ptr::null_mut()
-                            } else {
-                                output[0].dense()?
-                            }),
-                            dk: Global::new_mut(output[1].dense()?),
-                            dv: Global::new_mut(output[2].dense()?),
-                            query_strides: std::array::from_fn(|i| query.layout().stride(i) as u64),
-                            value_offset: keys.numel() as u64,
-                            tokens: u32::try_from(shape[0])?,
-                            heads: u32::try_from(shape[1])?,
-                            kv_heads: u32::try_from(kv_shape[1])?,
-                            dim: u32::try_from(shape[2])?,
-                            block_size: self.block_size,
-                            scale: self.scale,
-                            window: self.window.unwrap_or(0),
-                            causal: u32::from(self.causal),
-                            key_length: self.key_length,
-                            schedule,
-                            tiles: Global::new(input[7].dense()?),
-                            tile_count: self.tile_count,
-                            group_count: self.group_count,
-                            groups: Global::new(input[8].dense()?),
-                            delta: Global::new(if prepared { input[9].dense()? } else { core::ptr::null() }),
-                            dq_accum: Global::new_mut(if prepared {
-                                output[0].dense()?
-                            } else {
-                                core::ptr::null_mut()
-                            }),
-                            tile_rows: self.tile_rows,
-                            requested: u32::from(needed[0]) | (u32::from(needed[1]) << 1) | (u32::from(needed[2]) << 2),
+            let gradients = &mut [&mut dq, &mut dk, &mut dv];
+            match &device {
+                #[cfg(feature = "dynamic")]
+                Device::Dynamic(_) => {
+                    Kernel::new(&device, &MODULE, &clumsy_attention_stream_backward_bf16::TYPED)
+                        .write_into(&inputs, gradients, &[], &(), |i, o, _| {
+                            Ok(self.packet(i, o, None, needed)?.stream(self.round_probability))
                         })
-                    },
-                )
-                .await?;
+                        .await?
+                }
+                _ => {
+                    Kernel::new(&device, &MODULE, entry)
+                        .write_into(&inputs, gradients, &[], &(), |i, o, _| {
+                            self.packet(i, o, schedule, needed)
+                        })
+                        .await?
+                }
+            }
         }
         // Raw launch preparation keeps all three buffers. Fast skips unrequested
         // products; both policies finalize only the requested gradients.
         let dq = if !needed[0] {
             None
         } else if prepared {
+            let tiles = cx.value(&self.tiles)?;
             // SAFETY: preparation initialized every padded accumulator slot;
             // main has finished enqueueing its unscaled additions on this owner.
             // Saved tiles partition the dense logical output, including empty keys.
@@ -469,10 +562,7 @@ impl Vjp<3, 1> for Backward {
         // grouped heads. Combining the F32 head accumulators first differs.
         async fn grouped(value: &Tensor, shape: &[usize], heads: usize, scale: Option<f32>) -> Result<Tensor> {
             let group = heads / shape[1];
-            let elements = shape.iter().product::<usize>();
-            // Larger groups may select the column tree; a single retained
-            // element selects the native full-sum tree. Preserve those routes.
-            if group == 1 || ((2..128).contains(&group) && elements != 1) {
+            if use_finalize(group, shape.iter().product()) {
                 let device = value.device().to_owned();
                 // SAFETY: raw accumulators are dense F32 in physical slot,
                 // query-head, channel order. The completed backward launch has
@@ -484,17 +574,7 @@ impl Vjp<3, 1> for Backward {
                             [ValueSpec::dense::<BF16>(shape, device.clone())?],
                             &[],
                             &(),
-                            |input, output, _| {
-                                Ok(FinalizeArgs {
-                                    source: Global::new(input[0].dense()?),
-                                    output: Global::new_mut(output[0].dense()?),
-                                    elements: u64::try_from(elements)?,
-                                    dim: u32::try_from(shape[2])?,
-                                    group: u32::try_from(group)?,
-                                    scale: scale.unwrap_or(1.0),
-                                    scaled: u32::from(scale.is_some()),
-                                })
-                            },
+                            |input, output, _| finalize_packet(input[0].dense()?, &output[0], group, scale),
                         )
                         .await?
                 };

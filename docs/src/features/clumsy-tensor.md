@@ -516,7 +516,7 @@ wherever the operations do.
 
 | Update | Working type | Parameter storage | State | CPU | CUDA and HIP | WGPU |
 | --- | --- | --- | --- | --- | --- | --- |
-| `AdamWUpdate` | F32 | F32 | Dense F32 moments | Yes | Yes | Yes, including a [two-layer classifier step on Vulkan](../backends/wgpu.md#first-order-training) |
+| `AdamWUpdate` | F32 | F32 | Dense F32 moments | Yes | Yes | Vulkan steps on [classifier parameters](../backends/wgpu.md#first-order-training) and [F32 masters for BF16 SmolLM3](../backends/wgpu.md#one-bf16-smollm3-step) |
 | `TypedAdamWUpdate`, `AdamWOptimizer` | F32, F64, DECIMAL128, DECIMAL512 | Any type whose working type is accepted | Dense moments in the working type | Yes | Yes, without decimals | F32 on F32: Yes. Other pairs follow the elementwise rows |
 | `SgdUpdate` | The same | The same | Dense velocity | Yes | Yes, without decimals | Follows the elementwise rows |
 | `Bnb8AdamWUpdate` | F32 | F32, BF16 | U8 codes with one F32 scale per 256 values | Yes | Yes | Vulkan SPIR-V, nine storage bindings |
@@ -700,14 +700,14 @@ be accepted. See [model loading](../models/loading.md) and
 
 | Entry | Element types | CPU, CUDA, HIP | WGPU | Training |
 | --- | --- | --- | --- | --- |
-| `Bf16PagedKv` | BF16 or F32 projections and queries | Yes | BF16 or F32 append to BF16 storage; streaming forward with optional window | First order on CPU/CUDA/HIP, for BF16 projections |
+| `Bf16PagedKv` | BF16 or F32 projections and queries | Yes | BF16 or F32 append to BF16 storage; streaming with optional window | First order for BF16 projections, including Vulkan SPIR-V |
 | `F32PagedKv` | F32 | Yes | F32 append and QK → softmax → AV forward, no sliding window | No |
 | `Fp8PagedKv`, `sdpa_fp8` | BF16 or F32 projections, scaled FP8 storage | Yes; CUDA needs [an image built for SM89 or later](../tensors/paged-attention.md#scaled-fp8-attention) | No | First order, straight-through |
 | `TurboQuantPagedKv` | BF16 projections, 1 to 8 bits each for keys and values | Yes | No | No |
 | `Q8PagedKv`, with `ggml` | BF16 projections | Yes | No | No |
-| `sdpa`, `sdpa_masked_window`, `sdpa_noncausal` | BF16 keys and values, BF16 or F32 queries | Yes | Forward | First order on CPU/CUDA/HIP. A tracked query must be BF16 |
-| `sdpa_padded_prefix` | Real rows only; ordinary noncausal inference, BF16 masked rounding when recording gradients for any Q, K or V | Yes | Forward | First order on CPU/CUDA/HIP |
-| `sdpa_masked_noncausal` | BF16 queries, keys and values | Yes | Forward | First order on CPU/CUDA/HIP |
+| `sdpa`, `sdpa_masked_window`, `sdpa_noncausal` | BF16 keys and values, BF16 or F32 queries | Yes | Vulkan SPIR-V | First order with BF16 Q/K/V |
+| `sdpa_padded_prefix` | Real rows only; ordinary noncausal inference, BF16 masked rounding when recording gradients for any Q, K or V | Yes | Vulkan SPIR-V | First order with BF16 Q/K/V |
+| `sdpa_masked_noncausal` | BF16 queries, keys and values | Yes | Vulkan SPIR-V | First order |
 
 The head dimension is at most 512 for every entry except `F32PagedKv`, which
 has no such cap. On WGPU, BF16 attention streams keys through a fixed workgroup
@@ -715,8 +715,9 @@ buffer instead of allocating a score matrix. It requires a compatible SPIR-V
 entry, not just WGSL. The [NN shaders](clumsy-kernels.md#attention-and-recurrent-shader-builds)
 accept independently strided K and V. KV append has WGSL entries, but F32 attention
 also needs compatible SPIR-V softmax shaders from `reduce` and a separate score tensor.
-Neither attention path supports backward on WGPU: the preparation and finalization
-shaders do not compute the main attention gradients.
+The F32 cache and F32 queries are forward only. Tracked Vulkan calls need the
+streaming training and backward entries, eleven storage bindings per shader
+stage (including the packet), and the finalization entry for the groups below.
 Keep the batch, cache and projections on one initialized owner.
 
 BF16 attention backward prepares raw Q, K and V gradient buffers together.
@@ -726,7 +727,7 @@ numerical-policy path still computes all three raw gradients. Both paths run
 final conversion, scaling and grouped-head reduction only for inputs that
 request a gradient. Frozen inputs remain saved numerical
 dependencies, and requested K/V gradients retain the per-query-head BF16
-rounding before grouped-head reduction. On CPU, CUDA and HIP, groups below
+rounding before grouped-head reduction. Groups below
 128 use one NN finalization pass per requested K/V gradient when the retained
 output has more than one element; a group of one also uses this pass and
 performs no reduction. Larger groups and the native single-output reduction

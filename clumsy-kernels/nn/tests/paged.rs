@@ -62,7 +62,9 @@ fn streaming_attention_masks_page_padding_and_rescales_prior_tiles() {
     use clumsy_compute::BF16;
     use clumsy_kernels_nn::paged::portable::{
         StreamArgs,
+        TrainingArgs,
         clumsy_attention_stream_bf16,
+        clumsy_attention_stream_training_bf16,
     };
     // The latest page comes first in memory. The largest score in the
     // window is in the earlier tile; masked values must never contribute.
@@ -72,15 +74,19 @@ fn streaming_attention_masks_page_padding_and_rescales_prior_tiles() {
     values[31] = BF16::from_f32(3.);
     values[0] = BF16::from_f32(6.);
     let mut output = [BF16::ZERO; 2];
+    let mut lse = [f32::NAN; 2];
+    let query = [BF16::from_f32(1.), BF16::ZERO];
+    let tables = [1, 0];
+    let queries = [0, 16];
     // SAFETY: both heads read the same two valid positions of the one KV
     // head and write distinct output elements. The supplied table covers both.
     unsafe {
-        clumsy_attention_stream_bf16(StreamArgs {
-            query: Global::new([BF16::from_f32(1.), BF16::ZERO].as_ptr()),
+        let stream = StreamArgs {
+            query: Global::new(query.as_ptr()),
             key: Global::new(keys.as_ptr()),
             value: Global::new(values.as_ptr()),
-            tables: Global::new([1, 0].as_ptr()),
-            queries: Global::new([0, 16].as_ptr()),
+            tables: Global::new(tables.as_ptr()),
+            queries: Global::new(queries.as_ptr()),
             output: Global::new_mut(output.as_mut_ptr()),
             strides: [[1; 3]; 3],
             tokens: 1,
@@ -94,7 +100,16 @@ fn streaming_attention_masks_page_padding_and_rescales_prior_tiles() {
             ascending: 0,
             columns: 16,
             scale: core::f32::consts::LN_2,
+        };
+        clumsy_attention_stream_bf16(stream);
+        assert_eq!(output.map(BF16::to_f32), [4., 4.5]);
+        clumsy_attention_stream_training_bf16(TrainingArgs {
+            stream,
+            lse: Global::new_mut(lse.as_mut_ptr()),
         });
     }
     assert_eq!(output.map(BF16::to_f32), [4., 4.5]);
+    for (actual, expected) in lse.into_iter().zip([3f32.ln(), 2f32.ln()]) {
+        assert!((actual - expected).abs() < 1e-6, "{actual} != {expected}");
+    }
 }

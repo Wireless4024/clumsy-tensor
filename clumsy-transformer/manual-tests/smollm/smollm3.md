@@ -15,6 +15,10 @@ The full SmolLM3-3B HIP comparison remains unresolved. Tiny models and passing
 operator comparisons do not qualify that checkpoint. Preserve this distinction
 when reporting a supported loader, training smoke or native replay measurement.
 
+For the [one-step BF16 training check on Vulkan](../../../docs/src/backends/wgpu.md#one-bf16-smollm3-step),
+use the generated CUDA answers for the tiny model. The [training test](../../tests/smollm3_training.rs)
+compares the supervised gradients and AdamW update separately from the overfit and resume test.
+
 ## SmolLM3 MLP component export
 
 The [fixture entrypoint](../../tests/fixture.py) invokes
