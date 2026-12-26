@@ -226,7 +226,7 @@ impl Incoming {
     }
 
     /// The block of `lane` that this tensor lands in, taken as its memory, or `None` where
-    /// the lane lends no more.
+    /// the lane lends none for it. An error is what earlier work on the card left to report.
     #[cfg(all(target_os = "linux", any(feature = "cuda", feature = "hip")))]
     fn lend(&mut self, lane: &Lane) -> Result<Option<clumsy_runtime::gang::Block>> {
         let blocks = blocks(lane, &self.device)?;
@@ -262,16 +262,15 @@ impl Landing for Incoming {
     }
 
     /// A tensor of a slot or more lands in a block of its card. A card that cannot lend one
-    /// is no end of the transfer, which then lands as a shorter tensor does.
+    /// is no end of the transfer, which then lands as a shorter tensor does. What earlier
+    /// work on the card left to report ends the transfer, as it does at the first chunk of
+    /// one that lands in memory of its own.
     #[cfg(all(target_os = "linux", any(feature = "cuda", feature = "hip")))]
     fn block(&mut self, lane: &Lane) -> io::Result<Option<clumsy_runtime::gang::Block>> {
         if self.target.is_some() || self.bytes < lane.slots().slot_bytes() {
             return Ok(None);
         }
-        Ok(self.lend(lane).unwrap_or_else(|error| {
-            crate::pool::card::unlent(&error);
-            None
-        }))
+        self.lend(lane).map_err(io::Error::other)
     }
 
     async fn land(&mut self, lane: &Lane, offset: usize, chunk: Chunk<'_>) -> io::Result<()> {

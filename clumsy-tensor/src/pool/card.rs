@@ -549,13 +549,17 @@ impl<B: GpuBackend> Pool<B> {
         let length = kept.whole.len();
         // The peer's card writes a block that is lent again, and knows nothing of what this
         // process does with it. What this card was told to do with the block is on its
-        // stream by now, and the lane waits for that. A read that still holds a range of the
-        // block is on no stream yet, and whatever else holds its memory, as a captured
-        // graph holds what it reads, may use it at any later time: such a block is not lent
-        // again. A stream that captures records no point.
-        let alone = Rc::strong_count(kept.whole.allocation()) == 1 && !kept.whole.allocation().access().has_leases();
+        // stream by now, and the lane waits for that. A block that something else can
+        // still reach is not lent again. A stream that captures records no point.
+        let alone = super::unshared(&kept.whole);
         let after = if finished && alone {
-            self.stream.record_event().ok()
+            // What earlier work on the card left to report is not this drop's to take: it
+            // stays for the next call that can pass it on.
+            let card = self.stream.context();
+            let earlier = card.check_err();
+            let after = self.stream.record_event().ok();
+            card.record_err(earlier);
+            after
         } else {
             None
         };
@@ -625,12 +629,36 @@ impl Blocks {
 
     /// A block for a value of `dtype` in `bytes` bytes, and the storage of that value in
     /// it, which gives the block back when its last owner is dropped. `None` where this
-    /// lane lends no more. [`fresh`](Block::fresh) is `None` for a block that was lent before.
+    /// lane lends none for it: it lends no more, or its card set out to lend and could not,
+    /// which it [says once](unlent). [`fresh`](Block::fresh) is `None` for a block that was
+    /// lent before.
+    ///
+    /// An error is what earlier work on the card left to report. It is that work's failure
+    /// and no word on whether the card lends, so it is the caller's to pass on.
     ///
     /// # Safety
     /// The caller reads none of the storage and lets nothing else read it before every byte
     /// of it is written with values of `dtype`, by the peer's card or by range writes.
     pub(crate) unsafe fn take(self: &Rc<Self>, dtype: DType, bytes: usize) -> Result<Option<(Block, Storage)>> {
+        match &*self.pools.borrow() {
+            #[cfg(feature = "cuda")]
+            Pools::Cuda(pool) => pool.stream.context().check_err()?,
+            #[cfg(feature = "hip")]
+            Pools::Hip(pool) => pool.stream.context().check_err()?,
+        }
+        // SAFETY: the caller keeps this function's contract, which is that one's.
+        let block = unsafe { self.block(dtype, bytes) };
+        Ok(block.unwrap_or_else(|error| {
+            unlent(&error);
+            None
+        }))
+    }
+
+    /// As [`take`](Self::take), with every failure of the card to lend as an error.
+    ///
+    /// # Safety
+    /// As [`take`](Self::take).
+    unsafe fn block(self: &Rc<Self>, dtype: DType, bytes: usize) -> Result<Option<(Block, Storage)>> {
         let taken = match (&mut *self.pools.borrow_mut(), &self.device) {
             #[cfg(feature = "cuda")]
             (Pools::Cuda(pool), Device::Cuda(device)) => pool.take(bytes)?.map(|(number, memory, fresh)| {
@@ -730,7 +758,7 @@ impl Drop for Loan {
 /// Tell whoever reads this process's standard error that a card set out to lend a block and
 /// could not, once for the process: what would have landed there lands as it does with no
 /// block, and nothing else would show it.
-pub(crate) fn unlent(error: &anyhow::Error) {
+fn unlent(error: &anyhow::Error) {
     static SAID: Once = Once::new();
     SAID.call_once(|| {
         let line = format!(
@@ -812,6 +840,30 @@ mod tests {
         drop(held);
     }
 
+    /// What earlier work on a card left to report is the error of the next tensor that asks
+    /// for a block, and no word on whether the card lends. A card that cannot lend gives no
+    /// block and no error. A block that comes back leaves what is to report where it was.
+    fn a_card_reports_what_earlier_work_left<B: GpuBackend>(device: &Device, card: &Rc<clumsy_gpu_driver::Device<B>>) {
+        const BYTES: usize = 4 << 20;
+        const LEFT: &str = "left by earlier work";
+        let blocks = Rc::new(Blocks::over(Gone::default(), device).unwrap());
+        let leave = || card.record_err::<()>(Err(clumsy_gpu_driver::Error::Invalid(LEFT)));
+        // SAFETY: nothing reads any of these storages.
+        let take = |bytes| unsafe { blocks.take(DType::U8, bytes) };
+        leave();
+        let error = take(BYTES).err().expect("a block for a tensor after work that failed");
+        assert!(format!("{error:#}").contains(LEFT), "{error:#}");
+        // No card lends memory of no bytes.
+        assert!(take(0).unwrap().is_none());
+        let (block, storage) = take(BYTES).unwrap().expect("a lane that lends");
+        blocks.finished(block.number);
+        leave();
+        drop(storage);
+        assert_eq!(blocks.idle().0, 1, "a block waits whatever earlier work left to report");
+        let left = card.check_err().expect_err("what earlier work left is still to report");
+        assert!(left.to_string().contains(LEFT), "{left}");
+    }
+
     /// A block that comes back while its card has work left that it was given before is
     /// passed over, and lent again once the card has done that work. `busy` gives the card
     /// work that lasts: what stands for a kernel that still reads the tensor.
@@ -883,6 +935,7 @@ mod tests {
         let device = Device::Cuda(card.clone());
         a_block_waits_for_the_next_tensor_of_its_length(&device, || card.stream().synchronize().unwrap());
         a_block_that_is_still_held_is_let_go(card.stream(), "cuda");
+        a_card_reports_what_earlier_work_left(&device, card.context());
         let stream = card.stream().clone();
         // SAFETY: nothing reads the memory, which the card only fills.
         let mut scratch = unsafe { stream.alloc::<u8>(SCRATCH) }.unwrap();
@@ -906,6 +959,7 @@ mod tests {
         let device = Device::Hip(card.clone());
         a_block_waits_for_the_next_tensor_of_its_length(&device, || card.stream().synchronize().unwrap());
         a_block_that_is_still_held_is_let_go(card.stream(), "hip");
+        a_card_reports_what_earlier_work_left(&device, card.context());
         let stream = card.stream().clone();
         // SAFETY: nothing reads the memory, which the card only fills.
         let mut scratch = unsafe { stream.alloc::<u8>(SCRATCH) }.unwrap();

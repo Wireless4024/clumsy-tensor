@@ -221,3 +221,54 @@ async fn warm_scope_preserves_native_recording_capture_and_functional_backward()
     drop(graph);
     Ok(())
 }
+
+/// A captured graph holds the memory its launches read. Such memory goes to no other
+/// tensor when the tensor it was allocated for is dropped, so a later launch reads the
+/// values that were captured.
+#[cfg(any(feature = "cuda", feature = "hip"))]
+#[clumsy_compute_macros::test]
+async fn backing_that_a_captured_graph_reads_is_not_reused_under_it() -> Result<()> {
+    use clumsy_tensor::{
+        NativeGraphCapture,
+        without_tuning,
+    };
+    let device = Device::from_env()?;
+    if matches!(device, Device::Cpu) {
+        return Ok(());
+    }
+    let source = Tensor::from_slice_on(&[1f32, 2., 3., 4., 5., 6.], &[3, 2], &device).await?;
+    let other = Tensor::from_slice_on(&[9f32; 6], &[3, 2], &device).await?;
+    let pool = TensorPool::new(1 << 20);
+    let pooled = pool.scope(source.copy()).await?;
+    assert_eq!(pool.stats().misses, 1, "the copy is in backing of the pool");
+    let work = async || pooled.sqr().await;
+    let mut frame = NativeGraphCapture::record(&device)?;
+    drop(without_tuning(work).await?);
+    // SAFETY: the exclusive stream repeats the same recorded operation, with its
+    // initialized direct input retained through capture and the provisional output dropped.
+    unsafe {
+        frame.begin_capture()?;
+    }
+    let output = without_tuning(work).await;
+    let graph = frame.finish();
+    let output = output?;
+    let mut graph = graph?;
+    let idle = pool.stats().cached_blocks;
+    drop(pooled);
+    assert_eq!(
+        pool.stats().cached_blocks,
+        idle,
+        "backing that a graph holds waits for another tensor"
+    );
+    // A tensor of as many bytes, which a pool that had kept that backing would put there.
+    let later = pool.scope(other.copy()).await?;
+    device.synchronize().await?;
+    // SAFETY: the graph retains the input it captured, and the output remains live.
+    unsafe {
+        graph.launch()?;
+    }
+    assert_eq!(&*values(&output).await?, &[1., 4., 9., 16., 25., 36.]);
+    assert_eq!(&*values(&later).await?, &[9.; 6]);
+    drop(graph);
+    Ok(())
+}
