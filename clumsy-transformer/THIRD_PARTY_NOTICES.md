@@ -354,8 +354,10 @@ The same generator's `--training-fixture` mode writes
 `smollm3/training.json` and
 `smollm3/training.safetensors` in the generated fixture directory: original full-sequence logits,
 shifted/prompt-masked loss and every required parameter
-gradient from the actual BF16 HF model and CUDA FlashAttention. Its metadata
-pins PyTorch's revision and Transformers' version. No upstream training loop,
+gradient from the actual BF16 HF model and CUDA FlashAttention. PyTorch CUDA
+`AdamW` takes one step on F32 master weights using those gradients. The fixture
+includes the updated masters, both F32 moments and the rounded BF16 weights.
+Its metadata pins PyTorch's revision and Transformers' version. No upstream training loop,
 test vectors or autograd implementation are copied.
 These are reference-only outputs, not redistributed pretrained model weights.
 The independently authored scheduler and trace/replay tools retain MIT OR Apache-2.0.

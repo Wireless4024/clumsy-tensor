@@ -993,7 +993,8 @@ impl<const BF16_STORAGE: bool> PagedKv<BF16_STORAGE> {
 /// `window` counts visible positions including the query; None is unbounded.
 /// Dense execution requires BF16 K/V and BF16 or F32 Q. Q is narrowed for BF16
 /// matrix arithmetic; output rounds to BF16 and is stored in Q's dtype. Tracked
-/// dense execution requires BF16 Q. Shader providers support forward only.
+/// dense execution requires BF16 Q. Vulkan SPIR-V uses streaming BF16 attention
+/// with saved row statistics for first-order reverse differentiation.
 /// If any input is encoded, uses [`sdpa_fp8`]
 /// and its input conversion instead.
 /// `scale` follows the [attention-scale contract](crate::paged#attention-scale).
@@ -1133,10 +1134,24 @@ async fn sdpa_dense_on_owner(
         heads as usize
     };
     #[cfg(feature = "dynamic")]
-    if matches!(device, Device::Dynamic(_)) && !tracked {
-        // Build only host metadata until the provider admits the operation.
-        let batch = dense_batch(position, count, length, reference_rows, &Device::Cpu).await?;
-        return stream_attention(&device, &batch, query, key, value, scale, window, padding_mask).await;
+    if matches!(device, Device::Dynamic(_)) {
+        if !tracked {
+            // Build only host metadata until the provider admits the operation.
+            let batch = dense_batch(position, count, length, reference_rows, &Device::Cpu).await?;
+            return Ok(
+                stream_attention(&device, &batch, query, key, value, scale, window, padding_mask, false)
+                    .await?
+                    .0,
+            );
+        }
+        ensure!(query.dtype() == DType::BF16, "SDPA backward requires BF16 Q");
+        let mut batch = dense_batch(position, count, length, reference_rows, &device).await?;
+        batch
+            .flash
+            .as_mut()
+            .context("missing dense tile metadata")?
+            .padding_mask = padding_mask;
+        return training::apply(&batch, query, key, value, scale, window, round_probability).await;
     }
     // Decide split-KV on its original row geometry before constructing metadata.
     // Halving the job count after selecting M128 must not trigger a new split.
@@ -1236,10 +1251,13 @@ async fn stream_attention(
     scale: f32,
     window: Option<u32>,
     padding_mask: bool,
-) -> Result<Tensor> {
+    save_lse: bool,
+) -> Result<(Tensor, Option<Tensor>)> {
     use clumsy_kernels::nn::paged::portable::{
         StreamArgs,
+        TrainingArgs,
         clumsy_attention_stream_bf16,
+        clumsy_attention_stream_training_bf16,
     };
 
     let causal = batch.flash.as_ref().context("missing attention metadata")?.causal;
@@ -1251,7 +1269,7 @@ async fn stream_attention(
     let columns = select_flash_limits(
         padded,
         query.dtype() == DType::BF16,
-        false,
+        save_lse,
         0,
         batch.max_len,
         padding_mask,
@@ -1262,7 +1280,6 @@ async fn stream_attention(
     .columns;
     let dtype = query.dtype();
     let spec = ValueSpec::dense::<BF16>(&[batch.tokens, heads, dim], device.clone())?;
-    let kernel = Kernel::new(device, &MODULE, &clumsy_attention_stream_bf16::TYPED);
     use crate::operation::kernel::{
         Input,
         Output,
@@ -1297,6 +1314,32 @@ async fn stream_attention(
             scale,
         })
     };
+    if save_lse {
+        // Tracked callers already own BF16 Q/K/V and a device-resident snapshot
+        // of both maps. No dtype conversion, speculative output or host map.
+        ensure!(dtype == DType::BF16, "streaming backward requires BF16 Q");
+        let lse = ValueSpec::dense::<f32>(&[batch.tokens, heads], device.clone())?;
+        // SAFETY: same visible slots and disjoint output rows as inference;
+        // the row leader also writes one final statistic to a fresh F32 buffer.
+        let [output, lse] = unsafe {
+            Kernel::new(device, &MODULE, &clumsy_attention_stream_training_bf16::TYPED)
+                .allocate(
+                    &[query, key, value, &batch.tables, &batch.queries],
+                    [spec.clone(), lse],
+                    &[],
+                    &(),
+                    |i, o, s| {
+                        Ok(TrainingArgs {
+                            stream: packet(i, o, s)?,
+                            lse: Global::new_mut(o[1].dense()?),
+                        })
+                    },
+                )
+                .await?
+        };
+        return Ok((output, Some(lse)));
+    }
+    let kernel = Kernel::new(device, &MODULE, &clumsy_attention_stream_bf16::TYPED);
     if let Device::Dynamic(provider) = device {
         kernel.offered_fresh(
             provider,
@@ -1313,7 +1356,7 @@ async fn stream_attention(
     // positions. The batch maps each visible position to a readable K/V row.
     // Each query head initializes its entire disjoint output row.
     let [output] = unsafe { kernel.allocate(&inputs, [spec.clone()], &[], &(), packet).await? };
-    output.to_dtype(dtype).await
+    Ok((output.to_dtype(dtype).await?, None))
 }
 
 /// Causal SDPA with E4M3FN matrix arithmetic. Shape, position, grouping and window
@@ -1353,9 +1396,9 @@ async fn flash_attention<T: TensorElement + flash::Element>(
     save_lse: bool,
 ) -> Result<(Tensor, Option<Tensor>)> {
     #[cfg(feature = "dynamic")]
-    if matches!(device, Device::Dynamic(_)) && !save_lse {
-        let output = stream_attention(device, batch, query, key, value, scale, window, false).await?;
-        return Ok((output, None));
+    if matches!(device, Device::Dynamic(_)) {
+        let padding = batch.flash.as_ref().context("missing attention metadata")?.padding_mask;
+        return stream_attention(device, batch, query, key, value, scale, window, padding, save_lse).await;
     }
     flash_attention_from::<T, Global<BF16>>(
         device,

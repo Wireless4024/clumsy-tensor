@@ -1,6 +1,10 @@
-//! Streaming attention for targets without a BF16 matrix engine. One workgroup
-//! owns a query head. A block of scores, its online normalization and the output
+//! Streaming attention for targets without a BF16 matrix engine. One forward
+//! workgroup owns a query row. Its scores, online normalization and output
 //! row fit in fixed workgroup storage, independently of the history length.
+use super::backward::{
+    self,
+    StreamBackwardArgs,
+};
 use clumsy_compute::{
     BF16,
     FusedMulAdd,
@@ -70,6 +74,27 @@ fn offset(strides: [u64; 3], token: usize, head: usize, channel: usize) -> usize
     token * strides[0] as usize + head * strides[1] as usize + channel * strides[2] as usize
 }
 
+/// Only a tracked forward binds the additional F32 statistics buffer.
+#[repr(C)]
+#[derive(Clone, Copy, clumsy_compute::KernelArg, clumsy_compute::ShaderArg)]
+pub struct TrainingArgs {
+    pub stream: StreamArgs,
+    pub lse: Global<f32, ReadWrite>,
+}
+
+#[clumsy_compute::kernel(plan)]
+fn admit_training(args: &TrainingArgs) -> Result<u64, clumsy_compute::launch::LaunchError> {
+    admit(&args.stream)
+}
+
+/// # Safety
+/// As for [`clumsy_attention_stream_bf16`], with disjoint writable LSE storage
+/// for one natural-log sum of exponentials per token and query head.
+#[clumsy_compute::kernel(admit=admit_training, shader_workgroup=[WIDTH,1,1])]
+pub unsafe fn clumsy_attention_stream_training_bf16(args: TrainingArgs) {
+    unsafe { stream(args.stream, Some(args.lse)) }
+}
+
 /// # Safety
 /// The validated packet covers readable Q/K/V and `[table, position]` per query.
 /// Each visible position has a valid initialized slot. Causal positions are below
@@ -77,6 +102,11 @@ fn offset(strides: [u64; 3], token: usize, head: usize, channel: usize) -> usize
 /// Launch a one-dimensional grid of complete workgroups.
 #[clumsy_compute::kernel(admit=admit, shader_workgroup=[WIDTH,1,1])]
 pub unsafe fn clumsy_attention_stream_bf16(args: StreamArgs) {
+    unsafe { stream(args, None) }
+}
+
+#[inline(always)]
+unsafe fn stream(args: StreamArgs, lse: Option<Global<f32, ReadWrite>>) {
     let scale = args.scale * core::f32::consts::LOG2_E;
     let dim = args.dim as usize;
     let heads = args.heads as usize;
@@ -164,7 +194,19 @@ pub unsafe fn clumsy_attention_stream_bf16(args: StreamArgs) {
                         }
                         scratch.set(i, BF16::from_f32(p).to_f32());
                     }
-                    scratch.set(MASS, low + high);
+                    let mass = low + high;
+                    scratch.set(MASS, mass);
+                    if let Some(lse) = lse
+                        && step == last - first
+                    {
+                        // An unsplit empty row uses +inf so backward reconstructs zero mass.
+                        let value = if mass == 0. || mass.is_nan() {
+                            f32::INFINITY
+                        } else {
+                            FusedMulAdd::mul_add(maximum, args.scale, clumsy_compute::math::log_f32_approx(mass))
+                        };
+                        lse.set(row, value);
+                    }
                 });
                 shared_barrier();
                 WorkItemDomain::Virtual(args.dim).for_each_item(|d| {
@@ -192,4 +234,39 @@ pub unsafe fn clumsy_attention_stream_bf16(args: StreamArgs) {
             row += execution::num_workgroups_x() as usize;
         }
     });
+}
+
+#[clumsy_compute::kernel(plan)]
+fn admit_backward(a: &StreamBackwardArgs) -> Result<u64, clumsy_compute::launch::LaunchError> {
+    use clumsy_compute::launch::LaunchError;
+    if a.heads == 0
+        || a.kv_heads == 0
+        || !a.heads.is_multiple_of(a.kv_heads)
+        || !(1..=512).contains(&a.dim)
+        || a.block_size == 0
+        || a.key_length == 0
+    {
+        return Err(LaunchError::InvalidWork("invalid streaming attention gradients"));
+    }
+    let limit = i32::MAX as u64 / 4;
+    if u64::from(a.tokens) * u64::from(a.heads) > limit / u64::from(a.dim)
+        || a.value_offset > limit / u64::from(a.heads / a.kv_heads)
+    {
+        return Err(LaunchError::ArithmeticOverflow);
+    }
+    Ok(u64::from(a.heads) * 32)
+}
+
+/// # Safety
+/// Saved BF16 query, dense cache (K then V), output, rounded gradient, LSE
+/// and maps cover every visible position. dQ covers the logical query shape;
+/// dK and dV are zeroed F32 `[physical slots, query heads, dim]` buffers.
+/// Writes are disjoint from each other and all inputs. Launch full subgroups.
+#[clumsy_compute::kernel(admit=admit_backward, shader_workgroup=[32,1,1])]
+pub unsafe fn clumsy_attention_stream_backward_bf16(a: StreamBackwardArgs) {
+    // The shader compiler cannot see the host admission checks on divisors.
+    if a.kv_heads == 0 || a.heads < a.kv_heads || a.block_size == 0 {
+        return;
+    }
+    unsafe { backward::scalar::<true>(a) }
 }

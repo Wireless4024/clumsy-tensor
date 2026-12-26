@@ -2,6 +2,8 @@
 //! probabilities without a dense score matrix. Matrix operands round to BF16;
 //! statistics and accumulated gradients are F32. Physical K/V slots collect all
 //! visible queries per query head through unordered F32 addition on CPU/CUDA/HIP.
+//! The streaming schedule gives each query head exclusive ownership of its
+//! physical-slot accumulators, including repeated mappings of a shared page.
 //! The caller rounds each head's dK/dV to BF16 before the GQA head reduction.
 use super::flash::bf16_backward;
 pub use super::flash::bf16_backward::{
@@ -20,7 +22,6 @@ use clumsy_compute::{
         ReadWrite,
     },
 };
-#[cfg(not(clumsy_spirv))]
 use clumsy_compute::{
     FusedMulAdd,
     math::exp2_f32_approx as exp2,
@@ -87,6 +88,69 @@ pub struct BackwardArgs {
     /// numerical-policy path computes all three regardless of this mask.
     /// All input/output extents and initialization requirements still apply.
     pub requested: u32,
+}
+
+/// The scalar rule only needs saved rows and page maps. No nullable tile or
+/// scratch bindings are part of the streaming shader's packet.
+#[repr(C)]
+#[derive(Clone, Copy, clumsy_compute::KernelArg, clumsy_compute::ShaderArg)]
+pub struct StreamBackwardArgs {
+    pub query: Global<BF16>,
+    pub cache: Global<BF16>,
+    pub output: Global<BF16>,
+    pub grad: Global<BF16>,
+    pub lse: Global<f32>,
+    pub tables: Global<u32>,
+    pub queries: Global<u32>,
+    pub dq: Global<f32, ReadWrite>,
+    pub dk: Global<f32, ReadWrite>,
+    pub dv: Global<f32, ReadWrite>,
+    pub query_strides: [u64; 3],
+    pub value_offset: u64,
+    pub tokens: u32,
+    pub heads: u32,
+    pub kv_heads: u32,
+    pub dim: u32,
+    pub block_size: u32,
+    pub scale: f32,
+    pub window: u32,
+    pub causal: u32,
+    pub key_length: u32,
+    /// Computed at host precision so the shader does not require Float64.
+    pub scale_log2: f32,
+    pub round_probability: u32,
+}
+
+#[cfg(not(clumsy_spirv))]
+impl BackwardArgs {
+    #[inline(always)]
+    pub fn stream(&self, round_probability: bool) -> StreamBackwardArgs {
+        StreamBackwardArgs {
+            query: self.query,
+            cache: self.cache,
+            output: self.output,
+            grad: self.grad,
+            lse: self.lse,
+            tables: self.tables,
+            queries: self.queries,
+            dq: self.dq,
+            dk: self.dk,
+            dv: self.dv,
+            query_strides: self.query_strides,
+            value_offset: self.value_offset,
+            tokens: self.tokens,
+            heads: self.heads,
+            kv_heads: self.kv_heads,
+            dim: self.dim,
+            block_size: self.block_size,
+            scale: self.scale,
+            window: self.window,
+            causal: self.causal,
+            key_length: self.key_length,
+            scale_log2: (f64::from(self.scale) * core::f64::consts::LOG2_E) as f32,
+            round_probability: u32::from(round_probability),
+        }
+    }
 }
 
 /// Dynamic shared storage for the selected BF16 backward policy and head width.
@@ -162,143 +226,165 @@ unsafe fn backward<const ROUND_PROBABILITY: bool>(a: BackwardArgs) {
         unsafe { bf16_backward::launch::<ROUND_PROBABILITY>(a, dim) };
         return;
     }
+    unsafe { scalar::<false>(a.stream(ROUND_PROBABILITY)) }
+}
+
+#[inline(always)]
+pub(super) unsafe fn scalar<const BY_HEAD: bool>(a: StreamBackwardArgs) {
     let dim = a.dim as usize;
     let width = a.kv_heads as usize * dim;
-    let scale_log2 = (f64::from(a.scale) * core::f64::consts::LOG2_E) as f32;
-    row::each_row(
-        a.tokens as usize * a.heads as usize,
+    let scale_log2 = a.scale_log2;
+    each_query::<BY_HEAD>(
+        a.tokens as usize,
+        a.heads as usize,
         dim,
         #[inline(always)]
-        || {
-            #[inline(always)]
-            move |index, row| {
-                let token = index / a.heads as usize;
-                let head = (index % a.heads as usize) as u32;
-                let kv_head = head / (a.heads / a.kv_heads);
-                let table = a.queries.get(token * 2) as usize;
-                let position = a.queries.get(token * 2 + 1);
-                let q = token * a.query_strides[0] as usize + head as usize * a.query_strides[1] as usize;
-                let output = index * dim;
-                let delta = unsafe {
+        move |index, row| {
+            let token = index / a.heads as usize;
+            let head = (index % a.heads as usize) as u32;
+            let kv_head = head / (a.heads / a.kv_heads);
+            let table = a.queries.get(token * 2) as usize;
+            let position = a.queries.get(token * 2 + 1);
+            let q = token * a.query_strides[0] as usize + head as usize * a.query_strides[1] as usize;
+            let output = index * dim;
+            let delta = unsafe {
+                row.fold_sum(
+                    Value::splat(()),
+                    #[inline(always)]
+                    |sum, d, _| {
+                        FusedMulAdd::mul_add(a.grad.get(output + d).to_f32(), a.output.get(output + d).to_f32(), sum)
+                    },
+                )
+            };
+            row.for_each(
+                Value::splat(()),
+                #[inline(always)]
+                |d, _| a.dq.set(output + d, 0f32),
+            );
+            let lse = a.lse.get(index);
+            let start = if a.window == 0 {
+                0
+            } else {
+                position.saturating_sub(a.window - 1)
+            };
+            // Keep one explicit range for both modes. The shader must visit
+            // causal rows too, including the query's own position.
+            let last = if a.causal != 0 {
+                position
+            } else if a.key_length != 0 {
+                a.key_length - 1
+            } else {
+                return; // dQ is already zero, and there are no K/V contributions.
+            };
+            for position in start..=last {
+                let block = a.tables.get(table + (position / a.block_size) as usize);
+                let slot = block as usize * a.block_size as usize + (position % a.block_size) as usize;
+                let key = slot * width + kv_head as usize * dim;
+                let value = a.value_offset as usize + key;
+                let kv_grad = (slot * a.heads as usize + head as usize) * dim;
+                let score = unsafe {
                     row.fold_sum(
                         Value::splat(()),
                         #[inline(always)]
                         |sum, d, _| {
                             FusedMulAdd::mul_add(
-                                a.grad.get(output + d).to_f32(),
-                                a.output.get(output + d).to_f32(),
+                                a.query.get(q + d * a.query_strides[2] as usize).to_f32(),
+                                a.cache.get(key + d).to_f32(),
                                 sum,
                             )
                         },
                     )
                 };
-                row.for_each(
-                    Value::splat(()),
+                let dp = unsafe {
+                    row.fold_sum(
+                        Value::splat(()),
+                        #[inline(always)]
+                        |sum, d, _| {
+                            FusedMulAdd::mul_add(a.grad.get(output + d).to_f32(), a.cache.get(value + d).to_f32(), sum)
+                        },
+                    )
+                };
+                // PyTorch's UNFUSE_FMA path scales the score and LSE separately.
+                // Reassociating the subtraction can change the BF16 dS rounding.
+                let probability = score.map(
                     #[inline(always)]
-                    |d, _| a.dq.set(output + d, 0f32),
+                    |score| exp2(score * scale_log2 - lse * core::f32::consts::LOG2_E),
                 );
-                let lse = a.lse.get(index);
-                let start = if a.window == 0 {
-                    0
-                } else {
-                    position.saturating_sub(a.window - 1)
-                };
-                let last = if a.causal != 0 {
-                    Some(position)
-                } else {
-                    a.key_length.checked_sub(1)
-                };
-                for position in last.into_iter().flat_map(|last| start..=last) {
-                    let block = a.tables.get(table + (position / a.block_size) as usize);
-                    let slot = block as usize * a.block_size as usize + (position % a.block_size) as usize;
-                    let key = slot * width + kv_head as usize * dim;
-                    let value = a.value_offset as usize + key;
-                    let kv_grad = (slot * a.heads as usize + head as usize) * dim;
-                    let score = unsafe {
-                        row.fold_sum(
-                            Value::splat(()),
-                            #[inline(always)]
-                            |sum, d, _| {
-                                FusedMulAdd::mul_add(
-                                    a.query.get(q + d * a.query_strides[2] as usize).to_f32(),
-                                    a.cache.get(key + d).to_f32(),
-                                    sum,
-                                )
-                            },
-                        )
-                    };
-                    let dp = unsafe {
-                        row.fold_sum(
-                            Value::splat(()),
-                            #[inline(always)]
-                            |sum, d, _| {
-                                FusedMulAdd::mul_add(
-                                    a.grad.get(output + d).to_f32(),
-                                    a.cache.get(value + d).to_f32(),
-                                    sum,
-                                )
-                            },
-                        )
-                    };
-                    // PyTorch's UNFUSE_FMA path scales the score and LSE separately.
-                    // Reassociating the subtraction can change the BF16 dS rounding.
-                    let probability = score.map(
+                let ds = probability.zip(
+                    dp.zip(
+                        delta,
                         #[inline(always)]
-                        |score| exp2(score * scale_log2 - lse * core::f32::consts::LOG2_E),
-                    );
-                    let ds = probability.zip(
-                        dp.zip(
-                            delta,
-                            #[inline(always)]
-                            |dp, delta| dp - delta,
-                        ),
-                        #[inline(always)]
-                        |p, dp| {
-                            let p = if ROUND_PROBABILITY {
-                                BF16::from_f32(p).to_f32()
-                            } else {
-                                p
-                            };
-                            BF16::from_f32(p * dp).to_f32()
-                        },
-                    );
-                    row.for_each(
-                        probability.zip(
-                            ds,
-                            #[inline(always)]
-                            |p, ds| (BF16::from_f32(p).to_f32(), ds),
-                        ),
-                        #[inline(always)]
-                        |d, (p, ds)| {
-                            let query = a.query.get(q + d * a.query_strides[2] as usize).to_f32();
-                            let key_value = a.cache.get(key + d).to_f32();
-                            let grad = a.grad.get(output + d).to_f32();
-                            let prior = a.dq.get(output + d);
-                            a.dq.set(output + d, FusedMulAdd::mul_add(ds, key_value, prior));
-                            a.dk.offset_elements(kv_grad + d).atomic_rmw(
-                                AtomicOp::Add,
-                                ds * query,
-                                core::sync::atomic::Ordering::Relaxed,
-                                Scope::Device,
-                            );
-                            a.dv.offset_elements(kv_grad + d).atomic_rmw(
-                                AtomicOp::Add,
-                                p * grad,
-                                core::sync::atomic::Ordering::Relaxed,
-                                Scope::Device,
-                            );
-                        },
-                    );
-                }
-                row.for_each(
-                    Value::splat(()),
+                        |dp, delta| dp - delta,
+                    ),
                     #[inline(always)]
-                    |d, _| {
-                        let value = a.dq.get(output + d);
-                        a.dq.set(output + d, value * a.scale);
+                    |p, dp| {
+                        let p = if a.round_probability != 0 {
+                            BF16::from_f32(p).to_f32()
+                        } else {
+                            p
+                        };
+                        BF16::from_f32(p * dp).to_f32()
+                    },
+                );
+                row.for_each(
+                    probability.zip(
+                        ds,
+                        #[inline(always)]
+                        |p, ds| (BF16::from_f32(p).to_f32(), ds),
+                    ),
+                    #[inline(always)]
+                    |d, (p, ds)| {
+                        let query = a.query.get(q + d * a.query_strides[2] as usize).to_f32();
+                        let key_value = a.cache.get(key + d).to_f32();
+                        let grad = a.grad.get(output + d).to_f32();
+                        let prior = a.dq.get(output + d);
+                        a.dq.set(output + d, FusedMulAdd::mul_add(ds, key_value, prior));
+                        if BY_HEAD {
+                            let i = kv_grad + d;
+                            a.dk.set(i, a.dk.get(i) + ds * query);
+                            a.dv.set(i, a.dv.get(i) + p * grad);
+                            return;
+                        }
+                        a.dk.offset_elements(kv_grad + d).atomic_rmw(
+                            AtomicOp::Add,
+                            ds * query,
+                            core::sync::atomic::Ordering::Relaxed,
+                            Scope::Device,
+                        );
+                        a.dv.offset_elements(kv_grad + d).atomic_rmw(
+                            AtomicOp::Add,
+                            p * grad,
+                            core::sync::atomic::Ordering::Relaxed,
+                            Scope::Device,
+                        );
                     },
                 );
             }
+            row.for_each(
+                Value::splat(()),
+                #[inline(always)]
+                |d, _| {
+                    let value = a.dq.get(output + d);
+                    a.dq.set(output + d, value * a.scale);
+                },
+            );
         },
     );
+}
+
+/// A streaming subgroup walks *all* queries of one head. The same lane
+/// revisits each (slot, head, channel), even for shared or repeated pages.
+#[inline(always)]
+unsafe fn each_query<const BY_HEAD: bool>(tokens: usize, heads: usize, dim: usize, visit: impl Fn(usize, row::Row)) {
+    if BY_HEAD {
+        row::each_row(heads, dim, || {
+            |head, row| {
+                for token in 0..tokens {
+                    visit(token * heads + head, row);
+                }
+            }
+        });
+    } else {
+        row::each_row(tokens * heads, dim, || visit);
+    }
 }

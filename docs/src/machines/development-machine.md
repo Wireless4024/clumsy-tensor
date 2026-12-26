@@ -2,11 +2,15 @@
 
 | Component | Configuration |
 | --- | --- |
+| Operating system | Ubuntu 24.04.4 LTS (x86-64) |
 | CPU | AMD Ryzen 9 9950X3D2, 16 cores / 32 threads. PBO: curve −25, clock +50 MHz; L3 as NUMA enabled. |
 | Memory | 4 × 32 GB DDR5-5600 ECC (`KSM56E46BD8KM-32HA`), running at 3600 MT/s with ECC enabled. |
 | Motherboard | ASUS ProArt X670E |
 | PCIe slot 1 | ASUS Prime Radeon RX 9070 XT OC Edition, PCIe 5.0 ×8 |
 | PCIe slot 2 | MSI GeForce RTX 4080 16 GB VENTUS 3X OC, PCIe 4.0 ×8 |
+
+For Vulkan results on this PC and the Apple M4 and Intel Iris Xe laptops,
+see [SPIR-V development: speed and status](spirv-dev.md).
 
 ## Portable inference throughput
 

@@ -1173,14 +1173,28 @@ async fn wgpu_dense_attention_streams_visible_keys_on_owner() -> Result<()> {
         assert!(actual.device().same_device(&owner.as_ref()));
         assert_eq!(to_le_bytes(actual).await?, to_le_bytes(&expected).await?);
     }
-    for result in [
-        sdpa(&moved[0].with_grad()?, &moved[1], &moved[2], 8, 0.125, None).await,
-        sdpa_noncausal(&moved[0], &moved[1].with_grad()?, &moved[2], 0.125).await,
-        sdpa_padded_prefix(&moved[0], &moved[1], &moved[2].with_grad()?, 0.125).await,
-    ] {
-        let error = result.unwrap_err();
-        assert!(error.is::<UnsupportedOperation>(), "{error:#}");
+    // Each operand alone requests an adjoint. In particular, padded-prefix
+    // training uses explicit-mask probability rounding, unlike its inference.
+    for index in 0..3 {
+        let gradient = async |inputs: &[Tensor]| -> Result<Tensor> {
+            let mut args = [inputs[0].clone(), inputs[1].clone(), inputs[2].clone()];
+            args[index] = args[index].with_grad()?;
+            let [q, k, v] = &args;
+            let y = match index {
+                0 => sdpa(q, k, v, 8, 0.125, None).await?,
+                1 => sdpa_noncausal(q, k, v, 0.125).await?,
+                _ => sdpa_padded_prefix(q, k, v, 0.125).await?,
+            };
+            let gradients = backward(&y, None, BackwardMode::Detached).await?;
+            Ok(gradients.get(&args[index])?.unwrap().clone())
+        };
+        let actual = gradient(&moved).await?;
+        assert!(actual.device().same_device(&owner.as_ref()));
+        assert_eq!(to_le_bytes(&actual).await?, to_le_bytes(&gradient(&host).await?).await?);
     }
+    let wide = moved[0].to_dtype(DType::F32).await?.with_grad()?;
+    let error = sdpa(&wide, &moved[1], &moved[2], 8, 0.125, None).await.unwrap_err();
+    assert!(format!("{error:#}").contains("SDPA backward requires BF16 Q"));
     owner.synchronize().await?;
     Ok(())
 }
@@ -1249,9 +1263,20 @@ async fn wgpu_paged_attention_appends_and_decodes_on_owner() -> Result<()> {
             );
         }
         if BF && dtype == DType::BF16 {
+            let tracked = q.with_grad()?;
+            let y = cache.attention(1, &batch, &tracked, 1., Some(2)).await?;
+            assert_eq!(to_le_bytes(&y).await?, to_le_bytes(&result).await?);
+            let gradients = backward(&y, None, BackwardMode::Detached).await?;
+            let dq = gradients.get(&tracked)?.unwrap();
+            assert!(dq.device().same_device(&owner.as_ref()));
+            let dq = f32_values(&dq.to_dtype(DType::F32).await?).await?;
+            assert_eq!(dq[0], 0.);
+            assert!(dq[1] < 0. && dq[2] > 0.);
+        } else {
             let error = cache.attention(1, &batch, &q.with_grad()?, 1., None).await.unwrap_err();
-            assert!(error.is::<UnsupportedOperation>(), "{error:#}");
-        } else if !BF {
+            assert!(format!("{error:#}").contains("paged backward requires BF16"));
+        }
+        if !BF {
             assert!(cache.attention(1, &batch, &q, 1., Some(2)).await.is_err());
         }
         Ok(())

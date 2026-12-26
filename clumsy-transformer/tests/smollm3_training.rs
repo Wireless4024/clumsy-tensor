@@ -58,7 +58,10 @@ async fn model(device: &Device) -> Result<(Model, VarStore)> {
         store,
     ))
 }
-async fn close(actual: &Tensor, expected: &Tensor, name: &str) -> Result<()> {
+fn close(actual: &Tensor, expected: &Tensor, name: &str) -> impl Future<Output = Result<()>> {
+    close_at(actual, expected, name, 3e-5)
+}
+async fn close_at(actual: &Tensor, expected: &Tensor, name: &str, tol: f32) -> Result<()> {
     assert!(actual.layout().dims().eq(expected.layout().dims()), "{name} shape");
     let actual = actual.to_device(&Device::Cpu).await?.to_dtype(DType::F32).await?;
     let expected = expected.to_device(&Device::Cpu).await?.to_dtype(DType::F32).await?;
@@ -69,7 +72,7 @@ async fn close(actual: &Tensor, expected: &Tensor, name: &str) -> Result<()> {
         .enumerate()
     {
         anyhow::ensure!(
-            actual.is_finite() && (actual - expected).abs() <= 3e-5 + 3e-5 * expected.abs(),
+            actual.is_finite() && (actual - expected).abs() <= tol + tol * expected.abs(),
             "{name}[{i}]: {actual} != {expected}"
         );
     }
@@ -198,18 +201,40 @@ async fn placed_bf16_sft_matches_hf_and_updates_local_bnb8_state() -> Result<()>
 
 #[clumsy_compute_macros::test]
 #[ignore = "generated HF fixtures: see clumsy-transformer/MANUAL_TESTS.md"]
-async fn bf16_sft_matches_hf_cuda_loss_and_all_parameter_gradients() -> Result<()> {
+async fn bf16_sft_matches_hf_cuda_loss_gradients_and_adamw_step() -> Result<()> {
+    use clumsy_kernels::{
+        BackendKey,
+        Variant,
+        catalogue,
+    };
+    use sha2::{
+        Digest,
+        Sha256,
+    };
+
     let device = Device::from_env()?;
+    assert!(!clumsy_tensor::transfer::auto_transfer_enabled());
+    for module in clumsy_kernels::MODULES {
+        if let Some(shaders) = catalogue::with_variant(module, BackendKey::WGPU, |_, v| v.and_then(Variant::shaders)) {
+            let digest = Sha256::digest(shaders.spirv);
+            eprintln!("Embedded WGPU {} spirv_sha256={:02x?}", module.name(), &digest[..]);
+        }
+    }
     let reference = reference()?;
     let (model, store) = model(&device).await?;
     let mut expected = fixtures::archive("smollm3/training.safetensors")?;
     let logits = model.forward_sequence(&reference.tokens).await?;
     assert_eq!(logits.dtype(), DType::BF16);
+    assert!(logits.device().same_device(&device.as_ref()));
     close(&logits, &expected.load_tensor("logits", &Device::Cpu).await?, "logits").await?;
     drop(logits);
     let loss = model.sft_loss(&reference.tokens, &reference.labels).await?;
+    assert_eq!(loss.dtype(), DType::F32);
+    assert!(loss.device().same_device(&device.as_ref()));
     close(&loss, &expected.load_tensor("loss", &Device::Cpu).await?, "loss").await?;
+    eprintln!("SmolLM3 BF16 {device:?}: SFT loss {}", scalar(&loss).await?);
     let gradients = backward(&loss, None, BackwardMode::Detached).await?;
+    drop(loss);
     assert_eq!(store.parameters().len(), reference.parameters.len());
     let mut failures = Vec::new();
     for name in reference.parameters.iter().rev() {
@@ -218,6 +243,7 @@ async fn bf16_sft_matches_hf_cuda_loss_and_all_parameter_gradients() -> Result<(
         assert_eq!(parameter.gradient_spec().unwrap().dtype(), DType::BF16);
         let actual = gradients.get(&parameter)?.unwrap();
         assert_eq!(actual.dtype(), DType::BF16);
+        assert!(actual.device().same_device(&device.as_ref()), "grad.{name}");
         if let Err(error) = close(
             actual,
             &expected.load_tensor(&format!("grad.{name}"), &Device::Cpu).await?,
@@ -237,9 +263,9 @@ async fn bf16_sft_matches_hf_cuda_loss_and_all_parameter_gradients() -> Result<(
         .sft_loss(&reference.tokens, &vec![U24::new(U24::MAX); reference.tokens.len()])
         .await?;
     assert!(scalar(&masked).await?.is_nan());
-    let gradients = backward(&masked, None, BackwardMode::Detached).await?;
+    let masked_gradients = backward(&masked, None, BackwardMode::Detached).await?;
     for parameter in store.parameters().iter() {
-        let value = gradients
+        let value = masked_gradients
             .get(&store.get(parameter.name())?)?
             .unwrap()
             .to_dtype(DType::F32)
@@ -248,6 +274,42 @@ async fn bf16_sft_matches_hf_cuda_loss_and_all_parameter_gradients() -> Result<(
     }
     assert!(model.sft_loss(&reference.tokens, &[U24::new(32); 6]).await.is_err());
     assert!(model.sft_loss(&reference.tokens, &[U24::new(1)]).await.is_err());
+    // Match torch.optim.AdamW on F32 masters, not the automatic BNB8 policy.
+    let mut adam = AdamW::new_with_options(
+        store.parameters(),
+        AdamWConfig::<f32>::default(),
+        StepSchedules::default(),
+        AdamWOptions {
+            moments: MomentPolicy::Dense,
+            master_weights: MasterWeights::Working,
+        },
+        VarBuilder::from_store(VarStore::new(), DType::F32, device.clone()),
+    )
+    .await?;
+    let updated = adam.step(&gradients).await?;
+    assert_eq!(updated, reference.parameters.len());
+    assert_eq!(adam.step_count()?, 1);
+    for name in &reference.parameters {
+        let parameter = store.get(name)?;
+        let master = adam.master_weight(name)?.unwrap();
+        let (first, second) = adam.moments(name)?;
+        for (role, value, dtype) in [
+            ("weight", &parameter, DType::BF16),
+            ("master", master, DType::F32),
+            ("exp_avg", first, DType::F32),
+            ("exp_avg_sq", second, DType::F32),
+        ] {
+            let key = format!("{role}.{name}");
+            assert!(value.device().same_device(&device.as_ref()), "{key}");
+            assert!(value.layout().is_contiguous(), "{key}");
+            assert_eq!(value.dtype(), dtype, "{key}");
+            let target = expected.load_tensor(&key, &Device::Cpu).await?;
+            assert_eq!(target.dtype(), dtype, "{key}");
+            // Use the classifier's AdamW tolerance for the post-step comparison.
+            close_at(value, &target, &key, 1e-6).await?;
+        }
+    }
+    eprintln!("AdamW step 1: {updated} BF16 parameters, F32 masters and both moments matched CUDA");
     Ok(())
 }
 

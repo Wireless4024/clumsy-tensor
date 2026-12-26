@@ -41,6 +41,27 @@ def record(path, device, **metadata):
     path.write_text(json.dumps({"python": sys.version, "packages": packages, "device": device, **metadata}, indent=2) + "\n")
 
 
+def answer_keys(path):
+    # Inspect the result header, not the weights or tensor payloads.
+    if not path.is_file():
+        return set()
+    from safetensors import SafetensorError, safe_open
+    try:
+        with safe_open(path, framework="numpy") as answers:
+            return set(answers.keys())
+    except SafetensorError:
+        return set()
+
+
+def has_smollm3_training(directory):
+    path = directory / "training.json"
+    names = json.loads(path.read_text()).get("parameters", []) if path.is_file() else []
+    keys = answer_keys(directory / "training.safetensors")
+    roles = ("grad", "weight", "master", "exp_avg", "exp_avg_sq")
+    return bool(names) and {"logits", "loss"} <= keys and all(
+        f"{role}.{name}" in keys for name in names for role in roles)
+
+
 def has_qwen_reference(directory, backend, *, trained=False):
     path = directory / f"reference-bf16-{backend}.json"
     metadata = json.loads(path.read_text()) if path.is_file() else {}
@@ -52,13 +73,7 @@ def has_qwen_reference(directory, backend, *, trained=False):
         return True
     if "cached_chunk_reference" not in metadata or metadata.get("schedules", {}).get("cached") != [5, 1, 2]:
         return False
-    # Inspect the result header, not the weights or tensor payloads.
-    from safetensors import SafetensorError, safe_open
-    try:
-        with safe_open(directory / metadata["tensor_file"], framework="numpy") as answers:
-            keys = set(answers.keys())
-    except SafetensorError:
-        return False
+    keys = answer_keys(directory / metadata["tensor_file"])
     stock = {key for key in keys if key.startswith("cached.2.")}
     return "cached.2.logits" in stock and all(f"flash.{key}" in keys for key in stock)
 
@@ -78,23 +93,26 @@ def tiny():
     elif not has_qwen_reference(ROOT / "qwen3_5", "cpu"):
         run("qwen3_5", ROOT / "qwen3_5", "--device", "cpu")
     cuda_ready = (ROOT / "cuda.json").is_file()
-    if cuda_ready and has_qwen_reference(ROOT / "qwen3_5", "cuda"):
+    qwen_ready = cuda_ready and has_qwen_reference(ROOT / "qwen3_5", "cuda")
+    training_ready = cuda_ready and has_smollm3_training(ROOT / "smollm3")
+    if qwen_ready and training_ready:
         print(f"Reusing HF fixtures: {ROOT}")
         return
     import torch
     if not torch.cuda.is_available():
         print("Tiny CPU checkpoints ready. Saved BF16 reference answers still need setup on an NVIDIA CUDA GPU.")
         return
-    if cuda_ready:
+    if not cuda_ready:
+        run("smollm3", "--bf16-fixture", ROOT / "smollm3", "--device", "cuda:0",
+            "--output", ROOT / "smollm3/reference-bf16-cuda.json")
+    if not training_ready:
+        run("smollm3", "--training-fixture", ROOT / "smollm3", "--device", "cuda:0",
+            "--output", ROOT / "smollm3/training.json")
+    if not qwen_ready:
         run("qwen3_5", ROOT / "qwen3_5", "--device", "cuda:0")
-        return
-    run("smollm3", "--bf16-fixture", ROOT / "smollm3", "--device", "cuda:0",
-        "--output", ROOT / "smollm3/reference-bf16-cuda.json")
-    run("smollm3", "--training-fixture", ROOT / "smollm3", "--device", "cuda:0",
-        "--output", ROOT / "smollm3/training.json")
-    for name in ("qwen3_5", "gemma4"):
-        run(name, ROOT / name, "--device", "cuda:0")
-    record(ROOT / "cuda.json", torch.cuda.get_device_name(0))
+    if not cuda_ready:
+        run("gemma4", ROOT / "gemma4", "--device", "cuda:0")
+        record(ROOT / "cuda.json", torch.cuda.get_device_name(0))
     print(f"HF fixtures ready: {ROOT}")
 
 

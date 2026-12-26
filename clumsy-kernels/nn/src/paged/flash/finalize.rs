@@ -19,10 +19,16 @@ pub struct FinalizeArgs {
 }
 
 #[clumsy_compute::kernel(plan)]
-fn plan(a: &FinalizeArgs, _: &(), context: &LaunchContext<'_>) -> PlanResult {
+fn admit(a: &FinalizeArgs) -> Result<u64, LaunchError> {
     if !(1..128).contains(&a.group) || a.scaled > 1 || (a.elements != 0 && a.dim == 0) {
         return Err(LaunchError::InvalidGeometry("unsupported attention finalization"));
     }
+    Ok(a.elements)
+}
+
+#[clumsy_compute::kernel(plan)]
+fn plan(a: &FinalizeArgs, _: &(), context: &LaunchContext<'_>) -> PlanResult {
+    admit(a)?;
     if a.group.is_power_of_two() && a.group <= 32 {
         LaunchPlan::linear(a.elements, 128, 4, context)
     } else {
@@ -30,7 +36,7 @@ fn plan(a: &FinalizeArgs, _: &(), context: &LaunchContext<'_>) -> PlanResult {
     }
 }
 
-#[clumsy_compute::kernel(launch=plan, shader_workgroup=[32,1,1])]
+#[clumsy_compute::kernel(launch=plan, admit=admit, shader_workgroup=[32,1,1])]
 /// Scale when requested, round each query head, sum its group, then round again.
 ///
 /// # Safety
