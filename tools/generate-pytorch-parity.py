@@ -246,8 +246,14 @@ def forward(case, inputs):
     if case["op"] in ("tanh", "erf", "sqrt", "reciprocal", "exp", "log", "sin", "cos",
                       "abs", "neg", "square", "ceil", "floor", "round", "sign"):
         return getattr(torch, case["op"])(x)
-    if case["op"] in ("add", "sub", "mul", "div"):
+    if case["op"] in ("add", "sub", "mul", "div", "maximum", "minimum"):
         return getattr(torch, case["op"])(x, inputs["rhs"])
+    if case["op"] == "fma":
+        return torch.addcmul(inputs["addend"], x, inputs["rhs"])
+    if case["op"] == "where":
+        return torch.where(inputs["mask"], x, inputs["rhs"])
+    if case["op"] == "clamp":
+        return torch.clamp(x, min=inputs["min"], max=inputs["max"])
     if case["op"] == "cross_entropy":
         return F.cross_entropy(x.reshape(-1, x.shape[-1]), inputs["targets"].reshape(-1),
                                reduction="none").reshape(x.shape[:-1])

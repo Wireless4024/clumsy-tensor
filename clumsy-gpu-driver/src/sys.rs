@@ -11,6 +11,8 @@ mod selected_abi;
 
 #[cfg(all(feature = "hip", target_os = "linux"))]
 pub(crate) mod rocr;
+#[cfg(any(feature = "cuda", feature = "hip"))]
+mod search;
 
 /// Origin of the CUDA, HIP and hipBLASLt bindings; this is not the loaded runtime version.
 /// cuBLASLt bindings are generated from the SDK header in every build.
@@ -29,7 +31,6 @@ use alloc::{
 #[cfg(any(feature = "hip", feature = "cuda"))]
 use std::{
     ffi::OsString,
-    path::PathBuf,
     sync::OnceLock,
 };
 #[derive(Clone, Debug, thiserror::Error)]
@@ -138,13 +139,9 @@ pub(crate) fn loader_detail(error: &libloading::Error) -> String {
 }
 
 #[cfg(any(feature = "hip", feature = "cuda"))]
-fn load<T>(
-    override_name: &str,
-    roots: &[&str],
-    fallback: Option<&str>,
-    names: &[&str],
-    open: impl Fn(&OsString) -> Result<T, libloading::Error>,
-) -> Result<T, LoadError> {
+fn load<T>(library: search::Library, open: impl Fn(&OsString) -> Result<T, libloading::Error>) -> Result<T, LoadError> {
+    let override_name = library.variable;
+    let names = library.names;
     if let Some(path) = std::env::var_os(override_name) {
         return open(&path).map_err(|e| {
             setup_error(
@@ -165,24 +162,9 @@ fn load<T>(
             is_missing_symbol(&e),
             format!("Selected vendor-library runtime {}: {}\nOther SDKs and system paths were not searched. Relocate the complete bundle with CLUMSY_VENDOR_ROOT.",path.display(),loader_detail(&e))));
     }
-    let paths = roots
-        .iter()
-        .filter_map(std::env::var_os)
-        .filter(|value| !value.is_empty())
-        .map(PathBuf::from)
-        .chain(fallback.filter(|_| !cfg!(windows)).map(PathBuf::from))
-        .flat_map(|p| {
-            if cfg!(windows) {
-                [p.join("bin"), p.join("bin/x64"), p]
-            } else {
-                [p.join("lib"), p.join("lib64"), p]
-            }
-        })
-        .flat_map(|p| names.iter().map(move |n| p.join(n).into_os_string()))
-        .chain(names.iter().map(OsString::from));
     let mut failures = Vec::new();
     let mut missing_symbol = false;
-    for path in paths {
+    for path in library.defaults() {
         match open(&path) {
             Ok(api) => return Ok(api),
             Err(e) => {
@@ -205,11 +187,11 @@ fn setup_error(variable: &str, names: &[&str], missing_symbol: bool, details: St
             "AMD HIP runtime",
             "https://rocm.docs.amd.com/projects/install-on-linux/en/docs-7.2.4/install/install-methods/package-manager-index.html",
         ),
-        "CLUMSY_CUBLASLT_LIBRARY" => (
+        name if name == search::CUBLASLT.variable => (
             "NVIDIA cuBLASLt runtime",
             "https://docs.nvidia.com/cuda/cuda-installation-guide-linux/index.html#tarball-and-zip-archive-deliverables",
         ),
-        "CLUMSY_HIPBLASLT_LIBRARY" => (
+        name if name == search::HIPBLASLT.variable => (
             "AMD hipBLASLt runtime",
             "https://rocm.docs.amd.com/projects/hipBLASLt/en/docs-7.2.4/install/building-installing-hipblaslt.html",
         ),
@@ -230,7 +212,7 @@ fn setup_error(variable: &str, names: &[&str], missing_symbol: bool, details: St
     } else {
         "The library could not be opened. Install the runtime, or check the selected file and its dependent libraries."
     };
-    let (mode, rebuild) = if variable == "CLUMSY_CUBLASLT_LIBRARY" {
+    let (mode, rebuild) = if variable == search::CUBLASLT.variable {
         (
             "SDK header",
             "rebuild against the cuBLAS headers that match the runtime",
@@ -276,13 +258,14 @@ pub mod hip {
     pub fn api() -> Result<&'static Api, super::LoadError> {
         API.get_or_init(|| {
             super::load(
-                "CLUMSY_HIP_LIBRARY",
-                crate::environment::HIP_ROOTS,
-                Some("/opt/rocm"),
-                if cfg!(windows) {
-                    &["amdhip64_7.dll", "amdhip64.dll"]
-                } else {
-                    &["libamdhip64.so.7", "libamdhip64.so.6", "libamdhip64.so"]
+                super::search::Library {
+                    variable: "CLUMSY_HIP_LIBRARY",
+                    sdk: Some(&crate::environment::ROCM),
+                    names: if cfg!(windows) {
+                        &["amdhip64_7.dll", "amdhip64.dll"]
+                    } else {
+                        &["libamdhip64.so.7", "libamdhip64.so.6", "libamdhip64.so"]
+                    },
                 },
                 |p| unsafe { Api::new(p) },
             )
@@ -335,13 +318,14 @@ pub mod cuda {
     pub fn api() -> Result<&'static Api, super::LoadError> {
         API.get_or_init(|| {
             super::load(
-                "CLUMSY_CUDA_LIBRARY",
-                &[],
-                None,
-                if cfg!(windows) {
-                    &["nvcuda.dll"]
-                } else {
-                    &["libcuda.so.1", "libcuda.so"]
+                super::search::Library {
+                    variable: "CLUMSY_CUDA_LIBRARY",
+                    sdk: None,
+                    names: if cfg!(windows) {
+                        &["nvcuda.dll"]
+                    } else {
+                        &["libcuda.so.1", "libcuda.so"]
+                    },
                 },
                 |p| unsafe { Api::new(p) },
             )
@@ -374,21 +358,9 @@ pub mod cublaslt {
     /// Load the optional math library only when a cuBLASLt handle is requested.
     pub fn api() -> Result<&'static Api, super::LoadError> {
         static API: super::OnceLock<Result<Api, super::LoadError>> = super::OnceLock::new();
-        API.get_or_init(|| {
-            super::load(
-                "CLUMSY_CUBLASLT_LIBRARY",
-                crate::environment::CUDA_ROOTS,
-                Some("/usr/local/cuda"),
-                if cfg!(windows) {
-                    &["cublasLt64_13.dll", "cublasLt64_12.dll"]
-                } else {
-                    &["libcublasLt.so", "libcublasLt.so.13", "libcublasLt.so.12"]
-                },
-                |p| unsafe { Api::new(p) },
-            )
-        })
-        .as_ref()
-        .map_err(Clone::clone)
+        API.get_or_init(|| super::load(super::search::CUBLASLT, |p| unsafe { Api::new(p) }))
+            .as_ref()
+            .map_err(Clone::clone)
     }
 }
 
@@ -416,20 +388,8 @@ pub mod hipblaslt {
     pub use bindings::*;
     pub fn api() -> Result<&'static Api, super::LoadError> {
         static API: super::OnceLock<Result<Api, super::LoadError>> = super::OnceLock::new();
-        API.get_or_init(|| {
-            super::load(
-                "CLUMSY_HIPBLASLT_LIBRARY",
-                crate::environment::HIP_ROOTS,
-                Some("/opt/rocm"),
-                if cfg!(windows) {
-                    &["libhipblaslt.dll"]
-                } else {
-                    &["libhipblaslt.so.1", "libhipblaslt.so"]
-                },
-                |p| unsafe { Api::new(p) },
-            )
-        })
-        .as_ref()
-        .map_err(Clone::clone)
+        API.get_or_init(|| super::load(super::search::HIPBLASLT, |p| unsafe { Api::new(p) }))
+            .as_ref()
+            .map_err(Clone::clone)
     }
 }
