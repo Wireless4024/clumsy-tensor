@@ -97,12 +97,15 @@ TENSOR = [Case(op, shape, layout, dtype)
                                     ("exp", (1024, 1024), ("F32",)), ("silu", (1024, 1024), ("F32",)),
                                     ("sum", (1024, 1024), ("F32",)), ("rms_norm", (1024, 1024), ("F32", "BF16"))]
           for dtype in dtypes for layout in LAYOUTS]
+# Vary the token count at a fixed projection width: decode, then short prompts.
+SKINNY_SHAPES = tuple((m, 4096, 4096) for m in (1, 8, 32))
 GEMM = [Case("matmul", shape, layout, dtype) for dtype in ("F32", "F16", "BF16")
-        for shape in ((1024, 1024, 1024), (512, 768, 1024)) for layout in LAYOUTS]
+        for shape in ((1024, 1024, 1024), (512, 768, 1024), *SKINNY_SHAPES) for layout in LAYOUTS]
 # The short Tensor selection and the elementwise sweep share exp and SiLU.
 WORKLOADS = {"softmax": [SOFTMAX], "tensor": TENSOR, "gemm": GEMM, "unary": UNARY_CASES,
              "binary": BINARY_CASES, "ternary": TERNARY_CASES, "elementwise": ELEMENTWISE,
              "irregular": [case for case in ELEMENTWISE if case.shape in IRREGULAR_SHAPES],
+             "skinny": [case for case in GEMM if case.shape in SKINNY_SHAPES],
              "reduced": [case for case in TENSOR + GEMM if case.dtype != "F32"],
              "all": list(dict.fromkeys(TENSOR + ELEMENTWISE + GEMM))}
 CASES = {case.key: case for case in WORKLOADS["all"]}
