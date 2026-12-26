@@ -890,7 +890,7 @@ mod tests {
             let (address, _guard) = scratch.device_ptr_mut(&stream).unwrap();
             for _ in 0..FILLS {
                 // SAFETY: the memory is this test's own, on this stream, and outlives the
-                // fills: dropping it waits for the stream.
+                // fills: its drop waits for the stream or frees in the stream's order.
                 unsafe { stream.memset_d8(address, 0, SCRATCH) }.unwrap();
             }
         });
@@ -913,7 +913,7 @@ mod tests {
             let (address, _guard) = scratch.device_ptr_mut(&stream).unwrap();
             for _ in 0..FILLS {
                 // SAFETY: the memory is this test's own, on this stream, and outlives the
-                // fills: dropping it waits for the stream.
+                // fills: its drop waits for the stream or frees in the stream's order.
                 unsafe { stream.memset_d8(address, 0, SCRATCH) }.unwrap();
             }
         });
