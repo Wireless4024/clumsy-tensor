@@ -75,6 +75,7 @@ impl<B: GpuBackend> Stream<B> {
         Buffer {
             allocation: Rc::new(Allocation {
                 access: RangeAccess::default(),
+                captured: Cell::new(false),
                 base,
                 bytes,
                 kind: AllocationKind::Synchronous,

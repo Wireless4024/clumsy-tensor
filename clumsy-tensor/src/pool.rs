@@ -201,7 +201,8 @@ impl State {
 /// Checkout does not clear memory. Initialize all values before publishing a
 /// Storage. A pool hit retains the GPU allocation owner and adds no host wait.
 /// Native graphs must not use pooled addresses: acquire rejects a capturing
-/// stream. Implicit scope selection bypasses the pool during native resource
+/// stream. Backing that a captured graph does hold is not kept when its tensor
+/// is released. Implicit scope selection bypasses the pool during native resource
 /// recording and capture, preserving the driver's direct allocation sequence.
 ///
 /// ```
@@ -394,6 +395,8 @@ impl TensorPool {
                 Rc::downgrade(&self.0)
             },
             home,
+            #[cfg(all(target_os = "linux", any(feature = "cuda", feature = "hip")))]
+            loan: None,
         })
     }
 
@@ -409,6 +412,8 @@ impl TensorPool {
             allocation: Some(Allocation::Cpu(allocation)),
             recycler: if eligible { Rc::downgrade(&self.0) } else { Weak::new() },
             home: home(DeviceRef::Cpu),
+            #[cfg(all(target_os = "linux", any(feature = "cuda", feature = "hip")))]
+            loan: None,
         }
     }
 }
@@ -424,6 +429,10 @@ pub struct PooledAllocation {
     recycler: Weak<RefCell<State>>,
     // The bin the block came from and returns to; see `home`.
     home: u64,
+    // What gives memory that a lane lent for a landing back to that lane. Dropped after the
+    // allocation, which is then no user of that memory.
+    #[cfg(all(target_os = "linux", any(feature = "cuda", feature = "hip")))]
+    loan: Option<card::Loan>,
 }
 impl PooledAllocation {
     pub(crate) fn unpooled(allocation: Allocation) -> Self {
@@ -431,7 +440,16 @@ impl PooledAllocation {
             allocation: Some(allocation),
             recycler: Weak::new(),
             home: 0,
+            #[cfg(all(target_os = "linux", any(feature = "cuda", feature = "hip")))]
+            loan: None,
         }
+    }
+    /// Memory of a card that a lane lent for one tensor, which `loan` gives back.
+    #[cfg(all(target_os = "linux", any(feature = "cuda", feature = "hip")))]
+    pub(crate) fn lent(allocation: Allocation, loan: card::Loan) -> Self {
+        let mut lent = Self::unpooled(allocation);
+        lent.loan = Some(loan);
+        lent
     }
     pub(crate) fn allocation_mut(&mut self) -> &mut Allocation {
         self.allocation.as_mut().expect("live allocation")
@@ -524,10 +542,14 @@ impl PooledAllocation {
     }
     /// Caller has initialized the full, correctly aligned dtype extent.
     pub(crate) unsafe fn assume_init(mut self, dtype: crate::DType) -> Storage {
-        if self.recycler.strong_count() == 0 {
-            Storage::initialized(dtype, self.allocation.take().expect("live allocation"))
-        } else {
+        // An owner with somewhere to return its memory stays the storage's owner.
+        let returns = self.recycler.strong_count() != 0;
+        #[cfg(all(target_os = "linux", any(feature = "cuda", feature = "hip")))]
+        let returns = returns || self.loan.is_some();
+        if returns {
             Storage::pooled(dtype, self)
+        } else {
+            Storage::initialized(dtype, self.allocation.take().expect("live allocation"))
         }
     }
 }
@@ -540,22 +562,24 @@ impl Drop for PooledAllocation {
 }
 
 fn recycle(recycler: &Weak<RefCell<State>>, allocation: Allocation, home: u64) {
-    // An uncertain native drain deliberately retains its range permission. Do
-    // not return that backing to an idle bucket, even after the last Tensor dies.
+    // Card memory goes to the next tensor on its stream, behind whatever that stream was
+    // already given. A range of it that is still leased is not ordered so, as one whose
+    // native drain is uncertain keeps its permission, and a captured graph reads and writes
+    // what it holds at every later launch: neither is kept, even after the last Tensor dies.
     let pending = match &allocation {
         Allocation::Cpu(_) => false,
         #[cfg(feature = "dynamic")]
         Allocation::Dynamic(_) => return,
         #[cfg(feature = "cuda")]
-        Allocation::Cuda(value) => value
-            .data
-            .as_ref()
-            .is_some_and(|data| data.allocation().access().has_leases()),
+        Allocation::Cuda(value) => value.data.as_ref().is_some_and(|data| {
+            let memory = data.allocation();
+            memory.captured() || memory.access().has_leases()
+        }),
         #[cfg(feature = "hip")]
-        Allocation::Hip(value) => value
-            .data
-            .as_ref()
-            .is_some_and(|data| data.allocation().access().has_leases()),
+        Allocation::Hip(value) => value.data.as_ref().is_some_and(|data| {
+            let memory = data.allocation();
+            memory.captured() || memory.access().has_leases()
+        }),
     };
     if pending {
         return;

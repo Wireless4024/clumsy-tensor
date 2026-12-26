@@ -57,6 +57,7 @@ impl<B: GpuBackend> Stream<B> {
     }
     pub(super) fn record_allocation(&self, allocation: &Rc<Allocation<B>>, alignment: usize) {
         if let Some(frame) = self.frame() {
+            allocation.captured.set(true);
             frame.borrow_mut().entries.push(Entry::Allocation {
                 allocation: allocation.clone(),
                 alignment,
@@ -94,6 +95,7 @@ impl<B: GpuBackend> Stream<B> {
         if let Some(frame) = self.frame() {
             let mut state = frame.borrow_mut();
             if state.cursor.is_some() {
+                allocation.captured.set(true);
                 state.retained.push(allocation.clone());
             }
         }
@@ -116,6 +118,7 @@ impl<B: GpuBackend> Stream<B> {
         if state.cursor.is_none() {
             return Ok(false);
         }
+        status.allocation.captured.set(true);
         state.checks.push((status.clone(), error));
         Ok(true)
     }

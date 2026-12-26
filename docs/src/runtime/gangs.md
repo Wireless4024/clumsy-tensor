@@ -1278,7 +1278,8 @@ its card, 128 MiB unless
 [`clumsy.gang.card.chunk_bytes`](../kernels/build-configuration.md#how-a-route-carries-its-chunks)
 set another length, and
 hands the other a descriptor for it, each maps what it was handed, and both
-check a pattern that was written through the mapping. A chunk of a tensor on
+check a pattern that was written through the mapping over the first and the
+last 4 KiB of the room for each chunk. A chunk of a tensor on
 the sender's card that lands in a tensor on the receiver's then crosses in
 that memory: the sender's card copies it in and the receiver's card copies it
 out, and no host memory is in between. Every other chunk of the pair crosses
@@ -1288,6 +1289,44 @@ sets when the program is built. A pair that linked and hands over short
 tensors alone therefore moves nothing from card to card, and nothing is wrong
 with it.
 
+A tensor of 4 MiB or more that lands on the card of a linked pair is copied
+once, not twice. Its card lends memory for that tensor alone and hands the
+sender a descriptor for it with the first credit, the sender's card writes
+the tensor there, and the tensor that lands is that memory: the receiver
+copies nothing out. A chunk the sender does not write there, because its
+tensor is in host memory or the chunk is shorter than 1 MiB, comes in a slot
+and is uploaded into the same memory. When the tensor is dropped the memory
+waits for the next tensor of as many bytes from that peer, because lending
+memory and letting it go cost more than the copy they save. A CUDA member
+keeps up to 1 GiB waiting for each direction of a pair and lets go of what
+has waited longest. A HIP member keeps all that it may lend again, and lends
+up to 1 GiB in all for each direction: after that a tensor lands so only
+where memory of its length waits, and every other lands as a shorter one
+does.
+[`clumsy.mesh.card.idle_block_bytes`](../kernels/build-configuration.md#how-a-route-carries-its-chunks)
+sets that length. Memory that a member lets go of stays on its card until
+the sender has unmapped it, which the sender does with the next tensor it
+sends that way.
+
+So for each direction of a pair a CUDA member's card holds lent, at rest, the
+memory that waits, up to 1 GiB, and what the member let go of and the sender
+has not unmapped yet. At its peak it holds the memory of every live tensor
+that landed so as well. No setting bounds what live tensors hold or what
+waits for the sender to unmap it: a program that keeps the tensors it
+receives keeps their memory lent, and one that drops them and is sent no more
+that way keeps what it let go of until the route ends. A HIP member's card
+holds all that it ever lent for that direction, at rest as at its peak. A
+card lends whole units of its own, so memory may be longer than its tensor.
+Beside this each end holds the memory
+[it lent as the pair linked](../kernels/build-configuration.md#how-a-route-carries-its-chunks),
+128 MiB unless the build set another length.
+
+A sender whose card set out to map what it was lent and
+could not says so in one line on standard error, once for its process, and
+its tensors land through the memory the pair lent each other when it linked,
+as a shorter tensor does. So does a member whose card set out to lend memory
+for a tensor and could not.
+
 Two members on one card can link. Two CUDA cards link where the driver
 lets one reach the other. On HIP only two members on one card do. A CUDA and
 a HIP card never do, and neither do two HIP cards or two CUDA cards that
@@ -1295,13 +1334,15 @@ their driver keeps apart, which is no failure and prints nothing: two
 pairs of RTX 4090 were such, one under a host bridge and one across two. A pair that set out to link
 and could not says so in one line on standard error, once for its process.
 `World::card_bytes()` counts what crossed from card to card,
-`Route::apart()` says why a pair did not link, and
+`World::block_bytes()` how much of it this process received in the tensor it
+is, `Route::apart()` says why a pair did not link, and
 [`clumsy.gang.cards`](../kernels/build-configuration.md#how-a-route-carries-its-chunks)
 builds a program that never links.
 
 The example `mesh_rate` times it. Its first slice sends the second tensors of
-one size after another, and the second prints how fast they landed and how
-many of their bytes crossed from card to card. With `enters=host` its members
+one size after another, and the second prints how fast they landed, how many
+of their bytes crossed from card to card and how many of those it received in
+the tensor they are. With `enters=host` its members
 name no card as they enter, so the same tensors cross in the host memory of
 the route, in the same build. A tensor shorter than 1 MiB crosses there in
 both runs unless the example was built with
@@ -1547,20 +1588,67 @@ one once for each attempt.
   members that share one CUDA card and two that share one HIP card have
   handed tensors over this way, and so have two A100 over NVLink and two over
   PCIe alone, on rented machines
-  ([#128](https://github.com/Wireless4024/clumsy-tensor/issues/128)). Two
+  ([#128](https://github.com/Wireless4024/clumsy-tensor/issues/128)). A
+  tensor that lands in memory its card lent for it, with one copy, has run
+  between two members on one RTX 4080, on one A100 and on one `gfx1201` card,
+  and between two A100 over NVLink and two over PCIe alone
+  ([#138](https://github.com/Wireless4024/clumsy-tensor/issues/138)). Two
   RTX 4090 that their driver kept apart crossed in host memory. Cards behind
   an NVSwitch have not been run. Two HIP cards do not link. With ROCm 7.2 a
-  HIP member keeps the 128 MiB it borrowed from a peer until its process ends
+  HIP member keeps what it borrowed from a peer until its process ends: the
+  128 MiB of the link, and the memory lent for the tensors it sent, up to
+  1 GiB unless `clumsy.mesh.card.idle_block_bytes` set another length
   ([#129](https://github.com/Wireless4024/clumsy-tensor/issues/129)).
-- **Card to card is measured on one card and between two A100.** With both
-  members on one card, `mesh_rate` in the release profile landed a tensor of 4
-  MiB 3.4 to 4.7 times sooner from card to card than through the slots of host
-  memory, and one of 256 MiB at 108 GiB/s against 10 GiB/s on an RTX 4080
-  (`sm_89`), and at 110 to 111 GiB/s against 12 GiB/s on a `gfx1201` card. The
-  first chunk of a tensor is one that a slot would hold, which a receiver asks
-  for before it knows that the source is on a card, so a tensor of 32 MiB
-  crosses in two chunks: 0.31 to 0.33 ms on the `gfx1201` card, and 0.40 ms on
-  the RTX 4080. A chunk shorter than 1 MiB crosses in a slot. One length serves
+- **Card to card is measured on one card and between two A100.** A tensor of
+  4 MiB or more lands with one copy where its card lends memory for it. A
+  shorter one crosses through the memory the pair lent each other when it
+  linked, copied in by one card and out by the other. With both members on
+  one card, `mesh_rate` in the release profile landed a tensor of 4 MiB in 23
+  to 28 µs on an RTX 4080 (`sm_89`) in seven of nine runs and in 54 to 55 µs
+  in two, and in 47 to 65 µs on a `gfx1201` card, against 0.67 ms and 0.42 ms
+  through the slots of host memory, and one of 256 MiB at 226 to 264 and at
+  247 to 253 GiB/s against 10 and 12 to 14 GiB/s. Two A100 joined
+  by NVLink landed 4 MiB in 89 to 100 µs, 32 MiB in 0.27 to 0.28 ms, 256 MiB
+  at 217 to 219 GiB/s and 1 GiB at 238 to 241 GiB/s. A build that copies
+  twice took 116 to 127 µs and 0.36 to 0.37 ms in the same run and landed
+  the two at 195 and at 225 to 226 GiB/s, so one copy landed 256 MiB 0.13 to
+  0.14 ms sooner, and the driver's own copy of 256 MiB from one card to the
+  other ran at 248 GiB/s. Two A100 joined by PCIe alone
+  landed 4 MiB in 0.34 ms against 0.36 to 0.39 ms with two copies and 32 MiB
+  in 1.98 to 1.99 ms against 2.11 ms. From 256 MiB on that pair landed at
+  17.6 to 17.9 GiB/s with one copy and within 1% of it with two, beside
+  18.1 GiB/s for the driver's copy: there the crossing is nearly all of the
+  time. On one card the copy saved is most of it: 1 GiB landed in 3.7 to 4.3
+  ms against 9.1 to 9.8 ms on the RTX 4080, and in 1.7 to 1.9 ms against 8.9
+  to 11.0 ms on an A100. Lending memory and letting it go for each tensor
+  costs more than the copy: built with `clumsy.mesh.card.idle_block_bytes=0`,
+  the pair on NVLink landed 4 MiB in 1.2 ms and the pair on PCIe in 2.8 to
+  3.0 ms.
+- **On HIP a long tensor may find no memory lent for it.** A HIP member lends
+  1 GiB in all for a direction unless `clumsy.mesh.card.idle_block_bytes` set
+  another length, and what it lent for one length counts against the next.
+  `mesh_rate` holds one tensor while the next lands. On the `gfx1201` card
+  every tensor of 256 MiB it timed landed in lent memory. Of 16 tensors of
+  1 GiB, 6 did when no other size was timed before them: the soonest landed
+  in 4.2 ms and the median was 9.6 to 10.1 ms, which is what a tensor with no
+  such memory mostly takes. After tensors of 256 MiB none of the 16 did.
+  Built with `clumsy.mesh.card.idle_block_bytes=3221225472`, 11 of the 16
+  landed so after the same tensors of 256 MiB, and the median was 4.2 to 4.3
+  ms.
+- **On the `gfx1201` card a tensor of 1 GiB with no memory lent for it
+  mostly lands about 8% later than one earlier build landed it.** Built with
+  `clumsy.mesh.card.idle_block_bytes=0`, which lends none there, it took 9.7
+  to 10.1 ms in 65 of 68 runs and 9.0 to 9.1 ms in three. One build from
+  before a card lent memory for a tensor, which copies twice as that one
+  does, took 8.9 to 9.3 ms in 81 of 98 runs and 9.5 to 10.0 ms in 17. Two
+  later builds, also from before such memory, took 9.4 to 10.1 ms in 54 of
+  78 runs and 9.0 to 9.3 ms in 24, so that memory is not the whole of it. Why
+  is not known
+  ([#144](https://github.com/Wireless4024/clumsy-tensor/issues/144)). On the
+  RTX 4080 those three builds landed 1 GiB in 9.1 to 9.9 ms; the present
+  build was not timed there without lent memory.
+- **Short tensors are timed through the memory a pair lent as it linked.**
+  A chunk shorter than 1 MiB crosses in a slot. One length serves
   both cards: built with `clumsy.mesh.card.min_chunk_bytes=0`, a tensor of 64
   KiB took 136 µs from card to card against 31 to 35 µs through a slot on the
   RTX 4080, one of 512 KiB 137 µs against 105 to 106 µs, and one of 1 MiB 138
@@ -1569,21 +1657,20 @@ one once for each attempt.
   another from one run to the next: between 62 and 100 µs in eight runs.
   Through a slot they took 57 to 63 µs, 78 to 83 µs and 115 to 119 µs, so there
   a chunk of 256 KiB lands sooner through a slot, one of 512 KiB goes either
-  way and one of 1 MiB lands sooner through the card. Two A100 joined by
-  NVLink landed 256 MiB at 180 to 184 GiB/s and 1 GiB at 210 to 221 GiB/s,
-  against 247 GiB/s for the driver's own copy of 256 MiB from one to the
-  other. A build whose chunks there are up to 64 MiB long
-  (`clumsy.gang.card.chunk_bytes`) landed them at 192 to 194 and at 230 to
-  233 GiB/s, with twice the memory of each card lent. Chunks of up to 128 MiB
-  landed about what the default did, chunks of up to 256 MiB landed 256 MiB
-  at 157 GiB/s, and chunks of 4 MiB landed it at 73 to 78 GiB/s. Two joined
-  by PCIe alone landed 256 MiB at 16 to 18 GiB/s in chunks of 4 MiB, which is
-  what the driver's copy ran at there; the rate that pair landed at includes
-  zeroing the memory a tensor lands in, which a landing does not do, and the
-  longer chunks were not timed on it. Between two cards the
+  way and one of 1 MiB lands sooner through the card. Between two cards the
   memory of the cards won from a chunk of 256 KiB over NVLink and from one
   of 512 KiB over PCIe
   ([#128](https://github.com/Wireless4024/clumsy-tensor/issues/128)).
+- **The length of a chunk is compared for tensors that are copied twice.**
+  A tensor that crosses through the memory a pair lent as it linked, and is
+  copied out of it, landed between two A100 on NVLink at 180 to 184 GiB/s
+  for 256 MiB and at 210 to 221 GiB/s for 1 GiB. A build whose chunks there
+  are up to 64 MiB long (`clumsy.gang.card.chunk_bytes`) landed them at 192
+  to 194 and at 230 to 233 GiB/s, with twice the memory of each card lent.
+  Chunks of up to 128 MiB landed about what the default did, chunks of up to
+  256 MiB landed 256 MiB at 157 GiB/s, and chunks of 4 MiB landed it at 73 to
+  78 GiB/s. A tensor that lands with one copy is timed with the default
+  length alone.
 - **One gang is tested on cards.** A gated feed-forward block in F32, with
   CUDA at slot 0 and HIP at slot 1, agrees with the CPU within the
   [F32 reference bound](../development/testing.md#non-text-bf16-and-f32-references),

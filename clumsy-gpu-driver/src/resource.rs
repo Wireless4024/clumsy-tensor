@@ -396,6 +396,7 @@ impl<B: GpuBackend> Stream<B> {
         };
         let allocation = Rc::new(Allocation {
             access: RangeAccess::default(),
+            captured: Cell::new(false),
             base,
             bytes,
             kind,
@@ -784,10 +785,17 @@ pub struct Allocation<B: GpuBackend> {
     mapping: Option<u64>,
     stream: Rc<Stream<B>>,
     access: RangeAccess,
+    captured: Cell<bool>,
 }
 impl<B: GpuBackend> Allocation<B> {
     pub fn access(&self) -> &RangeAccess {
         &self.access
+    }
+    /// Whether a [capture frame](CaptureFrame) retained this allocation. A launch of the
+    /// graph it finished may read or write the memory at any later time, so its addresses
+    /// are no other owner's to hand out. It stays set once that graph is dropped.
+    pub fn captured(&self) -> bool {
+        self.captured.get()
     }
     pub fn num_bytes(&self) -> usize {
         self.bytes

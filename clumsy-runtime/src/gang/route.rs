@@ -14,6 +14,12 @@
 //! slot where it does not, and the word that the chunk is filled says which. So a chunk that
 //! leaves one card for the other can pass through no host memory, and every other chunk
 //! crosses as it does without cards.
+//!
+//! A landing on its card may also lend memory of that card for the whole of its transfer, a
+//! [block](Block), and land there. Its credits name the block beside a slot. A chunk that the
+//! sender's source [writes there](Source::fill_block) is where it lands and is copied no
+//! further, and one it does not crosses in the slot. The first chunk is no longer than a slot
+//! and says which it is: after one that crossed in the block, the rest follows as one chunk.
 
 #[cfg(feature = "fastrace")]
 use super::tracing;
@@ -28,6 +34,8 @@ use super::{
         Agreed,
         CardChoice,
         Cards,
+        Descriptor,
+        Doors,
         Lender,
         RouteChoice,
         SLOTS,
@@ -77,7 +85,10 @@ use std::{
         Cell,
         RefCell,
     },
-    collections::VecDeque,
+    collections::{
+        HashMap,
+        VecDeque,
+    },
     fmt,
     future::{
         Future,
@@ -105,6 +116,7 @@ use zerocopy::{
     Immutable,
     IntoBytes,
     byteorder::big_endian::{
+        U16,
         U32,
         U64,
     },
@@ -129,26 +141,29 @@ const _: () = {
     let frame = crate::tagged::MAX_MESSAGE;
     assert!(CHUNK <= frame && SLOTS * CHUNK < 2 * frame);
 };
-/// The most bytes that cross in one chunk through the memory two cards lend each other, and
-/// the size of a twin. `clumsy.gang.card.chunk_bytes` sets it when this crate is built, to no
-/// less than a slot holds. Such a chunk crosses in no frame, so it need not fit one. A
-/// longer chunk means fewer exchanges between the two ends, and less that lands while
-/// another chunk is filled. Between two A100 cards joined by NVLink, 256 MiB crossed at 180
-/// to 184 GiB/s with this default, at 192 to 194 GiB/s in chunks of up to 64 MiB, at 168 to
+/// The most bytes that cross in one chunk through the twin of a slot, and the size of a twin.
+/// `clumsy.gang.card.chunk_bytes` sets it when this crate is built, to no less than a slot holds. Such a chunk crosses
+/// in no frame, so it need not fit one. A longer chunk means fewer exchanges between the two ends, and less that lands
+/// while another chunk is filled. Between two A100 cards joined by NVLink, 256 MiB that was copied out of
+/// the twins crossed at 180 to 184 GiB/s with this default, at 192 to 194 GiB/s in chunks of up to 64 MiB, at 168 to
 /// 183 GiB/s in chunks of up to 128 MiB, at 157 GiB/s in chunks of up to 256 MiB and at 73 to
 /// 78 GiB/s in chunks of 4 MiB, where the driver's own copy ran at 247 GiB/s. A linked pair
-/// keeps [`SLOTS`] twins of this size on the card of each end, and takes longer to link the
-/// more they hold: 0.6 to 0.75 s with this default there, and 5.7 to 6.5 s with twins of
-/// 256 MiB. This default takes half the memory of twins of 64 MiB, which landed 256 MiB up
-/// to 7.5% sooner there and 1 GiB 3 to 10% sooner.
+/// keeps [`SLOTS`] twins of this size on the card of each end. This default takes half the
+/// memory of twins of 64 MiB, which landed 256 MiB up to 7.5% sooner there and 1 GiB 3 to 10%
+/// sooner.
 pub(super) const CARD_CHUNK: usize =
     clumsy_compute_macros::clumsy_config_literal!("clumsy.gang.card.chunk_bytes", [4194304..=1073741824], 33554432);
 const _: () = assert!(CARD_CHUNK >= CHUNK);
 /// What a credit says before the label, as it crosses: big-endian fields with nothing between
 /// them. They are the length of the transfer, where the chunk begins and how long it is, and the
 /// number of the slot that is lent for it. A number from [`SLOTS`] on lends the slot that many
-/// below it together with its twin in the memory of the receiver's card, and only such a credit
-/// asks for more than a slot holds.
+/// below it together with its twin in the memory of the receiver's card. Then comes the
+/// [block](Block) the transfer lands in, which is lent beside the slot, or zero for none; how
+/// long that block is when the sender has not heard of it yet, and zero otherwise; how many
+/// bytes of the lender's words for such a block follow the fields; and how many numbers of
+/// blocks that the receiver [let go](Gone) follow those words, four bytes each, which the
+/// first credit of a transfer may carry whether or not it names a block. Only a credit that
+/// lends a twin or a block asks for more than a slot holds.
 #[derive(FromBytes, IntoBytes, Immutable)]
 #[repr(C)]
 struct Asked {
@@ -156,17 +171,31 @@ struct Asked {
     offset: U64,
     length: U64,
     slot: U32,
+    block: U32,
+    lent: U64,
+    words: U16,
+    gone: U16,
 }
 const ASKED: usize = size_of::<Asked>();
-/// What the word that a chunk is filled carries when the chunk is in the twin of its slot.
-/// The word of a chunk that is in the slot itself carries nothing.
+/// What the word that a chunk is filled carries when the chunk is in the twin of its slot or
+/// in the block of its transfer. The word of a chunk that is in the slot itself carries
+/// nothing.
 const IN_CARD: u8 = 1;
 const LABEL_MAX: usize = 256;
+/// The most bytes of a lender's words for a block that a credit carries.
+const WORDS_MAX: usize = 256;
+/// The most a credit holds: its fields, the words a block may bring, the numbers of the blocks
+/// let go, and the label.
+const CREDIT_MAX: usize = ASKED + WORDS_MAX + 4 * GONE_MAX + LABEL_MAX;
+/// The most numbers of blocks let go that one credit carries. What is over waits for the next
+/// transfer.
+const GONE_MAX: usize = 64;
 
 /// How long the chunk is that a credit asks for, with `left` bytes of the transfer still to
-/// cross: what a slot holds of them, or more where the credit lends the `twin` that holds it.
-fn asked_for(asked: u64, twin: bool, left: usize) -> io::Result<usize> {
-    let long = twin && asked > CHUNK as u64 && asked <= CARD_CHUNK.min(left) as u64;
+/// cross: what a slot holds of them, or up to `most` where the credit lends memory of a card
+/// that holds as many.
+fn asked_for(asked: u64, most: usize, left: usize) -> io::Result<usize> {
+    let long = asked > CHUNK as u64 && asked <= most.min(left) as u64;
     if asked == CHUNK.min(left) as u64 || long {
         Ok(asked as usize)
     } else {
@@ -212,7 +241,28 @@ pub struct Lane {
     /// Memory of the receiver's card with a twin for every slot, as this end's
     /// [lender](Lender) gave it, where the two ends lend each other such memory.
     card: Option<Rc<dyn Any>>,
+    /// The blocks of the receiver's card that the receiver lent this end and has not let go
+    /// of, by their numbers: each as this end's [lender](Lender) gave it, or `None` for one
+    /// this end's card does not reach, and how long.
+    blocks: RefCell<HashMap<u32, (Option<Rc<dyn Any>>, usize)>>,
+    /// The blocks of this end's card that it let go of and has not told the sender of.
+    gone: Gone,
     kept: RefCell<Vec<Rc<dyn Any>>>,
+}
+
+/// Where a receiver says which of the blocks it lent it has let go of. Whatever owns a block
+/// keeps this, so that it can say so whenever the block ends, also once the route has.
+#[derive(Clone, Default)]
+pub struct Gone(Rc<RefCell<Vec<u32>>>);
+
+impl Gone {
+    /// This end has let go of the block numbered `number`, and names it in no credit again.
+    /// The sender hears of it with the first credit of the next transfer this end receives,
+    /// whatever lands that one, and lets go of its mapping then: until then, or the route's
+    /// end, that mapping keeps the memory.
+    pub fn say(&self, number: u32) {
+        self.0.borrow_mut().push(number);
+    }
 }
 
 impl Lane {
@@ -221,8 +271,24 @@ impl Lane {
             slots: memory.unleased(),
             memory,
             card,
+            blocks: RefCell::default(),
+            gone: Gone::default(),
             kept: RefCell::default(),
         }
+    }
+
+    /// The [block](Block) numbered `number` of the receiver's card, as this end's
+    /// [lender](Lender) gave a `T` for it when this end borrowed it. The transfer whose
+    /// credits name the block lands there, each byte at its offset of the transfer. A source
+    /// writes it only inside [`Source::fill_block`], and whatever its card may still write
+    /// keeps the handle until the card has finished, as with [the twins](Self::card).
+    pub fn block<T: 'static>(&self, number: u32) -> Option<Rc<T>> {
+        self.blocks.borrow().get(&number)?.0.clone()?.downcast().ok()
+    }
+
+    /// Where this end says that it [let go](Gone::say) of a block it lent over this lane.
+    pub fn gone(&self) -> Gone {
+        self.gone.clone()
     }
 
     /// The memory of the receiver's card that this lane's chunks may cross in, when the two
@@ -302,6 +368,43 @@ pub trait Source {
     ) -> impl Future<Output = io::Result<bool>> {
         async { Ok(false) }
     }
+
+    /// Write the `length` bytes from `offset` of the transfer on at that offset of the
+    /// [block](Lane::block) numbered `number` of `lane`, and say so once the card has
+    /// finished. A source may say no to a chunk, as it may to [a twin](Self::fill_card): it
+    /// writes nothing then, and is asked to [fill](Self::fill) the slot. A chunk longer than
+    /// a slot has no slot to fall back to, and a source that says no to it ends the transfer
+    /// in an error. Such a chunk is asked only of a transfer whose first chunk the source
+    /// wrote there.
+    /// A wait that is dropped early leaves the card writing, and whatever writes there keeps
+    /// the memory until the card has finished.
+    fn fill_block(
+        &self,
+        _lane: &Lane,
+        _offset: usize,
+        _number: u32,
+        _length: usize,
+    ) -> impl Future<Output = io::Result<bool>> {
+        async { Ok(false) }
+    }
+}
+
+/// Memory of the receiver's card that one whole transfer lands in, as its
+/// [landing](Landing::block) lends it to the sender. The receiver numbers its blocks, gives
+/// no two that it lends over one route the same number, and [says](Gone::say) when it lets go
+/// of one.
+pub struct Block {
+    /// What names the block in a credit. Zero names none.
+    pub number: u32,
+    /// How long the block is as the lender was asked for it, which is no less than its
+    /// transfer.
+    pub bytes: usize,
+    /// What a sender that has not heard of the block needs to borrow it: the descriptor that
+    /// names it to another process and the [lender's](Lender::lend) words beside it, where
+    /// the block was lent as one slot of `bytes`. `None` for a block that a landing has lent
+    /// over this route before, whether or not a chunk of the transfer it was lent for was
+    /// written there: the sender ends its send at a second descriptor for one number.
+    pub fresh: Option<(Descriptor, Box<str>)>,
 }
 
 impl<S: ByteSource> Source for S {
@@ -328,6 +431,20 @@ pub trait Landing {
         false
     }
 
+    /// Memory of this end's card that the whole transfer lands in, each byte at its offset
+    /// of the transfer, when this landing has such memory to lend. It is asked once, before
+    /// the first chunk, of a landing that [takes chunks on its card](Self::on_card), for a
+    /// transfer that has bytes. A chunk that the peer's source wrote there
+    /// [is where it lands](Crossed::Block). Where the first chunk comes in its slot, because
+    /// the peer's source writes no block or its card does not reach this one, the rest of the
+    /// transfer crosses as it does with no block lent, in slots and
+    /// [their twins](Crossed::Card), and this landing takes each from there. A block that a
+    /// transfer did not finish in holds no value, and the peer may still write it: its
+    /// landing lets go of it and lends it to no other transfer.
+    fn block(&mut self, _lane: &Lane) -> io::Result<Option<Block>> {
+        Ok(None)
+    }
+
     /// Take `chunk`, whose bytes begin at `offset` of the transfer, [as a slot](Chunk::slot)
     /// of `lane` or [into memory](Chunk::into) of the landing's own, or [where it
     /// crossed](Chunk::crossed) when this landing takes one [from a card](Self::on_card). A
@@ -338,7 +455,8 @@ pub trait Landing {
 /// One chunk of a transfer that the peer was asked for, on its way to where it lands: in
 /// the slot that was lent for it, where the two ends share their slots or a fabric carries
 /// the chunk, in the twin of that slot where it was lent as well and the peer's source wrote
-/// there, and in the session's stream otherwise. The landing says where it takes it, so
+/// there, in the block of its landing where that was lent and the peer's source wrote there,
+/// and in the session's stream otherwise. The landing says where it takes it, so
 /// a chunk that comes off the stream passes through no memory that its landing has no use
 /// for.
 pub struct Chunk<'a> {
@@ -346,9 +464,11 @@ pub struct Chunk<'a> {
     lent: Lent<'a>,
     /// Whether the twin of the slot was lent with it.
     twin: bool,
+    /// Whether the block of the transfer was lent with the slot.
+    block: bool,
     length: usize,
     taken: &'a Cell<bool>,
-    /// Set once a chunk of the transfer has crossed in the twin of its slot.
+    /// Set once a chunk of the transfer has crossed in the twin of its slot or in its block.
     carded: &'a Cell<bool>,
     #[cfg(feature = "fastrace")]
     traced: &'a tracing::Exchange,
@@ -366,11 +486,12 @@ async fn landed(posted: PostedReceive<'_, ReadBuffer>, length: usize) -> io::Res
 }
 
 /// Take the word that a chunk of `length` bytes is filled on a route whose two ends share
-/// their slots, and whether it says that the chunk is in the twin of its slot. Only a chunk
-/// whose `twin` was lent may be there, and only a chunk that a slot holds may be in its slot.
-async fn filled(route: &Route, twin: bool, length: usize) -> io::Result<bool> {
+/// their slots, and whether it says that the chunk is in the memory of a card: the twin of
+/// its slot or the block of its transfer. Only a chunk that was `lent` one of the two may be
+/// there, and only a chunk that a slot holds may be in its slot.
+async fn filled(route: &Route, lent: bool, length: usize) -> io::Result<bool> {
     let (read, word) = route.endpoint.recv_tagged(DATA, Vec::with_capacity(1)).await;
-    match (word.get(..read?), twin) {
+    match (word.get(..read?), lent) {
         (Some([]), _) if length <= CHUNK => Ok(false),
         (Some([]), _) => Err(io::Error::other("a chunk longer than a slot is said to be in its slot")),
         (Some([IN_CARD]), true) => Ok(true),
@@ -391,6 +512,9 @@ pub enum Crossed {
     /// once the slot is dropped, so whatever still reads the twin keeps the slot until then,
     /// and [the memory](Lane::card) for as long as its card may read.
     Card(ReadBuffer),
+    /// In the [block](Landing::block) of its landing, at its offset of the transfer: the
+    /// chunk is where it lands, and its slot is lent again.
+    Block,
 }
 
 /// The slot that is lent for a chunk. A fabric is handed the slot before the credit for the
@@ -418,26 +542,32 @@ impl Chunk<'_> {
     pub async fn slot(self) -> io::Result<ReadBuffer> {
         match self.crossed().await? {
             Crossed::Slot(slot) => Ok(slot),
-            Crossed::Card(_) => Err(io::Error::other(
+            Crossed::Card(_) | Crossed::Block => Err(io::Error::other(
                 "a chunk that crossed in the memory of a card is taken as a slot",
             )),
         }
     }
 
-    /// The chunk where it crossed: in the slot that was lent for it, or in the twin of that
+    /// The chunk where it crossed: in the slot that was lent for it, in the twin of that
     /// slot when the landing [takes](Landing::on_card) a chunk from there and the peer's
-    /// source [filled](Source::fill_card) it.
+    /// source [filled](Source::fill_card) it, or in the [block](Landing::block) of the
+    /// landing when the peer's source [wrote it there](Source::fill_block).
     pub async fn crossed(self) -> io::Result<Crossed> {
         let (route, lent, twin, length, taken) = (self.route, self.lent, self.twin, self.length, self.taken);
-        let carded = self.carded;
+        let (carded, block) = (self.carded, self.block);
         let crossed = async {
             match lent {
                 Lent::Posted(posted) => landed(posted, length).await.map(Crossed::Slot),
-                Lent::Slot(slot) if route.staged.is_none() => Ok(match filled(route, twin, length).await? {
+                Lent::Slot(slot) if route.staged.is_none() => Ok(match filled(route, twin || block, length).await? {
                     true => {
                         route.in_cards.set(route.in_cards.get() + length as u64);
                         carded.set(true);
-                        Crossed::Card(slot)
+                        if block {
+                            route.in_blocks.set(route.in_blocks.get() + length as u64);
+                            Crossed::Block
+                        } else {
+                            Crossed::Card(slot)
+                        }
                     }
                     false => Crossed::Slot(slot),
                 }),
@@ -461,7 +591,8 @@ impl Chunk<'_> {
     /// copied out of it. One that crossed in the memory of a card is an error here, as it is
     /// [taken as a slot](Self::slot).
     pub async fn into<B: IoBufMut>(self, mut into: B) -> io::Result<B> {
-        let (route, lent, twin, length, taken) = (self.route, self.lent, self.twin, self.length, self.taken);
+        let (route, lent, length, taken) = (self.route, self.lent, self.length, self.taken);
+        let twin = self.twin || self.block;
         if into.bytes_total() != length {
             return Err(io::Error::other("a chunk is taken into memory of another length"));
         }
@@ -687,6 +818,11 @@ pub struct Route {
     apart: Option<Box<str>>,
     /// The bytes of the chunks this end sent into and took out of the memory of a card.
     in_cards: Cell<u64>,
+    /// The bytes of the chunks that were where they land when this end heard of them.
+    in_blocks: Cell<u64>,
+    /// What hands the peer the blocks this end lends and takes the ones it lends, and what
+    /// borrows those, on a route whose two ends lend each other memory of their cards.
+    lending: Option<(Doors, Rc<dyn Lender>)>,
     sending: LocalSemaphore,
     receiving: LocalSemaphore,
     agreeing: LocalSemaphore,
@@ -760,13 +896,16 @@ impl Route {
                 )
             }
         };
-        let (inward_card, outward_card, apart) = match cards {
-            Cards::Linked { inward, outward } => (Some(inward), Some(outward), None),
+        let (inward_card, outward_card, lending, apart) = match cards {
+            // Only a pair with a lender at each end links.
+            Cards::Linked { inward, outward, doors } => {
+                (Some(inward), Some(outward), lender.map(|lender| (doors, lender)), None)
+            }
             Cards::Apart { why, failed } => {
                 if failed {
                     unlinked(&here, &there, &why);
                 }
-                (None, None, Some(why))
+                (None, None, None, Some(why))
             }
         };
         let mut free: Box<[Option<ReadBuffer>]> = (0..outward.slots()).map(|_| None).collect();
@@ -788,6 +927,8 @@ impl Route {
             staged,
             apart,
             in_cards: Cell::new(0),
+            in_blocks: Cell::new(0),
+            lending,
             sending: LocalSemaphore::new(1),
             receiving: LocalSemaphore::new(1),
             agreeing: LocalSemaphore::new(1),
@@ -822,6 +963,13 @@ impl Route {
         self.in_cards.get()
     }
 
+    /// How many bytes of the transfers this end received were [where they land](Crossed::Block)
+    /// when it heard of them: the peer's card wrote them into a [block](Block) of this end's
+    /// card, and this end copied none of them. They are among [`card_bytes`](Self::card_bytes).
+    pub fn block_bytes(&self) -> u64 {
+        self.in_blocks.get()
+    }
+
     /// The fabric that carries the chunks of this route, with the provider libfabric chose for
     /// it. `None` on a route whose chunks cross in memory its two ends share or in its
     /// session's stream.
@@ -848,6 +996,76 @@ impl Route {
         Ok((number, slot, twin))
     }
 
+    /// The block that a credit for a transfer of `total` bytes names, or zero where it
+    /// names none or one that this end's card does not reach, once this end has let go of
+    /// the blocks the credit says are `gone` and borrowed the block where the credit lends
+    /// it with `words`. A peer that keeps to the route names a block only beside a slot,
+    /// lends one under a number it has given no other, and names none that is shorter than
+    /// its transfer. A block that this end's lender cannot borrow is no end of the transfer:
+    /// the credit lends a slot beside it, and the chunk crosses there.
+    fn block(&self, fields: &Asked, words: &[u8], gone: &[u8], total: usize) -> io::Result<u32> {
+        let mut blocks = self.outward.blocks.borrow_mut();
+        for number in gone.as_chunks::<4>().0 {
+            blocks.remove(&u32::from_be_bytes(*number));
+        }
+        let (number, lent) = (fields.block.get(), fields.lent.get());
+        if lent == 0 && !words.is_empty() {
+            return Err(io::Error::other("a credit has words for a block and lends none"));
+        }
+        if number == 0 {
+            return if lent == 0 {
+                Ok(0)
+            } else {
+                Err(io::Error::other("a credit lends a block and gives it no number"))
+            };
+        }
+        if fields.slot.get() as usize >= SLOTS {
+            return Err(io::Error::other("a credit names a block and the twin of a slot"));
+        }
+        if lent != 0 {
+            let Some((doors, lender)) = &self.lending else {
+                return Err(io::Error::other(
+                    "a credit lends memory of a card, and this route has none",
+                ));
+            };
+            if blocks.contains_key(&number) {
+                return Err(io::Error::other(format!(
+                    "a credit lends block {number}, which it lent before"
+                )));
+            }
+            let words = str::from_utf8(words).map_err(|_| io::Error::other("the words of a block are no text"))?;
+            let bytes = usize::try_from(lent).map_err(|_| io::Error::other("a block is longer than memory"))?;
+            let descriptor = doors.take().map_err(|error| {
+                io::Error::new(
+                    error.kind(),
+                    format!("a credit lends block {number} and no descriptor came for it: {error}"),
+                )
+            })?;
+            let memory = match lender.borrow(descriptor, words, bytes, 1) {
+                Ok(memory) => Some(memory),
+                // A lender that says its card never could has not failed.
+                Err(error) => {
+                    if error.kind() != io::ErrorKind::Unsupported {
+                        let (here, there) = (self.scope.here(), self.scope.there(self.peer));
+                        unborrowed(&here, &there, &error.to_string());
+                    }
+                    None
+                }
+            };
+            blocks.insert(number, (memory, bytes));
+        }
+        match blocks.get(&number) {
+            Some((_, bytes)) if total > *bytes => Err(io::Error::other(format!(
+                "a credit names block {number}, which is shorter than its transfer"
+            ))),
+            Some((Some(_), _)) => Ok(number),
+            Some((None, _)) => Ok(0),
+            None => Err(io::Error::other(format!(
+                "a credit names block {number}, which is not lent"
+            ))),
+        }
+    }
+
     /// Send the whole of `source` as the transfer `label`.
     ///
     /// The peer names the transfer it waits for before each chunk. A peer that waits for
@@ -871,7 +1089,7 @@ impl Route {
             let mut filling = FuturesOrdered::new();
             let hear = || {
                 let asked = async {
-                    let space = Vec::with_capacity(ASKED + LABEL_MAX);
+                    let space = Vec::with_capacity(CREDIT_MAX);
                     let (read, credit) = self.endpoint.recv_tagged(CREDIT, space).await;
                     read.map(|_| credit)
                 };
@@ -913,10 +1131,11 @@ impl Route {
             let mut word = pin!(None);
             let mut crossing = None;
             // The credit that was heard last, until its chunk begins to fill: where the chunk
-            // begins, how long it is and the number the credit names. One that names the slot
-            // of the word on its way waits for that word, and no later credit is heard before
-            // then: a fabric may say that a word has crossed after the peer has answered it.
-            let mut heard: Option<(usize, usize, u32)> = None;
+            // begins, how long it is, the number the credit names and the block it names, or
+            // zero. One that names the slot of the word on its way waits for that word, and
+            // no later credit is heard before then: a fabric may say that a word has crossed
+            // after the peer has answered it.
+            let mut heard: Option<(usize, usize, u32, u32)> = None;
             enum Next {
                 Heard(io::Result<Vec<u8>>),
                 Filled(io::Result<(usize, ReadBuffer, bool, usize)>),
@@ -929,17 +1148,23 @@ impl Route {
                     crossing = Some(chunk.0);
                     word.set(Some(say(chunk)));
                 }
-                if let Some((offset, length, number)) =
-                    heard.take_if(|(.., number)| crossing != Some(*number as usize % SLOTS))
+                if let Some((offset, length, number, block)) =
+                    heard.take_if(|(_, _, number, _)| crossing != Some(*number as usize % SLOTS))
                 {
                     let fill = async move {
                         let (number, mut slot, twin) = self.lent(number, length.min(CHUNK))?;
-                        let in_card = twin && (source.fill_card(&self.outward, offset, number, length)).await?;
+                        let in_card = if block != 0 {
+                            source.fill_block(&self.outward, offset, block, length).await?
+                        } else {
+                            twin && (source.fill_card(&self.outward, offset, number, length)).await?
+                        };
                         if !in_card {
                             if length > CHUNK {
-                                return Err(io::Error::other(
-                                    "a chunk longer than a slot is asked of a source that fills no twin",
-                                ));
+                                return Err(io::Error::other(if block != 0 {
+                                    "a chunk longer than a slot is asked of a source that fills no block"
+                                } else {
+                                    "a chunk longer than a slot is asked of a source that fills no twin"
+                                }));
                             }
                             slot = source.fill(&self.outward, offset, slot).await?;
                             if self.outward.memory.number(&slot) != Some(number) || slot.len() != length {
@@ -986,9 +1211,12 @@ impl Route {
                     Next::Heard(asked) => {
                         credit = None;
                         let asked = asked?;
-                        let Ok((fields, asked_label)) = Asked::read_from_prefix(&asked[..]) else {
-                            return Err(io::Error::other("a credit is too short"));
-                        };
+                        let short = || io::Error::other("a credit is too short");
+                        let (fields, rest) = Asked::read_from_prefix(&asked[..]).map_err(|_| short())?;
+                        let words = rest.split_at_checked(fields.words.get() as usize);
+                        let (words, rest) = words.ok_or_else(short)?;
+                        let gone = rest.split_at_checked(4 * fields.gone.get() as usize);
+                        let (gone, asked_label) = gone.ok_or_else(short)?;
                         let (asked_total, asked_offset) = (fields.total.get(), fields.offset.get());
                         let (asked_length, number) = (fields.length.get(), fields.slot.get());
                         if (asked_label, asked_total, asked_offset) != (label, total as u64, asked_to as u64) {
@@ -998,8 +1226,15 @@ impl Route {
                                 asked: (asked_label.into(), asked_total, asked_offset),
                             }));
                         }
-                        let length = asked_for(asked_length, number as usize >= SLOTS, total - asked_to)?;
-                        heard = Some((asked_to, length, number));
+                        let block = self.block(&fields, words, gone, total)?;
+                        // A block holds its whole transfer, and a twin a chunk of its length.
+                        let most = match (block, number as usize >= SLOTS) {
+                            (0, false) => CHUNK,
+                            (0, true) => CARD_CHUNK,
+                            _ => usize::MAX,
+                        };
+                        let length = asked_for(asked_length, most, total - asked_to)?;
+                        heard = Some((asked_to, length, number, block));
                         asked_to += length;
                     }
                     Next::Filled(chunk) => filled.push_back(chunk?),
@@ -1037,17 +1272,34 @@ impl Route {
             named(label)?;
             let slots = &self.inward.memory;
             let fabric = self.endpoint.transport() == Transport::Ofi;
-            // A landing on this end's card is lent the twin of every slot it is lent.
-            let twin = self.inward.card.is_some() && landing.on_card(&self.inward);
+            let on_card = self.inward.card.is_some() && landing.on_card(&self.inward);
+            // A landing on this end's card may lend memory of it that the whole transfer
+            // lands in. The first credit tells the sender what it has not heard of it.
+            let mut block = match &self.lending {
+                Some(_) if on_card && bytes > 0 => landing.block(&self.inward)?,
+                _ => None,
+            };
+            if let Some(block) = &block {
+                let words = block.fresh.as_ref().map_or(0, |(_, words)| words.len());
+                if block.number == 0 || block.bytes < bytes || words > WORDS_MAX {
+                    return Err(io::Error::other("a landing lends a block that no credit can name"));
+                }
+            }
+            // The block that the credits name: the one the landing lends, until the first
+            // chunk comes in its slot.
+            let mut into = block.as_ref().map(|block| (block.number, block.bytes));
             // The chunks that are asked for and have not landed, in order: where each begins,
-            // how long it is, and the slot that is lent for it.
+            // how long it is, the slot that is lent for it, and whether its twin or the
+            // block is lent beside it.
             let mut lent = VecDeque::with_capacity(slots.slots());
-            // Whether a chunk of this transfer has crossed in the twin of its slot.
+            // Whether a chunk of this transfer has crossed in the twin of its slot or in the
+            // block.
             let carded = Cell::new(false);
             // A transfer whose second chunk may be longer than a slot asks for its first chunk
             // alone: where that one crossed says how long the next may be, and a chunk that
             // is asked for before then is as short as a slot.
-            let (alone, mut landed) = (twin && CARD_CHUNK > CHUNK && bytes > 2 * CHUNK, false);
+            let long = into.is_some() || (on_card && CARD_CHUNK > CHUNK && bytes > 2 * CHUNK);
+            let (alone, mut landed) = (long, false);
             // Where the next chunk to ask for begins, and whether there is one. A transfer
             // of no bytes is one chunk of none.
             let (mut next, mut more) = (0, true);
@@ -1059,9 +1311,18 @@ impl Route {
                     if alone && !landed && !lent.is_empty() {
                         break;
                     }
+                    // A landing on this end's card that lends no block, or whose block the
+                    // first chunk did not cross in, is lent the twin of every slot it is lent.
+                    let twin = on_card && into.is_none();
                     // A chunk is longer than a slot once the peer's source has filled a twin
                     // for this transfer: the twin holds it, and its slot is lent beside it.
-                    let most = if twin && carded.get() { CARD_CHUNK } else { CHUNK };
+                    // The block is lent with the first chunk, and again with all that
+                    // follows it as one chunk where the first crossed there.
+                    let most = match into {
+                        Some(_) if next > 0 => bytes,
+                        None if twin && carded.get() => CARD_CHUNK,
+                        _ => CHUNK,
+                    };
                     let length = most.min(bytes - next);
                     let slot = match slots.try_acquire(length.min(CHUNK))? {
                         Some(slot) => slot,
@@ -1079,15 +1340,36 @@ impl Route {
                         }
                     };
                     let number = slots.number(&slot).expect("a slot of its own pool") as u32;
-                    let named = if twin { number + SLOTS as u32 } else { number };
+                    // What the sender has not heard of the block goes with the first credit:
+                    // the descriptor is handed over before the credit that says so. So do
+                    // the blocks this end let go of, whether or not this transfer has one.
+                    let fresh = block.take().and_then(|block| block.fresh);
+                    if let (Some((descriptor, _)), Some((doors, _))) = (&fresh, &self.lending) {
+                        doors.hand(descriptor)?;
+                    }
+                    let gone: Vec<u32> = match &self.lending {
+                        Some(_) if next == 0 => {
+                            let mut gone = self.inward.gone.0.borrow_mut();
+                            let told = gone.len().min(GONE_MAX);
+                            gone.drain(..told).collect()
+                        }
+                        _ => Vec::new(),
+                    };
+                    let words = fresh.as_ref().map_or("", |(_, words)| words);
                     let fields = Asked {
                         total: U64::new(bytes as u64),
                         offset: U64::new(next as u64),
                         length: U64::new(length as u64),
-                        slot: U32::new(named),
+                        slot: U32::new(if twin { number + SLOTS as u32 } else { number }),
+                        block: U32::new(into.map_or(0, |(number, _)| number)),
+                        lent: U64::new(fresh.as_ref().and(into).map_or(0, |(_, bytes)| bytes) as u64),
+                        words: U16::new(words.len() as u16),
+                        gone: U16::new(gone.len() as u16),
                     };
-                    let mut credit = Vec::with_capacity(ASKED + label.len());
+                    let mut credit = Vec::with_capacity(ASKED + words.len() + 4 * gone.len() + label.len());
                     credit.extend(fields.as_bytes());
+                    credit.extend(words.as_bytes());
+                    credit.extend(gone.iter().flat_map(|number| number.to_be_bytes()));
                     credit.extend(label);
                     // Chunks cross in the order of their credits and receives are matched in the
                     // order they were posted, so each chunk lands in the slot its credit names.
@@ -1099,11 +1381,11 @@ impl Route {
                     };
                     let asked = self.endpoint.send_tagged(CREDIT, credit).map(|(sent, _)| sent);
                     self.within("to ask for a chunk", asked).await?;
-                    lent.push_back((next, length, slot));
+                    lent.push_back((next, length, slot, twin, into.is_some()));
                     next += length;
                     more = next < bytes;
                 }
-                let Some((offset, length, lent)) = lent.pop_front() else {
+                let Some((offset, length, lent, twin, block)) = lent.pop_front() else {
                     return Ok(());
                 };
                 // What crosses comes in the order of the credits, so the next is this chunk.
@@ -1112,6 +1394,7 @@ impl Route {
                     route: self,
                     lent,
                     twin,
+                    block,
                     length,
                     taken: &taken,
                     carded: &carded,
@@ -1121,6 +1404,11 @@ impl Route {
                 landing.land(&self.inward, offset, chunk).await?;
                 if !taken.get() {
                     return Err(io::Error::other("a landing left a chunk where it was"));
+                }
+                // A first chunk that came in its slot says that the sender writes nothing
+                // into the block: the rest crosses as it does with none lent.
+                if !carded.get() {
+                    into = None;
                 }
                 self.scope.received(length);
                 landed = true;
@@ -1308,6 +1596,21 @@ fn unlinked(here: &str, there: &str, why: &str) {
         let line = format!(
             "clumsy gang: {here} and {there} share their slots and their cards lend each other no memory, so their \
              chunks cross in host memory: {why}\n"
+        );
+        let _ = io::stderr().write_all(line.as_bytes());
+    });
+}
+
+/// Tell whoever reads this process's standard error that this end set out to borrow a block
+/// of the other end's card and could not, once for the process, whatever block and pair it
+/// was: what lands in such a block crosses in the slots and in the memory the two cards lent
+/// each other when they linked, and nothing else would show it.
+fn unborrowed(here: &str, there: &str, why: &str) {
+    static SAID: Once = Once::new();
+    SAID.call_once(|| {
+        let line = format!(
+            "clumsy gang: the card of {here} does not reach a block that {there} lent it, so what lands there crosses \
+             in their slots and in the memory their cards lent each other before: {why}\n"
         );
         let _ = io::stderr().write_all(line.as_bytes());
     });
@@ -1737,9 +2040,331 @@ mod tests {
                     let twin = twin(lane, lane.number(&slot).unwrap())?;
                     self.0.extend_from_slice(&twin.as_bytes()[..length]);
                 }
+                Crossed::Block => panic!("a landing that lends no block is handed a chunk in one"),
             }
             Ok(())
         }
+    }
+
+    /// Bytes on a card whose source writes them into the block of their landing, as far as
+    /// `takes` says for a chunk of that length, and counts the chunks it wrote into a block
+    /// and into slots.
+    struct IntoBlocks<'a>(&'a [u8], fn(usize) -> bool, Cell<(usize, usize)>);
+
+    impl Source for IntoBlocks<'_> {
+        fn bytes(&self) -> usize {
+            self.0.len()
+        }
+
+        async fn fill(&self, lane: &Lane, offset: usize, slot: ReadBuffer) -> io::Result<ReadBuffer> {
+            let (blocks, slots) = self.2.get();
+            self.2.set((blocks, slots + 1));
+            self.0.fill(lane, offset, slot).await
+        }
+
+        async fn fill_block(&self, lane: &Lane, offset: usize, number: u32, length: usize) -> io::Result<bool> {
+            if !(self.1)(length) {
+                return Ok(false);
+            }
+            let (blocks, slots) = self.2.get();
+            self.2.set((blocks + 1, slots));
+            let memory = lane.block::<ReadBuffers>(number).expect("a block this end borrowed");
+            let mut block = plain::whole(&memory)?.swap_remove(0);
+            block.as_bytes_mut()[offset..offset + length].copy_from_slice(&self.0[offset..offset + length]);
+            Ok(true)
+        }
+    }
+
+    /// A block of plain memory as a landing lends it, for a transfer of up to `bytes`.
+    struct Lends {
+        number: u32,
+        bytes: usize,
+        memory: Rc<dyn Any>,
+        fresh: Option<(Descriptor, Box<str>)>,
+        /// How many chunks were where they land, how many came in a slot and how many in
+        /// the twin of one.
+        crossed: (usize, usize, usize),
+    }
+
+    impl Lends {
+        fn new(number: u32, bytes: usize) -> io::Result<Self> {
+            // Plain memory is lent in whole pages.
+            let bytes = bytes.next_multiple_of(CHUNK);
+            let (memory, descriptor, words) = plain::Plain::default().lend(bytes, 1)?;
+            Ok(Self {
+                number,
+                bytes,
+                memory,
+                fresh: Some((descriptor, words)),
+                crossed: (0, 0, 0),
+            })
+        }
+
+        /// The first `bytes` bytes of the block.
+        fn landed(&self, bytes: usize) -> io::Result<Vec<u8>> {
+            let memory = self.memory.downcast_ref().expect("plain memory");
+            Ok(plain::whole(memory)?[0].as_bytes()[..bytes].to_vec())
+        }
+    }
+
+    impl Landing for Lends {
+        fn on_card(&self, lane: &Lane) -> bool {
+            lane.card::<ReadBuffers>().is_some()
+        }
+
+        fn block(&mut self, _: &Lane) -> io::Result<Option<Block>> {
+            Ok(Some(Block {
+                number: self.number,
+                bytes: self.bytes,
+                fresh: self.fresh.take(),
+            }))
+        }
+
+        async fn land(&mut self, lane: &Lane, offset: usize, chunk: Chunk<'_>) -> io::Result<()> {
+            let length = chunk.len();
+            let crossed = chunk.crossed().await?;
+            let memory = self.memory.downcast_ref().expect("plain memory");
+            let mut block = plain::whole(memory)?.swap_remove(0);
+            let into = &mut block.as_bytes_mut()[offset..offset + length];
+            match crossed {
+                Crossed::Block => self.crossed.0 += 1,
+                Crossed::Slot(slot) => {
+                    self.crossed.1 += 1;
+                    into.copy_from_slice(&slot.as_bytes()[..length]);
+                }
+                Crossed::Card(slot) => {
+                    self.crossed.2 += 1;
+                    let twin = twin(lane, lane.number(&slot).unwrap())?;
+                    into.copy_from_slice(&twin.as_bytes()[..length]);
+                }
+            }
+            Ok(())
+        }
+    }
+
+    /// A transfer whose landing lends a block and whose source writes there is where it
+    /// lands after two chunks, the first no longer than a slot and the second all the rest,
+    /// and the block serves the next transfer with nothing handed over again.
+    #[test]
+    fn a_transfer_lands_in_the_block_its_landing_lends() -> io::Result<()> {
+        crate::block_on(async {
+            let (here, there) = carded().await?;
+            let bytes = payload(CARD_CHUNK + 3 * CHUNK + 5, 11);
+            let mut landing = Lends::new(7, bytes.len())?;
+            for round in 0..2 {
+                let source = IntoBlocks(&bytes[round..], |_| true, Cell::default());
+                let label = [b'b', round as u8];
+                landing.crossed = (0, 0, 0);
+                try_join(
+                    here.send(&label, &source),
+                    there.receive(&label, source.0.len(), &mut landing),
+                )
+                .await?;
+                assert!(landing.landed(source.0.len())? == source.0);
+                assert_eq!((source.2.get(), landing.crossed), ((2, 0), (2, 0, 0)));
+                assert!(landing.fresh.is_none());
+            }
+            let crossed = (2 * bytes.len() - 1) as u64;
+            assert_eq!((here.card_bytes(), there.card_bytes()), (crossed, crossed));
+            // Only the end that received them counts them as bytes that were where they land.
+            assert_eq!((here.block_bytes(), there.block_bytes()), (0, crossed));
+            // A transfer that a slot holds is one chunk.
+            let source = IntoBlocks(&bytes[..CHUNK - 1], |_| true, Cell::default());
+            try_join(
+                here.send(b"short", &source),
+                there.receive(b"short", CHUNK - 1, &mut landing),
+            )
+            .await?;
+            assert!(landing.landed(CHUNK - 1)? == source.0);
+            assert_eq!((source.2.get(), landing.crossed), ((1, 0), (3, 0, 0)));
+            Ok(())
+        })
+    }
+
+    /// A source that writes no block fills the slots, and its chunks land in the block the
+    /// way they cross without one: none of them is longer than a slot.
+    #[test]
+    fn a_source_that_writes_no_block_lands_there_through_the_slots() -> io::Result<()> {
+        crate::block_on(async {
+            let (here, there) = carded().await?;
+            let bytes = payload(3 * CHUNK + 5, 12);
+            let mut landing = Lends::new(1, bytes.len())?;
+            try_join(
+                here.send(b"host", &&bytes[..]),
+                there.receive(b"host", bytes.len(), &mut landing),
+            )
+            .await?;
+            assert!(landing.landed(bytes.len())? == bytes);
+            assert_eq!(landing.crossed, (0, 4, 0));
+            // The sender borrowed the block all the same, and the next source writes there.
+            let source = IntoBlocks(&bytes, |_| true, Cell::default());
+            try_join(
+                here.send(b"card", &source),
+                there.receive(b"card", bytes.len(), &mut landing),
+            )
+            .await?;
+            assert_eq!((source.2.get(), landing.crossed), ((2, 0), (2, 4, 0)));
+            assert_eq!(
+                (here.card_bytes(), there.card_bytes()),
+                (bytes.len() as u64, bytes.len() as u64)
+            );
+            Ok(())
+        })
+    }
+
+    /// The sender lets go of a block with the first credit after the receiver said that it
+    /// has, whatever that transfer lands in, and a credit that names the block after that
+    /// ends the send.
+    #[test]
+    fn a_block_the_receiver_let_go_of_is_lent_no_more() -> io::Result<()> {
+        crate::block_on(async {
+            let (here, there) = carded().await?;
+            let bytes = payload(CHUNK + 5, 13);
+            let held = |number| here.outward.block::<ReadBuffers>(number).is_some();
+            let mut first = Lends::new(1, bytes.len())?;
+            let mut second = Lends::new(2, bytes.len())?;
+            let source = IntoBlocks(&bytes, |_| true, Cell::default());
+            try_join(
+                here.send(b"one", &source),
+                there.receive(b"one", bytes.len(), &mut first),
+            )
+            .await?;
+            try_join(
+                here.send(b"two", &source),
+                there.receive(b"two", bytes.len(), &mut second),
+            )
+            .await?;
+            assert!(held(1) && held(2));
+            // A transfer that lands in host memory tells of the one.
+            there.inward.gone().say(1);
+            let mut host = HostLanding::new(bytes.len());
+            try_join(
+                here.send(b"host", &source),
+                there.receive(b"host", bytes.len(), &mut host),
+            )
+            .await?;
+            assert!(host.into_bytes() == bytes);
+            assert!(!held(1) && held(2));
+            assert!(there.inward.gone.0.borrow().is_empty());
+            // One that lands in a block tells of the other, and of no more than a credit
+            // carries: the last of these waits for the next transfer.
+            there.inward.gone().say(2);
+            (0..GONE_MAX as u32).for_each(|number| there.inward.gone().say(100 + number));
+            let mut third = Lends::new(3, bytes.len())?;
+            try_join(
+                here.send(b"three", &source),
+                there.receive(b"three", bytes.len(), &mut third),
+            )
+            .await?;
+            assert!(third.landed(bytes.len())? == bytes);
+            assert!(!held(2) && held(3));
+            assert_eq!(*there.inward.gone.0.borrow(), [99 + GONE_MAX as u32]);
+            let (sent, _) = join(
+                here.send(b"again", &source),
+                there.receive(b"again", bytes.len(), &mut first),
+            )
+            .await;
+            let error = sent.unwrap_err();
+            assert!(
+                error.to_string().contains("a credit names block 1, which is not lent"),
+                "{error}"
+            );
+            // The number that waited went with the first credit of that transfer.
+            assert!(there.inward.gone.0.borrow().is_empty());
+            Ok(())
+        })
+    }
+
+    /// Lends and borrows the twins of a pair, and reaches no block.
+    #[derive(Default)]
+    struct NoBlocks(plain::Plain);
+
+    impl Lender for NoBlocks {
+        fn lend(&self, slot_bytes: usize, slots: usize) -> io::Result<(Rc<dyn Any>, Descriptor, Box<str>)> {
+            self.0.lend(slot_bytes, slots)
+        }
+
+        fn borrow(
+            &self,
+            descriptor: Descriptor,
+            words: &str,
+            slot_bytes: usize,
+            slots: usize,
+        ) -> io::Result<Rc<dyn Any>> {
+            if slots == 1 {
+                return Err(io::Error::other("the card maps no more"));
+            }
+            self.0.borrow(descriptor, words, slot_bytes, slots)
+        }
+
+        fn write<'a>(
+            &'a self,
+            borrowed: &'a Rc<dyn Any>,
+            at: usize,
+            bytes: Box<[u8]>,
+        ) -> super::super::CardWait<'a, ()> {
+            self.0.write(borrowed, at, bytes)
+        }
+
+        fn read<'a>(&'a self, lent: &'a Rc<dyn Any>, at: usize, bytes: usize) -> super::super::CardWait<'a, Box<[u8]>> {
+            self.0.read(lent, at, bytes)
+        }
+    }
+
+    /// A sender whose card does not reach a block it is lent fills the slot that is lent
+    /// beside it, and the rest of the transfer crosses in the twins as it does with no block
+    /// lent: this time and every time the block is named again.
+    #[test]
+    fn a_block_the_sender_cannot_borrow_leaves_its_transfers_in_the_twins() -> io::Result<()> {
+        crate::block_on(async {
+            let (caller, answerer) = session().await?;
+            let (choice, transport) = (RouteChoice::Shared, TransportChoice::Tcp);
+            let (near, far): (Rc<dyn Lender>, Rc<dyn Lender>) =
+                (Rc::<NoBlocks>::default(), Rc::<plain::Plain>::default());
+            let (here, there) = try_join(
+                Route::over(end(), 1, caller, choice, transport, CardChoice::Linked, Some(near)),
+                Route::over(end(), 0, answerer, choice, transport, CardChoice::Linked, Some(far)),
+            )
+            .await?;
+            assert!(here.apart().is_none() && there.apart().is_none());
+            let bytes = payload((1 + SLOTS) * CHUNK + CARD_CHUNK + 5, 15);
+            let mut landing = Lends::new(1, bytes.len())?;
+            for (round, label) in [b"first", b"again"].into_iter().enumerate() {
+                let source = OnCard(&bytes, Cell::default());
+                landing.crossed = (0, 0, 0);
+                try_join(
+                    here.send(label, &source),
+                    there.receive(label, bytes.len(), &mut landing),
+                )
+                .await?;
+                assert!(landing.landed(bytes.len())? == bytes, "round {round}");
+                // Nothing is where it lands. The first chunk came in its slot. A chunk as
+                // long as a slot followed in the twin of every slot, which is all the
+                // receiver asks for until one has come in a twin, then one as long as a
+                // twin, and the last few bytes in a slot, as a source may keep them.
+                assert_eq!((source.1.get(), landing.crossed), ((SLOTS + 1, 2), (0, 2, SLOTS + 1)));
+                assert!(here.outward.block::<ReadBuffers>(1).is_none());
+            }
+            Ok(())
+        })
+    }
+
+    /// A chunk longer than a slot has no slot to cross in, so a source that wrote the first
+    /// chunk into a block and writes no more there ends its send.
+    #[test]
+    fn a_source_that_leaves_its_block_for_a_long_chunk_ends_the_send() -> io::Result<()> {
+        crate::block_on(async {
+            let (here, there) = carded().await?;
+            let bytes = payload(3 * CHUNK, 14);
+            let mut landing = Lends::new(1, bytes.len())?;
+            let source = IntoBlocks(&bytes, |length| length <= CHUNK, Cell::default());
+            let received = there.receive(b"label", bytes.len(), &mut landing);
+            let (sent, _) = join(here.send(b"label", &source), received).await;
+            let refused = "a chunk longer than a slot is asked of a source that fills no block";
+            let error = sent.unwrap_err();
+            assert!(error.to_string().contains(refused), "{error}");
+            Ok(())
+        })
     }
 
     /// A chunk crosses in the memory of a card exactly when its source and its landing are
@@ -1940,6 +2565,10 @@ mod tests {
             offset: U64::new(0x1112_1314_1516_1718),
             length: U64::new(0x2122_2324_2526_2728),
             slot: U32::new(0x3132_3334),
+            block: U32::new(0x4142_4344),
+            lent: U64::new(0x5152_5354_5556_5758),
+            words: U16::new(0),
+            gone: U16::new(0),
         };
         let mut credit = fields.as_bytes().to_vec();
         let mut plain = Vec::new();
@@ -1947,8 +2576,11 @@ mod tests {
         plain.extend(0x1112_1314_1516_1718u64.to_be_bytes());
         plain.extend(0x2122_2324_2526_2728u64.to_be_bytes());
         plain.extend(0x3132_3334u32.to_be_bytes());
+        plain.extend(0x4142_4344u32.to_be_bytes());
+        plain.extend(0x5152_5354_5556_5758u64.to_be_bytes());
+        plain.extend([0; 4]);
         assert_eq!((credit.len(), &credit), (ASKED, &plain));
-        assert_eq!(ASKED, 28);
+        assert_eq!(ASKED, 44);
         credit.extend(b"label");
         let Ok((read, label)) = Asked::read_from_prefix(&credit[..]) else {
             panic!("a whole credit is not read");
@@ -1960,6 +2592,10 @@ mod tests {
         assert_eq!(
             (read.length.get(), read.slot.get(), label),
             (fields.length.get(), fields.slot.get(), &b"label"[..])
+        );
+        assert_eq!(
+            (read.block.get(), read.lent.get()),
+            (fields.block.get(), fields.lent.get())
         );
         assert!(Asked::read_from_prefix(&credit[..ASKED - 1]).is_err());
         // The fields have no alignment of their own: a credit is read wherever it lies.
@@ -2266,13 +2902,24 @@ mod tests {
     /// The credit for `length` bytes at `offset` of the transfer `label` of `total` bytes, in
     /// the slot or twin that `number` names.
     fn credit(total: usize, offset: usize, length: u64, number: u32) -> Vec<u8> {
+        credit_into(total, offset, length, number, (0, 0, ""))
+    }
+
+    /// The same credit, which also names the block `block`: its number, how long it is where
+    /// the credit lends it, and the lender's words for it.
+    fn credit_into(total: usize, offset: usize, length: u64, number: u32, block: (u32, u64, &str)) -> Vec<u8> {
         let fields = Asked {
             total: U64::new(total as u64),
             offset: U64::new(offset as u64),
             length: U64::new(length),
             slot: U32::new(number),
+            block: U32::new(block.0),
+            lent: U64::new(block.1),
+            words: U16::new(block.2.len() as u16),
+            gone: U16::new(0),
         };
         let mut credit = fields.as_bytes().to_vec();
+        credit.extend(block.2.as_bytes());
         credit.extend(b"label");
         credit
     }
@@ -2281,6 +2928,12 @@ mod tests {
     /// to the session and to the agreement, and asks for a first chunk of `length` bytes in
     /// the slot or twin that `number` names.
     async fn stray(total: usize, length: u64, number: u32) -> io::Result<io::Error> {
+        strays(total, credit(total, 0, length, number), None).await
+    }
+
+    /// What ends the send of `total` bytes on such a route whose other end sends `credit`
+    /// first, once it has handed over a block of `hands` bytes where it hands one.
+    async fn strays(total: usize, credit: Vec<u8>, hands: Option<usize>) -> io::Result<io::Error> {
         let (caller, answerer) = session().await?;
         let own = end();
         let lender = || Rc::new(plain::Plain::default());
@@ -2289,8 +2942,21 @@ mod tests {
             let agreed = agree(&answerer, RouteChoice::Shared, CardChoice::Linked, Some(&*theirs)).await?;
             carried(&answerer, TransportChoice::Tcp).await?;
             let endpoint = TaggedEndpoint::open(answerer, Policy::TcpOnly).await?;
-            endpoint.send_tagged(CREDIT, credit(total, 0, length, number)).await.0?;
-            Ok((endpoint, agreed))
+            let mut lent = None;
+            if let Some(bytes) = hands {
+                let Agreed::Shared {
+                    cards: Cards::Linked { doors, .. },
+                    ..
+                } = &agreed
+                else {
+                    panic!("the two ends lend each other memory of their cards");
+                };
+                let (memory, descriptor, _) = theirs.lend(bytes, 1)?;
+                doors.hand(&descriptor)?;
+                lent = Some(memory);
+            }
+            endpoint.send_tagged(CREDIT, credit).await.0?;
+            Ok((endpoint, agreed, lent))
         };
         let (choice, transport) = (RouteChoice::Shared, TransportChoice::Tcp);
         let route = Route::over(
@@ -2308,6 +2974,50 @@ mod tests {
         let error = route.send(b"label", &&bytes[..]).await.unwrap_err();
         assert!(Scope::check(&*own).is_err());
         Ok(error)
+    }
+
+    /// A credit that names a block keeps to what a block is: it stands beside a slot, the
+    /// sender has borrowed it or borrows it with what the credit hands over, and it holds its
+    /// transfer.
+    #[test]
+    fn a_credit_for_a_block_that_is_not_lent_so_ends_the_send() -> io::Result<()> {
+        crate::block_on(async {
+            let total = 2 * CHUNK;
+            let first = |number, block| credit_into(total, 0, CHUNK as u64, number, block);
+            let cases: [(Vec<u8>, Option<usize>, &str); 6] = [
+                (
+                    first(0, (3, 0, "plain")),
+                    None,
+                    "a credit has words for a block and lends none",
+                ),
+                (first(0, (3, 0, "")), None, "a credit names block 3, which is not lent"),
+                (
+                    first(SLOTS as u32, (3, 0, "")),
+                    None,
+                    "a credit names a block and the twin of a slot",
+                ),
+                (
+                    first(0, (0, total as u64, "plain")),
+                    None,
+                    "a credit lends a block and gives it no number",
+                ),
+                (
+                    first(0, (3, total as u64, "plain")),
+                    None,
+                    "a credit lends block 3 and no descriptor came for it",
+                ),
+                (
+                    first(0, (3, CHUNK as u64, "plain")),
+                    Some(CHUNK),
+                    "a credit names block 3, which is shorter than its transfer",
+                ),
+            ];
+            for (credit, hands, refused) in cases {
+                let error = strays(total, credit, hands).await?;
+                assert!(error.to_string().contains(refused), "{refused}: {error}");
+            }
+            Ok(())
+        })
     }
 
     #[test]
@@ -2388,10 +3098,16 @@ mod tests {
     #[test]
     fn a_credit_asks_for_no_more_than_a_twin_holds() {
         let (most, left) = (CARD_CHUNK as u64, usize::MAX);
-        assert_eq!(asked_for(most, true, left).ok(), Some(CARD_CHUNK));
-        assert!(asked_for(most + 1, true, left).is_err());
-        assert_eq!(asked_for(most, false, left).is_ok(), CARD_CHUNK == CHUNK);
-        assert_eq!(asked_for(CHUNK as u64, false, left).ok(), Some(CHUNK));
+        assert_eq!(asked_for(most, CARD_CHUNK, left).ok(), Some(CARD_CHUNK));
+        assert!(asked_for(most + 1, CARD_CHUNK, left).is_err());
+        assert_eq!(asked_for(most, CHUNK, left).is_ok(), CARD_CHUNK == CHUNK);
+        assert_eq!(asked_for(CHUNK as u64, CHUNK, left).ok(), Some(CHUNK));
+        // A block holds all that is left of its transfer, and no credit asks for more.
+        assert_eq!(
+            asked_for(most + 1, usize::MAX, most as usize + 1).ok(),
+            Some(CARD_CHUNK + 1)
+        );
+        assert!(asked_for(most + 1, usize::MAX, most as usize).is_err());
     }
 
     /// On a card for the chunks a slot would hold, and off it for a longer one.

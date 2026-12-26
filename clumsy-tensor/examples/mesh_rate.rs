@@ -1,7 +1,7 @@
 //! Two members of a gang time how tensors cross between them. The member at the first slice
 //! sends the other tensors of one size after another from its device, and the other lands
-//! each on its own, then prints how fast they landed and how many of their bytes crossed
-//! from card to card.
+//! each on its own, then prints how fast they landed, how many of their bytes crossed from
+//! card to card, and how many of those it received in the tensor they are.
 //! As a gang on one card, once it and `clumsy-gang` are built with that backend:
 //! target/debug/clumsy-gang --slots 2 --setting device=cuda -- target/debug/examples/mesh_rate
 //!
@@ -16,10 +16,10 @@
 //! `CLUMSY_CONFIG_SET=clumsy.mesh.card.min_chunk_bytes=0`. That build is the one that times
 //! a short tensor through the memory of a card.
 //!
-//! The time of a landing includes the memory it lands in, which its device allocates for it
-//! and does not write first. The check at the end of a size is of its last tensor, which holds
-//! another value than the tensors of that size before it: bytes that an earlier one left in
-//! the memory it lands in do not pass for it.
+//! The time of a landing includes the memory it lands in, which its device allocates or lends
+//! for it and does not write first. The check at the end of a size is of its last tensor,
+//! which holds another value than the tensors of that size before it: bytes that an earlier
+//! one left in the memory it lands in do not pass for it.
 use std::process::ExitCode;
 use std::time::{
     Duration,
@@ -139,8 +139,10 @@ async fn program() -> Result<()> {
         );
     }
     world.finish().await?;
-    let crossed = world.card_bytes();
-    println!("slice {slice}: {crossed} bytes crossed from card to card at this end");
+    let (crossed, landed) = (world.card_bytes(), world.block_bytes());
+    println!(
+        "slice {slice}: {crossed} bytes crossed from card to card at this end, {landed} of them received in the tensor they are"
+    );
     Ok(())
 }
 

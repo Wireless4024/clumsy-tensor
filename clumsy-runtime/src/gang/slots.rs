@@ -16,9 +16,10 @@
 //! Two ends that share their slots and each run on a card go one step further, when what
 //! [lends](Lender) the memory of their cards lets them: each lends the other memory of its
 //! card, a twin for every slot, and a chunk that leaves one card for the other can cross
-//! there, through no host memory. Each end writes a pattern over what it borrowed and the lender
-//! reads it back, at every session, so a pair whose cards do not reach each other as they
-//! claim stays in the slots both ends map.
+//! there, through no host memory. Each end writes a pattern over the first and the last bytes of
+//! every twin it borrowed and the lender reads it back, at every session, so a pair one of whose
+//! cards does not reach those bytes of the other stays in the slots both ends map. What lies
+//! between them in a twin is not checked.
 
 use super::wire::{
     Reader,
@@ -98,14 +99,19 @@ pub type CardWait<'a, T> = Pin<Box<dyn Future<Output = io::Result<T>> + 'a>>;
 /// host, and borrows what that end lends. A program that runs on a card hands one in when it
 /// [joins](super::join). The gang knows no card: it passes on what a lender gives it, keeps
 /// the memory for as long as the route stands, and hands it back to the
-/// [source](super::Source) and the [landing](super::Landing) of each transfer.
+/// [source](super::Source) and the [landing](super::Landing) of each transfer. A landing may
+/// lend more of its card later, a [block](super::Block) for one transfer at a time, which
+/// the sender borrows through its lender as one slot and keeps until the receiver says that
+/// it let go.
 ///
 /// An error of the kind [`Unsupported`](io::ErrorKind::Unsupported) from [`lend`](Self::lend)
 /// or [`borrow`](Self::borrow) says that the two cards never lend each other memory, by what
 /// they are or by their vendor's rules: the pair stays in its slots, and the operator is not
 /// told. Any other error, and every error of a later step, says that they set out to and could
 /// not, which the operator is told. A lender that cannot tell which of the two it met answers
-/// with another kind.
+/// with another kind. A block that [`borrow`](Self::borrow) gives an error for ends nothing:
+/// what lands in it crosses in the slots and their twins, and the operator is told of an
+/// error of any kind but that one, once for the process.
 pub trait Lender {
     /// Memory on this member's card for `slots` slots of `slot_bytes`, slot after slot from
     /// its start: the memory, the descriptor that names it to another process, and the words
@@ -117,12 +123,13 @@ pub trait Lender {
     /// that says why.
     fn borrow(&self, descriptor: Descriptor, words: &str, slot_bytes: usize, slots: usize) -> io::Result<Rc<dyn Any>>;
 
-    /// Write `bytes` over the start of memory this member [borrowed](Self::borrow), the way a
-    /// chunk crosses: out of memory of its own card.
-    fn write<'a>(&'a self, borrowed: &'a Rc<dyn Any>, bytes: Box<[u8]>) -> CardWait<'a, ()>;
+    /// Write `bytes` from byte `at` of memory this member [borrowed](Self::borrow) on, the way
+    /// a chunk crosses: out of memory of its own card. The bytes lie within one slot.
+    fn write<'a>(&'a self, borrowed: &'a Rc<dyn Any>, at: usize, bytes: Box<[u8]>) -> CardWait<'a, ()>;
 
-    /// The first `bytes` bytes of memory this member [lent](Self::lend).
-    fn read<'a>(&'a self, lent: &'a Rc<dyn Any>, bytes: usize) -> CardWait<'a, Box<[u8]>>;
+    /// The `bytes` bytes from byte `at` of memory this member [lent](Self::lend) on, which lie
+    /// within one slot.
+    fn read<'a>(&'a self, lent: &'a Rc<dyn Any>, at: usize, bytes: usize) -> CardWait<'a, Box<[u8]>>;
 }
 
 /// Say what carries the chunks of this end of `session`, and take what the other end says.
@@ -160,11 +167,34 @@ pub(super) enum Agreed {
 pub(super) enum Cards {
     /// Memory of this end's card, which the other end sends into, and memory of the other
     /// end's card, which this end sends into. Each holds a twin for every slot of its
-    /// direction, and is what the [lender](Lender) of this end gave for it.
-    Linked { inward: Rc<dyn Any>, outward: Rc<dyn Any> },
+    /// direction, and is what the [lender](Lender) of this end gave for it. `doors` hands the
+    /// other end what this end lends later, and takes what that end does.
+    Linked {
+        inward: Rc<dyn Any>,
+        outward: Rc<dyn Any>,
+        doors: Doors,
+    },
     /// Every chunk crosses in the slots both ends map, and why. `failed` when this end set
     /// out to lend and borrow and could not, which its operator is told.
     Apart { why: Box<str>, failed: bool },
+}
+
+#[cfg(target_os = "linux")]
+pub(super) use linux::Doors;
+
+/// What hands a descriptor to the other end of a session. This system has nothing that does.
+#[cfg(not(target_os = "linux"))]
+pub(super) enum Doors {}
+
+#[cfg(not(target_os = "linux"))]
+impl Doors {
+    pub fn hand(&self, _: &Descriptor) -> io::Result<()> {
+        match *self {}
+    }
+
+    pub fn take(&self) -> io::Result<Descriptor> {
+        match *self {}
+    }
 }
 
 /// One word of the agreement: yes, with what the other end needs for its next step, or no
@@ -274,7 +304,7 @@ pub(super) async fn agree(
     };
     // Both ends said that they handed their slots over, so this end's connection stands.
     let there = handed?;
-    let cards = linux::link(session, cards, lender, &there, &here).await?;
+    let cards = linux::link(session, cards, lender, linux::Doors { there, here }).await?;
     Ok(Agreed::Shared {
         inward: own.slots,
         outward,
@@ -427,7 +457,8 @@ mod linux {
         }
 
         /// Hand the file of this end's slots to the door the other end named. The connection
-        /// is kept until the agreement ends, so that what it carries is there to take.
+        /// is kept until the agreement ends, so that what it carries is there to take, and
+        /// for as long as the route stands by a pair whose cards [link](Doors).
         pub fn hand(&self, door: &str) -> io::Result<UnixStream> {
             let there = UnixStream::connect_addr(&SocketAddr::from_abstract_name(door)?)?;
             hand(&there, &self.file)?;
@@ -444,8 +475,45 @@ mod linux {
         }
     }
 
-    /// The bytes an end writes over the whole of what it borrowed when the other end said
-    /// `seed`, and that end looks for in what it lent.
+    /// The length of a stretch of a twin that the two ends check. A check of every byte costs
+    /// what the host takes to make, upload, download and compare all that a pair lends: two
+    /// members on one RTX 4080 linked in 0.27 s with 128 MiB lent by each and in 2.1 s with
+    /// 1 GiB, of which lending and borrowing were under half a millisecond. With these
+    /// stretches the same two linked in 7 to 9 ms with either.
+    const SAMPLE: usize = 4096;
+    const _: () = assert!(CARD_CHUNK >= 2 * SAMPLE);
+
+    /// Where the stretches of [`SAMPLE`] bytes that the two ends check begin in what an end
+    /// lent: the first and the last of every twin. A card that maps what it borrowed short, or
+    /// from another start, misses one of them. What lies between them is not read.
+    fn samples() -> impl Iterator<Item = usize> {
+        (0..SLOTS).flat_map(|twin| [twin * CARD_CHUNK, (twin + 1) * CARD_CHUNK - SAMPLE])
+    }
+
+    /// The two connections a pair handed its slots over, one from each end to the door of the
+    /// other, which carry every descriptor the pair hands over after that. Nothing waits at
+    /// one: an end takes a descriptor once the session has told it that one was handed.
+    pub struct Doors {
+        /// Reaches the other end's door.
+        pub(super) there: UnixStream,
+        /// What reached this end's door.
+        pub(super) here: UnixStream,
+    }
+
+    impl Doors {
+        /// Hand `descriptor` to the other end, which is told of it on the session after.
+        pub fn hand(&self, descriptor: &super::Descriptor) -> io::Result<()> {
+            hand(&self.there, descriptor)
+        }
+
+        /// The next descriptor the other end handed over, which it has said it did.
+        pub fn take(&self) -> io::Result<super::Descriptor> {
+            taken(&self.here).map(Into::into)
+        }
+    }
+
+    /// The bytes an end writes over the [`samples`] of what it borrowed when the other end
+    /// said `seed`, one after the other, and that end looks for in what it lent.
     fn pattern(seed: u64, bytes: usize) -> Box<[u8]> {
         let mut pattern = vec![0; bytes].into_boxed_slice();
         let mut word = seed;
@@ -462,32 +530,31 @@ mod linux {
     }
 
     /// Settle with the other end of `session`, which shares its slots with this end, whether
-    /// their cards lend each other memory. `there` reaches the other end's door and `here`
-    /// is what reached this end's, each with the slots of its end handed over.
+    /// their cards lend each other memory. `doors` are the connections the two ends handed
+    /// their slots over, which a pair that links keeps.
     ///
     /// Each step is one word from each end, as in [`agree`](super::agree). An end lends
     /// memory of its card and hands the descriptor over; it borrows what the other end lent
-    /// and writes that end's pattern over all of it; and it reads its own pattern out of what
-    /// it lent. A pair one of whose ends says no at any step stays apart.
+    /// and writes that end's pattern over the [`samples`] of it; and it reads its own pattern
+    /// out of those of what it lent. A pair one of whose ends says no at any step stays apart.
     pub async fn link(
         session: &TcpStream,
         choice: CardChoice,
         lender: Option<&dyn Lender>,
-        there: &UnixStream,
-        here: &UnixStream,
+        doors: Doors,
     ) -> io::Result<Cards> {
         let apart = |why: Box<str>, failed| Ok(Cards::Apart { why, failed });
         let theirs = |why: &str| -> Box<str> { format!("the other end says: {why}").into() };
         // A lender that says its card never could has not failed.
         let never = |error: &io::Error| error.kind() == io::ErrorKind::Unsupported;
-        let (bytes, seed) = (CARD_CHUNK * SLOTS, word());
+        let (bytes, seed) = (2 * SLOTS * SAMPLE, word());
 
         let lent: Result<(&dyn Lender, Rc<dyn Any>, Box<str>), (Box<str>, bool)> =
             match (choice, lender) {
                 (CardChoice::Apart, _) => Err(("this build lends no memory of a card".into(), false)),
                 (CardChoice::Linked, None) => Err(("it was handed nothing that lends memory of a card".into(), false)),
                 (CardChoice::Linked, Some(lender)) => match lender.lend(CARD_CHUNK, SLOTS) {
-                    Ok((memory, descriptor, words)) => hand(there, &descriptor)
+                    Ok((memory, descriptor, words)) => (doors.hand(&descriptor))
                         .map(|()| (lender, memory, words))
                         .map_err(|error| {
                             (
@@ -515,14 +582,17 @@ mod linux {
 
         // What this end says of the step it could not take, and whether it failed there.
         let borrowed = async {
-            let descriptor = taken(here).map_err(|error| (format!("it was not handed the memory: {error}"), true))?;
-            let outward = (lender.borrow(descriptor.into(), words, CARD_CHUNK, SLOTS)).map_err(|error| {
+            let descriptor =
+                (doors.take()).map_err(|error| (format!("it was not handed the memory: {error}"), true))?;
+            let outward = (lender.borrow(descriptor, words, CARD_CHUNK, SLOTS)).map_err(|error| {
                 let why = format!("its card does not reach the memory lent to it: {error}");
                 (why, !never(&error))
             })?;
             // A card that reaches the memory and cannot write it has failed, whatever it says.
-            let written = lender.write(&outward, pattern(their_seed, bytes)).await;
-            written.map_err(|error| (format!("its card could not write the memory lent to it: {error}"), true))?;
+            for (at, sample) in samples().zip(pattern(their_seed, bytes).chunks(SAMPLE)) {
+                let written = lender.write(&outward, at, sample.into()).await;
+                written.map_err(|error| (format!("its card could not write the memory lent to it: {error}"), true))?;
+            }
             Ok::<_, (String, bool)>(outward)
         };
         let borrowed = borrowed.await;
@@ -538,8 +608,15 @@ mod linux {
         };
 
         // The other end has said that its card finished writing, so what it wrote is here.
-        let said: Word = match lender.read(&inward, bytes).await {
-            Ok(read) if read == pattern(seed, bytes) => Ok(Box::default()),
+        let read = async {
+            let mut read = Vec::with_capacity(bytes);
+            for at in samples() {
+                read.extend_from_slice(&lender.read(&inward, at, SAMPLE).await?);
+            }
+            io::Result::Ok(read)
+        };
+        let said: Word = match read.await {
+            Ok(read) if *read == *pattern(seed, bytes) => Ok(Box::default()),
             Ok(_) => Err("what was written into the memory its card lent is not what arrived".into()),
             Err(error) => Err(format!("it could not read the memory of its card: {error}").into()),
         };
@@ -547,7 +624,7 @@ mod linux {
         match (said, heard) {
             (Err(why), _) => apart(why, true),
             (Ok(_), Err(why)) => apart(theirs(&why), false),
-            (Ok(_), Ok(_)) => Ok(Cards::Linked { inward, outward }),
+            (Ok(_), Ok(_)) => Ok(Cards::Linked { inward, outward, doors }),
         }
     }
 
@@ -723,8 +800,8 @@ mod linux {
             /// The kind of error this lender's card writes no memory it borrowed with, when it
             /// writes none.
             pub writes_none: Option<io::ErrorKind>,
-            /// Whether what this lender writes arrives changed.
-            pub garbles: bool,
+            /// The byte of what this lender borrowed that arrives changed, when one does.
+            pub garbles: Option<usize>,
         }
 
         /// Every slot of what a [`Plain`] lent or borrowed, in the order of their numbers.
@@ -765,31 +842,26 @@ mod linux {
                 Ok(Rc::new(unsafe { slots(&File::from(descriptor), slot_bytes, count)? }))
             }
 
-            fn write<'a>(&'a self, borrowed: &'a Rc<dyn Any>, mut bytes: Box<[u8]>) -> CardWait<'a, ()> {
+            fn write<'a>(&'a self, borrowed: &'a Rc<dyn Any>, at: usize, mut bytes: Box<[u8]>) -> CardWait<'a, ()> {
                 Box::pin(async move {
                     if let Some(kind) = self.writes_none {
                         return Err(io::Error::new(kind, "nothing is written"));
                     }
-                    if self.garbles {
-                        let middle = bytes.len() / 2;
-                        bytes[middle] ^= 1;
-                    }
                     let memory = mine(borrowed);
-                    for (mut slot, part) in whole(memory)?.into_iter().zip(bytes.chunks(memory.slot_bytes())) {
-                        slot.as_bytes_mut()[..part.len()].copy_from_slice(part);
+                    if let Some(changed) = self.garbles.and_then(|byte| bytes.get_mut(byte.checked_sub(at)?)) {
+                        *changed ^= 1;
                     }
+                    let (slot, at) = (at / memory.slot_bytes(), at % memory.slot_bytes());
+                    whole(memory)?[slot].as_bytes_mut()[at..at + bytes.len()].copy_from_slice(&bytes);
                     Ok(())
                 })
             }
 
-            fn read<'a>(&'a self, lent: &'a Rc<dyn Any>, bytes: usize) -> CardWait<'a, Box<[u8]>> {
+            fn read<'a>(&'a self, lent: &'a Rc<dyn Any>, at: usize, bytes: usize) -> CardWait<'a, Box<[u8]>> {
                 Box::pin(async move {
-                    let mut read = Vec::with_capacity(bytes);
-                    for slot in whole(mine(lent))? {
-                        read.extend_from_slice(slot.as_bytes());
-                    }
-                    read.truncate(bytes);
-                    Ok(read.into())
+                    let memory = mine(lent);
+                    let (slot, at) = (at / memory.slot_bytes(), at % memory.slot_bytes());
+                    Ok(whole(memory)?[slot].as_bytes()[at..at + bytes].into())
                 })
             }
         }
@@ -904,10 +976,11 @@ mod linux {
                 let linked = (CardChoice::Linked, Some(&ours as &dyn Lender));
                 let (caller, answerer) = carded(linked, (CardChoice::Linked, Some(&theirs))).await?;
                 let (
-                    Cards::Linked { inward, outward },
+                    Cards::Linked { inward, outward, .. },
                     Cards::Linked {
                         inward: at,
                         outward: to,
+                        ..
                     },
                 ) = (caller, answerer)
                 else {
@@ -1007,21 +1080,24 @@ mod linux {
                     "{why}"
                 );
                 assert!(failed);
-                // The end that reads other bytes than it asked for is the one that finds out.
-                let garbles = Plain {
-                    garbles: true,
-                    ..Plain::default()
-                };
-                let (reads, wrote) = carded(linked, (CardChoice::Linked, Some(&garbles))).await?;
-                let (why, failed) = apart(reads);
-                assert!(why.contains("is not what arrived"), "{why}");
-                assert!(failed);
-                let (why, failed) = apart(wrote);
-                assert!(
-                    why.starts_with("the other end says: what was written into the memory its card lent"),
-                    "{why}"
-                );
-                assert!(!failed);
+                // The end that reads other bytes than it asked for is the one that finds out,
+                // whichever end of whichever twin they are in.
+                for byte in (0..SLOTS).flat_map(|twin| [twin * CARD_CHUNK, (twin + 1) * CARD_CHUNK - 1]) {
+                    let garbles = Plain {
+                        garbles: Some(byte),
+                        ..Plain::default()
+                    };
+                    let (reads, wrote) = carded(linked, (CardChoice::Linked, Some(&garbles))).await?;
+                    let (why, failed) = apart(reads);
+                    assert!(why.contains("is not what arrived"), "{byte}: {why}");
+                    assert!(failed);
+                    let (why, failed) = apart(wrote);
+                    assert!(
+                        why.starts_with("the other end says: what was written into the memory its card lent"),
+                        "{byte}: {why}"
+                    );
+                    assert!(!failed);
+                }
                 Ok(())
             })
         }

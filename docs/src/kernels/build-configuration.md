@@ -316,23 +316,45 @@ landed a chunk shorter than 1 MiB sooner through a slot, and two on one
 `gfx1201` card did so up to 256 KiB; one of 512 KiB went either way there
 from one run to the next.
 
+Set `clumsy.mesh.card.idle_block_bytes` to the most bytes of card memory
+that one direction of a linked pair keeps lent and unused. Tensor reads it. A
+tensor of 4 MiB or more that lands on a card from a card it is linked with
+lands in memory its card lends for that tensor alone, which the sender's card
+writes: the bytes are copied once. When the tensor is dropped that memory
+waits for the next tensor of as many bytes, since lending it and letting it go
+cost more than the copy saves. Once more waits than this length, what has
+waited longest is let go: its card frees it when the sender has unmapped it,
+which the sender does with the next tensor it sends that way.
+Absent or null it is `1073741824`. `0` keeps none on CUDA. A HIP card holds
+what it borrowed until its process ends, so a HIP member keeps all that it
+may lend again whatever this length, and lends nothing new once all it ever
+lent to a peer would pass it: a tensor then lands with one copy only where
+memory of its length waits. `0` lands every tensor there as a shorter one
+lands, through the memory the two cards lent each other when they linked.
+[Two A100](../runtime/gangs.md#limits) that lent memory and let it go for
+each tensor landed 4 MiB in 1.2 ms over NVLink and in 2.8 to 3.0 ms over
+PCIe, against 0.09 to 0.10 ms and 0.34 ms with the default. On one `gfx1201`
+card none of 16 tensors of 1 GiB that followed tensors of 256 MiB found
+memory lent for them with the default, and 11 of 16 with `3221225472`.
+
 Set `clumsy.gang.card.chunk_bytes` to the most bytes of one chunk in that
 memory, from `4194304` to `1073741824`. Absent or null it is `33554432`. A
 chunk in the memory of a card crosses in no frame, so it may be longer than
 a slot of host memory. A longer chunk means fewer credits and words, and
 less that lands while another chunk is filled. Two A100 over NVLink landed
-256 MiB at 180 to 184 GiB/s with the default, at 192 to 194 GiB/s with
-`67108864`, at 168 to 183 GiB/s with `134217728`, at 157 GiB/s with
-`268435456` and at 73 to 78 GiB/s with `4194304`. `67108864` was the fastest
+256 MiB that they copied twice at 180 to 184 GiB/s with the default, at 192
+to 194 GiB/s with `67108864`, at 168 to 183 GiB/s with `134217728`, at 157
+GiB/s with `268435456` and at 73 to 78 GiB/s with `4194304`. `67108864` was the fastest
 length timed there: it landed 256 MiB up to 7.5% sooner than the default and
 1 GiB 3 to 10% sooner. Each end of a linked pair lends four such chunks of
 its card, so the default takes 128 MiB of each card for each pair it links
-and `67108864` takes 256 MiB. A pair that lends more also takes longer to
-link, out of the time its gang has to start (`--rendezvous-deadline-ms`):
-0.6 to 0.75 s with the default between those two cards, and 5.7 to 6.5 s
-with `268435456`.
+and `67108864` takes 256 MiB. The check a pair makes as it links does not
+grow with what it lends: two members on one RTX 4080 linked in 7 to 9 ms
+with the default and with `268435456`. Two separate cards were not timed.
+A tensor that lands [with one copy](../runtime/gangs.md#limits) was timed
+with the default length alone.
 
-The build of a program sets both lengths for every member of its gang: members
+The build of a program sets these lengths for every member of its gang: members
 of two builds are [refused](../runtime/gangs.md#what-ends-a-gang) when they
 enter a World. Two ends of a route that were built with different values of
 `clumsy.gang.card.chunk_bytes` and enter no World do not link, and their

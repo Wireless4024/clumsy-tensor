@@ -90,8 +90,11 @@ fn resources<B: GpuBackend>() {
     }
     let metadata = stream.clone_htod(&[7u64, 9]).unwrap();
     assert!(Rc::ptr_eq(&metadata_weak.upgrade().unwrap(), metadata.allocation()));
+    assert!(!external.allocation().captured());
     drop(external.device_ptr(&stream).unwrap());
     let graph = frame.finish().unwrap();
+    // What the graph reads at a later launch is marked as its own, whoever allocated it.
+    assert!(external.allocation().captured() && metadata.allocation().captured());
     drop(external);
     drop(metadata);
     assert!(external_weak.upgrade().is_some());
@@ -115,6 +118,22 @@ fn resources<B: GpuBackend>() {
         assert!(!stream.is_capturing().unwrap());
         stream.context().check_err().unwrap();
     }
+    // A status word that a graph checks after each launch is the graph's own from the check on,
+    // whether the capture bound it or not. Outside capture nothing defers the check.
+    let status = stream.clone_htod(&[0u32]).unwrap();
+    assert!(!stream.defer_zero_check(&status, "status").unwrap());
+    let mut frame = CaptureFrame::record(&stream).unwrap();
+    assert!(!stream.defer_zero_check(&status, "status").unwrap());
+    unsafe {
+        frame.begin_capture().unwrap();
+    }
+    assert!(!status.allocation().captured());
+    assert!(stream.defer_zero_check(&status, "status").unwrap());
+    assert!(status.allocation().captured());
+    drop(frame);
+    assert!(!stream.is_capturing().unwrap());
+    stream.context().check_err().unwrap();
+    drop(status);
     let mut frame = CaptureFrame::record(&stream).unwrap();
     drop(unsafe { stream.alloc::<u32>(2) }.unwrap());
     unsafe {

@@ -102,8 +102,10 @@ pub use meeting::{
     serve,
 };
 pub use route::{
+    Block,
     Chunk,
     Crossed,
+    Gone,
     HostLanding,
     Landing,
     Lane,
