@@ -666,6 +666,13 @@ legalization on both paths because the pinned LLVM 23 backend emits Kernel-only
 implementation assume that no NaN or infinity occurs; the bit tests hold even
 then, the ordered comparisons only where the driver honors NaN.
 
+WGSL cannot represent an infinite floating-point constant. For ordered equality
+with a scalar F32 infinity, the translator compares the U32 bits instead. Only
+the matching infinity has that pattern: neither a NaN nor the largest finite
+value matches. This lets Accurate SiLU test for negative infinity and return
+negative zero. Other uses of the infinite constant, such as carrying it as a
+running maximum, still prevent translation. The native SPIR-V is unchanged.
+
 ## Workgroup memory and barriers
 
 `shared_memory!` declares a WGSL `var<workgroup>` array of U32 words, and
@@ -1080,8 +1087,7 @@ are diagnostics, not shader guarantees. Validation compares with an independent
 native formula on the same GPU. F64 activations retain F64 arithmetic and the
 available F64 exponential, with Float64 admission. Results at both widths follow
 device underflow without a synthetic positive floor, including narrow output
-conversion. No F64 denormal-preservation mode is requested. SiLU's explicit
-infinity limit may prevent optional WGSL translation; native SPIR-V remains valid.
+conversion. No F64 denormal-preservation mode is requested.
 
 The powi, ELU, erf and NormCdf entries follow the same subnormal rule. Powi multiplies in its
 most-significant-bit-first order, so each product rounds as on the CPU while
@@ -1114,7 +1120,7 @@ U8 accesses before their storage root, signed right shifts of negative I32
 values, the other signed I32 operations and F32 conversions at their
 boundaries, native
 tanh against an independent WGSL reference on the same device, both Sigmoid
-and SiLU native records against an independent native exponential formula,
+and SiLU native records and the SiLU WGSL translation against an independent native exponential formula,
 with host F64/MPFR comparisons reported as diagnostics, integer powers
 bit for bit against the same host multiplication order outside the subnormal
 range, ELU against a host F64 `expm1`, erf and NormCdf against host F64

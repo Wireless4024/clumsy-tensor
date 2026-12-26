@@ -593,10 +593,21 @@ const MISREAD_COMPARISONS: [(u32, &str); 7] = [
     (191, "OpFUnordGreaterThanEqual"),
 ];
 
-fn reject_misread_instructions(bytes: &[u8]) -> Result<()> {
+/// Check the instructions Naga will read and, only for WGSL, lower ordered
+/// equality with an F32 infinity. Each sign has one bit pattern, so comparing
+/// the bits also rejects every NaN. This is not true of general float equality
+/// (in particular, the two zeros compare equal).
+fn wgsl_input(bytes: &[u8]) -> Result<Option<Vec<u8>>> {
     const MAGIC: u32 = 0x0723_0203;
     const EXT_INST_IMPORT: u32 = 11;
     const EXT_INST: u32 = 12;
+    const TYPE_INT: u32 = 21;
+    const TYPE_FLOAT: u32 = 22;
+    const CONSTANT: u32 = 43;
+    const FUNCTION: u32 = 54;
+    const BITCAST: u32 = 124;
+    const I_EQUAL: u32 = 170;
+    const F_ORD_EQUAL: u32 = 180;
     let (chunks, rest) = bytes.as_chunks::<4>();
     let words = chunks.iter().map(|&word| u32::from_le_bytes(word)).collect::<Vec<_>>();
     ensure!(
@@ -604,6 +615,10 @@ fn reject_misread_instructions(bytes: &[u8]) -> Result<()> {
         "generated SPIR-V has no little-endian module header"
     );
     let mut glsl = None;
+    let (mut uint, mut float) = (None, None);
+    let mut infinities = std::collections::BTreeMap::new();
+    let mut functions = words.len();
+    let mut comparisons = Vec::new();
     let mut at = 5;
     while at < words.len() {
         let count = (words[at] >> 16) as usize;
@@ -636,9 +651,67 @@ fn reject_misread_instructions(bytes: &[u8]) -> Result<()> {
         if let Some((_, name)) = MISREAD_COMPARISONS.iter().find(|&&(code, _)| code == opcode) {
             bail!("generated SPIR-V uses {name}, whose NaN result the WGPU path would not keep");
         }
+        match (opcode, operands) {
+            (TYPE_INT, &[id, 32, 0]) => uint = Some(id),
+            (TYPE_FLOAT, &[id, 32]) => float = Some(id),
+            (CONSTANT, &[ty, id, bits]) if Some(ty) == float && f32::from_bits(bits).is_infinite() => {
+                infinities.insert(id, bits);
+            }
+            (FUNCTION, _) => functions = functions.min(at),
+            (F_ORD_EQUAL, &[_, _, a, b]) if infinities.contains_key(&a) || infinities.contains_key(&b) => {
+                comparisons.push(at);
+            }
+            _ => {}
+        }
         at += count;
     }
-    Ok(())
+    if comparisons.is_empty() {
+        return Ok(None);
+    }
+
+    // Give the integer constants fresh IDs. The float constants must stay
+    // available to any other users, including OpPhi and constant composites.
+    let mut bound = words[3];
+    let mut fresh = || -> Result<u32> {
+        let id = bound;
+        bound = bound.checked_add(1).context("SPIR-V ID bound overflow")?;
+        Ok(id)
+    };
+    let mut lowered = words[..functions].to_vec();
+    let uint = match uint {
+        Some(id) => id,
+        None => {
+            let id = fresh()?;
+            lowered.extend([(4 << 16) | TYPE_INT, id, 32, 0]);
+            id
+        }
+    };
+    let mut constants = std::collections::BTreeMap::new();
+    for (id, bits) in infinities {
+        let constant = fresh()?;
+        lowered.extend([(4 << 16) | CONSTANT, uint, constant, bits]);
+        constants.insert(id, constant);
+    }
+    let mut start = functions;
+    for at in comparisons {
+        ensure!(start <= at, "SPIR-V comparison outside a function");
+        lowered.extend_from_slice(&words[start..at]);
+        let mut args = [words[at + 3], words[at + 4]];
+        for arg in &mut args {
+            if let Some(&constant) = constants.get(arg) {
+                *arg = constant;
+            } else {
+                let cast = fresh()?;
+                lowered.extend([(4 << 16) | BITCAST, uint, cast, *arg]);
+                *arg = cast;
+            }
+        }
+        lowered.extend([(5 << 16) | I_EQUAL, words[at + 1], words[at + 2], args[0], args[1]]);
+        start = at + 5;
+    }
+    lowered.extend_from_slice(&words[start..]);
+    lowered[3] = bound;
+    Ok(Some(lowered.into_iter().flat_map(u32::to_le_bytes).collect()))
 }
 
 /// Drop `OpCapability Int8` from a module that declares no 8-bit integer type.
@@ -903,6 +976,76 @@ mod capability_tests {
         words
     }
 
+    // One compute function compares a loaded F32 with both infinities and
+    // zero. Optionally also store the negative infinity as a float.
+    fn infinity_comparisons(store: bool) -> Vec<u8> {
+        let mut words = [
+            vec![0x0723_0203, 0x0001_0400, 0, 18, 0],
+            instruction(17, &[1]),
+            instruction(14, &[0, 1]),
+            instruction(15, &[5, 10, u32::from_le_bytes(*b"main"), 0]),
+            instruction(16, &[10, 17, 1, 1, 1]),
+            instruction(19, &[1]), // void
+            instruction(33, &[2, 1]),
+            instruction(20, &[3]), // bool
+            instruction(22, &[4, 32]),
+            instruction(32, &[5, 7, 4]),
+            instruction(32, &[6, 7, 3]),
+            instruction(43, &[4, 7, f32::NEG_INFINITY.to_bits()]),
+            instruction(43, &[4, 8, f32::INFINITY.to_bits()]),
+            instruction(43, &[4, 9, 0]),
+            instruction(54, &[1, 10, 0, 2]),
+            instruction(248, &[11]),
+            instruction(59, &[5, 12, 7, 9]),
+            instruction(59, &[6, 13, 7]),
+            instruction(61, &[4, 14, 12]),
+        ]
+        .concat();
+        for (result, a, b) in [(15, 14, 7), (16, 8, 14), (17, 14, 9)] {
+            words.extend(instruction(180, &[3, result, a, b]));
+            words.extend(instruction(62, &[13, result]));
+        }
+        if store {
+            words.extend(instruction(62, &[12, 7]));
+        }
+        words.extend(instruction(253, &[]));
+        words.extend(instruction(56, &[]));
+        words.into_iter().flat_map(u32::to_le_bytes).collect()
+    }
+
+    #[test]
+    fn wgsl_compares_infinity_bits_without_retyping_other_uses() {
+        let bytes = super::wgsl_input(&infinity_comparisons(true)).unwrap().unwrap();
+        let words = u32s(&bytes);
+        assert_eq!(words[3], 23); // new U32 type, two constants and two bitcasts
+        for expected in [
+            instruction(21, &[18, 32, 0]),
+            instruction(43, &[18, 19, 0xff80_0000]),
+            instruction(43, &[18, 20, 0x7f80_0000]),
+            instruction(124, &[18, 21, 14]),
+            instruction(170, &[3, 15, 21, 19]),
+            instruction(124, &[18, 22, 14]),
+            instruction(170, &[3, 16, 20, 22]),
+            instruction(180, &[3, 17, 14, 9]), // zero still uses float equality
+            instruction(43, &[4, 7, 0xff80_0000]),
+            instruction(62, &[12, 7]), // the store still takes the original F32
+        ] {
+            assert!(words.windows(expected.len()).any(|op| op == expected), "{expected:?}");
+        }
+    }
+
+    #[test]
+    #[ignore = "requires spirv-opt"]
+    fn wgsl_translates_infinity_comparisons_but_not_infinite_values() {
+        let stage = std::env::temp_dir().join(format!("clumsy-wgsl-comparisons-{}", std::process::id()));
+        std::fs::create_dir_all(&stage).unwrap();
+        let (text, _, _) = super::portable_shader(&infinity_comparisons(false), &stage).unwrap();
+        assert!(text.contains("bitcast<u32>") && text.contains("4286578688u") && text.contains("2139095040u"));
+        let error = super::portable_shader(&infinity_comparisons(true), &stage).unwrap_err();
+        assert!(format!("{error:#}").contains("Float literal is infinite"), "{error:#}");
+        std::fs::remove_dir_all(stage).unwrap();
+    }
+
     #[test]
     fn reflection_reads_requirements_and_binding_access_from_the_module() {
         let (requirements, bindings) = reflect(&module(8)).unwrap();
@@ -1090,8 +1233,26 @@ mod capability_tests {
     }
 }
 
-fn portable_shader(bytes: &[u8]) -> Result<Translation> {
-    reject_misread_instructions(bytes)?;
+fn portable_shader(bytes: &[u8], stage: &Path) -> Result<Translation> {
+    // WGSL cannot spell an infinite constant, even an unused one. Let
+    // SPIRV-Tools remove only dead constants: a remaining value use still
+    // reaches Naga's normal validation. Never edit the published record.
+    let cleaned;
+    let bytes = if let Some(input) = wgsl_input(bytes)? {
+        let path = stage.join("wgsl-input.spv");
+        fs::write(&path, input)?;
+        cleaned = capture(
+            Command::new(tool("SPIRV_OPT", "spirv-opt"))
+                .arg("--eliminate-dead-const")
+                .arg(path)
+                .args(["-o", "-"]),
+            stage,
+            "wgsl-constants",
+        )?;
+        &cleaned.stdout[..]
+    } else {
+        bytes
+    };
     let options = naga::front::spv::Options {
         adjust_coordinate_space: false,
         strict_capabilities: true,
@@ -1728,7 +1889,7 @@ impl Family<'_> {
         let wgsl = if records.last().is_some_and(|record| record.requirements.optional()) {
             Err(anyhow::anyhow!("every record asks for an optional device capability"))
         } else {
-            portable_shader(&last.bytes).and_then(|(text, translated, past)| {
+            portable_shader(&last.bytes, &stage).and_then(|(text, translated, past)| {
                 ensure!(
                     translated == bindings,
                     "the WGSL translation declares other storage bindings than the SPIR-V"
@@ -2445,7 +2606,7 @@ mod tests {
             extended(1, 4),
             extended(9, 39),
         ] {
-            reject_misread_instructions(&module(&body)).unwrap();
+            assert!(wgsl_input(&module(&body)).unwrap().is_none());
         }
         for (body, name) in [
             (binary(135), "OpSDiv"),
@@ -2456,11 +2617,11 @@ mod tests {
             (binary(182), "OpFOrdNotEqual"),
             (binary(183), "OpFUnordNotEqual"),
         ] {
-            let error = reject_misread_instructions(&module(&body)).unwrap_err().to_string();
+            let error = wgsl_input(&module(&body)).unwrap_err().to_string();
             assert!(error.contains(name), "{error}");
         }
-        assert!(reject_misread_instructions(&[0; 8]).is_err());
-        assert!(reject_misread_instructions(&module(&[(5 << 16) | 134, 2])).is_err());
+        assert!(wgsl_input(&[0; 8]).is_err());
+        assert!(wgsl_input(&module(&[(5 << 16) | 134, 2])).is_err());
     }
 
     #[test]

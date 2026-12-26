@@ -39,6 +39,7 @@ tail padding, must be allocated and initialized.
 | Wide integer to BF16 casts | Ordinary U64/I64 inputs round directly to BF16 in software and native integer records, preserving low integer bits at rounding boundaries. |
 | Wide integer and float casts | Scalar U64/I64 conversions to/from F32/F64 work with software or native integers. Integer-to-float rounds once, ties to even; Rust float-to-integer casts saturate and map NaN to zero. Raw LLVM conversions retain their defined input domain. F64 endpoints require Float64 admission independently of Int64; constrained and vector conversion forms are not covered. |
 | F64 to narrow integer casts | Direct F64→I8/U8/I16/U16 saturation preserves F64 boundaries without rounding through F32. NaNs become zero and out-of-range values clamp to the destination range. Float64 is required; Int64 is not. |
+| [WGSL float comparisons](../backends/spirv.md#float-comparisons) | Ordered equality with either F32 infinity translates when the literal is used only for equality. This covers the Accurate SiLU limit in unary and DeltaNet shaders, not arithmetic with infinite literals. |
 
 Partial writes preserve neighboring bytes owned by other invocations; the
 complete logical value is not atomic. A Float64 record also supports ordinary
