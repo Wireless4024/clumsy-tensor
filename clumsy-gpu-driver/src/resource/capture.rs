@@ -118,6 +118,7 @@ impl<B: GpuBackend> Stream<B> {
         if state.cursor.is_none() {
             return Ok(false);
         }
+        status.allocation.captured.set(true);
         state.checks.push((status.clone(), error));
         Ok(true)
     }
