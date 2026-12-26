@@ -101,19 +101,11 @@ const DIMS: [&[usize]; 5] = [
 const CUT: [Option<usize>; 5] = [None, None, Some(0), Some(0), Some(1)];
 /// The bytes of F32 elements that fill the slots of a route twice over.
 const FULL: usize = 32 << 20;
-/// As many F32 elements, and three more, so that the last chunk is no whole one.
+/// As many F32 elements, and three more, so that the value is no whole number of slots.
 const LONG: usize = FULL / 4 + 3;
-/// The most bytes of one chunk that this build sends through the memory of a card.
-const CARD_CHUNK: usize =
-    clumsy_compute::clumsy_config_literal!("clumsy.gang.card.chunk_bytes", [4194304..=1073741824], 33554432);
-/// The bytes of the last chunk of [`LONG`] elements between two cards that lend each other
-/// memory. A receiver asks for a first chunk that a slot holds, an eighth of [`FULL`], and
-/// that one has crossed in the memory of a card before it asks for more, so the rest
-/// crosses in chunks as long as that memory holds.
-const TAIL: usize = match (4 * LONG - FULL / 8) % CARD_CHUNK {
-    0 => CARD_CHUNK,
-    tail => tail,
-};
+/// The F32 elements of a value that is shorter than a slot of a route, an eighth of [`FULL`],
+/// and so lands in no memory that a card lends for it.
+const MIDDLE: usize = FULL / 64 + 3;
 /// The shortest chunk this build sends through the memory of a card.
 const SHORTEST: usize =
     clumsy_compute::clumsy_config_literal!("clumsy.mesh.card.min_chunk_bytes", [0..=9223372036854775807], 1048576);
@@ -580,10 +572,8 @@ fn a_member_of_a_gang_of_processes() {
             None => {}
         }
         let seen = slice(&plan, &pieces, &wholes, &seed, at, device, world.exchange()).await?;
-        // Two members whose cards lend each other memory also hand each other a value of
-        // more than one chunk, both ways at once: each asks for a first chunk that a slot
-        // would hold and then for the rest in chunks as long as the memory of a card
-        // carries, and what lands is the value bit for bit.
+        // Two members whose cards lend each other memory also hand each other longer
+        // values, both ways at once, and what lands is the value bit for bit.
         if world.setting("cards") == Some("linked") {
             // The values of the block are far shorter than a page: a card takes them only in
             // a build that sends it chunks that short.
@@ -594,30 +584,56 @@ fn a_member_of_a_gang_of_processes() {
                 assert_eq!(short, 0, "a short value crossed from card to card");
             }
             let other = mesh.coords().find(|other| *other != coord).expect("another slice");
-            let long = |slice: u32| -> Vec<f32> {
-                let sign = if slice == 0 { 1. } else { -1. };
-                (1..=LONG).map(|at| sign * at as f32).collect()
-            };
-            let mine = Tensor::from_vec(long(at), &[LONG])?.to_device(device).await?;
             let exchange = world.exchange();
-            let landing = Landing {
-                dtype: DType::F32,
-                dims: &[LONG],
-                device,
+            let value = |slice: u32, elements: usize, round: usize| -> Vec<f32> {
+                let sign = if slice == 0 { 1. } else { -1. };
+                (1..=elements).map(|at| sign * (at + round) as f32).collect()
             };
-            let sent = exchange.send(ExchangeKey::new(PASS + 1, 0, coord, other), &mine);
-            let came = exchange.receive(ExchangeKey::new(PASS + 1, 0, other, coord), landing);
-            let ((), theirs) = try_join(sent, came).await?;
-            assert!(theirs.device().same_device(&device.as_ref()), "{:?}", theirs.device());
-            let theirs = theirs.to_device(&Device::Cpu).await?;
-            assert!(
-                theirs.as_slice::<f32>()? == long(other.index(SLICE)),
-                "the long value differs"
-            );
-            // Its chunks went into card memory at this end and came out of it at this end.
-            // Its last chunk crossed in a slot where the build sends a card none that short.
-            let slotted = if carded(TAIL) { 0 } else { TAIL };
-            assert_eq!(world.card_bytes() - short, 2 * (4 * LONG - slotted) as u64);
+            // What crosses each way lands on the card and is what the other slice sent.
+            let handed = async |elements: usize, round: usize, from: &Device| -> Result<()> {
+                let stream = PASS + 1 + round as u64;
+                let mine = Tensor::from_vec(value(at, elements, round), &[elements])?;
+                let mine = mine.to_device(from).await?;
+                let landing = Landing {
+                    dtype: DType::F32,
+                    dims: &[elements],
+                    device,
+                };
+                let sent = exchange.send(ExchangeKey::new(stream, 0, coord, other), &mine);
+                let came = exchange.receive(ExchangeKey::new(stream, 0, other, coord), landing);
+                let ((), theirs) = try_join(sent, came).await?;
+                assert!(theirs.device().same_device(&device.as_ref()), "{:?}", theirs.device());
+                let host = theirs.to_device(&Device::Cpu).await?;
+                assert!(
+                    host.as_slice::<f32>()? == value(other.index(SLICE), elements, round),
+                    "the value of {elements} elements differs in round {round}"
+                );
+                Ok(())
+            };
+            // A value of a slot or more lands in memory that this card lent for it: the
+            // other card wrote all of it there, the first chunk as long as a slot and the
+            // rest as one, and this end copied nothing. The tensor of the first round is
+            // dropped before the second, whose value lands in memory lent before or anew.
+            const ROUNDS: usize = 2;
+            for round in 0..ROUNDS {
+                handed(LONG, round, device).await?;
+            }
+            let long = (ROUNDS * 4 * LONG) as u64;
+            assert_eq!(world.block_bytes(), long, "the long values landed in other memory");
+            assert_eq!(world.card_bytes() - short, 2 * long);
+            // A value shorter than a slot is lent none: it went into the memory the two
+            // cards lent each other at this end and came out of it at this end, where the
+            // build sends a card a chunk that short.
+            handed(MIDDLE, ROUNDS, device).await?;
+            let middle = if carded(4 * MIDDLE) { 4 * MIDDLE as u64 } else { 0 };
+            assert_eq!(world.block_bytes(), long);
+            assert_eq!(world.card_bytes() - short, 2 * (long + middle));
+            // A long value that the sender holds in host memory lands in memory this card
+            // lent for it all the same: no card wrote it, so each chunk came in a slot and
+            // this card took it from there.
+            handed(LONG, ROUNDS + 1, &Device::Cpu).await?;
+            assert_eq!(world.block_bytes(), long);
+            assert_eq!(world.card_bytes() - short, 2 * (long + middle));
         }
         world.finish().await?;
         // A job says whether the cards of its members lend each other memory, and then what
@@ -1097,13 +1113,12 @@ fn a_gang_on_two_kinds_of_card_computes_what_the_slices_of_one_thread_do() {
 
 /// Both slices run on the one card `device` names, each in a process of its own. The two
 /// lend each other memory of that card. The values of the block are short and cross in host
-/// memory. A value of several chunks that each then hands the other crosses from its tensor
-/// into that memory and out into the other's tensor, but for a last chunk that is shorter
-/// than the build sends a card. A build that sends a card every chunk
-/// (`clumsy.mesh.card.min_chunk_bytes=0`) moves the short values there too, a build sets how
-/// long a chunk in that memory may be (`clumsy.gang.card.chunk_bytes`), and the counts
-/// follow the build. A build whose length no chunk
-/// of a route reaches sends a card nothing, and this test is not for it.
+/// memory. A value of a slot or more that each then hands the other is written by the
+/// sender into memory that the receiver lent for that tensor, and one shorter than a slot
+/// crosses from its tensor into the memory the two lent each other and out into the other's
+/// tensor. A build that sends a card every chunk (`clumsy.mesh.card.min_chunk_bytes=0`)
+/// moves the short values there too, and the counts follow the build. A build that sends a
+/// card no chunk as short as a slot sends it nothing, and this test is not for it.
 ///
 /// Two processes open the card at once, so neither takes the development lock: whoever runs
 /// this holds it around the run.

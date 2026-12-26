@@ -13,6 +13,10 @@
 //! does a chunk shorter than the build sends through the memory of a card
 //! (`clumsy.mesh.card.min_chunk_bytes`, 1 MiB unless it is set).
 //!
+//! A tensor of a slot or more that lands on such a card is not copied out: its card lends
+//! the memory the tensor will be in, a [block](crate::pool::card::Blocks), and the sender's
+//! card writes the chunks there, each at its offset.
+//!
 //! Every other payload crosses as [`crate::bytes::to_le_bytes`] gives it and lands through
 //! [`crate::bytes::from_le_bytes`], which is the same bytes in the same order: the two ends
 //! of a transfer choose for themselves.
@@ -22,7 +26,6 @@ use std::{
     rc::Rc,
 };
 
-#[cfg(all(target_os = "linux", any(feature = "cuda", feature = "hip")))]
 use anyhow::Context as _;
 
 use clumsy_runtime::{
@@ -67,6 +70,15 @@ fn staging(lane: &Lane, device: DeviceRef<'_>) -> Result<Rc<HostBuffers>> {
 fn twins(lane: &Lane, device: DeviceRef<'_>) -> Option<Rc<crate::pool::card::CardSlots>> {
     let card = lane.card::<crate::pool::card::CardSlots>()?;
     card.device().as_ref().same_device(&device).then_some(card)
+}
+
+/// The blocks of the card `device` that `lane` lends for the tensors that land from it.
+#[cfg(all(target_os = "linux", any(feature = "cuda", feature = "hip")))]
+fn blocks(lane: &Lane, device: &Device) -> Result<Rc<crate::pool::card::Blocks>> {
+    lane.kept(
+        |kept: &crate::pool::card::Blocks| kept.device().same_device(device),
+        || crate::pool::card::Blocks::over(lane.gone(), device),
+    )
 }
 
 /// Whether the dense little-endian bytes of a value of `dtype` are its storage as it is, and
@@ -141,13 +153,36 @@ impl Source for Outgoing {
         let filled = async { card.fill(number, &self.bytes.slice(offset..offset + length)?).await };
         filled.await.map(|()| true).map_err(io::Error::other)
     }
+
+    #[cfg(all(target_os = "linux", any(feature = "cuda", feature = "hip")))]
+    async fn fill_block(&self, lane: &Lane, offset: usize, number: u32, length: usize) -> io::Result<bool> {
+        if crate::pool::card::short(length) {
+            return Ok(false);
+        }
+        let block = lane.block::<crate::pool::card::CardSlots>(number);
+        let Some(block) = block.filter(|block| block.device().as_ref().same_device(&self.bytes.device())) else {
+            return Ok(false);
+        };
+        let filled = async { block.fill_at(offset, &self.bytes.slice(offset..offset + length)?).await };
+        filled.await.map(|()| true).map_err(io::Error::other)
+    }
 }
 
-/// A tensor that a transfer lands in where it will be, chunk by chunk from the slots they
-/// cross in. Nothing writes its memory before the chunks do, so nothing reads it until all of
+/// A tensor that a transfer lands in where it will be, chunk by chunk from where they
+/// crossed. Nothing writes its memory before the chunks do, so nothing reads it until all of
 /// them have landed: [`landed`](Self::landed) hands out no tensor before.
+///
+/// Its memory is taken when the route says where the chunks may cross: a block that the
+/// lane lends, which the peer's card writes, or memory of its device's own.
 pub(super) struct Incoming {
-    target: TensorMut,
+    dtype: DType,
+    dims: Box<[usize]>,
+    device: Device,
+    target: Option<TensorMut>,
+    /// The block the tensor is in, when its lane lent one, and whose it is.
+    #[cfg(all(target_os = "linux", any(feature = "cuda", feature = "hip")))]
+    lent: Option<(Rc<crate::pool::card::Blocks>, u32)>,
+    bytes: usize,
     /// The bytes that have not landed yet.
     missing: usize,
 }
@@ -165,37 +200,98 @@ impl Incoming {
         if matches!(device, Device::Dynamic(_)) {
             return Ok(None);
         }
-        // SAFETY: this landing reads none of the storage, writes each chunk through a range
-        // of its own and hands the tensor out only once no byte is missing. Any bytes of its
-        // extent are a value of a plain element type.
-        let storage = unsafe { crate::pool::unwritten(dtype, bytes, device.as_ref())? };
-        let target = TensorMut::from_storage(storage, dims)?;
-        Ok(Some(Self { target, missing: bytes }))
+        Ok(Some(Self {
+            dtype,
+            dims: dims.into(),
+            device: device.clone(),
+            target: None,
+            #[cfg(all(target_os = "linux", any(feature = "cuda", feature = "hip")))]
+            lent: None,
+            bytes,
+            missing: bytes,
+        }))
+    }
+
+    /// The tensor the chunks land in, in memory of its device's own unless a block was lent
+    /// for it.
+    fn target(&mut self) -> Result<&TensorMut> {
+        if self.target.is_none() {
+            // SAFETY: this landing reads none of the storage, writes each chunk through a
+            // range of its own and hands the tensor out only once no byte is missing. Any
+            // bytes of its extent are a value of a plain element type.
+            let storage = unsafe { crate::pool::unwritten(self.dtype, self.bytes, self.device.as_ref())? };
+            self.target = Some(TensorMut::from_storage(storage, &self.dims)?);
+        }
+        Ok(self.target.as_ref().expect("a target that was just made"))
+    }
+
+    /// The block of `lane` that this tensor lands in, taken as its memory, or `None` where
+    /// the lane lends no more.
+    #[cfg(all(target_os = "linux", any(feature = "cuda", feature = "hip")))]
+    fn lend(&mut self, lane: &Lane) -> Result<Option<clumsy_runtime::gang::Block>> {
+        let blocks = blocks(lane, &self.device)?;
+        // SAFETY: as in `target`. What the peer's card writes into the block are chunks of
+        // this transfer, and every byte the route does not say crossed there is written
+        // through a range.
+        let Some((block, storage)) = (unsafe { blocks.take(self.dtype, self.bytes)? }) else {
+            return Ok(None);
+        };
+        // Dropping the storage on an error gives the block back as one nothing landed in.
+        self.target = Some(TensorMut::from_storage(storage, &self.dims)?);
+        self.lent = Some((blocks, block.number));
+        Ok(Some(block))
     }
 
     /// The tensor that landed. An error while a byte of it has not.
     pub(super) fn landed(self) -> Result<Tensor> {
         anyhow::ensure!(self.missing == 0, "{} bytes of a landing have not landed", self.missing);
-        Ok(self.target.into_tensor())
+        let target = self.target.context("a landing of some bytes was handed no chunk")?;
+        // Only now does the block hold a value, which its lane may lend for another.
+        #[cfg(all(target_os = "linux", any(feature = "cuda", feature = "hip")))]
+        if let Some((blocks, number)) = &self.lent {
+            blocks.finished(*number);
+        }
+        Ok(target.into_tensor())
     }
 }
 
 impl Landing for Incoming {
     #[cfg(all(target_os = "linux", any(feature = "cuda", feature = "hip")))]
     fn on_card(&self, lane: &Lane) -> bool {
-        twins(lane, self.target.as_tensor().device()).is_some()
+        twins(lane, self.device.as_ref()).is_some()
+    }
+
+    /// A tensor of a slot or more lands in a block of its card. A card that cannot lend one
+    /// is no end of the transfer, which then lands as a shorter tensor does.
+    #[cfg(all(target_os = "linux", any(feature = "cuda", feature = "hip")))]
+    fn block(&mut self, lane: &Lane) -> io::Result<Option<clumsy_runtime::gang::Block>> {
+        if self.target.is_some() || self.bytes < lane.slots().slot_bytes() {
+            return Ok(None);
+        }
+        Ok(self.lend(lane).unwrap_or_else(|error| {
+            crate::pool::card::unlent(&error);
+            None
+        }))
     }
 
     async fn land(&mut self, lane: &Lane, offset: usize, chunk: Chunk<'_>) -> io::Result<()> {
         let length = chunk.len();
+        #[cfg(all(target_os = "linux", any(feature = "cuda", feature = "hip")))]
+        let lent = self.lent.is_some();
+        #[cfg(not(all(target_os = "linux", any(feature = "cuda", feature = "hip"))))]
+        let lent = false;
         let landed = async {
-            let device = self.target.as_tensor().device();
+            let target = self.target()?;
+            let device = target.as_tensor().device();
             // SAFETY: the chunks of a transfer are disjoint ranges of this private dense
             // allocation, whose element type takes any bytes as a value, and the tensor is
             // published only once all of them have landed.
-            let range = unsafe { self.target.lease_write_bytes(offset..offset + length)? };
-            let slot = match chunk.crossed().await? {
-                Crossed::Slot(slot) => slot,
+            let range = || unsafe { target.lease_write_bytes(offset..offset + length) };
+            match chunk.crossed().await? {
+                Crossed::Slot(slot) => {
+                    let staging = staging(lane, device)?;
+                    staging.upload_slot(staging.lend(slot)?, range()?).await
+                }
                 // The slot is kept until this card has copied the chunk out of its twin: the
                 // peer writes neither before.
                 #[cfg(all(target_os = "linux", any(feature = "cuda", feature = "hip")))]
@@ -203,14 +299,16 @@ impl Landing for Incoming {
                     let twin = lane.number(&slot).zip(twins(lane, device));
                     let (number, card) =
                         twin.context("a chunk crossed in memory of a card that this landing is not on")?;
-                    return card.land(number, range).await;
+                    card.land(number, range()?).await
                 }
                 #[cfg(not(all(target_os = "linux", any(feature = "cuda", feature = "hip"))))]
                 Crossed::Card(_) => anyhow::bail!("a chunk crossed in memory of a card, and this build reaches none"),
-                Crossed::Block => anyhow::bail!("a chunk crossed in a block, and this landing lends none"),
-            };
-            let staging = staging(lane, device)?;
-            staging.upload_slot(staging.lend(slot)?, range).await
+                // The peer's card wrote the chunk where it stays.
+                Crossed::Block => {
+                    anyhow::ensure!(lent, "a chunk crossed in a block, and this landing lent none");
+                    Ok(())
+                }
+            }
         };
         landed.await.map_err(io::Error::other)?;
         let missing = self.missing.checked_sub(length);

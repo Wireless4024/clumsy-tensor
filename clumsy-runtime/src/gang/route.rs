@@ -402,7 +402,8 @@ pub struct Block {
     /// What a sender that has not heard of the block needs to borrow it: the descriptor that
     /// names it to another process and the [lender's](Lender::lend) words beside it, where
     /// the block was lent as one slot of `bytes`. `None` for a block that a landing has lent
-    /// over this route before, whether or not a chunk of that transfer was written there: the
+    /// over this route before, whether or not a chunk of the transfer it was lent for was
+    /// written there: the
     /// sender ends its send at a second descriptor for one number.
     pub fresh: Option<(Descriptor, Box<str>)>,
 }
@@ -562,7 +563,12 @@ impl Chunk<'_> {
                     true => {
                         route.in_cards.set(route.in_cards.get() + length as u64);
                         carded.set(true);
-                        if block { Crossed::Block } else { Crossed::Card(slot) }
+                        if block {
+                            route.in_blocks.set(route.in_blocks.get() + length as u64);
+                            Crossed::Block
+                        } else {
+                            Crossed::Card(slot)
+                        }
                     }
                     false => Crossed::Slot(slot),
                 }),
@@ -813,6 +819,8 @@ pub struct Route {
     apart: Option<Box<str>>,
     /// The bytes of the chunks this end sent into and took out of the memory of a card.
     in_cards: Cell<u64>,
+    /// The bytes of the chunks that were where they land when this end heard of them.
+    in_blocks: Cell<u64>,
     /// What hands the peer the blocks this end lends and takes the ones it lends, and what
     /// borrows those, on a route whose two ends lend each other memory of their cards.
     lending: Option<(Doors, Rc<dyn Lender>)>,
@@ -920,6 +928,7 @@ impl Route {
             staged,
             apart,
             in_cards: Cell::new(0),
+            in_blocks: Cell::new(0),
             lending,
             sending: LocalSemaphore::new(1),
             receiving: LocalSemaphore::new(1),
@@ -953,6 +962,13 @@ impl Route {
     /// a card. Every other byte crossed in a slot or as bytes.
     pub fn card_bytes(&self) -> u64 {
         self.in_cards.get()
+    }
+
+    /// How many bytes of the transfers this end received were [where they land](Crossed::Block)
+    /// when it heard of them: the peer's card wrote them into a [block](Block) of this end's
+    /// card, and this end copied none of them. They are among [`card_bytes`](Self::card_bytes).
+    pub fn block_bytes(&self) -> u64 {
+        self.in_blocks.get()
     }
 
     /// The fabric that carries the chunks of this route, with the provider libfabric chose for
@@ -2151,6 +2167,8 @@ mod tests {
             }
             let crossed = (2 * bytes.len() - 1) as u64;
             assert_eq!((here.card_bytes(), there.card_bytes()), (crossed, crossed));
+            // Only the end that received them counts them as bytes that were where they land.
+            assert_eq!((here.block_bytes(), there.block_bytes()), (0, crossed));
             // A transfer that a slot holds is one chunk.
             let source = IntoBlocks(&bytes[..CHUNK - 1], |_| true, Cell::default());
             try_join(
@@ -2252,6 +2270,8 @@ mod tests {
                 error.to_string().contains("a credit names block 1, which is not lent"),
                 "{error}"
             );
+            // The number that waited went with the first credit of that transfer.
+            assert!(there.inward.gone.0.borrow().is_empty());
             Ok(())
         })
     }

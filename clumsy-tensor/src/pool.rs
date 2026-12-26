@@ -394,6 +394,8 @@ impl TensorPool {
                 Rc::downgrade(&self.0)
             },
             home,
+            #[cfg(all(target_os = "linux", any(feature = "cuda", feature = "hip")))]
+            loan: None,
         })
     }
 
@@ -409,6 +411,8 @@ impl TensorPool {
             allocation: Some(Allocation::Cpu(allocation)),
             recycler: if eligible { Rc::downgrade(&self.0) } else { Weak::new() },
             home: home(DeviceRef::Cpu),
+            #[cfg(all(target_os = "linux", any(feature = "cuda", feature = "hip")))]
+            loan: None,
         }
     }
 }
@@ -424,6 +428,10 @@ pub struct PooledAllocation {
     recycler: Weak<RefCell<State>>,
     // The bin the block came from and returns to; see `home`.
     home: u64,
+    // What gives memory that a lane lent for a landing back to that lane. Dropped after the
+    // allocation, which is then no user of that memory.
+    #[cfg(all(target_os = "linux", any(feature = "cuda", feature = "hip")))]
+    loan: Option<card::Loan>,
 }
 impl PooledAllocation {
     pub(crate) fn unpooled(allocation: Allocation) -> Self {
@@ -431,7 +439,16 @@ impl PooledAllocation {
             allocation: Some(allocation),
             recycler: Weak::new(),
             home: 0,
+            #[cfg(all(target_os = "linux", any(feature = "cuda", feature = "hip")))]
+            loan: None,
         }
+    }
+    /// Memory of a card that a lane lent for one tensor, which `loan` gives back.
+    #[cfg(all(target_os = "linux", any(feature = "cuda", feature = "hip")))]
+    pub(crate) fn lent(allocation: Allocation, loan: card::Loan) -> Self {
+        let mut lent = Self::unpooled(allocation);
+        lent.loan = Some(loan);
+        lent
     }
     pub(crate) fn allocation_mut(&mut self) -> &mut Allocation {
         self.allocation.as_mut().expect("live allocation")
@@ -524,10 +541,14 @@ impl PooledAllocation {
     }
     /// Caller has initialized the full, correctly aligned dtype extent.
     pub(crate) unsafe fn assume_init(mut self, dtype: crate::DType) -> Storage {
-        if self.recycler.strong_count() == 0 {
-            Storage::initialized(dtype, self.allocation.take().expect("live allocation"))
-        } else {
+        // An owner with somewhere to return its memory stays the storage's owner.
+        let returns = self.recycler.strong_count() != 0;
+        #[cfg(all(target_os = "linux", any(feature = "cuda", feature = "hip")))]
+        let returns = returns || self.loan.is_some();
+        if returns {
             Storage::pooled(dtype, self)
+        } else {
+            Storage::initialized(dtype, self.allocation.take().expect("live allocation"))
         }
     }
 }

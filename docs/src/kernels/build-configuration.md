@@ -316,6 +316,19 @@ landed a chunk shorter than 1 MiB sooner through a slot, and two on one
 `gfx1201` card did so up to 256 KiB; one of 512 KiB went either way there
 from one run to the next.
 
+Set `clumsy.mesh.card.idle_block_bytes` to the most bytes of card memory
+that one direction of a linked pair keeps lent and unused. Tensor reads it. A
+tensor of 4 MiB or more that lands on a card from a card it is linked with
+lands in memory its card lends for that tensor alone, which the sender's card
+writes: the bytes are copied once. When the tensor is dropped that memory
+waits for the next tensor of as many bytes, since lending it and letting it go
+cost more than the copy saves, and what is over this length is let go instead.
+Absent or null it is `1073741824`. `0` keeps none on CUDA. A HIP card holds
+what it borrowed until its process ends, so a HIP member lets none go and
+lends no more once all it ever lent to a peer would pass this length; `0`
+lands every tensor there as a shorter one lands, through the memory the two
+cards lent each other when they linked.
+
 Set `clumsy.gang.card.chunk_bytes` to the most bytes of one chunk in that
 memory, from `4194304` to `1073741824`. Absent or null it is `33554432`. A
 chunk in the memory of a card crosses in no frame, so it may be longer than

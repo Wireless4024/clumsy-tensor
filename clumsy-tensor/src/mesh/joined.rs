@@ -187,12 +187,20 @@ impl GangExchange {
     /// The bytes this member's routes moved in the memory of a card, as [`Route::card_bytes`]
     /// counts them.
     pub fn card_bytes(&self) -> u64 {
+        self.counted(Route::card_bytes)
+    }
+
+    /// The bytes this member's routes received where they land, as [`Route::block_bytes`]
+    /// counts them.
+    pub fn block_bytes(&self) -> u64 {
+        self.counted(Route::block_bytes)
+    }
+
+    /// What the routes of this member to every other count, together.
+    fn counted(&self, count: fn(&Route) -> u64) -> u64 {
         let slot = self.attempt.slot();
         let peers = (0..self.seating.slots()).filter(|peer| *peer != slot);
-        peers
-            .filter_map(|peer| self.attempt.route(peer).ok())
-            .map(Route::card_bytes)
-            .sum()
+        peers.filter_map(|peer| self.attempt.route(peer).ok()).map(count).sum()
     }
 
     fn route(&self, peer: MeshCoord) -> Result<&Route> {

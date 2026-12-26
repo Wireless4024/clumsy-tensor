@@ -278,6 +278,14 @@ impl World {
         self.carrier.gang().map_or(0, GangExchange::card_bytes)
     }
 
+    /// How many of [those bytes](Self::card_bytes) this process received in the tensor they
+    /// are: another member's card wrote them into memory that this card lent for the tensor,
+    /// and this process copied none of them. A tensor of 4 MiB or more that lands on a card
+    /// from a card that lends it memory lands so, where its card lends such memory.
+    pub fn block_bytes(&self) -> u64 {
+        self.carrier.gang().map_or(0, GangExchange::block_bytes)
+    }
+
     /// The coordinates this process runs: every one when it is alone, its own as a member.
     pub fn coords(&self) -> Box<[MeshCoord]> {
         match self.carrier.gang() {

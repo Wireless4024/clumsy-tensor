@@ -1289,6 +1289,22 @@ sets when the program is built. A pair that linked and hands over short
 tensors alone therefore moves nothing from card to card, and nothing is wrong
 with it.
 
+A tensor of 4 MiB or more that lands on the card of a linked pair is copied
+once, not twice. Its card lends memory for that tensor alone and hands the
+sender a descriptor for it with the first credit, the sender's card writes
+the tensor there, and the tensor that lands is that memory: the receiver
+copies nothing out. A chunk the sender does not write there, because its
+tensor is in host memory or the chunk is shorter than 1 MiB, comes in a slot
+and is uploaded into the same memory. When the tensor is dropped the memory
+waits for the next tensor of as many bytes from that peer, up to 1 GiB for
+each direction of a pair unless
+[`clumsy.mesh.card.idle_block_bytes`](../kernels/build-configuration.md#how-a-route-carries-its-chunks)
+set another length, because lending memory and letting it go cost more than
+the copy they save. A sender whose card set out to map what it was lent and
+could not says so in one line on standard error, once for its process, and
+its tensors land through the memory the pair lent each other when it linked,
+as a shorter tensor does.
+
 Two members on one card can link. Two CUDA cards link where the driver
 lets one reach the other. On HIP only two members on one card do. A CUDA and
 a HIP card never do, and neither do two HIP cards or two CUDA cards that
@@ -1296,7 +1312,8 @@ their driver keeps apart, which is no failure and prints nothing: two
 pairs of RTX 4090 were such, one under a host bridge and one across two. A pair that set out to link
 and could not says so in one line on standard error, once for its process.
 `World::card_bytes()` counts what crossed from card to card,
-`Route::apart()` says why a pair did not link, and
+`World::block_bytes()` how much of it this process received in the tensor it
+is, `Route::apart()` says why a pair did not link, and
 [`clumsy.gang.cards`](../kernels/build-configuration.md#how-a-route-carries-its-chunks)
 builds a program that never links.
 
@@ -1548,7 +1565,11 @@ one once for each attempt.
   members that share one CUDA card and two that share one HIP card have
   handed tensors over this way, and so have two A100 over NVLink and two over
   PCIe alone, on rented machines
-  ([#128](https://github.com/Wireless4024/clumsy-tensor/issues/128)). Two
+  ([#128](https://github.com/Wireless4024/clumsy-tensor/issues/128)). A
+  tensor that lands in memory its card lent for it, with one copy, has run
+  between two members on one RTX 4080 and two on one `gfx1201` card, and
+  between no two cards yet: what it gains there is not timed
+  ([#138](https://github.com/Wireless4024/clumsy-tensor/issues/138)). Two
   RTX 4090 that their driver kept apart crossed in host memory. Cards behind
   an NVSwitch have not been run. Two HIP cards do not link. With ROCm 7.2 a
   HIP member keeps the 128 MiB it borrowed from a peer until its process ends
