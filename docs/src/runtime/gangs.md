@@ -1306,7 +1306,21 @@ does.
 [`clumsy.mesh.card.idle_block_bytes`](../kernels/build-configuration.md#how-a-route-carries-its-chunks)
 sets that length. Memory that a member lets go of stays on its card until
 the sender has unmapped it, which the sender does with the next tensor it
-sends that way. A sender whose card set out to map what it was lent and
+sends that way.
+
+So for each direction of a pair a CUDA member's card holds lent, at rest, the
+memory that waits: up to 1 GiB. At its peak it holds the memory of every
+tensor that landed so and is still alive, the memory that waits, and what the
+member let go of and the sender has not unmapped yet. No setting bounds the
+first or the last of these: a program that keeps the tensors it receives
+keeps their memory lent. A HIP member's card holds lent all that it ever lent
+for that direction, at rest and at its peak, and lends no more once a tensor
+would take that past 1 GiB. A card lends whole units of its own, so memory
+may be longer than its tensor. Beside this each end holds the memory
+[it lent as the pair linked](../kernels/build-configuration.md#how-a-route-carries-its-chunks),
+128 MiB unless the build set another length.
+
+A sender whose card set out to map what it was lent and
 could not says so in one line on standard error, once for its process, and
 its tensors land through the memory the pair lent each other when it linked,
 as a shorter tensor does. So does a member whose card set out to lend memory
@@ -1596,8 +1610,9 @@ one once for each attempt.
   by NVLink landed 4 MiB in 89 to 100 µs, 32 MiB in 0.27 to 0.28 ms, 256 MiB
   at 217 to 219 GiB/s and 1 GiB at 238 to 241 GiB/s. A build that copies
   twice took 116 to 127 µs and 0.36 to 0.37 ms in the same run and landed
-  the two at 195 and at 225 to 226 GiB/s, and the driver's own copy of 256 MiB
-  from one card to the other ran at 248 GiB/s. Two A100 joined by PCIe alone
+  the two at 195 and at 225 to 226 GiB/s, so one copy landed 256 MiB 0.13 to
+  0.14 ms sooner, and the driver's own copy of 256 MiB from one card to the
+  other ran at 248 GiB/s. Two A100 joined by PCIe alone
   landed 4 MiB in 0.34 ms against 0.36 to 0.39 ms with two copies and 32 MiB
   in 1.98 to 1.99 ms against 2.11 ms. From 256 MiB on that pair landed at
   17.6 to 17.9 GiB/s with one copy and within 1% of it with two, beside
@@ -1628,7 +1643,7 @@ one once for each attempt.
   later builds, also from before such memory, took 9.4 to 10.1 ms in 54 of
   78 runs and 9.0 to 9.3 ms in 24, so that memory is not the whole of it. Why
   is not known
-  ([#138](https://github.com/Wireless4024/clumsy-tensor/issues/138)). On the
+  ([#144](https://github.com/Wireless4024/clumsy-tensor/issues/144)). On the
   RTX 4080 those three builds landed 1 GiB in 9.1 to 9.9 ms; the present
   build was not timed there without lent memory.
 - **Short tensors are timed through the memory a pair lent as it linked.**
