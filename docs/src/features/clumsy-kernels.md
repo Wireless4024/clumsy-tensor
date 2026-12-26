@@ -39,7 +39,7 @@ tail padding, must be allocated and initialized.
 | Wide integer to BF16 casts | Ordinary U64/I64 inputs round directly to BF16 in software and native integer records, preserving low integer bits at rounding boundaries. |
 | Wide integer and float casts | Scalar U64/I64 conversions to/from F32/F64 work with software or native integers. Integer-to-float rounds once, ties to even; Rust float-to-integer casts saturate and map NaN to zero. Raw LLVM conversions retain their defined input domain. F64 endpoints require Float64 admission independently of Int64; constrained and vector conversion forms are not covered. |
 | F64 to narrow integer casts | Direct F64→I8/U8/I16/U16 saturation preserves F64 boundaries without rounding through F32. NaNs become zero and out-of-range values clamp to the destination range. Float64 is required; Int64 is not. |
-| [WGSL F32 infinities](../backends/spirv.md#float-comparisons) | Ordered `==`, `<`, `>`, `<=` and `>=`, selections and control-flow joins preserve either infinity. This covers Accurate SiLU, extrema and attention sentinels, not direct arithmetic or stores of infinite literals. |
+| [WGSL non-finite F32 literals](../backends/spirv.md#float-comparisons) | Selections and control-flow joins carry the bits of infinities and NaNs, including domain errors in Log, Log1p and PowF gradients. Ordered `==`, `<`, `>`, `<=` and `>=` support either infinity. Direct arithmetic or stores of non-finite literals are not translated. |
 | [WGSL arithmetic shifts](../backends/spirv.md#signed-integer-operations) | A scalar `OpShiftRightArithmetic` on a U32 word preserves its sign bit, including private array indexing in packed GGML products. Vector and other-width arithmetic shifts are not translated. |
 | [WGSL extended multiplication](../backends/spirv.md#multiply-high-and-number-extrema) | Scalar `OpUMulExtended` on U32 words returns both halves of the product. This covers GGML Stream-K scheduling and F32 nearest-resize backward bounds, not vector or wider products. |
 
@@ -197,6 +197,11 @@ For the subset exposed through Tensor, see
 [reductions and normalization](clumsy-tensor.md#reductions-and-normalization)
 and [class loss](clumsy-tensor.md#sorting-indexing-and-loss).
 
+F32 softmax has WGSL translations for all row widths. The subgroup entry for
+1,025–2,048 columns exceeds the [guaranteed WGSL storage for function variables](../backends/spirv.md#entry-records).
+F32 cross-entropy and its backward pass translate for all five label types.
+Partitioned cumulative sums still need SPIR-V for the pass that reads the totals.
+
 | Entry | Values and packet contract | X |
 | --- | --- | --- |
 | Sum to shape | F32, F64. U64 dimensions then strides, retained axes before reduced axes. Empty reductions write positive zero. | 32 |
@@ -316,7 +321,8 @@ rounding up to complete workgroups.
 | AdamW | F32 parameters, gradients and two F32 moment arrays | 64 |
 | BNB8 AdamW | F32 or BF16 parameters, optional F32 master, BF16 or F32 gradients, two byte-code arrays and F32 scales | 256 |
 
-Dense AdamW needs five storage bindings and BNB8 needs nine, including metadata.
+Both BNB8 entries also have WGSL translations. Dense AdamW needs five
+storage bindings and BNB8 needs nine, including metadata.
 Bind a separate master view even when unused. For every 256 elements or partial block, supply one scale
 per moment and one writable status byte. Reject the update if any status
 is nonzero: a failed block may already have changed some parameters.

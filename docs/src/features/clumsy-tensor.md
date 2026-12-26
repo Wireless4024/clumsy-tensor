@@ -715,8 +715,8 @@ has no such cap. On WGPU, BF16 attention streams keys through a fixed workgroup
 buffer instead of allocating a score matrix. The [NN shaders](clumsy-kernels.md#attention-and-recurrent-shader-builds)
 accept independently strided K and V. KV append and both BF16 streaming
 forward entries have WGSL translations. F32 paged attention needs a separate
-score tensor and a matching softmax shader from `reduce`; not every row
-width has a WGSL translation.
+score tensor and a matching softmax shader from `reduce`. Check the
+[workgroup and WGSL limits](clumsy-kernels.md#reduction-shader-builds) for the row width.
 The F32 cache and F32 queries are forward only. Tracked Vulkan calls need the
 streaming training and backward entries, eleven storage bindings per shader
 stage (including the packet), and the finalization entry for the groups below.

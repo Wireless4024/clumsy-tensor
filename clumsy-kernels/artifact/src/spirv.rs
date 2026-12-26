@@ -726,7 +726,10 @@ fn wgsl_input(bytes: &[u8]) -> Result<Option<WgslInput>> {
     let mut glsl = None;
     let (mut uint, mut sint, mut float) = (None, None, None);
     let mut uint_pairs = BTreeSet::new();
-    let mut infinities = BTreeMap::new();
+    // Choices can transport any non-finite bit pattern. Only infinity is
+    // an endpoint for ordered comparisons: even identical NaNs are unequal.
+    let mut non_finite = BTreeMap::new();
+    let is_infinity = |&bits: &u32| f32::from_bits(bits).is_infinite();
     let mut label = 0;
     let mut block = 0;
     let mut addresses = LoopAddresses::default();
@@ -774,8 +777,8 @@ fn wgsl_input(bytes: &[u8]) -> Result<Option<WgslInput>> {
             (TYPE_STRUCT, &[id, low, high]) if Some(low) == uint && high == low => {
                 uint_pairs.insert(id);
             }
-            (CONSTANT, &[ty, id, bits]) if Some(ty) == float && f32::from_bits(bits).is_infinite() => {
-                infinities.insert(id, bits);
+            (CONSTANT, &[ty, id, bits]) if Some(ty) == float && !f32::from_bits(bits).is_finite() => {
+                non_finite.insert(id, bits);
             }
             (FUNCTION, _) => functions = functions.min(at),
             (U_MUL_EXTENDED, &[ty, _, _, _]) if uint_pairs.contains(&ty) => {
@@ -787,7 +790,7 @@ fn wgsl_input(bytes: &[u8]) -> Result<Option<WgslInput>> {
             }
             (SHIFT_RIGHT_ARITHMETIC, _) => bail!("expected scalar U32 OpShiftRightArithmetic"),
             (F_ORD_EQUAL | F_ORD_LESS | F_ORD_GREATER | F_ORD_LESS_EQUAL | F_ORD_GREATER_EQUAL, &[_, _, a, b])
-                if infinities.contains_key(&a) || infinities.contains_key(&b) =>
+                if [a, b].iter().any(|id| non_finite.get(id).is_some_and(is_infinity)) =>
             {
                 rewrites.push((
                     at,
@@ -799,7 +802,7 @@ fn wgsl_input(bytes: &[u8]) -> Result<Option<WgslInput>> {
                 ));
             }
             (SELECT, &[ty, _, _, a, b])
-                if Some(ty) == float && (infinities.contains_key(&a) || infinities.contains_key(&b)) =>
+                if Some(ty) == float && (non_finite.contains_key(&a) || non_finite.contains_key(&b)) =>
             {
                 rewrites.push((at, Rewrite::Select));
             }
@@ -817,10 +820,10 @@ fn wgsl_input(bytes: &[u8]) -> Result<Option<WgslInput>> {
                     address_uses.push((at, slot, chain));
                 }
             }
-            (PHI, [ty, _, pairs @ ..]) if !infinities.is_empty() => {
+            (PHI, [ty, _, pairs @ ..]) if !non_finite.is_empty() => {
                 after_phis.insert(label, at + count);
                 let (pairs, rest) = pairs.as_chunks::<2>();
-                if Some(*ty) == float && pairs.iter().any(|[value, _]| infinities.contains_key(value)) {
+                if Some(*ty) == float && pairs.iter().any(|[value, _]| non_finite.contains_key(value)) {
                     ensure!(rest.is_empty(), "incomplete OpPhi input");
                     rewrites.push((at, Rewrite::Phi(label)));
                 }
@@ -829,7 +832,7 @@ fn wgsl_input(bytes: &[u8]) -> Result<Option<WgslInput>> {
                 if let (LOOP_MERGE, [merge, ..]) = (opcode, operands) {
                     addresses.header_by_merge.insert(*merge, block);
                 }
-                if !infinities.is_empty() {
+                if !non_finite.is_empty() {
                     // A merge must stay immediately before its terminator.
                     before_branch.entry(label).or_insert(at);
                 }
@@ -877,7 +880,7 @@ fn wgsl_input(bytes: &[u8]) -> Result<Option<WgslInput>> {
         .any(|(_, op)| !matches!(op, Rewrite::Shift | Rewrite::Product));
     let mut constants = BTreeMap::new();
     if prune_constants {
-        for (&id, &bits) in &infinities {
+        for (&id, &bits) in &non_finite {
             constants.insert(id, constant(bits)?);
         }
     }
@@ -944,13 +947,13 @@ fn wgsl_input(bytes: &[u8]) -> Result<Option<WgslInput>> {
                 let opcode = words[at] & 0xffff;
                 let less = matches!(opcode, F_ORD_LESS | F_ORD_LESS_EQUAL);
                 let inclusive = matches!(opcode, F_ORD_LESS_EQUAL | F_ORD_GREATER_EQUAL);
-                let (x, limit, less) = if infinities.contains_key(&b) {
+                let (x, limit, less) = if non_finite.get(&b).is_some_and(is_infinity) {
                     (a, b, less)
                 } else {
                     (b, a, !less)
                 };
                 let x = bits(&mut code, x)?;
-                let positive = infinities[&limit] == f32::INFINITY.to_bits();
+                let positive = non_finite[&limit] == f32::INFINITY.to_bits();
                 let limit = constants[&limit];
                 if less != positive {
                     // Nothing is below -inf or above +inf. At most a tie can pass.
@@ -1278,8 +1281,11 @@ mod capability_tests {
         words
     }
 
-    // %14 is a loaded F32, %7 and %8 are -inf and +inf, %9 is zero.
-    fn infinity_shader(bound: u32, body: impl IntoIterator<Item = Vec<u32>>) -> Vec<u8> {
+    const INFINITIES: [f32; 2] = [f32::NEG_INFINITY, f32::INFINITY];
+    const NANS: [f32; 2] = [f32::from_bits(0x7fc1_2345), f32::from_bits(0xff80_0001)];
+
+    // %14 is a loaded F32, %7 and %8 are the supplied literals, %9 is zero.
+    fn float_shader(bound: u32, [a, b]: [f32; 2], body: impl IntoIterator<Item = Vec<u32>>) -> Vec<u8> {
         [
             vec![0x0723_0203, 0x0001_0400, 0, bound, 0],
             instruction(17, &[1]),
@@ -1292,8 +1298,8 @@ mod capability_tests {
             instruction(22, &[4, 32]),
             instruction(32, &[5, 7, 4]),
             instruction(32, &[6, 7, 3]),
-            instruction(43, &[4, 7, f32::NEG_INFINITY.to_bits()]),
-            instruction(43, &[4, 8, f32::INFINITY.to_bits()]),
+            instruction(43, &[4, 7, a.to_bits()]),
+            instruction(43, &[4, 8, b.to_bits()]),
             instruction(43, &[4, 9, 0]),
             instruction(54, &[1, 10, 0, 2]),
             instruction(248, &[11]),
@@ -1313,7 +1319,11 @@ mod capability_tests {
         let comparisons = [(15, 14, 7), (16, 8, 14), (17, 14, 9)]
             .into_iter()
             .flat_map(|(result, a, b)| [instruction(180, &[3, result, a, b]), instruction(62, &[13, result])]);
-        infinity_shader(18, comparisons.chain(store.then(|| instruction(62, &[12, 7]))))
+        float_shader(
+            18,
+            INFINITIES,
+            comparisons.chain(store.then(|| instruction(62, &[12, 7]))),
+        )
     }
 
     #[test]
@@ -1341,11 +1351,20 @@ mod capability_tests {
     #[test]
     fn wgsl_orders_both_infinity_endpoints_without_accepting_nans() {
         let inf = f32::INFINITY;
-        for (a, b) in [(14, 7), (14, 8), (7, 14), (8, 14), (7, 8), (8, 8)] {
+        for (a, b, literals) in [
+            (14, 7, INFINITIES),
+            (14, 8, INFINITIES),
+            (7, 14, INFINITIES),
+            (8, 14, INFINITIES),
+            (7, 8, INFINITIES),
+            (8, 8, INFINITIES),
+            (7, 8, [inf, f32::NAN]),
+            (7, 8, [f32::NAN, -inf]),
+        ] {
             let ops = (15..)
                 .zip([180, 184, 186, 188, 190])
                 .map(|(id, op)| instruction(op, &[3, id, a, b]));
-            let input = super::wgsl_input(&infinity_shader(20, ops)).unwrap().unwrap();
+            let input = super::wgsl_input(&float_shader(20, literals, ops)).unwrap().unwrap();
             let words = u32s(&input.bytes);
             // Evaluate the generated integer comparisons against Rust's float
             // predicates. No dependency on the order of temporary IDs.
@@ -1373,8 +1392,8 @@ mod capability_tests {
                     at = end;
                 }
                 let [l, r] = [a, b].map(|id| match id {
-                    7 => -inf,
-                    8 => inf,
+                    7 => literals[0],
+                    8 => literals[1],
                     _ => x,
                 });
                 let expected = [l == r, l < r, l > r, l <= r, l >= r].map(u32::from);
@@ -1383,9 +1402,23 @@ mod capability_tests {
         }
     }
 
-    fn infinity_choices() -> Vec<u8> {
-        infinity_shader(
+    #[test]
+    fn wgsl_does_not_apply_infinity_comparisons_to_nan_alone() {
+        let bytes = float_shader(
+            17,
+            NANS,
+            [
+                instruction(180, &[3, 15, 7, 7]), // NaN == itself must not become bit equality
+                instruction(188, &[3, 16, 14, 8]),
+            ],
+        );
+        assert!(super::wgsl_input(&bytes).unwrap().is_none());
+    }
+
+    fn float_choices(literals: [f32; 2]) -> Vec<u8> {
+        float_shader(
             22,
+            literals,
             [
                 instruction(186, &[3, 15, 14, 9]), // ordinary x > 0 stays float
                 instruction(169, &[4, 16, 15, 7, 14]),
@@ -1405,9 +1438,7 @@ mod capability_tests {
     }
 
     #[test]
-    fn wgsl_carries_infinity_bits_across_selects_and_phi_edges() {
-        let input = super::wgsl_input(&infinity_choices()).unwrap().unwrap();
-        assert!(input.prune_constants);
+    fn wgsl_carries_non_finite_bits_across_selects_and_phi_edges() {
         let expected = [
             instruction(186, &[3, 15, 14, 9]),
             instruction(124, &[22, 25, 14]),
@@ -1428,20 +1459,34 @@ mod capability_tests {
             instruction(62, &[12, 19]),
         ]
         .concat();
-        assert!(u32s(&input.bytes).windows(expected.len()).any(|op| op == expected));
+        for literals in [INFINITIES, NANS] {
+            let input = super::wgsl_input(&float_choices(literals)).unwrap().unwrap();
+            assert!(input.prune_constants);
+            let words = u32s(&input.bytes);
+            for (id, literal) in (23..).zip(literals) {
+                let constant = instruction(43, &[22, id, literal.to_bits()]);
+                assert!(words.windows(constant.len()).any(|op| op == constant));
+            }
+            assert!(words.windows(expected.len()).any(|op| op == expected));
+        }
     }
 
     #[test]
     #[ignore = "requires spirv-opt"]
-    fn wgsl_translates_infinity_comparisons_and_choices_but_not_literal_stores() {
+    fn wgsl_translates_infinity_comparisons_and_non_finite_choices_but_not_literal_stores() {
         let stage = std::env::temp_dir().join(format!("clumsy-wgsl-comparisons-{}", std::process::id()));
         std::fs::create_dir_all(&stage).unwrap();
         let (text, _, _) = super::portable_shader(&infinity_comparisons(false), &stage).unwrap();
         assert!(text.contains("bitcast<u32>") && text.contains("4286578688u") && text.contains("2139095040u"));
-        let (text, _, _) = super::portable_shader(&infinity_choices(), &stage).unwrap();
-        assert!(text.contains("bitcast<f32>") && text.contains("select("), "{text}");
+        for literals in [INFINITIES, NANS] {
+            let (text, _, _) = super::portable_shader(&float_choices(literals), &stage).unwrap();
+            assert!(text.contains("bitcast<f32>") && text.contains("select("), "{text}");
+        }
         let error = super::portable_shader(&infinity_comparisons(true), &stage).unwrap_err();
         assert!(format!("{error:#}").contains("Float literal is infinite"), "{error:#}");
+        let store = float_shader(15, NANS, [instruction(62, &[12, 7])]);
+        let error = super::portable_shader(&store, &stage).unwrap_err();
+        assert!(format!("{error:#}").contains("Float literal is NaN"), "{error:#}");
         std::fs::remove_dir_all(stage).unwrap();
     }
 
@@ -1839,7 +1884,7 @@ mod capability_tests {
 }
 
 fn portable_shader(bytes: &[u8], stage: &Path) -> Result<Translation> {
-    // WGSL cannot spell an infinite constant, even an unused one. Let
+    // WGSL cannot spell a non-finite constant, even an unused one. Let
     // SPIRV-Tools remove only dead constants: a remaining value use still
     // reaches Naga's normal validation. Never edit the published record.
     let cleaned;
