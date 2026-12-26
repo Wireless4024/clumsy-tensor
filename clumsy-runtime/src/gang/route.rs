@@ -144,8 +144,8 @@ const _: () = {
 /// The most bytes that cross in one chunk through the twin of a slot, and the size of a twin.
 /// `clumsy.gang.card.chunk_bytes` sets it when this crate is built, to no less than a slot holds. Such a chunk crosses
 /// in no frame, so it need not fit one. A longer chunk means fewer exchanges between the two ends, and less that lands
-/// while another chunk is filled. Between two A100 cards joined by NVLink, 256 MiB crossed at 180
-/// to 184 GiB/s with this default, at 192 to 194 GiB/s in chunks of up to 64 MiB, at 168 to
+/// while another chunk is filled. Between two A100 cards joined by NVLink, 256 MiB that was copied out of
+/// the twins crossed at 180 to 184 GiB/s with this default, at 192 to 194 GiB/s in chunks of up to 64 MiB, at 168 to
 /// 183 GiB/s in chunks of up to 128 MiB, at 157 GiB/s in chunks of up to 256 MiB and at 73 to
 /// 78 GiB/s in chunks of 4 MiB, where the driver's own copy ran at 247 GiB/s. A linked pair
 /// keeps [`SLOTS`] twins of this size on the card of each end. This default takes half the

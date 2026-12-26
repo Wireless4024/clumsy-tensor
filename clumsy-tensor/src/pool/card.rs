@@ -434,8 +434,7 @@ impl CardSlots {
 /// streams of one RTX 4080 in one process, a block of 256 MiB or more took 2 ms to let go at
 /// either end and the lend that followed as long again
 /// ([#138](https://github.com/Wireless4024/clumsy-tensor/issues/138)), where one copy fewer
-/// of 256 MiB saved 0.29 ms between two A100
-/// ([#120](https://github.com/Wireless4024/clumsy-tensor/issues/120)). So a block is kept
+/// of 256 MiB saved 0.13 to 0.14 ms between two A100 joined by NVLink. So a block is kept
 /// and lent again, and this is what keeping may cost a card for each lane. Over it the lane
 /// lets go of the block that has waited longest.
 ///

@@ -1585,13 +1585,13 @@ one once for each attempt.
   1 GiB unless `clumsy.mesh.card.idle_block_bytes` set another length
   ([#129](https://github.com/Wireless4024/clumsy-tensor/issues/129)).
 - **Card to card is measured on one card and between two A100.** A tensor of
-  4 MiB or more lands with one copy, in memory its card lent for it. A shorter
-  one crosses through the memory the pair lent each other when it linked,
+  4 MiB or more lands with one copy where its card lends memory for it. A
+  shorter one crosses through the memory the pair lent each other when it linked,
   copied in by one card and out by the other. With both members on one card,
   `mesh_rate` in the release profile landed a tensor of 4 MiB in 23 to 28 µs on
   an RTX 4080 (`sm_89`) and in 47 to 65 µs on a `gfx1201` card, against 0.67
   ms and 0.42 ms through the slots of host memory, and one of 256 MiB at 234
-  to 264 and at 247 to 254 GiB/s against 10 and 12 to 14 GiB/s. Two A100 joined
+  to 264 and at 247 to 253 GiB/s against 10 and 12 to 14 GiB/s. Two A100 joined
   by NVLink landed 4 MiB in 89 to 100 µs, 32 MiB in 0.27 to 0.28 ms, 256 MiB
   at 217 to 219 GiB/s and 1 GiB at 238 to 241 GiB/s. A build that copies
   twice took 116 to 127 µs and 0.36 to 0.37 ms in the same run and landed
@@ -1602,21 +1602,30 @@ one once for each attempt.
   17.6 to 17.9 GiB/s with one copy and within 1% of it with two, beside
   18.1 GiB/s for the driver's copy: there the crossing is nearly all of the
   time. On one card the copy saved is most of it: 1 GiB landed in 3.7 to 4.3
-  ms against 9.1 to 9.4 ms on the RTX 4080, and in 1.7 to 1.9 ms against 8.9
+  ms against 9.1 to 9.8 ms on the RTX 4080, and in 1.7 to 1.9 ms against 8.9
   to 11.0 ms on an A100. Lending memory and letting it go for each tensor
   costs more than the copy: built with `clumsy.mesh.card.idle_block_bytes=0`,
   the pair on NVLink landed 4 MiB in 1.2 ms and the pair on PCIe in 2.8 to
   3.0 ms.
 - **On HIP a long tensor may find no memory lent for it.** A HIP member lends
-  1 GiB in all for a direction. `mesh_rate` holds one tensor while the next
-  lands, and on the `gfx1201` card every tensor of 256 MiB it timed landed in
-  lent memory, and 6 of 16 of 1 GiB: the soonest landed in 4.2 ms and the
-  median was 9.6 to 10.1 ms, which is what a tensor with no such memory takes.
-  Built with `clumsy.mesh.card.idle_block_bytes=3221225472`, 11 of the 16
-  landed so and the median was 4.2 to 4.3 ms. A tensor of 512 MiB to 1 GiB
-  that finds none lands there at one of two rates about 8% apart, one for a
-  whole run: 9.1 or 9.9 ms for 1 GiB, and mostly the slower. Why is not known.
-  Builds that copy twice showed one rate on the RTX 4080.
+  1 GiB in all for a direction unless `clumsy.mesh.card.idle_block_bytes` set
+  another length, and what it lent for one length counts against the next.
+  `mesh_rate` holds one tensor while the next lands. On the `gfx1201` card
+  every tensor of 256 MiB it timed landed in lent memory. Of 16 tensors of
+  1 GiB, 6 did when no other size was timed before them: the soonest landed
+  in 4.2 ms and the median was 9.6 to 10.1 ms, which is what a tensor with no
+  such memory takes. After tensors of 256 MiB none of the 16 did. Built with
+  `clumsy.mesh.card.idle_block_bytes=3221225472`, 11 of the 16 landed so
+  after the same tensors of 256 MiB, and the median was 4.2 to 4.3 ms.
+- **On the `gfx1201` card a tensor of 1 GiB with no memory lent for it lands
+  8 to 9% later than that card has landed it.** Built with
+  `clumsy.mesh.card.idle_block_bytes=0`, which lends none there, it took 9.8
+  to 10.1 ms in each of 24 runs. A build from before a card lent memory for a
+  tensor, which copies twice as that one does, took 8.9 to 9.3 ms in 21 of 24
+  runs beside them and 9.5 to 10.0 ms in three. Why is not known
+  ([#138](https://github.com/Wireless4024/clumsy-tensor/issues/138)). The RTX
+  4080 was not seen to do so: three builds that copy twice landed 1 GiB there
+  in 9.2 to 9.9 ms.
 - **Short tensors are timed through the memory a pair lent as it linked.**
   A chunk shorter than 1 MiB crosses in a slot. One length serves
   both cards: built with `clumsy.mesh.card.min_chunk_bytes=0`, a tensor of 64

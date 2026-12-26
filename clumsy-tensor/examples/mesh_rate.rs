@@ -17,9 +17,9 @@
 //! a short tensor through the memory of a card.
 //!
 //! The time of a landing includes the memory it lands in, which its device allocates or lends
-//! for it and does not write first. The check at the end of a size is of its last tensor, which holds
-//! another value than the tensors of that size before it: bytes that an earlier one left in
-//! the memory it lands in do not pass for it.
+//! for it and does not write first. The check at the end of a size is of its last tensor,
+//! which holds another value than the tensors of that size before it: bytes that an earlier
+//! one left in the memory it lands in do not pass for it.
 use std::process::ExitCode;
 use std::time::{
     Duration,
