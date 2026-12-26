@@ -316,12 +316,46 @@ class Launcher(unittest.TestCase):
                   patch.object(benchmark, 'torch_version', return_value='torch ' + other) as probe,
                   patch.object(benchmark.shutil, 'which', side_effect=lambda name: name),
                   patch.object(benchmark, 'vendor_bitcode', return_value=self.directory / 'missing'),
-                  patch.object(benchmark, 'blas_library', return_value=None)):
+                  patch.dict(os.environ, CUDA_HOME=str(self.directory),
+                             CLUMSY_HIPBLASLT_LIBRARY=str(self.directory / 'missing.so'))):
                 plan = benchmark.plan(backend, args, WORKLOADS['all'])
             probe.assert_called_once_with(backend + '-python')
             self.assertEqual(plan['variants'], ['portable'])
             self.assertEqual(len(plan['skipped']), 3)
             self.assertEqual(benchmark.host_features({backend: plan}), {'native': backend})
+
+    def test_blaslt_sdk_layouts(self):
+        # No real SDK needed: the probe checks for the header and resolves Matmul, never calls it.
+        first, second = self.directory / 'header sdk', self.directory / 'runtime sdk'
+        header = first / 'targets/x86_64-linux/include/cublasLt.h'
+        header.parent.mkdir(parents=True)
+        header.touch()
+        (second / 'lib64').mkdir(parents=True)
+        with patch.dict(os.environ, CUDA_HOME=str(first), CUDA_PATH=str(second),
+                        ROCM_HOME=str(first), ROCM_PATH=str(second)):
+            for backend, name, symbol in [('cuda', 'libcublasLt.so.12', 'cublasLtMatmul'),
+                                          ('hip', 'libhipblaslt.so.1', 'hipblasLtMatmul')]:
+                os.environ.pop(f'CLUMSY_{benchmark.LT[backend].upper()}_LIBRARY', None)
+                (first / name).write_bytes(b'broken candidate before the working one')
+                library = second / 'lib64' / name
+                subprocess.run(['cc', '-shared', '-fPIC', '-o', library, '-x', 'c', '-'],
+                               input=f'void {symbol}(void) {{}}', text=True, check=True)
+                self.assertEqual(benchmark.blas_library(backend), str(library))
+
+    def test_broken_blaslt_override(self):
+        args = SimpleNamespace(portable_only=False, torch_hip=sys.executable, no_torch=True)
+        broken = self.directory / 'broken.so'
+        dependency = self.directory / 'dependency.so'
+        subprocess.run(['cc', '-shared', '-o', dependency, '-x', 'c', '-'], input=b'', check=True)
+        subprocess.run(['cc', '-shared', '-o', broken, '-Wl,--no-as-needed', dependency], check=True)
+        dependency.unlink()
+        with (patch.object(benchmark, 'version', return_value='SDK'),
+              patch.dict(os.environ, CLUMSY_HIPBLASLT_LIBRARY=str(broken))):
+            with self.assertRaisesRegex(RuntimeError, 'dependency.so'):
+                benchmark.plan('hip', args, GEMM)
+            os.environ['CLUMSY_HIPBLASLT_LIBRARY'] = 'libc.so.6'
+            with self.assertRaisesRegex(RuntimeError, 'hipblasLtMatmul'):
+                benchmark.plan('hip', args, GEMM)
 
     def test_missing_and_broken_pytorch(self):
         # -S excludes the machine's installed packages. Only our fixtures are visible.

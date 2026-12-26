@@ -83,7 +83,10 @@ before rounding to FP32; the two APIs need not round intermediate values identic
   there. It does not install system packages, change your PTS settings or upload results.
 - Optional: libdevice on CUDA or OCML on HIP for Vendor Math; the cuBLASLt
   header and shared library or the hipBLASLt shared library for vendor GEMM.
-  See [SDK and library overrides](../../docs/src/getting-started/environment.md).
+  The launcher uses the driver's [SDK and runtime search](../../docs/src/getting-started/environment.md#visibility-and-sdk-roots).
+  `CLUMSY_CUBLASLT_LIBRARY` or `CLUMSY_HIPBLASLT_LIBRARY` selects one exact library.
+  A missing header or absent runtime skips the comparison. If libraries are found
+  but none loads with the required Matmul symbol, the run fails with loader details.
   `--portable-only` skips both kinds of vendor comparison.
 - Optional: [eager PyTorch](../pytorch-parity.md) and NumPy in the selected
   Python environment. A CUDA build cannot supply a ROCm result. On a mixed

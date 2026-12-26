@@ -3,6 +3,7 @@ import argparse
 from contextlib import contextmanager
 import ctypes
 from dataclasses import dataclass
+import errno
 import fcntl
 import json
 import os
@@ -80,21 +81,33 @@ def vendor_bitcode(backend):
 
 
 def blas_library(backend):
-    # cuBLASLt bindings are generated at build time; hipBLASLt uses the checked-in ABI.
-    root = sdk_root(backend)
-    if backend == "cuda" and not (root / "include/cublasLt.h").is_file():
+    # Ask the driver before enabling cuBLASLt: building its bindings already needs the header.
+    command = ["cargo", "run", "--locked", "-q", "-p", "clumsy-gpu-driver", "--features", "cuda,hip",
+               "--example", "probe_native_libraries", "--", "--blaslt-candidates", LT[backend]]
+    listing = os.fsdecode(subprocess.check_output(command, cwd=ROOT))
+    if listing == "MISSING_HEADER":
         return None
-    override = os.getenv(f"CLUMSY_{LT[backend].upper()}_LIBRARY")
-    names = (["libcublasLt.so", "libcublasLt.so.13", "libcublasLt.so.12"] if backend == "cuda"
-             else ["libhipblaslt.so.1", "libhipblaslt.so"])
-    paths = [str(directory / name) for directory in (root / "lib", root / "lib64", root) for name in names]
-    for path in ([override] if override is not None else paths + names):
+    if not listing.endswith("\0"):
+        raise ValueError(f"unrecognized {LT[backend]} candidate listing: {listing!r}")
+    failures = []
+    for path in listing[:-1].split("\0"):
+        if not path:
+            raise ValueError(f"empty {LT[backend]} library path")
+        if "/" in path:
+            path = str(ROOT / path)
         try:
             lib = ctypes.CDLL(path)
             getattr(lib, "cublasLtMatmul" if backend == "cuda" else "hipblasLtMatmul")
-            return str(Path(path).resolve()) if Path(path).is_file() else path
-        except (OSError, AttributeError):
-            continue
+            return str(Path(path).resolve()) if "/" in path else path
+        except (OSError, AttributeError) as error:
+            # dlopen exposes only text. ENOENT for a dependency names that dependency,
+            # not the requested library. Do not mistake it for an absent comparison.
+            missing = f"{path}: cannot open shared object file: {os.strerror(errno.ENOENT)}"
+            if str(error) == missing and ("/" not in path or not os.path.lexists(path)):
+                continue
+            failures.append(f"{path}: {error}")
+    if failures:
+        raise RuntimeError(f"cannot load {LT[backend]}:\n" + "\n".join(failures))
     return None
 
 
