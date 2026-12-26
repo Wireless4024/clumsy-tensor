@@ -1296,11 +1296,15 @@ the tensor there, and the tensor that lands is that memory: the receiver
 copies nothing out. A chunk the sender does not write there, because its
 tensor is in host memory or the chunk is shorter than 1 MiB, comes in a slot
 and is uploaded into the same memory. When the tensor is dropped the memory
-waits for the next tensor of as many bytes from that peer, up to 1 GiB for
-each direction of a pair unless
+waits for the next tensor of as many bytes from that peer, because lending
+memory and letting it go cost more than the copy they save. A CUDA member
+keeps up to 1 GiB waiting for each direction of a pair and lets go of what
+has waited longest; a HIP member lets none go and lends up to 1 GiB in all
+for each direction, after which its tensors land as shorter ones do.
 [`clumsy.mesh.card.idle_block_bytes`](../kernels/build-configuration.md#how-a-route-carries-its-chunks)
-set another length, because lending memory and letting it go cost more than
-the copy they save. A sender whose card set out to map what it was lent and
+sets that length. Memory that a member lets go of stays on its card until
+the sender has unmapped it, which the sender does with the next tensor it
+sends that way. A sender whose card set out to map what it was lent and
 could not says so in one line on standard error, once for its process, and
 its tensors land through the memory the pair lent each other when it linked,
 as a shorter tensor does.
@@ -1572,9 +1576,14 @@ one once for each attempt.
   ([#138](https://github.com/Wireless4024/clumsy-tensor/issues/138)). Two
   RTX 4090 that their driver kept apart crossed in host memory. Cards behind
   an NVSwitch have not been run. Two HIP cards do not link. With ROCm 7.2 a
-  HIP member keeps the 128 MiB it borrowed from a peer until its process ends
+  HIP member keeps what it borrowed from a peer until its process ends: the
+  128 MiB of the link, and the memory lent for the tensors it sent, up to
+  1 GiB unless `clumsy.mesh.card.idle_block_bytes` set another length
   ([#129](https://github.com/Wireless4024/clumsy-tensor/issues/129)).
-- **Card to card is measured on one card and between two A100.** With both
+- **Card to card is measured on one card and between two A100.** Every
+  figure here is of a tensor that crossed through the memory the pair lent
+  each other when it linked, copied in by one card and out by the other. A
+  tensor of 4 MiB or more lands with one copy, which is not timed. With both
   members on one card, `mesh_rate` in the release profile landed a tensor of 4
   MiB 3.4 to 4.7 times sooner from card to card than through the slots of host
   memory, and one of 256 MiB at 108 GiB/s against 10 GiB/s on an RTX 4080

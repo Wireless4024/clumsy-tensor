@@ -322,7 +322,9 @@ tensor of 4 MiB or more that lands on a card from a card it is linked with
 lands in memory its card lends for that tensor alone, which the sender's card
 writes: the bytes are copied once. When the tensor is dropped that memory
 waits for the next tensor of as many bytes, since lending it and letting it go
-cost more than the copy saves, and what is over this length is let go instead.
+cost more than the copy saves. Once more waits than this length, what has
+waited longest is let go: its card frees it when the sender has unmapped it,
+which the sender does with the next tensor it sends that way.
 Absent or null it is `1073741824`. `0` keeps none on CUDA. A HIP card holds
 what it borrowed until its process ends, so a HIP member lets none go and
 lends no more once all it ever lent to a peer would pass this length; `0`

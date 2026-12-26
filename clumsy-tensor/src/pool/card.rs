@@ -17,7 +17,10 @@
 use std::{
     any::Any,
     cell::RefCell,
-    collections::HashMap,
+    collections::{
+        HashMap,
+        VecDeque,
+    },
     fmt,
     io,
     io::Write as _,
@@ -433,7 +436,11 @@ impl CardSlots {
 /// ([#138](https://github.com/Wireless4024/clumsy-tensor/issues/138)), where one copy fewer
 /// of 256 MiB saved 0.29 ms between two A100
 /// ([#120](https://github.com/Wireless4024/clumsy-tensor/issues/120)). So a block is kept
-/// and lent again, and this is what keeping may cost a card for each lane.
+/// and lent again, and this is what keeping may cost a card for each lane. Over it the lane
+/// lets go of the block that has waited longest.
+///
+/// A block that a lane lets go of is freed once the sender has unmapped it too, which the
+/// sender does when it hears of it: with the first credit of the next transfer that way.
 ///
 /// A HIP card that borrowed memory holds it until its process ends
 /// ([#129](https://github.com/Wireless4024/clumsy-tensor/issues/129)), so a HIP lane keeps
@@ -464,9 +471,10 @@ struct Pool<B: GpuBackend> {
     /// The blocks that tensors hold, by their numbers, and whether the transfer of each has
     /// finished.
     held: HashMap<u32, (Kept<B>, bool)>,
-    /// The blocks no tensor holds, each with the point of the card's stream at which its
-    /// tensor was dropped: the card may read the block up to there.
-    idle: Vec<(u32, Kept<B>, Event<B>)>,
+    /// The blocks no tensor holds, the one that has waited longest first, each with the
+    /// point of the card's stream at which its tensor was dropped: the card may read the
+    /// block up to there.
+    idle: VecDeque<(u32, Kept<B>, Event<B>)>,
     idle_bytes: usize,
     /// The bytes of every block this lane has lent.
     lent_bytes: usize,
@@ -485,7 +493,7 @@ impl<B: GpuBackend> Pool<B> {
             vendor,
             for_good,
             held: HashMap::new(),
-            idle: Vec::new(),
+            idle: VecDeque::new(),
             idle_bytes: 0,
             lent_bytes: 0,
             last: 0,
@@ -493,15 +501,19 @@ impl<B: GpuBackend> Pool<B> {
     }
 
     /// A block for a tensor of `bytes` bytes: an idle one that was lent for as many and that
-    /// the card has finished reading, or a new one. `None` where this lane lends no more.
+    /// the card has finished reading, or a new one. `None` where this lane lends none: it
+    /// has lent all it may, or its card captures a graph, which lends no memory.
     fn take(&mut self, bytes: usize) -> Result<Option<Taken<B>>> {
+        if self.stream.is_capturing()? {
+            return Ok(None);
+        }
         // A block that the card may still read is passed over, not waited for: the peer's
         // card writes a block as soon as it hears of it.
         let ready =
             |(_, kept, after): &(u32, Kept<B>, Event<B>)| kept.bytes == bytes && matches!(after.query(), Ok(true));
         if let Some(at) = self.idle.iter().position(ready) {
             let memory = self.idle[at].1.whole.slice(0..bytes)?;
-            let (number, kept, _) = self.idle.swap_remove(at);
+            let (number, kept, _) = self.idle.remove(at).expect("the block that was found");
             self.idle_bytes -= kept.whole.len();
             self.held.insert(number, (kept, false));
             return Ok(Some((number, memory, None)));
@@ -509,10 +521,8 @@ impl<B: GpuBackend> Pool<B> {
         if self.for_good && bytes > IDLE.saturating_sub(self.lent_bytes) {
             return Ok(None);
         }
-        let number = self
-            .last
-            .checked_add(1)
-            .context("a lane has lent as many blocks as it can number")?;
+        let number = self.last.checked_add(1);
+        let number = number.context("a lane has lent as many blocks as it can number")?;
         let (whole, descriptor, words) = lend(self.vendor, &self.stream, bytes)?;
         let memory = whole.slice(0..bytes)?;
         self.lent_bytes = self.lent_bytes.saturating_add(whole.len());
@@ -528,24 +538,38 @@ impl<B: GpuBackend> Pool<B> {
     }
 
     /// The tensor that held the block numbered `number` is dropped. The block waits for the
-    /// next tensor where a whole transfer landed in it, the card's reads of it are all on
-    /// the card's stream by now, and the lane may keep it. Otherwise the lane lets go of it
-    /// and says so.
+    /// next tensor where a whole transfer landed in it and nothing else of this process can
+    /// reach it from now on. Otherwise the lane lets go of it and says so, as it does of the
+    /// blocks that have waited longest once more wait than it may keep. Letting go of a
+    /// block waits for the card's stream, as freeing memory of a card does.
     fn back(&mut self, number: u32, gone: &Gone) {
         let Some((kept, finished)) = self.held.remove(&number) else {
             return;
         };
         let length = kept.whole.len();
-        // A read that still holds a range of the block is on no stream yet, and a stream
-        // that captures records no point.
-        let read = finished && !kept.whole.allocation().access().has_leases();
-        let after = if read { self.stream.record_event().ok() } else { None };
+        // The peer's card writes a block that is lent again, and knows nothing of what this
+        // process does with it. What this card was told to do with the block is on its
+        // stream by now, and the lane waits for that. A read that still holds a range of the
+        // block is on no stream yet, and whatever else holds its memory, as a captured
+        // graph holds what it reads, may use it at any later time: such a block is not lent
+        // again. A stream that captures records no point.
+        let alone = Rc::strong_count(kept.whole.allocation()) == 1 && !kept.whole.allocation().access().has_leases();
+        let after = if finished && alone {
+            self.stream.record_event().ok()
+        } else {
+            None
+        };
         match after {
-            Some(after) if self.for_good || length <= IDLE.saturating_sub(self.idle_bytes) => {
+            Some(after) if self.for_good || length <= IDLE => {
                 self.idle_bytes += length;
-                self.idle.push((number, kept, after));
+                self.idle.push_back((number, kept, after));
             }
             _ => gone.say(number),
+        }
+        while !self.for_good && self.idle_bytes > IDLE {
+            let (oldest, kept, _) = self.idle.pop_front().expect("idle bytes are of idle blocks");
+            self.idle_bytes -= kept.whole.len();
+            gone.say(oldest);
         }
     }
 }
@@ -705,13 +729,9 @@ impl Drop for Loan {
 
 /// Tell whoever reads this process's standard error that a card set out to lend a block and
 /// could not, once for the process: what would have landed there lands as it does with no
-/// block, and nothing else would show it. A card that says it lends none at the time, as
-/// one that captures does, has not failed.
+/// block, and nothing else would show it.
 pub(crate) fn unlent(error: &anyhow::Error) {
     static SAID: Once = Once::new();
-    if matches!(error.downcast_ref(), Some(clumsy_gpu_driver::Error::Unsupported(_))) {
-        return;
-    }
     SAID.call_once(|| {
         let line = format!(
             "clumsy mesh: a card lends no block for a tensor to land in, which lands as it does without: {error:#}\n"
@@ -724,10 +744,16 @@ pub(crate) fn unlent(error: &anyhow::Error) {
 mod tests {
     use std::rc::Rc;
 
+    use clumsy_gpu_driver::{
+        GpuBackend,
+        Stream,
+    };
     use clumsy_runtime::gang::Gone;
 
     use super::{
         Blocks,
+        IDLE,
+        Pool,
         SHORTEST,
     };
     use crate::{
@@ -768,6 +794,50 @@ mod tests {
         drop((kept, storage));
     }
 
+    /// A block whose memory something else of this process still holds when its tensor is
+    /// dropped, as a captured graph holds what it reads, is not lent again.
+    fn a_block_that_is_still_held_is_let_go<B: GpuBackend>(stream: &Rc<Stream<B>>, vendor: &'static str) {
+        let mut pool = Pool::new(stream, vendor, false);
+        let (number, memory, _) = pool.take(4 << 20).unwrap().expect("a lane that lends");
+        pool.finished(number);
+        let held = memory.clone();
+        drop(memory);
+        pool.back(number, &Gone::default());
+        assert!(pool.held.is_empty() && pool.idle.is_empty());
+        drop(held);
+    }
+
+    /// What a lane keeps of the blocks that come back, for a build that leaves the budget
+    /// as it is: one that lets go keeps the newest up to the budget, and one that keeps for
+    /// good lends no more once it has lent the budget.
+    fn a_lane_keeps_no_more_than_its_budget<B: GpuBackend>(
+        stream: &Rc<Stream<B>>,
+        vendor: &'static str,
+        for_good: bool,
+    ) {
+        if IDLE != 1 << 30 {
+            return;
+        }
+        const BYTES: usize = 256 << 20;
+        let mut pool = Pool::new(stream, vendor, for_good);
+        let taken: Vec<_> = (0..5).map_while(|_| pool.take(BYTES).unwrap()).collect();
+        let lends = if for_good { 4 } else { 5 };
+        assert_eq!(taken.len(), lends, "a lane lent other than its budget allows");
+        let gone = Gone::default();
+        for (number, memory, _) in taken {
+            pool.finished(number);
+            drop(memory);
+            pool.back(number, &gone);
+        }
+        // Four blocks are the budget, and the one that came back first has waited longest.
+        let idle: Vec<u32> = pool.idle.iter().map(|(number, ..)| *number).collect();
+        assert_eq!(idle, if for_good { [1, 2, 3, 4] } else { [2, 3, 4, 5] });
+        assert!(pool.idle_bytes <= IDLE);
+        stream.synchronize().unwrap();
+        let (number, _memory, fresh) = pool.take(BYTES).unwrap().expect("an idle block");
+        assert!(number == idle[0] && fresh.is_none());
+    }
+
     #[cfg(feature = "cuda")]
     #[test]
     #[ignore = "requires a CUDA device; run explicitly with --ignored"]
@@ -775,6 +845,8 @@ mod tests {
         let card = crate::CudaDevice::new(0).unwrap();
         let device = Device::Cuda(card.clone());
         a_block_waits_for_the_next_tensor_of_its_length(&device, || card.stream().synchronize().unwrap());
+        a_block_that_is_still_held_is_let_go(card.stream(), "cuda");
+        a_lane_keeps_no_more_than_its_budget(card.stream(), "cuda", false);
     }
 
     #[cfg(feature = "hip")]
@@ -784,6 +856,8 @@ mod tests {
         let card = crate::HipDevice::new(0).unwrap();
         let device = Device::Hip(card.clone());
         a_block_waits_for_the_next_tensor_of_its_length(&device, || card.stream().synchronize().unwrap());
+        a_block_that_is_still_held_is_let_go(card.stream(), "hip");
+        a_lane_keeps_no_more_than_its_budget(card.stream(), "hip", true);
     }
 
     #[test]
