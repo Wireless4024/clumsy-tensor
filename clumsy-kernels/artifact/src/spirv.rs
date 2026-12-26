@@ -598,20 +598,70 @@ struct WgslInput {
     prune_constants: bool,
 }
 
-/// Check the instructions Naga will read. Only make a private copy for WGSL
-/// if a signed shift or an infinity comparison needs rewriting.
+/// Naga cannot import OpUMulExtended. Keep the wrapping low product and
+/// compute the high word from 16-bit limbs, as in LLVM's upperProductWord.
+/// A limb product plus one limb of carry fits in a single U32.
+fn product_words(
+    lowered: &mut Vec<u32>,
+    fresh: &mut impl FnMut() -> Result<u32>,
+    uint: u32,
+    [half, mask]: [u32; 2],
+    x: u32,
+    y: u32,
+) -> Result<[u32; 2]> {
+    const I_ADD: u32 = 128;
+    const I_MUL: u32 = 132;
+    const SHIFT_RIGHT_LOGICAL: u32 = 194;
+    const BITWISE_AND: u32 = 199;
+    let mut emit = |opcode, a, b| -> Result<u32> {
+        let id = fresh()?;
+        lowered.extend([(5 << 16) | opcode, uint, id, a, b]);
+        Ok(id)
+    };
+    let low = emit(I_MUL, x, y)?;
+    let xl = emit(BITWISE_AND, x, mask)?;
+    let xh = emit(SHIFT_RIGHT_LOGICAL, x, half)?;
+    let yl = emit(BITWISE_AND, y, mask)?;
+    let yh = emit(SHIFT_RIGHT_LOGICAL, y, half)?;
+
+    let ll = emit(I_MUL, xl, yl)?;
+    let hl = emit(I_MUL, xh, yl)?;
+    let lh = emit(I_MUL, xl, yh)?;
+    let hh = emit(I_MUL, xh, yh)?;
+    let carry = emit(SHIFT_RIGHT_LOGICAL, ll, half)?;
+    let middle = emit(I_ADD, hl, carry)?;
+    let remainder = emit(BITWISE_AND, middle, mask)?;
+    let cross = emit(I_ADD, lh, remainder)?;
+    let carry1 = emit(SHIFT_RIGHT_LOGICAL, middle, half)?;
+    let carry2 = emit(SHIFT_RIGHT_LOGICAL, cross, half)?;
+    let carries = emit(I_ADD, carry1, carry2)?;
+    let high = emit(I_ADD, hh, carries)?;
+    Ok([low, high])
+}
+
+/// Check the instructions Naga will read and make a private WGSL input
+/// only for modules that need a rewrite.
 fn wgsl_input(bytes: &[u8]) -> Result<Option<WgslInput>> {
     const MAGIC: u32 = 0x0723_0203;
     const EXT_INST_IMPORT: u32 = 11;
     const EXT_INST: u32 = 12;
     const TYPE_INT: u32 = 21;
     const TYPE_FLOAT: u32 = 22;
+    const TYPE_STRUCT: u32 = 30;
     const CONSTANT: u32 = 43;
     const FUNCTION: u32 = 54;
+    const COMPOSITE_CONSTRUCT: u32 = 80;
     const BITCAST: u32 = 124;
+    const U_MUL_EXTENDED: u32 = 151;
     const I_EQUAL: u32 = 170;
     const F_ORD_EQUAL: u32 = 180;
     const SHIFT_RIGHT_ARITHMETIC: u32 = 195;
+    #[derive(PartialEq)]
+    enum Rewrite {
+        Shift,
+        Product,
+        InfinityEqual,
+    }
     let (chunks, rest) = bytes.as_chunks::<4>();
     let words = chunks.iter().map(|&word| u32::from_le_bytes(word)).collect::<Vec<_>>();
     ensure!(
@@ -620,11 +670,10 @@ fn wgsl_input(bytes: &[u8]) -> Result<Option<WgslInput>> {
     );
     let mut glsl = None;
     let (mut uint, mut sint, mut float) = (None, None, None);
+    let mut uint_pairs = std::collections::BTreeSet::new();
     let mut infinities = std::collections::BTreeMap::new();
     let mut functions = words.len();
     let mut rewrites = Vec::new();
-    let mut shifts = false;
-    let mut comparisons = false;
     let mut at = 5;
     while at < words.len() {
         let count = (words[at] >> 16) as usize;
@@ -661,18 +710,23 @@ fn wgsl_input(bytes: &[u8]) -> Result<Option<WgslInput>> {
             (TYPE_INT, &[id, 32, 0]) => uint = Some(id),
             (TYPE_INT, &[id, 32, 1]) => sint = Some(id),
             (TYPE_FLOAT, &[id, 32]) => float = Some(id),
+            (TYPE_STRUCT, &[id, low, high]) if Some(low) == uint && high == low => {
+                uint_pairs.insert(id);
+            }
             (CONSTANT, &[ty, id, bits]) if Some(ty) == float && f32::from_bits(bits).is_infinite() => {
                 infinities.insert(id, bits);
             }
             (FUNCTION, _) => functions = functions.min(at),
+            (U_MUL_EXTENDED, &[ty, _, _, _]) if uint_pairs.contains(&ty) => {
+                rewrites.push((at, Rewrite::Product));
+            }
+            (U_MUL_EXTENDED, _) => bail!("expected a scalar U32 pair for OpUMulExtended"),
             (SHIFT_RIGHT_ARITHMETIC, &[ty, _, _, _]) if Some(ty) == uint => {
-                shifts = true;
-                rewrites.push(at);
+                rewrites.push((at, Rewrite::Shift));
             }
             (SHIFT_RIGHT_ARITHMETIC, _) => bail!("expected scalar U32 OpShiftRightArithmetic"),
             (F_ORD_EQUAL, &[_, _, a, b]) if infinities.contains_key(&a) || infinities.contains_key(&b) => {
-                comparisons = true;
-                rewrites.push(at);
+                rewrites.push((at, Rewrite::InfinityEqual));
             }
             _ => {}
         }
@@ -698,9 +752,20 @@ fn wgsl_input(bytes: &[u8]) -> Result<Option<WgslInput>> {
         Ok(id)
     };
     let uint = integer(uint, 0)?;
-    let sint = shifts.then(|| integer(sint, 1)).transpose()?;
+    let needs = |kind| rewrites.iter().any(|(_, op)| *op == kind);
+    let sint = needs(Rewrite::Shift).then(|| integer(sint, 1)).transpose()?;
+    let limbs = if needs(Rewrite::Product) {
+        let half = fresh()?;
+        let mask = fresh()?;
+        lowered.extend([(4 << 16) | CONSTANT, uint, half, 16]);
+        lowered.extend([(4 << 16) | CONSTANT, uint, mask, 0xffff]);
+        Some([half, mask])
+    } else {
+        None
+    };
     // Keep the float constants available to other users, including OpPhi
     // and constant composites. Only comparisons can make them dead.
+    let comparisons = needs(Rewrite::InfinityEqual);
     let mut constants = std::collections::BTreeMap::new();
     if comparisons {
         for (id, bits) in infinities {
@@ -710,34 +775,42 @@ fn wgsl_input(bytes: &[u8]) -> Result<Option<WgslInput>> {
         }
     }
     let mut start = functions;
-    for at in rewrites {
+    for (at, rewrite) in rewrites {
         ensure!(start <= at, "SPIR-V operation outside a function");
         lowered.extend_from_slice(&words[start..at]);
         let (ty, result, a, b) = (words[at + 1], words[at + 2], words[at + 3], words[at + 4]);
-        if words[at] & 0xffff == SHIFT_RIGHT_ARITHMETIC {
-            // Private word indexing can introduce an arithmetic shift after
-            // SignedOps. Make only the shifted value signed, not the count
-            // or any user of the original U32 result.
-            let sint = sint.expect("a shift needs the signed type");
-            let value = fresh()?;
-            let shifted = fresh()?;
-            lowered.extend([(4 << 16) | BITCAST, sint, value, a]);
-            lowered.extend([(5 << 16) | SHIFT_RIGHT_ARITHMETIC, sint, shifted, value, b]);
-            lowered.extend([(4 << 16) | BITCAST, uint, result, shifted]);
-        } else {
-            // Each infinity has one bit pattern. Bit equality rejects every
-            // NaN too, but isn't general float equality (consider ±0).
-            let mut args = [a, b];
-            for arg in &mut args {
-                if let Some(&constant) = constants.get(arg) {
-                    *arg = constant;
-                } else {
-                    let cast = fresh()?;
-                    lowered.extend([(4 << 16) | BITCAST, uint, cast, *arg]);
-                    *arg = cast;
-                }
+        match rewrite {
+            Rewrite::Product => {
+                let limbs = limbs.expect("a product needs the limb constants");
+                let [low, high] = product_words(&mut lowered, &mut fresh, uint, limbs, a, b)?;
+                lowered.extend([(5 << 16) | COMPOSITE_CONSTRUCT, ty, result, low, high]);
             }
-            lowered.extend([(5 << 16) | I_EQUAL, ty, result, args[0], args[1]]);
+            Rewrite::Shift => {
+                // Private word indexing can introduce an arithmetic shift after
+                // SignedOps. Make only the shifted value signed, not the count
+                // or any user of the original U32 result.
+                let sint = sint.expect("a shift needs the signed type");
+                let value = fresh()?;
+                let shifted = fresh()?;
+                lowered.extend([(4 << 16) | BITCAST, sint, value, a]);
+                lowered.extend([(5 << 16) | SHIFT_RIGHT_ARITHMETIC, sint, shifted, value, b]);
+                lowered.extend([(4 << 16) | BITCAST, uint, result, shifted]);
+            }
+            Rewrite::InfinityEqual => {
+                // Each infinity has one bit pattern. Bit equality rejects every
+                // NaN too, but isn't general float equality (consider ±0).
+                let mut args = [a, b];
+                for arg in &mut args {
+                    if let Some(&constant) = constants.get(arg) {
+                        *arg = constant;
+                    } else {
+                        let cast = fresh()?;
+                        lowered.extend([(4 << 16) | BITCAST, uint, cast, *arg]);
+                        *arg = cast;
+                    }
+                }
+                lowered.extend([(5 << 16) | I_EQUAL, ty, result, args[0], args[1]]);
+            }
         }
         start = at + 5;
     }
@@ -1082,11 +1155,11 @@ mod capability_tests {
         std::fs::remove_dir_all(stage).unwrap();
     }
 
-    #[test]
-    fn wgsl_shifts_the_word_as_i32_and_keeps_the_count_and_result_unsigned() {
-        // A compute shader with a two-word storage block: x >>= count.
-        let bytes = [
-            vec![0x0723_0203, 0x0001_0400, 0, 17, 0],
+    // One invocation loads two U32s from a storage block into %14 and %15.
+    // %12 and %13 point to those words; %16 is the plain (non-block) pair.
+    fn two_word_shader(body: impl IntoIterator<Item = Vec<u32>>) -> Vec<u8> {
+        [
+            vec![0x0723_0203, 0x0001_0400, 0, 20, 0],
             instruction(17, &[1]),
             instruction(14, &[0, 1]),
             instruction(15, &[5, 10, u32::from_le_bytes(*b"main"), 0, 9]),
@@ -1100,6 +1173,7 @@ mod capability_tests {
             instruction(33, &[2, 1]),
             instruction(21, &[3, 32, 0]),
             instruction(30, &[4, 3, 3]),
+            instruction(30, &[16, 3, 3]),
             instruction(32, &[5, 12, 4]),
             instruction(32, &[6, 12, 3]),
             instruction(43, &[3, 7, 0]),
@@ -1111,21 +1185,86 @@ mod capability_tests {
             instruction(65, &[6, 13, 9, 8]),
             instruction(61, &[3, 14, 12]),
             instruction(61, &[3, 15, 13]),
-            instruction(195, &[3, 16, 14, 15]),
-            instruction(62, &[12, 16]),
-            instruction(253, &[]),
-            instruction(56, &[]),
         ]
         .into_iter()
+        .chain(body)
+        .chain([instruction(253, &[]), instruction(56, &[])])
         .flatten()
         .flat_map(u32::to_le_bytes)
-        .collect::<Vec<_>>();
+        .collect()
+    }
+
+    #[test]
+    fn wgsl_shifts_the_word_as_i32_and_keeps_the_count_and_result_unsigned() {
+        let bytes = two_word_shader([instruction(195, &[3, 17, 14, 15]), instruction(62, &[12, 17])]);
         let (text, bindings, _) = super::portable_shader(&bytes, &std::env::temp_dir()).unwrap();
         assert_eq!(bindings, reflect(&bytes).unwrap().1);
         assert!(
             text.contains("bitcast<i32>") && text.contains(" >> ") && text.contains("bitcast<u32>"),
             "{text}"
         );
+    }
+
+    #[test]
+    fn wgsl_keeps_the_low_and_high_words_of_an_extended_product() {
+        let bytes = two_word_shader([
+            instruction(151, &[16, 17, 14, 15]),
+            instruction(81, &[3, 18, 17, 0]),
+            instruction(81, &[3, 19, 17, 1]),
+            instruction(62, &[12, 18]),
+            instruction(62, &[13, 19]),
+        ]);
+        let (_, bindings, limits) = super::portable_shader(&bytes, &std::env::temp_dir()).unwrap();
+        assert_eq!(bindings, reflect(&bytes).unwrap().1);
+        assert_eq!(limits, None);
+
+        // Evaluate the emitted integer instructions, not another spelling of
+        // the limb algorithm. The first member must be the wrapping product.
+        let input = super::wgsl_input(&bytes).unwrap().unwrap();
+        assert!(!input.prune_constants);
+        let words = u32s(&input.bytes);
+        let product = |x, y| {
+            let mut values = vec![0u32; words[3] as usize];
+            values[14] = x;
+            values[15] = y;
+            let mut at = 5;
+            loop {
+                let end = at + (words[at] >> 16) as usize;
+                match words[at..end] {
+                    [0x4002b, 3, id, bits] => values[id as usize] = bits,
+                    [0x50050, 16, 17, low, high] => break [values[low as usize], values[high as usize]],
+                    [op, 3, id, a, b] => {
+                        let (a, b) = (values[a as usize], values[b as usize]);
+                        values[id as usize] = match op & 0xffff {
+                            128 => a + b,
+                            132 => a.wrapping_mul(b),
+                            194 => a >> b,
+                            199 => a & b,
+                            code => panic!("unexpected integer instruction {code}"),
+                        };
+                    }
+                    _ => {}
+                }
+                at = end;
+            }
+        };
+        let cases = [
+            0,
+            1,
+            0xffff,
+            0x10000,
+            0x10001,
+            0x8000_0000,
+            0xffff_0001,
+            0xdead_beef,
+            u32::MAX,
+        ];
+        for x in cases {
+            for y in cases {
+                let expected = u64::from(x) * u64::from(y);
+                assert_eq!(product(x, y), [expected as u32, (expected >> 32) as u32]);
+            }
+        }
     }
 
     #[test]
@@ -2717,6 +2856,7 @@ mod tests {
         // instruction set.
         for body in [
             binary(134),
+            binary(132), // OpIMul
             binary(137),
             binary(194), // OpShiftRightLogical
             binary(180),
@@ -2729,6 +2869,13 @@ mod tests {
         }
         for (body, name) in [
             (binary(135), "OpSDiv"),
+            (binary(151), "OpUMulExtended"),
+            (
+                vec![
+                    0x40015, 1, 32, 0, 0x40017, 6, 1, 2, 0x4001e, 2, 6, 6, 0x50097, 2, 3, 4, 5,
+                ],
+                "OpUMulExtended",
+            ),
             (binary(195), "OpShiftRightArithmetic"),
             (vec![0x40015, 2, 32, 0, 0x400c3, 2, 3, 4], "OpShiftRightArithmetic"),
             (

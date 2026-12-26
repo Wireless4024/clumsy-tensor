@@ -616,6 +616,13 @@ back into that form, so the donor cannot avoid it. The record lowered for
 `clumsy-spirv-multiply-high` stage, after the last InstCombine, computes the
 upper word from 16-bit halves.
 
+Checked multiplication can also produce `OpUMulExtended`, which returns
+both words. Naga cannot read this instruction. For scalar U32 operands,
+the WGSL translation computes the low word with wrapping multiplication
+and the high word from 16-bit halves, keeping the original low-then-high
+order. This preserves overflow checks without requiring `Int64` or changing
+the published SPIR-V.
+
 Portable records also preserve full-width packet tags, random seeds and
 logical counters as two U32 words. Their supported forms include addition,
 subtraction, multiplication, signed and unsigned division and remainder,
