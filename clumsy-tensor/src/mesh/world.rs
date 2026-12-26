@@ -168,8 +168,8 @@ impl World {
     /// lands in memory its card lends for that tensor alone, which the sender's card writes
     /// and the tensor then is: it is copied once, counted in
     /// [block bytes](Self::block_bytes), and keeps that memory lent while it lives. Where a
-    /// card lends none for a tensor, its chunks after the first are as long as the memory
-    /// the pair lent each other holds (`clumsy.gang.card.chunk_bytes`). A shorter chunk crosses in
+    /// card lends none for a tensor, its chunks after the first are up to
+    /// `clumsy.gang.card.chunk_bytes` long and are copied twice. A shorter chunk crosses in
     /// host memory, so a pair that hands over short tensors alone counts no
     /// [card bytes](Self::card_bytes); `clumsy.mesh.card.min_chunk_bytes` sets that length
     /// when the program is built. A tensor on
