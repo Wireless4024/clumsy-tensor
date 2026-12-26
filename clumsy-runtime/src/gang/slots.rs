@@ -17,8 +17,9 @@
 //! [lends](Lender) the memory of their cards lets them: each lends the other memory of its
 //! card, a twin for every slot, and a chunk that leaves one card for the other can cross
 //! there, through no host memory. Each end writes a pattern over the first and the last bytes of
-//! every twin it borrowed and the lender reads it back, at every session, so a pair whose cards
-//! do not reach each other as they claim stays in the slots both ends map.
+//! every twin it borrowed and the lender reads it back, at every session, so a pair one of whose
+//! cards does not reach those bytes of the other stays in the slots both ends map. What lies
+//! between them in a twin is not checked.
 
 use super::wire::{
     Reader,
@@ -449,7 +450,7 @@ mod linux {
     /// what the host takes to make, upload, download and compare all that a pair lends: two
     /// members on one RTX 4080 linked in 0.27 s with 128 MiB lent by each and in 2.1 s with
     /// 1 GiB, of which lending and borrowing were under half a millisecond. With these
-    /// stretches they link in 7 to 9 ms, whatever they lend.
+    /// stretches the same two linked in 7 to 9 ms with either.
     const SAMPLE: usize = 4096;
     const _: () = assert!(CARD_CHUNK >= 2 * SAMPLE);
 
@@ -748,8 +749,8 @@ mod linux {
             /// The kind of error this lender's card writes no memory it borrowed with, when it
             /// writes none.
             pub writes_none: Option<io::ErrorKind>,
-            /// Whether the last bytes of what this lender borrowed arrive changed.
-            pub garbles: bool,
+            /// The byte of what this lender borrowed that arrives changed, when one does.
+            pub garbles: Option<usize>,
         }
 
         /// Every slot of what a [`Plain`] lent or borrowed, in the order of their numbers.
@@ -796,9 +797,8 @@ mod linux {
                         return Err(io::Error::new(kind, "nothing is written"));
                     }
                     let memory = mine(borrowed);
-                    if self.garbles && at + bytes.len() == memory.slots() * memory.slot_bytes() {
-                        let middle = bytes.len() / 2;
-                        bytes[middle] ^= 1;
+                    if let Some(changed) = self.garbles.and_then(|byte| bytes.get_mut(byte.checked_sub(at)?)) {
+                        *changed ^= 1;
                     }
                     let (slot, at) = (at / memory.slot_bytes(), at % memory.slot_bytes());
                     whole(memory)?[slot].as_bytes_mut()[at..at + bytes.len()].copy_from_slice(&bytes);
@@ -1028,21 +1028,24 @@ mod linux {
                     "{why}"
                 );
                 assert!(failed);
-                // The end that reads other bytes than it asked for is the one that finds out.
-                let garbles = Plain {
-                    garbles: true,
-                    ..Plain::default()
-                };
-                let (reads, wrote) = carded(linked, (CardChoice::Linked, Some(&garbles))).await?;
-                let (why, failed) = apart(reads);
-                assert!(why.contains("is not what arrived"), "{why}");
-                assert!(failed);
-                let (why, failed) = apart(wrote);
-                assert!(
-                    why.starts_with("the other end says: what was written into the memory its card lent"),
-                    "{why}"
-                );
-                assert!(!failed);
+                // The end that reads other bytes than it asked for is the one that finds out,
+                // whichever end of whichever twin they are in.
+                for byte in (0..SLOTS).flat_map(|twin| [twin * CARD_CHUNK, (twin + 1) * CARD_CHUNK - 1]) {
+                    let garbles = Plain {
+                        garbles: Some(byte),
+                        ..Plain::default()
+                    };
+                    let (reads, wrote) = carded(linked, (CardChoice::Linked, Some(&garbles))).await?;
+                    let (why, failed) = apart(reads);
+                    assert!(why.contains("is not what arrived"), "{byte}: {why}");
+                    assert!(failed);
+                    let (why, failed) = apart(wrote);
+                    assert!(
+                        why.starts_with("the other end says: what was written into the memory its card lent"),
+                        "{byte}: {why}"
+                    );
+                    assert!(!failed);
+                }
                 Ok(())
             })
         }
