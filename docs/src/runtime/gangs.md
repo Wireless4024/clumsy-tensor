@@ -1591,7 +1591,7 @@ one once for each attempt.
   one card, `mesh_rate` in the release profile landed a tensor of 4 MiB in 23
   to 28 µs on an RTX 4080 (`sm_89`) in seven of nine runs and in 54 to 55 µs
   in two, and in 47 to 65 µs on a `gfx1201` card, against 0.67 ms and 0.42 ms
-  through the slots of host memory, and one of 256 MiB at 234 to 264 and at
+  through the slots of host memory, and one of 256 MiB at 226 to 264 and at
   247 to 253 GiB/s against 10 and 12 to 14 GiB/s. Two A100 joined
   by NVLink landed 4 MiB in 89 to 100 µs, 32 MiB in 0.27 to 0.28 ms, 256 MiB
   at 217 to 219 GiB/s and 1 GiB at 238 to 241 GiB/s. A build that copies
@@ -1615,19 +1615,22 @@ one once for each attempt.
   every tensor of 256 MiB it timed landed in lent memory. Of 16 tensors of
   1 GiB, 6 did when no other size was timed before them: the soonest landed
   in 4.2 ms and the median was 9.6 to 10.1 ms, which is what a tensor with no
-  such memory mostly takes. After tensors of 256 MiB none of the 16 did. Built with
-  `clumsy.mesh.card.idle_block_bytes=3221225472`, 11 of the 16 landed so
-  after the same tensors of 256 MiB, and the median was 4.2 to 4.3 ms.
+  such memory mostly takes. After tensors of 256 MiB none of the 16 did.
+  Built with `clumsy.mesh.card.idle_block_bytes=3221225472`, 11 of the 16
+  landed so after the same tensors of 256 MiB, and the median was 4.2 to 4.3
+  ms.
 - **On the `gfx1201` card a tensor of 1 GiB with no memory lent for it
-  mostly lands about 8% later than a build from before such memory landed
-  it.** Built with `clumsy.mesh.card.idle_block_bytes=0`, which lends none
-  there, it took 9.7 to 10.1 ms in 65 of 68 runs and 9.0 to 9.1 ms in three.
-  A build from before a card lent memory for a tensor, which copies twice as
-  that one does, took 8.9 to 9.3 ms in 81 of 98 runs and 9.5 to 10.0 ms in
-  17. Why is not known
+  mostly lands about 8% later than one earlier build landed it.** Built with
+  `clumsy.mesh.card.idle_block_bytes=0`, which lends none there, it took 9.7
+  to 10.1 ms in 65 of 68 runs and 9.0 to 9.1 ms in three. One build from
+  before a card lent memory for a tensor, which copies twice as that one
+  does, took 8.9 to 9.3 ms in 81 of 98 runs and 9.5 to 10.0 ms in 17. Two
+  later builds, also from before such memory, took 9.4 to 10.1 ms in 54 of
+  78 runs and 9.0 to 9.3 ms in 24, so that memory is not the whole of it. Why
+  is not known
   ([#138](https://github.com/Wireless4024/clumsy-tensor/issues/138)). On the
-  RTX 4080 three builds from before that memory, which copy twice, landed
-  1 GiB in 9.2 to 9.9 ms; the present build was not timed there without it.
+  RTX 4080 those three builds landed 1 GiB in 9.1 to 9.9 ms; the present
+  build was not timed there without lent memory.
 - **Short tensors are timed through the memory a pair lent as it linked.**
   A chunk shorter than 1 MiB crosses in a slot. One length serves
   both cards: built with `clumsy.mesh.card.min_chunk_bytes=0`, a tensor of 64
