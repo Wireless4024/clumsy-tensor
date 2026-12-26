@@ -110,8 +110,8 @@ pub type CardWait<'a, T> = Pin<Box<dyn Future<Output = io::Result<T>> + 'a>>;
 /// told. Any other error, and every error of a later step, says that they set out to and could
 /// not, which the operator is told. A lender that cannot tell which of the two it met answers
 /// with another kind. A block that [`borrow`](Self::borrow) gives an error for ends nothing:
-/// what lands in it crosses in the slots and their twins, and the operator is told of every
-/// kind of error but that one.
+/// what lands in it crosses in the slots and their twins, and the operator is told once of
+/// an error of any kind but that one.
 pub trait Lender {
     /// Memory on this member's card for `slots` slots of `slot_bytes`, slot after slot from
     /// its start: the memory, the descriptor that names it to another process, and the words

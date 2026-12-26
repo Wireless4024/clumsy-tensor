@@ -184,8 +184,8 @@ const IN_CARD: u8 = 1;
 const LABEL_MAX: usize = 256;
 /// The most bytes of a lender's words for a block that a credit carries.
 const WORDS_MAX: usize = 256;
-/// The most a credit holds: its fields, the words and the numbers a block may bring, and the
-/// label.
+/// The most a credit holds: its fields, the words a block may bring, the numbers of the blocks
+/// let go, and the label.
 const CREDIT_MAX: usize = ASKED + WORDS_MAX + 4 * GONE_MAX + LABEL_MAX;
 /// The most numbers of blocks let go that one credit carries. What is over waits for the next
 /// transfer.
@@ -401,8 +401,9 @@ pub struct Block {
     pub bytes: usize,
     /// What a sender that has not heard of the block needs to borrow it: the descriptor that
     /// names it to another process and the [lender's](Lender::lend) words beside it, where
-    /// the block was lent as one slot of `bytes`. `None` for a block that a transfer of this
-    /// route has landed in before.
+    /// the block was lent as one slot of `bytes`. `None` for a block that a landing has lent
+    /// over this route before, whether or not a chunk of that transfer was written there: the
+    /// sender ends its send at a second descriptor for one number.
     pub fresh: Option<(Descriptor, Box<str>)>,
 }
 
@@ -1586,15 +1587,15 @@ fn unlinked(here: &str, there: &str, why: &str) {
 }
 
 /// Tell whoever reads this process's standard error that this end set out to borrow a block
-/// of the other end's card and could not, once for the process: what lands in such a block
-/// crosses through the memory the two cards lent each other when they linked, and nothing
-/// else would show it.
+/// of the other end's card and could not, once for the process, whatever block and pair it
+/// was: what lands in such a block crosses in the slots and in the memory the two cards lent
+/// each other when they linked, and nothing else would show it.
 fn unborrowed(here: &str, there: &str, why: &str) {
     static SAID: Once = Once::new();
     SAID.call_once(|| {
         let line = format!(
             "clumsy gang: the card of {here} does not reach a block that {there} lent it, so what lands there crosses \
-             in the memory their cards lent each other before: {why}\n"
+             in their slots and in the memory their cards lent each other before: {why}\n"
         );
         let _ = io::stderr().write_all(line.as_bytes());
     });
@@ -2227,8 +2228,11 @@ mod tests {
             .await?;
             assert!(host.into_bytes() == bytes);
             assert!(!held(1) && held(2));
-            // One that lands in a block tells of the other.
+            assert!(there.inward.gone.0.borrow().is_empty());
+            // One that lands in a block tells of the other, and of no more than a credit
+            // carries: the last of these waits for the next transfer.
             there.inward.gone().say(2);
+            (0..GONE_MAX as u32).for_each(|number| there.inward.gone().say(100 + number));
             let mut third = Lends::new(3, bytes.len())?;
             try_join(
                 here.send(b"three", &source),
@@ -2237,6 +2241,7 @@ mod tests {
             .await?;
             assert!(third.landed(bytes.len())? == bytes);
             assert!(!held(2) && held(3));
+            assert_eq!(*there.inward.gone.0.borrow(), [99 + GONE_MAX as u32]);
             let (sent, _) = join(
                 here.send(b"again", &source),
                 there.receive(b"again", bytes.len(), &mut first),
@@ -2303,7 +2308,7 @@ mod tests {
             )
             .await?;
             assert!(here.apart().is_none() && there.apart().is_none());
-            let bytes = payload(2 * CHUNK + CARD_CHUNK + 5, 15);
+            let bytes = payload((1 + SLOTS) * CHUNK + CARD_CHUNK + 5, 15);
             let mut landing = Lends::new(1, bytes.len())?;
             for (round, label) in [b"first", b"again"].into_iter().enumerate() {
                 let source = OnCard(&bytes, Cell::default());
@@ -2314,13 +2319,11 @@ mod tests {
                 )
                 .await?;
                 assert!(landing.landed(bytes.len())? == bytes, "round {round}");
-                // Nothing is where it lands. The first chunk came in its slot, and what
-                // followed in twins: at first in chunks of a slot, which is all the receiver
-                // asks for until one has come in a twin, and then in longer ones.
-                let (twins, slots) = source.1.get();
-                assert_eq!(landing.crossed, (0, slots, twins));
-                assert!(slots >= 1 && twins >= 2, "{slots} in slots and {twins} in twins");
-                assert_eq!(slots + twins < bytes.len().div_ceil(CHUNK), CARD_CHUNK > CHUNK);
+                // Nothing is where it lands. The first chunk came in its slot. A chunk as
+                // long as a slot followed in the twin of every slot, which is all the
+                // receiver asks for until one has come in a twin, then one as long as a
+                // twin, and the last few bytes in a slot, as a source may keep them.
+                assert_eq!((source.1.get(), landing.crossed), ((SLOTS + 1, 2), (0, 2, SLOTS + 1)));
                 assert!(here.outward.block::<ReadBuffers>(1).is_none());
             }
             Ok(())
