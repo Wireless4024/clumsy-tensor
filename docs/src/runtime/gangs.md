@@ -1242,9 +1242,9 @@ long as that memory holds: 32 MiB, or what
 set when the program was built. A receiver that may be sent such chunks asks
 for the first chunk alone when what follows it is longer than a slot, since
 where that one crossed says how long the next may be. A sender hears what
-it is asked for whenever it has no finished chunk to hand over, and a card
-copies the chunks it has heard of one behind the other; they land in the
-order they were asked for.
+it is asked for and fills the next chunk while a finished one is on its way,
+and a card copies the chunks it has heard of one behind the other; they land
+in the order they were asked for.
 
 Two members whose session joins **one address** are on one host and in one
 network namespace. Each lends the other four slots of memory that both map,
@@ -1569,17 +1569,18 @@ one once for each attempt.
   another from one run to the next: between 62 and 100 µs in eight runs.
   Through a slot they took 57 to 63 µs, 78 to 83 µs and 115 to 119 µs, so there
   a chunk of 256 KiB lands sooner through a slot, one of 512 KiB goes either
-  way and one of 1 MiB lands sooner through the card. What two A100 landed, in
-  the figures that follow, includes zeroing the memory a tensor lands in, which
-  a landing does not do. Two A100 joined by NVLink landed 256 MiB at 179 to
-  181 GiB/s and 1 GiB at 194 to 196 GiB/s, against 251 GiB/s for the driver's
-  own copy of 256 MiB from one to the other. Builds whose chunks there are up
-  to 64, 128 and 256 MiB long (`clumsy.gang.card.chunk_bytes`) landed
-  256 MiB at most 2% sooner, and the last of them a fifth later, at 147 to
-  150 GiB/s; they landed 1 GiB at most 4% sooner. Two joined by PCIe alone
-  landed 256 MiB at 16 to
-  18 GiB/s in chunks of 4 MiB, which is what the driver's copy ran at there;
-  the longer chunks were not timed on that pair. Between two cards the
+  way and one of 1 MiB lands sooner through the card. Two A100 joined by
+  NVLink landed 256 MiB at 180 to 184 GiB/s and 1 GiB at 210 to 221 GiB/s,
+  against 247 GiB/s for the driver's own copy of 256 MiB from one to the
+  other. A build whose chunks there are up to 64 MiB long
+  (`clumsy.gang.card.chunk_bytes`) landed them at 192 to 194 and at 230 to
+  233 GiB/s, with twice the memory of each card lent. Chunks of up to 128 MiB
+  landed about what the default did, chunks of up to 256 MiB landed 256 MiB
+  at 157 GiB/s, and chunks of 4 MiB landed it at 73 to 78 GiB/s. Two joined
+  by PCIe alone landed 256 MiB at 16 to 18 GiB/s in chunks of 4 MiB, which is
+  what the driver's copy ran at there; the rate that pair landed at includes
+  zeroing the memory a tensor lands in, which a landing does not do, and the
+  longer chunks were not timed on it. Between two cards the
   memory of the cards won from a chunk of 256 KiB over NVLink and from one
   of 512 KiB over PCIe
   ([#128](https://github.com/Wireless4024/clumsy-tensor/issues/128)).
