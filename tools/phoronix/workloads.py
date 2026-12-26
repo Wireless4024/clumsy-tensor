@@ -40,6 +40,11 @@ class Case:
     def output_shape(self):
         return [self.shape[0], 1 if self.op == "sum" else self.shape[-1]]
 
+    @property
+    def input_offset(self):
+        # A sliced input skips one leading guard element in each stored row.
+        return 1 if self.layout == "sliced" else 0
+
     def input_shapes(self):
         shapes = {"input": list(self.shape[:2])}
         if self.op == "matmul":
@@ -55,14 +60,22 @@ class Case:
     def strides(self):
         shapes = self.input_shapes()
         strides = {name: [1] if len(shape) == 1 else [shape[1], 1] for name, shape in shapes.items()}
+        strides["input"][0] += self.input_offset
         if self.layout == "transposed":
             name = "rhs" if self.op == "matmul" else "input"
             strides[name] = [1, shapes[name][0]]
         return strides
 
 
+ELEMENTWISE_SIDES = (64, 1024)
+# Odd rows and columns, with just one fewer element than the matching square.
+IRREGULAR_SHAPES = tuple((n - 1, n + 1) for n in ELEMENTWISE_SIDES)
+
+
 def elementwise_cases(ops, layouts):
-    return [Case(op, (n, n), layout) for op in ops for n in (64, 1024) for layout in layouts]
+    squares = [Case(op, (n, n), layout) for op in ops for n in ELEMENTWISE_SIDES for layout in layouts]
+    return squares + [Case(op, shape, layout) for op in ops for shape in IRREGULAR_SHAPES
+                      for layout in ("contiguous", "sliced")]
 
 
 LAYOUTS = ("contiguous", "transposed")
@@ -79,6 +92,7 @@ GEMM = [Case("matmul", shape, layout) for shape in [(1024, 1024, 1024), (512, 76
 # The short Tensor selection and the elementwise sweep share exp and SiLU.
 WORKLOADS = {"softmax": [SOFTMAX], "tensor": TENSOR, "gemm": GEMM, "unary": UNARY_CASES,
              "binary": BINARY_CASES, "ternary": TERNARY_CASES, "elementwise": ELEMENTWISE,
+             "irregular": [case for case in ELEMENTWISE if case.shape in IRREGULAR_SHAPES],
              "all": list(dict.fromkeys(TENSOR + ELEMENTWISE + GEMM))}
 CASES = {case.key: case for case in WORKLOADS["all"]}
 TITLES = {op: op.title() for op in (*UNARY, *BINARY, *TERNARY, "softmax", "sum")}
@@ -109,6 +123,7 @@ def validate(card, row):
             or (row["device"], row["ordinal"]) != (card["backend"], card["ordinal"])
             or (row["warmup"], row["samples"], row["iterations"]) != (10, 15, 50)
             or row["input_shapes"] != case.input_shapes() or row["strides"] != case.strides()
+            or row.get("input_offset", 0) != case.input_offset
             or row["shape"] != case.output_shape
             or row["scope"].split(";")[0] != ("prepared-blas" if direct else "tensor-call")):
         raise ValueError(f"wrong device, layout or timing contract: {impl} {case.key}")
@@ -237,6 +252,10 @@ def fixture(folder, cases):
         if case.layout == "transposed":
             name = "rhs" if op == "matmul" else "input"
             arrays[name] = np.asfortranarray(arrays[name])
+        elif case.input_offset:
+            # NPY would pack a slice. Save the full backing rows instead, so both
+            # runners can narrow after transfer without timing a copy.
+            arrays["input"] = np.pad(x, ((0, 0), (case.input_offset, 0)), constant_values=np.nan)
         paths = {}
         for name, array in arrays.items():
             path = folder / f"{case.key}-{name}.npy"
@@ -246,6 +265,8 @@ def fixture(folder, cases):
         np.save(ref, expected.astype(np.float32))
         records[case.key] = dict(name=case.key, op=op, inputs=paths, atol=atol, rtol=rtol,
                                  expected=dict.fromkeys(("cuda", "hip", "cpu"), f"../{ref.name}"))
+        if case.input_offset:
+            records[case.key]["input_columns"] = [case.input_offset, x.shape[1]]
         if op == "rms_norm":
             records[case.key]["eps"] = 1e-5
     for impl in ("portable", "vendor", "blas"):

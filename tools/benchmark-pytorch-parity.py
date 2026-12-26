@@ -57,6 +57,8 @@ def main():
             for case in cases:
                 values = {name: torch.from_numpy(np.load(args.suite / file, allow_pickle=False)).to(target)
                           for name, file in case["inputs"].items()}
+                if "input_columns" in case:
+                    values["input"] = values["input"].narrow(1, *case["input_columns"])
                 for name, value in values.items():
                     if name == "mask" and value.dtype == torch.uint8:
                         # The NPY reader uses U8; PyTorch wants bool. Convert once, outside the timer.
@@ -104,6 +106,7 @@ def main():
                     "ordinal": torch.cuda.current_device() if target == "cuda" else None,
                     "strides": {name: list(value.stride()) for name, value in values.items()},
                     "input_shapes": {name: list(value.shape) for name, value in values.items()},
+                    "input_offset": values["input"].storage_offset(),
                     "fp32_precision": torch.backends.cuda.matmul.fp32_precision,
                     "input_dtype": str(values["input"].dtype),
                     "shape": list(expected.shape), "warmup": args.warmup,

@@ -42,6 +42,8 @@ struct Case {
     name: String,
     op: Operation,
     inputs: BTreeMap<String, PathBuf>,
+    /// (start, length) of the logical input columns in a padded NPY matrix.
+    input_columns: Option<[usize; 2]>,
     expected: BTreeMap<String, PathBuf>,
     eps: Option<f64>,
     kernel: Option<[usize; 2]>,
@@ -152,6 +154,11 @@ async fn input(root: &Path, case: &Case, name: &str, device: &Device) -> Result<
         "input {name} must be F32/F64, I64 targets/indices or a U8 mask, got {:?}",
         value.dtype()
     );
+    if name == "input"
+        && let Some([start, length]) = case.input_columns
+    {
+        return value.narrow(1, start, length);
+    }
     Ok(value)
 }
 
@@ -612,6 +619,7 @@ async fn benchmark(root: &Path, suite: &Suite, backend: &str, ordinal: usize, ti
             "PYTORCH_BENCH {}",
             serde_json::json!({"framework":"clumsy","case":case.name,"device":backend,
             "ordinal":ordinal,"strides":strides,"input_shapes":shapes,"input_dtype":format!("{:?}",values["input"].dtype()),
+            "input_offset":values["input"].start_offset(),
             "numerical_policy":format!("{:?}",clumsy_compute::ops::NumericalPolicy::default()),
             "vendor_executions":executions,"shape":expected.shape,"warmup":warmup,"samples":samples,"iterations":iterations,
             "wall_us":wall[samples/2],"wall_samples_us":wall,"event_us":gpu.get(samples/2),"event_samples_us":gpu,

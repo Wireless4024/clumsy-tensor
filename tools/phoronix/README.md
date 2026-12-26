@@ -10,7 +10,7 @@ python3 tools/phoronix/benchmark.py --workload softmax \
 
 Open `target/phoronix/demo/report.html`. It contains a time chart and, when
 PyTorch is available, same-card ratios. Use a **new output directory** for
-each measurement. Omit `--workload softmax` to run all 124 cases. Omit `--pts`
+each measurement. Omit `--workload softmax` to run all 220 cases. Omit `--pts`
 to run the same workload without Phoronix Test Suite (PTS) and save JSON only.
 
 To compare **elementwise operations only**, without building GEMM or using BLAS:
@@ -20,21 +20,27 @@ python3 tools/phoronix/benchmark.py --workload elementwise \
   --pts phoronix-test-suite --output target/phoronix/elementwise
 ```
 
-This runs 114 cases. Use `--workload unary`, `--workload binary` or
-`--workload ternary` for a smaller selection.
+This runs 210 cases. Select one family below, or use `--workload irregular`
+to run just the 96 rectangular cases across all three families.
 
 | Selection | Operations | Cases |
 | --- | --- | ---: |
-| `unary` | Exp, Log, Sqrt, Rsqrt, Sin, Cos, Tanh, Abs, Neg, Square, Reciprocal, SiLU, ReLU, Sigmoid, GELU (erf) | 60 |
-| `binary` | Add, Sub, Mul, Div, Maximum, Minimum | 36 |
-| `ternary` | FMA, Where, Clamp with tensor bounds | 18 |
+| `unary` | Exp, Log, Sqrt, Rsqrt, Sin, Cos, Tanh, Abs, Neg, Square, Reciprocal, SiLU, ReLU, Sigmoid, GELU (erf) | 120 |
+| `binary` | Add, Sub, Mul, Div, Maximum, Minimum | 60 |
+| `ternary` | FMA, Where, Clamp with tensor bounds | 30 |
 
-Each operation runs on 64 × 64 and 1024 × 1024 FP32 inputs. The small size
-helps expose submission overhead; the larger size does more work per call.
-Compare contiguous inputs with a transposed first value tensor and contiguous
-remaining operands. Binary and ternary cases also broadcast a row of values
-for every operand except the first value tensor. Where selects between two
-values using a 0/1 byte mask (converted to PyTorch bool before timing).
+Each FP32 operation runs on two sets of shapes:
+
+- **64 × 64 and 1024 × 1024:** contiguous, transposed first input and, for
+  binary and ternary calls, row broadcast of all operands except the first input.
+- **63 × 65 and 1023 × 1025:** contiguous and sliced, with one fewer element
+  than the corresponding square. Both use the same logical values. The sliced
+  first input starts one element into a padded matrix, with row stride 66 or
+  1026 instead of 65 or 1025. Other operands stay contiguous. Both runners
+  create the view after transfer, outside the timed call.
+
+Where selects between two values using a 0/1 byte mask. PyTorch converts it to
+bool before timing.
 FMA compares Clumsy `Fma(Full)` with eager `torch.addcmul`, not a two-call
 multiply and add. The reference computes `input * rhs + addend` in FP64
 before rounding to FP32; the two APIs need not round intermediate values identically.
@@ -89,7 +95,7 @@ for multiple cards, verifies the merged values and produces `composite.xml`,
 `python3 tools/phoronix/report.py target/phoronix/demo`. The raw per-card
 profile results and runner logs from `--pts` live under `pts/` in that run.
 The JSON contains the revision and dirty flag, toolchain, device, SDK, driver,
-references, measured strides, timing samples and GEMM dispatch counts.
+references, measured strides and input offset, timing samples and GEMM dispatch counts.
 
 ## What the bars mean
 

@@ -22,6 +22,7 @@ def sample(card, case, impl, time=10.123):
     direct = impl == 'direct'
     row = dict(implementation=impl, case=case.key, device=card.backend, ordinal=card.ordinal,
                shape=case.output_shape, strides=case.strides(), input_shapes=case.input_shapes(),
+               input_offset=case.input_offset,
                warmup=10, samples=15, iterations=50, event_us=time, event_samples_us=[time] * 15,
                wall_us=time, wall_samples_us=[time] * 15, scope='prepared-blas' if direct else 'tensor-call')
     if impl == 'torch':
@@ -132,7 +133,11 @@ class Launcher(unittest.TestCase):
 
     def test_elementwise_selection(self):
         cases = WORKLOADS['elementwise']
-        self.assertEqual(len(cases), 114)
+        irregular = WORKLOADS['irregular']
+        self.assertEqual(len(cases), 210)
+        self.assertEqual(len(irregular), 96)
+        self.assertEqual(len(CASES), 220)
+        self.assertEqual(set(irregular), {c for c in cases if c.shape[0] != c.shape[1]})
         self.assertEqual(len(CASES), len(WORKLOADS['all']))
         self.assertEqual(families(cases), ['binary', 'ternary', 'unary'])
         self.assertEqual(selected(cases, 'blas'), [])
@@ -143,8 +148,9 @@ class Launcher(unittest.TestCase):
             self.assertEqual(families(WORKLOADS[group]), [group])
             for op in {c.op for c in WORKLOADS[group]}:
                 layouts = ['contiguous', 'transposed'] if group == 'unary' else ['contiguous', 'transposed', 'broadcast']
+                pairs = {(shape, layout) for shape in ((63, 65), (1023, 1025)) for layout in ('contiguous', 'sliced')}
                 self.assertEqual({(c.shape, c.layout) for c in cases if c.op == op},
-                                 {((n, n), layout) for n in (64, 1024) for layout in layouts})
+                                 pairs | {((n, n), layout) for n in (64, 1024) for layout in layouts})
 
     def test_elementwise_inputs(self):
         import numpy as np
@@ -166,6 +172,38 @@ class Launcher(unittest.TestCase):
                 self.assertEqual(set(np.unique(inputs['mask'])), {0, 1})
             if case.op in ('where', 'minimum', 'maximum', 'clamp'):
                 self.assertEqual((record['atol'], record['rtol']), (0, 0))
+
+    def test_irregular_views(self):
+        import numpy as np
+
+        cases = [c for c in WORKLOADS['irregular'] if c.shape == (63, 65)]
+        fixture(self.directory, cases)
+        folder = self.directory / 'portable'
+        records = {r['name']: r for r in json.loads((folder / 'manifest.json').read_text())['cases']}
+        for case in cases:
+            if case.layout != 'sliced':
+                continue
+            sliced = records[case.key]
+            dense = records[case.key.removesuffix('-sliced')]
+            self.assertEqual(sliced['input_columns'], [1, 65])
+            for name, path in sliced['inputs'].items():
+                value = np.load(folder / path)
+                if name == 'input':
+                    self.assertTrue(np.isnan(value[:, 0]).all())
+                    value = value[:, 1:]
+                    self.assertFalse(value.flags.c_contiguous)
+                self.assertEqual([s // value.itemsize for s in value.strides], case.strides()[name])
+                np.testing.assert_array_equal(value, np.load(folder / dense['inputs'][name]))
+            np.testing.assert_array_equal(np.load(folder / sliced['expected']['cpu']),
+                                          np.load(folder / dense['expected']['cpu']))
+
+        case = CASES['exp-f32-63x65-sliced']
+        for impl in ('portable', 'vendor', 'torch'):
+            row = sample(self.card, case, impl)
+            self.assertEqual(validate(vars(self.card), row), case)
+            for change in (dict(input_offset=0), dict(strides={'input': [65, 1]})):
+                with self.assertRaises(ValueError):
+                    validate(vars(self.card), dict(row, **change))
 
     def test_gemm_routes(self):
         rows = [sample(self.card, GEMM[1], impl) for impl in ('portable', 'blas', 'direct', 'torch')]
@@ -244,6 +282,7 @@ class Launcher(unittest.TestCase):
             rows.append(sample(card, SOFTMAX, 'portable'))
             rows.extend(sample(card, CASES[key], impl) for impl in ('portable', 'torch')
                         for key in ('add-f32-64x64', 'add-f32-64x64-transposed', 'add-f32-64x64-broadcast',
+                                    'add-f32-63x65', 'add-f32-63x65-sliced',
                                     'add-f32-1024x1024-broadcast', 'where-f32-64x64-broadcast', 'gelu_erf-f32-64x64'))
             for row, ratio in ratios(rows):
                 row['time_ratio'] = ratio
@@ -253,7 +292,7 @@ class Launcher(unittest.TestCase):
             (folder / 'test.json').write_text(json.dumps(result))
         report.export(os.environ['CLUMSY_TEST_PTS'], directories, self.directory)
         graphs = ET.parse(self.directory / 'composite.xml').findall('Result')
-        self.assertEqual(len(graphs), 19)
+        self.assertEqual(len(graphs), 23)
         for graph in graphs:
             key = graph.findtext('Arguments')
             entries = graph.findall('Data/Entry')

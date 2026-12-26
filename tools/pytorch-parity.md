@@ -74,6 +74,11 @@ broadcasts and strides. Where masks are U8 in the saved inputs and bool in
 PyTorch; mask conversion is outside the measured call. FMA uses the Full
 policy against eager `torch.addcmul`.
 
+For non-dense slices the manifest stores `input_columns: [start, length]`.
+Both runners load the full padded `input` matrix on the selected device and
+narrow its columns before checking or timing. The result reports the view's
+shape, strides and `input_offset` in elements, not bytes.
+
 Both timers include matmul. For a suite of dense two-dimensional FP32 matmuls,
 `--bench --prepared-blas` in the Rust runner times the selected GPU's BLASLt
 adapter directly with a cached plan and resident output. This requires the
