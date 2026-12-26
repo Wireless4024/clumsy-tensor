@@ -326,10 +326,11 @@ cost more than the copy saves. Once more waits than this length, what has
 waited longest is let go: its card frees it when the sender has unmapped it,
 which the sender does with the next tensor it sends that way.
 Absent or null it is `1073741824`. `0` keeps none on CUDA. A HIP card holds
-what it borrowed until its process ends, so a HIP member lets none go and
-lends no more once all it ever lent to a peer would pass this length; `0`
-lands every tensor there as a shorter one lands, through the memory the two
-cards lent each other when they linked.
+what it borrowed until its process ends, so a HIP member keeps all that it
+may lend again whatever this length, and lends nothing new once all it ever
+lent to a peer would pass it: a tensor then lands with one copy only where
+memory of its length waits. `0` lands every tensor there as a shorter one
+lands, through the memory the two cards lent each other when they linked.
 
 Set `clumsy.gang.card.chunk_bytes` to the most bytes of one chunk in that
 memory, from `4194304` to `1073741824`. Absent or null it is `33554432`. A

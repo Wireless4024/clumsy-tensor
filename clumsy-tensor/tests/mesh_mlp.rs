@@ -1120,7 +1120,7 @@ fn a_gang_on_two_kinds_of_card_computes_what_the_slices_of_one_thread_do() {
 /// moves the short values there too, and the counts follow the build. A build that sends a
 /// card no chunk as short as a slot sends it nothing, and one whose
 /// `clumsy.mesh.card.idle_block_bytes` is less than the three long values a HIP member
-/// receives lends no memory for some of them: this test is for neither.
+/// receives may lend no memory for some of them: this test is for neither.
 ///
 /// Two processes open the card at once, so neither takes the development lock: whoever runs
 /// this holds it around the run.

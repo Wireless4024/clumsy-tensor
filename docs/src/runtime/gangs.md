@@ -1299,8 +1299,10 @@ and is uploaded into the same memory. When the tensor is dropped the memory
 waits for the next tensor of as many bytes from that peer, because lending
 memory and letting it go cost more than the copy they save. A CUDA member
 keeps up to 1 GiB waiting for each direction of a pair and lets go of what
-has waited longest; a HIP member lets none go and lends up to 1 GiB in all
-for each direction, after which its tensors land as shorter ones do.
+has waited longest. A HIP member keeps all that it may lend again, and lends
+up to 1 GiB in all for each direction: after that a tensor lands so only
+where memory of its length waits, and every other lands as a shorter one
+does.
 [`clumsy.mesh.card.idle_block_bytes`](../kernels/build-configuration.md#how-a-route-carries-its-chunks)
 sets that length. Memory that a member lets go of stays on its card until
 the sender has unmapped it, which the sender does with the next tensor it
@@ -1581,8 +1583,9 @@ one once for each attempt.
   1 GiB unless `clumsy.mesh.card.idle_block_bytes` set another length
   ([#129](https://github.com/Wireless4024/clumsy-tensor/issues/129)).
 - **Card to card is measured on one card and between two A100.** Every
-  figure here is of a tensor that crossed through the memory the pair lent
-  each other when it linked, copied in by one card and out by the other. A
+  card-to-card figure here is of a tensor that crossed through the memory the
+  pair lent each other when it linked, copied in by one card and out by the
+  other. A
   tensor of 4 MiB or more lands with one copy, which is not timed. With both
   members on one card, `mesh_rate` in the release profile landed a tensor of 4
   MiB 3.4 to 4.7 times sooner from card to card than through the slots of host
