@@ -39,6 +39,9 @@ tail padding, must be allocated and initialized.
 | Wide integer to BF16 casts | Ordinary U64/I64 inputs round directly to BF16 in software and native integer records, preserving low integer bits at rounding boundaries. |
 | Wide integer and float casts | Scalar U64/I64 conversions to/from F32/F64 work with software or native integers. Integer-to-float rounds once, ties to even; Rust float-to-integer casts saturate and map NaN to zero. Raw LLVM conversions retain their defined input domain. F64 endpoints require Float64 admission independently of Int64; constrained and vector conversion forms are not covered. |
 | F64 to narrow integer casts | Direct F64→I8/U8/I16/U16 saturation preserves F64 boundaries without rounding through F32. NaNs become zero and out-of-range values clamp to the destination range. Float64 is required; Int64 is not. |
+| [WGSL non-finite F32 literals](../backends/spirv.md#float-comparisons) | Selections and control-flow joins carry the bits of infinities and NaNs, including domain errors in Log, Log1p and PowF gradients. Ordered `==`, `<`, `>`, `<=` and `>=` support either infinity. Direct arithmetic or stores of non-finite literals are not translated. |
+| [WGSL arithmetic shifts](../backends/spirv.md#signed-integer-operations) | A scalar `OpShiftRightArithmetic` on a U32 word preserves its sign bit, including private array indexing in packed GGML products. Vector and other-width arithmetic shifts are not translated. |
+| [WGSL extended multiplication](../backends/spirv.md#multiply-high-and-number-extrema) | Scalar `OpUMulExtended` on U32 words returns both halves of the product. This covers GGML Stream-K scheduling and F32 nearest-resize backward bounds, not vector or wider products. |
 
 Partial writes preserve neighboring bytes owned by other invocations; the
 complete logical value is not atomic. A Float64 record also supports ordinary
@@ -194,6 +197,13 @@ For the subset exposed through Tensor, see
 [reductions and normalization](clumsy-tensor.md#reductions-and-normalization)
 and [class loss](clumsy-tensor.md#sorting-indexing-and-loss).
 
+F32 softmax has WGSL translations for all row widths. The subgroup entry for
+1,025–2,048 columns exceeds the [guaranteed WGSL storage for function variables](../backends/spirv.md#entry-records).
+F32 cross-entropy and its backward pass translate for all five label types.
+WGSL is also available for F32 LayerNorm moments and affine, and for both
+passes of forward and reverse partitioned cumulative sums. Bind the statistics
+and partition totals as `read_write` even in the pass that only reads them.
+
 | Entry | Values and packet contract | X |
 | --- | --- | --- |
 | Sum to shape | F32, F64. U64 dimensions then strides, retained axes before reduced axes. Empty reductions write positive zero. | 32 |
@@ -288,6 +298,12 @@ Deep, 64 otherwise). For an incomplete M tile use `_m_tail`. The dense FP8
 inputs differ from encoded weight-only products. BF16 Wide also has a
 `_wide_u32` entry for packets with 32-bit dimensions.
 
+For standalone WGSL, check `SPIRV_BUILD_WGSL_LIMIT` as well as the device's
+workgroup storage. Full-tile TF32 Compact fits both
+[reported limits](../backends/spirv.md#entry-records). Single-stage BF16 Wide
+with `_m_tail` exceeds the guaranteed 8192 bytes of function variables.
+Naga accepts it; other compilers may not.
+
 Compare each record's [`workgroup_bytes`](../backends/spirv.md#workgroup-memory-and-barriers)
 with the device grant. For example, BF16 Wide needs 36 KiB with hardware
 subgroups and 37 KiB with software subgroups. Single-stage Wide needs only
@@ -307,7 +323,8 @@ rounding up to complete workgroups.
 | AdamW | F32 parameters, gradients and two F32 moment arrays | 64 |
 | BNB8 AdamW | F32 or BF16 parameters, optional F32 master, BF16 or F32 gradients, two byte-code arrays and F32 scales | 256 |
 
-Dense AdamW needs five storage bindings and BNB8 needs nine, including metadata.
+Both BNB8 entries also have WGSL translations. Dense AdamW needs five
+storage bindings and BNB8 needs nine, including metadata.
 Bind a separate master view even when unused. For every 256 elements or partial block, supply one scale
 per moment and one writable status byte. Reject the update if any status
 is nonzero: a failed block may already have changed some parameters.
@@ -411,9 +428,8 @@ scale sharing are supported, including partial cells and empty work. See
 [Tensor quantized storage](clumsy-tensor.md#quantized-storage) for the
 corresponding WGPU operations.
 
-The three grid encoders have portable SPIR-V but no WGSL
-translation: Naga rejects an infinite floating-point literal. Shader row
-collectives require the listed workgroup of 32 invocations. Check the
+The three grid encoders have both portable SPIR-V and WGSL translations.
+Shader row collectives require the listed workgroup of 32 invocations. Check the
 [Data source declarations](https://github.com/Wireless4024/clumsy-tensor/tree/main/clumsy-kernels/data/src)
 for entry names and the built receipts for the selected workgroup sizes.
 
@@ -461,6 +477,12 @@ against the record, even for 64-row tiles. For example, Q8_0 needs 23.5 KiB
 at 64×32 and 42.5 KiB at 128×32. These packed products quantize the
 activation as well. Tensor WGPU instead multiplies the original activation
 by the [reconstructed weight](clumsy-tensor.md#matmul-routes).
+
+WGSL translations of whole-K, Split-K and Stream-K products can exceed the
+[WGSL limits](../backends/spirv.md#entry-records)
+on function variables (including Q4_K and Q5_K tiles) or both function
+variables and array constructors (including IQ1_S). Check
+`SPIRV_BUILD_WGSL_LIMIT` before relying on them outside Naga.
 
 ## Initialized accumulation
 

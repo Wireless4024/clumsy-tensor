@@ -980,6 +980,40 @@ fn check_halves(actual: &[u8], expected: &[BF16], range: Range<usize>, slack: u1
 }
 
 #[test]
+#[ignore = "requires the prebuilt Delta QKV WGSL shader and a Vulkan hardware adapter"]
+fn wgsl_delta_qkv_keeps_silu_limits_in_each_output() {
+    use clumsy_compute::ops::{
+        Silu,
+        SiluVariant,
+    };
+    use clumsy_kernels_transformer::delta_qkv::DeltaQkvArgs;
+
+    let gpu = super::gpu();
+    let shader = gpu.artifact("clumsy_delta_silu_qkv_bf16");
+    let args = DeltaQkvArgs {
+        input: Global::new(at(2)),
+        query: Global::new_mut(at_mut(2)),
+        key: Global::new_mut(at_mut(2)),
+        value: Global::new_mut(at_mut(2)),
+        tokens: 1,
+        key_width: 2,
+        width: 5,
+        group_width: 2,
+        copies: 2,
+        silu: Silu::new(SiluVariant::Accurate),
+    };
+    let guard = BF16::from_bits(0x5a5a);
+    let [neg, pos, zero, minus_zero] = [f32::NEG_INFINITY, f32::INFINITY, 0.0, -0.0].map(BF16::from_f32);
+    let input = halves(&[guard, neg, pos, zero, neg, neg]);
+    let expanded = halves(&[guard; 6]);
+    let value = halves(&[guard; 3]);
+    let results = gpu.dispatch_packet_outputs(&shader, &args, &[&input, &expanded, &expanded, &value], &[1, 2, 3], 1);
+    assert_eq!(results[0], halves(&[guard, minus_zero, pos, minus_zero, pos, guard]));
+    assert_eq!(results[1], halves(&[guard, zero, minus_zero, zero, minus_zero, guard]));
+    assert_eq!(results[2], halves(&[guard, minus_zero, guard]));
+}
+
+#[test]
 #[ignore = "requires prequalified Vulkan float controls and prebuilt Transformer entries"]
 fn delta_conv_gates_and_qkv_match_the_host_kernels() {
     use clumsy_compute::ops::{

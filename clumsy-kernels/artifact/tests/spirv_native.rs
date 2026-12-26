@@ -335,6 +335,8 @@ impl Gpu {
             bindings.push(binding.binding);
         }
         bindings.sort_unstable();
+        // Readback follows binding numbers, not WGSL declaration order.
+        writable.sort_unstable();
         let module = self.device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some(name),
             source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(&source)),
@@ -4523,6 +4525,15 @@ fn check_activation_corpus(gpu: &Gpu, shader: &Shader, keeps_nan: bool, activati
         let cases = activation_oracle(&PathBuf::from(directory), activation.name);
         check_activation(gpu, shader, keeps_nan, activation, &cases);
     }
+}
+
+#[test]
+#[ignore = "requires a Vulkan hardware adapter and CLUMSY_SPIRV_ARTIFACT_DIR"]
+fn silu_f32_wgsl_keeps_the_accurate_negative_infinity_limit() {
+    let gpu = gpu();
+    let [_, silu] = activations();
+    let shader = gpu.artifact(silu.entry);
+    check_activation_corpus(&gpu, &shader, false, &silu);
 }
 
 /// The first record of an F32 entry declares that its 32-bit floats keep the

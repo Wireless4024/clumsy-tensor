@@ -28,8 +28,6 @@ use clap::{
 };
 use naga::valid::{
     Capabilities,
-    GlobalUse,
-    ModuleInfo,
     TypeFlags,
     ValidationFlags,
     Validator,
@@ -39,6 +37,10 @@ use sha2::{
     Sha256,
 };
 use std::{
+    collections::{
+        BTreeMap,
+        BTreeSet,
+    },
     env,
     fs,
     path::{
@@ -415,7 +417,11 @@ fn reflect(bytes: &[u8]) -> Result<(ShaderRequirements, Vec<ShaderBinding>)> {
     Ok((requirements, bindings))
 }
 
+/// Validate the emitted WGSL and read its layout independently of SPIR-V.
 fn storage_bindings(module: &naga::Module) -> Result<Vec<ShaderBinding>> {
+    let info = Validator::new(ValidationFlags::all(), Capabilities::empty())
+        .validate(module)
+        .context("validate emitted WGSL")?;
     let mut bindings = Vec::new();
     for (_, variable) in module.global_variables.iter() {
         let Some(binding) = &variable.binding else {
@@ -425,6 +431,12 @@ fn storage_bindings(module: &naga::Module) -> Result<Vec<ShaderBinding>> {
             anyhow::bail!("portable shader descriptors must be storage buffers");
         };
         let access = if access == naga::StorageAccess::LOAD {
+            // Naga accepts read-only atomicLoad, but atomic-containing types
+            // (which lack COPY) require read_write even without a store.
+            ensure!(
+                info[variable.ty].contains(TypeFlags::COPY),
+                "portable atomic storage requires read_write"
+            );
             BindingAccess::Read
         } else if access.contains(naga::StorageAccess::STORE) {
             BindingAccess::ReadWrite
@@ -522,34 +534,6 @@ attributes #0 = {{ "hlsl.shader"="compute" "hlsl.numthreads"="{x},{y},{z}" }}
     )
 }
 
-fn restrict_storage_access(module: &mut naga::Module, info: &ModuleInfo) {
-    // Naga 30 loses member NonWritable on modern Block + StorageBuffer types.
-    // Recover access from validated IR, including callees and unused functions,
-    // without relying on resource names or rewriting generated shader text.
-    for (handle, variable) in module.global_variables.iter_mut() {
-        let naga::AddressSpace::Storage { access } = &mut variable.space else {
-            continue;
-        };
-        // Atomic-containing types are not COPY and require read_write even for
-        // atomicLoad. Keep their declaration regardless of observed writes.
-        if !access.contains(naga::StorageAccess::LOAD | naga::StorageAccess::STORE)
-            || !info[variable.ty].contains(TypeFlags::COPY)
-        {
-            continue;
-        }
-        let mut usage = GlobalUse::empty();
-        for (function, _) in module.functions.iter() {
-            usage |= info[function][handle];
-        }
-        for index in 0..module.entry_points.len() {
-            usage |= info.get_entry_point(index)[handle];
-        }
-        if !usage.intersects(GlobalUse::WRITE | GlobalUse::ATOMIC) {
-            *access = naga::StorageAccess::LOAD;
-        }
-    }
-}
-
 /// SPIR-V instructions whose signed meaning Naga's frontend does not keep.
 ///
 /// LLVM's shader encoder declares every integer unsigned, and Naga takes an
@@ -557,14 +541,13 @@ fn restrict_storage_access(module: &mut naga::Module, info: &ModuleInfo) {
 /// each of these would compute its U32 meaning. The `clumsy-spirv-signed-ops`
 /// stage rewrites the LLVM operations that encode as them; this list also
 /// covers anything code generation or SPIRV-Tools forms afterwards.
-const SIGNED_INSTRUCTIONS: [(u32, &str); 10] = [
+const SIGNED_INSTRUCTIONS: [(u32, &str); 9] = [
     (110, "OpConvertFToS"),
     (111, "OpConvertSToF"),
     (114, "OpSConvert"),
     (135, "OpSDiv"),
     (138, "OpSRem"),
     (139, "OpSMod"),
-    (195, "OpShiftRightArithmetic"),
     (202, "OpBitFieldSExtract"),
     (236, "OpAtomicSMin"),
     (238, "OpAtomicSMax"),
@@ -593,10 +576,127 @@ const MISREAD_COMPARISONS: [(u32, &str); 7] = [
     (191, "OpFUnordGreaterThanEqual"),
 ];
 
-fn reject_misread_instructions(bytes: &[u8]) -> Result<()> {
+#[derive(Debug)]
+struct WgslInput {
+    bytes: Box<[u8]>,
+    prune_constants: bool,
+}
+
+/// Naga cannot import OpUMulExtended. Keep the wrapping low product and
+/// compute the high word from 16-bit limbs, as in LLVM's upperProductWord.
+/// A limb product plus one limb of carry fits in a single U32.
+fn product_words(
+    lowered: &mut Vec<u32>,
+    fresh: &mut impl FnMut() -> Result<u32>,
+    uint: u32,
+    [half, mask]: [u32; 2],
+    x: u32,
+    y: u32,
+) -> Result<[u32; 2]> {
+    const I_ADD: u32 = 128;
+    const I_MUL: u32 = 132;
+    const SHIFT_RIGHT_LOGICAL: u32 = 194;
+    const BITWISE_AND: u32 = 199;
+    let mut emit = |opcode, a, b| -> Result<u32> {
+        let id = fresh()?;
+        lowered.extend([(5 << 16) | opcode, uint, id, a, b]);
+        Ok(id)
+    };
+    let low = emit(I_MUL, x, y)?;
+    let xl = emit(BITWISE_AND, x, mask)?;
+    let xh = emit(SHIFT_RIGHT_LOGICAL, x, half)?;
+    let yl = emit(BITWISE_AND, y, mask)?;
+    let yh = emit(SHIFT_RIGHT_LOGICAL, y, half)?;
+
+    let ll = emit(I_MUL, xl, yl)?;
+    let hl = emit(I_MUL, xh, yl)?;
+    let lh = emit(I_MUL, xl, yh)?;
+    let hh = emit(I_MUL, xh, yh)?;
+    let carry = emit(SHIFT_RIGHT_LOGICAL, ll, half)?;
+    let middle = emit(I_ADD, hl, carry)?;
+    let remainder = emit(BITWISE_AND, middle, mask)?;
+    let cross = emit(I_ADD, lh, remainder)?;
+    let carry1 = emit(SHIFT_RIGHT_LOGICAL, middle, half)?;
+    let carry2 = emit(SHIFT_RIGHT_LOGICAL, cross, half)?;
+    let carries = emit(I_ADD, carry1, carry2)?;
+    let high = emit(I_ADD, hh, carries)?;
+    Ok([low, high])
+}
+
+/// An address computed inside a loop may dominate a later memory operation
+/// even though its defining expression is out of scope in WGSL. Naga spills
+/// such expressions to function variables, which cannot hold pointers. Repeat
+/// the access chain at the use instead. The generated arrays are variables,
+/// so only the original integer indices may need spills. Never repeat or
+/// move the memory operation itself.
+#[derive(Default)]
+struct LoopAddresses {
+    header_by_merge: BTreeMap<u32, usize>,
+    active: Vec<(usize, u32)>,
+    escaped: BTreeMap<u32, usize>,
+}
+
+impl LoopAddresses {
+    fn enter_block(&mut self, label: u32) {
+        // The generated blocks are in structured order. Include the whole
+        // header, not just instructions after its OpLoopMerge declaration.
+        if let Some(header) = self.header_by_merge.remove(&label) {
+            while let Some((at, id)) = self.active.pop_if(|(at, _)| *at >= header) {
+                self.escaped.insert(id, at);
+            }
+        }
+    }
+}
+
+/// Check the instructions Naga will read and make a private WGSL input
+/// only for modules that need a rewrite.
+fn wgsl_input(bytes: &[u8]) -> Result<Option<WgslInput>> {
     const MAGIC: u32 = 0x0723_0203;
     const EXT_INST_IMPORT: u32 = 11;
     const EXT_INST: u32 = 12;
+    const TYPE_INT: u32 = 21;
+    const TYPE_FLOAT: u32 = 22;
+    const TYPE_STRUCT: u32 = 30;
+    const CONSTANT: u32 = 43;
+    const FUNCTION: u32 = 54;
+    const LOAD: u32 = 61;
+    const STORE: u32 = 62;
+    const ACCESS_CHAIN: u32 = 65;
+    const IN_BOUNDS_ACCESS_CHAIN: u32 = 66;
+    const COMPOSITE_CONSTRUCT: u32 = 80;
+    const BITCAST: u32 = 124;
+    const U_MUL_EXTENDED: u32 = 151;
+    const LOGICAL_AND: u32 = 167;
+    const SELECT: u32 = 169;
+    const I_EQUAL: u32 = 170;
+    const I_NOT_EQUAL: u32 = 171;
+    const U_LESS_THAN_EQUAL: u32 = 178;
+    const F_ORD_EQUAL: u32 = 180;
+    const F_ORD_LESS: u32 = 184;
+    const F_ORD_GREATER: u32 = 186;
+    const F_ORD_LESS_EQUAL: u32 = 188;
+    const F_ORD_GREATER_EQUAL: u32 = 190;
+    const SHIFT_RIGHT_ARITHMETIC: u32 = 195;
+    const BITWISE_AND: u32 = 199;
+    const ATOMIC_LOAD: u32 = 227;
+    const ATOMIC_STORE: u32 = 228;
+    const ATOMIC_XOR: u32 = 242;
+    const PHI: u32 = 245;
+    const LOOP_MERGE: u32 = 246;
+    const SELECTION_MERGE: u32 = 247;
+    const LABEL: u32 = 248;
+    const BRANCH: u32 = 249;
+    const BRANCH_CONDITIONAL: u32 = 250;
+    const SWITCH: u32 = 251;
+    #[derive(PartialEq)]
+    enum Rewrite {
+        Shift,
+        Product,
+        InfinityEqual,
+        InfinityOrder,
+        Select,
+        Phi(u32),
+    }
     let (chunks, rest) = bytes.as_chunks::<4>();
     let words = chunks.iter().map(|&word| u32::from_le_bytes(word)).collect::<Vec<_>>();
     ensure!(
@@ -604,6 +704,20 @@ fn reject_misread_instructions(bytes: &[u8]) -> Result<()> {
         "generated SPIR-V has no little-endian module header"
     );
     let mut glsl = None;
+    let (mut uint, mut sint, mut float) = (None, None, None);
+    let mut uint_pairs = BTreeSet::new();
+    // Choices can transport any non-finite bit pattern. Only infinity is
+    // an endpoint for ordered comparisons: even identical NaNs are unequal.
+    let mut non_finite = BTreeMap::new();
+    let is_infinity = |&bits: &u32| f32::from_bits(bits).is_infinite();
+    let mut label = 0;
+    let mut block = 0;
+    let mut addresses = LoopAddresses::default();
+    let mut address_uses = Vec::new();
+    let mut after_phis = BTreeMap::new();
+    let mut before_branch = BTreeMap::new();
+    let mut functions = words.len();
+    let mut rewrites = Vec::new();
     let mut at = 5;
     while at < words.len() {
         let count = (words[at] >> 16) as usize;
@@ -636,9 +750,253 @@ fn reject_misread_instructions(bytes: &[u8]) -> Result<()> {
         if let Some((_, name)) = MISREAD_COMPARISONS.iter().find(|&&(code, _)| code == opcode) {
             bail!("generated SPIR-V uses {name}, whose NaN result the WGPU path would not keep");
         }
+        match (opcode, operands) {
+            (TYPE_INT, &[id, 32, 0]) => uint = Some(id),
+            (TYPE_INT, &[id, 32, 1]) => sint = Some(id),
+            (TYPE_FLOAT, &[id, 32]) => float = Some(id),
+            (TYPE_STRUCT, &[id, low, high]) if Some(low) == uint && high == low => {
+                uint_pairs.insert(id);
+            }
+            (CONSTANT, &[ty, id, bits]) if Some(ty) == float && !f32::from_bits(bits).is_finite() => {
+                non_finite.insert(id, bits);
+            }
+            (FUNCTION, _) => functions = functions.min(at),
+            (U_MUL_EXTENDED, &[ty, _, _, _]) if uint_pairs.contains(&ty) => {
+                rewrites.push((at, Rewrite::Product));
+            }
+            (U_MUL_EXTENDED, _) => bail!("expected a scalar U32 pair for OpUMulExtended"),
+            (SHIFT_RIGHT_ARITHMETIC, &[ty, _, _, _]) if Some(ty) == uint => {
+                rewrites.push((at, Rewrite::Shift));
+            }
+            (SHIFT_RIGHT_ARITHMETIC, _) => bail!("expected scalar U32 OpShiftRightArithmetic"),
+            (F_ORD_EQUAL | F_ORD_LESS | F_ORD_GREATER | F_ORD_LESS_EQUAL | F_ORD_GREATER_EQUAL, &[_, _, a, b])
+                if [a, b].iter().any(|id| non_finite.get(id).is_some_and(is_infinity)) =>
+            {
+                rewrites.push((
+                    at,
+                    if opcode == F_ORD_EQUAL {
+                        Rewrite::InfinityEqual
+                    } else {
+                        Rewrite::InfinityOrder
+                    },
+                ));
+            }
+            (SELECT, &[ty, _, _, a, b])
+                if Some(ty) == float && (non_finite.contains_key(&a) || non_finite.contains_key(&b)) =>
+            {
+                rewrites.push((at, Rewrite::Select));
+            }
+            (LABEL, &[id]) => {
+                label = id;
+                block = at;
+                addresses.enter_block(id);
+            }
+            (ACCESS_CHAIN | IN_BOUNDS_ACCESS_CHAIN, [_, id, _, _, ..]) => addresses.active.push((at, *id)),
+            (LOAD | STORE | ATOMIC_LOAD..=ATOMIC_XOR, _) => {
+                // Stores have no result type or ID. Keep all memory operands,
+                // including any alignment, scope and ordering, verbatim.
+                let slot = if matches!(opcode, STORE | ATOMIC_STORE) { 0 } else { 2 };
+                if let Some(&chain) = operands.get(slot).and_then(|id| addresses.escaped.get(id)) {
+                    address_uses.push((at, slot, chain));
+                }
+            }
+            (PHI, [ty, _, pairs @ ..]) if !non_finite.is_empty() => {
+                after_phis.insert(label, at + count);
+                let (pairs, rest) = pairs.as_chunks::<2>();
+                if Some(*ty) == float && pairs.iter().any(|[value, _]| non_finite.contains_key(value)) {
+                    ensure!(rest.is_empty(), "incomplete OpPhi input");
+                    rewrites.push((at, Rewrite::Phi(label)));
+                }
+            }
+            (LOOP_MERGE | SELECTION_MERGE | BRANCH | BRANCH_CONDITIONAL | SWITCH, _) => {
+                if let (LOOP_MERGE, [merge, ..]) = (opcode, operands) {
+                    addresses.header_by_merge.insert(*merge, block);
+                }
+                if !non_finite.is_empty() {
+                    // A merge must stay immediately before its terminator.
+                    before_branch.entry(label).or_insert(at);
+                }
+            }
+            _ => {}
+        }
         at += count;
     }
-    Ok(())
+    if rewrites.is_empty() && address_uses.is_empty() {
+        return Ok(None);
+    }
+
+    let mut bound = words[3];
+    let mut fresh = || -> Result<u32> {
+        let id = bound;
+        bound = bound.checked_add(1).context("SPIR-V ID bound overflow")?;
+        Ok(id)
+    };
+    let mut lowered = words[..functions].to_vec();
+    let mut integer = |existing, signed| -> Result<u32> {
+        if let Some(id) = existing {
+            return Ok(id);
+        }
+        let id = fresh()?;
+        lowered.extend([(4 << 16) | TYPE_INT, id, 32, signed]);
+        Ok(id)
+    };
+    let uint = integer(uint, 0)?;
+    let needs = |kind| rewrites.iter().any(|(_, op)| *op == kind);
+    let sint = needs(Rewrite::Shift).then(|| integer(sint, 1)).transpose()?;
+    let mut constant = |bits| -> Result<u32> {
+        let id = fresh()?;
+        lowered.extend([(4 << 16) | CONSTANT, uint, id, bits]);
+        Ok(id)
+    };
+    let limbs = if needs(Rewrite::Product) {
+        Some([constant(16)?, constant(0xffff)?])
+    } else {
+        None
+    };
+    // Keep the original floats for any unhandled uses. A live literal must
+    // still fail validation, not silently change meaning or type.
+    let prune_constants = rewrites
+        .iter()
+        .any(|(_, op)| !matches!(op, Rewrite::Shift | Rewrite::Product));
+    let mut constants = BTreeMap::new();
+    if prune_constants {
+        for (&id, &bits) in &non_finite {
+            constants.insert(id, constant(bits)?);
+        }
+    }
+    let magnitude = if needs(Rewrite::InfinityOrder) {
+        Some((constant(0x7fff_ffff)?, constant(f32::INFINITY.to_bits())?))
+    } else {
+        None
+    };
+
+    // A phi input can come from a later block. Schedule casts on both sides
+    // before emitting in source order. In a phi-only block we must recover
+    // the F32 results before casting any of them for an outgoing edge.
+    #[derive(PartialEq, Eq, PartialOrd, Ord)]
+    enum Position {
+        AfterPhis,
+        BeforeBranch,
+        Replace,
+    }
+    let mut edits = BTreeMap::<_, Vec<u32>>::new();
+    for (at, slot, chain) in address_uses {
+        let access = &words[chain..chain + (words[chain] >> 16) as usize];
+        let memory = &words[at..at + (words[at] >> 16) as usize];
+        let id = fresh()?;
+        let mut code = [access, memory].concat();
+        code[2] = id;
+        code[access.len() + 1 + slot] = id;
+        edits.insert((at, Position::Replace), code);
+    }
+    for (at, rewrite) in rewrites {
+        let (ty, result, a, b) = (words[at + 1], words[at + 2], words[at + 3], words[at + 4]);
+        let mut code = Vec::new();
+        let mut bits = |code: &mut Vec<u32>, value| -> Result<u32> {
+            if let Some(&id) = constants.get(&value) {
+                return Ok(id);
+            }
+            let id = fresh()?;
+            code.extend([(4 << 16) | BITCAST, uint, id, value]);
+            Ok(id)
+        };
+        match rewrite {
+            Rewrite::Product => {
+                let limbs = limbs.expect("a product needs the limb constants");
+                let [low, high] = product_words(&mut code, &mut fresh, uint, limbs, a, b)?;
+                code.extend([(5 << 16) | COMPOSITE_CONSTRUCT, ty, result, low, high]);
+            }
+            Rewrite::Shift => {
+                // Private word indexing can introduce an arithmetic shift after
+                // SignedOps. Make only the shifted value signed, not the count
+                // or any user of the original U32 result.
+                let sint = sint.expect("a shift needs the signed type");
+                let value = fresh()?;
+                let shifted = fresh()?;
+                code.extend([(4 << 16) | BITCAST, sint, value, a]);
+                code.extend([(5 << 16) | SHIFT_RIGHT_ARITHMETIC, sint, shifted, value, b]);
+                code.extend([(4 << 16) | BITCAST, uint, result, shifted]);
+            }
+            Rewrite::InfinityEqual => {
+                // Each infinity has one bit pattern. Bit equality rejects every
+                // NaN too, but isn't general float equality (consider ±0).
+                let (a, b) = (bits(&mut code, a)?, bits(&mut code, b)?);
+                code.extend([(5 << 16) | I_EQUAL, ty, result, a, b]);
+            }
+            Rewrite::InfinityOrder => {
+                let opcode = words[at] & 0xffff;
+                let less = matches!(opcode, F_ORD_LESS | F_ORD_LESS_EQUAL);
+                let inclusive = matches!(opcode, F_ORD_LESS_EQUAL | F_ORD_GREATER_EQUAL);
+                let (x, limit, less) = if non_finite.get(&b).is_some_and(is_infinity) {
+                    (a, b, less)
+                } else {
+                    (b, a, !less)
+                };
+                let x = bits(&mut code, x)?;
+                let positive = non_finite[&limit] == f32::INFINITY.to_bits();
+                let limit = constants[&limit];
+                if less != positive {
+                    // Nothing is below -inf or above +inf. At most a tie can pass.
+                    let (op, lhs) = if inclusive { (I_EQUAL, x) } else { (I_NOT_EQUAL, limit) };
+                    code.extend([(5 << 16) | op, ty, result, lhs, limit]);
+                } else {
+                    // All non-NaNs lie in [-inf, +inf]. A strict comparison
+                    // excludes just the endpoint being tested, not the other one.
+                    let (mask, infinity) = magnitude.expect("an ordered comparison needs magnitude constants");
+                    let abs = fresh()?;
+                    let ordered = if inclusive { result } else { fresh()? };
+                    code.extend([(5 << 16) | BITWISE_AND, uint, abs, x, mask]);
+                    code.extend([(5 << 16) | U_LESS_THAN_EQUAL, ty, ordered, abs, infinity]);
+                    if !inclusive {
+                        let different = fresh()?;
+                        code.extend([(5 << 16) | I_NOT_EQUAL, ty, different, x, limit]);
+                        code.extend([(5 << 16) | LOGICAL_AND, ty, result, ordered, different]);
+                    }
+                }
+            }
+            Rewrite::Select => {
+                let yes = bits(&mut code, b)?;
+                let no = bits(&mut code, words[at + 5])?;
+                let selected = fresh()?;
+                code.extend([words[at], uint, selected, a, yes, no]);
+                code.extend([(4 << 16) | BITCAST, ty, result, selected]);
+            }
+            Rewrite::Phi(label) => {
+                let end = at + (words[at] >> 16) as usize;
+                code.extend_from_slice(&words[at..end]);
+                for [value, predecessor] in code[3..].as_chunks_mut::<2>().0 {
+                    let branch = *before_branch
+                        .get(predecessor)
+                        .context("missing OpPhi predecessor branch")?;
+                    *value = bits(edits.entry((branch, Position::BeforeBranch)).or_default(), *value)?;
+                }
+                code[1] = uint;
+                code[2] = fresh()?;
+                edits
+                    .entry((after_phis[&label], Position::AfterPhis))
+                    .or_default()
+                    .extend([(4 << 16) | BITCAST, ty, result, code[2]]);
+            }
+        }
+        edits.insert((at, Position::Replace), code);
+    }
+    let mut start = functions;
+    for ((at, position), code) in edits {
+        ensure!(start <= at, "SPIR-V operation outside a function");
+        lowered.extend_from_slice(&words[start..at]);
+        lowered.extend(code);
+        start = if position == Position::Replace {
+            at + (words[at] >> 16) as usize
+        } else {
+            at
+        };
+    }
+    lowered.extend_from_slice(&words[start..]);
+    lowered[3] = bound;
+    Ok(Some(WgslInput {
+        bytes: lowered.into_iter().flat_map(u32::to_le_bytes).collect(),
+        prune_constants,
+    }))
 }
 
 /// Drop `OpCapability Int8` from a module that declares no 8-bit integer type.
@@ -903,6 +1261,427 @@ mod capability_tests {
         words
     }
 
+    const INFINITIES: [f32; 2] = [f32::NEG_INFINITY, f32::INFINITY];
+    const NANS: [f32; 2] = [f32::from_bits(0x7fc1_2345), f32::from_bits(0xff80_0001)];
+
+    // %14 is a loaded F32, %7 and %8 are the supplied literals, %9 is zero.
+    fn float_shader(bound: u32, [a, b]: [f32; 2], body: impl IntoIterator<Item = Vec<u32>>) -> Vec<u8> {
+        [
+            vec![0x0723_0203, 0x0001_0400, 0, bound, 0],
+            instruction(17, &[1]),
+            instruction(14, &[0, 1]),
+            instruction(15, &[5, 10, u32::from_le_bytes(*b"main"), 0]),
+            instruction(16, &[10, 17, 1, 1, 1]),
+            instruction(19, &[1]), // void
+            instruction(33, &[2, 1]),
+            instruction(20, &[3]), // bool
+            instruction(22, &[4, 32]),
+            instruction(32, &[5, 7, 4]),
+            instruction(32, &[6, 7, 3]),
+            instruction(43, &[4, 7, a.to_bits()]),
+            instruction(43, &[4, 8, b.to_bits()]),
+            instruction(43, &[4, 9, 0]),
+            instruction(54, &[1, 10, 0, 2]),
+            instruction(248, &[11]),
+            instruction(59, &[5, 12, 7, 9]),
+            instruction(59, &[6, 13, 7]),
+            instruction(61, &[4, 14, 12]),
+        ]
+        .into_iter()
+        .chain(body)
+        .chain([instruction(253, &[]), instruction(56, &[])])
+        .flatten()
+        .flat_map(u32::to_le_bytes)
+        .collect()
+    }
+
+    fn infinity_comparisons(store: bool) -> Vec<u8> {
+        let comparisons = [(15, 14, 7), (16, 8, 14), (17, 14, 9)]
+            .into_iter()
+            .flat_map(|(result, a, b)| [instruction(180, &[3, result, a, b]), instruction(62, &[13, result])]);
+        float_shader(
+            18,
+            INFINITIES,
+            comparisons.chain(store.then(|| instruction(62, &[12, 7]))),
+        )
+    }
+
+    #[test]
+    fn wgsl_compares_infinity_bits_without_retyping_other_uses() {
+        let input = super::wgsl_input(&infinity_comparisons(true)).unwrap().unwrap();
+        assert!(input.prune_constants);
+        let words = u32s(&input.bytes);
+        assert_eq!(words[3], 23); // new U32 type, two constants and two bitcasts
+        for expected in [
+            instruction(21, &[18, 32, 0]),
+            instruction(43, &[18, 19, 0xff80_0000]),
+            instruction(43, &[18, 20, 0x7f80_0000]),
+            instruction(124, &[18, 21, 14]),
+            instruction(170, &[3, 15, 21, 19]),
+            instruction(124, &[18, 22, 14]),
+            instruction(170, &[3, 16, 20, 22]),
+            instruction(180, &[3, 17, 14, 9]), // zero still uses float equality
+            instruction(43, &[4, 7, 0xff80_0000]),
+            instruction(62, &[12, 7]), // the store still takes the original F32
+        ] {
+            assert!(words.windows(expected.len()).any(|op| op == expected), "{expected:?}");
+        }
+    }
+
+    #[test]
+    fn wgsl_orders_both_infinity_endpoints_without_accepting_nans() {
+        let inf = f32::INFINITY;
+        for (a, b, literals) in [
+            (14, 7, INFINITIES),
+            (14, 8, INFINITIES),
+            (7, 14, INFINITIES),
+            (8, 14, INFINITIES),
+            (7, 8, INFINITIES),
+            (8, 8, INFINITIES),
+            (7, 8, [inf, f32::NAN]),
+            (7, 8, [f32::NAN, -inf]),
+        ] {
+            let ops = (15..)
+                .zip([180, 184, 186, 188, 190])
+                .map(|(id, op)| instruction(op, &[3, id, a, b]));
+            let input = super::wgsl_input(&float_shader(20, literals, ops)).unwrap().unwrap();
+            let words = u32s(&input.bytes);
+            // Evaluate the generated integer comparisons against Rust's float
+            // predicates. No dependency on the order of temporary IDs.
+            for x in [-inf, f32::MIN, -0., 0., 1., f32::MAX, inf, f32::NAN, -f32::NAN] {
+                let mut values = vec![0u32; words[3] as usize];
+                values[14] = x.to_bits();
+                let mut at = 5;
+                while at < words.len() {
+                    let end = at + (words[at] >> 16) as usize;
+                    match words[at..end] {
+                        [0x4002b, _, id, bits] => values[id as usize] = bits,
+                        [0x4007c, _, id, value] => values[id as usize] = values[value as usize],
+                        [op, _, id, l, r] if id >= 15 => {
+                            let (l, r) = (values[l as usize], values[r as usize]);
+                            values[id as usize] = match op & 0xffff {
+                                167 | 199 => l & r,
+                                170 => u32::from(l == r),
+                                171 => u32::from(l != r),
+                                178 => u32::from(l <= r),
+                                code => panic!("unexpected comparison instruction {code}"),
+                            };
+                        }
+                        _ => {}
+                    }
+                    at = end;
+                }
+                let [l, r] = [a, b].map(|id| match id {
+                    7 => literals[0],
+                    8 => literals[1],
+                    _ => x,
+                });
+                let expected = [l == r, l < r, l > r, l <= r, l >= r].map(u32::from);
+                assert_eq!(values[15..20], expected, "{l:?} vs {r:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn wgsl_does_not_apply_infinity_comparisons_to_nan_alone() {
+        let bytes = float_shader(
+            17,
+            NANS,
+            [
+                instruction(180, &[3, 15, 7, 7]), // NaN == itself must not become bit equality
+                instruction(188, &[3, 16, 14, 8]),
+            ],
+        );
+        assert!(super::wgsl_input(&bytes).unwrap().is_none());
+    }
+
+    fn float_choices(literals: [f32; 2]) -> Vec<u8> {
+        float_shader(
+            22,
+            literals,
+            [
+                instruction(186, &[3, 15, 14, 9]), // ordinary x > 0 stays float
+                instruction(169, &[4, 16, 15, 7, 14]),
+                instruction(247, &[18, 0]),
+                instruction(250, &[15, 18, 17]),
+                instruction(248, &[17]),
+                instruction(249, &[18]),
+                instruction(248, &[18]),
+                instruction(245, &[4, 19, 16, 11, 8, 17]),
+                instruction(245, &[4, 20, 7, 11, 14, 17]),
+                instruction(245, &[4, 21, 14, 11, 9, 17]),
+                instruction(62, &[12, 19]),
+                instruction(62, &[12, 20]),
+                instruction(62, &[12, 21]),
+            ],
+        )
+    }
+
+    #[test]
+    fn wgsl_carries_non_finite_bits_across_selects_and_phi_edges() {
+        let expected = [
+            instruction(186, &[3, 15, 14, 9]),
+            instruction(124, &[22, 25, 14]),
+            instruction(169, &[22, 26, 15, 23, 25]),
+            instruction(124, &[4, 16, 26]),
+            instruction(124, &[22, 27, 16]), // before the merge, not between it and the branch
+            instruction(247, &[18, 0]),
+            instruction(250, &[15, 18, 17]),
+            instruction(248, &[17]),
+            instruction(124, &[22, 29, 14]),
+            instruction(249, &[18]),
+            instruction(248, &[18]),
+            instruction(245, &[22, 28, 27, 11, 24, 17]),
+            instruction(245, &[22, 30, 23, 11, 29, 17]),
+            instruction(245, &[4, 21, 14, 11, 9, 17]), // the entire phi group stays together
+            instruction(124, &[4, 19, 28]),
+            instruction(124, &[4, 20, 30]),
+            instruction(62, &[12, 19]),
+        ]
+        .concat();
+        for literals in [INFINITIES, NANS] {
+            let input = super::wgsl_input(&float_choices(literals)).unwrap().unwrap();
+            assert!(input.prune_constants);
+            let words = u32s(&input.bytes);
+            for (id, literal) in (23..).zip(literals) {
+                let constant = instruction(43, &[22, id, literal.to_bits()]);
+                assert!(words.windows(constant.len()).any(|op| op == constant));
+            }
+            assert!(words.windows(expected.len()).any(|op| op == expected));
+        }
+    }
+
+    #[test]
+    #[ignore = "requires spirv-opt"]
+    fn wgsl_translates_infinity_comparisons_and_non_finite_choices_but_not_literal_stores() {
+        let stage = std::env::temp_dir().join(format!("clumsy-wgsl-comparisons-{}", std::process::id()));
+        std::fs::create_dir_all(&stage).unwrap();
+        let (text, _) = super::portable_shader(&infinity_comparisons(false), &[], &stage).unwrap();
+        assert!(text.contains("bitcast<u32>") && text.contains("4286578688u") && text.contains("2139095040u"));
+        for literals in [INFINITIES, NANS] {
+            let (text, _) = super::portable_shader(&float_choices(literals), &[], &stage).unwrap();
+            assert!(text.contains("bitcast<f32>") && text.contains("select("), "{text}");
+        }
+        let error = super::portable_shader(&infinity_comparisons(true), &[], &stage).unwrap_err();
+        assert!(format!("{error:#}").contains("Float literal is infinite"), "{error:#}");
+        let store = float_shader(15, NANS, [instruction(62, &[12, 7])]);
+        let error = super::portable_shader(&store, &[], &stage).unwrap_err();
+        assert!(format!("{error:#}").contains("Float literal is NaN"), "{error:#}");
+        std::fs::remove_dir_all(stage).unwrap();
+    }
+
+    // One invocation loads two U32s from a storage block into %14 and %15.
+    // %12 and %13 point to those words; %16 is the plain (non-block) pair.
+    fn two_word_shader(body: impl IntoIterator<Item = Vec<u32>>) -> Vec<u8> {
+        [
+            vec![0x0723_0203, 0x0001_0400, 0, 20, 0],
+            instruction(17, &[1]),
+            instruction(14, &[0, 1]),
+            instruction(15, &[5, 10, u32::from_le_bytes(*b"main"), 0, 9]),
+            instruction(16, &[10, 17, 1, 1, 1]),
+            instruction(71, &[4, 2]),
+            instruction(72, &[4, 0, 35, 0]),
+            instruction(72, &[4, 1, 35, 4]),
+            instruction(71, &[9, 34, 0]),
+            instruction(71, &[9, 33, 0]),
+            instruction(19, &[1]),
+            instruction(33, &[2, 1]),
+            instruction(21, &[3, 32, 0]),
+            instruction(30, &[4, 3, 3]),
+            instruction(30, &[16, 3, 3]),
+            instruction(32, &[5, 12, 4]),
+            instruction(32, &[6, 12, 3]),
+            instruction(43, &[3, 7, 0]),
+            instruction(43, &[3, 8, 1]),
+            instruction(59, &[5, 9, 12]),
+            instruction(54, &[1, 10, 0, 2]),
+            instruction(248, &[11]),
+            instruction(65, &[6, 12, 9, 7]),
+            instruction(65, &[6, 13, 9, 8]),
+            instruction(61, &[3, 14, 12]),
+            instruction(61, &[3, 15, 13]),
+        ]
+        .into_iter()
+        .chain(body)
+        .chain([instruction(253, &[]), instruction(56, &[])])
+        .flatten()
+        .flat_map(u32::to_le_bytes)
+        .collect()
+    }
+
+    #[test]
+    fn wgsl_rebuilds_only_out_of_scope_loop_addresses_with_the_original_index() {
+        // Write both words of a local array. The last iteration's address
+        // %17 dominates the merge, but only the index %16 can live in a WGSL var.
+        let bytes: Vec<_> = [
+            vec![0x0723_0203, 0x0001_0400, 0, 22, 0],
+            instruction(17, &[1]),
+            instruction(14, &[0, 1]),
+            instruction(15, &[5, 10, u32::from_le_bytes(*b"main"), 0]),
+            instruction(16, &[10, 17, 1, 1, 1]),
+            instruction(19, &[1]), // void
+            instruction(33, &[2, 1]),
+            instruction(20, &[3]), // bool
+            instruction(21, &[4, 32, 0]),
+            instruction(43, &[4, 5, 0]),
+            instruction(43, &[4, 6, 1]),
+            instruction(43, &[4, 7, 2]),
+            instruction(28, &[8, 4, 7]), // array<u32, 2>
+            instruction(32, &[11, 7, 8]),
+            instruction(32, &[12, 7, 4]),
+            instruction(54, &[1, 10, 0, 2]),
+            instruction(248, &[13]),
+            instruction(59, &[11, 9, 7]),
+            instruction(65, &[12, 14, 9, 5]), // array[0], outside the loop
+            instruction(249, &[15]),
+            instruction(248, &[15]),
+            instruction(245, &[4, 16, 5, 13, 6, 19]),
+            instruction(66, &[12, 17, 9, 16]), // array[i], in the header
+            instruction(62, &[17, 16]),
+            instruction(170, &[3, 18, 16, 6]),
+            instruction(246, &[20, 19, 0]),
+            instruction(250, &[18, 20, 19]),
+            instruction(248, &[19]),
+            instruction(249, &[15]),
+            instruction(248, &[20]),
+            instruction(61, &[4, 21, 17]),
+            instruction(62, &[14, 21]),
+            instruction(62, &[17, 5]),
+            instruction(253, &[]),
+            instruction(56, &[]),
+        ]
+        .into_iter()
+        .flatten()
+        .flat_map(u32::to_le_bytes)
+        .collect();
+        let input = super::wgsl_input(&bytes).unwrap().unwrap();
+        assert!(!input.prune_constants);
+        let expected = [
+            instruction(248, &[20]),
+            instruction(66, &[12, 22, 9, 16]),
+            instruction(61, &[4, 21, 22]),
+            instruction(62, &[14, 21]),
+            instruction(66, &[12, 23, 9, 16]),
+            instruction(62, &[23, 5]),
+        ]
+        .concat();
+        assert!(u32s(&input.bytes).windows(expected.len()).any(|op| op == expected));
+        super::portable_shader(&bytes, &[], &std::env::temp_dir()).unwrap();
+    }
+
+    #[test]
+    fn wgsl_keeps_a_writable_block_even_when_the_entry_only_loads_it() {
+        let bytes = two_word_shader([]);
+        let (_, bindings) = reflect(&bytes).unwrap();
+        assert_eq!(bindings[0].access, BindingAccess::ReadWrite);
+        super::portable_shader(&bytes, &bindings, &std::env::temp_dir()).unwrap();
+    }
+
+    #[test]
+    fn wgsl_shifts_the_word_as_i32_and_keeps_the_count_and_result_unsigned() {
+        let bytes = two_word_shader([instruction(195, &[3, 17, 14, 15]), instruction(62, &[12, 17])]);
+        let (text, _) = super::portable_shader(&bytes, &reflect(&bytes).unwrap().1, &std::env::temp_dir()).unwrap();
+        assert!(
+            text.contains("bitcast<i32>") && text.contains(" >> ") && text.contains("bitcast<u32>"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn wgsl_keeps_the_low_and_high_words_of_an_extended_product() {
+        let bytes = two_word_shader([
+            instruction(151, &[16, 17, 14, 15]),
+            instruction(81, &[3, 18, 17, 0]),
+            instruction(81, &[3, 19, 17, 1]),
+            instruction(62, &[12, 18]),
+            instruction(62, &[13, 19]),
+        ]);
+        let (_, limits) = super::portable_shader(&bytes, &reflect(&bytes).unwrap().1, &std::env::temp_dir()).unwrap();
+        assert_eq!(limits, None);
+
+        // Evaluate the emitted integer instructions, not another spelling of
+        // the limb algorithm. The first member must be the wrapping product.
+        let input = super::wgsl_input(&bytes).unwrap().unwrap();
+        assert!(!input.prune_constants);
+        let words = u32s(&input.bytes);
+        let product = |x, y| {
+            let mut values = vec![0u32; words[3] as usize];
+            values[14] = x;
+            values[15] = y;
+            let mut at = 5;
+            loop {
+                let end = at + (words[at] >> 16) as usize;
+                match words[at..end] {
+                    [0x4002b, 3, id, bits] => values[id as usize] = bits,
+                    [0x50050, 16, 17, low, high] => break [values[low as usize], values[high as usize]],
+                    [op, 3, id, a, b] => {
+                        let (a, b) = (values[a as usize], values[b as usize]);
+                        values[id as usize] = match op & 0xffff {
+                            128 => a + b,
+                            132 => a.wrapping_mul(b),
+                            194 => a >> b,
+                            199 => a & b,
+                            code => panic!("unexpected integer instruction {code}"),
+                        };
+                    }
+                    _ => {}
+                }
+                at = end;
+            }
+        };
+        let cases = [
+            0,
+            1,
+            0xffff,
+            0x10000,
+            0x10001,
+            0x8000_0000,
+            0xffff_0001,
+            0xdead_beef,
+            u32::MAX,
+        ];
+        for x in cases {
+            for y in cases {
+                let expected = u64::from(x) * u64::from(y);
+                assert_eq!(product(x, y), [expected as u32, (expected >> 32) as u32]);
+            }
+        }
+    }
+
+    #[test]
+    fn wgsl_reuses_one_signed_type_for_shifts_around_an_infinity_comparison() {
+        let bytes = [
+            vec![0x0723_0203, 0x0001_0400, 0, 14, 0],
+            instruction(21, &[1, 32, 0]),
+            instruction(21, &[2, 32, 1]),
+            instruction(22, &[3, 32]),
+            instruction(43, &[3, 4, f32::INFINITY.to_bits()]),
+            instruction(54, &[5, 6, 0, 7]),
+            instruction(195, &[1, 10, 8, 9]),
+            instruction(180, &[11, 12, 4, 4]),
+            instruction(195, &[1, 13, 10, 9]),
+        ]
+        .into_iter()
+        .flatten()
+        .flat_map(u32::to_le_bytes)
+        .collect::<Vec<_>>();
+        let input = super::wgsl_input(&bytes).unwrap().unwrap();
+        assert!(input.prune_constants);
+        let words = u32s(&input.bytes);
+        assert_eq!(words[3], 19);
+        let expected = [
+            instruction(124, &[2, 15, 8]),
+            instruction(195, &[2, 16, 15, 9]),
+            instruction(124, &[1, 10, 16]),
+            instruction(170, &[11, 12, 14, 14]),
+            instruction(124, &[2, 17, 10]),
+            instruction(195, &[2, 18, 17, 9]),
+            instruction(124, &[1, 13, 18]),
+        ]
+        .concat();
+        assert!(words.ends_with(&expected));
+    }
+
     #[test]
     fn reflection_reads_requirements_and_binding_access_from_the_module() {
         let (requirements, bindings) = reflect(&module(8)).unwrap();
@@ -1090,37 +1869,65 @@ mod capability_tests {
     }
 }
 
-fn portable_shader(bytes: &[u8]) -> Result<Translation> {
-    reject_misread_instructions(bytes)?;
+/// Return WGSL with the record's binding layout and any limit it exceeds.
+fn portable_shader(bytes: &[u8], bindings: &[ShaderBinding], stage: &Path) -> Result<(String, Option<String>)> {
+    // WGSL cannot spell a non-finite constant, even an unused one. Let
+    // SPIRV-Tools remove only dead constants: a remaining value use still
+    // reaches Naga's normal validation. Never edit the published record.
+    let cleaned;
+    let input = wgsl_input(bytes)?;
+    let bytes = input.as_ref().map_or(bytes, |input| &input.bytes);
+    let bytes = if input.as_ref().is_some_and(|input| input.prune_constants) {
+        let path = stage.join("wgsl-input.spv");
+        fs::write(&path, bytes)?;
+        cleaned = capture(
+            Command::new(tool("SPIRV_OPT", "spirv-opt"))
+                .arg("--eliminate-dead-const")
+                .arg(path)
+                .args(["-o", "-"]),
+            stage,
+            "wgsl-constants",
+        )?;
+        &cleaned.stdout[..]
+    } else {
+        bytes
+    };
     let options = naga::front::spv::Options {
         adjust_coordinate_space: false,
         strict_capabilities: true,
         block_ctx_dump_prefix: None,
     };
     let module = naga::front::spv::parse_u8_slice(bytes, &options).context("parse generated SPIR-V")?;
-    portable_module(module)
+    portable_module(module, bindings)
 }
 
-/// A WGSL translation, the storage bindings it declares and, where it passes
-/// one, the limit [`past_wgsl_limits`] found it past.
-type Translation = (String, Vec<ShaderBinding>, Option<String>);
-
-fn portable_module(mut module: naga::Module) -> Result<Translation> {
+fn portable_module(mut module: naga::Module, bindings: &[ShaderBinding]) -> Result<(String, Option<String>)> {
+    // Naga 30 loses member NonWritable on Block + StorageBuffer. Restore only
+    // the reflected read-only bindings: a pass can read a writable scratch
+    // buffer without writing it. Its layout still has to match the packet.
+    for (_, variable) in module.global_variables.iter_mut() {
+        let (Some(slot), naga::AddressSpace::Storage { access }) = (&variable.binding, &mut variable.space) else {
+            continue;
+        };
+        if bindings.contains(&ShaderBinding {
+            group: slot.group,
+            binding: slot.binding,
+            access: BindingAccess::Read,
+        }) {
+            access.remove(naga::StorageAccess::STORE);
+        }
+    }
     let info = Validator::new(ValidationFlags::all(), Capabilities::empty())
         .validate(&module)
         .context("validate portable shader capabilities")?;
-    restrict_storage_access(&mut module, &info);
-    let info = Validator::new(ValidationFlags::all(), Capabilities::empty())
-        .validate(&module)
-        .context("validate portable storage access")?;
     let text =
         naga::back::wgsl::write_string(&module, &info, naga::back::wgsl::WriterFlags::empty()).context("write WGSL")?;
     let parsed = naga::front::wgsl::parse_str(&text).map_err(|error| anyhow::anyhow!(error.emit_to_string(&text)))?;
-    Validator::new(ValidationFlags::all(), Capabilities::empty())
-        .validate(&parsed)
-        .context("validate emitted WGSL")?;
-    let bindings = storage_bindings(&parsed)?;
-    Ok((text, bindings, past_wgsl_limits(&parsed)?))
+    ensure!(
+        storage_bindings(&parsed)? == bindings,
+        "the WGSL translation declares other storage bindings than the SPIR-V"
+    );
+    Ok((text, past_wgsl_limits(&parsed)?))
 }
 
 /// The bytes of variables one function may declare before a WGSL
@@ -1728,15 +2535,11 @@ impl Family<'_> {
         let wgsl = if records.last().is_some_and(|record| record.requirements.optional()) {
             Err(anyhow::anyhow!("every record asks for an optional device capability"))
         } else {
-            portable_shader(&last.bytes).and_then(|(text, translated, past)| {
-                ensure!(
-                    translated == bindings,
-                    "the WGSL translation declares other storage bindings than the SPIR-V"
-                );
+            portable_shader(&last.bytes, &bindings, &stage).map(|(text, past)| {
                 if let Some(past) = past {
                     eprintln!("SPIRV_BUILD_WGSL_LIMIT {entry}: {past}");
                 }
-                Ok(text)
+                text
             })
         };
         let wgsl = match wgsl {
@@ -2438,29 +3241,43 @@ mod tests {
         // instruction set.
         for body in [
             binary(134),
+            binary(132), // OpIMul
             binary(137),
+            binary(194), // OpShiftRightLogical
             binary(180),
             binary(190),
             extended(1, 38),
             extended(1, 4),
             extended(9, 39),
         ] {
-            reject_misread_instructions(&module(&body)).unwrap();
+            assert!(wgsl_input(&module(&body)).unwrap().is_none());
         }
         for (body, name) in [
             (binary(135), "OpSDiv"),
+            (binary(151), "OpUMulExtended"),
+            (
+                vec![
+                    0x40015, 1, 32, 0, 0x40017, 6, 1, 2, 0x4001e, 2, 6, 6, 0x50097, 2, 3, 4, 5,
+                ],
+                "OpUMulExtended",
+            ),
             (binary(195), "OpShiftRightArithmetic"),
+            (vec![0x40015, 2, 32, 0, 0x400c3, 2, 3, 4], "OpShiftRightArithmetic"),
+            (
+                vec![0x40015, 1, 32, 0, 0x40017, 2, 1, 2, 0x500c3, 2, 3, 4, 5],
+                "OpShiftRightArithmetic",
+            ),
             (extended(1, 39), "SMin"),
             (extended(1, 5), "SAbs"),
             (binary(191), "OpFUnordGreaterThanEqual"),
             (binary(182), "OpFOrdNotEqual"),
             (binary(183), "OpFUnordNotEqual"),
         ] {
-            let error = reject_misread_instructions(&module(&body)).unwrap_err().to_string();
+            let error = wgsl_input(&module(&body)).unwrap_err().to_string();
             assert!(error.contains(name), "{error}");
         }
-        assert!(reject_misread_instructions(&[0; 8]).is_err());
-        assert!(reject_misread_instructions(&module(&[(5 << 16) | 134, 2])).is_err());
+        assert!(wgsl_input(&[0; 8]).is_err());
+        assert!(wgsl_input(&module(&[(5 << 16) | 134, 2])).is_err());
     }
 
     #[test]
@@ -2474,9 +3291,6 @@ mod tests {
 }
 "#;
         let module = naga::front::wgsl::parse_str(source).unwrap();
-        Validator::new(ValidationFlags::all(), Capabilities::empty())
-            .validate(&module)
-            .unwrap();
         let bindings = storage_bindings(&module).unwrap();
         assert_eq!(
             serde_json::to_value(bindings).unwrap(),
@@ -2495,9 +3309,9 @@ mod tests {
                 "@group(0) @binding(0) var<storage, read_write> output: array<u32>;\n@compute @workgroup_size(1) fn \
                  main() {{\n    {table}\n    output[0] = table[output[1]];\n}}\n"
             );
-            portable_module(naga::front::wgsl::parse_str(&source).unwrap())
-                .unwrap()
-                .2
+            let module = naga::front::wgsl::parse_str(&source).unwrap();
+            let bindings = storage_bindings(&module).unwrap();
+            portable_module(module, &bindings).unwrap().1
         };
         let constructed = |count: usize| {
             let elements: Vec<_> = (0..count).map(|at| format!("{at}u")).collect();
@@ -2519,12 +3333,12 @@ mod tests {
     }
 
     #[test]
-    fn portable_wgsl_narrows_unwritten_non_atomic_storage() {
-        // These read_write declarations reproduce the SPIR-V frontend's lost
-        // member decorations. Reads and writes both occur through callees.
+    fn portable_wgsl_restores_only_the_declared_read_only_bindings() {
+        // The frontend lost the input's NonWritable member decoration.
+        // Both groups read slot zero, but only one declares it read-only.
         let source = r#"
+@group(1) @binding(0) var<storage, read_write> parameters: array<u32>;
 @group(0) @binding(0) var<storage, read_write> input: array<u32>;
-@group(0) @binding(1) var<storage, read_write> parameters: array<u32>;
 @group(0) @binding(2) var<storage, read_write> output: array<u32>;
 @group(0) @binding(3) var<storage, read_write> counters: array<atomic<u32>>;
 fn read_input() -> u32 { return input[parameters[0]]; }
@@ -2534,15 +3348,33 @@ fn write_output(value: u32) { output[0] = value; }
 }
 "#;
         let module = naga::front::wgsl::parse_str(source).unwrap();
-        let (_, bindings, _) = portable_module(module).unwrap();
-        assert_eq!(
-            serde_json::to_value(bindings).unwrap(),
-            serde_json::json!([
-                {"group":0,"binding":0,"access":"read"},
-                {"group":0,"binding":1,"access":"read"},
-                {"group":0,"binding":2,"access":"read_write"},
-                {"group":0,"binding":3,"access":"read_write"}
-            ])
-        );
+        let mut bindings = storage_bindings(&module).unwrap();
+        bindings[0].access = BindingAccess::Read;
+        let (text, _) = portable_module(module, &bindings).unwrap();
+        let emitted = naga::front::wgsl::parse_str(&text).unwrap();
+        assert_eq!(storage_bindings(&emitted).unwrap(), bindings);
+
+        let translate =
+            |declared: &[ShaderBinding]| portable_module(naga::front::wgsl::parse_str(source).unwrap(), declared);
+        let mismatch = translate(&bindings[..3]).unwrap_err();
+        assert!(mismatch.to_string().contains("other storage bindings"));
+        for slot in [2, 3] {
+            let mut invalid = bindings.clone();
+            invalid.iter_mut().find(|b| b.binding == slot).unwrap().access = BindingAccess::Read;
+            assert!(translate(&invalid).is_err(), "read-only slot {slot}");
+        }
+    }
+
+    #[test]
+    fn portable_wgsl_rejects_writes_even_in_unused_functions() {
+        let source = r#"
+@group(0) @binding(0) var<storage, read_write> input: array<u32>;
+fn write_input() { input[0] = 42u; }
+@compute @workgroup_size(1) fn main() { let x = input[0]; }
+"#;
+        let module = naga::front::wgsl::parse_str(source).unwrap();
+        let mut bindings = storage_bindings(&module).unwrap();
+        bindings[0].access = BindingAccess::Read;
+        assert!(portable_module(module, &bindings).is_err());
     }
 }

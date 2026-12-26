@@ -132,10 +132,10 @@ one CPU fallback, for a dynamic-provider device such as WGPU, is off until you
   processor [exports no FP8 attention](docs/src/tensors/paged-attention.md#scaled-fp8-attention),
   so `Fp8PagedKv`, `sdpa_fp8` and `--kv-format fp8` fail at the first attention
   there. Use the BF16 or Q8_0 cache format.
-- **FP8 encoding on WGSL-only adapters for every scale policy.** Tensor WGPU
-  supports [scaled FP8](docs/src/features/clumsy-tensor.md#quantized-storage),
-  but the [grid encoders](docs/src/features/clumsy-kernels.md#data-shader-entries)
-  and the maximum reduction for `Fp8Scale::AbsMax` require SPIR-V.
+- **FP8 `AbsMax` on small workgroups.** The [grid encoders](docs/src/features/clumsy-kernels.md#data-shader-entries)
+  and F32 maximum reduction have WGSL translations, but `Fp8Scale::AbsMax`
+  on nonempty input needs 512 invocations per workgroup. With a known
+  scale, use [`Fp8Scale::Value`](docs/src/features/clumsy-tensor.md#quantized-storage).
 - **Automatic Tensor access to every compiled shader.** Building a
   [pointwise](docs/src/features/clumsy-kernels.md#additional-pointwise-shader-builds)
   or [shared-execution shader](docs/src/features/clumsy-kernels.md#shared-execution-shader-builds)

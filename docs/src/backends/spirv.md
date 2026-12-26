@@ -244,9 +244,9 @@ of variables declared in one function and 2047 elements in one array
 constructor. Naga, which reads the translation for the
 [WGPU provider](wgpu.md#shader-ownership-and-extension), enforces neither, so
 such a translation is still published and `SPIRV_BUILD_WGSL_LIMIT` names each
-limit it passes; another WGSL implementation may refuse it. The nn family's
-matrix product is past the first, and the `iq1_s`, `iq1_m` and `iq2_s`
-decoders are past both with their [codebooks](#constant-tables).
+limit it passes; another WGSL implementation may refuse it. Some NN matrix
+products exceed the first limit, and the `iq1_s`, `iq1_m` and `iq2_s`
+decoders exceed both with their [codebooks](#constant-tables).
 
 Hardware tests identify whether they load emitted WGSL or native SPIR-V; the
 [WGPU provider](wgpu.md#shader-ownership-and-extension) loads the `.spv` itself
@@ -374,11 +374,11 @@ contract and do not make a performance claim.
 
 LLVM preserves read-only roots as SPIR-V `NonWritable` block members. Naga 30's
 SPIR-V frontend loses that member access on modern `Block` + `StorageBuffer`
-declarations. Before emitting WGSL, the builder uses Naga's validated type and
-global-use analysis to narrow unwritten, non-atomic storage to `read`. Writes
-through callees and atomic-containing types retain `read_write`. It revalidates
-the adjusted IR and emitted WGSL, and keeps the translation only if those
-declarations equal the access the SPIR-V declares, which the receipt records.
+declarations. The builder restores `read` by descriptor group and binding
+from the same SPIR-V declarations it records in the receipt. A pass that only
+reads a writable buffer still needs `read_write` to match the pipeline layout.
+The builder validates the adjusted module and checks the bindings again after
+reparsing WGSL. Atomic storage requires `read_write` even for `atomicLoad`.
 
 ## Reusing arguments and byte offsets
 
@@ -524,9 +524,13 @@ LLVM's encoder would mark it `SaturatedConversion`, a decoration only OpenCL
 environments accept. Unchecked casts such as
 `to_int_unchecked`, which rustc writes for WASM as trapping `llvm.wasm.trunc`
 calls with no shader form, first become LLVM's ordinary conversions, which
-Rust's out-of-range rule permits. Before Naga reads a translation candidate,
-the builder scans its optimized SPIR-V and refuses that translation if a
-misread signed instruction remains. Native SPIR-V remains publishable.
+Rust's out-of-range rule permits.
+
+Private array indexing can introduce another arithmetic right shift after
+that pass. In the WGSL translation input only, the builder bitcasts the
+scalar U32 value to I32 before the shift and the result back to U32. The
+count stays unsigned. Other signed instructions that Naga would misread
+still prevent translation. Neither case changes the published SPIR-V.
 
 Native signed arithmetic uses opcode-defined signedness and the ordinary
 type/capability requirements. With `--int64 native`, ordinary I64 absolute
@@ -612,6 +616,13 @@ back into that form, so the donor cannot avoid it. The record lowered for
 `clumsy-spirv-multiply-high` stage, after the last InstCombine, computes the
 upper word from 16-bit halves.
 
+Checked multiplication can also produce `OpUMulExtended`, which returns
+both words. Naga cannot read this instruction. For scalar U32 operands,
+the WGSL translation computes the low word with wrapping multiplication
+and the high word from 16-bit halves, keeping the original low-then-high
+order. This preserves overflow checks without requiring `Int64` or changing
+the published SPIR-V.
+
 Portable records also preserve full-width packet tags, random seeds and
 logical counters as two U32 words. Their supported forms include addition,
 subtraction, multiplication, signed and unsigned division and remainder,
@@ -666,6 +677,22 @@ legalization on both paths because the pinned LLVM 23 backend emits Kernel-only
 implementation assume that no NaN or infinity occurs; the bit tests hold even
 then, the ordered comparisons only where the driver honors NaN.
 
+WGSL cannot represent a NaN or infinity as a floating-point constant. The translator
+handles scalar F32 infinity in the five ordered comparisons above using U32
+bits. Each infinity has one pattern. Clearing the sign bit gives a magnitude
+larger than positive infinity only for NaNs. Thus `x < +∞` accepts negative
+infinity and the largest finite F32, but neither positive infinity nor a NaN.
+
+Selections and control-flow joins (`OpSelect` and `OpPhi`) carry F32
+infinities and NaNs as U32 bits and reinterpret the result as F32. This
+keeps the original NaN bits on a domain error in a log gradient, just as
+it keeps a running maximum's negative-infinity initializer and the
+positive-infinity marker for an empty attention row. Subsequent arithmetic
+can change a NaN's payload. The comparison rewrite still requires an
+infinity: two identical NaN bit patterns do not compare equal as floats.
+Using a non-finite literal directly in arithmetic or a store still prevents
+translation. The native SPIR-V is unchanged.
+
 ## Workgroup memory and barriers
 
 `shared_memory!` declares a WGSL `var<workgroup>` array of U32 words, and
@@ -712,6 +739,10 @@ sum = sum.wrapping_add(unsafe { published.get(memory::bounded(position, LANES)) 
 - Each complete access must stay inside its declared allocation. Ordinary
   runtime indices and wrapped cursors use the same lowering; an extra
   `memory::bounded` hint is optional.
+- Software MMA tiles reuse array addresses after the loop that computed them.
+  WGSL cannot save pointers in local variables. For WGSL only, the builder
+  repeats the address calculation with the original index at each later use.
+  No load or store moves across a barrier.
 - The device sets the workgroup storage limit, not the compiler. Above
   WebGPU's default 16 KiB, a record needs a larger
   [`maxComputeWorkgroupStorageSize`](https://www.w3.org/TR/webgpu/#dom-supported-limits-maxcomputeworkgroupstoragesize)
@@ -1080,8 +1111,7 @@ are diagnostics, not shader guarantees. Validation compares with an independent
 native formula on the same GPU. F64 activations retain F64 arithmetic and the
 available F64 exponential, with Float64 admission. Results at both widths follow
 device underflow without a synthetic positive floor, including narrow output
-conversion. No F64 denormal-preservation mode is requested. SiLU's explicit
-infinity limit may prevent optional WGSL translation; native SPIR-V remains valid.
+conversion. No F64 denormal-preservation mode is requested.
 
 The powi, ELU, erf and NormCdf entries follow the same subnormal rule. Powi multiplies in its
 most-significant-bit-first order, so each product rounds as on the CPU while
@@ -1114,7 +1144,7 @@ U8 accesses before their storage root, signed right shifts of negative I32
 values, the other signed I32 operations and F32 conversions at their
 boundaries, native
 tanh against an independent WGSL reference on the same device, both Sigmoid
-and SiLU native records against an independent native exponential formula,
+and SiLU native records and the SiLU WGSL translation against an independent native exponential formula,
 with host F64/MPFR comparisons reported as diagnostics, integer powers
 bit for bit against the same host multiplication order outside the subnormal
 range, ELU against a host F64 `expm1`, erf and NormCdf against host F64
