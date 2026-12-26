@@ -1278,7 +1278,8 @@ its card, 128 MiB unless
 [`clumsy.gang.card.chunk_bytes`](../kernels/build-configuration.md#how-a-route-carries-its-chunks)
 set another length, and
 hands the other a descriptor for it, each maps what it was handed, and both
-check a pattern that was written through the mapping. A chunk of a tensor on
+check a pattern that was written through the mapping over the first and the
+last 4 KiB of the room for each chunk. A chunk of a tensor on
 the sender's card that lands in a tensor on the receiver's then crosses in
 that memory: the sender's card copies it in and the receiver's card copies it
 out, and no host memory is in between. Every other chunk of the pair crosses

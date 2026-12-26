@@ -201,12 +201,12 @@ impl Lender for Card {
         Ok(self.slots(slot_bytes, memory))
     }
 
-    fn write<'a>(&'a self, borrowed: &'a Rc<dyn Any>, bytes: Box<[u8]>) -> CardWait<'a, ()> {
-        Box::pin(async move { own(borrowed)?.write(&bytes).await.map_err(io::Error::other) })
+    fn write<'a>(&'a self, borrowed: &'a Rc<dyn Any>, at: usize, bytes: Box<[u8]>) -> CardWait<'a, ()> {
+        Box::pin(async move { own(borrowed)?.write(at, &bytes).await.map_err(io::Error::other) })
     }
 
-    fn read<'a>(&'a self, lent: &'a Rc<dyn Any>, bytes: usize) -> CardWait<'a, Box<[u8]>> {
-        Box::pin(async move { own(lent)?.read(bytes).map_err(io::Error::other) })
+    fn read<'a>(&'a self, lent: &'a Rc<dyn Any>, at: usize, bytes: usize) -> CardWait<'a, Box<[u8]>> {
+        Box::pin(async move { own(lent)?.read(at, bytes).map_err(io::Error::other) })
     }
 }
 
@@ -229,18 +229,28 @@ async fn copy_out<B: GpuBackend>(memory: &Buffer<B, u8>, range: Range<usize>, ta
     Ok(())
 }
 
-/// Write `bytes` over the start of `memory` the way a chunk crosses: out of memory of the
-/// card that reaches it.
-async fn write<B: GpuBackend>(memory: &Buffer<B, u8>, bytes: &[u8]) -> Result<()> {
-    let held = memory.stream().clone_htod(bytes)?;
-    let range = 0..bytes.len();
-    let source = held.lease_read(core::slice::from_ref(&range))?.slice(range.clone())?;
-    copy_in(memory, range, source).await
+/// Where the `bytes` bytes from byte `at` on lie in `memory`, which holds them all.
+fn stretch<B: GpuBackend>(memory: &Buffer<B, u8>, at: usize, bytes: usize) -> Result<Range<usize>> {
+    let end = at.checked_add(bytes).filter(|end| *end <= memory.len());
+    Ok(at..end.context("a stretch lies outside the memory of a card")?)
 }
 
-/// The first `bytes` bytes of `memory`.
-fn read<B: GpuBackend>(memory: &Buffer<B, u8>, bytes: usize) -> Result<Box<[u8]>> {
-    Ok(memory.stream().clone_dtoh(&memory.slice(0..bytes)?)?.into())
+/// Write `bytes` from byte `at` of `memory` on the way a chunk crosses: out of memory of the
+/// card that reaches it.
+async fn write<B: GpuBackend>(memory: &Buffer<B, u8>, at: usize, bytes: &[u8]) -> Result<()> {
+    let target = stretch(memory, at, bytes.len())?;
+    let held = memory.stream().clone_htod(bytes)?;
+    let range = 0..bytes.len();
+    let source = held.lease_read(core::slice::from_ref(&range))?.slice(range)?;
+    copy_in(memory, target, source).await
+}
+
+/// The `bytes` bytes of `memory` from byte `at` on.
+fn read<B: GpuBackend>(memory: &Buffer<B, u8>, at: usize, bytes: usize) -> Result<Box<[u8]>> {
+    Ok(memory
+        .stream()
+        .clone_dtoh(&memory.slice(stretch(memory, at, bytes)?)?)?
+        .into())
 }
 
 /// The shortest chunk that crosses in the memory two cards lend each other. A shorter one
@@ -359,21 +369,21 @@ impl CardSlots {
         Ok(())
     }
 
-    async fn write(&self, bytes: &[u8]) -> Result<()> {
+    async fn write(&self, at: usize, bytes: &[u8]) -> Result<()> {
         match &self.memory {
             #[cfg(feature = "cuda")]
-            Memory::Cuda(memory) => write(memory, bytes).await,
+            Memory::Cuda(memory) => write(memory, at, bytes).await,
             #[cfg(feature = "hip")]
-            Memory::Hip(memory) => write(memory, bytes).await,
+            Memory::Hip(memory) => write(memory, at, bytes).await,
         }
     }
 
-    fn read(&self, bytes: usize) -> Result<Box<[u8]>> {
+    fn read(&self, at: usize, bytes: usize) -> Result<Box<[u8]>> {
         match &self.memory {
             #[cfg(feature = "cuda")]
-            Memory::Cuda(memory) => read(memory, bytes),
+            Memory::Cuda(memory) => read(memory, at, bytes),
             #[cfg(feature = "hip")]
-            Memory::Hip(memory) => read(memory, bytes),
+            Memory::Hip(memory) => read(memory, at, bytes),
         }
     }
 }

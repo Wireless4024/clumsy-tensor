@@ -327,10 +327,9 @@ less that lands while another chunk is filled. Two A100 over NVLink landed
 length timed there: it landed 256 MiB up to 7.5% sooner than the default and
 1 GiB 3 to 10% sooner. Each end of a linked pair lends four such chunks of
 its card, so the default takes 128 MiB of each card for each pair it links
-and `67108864` takes 256 MiB. A pair that lends more also takes longer to
-link, out of the time its gang has to start (`--rendezvous-deadline-ms`):
-0.6 to 0.75 s with the default between those two cards, and 5.7 to 6.5 s
-with `268435456`.
+and `67108864` takes 256 MiB. How long a pair takes to link does not grow
+with what it lends: two members on one RTX 4080 linked in 7 to 9 ms with the
+default and with `268435456`.
 
 The build of a program sets both lengths for every member of its gang: members
 of two builds are [refused](../runtime/gangs.md#what-ends-a-gang) when they
