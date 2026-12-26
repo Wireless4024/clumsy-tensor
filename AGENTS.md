@@ -33,7 +33,7 @@ Use the [design chapters](docs/src/design/index.md) for rationale and [CONTRIBUT
 
 - **Minimize total wall-clock time to the agreed deliverable.** Follow [focused verification](#focused-verification) for development and [give a reason for every explicit release command](#explicit-release-commands) before running it.
 - **Implement the agreed scope.** Follow the operator’s request, the approved plan and documented commitments. Existing code, tests and review findings are evidence, not authority to add requirements.
-  Fix concrete correctness or safety defects. Don’t redesign for a hypothetical caller or turn a reviewer’s proposed stronger guarantee into an acceptance gate.
+  Fix concrete correctness or safety defects in scope. Don’t redesign for a hypothetical caller or turn a reviewer’s proposed stronger guarantee into an acceptance gate.
   Keep approved numerical contracts. Fix stale assertions and docs when intended behavior changes.
 - **No backward compatibility before 1.0.** When replacing an API, update its in-tree callers and remove the old API in the same change. Do not retain aliases, deprecated wrappers or fallback paths to keep the old API working.
 - **Match owned storage to its lifetime.** Store uniquely owned strings and sequences whose length is fixed at runtime as `Box<str>` and `Box<[T]>`. Build with `String` or `Vec<T>` while the length changes. When multiple owners retain the same local string, carry one `Rc<str>` downstream and clone the handle, not the text. Borrow `&str` or `&[T]` for readers that need no ownership.
@@ -181,6 +181,18 @@ Fix links and preserve needed evidence before removing task-owned scratch. Task 
 
 Stop and ask if the owner or completion is unclear, the archive destination exists, or cleanup would touch another task’s work or evidence.
 
+## Known limitations and follow-ups
+
+Record problems, limitations and actionable improvements in the [task note](#local-task-state) as they surface during implementation, verification or independent review, even if unrelated to the task. Read-only reviewers pass findings to the coordinator.
+
+Collect unresolved findings from every included chunk under `## Known limitations and follow-ups` in the [PR description](.github/PULL_REQUEST_TEMPLATE.md#known-limitations-and-follow-ups). Keep the list current through review.
+
+- Use one bullet per finding. Name the component, behavior, impact and evidence or reproduction conditions. Link an existing issue with `Refs`, not a closing keyword.
+- Distinguish confirmed bugs, suspected issues, intentional limitations, verification gaps and proposed improvements. An unrun check is not evidence of a bug.
+- Keep private logs and local paths out of the PR. Report security concerns [privately](SECURITY.md#reporting-a-problem), never in the public list.
+
+Get operator approval before expanding scope, fixing unrelated problems or opening new issues. Listing an in-scope correctness or safety defect does not satisfy the [review requirements](#candidate-review-commits-and-independent-context).
+
 ## Candidate-review commits and independent context
 
 Use the agreed chunk as the unit of commit and independent review. Group related changes that share implementation and verification costs into one reviewable chunk. If the boundary is unclear, clarify it before splitting the work.
@@ -196,7 +208,7 @@ Full-size model runs are measurements for the task note. The one broad sweep is 
 **The release suite runs only on the operator's explicit request.** Do not run `cargo xtask test` for a commit, a review follow-up or a task, and do not carry permission over from an earlier run.
 A request covers one batch, reruns after a failure included, and ends the moment a run of it exits with status 0; a later run needs a new request. Record the operator's exact line of approval with the run. The operator's request for release qualification or a tag handoff under release-procedure is such a request.
 **A break that only the release suite finds is acceptable.** It is bisected and fixed there. Delivering the checked change comes before proving that nothing else moved.
-Fix findings or record a reviewed, named allowance with its rationale. The optional `tools/githooks/pre-commit` checks staged whitespace and working-tree formatting, not package checks.
+Fix in-scope findings or record a reviewed, named allowance with its rationale. The optional `tools/githooks/pre-commit` checks staged whitespace and working-tree formatting, not package checks.
 
 Start a fresh sub-agent for each new task, even if its role or checkout is unchanged. Resume an agent only for a continuation or correction of its own task. This applies to explorers and independent reviewers alike.
 
