@@ -403,8 +403,7 @@ pub struct Block {
     /// names it to another process and the [lender's](Lender::lend) words beside it, where
     /// the block was lent as one slot of `bytes`. `None` for a block that a landing has lent
     /// over this route before, whether or not a chunk of the transfer it was lent for was
-    /// written there: the
-    /// sender ends its send at a second descriptor for one number.
+    /// written there: the sender ends its send at a second descriptor for one number.
     pub fresh: Option<(Descriptor, Box<str>)>,
 }
 

@@ -354,7 +354,7 @@ with the default and with `268435456`. Two separate cards were not timed.
 A tensor that lands [with one copy](../runtime/gangs.md#limits) was timed
 with the default length alone.
 
-The build of a program sets both lengths for every member of its gang: members
+The build of a program sets these lengths for every member of its gang: members
 of two builds are [refused](../runtime/gangs.md#what-ends-a-gang) when they
 enter a World. Two ends of a route that were built with different values of
 `clumsy.gang.card.chunk_bytes` and enter no World do not link, and their

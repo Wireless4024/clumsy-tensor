@@ -164,9 +164,12 @@ impl World {
     /// host settle what their route crosses in while they join. A tensor crosses in chunks,
     /// of at most 4 MiB in host memory. Where both named a card and the cards can, they lend each other
     /// memory of them, and a chunk of 1 MiB or more that one sends from a tensor on its card
-    /// to a tensor on the other's passes through no host memory; after the first such
-    /// chunk of a tensor its next are as long as that memory holds
-    /// (`clumsy.gang.card.chunk_bytes`). A shorter chunk crosses in
+    /// to a tensor on the other's passes through no host memory. A tensor of 4 MiB or more
+    /// lands in memory its card lends for that tensor alone, which the sender's card writes
+    /// and the tensor then is: it is copied once, counted in
+    /// [block bytes](Self::block_bytes), and keeps that memory lent while it lives. Where a
+    /// card lends none for a tensor, its chunks after the first are as long as the memory
+    /// the pair lent each other holds (`clumsy.gang.card.chunk_bytes`). A shorter chunk crosses in
     /// host memory, so a pair that hands over short tensors alone counts no
     /// [card bytes](Self::card_bytes); `clumsy.mesh.card.min_chunk_bytes` sets that length
     /// when the program is built. A tensor on

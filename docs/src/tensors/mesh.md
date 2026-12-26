@@ -19,7 +19,7 @@ computation means and computes it, forward and backward. It does not make
 anything faster yet: a gang's payloads cross
 [as a route carries them](../runtime/gangs.md#how-a-payload-crosses), as host
 bytes but for the chunks of 1 MiB or more between two members whose cards
-lend each other memory.
+lend each other memory, where a tensor of 4 MiB or more lands with one copy.
 
 ## Split a feed-forward block over two slices
 
@@ -325,7 +325,8 @@ value would find there, however the value is cut.
   for one pair: two members of a gang on one host whose cards
   [lend each other memory](../runtime/gangs.md#how-a-payload-crosses) hand a
   contiguous value from card to card in chunks of 1 MiB or more, which pass
-  through no host memory. A shorter chunk of theirs is host bytes too. Between
+  through no host memory, and a value of 4 MiB or more lands there with one
+  copy. A shorter chunk of theirs is host bytes too. Between
   processes they cross [as a route carries them](../runtime/gangs.md#how-a-payload-crosses):
   through memory the two share on one address, and as bytes otherwise, in
   the session's framed TCP or over a fabric the program was built for.
