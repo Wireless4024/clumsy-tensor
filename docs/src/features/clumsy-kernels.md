@@ -39,7 +39,7 @@ tail padding, must be allocated and initialized.
 | Wide integer to BF16 casts | Ordinary U64/I64 inputs round directly to BF16 in software and native integer records, preserving low integer bits at rounding boundaries. |
 | Wide integer and float casts | Scalar U64/I64 conversions to/from F32/F64 work with software or native integers. Integer-to-float rounds once, ties to even; Rust float-to-integer casts saturate and map NaN to zero. Raw LLVM conversions retain their defined input domain. F64 endpoints require Float64 admission independently of Int64; constrained and vector conversion forms are not covered. |
 | F64 to narrow integer casts | Direct F64→I8/U8/I16/U16 saturation preserves F64 boundaries without rounding through F32. NaNs become zero and out-of-range values clamp to the destination range. Float64 is required; Int64 is not. |
-| [WGSL float comparisons](../backends/spirv.md#float-comparisons) | Ordered equality with either F32 infinity translates when the literal is used only for equality. This covers the Accurate SiLU limit in unary and DeltaNet shaders, not arithmetic with infinite literals. |
+| [WGSL F32 infinities](../backends/spirv.md#float-comparisons) | Ordered `==`, `<`, `>`, `<=` and `>=`, selections and control-flow joins preserve either infinity. This covers Accurate SiLU, extrema and attention sentinels, not direct arithmetic or stores of infinite literals. |
 | [WGSL arithmetic shifts](../backends/spirv.md#signed-integer-operations) | A scalar `OpShiftRightArithmetic` on a U32 word preserves its sign bit, including private array indexing in packed GGML products. Vector and other-width arithmetic shifts are not translated. |
 | [WGSL extended multiplication](../backends/spirv.md#multiply-high-and-number-extrema) | Scalar `OpUMulExtended` on U32 words returns both halves of the product. This covers GGML Stream-K scheduling and F32 nearest-resize backward bounds, not vector or wider products. |
 
@@ -414,9 +414,8 @@ scale sharing are supported, including partial cells and empty work. See
 [Tensor quantized storage](clumsy-tensor.md#quantized-storage) for the
 corresponding WGPU operations.
 
-The three grid encoders have portable SPIR-V but no WGSL
-translation: Naga rejects an infinite floating-point literal. Shader row
-collectives require the listed workgroup of 32 invocations. Check the
+The three grid encoders have both portable SPIR-V and WGSL translations.
+Shader row collectives require the listed workgroup of 32 invocations. Check the
 [Data source declarations](https://github.com/Wireless4024/clumsy-tensor/tree/main/clumsy-kernels/data/src)
 for entry names and the built receipts for the selected workgroup sizes.
 

@@ -664,7 +664,8 @@ For Q8_0 also load the [GGML shaders](clumsy-kernels.md#ggml-shader-entries).
 Encode complete blocks of 32 values. To pass a weight gradient straight through
 to the dense master, use `quantize_weight_training`, not `quantize`. This does
 not enable tracked [encoded products](#matmul-routes) on WGPU.
-`AbsMax` also needs the SPIR-V F32 maximum reduction. The built-in encoders keep the
+For nonempty inputs, `AbsMax` also needs the F32 maximum reduction from
+`reduce` and 512 invocations per workgroup. The built-in encoders keep the
 payload on the device and read back a status word. Importing a block-scale grid
 reads that grid for validation, not the codes. FP8 encoding supports a first-order
 straight-through gradient. Encoding does not support capture. Import requires detached inputs.
@@ -711,10 +712,11 @@ be accepted. See [model loading](../models/loading.md) and
 
 The head dimension is at most 512 for every entry except `F32PagedKv`, which
 has no such cap. On WGPU, BF16 attention streams keys through a fixed workgroup
-buffer instead of allocating a score matrix. It requires a compatible SPIR-V
-entry, not just WGSL. The [NN shaders](clumsy-kernels.md#attention-and-recurrent-shader-builds)
-accept independently strided K and V. KV append has WGSL entries, but F32 attention
-also needs compatible SPIR-V softmax shaders from `reduce` and a separate score tensor.
+buffer instead of allocating a score matrix. The [NN shaders](clumsy-kernels.md#attention-and-recurrent-shader-builds)
+accept independently strided K and V. KV append and both BF16 streaming
+forward entries have WGSL translations. F32 paged attention needs a separate
+score tensor and a matching softmax shader from `reduce`; not every row
+width has a WGSL translation.
 The F32 cache and F32 queries are forward only. Tracked Vulkan calls need the
 streaming training and backward entries, eleven storage bindings per shader
 stage (including the packet), and the finalization entry for the groups below.

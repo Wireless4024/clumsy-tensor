@@ -39,6 +39,10 @@ use sha2::{
     Sha256,
 };
 use std::{
+    collections::{
+        BTreeMap,
+        BTreeSet,
+    },
     env,
     fs,
     path::{
@@ -653,14 +657,33 @@ fn wgsl_input(bytes: &[u8]) -> Result<Option<WgslInput>> {
     const COMPOSITE_CONSTRUCT: u32 = 80;
     const BITCAST: u32 = 124;
     const U_MUL_EXTENDED: u32 = 151;
+    const LOGICAL_AND: u32 = 167;
+    const SELECT: u32 = 169;
     const I_EQUAL: u32 = 170;
+    const I_NOT_EQUAL: u32 = 171;
+    const U_LESS_THAN_EQUAL: u32 = 178;
     const F_ORD_EQUAL: u32 = 180;
+    const F_ORD_LESS: u32 = 184;
+    const F_ORD_GREATER: u32 = 186;
+    const F_ORD_LESS_EQUAL: u32 = 188;
+    const F_ORD_GREATER_EQUAL: u32 = 190;
     const SHIFT_RIGHT_ARITHMETIC: u32 = 195;
+    const BITWISE_AND: u32 = 199;
+    const PHI: u32 = 245;
+    const LOOP_MERGE: u32 = 246;
+    const SELECTION_MERGE: u32 = 247;
+    const LABEL: u32 = 248;
+    const BRANCH: u32 = 249;
+    const BRANCH_CONDITIONAL: u32 = 250;
+    const SWITCH: u32 = 251;
     #[derive(PartialEq)]
     enum Rewrite {
         Shift,
         Product,
         InfinityEqual,
+        InfinityOrder,
+        Select,
+        Phi(u32),
     }
     let (chunks, rest) = bytes.as_chunks::<4>();
     let words = chunks.iter().map(|&word| u32::from_le_bytes(word)).collect::<Vec<_>>();
@@ -670,8 +693,11 @@ fn wgsl_input(bytes: &[u8]) -> Result<Option<WgslInput>> {
     );
     let mut glsl = None;
     let (mut uint, mut sint, mut float) = (None, None, None);
-    let mut uint_pairs = std::collections::BTreeSet::new();
-    let mut infinities = std::collections::BTreeMap::new();
+    let mut uint_pairs = BTreeSet::new();
+    let mut infinities = BTreeMap::new();
+    let mut label = 0;
+    let mut after_phis = BTreeMap::new();
+    let mut before_branch = BTreeMap::new();
     let mut functions = words.len();
     let mut rewrites = Vec::new();
     let mut at = 5;
@@ -725,8 +751,35 @@ fn wgsl_input(bytes: &[u8]) -> Result<Option<WgslInput>> {
                 rewrites.push((at, Rewrite::Shift));
             }
             (SHIFT_RIGHT_ARITHMETIC, _) => bail!("expected scalar U32 OpShiftRightArithmetic"),
-            (F_ORD_EQUAL, &[_, _, a, b]) if infinities.contains_key(&a) || infinities.contains_key(&b) => {
-                rewrites.push((at, Rewrite::InfinityEqual));
+            (F_ORD_EQUAL | F_ORD_LESS | F_ORD_GREATER | F_ORD_LESS_EQUAL | F_ORD_GREATER_EQUAL, &[_, _, a, b])
+                if infinities.contains_key(&a) || infinities.contains_key(&b) =>
+            {
+                rewrites.push((
+                    at,
+                    if opcode == F_ORD_EQUAL {
+                        Rewrite::InfinityEqual
+                    } else {
+                        Rewrite::InfinityOrder
+                    },
+                ));
+            }
+            (SELECT, &[ty, _, _, a, b])
+                if Some(ty) == float && (infinities.contains_key(&a) || infinities.contains_key(&b)) =>
+            {
+                rewrites.push((at, Rewrite::Select));
+            }
+            (LABEL, &[id]) => label = id,
+            (PHI, [ty, _, pairs @ ..]) if !infinities.is_empty() => {
+                after_phis.insert(label, at + count);
+                let (pairs, rest) = pairs.as_chunks::<2>();
+                if Some(*ty) == float && pairs.iter().any(|[value, _]| infinities.contains_key(value)) {
+                    ensure!(rest.is_empty(), "incomplete OpPhi input");
+                    rewrites.push((at, Rewrite::Phi(label)));
+                }
+            }
+            (LOOP_MERGE | SELECTION_MERGE | BRANCH | BRANCH_CONDITIONAL | SWITCH, _) if !infinities.is_empty() => {
+                // A merge must stay immediately before its terminator.
+                before_branch.entry(label).or_insert(at);
             }
             _ => {}
         }
@@ -754,36 +807,59 @@ fn wgsl_input(bytes: &[u8]) -> Result<Option<WgslInput>> {
     let uint = integer(uint, 0)?;
     let needs = |kind| rewrites.iter().any(|(_, op)| *op == kind);
     let sint = needs(Rewrite::Shift).then(|| integer(sint, 1)).transpose()?;
+    let mut constant = |bits| -> Result<u32> {
+        let id = fresh()?;
+        lowered.extend([(4 << 16) | CONSTANT, uint, id, bits]);
+        Ok(id)
+    };
     let limbs = if needs(Rewrite::Product) {
-        let half = fresh()?;
-        let mask = fresh()?;
-        lowered.extend([(4 << 16) | CONSTANT, uint, half, 16]);
-        lowered.extend([(4 << 16) | CONSTANT, uint, mask, 0xffff]);
-        Some([half, mask])
+        Some([constant(16)?, constant(0xffff)?])
     } else {
         None
     };
-    // Keep the float constants available to other users, including OpPhi
-    // and constant composites. Only comparisons can make them dead.
-    let comparisons = needs(Rewrite::InfinityEqual);
-    let mut constants = std::collections::BTreeMap::new();
-    if comparisons {
-        for (id, bits) in infinities {
-            let constant = fresh()?;
-            lowered.extend([(4 << 16) | CONSTANT, uint, constant, bits]);
-            constants.insert(id, constant);
+    // Keep the original floats for any unhandled uses. A live literal must
+    // still fail validation, not silently change meaning or type.
+    let prune_constants = rewrites
+        .iter()
+        .any(|(_, op)| !matches!(op, Rewrite::Shift | Rewrite::Product));
+    let mut constants = BTreeMap::new();
+    if prune_constants {
+        for (&id, &bits) in &infinities {
+            constants.insert(id, constant(bits)?);
         }
     }
-    let mut start = functions;
+    let magnitude = if needs(Rewrite::InfinityOrder) {
+        Some((constant(0x7fff_ffff)?, constant(f32::INFINITY.to_bits())?))
+    } else {
+        None
+    };
+
+    // A phi input can come from a later block. Schedule casts on both sides
+    // before emitting in source order. In a phi-only block we must recover
+    // the F32 results before casting any of them for an outgoing edge.
+    #[derive(PartialEq, Eq, PartialOrd, Ord)]
+    enum Position {
+        AfterPhis,
+        BeforeBranch,
+        Replace,
+    }
+    let mut edits = BTreeMap::<_, Vec<u32>>::new();
     for (at, rewrite) in rewrites {
-        ensure!(start <= at, "SPIR-V operation outside a function");
-        lowered.extend_from_slice(&words[start..at]);
         let (ty, result, a, b) = (words[at + 1], words[at + 2], words[at + 3], words[at + 4]);
+        let mut code = Vec::new();
+        let mut bits = |code: &mut Vec<u32>, value| -> Result<u32> {
+            if let Some(&id) = constants.get(&value) {
+                return Ok(id);
+            }
+            let id = fresh()?;
+            code.extend([(4 << 16) | BITCAST, uint, id, value]);
+            Ok(id)
+        };
         match rewrite {
             Rewrite::Product => {
                 let limbs = limbs.expect("a product needs the limb constants");
-                let [low, high] = product_words(&mut lowered, &mut fresh, uint, limbs, a, b)?;
-                lowered.extend([(5 << 16) | COMPOSITE_CONSTRUCT, ty, result, low, high]);
+                let [low, high] = product_words(&mut code, &mut fresh, uint, limbs, a, b)?;
+                code.extend([(5 << 16) | COMPOSITE_CONSTRUCT, ty, result, low, high]);
             }
             Rewrite::Shift => {
                 // Private word indexing can introduce an arithmetic shift after
@@ -792,33 +868,89 @@ fn wgsl_input(bytes: &[u8]) -> Result<Option<WgslInput>> {
                 let sint = sint.expect("a shift needs the signed type");
                 let value = fresh()?;
                 let shifted = fresh()?;
-                lowered.extend([(4 << 16) | BITCAST, sint, value, a]);
-                lowered.extend([(5 << 16) | SHIFT_RIGHT_ARITHMETIC, sint, shifted, value, b]);
-                lowered.extend([(4 << 16) | BITCAST, uint, result, shifted]);
+                code.extend([(4 << 16) | BITCAST, sint, value, a]);
+                code.extend([(5 << 16) | SHIFT_RIGHT_ARITHMETIC, sint, shifted, value, b]);
+                code.extend([(4 << 16) | BITCAST, uint, result, shifted]);
             }
             Rewrite::InfinityEqual => {
                 // Each infinity has one bit pattern. Bit equality rejects every
                 // NaN too, but isn't general float equality (consider ±0).
-                let mut args = [a, b];
-                for arg in &mut args {
-                    if let Some(&constant) = constants.get(arg) {
-                        *arg = constant;
-                    } else {
-                        let cast = fresh()?;
-                        lowered.extend([(4 << 16) | BITCAST, uint, cast, *arg]);
-                        *arg = cast;
+                let (a, b) = (bits(&mut code, a)?, bits(&mut code, b)?);
+                code.extend([(5 << 16) | I_EQUAL, ty, result, a, b]);
+            }
+            Rewrite::InfinityOrder => {
+                let opcode = words[at] & 0xffff;
+                let less = matches!(opcode, F_ORD_LESS | F_ORD_LESS_EQUAL);
+                let inclusive = matches!(opcode, F_ORD_LESS_EQUAL | F_ORD_GREATER_EQUAL);
+                let (x, limit, less) = if infinities.contains_key(&b) {
+                    (a, b, less)
+                } else {
+                    (b, a, !less)
+                };
+                let x = bits(&mut code, x)?;
+                let positive = infinities[&limit] == f32::INFINITY.to_bits();
+                let limit = constants[&limit];
+                if less != positive {
+                    // Nothing is below -inf or above +inf. At most a tie can pass.
+                    let (op, lhs) = if inclusive { (I_EQUAL, x) } else { (I_NOT_EQUAL, limit) };
+                    code.extend([(5 << 16) | op, ty, result, lhs, limit]);
+                } else {
+                    // All non-NaNs lie in [-inf, +inf]. A strict comparison
+                    // excludes just the endpoint being tested, not the other one.
+                    let (mask, infinity) = magnitude.expect("an ordered comparison needs magnitude constants");
+                    let abs = fresh()?;
+                    let ordered = if inclusive { result } else { fresh()? };
+                    code.extend([(5 << 16) | BITWISE_AND, uint, abs, x, mask]);
+                    code.extend([(5 << 16) | U_LESS_THAN_EQUAL, ty, ordered, abs, infinity]);
+                    if !inclusive {
+                        let different = fresh()?;
+                        code.extend([(5 << 16) | I_NOT_EQUAL, ty, different, x, limit]);
+                        code.extend([(5 << 16) | LOGICAL_AND, ty, result, ordered, different]);
                     }
                 }
-                lowered.extend([(5 << 16) | I_EQUAL, ty, result, args[0], args[1]]);
+            }
+            Rewrite::Select => {
+                let yes = bits(&mut code, b)?;
+                let no = bits(&mut code, words[at + 5])?;
+                let selected = fresh()?;
+                code.extend([words[at], uint, selected, a, yes, no]);
+                code.extend([(4 << 16) | BITCAST, ty, result, selected]);
+            }
+            Rewrite::Phi(label) => {
+                let end = at + (words[at] >> 16) as usize;
+                code.extend_from_slice(&words[at..end]);
+                for [value, predecessor] in code[3..].as_chunks_mut::<2>().0 {
+                    let branch = *before_branch
+                        .get(predecessor)
+                        .context("missing OpPhi predecessor branch")?;
+                    *value = bits(edits.entry((branch, Position::BeforeBranch)).or_default(), *value)?;
+                }
+                code[1] = uint;
+                code[2] = fresh()?;
+                edits
+                    .entry((after_phis[&label], Position::AfterPhis))
+                    .or_default()
+                    .extend([(4 << 16) | BITCAST, ty, result, code[2]]);
             }
         }
-        start = at + 5;
+        edits.insert((at, Position::Replace), code);
+    }
+    let mut start = functions;
+    for ((at, position), code) in edits {
+        ensure!(start <= at, "SPIR-V operation outside a function");
+        lowered.extend_from_slice(&words[start..at]);
+        lowered.extend(code);
+        start = if position == Position::Replace {
+            at + (words[at] >> 16) as usize
+        } else {
+            at
+        };
     }
     lowered.extend_from_slice(&words[start..]);
     lowered[3] = bound;
     Ok(Some(WgslInput {
         bytes: lowered.into_iter().flat_map(u32::to_le_bytes).collect(),
-        prune_constants: comparisons,
+        prune_constants,
     }))
 }
 
@@ -1084,11 +1216,10 @@ mod capability_tests {
         words
     }
 
-    // One compute function compares a loaded F32 with both infinities and
-    // zero. Optionally also store the negative infinity as a float.
-    fn infinity_comparisons(store: bool) -> Vec<u8> {
-        let mut words = [
-            vec![0x0723_0203, 0x0001_0400, 0, 18, 0],
+    // %14 is a loaded F32, %7 and %8 are -inf and +inf, %9 is zero.
+    fn infinity_shader(bound: u32, body: impl IntoIterator<Item = Vec<u32>>) -> Vec<u8> {
+        [
+            vec![0x0723_0203, 0x0001_0400, 0, bound, 0],
             instruction(17, &[1]),
             instruction(14, &[0, 1]),
             instruction(15, &[5, 10, u32::from_le_bytes(*b"main"), 0]),
@@ -1108,17 +1239,19 @@ mod capability_tests {
             instruction(59, &[6, 13, 7]),
             instruction(61, &[4, 14, 12]),
         ]
-        .concat();
-        for (result, a, b) in [(15, 14, 7), (16, 8, 14), (17, 14, 9)] {
-            words.extend(instruction(180, &[3, result, a, b]));
-            words.extend(instruction(62, &[13, result]));
-        }
-        if store {
-            words.extend(instruction(62, &[12, 7]));
-        }
-        words.extend(instruction(253, &[]));
-        words.extend(instruction(56, &[]));
-        words.into_iter().flat_map(u32::to_le_bytes).collect()
+        .into_iter()
+        .chain(body)
+        .chain([instruction(253, &[]), instruction(56, &[])])
+        .flatten()
+        .flat_map(u32::to_le_bytes)
+        .collect()
+    }
+
+    fn infinity_comparisons(store: bool) -> Vec<u8> {
+        let comparisons = [(15, 14, 7), (16, 8, 14), (17, 14, 9)]
+            .into_iter()
+            .flat_map(|(result, a, b)| [instruction(180, &[3, result, a, b]), instruction(62, &[13, result])]);
+        infinity_shader(18, comparisons.chain(store.then(|| instruction(62, &[12, 7]))))
     }
 
     #[test]
@@ -1144,12 +1277,107 @@ mod capability_tests {
     }
 
     #[test]
+    fn wgsl_orders_both_infinity_endpoints_without_accepting_nans() {
+        let inf = f32::INFINITY;
+        for (a, b) in [(14, 7), (14, 8), (7, 14), (8, 14), (7, 8), (8, 8)] {
+            let ops = (15..)
+                .zip([180, 184, 186, 188, 190])
+                .map(|(id, op)| instruction(op, &[3, id, a, b]));
+            let input = super::wgsl_input(&infinity_shader(20, ops)).unwrap().unwrap();
+            let words = u32s(&input.bytes);
+            // Evaluate the generated integer comparisons against Rust's float
+            // predicates. No dependency on the order of temporary IDs.
+            for x in [-inf, f32::MIN, -0., 0., 1., f32::MAX, inf, f32::NAN, -f32::NAN] {
+                let mut values = vec![0u32; words[3] as usize];
+                values[14] = x.to_bits();
+                let mut at = 5;
+                while at < words.len() {
+                    let end = at + (words[at] >> 16) as usize;
+                    match words[at..end] {
+                        [0x4002b, _, id, bits] => values[id as usize] = bits,
+                        [0x4007c, _, id, value] => values[id as usize] = values[value as usize],
+                        [op, _, id, l, r] if id >= 15 => {
+                            let (l, r) = (values[l as usize], values[r as usize]);
+                            values[id as usize] = match op & 0xffff {
+                                167 | 199 => l & r,
+                                170 => u32::from(l == r),
+                                171 => u32::from(l != r),
+                                178 => u32::from(l <= r),
+                                code => panic!("unexpected comparison instruction {code}"),
+                            };
+                        }
+                        _ => {}
+                    }
+                    at = end;
+                }
+                let [l, r] = [a, b].map(|id| match id {
+                    7 => -inf,
+                    8 => inf,
+                    _ => x,
+                });
+                let expected = [l == r, l < r, l > r, l <= r, l >= r].map(u32::from);
+                assert_eq!(values[15..20], expected, "{l:?} vs {r:?}");
+            }
+        }
+    }
+
+    fn infinity_choices() -> Vec<u8> {
+        infinity_shader(
+            22,
+            [
+                instruction(186, &[3, 15, 14, 9]), // ordinary x > 0 stays float
+                instruction(169, &[4, 16, 15, 7, 14]),
+                instruction(247, &[18, 0]),
+                instruction(250, &[15, 18, 17]),
+                instruction(248, &[17]),
+                instruction(249, &[18]),
+                instruction(248, &[18]),
+                instruction(245, &[4, 19, 16, 11, 8, 17]),
+                instruction(245, &[4, 20, 7, 11, 14, 17]),
+                instruction(245, &[4, 21, 14, 11, 9, 17]),
+                instruction(62, &[12, 19]),
+                instruction(62, &[12, 20]),
+                instruction(62, &[12, 21]),
+            ],
+        )
+    }
+
+    #[test]
+    fn wgsl_carries_infinity_bits_across_selects_and_phi_edges() {
+        let input = super::wgsl_input(&infinity_choices()).unwrap().unwrap();
+        assert!(input.prune_constants);
+        let expected = [
+            instruction(186, &[3, 15, 14, 9]),
+            instruction(124, &[22, 25, 14]),
+            instruction(169, &[22, 26, 15, 23, 25]),
+            instruction(124, &[4, 16, 26]),
+            instruction(124, &[22, 27, 16]), // before the merge, not between it and the branch
+            instruction(247, &[18, 0]),
+            instruction(250, &[15, 18, 17]),
+            instruction(248, &[17]),
+            instruction(124, &[22, 29, 14]),
+            instruction(249, &[18]),
+            instruction(248, &[18]),
+            instruction(245, &[22, 28, 27, 11, 24, 17]),
+            instruction(245, &[22, 30, 23, 11, 29, 17]),
+            instruction(245, &[4, 21, 14, 11, 9, 17]), // the entire phi group stays together
+            instruction(124, &[4, 19, 28]),
+            instruction(124, &[4, 20, 30]),
+            instruction(62, &[12, 19]),
+        ]
+        .concat();
+        assert!(u32s(&input.bytes).windows(expected.len()).any(|op| op == expected));
+    }
+
+    #[test]
     #[ignore = "requires spirv-opt"]
-    fn wgsl_translates_infinity_comparisons_but_not_infinite_values() {
+    fn wgsl_translates_infinity_comparisons_and_choices_but_not_literal_stores() {
         let stage = std::env::temp_dir().join(format!("clumsy-wgsl-comparisons-{}", std::process::id()));
         std::fs::create_dir_all(&stage).unwrap();
         let (text, _, _) = super::portable_shader(&infinity_comparisons(false), &stage).unwrap();
         assert!(text.contains("bitcast<u32>") && text.contains("4286578688u") && text.contains("2139095040u"));
+        let (text, _, _) = super::portable_shader(&infinity_choices(), &stage).unwrap();
+        assert!(text.contains("bitcast<f32>") && text.contains("select("), "{text}");
         let error = super::portable_shader(&infinity_comparisons(true), &stage).unwrap_err();
         assert!(format!("{error:#}").contains("Float literal is infinite"), "{error:#}");
         std::fs::remove_dir_all(stage).unwrap();

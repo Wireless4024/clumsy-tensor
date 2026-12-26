@@ -677,12 +677,18 @@ legalization on both paths because the pinned LLVM 23 backend emits Kernel-only
 implementation assume that no NaN or infinity occurs; the bit tests hold even
 then, the ordered comparisons only where the driver honors NaN.
 
-WGSL cannot represent an infinite floating-point constant. For ordered equality
-with a scalar F32 infinity, the translator compares the U32 bits instead. Only
-the matching infinity has that pattern: neither a NaN nor the largest finite
-value matches. This lets Accurate SiLU test for negative infinity and return
-negative zero. Other uses of the infinite constant, such as carrying it as a
-running maximum, still prevent translation. The native SPIR-V is unchanged.
+WGSL cannot represent an infinite floating-point constant. The translator
+handles scalar F32 infinity in the five ordered comparisons above using U32
+bits. Each infinity has one pattern. Clearing the sign bit gives a magnitude
+larger than positive infinity only for NaNs. Thus `x < +∞` accepts negative
+infinity and the largest finite F32, but neither positive infinity nor a NaN.
+
+Selections and control-flow joins (`OpSelect` and `OpPhi`) carry those same
+bits and reinterpret the result as F32. This preserves a running maximum's
+negative-infinity initializer and the positive-infinity marker for an empty
+attention row. Subsequent float operations still depend on the driver's
+handling of special values. A literal used directly in arithmetic or a store
+still prevents translation. The native SPIR-V is unchanged.
 
 ## Workgroup memory and barriers
 
