@@ -331,7 +331,7 @@ def main():
     metadata = dict(revision=output("git", "rev-parse", "HEAD"), dirty=bool(output("git", "status", "--porcelain")),
                     compiler=compiler, llvm=llvm, profile="release", host_features=host_features(plans),
                     kernel=platform.release(), machine=platform.node(), numpy=np.__version__,
-                    families=families(cases), seed=141, reference="NumPy FP64 rounded to FP32")
+                    families=families(cases), seed=141, reference="NumPy FP64 rounded to output storage")
     with tempfile.TemporaryDirectory(dir=dest) as tmp:
         folder = Path(tmp).resolve()
         build(cards, plans, cases, folder)

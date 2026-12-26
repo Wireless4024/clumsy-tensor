@@ -20,21 +20,27 @@ class Case:
     op: str
     shape: tuple[int, ...]
     layout: str = "contiguous"
+    dtype: str = "F32"
+
+    @property
+    def torch_dtype(self):
+        return {"F32": "torch.float32", "F16": "torch.float16", "BF16": "torch.bfloat16"}[self.dtype]
 
     @property
     def key(self):
         dims = 'x'.join(map(str, self.shape))
         suffix = "" if self.layout == "contiguous" else f"-{self.layout}"
-        return f"{self.op}-f32-{dims}{suffix}"
+        return f"{self.op}-{self.dtype.lower()}-{dims}{suffix}"
 
     @property
     def description(self):
+        precision = {"F32": "FP32", "F16": "FP16", "BF16": "BF16"}[self.dtype]
         if self.op == "matmul":
             m, k, n = self.shape
-            return f"FP32 - {m} x {k} x {n} (M K N) - B {self.layout}"
+            return f"{precision} - {m} x {k} x {n} (M K N) - B {self.layout}"
         rows, cols = self.shape
         layout = "Row broadcast" if self.layout == "broadcast" else self.layout.title()
-        return f"FP32 - {rows} x {cols} - {layout}"
+        return f"{precision} - {rows} x {cols} - {layout}"
 
     @property
     def output_shape(self):
@@ -84,15 +90,20 @@ BINARY_CASES = elementwise_cases(BINARY, (*LAYOUTS, "broadcast"))
 TERNARY_CASES = elementwise_cases(TERNARY, (*LAYOUTS, "broadcast"))
 ELEMENTWISE = UNARY_CASES + BINARY_CASES + TERNARY_CASES
 SOFTMAX = Case("softmax", (4096, 4096))
-TENSOR = [Case(op, shape, layout)
-          for op, shape in [("softmax", SOFTMAX.shape), ("exp", (1024, 1024)), ("silu", (1024, 1024)),
-                            ("sum", (1024, 1024)), ("rms_norm", (1024, 1024))]
-          for layout in LAYOUTS]
-GEMM = [Case("matmul", shape, layout) for shape in [(1024, 1024, 1024), (512, 768, 1024)] for layout in LAYOUTS]
+# Only enumerate storage types admitted by each Tensor operation. Fixtures,
+# PTS parsers and merged graphs all take their cases from this catalog.
+TENSOR = [Case(op, shape, layout, dtype)
+          for op, shape, dtypes in [("softmax", SOFTMAX.shape, ("F32", "BF16")),
+                                    ("exp", (1024, 1024), ("F32",)), ("silu", (1024, 1024), ("F32",)),
+                                    ("sum", (1024, 1024), ("F32",)), ("rms_norm", (1024, 1024), ("F32", "BF16"))]
+          for dtype in dtypes for layout in LAYOUTS]
+GEMM = [Case("matmul", shape, layout, dtype) for dtype in ("F32", "F16", "BF16")
+        for shape in ((1024, 1024, 1024), (512, 768, 1024)) for layout in LAYOUTS]
 # The short Tensor selection and the elementwise sweep share exp and SiLU.
 WORKLOADS = {"softmax": [SOFTMAX], "tensor": TENSOR, "gemm": GEMM, "unary": UNARY_CASES,
              "binary": BINARY_CASES, "ternary": TERNARY_CASES, "elementwise": ELEMENTWISE,
              "irregular": [case for case in ELEMENTWISE if case.shape in IRREGULAR_SHAPES],
+             "reduced": [case for case in TENSOR + GEMM if case.dtype != "F32"],
              "all": list(dict.fromkeys(TENSOR + ELEMENTWISE + GEMM))}
 CASES = {case.key: case for case in WORKLOADS["all"]}
 TITLES = {op: op.title() for op in (*UNARY, *BINARY, *TERNARY, "softmax", "sum")}
@@ -127,11 +138,17 @@ def validate(card, row):
             or row["shape"] != case.output_shape
             or row["scope"].split(";")[0] != ("prepared-blas" if direct else "tensor-call")):
         raise ValueError(f"wrong device, layout or timing contract: {impl} {case.key}")
+    dtype = case.torch_dtype if impl == "torch" else case.dtype
+    if row["input_dtype"] != dtype or row.get("output_dtype", dtype if case.dtype == "F32" else None) != dtype:
+        raise ValueError(f"wrong storage dtype: {impl} {case.key}")
     if impl == "torch":
-        if (row["framework"], row["input_dtype"], row["fp32_precision"]) != ("pytorch", "torch.float32", "ieee"):
+        if (row["framework"], row["fp32_precision"]) != ("pytorch", "ieee"):
             raise ValueError("wrong PyTorch precision")
+        if case.op == "matmul" and case.dtype != "F32":
+            if row["reduced_precision_reduction"] != (case.dtype == "BF16") or row["fp16_accumulation"]:
+                raise ValueError(f"wrong PyTorch GEMM precision: {case.key}")
     else:
-        if (row["framework"], row["input_dtype"], row["numerical_policy"]) != ("clumsy", "F32", "Pytorch"):
+        if (row["framework"], row["numerical_policy"]) != ("clumsy", "Pytorch"):
             raise ValueError("wrong Clumsy precision or policy")
         calls = row["warmup"] + row["iterations"] * row["samples"] + (1 if direct else 2)
         if row["vendor_executions"] != (calls if impl in ("blas", "direct") else 0):
@@ -165,8 +182,9 @@ def families(cases):
             result.add("ternary")
         else:
             result.add("reduce")
-            if case.layout == "transposed":
-                result.add("data")  # Tensor may pack the last axis inside the call.
+            # Tensor packs transposed rows and widens/narrows BF16 softmax inside the call.
+            if case.layout == "transposed" or (case.op == "softmax" and case.dtype == "BF16"):
+                result.add("data")
     return sorted(result)
 
 
@@ -200,6 +218,25 @@ def elementwise_reference(op, z, arrays):
     return getattr(np, op)(z)
 
 
+def storage(values, dtype):
+    """NPY has no BF16. Store its bits, rounding finite FP32 values to nearest even."""
+    import numpy as np
+
+    if dtype == "BF16":
+        bits = values.astype(np.float32, copy=False).view(np.uint32)
+        return ((bits + 0x7fff + ((bits >> 16) & 1)) >> 16).astype(np.uint16)
+    return values.astype({"F16": np.float16, "F32": np.float32}[dtype], copy=False)
+
+
+def wide(values):
+    """Form the independent reference from the exact floating operands the runners read."""
+    import numpy as np
+
+    if values.dtype == np.uint16:
+        values = (values.astype(np.uint32) << 16).view(np.float32)
+    return values.astype(np.float64)
+
+
 def fixture(folder, cases):
     import numpy as np
 
@@ -212,16 +249,15 @@ def fixture(folder, cases):
         arrays = {}
         if op == "matmul":
             m, k, n = case.shape
-            x = rng.uniform(-0.25, 0.25, (m, k)).astype(np.float32)
-            rhs = rng.uniform(-0.25, 0.25, (k, n)).astype(np.float32)
-            arrays["rhs"] = rhs
-            expected = x.astype(np.float64) @ rhs.astype(np.float64)
+            x = storage(rng.uniform(-0.25, 0.25, (m, k)), case.dtype)
+            arrays["rhs"] = storage(rng.uniform(-0.25, 0.25, (k, n)), case.dtype)
+            expected = wide(x) @ wide(arrays["rhs"])
             atol, rtol = 2e-4, 1e-4
         else:
-            x = rng.standard_normal(case.shape, dtype=np.float32)
+            x = storage(rng.standard_normal(case.shape, dtype=np.float32), case.dtype)
             if op in ("log", "sqrt", "rsqrt", "reciprocal"):
                 x = np.abs(x) + np.float32(0.125)
-            z = x.astype(np.float64)
+            z = wide(x)
             atol, rtol = (0, 0) if op in EXACT else (1e-6, 1e-5)
             if op == "softmax":
                 z -= z.max(axis=-1, keepdims=True)
@@ -232,8 +268,8 @@ def fixture(folder, cases):
                 expected = z.sum(axis=-1, keepdims=True)
                 atol = 1e-4
             elif op == "rms_norm":
-                arrays["weight"] = rng.uniform(0.5, 1.5, x.shape[-1]).astype(np.float32)
-                expected = z / np.sqrt((z * z).mean(axis=-1, keepdims=True) + 1e-5) * arrays["weight"]
+                arrays["weight"] = storage(rng.uniform(0.5, 1.5, x.shape[-1]), case.dtype)
+                expected = z / np.sqrt((z * z).mean(axis=-1, keepdims=True) + 1e-5) * wide(arrays["weight"])
             elif op in UNARY or op in BINARY or op in TERNARY:
                 for name, shape in case.input_shapes().items():
                     if name == "input":
@@ -262,9 +298,13 @@ def fixture(folder, cases):
             np.save(path, array)
             paths[name] = f"../{path.name}"
         ref = folder / f"{case.key}-expected.npy"
-        np.save(ref, expected.astype(np.float32))
+        np.save(ref, storage(expected, case.dtype))
+        # Two storage epsilons; retain the operation's absolute floor near zero.
+        rtol = {"F16": 1 / 512, "BF16": 1 / 64}.get(case.dtype, rtol)
         records[case.key] = dict(name=case.key, op=op, inputs=paths, atol=atol, rtol=rtol,
                                  expected=dict.fromkeys(("cuda", "hip", "cpu"), f"../{ref.name}"))
+        if case.dtype == "BF16":
+            records[case.key]["bf16_bits"] = True
         if case.input_offset:
             records[case.key]["input_columns"] = [case.input_offset, x.shape[1]]
         if op == "rms_norm":

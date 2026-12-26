@@ -22,6 +22,13 @@ use clumsy_tensor::operation::normalization::{
 use clumsy_tensor::operation::reduction;
 use clumsy_tensor::operation::sorting;
 use clumsy_tensor::operation::spatial;
+use clumsy_tensor::{
+    BF16,
+    Cast,
+    CastImpl,
+    F16,
+    TensorElement,
+};
 use serde::Deserialize;
 use std::{
     collections::BTreeMap,
@@ -44,6 +51,9 @@ struct Case {
     inputs: BTreeMap<String, PathBuf>,
     /// (start, length) of the logical input columns in a padded NPY matrix.
     input_columns: Option<[usize; 2]>,
+    /// NumPy has no native BF16: the input and reference files hold its U16 bits.
+    #[serde(default)]
+    bf16_bits: bool,
     expected: BTreeMap<String, PathBuf>,
     eps: Option<f64>,
     kernel: Option<[usize; 2]>,
@@ -129,9 +139,23 @@ enum Operation {
     Dropout,
 }
 enum HostValues {
-    Float(Vec<f32>),
+    Float(DType, Box<[f32]>),
     Double(Vec<f64>),
     Index(Vec<u32>),
+}
+impl HostValues {
+    fn floats<T: TensorElement + CastImpl<f32>>(values: &[T]) -> Self {
+        // Widen only for comparison, retaining the storage type as part of the gate.
+        Self::Float(T::DTYPE, values.iter().map(|&x| x.conv::<f32>()).collect())
+    }
+
+    fn kind(&self) -> DType {
+        match self {
+            Self::Float(dtype, _) => *dtype,
+            Self::Double(_) => DType::F64,
+            Self::Index(_) => DType::U32,
+        }
+    }
 }
 struct HostTensor {
     shape: Vec<usize>,
@@ -142,16 +166,25 @@ struct CaseRun {
     expected: HostTensor,
 }
 
+async fn load(path: PathBuf, case: &Case, device: &Device) -> Result<Tensor> {
+    let value = npy::load(path, device).await?;
+    if case.bf16_bits {
+        ensure!(value.dtype() == DType::U16, "expected BF16 bits in a U16 array");
+        return value.reinterpret(DType::BF16);
+    }
+    Ok(value)
+}
+
 async fn input(root: &Path, case: &Case, name: &str, device: &Device) -> Result<Tensor> {
     let path = case.inputs.get(name).with_context(|| format!("missing input {name}"))?;
-    let value = npy::load(root.join(path), device).await?;
+    let value = load(root.join(path), case, device).await?;
     ensure!(
         match name {
             "targets" | "indices" => value.dtype() == DType::I64,
             "mask" => value.dtype() == DType::U8,
-            _ => matches!(value.dtype(), DType::F32 | DType::F64),
+            _ => matches!(value.dtype(), DType::F16 | DType::BF16 | DType::F32 | DType::F64),
         },
-        "input {name} must be F32/F64, I64 targets/indices or a U8 mask, got {:?}",
+        "input {name} must be F16/BF16/F32/F64, I64 targets/indices or a U8 mask, got {:?}",
         value.dtype()
     );
     if name == "input"
@@ -166,7 +199,9 @@ async fn host(value: Tensor) -> Result<HostTensor> {
     let shape = value.layout().dims().collect();
     let value = value.to_device(&Device::Cpu).await?.contiguous().await?;
     let values = match value.dtype() {
-        DType::F32 => HostValues::Float(value.as_slice::<f32>()?.to_vec()),
+        DType::F16 => HostValues::floats::<F16>(&value.as_slice::<F16>()?),
+        DType::BF16 => HostValues::floats::<BF16>(&value.as_slice::<BF16>()?),
+        DType::F32 => HostValues::floats::<f32>(&value.as_slice::<f32>()?),
         DType::F64 => HostValues::Double(value.as_slice::<f64>()?.to_vec()),
         DType::U32 => HostValues::Index(value.as_slice::<u32>()?.to_vec()),
         DType::I64 => HostValues::Index(
@@ -176,7 +211,7 @@ async fn host(value: Tensor) -> Result<HostTensor> {
                 .map(|&v| u32::try_from(v))
                 .collect::<std::result::Result<_, _>>()?,
         ),
-        dtype => bail!("output must be F32/F64 or an index tensor, got {dtype:?}"),
+        dtype => bail!("output must be F16/BF16/F32/F64 or an index tensor, got {dtype:?}"),
     };
     Ok(HostTensor { shape, values })
 }
@@ -438,7 +473,7 @@ async fn run_case(root: &Path, case: &Case, backend: &str, device: &Device) -> R
         .get(backend)
         .with_context(|| format!("missing PyTorch {backend} reference"))?;
     let actual = host(actual).await?;
-    let expected = host(npy::load(root.join(expected), &Device::Cpu).await?).await?;
+    let expected = host(load(root.join(expected), case, &Device::Cpu).await?).await?;
     ensure!(
         actual.shape == expected.shape,
         "output shape {:?} differs from reference {:?}",
@@ -446,7 +481,7 @@ async fn run_case(root: &Path, case: &Case, backend: &str, device: &Device) -> R
         expected.shape
     );
     ensure!(
-        std::mem::discriminant(&actual.values) == std::mem::discriminant(&expected.values),
+        actual.values.kind() == expected.values.kind(),
         "output kind differs from reference"
     );
     Ok(CaseRun { actual, expected })
@@ -540,14 +575,16 @@ async fn benchmark(root: &Path, suite: &Suite, backend: &str, ordinal: usize, ti
         let inputs = if prepared_blas { &Device::Cpu } else { &device };
         let values = prepare(root, case, inputs).await?;
         let expected = host(
-            npy::load(
+            load(
                 root.join(case.expected.get(backend).context("missing reference")?),
+                case,
                 &Device::Cpu,
             )
             .await?,
         )
         .await?;
         let first = vendor_executions(&device);
+        let output_dtype;
         let (mut wall, mut gpu, executions) = if prepared_blas {
             #[cfg(any(feature = "cublaslt", feature = "hipblaslt"))]
             {
@@ -555,6 +592,7 @@ async fn benchmark(root: &Path, suite: &Suite, backend: &str, ordinal: usize, ti
                     println!("PYTORCH_BENCH_SKIP {}", case.name);
                     continue;
                 };
+                output_dtype = values["input"].dtype();
                 times
             }
             #[cfg(not(any(feature = "cublaslt", feature = "hipblaslt")))]
@@ -562,6 +600,7 @@ async fn benchmark(root: &Path, suite: &Suite, backend: &str, ordinal: usize, ti
         } else {
             let output = evaluate(case, &values).await?;
             ensure!(output.device() == device.as_ref(), "benchmark output on wrong device");
+            output_dtype = output.dtype();
             let before = host(output).await?;
             ensure!(
                 compare(case, &format!("clumsy.{backend}/reference"), &before, &expected),
@@ -620,6 +659,7 @@ async fn benchmark(root: &Path, suite: &Suite, backend: &str, ordinal: usize, ti
             serde_json::json!({"framework":"clumsy","case":case.name,"device":backend,
             "ordinal":ordinal,"strides":strides,"input_shapes":shapes,"input_dtype":format!("{:?}",values["input"].dtype()),
             "input_offset":values["input"].start_offset(),
+            "output_dtype":format!("{output_dtype:?}"),
             "numerical_policy":format!("{:?}",clumsy_compute::ops::NumericalPolicy::default()),
             "vendor_executions":executions,"shape":expected.shape,"warmup":warmup,"samples":samples,"iterations":iterations,
             "wall_us":wall[samples/2],"wall_samples_us":wall,"event_us":gpu.get(samples/2),"event_samples_us":gpu,
@@ -745,7 +785,7 @@ fn compare(case: &Case, label: &str, actual: &HostTensor, expected: &HostTensor)
         return false;
     }
     match (&actual.values, &expected.values) {
-        (HostValues::Float(a), HostValues::Float(b)) => compare_f32(case, label, a, b),
+        (HostValues::Float(x, a), HostValues::Float(y, b)) if x == y => compare_f32(case, label, a, b),
         (HostValues::Double(a), HostValues::Double(b)) => compare_f64(case, label, a, b),
         (HostValues::Index(a), HostValues::Index(b)) => {
             let failed = a.iter().zip(b).filter(|(a, b)| a != b).count() + a.len().abs_diff(b.len());
@@ -772,7 +812,7 @@ fn main() -> Result<()> {
     };
     if root == "--help" || root == "-h" {
         println!(
-            "usage: pytorch_parity <suite-directory> [--device cpu|cuda|both] [--bench [--ordinal N] [--prepared-blas]] [--case NAME] [--warmup N] [--samples N] [--iterations N]\nDefault: cpu. Parity runs CPU/CUDA concurrently; benchmarks also accept --device hip and run sequentially. GPU benchmarks default to ordinal 0. --prepared-blas measures only dense FP32 GEMM with a cached vendor plan.\nCUDA/PyTorch CUDA parity is required. CPU and cross-device numerical comparisons are diagnostic; execution/data errors always fail."
+            "usage: pytorch_parity <suite-directory> [--device cpu|cuda|both] [--bench [--ordinal N] [--prepared-blas]] [--case NAME] [--warmup N] [--samples N] [--iterations N]\nDefault: cpu. Parity runs CPU/CUDA concurrently; benchmarks also accept --device hip and run sequentially. GPU benchmarks default to ordinal 0. --prepared-blas measures dense FP32/FP16/BF16 GEMM with a cached vendor plan.\nCUDA/PyTorch CUDA parity is required. CPU and cross-device numerical comparisons are diagnostic; execution/data errors always fail."
         );
         return Ok(());
     }
@@ -964,7 +1004,7 @@ mod tests {
         .unwrap();
         let float = |values: Vec<f32>| HostTensor {
             shape: vec![values.len()],
-            values: HostValues::Float(values),
+            values: HostValues::floats(&values),
         };
         let expected = float(vec![f32::NAN, f32::INFINITY, 1.]);
         assert!(!compare(&case, "strict", &expected, &expected));
@@ -995,5 +1035,10 @@ mod tests {
             &double(1.)
         ));
         assert!(!compare(&case, "dtype", &double(1.), &float(vec![1.])));
+        let half = |values| HostTensor { shape: vec![1], values };
+        let fp16 = half(HostValues::floats(&[1f32.conv::<F16>()]));
+        let bf16 = half(HostValues::floats(&[1f32.conv::<BF16>()]));
+        assert!(compare(&case, "bf16", &bf16, &bf16));
+        assert!(!compare(&case, "storage", &fp16, &bf16));
     }
 }

@@ -1,4 +1,5 @@
 """Exercise the launcher without building kernels or opening any GPUs."""
+from dataclasses import replace
 import fcntl
 import json
 import os
@@ -15,7 +16,7 @@ from xml.etree import ElementTree as ET
 import benchmark
 import pts
 import report
-from workloads import CASES, GEMM, SOFTMAX, WORKLOADS, families, fixture, ratios, selected, validate
+from workloads import CASES, GEMM, SOFTMAX, WORKLOADS, families, fixture, ratios, selected, storage, validate
 
 
 def sample(card, case, impl, time=10.123):
@@ -26,8 +27,11 @@ def sample(card, case, impl, time=10.123):
                warmup=10, samples=15, iterations=50, event_us=time, event_samples_us=[time] * 15,
                wall_us=time, wall_samples_us=[time] * 15, scope='prepared-blas' if direct else 'tensor-call')
     if impl == 'torch':
-        return dict(row, framework='pytorch', input_dtype='torch.float32', fp32_precision='ieee')
-    return dict(row, framework='clumsy', input_dtype='F32', numerical_policy='Pytorch',
+        if case.op == 'matmul' and case.dtype != 'F32':
+            row.update(fp16_accumulation=False, reduced_precision_reduction=case.dtype == 'BF16')
+        return dict(row, framework='pytorch', input_dtype=case.torch_dtype, output_dtype=case.torch_dtype,
+                    fp32_precision='ieee')
+    return dict(row, framework='clumsy', input_dtype=case.dtype, output_dtype=case.dtype, numerical_policy='Pytorch',
                 vendor_executions=761 if direct else 762 if impl == 'blas' else 0)
 
 
@@ -136,7 +140,7 @@ class Launcher(unittest.TestCase):
         irregular = WORKLOADS['irregular']
         self.assertEqual(len(cases), 210)
         self.assertEqual(len(irregular), 96)
-        self.assertEqual(len(CASES), 220)
+        self.assertEqual(len(CASES), 232)
         self.assertEqual(set(irregular), {c for c in cases if c.shape[0] != c.shape[1]})
         self.assertEqual(len(CASES), len(WORKLOADS['all']))
         self.assertEqual(families(cases), ['binary', 'ternary', 'unary'])
@@ -151,6 +155,66 @@ class Launcher(unittest.TestCase):
                 pairs = {(shape, layout) for shape in ((63, 65), (1023, 1025)) for layout in ('contiguous', 'sliced')}
                 self.assertEqual({(c.shape, c.layout) for c in cases if c.op == op},
                                  pairs | {((n, n), layout) for n in (64, 1024) for layout in layouts})
+
+    def test_reduced_selection(self):
+        cases = WORKLOADS['reduced']
+        self.assertEqual(len(cases), 12)
+        self.assertEqual(set(cases), {c for c in CASES.values() if c.dtype != 'F32'})
+        self.assertEqual(families(cases), ['data', 'nn', 'reduce'])
+        self.assertEqual(families([CASES['softmax-bf16-4096x4096']]), ['data', 'reduce'])
+        norms = {replace(c, dtype='BF16') for c in WORKLOADS['tensor']
+                 if c.dtype == 'F32' and c.op in ('softmax', 'rms_norm')}
+        products = {replace(c, dtype=d) for c in GEMM if c.dtype == 'F32' for d in ('F16', 'BF16')}
+        self.assertEqual(set(cases), norms | products)
+        for impl, expected in [('portable', set(cases)), ('torch', set(cases)), ('vendor', norms),
+                               ('blas', products), ('direct', products)]:
+            self.assertEqual(set(selected(cases, impl)), expected)
+            for case in expected:
+                row = sample(self.card, case, impl)
+                self.assertEqual(validate(vars(self.card), row), case)
+                for field in ('input_dtype', 'output_dtype'):
+                    with self.assertRaises(ValueError):
+                        validate(vars(self.card), dict(row, **{field: 'torch.float32' if impl == 'torch' else 'F32'}))
+                if impl == 'torch' and case.op == 'matmul':
+                    for flag in ('fp16_accumulation', 'reduced_precision_reduction'):
+                        with self.assertRaises(ValueError):
+                            validate(vars(self.card), dict(row, **{flag: not row[flag]}))
+
+    def test_reduced_fixtures(self):
+        import numpy as np
+
+        # Halfway between two BF16 values: round to even on both sides of zero.
+        ties = np.array([1 + 1/256, 1 + 3/256, -1 - 1/256, -1 - 3/256], dtype=np.float32)
+        np.testing.assert_array_equal(storage(ties, 'BF16'), [0x3f80, 0x3f82, 0xbf80, 0xbf82])
+        cases = [replace(c, shape=(7, 13, 9) if c.op == 'matmul' else (7, 13)) for c in WORKLOADS['reduced']]
+        fixture(self.directory, cases)
+        folder = self.directory / 'portable'
+        records = json.loads((folder / 'manifest.json').read_text())['cases']
+        self.assertEqual([r['name'] for r in records], [c.key for c in cases])
+        for case, record in zip(cases, records):
+            bf16 = case.dtype == 'BF16'
+            self.assertEqual(record.get('bf16_bits', False), bf16)
+            self.assertEqual(record['rtol'], 1/64 if bf16 else 1/512)
+            self.assertEqual(record['atol'], {'matmul': 2e-4, 'softmax': 1e-7, 'rms_norm': 1e-6}[case.op])
+
+            def load(path, name=None):
+                a = np.load(folder / path)
+                self.assertEqual(a.dtype, np.uint16 if bf16 else np.float16)
+                if name:
+                    self.assertEqual([s // a.itemsize for s in a.strides], case.strides()[name])
+                if bf16:
+                    a = (a.astype(np.uint32) << 16).view(np.float32)
+                return a.astype(np.float64)
+
+            values = {k: load(path, k) for k, path in record['inputs'].items()}
+            x = values['input']
+            if case.op == 'matmul':
+                reference = x @ values['rhs']
+            elif case.op == 'softmax':
+                reference = np.exp(x) / np.exp(x).sum(axis=1, keepdims=True)
+            else:
+                reference = x * values['weight'] / np.sqrt(np.mean(x**2, axis=1, keepdims=True) + record['eps'])
+            np.testing.assert_allclose(load(record['expected']['cpu']), reference, rtol=1/256 if bf16 else 1/2048)
 
     def test_elementwise_inputs(self):
         import numpy as np
@@ -278,8 +342,8 @@ class Launcher(unittest.TestCase):
             folder.mkdir()
             directories.append(folder)
             rows = [sample(card, case, impl, 10. if impl == 'torch' else 8.125 + card.ordinal)
-                    for case in GEMM[:2] for impl in ['portable', 'blas', 'direct', 'torch']]
-            rows.append(sample(card, SOFTMAX, 'portable'))
+                    for case in GEMM if case.shape == GEMM[0].shape for impl in ['portable', 'blas', 'direct', 'torch']]
+            rows.extend(sample(card, case, 'portable') for case in (SOFTMAX, CASES['softmax-bf16-4096x4096']))
             rows.extend(sample(card, CASES[key], impl) for impl in ('portable', 'torch')
                         for key in ('add-f32-64x64', 'add-f32-64x64-transposed', 'add-f32-64x64-broadcast',
                                     'add-f32-63x65', 'add-f32-63x65-sliced',
@@ -292,7 +356,7 @@ class Launcher(unittest.TestCase):
             (folder / 'test.json').write_text(json.dumps(result))
         report.export(os.environ['CLUMSY_TEST_PTS'], directories, self.directory)
         graphs = ET.parse(self.directory / 'composite.xml').findall('Result')
-        self.assertEqual(len(graphs), 23)
+        self.assertEqual(len(graphs), 36)
         for graph in graphs:
             key = graph.findtext('Arguments')
             entries = graph.findall('Data/Entry')

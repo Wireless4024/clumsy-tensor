@@ -79,7 +79,19 @@ Both runners load the full padded `input` matrix on the selected device and
 narrow its columns before checking or timing. The result reports the view's
 shape, strides and `input_offset` in elements, not bytes.
 
-Both timers include matmul. For a suite of dense two-dimensional FP32 matmuls,
+The Phoronix `--workload reduced` fixtures use native NPY FP16 or, for BF16,
+`bf16_bits: true` with U16 arrays. Both runners reinterpret those bits without
+changing strides. The NumPy reference uses the stored inputs widened to FP64
+and rounds its output to storage precision (BF16 via FP32, ties to even).
+The runners check shape and storage dtype before comparing in FP32 outside
+the timed call. The absolute tolerances are `2e-4` for GEMM, `1e-6` for
+RMSNorm and `1e-7` for softmax. Relative tolerances are twice the storage
+epsilon: `1/512` for FP16 and `1/64` for BF16. No outliers are allowed.
+
+Both timers use FP32 accumulation for FP16 and BF16 GEMMs. FP16 accumulation
+and FP16 split-K reduction are disabled. BF16 permits rounding split-K
+partials through BF16; this doesn't mean a particular plan uses split-K.
+For a suite of dense two-dimensional FP32, FP16 or BF16 matmuls,
 `--bench --prepared-blas` in the Rust runner times the selected GPU's BLASLt
 adapter directly with a cached plan and resident output. This requires the
 matching `cublaslt` or `hipblaslt` feature and is not Tensor API timing.

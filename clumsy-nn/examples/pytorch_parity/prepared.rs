@@ -21,6 +21,13 @@ use clumsy_gpu_driver::{
     Stream,
     blaslt::Matmul,
 };
+use clumsy_tensor::{
+    BF16,
+    Cast,
+    CastImpl,
+    F16,
+    TensorElement,
+};
 use std::{
     collections::BTreeMap,
     rc::Rc,
@@ -78,8 +85,24 @@ impl Product<'_> {
     async fn run<B: GpuBackend>(
         &self,
         stream: &Rc<Stream<B>>,
-        mut enqueue: impl FnMut(&Matmul) -> clumsy_gpu_driver::Result<bool>,
+        enqueue: impl FnMut(&Matmul) -> clumsy_gpu_driver::Result<bool>,
     ) -> Result<Option<(Vec<f64>, Vec<f64>)>> {
+        match self.lhs.dtype() {
+            DType::F16 => self.run_typed::<B, F16>(stream, enqueue).await,
+            DType::BF16 => self.run_typed::<B, BF16>(stream, enqueue).await,
+            DType::F32 => self.run_typed::<B, f32>(stream, enqueue).await,
+            dtype => bail!("unsupported prepared BLASLt dtype: {dtype:?}"),
+        }
+    }
+
+    async fn run_typed<B: GpuBackend, T: TensorElement + Default + CastImpl<f32>>(
+        &self,
+        stream: &Rc<Stream<B>>,
+        mut enqueue: impl FnMut(&Matmul) -> clumsy_gpu_driver::Result<bool>,
+    ) -> Result<Option<(Vec<f64>, Vec<f64>)>>
+    where
+        f32: CastImpl<T>,
+    {
         let [m, k] = matrix(self.lhs)?;
         let [inner, n] = matrix(self.rhs)?;
         ensure!(k == inner && self.expected.shape == [m, n], "GEMM shape mismatch");
@@ -91,16 +114,17 @@ impl Product<'_> {
             (self.rhs.clone(), [n as u64, 1])
         };
         ensure!(self.lhs.layout().strides().eq([k, 1]), "expected row-major input");
-        let a = stream.clone_htod(&self.lhs.as_slice::<f32>()?)?;
-        let b = stream.clone_htod(&rhs.as_slice::<f32>()?)?;
-        let mut out = stream.clone_htod(&vec![f32::NAN; m.checked_mul(n).context("output size overflow")?])?;
+        let a = stream.clone_htod::<T>(&self.lhs.as_slice::<T>()?)?;
+        let b = stream.clone_htod::<T>(&rhs.as_slice::<T>()?)?;
+        let elements = m.checked_mul(n).context("output size overflow")?;
+        let mut out = stream.clone_htod(&vec![f32::NAN.conv::<T>(); elements])?;
         let (lhs, _a) = a.device_ptr(stream)?;
         let (rhs, _b) = b.device_ptr(stream)?;
         let descriptor = |output: u64| Matmul {
             lhs: lhs as _,
             rhs: rhs as _,
             output: output as _,
-            dtype: DType::F32,
+            dtype: T::DTYPE,
             operation: clumsy_compute::nn::Gemm::default(),
             shape: [m as u64, n as u64, k as u64],
             lhs_strides: [k as u64, 1],
@@ -108,10 +132,10 @@ impl Product<'_> {
             batch_count: 1,
             batch_strides: [0; 2],
         };
-        let check = |values| {
+        let check = |values: Vec<T>| {
             let actual = HostTensor {
                 shape: vec![m, n],
-                values: HostValues::Float(values),
+                values: HostValues::floats(&values),
             };
             ensure!(
                 compare(self.case, "prepared BLASLt/reference", &actual, self.expected),
@@ -150,7 +174,7 @@ impl Product<'_> {
 fn matrix(tensor: &Tensor) -> Result<[usize; 2]> {
     let mut dims = tensor.layout().dims();
     match (dims.next(), dims.next(), dims.next()) {
-        (Some(m), Some(n), None) if m > 0 && n > 0 && tensor.dtype() == DType::F32 => Ok([m, n]),
-        _ => bail!("prepared BLASLt requires nonempty FP32 matrices"),
+        (Some(m), Some(n), None) if m > 0 && n > 0 => Ok([m, n]),
+        _ => bail!("prepared BLASLt requires nonempty matrices"),
     }
 }

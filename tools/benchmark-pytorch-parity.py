@@ -55,8 +55,15 @@ def main():
         for device in devices:
             target = "cuda" if device == "hip" else device
             for case in cases:
-                values = {name: torch.from_numpy(np.load(args.suite / file, allow_pickle=False)).to(target)
-                          for name, file in case["inputs"].items()}
+                def load(file):
+                    tensor = torch.from_numpy(np.load(args.suite / file, allow_pickle=False))
+                    if case.get("bf16_bits"):
+                        if tensor.dtype != torch.uint16:
+                            raise ValueError(f"expected BF16 bits in {file}")
+                        return tensor.view(torch.bfloat16)
+                    return tensor
+
+                values = {name: load(file).to(target) for name, file in case["inputs"].items()}
                 if "input_columns" in case:
                     values["input"] = values["input"].narrow(1, *case["input_columns"])
                 for name, value in values.items():
@@ -65,18 +72,39 @@ def main():
                         values[name] = value.bool()
                     elif name in ("indices", "targets") and value.dtype == torch.int64:
                         continue
-                    elif name in ("indices", "targets", "mask") or value.dtype not in (torch.float32, torch.float64):
+                    elif name in ("indices", "targets", "mask") or not value.is_floating_point():
                         raise ValueError(f"unexpected dtype {value.dtype} for {name}")
-                expected = np.load(args.suite / case["expected"][device], allow_pickle=False)
+                expected = load(case["expected"][device])
+                dtype = values["input"].dtype
+                reduced = dtype in (torch.float16, torch.bfloat16)
+                precision = {}
+                if reduced:
+                    if expected.dtype != dtype or any(v.dtype != dtype for v in values.values()):
+                        raise ValueError(f"mixed storage types: {case['name']}")
+                    if target == "cuda" and case["op"] == "matmul":
+                        # F32 accumulators. Only BF16 may reduce split-K partials in storage precision.
+                        matmul = torch.backends.cuda.matmul
+                        matmul.allow_fp16_accumulation = False
+                        matmul.allow_fp16_reduced_precision_reduction = False
+                        matmul.allow_bf16_reduced_precision_reduction = True
+                        precision = dict(fp16_accumulation=matmul.allow_fp16_accumulation,
+                                         reduced_precision_reduction=matmul.allow_fp16_reduced_precision_reduction
+                                         if dtype == torch.float16 else matmul.allow_bf16_reduced_precision_reduction)
+
+                def array(tensor):
+                    return (tensor.float() if reduced else tensor).numpy()
+
+                reference = array(expected)
 
                 def check():
-                    actual = forward(case, values).cpu().numpy()
+                    actual = forward(case, values).cpu()
                     if actual.dtype != expected.dtype or actual.shape != expected.shape or not np.allclose(
-                            actual, expected, atol=case["atol"], rtol=case["rtol"],
+                            array(actual), reference, atol=case["atol"], rtol=case["rtol"],
                             equal_nan=case.get("allow_nonfinite", False)):
                         raise ValueError(f"reference correctness changed: {case['name']} on {device}")
+                    return actual.dtype
 
-                check()
+                output_dtype = check()
                 for _ in range(args.warmup):
                     forward(case, values)
                 events = None
@@ -108,7 +136,7 @@ def main():
                     "input_shapes": {name: list(value.shape) for name, value in values.items()},
                     "input_offset": values["input"].storage_offset(),
                     "fp32_precision": torch.backends.cuda.matmul.fp32_precision,
-                    "input_dtype": str(values["input"].dtype),
+                    "input_dtype": str(dtype), "output_dtype": str(output_dtype), **precision,
                     "shape": list(expected.shape), "warmup": args.warmup,
                     "samples": args.samples, "iterations": args.iterations,
                     "wall_us": statistics.median(wall), "wall_samples_us": wall,

@@ -9,6 +9,6 @@
   </SuiteInformation>
   <Execute>
     <Test>local/clumsy-tensor-1.0.0</Test>
-    <Description>FP32</Description>
+    <Description>Tensor operations</Description>
   </Execute>
 </PhoronixTestSuite>
