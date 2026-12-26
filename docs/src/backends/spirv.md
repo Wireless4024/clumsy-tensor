@@ -374,11 +374,11 @@ contract and do not make a performance claim.
 
 LLVM preserves read-only roots as SPIR-V `NonWritable` block members. Naga 30's
 SPIR-V frontend loses that member access on modern `Block` + `StorageBuffer`
-declarations. Before emitting WGSL, the builder uses Naga's validated type and
-global-use analysis to narrow unwritten, non-atomic storage to `read`. Writes
-through callees and atomic-containing types retain `read_write`. It revalidates
-the adjusted IR and emitted WGSL, and keeps the translation only if those
-declarations equal the access the SPIR-V declares, which the receipt records.
+declarations. The builder restores `read` by descriptor group and binding
+from the same SPIR-V declarations it records in the receipt. A pass that only
+reads a writable buffer still needs `read_write` to match the pipeline layout.
+The builder validates the adjusted module and checks the bindings again after
+reparsing WGSL. Atomic storage requires `read_write` even for `atomicLoad`.
 
 ## Reusing arguments and byte offsets
 

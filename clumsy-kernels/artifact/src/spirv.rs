@@ -28,8 +28,6 @@ use clap::{
 };
 use naga::valid::{
     Capabilities,
-    GlobalUse,
-    ModuleInfo,
     TypeFlags,
     ValidationFlags,
     Validator,
@@ -419,7 +417,11 @@ fn reflect(bytes: &[u8]) -> Result<(ShaderRequirements, Vec<ShaderBinding>)> {
     Ok((requirements, bindings))
 }
 
+/// Validate the emitted WGSL and read its layout independently of SPIR-V.
 fn storage_bindings(module: &naga::Module) -> Result<Vec<ShaderBinding>> {
+    let info = Validator::new(ValidationFlags::all(), Capabilities::empty())
+        .validate(module)
+        .context("validate emitted WGSL")?;
     let mut bindings = Vec::new();
     for (_, variable) in module.global_variables.iter() {
         let Some(binding) = &variable.binding else {
@@ -429,6 +431,12 @@ fn storage_bindings(module: &naga::Module) -> Result<Vec<ShaderBinding>> {
             anyhow::bail!("portable shader descriptors must be storage buffers");
         };
         let access = if access == naga::StorageAccess::LOAD {
+            // Naga accepts read-only atomicLoad, but atomic-containing types
+            // (which lack COPY) require read_write even without a store.
+            ensure!(
+                info[variable.ty].contains(TypeFlags::COPY),
+                "portable atomic storage requires read_write"
+            );
             BindingAccess::Read
         } else if access.contains(naga::StorageAccess::STORE) {
             BindingAccess::ReadWrite
@@ -524,34 +532,6 @@ define i32 @__clumsy_spv_workgroup_size_z() alwaysinline {{ ret i32 {z} }}
 attributes #0 = {{ "hlsl.shader"="compute" "hlsl.numthreads"="{x},{y},{z}" }}
 "#
     )
-}
-
-fn restrict_storage_access(module: &mut naga::Module, info: &ModuleInfo) {
-    // Naga 30 loses member NonWritable on modern Block + StorageBuffer types.
-    // Recover access from validated IR, including callees and unused functions,
-    // without relying on resource names or rewriting generated shader text.
-    for (handle, variable) in module.global_variables.iter_mut() {
-        let naga::AddressSpace::Storage { access } = &mut variable.space else {
-            continue;
-        };
-        // Atomic-containing types are not COPY and require read_write even for
-        // atomicLoad. Keep their declaration regardless of observed writes.
-        if !access.contains(naga::StorageAccess::LOAD | naga::StorageAccess::STORE)
-            || !info[variable.ty].contains(TypeFlags::COPY)
-        {
-            continue;
-        }
-        let mut usage = GlobalUse::empty();
-        for (function, _) in module.functions.iter() {
-            usage |= info[function][handle];
-        }
-        for index in 0..module.entry_points.len() {
-            usage |= info.get_entry_point(index)[handle];
-        }
-        if !usage.intersects(GlobalUse::WRITE | GlobalUse::ATOMIC) {
-            *access = naga::StorageAccess::LOAD;
-        }
-    }
 }
 
 /// SPIR-V instructions whose signed meaning Naga's frontend does not keep.
@@ -1476,16 +1456,16 @@ mod capability_tests {
     fn wgsl_translates_infinity_comparisons_and_non_finite_choices_but_not_literal_stores() {
         let stage = std::env::temp_dir().join(format!("clumsy-wgsl-comparisons-{}", std::process::id()));
         std::fs::create_dir_all(&stage).unwrap();
-        let (text, _, _) = super::portable_shader(&infinity_comparisons(false), &stage).unwrap();
+        let (text, _) = super::portable_shader(&infinity_comparisons(false), &[], &stage).unwrap();
         assert!(text.contains("bitcast<u32>") && text.contains("4286578688u") && text.contains("2139095040u"));
         for literals in [INFINITIES, NANS] {
-            let (text, _, _) = super::portable_shader(&float_choices(literals), &stage).unwrap();
+            let (text, _) = super::portable_shader(&float_choices(literals), &[], &stage).unwrap();
             assert!(text.contains("bitcast<f32>") && text.contains("select("), "{text}");
         }
-        let error = super::portable_shader(&infinity_comparisons(true), &stage).unwrap_err();
+        let error = super::portable_shader(&infinity_comparisons(true), &[], &stage).unwrap_err();
         assert!(format!("{error:#}").contains("Float literal is infinite"), "{error:#}");
         let store = float_shader(15, NANS, [instruction(62, &[12, 7])]);
-        let error = super::portable_shader(&store, &stage).unwrap_err();
+        let error = super::portable_shader(&store, &[], &stage).unwrap_err();
         assert!(format!("{error:#}").contains("Float literal is NaN"), "{error:#}");
         std::fs::remove_dir_all(stage).unwrap();
     }
@@ -1586,14 +1566,21 @@ mod capability_tests {
         ]
         .concat();
         assert!(u32s(&input.bytes).windows(expected.len()).any(|op| op == expected));
-        super::portable_shader(&bytes, &std::env::temp_dir()).unwrap();
+        super::portable_shader(&bytes, &[], &std::env::temp_dir()).unwrap();
+    }
+
+    #[test]
+    fn wgsl_keeps_a_writable_block_even_when_the_entry_only_loads_it() {
+        let bytes = two_word_shader([]);
+        let (_, bindings) = reflect(&bytes).unwrap();
+        assert_eq!(bindings[0].access, BindingAccess::ReadWrite);
+        super::portable_shader(&bytes, &bindings, &std::env::temp_dir()).unwrap();
     }
 
     #[test]
     fn wgsl_shifts_the_word_as_i32_and_keeps_the_count_and_result_unsigned() {
         let bytes = two_word_shader([instruction(195, &[3, 17, 14, 15]), instruction(62, &[12, 17])]);
-        let (text, bindings, _) = super::portable_shader(&bytes, &std::env::temp_dir()).unwrap();
-        assert_eq!(bindings, reflect(&bytes).unwrap().1);
+        let (text, _) = super::portable_shader(&bytes, &reflect(&bytes).unwrap().1, &std::env::temp_dir()).unwrap();
         assert!(
             text.contains("bitcast<i32>") && text.contains(" >> ") && text.contains("bitcast<u32>"),
             "{text}"
@@ -1609,8 +1596,7 @@ mod capability_tests {
             instruction(62, &[12, 18]),
             instruction(62, &[13, 19]),
         ]);
-        let (_, bindings, limits) = super::portable_shader(&bytes, &std::env::temp_dir()).unwrap();
-        assert_eq!(bindings, reflect(&bytes).unwrap().1);
+        let (_, limits) = super::portable_shader(&bytes, &reflect(&bytes).unwrap().1, &std::env::temp_dir()).unwrap();
         assert_eq!(limits, None);
 
         // Evaluate the emitted integer instructions, not another spelling of
@@ -1883,7 +1869,8 @@ mod capability_tests {
     }
 }
 
-fn portable_shader(bytes: &[u8], stage: &Path) -> Result<Translation> {
+/// Return WGSL with the record's binding layout and any limit it exceeds.
+fn portable_shader(bytes: &[u8], bindings: &[ShaderBinding], stage: &Path) -> Result<(String, Option<String>)> {
     // WGSL cannot spell a non-finite constant, even an unused one. Let
     // SPIRV-Tools remove only dead constants: a remaining value use still
     // reaches Naga's normal validation. Never edit the published record.
@@ -1911,29 +1898,36 @@ fn portable_shader(bytes: &[u8], stage: &Path) -> Result<Translation> {
         block_ctx_dump_prefix: None,
     };
     let module = naga::front::spv::parse_u8_slice(bytes, &options).context("parse generated SPIR-V")?;
-    portable_module(module)
+    portable_module(module, bindings)
 }
 
-/// A WGSL translation, the storage bindings it declares and, where it passes
-/// one, the limit [`past_wgsl_limits`] found it past.
-type Translation = (String, Vec<ShaderBinding>, Option<String>);
-
-fn portable_module(mut module: naga::Module) -> Result<Translation> {
+fn portable_module(mut module: naga::Module, bindings: &[ShaderBinding]) -> Result<(String, Option<String>)> {
+    // Naga 30 loses member NonWritable on Block + StorageBuffer. Restore only
+    // the reflected read-only bindings: a pass can read a writable scratch
+    // buffer without writing it. Its layout still has to match the packet.
+    for (_, variable) in module.global_variables.iter_mut() {
+        let (Some(slot), naga::AddressSpace::Storage { access }) = (&variable.binding, &mut variable.space) else {
+            continue;
+        };
+        if bindings.contains(&ShaderBinding {
+            group: slot.group,
+            binding: slot.binding,
+            access: BindingAccess::Read,
+        }) {
+            access.remove(naga::StorageAccess::STORE);
+        }
+    }
     let info = Validator::new(ValidationFlags::all(), Capabilities::empty())
         .validate(&module)
         .context("validate portable shader capabilities")?;
-    restrict_storage_access(&mut module, &info);
-    let info = Validator::new(ValidationFlags::all(), Capabilities::empty())
-        .validate(&module)
-        .context("validate portable storage access")?;
     let text =
         naga::back::wgsl::write_string(&module, &info, naga::back::wgsl::WriterFlags::empty()).context("write WGSL")?;
     let parsed = naga::front::wgsl::parse_str(&text).map_err(|error| anyhow::anyhow!(error.emit_to_string(&text)))?;
-    Validator::new(ValidationFlags::all(), Capabilities::empty())
-        .validate(&parsed)
-        .context("validate emitted WGSL")?;
-    let bindings = storage_bindings(&parsed)?;
-    Ok((text, bindings, past_wgsl_limits(&parsed)?))
+    ensure!(
+        storage_bindings(&parsed)? == bindings,
+        "the WGSL translation declares other storage bindings than the SPIR-V"
+    );
+    Ok((text, past_wgsl_limits(&parsed)?))
 }
 
 /// The bytes of variables one function may declare before a WGSL
@@ -2541,15 +2535,11 @@ impl Family<'_> {
         let wgsl = if records.last().is_some_and(|record| record.requirements.optional()) {
             Err(anyhow::anyhow!("every record asks for an optional device capability"))
         } else {
-            portable_shader(&last.bytes, &stage).and_then(|(text, translated, past)| {
-                ensure!(
-                    translated == bindings,
-                    "the WGSL translation declares other storage bindings than the SPIR-V"
-                );
+            portable_shader(&last.bytes, &bindings, &stage).map(|(text, past)| {
                 if let Some(past) = past {
                     eprintln!("SPIRV_BUILD_WGSL_LIMIT {entry}: {past}");
                 }
-                Ok(text)
+                text
             })
         };
         let wgsl = match wgsl {
@@ -3301,9 +3291,6 @@ mod tests {
 }
 "#;
         let module = naga::front::wgsl::parse_str(source).unwrap();
-        Validator::new(ValidationFlags::all(), Capabilities::empty())
-            .validate(&module)
-            .unwrap();
         let bindings = storage_bindings(&module).unwrap();
         assert_eq!(
             serde_json::to_value(bindings).unwrap(),
@@ -3322,9 +3309,9 @@ mod tests {
                 "@group(0) @binding(0) var<storage, read_write> output: array<u32>;\n@compute @workgroup_size(1) fn \
                  main() {{\n    {table}\n    output[0] = table[output[1]];\n}}\n"
             );
-            portable_module(naga::front::wgsl::parse_str(&source).unwrap())
-                .unwrap()
-                .2
+            let module = naga::front::wgsl::parse_str(&source).unwrap();
+            let bindings = storage_bindings(&module).unwrap();
+            portable_module(module, &bindings).unwrap().1
         };
         let constructed = |count: usize| {
             let elements: Vec<_> = (0..count).map(|at| format!("{at}u")).collect();
@@ -3346,12 +3333,12 @@ mod tests {
     }
 
     #[test]
-    fn portable_wgsl_narrows_unwritten_non_atomic_storage() {
-        // These read_write declarations reproduce the SPIR-V frontend's lost
-        // member decorations. Reads and writes both occur through callees.
+    fn portable_wgsl_restores_only_the_declared_read_only_bindings() {
+        // The frontend lost the input's NonWritable member decoration.
+        // Both groups read slot zero, but only one declares it read-only.
         let source = r#"
+@group(1) @binding(0) var<storage, read_write> parameters: array<u32>;
 @group(0) @binding(0) var<storage, read_write> input: array<u32>;
-@group(0) @binding(1) var<storage, read_write> parameters: array<u32>;
 @group(0) @binding(2) var<storage, read_write> output: array<u32>;
 @group(0) @binding(3) var<storage, read_write> counters: array<atomic<u32>>;
 fn read_input() -> u32 { return input[parameters[0]]; }
@@ -3361,15 +3348,33 @@ fn write_output(value: u32) { output[0] = value; }
 }
 "#;
         let module = naga::front::wgsl::parse_str(source).unwrap();
-        let (_, bindings, _) = portable_module(module).unwrap();
-        assert_eq!(
-            serde_json::to_value(bindings).unwrap(),
-            serde_json::json!([
-                {"group":0,"binding":0,"access":"read"},
-                {"group":0,"binding":1,"access":"read"},
-                {"group":0,"binding":2,"access":"read_write"},
-                {"group":0,"binding":3,"access":"read_write"}
-            ])
-        );
+        let mut bindings = storage_bindings(&module).unwrap();
+        bindings[0].access = BindingAccess::Read;
+        let (text, _) = portable_module(module, &bindings).unwrap();
+        let emitted = naga::front::wgsl::parse_str(&text).unwrap();
+        assert_eq!(storage_bindings(&emitted).unwrap(), bindings);
+
+        let translate =
+            |declared: &[ShaderBinding]| portable_module(naga::front::wgsl::parse_str(source).unwrap(), declared);
+        let mismatch = translate(&bindings[..3]).unwrap_err();
+        assert!(mismatch.to_string().contains("other storage bindings"));
+        for slot in [2, 3] {
+            let mut invalid = bindings.clone();
+            invalid.iter_mut().find(|b| b.binding == slot).unwrap().access = BindingAccess::Read;
+            assert!(translate(&invalid).is_err(), "read-only slot {slot}");
+        }
+    }
+
+    #[test]
+    fn portable_wgsl_rejects_writes_even_in_unused_functions() {
+        let source = r#"
+@group(0) @binding(0) var<storage, read_write> input: array<u32>;
+fn write_input() { input[0] = 42u; }
+@compute @workgroup_size(1) fn main() { let x = input[0]; }
+"#;
+        let module = naga::front::wgsl::parse_str(source).unwrap();
+        let mut bindings = storage_bindings(&module).unwrap();
+        bindings[0].access = BindingAccess::Read;
+        assert!(portable_module(module, &bindings).is_err());
     }
 }

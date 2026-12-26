@@ -200,7 +200,9 @@ and [class loss](clumsy-tensor.md#sorting-indexing-and-loss).
 F32 softmax has WGSL translations for all row widths. The subgroup entry for
 1,025–2,048 columns exceeds the [guaranteed WGSL storage for function variables](../backends/spirv.md#entry-records).
 F32 cross-entropy and its backward pass translate for all five label types.
-Partitioned cumulative sums still need SPIR-V for the pass that reads the totals.
+WGSL is also available for F32 LayerNorm moments and affine, and for both
+passes of forward and reverse partitioned cumulative sums. Bind the statistics
+and partition totals as `read_write` even in the pass that only reads them.
 
 | Entry | Values and packet contract | X |
 | --- | --- | --- |
