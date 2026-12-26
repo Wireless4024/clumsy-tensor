@@ -4,6 +4,7 @@ import fcntl
 import json
 import os
 from pathlib import Path
+import runpy
 import site
 import subprocess
 import sys
@@ -372,6 +373,42 @@ class Launcher(unittest.TestCase):
             (self.directory / 'torch.py').write_text('import missing_torch_dependency\n')
             with self.assertRaises(subprocess.CalledProcessError):
                 benchmark.plan('cuda', args, [SOFTMAX])
+
+    @unittest.skipUnless(os.getenv('CLUMSY_TEST_PARITY'), 'set CLUMSY_TEST_PARITY to the built pytorch_parity example')
+    def test_matmul_timing_excludes_batches_but_parity_keeps_them(self):
+        tools = benchmark.ROOT / 'tools'
+        generator = runpy.run_path(str(tools / 'generate-pytorch-parity.py'))
+        cases = []
+
+        def add(case, inputs):
+            def save(key, value):
+                return generator['save'](self.directory, f"{case['name']}-{key}.npy", value)
+
+            files = {key: save(key, value) for key, value in inputs.items()}
+            expected = save('expected', generator['forward'](case, inputs))
+            cases.append(dict(case, inputs=files, expected={'cpu': expected}))
+
+        timed = {'matmul_fortran', 'softmax_random_2x3x33'}
+        for case, inputs in generator['cases'](19):
+            if case['name'] in timed or case['name'] == 'matmul_batched':
+                add(case, inputs)
+            if case['name'] == 'matmul_batched':
+                for key in ('input', 'rhs'):
+                    add(dict(case, name=f'matrix_{key}'), {**inputs, key: inputs[key][0]})
+        manifest = dict(version=1, provenance={}, cases=cases)
+        (self.directory / 'manifest.json').write_text(json.dumps(manifest))
+        rust = [os.environ['CLUMSY_TEST_PARITY'], self.directory]
+        parity = subprocess.check_output([*rust, '--case', 'matmul_batched'], text=True)
+        self.assertIn('PASS case=matmul_batched ', parity)
+        for timer in [[*rust, '--bench'], [sys.executable, tools / 'benchmark-pytorch-parity.py', self.directory]]:
+            command = [*timer, '--device', 'cpu', '--warmup', '0', '--samples', '1', '--iterations', '1']
+            output = subprocess.check_output(command, text=True)
+            rows = [json.loads(line.split(' ', 1)[1])['case'] for line in output.splitlines()
+                    if line.startswith('PYTORCH_BENCH ')]
+            self.assertCountEqual(rows, timed)
+            result = subprocess.run([*command, '--case', 'matmul_batched'], text=True, capture_output=True)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn('no benchmark cases selected', result.stderr)
 
     @unittest.skipUnless(os.getenv('CLUMSY_TEST_PTS'), 'set CLUMSY_TEST_PTS for offline PTS integration')
     def test_suite_invokes_runner_and_preserves_equal_medians(self):

@@ -68,6 +68,9 @@ numerical parity qualification. Only benchmark mode (`--bench` in Rust) accepts
 reference for each selected backend. The Rust benchmark honors
 `CLUMSY_KERNEL_IMAGES`; the [PyTorch timer](benchmark-pytorch-parity.py) requires
 a CUDA or ROCm build matching the selected GPU for GPU timing.
+Both timers skip matmul unless **both operands are rank two**. Selecting only
+excluded cases is an error. The parity runner still checks batched matmul
+without `--bench`.
 The [elementwise selection](phoronix/README.md) also supplies maximum, minimum,
 tensor-bound clamp, where and FMA fixtures. Both timers use the same row
 broadcasts and strides. Where masks are U8 in the saved inputs and bool in

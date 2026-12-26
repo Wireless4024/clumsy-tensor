@@ -4,6 +4,7 @@ import json
 from pathlib import Path
 import runpy
 import statistics
+import sys
 import time
 
 import numpy as np
@@ -54,6 +55,7 @@ def main():
     with torch.inference_mode():
         for device in devices:
             target = "cuda" if device == "hip" else device
+            eligible = False
             for case in cases:
                 def load(file):
                     tensor = torch.from_numpy(np.load(args.suite / file, allow_pickle=False))
@@ -64,6 +66,10 @@ def main():
                     return tensor
 
                 values = {name: load(file).to(target) for name, file in case["inputs"].items()}
+                if case["op"] == "matmul" and (values["input"].ndim != 2 or values["rhs"].ndim != 2):
+                    print(f"SKIP {case['name']}: matmul timing requires two matrices", file=sys.stderr)
+                    continue
+                eligible = True
                 if "input_columns" in case:
                     values["input"] = values["input"].narrow(1, *case["input_columns"])
                 for name, value in values.items():
@@ -142,6 +148,8 @@ def main():
                     "wall_us": statistics.median(wall), "wall_samples_us": wall,
                     "event_us": statistics.median(gpu) if gpu else None, "event_samples_us": gpu,
                     "scope": "tensor-call; inputs resident; output allocation included; GPU events may include host submission gaps"}))
+            if not eligible:
+                parser.error("no benchmark cases selected")
 
 
 if __name__ == "__main__":

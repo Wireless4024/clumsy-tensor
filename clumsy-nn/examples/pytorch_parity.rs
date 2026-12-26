@@ -571,9 +571,19 @@ async fn benchmark(root: &Path, suite: &Suite, backend: &str, ordinal: usize, ti
         _ => bail!("unknown benchmark backend: {backend}"),
     };
     let device = selector.open_with_env_images()?;
+    let mut eligible = false;
     for case in &suite.cases {
         let inputs = if prepared_blas { &Device::Cpu } else { &device };
         let values = prepare(root, case, inputs).await?;
+        if case.op == Operation::Matmul {
+            let lhs = values.get("input").context("missing input")?;
+            let rhs = values.get("rhs").context("missing rhs")?;
+            if lhs.layout().rank() != 2 || rhs.layout().rank() != 2 {
+                eprintln!("SKIP {}: matmul timing requires two matrices", case.name);
+                continue;
+            }
+        }
+        eligible = true;
         let expected = host(
             load(
                 root.join(case.expected.get(backend).context("missing reference")?),
@@ -666,6 +676,7 @@ async fn benchmark(root: &Path, suite: &Suite, backend: &str, ordinal: usize, ti
             "scope":if prepared_blas {"prepared-blas; inputs and output resident; cached plan"} else {"tensor-call; inputs resident; output allocation included; GPU events may include host submission gaps"}})
         );
     }
+    ensure!(eligible, "no benchmark cases selected");
     Ok(())
 }
 
