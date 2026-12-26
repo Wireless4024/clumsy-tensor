@@ -643,6 +643,31 @@ fn product_words(
     Ok([low, high])
 }
 
+/// An address computed inside a loop may dominate a later memory operation
+/// even though its defining expression is out of scope in WGSL. Naga spills
+/// such expressions to function variables, which cannot hold pointers. Repeat
+/// the access chain at the use instead. The generated arrays are variables,
+/// so only the original integer indices may need spills. Never repeat or
+/// move the memory operation itself.
+#[derive(Default)]
+struct LoopAddresses {
+    header_by_merge: BTreeMap<u32, usize>,
+    active: Vec<(usize, u32)>,
+    escaped: BTreeMap<u32, usize>,
+}
+
+impl LoopAddresses {
+    fn enter_block(&mut self, label: u32) {
+        // The generated blocks are in structured order. Include the whole
+        // header, not just instructions after its OpLoopMerge declaration.
+        if let Some(header) = self.header_by_merge.remove(&label) {
+            while let Some((at, id)) = self.active.pop_if(|(at, _)| *at >= header) {
+                self.escaped.insert(id, at);
+            }
+        }
+    }
+}
+
 /// Check the instructions Naga will read and make a private WGSL input
 /// only for modules that need a rewrite.
 fn wgsl_input(bytes: &[u8]) -> Result<Option<WgslInput>> {
@@ -654,6 +679,10 @@ fn wgsl_input(bytes: &[u8]) -> Result<Option<WgslInput>> {
     const TYPE_STRUCT: u32 = 30;
     const CONSTANT: u32 = 43;
     const FUNCTION: u32 = 54;
+    const LOAD: u32 = 61;
+    const STORE: u32 = 62;
+    const ACCESS_CHAIN: u32 = 65;
+    const IN_BOUNDS_ACCESS_CHAIN: u32 = 66;
     const COMPOSITE_CONSTRUCT: u32 = 80;
     const BITCAST: u32 = 124;
     const U_MUL_EXTENDED: u32 = 151;
@@ -669,6 +698,9 @@ fn wgsl_input(bytes: &[u8]) -> Result<Option<WgslInput>> {
     const F_ORD_GREATER_EQUAL: u32 = 190;
     const SHIFT_RIGHT_ARITHMETIC: u32 = 195;
     const BITWISE_AND: u32 = 199;
+    const ATOMIC_LOAD: u32 = 227;
+    const ATOMIC_STORE: u32 = 228;
+    const ATOMIC_XOR: u32 = 242;
     const PHI: u32 = 245;
     const LOOP_MERGE: u32 = 246;
     const SELECTION_MERGE: u32 = 247;
@@ -696,6 +728,9 @@ fn wgsl_input(bytes: &[u8]) -> Result<Option<WgslInput>> {
     let mut uint_pairs = BTreeSet::new();
     let mut infinities = BTreeMap::new();
     let mut label = 0;
+    let mut block = 0;
+    let mut addresses = LoopAddresses::default();
+    let mut address_uses = Vec::new();
     let mut after_phis = BTreeMap::new();
     let mut before_branch = BTreeMap::new();
     let mut functions = words.len();
@@ -768,7 +803,20 @@ fn wgsl_input(bytes: &[u8]) -> Result<Option<WgslInput>> {
             {
                 rewrites.push((at, Rewrite::Select));
             }
-            (LABEL, &[id]) => label = id,
+            (LABEL, &[id]) => {
+                label = id;
+                block = at;
+                addresses.enter_block(id);
+            }
+            (ACCESS_CHAIN | IN_BOUNDS_ACCESS_CHAIN, [_, id, _, _, ..]) => addresses.active.push((at, *id)),
+            (LOAD | STORE | ATOMIC_LOAD..=ATOMIC_XOR, _) => {
+                // Stores have no result type or ID. Keep all memory operands,
+                // including any alignment, scope and ordering, verbatim.
+                let slot = if matches!(opcode, STORE | ATOMIC_STORE) { 0 } else { 2 };
+                if let Some(&chain) = operands.get(slot).and_then(|id| addresses.escaped.get(id)) {
+                    address_uses.push((at, slot, chain));
+                }
+            }
             (PHI, [ty, _, pairs @ ..]) if !infinities.is_empty() => {
                 after_phis.insert(label, at + count);
                 let (pairs, rest) = pairs.as_chunks::<2>();
@@ -777,15 +825,20 @@ fn wgsl_input(bytes: &[u8]) -> Result<Option<WgslInput>> {
                     rewrites.push((at, Rewrite::Phi(label)));
                 }
             }
-            (LOOP_MERGE | SELECTION_MERGE | BRANCH | BRANCH_CONDITIONAL | SWITCH, _) if !infinities.is_empty() => {
-                // A merge must stay immediately before its terminator.
-                before_branch.entry(label).or_insert(at);
+            (LOOP_MERGE | SELECTION_MERGE | BRANCH | BRANCH_CONDITIONAL | SWITCH, _) => {
+                if let (LOOP_MERGE, [merge, ..]) = (opcode, operands) {
+                    addresses.header_by_merge.insert(*merge, block);
+                }
+                if !infinities.is_empty() {
+                    // A merge must stay immediately before its terminator.
+                    before_branch.entry(label).or_insert(at);
+                }
             }
             _ => {}
         }
         at += count;
     }
-    if rewrites.is_empty() {
+    if rewrites.is_empty() && address_uses.is_empty() {
         return Ok(None);
     }
 
@@ -844,6 +897,15 @@ fn wgsl_input(bytes: &[u8]) -> Result<Option<WgslInput>> {
         Replace,
     }
     let mut edits = BTreeMap::<_, Vec<u32>>::new();
+    for (at, slot, chain) in address_uses {
+        let access = &words[chain..chain + (words[chain] >> 16) as usize];
+        let memory = &words[at..at + (words[at] >> 16) as usize];
+        let id = fresh()?;
+        let mut code = [access, memory].concat();
+        code[2] = id;
+        code[access.len() + 1 + slot] = id;
+        edits.insert((at, Position::Replace), code);
+    }
     for (at, rewrite) in rewrites {
         let (ty, result, a, b) = (words[at + 1], words[at + 2], words[at + 3], words[at + 4]);
         let mut code = Vec::new();
@@ -1420,6 +1482,66 @@ mod capability_tests {
         .flatten()
         .flat_map(u32::to_le_bytes)
         .collect()
+    }
+
+    #[test]
+    fn wgsl_rebuilds_only_out_of_scope_loop_addresses_with_the_original_index() {
+        // Write both words of a local array. The last iteration's address
+        // %17 dominates the merge, but only the index %16 can live in a WGSL var.
+        let bytes: Vec<_> = [
+            vec![0x0723_0203, 0x0001_0400, 0, 22, 0],
+            instruction(17, &[1]),
+            instruction(14, &[0, 1]),
+            instruction(15, &[5, 10, u32::from_le_bytes(*b"main"), 0]),
+            instruction(16, &[10, 17, 1, 1, 1]),
+            instruction(19, &[1]), // void
+            instruction(33, &[2, 1]),
+            instruction(20, &[3]), // bool
+            instruction(21, &[4, 32, 0]),
+            instruction(43, &[4, 5, 0]),
+            instruction(43, &[4, 6, 1]),
+            instruction(43, &[4, 7, 2]),
+            instruction(28, &[8, 4, 7]), // array<u32, 2>
+            instruction(32, &[11, 7, 8]),
+            instruction(32, &[12, 7, 4]),
+            instruction(54, &[1, 10, 0, 2]),
+            instruction(248, &[13]),
+            instruction(59, &[11, 9, 7]),
+            instruction(65, &[12, 14, 9, 5]), // array[0], outside the loop
+            instruction(249, &[15]),
+            instruction(248, &[15]),
+            instruction(245, &[4, 16, 5, 13, 6, 19]),
+            instruction(66, &[12, 17, 9, 16]), // array[i], in the header
+            instruction(62, &[17, 16]),
+            instruction(170, &[3, 18, 16, 6]),
+            instruction(246, &[20, 19, 0]),
+            instruction(250, &[18, 20, 19]),
+            instruction(248, &[19]),
+            instruction(249, &[15]),
+            instruction(248, &[20]),
+            instruction(61, &[4, 21, 17]),
+            instruction(62, &[14, 21]),
+            instruction(62, &[17, 5]),
+            instruction(253, &[]),
+            instruction(56, &[]),
+        ]
+        .into_iter()
+        .flatten()
+        .flat_map(u32::to_le_bytes)
+        .collect();
+        let input = super::wgsl_input(&bytes).unwrap().unwrap();
+        assert!(!input.prune_constants);
+        let expected = [
+            instruction(248, &[20]),
+            instruction(66, &[12, 22, 9, 16]),
+            instruction(61, &[4, 21, 22]),
+            instruction(62, &[14, 21]),
+            instruction(66, &[12, 23, 9, 16]),
+            instruction(62, &[23, 5]),
+        ]
+        .concat();
+        assert!(u32s(&input.bytes).windows(expected.len()).any(|op| op == expected));
+        super::portable_shader(&bytes, &std::env::temp_dir()).unwrap();
     }
 
     #[test]

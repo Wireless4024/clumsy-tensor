@@ -291,6 +291,12 @@ Deep, 64 otherwise). For an incomplete M tile use `_m_tail`. The dense FP8
 inputs differ from encoded weight-only products. BF16 Wide also has a
 `_wide_u32` entry for packets with 32-bit dimensions.
 
+For standalone WGSL, check `SPIRV_BUILD_WGSL_LIMIT` as well as the device's
+workgroup storage. Full-tile TF32 Compact fits both
+[reported limits](../backends/spirv.md#entry-records). Single-stage BF16 Wide
+with `_m_tail` exceeds the guaranteed 8192 bytes of function variables.
+Naga accepts it; other compilers may not.
+
 Compare each record's [`workgroup_bytes`](../backends/spirv.md#workgroup-memory-and-barriers)
 with the device grant. For example, BF16 Wide needs 36 KiB with hardware
 subgroups and 37 KiB with software subgroups. Single-stage Wide needs only

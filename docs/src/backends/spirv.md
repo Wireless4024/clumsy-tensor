@@ -244,9 +244,9 @@ of variables declared in one function and 2047 elements in one array
 constructor. Naga, which reads the translation for the
 [WGPU provider](wgpu.md#shader-ownership-and-extension), enforces neither, so
 such a translation is still published and `SPIRV_BUILD_WGSL_LIMIT` names each
-limit it passes; another WGSL implementation may refuse it. The nn family's
-matrix product is past the first, and the `iq1_s`, `iq1_m` and `iq2_s`
-decoders are past both with their [codebooks](#constant-tables).
+limit it passes; another WGSL implementation may refuse it. Some NN matrix
+products exceed the first limit, and the `iq1_s`, `iq1_m` and `iq2_s`
+decoders exceed both with their [codebooks](#constant-tables).
 
 Hardware tests identify whether they load emitted WGSL or native SPIR-V; the
 [WGPU provider](wgpu.md#shader-ownership-and-extension) loads the `.spv` itself
@@ -736,6 +736,10 @@ sum = sum.wrapping_add(unsafe { published.get(memory::bounded(position, LANES)) 
 - Each complete access must stay inside its declared allocation. Ordinary
   runtime indices and wrapped cursors use the same lowering; an extra
   `memory::bounded` hint is optional.
+- Software MMA tiles reuse array addresses after the loop that computed them.
+  WGSL cannot save pointers in local variables. For WGSL only, the builder
+  repeats the address calculation with the original index at each later use.
+  No load or store moves across a barrier.
 - The device sets the workgroup storage limit, not the compiler. Above
   WebGPU's default 16 KiB, a record needs a larger
   [`maxComputeWorkgroupStorageSize`](https://www.w3.org/TR/webgpu/#dom-supported-limits-maxcomputeworkgroupstoragesize)
