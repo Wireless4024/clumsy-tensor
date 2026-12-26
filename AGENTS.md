@@ -175,9 +175,17 @@ A failed or unrun check is a limitation, not a task. Temporary files go in `.age
 Append selected chunks in the supplied order; reorder on request. Preserve holds and stop decisions in the note; resume only on explicit reselection.
 Renumber the queue or mark it Empty. Retain unmapped notes and historical decisions until reconciled; never turn them into assignments.
 
-**Finish:** Remove the row after its work and processes finish. Keep the note while any open row uses it. Local completion does not close the issue.
+### Task completion and scratch cleanup
+
+Remove the row after its work and processes finish. Keep the note while any open row uses it. Local completion does not close the issue.
 Archive the outcome, revision if applicable, checks and limits at `.agents/tasks/archive/YYYY-MM-DD-slug.md`. Leave other follow-ups in their actual states.
-Fix links and preserve needed evidence before removing task-owned scratch. Task state is Git-ignored; `.agents/skills/` is tracked.
+Task state is Git-ignored; `.agents/skills/` is tracked.
+
+**Clean up the task's scratch at completion, even below the storage budget.** Check which files and directories the task owns and whether another task, checkout or process still needs them. A shared scratchpad is not a shared trash can.
+
+- Keep lightweight reports, scripts, patches, unique inputs and evidence needed for review, reproduction or follow-up. Fix links in the notes before removing their targets.
+- Remove obsolete executables, build caches, generated shaders, assembly dumps and redundant profiler exports. Remove raw captures only after recording the measurements and conclusions and confirming nothing still needs the originals.
+- Leave active, paused and shared work intact. If an artifact must stay, note why and who needs it.
 
 Stop and ask if the owner or completion is unclear, the archive destination exists, or cleanup would touch another task’s work or evidence.
 
