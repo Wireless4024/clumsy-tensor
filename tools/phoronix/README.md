@@ -66,8 +66,11 @@ host code and kernel images from this checkout and its lockfile. It batches the
 required families per backend, target and math variant, one build at a time.
 Same-target cards reuse a build. Set `CARGO_BUILD_JOBS` to cap parallelism;
 cold builds can take several minutes. A missing optional comparison is marked
-`SKIP` in the console and JSON. A build, execution, correctness or parser
-failure is an error. No CPU substitution.
+`SKIP` in the console and JSON. The PyTorch comparison is skipped if its interpreter
+or either required package (NumPy or PyTorch) is missing, or the build targets
+another backend. If the interpreter fails or an installed package can't load,
+the run fails with diagnostics. Build, execution, correctness and parser failures
+are also errors. There is no CPU substitution.
 
 ## Run separately and merge
 

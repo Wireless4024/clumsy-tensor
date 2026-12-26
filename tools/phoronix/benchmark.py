@@ -231,6 +231,21 @@ def version(command, options):
     return None
 
 
+def torch_version(python):
+    # Only absent top-level packages are optional. Let import errors (including
+    # missing internal modules) and interpreter failures reach the caller.
+    return json.loads(output(python, "-c", """
+import json
+from importlib.util import find_spec
+if find_spec('numpy') is None or find_spec('torch') is None:
+    print('null')
+else:
+    import numpy, torch
+    backend = 'hip' if torch.version.hip else 'cuda' if torch.version.cuda else 'cpu'
+    print(json.dumps(f'{torch.__version__} {torch.version.git_version} {backend}'))
+"""))
+
+
 def plan(backend, args, cases):
     cuda = backend == "cuda"
     sdk = version([os.getenv("PTXAS", "ptxas") if cuda else "hipcc", "--version"], {})
@@ -256,11 +271,7 @@ def plan(backend, args, cases):
     if not args.no_torch:
         if python:
             # Do not initialize any GPU until we have its reservation.
-            torch = version([python, "-c", """
-import numpy, torch
-print(torch.__version__, torch.version.git_version,
-      'hip' if torch.version.hip else 'cuda' if torch.version.cuda else 'cpu')
-"""], {})
+            torch = torch_version(python)
         if torch and torch.endswith(f" {backend}"):
             variants.append("torch")
         else:

@@ -3,6 +3,7 @@ import fcntl
 import json
 import os
 from pathlib import Path
+import site
 import subprocess
 import sys
 import tempfile
@@ -187,21 +188,39 @@ class Launcher(unittest.TestCase):
         args = SimpleNamespace(portable_only=False, torch_cuda='cuda-python', torch_hip='hip-python', no_torch=False)
         for backend in ('cuda', 'hip'):
             other = 'hip' if backend == 'cuda' else 'cuda'
-            with (patch.object(benchmark, 'version', side_effect=['SDK', 'torch ' + other]) as probe,
+            with (patch.object(benchmark, 'version', return_value='SDK'),
+                  patch.object(benchmark, 'torch_version', return_value='torch ' + other) as probe,
                   patch.object(benchmark.shutil, 'which', side_effect=lambda name: name),
                   patch.object(benchmark, 'vendor_bitcode', return_value=self.directory / 'missing'),
                   patch.object(benchmark, 'blas_library', return_value=None)):
                 plan = benchmark.plan(backend, args, WORKLOADS['all'])
-            self.assertEqual(probe.call_args_list[-1].args[0][0], backend + '-python')
+            probe.assert_called_once_with(backend + '-python')
             self.assertEqual(plan['variants'], ['portable'])
             self.assertEqual(len(plan['skipped']), 3)
             self.assertEqual(benchmark.host_features({backend: plan}), {'native': backend})
+
+    def test_missing_and_broken_pytorch(self):
+        # -S excludes the machine's installed packages. Only our fixtures are visible.
+        python = self.directory / 'python'
+        python.write_text('#!/bin/sh\nexec "$TEST_PYTHON" -B -S "$@"\n')
+        python.chmod(0o755)
+        args = SimpleNamespace(portable_only=True, torch_cuda=str(python), no_torch=False)
+        with (patch.dict(os.environ, TEST_PYTHON=sys.executable, PYTHONPATH=str(self.directory)),
+              patch.object(benchmark, 'version', return_value='SDK')):
+            (self.directory / 'numpy.py').touch()
+            plan = benchmark.plan('cuda', args, [SOFTMAX])
+            self.assertEqual(plan['variants'], ['portable'])
+            self.assertIn('PyTorch', plan['skipped'][0])
+            (self.directory / 'torch.py').write_text('import missing_torch_dependency\n')
+            with self.assertRaises(subprocess.CalledProcessError):
+                benchmark.plan('cuda', args, [SOFTMAX])
 
     @unittest.skipUnless(os.getenv('CLUMSY_TEST_PTS'), 'set CLUMSY_TEST_PTS for offline PTS integration')
     def test_suite_invokes_runner_and_preserves_equal_medians(self):
         directory = self.directory
         native = directory / 'native'
-        native.write_text('#!/bin/sh\n' + ''.join(
+        check_site = '"$CLUMSY_PYTHON" -c \'import site; print(site.getusersitepackages())\' > "$CLUMSY_PTS_JOB.site"\n'
+        native.write_text('#!/bin/sh\n' + check_site + ''.join(
             f"echo 'PYTORCH_BENCH {json.dumps(sample(self.card, case, 'portable'))}'\n"
             for case in CASES.values()))
         native.chmod(0o755)
@@ -209,6 +228,7 @@ class Launcher(unittest.TestCase):
         job = dict(card=vars(self.card), workload='all', metadata={}, plan=dict(variants=['portable'], skipped=[]))
         with patch.dict(os.environ, CLUMSY_DEVICE_LOCK_PATH=str(directory / 'test.lock')):
             pts.execute(os.environ['CLUMSY_TEST_PTS'], job, directory, dest)
+        self.assertEqual((directory / 'cuda-1.job.site').read_text().strip(), site.getusersitepackages())
         self.assertEqual(len(json.loads(dest.read_text())['rows']), len(CASES))
 
     @unittest.skipUnless(os.getenv('CLUMSY_TEST_PTS'), 'set CLUMSY_TEST_PTS for offline PTS integration')

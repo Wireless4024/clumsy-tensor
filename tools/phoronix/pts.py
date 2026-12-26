@@ -3,6 +3,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import site
 import subprocess
 import sys
 import tempfile
@@ -83,8 +84,11 @@ def execute(pts, job, folder, dest):
             shutil.copytree(HERE / directory, home / directory)
         parsers(job).write(home / "test-profiles" / PROFILE / "results-definition.xml", encoding="utf-8")
         try:
+            # PTS changes HOME again for the profile. Keep the caller's user
+            # packages visible to both Python interpreters, not its PTS settings.
             invoke(pts, home, "batch-benchmark", SUITE, CLUMSY_CHECKOUT=str(HERE.parents[1]),
-                   CLUMSY_PYTHON=sys.executable, CLUMSY_PTS_JOB=str(descriptor), TEST_RESULTS_NAME=dest.stem,
+                   PYTHONUSERBASE=site.getuserbase(), CLUMSY_PYTHON=sys.executable,
+                   CLUMSY_PTS_JOB=str(descriptor), TEST_RESULTS_NAME=dest.stem,
                    TEST_RESULTS_IDENTIFIER=dest.stem, TEST_RESULTS_DESCRIPTION="Clumsy GPU event medians")
         finally:
             log = Path(f"{descriptor}.log")
