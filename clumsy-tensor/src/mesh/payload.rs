@@ -207,6 +207,7 @@ impl Landing for Incoming {
                 }
                 #[cfg(not(all(target_os = "linux", any(feature = "cuda", feature = "hip"))))]
                 Crossed::Card(_) => anyhow::bail!("a chunk crossed in memory of a card, and this build reaches none"),
+                Crossed::Block => anyhow::bail!("a chunk crossed in a block, and this landing lends none"),
             };
             let staging = staging(lane, device)?;
             staging.upload_slot(staging.lend(slot)?, range).await

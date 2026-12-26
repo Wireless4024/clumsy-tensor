@@ -99,7 +99,10 @@ pub type CardWait<'a, T> = Pin<Box<dyn Future<Output = io::Result<T>> + 'a>>;
 /// host, and borrows what that end lends. A program that runs on a card hands one in when it
 /// [joins](super::join). The gang knows no card: it passes on what a lender gives it, keeps
 /// the memory for as long as the route stands, and hands it back to the
-/// [source](super::Source) and the [landing](super::Landing) of each transfer.
+/// [source](super::Source) and the [landing](super::Landing) of each transfer. A landing may
+/// lend more of its card later, a [block](super::Block) for one transfer at a time, which
+/// the sender borrows through its lender as one slot and keeps until the receiver says that
+/// it let go.
 ///
 /// An error of the kind [`Unsupported`](io::ErrorKind::Unsupported) from [`lend`](Self::lend)
 /// or [`borrow`](Self::borrow) says that the two cards never lend each other memory, by what
@@ -162,11 +165,34 @@ pub(super) enum Agreed {
 pub(super) enum Cards {
     /// Memory of this end's card, which the other end sends into, and memory of the other
     /// end's card, which this end sends into. Each holds a twin for every slot of its
-    /// direction, and is what the [lender](Lender) of this end gave for it.
-    Linked { inward: Rc<dyn Any>, outward: Rc<dyn Any> },
+    /// direction, and is what the [lender](Lender) of this end gave for it. `doors` hands the
+    /// other end what this end lends later, and takes what that end does.
+    Linked {
+        inward: Rc<dyn Any>,
+        outward: Rc<dyn Any>,
+        doors: Doors,
+    },
     /// Every chunk crosses in the slots both ends map, and why. `failed` when this end set
     /// out to lend and borrow and could not, which its operator is told.
     Apart { why: Box<str>, failed: bool },
+}
+
+#[cfg(target_os = "linux")]
+pub(super) use linux::Doors;
+
+/// What hands a descriptor to the other end of a session. This system has nothing that does.
+#[cfg(not(target_os = "linux"))]
+pub(super) enum Doors {}
+
+#[cfg(not(target_os = "linux"))]
+impl Doors {
+    pub fn hand(&self, _: &Descriptor) -> io::Result<()> {
+        match *self {}
+    }
+
+    pub fn take(&self) -> io::Result<Descriptor> {
+        match *self {}
+    }
 }
 
 /// One word of the agreement: yes, with what the other end needs for its next step, or no
@@ -276,7 +302,7 @@ pub(super) async fn agree(
     };
     // Both ends said that they handed their slots over, so this end's connection stands.
     let there = handed?;
-    let cards = linux::link(session, cards, lender, &there, &here).await?;
+    let cards = linux::link(session, cards, lender, linux::Doors { there, here }).await?;
     Ok(Agreed::Shared {
         inward: own.slots,
         outward,
@@ -429,7 +455,8 @@ mod linux {
         }
 
         /// Hand the file of this end's slots to the door the other end named. The connection
-        /// is kept until the agreement ends, so that what it carries is there to take.
+        /// is kept until the agreement ends, so that what it carries is there to take, and
+        /// for as long as the route stands by a pair whose cards [link](Doors).
         pub fn hand(&self, door: &str) -> io::Result<UnixStream> {
             let there = UnixStream::connect_addr(&SocketAddr::from_abstract_name(door)?)?;
             hand(&there, &self.file)?;
@@ -461,6 +488,28 @@ mod linux {
         (0..SLOTS).flat_map(|twin| [twin * CARD_CHUNK, (twin + 1) * CARD_CHUNK - SAMPLE])
     }
 
+    /// The two connections a pair handed its slots over, one from each end to the door of the
+    /// other, which carry every descriptor the pair hands over after that. Nothing waits at
+    /// one: an end takes a descriptor once the session has told it that one was handed.
+    pub struct Doors {
+        /// Reaches the other end's door.
+        pub(super) there: UnixStream,
+        /// What reached this end's door.
+        pub(super) here: UnixStream,
+    }
+
+    impl Doors {
+        /// Hand `descriptor` to the other end, which is told of it on the session after.
+        pub fn hand(&self, descriptor: &super::Descriptor) -> io::Result<()> {
+            hand(&self.there, descriptor)
+        }
+
+        /// The next descriptor the other end handed over, which it has said it did.
+        pub fn take(&self) -> io::Result<super::Descriptor> {
+            taken(&self.here).map(Into::into)
+        }
+    }
+
     /// The bytes an end writes over the [`samples`] of what it borrowed when the other end
     /// said `seed`, one after the other, and that end looks for in what it lent.
     fn pattern(seed: u64, bytes: usize) -> Box<[u8]> {
@@ -479,8 +528,8 @@ mod linux {
     }
 
     /// Settle with the other end of `session`, which shares its slots with this end, whether
-    /// their cards lend each other memory. `there` reaches the other end's door and `here`
-    /// is what reached this end's, each with the slots of its end handed over.
+    /// their cards lend each other memory. `doors` are the connections the two ends handed
+    /// their slots over, which a pair that links keeps.
     ///
     /// Each step is one word from each end, as in [`agree`](super::agree). An end lends
     /// memory of its card and hands the descriptor over; it borrows what the other end lent
@@ -490,8 +539,7 @@ mod linux {
         session: &TcpStream,
         choice: CardChoice,
         lender: Option<&dyn Lender>,
-        there: &UnixStream,
-        here: &UnixStream,
+        doors: Doors,
     ) -> io::Result<Cards> {
         let apart = |why: Box<str>, failed| Ok(Cards::Apart { why, failed });
         let theirs = |why: &str| -> Box<str> { format!("the other end says: {why}").into() };
@@ -504,7 +552,7 @@ mod linux {
                 (CardChoice::Apart, _) => Err(("this build lends no memory of a card".into(), false)),
                 (CardChoice::Linked, None) => Err(("it was handed nothing that lends memory of a card".into(), false)),
                 (CardChoice::Linked, Some(lender)) => match lender.lend(CARD_CHUNK, SLOTS) {
-                    Ok((memory, descriptor, words)) => hand(there, &descriptor)
+                    Ok((memory, descriptor, words)) => (doors.hand(&descriptor))
                         .map(|()| (lender, memory, words))
                         .map_err(|error| {
                             (
@@ -532,8 +580,9 @@ mod linux {
 
         // What this end says of the step it could not take, and whether it failed there.
         let borrowed = async {
-            let descriptor = taken(here).map_err(|error| (format!("it was not handed the memory: {error}"), true))?;
-            let outward = (lender.borrow(descriptor.into(), words, CARD_CHUNK, SLOTS)).map_err(|error| {
+            let descriptor =
+                (doors.take()).map_err(|error| (format!("it was not handed the memory: {error}"), true))?;
+            let outward = (lender.borrow(descriptor, words, CARD_CHUNK, SLOTS)).map_err(|error| {
                 let why = format!("its card does not reach the memory lent to it: {error}");
                 (why, !never(&error))
             })?;
@@ -573,7 +622,7 @@ mod linux {
         match (said, heard) {
             (Err(why), _) => apart(why, true),
             (Ok(_), Err(why)) => apart(theirs(&why), false),
-            (Ok(_), Ok(_)) => Ok(Cards::Linked { inward, outward }),
+            (Ok(_), Ok(_)) => Ok(Cards::Linked { inward, outward, doors }),
         }
     }
 
@@ -925,10 +974,11 @@ mod linux {
                 let linked = (CardChoice::Linked, Some(&ours as &dyn Lender));
                 let (caller, answerer) = carded(linked, (CardChoice::Linked, Some(&theirs))).await?;
                 let (
-                    Cards::Linked { inward, outward },
+                    Cards::Linked { inward, outward, .. },
                     Cards::Linked {
                         inward: at,
                         outward: to,
+                        ..
                     },
                 ) = (caller, answerer)
                 else {
