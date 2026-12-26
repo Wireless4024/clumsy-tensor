@@ -104,6 +104,11 @@ enum Operation {
     Sub,
     Mul,
     Div,
+    Maximum,
+    Minimum,
+    Fma,
+    Where,
+    Clamp,
     CrossEntropy,
     Conv1d,
     Conv2d,
@@ -139,9 +144,12 @@ async fn input(root: &Path, case: &Case, name: &str, device: &Device) -> Result<
     let path = case.inputs.get(name).with_context(|| format!("missing input {name}"))?;
     let value = npy::load(root.join(path), device).await?;
     ensure!(
-        matches!(value.dtype(), DType::F32 | DType::F64)
-            || (matches!(name, "targets" | "indices") && value.dtype() == DType::I64),
-        "input {name} must be F32/F64 or I64 targets/indices, got {:?}",
+        match name {
+            "targets" | "indices" => value.dtype() == DType::I64,
+            "mask" => value.dtype() == DType::U8,
+            _ => matches!(value.dtype(), DType::F32 | DType::F64),
+        },
+        "input {name} must be F32/F64, I64 targets/indices or a U8 mask, got {:?}",
         value.dtype()
     );
     Ok(value)
@@ -216,6 +224,18 @@ async fn evaluate(case: &Case, values: &BTreeMap<String, Tensor>) -> Result<Tens
         Operation::Sub => x.sub(get("rhs")?).await?,
         Operation::Mul => x.mul(get("rhs")?).await?,
         Operation::Div => x.div(get("rhs")?).await?,
+        Operation::Maximum => x.maximum(get("rhs")?).await?,
+        Operation::Minimum => x.minimum(get("rhs")?).await?,
+        Operation::Where => get("mask")?.where_cond(x, get("rhs")?).await?,
+        Operation::Clamp => x.clamp(get("min")?, get("max")?).await?,
+        Operation::Fma => {
+            use clumsy_compute::ops::{
+                Fma,
+                Policy,
+            };
+            let inputs = [x.clone(), get("rhs")?.clone(), get("addend")?.clone()];
+            clumsy_tensor::operation::invoke(Fma(Policy::Full), &inputs).await?
+        }
         Operation::CrossEntropy => cross_entropy(x, get("targets")?, -1, Reduction::None).await?,
         Operation::Conv1d | Operation::Conv2d | Operation::ConvTranspose1d | Operation::ConvTranspose2d => {
             let c = case
@@ -447,20 +467,71 @@ async fn run_backend(root: &Path, suite: &Suite, backend: &str) -> Result<Vec<Re
     Ok(results)
 }
 
-async fn benchmark(
-    root: &Path,
-    suite: &Suite,
-    backend: &str,
+#[cfg(any(feature = "cuda", feature = "hip"))]
+async fn gpu_samples<B: clumsy_gpu_driver::GpuBackend>(
+    stream: &std::rc::Rc<clumsy_gpu_driver::Stream<B>>,
+    device: &Device,
+    name: &str,
+    samples: usize,
+    mut batch: impl AsyncFnMut() -> Result<()>,
+) -> Result<(Vec<f64>, Vec<f64>)> {
+    let mut start = stream.context().new_event(true)?;
+    let mut end = stream.context().new_event(true)?;
+    let label = std::ffi::CString::new(format!("parity/{name}"))?;
+    let mut wall = Vec::with_capacity(samples);
+    let mut gpu = Vec::with_capacity(samples);
+    for sample in 0..samples {
+        let _span = clumsy_tensor::profiling::Span::start(&label, sample as u64);
+        let now = std::time::Instant::now();
+        start.record(stream)?;
+        batch().await?;
+        end.record(stream)?;
+        device.synchronize().await?;
+        wall.push(now.elapsed().as_secs_f64() * 1e6);
+        gpu.push(f64::from(start.elapsed_ms(&end)?) * 1000.);
+    }
+    Ok((wall, gpu))
+}
+
+#[cfg(any(feature = "cublaslt", feature = "hipblaslt"))]
+#[path = "pytorch_parity/prepared.rs"]
+mod prepared;
+
+fn vendor_executions(device: &Device) -> u64 {
+    match device {
+        #[cfg(feature = "cublaslt")]
+        Device::Cuda(d) => d.vendor_gemm_stats().executions,
+        #[cfg(feature = "hipblaslt")]
+        Device::Hip(d) => d.vendor_gemm_stats().executions,
+        _ => 0,
+    }
+}
+
+struct Timing {
     warmup: usize,
     samples: usize,
     iterations: usize,
-) -> Result<()> {
-    let device = device(backend)?;
+    prepared_blas: bool,
+}
+
+async fn benchmark(root: &Path, suite: &Suite, backend: &str, ordinal: usize, timing: &Timing) -> Result<()> {
+    let Timing {
+        warmup,
+        samples,
+        iterations,
+        prepared_blas,
+    } = *timing;
+    use clumsy_tensor::DeviceSelector;
+    let selector = match backend {
+        "cpu" => DeviceSelector::Cpu,
+        "cuda" => DeviceSelector::Cuda(ordinal),
+        "hip" => DeviceSelector::Hip(ordinal),
+        _ => bail!("unknown benchmark backend: {backend}"),
+    };
+    let device = selector.open_with_env_images()?;
     for case in &suite.cases {
-        if case.op == Operation::Matmul {
-            continue;
-        }
-        let values = prepare(root, case, &device).await?;
+        let inputs = if prepared_blas { &Device::Cpu } else { &device };
+        let values = prepare(root, case, inputs).await?;
         let expected = host(
             npy::load(
                 root.join(case.expected.get(backend).context("missing reference")?),
@@ -469,65 +540,82 @@ async fn benchmark(
             .await?,
         )
         .await?;
-        let before = host(evaluate(case, &values).await?).await?;
-        ensure!(
-            compare(case, &format!("clumsy.{backend}/pytorch.{backend}"), &before, &expected),
-            "benchmark correctness failed"
-        );
-        for _ in 0..warmup {
-            std::hint::black_box(evaluate(case, &values).await?);
-        }
-        device.synchronize().await?;
-        #[cfg(feature = "cuda")]
-        let mut events = if let Device::Cuda(cuda) = &device {
-            Some((cuda.context().new_event(true)?, cuda.context().new_event(true)?))
-        } else {
-            None
-        };
-        let (mut wall, mut gpu) = (Vec::new(), Vec::<f64>::new());
-        for sample in 0..samples {
-            #[cfg(feature = "cuda")]
-            let label = std::ffi::CString::new(format!("parity/{}", case.name))?;
-            #[cfg(feature = "cuda")]
-            let _span = clumsy_tensor::profiling::Span::start(&label, sample as u64);
-            let _ = sample;
-            let start = std::time::Instant::now();
-            #[cfg(feature = "cuda")]
-            if let (Some((start, _)), Device::Cuda(cuda)) = (&mut events, &device) {
-                start.record(cuda.stream())?;
+        let first = vendor_executions(&device);
+        let (mut wall, mut gpu, executions) = if prepared_blas {
+            #[cfg(any(feature = "cublaslt", feature = "hipblaslt"))]
+            {
+                let Some(times) = prepared::measure(&device, case, &values, &expected, timing).await? else {
+                    println!("PYTORCH_BENCH_SKIP {}", case.name);
+                    continue;
+                };
+                times
             }
-            for _ in 0..iterations {
+            #[cfg(not(any(feature = "cublaslt", feature = "hipblaslt")))]
+            bail!("prepared GEMM requires cublaslt or hipblaslt");
+        } else {
+            let output = evaluate(case, &values).await?;
+            ensure!(output.device() == device.as_ref(), "benchmark output on wrong device");
+            let before = host(output).await?;
+            ensure!(
+                compare(case, &format!("clumsy.{backend}/reference"), &before, &expected),
+                "benchmark correctness failed"
+            );
+            for _ in 0..warmup {
                 std::hint::black_box(evaluate(case, &values).await?);
             }
-            #[cfg(feature = "cuda")]
-            if let (Some((_, end)), Device::Cuda(cuda)) = (&mut events, &device) {
-                end.record(cuda.stream())?;
-            }
             device.synchronize().await?;
-            wall.push(start.elapsed().as_secs_f64() * 1e6 / iterations as f64);
-            #[cfg(feature = "cuda")]
-            if let Some((start, end)) = &events {
-                gpu.push(f64::from(start.elapsed_ms(end)?) * 1000. / iterations as f64);
-            }
+            let batch = async || -> Result<()> {
+                for _ in 0..iterations {
+                    std::hint::black_box(evaluate(case, &values).await?);
+                }
+                Ok(())
+            };
+            let (wall, gpu): (Vec<f64>, Vec<f64>) = match &device {
+                #[cfg(feature = "cuda")]
+                Device::Cuda(d) => gpu_samples(d.stream(), &device, &case.name, samples, batch).await?,
+                #[cfg(feature = "hip")]
+                Device::Hip(d) => gpu_samples(d.stream(), &device, &case.name, samples, batch).await?,
+                Device::Cpu => {
+                    let mut wall = Vec::with_capacity(samples);
+                    for _ in 0..samples {
+                        let start = std::time::Instant::now();
+                        batch().await?;
+                        wall.push(start.elapsed().as_secs_f64() * 1e6);
+                    }
+                    (wall, Vec::new())
+                }
+                _ => bail!("benchmark requires a native device"),
+            };
+            let after = host(evaluate(case, &values).await?).await?;
+            ensure!(
+                compare(
+                    case,
+                    &format!("clumsy.{backend}/reference[after-timing]"),
+                    &after,
+                    &expected
+                ),
+                "post-benchmark correctness failed"
+            );
+            (wall, gpu, vendor_executions(&device) - first)
+        };
+        for time in wall.iter_mut().chain(&mut gpu) {
+            *time /= iterations as f64;
         }
-        let after = host(evaluate(case, &values).await?).await?;
-        ensure!(
-            compare(
-                case,
-                &format!("clumsy.{backend}/pytorch.{backend}[after-timing]"),
-                &after,
-                &expected
-            ),
-            "post-benchmark correctness failed"
-        );
+        let strides: BTreeMap<_, Box<[_]>> = values
+            .iter()
+            .map(|(k, v)| (k, v.layout().strides().collect()))
+            .collect();
+        let shapes: BTreeMap<_, Box<[_]>> = values.iter().map(|(k, v)| (k, v.layout().dims().collect())).collect();
         wall.sort_by(f64::total_cmp);
         gpu.sort_by(f64::total_cmp);
         println!(
             "PYTORCH_BENCH {}",
             serde_json::json!({"framework":"clumsy","case":case.name,"device":backend,
-            "shape":before.shape,"warmup":warmup,"samples":samples,"iterations":iterations,
+            "ordinal":ordinal,"strides":strides,"input_shapes":shapes,"input_dtype":format!("{:?}",values["input"].dtype()),
+            "numerical_policy":format!("{:?}",clumsy_compute::ops::NumericalPolicy::default()),
+            "vendor_executions":executions,"shape":expected.shape,"warmup":warmup,"samples":samples,"iterations":iterations,
             "wall_us":wall[samples/2],"wall_samples_us":wall,"event_us":gpu.get(samples/2),"event_samples_us":gpu,
-            "scope":"tensor-call; inputs resident; output allocation included; CUDA events may include host submission gaps"})
+            "scope":if prepared_blas {"prepared-blas; inputs and output resident; cached plan"} else {"tensor-call; inputs resident; output allocation included; GPU events may include host submission gaps"}})
         );
     }
     Ok(())
@@ -676,15 +764,21 @@ fn main() -> Result<()> {
     };
     if root == "--help" || root == "-h" {
         println!(
-            "usage: pytorch_parity <suite-directory> [--device cpu|cuda|both] [--bench] [--case NAME] [--warmup N] [--samples N] [--iterations N]\nDefault: cpu. CUDA uses device 0. Parity runs CPU/CUDA concurrently; benchmarks run sequentially and exclude GEMM.\nCUDA/PyTorch CUDA parity is required. CPU and cross-device numerical comparisons are diagnostic; execution/data errors always fail."
+            "usage: pytorch_parity <suite-directory> [--device cpu|cuda|both] [--bench [--ordinal N] [--prepared-blas]] [--case NAME] [--warmup N] [--samples N] [--iterations N]\nDefault: cpu. Parity runs CPU/CUDA concurrently; benchmarks also accept --device hip and run sequentially. GPU benchmarks default to ordinal 0. --prepared-blas measures only dense FP32 GEMM with a cached vendor plan.\nCUDA/PyTorch CUDA parity is required. CPU and cross-device numerical comparisons are diagnostic; execution/data errors always fail."
         );
         return Ok(());
     }
     let root = PathBuf::from(root);
     let mut selection = "cpu".to_owned();
     let (mut bench, mut selected) = (false, None);
+    let mut ordinal = None;
+    let mut prepared_blas = false;
     let (mut warmup, mut samples, mut iterations) = (10usize, 15usize, 50usize);
     while let Some(option) = args.next() {
+        if option == "--prepared-blas" {
+            prepared_blas = true;
+            continue;
+        }
         if option == "--bench" {
             bench = true;
             continue;
@@ -696,6 +790,7 @@ fn main() -> Result<()> {
             .map_err(|_| anyhow::anyhow!("invalid option value"))?;
         match option.to_str() {
             Some("--device") => selection = value,
+            Some("--ordinal") => ordinal = Some(value.parse()?),
             Some("--case") => selected = Some(value),
             Some("--warmup") => warmup = value.parse()?,
             Some("--samples") => samples = value.parse()?,
@@ -704,11 +799,16 @@ fn main() -> Result<()> {
         }
     }
     ensure!(samples > 0 && iterations > 0, "samples and iterations must be positive");
+    ensure!(
+        ordinal.is_none() || (bench && selection != "cpu"),
+        "--ordinal requires a GPU benchmark"
+    );
     let backends = match selection.as_str() {
         "cpu" => vec!["cpu"],
         "cuda" => vec!["cuda"],
+        "hip" if bench => vec!["hip"],
         "both" => vec!["cpu", "cuda"],
-        _ => bail!("device must be cpu, cuda, or both"),
+        _ => bail!("device must be cpu, cuda, both or (with --bench) hip"),
     };
     ensure!(
         cfg!(feature = "cuda") || !backends.contains(&"cuda"),
@@ -721,6 +821,11 @@ fn main() -> Result<()> {
     }
     ensure!(suite.version == 1, "unsupported suite version {}", suite.version);
     ensure!(!suite.cases.is_empty(), "suite has no cases");
+    ensure!(
+        !prepared_blas
+            || (bench && !backends.contains(&"cpu") && suite.cases.iter().all(|case| case.op == Operation::Matmul)),
+        "--prepared-blas requires a GPU benchmark with only matmul cases"
+    );
     for case in &suite.cases {
         ensure!(
             case.atol.is_finite() && case.atol >= 0. && case.rtol.is_finite() && case.rtol >= 0.,
@@ -736,12 +841,14 @@ fn main() -> Result<()> {
         suite.provenance
     );
     if bench {
-        ensure!(
-            suite.cases.iter().any(|case| case.op != Operation::Matmul),
-            "no non-GEMM cases selected"
-        );
+        let timing = Timing {
+            warmup,
+            samples,
+            iterations,
+            prepared_blas,
+        };
         for backend in backends {
-            clumsy_runtime::block_on(benchmark(&root, &suite, backend, warmup, samples, iterations))?;
+            clumsy_runtime::block_on(benchmark(&root, &suite, backend, ordinal.unwrap_or(0), &timing))?;
         }
         return Ok(());
     }

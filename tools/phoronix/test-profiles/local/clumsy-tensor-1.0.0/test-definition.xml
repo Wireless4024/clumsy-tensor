@@ -1,0 +1,22 @@
+<?xml version="1.0"?>
+<PhoronixTestSuite>
+  <TestInformation>
+    <Title>Clumsy Tensor</Title>
+    <Description>Median GPU event time per call, including Tensor output allocation. Prepared BLAS measurements use preallocated device buffers.</Description>
+    <ResultScale>Microseconds</ResultScale>
+    <Proportion>LIB</Proportion>
+    <DisplayFormat>BAR_GRAPH</DisplayFormat>
+    <Executable>clumsy-tensor</Executable>
+    <TimesToRun>1</TimesToRun>
+  </TestInformation>
+  <TestProfile>
+    <Version>1.0.0</Version>
+    <SupportedPlatforms>Linux</SupportedPlatforms>
+    <SoftwareType>Benchmark</SoftwareType>
+    <TestType>Graphics</TestType>
+    <License>Free</License>
+    <RequiresDisplay>FALSE</RequiresDisplay>
+    <RequiresNetwork>FALSE</RequiresNetwork>
+    <InstallRequiresInternet>FALSE</InstallRequiresInternet>
+  </TestProfile>
+</PhoronixTestSuite>

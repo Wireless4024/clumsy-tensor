@@ -1,0 +1,14 @@
+<?xml version="1.0"?>
+<PhoronixTestSuite>
+  <SuiteInformation>
+    <Title>Clumsy GPU comparisons</Title>
+    <Version>1.0.0</Version>
+    <TestType>Graphics</TestType>
+    <Description>Run matched local Tensor, PyTorch and optional prepared BLAS comparisons under one GPU reservation.</Description>
+    <Maintainer>Clumsy Tensor contributors</Maintainer>
+  </SuiteInformation>
+  <Execute>
+    <Test>local/clumsy-tensor-1.0.0</Test>
+    <Description>FP32</Description>
+  </Execute>
+</PhoronixTestSuite>

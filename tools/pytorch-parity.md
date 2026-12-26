@@ -59,6 +59,26 @@ one. Commit only the generator, runner, and documentation, not generated data.
 Generation refuses a nonempty directory rather than overwrite an existing
 corpus. Choose a new `--output` when regenerating.
 
+## GPU benchmarks
+
+For matched Tensor and GEMM comparisons with automatic GPU locking and optional charts,
+use the [local Phoronix workflow](phoronix/README.md). This is separate from
+numerical parity qualification. Only benchmark mode (`--bench` in Rust) accepts
+`--device hip` and GPU `--ordinal N` (default 0). It requires a matching saved
+reference for each selected backend. The Rust benchmark honors
+`CLUMSY_KERNEL_IMAGES`; the [PyTorch timer](benchmark-pytorch-parity.py) requires
+a CUDA or ROCm build matching the selected GPU for GPU timing.
+The [elementwise selection](phoronix/README.md) also supplies maximum, minimum,
+tensor-bound clamp, where and FMA fixtures. Both timers use the same row
+broadcasts and strides. Where masks are U8 in the saved inputs and bool in
+PyTorch; mask conversion is outside the measured call. FMA uses the Full
+policy against eager `torch.addcmul`.
+
+Both timers include matmul. For a suite of dense two-dimensional FP32 matmuls,
+`--bench --prepared-blas` in the Rust runner times the selected GPU's BLASLt
+adapter directly with a cached plan and resident output. This requires the
+matching `cublaslt` or `hipblaslt` feature and is not Tensor API timing.
+
 ## Cases and interpretation
 
 `cases()` in `generate-pytorch-parity.py` is the case list. It covers F32/F64 RMSNorm and LayerNorm,
@@ -114,6 +134,8 @@ execution:
 | Argmin/Argmax | exact integer equality | — |
 | SiLU / sigmoid / rsqrt / GELU / tanh / erf / sqrt / reciprocal / exp / log / sin / cos / divide / cross-entropy | 1e-6 | 1e-5 |
 | Absolute / negate / square / ceil / floor / round / sign / add / subtract / multiply | 0 | 0 |
+| ReLU / elementwise maximum and minimum / where / tensor-bound clamp | 0 | 0 |
+| FMA (benchmark fixtures) | 1e-6 | 1e-5 |
 | Convolution / transposed convolution | 2e-4 | 1e-4 |
 | Average Pool2D | 1e-6 | 1e-5 |
 | Nearest2D / indexing / sorting / dropout endpoints | 0 | 0 |

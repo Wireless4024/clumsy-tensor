@@ -1,0 +1,251 @@
+"""Exercise the launcher without building kernels or opening any GPUs."""
+import fcntl
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+from types import SimpleNamespace
+import unittest
+from unittest.mock import patch
+from xml.etree import ElementTree as ET
+
+import benchmark
+import pts
+import report
+from workloads import CASES, GEMM, SOFTMAX, WORKLOADS, families, fixture, ratios, selected, validate
+
+
+def sample(card, case, impl, time=10.123):
+    direct = impl == 'direct'
+    row = dict(implementation=impl, case=case.key, device=card.backend, ordinal=card.ordinal,
+               shape=case.output_shape, strides=case.strides(), input_shapes=case.input_shapes(),
+               warmup=10, samples=15, iterations=50, event_us=time, event_samples_us=[time] * 15,
+               wall_us=time, wall_samples_us=[time] * 15, scope='prepared-blas' if direct else 'tensor-call')
+    if impl == 'torch':
+        return dict(row, framework='pytorch', input_dtype='torch.float32', fp32_precision='ieee')
+    return dict(row, framework='clumsy', input_dtype='F32', numerical_policy='Pytorch',
+                vendor_executions=761 if direct else 762 if impl == 'blas' else 0)
+
+
+# Signal only after an independent open actually lost admission. The second
+# acquisition blocks, just like a development job with CLUMSY_DEVICE_LOCK=wait.
+WAITER = """
+import fcntl, sys
+with open(sys.argv[1], 'a+b') as f:
+    try:
+        fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        print('blocked', flush=True)
+        fcntl.flock(f, fcntl.LOCK_EX)
+    print('admitted')
+"""
+
+
+class Launcher(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.directory = Path(temp.name).resolve()
+        self.card = benchmark.Card('cuda', 1, 'sm_89', 'test card')
+
+    def handoff(self, fail):
+        path = self.directory / 'card.lock'
+        other = self.directory / 'other.lock'
+        steps = []
+        waiter = None
+
+        def implementation(command, card, child, impl, cases, skipped):
+            nonlocal waiter
+            self.assertEqual(child['env']['CLUMSY_DEVICE_LOCK'], 'off')
+            self.assertEqual(os.fstat(child['pass_fds'][0]).st_ino, path.stat().st_ino)
+            if not steps:
+                waiter = subprocess.Popen([sys.executable, '-c', WAITER, str(path)],
+                                          stdout=subprocess.PIPE, text=True)
+                self.assertEqual(waiter.stdout.readline().strip(), 'blocked')
+                self.assertEqual(subprocess.check_output([sys.executable, '-c', WAITER, str(other)],
+                                                         text=True, timeout=5).strip(), 'admitted')
+            # Each invocation starts after its predecessor's teardown.
+            self.assertIsNone(waiter.poll())
+            with path.open('a+b') as independent, self.assertRaises(BlockingIOError):
+                fcntl.flock(independent, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            steps.append(impl)
+            if fail and impl == 'torch':
+                raise subprocess.CalledProcessError(1, command)
+            return [sample(card, GEMM[0] if impl in ('blas', 'direct') else SOFTMAX, impl)]
+
+        with (patch.dict(os.environ, CLUMSY_DEVICE_LOCK_PATH=str(path)),
+              patch.object(benchmark, 'version'),
+              patch.object(benchmark, 'measurement', side_effect=implementation),
+              patch.object(benchmark, 'reserve', wraps=benchmark.reserve) as reserve):
+            try:
+                plan = dict(variants=['portable', 'vendor', 'blas', 'direct', 'torch'],
+                            skipped=[], python=sys.executable, blas='test-library')
+                benchmark.compare(self.card, plan, self.directory, WORKLOADS['all'])
+                self.assertFalse(fail)
+            except subprocess.CalledProcessError:
+                if not fail:
+                    raise
+            finally:
+                if waiter:
+                    try:
+                        self.assertEqual(waiter.communicate(timeout=5)[0].strip(), 'admitted')
+                    finally:
+                        waiter.kill()
+                        waiter.wait()
+            reserve.assert_called_once_with(self.card)
+            self.assertEqual(steps, ['portable', 'vendor', 'blas', 'direct', 'torch'])
+
+    def test_normal_handoff(self):
+        self.handoff(False)
+
+    def test_failed_handoff(self):
+        self.handoff(True)
+
+    def test_discover_and_build_once_per_target(self):
+        listing = '\n'.join([
+            'DEVICE backend=cuda ordinal=0 target=sm_89 integrated=false name=Test GPU 0',
+            'DEVICE backend=cuda ordinal=1 target=sm_89 integrated=false name=Test GPU 1',
+            'DEVICE backend=hip ordinal=0 target=gfx1201 integrated=false name=Test GPU 2',
+        ])
+        with (patch.object(benchmark, 'output', return_value=listing),
+              patch.object(benchmark.subprocess, 'run') as run,
+              patch.object(benchmark.shutil, 'copy2'), patch.object(benchmark, 'check_image'),
+              patch.object(benchmark, 'reserve', side_effect=AssertionError('build took a reservation'))):
+            cards = list(benchmark.discover())
+            self.assertEqual([c.selector for c in cards], ['cuda:0', 'cuda:1', 'hip:0'])
+            plans = {'cuda': dict(variants=['portable', 'vendor', 'blas', 'direct']),
+                     'hip': dict(variants=['portable'])}
+            benchmark.build(cards, plans, WORKLOADS['all'], self.directory)
+        commands = [call.args[0] for call in run.call_args_list]
+        self.assertEqual([cmd[2] for cmd in commands[:-2]], ['cuda', 'cuda', 'amdgpu'])
+        self.assertIn('binary,data,nn,reduce,ternary,unary', commands[0])
+        self.assertIn('data,reduce,unary', commands[1])
+        self.assertTrue(all('--locked' in cmd for cmd in commands))
+        self.assertNotIn('vendor-math', commands[0])
+        self.assertIn('vendor-math', commands[1])
+        self.assertNotIn('--vendor-math', commands[2])
+        self.assertIn('cuda,hip', commands[-2])
+        self.assertIn('cublaslt', commands[-1])
+
+    def test_elementwise_selection(self):
+        cases = WORKLOADS['elementwise']
+        self.assertEqual(len(cases), 114)
+        self.assertEqual(len(CASES), len(WORKLOADS['all']))
+        self.assertEqual(families(cases), ['binary', 'ternary', 'unary'])
+        self.assertEqual(selected(cases, 'blas'), [])
+        self.assertEqual(selected(cases, 'direct'), [])
+        self.assertEqual({c.op for c in selected(cases, 'vendor')},
+                         {'exp', 'log', 'rsqrt', 'sin', 'cos', 'tanh', 'silu', 'sigmoid', 'gelu_erf'})
+        for group in ('unary', 'binary', 'ternary'):
+            self.assertEqual(families(WORKLOADS[group]), [group])
+            for op in {c.op for c in WORKLOADS[group]}:
+                layouts = ['contiguous', 'transposed'] if group == 'unary' else ['contiguous', 'transposed', 'broadcast']
+                self.assertEqual({(c.shape, c.layout) for c in cases if c.op == op},
+                                 {((n, n), layout) for n in (64, 1024) for layout in layouts})
+
+    def test_elementwise_inputs(self):
+        import numpy as np
+
+        cases = [case for case in WORKLOADS['elementwise'] if case.shape == (64, 64)]
+        fixture(self.directory, cases)
+        folder = self.directory / 'portable'
+        records = json.loads((folder / 'manifest.json').read_text())['cases']
+        self.assertEqual([r['name'] for r in records], [c.key for c in cases])
+        for case, record in zip(cases, records):
+            inputs = {key: np.load(folder / path) for key, path in record['inputs'].items()}
+            self.assertEqual({k: list(v.shape) for k, v in inputs.items()}, case.input_shapes())
+            self.assertEqual({k: [s // v.itemsize for s in v.strides] for k, v in inputs.items()}, case.strides())
+            if case.layout == 'broadcast':
+                self.assertEqual(inputs['input'].shape, (64, 64))
+                self.assertTrue(all(v.shape == (64,) for k, v in inputs.items() if k != 'input'))
+            if case.op == 'where':
+                self.assertEqual(inputs['mask'].dtype, np.uint8)
+                self.assertEqual(set(np.unique(inputs['mask'])), {0, 1})
+            if case.op in ('where', 'minimum', 'maximum', 'clamp'):
+                self.assertEqual((record['atol'], record['rtol']), (0, 0))
+
+    def test_gemm_routes(self):
+        rows = [sample(self.card, GEMM[1], impl) for impl in ('portable', 'blas', 'direct', 'torch')]
+        for row in rows:
+            self.assertEqual(validate(vars(self.card), row), GEMM[1])
+        self.assertEqual(list(ratios(rows)), [(rows[0], 1.), (rows[1], 1.)])
+        for change in [dict(ordinal=0), dict(strides=GEMM[0].strides()), dict(vendor_executions=750),
+                       dict(event_us=42), dict(wall_samples_us=[]), dict(numerical_policy='Fast')]:
+            with self.assertRaises(ValueError):
+                validate(vars(self.card), dict(rows[1], **change))
+        custom = 'PYTORCH_BENCH ' + json.dumps(dict(rows[1], vendor_executions=0))
+        skipped = []
+        with patch.object(benchmark, 'output', return_value=custom):
+            self.assertEqual(benchmark.measurement([], self.card, {}, 'blas', [GEMM[1]], skipped), [])
+            self.assertIn('fallback', skipped[0])
+            with self.assertRaises(ValueError):
+                benchmark.measurement([], self.card, {}, 'blas', GEMM, [])
+
+    def test_missing_optional_dependencies_on_one_backend(self):
+        args = SimpleNamespace(portable_only=False, torch_cuda='cuda-python', torch_hip='hip-python', no_torch=False)
+        for backend in ('cuda', 'hip'):
+            other = 'hip' if backend == 'cuda' else 'cuda'
+            with (patch.object(benchmark, 'version', side_effect=['SDK', 'torch ' + other]) as probe,
+                  patch.object(benchmark.shutil, 'which', side_effect=lambda name: name),
+                  patch.object(benchmark, 'vendor_bitcode', return_value=self.directory / 'missing'),
+                  patch.object(benchmark, 'blas_library', return_value=None)):
+                plan = benchmark.plan(backend, args, WORKLOADS['all'])
+            self.assertEqual(probe.call_args_list[-1].args[0][0], backend + '-python')
+            self.assertEqual(plan['variants'], ['portable'])
+            self.assertEqual(len(plan['skipped']), 3)
+            self.assertEqual(benchmark.host_features({backend: plan}), {'native': backend})
+
+    @unittest.skipUnless(os.getenv('CLUMSY_TEST_PTS'), 'set CLUMSY_TEST_PTS for offline PTS integration')
+    def test_suite_invokes_runner_and_preserves_equal_medians(self):
+        directory = self.directory
+        native = directory / 'native'
+        native.write_text('#!/bin/sh\n' + ''.join(
+            f"echo 'PYTORCH_BENCH {json.dumps(sample(self.card, case, 'portable'))}'\n"
+            for case in CASES.values()))
+        native.chmod(0o755)
+        dest = directory / 'cuda-1.json'
+        job = dict(card=vars(self.card), workload='all', metadata={}, plan=dict(variants=['portable'], skipped=[]))
+        with patch.dict(os.environ, CLUMSY_DEVICE_LOCK_PATH=str(directory / 'test.lock')):
+            pts.execute(os.environ['CLUMSY_TEST_PTS'], job, directory, dest)
+        self.assertEqual(len(json.loads(dest.read_text())['rows']), len(CASES))
+
+    @unittest.skipUnless(os.getenv('CLUMSY_TEST_PTS'), 'set CLUMSY_TEST_PTS for offline PTS integration')
+    def test_merge_separate_cards(self):
+        directories = []
+        cards = [self.card, benchmark.Card('hip', 0, 'gfx1201', 'test card')]
+        for card in cards:
+            folder = self.directory / card.backend
+            folder.mkdir()
+            directories.append(folder)
+            rows = [sample(card, case, impl, 10. if impl == 'torch' else 8.125 + card.ordinal)
+                    for case in GEMM[:2] for impl in ['portable', 'blas', 'direct', 'torch']]
+            rows.append(sample(card, SOFTMAX, 'portable'))
+            rows.extend(sample(card, CASES[key], impl) for impl in ('portable', 'torch')
+                        for key in ('add-f32-64x64', 'add-f32-64x64-transposed', 'add-f32-64x64-broadcast',
+                                    'add-f32-1024x1024-broadcast', 'where-f32-64x64-broadcast', 'gelu_erf-f32-64x64'))
+            for row, ratio in ratios(rows):
+                row['time_ratio'] = ratio
+            result = dict(card=vars(card), rows=rows, machine='test', kernel='test', compiler='test',
+                          revision='test', profile='test', dirty=True, driver='test', sdk='test',
+                          torch='test', skipped=[])
+            (folder / 'test.json').write_text(json.dumps(result))
+        report.export(os.environ['CLUMSY_TEST_PTS'], directories, self.directory)
+        graphs = ET.parse(self.directory / 'composite.xml').findall('Result')
+        self.assertEqual(len(graphs), 19)
+        for graph in graphs:
+            key = graph.findtext('Arguments')
+            entries = graph.findall('Data/Entry')
+            if key.startswith('matmul'):
+                count = {'tensor': 6, 'prepared': 2, 'ratio': 4}[key.split('-')[-1]]
+            else:
+                count = 2 if key.startswith('softmax') or key.endswith('-ratio') else 4
+            self.assertEqual(len(entries), count)
+            chart = (self.directory / f'{key}.svg').read_text()
+            self.assertIn(graph.findtext('Title'), chart)
+            self.assertIn(graph.findtext('Description'), chart)
+
+
+if __name__ == '__main__':
+    unittest.main()
