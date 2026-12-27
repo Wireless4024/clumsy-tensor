@@ -50,9 +50,11 @@ Dockerfile at the released commit. Read
 [release assets come from the Dockerfile](../../../docs/src/development/distribution.md#release-assets-come-from-the-dockerfile)
 before building, testing or describing them.
 
-- Attach the downloads that `deploy/inference/release.py` packs from that export: the executable, `cuda.tar`, `hip.tar` and `notice.zip`. Never attach, or propose attaching, an archive
-  or executable built another way, including one built in a development
-  container.
+- Attach the four downloads that `deploy/inference/release.py` packs from that
+  export: `clumsy-inference.zst`, `cuda.tar`, `hip.tar` and `notice.zip`. Record
+  the reported `zstd` version in the release notes so others can reproduce the
+  compressed bytes. Never attach, or propose attaching, an archive or executable
+  built another way, including one built in a development container.
 - The recipe is the provenance. Do not audit an asset by listing SDK inputs
   that might have leaked into it; rebuild it and compare hashes.
 - The Fast numerical policy and PTX-only CUDA archives are the distribution's

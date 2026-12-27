@@ -134,25 +134,30 @@ startup command, retain its model arguments **and** use the loopback listener.
 
 ## Local release dry run
 
-From the repository root on Linux x86-64, use Docker with Buildx Bake and Python
-3.11+:
+From the repository root on Linux x86-64-v3, use Docker with Buildx Bake,
+Python 3.11+ and the `zstd` command:
 
 ```sh
 python3 deploy/inference/release.py
 ```
 
 This builds an untagged local image and exports the files from the same Docker
-build. It prints the image ID, a new directory under `target/dist/` and SHA-256
-checksums. It does not push an image, tag a commit or create a GitHub release.
+build. It prints the Zstd version, image ID, a new directory under `target/dist/`,
+the compressed executable's byte count and SHA-256 checksums for all four files.
+It does not push an image, tag a commit or create a GitHub release.
 It passes the checkout's commit and commit date to the build, so
 `clumsy-inference --version` names them, with `-dirty` when tracked files differ
 from that commit.
 
 | File | Contents |
 | --- | --- |
-| `clumsy-inference` | The optimized Linux executable with function names but no debug sections, compared byte for byte with the one in the image |
+| `clumsy-inference.zst` | The Linux executable with function names but no debug sections, compressed with `zstd --single-thread -19 --long=27` |
 | `cuda.tar`, `hip.tar` | Optional collections of the original per-family kernel archives and receipts, checked against the embedded bytes and receipt hashes |
 | `notice.zip` | The image's Clumsy and ROCm notice directories plus `Cargo.lock` |
+
+The dry run [decompresses the download](../../docs/src/getting-started/installation.md#binary-release),
+compares the restored executable byte for byte with both the export and the
+runtime image, then runs its `--version` before saving the downloads.
 
 The three collections store their members uncompressed, in name order and with a
 fixed timestamp, so the same export always packs to the same bytes. The kernel

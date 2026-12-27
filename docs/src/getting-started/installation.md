@@ -262,8 +262,27 @@ checkpoint checks do not require compiled kernel images.
 
 ### Binary release
 
-For the existing Linux archive-building workflow, CPU requirements and included
-notices, see [Building inference archives](../development/distribution.md).
+For Linux x86-64-v3, choose `clumsy-inference.zst` when the
+[release](https://github.com/Wireless4024/clumsy-tensor/releases) offers it. Open a
+terminal in its directory. Check the **compressed** file first:
+
+```sh
+sha256sum clumsy-inference.zst
+```
+
+Continue only if the digest matches the `sha256:` value next to that asset on
+GitHub. Use the `zstd` command to restore the executable and check its version:
+
+```sh
+zstd -d clumsy-inference.zst &&
+  chmod +x ./clumsy-inference &&
+  ./clumsy-inference --version
+```
+
+Run `./clumsy-inference serve` to [open the dashboard](../inference/index.md#1-start-the-server).
+The executable includes CUDA and HIP kernels, but GPU use still requires
+compatible host drivers and libraries. See [release packaging](../development/distribution.md#release-assets-come-from-the-dockerfile)
+for the build and notices.
 
 On an NVIDIA card the released executable compiles its kernels the first time
 they load, which takes from a couple of minutes to about seven depending on

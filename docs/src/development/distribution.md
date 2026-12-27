@@ -31,10 +31,12 @@ The command names the commit as given, so run it from a tree whose tracked files
 match that commit; the dry run below marks a tree that differs `-dirty` itself.
 
 The [release dry run](https://github.com/Wireless4024/clumsy-tensor/blob/main/deploy/inference/README.md#local-release-dry-run)
-runs that build and packs the export into the four downloads: the executable
-unchanged, `cuda.tar` and `hip.tar` holding each backend's archives and
-receipts, and `notice.zip`. The two tar files add no second compression. Unpack
-the ones you need into one directory and name that directory in
+runs that build and packs the export into four downloads:
+[`clumsy-inference.zst`](../getting-started/installation.md#binary-release),
+`cuda.tar` and `hip.tar` holding each backend's archives and receipts, and
+`notice.zip`. Only the standalone executable is compressed at this step. The
+image runs the original executable. To reuse the kernels, unpack the tar files
+you need into one directory and name that directory in
 `CLUMSY_KERNEL_BUNDLE` or `CLUMSY_KERNEL_IMAGES`.
 
 **The recipe is the provenance.** The builder is Ubuntu with the pinned Rust
@@ -50,10 +52,9 @@ archive or executable built any other way is a test input and is never
 attached, whichever flags produced it. That includes one built in a development
 container that has the CUDA Toolkit installed.
 
-**A rebuild reproduces the release.** The same command at the released commit,
-with the same two build arguments,
-is meant to produce the same bytes, so an asset is checked by building it:
-compare `sha256sum` of each file with the downloaded one. Each receipt
+**Reproduce the release.** Start the dry run from a clean tree at the released
+commit with the same `zstd` version. Compare the printed SHA-256 checksums
+with those of the downloads, not the unpacked executable. Each receipt
 also records its archive's digest as `archive_sha256`. The commit pins the
 sources, every crate (`Cargo.lock`) and the compiler (`rust-toolchain.toml`),
 and neither the archive writer nor the packing step stores timestamps or owners. The base image and APT

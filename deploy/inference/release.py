@@ -6,7 +6,6 @@ import io
 import json
 import mmap
 from pathlib import Path
-import shutil
 import subprocess
 import tarfile
 import tempfile
@@ -45,15 +44,23 @@ def build(work):
     return json.loads(metadata.read_bytes())["image"]["containerimage.digest"]
 
 
-def check_image(image, work):
+def check_executable(image, work, download):
+    restored = work / BINARY
+    subprocess.run(["zstd", "-d", download, "-o", restored], check=True)
+    if not filecmp.cmp(restored, work / "files" / BINARY, shallow=False):
+        raise ValueError("the download does not restore the exported executable")
+
     container = subprocess.check_output(["docker", "create", "--pull=never", image], text=True).strip()
     try:
         installed = work / "installed"
         subprocess.run(["docker", "cp", f"{container}:/usr/local/bin/{BINARY}", installed], check=True)
-        if not filecmp.cmp(installed, work / "files" / BINARY, shallow=False):
+        if not filecmp.cmp(installed, restored, shallow=False):
             raise ValueError("the image and download contain different executables")
     finally:
         subprocess.run(["docker", "rm", "-v", container], check=True, stdout=subprocess.DEVNULL)
+
+    restored.chmod(0o755)
+    subprocess.run([restored, "--version"], check=True)
 
 
 def store_tar(path, members):
@@ -109,19 +116,27 @@ def pack(files, output):
     store_zip(output / "notice.zip",
               [(path.relative_to(notices).as_posix(), path.read_bytes())
                for path in notices.rglob("*") if path.is_file()])
-    shutil.copy2(binary, output / BINARY)
+
+    # Fix the encoder mode so the builder's CPU count cannot change the download.
+    download = output / f"{BINARY}.zst"
+    with download.open("wb") as handle:
+        subprocess.run(["zstd", "--single-thread", "-19", "--long=27", "-c", binary], stdout=handle, check=True)
+    return download
 
 
 def main():
+    # Record the encoder version and catch a missing CLI before the Docker build.
+    subprocess.run(["zstd", "--version"], check=True)
     dist = ROOT / "target" / "dist"
     dist.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix=".inference-", dir=dist) as directory:
         work = Path(directory)
         image = build(work)
-        check_image(image, work)
         staged = work / "assets"
         staged.mkdir()
-        pack(work / "files", staged)
+        download = pack(work / "files", staged)
+        check_executable(image, work, download)
+        print(f"{download.name}: {download.stat().st_size} bytes")
         output = dist / work.name.removeprefix(".")
         staged.rename(output)
     print(f"Local image: {image}\nDownloads: {output}")
