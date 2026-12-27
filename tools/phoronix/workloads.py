@@ -254,6 +254,15 @@ def validate_standalone(run):
             raise ValueError(f"ratio without a verified pair: {case.key}")
     if not measured:
         raise ValueError("no standalone measurements")
+    if "shader_archives" in run:
+        # An unsupported WGPU row may still carry a valid native measurement.
+        verified = (CASES[row["case"]] for row in run["rows"] if row["status"] == "verified")
+        archives = run["shader_archives"]
+        shader = "spirv" if card["shader"] == "SPIR-V" else "wgsl"
+        for family in families(verified):
+            forms = archives.get(family) if isinstance(archives, dict) else None
+            if not isinstance(forms, dict) or forms.get(shader) is not True:
+                raise ValueError(f"verified WGPU measurement without a {family} {shader} archive")
 
 
 def ratios(rows):

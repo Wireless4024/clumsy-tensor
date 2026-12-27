@@ -109,6 +109,7 @@ class Launcher(unittest.TestCase):
 
     def test_standalone_accepts_only_verified_wall_pairs(self):
         run = self.standalone()
+        run['shader_archives'] = dict(binary=dict(spirv=True, wgsl=False))
         run['backends'].append('hip')
         run.update(compare='hip:0', native=dict(backend='hip', ordinal=0, pci='0000:0A:00.0',
                                                driver='HIP', target='gfx1201'))
@@ -122,6 +123,7 @@ class Launcher(unittest.TestCase):
                                                                  ('Time / native', 2.)])
         for obj, change in [(run['native'], dict(pci='0000:0b:00.0')), (run, dict(scope='prepared-blas')),
                             (run['card'], dict(vendor_id=0x10DE)), (run['card'], dict(vendor_id=None)),
+                            (run['shader_archives']['binary'], dict(spirv=False)),
                             (run, dict(clock='event')), (run, dict(fixture='numpy')), (run, dict(rows=[])),
                             (run, dict(rows=[row, row])), (run, dict(error='failed')),
                             (row, dict(wgpu_over_native=.5)), (row, dict(wall_us=0.)),
@@ -135,6 +137,25 @@ class Launcher(unittest.TestCase):
         row.pop('wgpu_over_native')
         row['native'] = dict(case=row['case'], status='unsupported', reason='missing image')
         self.assertEqual(list(report.entries([report.composite(result, run)]).values()), [('Microseconds', 20.)])
+        run['shader_archives']['binary']['spirv'] = False
+        run['rows'] = [dict(case=row['case'], status='unsupported', reason='missing shader', native=native)]
+        self.assertEqual(list(report.entries([report.composite(result, run)]).values()), [('Microseconds', 10.)])
+
+    def test_standalone_checks_the_selected_shader_and_view_families(self):
+        run = self.standalone()
+        case = CASES['rms_norm-f32-1024x1024-transposed']
+        run.update(os='macos', arch='aarch64', workload=case.key,
+                   shader_archives=dict(reduce=dict(wgsl=True), data=dict(wgsl=True)))
+        run['card'].update(api='Metal', shader='WGSL')
+        run['rows'][0].update(case=case.key, shape=case.output_shape, input_shapes=case.input_shapes(),
+                              strides=case.strides())
+        result = self.directory / 'card.json'
+        result.write_text(json.dumps(run))
+        self.assertEqual(list(report.entries([report.composite(result)]).values()), [('Microseconds', 20.)])
+        for family in ('reduce', 'data'):
+            with self.subTest(family), patch.dict(run['shader_archives'][family], spirv=True, wgsl=False):
+                with self.assertRaisesRegex(ValueError, f'{family} wgsl'):
+                    report.composite(result, run)
 
     def test_incompatible_reports_are_rejected_before_pts(self):
         run = self.standalone()
