@@ -82,11 +82,13 @@ python3 -m http.server --bind 127.0.0.1 --directory target/browser-webgpu 8000
 ```
 
 Open `http://127.0.0.1:8000/browser_webgpu.html` in a browser with worker
-WebGPU enabled. Expect `WEBGPU_FILL_PASS` and the adapter information. The
+WebGPU enabled. Expect `WEBGPU_FILL_PASS WEBGPU_DRAIN_PASS` and the adapter information. The
 [example](https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-tensor/examples/browser_webgpu.rs)
 uses Tensor's device and the backend SDK, not a Tensor operation. It checks
 the 24-byte U32 fill packet, submits a fill of 65 words starting four bytes
 into a view at byte eight, then checks the result and both guards on readback.
+It then checks that three overlapping runtime sessions can all finish after
+submitting work on the same device and cancelling their explicit waits.
 
 ### Device limits
 

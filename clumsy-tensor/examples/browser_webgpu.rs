@@ -22,18 +22,56 @@ use clumsy_kernels::{
 use clumsy_tensor::{
     DType,
     Device,
+    DynamicDevice,
+};
+use futures_util::{
+    FutureExt,
+    StreamExt,
+    lock::Mutex,
+    stream::FuturesUnordered,
 };
 use wasm_bindgen::prelude::*;
 
 /// Resolve the JS promise only after the runtime drains the device.
 #[wasm_bindgen]
 pub async fn check_webgpu() -> Result<String, JsError> {
-    clumsy_runtime::nested(fill())
-        .await
-        .map_err(|error| JsError::new(&format!("{error:#}")))
+    check().await.map_err(|error| JsError::new(&format!("{error:#}")))
 }
 
-async fn fill() -> Result<String> {
+async fn check() -> Result<String> {
+    let (owner, info) = clumsy_runtime::nested(fill()).await?;
+    // Each session gets a distinct waker. Before yielding to JS, replace the
+    // first session's queue marker, then let the middle and last share one.
+    let gate = Mutex::new(());
+    let hold = gate.lock().await;
+    let mut sessions = FuturesUnordered::new();
+    for gate in [None, Some(&gate), None] {
+        let owner = owner.clone();
+        sessions.push(clumsy_runtime::nested(async move {
+            // Submit but cancel the explicit wait. Only runtime teardown can
+            // wake this session once the root returns.
+            ensure!(
+                owner.erased().synchronize().now_or_never().is_none(),
+                "expected pending WebGPU work"
+            );
+            if let Some(gate) = gate {
+                drop(gate.lock().await);
+            }
+            Ok::<_, anyhow::Error>(())
+        }));
+        ensure!(
+            sessions.next().now_or_never().is_none(),
+            "expected pending WebGPU teardown"
+        );
+    }
+    drop(hold);
+    while let Some(done) = sessions.next().await {
+        done?;
+    }
+    Ok(format!("WEBGPU_FILL_PASS WEBGPU_DRAIN_PASS {info}"))
+}
+
+async fn fill() -> Result<(DynamicDevice, String)> {
     let Device::Dynamic(owner) = Device::webgpu().await? else {
         anyhow::bail!("expected a WebGPU owner");
     };
@@ -81,5 +119,5 @@ async fn fill() -> Result<String> {
         bytes == expected.as_flattened(),
         "WebGPU fill or guard mismatch: {bytes:?}"
     );
-    Ok(format!("WEBGPU_FILL_PASS {info:?}"))
+    Ok((owner, format!("{info:?}")))
 }

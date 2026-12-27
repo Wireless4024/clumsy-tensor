@@ -110,7 +110,7 @@ struct Completion {
     fault: Arc<Mutex<Option<Fault>>>,
     clean: Cell<bool>,
     #[cfg(target_arch = "wasm32")]
-    drain: RefCell<Option<futures_channel::oneshot::Receiver<()>>>,
+    drain: RefCell<Option<Arc<browser::Drain>>>,
 }
 impl Completion {
     /// Any direct commands (notably readback and explicit timing) follow all
@@ -120,7 +120,8 @@ impl Completion {
         let _span = clumsy_kernels::profiling::fastrace::local::LocalSpan::enter_with_local_parent("wgpu.submit");
         let pending = self.pending.take().map(|batch| batch.encoder.finish());
         self.clean.set(false);
-        // A partially polled drain only covers the old queue boundary.
+        // Only the current marker can prove the queue clean. The old callback
+        // still wakes its waiters so they can check the new boundary.
         #[cfg(target_arch = "wasm32")]
         self.drain.take();
         self.native
