@@ -2009,7 +2009,61 @@ fn pass_workgroup_inputs(module: &mut naga::Module) {
     }
 }
 
+/// Naga 30's Metal writer emits `continuing` before the loop body. A body
+/// value used there can be recomputed after an earlier assignment has changed
+/// its inputs (e.g. advance a packet index, then sum the wrong packet).
+/// Keep the backedge stores in the scope that computed their values instead.
+///
+/// LLVM's structured loops end in a conditional break or continue. A continue
+/// in tail position is just fallthrough. Return whether any other continue
+/// targets the enclosing loop: moving its updates would skip them on that path.
+fn inline_loop_updates(block: &mut naga::Block, tail: bool) -> bool {
+    use naga::Statement;
+
+    if tail && matches!(block.last(), Some(Statement::Continue)) {
+        block.cull(block.len() - 1..);
+    }
+    let mut jumps = false;
+    let len = block.len();
+    for (i, statement) in block.iter_mut().enumerate() {
+        let tail = tail && i + 1 == len;
+        match statement {
+            Statement::Block(inner) => jumps |= inline_loop_updates(inner, tail),
+            Statement::If { accept, reject, .. } => {
+                jumps |= inline_loop_updates(accept, tail);
+                jumps |= inline_loop_updates(reject, tail);
+            }
+            Statement::Switch { cases, .. } => {
+                for case in cases {
+                    jumps |= inline_loop_updates(&mut case.body, false);
+                }
+            }
+            Statement::Loop {
+                body,
+                continuing,
+                break_if,
+            } => {
+                let inline = break_if.is_none() && !continuing.is_empty();
+                let early = inline_loop_updates(body, inline);
+                inline_loop_updates(continuing, false);
+                if inline && !early {
+                    body.append(continuing);
+                }
+            }
+            Statement::Continue => jumps = true,
+            _ => {}
+        }
+    }
+    jumps
+}
+
 fn portable_module(mut module: naga::Module, bindings: &[ShaderBinding]) -> Result<(String, Option<String>)> {
+    for (_, function) in module.functions.iter_mut() {
+        inline_loop_updates(&mut function.body, false);
+    }
+    for entry in &mut module.entry_points {
+        inline_loop_updates(&mut entry.function.body, false);
+    }
     // Naga 30 loses member NonWritable on Block + StorageBuffer. Restore only
     // the reflected read-only bindings: a pass can read a writable scratch
     // buffer without writing it. Its layout still has to match the packet.
@@ -3436,6 +3490,34 @@ mod tests {
         assert!(past.contains("8196 bytes"), "{past}");
         let past = translate(&constructed(2049)).unwrap();
         assert!(past.contains("8196 bytes") && past.contains("2049 elements"), "{past}");
+    }
+
+    #[test]
+    fn portable_wgsl_keeps_the_old_index_in_loop_updates() {
+        // The index changes before the sum, but both values use the old index.
+        let source = r#"
+@group(0) @binding(0) var<storage, read_write> result: array<u32>;
+@compute @workgroup_size(1) fn main() {
+    var idx = 0u;
+    var sum = 0u;
+    loop {
+        let new_idx = idx + 1u;
+        let new_sum = sum + idx;
+        if new_idx == 4u { result[0] = new_sum; break; } else { continue; }
+        continuing {
+            idx = new_idx;
+            sum = new_sum;
+        }
+    }
+}
+"#;
+        let module = naga::front::wgsl::parse_str(source).unwrap();
+        let bindings = storage_bindings(&module).unwrap();
+        let (text, _) = portable_module(module, &bindings).unwrap();
+        let (before, after) = text.split_once("idx = new_idx;").unwrap();
+        assert!(before.contains("let new_sum =") && before.contains("break;"), "{text}");
+        assert!(after.contains("sum = new_sum;"), "{text}");
+        assert!(!text.contains("continuing") && !text.contains("continue;"), "{text}");
     }
 
     #[test]

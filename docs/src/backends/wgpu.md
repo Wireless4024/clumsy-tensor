@@ -241,6 +241,8 @@ Both routes are qualified only
 through binaries that
 [Cross-compiling](../getting-started/cross-compiling.md#macos) builds on Linux,
 after `cargo xtask spirv` has built the shader entries there.
+See [Check Metal operation coverage](#check-metal-operation-coverage) to
+distinguish a native WGSL run from a MoltenVK run on the same Mac.
 
 ## Supported execution
 
@@ -274,7 +276,7 @@ The copy and the contiguous operation both need runnable shader records.
 | Tensor LayerNorm | `layer_norm(input, weight, bias, eps)` normalizes the last dimension of F32, F64 or BF16 inputs with matching weight and bias vectors and fewer than 2^31 input values. Tensor packs views on-device. BF16 uses F32 working values, rounding once after the affine transform. For F32 working values with widths divisible by four and 16-byte aligned origins, a 128-invocation workgroup computes a row and its statistics together. Other rows use 512 invocations for moments and 256 for affine. Backward supports all three inputs and uses the forward mean and reciprocal standard deviation. Empty results need no normalization launch. |
 | Tensor RMSNorm | `rms_norm(input, weight, eps)` accepts matching BF16, F32 or F64 values, fewer than 2^31 in all. Tensor packs views on-device. The regular entry uses 32 invocations; BF16 and F32 rows of at least 128 values can use the [256-invocation entry](spirv.md#work-items-and-workgroup-values). Empty outputs need no launch. BF16 accumulates in F32 and rounds the normalized value to BF16 **before** scaling. Input and weight gradients preserve that boundary, with F32 sums and the requested BF16 or F32 destinations. |
 | Tensor unit-offset RMSNorm | `rms_norm_unit_offset` applies `weight + 1` in F32 and rounds only the product to the input dtype. Contiguous BF16 operands on one device can use one [workgroup pass](spirv.md#work-items-and-workgroup-values) for rows of at least 128 values. Shorter rows, tracked operands, capture and other layouts use the ordinary casts, scalar add and F32 `rms_norm`. |
-| Tensor matmul | `matmul` and `linalg::gemm` on matching dense F32, BF16, F16, F8E4M3FN or F8E5M2 operands. The [NN shaders](spirv.md#work-items-and-workgroup-values) accumulate in F32 even when TF32 is permitted. They decline F16 accumulation. The device may [round a multiply-add once or twice](spirv.md#current-profile-and-numerical-policy). An empty contraction gives zeros; an empty output launches nothing. The entries accept nonzero origins, 32-bit dimensions and strides, at most four batch axes after simplification and output and operand extents below 2^31 bytes. Pitched and transposed views that fit run directly. If strides prevent batch axes from merging, a dense product can pack the noncontiguous operands on the device. It does not expand broadcasts. For [F32 and BF16 gradients](../features/clumsy-tensor.md#matmul-routes), budget for packing strided narrow views, casting saved operands to F32, transposed products and broadcast reductions. Encoded products are forward only; budget for the decoded weight and any casts. Check the [WGSL limits](spirv.md#entry-records) for each entry. These products are not runtime-qualified on WGSL. |
+| Tensor matmul | `matmul` and `linalg::gemm` on matching dense F32, BF16, F16, F8E4M3FN or F8E5M2 operands. The [NN shaders](spirv.md#work-items-and-workgroup-values) accumulate in F32 even when TF32 is permitted. They decline F16 accumulation. The device may [round a multiply-add once or twice](spirv.md#current-profile-and-numerical-policy). An empty contraction gives zeros; an empty output launches nothing. The entries accept nonzero origins, 32-bit dimensions and strides, at most four batch axes after simplification and output and operand extents below 2^31 bytes. Pitched and transposed views that fit run directly. If strides prevent batch axes from merging, a dense product can pack the noncontiguous operands on the device. It does not expand broadcasts. For [F32 and BF16 gradients](../features/clumsy-tensor.md#matmul-routes), budget for packing strided narrow views, casting saved operands to F32, transposed products and broadcast reductions. Encoded products are forward only; budget for the decoded weight and any casts. Check the [WGSL limits](spirv.md#entry-records) for each entry. The [Metal checks](../features/clumsy-tensor.md#native-metal-operation-coverage) covered dense products and gradients through WGSL, not products with encoded weights. |
 | Tensor FP8 | [Scaled FP8 encoding, import and decode](../features/clumsy-tensor.md#quantized-storage) keep the codes on the device. Scale fitting and reconstruction use F32 even on adapters with native F16. Encoding packs non-contiguous inputs on the device and requires input and encoded sizes below 2^31 bytes. Decode accepts contiguous or inline views. Both the grid encoders and the F32 maximum reduction for `Fp8Scale::AbsMax` have WGSL translations. The latter needs 512 invocations per workgroup. |
 | Tensor GGML | With the `ggml` feature and [GGML shaders](../features/clumsy-kernels.md#ggml-shader-entries), decode all thirteen formats to F32, F16 or BF16. Non-contiguous views can carry up to six axes with 32-bit dimensions and strides. Value indices must stay below 2^31. [Encode Q8_0](../features/clumsy-tensor.md#quantized-storage) from any of those three types with `data` also loaded. Non-contiguous inputs pack on the device. Input and encoded sizes must stay below 2^31 bytes. |
 | Tensor fill and copy | `TensorMut::full` and `fill`, and copies (`TensorMut::copy`, `set`, `set_region`, `set_rows`, row gathers and concatenation), for dense scalars of 8, 16, 24, 32 and 64 bits. Rebuild the `data` family for full-width 64-bit fill values. A strided copy carries up to four axes inline, then uses a read-only table of dimensions and strides. Both must fit 32 bits in storage words. U24 adds an inner byte axis and counts strides in bytes. Each launch declares exactly the bytes it writes. |
@@ -311,7 +313,8 @@ records, tested scales were at most two F32 values from the CPU's and the
 results at most four. Rows with identical scales gave the CPU's bits. A
 BF16 rounding before scaling can move the product by two BF16 values;
 the largest tested case differed in at most 42 of 8,960,000 values.
-These comparisons do not qualify the WGSL translations.
+These are Vulkan SPIR-V results. See the separate
+[Metal results](../features/clumsy-tensor.md#native-metal-operation-coverage) for WGSL.
 
 The nn family's matrix product uses [work-items](spirv.md#work-items-and-workgroup-values)
 without requiring subgroups.
@@ -322,8 +325,63 @@ Native shader math is retained; the provider does not add a numerical policy.
 On Metal, WGPU compiles shaders with Metal's default fast-math setting, and
 MoltenVK by default does the same to a module that restricts no float
 behavior, which every portable record is. The first record of a float entry
-restricts it and has not run on a Mac. Results for NaN, infinity and subnormal
-inputs are therefore not established on a Mac by either route.
+restricts it and has not run on a Mac. The
+[Metal special-value checks](../features/clumsy-tensor.md#native-metal-operation-coverage)
+do not establish the behavior of other operations or of MoltenVK.
+
+### Check Metal operation coverage
+
+Build the shaders and the Tensor test on Linux with the
+[shader tools](spirv.md#prerequisites) and [macOS cross toolchain](../getting-started/cross-compiling.md#macos).
+Use the same store for both steps. Building whole families here includes
+the copies, casts and gradient entries that a filtered forward-only bundle
+can miss. For example, tracking the input of BF16 `conv1d` with F32 gradients
+also requires `clumsy_conv_input_backward_bf16_f32`.
+
+```sh
+export CLUMSY_KERNEL_BUNDLE="$PWD/target/metal-shaders"
+cargo xtask spirv --locked --verify --family unary,binary,ternary,data,reduce,nn,conv \
+  --store "$CLUMSY_KERNEL_BUNDLE"
+cargo xtask cross macos -- -p clumsy-tensor --no-default-features --features wgpu \
+  --test wgpu_backend --message-format=json-render-diagnostics |
+  jq -r 'select(.reason == "compiler-artifact" and .target.name == "wgpu_backend" and .executable) | .executable'
+```
+
+Copy the printed executable to the Mac as `wgpu_backend`. The Apple defaults
+embed both archives; the Mac needs neither the store nor LLVM. Run without
+[MoltenVK](#apple-platforms) on the loader path:
+
+```sh
+CLUMSY_DEVICE_LOCK=wait CLUMSY_DEVICE='wgpu(adapter=0)' CLUMSY_AUTO_TRANSFER=0 \
+  RUST_MIN_STACK=16777216 ./wgpu_backend --ignored --test-threads=1 --nocapture \
+  unary::float unary::narrow pointwise::boundaries registered_wgpu_add_ \
+  wgpu_published_ wgpu_selection_ wgpu_fused_multiply_add_ wgpu_casts_ \
+  wgpu_cached_rotary_ wgpu_strided_unary_ wgpu_fill_and_copy_ wgpu_random_constructors_ \
+  wgpu_wide_pointwise_ wgpu_byte_kernels_ wgpu_narrow_float_ wgpu_fp8_ \
+  wgpu_grouped_causal_conv1d_ wgpu_unit_lower_solve_ wgpu_extrema_ \
+  wgpu_axis_reductions_ wgpu_sums_ wgpu_softmax_ wgpu_layer_norm_ wgpu_rms_norm_ \
+  wgpu_f32_products_preserve_ wgpu_f32_matmul_backward_ wgpu_narrow_matmul_ wgpu_bf16_products_run_
+```
+
+Expect 37 passing tests and `WGPU_TENSOR_ADAPTER` lines with `backend: Metal`
+and no `PASSTHROUGH_SHADERS`. The printed archive hashes identify embedded
+bytes, not which shader form ran. The filtered archives used on the M4
+contained 1,071 WGSL translations across seven families. The tests cover
+the [operations exercised](../features/clumsy-tensor.md#native-metal-operation-coverage),
+not every entry.
+
+Across those translations the largest requirements were a 1,024 × 1 × 1
+workgroup, 16 KiB of workgroup storage and seven storage bindings including
+the packet. These are shader requirements, not [device limits](#device-limits).
+A separate `clumsy-bench` probe on the M4 reported grants of 1,024 invocations
+per workgroup and 2 GiB per storage binding. Nine translations exceeded the
+[guaranteed space for WGSL function variables](spirv.md#entry-records).
+Other implementations can refuse them even when the workgroup fits.
+
+The
+[FP8 conversion unit test](../getting-started/cross-compiling.md#tensor-unit-tests-on-macos)
+is separate. On an RTX 4080 (NVIDIA 620.85.02), both unary groups and that
+unit test also passed with Vulkan SPIR-V passthrough, not WGSL.
 
 ### Check SPIR-V operation coverage
 

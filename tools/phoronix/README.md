@@ -135,8 +135,8 @@ Apple Silicon uses Metal/WGSL without MoltenVK, or [Vulkan through
 MoltenVK](../../docs/src/backends/wgpu.md#apple-platforms) when available.
 No CPU fallback. Inspect the reported API, shader, driver and granted limits;
 the adapter may leave PCI or driver fields blank. Timestamp support does not
-change the clock. On Apple M4 with Metal/WGSL, both add layouts passed but
-FP32 RMSNorm failed the accuracy check. Keep failed probes out of result folders.
+change the clock. On Apple M4 with Metal/WGSL, `--probe` passed for FP32 add
+and RMSNorm with both input layouts. Keep failed probes out of result folders.
 
 Choose `add` (64 × 64), `rms_norm` (1024 × 1024), `all`, or one listed case.
 Both operations use FP32 with contiguous and transposed first inputs. Each case

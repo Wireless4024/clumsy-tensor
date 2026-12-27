@@ -223,14 +223,7 @@ fn full_half_affine(case: &Case) -> bool {
     case.forward[0] == <Affine<F16> as UnaryKernel<F16>>::CONTIGUOUS.name()
 }
 
-async fn exercise(selected: impl Fn(&Case) -> bool) -> Result<()> {
-    let owner = device()?;
-    let Device::Dynamic(dynamic) = &owner else {
-        unreachable!()
-    };
-    let features = clumsy_wgpu_backend::device_features(dynamic.erased()).unwrap();
-    assert!(features.contains(clumsy_wgpu_backend::SHADER_PASSTHROUGH));
-    log_shaders(&owner, &["unary"]);
+async fn exercise(owner: Device, selected: impl Fn(&Case) -> bool) -> Result<()> {
     let cases = cases()?;
     let mut selected = cases.iter().filter(|case| selected(case)).peekable();
     assert!(selected.peek().is_some(), "empty unary test group");
@@ -242,15 +235,19 @@ async fn exercise(selected: impl Fn(&Case) -> bool) -> Result<()> {
 }
 
 #[clumsy_compute_macros::test]
-#[ignore = "requires Vulkan SPIR-V and the unary, binary and data families"]
+#[ignore = "requires a hardware WGPU adapter and the unary, binary and data families"]
 async fn float() -> Result<()> {
-    exercise(|case| case.dtype == DType::F32).await
+    let owner = device()?;
+    log_shaders(&owner, &["unary", "binary", "data"]);
+    exercise(owner, |case| case.dtype == DType::F32).await
 }
 
 #[clumsy_compute_macros::test]
-#[ignore = "requires Vulkan SPIR-V and the unary and data families"]
+#[ignore = "requires a hardware WGPU adapter and the unary and data families"]
 async fn narrow() -> Result<()> {
-    exercise(|case| {
+    let owner = device()?;
+    log_shaders(&owner, &["unary", "data"]);
+    exercise(owner, |case| {
         matches!(case.dtype, DType::BF16 | DType::F16 | DType::F8E4M3FN | DType::F8E5M2) && !full_half_affine(case)
     })
     .await
@@ -259,19 +256,19 @@ async fn narrow() -> Result<()> {
 #[clumsy_compute_macros::test]
 #[ignore = "requires Vulkan SPIR-V, Float64 and independent F16/F64 denormal modes"]
 async fn mixed_precision_affine() -> Result<()> {
-    exercise(full_half_affine).await
+    exercise(vulkan(&["unary"])?, full_half_affine).await
 }
 
 #[clumsy_compute_macros::test]
 #[ignore = "requires Vulkan SPIR-V, native Float64 and its float controls"]
 async fn double() -> Result<()> {
-    exercise(|case| case.dtype == DType::F64).await
+    exercise(vulkan(&["unary"])?, |case| case.dtype == DType::F64).await
 }
 
 #[clumsy_compute_macros::test]
 #[ignore = "requires Vulkan SPIR-V and the unary family"]
 async fn integer() -> Result<()> {
-    exercise(|case| {
+    exercise(vulkan(&["unary"])?, |case| {
         matches!(
             case.dtype,
             DType::U8 | DType::U16 | DType::U32 | DType::U64 | DType::I8 | DType::I16 | DType::I32 | DType::I64
