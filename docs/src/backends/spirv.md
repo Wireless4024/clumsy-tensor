@@ -762,13 +762,14 @@ sum = sum.wrapping_add(unsafe { published.get(memory::bounded(position, LANES)) 
   proves the region starts at byte zero and contains exactly `CAP` elements.
   Shaders cannot request dynamic shared bytes at launch.
 
-Barrier shaders are qualified with WGPU's Naga only. Naga's SPIR-V frontend
-passes builtins such as `workgroup_id` and `num_workgroups` through private
-module-scope variables, and the generated dispatch-range guard encloses the
-whole entry. WGSL's uniformity analysis treats a load from such a variable as
-possibly non-uniform, so a compiler that applies it, such as Tint, is expected
-to reject the emitted WGSL of any shader with a barrier. Acceptance there is
-unverified.
+Naga's SPIR-V frontend copies compute inputs into private module variables.
+WGSL treats a private load as possibly non-uniform, even for a builtin that is
+constant across the workgroup. The translator passes `num_workgroups` and
+`workgroup_id` directly to the generated kernel by value. This keeps the
+dispatch-range guard uniform without removing the guard or weakening barrier
+checks. It does not make a lane-dependent branch uniform. Chrome 145 accepted
+the generated barriers in [F32 axis sums and matrix products](../features/clumsy-tensor.md#browser-operation-coverage);
+that is not a qualification of every barrier shader.
 
 A load after a barrier observes what other invocations stored before it. LLVM
 would otherwise treat the variable as one invocation's private memory and its

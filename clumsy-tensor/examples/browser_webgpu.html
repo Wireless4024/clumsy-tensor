@@ -1,10 +1,10 @@
 <!doctype html>
 <meta charset="utf-8">
-<title>Clumsy WebGPU worker</title>
-<pre id="result">Waiting for the WebGPU worker…</pre>
+<title>Clumsy Tensor worker</title>
+<pre id="result">Waiting for the Tensor worker…</pre>
 <script type="module">
   const result = document.querySelector("#result");
-  const worker = new Worker("./browser_webgpu_worker.js", { type: "module" });
+  const worker = new Worker(`./browser_webgpu_worker.js${location.search}`, { type: "module" });
   worker.onmessage = ({ data }) => { result.textContent = data; };
   worker.onerror = ({ message }) => { result.textContent = `Worker failed: ${message}`; };
 </script>

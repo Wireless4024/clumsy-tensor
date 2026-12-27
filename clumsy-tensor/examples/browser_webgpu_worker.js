@@ -1,4 +1,4 @@
-import init, { check_webgpu } from "./browser_webgpu.js";
+import init, { check_cpu, check_webgpu } from "./browser_webgpu.js";
 
 // The shader qualification corpus: endpoints, both tails and arbitrary F32 bits.
 function activationInputs() {
@@ -19,7 +19,8 @@ function activationInputs() {
   return values;
 }
 
-const cases = activationInputs();
+const cpu = self.location.search === "?cpu";
+const cases = cpu ? null : activationInputs();
 
 // Compile the mathematical definition separately on Tensor's own GPUDevice.
 // A CPU exp has different rounding and underflow, especially in the tails.
@@ -106,9 +107,9 @@ globalThis.verifySilu = async (device, native, accurate) => {
 
 try {
   await init();
-  self.postMessage(await check_webgpu(cases));
+  self.postMessage(cpu ? await check_cpu() : await check_webgpu(cases));
 } catch (error) {
-  self.postMessage(`WebGPU failed: ${error}`);
+  self.postMessage(`${cpu ? "CPU" : "WebGPU"} failed: ${error}`);
 } finally {
   self.close();
 }

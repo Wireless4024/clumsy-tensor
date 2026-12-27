@@ -63,9 +63,10 @@ and a runnable example. A native application can instead enable only
 `dynamic` and anchor the provider itself.
 
 On `wasm32-unknown-unknown`, use `Device::webgpu().await?` in a Web Worker.
-The [browser WebGPU example](../docs/src/backends/wgpu.md#browser-webgpu) uses
-the `wgpu` feature to run contiguous F32 SiLU through `Tensor::apply` on a
-hardware adapter with CPU fallback disabled.
+The [browser WebGPU example](../docs/src/backends/wgpu.md#browser-webgpu)
+checks [Tensor operations and first-order gradients](../docs/src/features/clumsy-tensor.md#browser-operation-coverage)
+on hardware with automatic transfers off, then tests CPU fallback separately.
+Open the same page with `?cpu` to run the gradient checks without WebGPU.
 
 Use `clumsy_tensor::block_on(async { ... })` at a synchronous application
 boundary. It runs the owned local runtime and returns the future's output

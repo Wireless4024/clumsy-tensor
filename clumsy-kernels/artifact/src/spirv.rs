@@ -1903,8 +1903,105 @@ fn portable_shader(bytes: &[u8], bindings: &[ShaderBinding], stage: &Path) -> Re
         strict_capabilities: true,
         block_ctx_dump_prefix: None,
     };
-    let module = naga::front::spv::parse_u8_slice(bytes, &options).context("parse generated SPIR-V")?;
+    let mut module = naga::front::spv::parse_u8_slice(bytes, &options).context("parse generated SPIR-V")?;
+    pass_workgroup_inputs(&mut module);
     portable_module(module, bindings)
+}
+
+/// Naga imports SPIR-V input variables as private globals initialized by a
+/// compute wrapper. WGSL cannot prove a private load is uniform, even in the
+/// dispatch guard around the whole kernel. Pass the two workgroup-wide inputs
+/// by value instead. Invocation IDs must remain invocation-dependent.
+fn pass_workgroup_inputs(module: &mut naga::Module) {
+    use naga::{
+        Binding,
+        BuiltIn,
+        Expression,
+        Statement,
+    };
+
+    let [entry] = module.entry_points.as_mut_slice() else {
+        return;
+    };
+    let wrapper = &mut entry.function;
+    // The generated wrapper initializes inputs, calls the inlined kernel once
+    // and returns. Match bindings and handles, never generated identifier names.
+    let body = match &mut wrapper.body[..] {
+        [body @ .., Statement::Return { value: None }] => body,
+        body => body,
+    };
+    let [
+        stores @ ..,
+        Statement::Call {
+            function,
+            arguments,
+            result: None,
+        },
+    ] = body
+    else {
+        return;
+    };
+    if module.functions.len() != 1 || !arguments.is_empty() {
+        return;
+    }
+    let kernel = &mut module.functions[*function];
+    let mut inputs = Vec::new();
+    for (at, statement) in stores.iter().enumerate() {
+        let Statement::Store { pointer, value } = *statement else {
+            return;
+        };
+        let (Expression::GlobalVariable(global), Expression::FunctionArgument(index)) =
+            (&wrapper.expressions[pointer], &wrapper.expressions[value])
+        else {
+            return;
+        };
+        let input = &wrapper.arguments[*index as usize];
+        if module.global_variables[*global].space != naga::AddressSpace::Private {
+            return;
+        }
+        if matches!(
+            input.binding,
+            Some(Binding::BuiltIn(BuiltIn::NumWorkGroups | BuiltIn::WorkGroupId))
+        ) {
+            inputs.push((at, *global, value, input.ty));
+        }
+    }
+    if inputs.is_empty() {
+        return;
+    }
+    for &(_, _, value, ty) in &inputs {
+        kernel.arguments.push(naga::FunctionArgument {
+            name: None,
+            ty,
+            binding: None,
+        });
+        arguments.push(value);
+    }
+    let mut forwarded = BTreeSet::new();
+    for (handle, expression) in kernel.expressions.iter_mut() {
+        match *expression {
+            Expression::GlobalVariable(global) => {
+                let Some(index) = inputs.iter().position(|&(_, input, _, _)| input == global) else {
+                    continue;
+                };
+                *expression = Expression::FunctionArgument(index as u32);
+                forwarded.insert(handle);
+            }
+            Expression::Load { pointer } if forwarded.contains(&pointer) => {
+                // Arguments are in scope on entry. An identity .xyz preserves
+                // the load's position in its block's Emit range, including in loops.
+                *expression = Expression::Swizzle {
+                    size: naga::VectorSize::Tri,
+                    vector: pointer,
+                    pattern: naga::SwizzleComponent::XYZW,
+                };
+            }
+            _ => {}
+        }
+    }
+    for (at, ..) in inputs.into_iter().rev() {
+        wrapper.body.cull(at..=at);
+    }
 }
 
 fn portable_module(mut module: naga::Module, bindings: &[ShaderBinding]) -> Result<(String, Option<String>)> {
@@ -3336,6 +3433,43 @@ mod tests {
         assert!(past.contains("8196 bytes"), "{past}");
         let past = translate(&constructed(2049)).unwrap();
         assert!(past.contains("8196 bytes") && past.contains("2049 elements"), "{past}");
+    }
+
+    #[test]
+    fn portable_wgsl_passes_workgroup_builtins_to_barrier_guards_by_value() {
+        // The SPIR-V frontend wraps one kernel. The invocation ID is not uniform.
+        let source = r#"
+var<private> grid: vec3<u32>;
+var<private> lane: vec3<u32>;
+var<private> groupId: vec3<u32>;
+fn kernel() {
+    if any(groupId >= grid) { return; }
+    if all(groupId == vec3<u32>(0)) {
+        workgroupBarrier();
+        if lane.x == 0 { return; }
+    }
+}
+@compute @workgroup_size(32) fn main(@builtin(num_workgroups) count: vec3<u32>,
+    @builtin(local_invocation_id) localId: vec3<u32>, @builtin(workgroup_id) id: vec3<u32>) {
+    grid = count;
+    lane = localId;
+    groupId = id;
+    kernel();
+}
+"#;
+        let mut module = naga::front::wgsl::parse_str(source).unwrap();
+        pass_workgroup_inputs(&mut module);
+        let (text, _) = portable_module(module, &[]).unwrap();
+        let (_, body) = text.split_once("fn kernel(").unwrap();
+        assert!(
+            body.contains("kernel(count, id);") && body.contains("lane = localId;"),
+            "{text}"
+        );
+        assert!(!body.contains("groupId") && !body.contains("grid"), "{text}");
+        assert!(
+            body.contains("workgroupBarrier();") && body.contains("any(") && body.contains("all("),
+            "{text}"
+        );
     }
 
     #[test]

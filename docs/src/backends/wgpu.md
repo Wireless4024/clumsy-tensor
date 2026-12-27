@@ -67,13 +67,15 @@ adapter. There is no linker registry, adapter ordinal, or synchronous device
 opening. The provider requests no optional features and uses only translated
 WGSL entries. The native operation tables below are **not** a browser support list.
 
-To run F32 SiLU through Tensor, build the `data` and `unary` families with
-the [shader prerequisites](spirv.md#prerequisites).
+To check [Tensor operations and gradients](../features/clumsy-tensor.md#browser-operation-coverage)
+on both the CPU and WebGPU, build the five shader families below. Check the
+[shader prerequisites](spirv.md#prerequisites), including BF16 support in
+SPIR-V Tools for the full `nn` family.
 Use the workspace nightly with `rust-src` and a `wasm-bindgen` CLI matching the
 `wasm-bindgen` package in `Cargo.lock`. From the workspace root:
 
 ```sh
-cargo xtask spirv --locked --family data,unary
+cargo xtask spirv --locked --family data,unary,binary,reduce,nn
 cargo build --locked -Zbuild-std=std,panic_abort --target wasm32-unknown-unknown \
   -p clumsy-tensor --example browser_webgpu --no-default-features --features fast-cpu-compile,wgpu
 wasm-bindgen --target web --out-dir target/browser-webgpu \
@@ -82,12 +84,15 @@ cp clumsy-tensor/examples/browser_webgpu.html clumsy-tensor/examples/browser_web
 python3 -m http.server --bind 127.0.0.1 --directory target/browser-webgpu 8000
 ```
 
-Open `http://127.0.0.1:8000/browser_webgpu.html` in a browser with worker
-WebGPU enabled. Expect `WEBGPU_FILL_PASS WEBGPU_DRAIN_PASS WEBGPU_SILU_PASS`
+Open `http://127.0.0.1:8000/browser_webgpu.html` with worker WebGPU enabled.
+Expect `WEBGPU_FILL_PASS WEBGPU_DRAIN_PASS WEBGPU_SILU_PASS WEBGPU_AUTOGRAD_PASS F64_SQR_CPU_FALLBACK_PASS`
 and a report from the actual `GPUDevice`. The check requires
-`isFallbackAdapter: false`; the browser may hide the adapter's name. Serve
-the WASM as a binary response rather than embedding it in a string: even a
-default-profile build with just the needed shaders was about 509 MiB.
+`isFallbackAdapter: false`; the browser may hide the adapter's name.
+Append `?cpu` to run the same operation and gradient checks in the same WASM
+without requesting an adapter. Expect `CPU_AUTOGRAD_PASS`.
+
+Serve the WASM as a binary response, not a string. A default-profile build
+with a subset of the five families was about 534 MiB after `wasm-bindgen`.
 
 The
 [example](https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-tensor/examples/browser_webgpu.rs)
@@ -107,6 +112,11 @@ For 22,289 inputs it checks both SiLU variants:
 - **Native:** absolute error divided by `max(1, abs(x))` at most `2⁻¹⁰`
   against the host formula outside the underflow tails. Both variants must
   preserve `+∞`. The portable shader reports dropped NaNs without failing.
+
+The worker then checks first-order gradients with automatic transfers still
+off. It tests fallback separately: WGSL cannot square F64 values, so only the
+untracked call with explicit transfer permission may run on the CPU and return
+its result to WebGPU. This does not count as GPU arithmetic.
 
 On wasm32, Tensor reserves part of each 32-bit address for the resource
 number. With two or three resources (inputs, outputs and scratch combined),

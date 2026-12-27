@@ -1,6 +1,9 @@
-//! WebGPU Tensor SiLU and a guarded replay on the same worker and device.
+//! Tensor operations and first-order gradients on the browser CPU or WebGPU.
 //! The SDK lets us set a resource origin and a separate packet offset explicitly.
 #![cfg(target_arch = "wasm32")]
+
+#[path = "browser_webgpu/operations.rs"]
+mod operations;
 
 use anyhow::{
     Context,
@@ -38,6 +41,15 @@ use futures_util::{
     stream::FuturesUnordered,
 };
 use wasm_bindgen::prelude::*;
+
+/// Use the same WASM and checks without requesting a GPU adapter.
+#[wasm_bindgen]
+pub async fn check_cpu() -> Result<String, JsError> {
+    clumsy_runtime::nested(operations::check(&Device::Cpu))
+        .await
+        .map_err(|error| JsError::new(&format!("{error:#}")))?;
+    Ok("CPU_AUTOGRAD_PASS".into())
+}
 
 #[wasm_bindgen]
 extern "C" {
@@ -82,8 +94,9 @@ async fn check(cases: &[f32]) -> Result<String> {
         done?;
     }
     let report = clumsy_runtime::nested(silu(&owner, cases)).await?;
+    clumsy_runtime::nested(operations::check(&Device::Dynamic(owner))).await?;
     Ok(format!(
-        "WEBGPU_FILL_PASS WEBGPU_DRAIN_PASS WEBGPU_SILU_PASS {report} {info}"
+        "WEBGPU_FILL_PASS WEBGPU_DRAIN_PASS WEBGPU_SILU_PASS WEBGPU_AUTOGRAD_PASS F64_SQR_CPU_FALLBACK_PASS {report} {info}"
     ))
 }
 
