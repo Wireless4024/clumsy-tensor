@@ -241,6 +241,8 @@ Both routes are qualified only
 through binaries that
 [Cross-compiling](../getting-started/cross-compiling.md#macos) builds on Linux,
 after `cargo xtask spirv` has built the shader entries there.
+See [Check Metal operation coverage](#check-metal-operation-coverage) to
+distinguish a native WGSL run from a MoltenVK run on the same Mac.
 
 ## Supported execution
 
@@ -311,7 +313,8 @@ records, tested scales were at most two F32 values from the CPU's and the
 results at most four. Rows with identical scales gave the CPU's bits. A
 BF16 rounding before scaling can move the product by two BF16 values;
 the largest tested case differed in at most 42 of 8,960,000 values.
-These comparisons do not qualify the WGSL translations.
+These are Vulkan SPIR-V results. See the separate
+[Metal results](../features/clumsy-tensor.md#native-metal-operation-coverage) for WGSL.
 
 The nn family's matrix product uses [work-items](spirv.md#work-items-and-workgroup-values)
 without requiring subgroups.
@@ -322,8 +325,57 @@ Native shader math is retained; the provider does not add a numerical policy.
 On Metal, WGPU compiles shaders with Metal's default fast-math setting, and
 MoltenVK by default does the same to a module that restricts no float
 behavior, which every portable record is. The first record of a float entry
-restricts it and has not run on a Mac. Results for NaN, infinity and subnormal
-inputs are therefore not established on a Mac by either route.
+restricts it and has not run on a Mac. The
+[Metal special-value checks](../features/clumsy-tensor.md#native-metal-operation-coverage)
+do not establish the behavior of other operations or of MoltenVK.
+
+### Check Metal operation coverage
+
+Build the shaders and the Tensor test on Linux with the
+[shader tools](spirv.md#prerequisites) and [macOS cross toolchain](../getting-started/cross-compiling.md#macos).
+Use the same store for both steps. Building whole families here includes
+the copies, casts and gradient entries that a filtered forward-only bundle
+can miss. For example, tracking the input of BF16 `conv1d` with F32 gradients
+also requires `clumsy_conv_input_backward_bf16_f32`.
+
+```sh
+export CLUMSY_KERNEL_BUNDLE="$PWD/target/metal-shaders"
+cargo xtask spirv --locked --verify --family unary,binary,ternary,data,reduce,nn,conv \
+  --store "$CLUMSY_KERNEL_BUNDLE"
+cargo xtask cross macos -- -p clumsy-tensor --no-default-features --features wgpu \
+  --test wgpu_backend --message-format=json-render-diagnostics |
+  jq -r 'select(.reason == "compiler-artifact" and .target.name == "wgpu_backend" and .executable) | .executable'
+```
+
+Copy the printed executable to the Mac as `wgpu_backend`. The Apple defaults
+embed both archives; the Mac needs neither the store nor LLVM. Run without
+[MoltenVK](#apple-platforms) on the loader path:
+
+```sh
+CLUMSY_DEVICE_LOCK=wait CLUMSY_DEVICE='wgpu(adapter=0)' CLUMSY_AUTO_TRANSFER=0 \
+  RUST_MIN_STACK=16777216 ./wgpu_backend --ignored --test-threads=1 --nocapture \
+  unary::float unary::narrow pointwise::boundaries registered_wgpu_add_ \
+  wgpu_published_ wgpu_selection_ wgpu_fused_multiply_add_ wgpu_casts_ \
+  wgpu_cached_rotary_ wgpu_strided_unary_ wgpu_fill_and_copy_ wgpu_random_constructors_ \
+  wgpu_wide_pointwise_ wgpu_byte_kernels_ wgpu_narrow_float_ wgpu_fp8_ \
+  wgpu_grouped_causal_conv1d_ wgpu_unit_lower_solve_ wgpu_extrema_ \
+  wgpu_axis_reductions_ wgpu_sums_ wgpu_softmax_ wgpu_layer_norm_ wgpu_rms_norm_ \
+  wgpu_f32_products_preserve_ wgpu_f32_matmul_backward_ wgpu_narrow_matmul_ wgpu_bf16_products_run_
+```
+
+Expect 37 passing tests and `WGPU_TENSOR_ADAPTER` lines with `backend: Metal`
+and no `PASSTHROUGH_SHADERS`. The printed archive hashes identify embedded
+bytes, not which shader form ran. The filtered archives used on the M4
+contained 1,071 WGSL translations across seven families. The tests cover
+the [operations exercised](../features/clumsy-tensor.md#native-metal-operation-coverage),
+not every entry. Nine translations exceeded the [guaranteed space for WGSL
+function variables](spirv.md#entry-records). Other implementations can refuse
+them even when the [device limits](#device-limits) allow the workgroup.
+
+The
+[FP8 conversion unit test](../getting-started/cross-compiling.md#tensor-unit-tests-on-macos)
+is separate. On an RTX 4080 (NVIDIA 620.85.02), both unary groups and that
+unit test also passed with Vulkan SPIR-V passthrough, not WGSL.
 
 ### Check SPIR-V operation coverage
 

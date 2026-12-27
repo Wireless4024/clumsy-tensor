@@ -60,6 +60,37 @@ same algorithms as the devices, as a
 [correctness oracle](https://github.com/Wireless4024/clumsy-tensor/blob/main/STATUS.md#backends),
 so "Yes" in the CPU column is not a performance claim.
 
+## Native Metal operation coverage
+
+These cases passed on an **Apple M4, macOS 27.2.1 (26B131)**, using
+[WGPU on Metal](../backends/wgpu.md#check-metal-operation-coverage) with
+embedded WGSL. The adapter reported no separate driver version. Automatic
+CPU transfers were off for the device checks. Refusals and separate opt-in
+fallback checks do not count as Metal execution.
+
+| Operation | What ran on Metal |
+| --- | --- |
+| Unary operations and gradients | F32, BF16 and F16 including GELU, SiLU, log and powers; F32 `log1p`; both raw FP8 types for square, cube and powers. Offset 1, length 73, strides 1 and 2. The [unary matrix](https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-tensor/tests/wgpu_backend/unary.rs) checked 266 case/layout combinations, 262 also with two gradient contributions. |
+| Pointwise and data movement | Arithmetic, selection, FMA, broadcast and packed views, aliased inputs, fill, copy and byte guards. All 72 nonidentity casts among U8/I8, U16/I16, U32/I32, F16, BF16 and F32. Random fills and dropout replay. |
+| Reductions | F32 sums, means, extrema and softmax, including empty axes, strided inputs, gradients and softmax rows up to 9,217 columns. BF16 maximum indices select the first tie or NaN. |
+| Normalization | F32 LayerNorm with independent statistics, misaligned and transposed inputs, a 513-column tail and affine gradients. F32 and BF16 RMSNorm including 4,099 columns and 70,000 rows; F32 input and weight gradients. |
+| Matrix and spatial operations | F32, BF16, F16 and raw FP8 matrix products and gradients; F32 unit-lower solve; cached BF16 rotary with F32 input gradients. Grouped causal BF16 `conv1d` on an offset, transposed view checked forward and gradient admission, not backward execution. |
+| [Scaled FP8](#quantized-storage) | Encoding from F32, BF16 and F16, including 129-column views, block, group and row scales, import and decode. A separate E5M2 → E4M3FN conversion check covered all 248 finite source codes, strided origins and a subnormal scale. This does not qualify attention. |
+
+The unary matrix allowed `abs(error) / max(1, abs(reference))` up to `1e-3`
+for F32 values and `3e-6` for F32 gradients. F16 and BF16 had to be within
+one representable step or meet the `1e-3` bound. Raw FP8 outputs and scaled
+FP8 encodings matched byte for byte. In the separate wide RMSNorm checks,
+the maximum differences from the CPU were two F32 steps for the scale,
+four for the F32 result and two for the BF16 result.
+
+Metal's default fast math is not a general guarantee about special values.
+The M4 propagated NaN in F32 maximum, returned signed infinities for empty
+extrema and rejected NaN and infinity during FP8 encoding. Narrow add,
+subtract and multiply checks compared NaNs by class, not payload, and
+excluded BF16 pairs with an F32 subnormal operand or result. F64 arithmetic
+and Full F16 affine require optional SPIR-V features and have no WGSL path.
+
 ## Browser operation coverage
 
 Run the [Tensor worker](../backends/wgpu.md#browser-webgpu) on WebGPU or add

@@ -75,8 +75,8 @@ under the same root, and `clang` compiles zstd for the target against them.
 - Run it on Linux or Windows. On a Mac the command refuses: Cargo builds for
   the target there with the real SDK.
 - The surface holds what three groups of binaries import: the Tensor examples,
-  with and without the default features; Tensor's `device` example and
-  `wgpu_backend` test and `clumsy-bench` example with the `wgpu` feature; and the
+  with and without the default features; Tensor's `device` and `clumsy-bench`
+  examples, `wgpu_backend` integration test and unit tests with `wgpu`; and the
   [WGPU provider](../backends/wgpu.md)'s consumer example and tests. The WGPU
   ones add `libobjc` and the Metal, QuartzCore, CoreGraphics, Foundation and
   CoreFoundation frameworks. On an Apple Silicon Mac the Tensor examples start.
@@ -123,3 +123,31 @@ cargo xtask cross macos -- \
 
 That binary is for reading, not for shipping: rebuild without the extra flags
 once the surface lists the names.
+
+### Tensor unit tests on macOS
+
+`cargo xtask cross macos` runs `cargo build`. It can build an integration
+test by name, but `--lib` builds the library, not its unit-test executable.
+After [building the Metal integration test](../backends/wgpu.md#check-metal-operation-coverage)
+on Linux, keep `CLUMSY_KERNEL_BUNDLE` set and reuse the generated sysroot
+and linker with `cargo test --no-run`:
+
+```sh
+lld="$(rustc --print sysroot)/lib/rustlib/$(rustc -vV | sed -n 's/^host: //p')/bin/rust-lld"
+SDKROOT="$PWD/target/cross/macos/sysroot" CC_aarch64_apple_darwin=clang \
+  env -u RUSTFLAGS -u CARGO_ENCODED_RUSTFLAGS cargo test --locked --no-run \
+  --target aarch64-apple-darwin \
+  --config "target.aarch64-apple-darwin.rustflags=[\"-Clinker=$lld\",\"-Clinker-flavor=ld64.lld\"]" \
+  -p clumsy-tensor --no-default-features --features wgpu --lib
+```
+
+For the E5M2 to E4M3FN conversion check, copy the reported executable to
+the Mac as `clumsy_tensor` and use the same Metal adapter as above:
+
+```sh
+CLUMSY_DEVICE_LOCK=wait CLUMSY_DEVICE='wgpu(adapter=0)' CLUMSY_AUTO_TRANSFER=0 \
+  RUST_MIN_STACK=16777216 ./clumsy_tensor --ignored --test-threads=1 --nocapture \
+  --exact quantized::fp8::tests::wgpu_e5_to_e4
+```
+
+Look for `backend: Metal`, `FP8_TRANSCODE_PASS` and one passing test.

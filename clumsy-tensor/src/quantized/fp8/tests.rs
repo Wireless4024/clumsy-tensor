@@ -153,7 +153,12 @@ async fn cpu_e5_to_e4() -> Result<()> {
 async fn wgpu_e5_to_e4() -> Result<()> {
     let owner = Device::from_env()?;
     crate::transfer::set_auto_transfer(false);
-    assert!(matches!(&owner, Device::Dynamic(device) if device.erased().backend().name() == "wgpu"));
+    let Device::Dynamic(device) = &owner else {
+        anyhow::bail!("select the WGPU provider through CLUMSY_DEVICE=wgpu");
+    };
+    let info = clumsy_wgpu_backend::adapter_info(device.erased()).expect("selected WGPU owner");
+    let features = clumsy_wgpu_backend::device_features(device.erased()).expect("selected WGPU owner");
+    eprintln!("WGPU_TENSOR_ADAPTER {info:?} features={features:?}");
     conversion(&owner).await
 }
 

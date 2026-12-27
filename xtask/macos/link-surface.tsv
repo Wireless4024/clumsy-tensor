@@ -89,6 +89,7 @@ symbol	libSystem	_exp2
 symbol	libSystem	_exp2f
 symbol	libSystem	_expf
 symbol	libSystem	_fcntl
+symbol	libSystem	_fdopendir
 symbol	libSystem	_flock
 symbol	libSystem	_fmod
 symbol	libSystem	_fmodf
@@ -129,6 +130,7 @@ symbol	libSystem	_mmap
 symbol	libSystem	_mprotect
 symbol	libSystem	_munmap
 symbol	libSystem	_open
+symbol	libSystem	_openat
 symbol	libSystem	_opendir
 symbol	libSystem	_pause
 symbol	libSystem	_pipe
@@ -145,6 +147,7 @@ symbol	libSystem	_posix_spawnattr_setsigdefault
 symbol	libSystem	_posix_spawnp
 symbol	libSystem	_pow
 symbol	libSystem	_powf
+symbol	libSystem	_pread
 symbol	libSystem	_pthread_attr_destroy
 symbol	libSystem	_pthread_attr_init
 symbol	libSystem	_pthread_attr_setstacksize
@@ -171,6 +174,7 @@ symbol	libSystem	_pthread_mutexattr_settype
 symbol	libSystem	_pthread_self
 symbol	libSystem	_pthread_setname_np
 symbol	libSystem	_pthread_threadid_np
+symbol	libSystem	_pwrite
 symbol	libSystem	_read
 symbol	libSystem	_readdir
 symbol	libSystem	_readv
@@ -202,6 +206,7 @@ symbol	libSystem	_tanf
 symbol	libSystem	_tanh
 symbol	libSystem	_tanhf
 symbol	libSystem	_unlink
+symbol	libSystem	_unlinkat
 symbol	libSystem	_waitpid
 symbol	libSystem	_write
 symbol	libSystem	_writev
