@@ -71,6 +71,7 @@ which is not evidence that it fails.
 | CUDA `sm_70` | Nothing | Code generation covers it; the released images do not include it |
 | HIP `gfx1201` | RX 9070 XT on the development machine | The test suites and the released images |
 | HIP, the other 27 released processors from `gfx1010` to `gfx1310` | Nothing | Compiled; runtime untested |
+| WGPU, [browser WGSL](docs/src/backends/wgpu.md#browser-webgpu) | Chrome 145, NVIDIA Lovelace, non-fallback adapter | In a Web Worker, contiguous F32 Tensor SiLU (Native and Accurate) with automatic transfers off. Output guards and numerical bounds passed, including Accurate `−∞ → −0`. |
 | WGPU, Vulkan SPIR-V | RTX 4080 and Apple M4 (MoltenVK) | [Qwen3.5-0.8B text inference](docs/src/backends/wgpu.md#qwen35-text-inference) with resident BF16 weights and KV, automatic transfers off. Cached replay and greedy token checks pass. Logits and layer states miss strict HF CUDA parity. |
 | WGPU, Vulkan SPIR-V | Linux, adapter 0 | [F32 linear regression](docs/src/backends/wgpu.md#first-order-training): two microbatches, first-order gradients and a dense AdamW step with automatic transfers off. |
 | WGPU, Vulkan SPIR-V | RTX 4080 and RX 9070 XT | [F32 classifier](docs/src/backends/wgpu.md#first-order-training): two linear layers, SiLU, cross-entropy and a dense AdamW step. Accumulated gradients, parameters and both moments match the CPU within tolerance with automatic transfers off. |

@@ -76,12 +76,24 @@ pub async fn open_browser() -> Result<Rc<dyn ErasedDevice>> {
     Ok(Rc::new(Adapter::<Wgpu>::new(device::Device::open_browser().await?)))
 }
 
-/// Inspect the actual adapter without opening another execution owner.
-pub fn adapter_info(device: &dyn ErasedDevice) -> Option<wgpu::AdapterInfo> {
+fn raw_device(device: &dyn ErasedDevice) -> Option<&wgpu::Device> {
     device
         .as_any()
         .downcast_ref::<Adapter<Wgpu>>()
-        .map(|owner| owner.device().raw.adapter_info())
+        .map(|owner| &owner.device().raw)
+}
+
+/// Borrow the browser's actual `GPUDevice` for independent JavaScript work
+/// on the same adapter. This grants no access to Tensor buffers. Don't destroy
+/// the device or leave an error scope open across calls into Clumsy.
+#[cfg(target_arch = "wasm32")]
+pub fn webgpu_device(device: &dyn ErasedDevice) -> Option<&wgpu::webgpu::GpuDevice> {
+    raw_device(device)?.as_webgpu()
+}
+
+/// Inspect the actual adapter without opening another execution owner.
+pub fn adapter_info(device: &dyn ErasedDevice) -> Option<wgpu::AdapterInfo> {
+    Some(raw_device(device)?.adapter_info())
 }
 /// Loading SPIR-V without WGPU's translation, which the provider requests on
 /// a Vulkan 1.2 or newer adapter.
@@ -102,10 +114,7 @@ pub const TIMESTAMP_QUERY: wgpu::Features = wgpu::Features::TIMESTAMP_QUERY;
 /// Features enabled by this owner: at most [`SHADER_PASSTHROUGH`],
 /// [`OPTIONAL_SHADER_FEATURES`] and [`TIMESTAMP_QUERY`].
 pub fn device_features(device: &dyn ErasedDevice) -> Option<wgpu::Features> {
-    device
-        .as_any()
-        .downcast_ref::<Adapter<Wgpu>>()
-        .map(|owner| owner.device().raw.features())
+    Some(raw_device(device)?.features())
 }
 
 struct Wgpu;

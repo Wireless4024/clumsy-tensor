@@ -64,7 +64,8 @@ and a runnable example. A native application can instead enable only
 
 On `wasm32-unknown-unknown`, use `Device::webgpu().await?` in a Web Worker.
 The [browser WebGPU example](../docs/src/backends/wgpu.md#browser-webgpu) uses
-the `wgpu` feature to check a WGSL kernel through the provider SDK.
+the `wgpu` feature to run contiguous F32 SiLU through `Tensor::apply` on a
+hardware adapter with CPU fallback disabled.
 
 Use `clumsy_tensor::block_on(async { ... })` at a synchronous application
 boundary. It runs the owned local runtime and returns the future's output

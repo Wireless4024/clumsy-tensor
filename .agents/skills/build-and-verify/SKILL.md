@@ -59,8 +59,9 @@ module you built. For the [Rayon build](../../../clumsy-tensor/README.md#add-two
 also check cross-origin isolation, `RAYON_PASS workers=2` and a positive wake
 count. Use the unshared build for a local file. Shader bitcode builds and native
 WGPU tests do not execute Tensor in a browser. For [browser WebGPU](../../../docs/src/backends/wgpu.md#browser-webgpu),
-check `WEBGPU_FILL_PASS` and the adapter in the worker example. This covers
-the provider SDK, not the native Tensor operation list.
+check `WEBGPU_FILL_PASS`, `WEBGPU_DRAIN_PASS`, `WEBGPU_SILU_PASS` and
+`isFallbackAdapter: false` in the worker report. This covers the SDK and
+contiguous F32 Tensor SiLU without CPU fallback, not the native operation list.
 
 Run the smallest reproducer or use `cargo test -p <owner>` with `--lib` or
 `--test <target>` and `-- --exact <test-name>`. Confirm the intended case ran

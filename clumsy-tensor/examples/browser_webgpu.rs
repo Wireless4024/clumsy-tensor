@@ -1,4 +1,4 @@
-//! A worker-driven WebGPU submission through Tensor's initialized provider.
+//! WebGPU Tensor SiLU and a guarded replay on the same worker and device.
 //! The SDK lets us set a resource origin and a separate packet offset explicitly.
 #![cfg(target_arch = "wasm32")]
 
@@ -18,11 +18,18 @@ use clumsy_kernels::{
         ResourceView,
     },
     data::arguments::FillArgs,
+    unary,
 };
 use clumsy_tensor::{
     DType,
     Device,
     DynamicDevice,
+    Silu,
+    SiluVariant,
+    Tensor,
+    TensorMut,
+    operation::kernel::Kernel,
+    transfer,
 };
 use futures_util::{
     FutureExt,
@@ -32,13 +39,19 @@ use futures_util::{
 };
 use wasm_bindgen::prelude::*;
 
-/// Resolve the JS promise only after the runtime drains the device.
 #[wasm_bindgen]
-pub async fn check_webgpu() -> Result<String, JsError> {
-    check().await.map_err(|error| JsError::new(&format!("{error:#}")))
+extern "C" {
+    #[wasm_bindgen(catch, js_namespace = globalThis, js_name = verifySilu)]
+    async fn verify_silu(device: &JsValue, native: Box<[f32]>, accurate: Box<[f32]>) -> Result<JsValue, JsValue>;
 }
 
-async fn check() -> Result<String> {
+/// Resolve the JS promise only after the runtime drains the device.
+#[wasm_bindgen]
+pub async fn check_webgpu(cases: &[f32]) -> Result<String, JsError> {
+    check(cases).await.map_err(|error| JsError::new(&format!("{error:#}")))
+}
+
+async fn check(cases: &[f32]) -> Result<String> {
     let (owner, info) = clumsy_runtime::nested(fill()).await?;
     // Each session gets a distinct waker. Before yielding to JS, replace the
     // first session's queue marker, then let the middle and last share one.
@@ -68,7 +81,79 @@ async fn check() -> Result<String> {
     while let Some(done) = sessions.next().await {
         done?;
     }
-    Ok(format!("WEBGPU_FILL_PASS WEBGPU_DRAIN_PASS {info}"))
+    let report = clumsy_runtime::nested(silu(&owner, cases)).await?;
+    Ok(format!(
+        "WEBGPU_FILL_PASS WEBGPU_DRAIN_PASS WEBGPU_SILU_PASS {report} {info}"
+    ))
+}
+
+async fn silu(owner: &DynamicDevice, cases: &[f32]) -> Result<String> {
+    let _no_fallback = transfer::auto_transfer_scope(false);
+    let device = Device::Dynamic(owner.clone());
+    let mut padded = vec![f32::from_bits(0x3f01_2345); 1 + cases.len() + 8];
+    padded[1..=cases.len()].copy_from_slice(cases);
+    let input = Tensor::from_slice_on(&padded, &[padded.len()], &device)
+        .await?
+        .narrow(0, 1, cases.len())?;
+    let native = run_silu(&device, &input, SiluVariant::Native).await?;
+    let accurate = run_silu(&device, &input, SiluVariant::Accurate).await?;
+    let gpu = clumsy_wgpu_backend::webgpu_device(owner.erased()).context("expected a browser GPUDevice")?;
+    verify_silu(gpu.as_ref(), native, accurate)
+        .await
+        .map_err(|error| anyhow::anyhow!("SiLU reference: {error:?}"))?
+        .as_string()
+        .context("missing SiLU report")
+}
+
+async fn run_silu(device: &Device, input: &Tensor, variant: SiluVariant) -> Result<Box<[f32]>> {
+    let op = Silu::new(variant);
+    let result = input.apply(op).await?;
+    ensure!(result.device().same_device(&device.as_ref()) && !transfer::auto_transfer_enabled());
+
+    // apply allocates exactly the result. Replay the same entry through the
+    // Tensor kernel interface to inspect the words on either side of its writes.
+    const GUARD: u32 = 0xa7c3_5e91;
+    let initial = vec![f32::from_bits(GUARD); 3 + input.numel() + 9];
+    let mut guarded = TensorMut::from_slice_on(&initial, &[initial.len()], device).await?;
+    let prepared = unary::prepare(input.layout())?;
+    let entry = <Silu as unary::UnaryKernel<f32>>::CONTIGUOUS;
+    let module = clumsy_wgpu_backend::unary_module();
+    // SAFETY: the input is a contiguous view, the distinct destination is
+    // initialized and has room for all input elements after its three guards.
+    unsafe {
+        Kernel::new(device, &module, &entry)
+            .write_into(
+                &[input],
+                &mut [&mut guarded],
+                &[],
+                &prepared.work::<f32>()?,
+                |inputs, outputs, _| {
+                    Ok(prepared.bind(
+                        inputs[0].dense::<f32>()?,
+                        outputs[0].dense::<f32>()?.wrapping_add(3),
+                        op,
+                    ))
+                },
+            )
+            .await?;
+    }
+    let host = result.to_device(&Device::Cpu).await?;
+    let replay = guarded.to_device(&Device::Cpu).await?;
+    let values = host.as_slice::<f32>()?;
+    let words = replay.as_slice::<f32>()?;
+    let end = 3 + input.numel();
+    ensure!(
+        words[..3].iter().chain(&words[end..]).all(|x| x.to_bits() == GUARD),
+        "{variant:?} guard changed"
+    );
+    ensure!(
+        values
+            .iter()
+            .map(|v| v.to_bits())
+            .eq(words[3..end].iter().map(|v| v.to_bits())),
+        "{variant:?} replay mismatch"
+    );
+    Ok(Box::from(&*values))
 }
 
 async fn fill() -> Result<(DynamicDevice, String)> {

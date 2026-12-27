@@ -684,12 +684,13 @@ larger than positive infinity only for NaNs. Thus `x < +∞` accepts negative
 infinity and the largest finite F32, but neither positive infinity nor a NaN.
 
 Selections and control-flow joins (`OpSelect` and `OpPhi`) carry F32
-infinities and NaNs as U32 bits and reinterpret the result as F32. This
-keeps the original NaN bits on a domain error in a log gradient, just as
-it keeps a running maximum's negative-infinity initializer and the
+infinity, NaN and negative-zero literals as U32 bits and reinterpret the
+result as F32. A browser can otherwise fold `-0f` to `+0f`, changing Accurate
+SiLU's result at negative infinity. This also preserves a log gradient's
+domain-error NaN, a running maximum's negative-infinity initializer and the
 positive-infinity marker for an empty attention row. Subsequent arithmetic
-can change a NaN's payload. The comparison rewrite still requires an
-infinity: two identical NaN bit patterns do not compare equal as floats.
+can change a NaN's payload. The comparison rewrite still requires an infinity:
+the two zeros compare equal and even identical NaNs compare unequal.
 Using a non-finite literal directly in arithmetic or a store still prevents
 translation. The native SPIR-V is unchanged.
 

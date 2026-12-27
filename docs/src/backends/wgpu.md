@@ -67,12 +67,13 @@ adapter. There is no linker registry, adapter ordinal, or synchronous device
 opening. The provider requests no optional features and uses only translated
 WGSL entries. The native operation tables below are **not** a browser support list.
 
-To check the provider, build the `data` family with the [shader prerequisites](spirv.md#prerequisites).
+To run F32 SiLU through Tensor, build the `data` and `unary` families with
+the [shader prerequisites](spirv.md#prerequisites).
 Use the workspace nightly with `rust-src` and a `wasm-bindgen` CLI matching the
 `wasm-bindgen` package in `Cargo.lock`. From the workspace root:
 
 ```sh
-cargo xtask spirv --locked --family data
+cargo xtask spirv --locked --family data,unary
 cargo build --locked -Zbuild-std=std,panic_abort --target wasm32-unknown-unknown \
   -p clumsy-tensor --example browser_webgpu --no-default-features --features fast-cpu-compile,wgpu
 wasm-bindgen --target web --out-dir target/browser-webgpu \
@@ -82,13 +83,35 @@ python3 -m http.server --bind 127.0.0.1 --directory target/browser-webgpu 8000
 ```
 
 Open `http://127.0.0.1:8000/browser_webgpu.html` in a browser with worker
-WebGPU enabled. Expect `WEBGPU_FILL_PASS WEBGPU_DRAIN_PASS` and the adapter information. The
+WebGPU enabled. Expect `WEBGPU_FILL_PASS WEBGPU_DRAIN_PASS WEBGPU_SILU_PASS`
+and a report from the actual `GPUDevice`. The check requires
+`isFallbackAdapter: false`; the browser may hide the adapter's name. Serve
+the WASM as a binary response rather than embedding it in a string: even a
+default-profile build with just the needed shaders was about 509 MiB.
+
+The
 [example](https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-tensor/examples/browser_webgpu.rs)
-uses Tensor's device and the backend SDK, not a Tensor operation. It checks
-the 24-byte U32 fill packet, submits a fill of 65 words starting four bytes
-into a view at byte eight, then checks the result and both guards on readback.
-It then checks that three overlapping runtime sessions can all finish after
-submitting work on the same device and cancelling their explicit waits.
+first checks the SDK's 24-byte U32 fill packet, both guards around a 65-word
+fill starting four bytes into a view at byte eight, and three overlapping
+runtime sessions draining after cancelling their explicit waits.
+
+It then calls `Tensor::apply` on a contiguous F32 view with a nonzero origin
+and automatic CPU transfers disabled. Readback is explicit. Since `apply`
+allocates exactly the result, the example replays the same generated entry
+into a guarded destination and checks every result bit and both guards.
+For 22,289 inputs it checks both SiLU variants:
+
+- **Accurate:** within 4 ULP of a separate exponential formula on the same
+  device for finite inputs, including the tails. Reference zeros must stay
+  zero and `−∞` must give `−0`.
+- **Native:** absolute error divided by `max(1, abs(x))` at most `2⁻¹⁰`
+  against the host formula outside the underflow tails. Both variants must
+  preserve `+∞`. The portable shader reports dropped NaNs without failing.
+
+On wasm32, Tensor reserves part of each 32-bit address for the resource
+number. With two or three resources (inputs, outputs and scratch combined),
+each view's byte origin plus length must be **below 1 GiB**. More resources
+leave fewer offset bits. The device limits below still apply.
 
 ### Device limits
 

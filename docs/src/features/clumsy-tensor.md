@@ -33,8 +33,10 @@ readback with asynchronous inputs. It runs in one Web Worker without shared
 memory or, with atomics and cross-origin isolation, with two additional Rayon
 workers. There is no `mesh` module or dynamic provider in this example.
 Separately, `Device::webgpu().await?` opens a [browser WebGPU](../backends/wgpu.md#browser-webgpu)
-owner with the `wgpu` feature. Its SDK fill example does not establish coverage
-of the WGPU column in a browser.
+owner with the `wgpu` feature. The worker example checks forward F32 SiLU
+(`Native` and `Accurate`) on a contiguous view with a nonzero origin and
+automatic transfers off. It does not qualify gradients or the rest of the
+WGPU column in a browser.
 
 Tensor has no WGPU-specific dispatch. A dynamic device runs the entries its
 provider publishes, so the WGPU column is the WGPU provider's list seen through
