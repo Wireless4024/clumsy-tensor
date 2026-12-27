@@ -68,6 +68,17 @@ unless they need independent coordination. For example, someone working on
 runtime topology could split off CPU discovery for another contributor without
 giving up the whole task.
 
+#### Blockers
+
+When a required step stalls, add or update **Blockers** in the issue body.
+Use one bullet per blocked step: say what cannot proceed, what's missing and
+what would let work resume. Leave out limitations that don't prevent the work.
+
+If another issue must be resolved first, link it and mark the waiting issue
+**Blocked by** that issue on GitHub. A missing device, permission or decision
+can be a blocker without a separate issue. Remove each bullet when its step
+can resume. Leave the section blank or omit it when nothing is blocked.
+
 ### Opening a pull request
 
 Reference each tracking issue in the [pull request](https://github.com/Wireless4024/clumsy-tensor/pulls)

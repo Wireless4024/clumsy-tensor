@@ -38,11 +38,18 @@ For triage alone, [classify the issue](#classify-an-issue) without claiming it.
    No remote branch, PR or GitHub update is needed per chunk.
 
 Use **Backlog** for unselected work, **Todo** for ready work and **In review**
-for a submission ready for review. Share meaningful decisions, blockers,
-handoffs and review links, not a running log. Before publication, follow
-[local integration](integration.md). Verify completion against the issue after
-merge; **Done** is for completed work, **Not planned** and **Duplicate** are
-explicit decisions, not cleanup shortcuts. Identify the original for duplicates.
+for a submission ready for review. Share meaningful decisions, handoffs and
+review links, not a running log.
+
+When work stalls or resumes, follow the [blocker guidance](../../../CONTRIBUTING.md#blockers).
+For authorized updates, read the current issue body, add or update `### Blockers`
+and remove resolved entries. Preserve unrelated text. A `#123` mention alone
+does not set GitHub's **Blocked by** relationship.
+
+Before publication, follow [local integration](integration.md). Verify completion
+against the issue after merge; **Done** is for completed work, **Not planned** and
+**Duplicate** are explicit decisions, not cleanup shortcuts. Identify the original
+for duplicates.
 
 ## Classify an issue
 
@@ -91,9 +98,9 @@ gh api "repos/$repo/issues/$n" \
          issue_field_values, issue_dependencies_summary}'
 ```
 
-To open an authorized issue, search for an existing one first. Write the body
-under the tracking template's headings (Goal, Scope, Completion criteria,
-Coordination), then create it with its type and labels:
+To open an authorized issue, search for an existing one first. Use the applicable
+headings from the [tracking form](../../../.github/ISSUE_TEMPLATE/03-tracking.yml),
+then create the issue with its type and labels:
 
 ```sh
 gh issue list -R "$repo" --state all --search "$terms in:title,body"

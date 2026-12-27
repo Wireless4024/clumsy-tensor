@@ -29,7 +29,14 @@ body:
         - [ ] Demonstrate the intended behavior
         - [ ] Verify the result and document its limits
   - type: textarea
+    id: blockers
+    attributes:
+      label: Blockers
+      description: Which step cannot proceed, what is missing, and when can it resume? Link the blocking issue if there is one.
+      placeholder: |
+        - Native CUDA verification needs an SM100 GPU. Resume when a test slot is available.
+  - type: textarea
     id: coordination
     attributes:
       label: Coordination
-      description: Link dependencies, sub-issues and related PRs. Note open decisions or agreed work splits.
+      description: Link related issues, sub-issues and PRs. Note open decisions or agreed work splits.
