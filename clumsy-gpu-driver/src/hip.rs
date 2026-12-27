@@ -44,6 +44,19 @@ pub fn check(code: sys::hipError_t) -> Result<()> {
         })
     }
 }
+/// The first runtime, as `hipRuntimeGetVersion` counts releases, whose process holds none of
+/// the memory it [borrowed](crate::Stream::borrow) once it has let go of it: ROCm 7.12.0. An
+/// older one keeps that memory allocated until the borrowing process ends. On a `gfx1201`
+/// card the lender of 256 MiB had none of it back from a borrower that let go and stayed
+/// with ROCm 7.2.4 and with 7.10.0 and 7.11.0, whose runtimes count themselves as 7.2, and
+/// all of it with 7.12.0, 7.13.0, 7.14.0 and 7.14.1
+/// ([#129](https://github.com/Wireless4024/clumsy-tensor/issues/129)). The borrower's runtime
+/// decides it whatever the lender's is: a borrower on 7.2.4 kept what a lender on 7.14.1
+/// lent, and one on 7.14.1 gave back what a lender on 7.2.4 lent.
+/// `hip_has_back_what_a_staying_borrower_gives` in `tests/lend.rs` holds the loaded runtime
+/// to what this says of it.
+#[cfg(target_os = "linux")]
+const GIVES_BACK: i32 = 71_200_000;
 impl GpuBackend for Hip {
     type Native = Native;
     type Api = sys::Api;
@@ -326,16 +339,22 @@ impl GpuBackend for Hip {
         Ok((base as u64, owner as u64))
     }
     /// The mapped pointer is freed and then the import destroyed, which is every reference
-    /// a process can give back. ROCm 7.2 keeps one more for the mapped buffer, so there the
-    /// memory stays allocated until the borrowing process ends: with ROCm 7.2.4 the lender of
-    /// a slab has it back from a borrower that left and not from one that let go and stayed,
-    /// which is what `cuda_has_back_what_a_staying_borrower_let_go` measures for CUDA.
+    /// a process can give back. A runtime older than `GIVES_BACK` keeps one more, so there
+    /// the memory stays allocated until the borrowing process ends, as `keeps_borrowed` says.
     #[cfg(target_os = "linux")]
     unsafe fn unshare(d: &Native, base: u64, _: usize, owner: u64) -> Result<()> {
         unsafe {
             check(d.api.hipFree(base as *mut c_void))?;
             check(d.api.hipDestroyExternalMemory(owner as sys::hipExternalMemory_t))
         }
+    }
+    #[cfg(target_os = "linux")]
+    unsafe fn keeps_borrowed(d: &Native) -> Result<bool> {
+        let mut version = 0;
+        unsafe {
+            check(d.api.hipRuntimeGetVersion(&mut version))?;
+        }
+        Ok(version < GIVES_BACK)
     }
     /// The card's PCI address, which every process on a host reads alike.
     #[cfg(target_os = "linux")]

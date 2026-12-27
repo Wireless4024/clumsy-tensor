@@ -325,17 +325,19 @@ waits for the next tensor of as many bytes, since lending it and letting it go
 cost more than the copy saves. Once more waits than this length, what has
 waited longest is let go: its card frees it when the sender has unmapped it,
 which the sender does with the next tensor it sends that way.
-Absent or null it is `1073741824`. `0` keeps none on CUDA. A HIP card holds
-what it borrowed until its process ends, so a HIP member keeps all that it
-may lend again whatever this length, and lends nothing new once all it ever
-lent to a peer would pass it: a tensor then lands with one copy only where
-memory of its length waits. `0` lands every tensor there as a shorter one
+Absent or null it is `1073741824`. `0` keeps none. A HIP card under ROCm
+older than 7.12.0 holds what it borrowed until its process ends, so a HIP
+member there keeps all that it may lend again whatever this length, and lends
+nothing new once all it ever lent to a peer would pass it: a tensor then lands
+with one copy only where memory of its length waits. `0` lands every tensor
+there as a shorter one
 lands, through the memory the two cards lent each other when they linked.
 [Two A100](../runtime/gangs.md#limits) that lent memory and let it go for
 each tensor landed 4 MiB in 1.2 ms over NVLink and in 2.8 to 3.0 ms over
 PCIe, against 0.09 to 0.10 ms and 0.34 ms with the default. On one `gfx1201`
-card none of 16 tensors of 1 GiB that followed tensors of 256 MiB found
-memory lent for them with the default, and 11 of 16 with `3221225472`.
+card under ROCm 7.2.4 none of 16 tensors of 1 GiB that followed tensors of
+256 MiB found memory lent for them with the default, and 11 of 16 with
+`3221225472`. Under the runtime of ROCm 7.14.1 all 16 did with the default.
 
 Set `clumsy.gang.card.chunk_bytes` to the most bytes of one chunk in that
 memory, from `4194304` to `1073741824`. Absent or null it is `33554432`. A

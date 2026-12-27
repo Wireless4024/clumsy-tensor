@@ -166,11 +166,13 @@ fn filled_by_a_borrower<B: Vendor>(borrower: &str) -> Outcome {
     Ok(())
 }
 
-/// A borrower that lets go of a slab and stays holds none of its memory: once the lender
-/// lets go as well, the card has it back. ROCm 7.2 does not do this, as HIP's `unshare`
-/// says, so the test stands for CUDA alone.
+/// A borrower that lets go of a slab and stays holds none of its memory where its runtime
+/// gives it back: once the lender lets go as well, the card has it back. Where the runtime
+/// keeps what a process borrowed, as [`Device::keeps_borrowed`] says, the card has none of it
+/// back while the borrower stays and all of it once the borrower has ended.
 fn given_back_by_a_borrower_that_stays<B: Vendor>(borrower: &str) -> Outcome {
     let stream = Device::<B>::new(0)?.new_stream()?;
+    let keeps = stream.context().keeps_borrowed()?;
     let (slab, lent) = stream.lend(256 << 20)?;
     let bytes = lent.bytes;
     let (child, mut talk) = started(&stream, borrower, "returns", lent)?;
@@ -179,15 +181,34 @@ fn given_back_by_a_borrower_that_stays<B: Vendor>(borrower: &str) -> Outcome {
     let held = B::unused(stream.context())?;
     drop(slab);
     stream.synchronize()?;
-    let released = B::unused(stream.context())?;
+    let back = B::unused(stream.context())?.saturating_sub(held);
     talk.say(b'g')?;
     left_well(child)?;
+    eprintln!("a borrower that stays gave back {back} of {bytes} bytes; its runtime keeps what it borrowed: {keeps}");
+    if !keeps {
+        assert!(
+            back > bytes / 2,
+            "the card has {back} bytes back of the {bytes} that were lent"
+        );
+        return Ok(());
+    }
     assert!(
-        released > held + bytes / 2,
-        "the card has {} bytes back of the {bytes} that were lent",
-        released.saturating_sub(held)
+        back < bytes / 2,
+        "the card has {back} bytes back of {bytes} that the borrower's runtime keeps until it ends"
     );
-    Ok(())
+    // A card takes back what a process held a moment after the process has ended.
+    let until = Instant::now() + PATIENCE;
+    loop {
+        let back = B::unused(stream.context())?.saturating_sub(held);
+        if back > bytes / 2 {
+            return Ok(());
+        }
+        assert!(
+            Instant::now() < until,
+            "the card has {back} bytes back of the {bytes} that a borrower held until it ended"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
 }
 
 /// A lender that lets go first leaves the memory to its borrower: nothing the lender
@@ -305,3 +326,9 @@ vendor!(
     hip_borrower_keeps_what_its_lender_let_go,
     hip_borrows_from_its_launcher
 );
+#[cfg(feature = "hip")]
+#[test]
+#[ignore = "requires HIP and room for a second process on the card"]
+fn hip_has_back_what_a_staying_borrower_gives() -> Outcome {
+    given_back_by_a_borrower_that_stays::<clumsy_gpu_driver::Hip>("hip_borrows_from_its_launcher")
+}

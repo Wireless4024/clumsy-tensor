@@ -441,10 +441,15 @@ impl CardSlots {
 /// A block that a lane lets go of is freed once the sender has unmapped it too, which the
 /// sender does when it hears of it: with the first credit of the next transfer that way.
 ///
-/// A HIP card that borrowed memory holds it until its process ends
-/// ([#129](https://github.com/Wireless4024/clumsy-tensor/issues/129)), so a HIP lane keeps
-/// every block that it may lend again whatever this length, and lends no more once all it
-/// ever lent would pass it: what lands after that lands as it does with no block.
+/// A card whose runtime keeps what its process borrowed until the process ends would hold
+/// every block that a lane let go of. [`clumsy_gpu_driver::Device::keeps_borrowed`] tells
+/// such a runtime, which is HIP's before ROCm 7.12.0
+/// ([#129](https://github.com/Wireless4024/clumsy-tensor/issues/129)). A lane whose card runs
+/// one keeps every block that it may lend again whatever this length, and lends no more once
+/// all it ever lent would pass it: what lands after that lands as it does with no block. It
+/// is the borrower's runtime that keeps or gives back, and the lane asks the driver of its
+/// own card in its place: on HIP the two share a card, and they are taken to load one
+/// runtime.
 const IDLE: usize = clumsy_compute_macros::clumsy_config_literal!(
     "clumsy.mesh.card.idle_block_bytes",
     [0..=9223372036854775807],
@@ -465,7 +470,8 @@ struct Pool<B: GpuBackend> {
     /// The stream the card computes on, which a tensor's memory is on.
     stream: Rc<Stream<B>>,
     vendor: &'static str,
-    /// Whether a card that borrowed a block holds it until its process ends.
+    /// Whether a card that borrowed a block holds it until its process ends, as the driver of
+    /// this lane's card says of its runtime.
     for_good: bool,
     /// The blocks that tensors hold, by their numbers, and whether the transfer of each has
     /// finished.
@@ -612,9 +618,9 @@ impl Blocks {
     pub(crate) fn over(gone: Gone, device: &Device) -> Result<Self> {
         let pools = match device {
             #[cfg(feature = "cuda")]
-            Device::Cuda(card) => Pools::Cuda(Pool::new(card.stream(), "cuda", false)),
+            Device::Cuda(card) => Pools::Cuda(Pool::new(card.stream(), "cuda", card.context().keeps_borrowed()?)),
             #[cfg(feature = "hip")]
-            Device::Hip(card) => Pools::Hip(Pool::new(card.stream(), "hip", true)),
+            Device::Hip(card) => Pools::Hip(Pool::new(card.stream(), "hip", card.context().keeps_borrowed()?)),
             _ => anyhow::bail!("a device that is no card lends no block"),
         };
         Ok(Self {
@@ -924,6 +930,23 @@ mod tests {
         assert!(number == idle[0] && fresh.is_none());
     }
 
+    /// A lane takes its rule from the driver of its card: where a borrower keeps what it
+    /// borrowed the lane lends no more than the budget, and elsewhere it lends on.
+    fn a_lane_asks_its_card_what_a_borrower_keeps(device: &Device, keeps: bool) {
+        if IDLE != 1 << 30 {
+            return;
+        }
+        let blocks = Rc::new(Blocks::over(Gone::default(), device).unwrap());
+        // SAFETY: nothing reads any of these storages.
+        let take = || unsafe { blocks.take(DType::U8, 256 << 20) }.unwrap();
+        let taken: Vec<_> = (0..5).map_while(|_| take()).collect();
+        assert_eq!(
+            taken.len(),
+            if keeps { 4 } else { 5 },
+            "a lane lent other than its card's driver allows"
+        );
+    }
+
     /// The bytes of the memory a test has its card fill, and how many times over: work
     /// that lasts far longer than the calls between a block's return and its next lending.
     const SCRATCH: usize = 1 << 30;
@@ -951,6 +974,7 @@ mod tests {
         });
         drop(scratch);
         a_lane_keeps_no_more_than_its_budget(card.stream(), "cuda", false);
+        a_lane_asks_its_card_what_a_borrower_keeps(&device, card.context().keeps_borrowed().unwrap());
     }
 
     #[cfg(feature = "hip")]
@@ -974,7 +998,10 @@ mod tests {
             }
         });
         drop(scratch);
+        // A HIP card's runtime is of either kind, and a lane's bookkeeping holds on any.
         a_lane_keeps_no_more_than_its_budget(card.stream(), "hip", true);
+        a_lane_keeps_no_more_than_its_budget(card.stream(), "hip", false);
+        a_lane_asks_its_card_what_a_borrower_keeps(&device, card.context().keeps_borrowed().unwrap());
     }
 
     #[test]

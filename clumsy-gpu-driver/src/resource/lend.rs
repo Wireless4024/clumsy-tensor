@@ -7,8 +7,9 @@
 //! learns from the driver that the other has gone. The driver orders nothing between the two
 //! processes, so who writes which bytes and when is theirs to agree.
 //!
-//! The memory goes back to the card once both have let go. With ROCm 7.2 a HIP borrower
-//! that lets go still holds it until its process ends.
+//! The memory goes back to the card once both have let go. A HIP borrower under ROCm older
+//! than 7.12.0 that lets go still holds it until its process ends, which
+//! [`Device::keeps_borrowed`] tells.
 use super::*;
 use std::os::fd::{
     AsFd,
@@ -30,6 +31,13 @@ impl<B: GpuBackend> Device<B> {
         // SAFETY: the retained device is current.
         unsafe { B::card(&self.native) }
     }
+    /// Whether memory that this process [borrows](Stream::borrow) stays allocated until the
+    /// process ends, whatever the process lets go of before. CUDA never keeps it. HIP keeps it
+    /// with ROCm older than 7.12.0, by the version its loaded runtime reports.
+    pub fn keeps_borrowed(&self) -> Result<bool> {
+        // SAFETY: the backend asks its loaded runtime, which the retained device keeps loaded.
+        unsafe { B::keeps_borrowed(&self.native) }
+    }
 }
 
 impl<B: GpuBackend> Stream<B> {
@@ -48,8 +56,9 @@ impl<B: GpuBackend> Stream<B> {
     }
     /// Map memory that another process lent. The driver refuses a card that cannot reach the
     /// one holding the memory. Dropping the buffer unmaps it and leaves the lender's memory as
-    /// it is. With ROCm 7.2 the memory still counts as held by this process until it ends,
-    /// so a process on HIP keeps what it borrowed rather than borrowing again.
+    /// it is. Where [`Device::keeps_borrowed`] says so, the memory still counts as held by this
+    /// process until it ends, so such a process keeps what it borrowed rather than borrowing
+    /// again.
     /// # Safety
     /// `lent` is what [`Self::lend`] returned in a process using this backend, with the
     /// descriptor that process passed on. The backend maps the stated extent unchecked. The
