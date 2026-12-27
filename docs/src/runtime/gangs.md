@@ -1609,8 +1609,8 @@ one once for each attempt.
   release each time. The borrower's runtime decides it: between two plain
   processes a borrower on 7.2.4 that stayed gave back none of what a lender
   on 7.14.1 lent. So a member on 7.12.0 or later whose peer loaded an older
-  runtime lets go of memory that the card holds until the peer ends, with no
-  bound, until the card is full.
+  runtime lets go of memory that the card holds until the peer ends. Nothing
+  limits how much, so the card can fill up.
 - **Card to card is measured on one card and between two A100.** A tensor of
   4 MiB or more lands with one copy where its card lends memory for it. A
   shorter one crosses through the memory the pair lent each other when it

@@ -176,6 +176,12 @@ fn given_back_by_a_borrower_that_stays<B: Vendor>(borrower: &str) -> Outcome {
     let before = B::unused(stream.context())?;
     let (slab, lent) = stream.lend(256 << 20)?;
     let bytes = lent.bytes;
+    // Every reading below rests on the card counting the slab as taken.
+    let counted = before.saturating_sub(B::unused(stream.context())?);
+    assert!(
+        counted > bytes / 2,
+        "the card counts {counted} bytes as taken by a slab of {bytes}"
+    );
     let (child, mut talk) = started(&stream, borrower, "returns", lent)?;
     talk.hear(b'd')?;
     // The borrower has let go and still runs, so all that changes from here is the slab.
@@ -198,8 +204,8 @@ fn given_back_by_a_borrower_that_stays<B: Vendor>(borrower: &str) -> Outcome {
         "the card has {back} bytes back of {bytes} that the borrower's runtime keeps until it ends"
     );
     // A card takes back what a process held a moment after the process has ended. The
-    // borrower held more of the card than the slab, so the card is held against what it had
-    // before the loan.
+    // borrower may have held more of the card than the slab, so the card is held against what
+    // it had before the loan.
     let until = Instant::now() + PATIENCE;
     loop {
         let short = before.saturating_sub(B::unused(stream.context())?);
