@@ -55,6 +55,9 @@ pub async fn check_cpu() -> Result<String, JsError> {
 
 #[wasm_bindgen]
 extern "C" {
+    #[wasm_bindgen(js_namespace = performance, js_name = now)]
+    fn now() -> f64;
+
     #[wasm_bindgen(catch, js_namespace = globalThis, js_name = verifyAdapter)]
     fn verify_adapter(device: &JsValue) -> Result<String, JsValue>;
 
@@ -64,7 +67,7 @@ extern "C" {
 
 /// Run the same seeded transformer and SGD step on either browser device.
 #[wasm_bindgen]
-pub async fn check_smollm3(cpu: bool, fixture: Box<[u8]>) -> Result<String, JsError> {
+pub async fn check_smollm3(cpu: bool, fixture: Box<[u8]>, bench: bool) -> Result<String, JsError> {
     clumsy_runtime::nested(async {
         let (device, info) = if cpu {
             (Device::Cpu, "CPU".to_owned())
@@ -72,7 +75,7 @@ pub async fn check_smollm3(cpu: bool, fixture: Box<[u8]>) -> Result<String, JsEr
             let (owner, info) = webgpu().await?;
             (Device::Dynamic(owner), info)
         };
-        let report = smollm3::check(&device, &fixture).await?;
+        let report = smollm3::check(&device, &fixture, bench).await?;
         Ok::<_, anyhow::Error>(format!("SMOLLM3_PASS {report} device={info}"))
     })
     .await

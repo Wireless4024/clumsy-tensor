@@ -67,9 +67,12 @@ The [browser WebGPU example](../docs/src/backends/wgpu.md#browser-webgpu)
 checks [Tensor operations and first-order gradients](../docs/src/features/clumsy-tensor.md#browser-operation-coverage)
 on hardware with automatic transfers off, then tests CPU fallback separately.
 Open the same page with `?cpu` to run the gradient checks without WebGPU.
-With the [tiny SmolLM3 fixture](../docs/src/backends/wgpu.md#smollm3-in-a-browser-worker),
+The [static site builder](examples/browser_webgpu/build.py) includes a
+[tiny SmolLM3 fixture](../docs/src/backends/wgpu.md#smollm3-in-a-browser-worker):
 use `?smollm3` or `?smollm3&cpu` to check prefill, cached decoding and one
 F32 training step against saved Hugging Face and PyTorch results.
+Append `&bench` to [time repeated inference](../docs/src/backends/wgpu.md#browser-qualification)
+without timing training.
 
 Use `clumsy_tensor::block_on(async { ... })` at a synchronous application
 boundary. It runs the owned local runtime and returns the future's output

@@ -59,14 +59,19 @@ module you built. For the [Rayon build](../../../clumsy-tensor/README.md#add-two
 also check cross-origin isolation, `RAYON_PASS workers=2` and a positive wake
 count. Use the unshared build for a local file. Shader bitcode builds and native
 WGPU tests do not execute Tensor in a browser. For [browser WebGPU](../../../docs/src/backends/wgpu.md#browser-webgpu),
+build the static site with `clumsy-tensor/examples/browser_webgpu/build.py`
+using the reference Python. It includes the seeded model and selects the WGSL
+exports for both checks. On `browser_webgpu.html`,
 check `WEBGPU_FILL_PASS`, `WEBGPU_DRAIN_PASS`, `WEBGPU_SILU_PASS`,
 `WEBGPU_AUTOGRAD_PASS` and `isFallbackAdapter: false` in the worker report.
 `F64_SQR_CPU_FALLBACK_PASS` checks an explicit CPU round trip, not GPU F64.
 Use `?cpu` on the same page for `CPU_AUTOGRAD_PASS`. Report only the
 [tested operations and layouts](../../../docs/src/features/clumsy-tensor.md#browser-operation-coverage).
 For the [browser SmolLM3 check](../../../docs/src/backends/wgpu.md#smollm3-in-a-browser-worker),
-generate the local fixture, then require `SMOLLM3_PASS prefill=3 decode=3 gradients=38 updates=38`
+require `SMOLLM3_PASS prefill=3 decode=3 gradients=38 updates=38`
 and falling loss on `?smollm3` (non-fallback adapter) and `?smollm3&cpu` (no adapter).
+Append `&bench` to time checked sequences. Report the build profile, browser,
+device, memory limits and timing boundaries with the numbers.
 
 Run the smallest reproducer or use `cargo test -p <owner>` with `--lib` or
 `--test <target>` and `-- --exact <test-name>`. Confirm the intended case ran
@@ -100,6 +105,8 @@ pre-release qualification or manual tag handoff.
   [published SPIR-V](../../../docs/src/backends/spirv.md#verify-the-published-spir-v),
   including cached records, without a GPU. Build the host consumer against that
   store for native checks. Static validation is not driver or numerical evidence.
+  For different exports in one family batch, repeat `--family-entry FAMILY=EXPORT`
+  instead of `--family` and `--entry`. Keep partial archives in a separate `--store`.
   To test one archive, use `-p clumsy-wgpu-backend --no-default-features`
   with `--features wgsl` or `--features spirv` and point `CLUMSY_KERNEL_BUNDLE`
   at the matching archives and shared receipts. Check the loaded format, not

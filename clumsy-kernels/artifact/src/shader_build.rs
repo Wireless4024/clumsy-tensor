@@ -93,7 +93,7 @@ pub fn build(root: &Path, options: Options) -> Result<()> {
     build_requests(root, &options, requests)
 }
 
-/// All donors start before waiting; entries share the requested parallelism.
+/// Share the CPU budget across concurrent donors, including their Cargo jobs.
 pub fn build_requests(root: &Path, options: &Options, mut requests: Vec<Request>) -> Result<()> {
     ensure!(!requests.is_empty(), "select at least one shader module");
     let mut names = std::collections::HashSet::new();
@@ -106,31 +106,17 @@ pub fn build_requests(root: &Path, options: &Options, mut requests: Vec<Request>
         .clone()
         .map(ImageStore::new)
         .unwrap_or_else(|| ImageStore::workspace(root, false));
-    let jobs = options
-        .build
-        .jobs
-        .or_else(|| std::thread::available_parallelism().ok().map(usize::from))
-        .unwrap_or(1);
-    let per_family = jobs.div_ceil(requests.len());
+    let jobs = options.build.workers()?;
+    let concurrent = jobs.min(requests.len());
+    let per_family = jobs / concurrent;
     for request in &mut requests {
         request.build.jobs = Some(per_family);
         // Publication belongs to this batch, after every donor succeeds.
         request.build.name = None;
         request.build.verify = false;
     }
-    let built = std::thread::scope(|scope| {
-        let builds: Vec<_> = requests
-            .iter()
-            .map(|request| {
-                scope.spawn(move || {
-                    spirv::build(&request.build).with_context(|| format!("build {} shaders", request.name))
-                })
-            })
-            .collect();
-        builds
-            .into_iter()
-            .map(|build| build.join().expect("shader build thread panicked"))
-            .collect::<Vec<_>>()
+    let built = crate::toolchain::pooled(concurrent, &requests, |request| {
+        spirv::build(&request.build).with_context(|| format!("build {} shaders", request.name))
     });
     let failures: Vec<_> = built
         .iter()
@@ -143,9 +129,8 @@ pub fn build_requests(root: &Path, options: &Options, mut requests: Vec<Request>
     );
     let built = built.into_iter().collect::<Result<Vec<_>>>()?;
     let compression = if options.distribution {
-        let limit = crate::image_build::worker_limit()?;
         Compression::Distribution {
-            workers: options.build.jobs.unwrap_or(limit).clamp(1, limit).try_into()?,
+            workers: jobs.try_into()?,
         }
     } else {
         Compression::Development

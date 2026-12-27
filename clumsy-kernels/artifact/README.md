@@ -320,9 +320,10 @@ translates, WGSL. The separate
 built this way through Tensor's Dynamic interface. Each selected `#[kernel]` entry decodes
 its packet from the host's bytes through
 [`clumsy_compute::shader_arg`](../../clumsy-compute/src/shader_arg.rs).
-`cargo xtask spirv` runs this builder over every family concurrently, discovering
-generated wrappers and their source-owned workgroup requirements. Manifests
-contain no publication symbol lists. Entries are lowered on a job pool (`--jobs`).
+`cargo xtask spirv` discovers generated wrappers and their source-owned
+workgroup requirements in all families by default. Manifests contain no
+publication symbol lists. Use [family-specific filters](../../docs/src/backends/spirv.md#build-the-existing-kernel-example)
+for a subset. Concurrent families, Cargo and entry lowering share `--jobs`.
 Keep the target and output directories between builds for
 [incremental compilation](../../docs/src/backends/spirv.md#incremental-builds).
 Every selected failure is recorded in `shader-inventory.json` and prevents

@@ -183,7 +183,7 @@ async fn step(device: &Device, fixture: &SafeTensors<'_>, weights: &mut Weights,
     Ok((grad_error, update_error))
 }
 
-pub(super) async fn check(device: &Device, data: &[u8]) -> Result<String> {
+pub(super) async fn check(device: &Device, data: &[u8], bench: bool) -> Result<String> {
     let _no_fallback = transfer::auto_transfer_scope(false);
     let fixture = SafeTensors::deserialize(data)?;
     let ids = fixture.tensor("tokens")?;
@@ -206,8 +206,37 @@ pub(super) async fn check(device: &Device, data: &[u8]) -> Result<String> {
     }
     let count = weights.len();
     ensure!(count == 38, "expected 38 parameters");
-    let logits = no_grad(cached(device, &weights, &tokens)).await?;
-    let (_, cached_error) = compare(device, &fixture, "prefixes", &logits, TOL).await?;
+    // Each sample starts with an empty KV cache. Include the readback and
+    // comparison so the timer cannot stop at GPU command submission.
+    let inference = async || -> Result<f32> {
+        let logits = no_grad(cached(device, &weights, &tokens)).await?;
+        let (_, error) = compare(device, &fixture, "prefixes", &logits, TOL).await?;
+        Ok(error)
+    };
+    let mut cached_error = inference().await?;
+    let first_checked = super::now();
+    let mut timing = format!("first_checked_ms={first_checked:.1}");
+    if bench {
+        use std::fmt::Write;
+        for _ in 0..2 {
+            cached_error = cached_error.max(inference().await?);
+        }
+        let mut samples = [0.; 11];
+        for sample in &mut samples {
+            let start = super::now();
+            cached_error = cached_error.max(inference().await?);
+            *sample = super::now() - start;
+        }
+        samples.sort_unstable_by(f64::total_cmp);
+        write!(
+            timing,
+            " warmups=3 samples={} median_ms={:.1} min_ms={:.1} max_ms={:.1}",
+            samples.len(),
+            samples[samples.len() / 2],
+            samples[0],
+            samples[samples.len() - 1]
+        )?;
+    }
 
     // Shift the three supervised labels left once, as in HF's causal LM loss.
     let skip = u32::MAX;
@@ -232,6 +261,6 @@ pub(super) async fn check(device: &Device, data: &[u8]) -> Result<String> {
     ensure!(after < before && !transfer::auto_transfer_enabled());
     Ok(format!(
         "prefill=3 decode=3 gradients={count} updates={count} loss={before}->{after} \
-                max_abs(cached={cached_error:e} train={train_error:e} grad={grad_error:e} update={update_error:e} post={post_error:e})"
+                max_abs(cached={cached_error:e} train={train_error:e} grad={grad_error:e} update={update_error:e} post={post_error:e})\n{timing}"
     ))
 }

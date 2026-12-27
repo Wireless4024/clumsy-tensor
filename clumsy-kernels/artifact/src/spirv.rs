@@ -131,7 +131,7 @@ pub struct BuildSpirv {
     pub locked: bool,
     #[arg(long)]
     pub offline: bool,
-    /// Entries lowered at once; defaults to the available parallelism.
+    /// Shared budget for donors, Cargo and entry lowering, capped by CPUs and CARGO_BUILD_JOBS.
     #[arg(long)]
     pub jobs: Option<usize>,
     /// Also publish the entries in `--out-dir` as this module's SPIR-V and
@@ -454,6 +454,11 @@ fn storage_bindings(module: &naga::Module) -> Result<Vec<ShaderBinding>> {
 }
 
 impl BuildSpirv {
+    pub(crate) fn workers(&self) -> Result<usize> {
+        let limit = crate::image_build::worker_limit()?;
+        Ok(self.jobs.unwrap_or(limit).clamp(1, limit))
+    }
+
     fn command(&self, program: impl AsRef<std::ffi::OsStr>, root: &Path) -> Command {
         let mut command = Command::new(program);
         command.current_dir(root);
@@ -2421,6 +2426,8 @@ pub fn build(options: &BuildSpirv) -> Result<Vec<BuiltSpirv>> {
         .arg(&manifest)
         .args(["-p", package, "--lib", "--release", "--no-default-features"]);
     configure_donor(&mut cargo);
+    let jobs = options.workers()?;
+    cargo.arg("--jobs").arg(jobs.to_string());
     cargo.arg("--target-dir").arg(directory.join("cargo"));
     options.resolution(&mut cargo);
     for feature in &options.features {
@@ -2516,10 +2523,6 @@ pub fn build(options: &BuildSpirv) -> Result<Vec<BuiltSpirv>> {
             .into(),
         donor: sha256(&fs::read(&discovered)?).into(),
     };
-    let jobs = options
-        .jobs
-        .or_else(|| std::thread::available_parallelism().ok().map(usize::from))
-        .unwrap_or(1);
     let results = pooled(jobs, &plan.candidates, |entry| {
         if let Some(reason) = &entry.refusal {
             bail!("{reason}");

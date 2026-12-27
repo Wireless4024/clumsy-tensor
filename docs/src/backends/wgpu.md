@@ -67,22 +67,27 @@ adapter. There is no linker registry, adapter ordinal, or synchronous device
 opening. The provider requests no optional features and uses only translated
 WGSL entries. The native operation tables below are **not** a browser support list.
 
-To check [Tensor operations and gradients](../features/clumsy-tensor.md#browser-operation-coverage)
-on both the CPU and WebGPU, build the six shader families below. Check the
-[shader prerequisites](spirv.md#prerequisites), including BF16 support in
-SPIR-V Tools for the full `nn` family.
-Use the workspace nightly with `rust-src` and a `wasm-bindgen` CLI matching the
-`wasm-bindgen` package in `Cargo.lock`. From the workspace root:
+Build a static site for [Tensor operations and gradients](../features/clumsy-tensor.md#browser-operation-coverage)
+and [tiny SmolLM3](#smollm3-in-a-browser-worker). Use the
+[shader prerequisites](spirv.md#prerequisites), `wasm-bindgen` CLI matching
+`Cargo.lock` and the [reference Python](../development/testing.md#generated-binary-fixtures)
+for `clumsy-transformer`. The builder selects just the inline F32 matrix
+product from `nn`, not the BF16 cooperative matrix entry. No GPU, pretrained
+weights or inference server are needed to build. From the workspace root:
 
 ```sh
-cargo xtask spirv --locked --family data,unary,binary,reduce,nn,indexing
-cargo build --locked -Zbuild-std=std,panic_abort --target wasm32-unknown-unknown \
-  -p clumsy-tensor --example browser_webgpu --no-default-features --features fast-cpu-compile,wgpu
-wasm-bindgen --target web --out-dir target/browser-webgpu \
-  target/wasm32-unknown-unknown/debug/examples/browser_webgpu.wasm
-cp clumsy-tensor/examples/browser_webgpu.html clumsy-tensor/examples/browser_webgpu_worker.js target/browser-webgpu/
-python3 -m http.server --bind 127.0.0.1 --directory target/browser-webgpu 8000
+py=${CLUMSY_TEST_PYTHON:-.venv-test-references/bin/python}
+HF_HUB_OFFLINE=1 OMP_NUM_THREADS=1 "$py" clumsy-tensor/examples/browser_webgpu/build.py
+python3 -m http.server --bind 127.0.0.1 --directory target/browser-example/site 8000
 ```
+
+The [builder](https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-tensor/examples/browser_webgpu/build.py)
+builds the selected exports together, checks for WGSL in the receipts, embeds
+them in one `wasm32-unknown-unknown` example and generates a local reference
+fixture. Set `CARGO_BUILD_JOBS` to limit build parallelism. Serve the contents
+of `site/` together over loopback or HTTPS, with `application/wasm` for the
+binary. This single-worker example doesn't need shared memory or cross-origin
+isolation. Python plays no part in execution beyond serving files.
 
 Open `http://127.0.0.1:8000/browser_webgpu.html` with worker WebGPU enabled.
 Expect `WEBGPU_FILL_PASS WEBGPU_DRAIN_PASS WEBGPU_SILU_PASS WEBGPU_AUTOGRAD_PASS F64_SQR_CPU_FALLBACK_PASS`
@@ -90,10 +95,8 @@ and a report from the actual `GPUDevice`. The check requires
 `isFallbackAdapter: false`; the browser may hide the adapter's name.
 Append `?cpu` to run the same operation and gradient checks in the same WASM
 without requesting an adapter. Expect `CPU_AUTOGRAD_PASS`.
-For a full model step in that worker, add the [SmolLM3 fixture](#smollm3-in-a-browser-worker).
-
-Serve the WASM as a binary response, not a string. A default-profile build
-with a subset of the six families was about 627 MiB after `wasm-bindgen`.
+Use [the model links](#smollm3-in-a-browser-worker) for prefill, decoding and
+training or [time repeated inference](#browser-qualification).
 
 The
 [example](https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-tensor/examples/browser_webgpu.rs)
@@ -129,18 +132,7 @@ leave fewer offset bits. The device limits below still apply.
 #### SmolLM3 in a browser worker
 
 Use the page above with `?smollm3` for hardware WebGPU or `?smollm3&cpu`
-for WASM without an adapter. First generate `smollm3.safetensors` once in the
-served directory. Use the [reference Python environment](../development/testing.md#generated-binary-fixtures)
-from the workspace root. CPU generation is sufficient; no model download is needed.
-
-```sh
-py=${CLUMSY_TEST_PYTHON:-.venv-test-references/bin/python}
-generator=clumsy-transformer/tests/fixture_generators/smollm3.py
-"$py" "$generator" --fixture target/browser-smollm3
-"$py" "$generator" --browser-fixture target/browser-smollm3 \
-  --output target/browser-webgpu/smollm3.safetensors
-```
-
+for WASM without an adapter. Both load `smollm3.safetensors` from the site.
 Expect `SMOLLM3_PASS prefill=3 decode=3 gradients=38 updates=38`, the loss
 falling from about 3.45 to 3.18, maximum absolute errors and the device.
 Only static files cross the network. The [Tensor example](https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-tensor/examples/browser_webgpu/smollm3.rs)
@@ -155,14 +147,54 @@ not SmolLM3-3B or the [native BF16 training path](#one-bf16-smollm3-step).
   including the shared embedding and output weight. Apply SGD at `1/32` using
   the worker's gradients, then check every weight, fresh logits and loss.
 
-The second generator command uses PyTorch and Transformers eager attention;
-add `--device cuda:0` for the CUDA training reference used in the
-[device checks](../features/clumsy-tensor.md#browser-operation-coverage).
+The builder uses PyTorch CPU and Transformers eager attention. To reproduce
+the CUDA training reference from the [device checks](../features/clumsy-tensor.md#browser-operation-coverage),
+run `"$py" clumsy-transformer/tests/fixture_generators/smollm3.py --browser-fixture target/browser-example/seed --device cuda:0 --output target/browser-example/site/smollm3.safetensors`
+instead of using the bundled CPU reference.
 The bound is `t + t * abs(reference)` with `t = 3e-5` for logits, losses and
 gradients and `1e-6` for updated weights. The worker also checks the F32 SGD
 calculation exactly against its own gradients. Neither mode enables automatic
 transfers. The host prepares token IDs, labels, rotary factors and the causal
 mask, and reads back validation status and results for comparison.
+
+#### Browser qualification
+
+Open `browser_webgpu.html?smollm3&bench` or add `&cpu` to time the same
+checked inference in a single CPU worker. The worker reports elapsed
+milliseconds with `performance.now()`:
+
+- **Init**: worker time origin through WASM loading and instantiation.
+- **First checked**: from the same origin, including init, fixture fetch,
+  device and weight setup, first-use compilation and the first verified
+  sequence. Neither measurement includes launching the browser.
+- **Steady**: median and range of 11 more sequences after three warmups
+  (including the first). Each starts with an empty KV cache on the same
+  device and weights, prefills three tokens, decodes three known tokens and
+  reads back and checks all 192 logits. The training step runs once afterward,
+  outside the timers. This is wall time, not GPU kernel time or tokens/s.
+
+One fresh headless Chrome 145.0.7632.6 launch per mode on Linux, AMD Ryzen 9
+9950X3D2, uncompressed loopback HTTP. Both loaded the same 99.1 MiB WASM
+and 113,808-byte fixture. These are **dev profile** results for the example
+as built (`wgpu` and [fast-cpu-compile](../getting-started/features.md#fast-cpu-compilation),
+`wasm-bindgen` 0.2.129 without the name section), not optimized model timings.
+
+| Mode | Init (ms) | First checked (ms) | Steady (ms) | WASM memory, init → after training |
+| --- | ---: | ---: | ---: | ---: |
+| CPU, WebGPU disabled | 204.3 | 290.6 | 16.1 (14.4–18.4) | 2.375 → 2.75 MiB |
+| WebGPU, GeForce RTX 4080 | 207.2 | 1918.5 | 378.6 (368.8–483.0) | 2.375 → 133 MiB |
+
+CPU was faster on this tiny graph. Chrome used `--disable-gpu --disable-features=WebGPU`
+for CPU and `--enable-gpu --use-angle=vulkan --enable-features=Vulkan --disable-vulkan-surface`
+for GPU. The device reported NVIDIA Lovelace, not a fallback; Chrome identified
+the RTX 4080 via ANGLE/Vulkan. Other browsers and adapters are untested.
+
+Memory is `wasm.memory.buffer.byteLength`, not download size, process memory,
+peak live allocations or VRAM. WASM32 addresses at most 4 GiB of linear memory;
+the browser may deny growth earlier. The tested `GPUDevice` granted 2 GiB per
+buffer and storage binding, 10 storage buffers per shader stage, 48 KiB of
+workgroup storage and 1024 invocations per workgroup. These are limits, not
+available memory. The [view offset bounds](#browser-webgpu) still apply.
 
 ### Device limits
 

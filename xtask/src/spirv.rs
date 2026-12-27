@@ -7,7 +7,10 @@ use anyhow::{
     Result,
     ensure,
 };
-use clap::Args;
+use clap::{
+    Args,
+    ValueEnum,
+};
 use serde_json::Value;
 use std::{
     path::{
@@ -25,13 +28,46 @@ pub struct Options {
     /// Built-in families; defaults to the complete catalogue without explicit modules.
     #[arg(long, value_enum, value_delimiter = ',', conflicts_with = "module")]
     family: Vec<Family>,
+    /// Build only these exports in their own built-in families. Repeat for each export.
+    #[arg(long, value_name = "FAMILY=EXPORT", value_parser = family_entry,
+        conflicts_with_all = ["family", "entry", "entry_workgroup_size", "module", "manifest_path", "package"])]
+    family_entry: Vec<(Family, Box<str>)>,
 }
+
+fn family_entry(value: &str) -> Result<(Family, Box<str>)> {
+    let (name, export) = value.split_once('=').context("expected FAMILY=EXPORT")?;
+    let family = Family::from_str(name, false).map_err(anyhow::Error::msg)?;
+    ensure!(!export.is_empty(), "missing export for {name}");
+    Ok((family, export.into()))
+}
+
+impl Options {
+    // An empty entry list selects every export. Omit unselected donors entirely.
+    fn filters(&self) -> impl Iterator<Item = (Family, Vec<String>)> + '_ {
+        let families = if self.family.is_empty() {
+            Family::ALL
+        } else {
+            &self.family
+        };
+        families.iter().filter_map(|&family| {
+            let entries: Vec<_> = self
+                .family_entry
+                .iter()
+                .filter(|(owner, _)| *owner == family)
+                .map(|(_, entry)| entry.to_string())
+                .collect();
+            (self.family_entry.is_empty() || !entries.is_empty()).then_some((family, entries))
+        })
+    }
+}
+
 /// One family donor. Entry eligibility and workgroups come from generated
 /// source registrations, including for families without shader metadata.
 struct Selection {
     family: Family,
     manifest: PathBuf,
     features: Vec<String>,
+    entries: Vec<String>,
 }
 
 fn strings(value: &Value, what: &str) -> Result<Vec<String>> {
@@ -71,12 +107,7 @@ fn selections(root: &Path, options: &Options) -> Result<Vec<Selection>> {
         .as_array()
         .context("Cargo metadata has no packages")?;
     let mut selections = Vec::new();
-    let families = if options.family.is_empty() {
-        Family::ALL
-    } else {
-        &options.family
-    };
-    for &family in families {
+    for (family, entries) in options.filters() {
         let name = family.package();
         let package = packages
             .iter()
@@ -85,6 +116,7 @@ fn selections(root: &Path, options: &Options) -> Result<Vec<Selection>> {
         let declared = &package["metadata"]["clumsy"]["spirv"];
         selections.push(Selection {
             family,
+            entries,
             manifest: package["manifest_path"].as_str().context("manifest path")?.into(),
             features: if declared["features"].is_null() {
                 Vec::new()
@@ -118,6 +150,7 @@ pub fn build(root: &Path, options: Options) -> Result<()> {
             let mut build = config.clone();
             build.manifest_path = Some(selection.manifest);
             build.features.extend(selection.features);
+            build.entry.extend(selection.entries);
             let directory = config
                 .target_dir
                 .clone()
@@ -145,13 +178,41 @@ mod tests {
     use clap::Parser;
     use clumsy_kernels_artifact::spirv::Int64Policy;
 
+    #[derive(Parser)]
+    struct Cli {
+        #[command(flatten)]
+        options: Options,
+    }
+
+    #[test]
+    fn shader_exports_are_scoped_to_their_donor() {
+        let args = [
+            "spirv",
+            "--family-entry",
+            "nn=matmul",
+            "--family-entry",
+            "data=fill",
+            "--family-entry",
+            "data=copy",
+        ];
+        let options = Cli::try_parse_from(args).unwrap().options;
+        assert_eq!(
+            options.filters().collect::<Vec<_>>(),
+            [
+                (Family::Data, vec!["fill".to_owned(), "copy".to_owned()]),
+                (Family::Nn, vec!["matmul".to_owned()]),
+            ]
+        );
+        for flag in ["--family", "--entry", "--package", "--manifest-path"] {
+            assert!(Cli::try_parse_from(args.into_iter().chain([flag, "data"])).is_err());
+        }
+        for selector in ["nope=foo", "data=", "data"] {
+            assert!(Cli::try_parse_from(["spirv", "--family-entry", selector]).is_err());
+        }
+    }
+
     #[test]
     fn shader_cli_uses_the_shared_int64_policy() {
-        #[derive(Parser)]
-        struct Cli {
-            #[command(flatten)]
-            options: Options,
-        }
         assert_eq!(
             Cli::try_parse_from(["spirv"]).unwrap().options.build.build.int64,
             Int64Policy::Software

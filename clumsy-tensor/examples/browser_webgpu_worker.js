@@ -71,7 +71,11 @@ function ordered(bits) {
 globalThis.verifyAdapter = device => {
   const { vendor, architecture, description, isFallbackAdapter } = device.adapterInfo;
   if (isFallbackAdapter !== false) throw Error("Expected a non-fallback WebGPU adapter");
-  return JSON.stringify({ vendor, architecture, description, isFallbackAdapter });
+  const { maxBufferSize, maxStorageBufferBindingSize, maxStorageBuffersPerShaderStage,
+    maxComputeWorkgroupStorageSize, maxComputeInvocationsPerWorkgroup } = device.limits;
+  return JSON.stringify({ vendor, architecture, description, isFallbackAdapter,
+    maxBufferSize, maxStorageBufferBindingSize, maxStorageBuffersPerShaderStage,
+    maxComputeWorkgroupStorageSize, maxComputeInvocationsPerWorkgroup });
 };
 
 globalThis.verifySilu = async (device, native, accurate) => {
@@ -112,11 +116,17 @@ globalThis.verifySilu = async (device, native, accurate) => {
 };
 
 try {
-  await init();
+  const wasm = await init();
   if (model) {
+    // performance.now() is relative to the worker's time origin, including module loading.
+    const initMs = performance.now();
+    const initBytes = wasm.memory.buffer.byteLength;
     const response = await fetch("./smollm3.safetensors");
     if (!response.ok) throw Error(`SmolLM3 fixture: HTTP ${response.status}`);
-    self.postMessage(await check_smollm3(cpu, new Uint8Array(await response.arrayBuffer())));
+    const data = new Uint8Array(await response.arrayBuffer());
+    const report = await check_smollm3(cpu, data, params.has("bench"));
+    self.postMessage(`${report}\nwasm_init_ms=${initMs.toFixed(1)} ` +
+      `wasm_init_bytes=${initBytes} wasm_final_bytes=${wasm.memory.buffer.byteLength}`);
   } else {
     self.postMessage(cpu ? await check_cpu() : await check_webgpu(cases));
   }

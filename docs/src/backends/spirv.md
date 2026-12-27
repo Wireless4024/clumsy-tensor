@@ -94,7 +94,7 @@ group and binding and records `group`, `binding` and `access` (`read` or
 `read_write`) from the SPIR-V's own decorations. Intermediate LLVM modules and
 command logs remain under `--target-dir`.
 
-Without `--entry`, the builder discovers every generated wrapper whose packet
+Without an entry filter, the builder discovers every generated wrapper whose packet
 has a shader form. `#[kernel(shader_workgroup = [256, 1, 1])]` declares an
 entry's fixed workgroup size beside its implementation. The matrix product and
 RMSNorm entries above declare 256 invocations; full sum declares 512.
@@ -102,11 +102,25 @@ The number of active workers can be smaller.
 `--entry-workgroup-size ENTRY=X,Y,Z` remains a diagnostic override for a
 selected entry without a fixed shape, and cannot contradict a source declaration.
 
-`cargo xtask spirv` discovers all kernel families concurrently. Family manifests
+`cargo xtask spirv` selects all kernel families by default. Family manifests
 may activate a subsystem feature such as `ggml`; they contain no publication
 symbol or dtype lists. Source declarations exclude unsupported execution or
 binding contracts with `shader_exclude = "reason"`; source cfg gates continue
 to exclude expanded floats and unsupported modules.
+
+`--family data,unary` selects whole families. `--entry` applies the same
+filter to every selected donor. To build different exports from different
+families together, use `--family-entry` instead:
+
+```sh
+cargo xtask spirv --locked --verify --store target/selected-shaders \
+  --family-entry data=clumsy_fill_u32 --family-entry unary=clumsy_silu_f32_contiguous
+```
+
+Only the named families and exports are selected. Use a separate store for
+partial builds: they replace each selected family's archives. `--jobs` shares
+one budget across concurrent families, their Cargo compilations and entry
+lowering, bounded by available CPUs and `CARGO_BUILD_JOBS`. Excess families queue.
 
 Each build writes `shader-inventory.json` in its output directory. It records
 compiled entries, explicit exclusions, unavailable packet forms, diagnostic
