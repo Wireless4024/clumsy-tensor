@@ -31,7 +31,7 @@ The command names the commit as given, so run it from a tree whose tracked files
 match that commit; the dry run below marks a tree that differs `-dirty` itself.
 
 The [release dry run](https://github.com/Wireless4024/clumsy-tensor/blob/main/deploy/inference/README.md#local-release-dry-run)
-runs that build and packs the export into four downloads:
+with no target overrides runs that build and packs the export into four downloads:
 [`clumsy-inference.zst`](../getting-started/installation.md#binary-release),
 `cuda.tar` and `hip.tar` holding each backend's archives and receipts, and
 `notice.zip`. Only the standalone executable is compressed at this step. The

@@ -1,5 +1,6 @@
-"""Build a local inference image and four matching downloads. Never publish."""
+"""Build a local inference image and matching downloads. Never publish."""
 
+import argparse
 import filecmp
 import hashlib
 import io
@@ -28,17 +29,22 @@ def revision():
     }
 
 
-def build(work):
+def build(work, targets):
     # One Bake graph shares the installed binary, not just a source revision.
-    common = {"context": ".", "dockerfile": "clumsy-inference/Dockerfile", "args": revision()}
-    targets = {
+    args = revision()
+    if targets.sms is not None:
+        args["CLUMSY_BUNDLE_SMS"] = targets.sms
+    if targets.gfx is not None:
+        args["CLUMSY_BUNDLE_GFX"] = targets.gfx
+    common = {"context": ".", "dockerfile": "clumsy-inference/Dockerfile", "args": args}
+    outputs = {
         "image": {**common, "target": "server", "output": ["type=docker"]},
         "files": {**common, "target": "release-files", "output": [f"type=local,dest={work / 'files'}"]},
     }
     metadata = work / "build.json"
     subprocess.run(
-        ["docker", "buildx", "bake", "-f", "-", "--metadata-file", metadata, *targets],
-        cwd=ROOT, input=json.dumps({"target": targets}), text=True, check=True,
+        ["docker", "buildx", "bake", "-f", "-", "--metadata-file", metadata, *outputs],
+        cwd=ROOT, input=json.dumps({"target": outputs}), text=True, check=True,
     )
     # The local image store can use the manifest index as the image ID.
     return json.loads(metadata.read_bytes())["image"]["containerimage.digest"]
@@ -85,7 +91,7 @@ def store_zip(path, members):
             archive.writestr(entry, data)
 
 
-def pack(files, output):
+def pack(files, output, backends):
     binary = files / BINARY
     kernels = files / "kernels"
     notices = files / "notices"
@@ -93,11 +99,14 @@ def pack(files, output):
         raise ValueError("missing inference notices")
     # The bundle loader consumes per-family archives and matching receipts.
     # Preserve both, including the original compressed bytes.
-    families = sorted(path.name.removesuffix(".cuda.tar.zst") for path in kernels.glob("*.cuda.tar.zst"))
-    if not families or {p.name.removesuffix(".hip.tar.zst") for p in kernels.glob("*.hip.tar.zst")} != set(families):
-        raise ValueError("expected matching CUDA and HIP kernel families")
+    families = {}
+    for path in kernels.glob("*.tar.zst"):
+        family, backend = path.name.removesuffix(".tar.zst").rsplit(".", 1)
+        families.setdefault(family, set()).add(backend)
+    if not families or any(found != backends for found in families.values()):
+        raise ValueError(f"expected matching kernel families for {', '.join(sorted(backends))}")
     with binary.open("rb") as handle, mmap.mmap(handle.fileno(), 0, access=mmap.ACCESS_READ) as executable:
-        for backend in ("cuda", "hip"):
+        for backend in sorted(backends):
             members = []
             for family in families:
                 name = f"{family}.{backend}"
@@ -125,16 +134,25 @@ def pack(files, output):
 
 
 def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--sms", help="CUDA targets (e.g. sm89:ptx88), or 'none' to omit CUDA")
+    parser.add_argument("--gfx", help="HIP targets (e.g. gfx1201), or 'none' to omit HIP")
+    targets = parser.parse_args()
+    # Expect every requested backend even when an export is missing all its files.
+    backends = {name for name, value in (("cuda", targets.sms), ("hip", targets.gfx)) if value != "none"}
+    if not backends:
+        parser.error("select at least one CUDA or HIP target")
+
     # Record the encoder version and catch a missing CLI before the Docker build.
     subprocess.run(["zstd", "--version"], check=True)
     dist = ROOT / "target" / "dist"
     dist.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix=".inference-", dir=dist) as directory:
         work = Path(directory)
-        image = build(work)
+        image = build(work, targets)
         staged = work / "assets"
         staged.mkdir()
-        download = pack(work / "files", staged)
+        download = pack(work / "files", staged, backends)
         check_executable(image, work, download)
         print(f"{download.name}: {download.stat().st_size} bytes")
         output = dist / work.name.removeprefix(".")

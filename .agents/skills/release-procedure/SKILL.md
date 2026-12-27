@@ -50,8 +50,9 @@ Dockerfile at the released commit. Read
 [release assets come from the Dockerfile](../../../docs/src/development/distribution.md#release-assets-come-from-the-dockerfile)
 before building, testing or describing them.
 
-- Attach the four downloads that `deploy/inference/release.py` packs from that
-  export: `clumsy-inference.zst`, `cuda.tar`, `hip.tar` and `notice.zip`. Record
+- Run `python3 deploy/inference/release.py` without target overrides. Attach the
+  four downloads it packs from that export: `clumsy-inference.zst`, `cuda.tar`,
+  `hip.tar` and `notice.zip`. Reduced target sets are for local checks. Record
   the reported `zstd` version in the release notes so others can reproduce the
   compressed bytes. Never attach, or propose attaching, an archive or executable
   built another way, including one built in a development container.

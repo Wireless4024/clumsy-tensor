@@ -1,5 +1,9 @@
 # syntax=docker/dockerfile:1
 # Build from the workspace root. The CUDA kernel driver comes from the host.
+# The kernel builder and the HIP runtime stage share this selection.
+# HIP needs an exact processor match, including integrated wave32 GPUs.
+ARG CLUMSY_BUNDLE_GFX=gfx1010,gfx1011,gfx1012,gfx1013,gfx1030,gfx1031,gfx1032,gfx1033,gfx1034,gfx1035,gfx1036,gfx1100,gfx1101,gfx1102,gfx1103,gfx1150,gfx1151,gfx1152,gfx1153,gfx1154,gfx1170,gfx1171,gfx1172,gfx1200,gfx1201,gfx1250,gfx1251,gfx1310
+
 FROM ubuntu:24.04 AS repositories
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates && rm -rf /var/lib/apt/lists/*
 ADD --chmod=0644 --checksum=sha256:2de99e2354646a90d9903e2a669fc4e36b02c1bbff7075c481e12d7edab2c88b https://repo.radeon.com/rocm/rocm.gpg.key /etc/apt/keyrings/rocm.asc
@@ -30,8 +34,7 @@ COPY . .
 # select PTX 9.0 only for the targets whose names require it.
 ARG CLUMSY_BUNDLE_SMS=75:ptx74,80:ptx74,86:ptx74,87:ptx74,88:ptx90,89,90,100,103,110:ptx90,120
 ARG CLUMSY_BUNDLE_PTX=8.8
-# HIP needs an exact processor match, including integrated wave32 GPUs.
-ARG CLUMSY_BUNDLE_GFX=gfx1010,gfx1011,gfx1012,gfx1013,gfx1030,gfx1031,gfx1032,gfx1033,gfx1034,gfx1035,gfx1036,gfx1100,gfx1101,gfx1102,gfx1103,gfx1150,gfx1151,gfx1152,gfx1153,gfx1154,gfx1170,gfx1171,gfx1172,gfx1200,gfx1201,gfx1250,gfx1251,gfx1310
+ARG CLUMSY_BUNDLE_GFX
 # The executable reports the revision it was built from. The context carries no Git
 # directory, so the release dry run passes the commit and its date; without them the
 # executable reports an unknown revision. Only the host build reads these.
@@ -44,20 +47,35 @@ ENV CLUMSY_CUDA_PORTABLE=1 CLUMSY_CONFIG_SET=clumsy.numerical.policy=Fast
 RUN --mount=type=cache,target=/src/target \
     --mount=type=cache,target=/root/.cargo/registry \
     set -eu; \
+    if [ "$CLUMSY_BUNDLE_SMS" = none ] && [ "$CLUMSY_BUNDLE_GFX" = none ]; then \
+        echo 'Select at least one CUDA or HIP target' >&2; exit 1; \
+    fi; \
     cargo build --release --locked -p xtask; \
     store=/opt/clumsy-kernels; mkdir "$store"; \
-    target/release/xtask cuda --all-families --ggml --release --distribution --sm "$CLUMSY_BUNDLE_SMS" --ptx "$CLUMSY_BUNDLE_PTX" --out-dir "$store"; \
-    target/release/xtask amdgpu --all-families --gfx "$CLUMSY_BUNDLE_GFX" --wave 32 --ggml --distribution --out-dir "$store"; \
-    sms=$(printf '%s' "$CLUMSY_BUNDLE_SMS" | sed -E 's/:[^,]*//g; s/sm_?//g'); \
+    features=built-in,image-io; sms=; \
+    if [ "$CLUMSY_BUNDLE_SMS" != none ]; then \
+        target/release/xtask cuda --all-families --ggml --release --distribution \
+            --sm "$CLUMSY_BUNDLE_SMS" --ptx "$CLUMSY_BUNDLE_PTX" --out-dir "$store"; \
+        sms=$(printf '%s' "$CLUMSY_BUNDLE_SMS" | sed -E 's/:[^,]*//g; s/sm_?//g'); \
+        features="$features,cuda,bundle"; \
+    fi; \
+    if [ "$CLUMSY_BUNDLE_GFX" != none ]; then \
+        target/release/xtask amdgpu --all-families --ggml --distribution \
+            --gfx "$CLUMSY_BUNDLE_GFX" --wave 32 --out-dir "$store"; \
+        features="$features,hip"; \
+    fi; \
     CARGO_PROFILE_RELEASE_DEBUG=none CARGO_PROFILE_RELEASE_STRIP=debuginfo \
         CLUMSY_BUNDLE_SMS="$sms" CLUMSY_KERNEL_BUNDLE="$store" \
-        cargo build --locked --release -p clumsy-inference --bin clumsy-inference --features cuda,hip,bundle,image-io; \
+        cargo build --locked --release -p clumsy-inference --bin clumsy-inference --features "$features"; \
     install target/release/clumsy-inference /usr/local/bin/clumsy-inference
 
 FROM repositories AS hip-libs
+ARG CLUMSY_BUNDLE_GFX
 # HIP opens COMGR dynamically, even when the kernels are prebuilt code objects.
-RUN set -eu; apt-get update; apt-get install -y --no-install-recommends hip-runtime-amd; \
-    mkdir -p /runtime/lib /runtime/share/doc; \
+RUN set -eu; mkdir -p /runtime/share/doc; \
+    if [ "$CLUMSY_BUNDLE_GFX" = none ]; then exit 0; fi; \
+    apt-get update; apt-get install -y --no-install-recommends hip-runtime-amd; \
+    mkdir /runtime/lib; \
     for so in libamdhip64.so.7 libhsa-runtime64.so.1 librocprofiler-register.so.0 libamd_comgr.so.3; do \
         cp -L "/opt/rocm/lib/$so" /runtime/lib/; \
     done; \
@@ -69,13 +87,16 @@ RUN set -eu; apt-get update; apt-get install -y --no-install-recommends hip-runt
 # a second driver in every image, including those deployed on AMD hosts.
 FROM ubuntu:24.04 AS runtime
 LABEL org.opencontainers.image.source="https://github.com/Wireless4024/clumsy-tensor" \
-      org.opencontainers.image.description="Clumsy inference server for CUDA and HIP. The host supplies the NVIDIA driver. See /usr/share/doc/clumsy-inference/licenses/ for the ROCm device library notice."
+      org.opencontainers.image.description="Clumsy inference server. CUDA uses the host NVIDIA driver. See /usr/share/doc/clumsy-inference/licenses/ for the ROCm device library notice."
 COPY --from=hip-libs /runtime/ /opt/rocm/
-RUN apt-get update && apt-get install -y --no-install-recommends \
-       ca-certificates libdrm2 libdrm-amdgpu1 libelf1t64 libnuma1 \
-    && rm -rf /var/lib/apt/lists/* \
-    && echo /opt/rocm/lib > /etc/ld.so.conf.d/rocm.conf && ldconfig \
-    && install -d -o 1000 -g 1000 /var/lib/clumsy
+RUN set -eu; set -- ca-certificates; \
+    if [ -d /opt/rocm/lib ]; then \
+        set -- "$@" libdrm2 libdrm-amdgpu1 libelf1t64 libnuma1; \
+        echo /opt/rocm/lib > /etc/ld.so.conf.d/rocm.conf; \
+    fi; \
+    apt-get update; apt-get install -y --no-install-recommends "$@"; \
+    rm -rf /var/lib/apt/lists/*; ldconfig; \
+    install -d -o 1000 -g 1000 /var/lib/clumsy
 COPY --from=builder /usr/local/bin/clumsy-inference /usr/local/bin/
 COPY LICENSE-* NOTICE.md clumsy-inference/LICENSE-AUDIO-DEPENDENCIES clumsy-inference/LICENSE-PILLOW clumsy-inference/LICENSE-TORCHAUDIO clumsy-inference/THIRD_PARTY_NOTICES.md /usr/share/doc/clumsy-inference/
 # Retain the builder's package notice even when the kernels use no ROCm bitcode.

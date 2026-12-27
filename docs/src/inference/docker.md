@@ -23,7 +23,7 @@ docker build -f clumsy-inference/Dockerfile -t clumsy-inference:local .
 CLUMSY_INFERENCE_IMAGE=clumsy-inference:local
 ```
 
-The builder compiles and packages CUDA, then HIP, before building the executable.
+By default the builder packages CUDA, then HIP, before building the executable.
 Each backend [shares the available CPUs across targets](../kernels/build-configuration.md#distribution-archives).
 For a smaller build, see [other GPU targets](#other-gpu-targets).
 
@@ -110,6 +110,11 @@ docker build -f clumsy-inference/Dockerfile \
   --build-arg CLUMSY_BUNDLE_GFX=gfx1201 \
   -t clumsy-inference:local .
 ```
+
+To build for **NVIDIA only**, replace `gfx1201` with `none`. For **AMD only**,
+replace `sm89:ptx88` with `none` instead. Set `none` explicitly: omitting a
+build argument selects that backend's full target list. The disabled backend's
+kernels are not built, and images without HIP omit the ROCm runtime.
 
 HIP needs an exact bundled `gfx` match. CUDA chooses a compatible bundled SM,
 and the host driver must understand that member's PTX version. GPU passthrough

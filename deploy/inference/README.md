@@ -5,8 +5,8 @@ For a short container launch and the first model workflow, start with the
 [Docker quick start](../../docs/src/inference/docker.md). This deployment
 reference covers image builds, Compose, state and publication.
 
-Build one Linux x86-64-v3 image for CUDA and HIP hosts.
-The builder compiles the server and both sets of kernels without needing a GPU.
+The default Linux x86-64-v3 image supports both CUDA and HIP hosts.
+The builder compiles the server and the selected kernels without needing a GPU.
 The final image uses plain Ubuntu. NVIDIA Container Toolkit supplies `libcuda`
 from the host; no CUDA compatibility driver or toolkit is baked in. For AMD,
 the image carries the ROCm 7.2.4 HIP and HSA runtime libraries, their profiler
@@ -39,6 +39,11 @@ docker build -f clumsy-inference/Dockerfile \
   --build-arg CLUMSY_BUNDLE_GFX=gfx1201 \
   -t clumsy-inference:local .
 ```
+
+Set either build argument to `none` to skip that backend's kernel build and
+omit it from the executable. Leave an argument unset for the full target list.
+For NVIDIA only, use `CLUMSY_BUNDLE_GFX=none` (no ROCm runtime in the image).
+For AMD only, use `CLUMSY_BUNDLE_SMS=none`. Select at least one backend.
 
 Each CUDA pair sets the GPU target **and** PTX ISA of that target's own Rust
 compilation. A bare SM uses `CLUMSY_BUNDLE_PTX` (default `8.8`). The loader
@@ -141,9 +146,18 @@ Python 3.11+ and the `zstd` command:
 python3 deploy/inference/release.py
 ```
 
+With no arguments this builds all release targets. For quicker **local checks**,
+`--sms` and `--gfx` supply the Dockerfile's `CLUMSY_BUNDLE_SMS` and
+`CLUMSY_BUNDLE_GFX` arguments to both the image and the export:
+
+```sh
+python3 deploy/inference/release.py --sms sm89:ptx88 --gfx none  # NVIDIA only
+python3 deploy/inference/release.py --sms none --gfx gfx1201    # AMD only
+```
+
 This builds an untagged local image and exports the files from the same Docker
 build. It prints the Zstd version, image ID, a new directory under `target/dist/`,
-the compressed executable's byte count and SHA-256 checksums for all four files.
+the compressed executable's byte count and SHA-256 checksums for each file.
 It does not push an image, tag a commit or create a GitHub release.
 It passes the checkout's commit and commit date to the build, so
 `clumsy-inference --version` names them, with `-dirty` when tracked files differ
@@ -152,18 +166,18 @@ from that commit.
 | File | Contents |
 | --- | --- |
 | `clumsy-inference.zst` | The Linux executable with function names but no debug sections, compressed with `zstd --single-thread -19 --long=27` |
-| `cuda.tar`, `hip.tar` | Optional collections of the original per-family kernel archives and receipts, checked against the embedded bytes and receipt hashes |
-| `notice.zip` | The image's Clumsy and ROCm notice directories plus `Cargo.lock` |
+| `cuda.tar`, `hip.tar` | One collection per enabled backend, with the original per-family kernel archives and receipts checked against the embedded bytes and receipt hashes |
+| `notice.zip` | The image's Clumsy and applicable ROCm notices plus `Cargo.lock` |
 
 The dry run [decompresses the download](../../docs/src/getting-started/installation.md#binary-release),
 compares the restored executable byte for byte with both the export and the
 runtime image, then runs its `--version` before saving the downloads.
 
-The three collections store their members uncompressed, in name order and with a
+The collections store their members uncompressed, in name order and with a
 fixed timestamp, so the same export always packs to the same bytes. The kernel
-archives inside the two tar files are already compressed.
+archives inside the tar files are already compressed.
 
-The executable already contains the kernels. The two tar files are for
+The executable already contains the selected kernels. The tar files are for
 people reusing those kernels, not extra installation steps. The standalone
 executable needs compatible host drivers and libraries; it does not include
 the container's ROCm runtime. Only the image sets `RUST_BACKTRACE=1` by
@@ -175,7 +189,7 @@ the image or the downloads.
 
 ## Before publishing to GHCR
 
-The server binary embeds CUDA and HIP kernels built with Clumsy's own math.
+The default server binary embeds CUDA and HIP kernels built with Clumsy's own math.
 Neither build enables `vendor-math`, so the kernels do not link CUDA `libdevice`
 or HIP OCML. HIP kernels link ROCm's OCKL and its configuration bitcode only
 when `clumsy-compute/alloc` is enabled. The Dockerfile leaves that feature off
