@@ -2,8 +2,10 @@
 //! sends the other tensors of one size after another from its device, and the other lands
 //! each on its own, then prints how fast they landed, how many of their bytes crossed from
 //! card to card, and how many of those it received in the tensor they are.
-//! As a gang on one card, once it and `clumsy-gang` are built with that backend:
-//! target/debug/clumsy-gang --slots 2 --setting device=cuda -- target/debug/examples/mesh_rate
+//! To time TCP instead of shared slots, build this example with `CLUMSY_CONFIG_SET=clumsy.gang.route=Staged`.
+//! For comparable timings, keep both members on cores sharing one last-level cache
+//! and memory node, even for tensors on a card. On Linux with CPUs 2 and 3 in that group:
+//! taskset -c 2,3 target/debug/clumsy-gang --slots 2 --setting device=cuda -- target/debug/examples/mesh_rate
 //!
 //! The setting `device` names the device a member's tensors lie on, for the whole job or for
 //! one member. `sizes` names the lengths in bytes, with a colon between them, and `budget`
@@ -84,12 +86,15 @@ async fn program() -> Result<()> {
         println!("no launcher invited this process: it is alone and times nothing");
         return Ok(());
     };
+    let slice = coord.index(MeshAxis::Slice);
+    if let Ok(cpus) = clumsy_runtime::topology::CpuSet::of_current_thread() {
+        println!("slice {slice}: allowed CPUs {cpus}; keep a local TCP pair in one cache domain for comparisons");
+    }
     world.start().await?;
     let sizes = world.setting("sizes").unwrap_or(SIZES).split(':');
     let sizes = sizes.map(|size| number(size, "sizes")).collect::<Result<Vec<_>>>()?;
     let budget = world.setting("budget");
     let budget = budget.map_or(Ok(BUDGET), |budget| number(budget, "budget"))?;
-    let slice = coord.index(MeshAxis::Slice);
     let other = mesh.coords().find(|other| *other != coord);
     let other = other.context("the mesh has one slice")?;
     let (sender, receiver) = if slice == 0 { (coord, other) } else { (other, coord) };
