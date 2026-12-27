@@ -792,12 +792,13 @@ before widening it for an F32 cotangent request.
 a region runs once per coordinate on local tensors. Along one mesh axis a
 value is a replica, a shard of one tensor axis, a partial (a contribution to a
 reduction that has not happened yet), or pinned to one index. The operands of
-a step have one dense element type, except that the choice of a maximum takes
-the U32 indices of its candidates beside their values. `silu`, `add`, `mul`
+a built-in step have one dense element type, except that the choice of a
+maximum takes the U32 indices of its candidates beside their values. `silu`, `add`, `mul`
 and `linear` take element types that have a cotangent, so not an index.
 
 | Operation | Operands along a mesh axis | Result there |
 | --- | --- | --- |
+| [`mesh::local`](../tensors/mesh.md#declaring-a-local-operation) | Dense inputs of the declared formats, replicated or cut into matching complete units; shared inputs are replicas on that axis | Replica when uncut or summed, shard of the declared output axis when kept. One all-reduce per cut of a summed family |
 | `silu` | Replica, shard or pinned | As the operand |
 | `add`, `mul` | Two replicas | Replica |
 | `add`, `mul` | Two shards with the same pieces of the tensor axes that broadcasting aligns | Shard |
@@ -839,10 +840,10 @@ cannot introduce or move a pin. A pin at the only index is a replica.
 For [AdamW in `clumsy-nn`](../training/optimizers.md#values-held-in-parts),
 BNB8 blocks must stay intact in storage but can span compute slices.
 
-A value whose uses send back cotangents spread otherwise than its own gets
-them through a backward exchange, which is an all-reduce, an all-gather or a
-broadcast: a replica read together with shards is owed a sum over the
-coordinates.
+The row derives the backward exchanges for each group of uses that contribute
+in the same layout. Each changed axis takes one all-reduce, all-gather or
+broadcast. A replica shared across both sample and head cuts gets the sum
+across both axes, slices before replicas. The cross-gang limit still applies.
 
 | Capability | Supported |
 | --- | --- |

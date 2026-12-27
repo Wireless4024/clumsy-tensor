@@ -82,6 +82,8 @@ impl ValueLabel {
 /// How an operation treats the layouts of its operands, or what it makes when it has none.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum OpClass {
+    /// One or more explicit inputs and a single result, computed on complete units.
+    Local(super::LocalStep),
     /// No operand: a random value spread as `label` says. `site` names the logical operation
     /// that draws, see [`DrawKey`](super::DrawKey).
     Draw {
@@ -224,15 +226,14 @@ pub fn declared_cotangent(layout: &MeshLayout) -> Result<MeshLayout, MeshError> 
         })
 }
 
-/// The transition that turns the cotangent one use contributes into the one the value declares.
-/// `None` means they are spread alike, so the contribution is added where it is. The error is
-/// the axis no single transition repairs.
-pub(super) fn cotangent_exchange(
+/// Bring one contribution to the declared layout, one axis at a time. Finish the
+/// local sums before the replica sum, the only one that can cross gangs.
+pub(super) fn cotangent_exchanges(
     contributed: &MeshLayout,
     declared: &MeshLayout,
-) -> Result<Option<Transition>, MeshAxis> {
-    let mut exchange = None;
-    for axis in MeshAxis::ALL {
+) -> Result<Vec<Transition>, MeshAxis> {
+    let mut exchanges = Vec::new();
+    for axis in MeshAxis::ALL.into_iter().rev() {
         let transition = match (slot(contributed, axis), slot(declared, axis)) {
             (Slot::Replica, Slot::Replica) => continue,
             (Slot::At(from), Slot::At(to)) if from == to => continue,
@@ -248,19 +249,12 @@ pub(super) fn cotangent_exchange(
             ) if from == to && held.same_pieces(pieces) => continue,
             (Slot::Partial(ReduceKind::Sum), Slot::Replica) => Transition::AllReduce { axis },
             (Slot::Shard { .. }, Slot::Replica) => Transition::AllGather { axis },
-            (Slot::Partial(ReduceKind::Sum), Slot::Shard { tensor_axis, pieces }) => Transition::ReduceScatter {
-                axis,
-                tensor_axis,
-                pieces: pieces.clone(),
-            },
             (Slot::At(root), Slot::Replica) => Transition::BroadcastFrom { axis, root },
             _ => return Err(axis),
         };
-        if exchange.replace(transition).is_some() {
-            return Err(axis);
-        }
+        exchanges.push(transition);
     }
-    Ok(exchange)
+    Ok(exchanges)
 }
 
 /// How a value sits on one mesh axis, as the rules read it.
@@ -343,24 +337,25 @@ fn shard(tensor_axis: usize, pieces: &Arc<PieceMap>) -> Out {
     })
 }
 
-fn illegal(rule: Rule, operand: usize, axis: MeshAxis, lowering: Lowering) -> Cause {
+pub(super) fn illegal(rule: Rule, operand: usize, axis: MeshAxis, lowering: Lowering) -> Cause {
     Cause::Illegal {
         rule,
-        operand: operand as u8,
+        operand,
         axis,
         lowering,
     }
 }
 
-fn before(operand: usize, transition: TransitionKind) -> Lowering {
-    Lowering::Before {
-        operand: operand as u8,
-        transition,
-    }
+pub(super) fn before(operand: usize, transition: TransitionKind) -> Lowering {
+    Lowering::Before { operand, transition }
 }
 
 fn resolve(class: &OpClass, operands: &[&ValueLabel]) -> Result<(ValueLabel, Box<[MeshLayout]>), Cause> {
     let expected = match class {
+        OpClass::Local(step) => {
+            let resolved = step.resolve(operands)?;
+            return Ok((resolved.label, resolved.back));
+        }
         OpClass::Draw { .. } => 0,
         OpClass::Elementwise
         | OpClass::SumSquares { .. }
@@ -377,9 +372,7 @@ fn resolve(class: &OpClass, operands: &[&ValueLabel]) -> Result<(ValueLabel, Box
     };
     let decides = matches!(class, OpClass::MaxOfCandidates | OpClass::IndexOfCandidates);
     if operands.len() != expected {
-        return Err(Cause::Operands {
-            expected: expected as u8,
-        });
+        return Err(Cause::Operands { expected });
     }
     if let OpClass::Draw {
         label, distribution, ..
@@ -391,9 +384,8 @@ fn resolve(class: &OpClass, operands: &[&ValueLabel]) -> Result<(ValueLabel, Box
     let first = operands[0];
     let mesh = first.layout.mesh();
     for (index, operand) in operands.iter().enumerate() {
-        let operand_index = index as u8;
         if operand.layout.mesh() != mesh {
-            return Err(Cause::Mesh { operand: operand_index });
+            return Err(Cause::Mesh { operand: index });
         }
         // The indices of candidates are U32 beside values of another element type.
         let format = if decides && index == 1 {
@@ -402,12 +394,12 @@ fn resolve(class: &OpClass, operands: &[&ValueLabel]) -> Result<(ValueLabel, Box
             first.format
         };
         if !matches!(operand.format, StorageFormat::Dense(_)) || operand.format != format {
-            return Err(Cause::Format { operand: operand_index });
+            return Err(Cause::Format { operand: index });
         }
         for axis in MeshAxis::ALL {
             match slot(&operand.layout, axis) {
                 Slot::Shard { tensor_axis, pieces } if !pieces.fits(&operand.dims, tensor_axis) => {
-                    return Err(Cause::Shape { operand: operand_index });
+                    return Err(Cause::Shape { operand: index });
                 }
                 // The halves of a pair are sums and their quotient is not, and a candidate is
                 // no part of a maximum: no arithmetic takes either before its reduction.
@@ -446,7 +438,7 @@ fn resolve(class: &OpClass, operands: &[&ValueLabel]) -> Result<(ValueLabel, Box
         return Err(Cause::Format { operand: 0 });
     }
     let dims = match class {
-        OpClass::Draw { label, .. } => label.dims.clone(),
+        OpClass::Draw { .. } | OpClass::Local(_) => unreachable!("resolved separately"),
         OpClass::Elementwise => first.dims.clone(),
         OpClass::Transition(transition) => carried(transition, first)?,
         OpClass::MaxCandidate { axis } | OpClass::IndexCandidate { axis } => {
@@ -495,7 +487,7 @@ fn resolve(class: &OpClass, operands: &[&ValueLabel]) -> Result<(ValueLabel, Box
     let mut back = [Vec::with_capacity(MeshAxis::COUNT), Vec::with_capacity(MeshAxis::COUNT)];
     for axis in MeshAxis::ALL {
         let rule = match class {
-            OpClass::Draw { .. } => return Err(Cause::Operands { expected: 0 }),
+            OpClass::Draw { .. } | OpClass::Local(_) => unreachable!("resolved separately"),
             OpClass::Elementwise => elementwise(slot(&first.layout, axis), axis)?,
             OpClass::SumSquares { axes } => {
                 let summed = output.iter().any(|out| matches!(out, Out::Across(Spread::Partial(_))));
@@ -1117,6 +1109,10 @@ impl Canon for OpClass {
             }
             Self::MaxOfCandidates => out.u8(11),
             Self::IndexOfCandidates => out.u8(12),
+            Self::Local(step) => {
+                out.u8(13);
+                out.put(step);
+            }
         }
     }
 }

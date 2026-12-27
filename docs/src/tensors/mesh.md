@@ -144,6 +144,38 @@ let (maximum, index) = values.max_with_index(1).await?.all_reduce(MeshAxis::Slic
 A region takes its steps one at a time and awaits each before the next. The
 row lists them in that order.
 
+## Declaring a local operation
+
+Use [`mesh::local`](https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-tensor/src/mesh/value.rs) for a stretch
+of ordinary tensor math that can run independently on parts of its inputs.
+The model calls it the same way on one owner and on slices:
+
+```rust,ignore
+let projected = mesh::local(&projection, &[&x, &weight, &gain]).await?;
+let result = projected.add(&residual).await?;
+```
+
+[`LocalOperation::declare`](https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-tensor/src/mesh/local.rs) checks the global shapes and formats of all the
+input ports, including the frozen ones. It gives the output's shape and
+format and names the families of independent units. For example, a projection
+can **keep** samples and **sum** groups of heads. For each family, each input
+either carries units on a tensor axis or is shared. A gain shared by both
+families is a replica along both cuts.
+
+`UnitAxis::shard` translates a `PieceMap` of units into tensor pieces.
+Section widths `[2, 1]` put two rows per head in the first section and one
+per head in the second. Both sections must assign each complete head to the
+same holder, as must every other input carrying heads. The dry run refuses
+split units, missing carriers and cuts on undeclared axes. The row includes
+the key, version, port names, canonical JSON configuration and declaration.
+
+`LocalOperation::forward` receives only the local tensors and one `PieceSet`
+per family. The operation owns the math and any fallback. The mesh checks the
+result against its row and sums each cut of a summed family **before** the
+next operation, so the residual above is added once. A layout check cannot
+prove the math is independent: compare the output and each input gradient
+with one owner, as in the [CPU fixture](https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-tensor/tests/mesh_local.rs).
+
 ## Going backward
 
 For a [named weight](../training/optimizers.md#values-held-in-parts),
@@ -178,9 +210,11 @@ BF16 values.
 The exchanges a backward pass needs are entries of the row, beside the forward
 ones. A replica that the slices read together with their shards is owed a
 share of its cotangent by each of them, and the block's one backward exchange
-carries those shares. A
-coordinate with nothing to send for an entry sends zeros, because silence
-would leave its peers waiting.
+carries those shares. Uses that contribute in the same layout share a single
+local sum. When it must cross several axes, the row carries that sum through
+each intermediate layout in slice, stage, replica order, skipping unchanged
+axes. Only the last result is added to the value's cotangent. A coordinate
+with nothing to send sends zeros, because silence would leave its peers waiting.
 
 The cotangents a coordinate gets back are those of the parts it holds, which
 is what an optimizer of its process takes: a store that is told what its
@@ -380,15 +414,13 @@ value would find there, however the value is cut.
 - **A split sum is added in another order.** Two owners agree with one owner
   within rounding, not bit for bit. The forward pass of a World of one,
   `MeshShape::ONE`, is the plain arithmetic bit for bit.
-- **A short list of operations.** `silu`, `add`, `mul`, `linear`,
-  `linear_partial`, `sum_squares`, `weighted_mean`, `max_with_index`, the
-  five transitions and the two draws. There is no reshape, indexing,
-  normalization or attention on a mesh value.
+- **Local operations** take one or more whole dense values and return one
+  dense value. The operation must support the local formats and device. There
+  are no built-in mesh operations for normalization or attention. Declared
+  operations and multi-axis cotangent routes have been checked on CPU only.
 - **An input is never a partial.** A region takes replicas, shards and pinned
   values, and may hand back a `MeshPartial`. A `MeshMean` and a `MeshMax` are
   reduced inside the region.
-- **One transition per cotangent.** A use whose cotangent is spread otherwise
-  than its value's along two mesh axes is refused in the dry run.
 - **Four kinds of partial.** A sum and a sum of squares add to their own
   kind only. A weighted mean and a maximum take nothing but `all_reduce` and
   `reduce_scatter`. A total weight of zero divides by zero as it does for one

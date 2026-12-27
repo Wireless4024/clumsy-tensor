@@ -37,7 +37,7 @@ pub enum Cause {
     /// objects to and `lowering` is the step that is missing.
     Illegal {
         rule: Rule,
-        operand: u8,
+        operand: usize,
         axis: MeshAxis,
         lowering: Lowering,
     },
@@ -47,27 +47,28 @@ pub enum Cause {
     /// A transition was applied to a value that is not spread the way it consumes.
     WrongSource { transition: TransitionKind, axis: MeshAxis },
     /// The class takes another number of operands.
-    Operands { expected: u8 },
+    Operands { expected: usize },
     /// The operand's global shape does not fit the operation or its piece map.
-    Shape { operand: u8 },
+    Shape { operand: usize },
     /// The operand is not dense, its element type differs from operand 0, or the operation does
     /// not take that element type.
-    Format { operand: u8 },
+    Format { operand: usize },
     /// The operand lives on another mesh than operand 0.
-    Mesh { operand: u8 },
+    Mesh { operand: usize },
     /// The labels of the result do not form a layout.
     Label(MeshError),
     /// A region cannot start from this input.
     Input { input: u32, fault: InputFault },
     /// A region cannot make this draw.
     Draw(DrawFault),
+    /// The declaration of a local operation is invalid independently of placement.
+    Local(Box<str>),
     /// A run needs every coordinate along `axis` to hold a piece of this value's shard.
     EmptyShard { value: u32, axis: MeshAxis },
     /// The run left its plan: this step is not the one the row has here, or the region ended
     /// with steps or outputs other than the row's.
     Strayed,
-    /// The local result of the step is not what the row says: its format, whether it is
-    /// tracked, or the element type of its cotangent.
+    /// A local result has the wrong shape, format, device, tracking or cotangent type.
     Tape,
     /// The cotangent given for this output is not the one its row takes at this coordinate: it
     /// is for an output no cotangent flows back from or that does not live here, or it has
@@ -148,8 +149,7 @@ pub enum Rule {
     /// a maximum take no arithmetic before their reduction, and the candidates of a maximum are
     /// collected before any piece of the result is taken.
     KindPassesNothing,
-    /// One use sends back a cotangent that is spread differently from the value's own along
-    /// more than one axis, or in a way no single transition repairs.
+    /// A use sends back a cotangent in a layout the mesh cannot turn into the declared one.
     CotangentSpreads,
 }
 
@@ -157,7 +157,7 @@ pub enum Rule {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Lowering {
     /// Apply this transition to the operand first.
-    Before { operand: u8, transition: TransitionKind },
+    Before { operand: usize, transition: TransitionKind },
     /// No sequence of transitions makes it legal: the algorithm does not exist here.
     Missing(Algorithm),
 }
@@ -169,8 +169,6 @@ pub enum Algorithm {
     /// A matrix product whose operands are sharded along axes the product does not contract
     /// together.
     DistributedMatMul,
-    /// A cotangent exchange over more than one mesh axis.
-    MultiAxisCotangent,
 }
 
 impl From<Cause> for Refusal {
@@ -223,6 +221,7 @@ impl fmt::Display for Cause {
             Self::Label(error) => write!(f, "the result has no layout: {error}"),
             Self::Input { input, fault } => write!(f, "a region cannot start from input {input}: {fault:?}"),
             Self::Draw(fault) => write!(f, "a region cannot make this draw: {fault:?}"),
+            Self::Local(reason) => write!(f, "invalid local operation: {reason}"),
             Self::EmptyShard { value, axis } => {
                 write!(
                     f,
@@ -231,7 +230,7 @@ impl fmt::Display for Cause {
             }
             Self::Strayed => f.write_str("the run left its plan"),
             Self::Tape => {
-                f.write_str("the local result has another format, tracking or cotangent type than its row says")
+                f.write_str("the local result's shape, format, device, tracking or cotangent type differs from the row")
             }
             Self::Cotangent { output } => write!(f, "output {output} does not take this cotangent here"),
             Self::NoPlan => f.write_str("a mesh operation ran outside a region"),
@@ -239,5 +238,7 @@ impl fmt::Display for Cause {
         }
     }
 }
+
+impl core::error::Error for Cause {}
 
 impl core::error::Error for Refusal {}

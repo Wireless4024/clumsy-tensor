@@ -3,7 +3,6 @@
 use std::sync::Arc;
 
 use clumsy_tensor::mesh::{
-    Algorithm,
     Cause,
     Declared,
     ExchangeEntry,
@@ -131,7 +130,7 @@ fn at(step: u32, key: &'static str) -> Option<RefusedAt> {
     })
 }
 
-fn all_reduce_of(value: u32, uses: &[(u32, u8)]) -> ExchangeEntry {
+fn all_reduce_of(value: u32, uses: &[(u32, usize)]) -> ExchangeEntry {
     ExchangeEntry::Backward {
         value: ValueId(value),
         transition: Transition::AllReduce { axis: SLICE },
@@ -444,7 +443,7 @@ async fn a_value_at_one_slice_owes_broadcasts_both_ways() -> Result<()> {
 }
 
 #[clumsy_compute_macros::test]
-async fn a_cotangent_spread_over_two_axes_is_refused() -> Result<()> {
+async fn a_cotangent_spread_over_two_axes_sums_locally_before_crossing_replicas() -> Result<()> {
     let mesh = MeshShape::new(2, 1, 2).unwrap();
     let rows = Arc::new(PieceMap::new(ROWS, 1, &[1], &[0, 1], 2).unwrap());
     let columns = Arc::new(PieceMap::new(WIDTH, 1, &[2], &[0, 1], 2).unwrap());
@@ -479,21 +478,31 @@ async fn a_cotangent_spread_over_two_axes_is_refused() -> Result<()> {
     };
     let scale = async |[value, gain]: [MeshValue; 2]| Ok([RegionOutput::from(value.mul(&gain).await?)]);
 
-    // Every coordinate sums its block into the gain's cotangent: a partial along two axes,
-    // which no single transition brings back.
-    let refused = dry_run(mesh, inputs(true), scale).await.unwrap_err();
-    let expected = Refusal {
-        at: at(0, "clumsy.math.mul"),
-        cause: Cause::Illegal {
-            rule: Rule::CotangentSpreads,
-            operand: 1,
-            axis: SLICE,
-            lowering: Lowering::Missing(Algorithm::MultiAxisCotangent),
-        },
-    };
-    assert_eq!(*refusal(&refused), expected);
+    let plan = dry_run(mesh, inputs(true), scale).await?;
+    assert!(plan.forward_entries().is_empty());
+    assert_eq!(plan.backward_entries().len(), 2);
+    let used = Use { step: 0, operand: 1 };
+    assert_eq!(plan.backward_entry(used), Some(0));
+    let mut layout = inputs(true)[1]
+        .label
+        .layout
+        .clone()
+        .across(MeshAxis::Replica, Spread::Partial(ReduceKind::Sum))?
+        .across(SLICE, Spread::Partial(ReduceKind::Sum))?;
+    for (entry, axis) in [SLICE, MeshAxis::Replica].into_iter().enumerate() {
+        assert_eq!(plan.contribution(entry as u32).unwrap().layout, layout);
+        assert_eq!(
+            plan.entries()[entry],
+            ExchangeEntry::Backward {
+                value: ValueId(1),
+                transition: Transition::AllReduce { axis },
+                uses: [used].into(),
+            }
+        );
+        layout = layout.across(axis, Spread::Replica)?;
+    }
 
-    // The forward product is legal, so the region runs when no cotangent flows to the gain.
+    // An untracked gain needs neither hop.
     let plan = dry_run(mesh, inputs(false), scale).await?;
     assert!(plan.entries().is_empty());
     Ok(())
@@ -621,7 +630,7 @@ async fn a_row_has_one_digest() -> Result<()> {
     // serialised form or cotangent type of its element type moves.
     assert_eq!(
         hex(plan.digest()),
-        "85d6c1a40294add9668a8f9de5df0b2b37f8799d345fcbec5ae329dd1fc39802"
+        "3d6c6119d129df91a854096f3e28255a3b02e056b5ddd0a06acc6ffc2eb41ef7"
     );
     Ok(())
 }

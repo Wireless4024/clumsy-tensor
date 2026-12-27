@@ -19,8 +19,10 @@ use super::scope::{
     Recorded,
     Seat,
     record,
+    record_local,
 };
 use super::{
+    LocalOperation,
     MeshAxis,
     OpClass,
     OpKey,
@@ -201,11 +203,60 @@ fn computing(recorded: &Recorded) -> Option<(&Seat, u32)> {
     lives.then_some((seat, *step))
 }
 
-fn local(operand: &Held) -> Result<&Tensor> {
+fn payload(operand: &Held) -> Result<&Tensor> {
     match &operand.local {
         Some(local) => Ok(local),
         None => anyhow::bail!("an operand of a step that runs here has no local tensor"),
     }
+}
+
+/// Apply a checked local operation. The same call on a single owner and on a mesh
+/// returns a whole value: each cut of a summed family inserts an all-reduce.
+/// Inputs must be supplied in `Operation::INPUTS` order, including frozen tensors.
+pub async fn local<Op: LocalOperation>(operation: &Op, inputs: &[&MeshValue]) -> Result<MeshValue> {
+    let handles: Box<[_]> = inputs.iter().map(|input| input.0.handle).collect();
+    let (recorded, bound, resolved) = record_local(operation, &handles)?;
+    let mut source = recorded.handle;
+    let mut reductions = Vec::new();
+    let mut sums = MeshAxis::ALL
+        .into_iter()
+        .rev()
+        .filter(|&axis| matches!(resolved.label.layout.spread(axis), Some(Spread::Partial(_))))
+        .peekable();
+    while let Some(axis) = sums.next() {
+        let sum = Transition::AllReduce { axis };
+        let next = record(
+            OpKey::transition(sum.kind()),
+            OpClass::Transition(sum),
+            &[source],
+            sums.peek().is_some(),
+        )?;
+        source = next.handle;
+        reductions.push(next);
+    }
+    let local = match computing(&recorded) {
+        Some((seat, step)) => {
+            let units = resolved.held(seat.coord);
+            let tensors = inputs
+                .iter()
+                .enumerate()
+                .map(|(i, input)| seat.operand(step, i, payload(&input.0)?))
+                .collect::<Result<Box<[_]>>>()?;
+            Some(seat.compute(step, bound.forward(&tensors, &units)).await?)
+        }
+        None => None,
+    };
+    let mut result = Held {
+        handle: recorded.handle,
+        local,
+    };
+    for sum in reductions {
+        result = Held {
+            handle: sum.handle,
+            local: carry(&sum, &result).await?,
+        };
+    }
+    Ok(MeshValue(result))
 }
 
 /// A step without operands: `make` gives its result where the result lives.
@@ -235,7 +286,7 @@ async fn unary(
     let recorded = record(op, class, &[source.handle], partial)?;
     let local = match computing(&recorded) {
         Some((seat, step)) => {
-            let source = seat.operand(step, 0, local(source)?)?;
+            let source = seat.operand(step, 0, payload(source)?)?;
             Some(seat.compute(step, compute(&source)).await?)
         }
         None => None,
@@ -256,8 +307,8 @@ async fn binary(
     let recorded = record(op, class, &[lhs.handle, rhs.handle], partial)?;
     let local = match computing(&recorded) {
         Some((seat, step)) => {
-            let lhs = seat.operand(step, 0, local(lhs)?)?;
-            let rhs = seat.operand(step, 1, local(rhs)?)?;
+            let lhs = seat.operand(step, 0, payload(lhs)?)?;
+            let rhs = seat.operand(step, 1, payload(rhs)?)?;
             Some(seat.compute(step, compute(&lhs, &rhs)).await?)
         }
         None => None,
@@ -327,7 +378,7 @@ async fn mean(transition: Transition, pair: &Held) -> Result<Held> {
     };
     let local = match computing(&quotient) {
         Some((seat, step)) => {
-            let pair = seat.operand(step, 0, local(&reduced)?)?;
+            let pair = seat.operand(step, 0, payload(&reduced)?)?;
             Some(seat.compute(step, divide(&pair)).await?)
         }
         None => None,
@@ -488,7 +539,7 @@ impl MeshValue {
         let index = record(INDEX_CANDIDATE, OpClass::IndexCandidate { axis }, &operand, true)?;
         let mut held = [None, None];
         if let (Some((seat, step)), Some((_, index_step))) = (computing(&value), computing(&index)) {
-            let source = seat.operand(step, 0, local(&self.0)?)?;
+            let source = seat.operand(step, 0, payload(&self.0)?)?;
             let mut selected = None;
             let candidate = async {
                 let (value, index) = max_with_index(&source, axis).await?;
@@ -658,8 +709,8 @@ impl MeshMax {
         };
         let mut chosen = [None, None];
         if let (Some((seat, step)), Some((_, index_step))) = (computing(&choice.value), computing(&choice.index)) {
-            let candidates = seat.operand(step, 0, local(&values)?)?;
-            let globals = local(&indices)?;
+            let candidates = seat.operand(step, 0, payload(&values)?)?;
+            let globals = payload(&indices)?;
             let mut selected = None;
             let value = async {
                 let (value, index) = winner(&candidates, globals, &seat.device).await?;

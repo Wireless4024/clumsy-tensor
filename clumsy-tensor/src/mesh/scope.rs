@@ -13,6 +13,11 @@ use std::rc::Rc;
 use anyhow::Context as _;
 
 use super::handoff::Underway;
+use super::local::{
+    LocalLayout,
+    LocalOperation,
+    LocalStep,
+};
 use super::plan::PlanBuilder;
 use super::refusal::{
     Cause,
@@ -375,8 +380,66 @@ async fn seat_and_run<const I: usize, const O: usize>(
 /// outcome the caller's return type states.
 pub(super) fn record(op: OpKey, class: OpClass, operands: &[Handle], partial: bool) -> Result<Recorded, Refusal> {
     SCOPE
-        .try_with(|scope| scope.record(op, class, operands, partial))
+        .try_with(|scope| {
+            let at = scope.at(op);
+            let operands = scope.operands(at, operands)?;
+            scope.record(at, class, operands, Outcome::Typed(partial))
+        })
         .unwrap_or_else(|| Err(Cause::NoPlan.into()))
+}
+
+/// Build the same signature in both modes. Nothing from the current coordinate
+/// (not even whether it holds an input) enters the operation's declaration.
+pub(super) fn record_local<Op: LocalOperation>(
+    operation: &Op,
+    operands: &[Handle],
+) -> Result<(Recorded, Op, LocalLayout), Refusal> {
+    let op = OpKey::of::<Op>();
+    SCOPE
+        .try_with(|scope| {
+            let at = scope.at(op);
+            let operands = scope.operands(at, operands)?;
+            let bind = |labels: Vec<&ValueLabel>| {
+                let (step, bound) = LocalStep::bind(operation, &labels)?;
+                let resolved = step.resolve(&labels)?;
+                Ok((step, bound, resolved))
+            };
+            let (step, bound, resolved) = match &scope.mode {
+                Mode::Record(plan) => {
+                    let plan = plan.borrow();
+                    bind(operands.iter().map(|&id| &plan.value(id).label).collect())
+                }
+                Mode::Follow { seat, .. } => bind(
+                    operands
+                        .iter()
+                        .map(|id| &seat.plan.values()[id.0 as usize].label)
+                        .collect(),
+                ),
+            }
+            .map_err(|cause| Refusal { at: Some(at), cause })?;
+            let recorded = scope.record(at, OpClass::Local(step), operands, Outcome::Local(&resolved.label))?;
+            Ok((recorded, bound, resolved))
+        })
+        .unwrap_or_else(|| Err(Cause::NoPlan.into()))
+}
+
+// Built-ins ask for a whole value or a partial by return type. A local operation
+// derives its label together with the unit maps it needs to execute.
+enum Outcome<'a> {
+    Typed(bool),
+    Local(&'a ValueLabel),
+}
+
+impl Outcome<'_> {
+    fn check(&self, label: &ValueLabel) -> Result<(), Cause> {
+        match self {
+            Self::Typed(partial) if label.layout.partial_kind().is_some() != *partial => Err(Cause::WrongOutcome {
+                expected_partial: *partial,
+            }),
+            Self::Local(expected) if *expected != label => Err(Cause::Strayed),
+            _ => Ok(()),
+        }
+    }
 }
 
 impl Scope {
@@ -388,21 +451,31 @@ impl Scope {
         }
     }
 
-    fn record(&self, op: OpKey, class: OpClass, operands: &[Handle], partial: bool) -> Result<Recorded, Refusal> {
+    fn at(&self, op: OpKey) -> RefusedAt {
         let step = match &self.mode {
             Mode::Record(plan) => plan.borrow().next_step(),
             Mode::Follow { next, .. } => next.get(),
         };
-        let at = Some(RefusedAt { step, op });
-        let refuse = |refusal: Refusal| Refusal { at, ..refusal };
-        let operands = operands
+        RefusedAt { step, op }
+    }
+
+    fn operands(&self, at: RefusedAt, operands: &[Handle]) -> Result<Box<[ValueId]>, Refusal> {
+        operands
             .iter()
             .map(|&operand| self.own(operand))
             .collect::<Result<Box<[_]>, _>>()
-            .map_err(refuse)?;
-        let wrong_outcome = Cause::WrongOutcome {
-            expected_partial: partial,
-        };
+            .map_err(|error| Refusal { at: Some(at), ..error })
+    }
+
+    fn record(
+        &self,
+        at: RefusedAt,
+        class: OpClass,
+        operands: Box<[ValueId]>,
+        outcome: Outcome<'_>,
+    ) -> Result<Recorded, Refusal> {
+        let RefusedAt { op, step } = at;
+        let refuse = |error: Refusal| Refusal { at: Some(at), ..error };
         match &self.mode {
             Mode::Record(plan) => {
                 let mut plan = plan.borrow_mut();
@@ -418,11 +491,15 @@ impl Scope {
                         return Err(refuse(Cause::Draw(fault).into()));
                     }
                 }
-                let labels: Vec<&ValueLabel> = operands.iter().map(|&operand| &plan.value(operand).label).collect();
-                let label = compose(&class, &labels).map_err(refuse)?;
-                if label.layout.partial_kind().is_some() != partial {
-                    return Err(refuse(wrong_outcome.into()));
-                }
+                let label = match outcome {
+                    Outcome::Typed(_) => {
+                        let labels: Vec<_> = operands.iter().map(|&operand| &plan.value(operand).label).collect();
+                        let label = compose(&class, &labels).map_err(refuse)?;
+                        outcome.check(&label).map_err(|cause| refuse(cause.into()))?;
+                        label
+                    }
+                    Outcome::Local(label) => label.clone(),
+                };
                 // A step is on the tape when recording is on, its result can have a cotangent
                 // and one can reach an operand.
                 let tracked = crate::recording::enabled()
@@ -440,12 +517,9 @@ impl Scope {
                     return Err(refuse(Cause::Strayed.into()));
                 }
                 let id = ValueId(plan.inputs() as u32 + step);
-                let planned = plan
-                    .value(id)
-                    .is_some_and(|value| value.label.layout.partial_kind().is_some());
-                if planned != partial {
-                    return Err(refuse(wrong_outcome.into()));
-                }
+                outcome
+                    .check(&plan.values()[id.0 as usize].label)
+                    .map_err(|cause| refuse(cause.into()))?;
                 next.set(step + 1);
                 Ok(Recorded {
                     handle: Handle { scope: self.id, id },

@@ -21,6 +21,8 @@
 //! exchanges of the row. A region gets its random values from [`uniform`] and [`normal`]: each
 //! element is addressed by a [`DrawKey`] and its place in the global shape, so every coordinate
 //! draws the elements it holds whatever the others do.
+//! [`local`](fn@local) runs a declared [`LocalOperation`] on complete independent units and inserts
+//! the reductions its cuts require.
 //!
 //! Labels and plans are plain data. They name no tensor or device, only a storage format, so
 //! they can be built, compared and sent to another thread without touching a payload.
@@ -34,6 +36,7 @@ mod handoff;
 mod identity;
 mod joined;
 mod layout;
+mod local;
 mod payload;
 mod pieces;
 mod plan;
@@ -74,6 +77,15 @@ pub use layout::{
     MeshLayout,
     ReduceKind,
     Spread,
+};
+pub use local::{
+    LocalDeclaration,
+    LocalOperation,
+    LocalStep,
+    LogicalTensor,
+    UnitAxis,
+    UnitFamily,
+    UnitOutput,
 };
 pub use pieces::{
     PieceMap,
@@ -120,6 +132,7 @@ pub use value::{
     MeshPartial,
     MeshValue,
     RegionOutput,
+    local,
 };
 pub use world::{
     World,

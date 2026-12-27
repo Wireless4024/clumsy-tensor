@@ -94,7 +94,7 @@ impl Seat {
     /// The tensor operand slot `operand` of step `step` computes on. A slot a backward entry
     /// lists computes on the entry's port, so what the slots of one entry send back piles up
     /// there and nowhere else.
-    pub(super) fn operand(&self, step: u32, operand: u8, local: &Tensor) -> Result<Tensor> {
+    pub(super) fn operand(&self, step: u32, operand: usize, local: &Tensor) -> Result<Tensor> {
         let Some(entry) = self.plan.backward_entry(Use { step, operand }) else {
             return Ok(local.clone());
         };
@@ -102,7 +102,7 @@ impl Seat {
         if let Some(port) = &self.tape.borrow().ports[port] {
             return Ok(port.clone());
         }
-        let value = self.plan.steps()[step as usize].operands[operand as usize];
+        let value = self.plan.steps()[step as usize].operands[operand];
         let made = leaf(local, &self.tracked(value)?)?;
         self.tape.borrow_mut().ports[port] = Some(made.clone());
         Ok(made)
@@ -116,7 +116,11 @@ impl Seat {
         let result = crate::recording::in_mode(planned.tracked, work).await?;
         let expected = self.plan.cotangent(id).map(|cotangent| cotangent.format.value_dtype());
         let taped = result.gradient_spec().map(|spec| spec.dtype());
-        if result.format() != planned.label.format || taped != expected {
+        if result.device() != self.device.as_ref()
+            || planned.label.local_dims(self.coord).as_deref() != Some(result.shape().as_slice())
+            || result.format() != planned.label.format
+            || taped != expected
+        {
             let op = self.plan.steps()[step as usize].op;
             let at = Some(RefusedAt { step, op });
             return Err(Refusal { at, cause: Cause::Tape }.into());
@@ -269,7 +273,7 @@ impl<const I: usize, const O: usize> Run<I, O> {
         }
 
         let forward = plan.forward_entries().len();
-        // By backward entry: what the transitions among its uses send back.
+        // First hop: terms from forward transitions. Later hops: the preceding sum.
         let mut sent_back: Box<[Option<Tensor>]> = vec![None; plan.backward_entries().len()].into();
         for value in (0..plan.values().len()).rev() {
             let id = ValueId(value as u32);
@@ -277,7 +281,9 @@ impl<const I: usize, const O: usize> Run<I, O> {
 
             for (port, entry) in plan.backward_entries().iter().enumerate() {
                 let ExchangeEntry::Backward {
-                    value: at, transition, ..
+                    value: at,
+                    transition,
+                    uses,
                 } = entry
                 else {
                     continue;
@@ -304,8 +310,15 @@ impl<const I: usize, const O: usize> Run<I, O> {
                     }
                     None => None,
                 };
-                let total = transit::exchange(seat, entry, transition, &contributed, &declared, mine.as_ref()).await?;
-                if let Some(total) = total {
+                let next = match plan.backward_entries().get(port + 1) {
+                    Some(ExchangeEntry::Backward { uses: more, .. }) if more == uses => plan.contribution(entry + 1),
+                    _ => None,
+                };
+                let to = next.as_ref().unwrap_or(&declared);
+                let total = transit::exchange(seat, entry, transition, &contributed, to, mine.as_ref()).await?;
+                if next.is_some() {
+                    sent_back[port + 1] = total;
+                } else if let Some(total) = total {
                     store.accumulate(local(id)?, Some(&total)).await?;
                 }
             }

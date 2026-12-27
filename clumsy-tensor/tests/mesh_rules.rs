@@ -86,7 +86,7 @@ fn refused(class: &OpClass, operands: &[&ValueLabel]) -> Cause {
     refusal.cause
 }
 
-fn illegal(rule: Rule, operand: u8, lowering: Lowering) -> Cause {
+fn illegal(rule: Rule, operand: usize, lowering: Lowering) -> Cause {
     Cause::Illegal {
         rule,
         operand,
@@ -95,7 +95,7 @@ fn illegal(rule: Rule, operand: u8, lowering: Lowering) -> Cause {
     }
 }
 
-fn before(operand: u8, transition: TransitionKind) -> Lowering {
+fn before(operand: usize, transition: TransitionKind) -> Lowering {
     Lowering::Before { operand, transition }
 }
 
