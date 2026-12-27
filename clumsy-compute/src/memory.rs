@@ -951,15 +951,14 @@ pub(crate) fn element_bytes<T>(elements: usize) -> usize {
 /// [`Global::new_noalias`] instead opts into the stronger [`NoAlias`] input
 /// contract; copying or extracting its pointer does not end that obligation.
 ///
-/// Shader builds compile a 32-bit donor, where the handle carries a zero upper
-/// word: it stays eight bytes with eight-byte alignment, as on the 64-bit host,
-/// so a packet has the same field offsets on both sides of the
-/// [shader argument format](crate::shader_arg).
-#[cfg_attr(not(clumsy_spirv), repr(transparent))]
-#[cfg_attr(clumsy_spirv, repr(C, align(8)))]
+/// On `wasm32` (both browser host and shader donor), a zero upper word keeps
+/// the handle eight bytes wide and eight-byte aligned. That preserves the
+/// 64-bit host's field offsets in the [shader argument format](crate::shader_arg).
+#[cfg_attr(not(target_arch = "wasm32"), repr(transparent))]
+#[cfg_attr(target_arch = "wasm32", repr(C, align(8)))]
 pub struct Global<T, A: Access = ReadOnly> {
     pointer: A::Pointer<T>,
-    #[cfg(clumsy_spirv)]
+    #[cfg(target_arch = "wasm32")]
     upper: u32,
 }
 impl<T, A: Access> Copy for Global<T, A> {}
@@ -974,7 +973,7 @@ impl<T, A: Access> Global<T, A> {
     const fn from_pointer(pointer: A::Pointer<T>) -> Self {
         Self {
             pointer,
-            #[cfg(clumsy_spirv)]
+            #[cfg(target_arch = "wasm32")]
             upper: 0,
         }
     }

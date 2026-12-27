@@ -1,8 +1,8 @@
 //! Event-loop integration. Only notification handles may cross threads.
-use crate::{
-    Backend,
-    time::TimerState,
-};
+use crate::Backend;
+#[cfg(not(target_arch = "wasm32"))]
+use crate::time::TimerState;
+#[cfg(not(target_arch = "wasm32"))]
 use polling::{
     Event,
     Events,
@@ -24,18 +24,19 @@ use std::{
         Cell,
         RefCell,
     },
-    collections::BTreeMap,
     io,
     rc::Rc,
-    sync::{
-        Arc,
-        atomic::Ordering,
-    },
+    sync::Arc,
     task::{
         Context,
         Wake,
         Waker,
     },
+};
+#[cfg(not(target_arch = "wasm32"))]
+use std::{
+    collections::BTreeMap,
+    sync::atomic::Ordering,
     time::{
         Duration,
         Instant,
@@ -55,6 +56,7 @@ pub(crate) enum Entry {
     Nested,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 #[derive(Clone, Copy)]
 pub(crate) enum RingWait {
     No,
@@ -63,7 +65,10 @@ pub(crate) enum RingWait {
 }
 
 pub(crate) struct Driver {
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) poller: Arc<Poller>,
+    #[cfg(target_arch = "wasm32")]
+    pub(crate) outer: Arc<futures_util::task::AtomicWaker>,
     pub(crate) backend: Backend,
     pub(crate) fallback_reason: Option<String>,
     /// The runtime's CPUs and pool, when it is a domain.
@@ -80,17 +85,24 @@ pub(crate) struct Driver {
     nested_ring_watch: Cell<bool>,
     #[cfg(target_os = "linux")]
     poller_ready: Rc<Cell<bool>>,
-    sources: RefCell<BTreeMap<usize, Rc<Source>>>,
-    next_source: Cell<usize>,
+    #[cfg(not(target_arch = "wasm32"))]
+    readiness: Readiness,
     #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
     fabric_waits: RefCell<Vec<std::rc::Weak<crate::tagged::CompletionQueue>>>,
-    timers: RefCell<BTreeMap<(Instant, u64), Arc<TimerState>>>,
-    next_timer: Cell<u64>,
-    events: RefCell<Events>,
     draining: Cell<bool>,
     teardown: RefCell<Option<Rc<crate::teardown::Registry>>>,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+struct Readiness {
+    sources: RefCell<BTreeMap<usize, Rc<Source>>>,
+    next_source: Cell<usize>,
+    timers: RefCell<BTreeMap<(Instant, u64), Arc<TimerState>>>,
+    next_timer: Cell<u64>,
+    events: RefCell<Events>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 struct Source {
     raw: RawSource,
     readers: RefCell<BTreeMap<u64, Waker>>,
@@ -107,8 +119,11 @@ impl Driver {
         domain: Option<crate::Domain>,
         helper_cpus: Option<crate::topology::CpuSet>,
     ) -> io::Result<Rc<Self>> {
+        #[cfg(not(target_arch = "wasm32"))]
         let poller = Arc::new(Poller::new()?);
+        #[cfg(target_os = "linux")]
         let mut selected = Backend::Poll;
+        #[cfg(target_os = "linux")]
         let mut fallback_reason = None;
         #[cfg(target_os = "linux")]
         let uring = if backend == Backend::Poll {
@@ -132,18 +147,25 @@ impl Driver {
                 Err(error) => return Err(error),
             }
         };
-        #[cfg(not(target_os = "linux"))]
-        {
-            let _ = entries;
+        #[cfg(not(any(target_os = "linux", target_arch = "wasm32")))]
+        let (selected, fallback_reason) = {
             if backend == Backend::IoUring {
                 return Err(io::Error::new(io::ErrorKind::Unsupported, "io_uring requires Linux"));
             }
-            if backend == Backend::Auto {
-                fallback_reason = Some("io_uring requires Linux".into());
-            }
-        }
+            (
+                Backend::Poll,
+                (backend == Backend::Auto).then(|| "io_uring requires Linux".into()),
+            )
+        };
+        #[cfg(target_arch = "wasm32")]
+        let (selected, fallback_reason) = (Backend::Browser, None);
+        #[cfg(not(target_os = "linux"))]
+        let _ = (backend, entries);
         Ok(Rc::new(Self {
+            #[cfg(not(target_arch = "wasm32"))]
             poller,
+            #[cfg(target_arch = "wasm32")]
+            outer: Arc::default(),
             backend: selected,
             fallback_reason,
             domain,
@@ -157,13 +179,16 @@ impl Driver {
             uring,
             #[cfg(target_os = "linux")]
             poller_ready: Rc::default(),
-            sources: RefCell::new(BTreeMap::new()),
-            next_source: Cell::new(1),
+            #[cfg(not(target_arch = "wasm32"))]
+            readiness: Readiness {
+                sources: RefCell::default(),
+                next_source: Cell::new(1),
+                timers: RefCell::default(),
+                next_timer: Cell::new(0),
+                events: RefCell::new(Events::new()),
+            },
             #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
             fabric_waits: RefCell::default(),
-            timers: RefCell::new(BTreeMap::new()),
-            next_timer: Cell::new(0),
-            events: RefCell::new(Events::new()),
             draining: Cell::new(false),
             teardown: RefCell::new(None),
         }))
@@ -208,7 +233,10 @@ impl Driver {
         *self.teardown.borrow_mut() = Some(Rc::default());
         Ok(())
     }
+}
 
+#[cfg(not(target_arch = "wasm32"))]
+impl Driver {
     fn pump_ring(&self, wakes: &mut Vec<Waker>, wait: RingWait) -> io::Result<bool> {
         #[cfg(target_os = "linux")]
         if let Some(ring) = &self.uring {
@@ -247,7 +275,7 @@ impl Driver {
     fn timers(&self, wakes: &mut Vec<Waker>) -> Option<Instant> {
         let now = Instant::now();
         let expired = {
-            let mut timers = self.timers.borrow_mut();
+            let mut timers = self.readiness.timers.borrow_mut();
             let keys: Vec<_> = timers
                 .iter()
                 .filter(|((deadline, _), state)| *deadline <= now || state.cancelled.load(Ordering::Acquire))
@@ -264,7 +292,8 @@ impl Driver {
                 wakes.extend(wake);
             }
         }
-        self.timers
+        self.readiness
+            .timers
             .borrow()
             .first_key_value()
             .map(|((deadline, _), _)| *deadline)
@@ -281,7 +310,7 @@ impl Driver {
                 }
                 continue;
             }
-            let source = self.sources.borrow().get(&event.key).cloned();
+            let source = self.readiness.sources.borrow().get(&event.key).cloned();
             if let Some(source) = source {
                 if event.readable {
                     let ready = std::mem::take(&mut *source.readers.borrow_mut());
@@ -389,7 +418,7 @@ impl Driver {
     }
 
     fn poll(&self, timeout: Option<Duration>) -> io::Result<Vec<Event>> {
-        let mut events = self.events.borrow_mut();
+        let mut events = self.readiness.events.borrow_mut();
         events.clear();
         match self.poller.wait(&mut events, timeout) {
             Ok(_) => {}
@@ -398,6 +427,20 @@ impl Driver {
         }
         Ok(events.iter().collect())
     }
+}
+
+impl Driver {
+    #[cfg(target_arch = "wasm32")]
+    pub(crate) fn turn(&self, cx: &mut Context<'_>, idle: impl Fn() -> bool) -> io::Result<()> {
+        self.poll_teardowns(cx)?;
+        if idle() {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "cannot wait for browser events in block_on; await clumsy_runtime::nested instead",
+            ));
+        }
+        Ok(())
+    }
 
     /// Close admission after task futures have been dropped. Completion pumping
     /// remains local and may continue across outer-executor polls.
@@ -405,24 +448,32 @@ impl Driver {
         if self.draining.replace(true) {
             return;
         }
-        let timers = std::mem::take(&mut *self.timers.borrow_mut());
-        for (_, state) in timers {
-            state.registered.store(false, Ordering::Release);
-            let wake = state.waker.lock().unwrap().take();
-            drop(wake);
-        }
-        let sources = self.sources.borrow().values().cloned().collect::<Vec<_>>();
-        for source in sources {
-            let readers = std::mem::take(&mut *source.readers.borrow_mut());
-            let writers = std::mem::take(&mut *source.writers.borrow_mut());
-            drop((readers, writers));
-        }
+        #[cfg(target_arch = "wasm32")]
+        self.outer.take();
+        #[cfg(not(target_arch = "wasm32"))]
+        self.clear_readiness();
         if let Some(pool) = self.blocking.borrow().as_ref() {
             pool.borrow_mut().begin_shutdown();
         }
         #[cfg(target_os = "linux")]
         if let Some(ring) = &self.uring {
             ring.borrow_mut().begin_shutdown();
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn clear_readiness(&self) {
+        let timers = std::mem::take(&mut *self.readiness.timers.borrow_mut());
+        for (_, state) in timers {
+            state.registered.store(false, Ordering::Release);
+            let wake = state.waker.lock().unwrap().take();
+            drop(wake);
+        }
+        let sources = self.readiness.sources.borrow().values().cloned().collect::<Vec<_>>();
+        for source in sources {
+            let readers = std::mem::take(&mut *source.readers.borrow_mut());
+            let writers = std::mem::take(&mut *source.writers.borrow_mut());
+            drop((readers, writers));
         }
     }
 
@@ -539,6 +590,7 @@ pub(crate) fn uring() -> Option<Rc<RefCell<crate::uring::Uring>>> {
         .flatten()
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn register_timer(deadline: Instant, state: &mut Option<Arc<TimerState>>) -> io::Result<()> {
     CURRENT
         .try_with(|driver| {
@@ -558,30 +610,65 @@ pub(crate) fn register_timer(deadline: Instant, state: &mut Option<Arc<TimerStat
             if state.registered.load(Ordering::Acquire) {
                 return Ok(());
             }
-            let id = driver.next_timer.get();
+            let id = driver.readiness.next_timer.get();
             let next = id
                 .checked_add(1)
                 .ok_or_else(|| io::Error::other("timer ID space exhausted"))?;
-            driver.next_timer.set(next);
+            driver.readiness.next_timer.set(next);
             if !state.registered.swap(true, Ordering::AcqRel) {
-                driver.timers.borrow_mut().insert((deadline, id), state.clone());
+                driver
+                    .readiness
+                    .timers
+                    .borrow_mut()
+                    .insert((deadline, id), state.clone());
             }
             Ok(())
         })
         .unwrap_or_else(|| Err(io::Error::other("no active Clumsy runtime")))
 }
 
-struct Notify(Arc<Poller>);
+/// The only part of the event loop that an ordinary task waker may retain.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) struct Notify(Arc<Poller>);
+#[cfg(target_arch = "wasm32")]
+pub(crate) struct Notify(Arc<futures_util::task::AtomicWaker>);
+
+impl Driver {
+    pub(crate) fn notifier(&self) -> Notify {
+        #[cfg(not(target_arch = "wasm32"))]
+        return Notify(self.poller.clone());
+        #[cfg(target_arch = "wasm32")]
+        Notify(self.outer.clone())
+    }
+}
+
+impl Notify {
+    pub(crate) fn signal(&self) -> io::Result<()> {
+        #[cfg(not(target_arch = "wasm32"))]
+        return self.0.notify();
+        #[cfg(target_arch = "wasm32")]
+        {
+            self.0.wake();
+            Ok(())
+        }
+    }
+}
 impl Wake for Notify {
     fn wake(self: Arc<Self>) {
-        let _ = self.0.notify();
+        let _ = self.signal();
     }
     fn wake_by_ref(self: &Arc<Self>) {
-        let _ = self.0.notify();
+        let _ = self.signal();
     }
 }
 
 pub(crate) fn blocking() -> io::Result<Rc<RefCell<crate::blocking_io::BlockingPool>>> {
+    if cfg!(target_arch = "wasm32") {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "no blocking workers in the browser",
+        ));
+    }
     CURRENT
         .try_with(|driver| {
             if driver.draining.get() {
@@ -591,7 +678,7 @@ pub(crate) fn blocking() -> io::Result<Rc<RefCell<crate::blocking_io::BlockingPo
             if let Some(pool) = existing {
                 return Ok(pool);
             }
-            let notify = Waker::from(Arc::new(Notify(driver.poller.clone())));
+            let notify = Waker::from(Arc::new(driver.notifier()));
             let pool = Rc::new(RefCell::new(crate::blocking_io::BlockingPool::new(
                 driver.blocking_workers,
                 driver.blocking_capacity,
@@ -604,6 +691,7 @@ pub(crate) fn blocking() -> io::Result<Rc<RefCell<crate::blocking_io::BlockingPo
         .unwrap_or_else(|| Err(io::Error::other("asynchronous files require an active Clumsy runtime")))
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 /// A local, one-shot readiness registration. The source owner must outlive
 /// this value, including its destructor; it must not change/reuse the fd.
 pub(crate) struct Registration {
@@ -611,6 +699,7 @@ pub(crate) struct Registration {
     source: Rc<Source>,
     id: usize,
 }
+#[cfg(not(target_arch = "wasm32"))]
 impl Registration {
     #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
     pub(crate) fn watch_fabric(&self, q: std::rc::Weak<crate::tagged::CompletionQueue>) {
@@ -636,7 +725,7 @@ impl Registration {
         if driver.draining.get() {
             return Err(io::Error::other("runtime is shutting down"));
         }
-        let id = driver.next_source.get();
+        let id = driver.readiness.next_source.get();
         let next = id
             .checked_add(1)
             .filter(|id| *id < usize::MAX)
@@ -646,14 +735,14 @@ impl Registration {
         unsafe {
             driver.poller.add(source, Event::none(id))?;
         }
-        driver.next_source.set(next);
+        driver.readiness.next_source.set(next);
         let source = Rc::new(Source {
             raw,
             readers: RefCell::new(BTreeMap::new()),
             writers: RefCell::new(BTreeMap::new()),
             next_waiter: Cell::new(0),
         });
-        driver.sources.borrow_mut().insert(id, source.clone());
+        driver.readiness.sources.borrow_mut().insert(id, source.clone());
         Ok(Self { driver, source, id })
     }
 
@@ -714,14 +803,16 @@ impl Registration {
         drop(removed);
     }
 }
+#[cfg(not(target_arch = "wasm32"))]
 impl Drop for Registration {
     fn drop(&mut self) {
         let _ = delete(&self.driver.poller, self.source.raw);
-        let removed = self.driver.sources.borrow_mut().remove(&self.id);
+        let removed = self.driver.readiness.sources.borrow_mut().remove(&self.id);
         drop(removed);
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn modify(poller: &Poller, raw: RawSource, event: Event) -> io::Result<()> {
     #[cfg(unix)]
     let borrowed = unsafe { BorrowedFd::borrow_raw(raw) };
@@ -729,6 +820,7 @@ fn modify(poller: &Poller, raw: RawSource, event: Event) -> io::Result<()> {
     let borrowed = unsafe { BorrowedSocket::borrow_raw(raw) };
     poller.modify(borrowed, event)
 }
+#[cfg(not(target_arch = "wasm32"))]
 fn delete(poller: &Poller, raw: RawSource) -> io::Result<()> {
     #[cfg(unix)]
     let borrowed = unsafe { BorrowedFd::borrow_raw(raw) };

@@ -105,8 +105,9 @@ the other. No universal gradient or working-precision type is attached to Scalar
 ## Compile-time native leaves
 
 On CPU, CUDA and HIP, ordinary F16 conversions use Rust `f16` casts.
-BF16 uses LLVM `bfloat`: `fpext` widens to F32 and `fptrunc` narrows
-directly from F32 or F64. LLVM selects instructions or a compiler runtime
+On `wasm32`, BF16 uses the portable codec. Other CPU targets, CUDA and HIP
+use LLVM `bfloat`: `fpext` widens to F32 and `fptrunc` narrows directly from
+F32 or F64. LLVM selects instructions or a compiler runtime
 call for the target under the default floating-point environment. NaNs stay
 NaNs; do not rely on a particular NaN payload after a cast. Use the bit
 accessors when the exact stored encoding matters. Finite-saturating

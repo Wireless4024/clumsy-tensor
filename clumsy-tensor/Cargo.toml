@@ -35,17 +35,25 @@ zerocopy = { workspace = true, features = ["derive"] }
 
 [dev-dependencies]
 clumsy-kernels-data.workspace = true
-clumsy-backend-example.workspace = true
 clumsy-simd = { workspace = true, features = ["std"] }
-fastrace = { workspace = true, features = ["enable"] }
 clap.workspace = true
 safetensors.workspace = true
+
+[target.'cfg(target_arch = "wasm32")'.dev-dependencies]
+wasm-bindgen.workspace = true
+wasm-bindgen-futures.workspace = true
+
+[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
+# Native provider registration and the trace collector need linker sections
+# and OS randomness, respectively, even for examples that never use them.
+clumsy-backend-example.workspace = true
+fastrace = { workspace = true, features = ["enable"] }
 
 [features]
 # Independently registered local providers; no backend implementation is linked.
 dynamic = ["clumsy-kernels/backend", "dep:log"]
 # Link the separate provider; all Tensor execution uses the generic Dynamic route.
-wgpu = ["dynamic", "dep:clumsy-wgpu-backend"]
+wgpu = ["dynamic", "dep:clumsy-wgpu-backend", "clumsy-wgpu-backend/default"]
 fast-cpu-compile = ["clumsy-kernels/fast-cpu-compile"]
 # GGML block codecs and quantized matmul.
 ggml = ["clumsy-kernels/ggml"]
@@ -89,6 +97,15 @@ workspace = true
 [[bin]]
 name = "check_binary_cuda"
 required-features = ["cuda"]
+
+[[example]]
+name = "browser_cpu"
+crate-type = ["cdylib"]
+
+[[example]]
+name = "browser_webgpu"
+crate-type = ["cdylib"]
+required-features = ["wgpu"]
 
 [[example]]
 name = "trace_probe"

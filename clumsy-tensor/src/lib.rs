@@ -18,7 +18,7 @@
 #![allow(async_fn_in_trait)]
 
 // Retain the optional provider's distributed registrations in the final binary.
-#[cfg(feature = "wgpu")]
+#[cfg(all(feature = "wgpu", not(target_arch = "wasm32")))]
 extern crate clumsy_wgpu_backend as _;
 
 pub mod bytes;
@@ -85,6 +85,7 @@ pub use clumsy_kernels::data::row_sort::{
 mod dims;
 pub mod dynamics;
 mod layout;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod mesh;
 pub mod optim;
 pub use dims::{

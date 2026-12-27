@@ -1,7 +1,7 @@
 # WGPU provider
 
-`clumsy-wgpu-backend` is a separate registered execution provider for native
-Vulkan and, on Apple platforms, Metal. It implements the public
+`clumsy-wgpu-backend` is a separate execution provider for native Vulkan,
+Metal on Apple platforms, and [browser WebGPU](#browser-webgpu). It implements the public
 [backend SDK](dynamic.md), keeps its concrete
 device/buffer/module/dispatch types inside the provider, and launches the
 embedded shader entries of the built-in kernel families. It registers no
@@ -13,11 +13,13 @@ CPU/CUDA/HIP device selection or their concrete dispatch paths.
 
 ## Enable and select
 
-Tensor's `wgpu` feature includes `dynamic` and anchors the provider registration.
+Tensor's `wgpu` feature includes `dynamic` and anchors the provider with its
+platform defaults: SPIR-V on native targets, also WGSL on Apple, and WGSL alone
+on `wasm32`.
 The provider embeds the shader entries that `cargo xtask spirv` builds into the
 image store, so build them once first; without them the build still succeeds
 and the first shader operation fails naming that command. This applies to every
-consumer below. The existing small device example uses ordinary Tensor Add:
+consumer below. On native hosts the small device example uses ordinary Tensor Add:
 
 ```sh
 cargo xtask spirv --locked
@@ -31,8 +33,11 @@ validate every published SPIR-V record without a device. The separate
 also asks a Vulkan driver to compile every record the adapter supports, including
 fallbacks. Normal applications still compile only the selected record on demand.
 
-An application can instead enable only Tensor's `dynamic` feature, add
-`clumsy-wgpu-backend` separately and retain it with:
+On native hosts an application can instead enable only Tensor's `dynamic` feature, add
+`clumsy-wgpu-backend` separately and choose exactly which archives to embed.
+Set `default-features = false` and `features = ["wgsl"]`, `["spirv"]` or
+`["spirv", "wgsl"]` on the provider. Other dependencies can still add formats.
+Retain the provider with:
 
 ```rust,ignore
 extern crate clumsy_wgpu_backend as _;
@@ -54,6 +59,143 @@ WGPU adapter indices need not match CUDA/HIP ordinals. For development on a
 shared machine, [select the physical card and its lock together](../getting-started/environment.md#share-a-vulkan-card-with-cuda-or-hip-tests).
 Normal workloads leave locking off.
 
+### Browser WebGPU
+
+Enable Tensor's `wgpu` feature on `wasm32-unknown-unknown` and call
+`Device::webgpu().await?` in a dedicated Web Worker. The browser chooses the
+adapter. There is no linker registry, adapter ordinal, or synchronous device
+opening. The provider requests no optional features and uses only translated
+WGSL entries. The native operation tables below are **not** a browser support list.
+
+Build a static site for [Tensor operations and gradients](../features/clumsy-tensor.md#browser-operation-coverage)
+and [tiny SmolLM3](#smollm3-in-a-browser-worker). Use the
+[shader prerequisites](spirv.md#prerequisites), `wasm-bindgen` CLI matching
+`Cargo.lock` and the [reference Python](../development/testing.md#generated-binary-fixtures)
+for `clumsy-transformer`. The builder selects just the inline F32 matrix
+product from `nn`, not the BF16 cooperative matrix entry. No GPU, pretrained
+weights or inference server are needed to build. From the workspace root:
+
+```sh
+py=${CLUMSY_TEST_PYTHON:-.venv-test-references/bin/python}
+HF_HUB_OFFLINE=1 OMP_NUM_THREADS=1 "$py" clumsy-tensor/examples/browser_webgpu/build.py
+python3 -m http.server --bind 127.0.0.1 --directory target/browser-example/site 8000
+```
+
+The [builder](https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-tensor/examples/browser_webgpu/build.py)
+builds the selected exports together, checks for WGSL in the receipts, embeds
+them in one `wasm32-unknown-unknown` example and generates a local reference
+fixture. Set `CARGO_BUILD_JOBS` to limit build parallelism. Serve the contents
+of `site/` together over loopback or HTTPS, with `application/wasm` for the
+binary. This single-worker example doesn't need shared memory or cross-origin
+isolation. Python plays no part in execution beyond serving files.
+
+Open `http://127.0.0.1:8000/browser_webgpu.html` with worker WebGPU enabled.
+Expect `WEBGPU_FILL_PASS WEBGPU_DRAIN_PASS WEBGPU_SILU_PASS WEBGPU_AUTOGRAD_PASS F64_SQR_CPU_FALLBACK_PASS`
+and a report from the actual `GPUDevice`. The check requires
+`isFallbackAdapter: false`; the browser may hide the adapter's name.
+Append `?cpu` to run the same operation and gradient checks in the same WASM
+without requesting an adapter. Expect `CPU_AUTOGRAD_PASS`.
+Use [the model links](#smollm3-in-a-browser-worker) for prefill, decoding and
+training or [time repeated inference](#browser-qualification).
+
+The
+[example](https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-tensor/examples/browser_webgpu.rs)
+first checks the SDK's 24-byte U32 fill packet, both guards around a 65-word
+fill starting four bytes into a view at byte eight, and three overlapping
+runtime sessions draining after cancelling their explicit waits.
+
+It then calls `Tensor::apply` on a contiguous F32 view with a nonzero origin
+and automatic CPU transfers disabled. Readback is explicit. Since `apply`
+allocates exactly the result, the example replays the same generated entry
+into a guarded destination and checks every result bit and both guards.
+For 22,289 inputs it checks both SiLU variants:
+
+- **Accurate:** within 4 ULP of a separate exponential formula on the same
+  device for finite inputs, including the tails. Reference zeros must stay
+  zero and `−∞` must give `−0`.
+- **Native:** absolute error divided by `max(1, abs(x))` at most `2⁻¹⁰`
+  against the host formula outside the underflow tails. Both variants must
+  preserve `+∞`. The portable shader reports dropped NaNs without failing.
+
+The worker then checks first-order gradients with automatic transfers still
+off. It also checks that masked IDs are ignored and the first out-of-bounds
+ID is reported even when a later ballot finds another error. It tests fallback
+separately: WGSL cannot square F64 values, so only the
+untracked call with explicit transfer permission may run on the CPU and return
+its result to WebGPU. This does not count as GPU arithmetic.
+
+On wasm32, Tensor reserves part of each 32-bit address for the resource
+number. With two or three resources (inputs, outputs and scratch combined),
+each view's byte origin plus length must be **below 1 GiB**. More resources
+leave fewer offset bits. The device limits below still apply.
+
+#### SmolLM3 in a browser worker
+
+Use the page above with `?smollm3` for hardware WebGPU or `?smollm3&cpu`
+for WASM without an adapter. Both load `smollm3.safetensors` from the site.
+Expect `SMOLLM3_PASS prefill=3 decode=3 gradients=38 updates=38`, the loss
+falling from about 3.45 to 3.18, maximum absolute errors and the device.
+Only static files cross the network. The [Tensor example](https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-tensor/examples/browser_webgpu/smollm3.rs)
+uses a fixed four-layer SmolLM3 with seeded weights widened from BF16 to F32,
+not SmolLM3-3B or the [native BF16 training path](#one-bf16-smollm3-step).
+
+- Prefill three tokens, then feed three known continuation tokens one at a
+  time, reusing each layer's keys and values. Compare all 32 logits at every
+  position against independent Hugging Face runs on fresh prefixes.
+- Start again with all six tokens. Train on the last three next-token labels
+  with mean cross-entropy. Check logits, loss and every parameter gradient,
+  including the shared embedding and output weight. Apply SGD at `1/32` using
+  the worker's gradients, then check every weight, fresh logits and loss.
+
+The builder uses PyTorch CPU and Transformers eager attention. To reproduce
+the CUDA training reference from the [device checks](../features/clumsy-tensor.md#browser-operation-coverage),
+run `"$py" clumsy-transformer/tests/fixture_generators/smollm3.py --browser-fixture target/browser-example/seed --device cuda:0 --output target/browser-example/site/smollm3.safetensors`
+instead of using the bundled CPU reference.
+The bound is `t + t * abs(reference)` with `t = 3e-5` for logits, losses and
+gradients and `1e-6` for updated weights. The worker also checks the F32 SGD
+calculation exactly against its own gradients. Neither mode enables automatic
+transfers. The host prepares token IDs, labels, rotary factors and the causal
+mask, and reads back validation status and results for comparison.
+
+#### Browser qualification
+
+Open `browser_webgpu.html?smollm3&bench` or add `&cpu` to time the same
+checked inference in a single CPU worker. The worker reports elapsed
+milliseconds with `performance.now()`:
+
+- **Init**: worker time origin through WASM loading and instantiation.
+- **First checked**: from the same origin, including init, fixture fetch,
+  device and weight setup, first-use compilation and the first verified
+  sequence. Neither measurement includes launching the browser.
+- **Steady**: median and range of 11 more sequences after three warmups
+  (including the first). Each starts with an empty KV cache on the same
+  device and weights, prefills three tokens, decodes three known tokens and
+  reads back and checks all 192 logits. The training step runs once afterward,
+  outside the timers. This is wall time, not GPU kernel time or tokens/s.
+
+One fresh headless Chrome 145.0.7632.6 launch per mode on Linux, AMD Ryzen 9
+9950X3D2, uncompressed loopback HTTP. Both loaded the same 99.1 MiB WASM
+and 113,808-byte fixture. These are **dev profile** results for the example
+as built (`wgpu` and [fast-cpu-compile](../getting-started/features.md#fast-cpu-compilation),
+`wasm-bindgen` 0.2.129 without the name section), not optimized model timings.
+
+| Mode | Init (ms) | First checked (ms) | Steady (ms) | WASM memory, init → after training |
+| --- | ---: | ---: | ---: | ---: |
+| CPU, WebGPU disabled | 204.3 | 290.6 | 16.1 (14.4–18.4) | 2.375 → 2.75 MiB |
+| WebGPU, GeForce RTX 4080 | 207.2 | 1918.5 | 378.6 (368.8–483.0) | 2.375 → 133 MiB |
+
+CPU was faster on this tiny graph. Chrome used `--disable-gpu --disable-features=WebGPU`
+for CPU and `--enable-gpu --use-angle=vulkan --enable-features=Vulkan --disable-vulkan-surface`
+for GPU. The device reported NVIDIA Lovelace, not a fallback; Chrome identified
+the RTX 4080 via ANGLE/Vulkan. Other browsers and adapters are untested.
+
+Memory is `wasm.memory.buffer.byteLength`, not download size, process memory,
+peak live allocations or VRAM. WASM32 addresses at most 4 GiB of linear memory;
+the browser may deny growth earlier. The tested `GPUDevice` granted 2 GiB per
+buffer and storage binding, 10 storage buffers per shader stage, 48 KiB of
+workgroup storage and 1024 invocations per workgroup. These are limits, not
+available memory. The [view offset bounds](#browser-webgpu) still apply.
+
 ### Device limits
 
 Initialization requests the largest one-dimensional workgroup within both the
@@ -71,7 +213,7 @@ driver. WGSL uses the storage requirement of the record it translates.
 
 ### Apple platforms
 
-On a Mac the provider opens Vulkan and Metal, with the same selector, and
+With the default features on a Mac the provider opens Vulkan and Metal with the same selector and
 takes whichever the machine offers:
 
 - **With [MoltenVK](https://github.com/KhronosGroup/MoltenVK):** the GPU's
@@ -79,7 +221,7 @@ takes whichever the machine offers:
   and receives each entry's SPIR-V as built. MoltenVK then translates it for
   Metal.
 - **Without it:** no Vulkan adapter exists, so the provider opens Metal. Metal
-  takes no SPIR-V; an Apple build always embeds the WGSL translations and
+  takes no SPIR-V; the Apple defaults embed the WGSL translations and the provider
   loads each entry's, where it has one.
 
 WGPU finds MoltenVK by loading `libvulkan.dylib` through the dynamic loader's
@@ -112,7 +254,7 @@ The copy and the contiguous operation both need runnable shader records.
 | --- | --- |
 | Device | Native Vulkan discrete or integrated adapter. On [Apple platforms](#apple-platforms), MoltenVK's Vulkan adapter when it reports Vulkan 1.2 or newer, otherwise the Metal one. Software, virtual and other adapter types are rejected. |
 | Arithmetic baseline | Baseline records use U32/F32 arithmetic and can [convert packed values in software](spirv.md#current-profile-and-numerical-policy), including BF16 RMSNorm and F16 or BF16 Add, Sub and Mul. Not every entry has a baseline record: for example, F64 softmax requires native Float64. The first record of those F16 entries, and of the data family's casts to or from F16, computes in 16-bit floats, where the device grants them and the float controls that define them. A build under the default [`--int64 software`](spirv.md#entry-records) policy computes 64-bit integers, index products included, as pairs of U32 words in every record. Under `--int64 native`, the first record of a strided unary entry, and of an `_inline_grid_stride1` entry of the binary and ternary families, divides its element indices through a 64-bit product, and may test its packet's axes tag as one 64-bit value, where the device grants 64-bit integers. Reduction entries including F32 sums, softmax and RMSNorm can use hardware shuffles within [logical subgroups](spirv.md#logical-and-hardware-subgroups) where each group of 32 consecutive invocations occupies 32 aligned hardware lanes in order. The first record of an entry that computes in 32-bit floats declares that they keep the sign of zero, NaNs and infinities, and runs where the driver honors that; a first record asks for all that applies to it at once. A Vulkan 1.2 or newer adapter is opened with shader passthrough and the optional shader features it offers (16 and 64-bit integers, 16 and 64-bit floats, and [BF16 cooperative matrices](spirv.md#bf16-cooperative-matrices) for matching devices). `features=none` declines those and [pass timestamps](#prepared-kernel-timing). |
-| Shader form | SPIR-V handed to a Vulkan 1.2 or newer driver as built: of each entry, the first [record](spirv.md#entry-records) whose declared requirements the device grants. Other adapters load the WGSL translation of each entry that has one; Apple targets always embed the translations and the `spirv-wgsl` feature adds them elsewhere. An entry the device's form cannot run is refused with the reason, with no fallback to the other form. |
+| Shader form | Vulkan 1.2 or newer prefers embedded SPIR-V: the first [record](spirv.md#entry-records) whose requirements the device grants. Without passthrough or without SPIR-V, the provider needs WGSL and offers only translated entries. It never changes format to retry a rejected entry. |
 | Transfers | Owned exact-byte upload, write and readback, including odd physical extents and byte regions. |
 | Tensor binary | `add`, `sub`, `mul` and `div` of F16, BF16, F32 or F64; `maximum`, `minimum` and the comparisons `eq`, `ne`, `lt`, `le`, `gt`, `ge` (a U8 result) of F16, BF16, F32, F64, U8, U16, U32 or I64; U8 `bitand` and `bitor`; and BF16 `add` with an F32 right operand. Strided and broadcast operands use inline indexing for up to six normalized axes with 32-bit extents and strides and fewer than 2^31 elements, then device packing for external axes. Nonzero logical origins and read-only input aliases such as `x.add(&x)` are included. [In-place accumulation](../tensors/ownership.md) of BF16/F32/F64 uses the initialized destination for disjoint flat and inline sources. |
 | Tensor unary | `Tensor::apply` of a built-in operation whose entry for the input's dtype and layout is [published](spirv.md#build-the-existing-kernel-example), with any logical origin: the contiguous entry on a contiguous input, the strided one on a layout that fits six axes of 32-bit extents and strides once [normalized](https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-compute/src/prepared_axes.rs) (singleton axes dropped, neighbours that are contiguous in memory merged), with permuted, stepped and repeated axes included. External axes use the packed path above. On the adapters they were run on (an NVIDIA card on its own driver and an AMD card on Mesa's RADV), the F32 entries for sign, ceiling, floor, `Round` in every mode, clamping, addition, subtraction and multiplication operations matched the CPU's values for the tested inputs in both layouts and the ported error functions and `DerivativeExp::Libm` stayed within 4 ULP; the [numerical policy](spirv.md#current-profile-and-numerical-policy) states what a device leaves undefined. Division and the others evaluate the device's native shader math, whose accuracy is the platform's. The BF16 entries cover the F32 list without the cosine, sine, `Log10`, `Log1p` and the derivative recipes. Each computes as the CPU's does: negation, the absolute value and the sign act on the stored bits, ReLU and clamping select among stored values, the identity copies one, and the others widen a value to F32, apply the F32 operation and round the result once to BF16. On the NVIDIA card every one matched the CPU bit for bit on the tested values in both layouts and both records, and on the AMD card all but two did, SiLU, with one tested value on the neighbouring BF16 value, and GELU, whose far negative tail differed by less than 1e-6 as its F32 entry's does. F64, F16, integer and raw FP8 entries use the same dispatch. Entries with 64-bit arithmetic, including Full F16 affine, need the declared Float64 controls. Capture is the same as on other owners. [First-order unary gradients](../features/clumsy-tensor.md#backends) use the saved input, output and configuration. Tensor checks the requested backward entry before recording and packs strided inputs and seeds on the device. F32 `neg`, `div_scalar` (`UDiv`) and `rsqrt` keep their composed derivatives. A forward entry alone does not admit a tracked input. |
@@ -174,7 +316,6 @@ These comparisons do not qualify the WGSL translations.
 The nn family's matrix product uses [work-items](spirv.md#work-items-and-workgroup-values)
 without requiring subgroups.
 
-This provider does not enable browser WebGPU or other native WGPU backends.
 Byte transfer of a physical format does not establish arithmetic or decoding
 support for that format.
 Native shader math is retained; the provider does not add a numerical policy.
@@ -444,16 +585,16 @@ resource of a kernel launch ends below 2^31 bytes of its root buffer, and that
 the entry can rebuild the packet. A kernel's accesses inside its resources are
 the caller's contract.
 
-Device opening remains synchronous. Allocation, loading and preparation are
+Native device opening remains synchronous. Allocation, loading and preparation are
 awaited through the SDK; prepared replay enqueues synchronously.
-Opening uses `clumsy_runtime::block_on_bare`, which preserves enclosing runtime
+Native opening uses `clumsy_runtime::block_on_bare`, which preserves enclosing runtime
 context without setting up another scheduler or I/O driver.
 Native adapter creation and pipeline compilation remain synchronous WGPU calls
 on the execution thread, and shared GPU
 admission in `wait` mode uses a blocking file lock. An async signature does not
 preempt these cold operations.
 
-Ordinary kernels each get a compute pass. The device submits up to four passes
+Ordinary kernels each get a compute pass. A native device submits up to four passes
 together, preserving order across prepared dispatches. On Vulkan 1.2+ RADV it
 keeps one pass per submission to avoid slower prefill. A transfer, explicit
 timing, synchronization or teardown submits earlier work first. Use
@@ -463,13 +604,19 @@ later boundary. If teardown first reports the error, normal Clumsy runtime
 exit panics rather than returning a successful result. Cancellation and
 final release outside the runtime log an unreported failure instead.
 
-Readback and synchronization return owned local futures. They poll WGPU without
+Readback and synchronization return owned local futures. Native futures poll WGPU without
 blocking on the execution thread and cooperatively reschedule while pending. Tensor
 continues to hold its normal Storage guards while awaiting transfers; prepared
 kernel work retains input read and output write guards until dropped. Encoded
-work retains its device resources through native queue completion.
+work retains its device resources through queue completion.
 
-The runtime [teardown registry](../runtime/resources.md#runtime-owned-teardown)
+The browser submits each pass immediately. Queue completion and staging maps
+wake the worker through WebGPU callbacks. Use `clumsy_runtime::nested(...).await`
+to let the event loop drive both the work and the final drain. Cancellation
+cannot wait synchronously: WebGPU keeps submitted resources alive without
+borrowing WASM memory. Synchronous pass timing is native-only.
+
+On native hosts the runtime [teardown registry](../runtime/resources.md#runtime-owned-teardown)
 retains native completion ownership independently of cancelled futures. Normal
 nested exit drains cooperatively; synchronous runtime exit or cancellation uses
 a blocking safety drain. A returned live device remains usable. Without a Clumsy
@@ -534,18 +681,18 @@ existing Args/Global values from resource roots and the explicit scalar packet.
 They preserve byte-addressed views and reuse the existing algorithms.
 
 `cargo xtask spirv` builds each family's entries in parallel and publishes
-one compressed archive per module to the image store. `clumsy-kernels` embeds
-those archives as the module's WGPU variant, in the same catalogue
+separate SPIR-V and WGSL archives per module with a shared receipt to the
+image store. `clumsy-kernels` embeds the [selected archives](../kernels/build-configuration.md)
+as the module's WGPU variant, in the same catalogue
 registration that carries its CUDA and HIP images; the provider registers no
 module itself and extracts an archive when its module loads. Consumers never
-run LLVM. On Vulkan 1.2 or newer the provider loads the SPIR-V itself, with no
-WGPU translation in between. Adapters that cannot take it load the WGSL
-translations, embedded for every Apple target and elsewhere by the
-`spirv-wgsl` feature, and refuse an entry that has none.
+run LLVM. A WGSL-only bundle needs just the receipt and the `.wgsl.tar.zst`
+per published module. It retains the translated entries' bindings, workgroup
+widths and storage sizes, not the SPIR-V capability tables.
 The
 [provider README](https://github.com/Wireless4024/clumsy-tensor/tree/main/clumsy-wgpu-backend)
 records the commands and the archive layout. An external module packages its
-archives with the same `ModuleBuilder`. Attaching shaders to a variant is
+archives with `ModuleBuilder::shaders` and `ShaderFormats::{Spirv, Wgsl, Both}`. Attaching shaders to a variant is
 unsafe: the driver receives the SPIR-V unvalidated. The provider trusts each
 record's version, capabilities, extensions, execution modes, matrix shape and
 [workgroup storage requirement](spirv.md#workgroup-memory-and-barriers).

@@ -1,25 +1,20 @@
-//! Owner-local native completion and runtime-owned retirement.
+//! Owner-local submission, completion and runtime-owned retirement.
 use crate::artifact::{
-    FloatControls,
     Grants,
-    Independence,
     Loaded,
     Pipeline,
     Source,
-    Subgroups,
 };
 use anyhow::{
     Context,
     Result,
     ensure,
 };
-use clumsy_gpu_driver::DeviceReservation;
 use clumsy_kernels::{
     Shaders,
     backend::BufferSpec,
 };
 use clumsy_runtime::{
-    CompletionWake,
     Teardown,
     register_teardown,
 };
@@ -29,19 +24,11 @@ use std::{
         OnceCell,
         RefCell,
     },
-    future::{
-        Future,
-        poll_fn,
-    },
     io,
     rc::Rc,
     sync::{
         Arc,
         Mutex,
-        atomic::{
-            AtomicBool,
-            Ordering,
-        },
     },
     task::{
         Context as TaskContext,
@@ -53,170 +40,6 @@ use std::{
 pub(crate) const COPY_BYTES: &str = include_str!("copy_bytes.wgsl");
 /// The built-in byte copy's `@workgroup_size`.
 const COPY_WORKGROUP: u32 = 64;
-
-/// `VK_MAKE_API_VERSION(0, 1, 2, 0)`. The builder emits SPIR-V 1.4, which a
-/// device accepts without an extension from Vulkan 1.2 on.
-const VULKAN_1_2: u32 = (1 << 22) | (2 << 12);
-/// `VK_MAKE_API_VERSION(0, 1, 1, 0)`, the first instance version with
-/// `vkGetPhysicalDeviceProperties2`.
-const VULKAN_1_1: u32 = (1 << 22) | (1 << 12);
-/// `VK_MAKE_API_VERSION(0, 1, 3, 0)`, the first device version that reports
-/// the smallest subgroup it forms.
-const VULKAN_1_3: u32 = (1 << 22) | (3 << 12);
-
-/// The API version of the physical device behind a Vulkan adapter.
-fn vulkan_version(adapter: &wgpu::Adapter) -> Option<u32> {
-    // SAFETY: the guard only reads the properties WGPU recorded for this
-    // adapter; nothing is destroyed or used through it.
-    let adapter = unsafe { adapter.as_hal::<wgpu::hal::api::Vulkan>() }?;
-    Some(adapter.physical_device_capabilities().properties().api_version)
-}
-
-/// Read `properties` from the physical device behind a Vulkan adapter, whose
-/// properties WGPU does not keep. `core` is the device version that made the
-/// structure core. False, with the structure as it was, for an adapter that
-/// is not Vulkan's or cannot report it.
-fn properties(
-    adapter: &wgpu::Adapter,
-    core: u32,
-    properties: &mut impl ash::vk::ExtendsPhysicalDeviceProperties2,
-) -> bool {
-    // SAFETY: the guard only reads what WGPU recorded for this adapter and
-    // lends its instance and physical device to the query below; nothing is
-    // destroyed or used through it afterwards.
-    let Some(adapter) = (unsafe { adapter.as_hal::<wgpu::hal::api::Vulkan>() }) else {
-        return false;
-    };
-    let instance = adapter.shared_instance();
-    // The query is core in instance 1.1.
-    if instance.instance_api_version() < VULKAN_1_1
-        || adapter.physical_device_capabilities().properties().api_version < core
-    {
-        return false;
-    }
-    let mut chain = ash::vk::PhysicalDeviceProperties2::default().push_next(properties);
-    // SAFETY: the guard keeps the instance and its physical device alive, the
-    // instance version checked above has this command, and the chain is one
-    // structure that outlives the call.
-    unsafe {
-        instance
-            .raw_instance()
-            .get_physical_device_properties2(adapter.raw_physical_device(), &mut chain);
-    }
-    true
-}
-
-/// What the subgroups of the driver behind a Vulkan adapter offer a compute
-/// shader; nothing where the adapter cannot report them or the compute stage
-/// has none. The provider never lets a pipeline's subgroup size vary, so a
-/// shader sees the driver's default size, but its subgroups need not be
-/// full: a driver may run fewer lanes together than that size. Where the
-/// device reports the smallest subgroup it forms, that one counts.
-fn subgroups(adapter: &wgpu::Adapter) -> Subgroups {
-    use ash::vk;
-    let mut subgroups = vk::PhysicalDeviceSubgroupProperties::default();
-    if !properties(adapter, VULKAN_1_1, &mut subgroups)
-        || !subgroups.supported_stages.contains(vk::ShaderStageFlags::COMPUTE)
-    {
-        return Subgroups::default();
-    }
-    let mut sizes = vk::PhysicalDeviceSubgroupSizeControlProperties::default();
-    Subgroups {
-        operations: subgroups.supported_operations.as_raw(),
-        smallest: if properties(adapter, VULKAN_1_3, &mut sizes) {
-            sizes.min_subgroup_size
-        } else {
-            subgroups.subgroup_size
-        },
-    }
-}
-
-/// The float-controls execution modes the driver behind a Vulkan adapter
-/// honors, core in Vulkan 1.2; an adapter that cannot report them honors none.
-fn float_controls(adapter: &wgpu::Adapter) -> FloatControls {
-    use ash::vk;
-    let mut controls = vk::PhysicalDeviceFloatControlsProperties::default();
-    if !properties(adapter, VULKAN_1_2, &mut controls) {
-        return FloatControls::default();
-    }
-    let independence = |independence| match independence {
-        vk::ShaderFloatControlsIndependence::ALL => Independence::All,
-        vk::ShaderFloatControlsIndependence::TYPE_32_ONLY => Independence::Only32,
-        _ => Independence::None,
-    };
-    FloatControls {
-        // One row per mode in enumerant order, one column per width.
-        honors: [
-            [
-                controls.shader_denorm_preserve_float16,
-                controls.shader_denorm_preserve_float32,
-                controls.shader_denorm_preserve_float64,
-            ],
-            [
-                controls.shader_denorm_flush_to_zero_float16,
-                controls.shader_denorm_flush_to_zero_float32,
-                controls.shader_denorm_flush_to_zero_float64,
-            ],
-            [
-                controls.shader_signed_zero_inf_nan_preserve_float16,
-                controls.shader_signed_zero_inf_nan_preserve_float32,
-                controls.shader_signed_zero_inf_nan_preserve_float64,
-            ],
-            [
-                controls.shader_rounding_mode_rte_float16,
-                controls.shader_rounding_mode_rte_float32,
-                controls.shader_rounding_mode_rte_float64,
-            ],
-            [
-                controls.shader_rounding_mode_rtz_float16,
-                controls.shader_rounding_mode_rtz_float32,
-                controls.shader_rounding_mode_rtz_float64,
-            ],
-        ]
-        .map(|widths| widths.map(|honored| honored != vk::FALSE)),
-        denormals: independence(controls.denorm_behavior_independence),
-        rounding: independence(controls.rounding_mode_independence),
-    }
-}
-
-/// The provider's device arguments: `adapter=<ordinal>` and
-/// `features=<all|none>`, separated by commas, each at most once.
-#[derive(Debug, PartialEq, Eq)]
-struct Arguments {
-    adapter: usize,
-    /// Enable the optional shader features and pass timestamps the adapter offers.
-    optional: bool,
-}
-impl Arguments {
-    fn parse(text: &str) -> Result<Self> {
-        let (mut adapter, mut optional) = (None, None);
-        for argument in text.split(',').filter(|_| !text.is_empty()) {
-            match argument.split_once('=') {
-                Some(("adapter", ordinal)) if adapter.is_none() => {
-                    adapter = Some(ordinal.parse().context("invalid WGPU adapter ordinal")?);
-                }
-                Some(("features", "all")) if optional.is_none() => optional = Some(true),
-                Some(("features", "none")) if optional.is_none() => optional = Some(false),
-                _ => anyhow::bail!(
-                    "WGPU arguments are adapter=<ordinal> and features=<all|none>, each at most once, not {argument:?}"
-                ),
-            }
-        }
-        Ok(Self {
-            adapter: adapter.unwrap_or(0),
-            optional: optional.unwrap_or(true),
-        })
-    }
-}
-
-/// Whether the adapter loads the entries' SPIR-V directly. Only Vulkan takes
-/// SPIR-V as passthrough code; Metal's passthrough wants MSL. WGPU offers the
-/// feature on every Vulkan adapter, so the device's own version decides
-/// whether it accepts the modules.
-fn takes_spirv(adapter: &wgpu::Adapter) -> bool {
-    adapter.features().contains(wgpu::Features::PASSTHROUGH_SHADERS)
-        && vulkan_version(adapter).is_some_and(|version| version >= VULKAN_1_2)
-}
 
 // A fault stays visible to later device operations. Only an unobserved fault
 // should turn a successful runtime drain into an execution error.
@@ -238,15 +61,10 @@ impl Fault {
     }
 }
 
-/// The native APIs the provider opens. An Apple platform has Metal, and
-/// Vulkan too when the Vulkan loader finds MoltenVK there.
-const BACKENDS: wgpu::Backends = if cfg!(target_vendor = "apple") {
-    wgpu::Backends::VULKAN.union(wgpu::Backends::METAL)
-} else {
-    wgpu::Backends::VULKAN
-};
-
-pub(crate) mod matrix;
+#[cfg(target_arch = "wasm32")]
+mod browser;
+#[cfg(not(target_arch = "wasm32"))]
+mod native;
 #[cfg(feature = "fastrace")]
 mod trace;
 
@@ -270,26 +88,13 @@ pub(crate) struct Device {
 }
 
 struct Native {
-    // Queue::drop waits for idle. Keep it until the cooperative drain proves
+    // Native Queue::drop waits for idle. Keep it until the cooperative drain proves
     // completion; Device::poll also needs a live queue to report QueueEmpty.
     queue: wgpu::Queue,
     raw: wgpu::Device,
     // Release admission only after native device destruction.
-    _reservation: Option<DeviceReservation>,
-}
-
-// Amortize queue submission over short chains without holding an unbounded
-// number of resources or waiting for the end of a long chain to start work.
-fn passes_per_submission(adapter: &wgpu::Adapter) -> usize {
-    use ash::vk;
-    // On RADV even short batches increased device time for compute-heavy
-    // passes enough to outweigh the host savings. Keep its immediate cadence.
-    let mut driver = vk::PhysicalDeviceDriverProperties::default();
-    if properties(adapter, VULKAN_1_2, &mut driver) && driver.driver_id == vk::DriverId::MESA_RADV {
-        1
-    } else {
-        4
-    }
+    #[cfg(not(target_arch = "wasm32"))]
+    _reservation: Option<clumsy_gpu_driver::DeviceReservation>,
 }
 
 struct Pending {
@@ -304,6 +109,8 @@ struct Completion {
     native: Option<Native>,
     fault: Arc<Mutex<Option<Fault>>>,
     clean: Cell<bool>,
+    #[cfg(target_arch = "wasm32")]
+    drain: RefCell<Option<Arc<browser::Drain>>>,
 }
 impl Completion {
     /// Any direct commands (notably readback and explicit timing) follow all
@@ -313,6 +120,10 @@ impl Completion {
         let _span = clumsy_kernels::profiling::fastrace::local::LocalSpan::enter_with_local_parent("wgpu.submit");
         let pending = self.pending.take().map(|batch| batch.encoder.finish());
         self.clean.set(false);
+        // Only the current marker can prove the queue clean. The old callback
+        // still wakes its waiters so they can check the new boundary.
+        #[cfg(target_arch = "wasm32")]
+        self.drain.take();
         self.native
             .as_ref()
             .unwrap()
@@ -327,38 +138,22 @@ impl Completion {
         #[cfg(feature = "fastrace")]
         self.resolve_trace();
     }
-
-    fn poll(&self) -> io::Result<bool> {
-        let result = self.native.as_ref().unwrap().raw.poll(wgpu::PollType::Poll);
-        match result {
-            Ok(status) => {
-                // A waiter for an older submission may poll while newer passes
-                // have been encoded but haven't reached the native queue yet.
-                let clean = status.is_queue_empty() && self.pending.borrow().is_none();
-                self.clean.set(clean);
-                Ok(clean)
-            }
-            Err(error) => {
-                let mut fault = Fault::new(error.to_string());
-                let error = fault.report();
-                *self.fault.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(fault);
-                Err(error)
-            }
-        }
-    }
 }
 impl Teardown for Completion {
     fn poll_finish(&self, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
         self.flush();
-        if self.clean.get() || self.poll()? {
+        if self.clean.get() {
             return Poll::Ready(Ok(()));
         }
-        CompletionWake.arm(cx);
-        Poll::Pending
+        self.poll_queue(cx)
     }
 
     fn finish_blocking(&self) -> io::Result<()> {
         self.flush();
+        // A cancelled browser task cannot wait for another turn. Submission
+        // transfers ownership of all commands and staging to WebGPU; nothing
+        // in the queue borrows WASM memory. Normal shutdown uses poll_finish.
+        #[cfg(not(target_arch = "wasm32"))]
         if !self.clean.get() {
             self.native
                 .as_ref()
@@ -382,8 +177,8 @@ impl Teardown for Completion {
 }
 impl Drop for Completion {
     fn drop(&mut self) {
-        // Outside a runtime, or after an escaped owner submits new work, final
-        // destruction still provides the same synchronous safety barrier.
+        // Outside a runtime, or after an escaped owner submits new work,
+        // final release uses the same policy as runtime cancellation.
         if let Err(error) = self.finish_blocking() {
             eprintln!("clumsy-wgpu: retaining native owner after drain failure: {error}");
             std::mem::forget(self.native.take());
@@ -392,26 +187,15 @@ impl Drop for Completion {
         if let Some(error) = self.take_work_error() {
             eprintln!("clumsy-wgpu: deferred work failed at final release: {error}");
         }
-        if let Some(native) = self.native.take() {
+        // On browser cancellation leave the submitted queue to WebGPU. Explicit
+        // device destruction is only appropriate after a confirmed drain.
+        if self.clean.get()
+            && let Some(native) = self.native.take()
+        {
             native.raw.destroy();
             drop(native);
         }
     }
-}
-
-/// The process's one instance. Creating an instance after the previous one
-/// was destroyed loads each installed driver again, and after enough reloads
-/// a driver library no longer fits glibc's static thread-local block: the
-/// loader then skips that driver and its adapter is missing from the
-/// enumeration. Opening devices one after another therefore shares the
-/// instance instead of making one per device.
-fn instance() -> &'static wgpu::Instance {
-    static INSTANCE: std::sync::OnceLock<wgpu::Instance> = std::sync::OnceLock::new();
-    INSTANCE.get_or_init(|| {
-        let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle();
-        descriptor.backends = BACKENDS;
-        wgpu::Instance::new(descriptor)
-    })
 }
 
 /// Whole weight tensors can exceed the portable buffer limits. A shader's
@@ -455,88 +239,9 @@ pub(crate) fn storage_size(bytes: usize, limits: &wgpu::Limits) -> Result<u64> {
 }
 
 impl Device {
-    pub(crate) fn open(arguments: &str) -> Result<Self> {
-        Self::try_open(arguments, false)?.context("WGPU hardware adapter is unavailable")
-    }
-
-    /// Device absence is not a driver failure during release qualification.
-    pub(crate) fn try_open(arguments: &str, require_spirv: bool) -> Result<Option<Self>> {
-        let Arguments {
-            adapter: ordinal,
-            optional,
-        } = Arguments::parse(arguments)?;
-        let reservation = DeviceReservation::from_env(
-            "wgpu",
-            i32::try_from(ordinal).context("WGPU adapter ordinal exceeds i32")?,
-        )?;
-        let mut adapters: Vec<_> = clumsy_runtime::block_on_bare(instance().enumerate_adapters(BACKENDS))
-            .into_iter()
-            .filter(|adapter| {
-                matches!(
-                    adapter.get_info().device_type,
-                    wgpu::DeviceType::DiscreteGpu | wgpu::DeviceType::IntegratedGpu
-                )
-            })
-            .collect();
-        // One GPU can appear once per API. Where a Vulkan adapter takes the
-        // entries' SPIR-V as built, the Vulkan adapters replace the others.
-        // Where none does, another API's adapters replace Vulkan ones that
-        // would only run the WGSL translation.
-        let vulkan = |adapter: &wgpu::Adapter| adapter.get_info().backend == wgpu::Backend::Vulkan;
-        if require_spirv {
-            adapters.retain(takes_spirv);
-        } else if adapters.iter().any(takes_spirv) {
-            adapters.retain(vulkan);
-        } else if !adapters.iter().all(vulkan) {
-            adapters.retain(|adapter| !vulkan(adapter));
-        }
-        let Some(adapter) = adapters.into_iter().nth(ordinal) else {
-            return Ok(None);
-        };
-        let passthrough = takes_spirv(&adapter);
-        // A passthrough module reaches the driver unchecked, so every optional
-        // shader feature the adapter offers is enabled here, unless the
-        // arguments decline them, and each record's requirements are compared
-        // with the grant.
-        let (mut features, float_controls, subgroups) = if passthrough && optional {
-            (
-                adapter.features() & crate::artifact::SCALAR_FEATURES,
-                float_controls(&adapter),
-                subgroups(&adapter),
-            )
-        } else {
-            (wgpu::Features::empty(), FloatControls::default(), Subgroups::default())
-        };
-        if passthrough {
-            features |= wgpu::Features::PASSTHROUGH_SHADERS;
-        }
-        // Pass timestamps are independent of the shader form and its record requirements.
-        if optional {
-            features |= adapter.features() & wgpu::Features::TIMESTAMP_QUERY;
-        }
-        let desc = wgpu::DeviceDescriptor {
-            label: Some("clumsy-wgpu"),
-            required_limits: requested_limits(&adapter.limits()),
-            required_features: features,
-            ..Default::default()
-        };
-        let (raw, queue, bf16_mma) = if passthrough
-            && optional
-            && let Some((raw, queue, grant)) = matrix::try_open(&adapter, desc.clone())?
-        {
-            (raw, queue, Some(grant))
-        } else {
-            let (raw, queue) =
-                clumsy_runtime::block_on_bare(adapter.request_device(&desc)).context("open WGPU device")?;
-            (raw, queue, None)
-        };
-        let grants = Grants {
-            bf16_mma,
-            features: raw.features(),
-            workgroup_bytes: raw.limits().max_compute_workgroup_storage_size,
-            float_controls,
-            subgroups,
-        };
+    fn new(native: Native, grants: Grants, passes_per_submission: usize, _ordinal: usize) -> Self {
+        let raw = native.raw.clone();
+        let queue = native.queue.clone();
         let fault = Arc::new(Mutex::new(None));
         raw.on_uncaptured_error(Arc::new({
             let fault = fault.clone();
@@ -554,27 +259,25 @@ impl Device {
         let completion = Rc::new(Completion {
             pending: RefCell::new(None),
             #[cfg(feature = "fastrace")]
-            trace: trace::Trace::new(ordinal),
-            native: Some(Native {
-                queue: queue.clone(),
-                raw: raw.clone(),
-                _reservation: reservation,
-            }),
+            trace: trace::Trace::new(_ordinal),
+            native: Some(native),
             fault,
             clean: Cell::new(true),
+            #[cfg(target_arch = "wasm32")]
+            drain: RefCell::new(None),
         });
         register_teardown(completion.clone());
-        Ok(Some(Self {
+        Self {
             raw,
             queue,
             completion,
-            passthrough,
+            passthrough: grants.features.contains(wgpu::Features::PASSTHROUGH_SHADERS),
             grants,
-            passes_per_submission: passes_per_submission(&adapter),
+            passes_per_submission,
             modules: RefCell::new(Vec::new()),
             subgroup_order: RefCell::new(Vec::new()),
             copy: OnceCell::new(),
-        }))
+        }
     }
 
     pub(crate) fn check_error(&self) -> Result<()> {
@@ -634,30 +337,6 @@ impl Device {
         self.check_error()?;
         self.queue.write_buffer(buffer, offset, bytes);
         Ok(())
-    }
-
-    /// Capture the current queue boundary now, even if the returned future is
-    /// polled later. Subsequent submissions cannot extend this wait. WGPU calls
-    /// the marker after this boundary's mapping callbacks; polling stays local.
-    pub(crate) fn complete(&self) -> impl Future<Output = Result<()>> + '_ {
-        self.completion.flush();
-        let done = Arc::new(AtomicBool::new(false));
-        self.queue.on_submitted_work_done({
-            let done = done.clone();
-            move || done.store(true, Ordering::Release)
-        });
-        poll_fn(move |cx| {
-            if !done.load(Ordering::Acquire) {
-                self.completion.poll()?;
-            }
-            self.check_error()?;
-            if done.load(Ordering::Acquire) {
-                Poll::Ready(Ok(()))
-            } else {
-                CompletionWake.arm(cx);
-                Poll::Pending
-            }
-        })
     }
 
     /// Scope stacks are thread-local, so create and pop every scope before any
@@ -745,18 +424,31 @@ impl Device {
 /// Only the scoped WGPU shortage preserves a usable execution owner.
 fn check_scopes(health: Result<()>, errors: [Option<wgpu::Error>; 3]) -> Result<()> {
     health?;
-    match errors.into_iter().flatten().next() {
-        Some(error @ wgpu::Error::OutOfMemory { .. }) => {
-            Err(error).context(clumsy_kernels::backend::AllocationPressure { backend: crate::KEY })
-        }
-        Some(error) => Err(error.into()),
-        None => Ok(()),
+    let Some(error) = errors.into_iter().flatten().next() else {
+        return Ok(());
+    };
+    let shortage = matches!(error, wgpu::Error::OutOfMemory { .. });
+    // A WebGPU error can retain a worker-local JS source. Capture its diagnostic
+    // before crossing anyhow's Send + Sync boundary, not the JS handle.
+    #[cfg(target_arch = "wasm32")]
+    let error = anyhow::Error::msg(error.to_string());
+    #[cfg(not(target_arch = "wasm32"))]
+    let error = anyhow::Error::new(error);
+    if shortage {
+        return Err(error.context(clumsy_kernels::backend::AllocationPressure { backend: crate::KEY }));
     }
+    Err(error)
 }
 
 #[cfg(test)]
 pub(crate) mod tests {
+    use super::native::Arguments;
     use super::*;
+    use crate::artifact::{
+        FloatControls,
+        Independence,
+        Subgroups,
+    };
     use crate::{
         KEY,
         transfer,
@@ -784,9 +476,7 @@ pub(crate) mod tests {
     // `OpCapability` enumerants.
     const FLOAT16: u32 = 9;
     const INT64: u32 = 11;
-    const SIGNED_ZERO_INF_NAN_PRESERVE: u32 = 4466;
     const GROUP_NON_UNIFORM: u32 = 61;
-    const GROUP_NON_UNIFORM_SHUFFLE: u32 = 65;
     /// Subgroup basics, ballot and shuffle as `VkSubgroupFeatureFlags`: what
     /// the subgroup order check itself uses.
     const ORDER_CHECK_OPERATIONS: u32 = 0b1_1001;
@@ -945,8 +635,11 @@ pub(crate) mod tests {
     /// published with that native record ahead of the portable one. So is the
     /// full sum, whose native record also folds logical groups with hardware shuffles. A
     /// build that lost one fails without a device.
+    #[cfg(any(feature = "spirv", all(feature = "default", not(target_arch = "wasm32"))))]
     #[test]
     fn the_entries_with_a_native_form_have_a_native_and_a_portable_record() {
+        const SIGNED_ZERO_INF_NAN_PRESERVE: u32 = 4466;
+        const GROUP_NON_UNIFORM_SHUFFLE: u32 = 65;
         let shaders = |module: clumsy_kernels::Module| {
             catalogue::with_catalogue(|catalogue| {
                 let module = catalogue.module_id(module.name())?;
@@ -1122,6 +815,7 @@ pub(crate) mod tests {
             let device = Rc::new(Device::open(arguments)?);
             anyhow::ensure!(device.passthrough, "this adapter does not take SPIR-V directly");
             let loaded = load(&device, &module).await?;
+            assert_eq!(loaded.format, crate::artifact::ShaderFormat::Spirv);
             let shaders = catalogue::with_catalogue(|catalogue| {
                 let variant = catalogue.variant(catalogue.backend(KEY)?, catalogue.module_id(module.name())?)?;
                 variant.shaders()
@@ -1135,7 +829,9 @@ pub(crate) mod tests {
                     .find(|entry| entry.name == *name)
                     .with_context(|| format!("record witness {name} is not published"))?;
                 loaded.entry(&device, entry.name).await?;
-                let record = crate::artifact::selected(&device, entry)
+                let record = loaded
+                    .format
+                    .selected(&device, entry)
                     .await?
                     .map_err(anyhow::Error::msg)?;
                 eprintln!(
@@ -1325,12 +1021,63 @@ pub(crate) mod tests {
             // record is admitted too, the probe must compile both of them.
             let mut expected = 0;
             for entry in shaders.entries {
-                if let Ok(first) = crate::artifact::selected(&device, entry).await? {
+                if let Ok(first) = crate::artifact::ShaderFormat::Spirv.selected(&device, entry).await? {
                     expected += entry.records.len() - first;
                 }
             }
             assert_eq!(compiled, expected);
             Ok(())
+        })
+    }
+
+    #[test]
+    #[ignore = "requires a reserved hardware adapter and the data shader store"]
+    fn native_selected_archive_fills_only_the_requested_words() -> Result<()> {
+        use clumsy_kernels::{
+            backend::KernelPacket,
+            data::{
+                arguments::FillArgs,
+                exports::clumsy_fill_u32::TYPED,
+            },
+        };
+        clumsy_runtime::block_on_bare(async {
+            let device = Rc::new(Device::open(&selected("")?)?);
+            let module = crate::data_module();
+            let (format, _) = crate::artifact::published(&device, &module, TYPED.name())?.context("missing fill")?;
+            let loaded = load(&device, &module).await?;
+            assert_eq!(format, loaded.format);
+            eprintln!(
+                "WGPU_FILL {format:?} passthrough={} {:?}",
+                device.passthrough,
+                device.raw.adapter_info()
+            );
+            let pipeline = loaded.entry(&device, TYPED.name()).await?;
+            // The encoded handle is a byte offset. Leave a guard word at each end.
+            let value = 0x1234_5678u32;
+            let args = FillArgs::new(std::ptr::without_provenance_mut(4), 65, value);
+            let packet = KernelPacket::new(&args, &[0])?;
+            let work = TYPED.admission().unwrap()(&args)?;
+            let output = Rc::new(
+                device
+                    .allocate(BufferSpec::new(Format::Dense(DType::U32), 67 * 4, 4)?)
+                    .await?,
+            );
+            let dispatch =
+                crate::dispatch::Dispatch::new(&device, pipeline, &[&output.raw], packet.bytes(), work).await?;
+            // SAFETY: private buffer, initialized guards and ordered access on one queue.
+            let bytes = unsafe {
+                transfer::write(device.clone(), output.clone(), 0, vec![0; 67 * 4]).await?;
+                dispatch.run(&device)?;
+                transfer::read(device.clone(), output, 0..67 * 4).await?
+            };
+            let mut expected = [value; 67];
+            expected[0] = 0;
+            expected[66] = 0;
+            assert_eq!(
+                bytes,
+                expected.into_iter().flat_map(u32::to_le_bytes).collect::<Vec<_>>()
+            );
+            device.check_error()
         })
     }
 
@@ -1372,8 +1119,9 @@ pub(crate) mod tests {
                     module.name()
                 );
                 eprintln!(
-                    "WGPU_ENTRY_COMPILED {}::{entry} passthrough={}",
+                    "WGPU_ENTRY_COMPILED {}::{entry} format={:?} passthrough={}",
                     module.name(),
+                    loaded.format,
                     device.passthrough
                 );
             }

@@ -5,6 +5,11 @@ selection adjoints and the built-in dense and packed GEMM routes. Native
 selection requires a compatible loaded image and a launch that fits the
 device's reported resources.
 
+On `wasm32-unknown-unknown` the catalogue uses the built-in family list. The
+`backend` SDK supports initialized devices through `Adapter::new`, but linker
+registration of modules and providers is native-only. This is separate from
+using `wasm32` to build shader bitcode.
+
 The `backend` SDK supports optional [memory domains, capacity snapshots
 and recoverable allocation errors](../backends/dynamic.md#capacity-and-allocation-errors).
 WGPU reports a domain when PCI information is available, but not free bytes.
@@ -20,6 +25,11 @@ helpers, including the CUDA scheduler source. See
 [installation](../getting-started/installation.md#gpu-kernel-build-cli) for setup.
 
 ## Shader storage
+
+For WGPU, [select SPIR-V, WGSL or both](../backends/wgpu.md#enable-and-select)
+independently of generation. WGSL-only catalogues expose only the entries
+that translated. [Browser WebGPU](../backends/wgpu.md#browser-webgpu) uses
+WGSL and the same eight-byte packet slots for view offsets as a 64-bit host.
 
 The standalone SPIR-V compiler preserves exact byte offsets and element stride
 for ordinary initialized storage. Every touched physical U32 word, including
@@ -39,7 +49,8 @@ tail padding, must be allocated and initialized.
 | Wide integer to BF16 casts | Ordinary U64/I64 inputs round directly to BF16 in software and native integer records, preserving low integer bits at rounding boundaries. |
 | Wide integer and float casts | Scalar U64/I64 conversions to/from F32/F64 work with software or native integers. Integer-to-float rounds once, ties to even; Rust float-to-integer casts saturate and map NaN to zero. Raw LLVM conversions retain their defined input domain. F64 endpoints require Float64 admission independently of Int64; constrained and vector conversion forms are not covered. |
 | F64 to narrow integer casts | Direct F64→I8/U8/I16/U16 saturation preserves F64 boundaries without rounding through F32. NaNs become zero and out-of-range values clamp to the destination range. Float64 is required; Int64 is not. |
-| [WGSL non-finite F32 literals](../backends/spirv.md#float-comparisons) | Selections and control-flow joins carry the bits of infinities and NaNs, including domain errors in Log, Log1p and PowF gradients. Ordered `==`, `<`, `>`, `<=` and `>=` support either infinity. Direct arithmetic or stores of non-finite literals are not translated. |
+| [WGSL F32 literals](../backends/spirv.md#float-comparisons) | Selections and control-flow joins carry the bits of negative zero (Accurate SiLU), infinities and NaNs, including domain errors in Log, Log1p and PowF gradients. Ordered `==`, `<`, `>`, `<=` and `>=` support either infinity. Direct arithmetic or stores of non-finite literals are not translated. |
+| [WGSL workgroup barriers](../backends/spirv.md#workgroup-memory-and-barriers) | The generated kernel takes `workgroup_id` and `num_workgroups` by value so the dispatch guard stays uniform. A branch on a lane ID still cannot enclose a workgroup barrier. |
 | [WGSL arithmetic shifts](../backends/spirv.md#signed-integer-operations) | A scalar `OpShiftRightArithmetic` on a U32 word preserves its sign bit, including private array indexing in packed GGML products. Vector and other-width arithmetic shifts are not translated. |
 | [WGSL extended multiplication](../backends/spirv.md#multiply-high-and-number-extrema) | Scalar `OpUMulExtended` on U32 words returns both halves of the product. This covers GGML Stream-K scheduling and F32 nearest-resize backward bounds, not vector or wider products. |
 

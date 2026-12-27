@@ -1,5 +1,7 @@
 //! Fork-join over the shares of one launch on Rayon, joined from the local executor.
 
+#[cfg(all(target_arch = "wasm32", target_feature = "atomics"))]
+use crate::browser_rayon::CalibrationInstant as Instant;
 use crate::{
     cache_groups::{
         CacheGroups,
@@ -20,6 +22,8 @@ use rayon::iter::{
     IntoParallelIterator,
     ParallelIterator,
 };
+#[cfg(not(all(target_arch = "wasm32", target_feature = "atomics")))]
+use std::time::Instant;
 use std::{
     future::Future,
     panic::{
@@ -43,10 +47,7 @@ use std::{
         Context,
         Poll,
     },
-    time::{
-        Duration,
-        Instant,
-    },
+    time::Duration,
 };
 
 /// Shares offered per worker, so an idle worker can steal from a slow one and
@@ -224,7 +225,7 @@ impl Drop for RayonFork {
 /// Fork `len` units of work into shares and call `body(share, shares)` once
 /// for each share in the pool [`PoolSelector::Inherit`] finds: the current
 /// Rayon pool on a worker, else a scoped selector's, else the entered
-/// runtime's domain, else Rayon's global pool.
+/// runtime's domain, else ambient Rayon (inline on `wasm32` until a browser pool is installed).
 ///
 /// The fork chooses how many shares there are and tells every call which one
 /// it is; dividing the work is the body's side, so the same body serves any
@@ -287,7 +288,7 @@ pub async fn rayon_fork_overhead() -> Option<Duration> {
     let pool = PoolSelector::inherited_off_worker();
     let cache = match &pool {
         PoolSelector::Bound(domain) if domain.budget().pool_workers > 1 && domain.is_open() => domain.fork_overhead(),
-        PoolSelector::Ambient if rayon::current_num_threads() > 1 => &GLOBAL,
+        PoolSelector::Ambient if pool.target().ok()?.workers() > 1 => &GLOBAL,
         _ => return None,
     };
     if let Some(&cost) = cache.get() {

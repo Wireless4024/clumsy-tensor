@@ -9,7 +9,8 @@ use clumsy_kernels::{
     },
 };
 
-const WGPU: BackendKey = BackendKey::new("wgpu");
+// Don't register a second default for the real WGPU variant in shader builds.
+const MOCK: BackendKey = BackendKey::new("mock");
 
 #[derive(Debug, PartialEq, Eq)]
 struct Shader {
@@ -18,16 +19,16 @@ struct Shader {
 }
 
 #[clumsy_kernels::module(default)]
-fn wgpu_nn() -> Module {
-    Module::new("nn").with_variant(Variant::new(WGPU).with_artifact(Shader {
+fn mock_nn() -> Module {
+    Module::new("nn").with_variant(Variant::new(MOCK).with_artifact(Shader {
         code: 1,
         entries: &["matmul", "norm"],
     }))
 }
 
 #[clumsy_kernels::module(override)]
-fn replace_wgpu_nn() -> Module {
-    Module::new("nn").with_variant(Variant::new(WGPU).with_artifact(Shader {
+fn replace_mock_nn() -> Module {
+    Module::new("nn").with_variant(Variant::new(MOCK).with_artifact(Shader {
         code: 42,
         entries: &["matmul"],
     }))
@@ -35,13 +36,13 @@ fn replace_wgpu_nn() -> Module {
 
 #[clumsy_kernels::module(default)]
 fn earlier_logical_name() -> Module {
-    Module::new("aaa_fixture").with_variant(Variant::new(WGPU).with_artifact(Shader { code: 7, entries: &[] }))
+    Module::new("aaa_fixture").with_variant(Variant::new(MOCK).with_artifact(Shader { code: 7, entries: &[] }))
 }
 
 #[test]
 fn downstream_override_is_scoped_to_one_backend() {
     let id = with_module("nn", |id, module| {
-        with_variant(module, WGPU, |resolved, variant| {
+        with_variant(module, MOCK, |resolved, variant| {
             assert_eq!(resolved, Some(id));
             assert_eq!(
                 variant.unwrap().get_artifact::<Shader>(),
@@ -93,11 +94,11 @@ fn downstream_override_is_scoped_to_one_backend() {
 
 #[test]
 fn direct_namesake_is_independent_of_the_registered_override() {
-    let direct = Module::new("nn").with_variant(Variant::new(WGPU).with_artifact(Shader {
+    let direct = Module::new("nn").with_variant(Variant::new(MOCK).with_artifact(Shader {
         code: 99,
         entries: &["norm"],
     }));
-    with_variant(&direct, WGPU, |id, variant| {
+    with_variant(&direct, MOCK, |id, variant| {
         assert_eq!(id, None);
         assert_eq!(
             variant.unwrap().get_artifact::<Shader>(),

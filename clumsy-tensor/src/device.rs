@@ -105,7 +105,7 @@ cfg_if::cfg_if! {
 impl Device {
     /// Initialize a registered provider with opaque arguments. Clones share this
     /// owner; calling this constructor again creates a distinct execution owner.
-    #[cfg(feature = "dynamic")]
+    #[cfg(all(feature = "dynamic", not(target_arch = "wasm32")))]
     pub fn dynamic(name: &str, arguments: &str) -> Result<Self> {
         Ok(Self::Dynamic(DynamicDevice::open(name, arguments)?))
     }

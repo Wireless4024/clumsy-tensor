@@ -36,7 +36,7 @@ pub async fn yield_now() {
 
 /// Check whether local CPU work should give peers and the I/O driver a turn.
 ///
-/// In Clumsy's runtime, this completes immediately while no peer is ready and
+/// On native hosts, this completes immediately while no peer is ready and
 /// the allowance of 32 checkpoints / approximately 1 ms since driver service
 /// remains. Otherwise it queues a wake, returns Pending once, and requests a
 /// driver turn before the next task batch. The resumed checkpoint completes
@@ -47,6 +47,8 @@ pub async fn yield_now() {
 /// the window and requests driver service; the next window starts from a fresh
 /// reading. The count cap still forces progress if the clock stops advancing.
 /// Public timers and I/O deadlines continue to use [`std::time::Instant`].
+/// On `wasm32` there is no native clock. Every checkpoint ends a task batch;
+/// only [`crate::nested`] can return control to an outer executor between batches.
 ///
 /// Other executors get the same one-poll yield as [`yield_now`]. Call before
 /// acquiring storage guards or binding raw kernel pointers. This cannot preempt

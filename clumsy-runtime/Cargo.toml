@@ -24,6 +24,9 @@ rayon.workspace = true
 smallvec = { workspace = true }
 zerocopy = { workspace = true, features = ["derive"] }
 memmap2 = { workspace = true }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+# Browser scheduling uses the outer executor, not OS readiness or a native clock.
 polling.workspace = true
 quanta.workspace = true
 socket2.workspace = true

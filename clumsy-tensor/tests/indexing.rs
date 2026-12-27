@@ -507,7 +507,9 @@ async fn wgpu_indexing() -> Result<()> {
             v.and_then(clumsy_kernels::Variant::shaders)
         })
         .expect("embedded indexing shaders");
-    eprintln!("WGPU indexing spirv_sha256={:02x?}", &Sha256::digest(shaders.spirv)[..]);
+    for (format, bytes) in shaders.archives() {
+        eprintln!("WGPU indexing {format}_sha256={:02x?}", &Sha256::digest(bytes)[..]);
+    }
     operations(&owner).await?;
     chunked_validation_and_grouped_adjoint(&owner).await?;
     // Crop both off-axis dimensions. The untouched rows must not read

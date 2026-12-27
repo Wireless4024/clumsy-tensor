@@ -1,5 +1,9 @@
 //! Local cooperative execution with owned-buffer I/O.
 //!
+//! On `wasm32`, use `BrowserTask` in a Web Worker or await [`nested`] on a local executor.
+//! [`block_on`] can only run work that makes progress within the call. The
+//! browser has no OS readiness driver, file workers, sockets or runtime timers.
+//!
 //! [`run`] and [`block_on`] create Clumsy's runtime. On Linux it uses io_uring
 //! when initialization and required capabilities succeed; otherwise bounded file
 //! workers use Send staging while application buffer owners remain local. [`Runtime`] exposes explicit
@@ -41,17 +45,24 @@
 mod bare;
 mod blocking;
 mod blocking_io;
+#[cfg(any(target_arch = "wasm32", test))]
+mod browser;
+#[cfg(all(target_arch = "wasm32", target_feature = "atomics"))]
+pub mod browser_rayon;
 pub mod buf;
 mod cache_groups;
 mod completion;
 mod cooperative;
 mod domain;
 mod driver;
+#[cfg(not(target_arch = "wasm32"))]
 mod driver_wait;
 mod embedded;
 pub mod fs;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod gang;
 pub mod io;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod net;
 pub mod pages;
 mod pool_selector;
@@ -59,10 +70,12 @@ mod rayon_fork;
 mod rayon_task;
 pub mod signal;
 pub mod sync;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod tagged;
 mod task;
 pub mod task_local;
 mod teardown;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod time;
 pub mod topology;
 pub mod transfer;
@@ -78,6 +91,8 @@ pub use blocking::{
     block_on,
     run,
 };
+#[cfg(target_arch = "wasm32")]
+pub use browser::BrowserTask;
 pub use buf::{
     IoBuf,
     IoBufMut,

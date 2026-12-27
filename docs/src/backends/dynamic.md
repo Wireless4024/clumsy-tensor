@@ -16,9 +16,10 @@ kernel entry. Its concrete resources stay private, and it has no Tensor or
 native-driver dependency. These CPU-backed implementations exercise the public
 integration contract; they do not establish accelerator execution or performance.
 
-The separate [`clumsy-wgpu-backend`](wgpu.md) crate is a native Vulkan and Metal
-provider over the same public SDK. Tensor's optional `wgpu` feature links and retains it;
-an application can instead use only `dynamic` and anchor that provider directly.
+The separate [`clumsy-wgpu-backend`](wgpu.md) crate implements this SDK for native
+Vulkan and Metal and for [browser WebGPU](wgpu.md#browser-webgpu). Tensor's `wgpu`
+feature links it. On native hosts an application can instead use only `dynamic`
+and anchor the provider directly.
 Its shader entries come from the existing Compute/kernel LLVM artifact path.
 The provider owns its concrete buffers, pipelines and local completion/teardown
 owner; it rebases each kernel packet onto its buffers and refuses one the entry
@@ -27,7 +28,11 @@ dispatch variant.
 
 ## Use a provider from Tensor
 
-Enable `clumsy-tensor/dynamic`, add the provider crate as a dependency, and retain
+On `wasm32` the SDK supports `Adapter::new` around an initialized device, not
+linker registration or synchronous discovery. Tensor uses `Device::webgpu().await?`
+to request the browser adapter and device.
+
+On native hosts enable `clumsy-tensor/dynamic`, add the provider crate as a dependency, and retain
 its registration in the final executable:
 
 ```rust,ignore

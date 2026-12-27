@@ -7,15 +7,16 @@ use crate::{
     Tensor,
 };
 use clumsy_compute::ops;
+#[cfg(all(target_arch = "wasm32", target_feature = "atomics"))]
+use clumsy_runtime::browser_rayon::CalibrationInstant as Instant;
+#[cfg(not(all(target_arch = "wasm32", target_feature = "atomics")))]
+use std::time::Instant;
 use std::{
     any::TypeId,
     cell::RefCell,
     collections::HashMap,
     hint::black_box,
-    time::{
-        Duration,
-        Instant,
-    },
+    time::Duration,
 };
 
 pub(super) const SAMPLE: usize = 4096;

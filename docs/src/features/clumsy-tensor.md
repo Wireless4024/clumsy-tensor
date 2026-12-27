@@ -27,7 +27,16 @@ there?".
 | HIP | `Device::hip`, with the `hip` feature |
 | WGPU | `Device::dynamic` with the WGPU provider, with the `wgpu` feature |
 
-Tensor has no WGPU code of its own. A dynamic device runs the entries its
+These columns describe native hosts. The [browser CPU example](https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-tensor/README.md#run-on-the-browser-cpu)
+on `wasm32-unknown-unknown` checks F32 construction, multiplication, sum and
+readback with asynchronous inputs. It runs in one Web Worker without shared
+memory or, with atomics and cross-origin isolation, with two additional Rayon
+workers. There is no `mesh` module or dynamic provider in this example.
+Separately, `Device::webgpu().await?` opens a [browser WebGPU](../backends/wgpu.md#browser-webgpu)
+owner with the `wgpu` feature. For tested cases in the browser rather than
+native backend capabilities, see [browser operation coverage](#browser-operation-coverage).
+
+Tensor has no WGPU-specific dispatch. A dynamic device runs the entries its
 provider publishes, so the WGPU column is the WGPU provider's list seen through
 Tensor, and [another provider](../backends/dynamic.md) fills that column
 differently. The provider's own table is on the [WGPU page](../backends/wgpu.md).
@@ -50,6 +59,47 @@ several derivative modes have only been checked on the CPU. The CPU runs the
 same algorithms as the devices, as a
 [correctness oracle](https://github.com/Wireless4024/clumsy-tensor/blob/main/STATUS.md#backends),
 so "Yes" in the CPU column is not a performance claim.
+
+## Browser operation coverage
+
+Run the [Tensor worker](../backends/wgpu.md#browser-webgpu) on WebGPU or add
+`?cpu` to run it without an adapter. The table records Chrome 145 on
+`wasm32-unknown-unknown`: one CPU worker with WebGPU disabled, and WebGPU on
+a non-fallback NVIDIA Lovelace adapter. It does not extend the native WGPU
+column to the browser. Untested cases are not refusals.
+
+| Operation | Input dtype and layout | Browser CPU | Browser WebGPU |
+| --- | --- | --- | --- |
+| Square | F32 and BF16, length 3, offset 1 element, strides 1 and 2 | Forward and F32 gradients | Forward and F32 gradients |
+| Accurate SiLU | F32, same two views | Forward and F32 gradient | Forward and F32 gradient |
+| Native and Accurate SiLU, guarded output and numerical limits | F32, 22,289 contiguous elements, offset 1 | Not run | Forward only |
+| Multiply and add, broadcasting a `[3]` bias | F32, transposed `[2,3]` times bias, dense product plus bias | Forward and both gradients | Forward and both gradients |
+| Sum, mean and vector add | F32, axis 0 of dense and transposed `[2,3]` respectively, then add the two `[3]` results | Forward and accumulated gradients | Forward and accumulated gradients |
+| Matrix product | F32, dense `[2,3]` times transposed `[3,2]` | Forward and both gradients | Forward and both gradients |
+| Index validation | 65 U32 IDs, masked except two out of range, F32 source | First error at 31 | First error at 31 |
+| Square | F64, two contiguous elements | Forward and F64 gradient | Unsupported; CPU fallback only for an untracked input with transfers enabled |
+| [Tiny SmolLM3](../backends/wgpu.md#smollm3-in-a-browser-worker) inference | F32 `[32,16]` embedding, U32 IDs; four query and two KV heads of width 4, dense `[tokens,2,4]` KV per layer | Prefill 3, then 3 cached steps | Prefill 3, then 3 cached steps |
+| SmolLM3 training | Same weights, F32 `[6,32]` logits and U32 targets, three supervised rows | Loss, 38 gradients and SGD updates, post-step logits and loss | Loss, 38 gradients and SGD updates, post-step logits and loss |
+
+The [checks](https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-tensor/examples/browser_webgpu/operations.rs)
+use nonuniform seeds and detached first-order backward. For unary views the
+seed has the same offset and stride. The transposed views are leaves. One
+graph combines the bias, both reductions and the vector add, so each leaf must
+accumulate two contributions. Checks cover the result and gradient owners,
+shapes, dtypes and values. The small cases use exact values except Accurate
+SiLU, which uses an independent F64 formula with absolute error at most
+`3e-6 * max(1, abs(reference))` for both value and seeded derivative.
+
+The model runs checked embedding lookup, RMSNorm, split-half rotary on three
+of four layers, broadcast batched matrix products, causal softmax, residual
+adds, a SiLU-gated MLP and a tied output projection. Both devices ran the
+full graph, including mean cross-entropy and detached backward for training.
+The gradient comparisons are at the parameters, not individual activations.
+
+Automatic transfers are off for all device coverage. For F64 square the
+worker checks the WGPU refusal, enables transfers in a scope and checks that
+a tracked input is still refused. Only the untracked result takes the CPU
+round trip back to the same WebGPU device. Readback for comparison is explicit.
 
 ## Element types
 

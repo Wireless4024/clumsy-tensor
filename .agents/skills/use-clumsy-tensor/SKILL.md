@@ -185,6 +185,13 @@ CLUMSY_DEVICE=cpu cargo run --locked -j 2 -p clumsy-tensor \
 [device.rs](../../../clumsy-tensor/examples/device.rs) adds `[1,2,3,4]` to
 itself. If it only lists devices, check for inherited `CLUMSY_DEVICE_LIST=1`.
 Use [build-and-verify](../build-and-verify/SKILL.md) before native execution.
+In a browser, start with the [CPU example](../../../clumsy-tensor/README.md#run-on-the-browser-cpu).
+For [first-order gradients](../../../docs/src/features/clumsy-tensor.md#browser-operation-coverage),
+run the [Tensor worker](../../../docs/src/backends/wgpu.md#browser-webgpu) on
+WebGPU or add `?cpu` for the CPU. Use `Device::webgpu().await?` rather than a
+native adapter index. Do not count an explicit CPU fallback as GPU coverage.
+For cached decoding and a checked SGD step, use the [tiny F32 SmolLM3 example](../../../docs/src/backends/wgpu.md#smollm3-in-a-browser-worker).
+It uses Tensor operations, not the native checkpoint loader.
 
 Trace public exports in [lib.rs](../../../clumsy-tensor/src/lib.rs), then the
 actual methods in [tensor.rs](../../../clumsy-tensor/src/tensor.rs),

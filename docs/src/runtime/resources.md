@@ -75,6 +75,10 @@ After a successful drain, `Teardown::take_work_error` can report a failure of
 the work itself. The runtime reports that error but releases its reference:
 the work has finished, even if it failed.
 
+In a browser, normal async exit waits for the [WebGPU queue](../backends/wgpu.md#browser-webgpu).
+Cancellation cannot block the event loop. WebGPU owns submitted resources and
+does not borrow WASM memory, so those commands may finish after cancellation.
+
 Finishing work does not destroy an application-owned resource returned by the
 root. A resource reused in another invocation must enroll again; outside any
 invocation registration returns `false`. Resource Drop must provide its own

@@ -1,8 +1,8 @@
 # clumsy-wgpu-backend
 
 A separately linked implementation of the public `clumsy-kernels::backend` SDK.
-It registers the `wgpu` descriptor, owns concrete WGPU resources, and executes
-the SPIR-V family entries that `cargo xtask spirv` builds from the existing Clumsy
+It registers the `wgpu` descriptor on native hosts, owns WGPU resources, and executes
+the SPIR-V or WGSL entries that `cargo xtask spirv` builds from the existing Clumsy
 kernels through the linked LLVM/SPIR-V path. Tensor uses its ordinary dynamic device, allocation,
 transfer, and operation contracts; this crate introduces no WGPU dispatch branch
 inside Tensor.
@@ -12,13 +12,17 @@ names the tested toolchain.
 
 ## Selection and current support
 
-Enable Tensor's optional `wgpu` feature, or depend on this crate independently and
+For [browser WebGPU](../docs/src/backends/wgpu.md#browser-webgpu), enable Tensor's
+`wgpu` feature and call `Device::webgpu().await?` in a Web Worker. This opens a
+WGSL-only device without the native registry or synchronous discovery.
+
+On native hosts enable Tensor's optional `wgpu` feature, or depend on this crate independently and
 link it with `extern crate clumsy_wgpu_backend as _;`. The latter works with
 Tensor's generic `dynamic` feature; the separate
 [`wgpu-backend-example`](../tools/wgpu-backend-example/README.md) demonstrates it.
 Select `CLUMSY_DEVICE=wgpu` or `CLUMSY_DEVICE='wgpu(adapter=0)'`.
 
-The provider accepts `adapter=<ordinal>` and `features=<all|none>`, separated
+The native provider accepts `adapter=<ordinal>` and `features=<all|none>`, separated
 by a comma, each at most once; an empty argument string is `adapter=0,features=all`.
 `features=none` disables both optional shader features and [pass timestamps](../docs/src/backends/wgpu.md#prepared-kernel-timing).
 It selects a portable record where one exists; entries without a compatible record are refused.
@@ -67,14 +71,14 @@ they do not need to satisfy WGPU's binding-offset alignment.
 
 `cargo xtask spirv` discovers generated wrappers across every kernel family,
 uses their source-owned eligibility and workgroup declarations, and
-publishes one archive per module in the workspace image store,
+publishes two archives per module in the workspace image store,
 `target/kernels/images`, the same directory as the HIP images:
 `<module>.portable-u32-f32.spv.tar.zst` with one SPIR-V module per record of
 an entry, a `.wgsl.tar.zst` beside it with the translations, and a receipt
 that records the entry table and both archives' hashes. It needs the prerequisites in the
 [artifact builder guide](../clumsy-kernels/artifact/README.md#build-spir-v-and-wgsl).
 
-`clumsy-kernels` embeds those archives (or the ones in
+`clumsy-kernels` embeds the selected archives (or the ones in
 `CLUMSY_KERNEL_BUNDLE`) as each module's WGPU variant, the way it embeds HIP
 images, with each entry's workgroup width and binding access from the receipt.
 This crate registers no module of its own. The archives stay compressed in the
@@ -89,22 +93,23 @@ cargo xtask spirv --locked
 cargo build --locked -p clumsy-wgpu-backend
 ```
 
-A Vulkan 1.2 or newer adapter receives each entry's SPIR-V exactly as built:
-WGPU neither parses nor translates it, so the driver gets exactly what the
-builder emitted. Other adapters cannot take the modules: Metal
-accepts no SPIR-V, and an older Vulkan device does not accept the SPIR-V 1.4
-the builder emits. They load the WGSL translation of each entry that has one
-instead, and refuse an entry that has none. An Apple
-target always embeds the translations; elsewhere the `spirv-wgsl` feature adds
-them, and without it such a device still opens and transfers while loading a
-module fails naming the feature.
+The provider defaults to SPIR-V on native targets, plus WGSL on Apple for
+Metal. On `wasm32` it defaults to WGSL alone. To choose exactly what to embed, disable defaults and enable `spirv`,
+`wgsl` or both. A bundle needs the shared receipt and only the selected
+archives. Other dependencies can add formats through Cargo feature unification.
 
 ```sh
-cargo build --locked -p clumsy-wgpu-backend --features spirv-wgsl
+cargo build --locked -p clumsy-wgpu-backend --no-default-features --features wgsl
+cargo build --locked -p clumsy-wgpu-backend --no-default-features --features spirv,wgsl
 ```
 
-An Apple target also builds WGPU's Vulkan backend, so a Mac with MoltenVK
-receives the SPIR-V too, and MoltenVK translates it for Metal. Without
+Vulkan 1.2 or newer uses SPIR-V as built when the module carries it. Otherwise
+the provider loads WGSL, even on a passthrough adapter. Only translated entries
+are available in that case. There is no per-entry fallback between archives.
+If neither archive is usable, transfers still work but loading the module fails.
+
+An Apple target also builds WGPU's Vulkan backend, so by default a Mac with
+MoltenVK receives SPIR-V and MoltenVK translates it for Metal. Without
 MoltenVK the provider opens Metal with the embedded WGSL. This crate does not
 bundle MoltenVK; see
 [Apple platforms](../docs/src/backends/wgpu.md#apple-platforms) for how it is
@@ -163,17 +168,17 @@ offset goes through the provider's built-in byte copy,
 It is WGSL on every adapter, so WGPU still translates that one shader.
 
 An external module packages its own archives the same way: its build script
-calls `clumsy_kernels_artifact::ModuleBuilder::shaders` on what
+calls [`ModuleBuilder::shaders` with its choice of formats](../clumsy-kernels/artifact/README.md#build-spir-v-and-wgsl) on what
 `spirv --name <module>` published, and `clumsy_kernels::include_module!` yields the WGPU variant. That
 variant is built by `unsafe Variant::with_shaders`, whose entry table gives
 each entry's one-dimensional workgroup width, one writable flag per view and,
-for each record, the SPIR-V version, capabilities, extensions, execution
+for each embedded SPIR-V record, the version, capabilities, extensions, execution
 modes, optional `bf16_mma` dimensions and `workgroup_bytes`. The latter must count all workgroup variables
 in that record, rounding each up to 16 bytes before adding them.
 The provider builds the bind group layout from that table: the views numbered
 from zero, then a read-only packet. It skips records that exceed the device's
-workgroup storage grant. WGSL needs the storage of the last record, the one
-translated. For SPIR-V the provider selects the first compatible record.
+workgroup storage grant. `wgsl_workgroup_bytes` holds the storage of the last
+record for each embedded translation. For SPIR-V the provider selects the first compatible record.
 Its capabilities must fit the enabled features and the Vulkan driver must
 honor its float-controls execution modes. The provider reads those properties
 through `ash` because WGPU does not expose them.
@@ -204,7 +209,11 @@ than a host read/modify/write. This preserves neighboring logical bytes even whe
 distinct byte writes share a physical word. Readbacks copy an enclosing aligned
 range into private staging and return only the requested bytes.
 
-Transfer futures drive nonblocking `Device::poll(Poll)` on their execution thread.
+In a browser, WebGPU callbacks wake the waiting worker for queue completion
+and readback. Normal `nested(...).await` exit waits for the queue; cancellation
+leaves submitted resources with WebGPU instead of blocking the event loop.
+
+Native transfer futures drive nonblocking `Device::poll(Poll)` on their execution thread.
 A queue callback records the boundary captured when a completion future is
 created; later submissions do not extend that wait. `CompletionWake` schedules
 another cooperative poll while pending. This active waiting can consume a CPU
@@ -212,7 +221,7 @@ core when no other work is runnable; WGPU has no private completion thread.
 Dropping a transfer releases or cancels its staging map, while WGPU retains
 submitted command resources.
 
-The runtime's [teardown registry](../clumsy-runtime/src/teardown.rs) retains the
+On native hosts the runtime's [teardown registry](../clumsy-runtime/src/teardown.rs) retains the
 pending commands, native device and admission reservation independently of awaiting tasks. It
 retires abandoned owners during execution and drains registered work at the end
 of each invocation. Normal `nested(...).await` completion polls cooperatively;
@@ -225,7 +234,7 @@ caches are released. Unproven cleanup retains native ownership on error.
 Finishing native destruction before returning also avoids detached teardown
 racing process exit, as described in
 [WGPU issue 8365](https://github.com/gfx-rs/wgpu/issues/8365).
-Device opening is synchronous. WGPU uses `clumsy_runtime::block_on_bare` to resolve
+Native device opening is synchronous. WGPU uses `clumsy_runtime::block_on_bare` to resolve
 adapter enumeration and device creation without installing another runtime. Allocation,
 module loading and dispatch preparation return local futures through the SDK.
 Error scopes are all closed before awaiting their results, so other local tasks

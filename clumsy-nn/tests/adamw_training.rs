@@ -242,7 +242,7 @@ async fn wgpu_accumulated_classifier_adamw() -> Result<()> {
         .expect("embedded shaders");
         eprintln!(
             "{family} spirv_sha256={:02x?} wgsl={}",
-            &Sha256::digest(shaders.spirv)[..],
+            &Sha256::digest(shaders.spirv.expect("Vulkan classifier requires SPIR-V"))[..],
             shaders.wgsl.is_some()
         );
     }

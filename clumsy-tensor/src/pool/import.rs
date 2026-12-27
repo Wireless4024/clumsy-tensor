@@ -160,6 +160,7 @@ impl TensorPool {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 /// Dense storage of `bytes` bytes for values of `dtype` on `device`, from the pool selected
 /// there: room that range writes then fill. Nothing writes it first, so it holds what the
 /// block held before, which on the CPU may be no value at all.

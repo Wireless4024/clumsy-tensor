@@ -88,8 +88,13 @@ impl Registration {
 
 /// Linked factories, including builtins and `#[clumsy_kernels::module(...)]`.
 /// Use [`with_catalogue`] for the frozen result, not linker iteration order.
+#[cfg(not(target_arch = "wasm32"))]
 #[linkme::distributed_slice]
 pub static MODULES: [fn() -> Registration];
+
+/// Built-in module factories. `wasm32` has no linker-based extension registry.
+#[cfg(target_arch = "wasm32")]
+pub use crate::builtin::registration::MODULES;
 
 /// Index of a logical module in this thread's frozen catalogue.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]

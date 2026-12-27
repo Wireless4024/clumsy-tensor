@@ -47,6 +47,28 @@ cannot take it. Another executor alone does not install the Clumsy driver.
 
 ## Choose the execution boundary
 
+On `wasm32-unknown-unknown`, `Backend::Auto` selects `Backend::Browser`.
+For a dedicated Web Worker, keep a [`BrowserTask`](src/browser.rs) on the
+worker and pass `BrowserTask::start` a local future and a function that posts
+a message to the worker's own `MessageChannel`. Call `turn` once per message.
+`None` means wait for another notification, not poll in a loop. The
+[Tensor example](../clumsy-tensor/README.md#run-on-the-browser-cpu) shows
+both a page reply waking the task and `cooperate` yielding to JavaScript.
+
+With an existing local executor, await `nested` instead. `block_on` drives
+local tasks synchronously but panics rather than parking for a browser event.
+The native services below (OS readiness, timers, file workers, networking,
+gangs and CPU domains) aren't available in the browser.
+
+Clumsy runs ambient Rayon submissions inline unless you install a pool. In a
+[shared-memory build](../clumsy-tensor/README.md#add-two-rayon-workers),
+prepare dedicated compute workers first and call
+[`browser_rayon::init`](src/browser_rayon.rs) once on the runtime worker
+before using Rayon. This waits for the compute workers to enter Rayon. Their
+`BrowserTask` notifications must post back to the runtime worker, not poll the
+future on the compute worker. The pool outlives individual Clumsy sessions;
+terminate the workers together when discarding the shared memory.
+
 | Need | Entry point and contract owner |
 | --- | --- |
 | Drive local futures synchronously | [`run`, `block_on`, `Runtime`](src/blocking.rs) |

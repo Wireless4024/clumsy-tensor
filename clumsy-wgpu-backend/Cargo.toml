@@ -11,19 +11,25 @@ readme = "README.md"
 [dependencies]
 anyhow.workspace = true
 clumsy-compute = { workspace = true, features = ["std"] }
-clumsy-kernels = { workspace = true, features = ["autotune", "backend", "spirv"] }
+clumsy-kernels = { workspace = true, features = ["autotune", "backend", "shaders"] }
 clumsy-gpu-driver.workspace = true
 clumsy-runtime.workspace = true
 serde.workspace = true
-wgpu = { workspace = true, features = ["std", "vulkan", "metal", "wgsl"] }
-# WGPU keeps neither the float-controls nor the subgroup properties of a
-# Vulkan device; a record that declares such an execution mode or operation
-# is granted from the driver's own answer.
-ash.workspace = true
+wgpu = { workspace = true, features = ["std", "wgsl"] }
 futures-channel = { workspace = true, features = ["std"] }
 # Native and shader archives use the same zstd implementation at module load.
 libzstd.workspace = true
 tar.workspace = true
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+wgpu = { workspace = true, features = ["webgpu"] }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+wgpu = { workspace = true, features = ["vulkan", "metal"] }
+# WGPU keeps neither the float-controls nor the subgroup properties of a
+# Vulkan device; a record that declares such an execution mode or operation
+# is granted from the driver's own answer.
+ash.workspace = true
 
 # WGPU builds its Vulkan backend for Apple targets only on request. With it, a
 # Mac that has MoltenVK loads the entries' SPIR-V as a Vulkan device does.
@@ -31,13 +37,13 @@ tar.workspace = true
 wgpu = { workspace = true, features = ["vulkan-portability"] }
 
 [features]
+default = ["clumsy-kernels/platform-shaders"]
 fastrace = ["clumsy-kernels/fastrace"]
-# Also embed the entries' WGSL translations, for adapters that cannot load
-# SPIR-V directly. Apple targets embed it without this feature, since Metal
-# takes no SPIR-V; Vulkan 1.2 adapters keep using the SPIR-V.
-spirv-wgsl = ["clumsy-kernels/spirv-wgsl"]
+# Disable defaults to embed exactly the requested formats.
+spirv = ["clumsy-kernels/spirv"]
+wgsl = ["clumsy-kernels/wgsl"]
 # Expose the release probe only to its runner, not to ordinary consumers.
-verify-pipelines = []
+verify-pipelines = ["spirv"]
 
 [[example]]
 name = "verify-pipelines"

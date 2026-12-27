@@ -83,6 +83,10 @@ rustflags = ["-C", "target-feature=-avx,-avx2"]
 [target.aarch64-linux-android]
 rustflags = ["-C", "target-cpu=generic"]
 
+# Browser code runs on the WebAssembly baseline, not the build machine's CPU.
+[target.wasm32-unknown-unknown]
+rustflags = ["-C", "target-cpu=generic"]
+
 [target.'cfg(all(windows, target_env = "msvc"))']
 rustflags = ["-C", "link-arg=/STACK:8388608", "-C", "target-feature=+crt-static"]
 

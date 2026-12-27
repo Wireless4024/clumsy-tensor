@@ -1,0 +1,15 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Clumsy Tensor worker</title>
+<style>pre { white-space: pre-wrap; overflow-wrap: anywhere; }</style>
+<h1>Clumsy Tensor worker</h1>
+<p>Operations and gradients: <a href="?">WebGPU</a> · <a href="?cpu">CPU</a></p>
+<p>SmolLM3 inference and training: <a href="?smollm3">WebGPU</a> · <a href="?smollm3&amp;cpu">CPU</a></p>
+<p>Time repeated SmolLM3 inference: <a href="?smollm3&amp;bench">WebGPU</a> · <a href="?smollm3&amp;cpu&amp;bench">CPU</a></p>
+<pre id="result">Waiting for the Tensor worker…</pre>
+<script type="module">
+  const result = document.querySelector("#result");
+  const worker = new Worker(`./browser_webgpu_worker.js${location.search}`, { type: "module" });
+  worker.onmessage = ({ data }) => { result.textContent = data; };
+  worker.onerror = ({ message }) => { result.textContent = `Worker failed: ${message}`; };
+</script>

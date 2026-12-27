@@ -1,6 +1,7 @@
 //! The WGPU cooperative-matrix feature enables KHR matrices and Vulkan's
 //! memory model, but WGPU's scalar catalogue has no BF16. Query that tuple
 //! on the same Vulkan adapter and extend its device creation chain.
+use crate::artifact::MatrixGrant as Grant;
 use anyhow::{
     Context,
     Result,
@@ -29,13 +30,6 @@ struct Bfloat16Features {
 // SAFETY: VK_KHR_shader_bfloat16 permits this structure on both chains.
 unsafe impl vk::ExtendsPhysicalDeviceFeatures2 for Bfloat16Features {}
 unsafe impl vk::ExtendsDeviceCreateInfo for Bfloat16Features {}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct Grant {
-    pub shape: [u32; 3],
-    pub subgroup_size: u32,
-    pub int8: bool,
-}
 
 fn matches_tile(p: &vk::CooperativeMatrixPropertiesKHR<'_>) -> bool {
     [p.m_size, p.n_size, p.k_size] == [16, 16, 16]

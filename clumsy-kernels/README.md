@@ -70,9 +70,14 @@ signature alone.
 
 ## Downstream extensions and optional built-ins
 
+Linker registration requires a native host. On `wasm32-unknown-unknown`, the
+[CPU example](../clumsy-tensor/README.md#run-on-the-browser-cpu) uses the
+built-in catalogue. [Browser WebGPU](../docs/src/backends/wgpu.md#browser-webgpu)
+uses the same SDK adapter as native hosts after asynchronous device setup.
+
 The independent `backend` feature exposes the typed
-[`Backend` SDK](src/backend/mod.rs), its generic erased `Adapter`, and
-`#[register_backend]` provider registration. Providers can implement only
+[`Backend` SDK](src/backend/mod.rs), its generic erased `Adapter`, and on native
+hosts `#[register_backend]` provider registration. Providers can implement only
 transfers and selected semantic operations; a shader module and timer are
 optional. Descriptors are built once per thread, with synchronous opaque `init(args)` later.
 Allocation, loading and preparation also return local futures; the caller's

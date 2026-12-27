@@ -6,14 +6,27 @@ use clumsy_kernels::{
 };
 use std::rc::Rc;
 
-/// An independently registered execution owner. The provider owns concrete
+/// An initialized execution owner. The provider owns concrete
 /// resources; Tensor retains this local erased interface and its storage guards.
 #[derive(Clone)]
 pub struct DynamicDevice {
     device: Rc<dyn ErasedDevice>,
     arguments: Rc<str>,
 }
+#[cfg(all(target_arch = "wasm32", feature = "wgpu"))]
+impl super::Device {
+    /// Request a browser WebGPU adapter and device on this worker's event loop.
+    /// Clones share the resulting dynamic owner. No synchronous discovery or
+    /// fallback to a CPU device occurs if WebGPU is unavailable.
+    pub async fn webgpu() -> Result<Self> {
+        Ok(Self::Dynamic(DynamicDevice {
+            device: clumsy_wgpu_backend::open_browser().await?,
+            arguments: Rc::from(""),
+        }))
+    }
+}
 impl DynamicDevice {
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn open(name: &str, arguments: &str) -> Result<Self> {
         let device = clumsy_kernels::backend::initialize(name, arguments)?
             .ok_or_else(|| anyhow::anyhow!("unknown dynamic backend {name:?}"))?;

@@ -1504,20 +1504,8 @@ async fn wgpu_fill_runs_the_data_family_entry() -> Result<()> {
 #[clumsy_compute_macros::test]
 #[ignore = "requires a hardware WGPU adapter and CLUMSY_DEVICE=wgpu"]
 async fn wgpu_random_constructors_and_dropout_share_full_width_streams() -> Result<()> {
-    use sha2::{
-        Digest,
-        Sha256,
-    };
-
     let owner = device()?;
-    let Device::Dynamic(dynamic) = &owner else {
-        unreachable!()
-    };
-    let shaders = clumsy_kernels::catalogue::with_variant(&clumsy_kernels::DATA, dynamic.erased().backend(), |_, v| {
-        v.and_then(clumsy_kernels::Variant::shaders)
-    })
-    .expect("embedded DATA shaders");
-    eprintln!("WGPU_RNG data_spirv_sha256={:02x?}", &Sha256::digest(shaders.spirv)[..]);
+    log_shaders(&owner, &["data"]);
 
     let seed = 0x1234_5678_9abc_def0;
     Rng::seed_thread_default(seed);
@@ -1578,6 +1566,9 @@ async fn wgpu_random_constructors_and_dropout_share_full_width_streams() -> Resu
     let tracked = replay.apply(&source.with_grad()?).await?;
     assert!(tracked.requires_grad());
     assert_eq!(to_le_bytes(&tracked.detach()).await?, to_le_bytes(&expected).await?);
+    let Device::Dynamic(dynamic) = &owner else {
+        unreachable!()
+    };
     let features = clumsy_wgpu_backend::device_features(dynamic.erased()).unwrap();
     if !features.intersects(clumsy_wgpu_backend::OPTIONAL_SHADER_FEATURES) {
         // Even a published entry needs a runnable record. This includes
@@ -1684,7 +1675,9 @@ fn log_shaders(owner: &Device, families: &[&'static str]) {
             v.and_then(clumsy_kernels::Variant::shaders)
         })
         .expect("embedded shaders");
-        eprintln!("WGPU {family} spirv_sha256={:02x?}", &Sha256::digest(shaders.spirv)[..]);
+        for (format, bytes) in shaders.archives() {
+            eprintln!("WGPU {family} {format}_sha256={:02x?}", &Sha256::digest(bytes)[..]);
+        }
     }
 }
 
@@ -2320,21 +2313,9 @@ async fn wgpu_fp8_encodes_and_decodes_on_owner() -> Result<()> {
         ScaledF8E5M2,
     };
     use clumsy_tensor::Fp8Scale;
-    use sha2::{
-        Digest,
-        Sha256,
-    };
 
     let owner = device()?;
-    let Device::Dynamic(device) = &owner else {
-        unreachable!()
-    };
-    let shaders =
-        clumsy_kernels::catalogue::with_variant(&clumsy_kernels::DATA, device.erased().backend(), |_, variant| {
-            variant.and_then(clumsy_kernels::Variant::shaders)
-        })
-        .expect("embedded data shaders");
-    eprintln!("WGPU_FP8 data_spirv_sha256={:02x?}", &Sha256::digest(shaders.spirv)[..]);
+    log_shaders(&owner, &["data"]);
 
     async fn compare(cpu: Tensor, gpu: Tensor, owner: &Device) -> Result<()> {
         assert!(gpu.device().same_device(&owner.as_ref()));
@@ -2822,21 +2803,10 @@ async fn wgpu_softmax_uses_packed_rows_and_restores_axis_order() -> Result<()> {
 #[ignore = "requires a hardware WGPU adapter and CLUMSY_DEVICE=wgpu"]
 async fn wgpu_sums_every_element_of_dense_and_strided_layouts() -> Result<()> {
     let owner = device()?;
+    log_shaders(&owner, &["reduce"]);
     if let Device::Dynamic(value) = &owner {
-        use sha2::{
-            Digest,
-            Sha256,
-        };
-        let shaders =
-            clumsy_kernels::catalogue::with_variant(&clumsy_kernels::REDUCE, value.erased().backend(), |_, variant| {
-                variant.and_then(clumsy_kernels::Variant::shaders)
-            })
-            .expect("embedded reduce shaders");
         let features = clumsy_wgpu_backend::device_features(value.erased()).expect("selected WGPU owner");
-        eprintln!(
-            "WGPU_SUM features={features:?} reduce_spirv_sha256={:02x?}",
-            &Sha256::digest(shaders.spirv)[..]
-        );
+        eprintln!("WGPU_SUM features={features:?}");
     }
     // Small integers in a zero-sum cycle: their partial sums stay far below
     // 2^24 in the entry's order and in the loop's below, so both are exact.

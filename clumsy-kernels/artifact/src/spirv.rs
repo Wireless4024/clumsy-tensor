@@ -131,7 +131,7 @@ pub struct BuildSpirv {
     pub locked: bool,
     #[arg(long)]
     pub offline: bool,
-    /// Entries lowered at once; defaults to the available parallelism.
+    /// Shared budget for donors, Cargo and entry lowering, capped by CPUs and CARGO_BUILD_JOBS.
     #[arg(long)]
     pub jobs: Option<usize>,
     /// Also publish the entries in `--out-dir` as this module's SPIR-V and
@@ -454,6 +454,11 @@ fn storage_bindings(module: &naga::Module) -> Result<Vec<ShaderBinding>> {
 }
 
 impl BuildSpirv {
+    pub(crate) fn workers(&self) -> Result<usize> {
+        let limit = crate::image_build::worker_limit()?;
+        Ok(self.jobs.unwrap_or(limit).clamp(1, limit))
+    }
+
     fn command(&self, program: impl AsRef<std::ffi::OsStr>, root: &Path) -> Command {
         let mut command = Command::new(program);
         command.current_dir(root);
@@ -706,9 +711,10 @@ fn wgsl_input(bytes: &[u8]) -> Result<Option<WgslInput>> {
     let mut glsl = None;
     let (mut uint, mut sint, mut float) = (None, None, None);
     let mut uint_pairs = BTreeSet::new();
-    // Choices can transport any non-finite bit pattern. Only infinity is
-    // an endpoint for ordered comparisons: even identical NaNs are unequal.
-    let mut non_finite = BTreeMap::new();
+    // WGSL cannot spell non-finite literals and a browser can fold -0f to
+    // +0f. Carry these choices as words. Only infinities compare by bits:
+    // NaNs are unordered and the two zero signs compare equal.
+    let mut bit_literals = BTreeMap::new();
     let is_infinity = |&bits: &u32| f32::from_bits(bits).is_infinite();
     let mut label = 0;
     let mut block = 0;
@@ -757,8 +763,10 @@ fn wgsl_input(bytes: &[u8]) -> Result<Option<WgslInput>> {
             (TYPE_STRUCT, &[id, low, high]) if Some(low) == uint && high == low => {
                 uint_pairs.insert(id);
             }
-            (CONSTANT, &[ty, id, bits]) if Some(ty) == float && !f32::from_bits(bits).is_finite() => {
-                non_finite.insert(id, bits);
+            (CONSTANT, &[ty, id, bits])
+                if Some(ty) == float && (!f32::from_bits(bits).is_finite() || bits == (-0.0f32).to_bits()) =>
+            {
+                bit_literals.insert(id, bits);
             }
             (FUNCTION, _) => functions = functions.min(at),
             (U_MUL_EXTENDED, &[ty, _, _, _]) if uint_pairs.contains(&ty) => {
@@ -770,7 +778,7 @@ fn wgsl_input(bytes: &[u8]) -> Result<Option<WgslInput>> {
             }
             (SHIFT_RIGHT_ARITHMETIC, _) => bail!("expected scalar U32 OpShiftRightArithmetic"),
             (F_ORD_EQUAL | F_ORD_LESS | F_ORD_GREATER | F_ORD_LESS_EQUAL | F_ORD_GREATER_EQUAL, &[_, _, a, b])
-                if [a, b].iter().any(|id| non_finite.get(id).is_some_and(is_infinity)) =>
+                if [a, b].iter().any(|id| bit_literals.get(id).is_some_and(is_infinity)) =>
             {
                 rewrites.push((
                     at,
@@ -782,7 +790,7 @@ fn wgsl_input(bytes: &[u8]) -> Result<Option<WgslInput>> {
                 ));
             }
             (SELECT, &[ty, _, _, a, b])
-                if Some(ty) == float && (non_finite.contains_key(&a) || non_finite.contains_key(&b)) =>
+                if Some(ty) == float && (bit_literals.contains_key(&a) || bit_literals.contains_key(&b)) =>
             {
                 rewrites.push((at, Rewrite::Select));
             }
@@ -800,10 +808,10 @@ fn wgsl_input(bytes: &[u8]) -> Result<Option<WgslInput>> {
                     address_uses.push((at, slot, chain));
                 }
             }
-            (PHI, [ty, _, pairs @ ..]) if !non_finite.is_empty() => {
+            (PHI, [ty, _, pairs @ ..]) if !bit_literals.is_empty() => {
                 after_phis.insert(label, at + count);
                 let (pairs, rest) = pairs.as_chunks::<2>();
-                if Some(*ty) == float && pairs.iter().any(|[value, _]| non_finite.contains_key(value)) {
+                if Some(*ty) == float && pairs.iter().any(|[value, _]| bit_literals.contains_key(value)) {
                     ensure!(rest.is_empty(), "incomplete OpPhi input");
                     rewrites.push((at, Rewrite::Phi(label)));
                 }
@@ -812,7 +820,7 @@ fn wgsl_input(bytes: &[u8]) -> Result<Option<WgslInput>> {
                 if let (LOOP_MERGE, [merge, ..]) = (opcode, operands) {
                     addresses.header_by_merge.insert(*merge, block);
                 }
-                if !non_finite.is_empty() {
+                if !bit_literals.is_empty() {
                     // A merge must stay immediately before its terminator.
                     before_branch.entry(label).or_insert(at);
                 }
@@ -853,14 +861,14 @@ fn wgsl_input(bytes: &[u8]) -> Result<Option<WgslInput>> {
     } else {
         None
     };
-    // Keep the original floats for any unhandled uses. A live literal must
-    // still fail validation, not silently change meaning or type.
+    // Keep the original floats for unhandled uses. A live non-finite literal
+    // must still fail validation, not silently change meaning or type.
     let prune_constants = rewrites
         .iter()
         .any(|(_, op)| !matches!(op, Rewrite::Shift | Rewrite::Product));
     let mut constants = BTreeMap::new();
     if prune_constants {
-        for (&id, &bits) in &non_finite {
+        for (&id, &bits) in &bit_literals {
             constants.insert(id, constant(bits)?);
         }
     }
@@ -927,13 +935,13 @@ fn wgsl_input(bytes: &[u8]) -> Result<Option<WgslInput>> {
                 let opcode = words[at] & 0xffff;
                 let less = matches!(opcode, F_ORD_LESS | F_ORD_LESS_EQUAL);
                 let inclusive = matches!(opcode, F_ORD_LESS_EQUAL | F_ORD_GREATER_EQUAL);
-                let (x, limit, less) = if non_finite.get(&b).is_some_and(is_infinity) {
+                let (x, limit, less) = if bit_literals.get(&b).is_some_and(is_infinity) {
                     (a, b, less)
                 } else {
                     (b, a, !less)
                 };
                 let x = bits(&mut code, x)?;
-                let positive = non_finite[&limit] == f32::INFINITY.to_bits();
+                let positive = bit_literals[&limit] == f32::INFINITY.to_bits();
                 let limit = constants[&limit];
                 if less != positive {
                     // Nothing is below -inf or above +inf. At most a tie can pass.
@@ -1383,13 +1391,13 @@ mod capability_tests {
     }
 
     #[test]
-    fn wgsl_does_not_apply_infinity_comparisons_to_nan_alone() {
+    fn wgsl_does_not_apply_infinity_comparisons_to_nan_or_signed_zero() {
         let bytes = float_shader(
             17,
-            NANS,
+            [f32::NAN, -0.0],
             [
                 instruction(180, &[3, 15, 7, 7]), // NaN == itself must not become bit equality
-                instruction(188, &[3, 16, 14, 8]),
+                instruction(180, &[3, 16, 9, 8]), // +0 == -0 must remain true
             ],
         );
         assert!(super::wgsl_input(&bytes).unwrap().is_none());
@@ -1418,7 +1426,7 @@ mod capability_tests {
     }
 
     #[test]
-    fn wgsl_carries_non_finite_bits_across_selects_and_phi_edges() {
+    fn wgsl_carries_literal_bits_across_selects_and_phi_edges() {
         let expected = [
             instruction(186, &[3, 15, 14, 9]),
             instruction(124, &[22, 25, 14]),
@@ -1439,7 +1447,7 @@ mod capability_tests {
             instruction(62, &[12, 19]),
         ]
         .concat();
-        for literals in [INFINITIES, NANS] {
+        for literals in [INFINITIES, NANS, [-0.0, f32::NEG_INFINITY]] {
             let input = super::wgsl_input(&float_choices(literals)).unwrap().unwrap();
             assert!(input.prune_constants);
             let words = u32s(&input.bytes);
@@ -1453,14 +1461,17 @@ mod capability_tests {
 
     #[test]
     #[ignore = "requires spirv-opt"]
-    fn wgsl_translates_infinity_comparisons_and_non_finite_choices_but_not_literal_stores() {
+    fn wgsl_translates_infinity_comparisons_and_bit_choices_but_not_non_finite_stores() {
         let stage = std::env::temp_dir().join(format!("clumsy-wgsl-comparisons-{}", std::process::id()));
         std::fs::create_dir_all(&stage).unwrap();
         let (text, _) = super::portable_shader(&infinity_comparisons(false), &[], &stage).unwrap();
         assert!(text.contains("bitcast<u32>") && text.contains("4286578688u") && text.contains("2139095040u"));
-        for literals in [INFINITIES, NANS] {
+        for literals in [INFINITIES, NANS, [-0.0, f32::NEG_INFINITY]] {
             let (text, _) = super::portable_shader(&float_choices(literals), &[], &stage).unwrap();
             assert!(text.contains("bitcast<f32>") && text.contains("select("), "{text}");
+            if literals[0].to_bits() == (-0.0f32).to_bits() {
+                assert!(text.contains("2147483648u") && !text.contains("-0f"), "{text}");
+            }
         }
         let error = super::portable_shader(&infinity_comparisons(true), &[], &stage).unwrap_err();
         assert!(format!("{error:#}").contains("Float literal is infinite"), "{error:#}");
@@ -1897,8 +1908,105 @@ fn portable_shader(bytes: &[u8], bindings: &[ShaderBinding], stage: &Path) -> Re
         strict_capabilities: true,
         block_ctx_dump_prefix: None,
     };
-    let module = naga::front::spv::parse_u8_slice(bytes, &options).context("parse generated SPIR-V")?;
+    let mut module = naga::front::spv::parse_u8_slice(bytes, &options).context("parse generated SPIR-V")?;
+    pass_workgroup_inputs(&mut module);
     portable_module(module, bindings)
+}
+
+/// Naga imports SPIR-V input variables as private globals initialized by a
+/// compute wrapper. WGSL cannot prove a private load is uniform, even in the
+/// dispatch guard around the whole kernel. Pass the two workgroup-wide inputs
+/// by value instead. Invocation IDs must remain invocation-dependent.
+fn pass_workgroup_inputs(module: &mut naga::Module) {
+    use naga::{
+        Binding,
+        BuiltIn,
+        Expression,
+        Statement,
+    };
+
+    let [entry] = module.entry_points.as_mut_slice() else {
+        return;
+    };
+    let wrapper = &mut entry.function;
+    // The generated wrapper initializes inputs, calls the inlined kernel once
+    // and returns. Match bindings and handles, never generated identifier names.
+    let body = match &mut wrapper.body[..] {
+        [body @ .., Statement::Return { value: None }] => body,
+        body => body,
+    };
+    let [
+        stores @ ..,
+        Statement::Call {
+            function,
+            arguments,
+            result: None,
+        },
+    ] = body
+    else {
+        return;
+    };
+    if module.functions.len() != 1 || !arguments.is_empty() {
+        return;
+    }
+    let kernel = &mut module.functions[*function];
+    let mut inputs = Vec::new();
+    for (at, statement) in stores.iter().enumerate() {
+        let Statement::Store { pointer, value } = *statement else {
+            return;
+        };
+        let (Expression::GlobalVariable(global), Expression::FunctionArgument(index)) =
+            (&wrapper.expressions[pointer], &wrapper.expressions[value])
+        else {
+            return;
+        };
+        let input = &wrapper.arguments[*index as usize];
+        if module.global_variables[*global].space != naga::AddressSpace::Private {
+            return;
+        }
+        if matches!(
+            input.binding,
+            Some(Binding::BuiltIn(BuiltIn::NumWorkGroups | BuiltIn::WorkGroupId))
+        ) {
+            inputs.push((at, *global, value, input.ty));
+        }
+    }
+    if inputs.is_empty() {
+        return;
+    }
+    for &(_, _, value, ty) in &inputs {
+        kernel.arguments.push(naga::FunctionArgument {
+            name: None,
+            ty,
+            binding: None,
+        });
+        arguments.push(value);
+    }
+    let mut forwarded = BTreeSet::new();
+    for (handle, expression) in kernel.expressions.iter_mut() {
+        match *expression {
+            Expression::GlobalVariable(global) => {
+                let Some(index) = inputs.iter().position(|&(_, input, _, _)| input == global) else {
+                    continue;
+                };
+                *expression = Expression::FunctionArgument(index as u32);
+                forwarded.insert(handle);
+            }
+            Expression::Load { pointer } if forwarded.contains(&pointer) => {
+                // Arguments are in scope on entry. An identity .xyz preserves
+                // the load's position in its block's Emit range, including in loops.
+                *expression = Expression::Swizzle {
+                    size: naga::VectorSize::Tri,
+                    vector: pointer,
+                    pattern: naga::SwizzleComponent::XYZW,
+                };
+            }
+            _ => {}
+        }
+    }
+    for (at, ..) in inputs.into_iter().rev() {
+        wrapper.body.cull(at..=at);
+    }
 }
 
 fn portable_module(mut module: naga::Module, bindings: &[ShaderBinding]) -> Result<(String, Option<String>)> {
@@ -2318,6 +2426,8 @@ pub fn build(options: &BuildSpirv) -> Result<Vec<BuiltSpirv>> {
         .arg(&manifest)
         .args(["-p", package, "--lib", "--release", "--no-default-features"]);
     configure_donor(&mut cargo);
+    let jobs = options.workers()?;
+    cargo.arg("--jobs").arg(jobs.to_string());
     cargo.arg("--target-dir").arg(directory.join("cargo"));
     options.resolution(&mut cargo);
     for feature in &options.features {
@@ -2413,10 +2523,6 @@ pub fn build(options: &BuildSpirv) -> Result<Vec<BuiltSpirv>> {
             .into(),
         donor: sha256(&fs::read(&discovered)?).into(),
     };
-    let jobs = options
-        .jobs
-        .or_else(|| std::thread::available_parallelism().ok().map(usize::from))
-        .unwrap_or(1);
     let results = pooled(jobs, &plan.candidates, |entry| {
         if let Some(reason) = &entry.refusal {
             bail!("{reason}");
@@ -3330,6 +3436,43 @@ mod tests {
         assert!(past.contains("8196 bytes"), "{past}");
         let past = translate(&constructed(2049)).unwrap();
         assert!(past.contains("8196 bytes") && past.contains("2049 elements"), "{past}");
+    }
+
+    #[test]
+    fn portable_wgsl_passes_workgroup_builtins_to_barrier_guards_by_value() {
+        // The SPIR-V frontend wraps one kernel. The invocation ID is not uniform.
+        let source = r#"
+var<private> grid: vec3<u32>;
+var<private> lane: vec3<u32>;
+var<private> groupId: vec3<u32>;
+fn kernel() {
+    if any(groupId >= grid) { return; }
+    if all(groupId == vec3<u32>(0)) {
+        workgroupBarrier();
+        if lane.x == 0 { return; }
+    }
+}
+@compute @workgroup_size(32) fn main(@builtin(num_workgroups) count: vec3<u32>,
+    @builtin(local_invocation_id) localId: vec3<u32>, @builtin(workgroup_id) id: vec3<u32>) {
+    grid = count;
+    lane = localId;
+    groupId = id;
+    kernel();
+}
+"#;
+        let mut module = naga::front::wgsl::parse_str(source).unwrap();
+        pass_workgroup_inputs(&mut module);
+        let (text, _) = portable_module(module, &[]).unwrap();
+        let (_, body) = text.split_once("fn kernel(").unwrap();
+        assert!(
+            body.contains("kernel(count, id);") && body.contains("lane = localId;"),
+            "{text}"
+        );
+        assert!(!body.contains("groupId") && !body.contains("grid"), "{text}");
+        assert!(
+            body.contains("workgroupBarrier();") && body.contains("any(") && body.contains("all("),
+            "{text}"
+        );
     }
 
     #[test]

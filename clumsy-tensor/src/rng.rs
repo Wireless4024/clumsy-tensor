@@ -146,6 +146,7 @@ impl Rng {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 /// Samples `offset..` of stream `stream` under `seed`, in a fresh contiguous tensor of `shape`.
 ///
 /// Sample `i` of a stream is a function of the seed, the stream, `i`, the element type and the
@@ -167,6 +168,7 @@ pub(crate) async fn addressed(
 enum Source<'a> {
     /// The next stream of a generator, reserved when the fill is bound.
     Next(&'a Rng),
+    #[cfg(not(target_arch = "wasm32"))]
     /// A stream the caller names.
     Given { seed: u64, stream: u64 },
 }
@@ -175,6 +177,7 @@ impl Source<'_> {
     fn seed(self) -> u64 {
         match self {
             Self::Next(rng) => rng.seed,
+            #[cfg(not(target_arch = "wasm32"))]
             Self::Given { seed, .. } => seed,
         }
     }
@@ -184,6 +187,7 @@ impl Source<'_> {
     fn peek(self) -> u64 {
         match self {
             Self::Next(rng) => rng.position(),
+            #[cfg(not(target_arch = "wasm32"))]
             Self::Given { stream, .. } => stream,
         }
     }
@@ -191,6 +195,7 @@ impl Source<'_> {
     fn take(self) -> Result<u64> {
         match self {
             Self::Next(rng) => rng.reserve(),
+            #[cfg(not(target_arch = "wasm32"))]
             Self::Given { stream, .. } => Ok(stream),
         }
     }
@@ -199,6 +204,7 @@ impl Source<'_> {
     fn effect(self) -> &'static str {
         match self {
             Self::Next(_) => "RNG sequence advancement",
+            #[cfg(not(target_arch = "wasm32"))]
             Self::Given { .. } => "an addressed random draw",
         }
     }
@@ -263,6 +269,7 @@ impl Sampler {
         }
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     /// Whether every sample is one value, so that a fill draws no random number.
     pub(crate) fn is_constant(self) -> bool {
         match self {

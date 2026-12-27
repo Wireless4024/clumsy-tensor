@@ -20,6 +20,7 @@ use std::{
 
 mod cache;
 mod import;
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) use import::unwritten;
 mod scope;
 #[cfg(any(feature = "cuda", feature = "hip"))]

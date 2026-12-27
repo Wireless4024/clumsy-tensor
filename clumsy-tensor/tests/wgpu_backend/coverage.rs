@@ -55,7 +55,7 @@ pub(super) fn verify<K: Ord + std::borrow::Borrow<str> + std::fmt::Debug>(
         v.and_then(clumsy_kernels::Variant::shaders)
     })
     .unwrap_or_else(|| panic!("missing {family} shaders"));
-    let sha: String = Sha256::digest(shaders.spirv)
+    let sha: String = Sha256::digest(shaders.spirv.expect("SPIR-V coverage requires a SPIR-V archive"))
         .iter()
         .map(|byte| format!("{byte:02x}"))
         .collect();

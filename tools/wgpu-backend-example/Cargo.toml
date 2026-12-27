@@ -8,7 +8,7 @@ description = "External consumer of generic Tensor Dynamic dispatch and the regi
 
 [dependencies]
 clumsy-tensor = { workspace = true, features = ["dynamic"] }
-clumsy-wgpu-backend.workspace = true
+clumsy-wgpu-backend = { workspace = true, features = ["default"] }
 clumsy-runtime.workspace = true
 
 [lints]

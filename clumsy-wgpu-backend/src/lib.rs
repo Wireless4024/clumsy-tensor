@@ -1,4 +1,4 @@
-//! A separately registered native WGPU provider using Clumsy's linked-LLVM shaders.
+//! A WGPU provider for native devices and browser WebGPU using Clumsy's linked-LLVM shaders.
 //!
 //! This crate owns concrete device resources and runs the shader archives
 //! that `clumsy-kernels` embeds as each module's WGPU variant. Consumers use
@@ -9,7 +9,7 @@ mod dispatch;
 mod subgroup_order;
 mod transfer;
 
-#[cfg(feature = "verify-pipelines")]
+#[cfg(all(feature = "verify-pipelines", not(target_arch = "wasm32")))]
 pub use artifact::verify_pipelines;
 
 use anyhow::Result;
@@ -21,14 +21,12 @@ use clumsy_kernels::{
         Adapter,
         Backend,
         BufferSpec,
-        DynamicDevice,
         ErasedDevice,
         Operation,
         PrepareOptions,
         TypedResource,
         UnsupportedOperation,
     },
-    profiling::DeviceTiming,
 };
 use std::{
     ops::Range,
@@ -71,12 +69,31 @@ pub fn unary_module() -> Module {
     Module::registered("unary")
 }
 
-/// Inspect the actual native adapter without opening another execution owner.
-pub fn adapter_info(device: &dyn ErasedDevice) -> Option<wgpu::AdapterInfo> {
+/// Open a WebGPU device on the calling browser worker. Adapter and device
+/// requests yield to its event loop. No native registration or CPU fallback.
+#[cfg(target_arch = "wasm32")]
+pub async fn open_browser() -> Result<Rc<dyn ErasedDevice>> {
+    Ok(Rc::new(Adapter::<Wgpu>::new(device::Device::open_browser().await?)))
+}
+
+fn raw_device(device: &dyn ErasedDevice) -> Option<&wgpu::Device> {
     device
         .as_any()
         .downcast_ref::<Adapter<Wgpu>>()
-        .map(|owner| owner.device().raw.adapter_info())
+        .map(|owner| &owner.device().raw)
+}
+
+/// Borrow the browser's actual `GPUDevice` for independent JavaScript work
+/// on the same adapter. This grants no access to Tensor buffers. Don't destroy
+/// the device or leave an error scope open across calls into Clumsy.
+#[cfg(target_arch = "wasm32")]
+pub fn webgpu_device(device: &dyn ErasedDevice) -> Option<&wgpu::webgpu::GpuDevice> {
+    raw_device(device)?.as_webgpu()
+}
+
+/// Inspect the actual adapter without opening another execution owner.
+pub fn adapter_info(device: &dyn ErasedDevice) -> Option<wgpu::AdapterInfo> {
+    Some(raw_device(device)?.adapter_info())
 }
 /// Limits granted to this opened device, not the adapter's advertised maxima.
 pub fn device_limits(device: &dyn ErasedDevice) -> Option<wgpu::Limits> {
@@ -104,10 +121,7 @@ pub const TIMESTAMP_QUERY: wgpu::Features = wgpu::Features::TIMESTAMP_QUERY;
 /// Features enabled by this owner: at most [`SHADER_PASSTHROUGH`],
 /// [`OPTIONAL_SHADER_FEATURES`] and [`TIMESTAMP_QUERY`].
 pub fn device_features(device: &dyn ErasedDevice) -> Option<wgpu::Features> {
-    device
-        .as_any()
-        .downcast_ref::<Adapter<Wgpu>>()
-        .map(|owner| owner.device().raw.features())
+    Some(raw_device(device)?.features())
 }
 
 struct Wgpu;
@@ -125,6 +139,7 @@ unsafe impl Backend for Wgpu {
     type Module = artifact::Loaded;
     type Dispatch = dispatch::Dispatch;
 
+    #[cfg(not(target_arch = "wasm32"))]
     fn init(arguments: &str) -> Result<Self::Device> {
         device::Device::open(arguments)
     }
@@ -205,11 +220,12 @@ unsafe impl Backend for Wgpu {
     unsafe fn run(device: &Rc<Self::Device>, dispatch: &mut Self::Dispatch) -> Result<()> {
         dispatch.run(device)
     }
+    #[cfg(not(target_arch = "wasm32"))]
     unsafe fn time(
         device: &Rc<Self::Device>,
         dispatch: &mut Self::Dispatch,
         repetitions: usize,
-    ) -> Result<Option<DeviceTiming>> {
+    ) -> Result<Option<clumsy_kernels::profiling::DeviceTiming>> {
         // Explicit timing is synchronous. The readback drives its own device polling.
         clumsy_runtime::block_on_bare(dispatch.time(device, repetitions))
     }
@@ -223,7 +239,8 @@ fn unsupported(operation: &'static str) -> anyhow::Error {
     .into()
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 #[clumsy_kernels::register_backend]
-fn provider() -> DynamicDevice {
-    DynamicDevice::of::<Wgpu>()
+fn provider() -> clumsy_kernels::backend::DynamicDevice {
+    clumsy_kernels::backend::DynamicDevice::of::<Wgpu>()
 }

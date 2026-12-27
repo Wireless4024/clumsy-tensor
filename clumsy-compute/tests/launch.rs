@@ -839,6 +839,8 @@ mod shader_form {
         assert!(super::launch_attribute_example::TYPED.admission().is_none());
 
         let kernel = shader_packet_example::TYPED;
+        // These are the donor's byte positions, independent of the host pointer width.
+        assert_eq!((size_of::<Packet>(), align_of::<Packet>()), (24, 8));
         let packet = Packet {
             input: Global::new(core::ptr::without_provenance(64)),
             output: Global::new_mut(core::ptr::without_provenance_mut(128)),

@@ -506,10 +506,12 @@ fn shader_device() -> Result<Device> {
     assert!(!delta::slots::available(&device)?);
     if let Some(shaders) = catalogue::with_variant(&TRANSFORMER, BackendKey::WGPU, |_, v| v.and_then(Variant::shaders))
     {
-        eprintln!(
-            "{device:?} transformer spirv_sha256={:02x?}",
-            &Sha256::digest(shaders.spirv)[..]
-        );
+        for (format, bytes) in shaders.archives() {
+            eprintln!(
+                "{device:?} transformer {format}_sha256={:02x?}",
+                &Sha256::digest(bytes)[..]
+            );
+        }
     }
     Ok(device)
 }

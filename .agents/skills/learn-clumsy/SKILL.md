@@ -31,7 +31,7 @@ needed for the user's task.
 | Build-time math and implementation settings | [build-time configuration](../../../docs/src/kernels/build-configuration.md) |
 | Typed kernel exports, images and launch contracts | [kernel architecture](../../../docs/src/kernels/architecture.md) and [clumsy-kernels](../../../clumsy-kernels/) |
 | Independently registered backend providers and erased resources | [backend SDK](../../../docs/src/backends/dynamic.md) and [provider example](../../../tools/backend-sdk-example/README.md) |
-| Native WGPU execution through a separate provider | [WGPU guide](../../../docs/src/backends/wgpu.md) and [clumsy-wgpu-backend](../../../clumsy-wgpu-backend/README.md) |
+| Native WGPU and browser WebGPU through a separate provider | [WGPU guide](../../../docs/src/backends/wgpu.md) and [clumsy-wgpu-backend](../../../clumsy-wgpu-backend/README.md) |
 | Tensor storage, views, operations and differentiation | [clumsy-tensor](../../../clumsy-tensor/README.md) and [custom operations](../../../docs/src/tensors/custom-operations.md) |
 | Named state, modules, placement and grouped weights | [modules](../../../docs/src/models/modules.md), [placement](../../../docs/src/models/placement.md) and [clumsy-nn](../../../clumsy-nn/) |
 | Architecture selection, model loading and decoder lanes | [clumsy-transformer](../../../clumsy-transformer/README.md) |

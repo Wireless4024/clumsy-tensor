@@ -438,10 +438,15 @@ This selects the unary F64 scalar-division entries, including their layout and
 backward partners. Add other operations and dtypes explicitly. Omitting a dtype
 filter retains the selected operation's supported non-decimal dtypes.
 
-`clumsy-kernels`' `spirv` feature embeds each family's published shader
-archives as its WGPU variant, and `spirv-wgsl` adds the WGSL translations; the
-[WGPU provider](../backends/wgpu.md#shader-ownership-and-extension) enables
-the first and forwards the second. Neither selects kernels:
+`clumsy-kernels` and the [WGPU provider](../backends/wgpu.md#shader-ownership-and-extension)
+have independent, additive `spirv` and `wgsl` features. Each embeds its own
+archive per family using the same receipt. The provider's default enables
+`clumsy-kernels/platform-shaders`: SPIR-V on native targets, both on Apple,
+WGSL alone on `wasm32`. The latter selects archives, not a browser runtime.
+Disable the provider defaults for an explicit choice. Tensor's `wgpu` feature
+enables the defaults; for a custom selection use Tensor's `dynamic` feature
+and [link the provider separately](../backends/wgpu.md#enable-and-select).
+These features do not select kernels:
 [`cargo xtask spirv`](../backends/spirv.md#build-the-existing-kernel-example)
 discovers eligible entries from generated source registrations across all
 families. Source declarations own fixed workgroup sizes and exclusion reasons;

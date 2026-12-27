@@ -8,9 +8,14 @@ Choose the entry point by who drives the application:
   a root future or local task. The wrapper is `!Send`. A synchronous `block_on`
   would occupy the thread that the outer executor needs to make progress.
 
-Both paths use the same local scheduler, timers, TCP/UDP sockets and owned file
-I/O, independent of Cargo feature unification. For other entry points, see
-the [API and source map](https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-runtime/README.md#choose-the-execution-boundary).
+Both paths use the same local scheduler. On native hosts it services timers,
+TCP/UDP sockets and owned file I/O, independent of Cargo feature unification.
+On `wasm32-unknown-unknown`, use `block_on` only for work that can finish
+without waiting on the browser. In a dedicated Web Worker, drive a
+[`BrowserTask`](https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-runtime/README.md#choose-the-execution-boundary)
+from JavaScript messages. If you already have a local executor, await `nested`
+on it instead. A synchronous operation still runs to completion; use `cooperate`
+between operations to give the worker's event loop a turn.
 
 ## Start from synchronous code
 
@@ -205,6 +210,12 @@ the pool. Neither needs a Clumsy runtime or a file-worker slot. Bound outstandin
 count is not a limit on queued bytes. The `RayonTask<T>` future wakes
 the awaiting executor and returns `Result<T, RayonError>`. Application errors can
 remain inside `T`; ordinary unwinding closure panics return `Panicked`.
+
+On `wasm32-unknown-unknown` ambient submissions run inline by default.
+The [shared-memory example](https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-tensor/README.md#add-two-rayon-workers)
+installs a global pool on Web Workers. Run it on a cross-origin isolated page.
+Only the runtime worker polls the local future; compute workers notify it by
+message when a result is ready.
 
 Owned `Send + 'static` captures/results cross this boundary. Rayon's workers do
 not inherit Clumsy's task-local or driver context. Dropping an awaiter can skip a

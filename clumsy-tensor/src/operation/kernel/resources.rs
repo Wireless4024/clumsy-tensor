@@ -21,13 +21,13 @@ use std::{
     rc::Rc,
 };
 
-/// Resource `n` of an invocation (its inputs, outputs, then scratch) owns the
-/// stand-in addresses from `(n + 1) << SLOT_BITS`. The low bits are a byte's
-/// physical offset in its root allocation, so the binding callback's alignment
-/// checks judge the address of a backend that binds whole roots. A backend
-/// that binds elsewhere rebases the views and judges its own packet.
-/// No resource owns address zero: a null handle names none.
-const SLOT_BITS: u32 = 40;
+/// Stand-ins must fit a host pointer before the shader packet widens them
+/// to u64. Reserve the high bits for resource numbers 1..=count (zero means
+/// null). Keep up to 40 low bits for physical byte offsets, so alignment
+/// checks see the same origin as a backend binding the whole allocation.
+fn slot_bits(count: usize) -> u32 {
+    count.leading_zeros().min(40)
+}
 
 /// Where a resource lies in its root allocation.
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -48,12 +48,12 @@ impl Extent {
             bytes: view.bytes(),
         })
     }
-    fn stand_in(self, resource: usize) -> Result<usize> {
-        let limit = 1u64 << SLOT_BITS;
+    fn stand_in(self, resource: usize, bits: u32) -> Result<usize> {
+        let limit = 1u64 << bits;
         let end = self.origin.checked_add(self.bytes).map(|end| end as u64);
         ensure!(
             end.is_some_and(|end| end < limit),
-            "dynamic kernel resource ends at or past 2^{SLOT_BITS} bytes"
+            "dynamic kernel resource ends at or past 2^{bits} bytes"
         );
         let base = (resource as u64 + 1)
             .checked_mul(limit)
@@ -65,12 +65,13 @@ impl Extent {
 
 /// The resource a stand-in address names and the byte offset inside it.
 fn resolve(address: u64, extents: &[Extent]) -> Result<(usize, u64)> {
-    let resource = (address >> SLOT_BITS)
+    let bits = slot_bits(extents.len());
+    let resource = (address >> bits)
         .checked_sub(1)
         .and_then(|resource| usize::try_from(resource).ok());
     let found = resource.and_then(|resource| Some((resource, extents.get(resource)?)));
     let (resource, extent) = found.context("kernel packet view names no bound input, output or scratch")?;
-    let physical = address & ((1 << SLOT_BITS) - 1);
+    let physical = address & ((1 << bits) - 1);
     let offset = physical
         .checked_sub(extent.origin as u64)
         .filter(|offset| *offset <= extent.bytes as u64);
@@ -111,10 +112,11 @@ fn bind_values<B>(
     initialized: bool,
     bind: impl FnOnce(&[Input<'_>], &[Output<'_>], &[Scratch]) -> Result<B>,
 ) -> Result<B> {
+    let bits = slot_bits(extents.len());
     let bases = extents
         .iter()
         .enumerate()
-        .map(|(resource, extent)| extent.stand_in(resource))
+        .map(|(resource, extent)| extent.stand_in(resource, bits))
         .collect::<Result<Vec<_>>>()?;
     let mut bound = extents.iter().zip(&bases);
     let inputs = inputs

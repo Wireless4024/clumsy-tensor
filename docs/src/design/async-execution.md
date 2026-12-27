@@ -116,7 +116,7 @@ activation encoding from multiplication. A queued peer can therefore access the
 same storage before the compute operation begins, without holding a read or
 write guard across the scheduling point.
 
-The owned scheduler keeps the immediate path small: no allocation, queue lock
+On native hosts the scheduler keeps the immediate path small: no allocation, queue lock
 or wake while there are no ready peers and its allowance remains. It yields
 when a peer is ready, after 32 checkpoints, or when its approximate 1 ms elapsed
 budget expires. A yielded checkpoint finishes on its next poll and forces a driver turn
@@ -124,7 +124,10 @@ between task batches. That driver turn matters even when the ready queue is
 empty: socket readiness and timers may not have been dispatched yet. On another
 executor the checkpoint uses the ordinary self-waking, one-poll yield.
 
-The elapsed budget uses a private Quanta clock. A backward reading exhausts the
+On `wasm32`, every checkpoint yields once. `nested` returns control to its
+caller at that boundary; `block_on` keeps driving the queue synchronously.
+
+The native elapsed budget uses a private Quanta clock. A backward reading exhausts the
 window, and driver service rebases the next window from a fresh sample. The count
 cap forces a turn even if the clock stops advancing. Public timer deadlines keep
 using `std::time::Instant`; the faster clock is not a process-wide replacement.

@@ -791,10 +791,15 @@ pub unsafe fn validate<I: IndexElement>(args: &impl ValidateArgsView<I>) {
                     #[inline(always)]
                     |_, mask| bits = mask,
                 );
-                if bits != 0 {
+                // The portable shader's ballot uses workgroup barriers. WGSL
+                // cannot prove its result uniform, so keep all rounds and
+                // latch only the first failing position.
+                if bits != 0 && invalid.is_success() {
                     invalid =
                         clumsy_compute::KernelStatus::invalid_position(first as u64 + u64::from(bits.trailing_zeros()));
-                    break;
+                    if !cfg!(clumsy_spirv) {
+                        break;
+                    }
                 }
             }
             if execution::global_id_x().is_multiple_of(DEFAULT_LANES) {

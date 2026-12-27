@@ -204,7 +204,7 @@ impl Device {
         listing
     }
     /// Select CLUMSY_DEVICE (cpu by default). GPU names accept an optional
-    /// decimal ordinal: cuda, cuda(0), hip(0). With the `dynamic` feature, linked
+    /// decimal ordinal: cuda, cuda(0), hip(0). On native `dynamic` builds, linked
     /// provider names accept opaque parenthesized arguments, passed unchanged.
     /// A semicolon-separated list such as `cuda(0);hip(0);cpu` tries candidates
     /// in order and stops at the first successful open. Semicolons inside
@@ -300,7 +300,7 @@ fn open_selection(value: &str, env_images: bool) -> Result<Device> {
             selector.open()
         };
     }
-    #[cfg(feature = "dynamic")]
+    #[cfg(all(feature = "dynamic", not(target_arch = "wasm32")))]
     {
         let (name, arguments) = if let Some((name, tail)) = value.split_once('(') {
             (
@@ -313,6 +313,6 @@ fn open_selection(value: &str, env_images: bool) -> Result<Device> {
         };
         Device::dynamic(name, arguments)
     }
-    #[cfg(not(feature = "dynamic"))]
+    #[cfg(any(not(feature = "dynamic"), target_arch = "wasm32"))]
     value.parse::<DeviceSelector>()?.open()
 }

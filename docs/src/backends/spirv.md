@@ -94,7 +94,7 @@ group and binding and records `group`, `binding` and `access` (`read` or
 `read_write`) from the SPIR-V's own decorations. Intermediate LLVM modules and
 command logs remain under `--target-dir`.
 
-Without `--entry`, the builder discovers every generated wrapper whose packet
+Without an entry filter, the builder discovers every generated wrapper whose packet
 has a shader form. `#[kernel(shader_workgroup = [256, 1, 1])]` declares an
 entry's fixed workgroup size beside its implementation. The matrix product and
 RMSNorm entries above declare 256 invocations; full sum declares 512.
@@ -102,11 +102,25 @@ The number of active workers can be smaller.
 `--entry-workgroup-size ENTRY=X,Y,Z` remains a diagnostic override for a
 selected entry without a fixed shape, and cannot contradict a source declaration.
 
-`cargo xtask spirv` discovers all kernel families concurrently. Family manifests
+`cargo xtask spirv` selects all kernel families by default. Family manifests
 may activate a subsystem feature such as `ggml`; they contain no publication
 symbol or dtype lists. Source declarations exclude unsupported execution or
 binding contracts with `shader_exclude = "reason"`; source cfg gates continue
 to exclude expanded floats and unsupported modules.
+
+`--family data,unary` selects whole families. `--entry` applies the same
+filter to every selected donor. To build different exports from different
+families together, use `--family-entry` instead:
+
+```sh
+cargo xtask spirv --locked --verify --store target/selected-shaders \
+  --family-entry data=clumsy_fill_u32 --family-entry unary=clumsy_silu_f32_contiguous
+```
+
+Only the named families and exports are selected. Use a separate store for
+partial builds: they replace each selected family's archives. `--jobs` shares
+one budget across concurrent families, their Cargo compilations and entry
+lowering, bounded by available CPUs and `CARGO_BUILD_JOBS`. Excess families queue.
 
 Each build writes `shader-inventory.json` in its output directory. It records
 compiled entries, explicit exclusions, unavailable packet forms, diagnostic
@@ -684,12 +698,13 @@ larger than positive infinity only for NaNs. Thus `x < +∞` accepts negative
 infinity and the largest finite F32, but neither positive infinity nor a NaN.
 
 Selections and control-flow joins (`OpSelect` and `OpPhi`) carry F32
-infinities and NaNs as U32 bits and reinterpret the result as F32. This
-keeps the original NaN bits on a domain error in a log gradient, just as
-it keeps a running maximum's negative-infinity initializer and the
+infinity, NaN and negative-zero literals as U32 bits and reinterpret the
+result as F32. A browser can otherwise fold `-0f` to `+0f`, changing Accurate
+SiLU's result at negative infinity. This also preserves a log gradient's
+domain-error NaN, a running maximum's negative-infinity initializer and the
 positive-infinity marker for an empty attention row. Subsequent arithmetic
-can change a NaN's payload. The comparison rewrite still requires an
-infinity: two identical NaN bit patterns do not compare equal as floats.
+can change a NaN's payload. The comparison rewrite still requires an infinity:
+the two zeros compare equal and even identical NaNs compare unequal.
 Using a non-finite literal directly in arithmetic or a store still prevents
 translation. The native SPIR-V is unchanged.
 
@@ -761,13 +776,14 @@ sum = sum.wrapping_add(unsafe { published.get(memory::bounded(position, LANES)) 
   proves the region starts at byte zero and contains exactly `CAP` elements.
   Shaders cannot request dynamic shared bytes at launch.
 
-Barrier shaders are qualified with WGPU's Naga only. Naga's SPIR-V frontend
-passes builtins such as `workgroup_id` and `num_workgroups` through private
-module-scope variables, and the generated dispatch-range guard encloses the
-whole entry. WGSL's uniformity analysis treats a load from such a variable as
-possibly non-uniform, so a compiler that applies it, such as Tint, is expected
-to reject the emitted WGSL of any shader with a barrier. Acceptance there is
-unverified.
+Naga's SPIR-V frontend copies compute inputs into private module variables.
+WGSL treats a private load as possibly non-uniform, even for a builtin that is
+constant across the workgroup. The translator passes `num_workgroups` and
+`workgroup_id` directly to the generated kernel by value. This keeps the
+dispatch-range guard uniform without removing the guard or weakening barrier
+checks. It does not make a lane-dependent branch uniform. Chrome 145 accepted
+the generated barriers in [F32 axis sums and matrix products](../features/clumsy-tensor.md#browser-operation-coverage);
+that is not a qualification of every barrier shader.
 
 A load after a barrier observes what other invocations stored before it. LLVM
 would otherwise treat the variable as one invocation's private memory and its

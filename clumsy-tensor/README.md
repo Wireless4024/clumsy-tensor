@@ -39,8 +39,8 @@ Views share backing, explicit copies own independent values, and
 device selection does not imply an automatic transfer. Native execution needs
 the backend feature and matching operation images.
 
-The optional `dynamic` feature connects separately registered providers through
-one erased device/buffer/dispatch interface. Link a provider crate explicitly,
+The optional `dynamic` feature connects providers through one erased
+device/buffer/dispatch interface. On native hosts link a provider crate explicitly,
 then use `Device::dynamic(name, args)?`, `"name(args)".parse::<Device>()?`, or
 `Device::from_env()`. Clones share one initialized owner; reopening the same
 provider creates another. Upload/readback and admitted binary, matmul, and custom
@@ -59,8 +59,20 @@ F32 `sum`, `mean`, `min`, `max` and `softmax` run along a selected axis,
 including backward, without automatic transfers to the CPU.
 Check the [Tensor capability table](../docs/src/features/clumsy-tensor.md#reductions-and-normalization)
 and [WGPU guide](../docs/src/backends/wgpu.md) for limits, exact-byte transfers
-and a runnable example. An external application can instead enable only
+and a runnable example. A native application can instead enable only
 `dynamic` and anchor the provider itself.
+
+On `wasm32-unknown-unknown`, use `Device::webgpu().await?` in a Web Worker.
+The [browser WebGPU example](../docs/src/backends/wgpu.md#browser-webgpu)
+checks [Tensor operations and first-order gradients](../docs/src/features/clumsy-tensor.md#browser-operation-coverage)
+on hardware with automatic transfers off, then tests CPU fallback separately.
+Open the same page with `?cpu` to run the gradient checks without WebGPU.
+The [static site builder](examples/browser_webgpu/build.py) includes a
+[tiny SmolLM3 fixture](../docs/src/backends/wgpu.md#smollm3-in-a-browser-worker):
+use `?smollm3` or `?smollm3&cpu` to check prefill, cached decoding and one
+F32 training step against saved Hugging Face and PyTorch results.
+Append `&bench` to [time repeated inference](../docs/src/backends/wgpu.md#browser-qualification)
+without timing training.
 
 Use `clumsy_tensor::block_on(async { ... })` at a synchronous application
 boundary. It runs the owned local runtime and returns the future's output
@@ -108,6 +120,67 @@ change packing, native context scheduling or allocation policy. See
 | Run the complete chat service | [Inference quickstart](../clumsy-inference/README.md), [current limitations](../docs/src/inference/limitations.md) |
 | Select native execution | [CUDA](../docs/src/backends/cuda.md), [HIP](../docs/src/backends/hip.md), [environment reference](../docs/src/getting-started/environment.md) |
 | Link a provider for selected operations | [Dynamic backends](../docs/src/backends/dynamic.md), [device selection](../docs/src/getting-started/devices.md) |
+
+## Run on the browser CPU
+
+Build the [WebAssembly example](examples/browser_cpu.rs) from the workspace root
+with the pinned nightly and its `rust-src` component:
+
+```sh
+cargo build --locked -j 8 -Zbuild-std=std,panic_abort \
+  --target wasm32-unknown-unknown -p clumsy-tensor --example browser_cpu \
+  --no-default-features --features fast-cpu-compile
+```
+
+Open [browser_cpu.html](examples/browser_cpu.html) locally and choose
+`target/wasm32-unknown-unknown/debug/examples/browser_cpu.wasm`. Expect dot
+products `2` and `-5`, then `F32_MAPPING_MATCH`, `WORKER_WAKE_PASS` and
+`BROWSER_CPU_PASS`.
+No server, JS bindings generator, GPU or cross-origin isolation is needed.
+The debug module is large (hundreds of MB).
+
+One dedicated Web Worker loads the file and runs the F32 operations. Before
+each dot product the Rust future waits for inputs from the page. The example
+checks that the reply wakes the runtime and that the worker processes a
+JavaScript event between batches. A synchronous kernel still occupies the
+worker, not the page. This build runs Rayon submissions inline. Neither build
+uses WebGPU or the native `mesh` API.
+
+### Add two Rayon workers
+
+Build a separate module with shared memory, atomics and the linker's stack and
+thread-local storage exports. Build `std` with the same target features:
+
+```sh
+CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUSTFLAGS="-Ctarget-cpu=generic \
+-Ctarget-feature=+atomics,+bulk-memory,+mutable-globals \
+-Clink-arg=--shared-memory -Clink-arg=--import-memory -Clink-arg=--max-memory=4294967296 \
+-Clink-arg=--export=__stack_pointer -Clink-arg=--export=__wasm_init_tls \
+-Clink-arg=--export=__tls_size -Clink-arg=--export=__tls_align" \
+cargo build --locked -j 8 -Zbuild-std=std,panic_abort \
+  --target wasm32-unknown-unknown --target-dir target/browser-pool \
+  -p clumsy-tensor --example browser_cpu --no-default-features --features fast-cpu-compile
+```
+
+Serve the same HTML on `localhost` or HTTPS with both response headers:
+
+```http
+Cross-Origin-Opener-Policy: same-origin
+Cross-Origin-Embedder-Policy: require-corp
+```
+
+Check `crossOriginIsolated` is `true` in the browser console. Choose
+`target/browser-pool/wasm32-unknown-unknown/debug/examples/browser_cpu.wasm`.
+Expect the same results plus `RAYON_PASS workers=2` with a positive wake count.
+Opening the shared build from disk reports an isolation error; use the first
+build if you cannot set the headers.
+
+Two Rayon jobs prepare separate inputs. Each waits until the runtime worker
+has heard from **both** compute workers, so one worker cannot pass by running
+the jobs in sequence. The runtime worker receives the wakeups and compares
+all 262,145 F32 products with an independent inline run. `clockReads` counts
+calls to `performance.now()` for automatic fork and arithmetic calibration,
+not a speed measurement. The map still chooses whether to fork.
 
 ## Trace host work and native GPU compute
 

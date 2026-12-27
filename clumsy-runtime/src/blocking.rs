@@ -23,12 +23,16 @@ use std::{
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum Backend {
     /// Try io_uring on Linux, recording a reason if initialization falls back.
+    /// On `wasm32`, select the local browser scheduler instead of OS polling.
     #[default]
     Auto,
     /// Require native Linux io_uring and fail construction if unavailable.
     IoUring,
     /// Force readiness plus asynchronous file I/O through staging workers.
     Poll,
+    /// Local tasks, woken by the executor awaiting [`crate::nested`].
+    #[cfg(target_arch = "wasm32")]
+    Browser,
 }
 
 /// A local cooperative runtime with synchronous and awaitable entrypoints.
@@ -144,6 +148,8 @@ impl Runtime {
     /// A Runtime may be reused. Nested different runtimes restore the enclosing
     /// context, but a readiness source must be used on the runtime that owns it.
     /// This call occupies its thread. Use [`Self::nested`] inside an async executor.
+    /// On `wasm32`, this panics if the scheduler would need to wait for an
+    /// external event: the browser cannot deliver it until control returns.
     pub fn block_on<F: Future>(&mut self, future: F) -> F::Output {
         let _pinned = self
             .event_loop_cpu
@@ -324,6 +330,18 @@ impl RuntimeBuilder {
         self
     }
     pub fn build(self) -> io::Result<Runtime> {
+        #[cfg(target_arch = "wasm32")]
+        if !matches!(self.backend, Backend::Auto | Backend::Browser)
+            || !self.gpu_poll_gap.is_zero()
+            || self.cpus.is_some()
+            || self.adopted.is_some()
+            || self.event_loop_cpu.is_some()
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "the browser runtime supports local tasks without OS polling, affinity or native pools",
+            ));
+        }
         if self.budget == 0 || self.entries == 0 || self.blocking_workers == 0 || self.blocking_capacity == 0 {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -401,6 +419,7 @@ impl RuntimeBuilder {
 ///
 /// For explicit backend selection and fallback diagnostics, construct a Runtime.
 /// Inside another asynchronous executor, await [`crate::nested`] instead.
+/// On `wasm32`, waiting for an external event panics; see [`Runtime::block_on`].
 pub fn run<F: Future>(future: F) -> F::Output {
     Runtime::new().expect("create Clumsy runtime").block_on(future)
 }

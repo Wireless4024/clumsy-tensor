@@ -75,6 +75,7 @@ pub struct TransferReport {
     pub fallback: Option<io::Error>,
     /// Registration used for a device message. This does not describe
     /// provider-internal copies or establish that submission succeeded.
+    #[cfg(not(target_arch = "wasm32"))]
     pub fabric_registration: Option<crate::tagged::DeviceRegistration>,
     /// File operations only. A memory copy has no file submissions.
     pub io: IoStats,
