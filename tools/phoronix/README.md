@@ -10,7 +10,7 @@ python3 tools/phoronix/benchmark.py --workload softmax \
 
 Open `target/phoronix/demo/report.html`. It contains a time chart and, when
 PyTorch is available, same-card ratios. Use a **new output directory** for
-each measurement. Omit `--workload softmax` to run all 250 cases. Omit `--pts`
+each measurement. Omit `--workload softmax` to run all 262 cases. Omit `--pts`
 to run the same workload without Phoronix Test Suite (PTS) and save JSON only.
 
 To compare **skinny GEMM** for decoding and short prompts:
@@ -25,6 +25,18 @@ This varies the token count (M) in a single projection: one row for decoding,
 runs with both weight layouts in FP32, FP16 and BF16 (18 cases). These are
 matrix products, not end-to-end model timings.
 
+To compare **batched GEMM** with independent or shared weights:
+
+```sh
+python3 tools/phoronix/benchmark.py --workload batched \
+  --pts phoronix-test-suite --output target/phoronix/batched
+```
+
+Each call multiplies `[16, 128, 64]` by `[16, 64, 128]` (independent B) or
+`[1, 64, 128]` (shared B). Both produce `[16, 128, 128]`. The 12 cases cover
+contiguous and transposed weights in FP32, FP16 and BF16. Times are for the
+whole call, not one of its 16 products.
+
 To compare **reduced precision** only:
 
 ```sh
@@ -32,10 +44,10 @@ python3 tools/phoronix/benchmark.py --workload reduced \
   --pts phoronix-test-suite --output target/phoronix/reduced
 ```
 
-This selects 24 cases: four BF16 softmax and RMSNorm cases and 20 FP16 and
-BF16 GEMMs, including the skinny shapes. Clumsy doesn't support FP16 softmax
-or RMSNorm, so neither appears in the workload or report. Each precision gets
-its own charts.
+This selects 32 cases: four BF16 softmax and RMSNorm cases and 28 FP16 and
+BF16 GEMMs, including skinny and batched shapes. Clumsy doesn't support FP16
+softmax or RMSNorm, so neither appears in the workload or report. Each
+precision gets its own charts.
 
 To compare **elementwise operations only**, without building GEMM or using BLAS:
 
@@ -132,14 +144,15 @@ references, measured strides and input offset, timing samples and GEMM dispatch 
 - `--workload tensor`: last-axis softmax (4096 × 4096), exp, SiLU, last-axis
   sum and RMSNorm (1024 × 1024), contiguous and transposed. All five run in
   FP32; softmax and RMSNorm also run in BF16 (14 cases total).
-- `--workload gemm` runs 30 cases: the 18 skinny products above plus
+- `--workload gemm` runs 42 cases: the 18 skinny and 12 batched products above plus
   1024 × 1024 × 1024 and 512 × 768 × 1024 (M × K × N), each in FP32, FP16
   and BF16 with row-major or transposed weights. All use FP32 accumulation
   without TF32. BF16 permits rounding of split-K partials to BF16.
   The Tensor chart compares Clumsy Native, Clumsy through BLASLt and eager
-  PyTorch. A custom fallback is **not** a vendor result. Direct BLASLt uses
-  a cached plan and preallocated buffers; it gets a separate graph, never a
-  Tensor ratio.
+  PyTorch. A custom fallback is **not** a vendor result. The launcher checks
+  both BLASLt calls and the number of matrices they cover. Direct BLASLt uses
+  a cached plan and preallocated buffers, with one strided call per batch.
+  It gets a separate graph, never a Tensor ratio.
 - `--workload all` (default) combines elementwise, tensor and GEMM, counting
   shared exp and SiLU cases once. `--workload softmax` runs only contiguous FP32 softmax.
 

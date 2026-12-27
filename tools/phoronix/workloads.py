@@ -21,6 +21,8 @@ class Case:
     shape: tuple[int, ...]
     layout: str = "contiguous"
     dtype: str = "F32"
+    batch: int = 1
+    broadcast_rhs: bool = False
 
     @property
     def torch_dtype(self):
@@ -29,6 +31,8 @@ class Case:
     @property
     def key(self):
         dims = 'x'.join(map(str, self.shape))
+        if self.batch > 1:
+            dims = f"{self.batch}x{dims}" + ("-broadcast" if self.broadcast_rhs else "")
         suffix = "" if self.layout == "contiguous" else f"-{self.layout}"
         return f"{self.op}-{self.dtype.lower()}-{dims}{suffix}"
 
@@ -37,14 +41,17 @@ class Case:
         precision = {"F32": "FP32", "F16": "FP16", "BF16": "BF16"}[self.dtype]
         if self.op == "matmul":
             m, k, n = self.shape
-            return f"{precision} - {m} x {k} x {n} (M K N) - B {self.layout}"
+            batches = f"{self.batch} batches of " if self.batch > 1 else ""
+            weights = "shared B" if self.broadcast_rhs else "B"
+            return f"{precision} - {batches}{m} x {k} x {n} (M K N) - {weights} {self.layout}"
         rows, cols = self.shape
         layout = "Row broadcast" if self.layout == "broadcast" else self.layout.title()
         return f"{precision} - {rows} x {cols} - {layout}"
 
     @property
     def output_shape(self):
-        return [self.shape[0], 1 if self.op == "sum" else self.shape[-1]]
+        matrix = [self.shape[0], 1 if self.op == "sum" else self.shape[-1]]
+        return [self.batch, *matrix] if self.batch > 1 else matrix
 
     @property
     def input_offset(self):
@@ -55,6 +62,9 @@ class Case:
         shapes = {"input": list(self.shape[:2])}
         if self.op == "matmul":
             shapes["rhs"] = list(self.shape[1:])
+            if self.batch > 1:
+                shapes["input"].insert(0, self.batch)
+                shapes["rhs"].insert(0, 1 if self.broadcast_rhs else self.batch)
         elif self.op == "rms_norm":
             shapes["weight"] = [self.shape[-1]]
         else:
@@ -65,11 +75,11 @@ class Case:
 
     def strides(self):
         shapes = self.input_shapes()
-        strides = {name: [1] if len(shape) == 1 else [shape[1], 1] for name, shape in shapes.items()}
+        strides = {name: [math.prod(shape[i + 1:]) for i in range(len(shape))] for name, shape in shapes.items()}
         strides["input"][0] += self.input_offset
         if self.layout == "transposed":
             name = "rhs" if self.op == "matmul" else "input"
-            strides[name] = [1, shapes[name][0]]
+            strides[name][-2:] = [1, shapes[name][-2]]
         return strides
 
 
@@ -99,13 +109,18 @@ TENSOR = [Case(op, shape, layout, dtype)
           for dtype in dtypes for layout in LAYOUTS]
 # Vary the token count at a fixed projection width: decode, then short prompts.
 SKINNY_SHAPES = tuple((m, 4096, 4096) for m in (1, 8, 32))
-GEMM = [Case("matmul", shape, layout, dtype) for dtype in ("F32", "F16", "BF16")
-        for shape in ((1024, 1024, 1024), (512, 768, 1024), *SKINNY_SHAPES) for layout in LAYOUTS]
+GEMM_DTYPES = ("F32", "F16", "BF16")
+# Attention-sized products: vary whether the 16 heads share a weight matrix.
+BATCHED = [Case("matmul", (128, 64, 128), layout, dtype, batch=16, broadcast_rhs=shared)
+           for dtype in GEMM_DTYPES for shared in (False, True) for layout in LAYOUTS]
+GEMM = [Case("matmul", shape, layout, dtype) for dtype in GEMM_DTYPES
+        for shape in ((1024, 1024, 1024), (512, 768, 1024), *SKINNY_SHAPES) for layout in LAYOUTS] + BATCHED
 # The short Tensor selection and the elementwise sweep share exp and SiLU.
 WORKLOADS = {"softmax": [SOFTMAX], "tensor": TENSOR, "gemm": GEMM, "unary": UNARY_CASES,
              "binary": BINARY_CASES, "ternary": TERNARY_CASES, "elementwise": ELEMENTWISE,
              "irregular": [case for case in ELEMENTWISE if case.shape in IRREGULAR_SHAPES],
              "skinny": [case for case in GEMM if case.shape in SKINNY_SHAPES],
+             "batched": BATCHED,
              "reduced": [case for case in TENSOR + GEMM if case.dtype != "F32"],
              "all": list(dict.fromkeys(TENSOR + ELEMENTWISE + GEMM))}
 CASES = {case.key: case for case in WORKLOADS["all"]}
@@ -154,8 +169,15 @@ def validate(card, row):
         if (row["framework"], row["numerical_policy"]) != ("clumsy", "Pytorch"):
             raise ValueError("wrong Clumsy precision or policy")
         calls = row["warmup"] + row["iterations"] * row["samples"] + (1 if direct else 2)
-        if row["vendor_executions"] != (calls if impl in ("blas", "direct") else 0):
-            raise ValueError(f"unexpected BLASLt execution count: {impl} {case.key}")
+        if impl not in ("blas", "direct"):
+            calls = 0
+        # Tensor can submit one strided GEMM or one GEMM per matrix. Counting
+        # calls alone can't distinguish a whole batch from a partial fallback.
+        products = calls * case.batch
+        executions = row["vendor_executions"]
+        if (executions not in (calls, products if impl == "blas" else calls)
+                or row.get("vendor_matrices", executions if case.batch == 1 else None) != products):
+            raise ValueError(f"unexpected BLASLt execution or matrix count: {impl} {case.key}")
     for clock in ("event", "wall"):
         samples = row[f"{clock}_samples_us"]
         if (len(samples) != row["samples"] or not all(math.isfinite(v) and v > 0 for v in samples)
@@ -244,16 +266,16 @@ def fixture(folder, cases):
     import numpy as np
 
     # Restart the stream for each workload so a subset and a full run use the
-    # same logical values. Fortran NPY keeps the view strided on both backends.
+    # same logical values, including across the two weight layouts.
     records = {}
     for case in cases:
         rng = np.random.default_rng(141)
         op = case.op
         arrays = {}
         if op == "matmul":
-            m, k, n = case.shape
-            x = storage(rng.uniform(-0.25, 0.25, (m, k)), case.dtype)
-            arrays["rhs"] = storage(rng.uniform(-0.25, 0.25, (k, n)), case.dtype)
+            shapes = case.input_shapes()
+            x = storage(rng.uniform(-0.25, 0.25, shapes["input"]), case.dtype)
+            arrays["rhs"] = storage(rng.uniform(-0.25, 0.25, shapes["rhs"]), case.dtype)
             expected = wide(x) @ wide(arrays["rhs"])
             atol, rtol = 2e-4, 1e-4
         else:
@@ -288,9 +310,13 @@ def fixture(folder, cases):
             else:
                 raise ValueError(op)
         arrays["input"] = x
-        if case.layout == "transposed":
-            name = "rhs" if op == "matmul" else "input"
-            arrays[name] = np.asfortranarray(arrays[name])
+        transpose_rhs = op == "matmul" and case.layout == "transposed"
+        if transpose_rhs:
+            # Fortran order would interleave the batches. Store dense [..., N, K]
+            # and let each runner swap only the matrix axes after transfer.
+            arrays["rhs"] = np.ascontiguousarray(arrays["rhs"].swapaxes(-2, -1))
+        elif case.layout == "transposed":
+            arrays["input"] = np.asfortranarray(x)
         elif case.input_offset:
             # NPY would pack a slice. Save the full backing rows instead, so both
             # runners can narrow after transfer without timing a copy.
@@ -308,6 +334,8 @@ def fixture(folder, cases):
                                  expected=dict.fromkeys(("cuda", "hip", "cpu"), f"../{ref.name}"))
         if case.dtype == "BF16":
             records[case.key]["bf16_bits"] = True
+        if transpose_rhs:
+            records[case.key]["transpose_rhs"] = True
         if case.input_offset:
             records[case.key]["input_columns"] = [case.input_offset, x.shape[1]]
         if op == "rms_norm":

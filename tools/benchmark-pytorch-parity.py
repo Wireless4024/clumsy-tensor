@@ -66,12 +66,17 @@ def main():
                     return tensor
 
                 values = {name: load(file).to(target) for name, file in case["inputs"].items()}
-                if case["op"] == "matmul" and (values["input"].ndim != 2 or values["rhs"].ndim != 2):
-                    print(f"SKIP {case['name']}: matmul timing requires two matrices", file=sys.stderr)
-                    continue
+                if case["op"] == "matmul":
+                    rank = values["input"].ndim
+                    if rank not in (2, 3) or values["rhs"].ndim != rank:
+                        print(f"SKIP {case['name']}: matmul timing requires two matrices or two rank-three tensors",
+                              file=sys.stderr)
+                        continue
                 eligible = True
                 if "input_columns" in case:
                     values["input"] = values["input"].narrow(1, *case["input_columns"])
+                if case.get("transpose_rhs"):
+                    values["rhs"] = values["rhs"].transpose(-2, -1)
                 for name, value in values.items():
                     if name == "mask" and value.dtype == torch.uint8:
                         # The NPY reader uses U8; PyTorch wants bool. Convert once, outside the timer.

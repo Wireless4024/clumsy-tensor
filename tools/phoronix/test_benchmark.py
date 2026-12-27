@@ -32,8 +32,9 @@ def sample(card, case, impl, time=10.123):
             row.update(fp16_accumulation=False, reduced_precision_reduction=case.dtype == 'BF16')
         return dict(row, framework='pytorch', input_dtype=case.torch_dtype, output_dtype=case.torch_dtype,
                     fp32_precision='ieee')
+    calls = 761 if direct else 762 if impl == 'blas' else 0
     return dict(row, framework='clumsy', input_dtype=case.dtype, output_dtype=case.dtype, numerical_policy='Pytorch',
-                vendor_executions=761 if direct else 762 if impl == 'blas' else 0)
+                vendor_executions=calls, vendor_matrices=calls * case.batch)
 
 
 # Signal only after an independent open actually lost admission. The second
@@ -141,7 +142,7 @@ class Launcher(unittest.TestCase):
         irregular = WORKLOADS['irregular']
         self.assertEqual(len(cases), 210)
         self.assertEqual(len(irregular), 96)
-        self.assertEqual(len(CASES), 250)
+        self.assertEqual(len(CASES), 262)
         self.assertEqual(set(irregular), {c for c in cases if c.shape[0] != c.shape[1]})
         self.assertEqual(len(CASES), len(WORKLOADS['all']))
         self.assertEqual(families(cases), ['binary', 'ternary', 'unary'])
@@ -171,9 +172,27 @@ class Launcher(unittest.TestCase):
             for case in cases:
                 self.assertEqual(validate(vars(self.card), sample(self.card, case, impl)), case)
 
+    def test_batched_selection(self):
+        cases = WORKLOADS['batched']
+        self.assertEqual(len(cases), 12)
+        self.assertEqual(len({c.description for c in cases}), 12)
+        self.assertEqual(set(cases), {c for c in GEMM if c.batch > 1})
+        self.assertEqual(families(cases), ['nn'])
+        self.assertEqual(selected(cases, 'vendor'), [])
+        self.assertEqual({(c.broadcast_rhs, c.layout, c.dtype) for c in cases},
+                         {(shared, layout, dtype) for shared in (False, True)
+                          for layout in ('contiguous', 'transposed') for dtype in ('F32', 'F16', 'BF16')})
+        for case in cases:
+            self.assertEqual(case.input_shapes(), {'input': [16, 128, 64], 'rhs': [1 if case.broadcast_rhs else 16, 64, 128]})
+            self.assertEqual(case.output_shape, [16, 128, 128])
+            rhs = [8192, 1, 64] if case.layout == 'transposed' else [8192, 128, 1]
+            self.assertEqual(case.strides(), {'input': [8192, 64, 1], 'rhs': rhs})
+            for impl in ('portable', 'blas', 'direct', 'torch'):
+                self.assertEqual(validate(vars(self.card), sample(self.card, case, impl)), case)
+
     def test_reduced_selection(self):
         cases = WORKLOADS['reduced']
-        self.assertEqual(len(cases), 24)
+        self.assertEqual(len(cases), 32)
         self.assertEqual(set(cases), {c for c in CASES.values() if c.dtype != 'F32'})
         self.assertEqual(families(cases), ['data', 'nn', 'reduce'])
         self.assertEqual(families([CASES['softmax-bf16-4096x4096']]), ['data', 'reduce'])
@@ -217,6 +236,8 @@ class Launcher(unittest.TestCase):
             def load(path, name=None):
                 a = np.load(folder / path)
                 self.assertEqual(a.dtype, np.uint16 if bf16 else np.float16)
+                if name == 'rhs' and record.get('transpose_rhs'):
+                    a = a.swapaxes(-2, -1)
                 if name:
                     self.assertEqual([s // a.itemsize for s in a.strides], case.strides()[name])
                 if bf16:
@@ -238,6 +259,34 @@ class Launcher(unittest.TestCase):
             else:
                 # Subnormal FP16 values have fixed spacing, not fixed relative precision.
                 np.testing.assert_array_equal(stored, reference.astype(np.float16))
+
+    def test_batched_fixtures(self):
+        import numpy as np
+
+        cases = [replace(c, shape=(5, 7, 11)) for c in WORKLOADS['batched'] if c.dtype == 'F32']
+        fixture(self.directory, cases)
+        folder = self.directory / 'blas'
+        records = {r['name']: r for r in json.loads((folder / 'manifest.json').read_text())['cases']}
+        self.assertEqual(records.keys(), {c.key for c in cases})
+        for case in cases:
+            record = records[case.key]
+            a = np.load(folder / record['inputs']['input'])
+            b = np.load(folder / record['inputs']['rhs'])
+            self.assertTrue(b.flags.c_contiguous)
+            self.assertFalse(np.array_equal(a[0], a[1]))
+            if record.get('transpose_rhs'):
+                b = b.swapaxes(-2, -1)
+            self.assertEqual(list(b.shape), case.input_shapes()['rhs'])
+            self.assertEqual([s // b.itemsize for s in b.strides], case.strides()['rhs'])
+            if not case.broadcast_rhs:
+                self.assertFalse(np.array_equal(b[0], b[1]))
+            expected = np.stack([x.astype(np.float64) @ b[0 if case.broadcast_rhs else i]
+                                 for i, x in enumerate(a)]).astype(np.float32)
+            np.testing.assert_array_equal(np.load(folder / record['expected']['cpu']), expected)
+            if case.layout == 'transposed':
+                dense = records[replace(case, layout='contiguous').key]['inputs']
+                np.testing.assert_array_equal(a, np.load(folder / dense['input']))
+                np.testing.assert_array_equal(b, np.load(folder / dense['rhs']))
 
     def test_elementwise_inputs(self):
         import numpy as np
@@ -301,13 +350,28 @@ class Launcher(unittest.TestCase):
                        dict(event_us=42), dict(wall_samples_us=[]), dict(numerical_policy='Fast')]:
             with self.assertRaises(ValueError):
                 validate(vars(self.card), dict(rows[1], **change))
-        custom = 'PYTORCH_BENCH ' + json.dumps(dict(rows[1], vendor_executions=0))
+        custom = 'PYTORCH_BENCH ' + json.dumps(dict(rows[1], vendor_executions=0, vendor_matrices=0))
         skipped = []
         with patch.object(benchmark, 'output', return_value=custom):
             self.assertEqual(benchmark.measurement([], self.card, {}, 'blas', [GEMM[1]], skipped), [])
             self.assertIn('fallback', skipped[0])
             with self.assertRaises(ValueError):
                 benchmark.measurement([], self.card, {}, 'blas', GEMM, [])
+
+    def test_batched_routes(self):
+        case = WORKLOADS['batched'][0]
+        row = sample(self.card, case, 'blas')
+        # The same product count can come from one strided call or 16 single calls.
+        singles = dict(row, vendor_executions=762 * case.batch)
+        self.assertEqual(validate(vars(self.card), singles), case)
+        for change in (dict(vendor_matrices=762), dict(vendor_matrices=762 * case.batch - 1),
+                       dict(vendor_executions=0), dict(shape=case.output_shape[1:]),
+                       dict(input_shapes=replace(case, broadcast_rhs=True).input_shapes())):
+            with self.assertRaises(ValueError):
+                validate(vars(self.card), dict(row, **change))
+        direct = sample(self.card, case, 'direct')
+        with self.assertRaises(ValueError):
+            validate(vars(self.card), dict(direct, vendor_executions=761 * case.batch))
 
     def test_missing_optional_dependencies_on_one_backend(self):
         args = SimpleNamespace(portable_only=False, torch_cuda='cuda-python', torch_hip='hip-python', no_torch=False)
@@ -375,7 +439,7 @@ class Launcher(unittest.TestCase):
                 benchmark.plan('cuda', args, [SOFTMAX])
 
     @unittest.skipUnless(os.getenv('CLUMSY_TEST_PARITY'), 'set CLUMSY_TEST_PARITY to the built pytorch_parity example')
-    def test_matmul_timing_excludes_batches_but_parity_keeps_them(self):
+    def test_matmul_timing_accepts_matrices_and_one_batch_axis(self):
         tools = benchmark.ROOT / 'tools'
         generator = runpy.run_path(str(tools / 'generate-pytorch-parity.py'))
         cases = []
@@ -388,11 +452,12 @@ class Launcher(unittest.TestCase):
             expected = save('expected', generator['forward'](case, inputs))
             cases.append(dict(case, inputs=files, expected={'cpu': expected}))
 
-        timed = {'matmul_fortran', 'softmax_random_2x3x33'}
+        timed = {'matmul_fortran', 'matmul_batched', 'softmax_random_2x3x33'}
         for case, inputs in generator['cases'](19):
-            if case['name'] in timed or case['name'] == 'matmul_batched':
+            if case['name'] in timed:
                 add(case, inputs)
             if case['name'] == 'matmul_batched':
+                add(dict(case, name='rank_four'), {k: v.unsqueeze(0) for k, v in inputs.items()})
                 for key in ('input', 'rhs'):
                     add(dict(case, name=f'matrix_{key}'), {**inputs, key: inputs[key][0]})
         manifest = dict(version=1, provenance={}, cases=cases)
@@ -406,9 +471,28 @@ class Launcher(unittest.TestCase):
             rows = [json.loads(line.split(' ', 1)[1])['case'] for line in output.splitlines()
                     if line.startswith('PYTORCH_BENCH ')]
             self.assertCountEqual(rows, timed)
-            result = subprocess.run([*command, '--case', 'matmul_batched'], text=True, capture_output=True)
+            result = subprocess.run([*command, '--case', 'matrix_rhs'], text=True, capture_output=True)
             self.assertNotEqual(result.returncode, 0)
             self.assertIn('no benchmark cases selected', result.stderr)
+
+    @unittest.skipUnless(os.getenv('CLUMSY_TEST_PARITY'), 'set CLUMSY_TEST_PARITY to the built pytorch_parity example')
+    def test_batched_timers(self):
+        cases = [replace(c, shape=(5, 7, 11)) for c in WORKLOADS['batched']]
+        fixture(self.directory, cases)
+        folder = self.directory / 'portable'
+        for timer in ([os.environ['CLUMSY_TEST_PARITY'], folder, '--bench'],
+                      [sys.executable, benchmark.ROOT / 'tools/benchmark-pytorch-parity.py', folder]):
+            command = [*timer, '--device', 'cpu', '--warmup', '0', '--samples', '1', '--iterations', '1']
+            rows = [json.loads(line.removeprefix('PYTORCH_BENCH '))
+                    for line in subprocess.check_output(command, text=True).splitlines()
+                    if line.startswith('PYTORCH_BENCH ')]
+            self.assertEqual([r['case'] for r in rows], [c.key for c in cases])
+            for row, case in zip(rows, cases):
+                self.assertEqual(row['input_shapes'], case.input_shapes())
+                self.assertEqual(row['strides'], case.strides())
+                self.assertEqual(row['shape'], case.output_shape)
+                dtype = case.torch_dtype if row['framework'] == 'pytorch' else case.dtype
+                self.assertEqual((row['input_dtype'], row['output_dtype']), (dtype, dtype))
 
     @unittest.skipUnless(os.getenv('CLUMSY_TEST_PTS'), 'set CLUMSY_TEST_PTS for offline PTS integration')
     def test_suite_invokes_runner_and_preserves_equal_medians(self):
@@ -435,7 +519,8 @@ class Launcher(unittest.TestCase):
             folder.mkdir()
             directories.append(folder)
             rows = [sample(card, case, impl, 10. if impl == 'torch' else 8.125 + card.ordinal)
-                    for case in GEMM if case.shape[0] in (1, 1024) for impl in ['portable', 'blas', 'direct', 'torch']]
+                    for case in GEMM if case.shape[0] in (1, 1024) or case.batch > 1
+                    for impl in ['portable', 'blas', 'direct', 'torch']]
             rows.extend(sample(card, case, 'portable') for case in (SOFTMAX, CASES['softmax-bf16-4096x4096']))
             rows.extend(sample(card, CASES[key], impl) for impl in ('portable', 'torch')
                         for key in ('add-f32-64x64', 'add-f32-64x64-transposed', 'add-f32-64x64-broadcast',
@@ -449,7 +534,7 @@ class Launcher(unittest.TestCase):
             (folder / 'test.json').write_text(json.dumps(result))
         report.export(os.environ['CLUMSY_TEST_PTS'], directories, self.directory)
         graphs = ET.parse(self.directory / 'composite.xml').findall('Result')
-        self.assertEqual(len(graphs), 54)
+        self.assertEqual(len(graphs), 90)
         for graph in graphs:
             key = graph.findtext('Arguments')
             entries = graph.findall('Data/Entry')
