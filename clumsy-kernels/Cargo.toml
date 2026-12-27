@@ -162,11 +162,12 @@ cuda = ["autotune", "dep:clumsy-simd", "cuda-carrier", "dep:clumsy-kernels-artif
 hip = ["autotune", "dep:clumsy-gpu-driver", "clumsy-gpu-driver/hip", "dep:clumsy-kernels-artifact", "clumsy-kernels-artifact/archive"]
 # Embed each family's shader archives from target/kernels/images (or
 # CLUMSY_KERNEL_BUNDLE) as its WGPU variant; `cargo xtask spirv` publishes
-# them. A family with no archive there simply has no such variant.
-spirv = ["dep:clumsy-kernels-artifact", "clumsy-kernels-artifact/shaders"]
-# Also embed the WGSL translations, for devices that cannot take SPIR-V.
-# Apple targets embed them without this feature, since Metal takes none.
-spirv-wgsl = ["spirv"]
+# them. A family with no receipt there has no such variant. `shaders` alone
+# makes the profile available to providers without selecting any archives.
+shaders = ["dep:clumsy-kernels-artifact", "clumsy-kernels-artifact/shaders"]
+spirv = ["shaders"]
+wgsl = ["shaders"]
+platform-shaders = ["shaders"]
 # Embed CUDA targets from CLUMSY_BUNDLE_SMS: normally cubins assembled by
 # ptxas; with CLUMSY_CUDA_PORTABLE=1, per-target PTX for the host driver's JIT.
 # HIP already embeds target/kernels/images (or CLUMSY_KERNEL_BUNDLE) without this feature.

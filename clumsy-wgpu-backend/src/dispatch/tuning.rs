@@ -72,7 +72,7 @@ pub(super) unsafe fn select(
 ) -> Result<()> {
     // The device shares a pipeline across aliases of the same shader table.
     // Only the logical reduce module may use this tuning namespace.
-    if !device.passthrough
+    if module.format != crate::artifact::ShaderFormat::Spirv
         || dispatch.workgroups < 2
         || call.entry != TYPED.name()
         || call.module.is_none_or(|module| module.name() != REDUCE.name())

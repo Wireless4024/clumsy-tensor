@@ -25,6 +25,11 @@ helpers, including the CUDA scheduler source. See
 
 ## Shader storage
 
+For WGPU, [select SPIR-V, WGSL or both](../backends/wgpu.md#enable-and-select)
+independently of generation. WGSL-only catalogues expose only the entries
+that translated. The archive selection also works on `wasm32`; it does not
+enable browser WebGPU execution.
+
 The standalone SPIR-V compiler preserves exact byte offsets and element stride
 for ordinary initialized storage. Every touched physical U32 word, including
 tail padding, must be allocated and initialized.

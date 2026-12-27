@@ -1,22 +1,22 @@
 //! Cargo builds and embeds the device artifacts; native annotations belong to the driver.
 //! https://doc.rust-lang.org/cargo/reference/unstable.html#artifact-dependencies
-#[cfg(any(feature = "cuda", feature = "hip", feature = "spirv"))]
+#[cfg(any(feature = "cuda", feature = "hip", feature = "shaders"))]
 use std::env;
 include!("families.rs");
 macro_rules! families {
     ($($variant:ident => $constant:ident($package:ident, $alias:ident, $name:literal)),+ $(,)?) => {
-        #[cfg(any(feature = "cuda", feature = "hip", feature = "spirv"))]
+        #[cfg(any(feature = "cuda", feature = "hip", feature = "shaders"))]
         const FAMILIES: &[&str] = &[$($name),+];
     };
 }
 kernel_families!(families);
 #[cfg(any(feature = "cuda", feature = "hip"))]
 use clumsy_kernels_artifact::Backend;
-#[cfg(any(feature = "cuda", feature = "hip", feature = "spirv"))]
+#[cfg(any(feature = "cuda", feature = "hip", feature = "shaders"))]
 use clumsy_kernels_artifact::ImageStore;
-#[cfg(any(feature = "cuda", feature = "hip", feature = "spirv"))]
+#[cfg(any(feature = "cuda", feature = "hip", feature = "shaders"))]
 use clumsy_kernels_artifact::ModuleBuilder;
-#[cfg(any(feature = "cuda", feature = "hip", feature = "spirv"))]
+#[cfg(any(feature = "cuda", feature = "hip", feature = "shaders"))]
 use std::path::{
     Path,
     PathBuf,
@@ -29,12 +29,12 @@ fn main() {
     println!("cargo::rerun-if-changed=build.rs");
     println!("cargo::rerun-if-changed=families.rs");
     println!("cargo::rustc-check-cfg=cfg(clumsy_hip_embedded)");
-    #[cfg(any(feature = "cuda", feature = "hip", feature = "spirv"))]
+    #[cfg(any(feature = "cuda", feature = "hip", feature = "shaders"))]
     embed(&PathBuf::from(env::var_os("OUT_DIR").unwrap()));
 }
 
 // Embed each family's artifacts and derive a separate symbol table for each backend.
-#[cfg(any(feature = "cuda", feature = "hip", feature = "spirv"))]
+#[cfg(any(feature = "cuda", feature = "hip", feature = "shaders"))]
 fn embed(out: &Path) {
     #[cfg(any(feature = "cuda", feature = "hip"))]
     let store = image_store();
@@ -43,10 +43,8 @@ fn embed(out: &Path) {
         .as_ref()
         .map(|store| store.archives().expect("native distribution archives"))
         .unwrap_or_default();
-    #[cfg(feature = "spirv")]
-    let shaders = shader_store();
-    #[cfg(feature = "spirv")]
-    let shaders = &shaders;
+    #[cfg(feature = "shaders")]
+    let shaders = shader_formats().map(|formats| (shader_store(), formats));
     #[cfg(feature = "hip")]
     let images = if cfg!(feature = "built-in") {
         store
@@ -155,8 +153,10 @@ fn embed(out: &Path) {
         };
         #[cfg(not(feature = "hip"))]
         let processors = None;
-        #[cfg(feature = "spirv")]
-        embed_shaders(name, shaders, &mut module);
+        #[cfg(feature = "shaders")]
+        if let Some((store, formats)) = &shaders {
+            embed_shaders(name, store, *formats, &mut module);
+        }
         // Empty image selections keep their logical slot without a dummy variant.
         module
             .finish()
@@ -187,12 +187,31 @@ fn hip_required(name: &str) -> bool {
     cfg!(feature = "built-in") && (name != "ggml" || cfg!(feature = "ggml"))
 }
 
+// Cargo unifies explicit requests with the provider's optional defaults.
+// Use the target, not the machine running this script: Apple supports Metal
+// and MoltenVK, while a browser has no SPIR-V passthrough.
+#[cfg(feature = "shaders")]
+fn shader_formats() -> Option<clumsy_kernels_artifact::ShaderFormats> {
+    use clumsy_kernels_artifact::ShaderFormats;
+    let platform = cfg!(feature = "platform-shaders");
+    let wasm = env::var("CARGO_CFG_TARGET_ARCH").is_ok_and(|arch| arch == "wasm32");
+    let apple = env::var("CARGO_CFG_TARGET_VENDOR").is_ok_and(|vendor| vendor == "apple");
+    let spirv = cfg!(feature = "spirv") || (platform && !wasm);
+    let wgsl = cfg!(feature = "wgsl") || (platform && (wasm || apple));
+    match (spirv, wgsl) {
+        (true, true) => Some(ShaderFormats::Both),
+        (true, false) => Some(ShaderFormats::Spirv),
+        (false, true) => Some(ShaderFormats::Wgsl),
+        (false, false) => None,
+    }
+}
+
 // Shader archives come from the workspace store or the explicit bundle. Cargo
 // reruns a script that watches a missing path on every build, and that
 // recompiles this crate and everything above it, so only an existing store is
 // watched. A workspace that has a `target` directory gets an empty store, so
 // the archives `cargo xtask spirv` publishes later are still noticed.
-#[cfg(feature = "spirv")]
+#[cfg(feature = "shaders")]
 fn shader_store() -> ImageStore {
     println!("cargo::rerun-if-env-changed=CLUMSY_KERNEL_BUNDLE");
     let explicit = env::var_os("CLUMSY_KERNEL_BUNDLE").map(PathBuf::from);
@@ -218,25 +237,27 @@ fn shader_store() -> ImageStore {
 
 // A family with no published archive gets no WGPU variant; loading it on
 // that provider then names the command that publishes one.
-#[cfg(feature = "spirv")]
-fn embed_shaders(name: &str, store: &ImageStore, module: &mut ModuleBuilder) {
+#[cfg(feature = "shaders")]
+fn embed_shaders(
+    name: &str,
+    store: &ImageStore,
+    formats: clumsy_kernels_artifact::ShaderFormats,
+    module: &mut ModuleBuilder,
+) {
     let stored = store
         .shaders(name, clumsy_kernels_artifact::SHADER_PROFILE)
         .unwrap_or_else(|error| panic!("{name} shaders: {error}"));
     if !stored.receipt().is_file() {
         return;
     }
-    // Metal takes no SPIR-V, so an Apple target always needs the translation.
-    let wgsl = env::var_os("CARGO_FEATURE_SPIRV_WGSL").is_some()
-        || env::var("CARGO_CFG_TARGET_VENDOR").is_ok_and(|vendor| vendor == "apple");
     module
-        .shaders(&stored, wgsl)
+        .shaders(&stored, formats)
         .unwrap_or_else(|error| panic!("{name} shaders: {error}"));
 }
 
 /// Runs `work` once per item on at most `NUM_JOBS` threads and returns the results in
 /// item order. A panic in any item is raised again here.
-#[cfg(any(feature = "cuda", feature = "hip", feature = "spirv"))]
+#[cfg(any(feature = "cuda", feature = "hip", feature = "shaders"))]
 fn bounded<T: Sync, R: Send>(items: &[T], work: impl Fn(&T) -> R + Sync) -> Vec<R> {
     use std::sync::{
         Mutex,

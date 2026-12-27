@@ -49,7 +49,7 @@ fastrace = { workspace = true, features = ["enable"] }
 # Independently registered local providers; no backend implementation is linked.
 dynamic = ["clumsy-kernels/backend", "dep:log"]
 # Link the separate provider; all Tensor execution uses the generic Dynamic route.
-wgpu = ["dynamic", "dep:clumsy-wgpu-backend"]
+wgpu = ["dynamic", "dep:clumsy-wgpu-backend", "clumsy-wgpu-backend/default"]
 fast-cpu-compile = ["clumsy-kernels/fast-cpu-compile"]
 # GGML block codecs and quantized matmul.
 ggml = ["clumsy-kernels/ggml"]

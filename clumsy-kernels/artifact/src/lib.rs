@@ -50,6 +50,8 @@ mod store;
 #[cfg(feature = "cli")]
 pub mod toolchain;
 pub use embed::ModuleBuilder;
+#[cfg(feature = "shaders")]
+pub use embed::ShaderFormats;
 #[cfg(feature = "elf")]
 pub use manifest::image_manifest;
 pub use manifest::{

@@ -18,7 +18,7 @@ pub use clumsy_compute_macros::register_backend;
 #[cfg(not(target_arch = "wasm32"))]
 pub use clumsy_compute_macros::register_module as module;
 /// The profile and logical subgroup size of the embedded shader archives.
-#[cfg(feature = "spirv")]
+#[cfg(feature = "shaders")]
 pub use clumsy_kernels_artifact::{
     SHADER_LOGICAL_SUBGROUP_SIZE,
     SHADER_PROFILE,
@@ -169,12 +169,13 @@ pub struct ShaderEntry {
     pub name: &'static str,
     pub workgroup: u32,
     pub writable: &'static [bool],
-    /// The entry's SPIR-V modules, most native first, at least one. They
-    /// compute the same function; a provider runs the first whose
+    /// SPIR-V modules, most native first. Empty without a SPIR-V archive.
+    /// They compute the same function; a provider runs the first whose
     /// requirements its device grants.
     pub records: &'static [ShaderRecord],
-    /// Whether the WGSL archive holds a translation of this entry.
-    pub wgsl: bool,
+    /// Required workgroup storage of the translation, if embedded. Zero
+    /// means no scratch is needed, not that the translation is missing.
+    pub wgsl_workgroup_bytes: Option<u32>,
 }
 /// What one SPIR-V module of an entry declares. The shader builder publishes
 /// whatever validates, so a provider compares these with what its device
@@ -196,18 +197,28 @@ pub struct ShaderRecord {
     /// ascending: the mode, then its first operand, or zero when it has none.
     pub modes: &'static [[u32; 2]],
 }
-/// A module's shaders: zstd-compressed tar archives. `spirv` has one member
+/// A module's shaders: one or both zstd-compressed tar archives. `spirv` has one member
 /// per record of an entry, `<name>.spv` for the first and
 /// `<name>.<index>.spv` for those after it, and `wgsl` has `<name>.wgsl` for
 /// the entries that translate. They stay compressed in the binary; a provider
 /// extracts them when it loads the module.
 #[derive(Clone, Copy, Debug)]
 pub struct Shaders {
-    pub spirv: &'static [u8],
-    /// Translations for a device that cannot take SPIR-V; see [`ShaderEntry::wgsl`].
+    pub spirv: Option<&'static [u8]>,
+    /// Translations for the entries with [`ShaderEntry::wgsl_workgroup_bytes`].
     pub wgsl: Option<&'static [u8]>,
     /// Sorted by name in byte order.
     pub entries: &'static [ShaderEntry],
+}
+impl Shaders {
+    /// Format names and compressed bytes for identifying the embedded archives,
+    /// independent of which one an adapter will use.
+    pub fn archives(&self) -> impl Iterator<Item = (&'static str, &'static [u8])> {
+        self.spirv
+            .into_iter()
+            .map(|bytes| ("spirv", bytes))
+            .chain(self.wgsl.map(|bytes| ("wgsl", bytes)))
+    }
 }
 
 /// A logical catalogue reference or an explicitly supplied set of backend variants.
@@ -359,9 +370,9 @@ impl Variant {
         self.archive
     }
     /// Attach the shader archives a build script embedded
-    /// (`clumsy_kernels_artifact::ModuleBuilder::shaders`). An unsorted entry
-    /// table, or an entry without a record, fails compilation in a static and
-    /// panics in a runtime call.
+    /// (`clumsy_kernels_artifact::ModuleBuilder::shaders`). Missing archives,
+    /// inconsistent entry metadata or unsorted names fail compilation in a
+    /// static and panic in a runtime call.
     ///
     /// # Safety
     /// Every `spirv` member is `spirv` output for the export it is named
@@ -374,16 +385,30 @@ impl Variant {
     /// must count all workgroup variables, rounding each up to 16 bytes before
     /// adding them. The provider trusts these requirements when selecting a
     /// record and passes the SPIR-V to the driver without validating it. A WGSL archive,
-    /// when attached, holds a member exactly for the entries whose `wgsl` is
-    /// set, and each is that builder's translation of the entry's last
-    /// record.
+    /// when attached, holds a member exactly for the entries with
+    /// `wgsl_workgroup_bytes`. Each is the translation of the last record,
+    /// with its workgroup storage, width and bindings, whether or not the
+    /// SPIR-V is attached.
     pub const unsafe fn with_shaders(mut self, shaders: &'static Shaders) -> Self {
+        assert!(
+            shaders.spirv.is_some() || shaders.wgsl.is_some(),
+            "missing shader archives"
+        );
         let mut index = 0;
         while index < shaders.entries.len() {
+            let entry = &shaders.entries[index];
             assert!(
-                !shaders.entries[index].records.is_empty(),
-                "a shader entry needs at least one record"
+                entry.records.is_empty() == shaders.spirv.is_none(),
+                "SPIR-V records must match the archive selection"
             );
+            if let Some(bytes) = entry.wgsl_workgroup_bytes {
+                assert!(shaders.wgsl.is_some(), "translation without a WGSL archive");
+                if let Some(last) = entry.records.last() {
+                    assert!(bytes == last.workgroup_bytes, "WGSL translates the last record");
+                }
+            } else {
+                assert!(shaders.spirv.is_some(), "entry has no embedded shader");
+            }
             assert!(
                 index == 0
                     || precedes(
@@ -660,9 +685,9 @@ macro_rules! modules {
                 use super::*;
                 $(
                     fn $alias() -> catalogue::Registration {
-                        #[cfg(any(feature = "cuda", feature = "hip", feature = "spirv"))]
+                        #[cfg(any(feature = "cuda", feature = "hip", feature = "shaders"))]
                         let module = crate::include_module!($name);
-                        #[cfg(not(any(feature = "cuda", feature = "hip", feature = "spirv")))]
+                        #[cfg(not(any(feature = "cuda", feature = "hip", feature = "shaders")))]
                         let module = Module::new($name);
                         #[cfg(feature = "cuda")]
                         let module = module.with_builtin_cubins(include!(concat!(env!("OUT_DIR"), "/", $name, "_cubins.rs")));

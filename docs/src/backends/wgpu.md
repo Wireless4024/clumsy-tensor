@@ -13,7 +13,8 @@ CPU/CUDA/HIP device selection or their concrete dispatch paths.
 
 ## Enable and select
 
-Tensor's `wgpu` feature includes `dynamic` and anchors the provider registration.
+Tensor's `wgpu` feature includes `dynamic` and anchors the provider with its
+platform defaults: SPIR-V on native targets and also WGSL on Apple.
 The provider embeds the shader entries that `cargo xtask spirv` builds into the
 image store, so build them once first; without them the build still succeeds
 and the first shader operation fails naming that command. This applies to every
@@ -32,7 +33,10 @@ also asks a Vulkan driver to compile every record the adapter supports, includin
 fallbacks. Normal applications still compile only the selected record on demand.
 
 An application can instead enable only Tensor's `dynamic` feature, add
-`clumsy-wgpu-backend` separately and retain it with:
+`clumsy-wgpu-backend` separately and choose exactly which archives to embed.
+Set `default-features = false` and `features = ["wgsl"]`, `["spirv"]` or
+`["spirv", "wgsl"]` on the provider. Other dependencies can still add formats.
+Retain the provider with:
 
 ```rust,ignore
 extern crate clumsy_wgpu_backend as _;
@@ -71,7 +75,7 @@ driver. WGSL uses the storage requirement of the record it translates.
 
 ### Apple platforms
 
-On a Mac the provider opens Vulkan and Metal, with the same selector, and
+With the default features on a Mac the provider opens Vulkan and Metal with the same selector and
 takes whichever the machine offers:
 
 - **With [MoltenVK](https://github.com/KhronosGroup/MoltenVK):** the GPU's
@@ -79,7 +83,7 @@ takes whichever the machine offers:
   and receives each entry's SPIR-V as built. MoltenVK then translates it for
   Metal.
 - **Without it:** no Vulkan adapter exists, so the provider opens Metal. Metal
-  takes no SPIR-V; an Apple build always embeds the WGSL translations and
+  takes no SPIR-V; the Apple defaults embed the WGSL translations and the provider
   loads each entry's, where it has one.
 
 WGPU finds MoltenVK by loading `libvulkan.dylib` through the dynamic loader's
@@ -112,7 +116,7 @@ The copy and the contiguous operation both need runnable shader records.
 | --- | --- |
 | Device | Native Vulkan discrete or integrated adapter. On [Apple platforms](#apple-platforms), MoltenVK's Vulkan adapter when it reports Vulkan 1.2 or newer, otherwise the Metal one. Software, virtual and other adapter types are rejected. |
 | Arithmetic baseline | Baseline records use U32/F32 arithmetic and can [convert packed values in software](spirv.md#current-profile-and-numerical-policy), including BF16 RMSNorm and F16 or BF16 Add, Sub and Mul. Not every entry has a baseline record: for example, F64 softmax requires native Float64. The first record of those F16 entries, and of the data family's casts to or from F16, computes in 16-bit floats, where the device grants them and the float controls that define them. A build under the default [`--int64 software`](spirv.md#entry-records) policy computes 64-bit integers, index products included, as pairs of U32 words in every record. Under `--int64 native`, the first record of a strided unary entry, and of an `_inline_grid_stride1` entry of the binary and ternary families, divides its element indices through a 64-bit product, and may test its packet's axes tag as one 64-bit value, where the device grants 64-bit integers. Reduction entries including F32 sums, softmax and RMSNorm can use hardware shuffles within [logical subgroups](spirv.md#logical-and-hardware-subgroups) where each group of 32 consecutive invocations occupies 32 aligned hardware lanes in order. The first record of an entry that computes in 32-bit floats declares that they keep the sign of zero, NaNs and infinities, and runs where the driver honors that; a first record asks for all that applies to it at once. A Vulkan 1.2 or newer adapter is opened with shader passthrough and the optional shader features it offers (16 and 64-bit integers, 16 and 64-bit floats, and [BF16 cooperative matrices](spirv.md#bf16-cooperative-matrices) for matching devices). `features=none` declines those and [pass timestamps](#prepared-kernel-timing). |
-| Shader form | SPIR-V handed to a Vulkan 1.2 or newer driver as built: of each entry, the first [record](spirv.md#entry-records) whose declared requirements the device grants. Other adapters load the WGSL translation of each entry that has one; Apple targets always embed the translations and the `spirv-wgsl` feature adds them elsewhere. An entry the device's form cannot run is refused with the reason, with no fallback to the other form. |
+| Shader form | Vulkan 1.2 or newer prefers embedded SPIR-V: the first [record](spirv.md#entry-records) whose requirements the device grants. Without passthrough or without SPIR-V, the provider needs WGSL and offers only translated entries. It never changes format to retry a rejected entry. |
 | Transfers | Owned exact-byte upload, write and readback, including odd physical extents and byte regions. |
 | Tensor binary | `add`, `sub`, `mul` and `div` of F16, BF16, F32 or F64; `maximum`, `minimum` and the comparisons `eq`, `ne`, `lt`, `le`, `gt`, `ge` (a U8 result) of F16, BF16, F32, F64, U8, U16, U32 or I64; U8 `bitand` and `bitor`; and BF16 `add` with an F32 right operand. Strided and broadcast operands use inline indexing for up to six normalized axes with 32-bit extents and strides and fewer than 2^31 elements, then device packing for external axes. Nonzero logical origins and read-only input aliases such as `x.add(&x)` are included. [In-place accumulation](../tensors/ownership.md) of BF16/F32/F64 uses the initialized destination for disjoint flat and inline sources. |
 | Tensor unary | `Tensor::apply` of a built-in operation whose entry for the input's dtype and layout is [published](spirv.md#build-the-existing-kernel-example), with any logical origin: the contiguous entry on a contiguous input, the strided one on a layout that fits six axes of 32-bit extents and strides once [normalized](https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-compute/src/prepared_axes.rs) (singleton axes dropped, neighbours that are contiguous in memory merged), with permuted, stepped and repeated axes included. External axes use the packed path above. On the adapters they were run on (an NVIDIA card on its own driver and an AMD card on Mesa's RADV), the F32 entries for sign, ceiling, floor, `Round` in every mode, clamping, addition, subtraction and multiplication operations matched the CPU's values for the tested inputs in both layouts and the ported error functions and `DerivativeExp::Libm` stayed within 4 ULP; the [numerical policy](spirv.md#current-profile-and-numerical-policy) states what a device leaves undefined. Division and the others evaluate the device's native shader math, whose accuracy is the platform's. The BF16 entries cover the F32 list without the cosine, sine, `Log10`, `Log1p` and the derivative recipes. Each computes as the CPU's does: negation, the absolute value and the sign act on the stored bits, ReLU and clamping select among stored values, the identity copies one, and the others widen a value to F32, apply the F32 operation and round the result once to BF16. On the NVIDIA card every one matched the CPU bit for bit on the tested values in both layouts and both records, and on the AMD card all but two did, SiLU, with one tested value on the neighbouring BF16 value, and GELU, whose far negative tail differed by less than 1e-6 as its F32 entry's does. F64, F16, integer and raw FP8 entries use the same dispatch. Entries with 64-bit arithmetic, including Full F16 affine, need the declared Float64 controls. Capture is the same as on other owners. [First-order unary gradients](../features/clumsy-tensor.md#backends) use the saved input, output and configuration. Tensor checks the requested backward entry before recording and packs strided inputs and seeds on the device. F32 `neg`, `div_scalar` (`UDiv`) and `rsqrt` keep their composed derivatives. A forward entry alone does not admit a tracked input. |
@@ -534,18 +538,18 @@ existing Args/Global values from resource roots and the explicit scalar packet.
 They preserve byte-addressed views and reuse the existing algorithms.
 
 `cargo xtask spirv` builds each family's entries in parallel and publishes
-one compressed archive per module to the image store. `clumsy-kernels` embeds
-those archives as the module's WGPU variant, in the same catalogue
+separate SPIR-V and WGSL archives per module with a shared receipt to the
+image store. `clumsy-kernels` embeds the [selected archives](../kernels/build-configuration.md)
+as the module's WGPU variant, in the same catalogue
 registration that carries its CUDA and HIP images; the provider registers no
 module itself and extracts an archive when its module loads. Consumers never
-run LLVM. On Vulkan 1.2 or newer the provider loads the SPIR-V itself, with no
-WGPU translation in between. Adapters that cannot take it load the WGSL
-translations, embedded for every Apple target and elsewhere by the
-`spirv-wgsl` feature, and refuse an entry that has none.
+run LLVM. A WGSL-only bundle needs just the receipt and the `.wgsl.tar.zst`
+per published module. It retains the translated entries' bindings, workgroup
+widths and storage sizes, not the SPIR-V capability tables.
 The
 [provider README](https://github.com/Wireless4024/clumsy-tensor/tree/main/clumsy-wgpu-backend)
 records the commands and the archive layout. An external module packages its
-archives with the same `ModuleBuilder`. Attaching shaders to a variant is
+archives with `ModuleBuilder::shaders` and `ShaderFormats::{Spirv, Wgsl, Both}`. Attaching shaders to a variant is
 unsafe: the driver receives the SPIR-V unvalidated. The provider trusts each
 record's version, capabilities, extensions, execution modes, matrix shape and
 [workgroup storage requirement](spirv.md#workgroup-memory-and-barriers).

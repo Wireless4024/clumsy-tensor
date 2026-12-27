@@ -50,7 +50,7 @@ pub(crate) fn supports(device: &Device, operation: &Operation<'_>) -> Result<boo
         return Ok(false);
     };
     let Some(module) = call.module else { return Ok(false) };
-    let Some(entry) = artifact::published(device, module, call.entry)? else {
+    let Some((format, entry)) = artifact::published(device, module, call.entry)? else {
         return Ok(false);
     };
     let Some(bytes) = call.required_output_bytes else {
@@ -60,13 +60,12 @@ pub(crate) fn supports(device: &Device, operation: &Operation<'_>) -> Result<boo
     if bytes > MAX_EXTENT || crate::device::storage_size(bytes, &limits).is_err() || !call.decodes(call.packet) {
         return Ok(false);
     }
-    artifact::eligible(
+    Ok(format.eligible(
         entry,
         &limits,
         &device.grants,
-        device.passthrough,
         device.subgroup_order(entry.workgroup).unwrap_or(false),
-    )
+    ))
 }
 
 /// Called only after SDK owner/type/format recovery and caller access admission.

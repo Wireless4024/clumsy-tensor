@@ -89,6 +89,10 @@ pre-release qualification or manual tag handoff.
   [published SPIR-V](../../../docs/src/backends/spirv.md#verify-the-published-spir-v),
   including cached records, without a GPU. Build the host consumer against that
   store for native checks. Static validation is not driver or numerical evidence.
+  To test one archive, use `-p clumsy-wgpu-backend --no-default-features`
+  with `--features wgsl` or `--features spirv` and point `CLUMSY_KERNEL_BUNDLE`
+  at the matching archives and shared receipts. Check the loaded format, not
+  just the adapter's passthrough capability. [Format selection](../../../docs/src/backends/wgpu.md#enable-and-select).
   The NN family's [BF16 matrix entry](../../../docs/src/backends/spirv.md#bf16-cooperative-matrices)
   requires [BF16-aware SPIR-V Tools](../../../docs/src/backends/spirv.md#prerequisites).
 

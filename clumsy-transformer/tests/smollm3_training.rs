@@ -216,8 +216,10 @@ async fn bf16_sft_matches_hf_cuda_loss_gradients_and_adamw_step() -> Result<()> 
     assert!(!clumsy_tensor::transfer::auto_transfer_enabled());
     for module in clumsy_kernels::MODULES {
         if let Some(shaders) = catalogue::with_variant(module, BackendKey::WGPU, |_, v| v.and_then(Variant::shaders)) {
-            let digest = Sha256::digest(shaders.spirv);
-            eprintln!("Embedded WGPU {} spirv_sha256={:02x?}", module.name(), &digest[..]);
+            for (format, bytes) in shaders.archives() {
+                let digest = Sha256::digest(bytes);
+                eprintln!("Embedded WGPU {} {format}_sha256={:02x?}", module.name(), &digest[..]);
+            }
         }
     }
     let reference = reference()?;

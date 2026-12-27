@@ -215,8 +215,8 @@ fn members(archive: &[u8], extension: &str) -> Result<BTreeMap<Box<str>, Box<[u8
 /// reads the image store when it is built, so the fix is a store and a build.
 pub(crate) fn missing(name: &str) -> anyhow::Error {
     anyhow::anyhow!(
-        "WGPU module {name} has no embedded {} shaders: the image store held none for it when `clumsy-kernels` \
-         was built. `cargo xtask spirv` publishes the families that declare shader entries, and \
+        "WGPU module {name} has no embedded {} shaders: enable `spirv` or `wgsl` and supply that archive \
+         with its receipt. `cargo xtask spirv` publishes the families that declare shader entries, and \
          CLUMSY_KERNEL_BUNDLE names another store. Build again afterwards; if Cargo does not rebuild \
          `clumsy-kernels` by itself, touch its `build.rs` first",
         clumsy_kernels::SHADER_PROFILE
@@ -341,18 +341,18 @@ fn needs_subgroup_order(record: &ShaderRecord) -> bool {
 
 /// Workgroup storage may differ across records: a software collective
 /// can require extra scratch where a hardware subgroup needs none.
-fn storage_refusal(record: &ShaderRecord, grants: &Grants) -> Option<String> {
-    (record.workgroup_bytes > grants.workgroup_bytes).then(|| {
+fn storage_refusal(bytes: u32, grants: &Grants) -> Option<String> {
+    (bytes > grants.workgroup_bytes).then(|| {
         format!(
-            "workgroup storage needs {} bytes but this device grants {}",
-            record.workgroup_bytes, grants.workgroup_bytes
+            "workgroup storage needs {bytes} bytes but this device grants {}",
+            grants.workgroup_bytes
         )
     })
 }
 
 /// Why a device with these grants cannot run `record`'s SPIR-V.
 fn refusal(record: &ShaderRecord, grants: &Grants) -> Option<String> {
-    if let Some(reason) = storage_refusal(record, grants) {
+    if let Some(reason) = storage_refusal(record.workgroup_bytes, grants) {
         return Some(reason);
     }
     if record.version > NEWEST_SPIRV {
@@ -512,20 +512,71 @@ pub(crate) fn granted(entry: &ShaderEntry, grants: &Grants, ordered: bool) -> Re
     Err(refusals.join("; "))
 }
 
-/// Check the entry's geometry before looking at records or probing lane order.
-pub(crate) async fn selected(device: &Rc<Device>, entry: &ShaderEntry) -> Result<Result<usize, String>> {
-    if let Some(reason) = geometry_refusal(entry.workgroup, entry.writable.len(), &device.raw.limits()) {
-        return Ok(Err(reason.into()));
+/// Select a stream for the whole module, never a fallback for an individual
+/// entry. Passthrough is a device capability, not a promise of SPIR-V bytes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ShaderFormat {
+    Spirv,
+    Wgsl,
+}
+
+fn archive(passthrough: bool, name: &str, shaders: &Shaders) -> Result<(ShaderFormat, &'static [u8])> {
+    if passthrough && let Some(bytes) = shaders.spirv {
+        return Ok((ShaderFormat::Spirv, bytes));
     }
-    if !device.passthrough {
-        return translated(entry, &device.grants);
+    let bytes = shaders.wgsl.with_context(|| {
+        format!(
+            "this adapter cannot load SPIR-V directly and module {name} carries no WGSL translation; build \
+         clumsy-wgpu-backend with the `wgsl` feature"
+        )
+    })?;
+    Ok((ShaderFormat::Wgsl, bytes))
+}
+
+impl ShaderFormat {
+    // Both archives share the table, but the WGSL archive can be sparse.
+    fn index(self, entries: &[ShaderEntry], name: &str) -> Option<usize> {
+        let at = entries.binary_search_by_key(&name, |entry| entry.name).ok()?;
+        let present = match self {
+            Self::Spirv => !entries[at].records.is_empty(),
+            Self::Wgsl => entries[at].wgsl_workgroup_bytes.is_some(),
+        };
+        present.then_some(at)
     }
-    let ordered = entry
-        .records
-        .iter()
-        .any(|record| record.workgroup_bytes <= device.grants.workgroup_bytes && needs_subgroup_order(record))
-        && crate::subgroup_order::ordered(device, entry.workgroup).await?;
-    Ok(granted(entry, &device.grants, ordered))
+
+    fn admit(self, entry: &ShaderEntry, grants: &Grants, ordered: bool) -> Result<usize, String> {
+        match self {
+            Self::Spirv => granted(entry, grants, ordered),
+            Self::Wgsl => {
+                // Each translation has one unsuffixed archive member.
+                let bytes = entry
+                    .wgsl_workgroup_bytes
+                    .ok_or_else(|| "it has no WGSL translation".to_owned())?;
+                storage_refusal(bytes, grants).map_or(Ok(0), Err)
+            }
+        }
+    }
+
+    /// Check geometry before probing lane order. WGSL never needs that probe.
+    pub(crate) async fn selected(self, device: &Rc<Device>, entry: &ShaderEntry) -> Result<Result<usize, String>> {
+        if let Some(reason) = geometry_refusal(entry.workgroup, entry.writable.len(), &device.raw.limits()) {
+            return Ok(Err(reason.into()));
+        }
+        let ordered = self == Self::Spirv
+            && entry
+                .records
+                .iter()
+                .any(|record| record.workgroup_bytes <= device.grants.workgroup_bytes && needs_subgroup_order(record))
+            && crate::subgroup_order::ordered(device, entry.workgroup).await?;
+        Ok(self.admit(entry, &device.grants, ordered))
+    }
+
+    /// A required future pass cannot count on a successful subgroup probe
+    /// that has not run yet. A compatible software record suffices in that case.
+    pub(crate) fn eligible(self, entry: &ShaderEntry, limits: &wgpu::Limits, grants: &Grants, ordered: bool) -> bool {
+        geometry_refusal(entry.workgroup, entry.writable.len(), limits).is_none()
+            && self.admit(entry, grants, ordered).is_ok()
+    }
 }
 
 /// The archive member of an entry's record: the entry's name for the first,
@@ -537,62 +588,19 @@ fn member(entry: &str, record: usize) -> Cow<'_, str> {
     }
 }
 
-/// The error for a device that needs WGSL and a module that carries none.
-fn untranslated(name: &str) -> anyhow::Error {
-    anyhow::anyhow!(
-        "this adapter cannot load SPIR-V directly and module {name} carries no WGSL translation; build \
-         clumsy-wgpu-backend with the `spirv-wgsl` feature"
-    )
-}
-
 /// Read the embedded entry table without extracting or compiling a shader.
 /// A module this build cannot load at all is the error its loading reports.
 pub(crate) fn published(
     device: &Device,
     module: &clumsy_kernels::Module,
     entry: &str,
-) -> Result<Option<&'static ShaderEntry>> {
+) -> Result<Option<(ShaderFormat, &'static ShaderEntry)>> {
     let shaders = catalogue::with_variant(module, KEY, |_, variant| variant.and_then(Variant::shaders))
         .ok_or_else(|| missing(module.name()))?;
-    ensure!(
-        device.passthrough || shaders.wgsl.is_some(),
-        untranslated(module.name())
-    );
-    Ok(shaders
-        .entries
-        .binary_search_by_key(&entry, |entry| entry.name)
-        .ok()
-        .map(|at| &shaders.entries[at]))
-}
-
-/// WGSL translates the last record, with one unsuffixed archive member.
-fn translated(entry: &ShaderEntry, grants: &Grants) -> Result<Result<usize, String>> {
-    if !entry.wgsl {
-        return Ok(Err(
-            "it has no WGSL translation and this adapter cannot load SPIR-V directly".into(),
-        ));
-    }
-    let record = entry.records.last().context("missing translated shader record")?;
-    Ok(storage_refusal(record, grants).map_or(Ok(0), Err))
-}
-
-/// A required future pass cannot count on a successful subgroup probe that
-/// has not run yet. A compatible software record suffices in that case.
-pub(crate) fn eligible(
-    entry: &ShaderEntry,
-    limits: &wgpu::Limits,
-    grants: &Grants,
-    passthrough: bool,
-    ordered: bool,
-) -> Result<bool> {
-    if geometry_refusal(entry.workgroup, entry.writable.len(), limits).is_some() {
-        return Ok(false);
-    }
-    if passthrough {
-        Ok(granted(entry, grants, ordered).is_ok())
-    } else {
-        Ok(translated(entry, grants)?.is_ok())
-    }
+    let (format, _) = archive(device.passthrough, module.name(), shaders)?;
+    Ok(format
+        .index(shaders.entries, entry)
+        .map(|at| (format, &shaders.entries[at])))
 }
 
 /// One device's archive and its pipelines. The device owns the cache, so
@@ -600,6 +608,7 @@ pub(crate) fn eligible(
 #[derive(Clone)]
 pub(crate) struct Loaded {
     name: &'static str,
+    pub(crate) format: ShaderFormat,
     shaders: &'static Shaders,
     sources: Rc<BTreeMap<Box<str>, Box<[u8]>>>,
     pipelines: Rc<[OnceCell<Compiled>]>,
@@ -619,14 +628,15 @@ impl Loaded {
     }
     /// Extract one compressed stream per module, not once per requested entry.
     pub(crate) fn extract(passthrough: bool, name: &'static str, shaders: &'static Shaders) -> Result<Self> {
-        let sources = if passthrough {
-            members(shaders.spirv, "spv")
-        } else {
-            members(shaders.wgsl.ok_or_else(|| untranslated(name))?, "wgsl")
-        }
-        .with_context(|| format!("extract the shaders of {name}"))?;
+        let (format, bytes) = archive(passthrough, name, shaders)?;
+        let extension = match format {
+            ShaderFormat::Spirv => "spv",
+            ShaderFormat::Wgsl => "wgsl",
+        };
+        let sources = members(bytes, extension).with_context(|| format!("extract the shaders of {name}"))?;
         Ok(Self {
             name,
+            format,
             shaders,
             sources: Rc::new(sources),
             pipelines: shaders.entries.iter().map(|_| OnceCell::new()).collect(),
@@ -635,15 +645,15 @@ impl Loaded {
     /// Only the requested entry may probe subgroup ordering or reach the
     /// driver. The SDK has checked that `device` owns this module.
     pub(crate) async fn entry(&self, device: &Rc<Device>, name: &'static str) -> Result<Rc<Pipeline>> {
-        let Ok(at) = self.shaders.entries.binary_search_by_key(&name, |entry| entry.name) else {
-            return Err(crate::unsupported(name).context(format!("WGPU module has no entry {name}")));
+        let Some(at) = self.format.index(self.shaders.entries, name) else {
+            return Err(crate::unsupported(name).context(format!("WGPU module has no {:?} entry {name}", self.format)));
         };
         let slot = &self.pipelines[at];
         if let Some(compiled) = slot.get() {
             return Ok(compiled.pipeline.clone());
         }
         let entry = &self.shaders.entries[at];
-        let record = selected(device, entry).await?.map_err(|reason| {
+        let record = self.format.selected(device, entry).await?.map_err(|reason| {
             crate::unsupported(name).context(format!("WGPU entry {name} cannot run on this device: {reason}"))
         })?;
         let pipeline = self.compile(device, entry, record).await?;
@@ -662,7 +672,7 @@ impl Loaded {
         if !std::ptr::eq(shaders, self.shaders) {
             return None;
         }
-        let at = shaders.entries.binary_search_by_key(&entry, |item| item.name).ok()?;
+        let at = self.format.index(shaders.entries, entry)?;
         let compiled = self.pipelines[at].get()?;
         self.sources.get(&*member(entry, compiled.record)).map(AsRef::as_ref)
     }
@@ -674,10 +684,11 @@ impl Loaded {
             .sources
             .get(&*member)
             .with_context(|| format!("the shader archive of {} has no member {member}", self.name))?;
-        let source = if device.passthrough {
-            Source::Spirv(bytes)
-        } else {
-            Source::Wgsl(std::str::from_utf8(bytes).with_context(|| format!("{name} is not UTF-8"))?)
+        let source = match self.format {
+            ShaderFormat::Spirv => Source::Spirv(bytes),
+            ShaderFormat::Wgsl => {
+                Source::Wgsl(std::str::from_utf8(bytes).with_context(|| format!("{name} is not UTF-8"))?)
+            }
         };
         Pipeline::create(device, name, source, entry.workgroup, entry.writable)
             .await
@@ -703,7 +714,9 @@ impl Loaded {
                     records: std::slice::from_ref(record),
                     ..*entry
                 };
-                let admission = selected(device, &single)
+                let admission = self
+                    .format
+                    .selected(device, &single)
                     .await
                     .with_context(|| format!("check admission for {}::{} record {index}", self.name, entry.name))?;
                 if let Err(reason) = admission {
@@ -742,6 +755,11 @@ pub(crate) async fn verify_modules(device: &Rc<Device>, modules: &[&clumsy_kerne
     for module in modules {
         let shaders = catalogue::with_variant(module, KEY, |_, variant| variant.and_then(Variant::shaders))
             .ok_or_else(|| missing(module.name()))?;
+        ensure!(
+            shaders.spirv.is_some(),
+            "{} has no SPIR-V archive to verify",
+            module.name()
+        );
         // Keep only the current family's uncompressed archive resident.
         let loaded = Loaded::extract(true, module.name(), shaders)?;
         compiled += loaded.verify_records(device).await?;
@@ -774,7 +792,40 @@ mod tests {
     }
 
     #[test]
-    fn required_pass_must_fit_before_the_module_loads() -> Result<()> {
+    fn archive_selection_requires_a_usable_format_and_prefers_passthrough() {
+        let both = Shaders {
+            spirv: Some(b"spv"),
+            wgsl: Some(b"wgsl"),
+            entries: &[],
+        };
+        let web = Shaders { spirv: None, ..both };
+        let native = Shaders { wgsl: None, ..both };
+        for shaders in [&both, &native] {
+            assert_eq!(
+                archive(true, "probe", shaders).unwrap(),
+                (ShaderFormat::Spirv, &b"spv"[..])
+            );
+        }
+        for (passthrough, shaders) in [(true, &web), (false, &web), (false, &both)] {
+            assert_eq!(
+                archive(passthrough, "probe", shaders).unwrap(),
+                (ShaderFormat::Wgsl, &b"wgsl"[..])
+            );
+        }
+        assert!(
+            archive(false, "probe", &native)
+                .unwrap_err()
+                .to_string()
+                .contains("`wgsl`")
+        );
+    }
+
+    #[test]
+    fn required_pass_must_fit_before_the_module_loads() {
+        use ShaderFormat::{
+            Spirv,
+            Wgsl,
+        };
         let mut limits = wgpu::Limits {
             max_compute_workgroup_size_x: 512,
             max_compute_invocations_per_workgroup: 256,
@@ -796,26 +847,46 @@ mod tests {
                 extensions: &[],
                 modes: &[],
             }],
-            wgsl: true,
+            wgsl_workgroup_bytes: Some(1024),
         };
-        for spirv in [true, false] {
-            assert!(eligible(&entry(256), &limits, &grants, spirv, false)?);
-            assert!(!eligible(&entry(512), &limits, &grants, spirv, false)?);
+        for format in [Spirv, Wgsl] {
+            assert!(format.eligible(&entry(256), &limits, &grants, false));
+            assert!(!format.eligible(&entry(512), &limits, &grants, false));
+            assert!(!format.eligible(&entry(256), &limits, &Grants::default(), false));
         }
         limits.max_compute_invocations_per_workgroup = 512;
-        assert!(eligible(&entry(512), &limits, &grants, true, false)?);
-        assert!(!eligible(&entry(512), &limits, &Grants::default(), true, false)?);
+        assert!(Spirv.eligible(&entry(512), &limits, &grants, false));
+        let web = ShaderEntry {
+            records: &[],
+            ..entry(512)
+        };
+        assert!(Wgsl.eligible(&web, &limits, &grants, false));
+        assert!(!Wgsl.eligible(&web, &limits, &Grants::default(), false));
+        let native = ShaderEntry {
+            wgsl_workgroup_bytes: None,
+            ..entry(512)
+        };
+        let entries = [
+            native,
+            ShaderEntry {
+                name: "translated",
+                ..entry(512)
+            },
+        ];
+        assert_eq!(Spirv.index(&entries, native.name), Some(0));
+        assert_eq!(Wgsl.index(&entries, native.name), None);
+        assert_eq!(Wgsl.index(&entries, "translated"), Some(1));
+        assert!(!Wgsl.eligible(&native, &limits, &grants, false));
         // BNB8 has eight views even with its master disabled. A device
         // admitting dense AdamW can still be one packet binding short.
         let mut update = entry(256);
         limits.max_storage_buffers_per_shader_stage = 8;
         update.writable = &[true, true, true, false];
-        assert!(eligible(&update, &limits, &grants, true, false)?);
+        assert!(Spirv.eligible(&update, &limits, &grants, false));
         update.writable = &[true, true, false, true, true, true, true, true];
-        assert!(!eligible(&update, &limits, &grants, true, false)?);
+        assert!(!Spirv.eligible(&update, &limits, &grants, false));
         limits.max_storage_buffers_per_shader_stage = 9;
-        assert!(eligible(&update, &limits, &grants, true, false)?);
-        Ok(())
+        assert!(Spirv.eligible(&update, &limits, &grants, false));
     }
 
     #[test]
@@ -860,7 +931,7 @@ mod tests {
                 workgroup: 64,
                 writable: &[true],
                 records: BASELINE,
-                wgsl: false,
+                wgsl_workgroup_bytes: None,
             };
             let limits = device.raw.limits();
             let oversized = limits
@@ -905,7 +976,7 @@ mod tests {
             entries.sort_by_key(|entry| entry.name);
             let shaders = Box::leak(Box::new(Shaders {
                 entries: Box::leak(entries.into_boxed_slice()),
-                spirv: archive,
+                spirv: Some(archive),
                 wgsl: None,
             }));
             // Refused entries deliberately have no archive members. Their
@@ -1030,7 +1101,7 @@ mod tests {
             workgroup: 64,
             writable: &[],
             records: &[MATRIX],
-            wgsl: false,
+            wgsl_workgroup_bytes: None,
         };
         let mut grants = Grants {
             workgroup_bytes: 2048,
@@ -1144,7 +1215,7 @@ mod tests {
             workgroup: 64,
             writable: &[],
             records,
-            wgsl: false,
+            wgsl_workgroup_bytes: None,
         };
         const PORTABLE: ShaderRecord = ShaderRecord {
             version: [1, 4],
@@ -1236,7 +1307,7 @@ mod tests {
             workgroup: 64,
             writable: &[],
             records,
-            wgsl: false,
+            wgsl_workgroup_bytes: None,
         };
         let device = grants(OPERATIONS, 32);
         assert_eq!(granted(&entry(&[HARDWARE]), &device, true), Ok(0));

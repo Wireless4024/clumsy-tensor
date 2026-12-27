@@ -784,9 +784,7 @@ pub(crate) mod tests {
     // `OpCapability` enumerants.
     const FLOAT16: u32 = 9;
     const INT64: u32 = 11;
-    const SIGNED_ZERO_INF_NAN_PRESERVE: u32 = 4466;
     const GROUP_NON_UNIFORM: u32 = 61;
-    const GROUP_NON_UNIFORM_SHUFFLE: u32 = 65;
     /// Subgroup basics, ballot and shuffle as `VkSubgroupFeatureFlags`: what
     /// the subgroup order check itself uses.
     const ORDER_CHECK_OPERATIONS: u32 = 0b1_1001;
@@ -945,8 +943,11 @@ pub(crate) mod tests {
     /// published with that native record ahead of the portable one. So is the
     /// full sum, whose native record also folds logical groups with hardware shuffles. A
     /// build that lost one fails without a device.
+    #[cfg(any(feature = "spirv", all(feature = "default", not(target_arch = "wasm32"))))]
     #[test]
     fn the_entries_with_a_native_form_have_a_native_and_a_portable_record() {
+        const SIGNED_ZERO_INF_NAN_PRESERVE: u32 = 4466;
+        const GROUP_NON_UNIFORM_SHUFFLE: u32 = 65;
         let shaders = |module: clumsy_kernels::Module| {
             catalogue::with_catalogue(|catalogue| {
                 let module = catalogue.module_id(module.name())?;
@@ -1122,6 +1123,7 @@ pub(crate) mod tests {
             let device = Rc::new(Device::open(arguments)?);
             anyhow::ensure!(device.passthrough, "this adapter does not take SPIR-V directly");
             let loaded = load(&device, &module).await?;
+            assert_eq!(loaded.format, crate::artifact::ShaderFormat::Spirv);
             let shaders = catalogue::with_catalogue(|catalogue| {
                 let variant = catalogue.variant(catalogue.backend(KEY)?, catalogue.module_id(module.name())?)?;
                 variant.shaders()
@@ -1135,7 +1137,9 @@ pub(crate) mod tests {
                     .find(|entry| entry.name == *name)
                     .with_context(|| format!("record witness {name} is not published"))?;
                 loaded.entry(&device, entry.name).await?;
-                let record = crate::artifact::selected(&device, entry)
+                let record = loaded
+                    .format
+                    .selected(&device, entry)
                     .await?
                     .map_err(anyhow::Error::msg)?;
                 eprintln!(
@@ -1325,12 +1329,63 @@ pub(crate) mod tests {
             // record is admitted too, the probe must compile both of them.
             let mut expected = 0;
             for entry in shaders.entries {
-                if let Ok(first) = crate::artifact::selected(&device, entry).await? {
+                if let Ok(first) = crate::artifact::ShaderFormat::Spirv.selected(&device, entry).await? {
                     expected += entry.records.len() - first;
                 }
             }
             assert_eq!(compiled, expected);
             Ok(())
+        })
+    }
+
+    #[test]
+    #[ignore = "requires a reserved hardware adapter and the data shader store"]
+    fn native_selected_archive_fills_only_the_requested_words() -> Result<()> {
+        use clumsy_kernels::{
+            backend::KernelPacket,
+            data::{
+                arguments::FillArgs,
+                exports::clumsy_fill_u32::TYPED,
+            },
+        };
+        clumsy_runtime::block_on_bare(async {
+            let device = Rc::new(Device::open(&selected("")?)?);
+            let module = crate::data_module();
+            let (format, _) = crate::artifact::published(&device, &module, TYPED.name())?.context("missing fill")?;
+            let loaded = load(&device, &module).await?;
+            assert_eq!(format, loaded.format);
+            eprintln!(
+                "WGPU_FILL {format:?} passthrough={} {:?}",
+                device.passthrough,
+                device.raw.adapter_info()
+            );
+            let pipeline = loaded.entry(&device, TYPED.name()).await?;
+            // The encoded handle is a byte offset. Leave a guard word at each end.
+            let value = 0x1234_5678u32;
+            let args = FillArgs::new(std::ptr::without_provenance_mut(4), 65, value);
+            let packet = KernelPacket::new(&args, &[0])?;
+            let work = TYPED.admission().unwrap()(&args)?;
+            let output = Rc::new(
+                device
+                    .allocate(BufferSpec::new(Format::Dense(DType::U32), 67 * 4, 4)?)
+                    .await?,
+            );
+            let dispatch =
+                crate::dispatch::Dispatch::new(&device, pipeline, &[&output.raw], packet.bytes(), work).await?;
+            // SAFETY: private buffer, initialized guards and ordered access on one queue.
+            let bytes = unsafe {
+                transfer::write(device.clone(), output.clone(), 0, vec![0; 67 * 4]).await?;
+                dispatch.run(&device)?;
+                transfer::read(device.clone(), output, 0..67 * 4).await?
+            };
+            let mut expected = [value; 67];
+            expected[0] = 0;
+            expected[66] = 0;
+            assert_eq!(
+                bytes,
+                expected.into_iter().flat_map(u32::to_le_bytes).collect::<Vec<_>>()
+            );
+            device.check_error()
         })
     }
 
@@ -1372,8 +1427,9 @@ pub(crate) mod tests {
                     module.name()
                 );
                 eprintln!(
-                    "WGPU_ENTRY_COMPILED {}::{entry} passthrough={}",
+                    "WGPU_ENTRY_COMPILED {}::{entry} format={:?} passthrough={}",
                     module.name(),
+                    loaded.format,
                     device.passthrough
                 );
             }

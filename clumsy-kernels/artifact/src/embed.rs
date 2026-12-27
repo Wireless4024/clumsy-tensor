@@ -30,11 +30,20 @@ pub struct ModuleBuilder {
     shaders: Option<Shaders>,
 }
 
+/// Which archives to take from one shader publication. Both use the same receipt.
+#[cfg(feature = "shaders")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ShaderFormats {
+    Spirv,
+    Wgsl,
+    Both,
+}
+
 /// A module's embedded shader archives and the entry table its receipt records.
 #[cfg(feature = "shaders")]
 struct Shaders {
-    spirv: String,
-    wgsl: Option<String>,
+    spirv: Option<Box<str>>,
+    wgsl: Option<Box<str>>,
     entries: Vec<ShaderRow>,
 }
 /// One row of a receipt's entry table, as the generated module names it.
@@ -46,8 +55,7 @@ struct ShaderRow {
     writable: Vec<bool>,
     /// What each of the entry's SPIR-V modules declares, most native first.
     records: Vec<RecordRow>,
-    /// Whether the WGSL archive translates this entry.
-    wgsl: bool,
+    wgsl_workgroup_bytes: Option<u32>,
 }
 /// The requirements of one record of an entry.
 #[cfg(feature = "shaders")]
@@ -296,18 +304,20 @@ impl ModuleBuilder {
             Err(error) => Err(format!("{variable}: read {}: {error}", path.display())),
         }
     }
-    /// Embed the module's published shader archives, with the WGSL one on
-    /// request. Archives stay compressed: the receipt supplies the entry table
-    /// and the hashes these bytes must have, so a build script needs no
-    /// decoder. Cargo tracks each file read here.
+    /// Embed only the selected archives. The shared receipt supplies their
+    /// hashes and entry table; an unselected archive need not exist. Archives
+    /// stay compressed, so a build script needs no decoder. Cargo tracks each
+    /// file read here.
     ///
     /// The hashes catch a torn or mixed publication, not a forged one. The
     /// generated module hands the archives to `Variant::with_shaders` as
     /// trusted shader code, so name only a store whose archives came from the
     /// shader builder for this module.
     #[cfg(feature = "shaders")]
-    pub fn shaders(&mut self, stored: &crate::StoredShaders, wgsl: bool) -> Result<&mut Self, String> {
+    pub fn shaders(&mut self, stored: &crate::StoredShaders, formats: ShaderFormats) -> Result<&mut Self, String> {
         use sha2::Digest as _;
+        let spirv = formats != ShaderFormats::Wgsl;
+        let wgsl = formats != ShaderFormats::Spirv;
         if self.shaders.is_some() {
             return Err(format!("{} already has shaders", self.name));
         }
@@ -383,18 +393,25 @@ impl ModuleBuilder {
                 .filter(|records| !records.is_empty())
                 .and_then(|records| records.iter().map(record).collect::<Option<Vec<_>>>())
                 .ok_or_else(|| fail("an entry does not record what its SPIR-V requires"))?;
+            // WGSL translates the last record. Keep its storage requirement
+            // without carrying the Vulkan capability tables into WGSL-only builds.
+            let wgsl_workgroup_bytes =
+                (wgsl && entry["wgsl_sha256"].is_string()).then(|| records.last().unwrap().workgroup_bytes);
             entries.push(ShaderRow {
                 name: name.to_owned(),
                 workgroup: x,
                 writable,
-                records,
-                wgsl: entry["wgsl_sha256"].is_string(),
+                records: if spirv { records } else { Vec::new() },
+                wgsl_workgroup_bytes,
             });
         }
         if entries.is_empty() || !entries.is_sorted_by(|a, b| a.name < b.name) {
             return Err(fail("the entry table is empty or not sorted by name"));
         }
-        let embed = |path: PathBuf, field: &str| -> Result<String, String> {
+        if !spirv {
+            entries.retain(|entry| entry.wgsl_workgroup_bytes.is_some());
+        }
+        let embed = |path: PathBuf, field: &str| -> Result<Box<str>, String> {
             let bytes = read(&path)?;
             let hash: String = sha2::Sha256::digest(&bytes)
                 .iter()
@@ -409,12 +426,13 @@ impl ModuleBuilder {
             let file = path
                 .file_name()
                 .and_then(|name| name.to_str())
-                .expect("validated archive name")
-                .to_owned();
-            self.write(&file, bytes)?;
-            Ok(file)
+                .expect("validated archive name");
+            self.write(file, bytes)?;
+            Ok(file.into())
         };
-        let spirv = embed(stored.path.clone(), "spirv_archive_sha256")?;
+        let spirv = spirv
+            .then(|| embed(stored.path.clone(), "spirv_archive_sha256"))
+            .transpose()?;
         let wgsl = wgsl.then(|| embed(stored.wgsl(), "wgsl_archive_sha256")).transpose()?;
         self.shaders = Some(Shaders { spirv, wgsl, entries });
         Ok(self)
@@ -439,13 +457,14 @@ impl ModuleBuilder {
         }
         #[cfg(feature = "shaders")]
         if let Some(shaders) = &self.shaders {
+            let include = |file: &Option<Box<str>>| match file {
+                Some(file) => format!("Some(include_bytes!({file:?}))"),
+                None => "None".into(),
+            };
             source.push_str(&format!(
-                "    static SHADERS: Shaders = Shaders {{\n        spirv: include_bytes!({:?}),\n        wgsl: {},\n        entries: &[\n",
-                shaders.spirv,
-                match &shaders.wgsl {
-                    Some(file) => format!("Some(include_bytes!({file:?}))"),
-                    None => "None".into(),
-                }
+                "    static SHADERS: Shaders = Shaders {{\n        spirv: {},\n        wgsl: {},\n        entries: &[\n",
+                include(&shaders.spirv),
+                include(&shaders.wgsl),
             ));
             for row in &shaders.entries {
                 let records: Vec<_> = row
@@ -459,12 +478,12 @@ impl ModuleBuilder {
                     })
                     .collect();
                 source.push_str(&format!(
-                    "            ShaderEntry {{ name: {:?}, workgroup: {}, writable: &{:?}, records: &[{}], wgsl: {} }},\n",
+                    "            ShaderEntry {{ name: {:?}, workgroup: {}, writable: &{:?}, records: &[{}], wgsl_workgroup_bytes: {:?} }},\n",
                     row.name,
                     row.workgroup,
                     row.writable,
                     records.join(", "),
-                    row.wgsl
+                    row.wgsl_workgroup_bytes
                 ));
             }
             source.push_str("        ],\n    };\n");
@@ -663,15 +682,15 @@ mod tests {
         fs::write(stored.wgsl(), b"wgsl archive").unwrap();
         fs::write(stored.receipt(), receipt(b"spirv archive")).unwrap();
         let mut module = ModuleBuilder::at("external", &directory, directory.join("out")).unwrap();
-        module.shaders(&stored, true).unwrap();
-        assert!(module.shaders(&stored, true).is_err());
+        module.shaders(&stored, ShaderFormats::Both).unwrap();
+        assert!(module.shaders(&stored, ShaderFormats::Both).is_err());
         let source = fs::read_to_string(module.finish().unwrap()).unwrap();
         for part in [
-            "spirv: include_bytes!(\"external.portable-u32-f32.spv.tar.zst\")",
+            "spirv: Some(include_bytes!(\"external.portable-u32-f32.spv.tar.zst\"))",
             "wgsl: Some(include_bytes!(\"external.portable-u32-f32.wgsl.tar.zst\"))",
             "ShaderEntry { name: \"probe\", workgroup: 64, writable: &[false, true], records: &[ShaderRecord { \
              version: [1, 4], workgroup_bytes: 24576, capabilities: &[9, 4467], extensions: &[\"SPV_KHR_16bit_storage\"], bf16_mma: Some([16, 16, 16]), modes: &[[4462, \
-             16]] }, ShaderRecord { version: [1, 4], workgroup_bytes: 25600, capabilities: &[], extensions: &[], bf16_mma: None, modes: &[] }], wgsl: false }",
+             16]] }, ShaderRecord { version: [1, 4], workgroup_bytes: 25600, capabilities: &[], extensions: &[], bf16_mma: None, modes: &[] }], wgsl_workgroup_bytes: None }",
             "unsafe { Variant::new(BackendKey::WGPU).with_shaders(&SHADERS) }",
         ] {
             assert!(source.contains(part), "{part}\n{source}");
@@ -681,32 +700,54 @@ mod tests {
         let bindings = &mut sparse["entries"][0]["bindings"];
         bindings[1]["binding"] = 2.into();
         bindings[2]["binding"] = 3.into();
+        let mut translated = sparse["entries"][0].clone();
+        translated["entry"] = "translated".into();
+        translated["wgsl_sha256"] = hash(b"wgsl").into();
+        sparse["entries"].as_array_mut().unwrap().push(translated);
         fs::write(stored.receipt(), sparse.to_string()).unwrap();
+        fs::remove_file(stored.wgsl()).unwrap();
         let mut plain = ModuleBuilder::at("external", &directory, directory.join("out")).unwrap();
-        plain.shaders(&stored, false).unwrap();
+        plain.shaders(&stored, ShaderFormats::Spirv).unwrap();
         let source = fs::read_to_string(plain.finish().unwrap()).unwrap();
         assert!(source.contains("wgsl: None"));
         assert!(source.contains("writable: &[false, false, true]"));
+        assert!(source.contains("name: \"probe\""));
+        assert!(!source.contains("wgsl_workgroup_bytes: Some"));
+        // Same receipt, no SPIR-V file. A bad WGSL archive must fail even
+        // though its translation table and the other archive's hash are intact.
+        fs::remove_file(&stored.path).unwrap();
+        let mut web = ModuleBuilder::at("external", &directory, directory.join("web")).unwrap();
+        fs::write(stored.wgsl(), b"other archive").unwrap();
+        let error = web.shaders(&stored, ShaderFormats::Wgsl).err().unwrap();
+        assert!(error.contains("is not the archive the receipt records"), "{error}");
+        fs::write(stored.wgsl(), b"wgsl archive").unwrap();
+        web.shaders(&stored, ShaderFormats::Wgsl).unwrap();
+        let source = fs::read_to_string(web.finish().unwrap()).unwrap();
+        assert!(source.contains("spirv: None"));
+        assert!(source.contains("wgsl: Some(include_bytes!(\"external.portable-u32-f32.wgsl.tar.zst\"))"));
+        assert!(!source.contains("name: \"probe\""));
+        assert!(source.contains("name: \"translated\", workgroup: 64, writable: &[false, false, true], records: &[], wgsl_workgroup_bytes: Some(25600)"));
+        fs::write(&stored.path, b"spirv archive").unwrap();
         let mut stale = sparse.clone();
         stale["entries"][0]["records"][1]["requirements"]["workgroup_bytes"] = serde_json::Value::Null;
         fs::write(stored.receipt(), stale.to_string()).unwrap();
         let mut incomplete = ModuleBuilder::at("external", &directory, directory.join("out")).unwrap();
-        assert!(incomplete.shaders(&stored, false).is_err());
+        assert!(incomplete.shaders(&stored, ShaderFormats::Spirv).is_err());
         sparse["entries"][0]["bindings"][2]["binding"] = 2.into();
         fs::write(stored.receipt(), sparse.to_string()).unwrap();
         let mut duplicate = ModuleBuilder::at("external", &directory, directory.join("out")).unwrap();
-        assert!(duplicate.shaders(&stored, false).is_err());
+        assert!(duplicate.shaders(&stored, ShaderFormats::Spirv).is_err());
         fs::write(stored.receipt(), receipt(b"another archive")).unwrap();
         let error = ModuleBuilder::at("external", &directory, directory.join("out"))
             .unwrap()
-            .shaders(&stored, false)
+            .shaders(&stored, ShaderFormats::Spirv)
             .err()
             .expect("a receipt for other bytes must not embed these");
         assert!(error.contains("is not the archive the receipt records"), "{error}");
         assert!(
             ModuleBuilder::at("other", &directory, directory.join("out"))
                 .unwrap()
-                .shaders(&stored, false)
+                .shaders(&stored, ShaderFormats::Spirv)
                 .is_err()
         );
         fs::remove_dir_all(directory).unwrap();

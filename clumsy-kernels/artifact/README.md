@@ -336,8 +336,11 @@ table and both archives' hashes. The SPIR-V archive has a member for each
 `<entry>.spv` for the first and `<entry>.<index>.spv` for those after it.
 Members follow the entries sorted by name,
 each entry's records in order, and carry no time or owner.
-`ModuleBuilder::shaders` (feature `shaders`) embeds them for `clumsy-kernels`
-or an external module after checking those hashes; it never decompresses.
+In a build script with feature `shaders`, call
+`builder.shaders(&stored, ShaderFormats::Wgsl)?` to embed just the translations.
+`ShaderFormats::Spirv` embeds just SPIR-V and `ShaderFormats::Both` embeds both.
+`ModuleBuilder` checks the selected archives against the shared receipt without
+decompressing them. Unselected archives need not be present.
 
 To build the example from the repository root, use the
 [SPIR-V guide's entry list and workgroup sizes](../../docs/src/backends/spirv.md#build-the-existing-kernel-example).

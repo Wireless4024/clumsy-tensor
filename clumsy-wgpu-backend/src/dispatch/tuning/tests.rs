@@ -131,7 +131,7 @@ async fn compare_grids(device: &Rc<Device>, module: &Loaded, rows: usize, cols: 
 }
 
 #[test]
-#[ignore = "requires a reserved Vulkan adapter and the reduce SPIR-V archive"]
+#[ignore = "requires a reserved hardware adapter and the reduce shader store"]
 fn native_rmsnorm_grids_and_prepared_policy() -> Result<()> {
     use TuningLevel::{
         Heuristic,
@@ -141,7 +141,6 @@ fn native_rmsnorm_grids_and_prepared_policy() -> Result<()> {
         clumsy_runtime::block_on_bare(async {
             let owner = Adapter::<Wgpu>::new(Device::open(&selected(features)?)?);
             let device = owner.device();
-            anyhow::ensure!(device.passthrough, "this adapter does not take SPIR-V directly");
             eprintln!("WGPU_RMS_ADAPTER {features} {:?}", device.raw.adapter_info());
             // Load an alias first. Sharing the compiled shader is correct;
             // mistaking the alias for the owner of the recipe is not.
@@ -154,8 +153,9 @@ fn native_rmsnorm_grids_and_prepared_policy() -> Result<()> {
                 .with_variant(unsafe { clumsy_kernels::Variant::new(crate::KEY).with_shaders(shaders) });
             let other = owner.load_module(&alias).await?;
             let module = load(device, &REDUCE).await?;
+            let spirv = module.format == crate::artifact::ShaderFormat::Spirv;
             let pipeline = module.entry(device, TYPED.name()).await?;
-            if features == "features=all" {
+            if spirv && features == "features=all" {
                 for (rows, cols) in [(3, 131), (128, 256), (513, 1024)] {
                     compare_grids(device, &module, rows, cols).await?;
                 }
@@ -207,7 +207,7 @@ fn native_rmsnorm_grids_and_prepared_policy() -> Result<()> {
                     let mut dispatch = owner
                         .prepare(operation, &views, Some(&*loaded), PrepareOptions { tuning })
                         .await?;
-                    if let Some(level) = cached {
+                    if let Some(level) = cached.filter(|_| spirv) {
                         let cache = pipeline.row_grids.get().unwrap().as_ref().unwrap().borrow();
                         let record = cache.get(&key).unwrap();
                         assert_eq!(record.searched_level, level);
@@ -215,7 +215,7 @@ fn native_rmsnorm_grids_and_prepared_policy() -> Result<()> {
                     } else {
                         assert!(pipeline.row_grids.get().is_none());
                     }
-                    if tuning != Enabled(Plans) || !timestamps {
+                    if !spirv || tuning != Enabled(Plans) || !timestamps {
                         assert!(owner.readback(read(&*output)?).await?.iter().all(|&x| x == 0));
                     }
                     dispatch.run()?;
