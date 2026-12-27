@@ -89,6 +89,8 @@ impl PoolSelector {
     pub(crate) fn target(&self) -> Result<Target, RayonError> {
         match self {
             Self::Inline => Ok(Target::Inline),
+            #[cfg(all(target_arch = "wasm32", target_feature = "atomics"))]
+            Self::Ambient if crate::browser_rayon::ready() => Ok(Target::Current),
             // Rayon's single-thread fallback can queue a spawn with nobody
             // to drive it while the caller awaits the result.
             Self::Ambient if cfg!(target_arch = "wasm32") => Ok(Target::Inline),

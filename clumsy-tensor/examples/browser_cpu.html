@@ -4,24 +4,64 @@
 <title>Clumsy Tensor · WebAssembly CPU</title>
 <h1>Clumsy Tensor on the browser CPU</h1>
 <label>Choose browser_cpu.wasm <input id="file" type="file" accept=".wasm"></label>
-<p>One Web Worker runs the module locally. No server, shared memory or GPU is needed.</p>
+<p>Open locally for one Web Worker. The optional Rayon build needs a cross-origin
+isolated page and adds two compute workers. Neither build needs a GPU.</p>
 <pre id="result" aria-live="polite"></pre>
 <script type="module">
 // A blob worker also works when this page is opened directly from disk.
 function workerMain() {
-    self.onmessage = async ({data: {file, count}}) => {
+    // Only the owner drives the local future. A compute worker enters Rayon's
+    // blocking loop once and can wake the owner even while inside that loop.
+    async function prepare({module, memory, stack, gate}) {
+        const ownerOnly = () => { throw Error('Expected the runtime worker'); };
+        const {exports: cpu} = await WebAssembly.instantiate(module, {
+            env: {memory},
+            worker: {
+                launch: ownerOnly, request_input: ownerOnly, output: ownerOnly,
+                now: () => performance.now(),
+                schedule: () => postMessage('turn'),
+                visit() {
+                    postMessage('arrived');
+                    Atomics.wait(gate, 0, 0);
+                },
+            },
+        });
+        cpu.__stack_pointer.value = stack;
+        cpu.__wasm_init_tls(stack);
+        self.onmessage = () => cpu.clumsy_pool_run();
+        postMessage('ready');
+    }
+
+    self.onmessage = async ({data}) => {
         try {
+            if (data.module) return await prepare(data);
+            const {file, count} = data;
+            const module = await WebAssembly.compile(await file.arrayBuffer());
+            const pool = WebAssembly.Module.exports(module).some(e => e.name === 'clumsy_pool_init');
+            if (pool && (!crossOriginIsolated || typeof SharedArrayBuffer === 'undefined')) {
+                throw Error('Rayon needs cross-origin isolation (COOP and COEP) for shared memory');
+            }
+            const memory = pool ? new WebAssembly.Memory({initial: 1024, maximum: 65536, shared: true}) : null;
+            const helpers = [];
+            const arrived = new Set();
+            let wakes = 0;
+            let clockReads = 0;
             const turns = new MessageChannel();
             let waiting = false;
             let queued = false;
             let yielded = false;
-            const {instance} = await WebAssembly.instantiate(await file.arrayBuffer(), {
+            function schedule() {
+                if (waiting || queued) throw Error('Unexpected poll while idle or already queued');
+                queued = true;
+                turns.port2.postMessage('turn');
+            }
+            const {exports: cpu} = await WebAssembly.instantiate(module, {
+                env: {memory},
                 worker: {
-                    schedule() {
-                        if (waiting || queued) throw Error('Unexpected poll while idle or already queued');
-                        queued = true;
-                        turns.port2.postMessage('turn');
-                    },
+                    schedule,
+                    launch: i => helpers[i].postMessage('run'),
+                    now() { clockReads++; return performance.now(); },
+                    visit() { if (pool) throw Error('Rayon ran inline'); },
                     request_input() {
                         waiting = true;
                         postMessage('input');
@@ -32,7 +72,39 @@ function workerMain() {
                     },
                 },
             });
-            const cpu = instance.exports;
+            if (pool) {
+                // Instantiate the owner first, and give each new instance a
+                // private stack and TLS in the same linear memory.
+                const gate = new Int32Array(new SharedArrayBuffer(4));
+                const ready = [];
+                for (let i = 0; i < 2; i++) {
+                    const stack = cpu.clumsy_worker_memory(cpu.__stack_pointer.value,
+                        cpu.__tls_size.value, cpu.__tls_align.value);
+                    const worker = new Worker(self.location.href);
+                    helpers.push(worker);
+                    worker.onerror = event => postMessage({error: event.message || 'Rayon worker failed'});
+                    ready.push(new Promise(resolve => {
+                        worker.onmessage = ({data}) => {
+                            if (data === 'ready') return resolve();
+                            if (data === 'turn') {
+                                wakes++;
+                                return schedule();
+                            }
+                            if (data !== 'arrived') return postMessage(data);
+                            // Both producers must be running on distinct workers
+                            // and the owner must be back in JS before either finishes.
+                            arrived.add(worker);
+                            if (arrived.size === helpers.length) {
+                                Atomics.store(gate, 0, 1);
+                                Atomics.notify(gate, 0);
+                            }
+                        };
+                    }));
+                    worker.postMessage({module, memory, stack, gate});
+                }
+                await Promise.all(ready);
+                cpu.clumsy_pool_init(helpers.length);
+            }
             turns.port1.onmessage = ({data}) => {
                 if (data === 'probe') {
                     if (!queued) throw Error('Checkpoint did not schedule the next batch');
@@ -41,7 +113,11 @@ function workerMain() {
                 }
                 queued = false;
                 if (waiting) throw Error('Polled before the page sent input');
-                if (cpu.clumsy_turn()) postMessage('done');
+                if (!cpu.clumsy_turn()) return;
+                if (pool && (arrived.size !== helpers.length || !wakes)) {
+                    throw Error('Missing Rayon worker or remote wake');
+                }
+                postMessage({done: true, workers: arrived.size, wakes, clockReads});
             };
             self.onmessage = ({data: [x, y]}) => {
                 waiting = false;
@@ -54,7 +130,7 @@ function workerMain() {
             };
             cpu.clumsy_start(count);
         } catch (error) {
-            postMessage({error: String(error)});
+            postMessage({error: error.message});
         }
     };
 }
@@ -67,15 +143,17 @@ file.onchange = async () => {
     result.textContent = 'Loading…';
     const url = URL.createObjectURL(new Blob([`(${workerMain})()`], {type: 'text/javascript'}));
     let worker;
+    let timeout;
     try {
         worker = new Worker(url);
         const cases = [[3, 4, 2], [-1.5, 2, -5]];
         const lines = [];
-        await new Promise((resolve, reject) => {
+        const report = await new Promise((resolve, reject) => {
+            timeout = setTimeout(() => reject(Error('Worker timed out')), 60000);
             worker.onerror = event => reject(Error(event.message));
             worker.onmessage = ({data}) => {
                 if (data.error) return reject(Error(data.error));
-                if (data === 'done') return resolve();
+                if (data.done) return resolve(data);
                 if (lines.length === cases.length) return reject(Error('Unexpected extra worker message'));
                 const [x, y, expected] = cases[lines.length];
                 if (data === 'input') return worker.postMessage([x, y]);
@@ -85,10 +163,16 @@ file.onchange = async () => {
             worker.postMessage({file: file.files[0], count: cases.length});
         });
         if (lines.length !== cases.length) throw Error('Incomplete worker results');
+        lines.push('F32_MAPPING_MATCH');
+        if (report.workers) {
+            lines.push(`RAYON_PASS workers=${report.workers} wakes=${report.wakes} clockReads=${report.clockReads}`);
+        }
         result.textContent = [...lines, 'WORKER_WAKE_PASS', 'BROWSER_CPU_PASS'].join('\n');
     } catch (error) {
-        result.textContent = `Failed: ${error}`;
+        result.textContent = `Failed: ${error.message}`;
     } finally {
+        clearTimeout(timeout);
+        // Terminating the owner also terminates its nested workers.
         worker?.terminate();
         URL.revokeObjectURL(url);
         file.disabled = false;

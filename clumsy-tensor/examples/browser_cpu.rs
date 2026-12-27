@@ -1,5 +1,5 @@
 //! Build this example for wasm32 and open `browser_cpu.html` in a browser.
-//! Only scalars cross the worker boundary. The tensors stay in WebAssembly memory.
+//! Tensor handles stay on the runtime worker. Only owned inputs travel through Rayon.
 #![cfg(any(target_arch = "wasm32", test))]
 
 use clumsy_tensor::{
@@ -12,6 +12,31 @@ async fn weighted_sum(x: f32, y: f32) -> Result<f32> {
     let weights = Tensor::from_slice(&[2.0f32, -1.0], &[2])?;
     let products = input.mul(&weights).await?;
     products.sum(.., false).await?.get::<f32>(&[])
+}
+
+async fn product(visit: extern "C" fn()) -> Result<Tensor> {
+    // Exceed the default fixed threshold and include a scalar tail. In the
+    // pool run, visit holds each producer until both workers have checked in.
+    const LEN: usize = 262_145;
+    let [a, b] = [1, 3].map(|scale| {
+        clumsy_runtime::spawn_rayon(move || {
+            visit();
+            (0..LEN).map(|i| ((i * scale) % 101) as f32 - 50.0).collect::<Vec<_>>()
+        })
+    });
+    let a = Tensor::from_vec(a.await?, &[LEN])?;
+    let b = Tensor::from_vec(b.await?, &[LEN])?;
+    a.mul(&b).await
+}
+
+extern "C" fn no_visit() {}
+
+async fn check_mapping(visit: extern "C" fn()) -> Result<()> {
+    // Recreate the inputs too: a damaged handoff must not become the reference.
+    let inline = clumsy_runtime::PoolSelector::Inline.scope(product(no_visit)).await?;
+    let product = product(visit).await?;
+    assert!(product.as_slice::<f32>()?[..] == inline.as_slice::<f32>()?[..]);
+    Ok(())
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -34,6 +59,7 @@ mod worker {
         safe fn schedule();
         safe fn request_input();
         safe fn output(value: f32);
+        safe fn visit();
     }
 
     enum Input {
@@ -62,6 +88,9 @@ mod worker {
             clumsy_runtime::cooperate().await;
             output(super::weighted_sum(x, y).await.expect("CPU Tensor arithmetic"));
         }
+        super::check_mapping(visit)
+            .await
+            .expect("Rayon and inline multiplication");
     }
 
     // SAFETY: This example owns these export names and the scalar ABI used by browser_cpu.html.
@@ -82,10 +111,42 @@ mod worker {
         };
         waker.wake();
     }
+
+    #[cfg(target_feature = "atomics")]
+    mod pool {
+        use clumsy_runtime::browser_rayon;
+
+        #[link(wasm_import_module = "worker")]
+        unsafe extern "C" {
+            safe fn launch(index: usize);
+            safe fn now() -> f64;
+        }
+
+        // SAFETY: browser_cpu.html owns the instances and these scalar entry points.
+        #[unsafe(no_mangle)]
+        pub extern "C" fn clumsy_worker_memory(stack: usize, tls: usize, align: usize) -> usize {
+            browser_rayon::worker_memory(stack, tls, align)
+        }
+
+        #[unsafe(no_mangle)]
+        pub extern "C" fn clumsy_pool_init(workers: usize) {
+            browser_rayon::init(workers.try_into().unwrap(), launch, now).expect("start Rayon");
+        }
+
+        #[unsafe(no_mangle)]
+        pub extern "C" fn clumsy_pool_run() {
+            browser_rayon::run();
+        }
+    }
 }
 
 #[clumsy_tensor::test]
 async fn reads_back_the_weighted_sum() {
     assert_eq!(weighted_sum(3.0, 4.0).await.unwrap(), 2.0);
     assert_eq!(weighted_sum(-1.5, 2.0).await.unwrap(), -5.0);
+}
+
+#[clumsy_tensor::test]
+async fn rayon_matches_inline_mapping() {
+    check_mapping(no_visit).await.unwrap();
 }

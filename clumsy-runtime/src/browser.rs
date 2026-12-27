@@ -48,6 +48,8 @@ impl<T> BrowserTask<T> {
     /// Queue the first turn. `post` must enqueue a **later** call to [`Self::turn`],
     /// never call it inline. Use a browser task (e.g. `MessageChannel`), not a
     /// chain of microtasks that can starve messages and timers.
+    /// With a shared-memory Rayon pool, `post` can run on a compute worker;
+    /// route its notification to the worker that owns this task.
     pub fn start(future: impl Future<Output = T> + 'static, post: extern "C" fn()) -> Self {
         let notify = Arc::new(Notify {
             post,

@@ -47,6 +47,8 @@ mod blocking;
 mod blocking_io;
 #[cfg(any(target_arch = "wasm32", test))]
 mod browser;
+#[cfg(all(target_arch = "wasm32", target_feature = "atomics"))]
+pub mod browser_rayon;
 pub mod buf;
 mod cache_groups;
 mod completion;

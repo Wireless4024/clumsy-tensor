@@ -54,9 +54,11 @@ CLUMSY_DEVICE=cpu cargo run --locked -p clumsy-tensor \
 ```
 
 For a browser CPU check use the [WebAssembly example](../../../clumsy-tensor/README.md#run-on-the-browser-cpu).
-Verify the page reports `WORKER_WAKE_PASS` and `BROWSER_CPU_PASS` for the module
-you built. The first checks worker wakeups and event-loop progress; shader
-bitcode builds and native WGPU tests do not execute Tensor in a browser.
+Verify `F32_MAPPING_MATCH`, `WORKER_WAKE_PASS` and `BROWSER_CPU_PASS` for the
+module you built. For the [Rayon build](../../../clumsy-tensor/README.md#add-two-rayon-workers)
+also check cross-origin isolation, `RAYON_PASS workers=2` and a positive wake
+count. Use the unshared build for a local file. Shader bitcode builds and native
+WGPU tests do not execute Tensor in a browser.
 
 Run the smallest reproducer or use `cargo test -p <owner>` with `--lib` or
 `--test <target>` and `-- --exact <test-name>`. Confirm the intended case ran

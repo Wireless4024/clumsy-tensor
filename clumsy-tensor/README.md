@@ -122,7 +122,8 @@ cargo build --locked -j 8 -Zbuild-std=std,panic_abort \
 
 Open [browser_cpu.html](examples/browser_cpu.html) locally and choose
 `target/wasm32-unknown-unknown/debug/examples/browser_cpu.wasm`. Expect dot
-products `2` and `-5`, then `WORKER_WAKE_PASS` and `BROWSER_CPU_PASS`.
+products `2` and `-5`, then `F32_MAPPING_MATCH`, `WORKER_WAKE_PASS` and
+`BROWSER_CPU_PASS`.
 No server, JS bindings generator, GPU or cross-origin isolation is needed.
 The debug module is large (hundreds of MB).
 
@@ -130,8 +131,44 @@ One dedicated Web Worker loads the file and runs the F32 operations. Before
 each dot product the Rust future waits for inputs from the page. The example
 checks that the reply wakes the runtime and that the worker processes a
 JavaScript event between batches. A synchronous kernel still occupies the
-worker, not the page. This uses neither shared memory nor a Rayon pool,
-WebGPU or the native `mesh` API.
+worker, not the page. This build runs Rayon submissions inline. Neither build
+uses WebGPU or the native `mesh` API.
+
+### Add two Rayon workers
+
+Build a separate module with shared memory, atomics and the linker's stack and
+thread-local storage exports. Build `std` with the same target features:
+
+```sh
+CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUSTFLAGS="-Ctarget-cpu=generic \
+-Ctarget-feature=+atomics,+bulk-memory,+mutable-globals \
+-Clink-arg=--shared-memory -Clink-arg=--import-memory -Clink-arg=--max-memory=4294967296 \
+-Clink-arg=--export=__stack_pointer -Clink-arg=--export=__wasm_init_tls \
+-Clink-arg=--export=__tls_size -Clink-arg=--export=__tls_align" \
+cargo build --locked -j 8 -Zbuild-std=std,panic_abort \
+  --target wasm32-unknown-unknown --target-dir target/browser-pool \
+  -p clumsy-tensor --example browser_cpu --no-default-features --features fast-cpu-compile
+```
+
+Serve the same HTML on `localhost` or HTTPS with both response headers:
+
+```http
+Cross-Origin-Opener-Policy: same-origin
+Cross-Origin-Embedder-Policy: require-corp
+```
+
+Check `crossOriginIsolated` is `true` in the browser console. Choose
+`target/browser-pool/wasm32-unknown-unknown/debug/examples/browser_cpu.wasm`.
+Expect the same results plus `RAYON_PASS workers=2` with a positive wake count.
+Opening the shared build from disk reports an isolation error; use the first
+build if you cannot set the headers.
+
+Two Rayon jobs prepare separate inputs. Each waits until the runtime worker
+has heard from **both** compute workers, so one worker cannot pass by running
+the jobs in sequence. The runtime worker receives the wakeups and compares
+all 262,145 F32 products with an independent inline run. `clockReads` counts
+calls to `performance.now()` for automatic fork and arithmetic calibration,
+not a speed measurement. The map still chooses whether to fork.
 
 ## Trace host work and native GPU compute
 

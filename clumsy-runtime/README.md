@@ -57,8 +57,17 @@ both a page reply waking the task and `cooperate` yielding to JavaScript.
 
 With an existing local executor, await `nested` instead. `block_on` drives
 local tasks synchronously but panics rather than parking for a browser event.
-Rayon submissions run inline. The native services below (OS readiness, timers,
-file workers, networking, gangs and CPU domains) aren't available in the browser.
+The native services below (OS readiness, timers, file workers, networking,
+gangs and CPU domains) aren't available in the browser.
+
+Clumsy runs ambient Rayon submissions inline unless you install a pool. In a
+[shared-memory build](../clumsy-tensor/README.md#add-two-rayon-workers),
+prepare dedicated compute workers first and call
+[`browser_rayon::init`](src/browser_rayon.rs) once on the runtime worker
+before using Rayon. This waits for the compute workers to enter Rayon. Their
+`BrowserTask` notifications must post back to the runtime worker, not poll the
+future on the compute worker. The pool outlives individual Clumsy sessions;
+terminate the workers together when discarding the shared memory.
 
 | Need | Entry point and contract owner |
 | --- | --- |

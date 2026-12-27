@@ -211,6 +211,12 @@ count is not a limit on queued bytes. The `RayonTask<T>` future wakes
 the awaiting executor and returns `Result<T, RayonError>`. Application errors can
 remain inside `T`; ordinary unwinding closure panics return `Panicked`.
 
+On `wasm32-unknown-unknown` ambient submissions run inline by default.
+The [shared-memory example](https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-tensor/README.md#add-two-rayon-workers)
+installs a global pool on Web Workers. Run it on a cross-origin isolated page.
+Only the runtime worker polls the local future; compute workers notify it by
+message when a result is ready.
+
 Owned `Send + 'static` captures/results cross this boundary. Rayon's workers do
 not inherit Clumsy's task-local or driver context. Dropping an awaiter can skip a
 queued task but cannot stop running work. Rayon owns that work independently:
