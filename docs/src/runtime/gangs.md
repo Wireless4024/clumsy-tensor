@@ -1343,7 +1343,8 @@ is, `Route::apart()` says why a pair did not link, and
 [`clumsy.gang.cards`](../kernels/build-configuration.md#how-a-route-carries-its-chunks)
 builds a program that never links.
 
-The example `mesh_rate` times it. Its first slice sends the second tensors of
+The example `mesh_rate` [times the route](#compare-rates-on-one-host).
+Its first slice sends the second tensors of
 one size after another, and the second prints how fast they landed, how many
 of their bytes crossed from card to card and how many of those it received in
 the tensor they are. With `enters=host` its members
@@ -1370,6 +1371,61 @@ page counts once it was written. A pair that linked keeps what each
 member allocated on its card, 128 MiB by default, for as long too, whether or not a tensor ever
 crosses there, and outside the pool its tensors come from. A session that carries chunks as bytes in
 its stream keeps up to 32 MiB of buffers for the frames it reads besides.
+
+### Compare rates on one host
+
+For a local TCP comparison on Linux, give `gang_rate` and `mesh_rate` the same
+pair of CPUs every time. In `lscpu`, look for two allowed CPUs with **different
+core IDs but the same last-level cache ID and memory node**. CPUs 2 and 3 are
+an example. Neighbouring numbers need not mean neighbouring cores.
+
+```console
+$ taskset -pc $$
+$ lscpu -e=CPU,CORE,SOCKET,NODE,CACHE
+$ CLUMSY_CONFIG_SET=clumsy.gang.route=Staged \
+    cargo build --release --locked -p clumsy-runtime --bin clumsy-gang --example gang_rate
+$ taskset -c 2,3 target/release/clumsy-gang --slots 2 --setting sizes=4194304 \
+    --setting landing=kept -- target/release/examples/gang_rate
+```
+
+This times 4 MiB transfers over the TCP stream, reusing the receiving buffer.
+Put the same `taskset` before the launcher for `mesh_rate`, even for tensors
+on a card. To measure that stream rather than shared slots, build the **member**
+with `clumsy.gang.route=Staged`. `enters=host` alone does not turn off shared slots.
+
+The members inherit a **set** of CPUs, not one each. On Linux both examples
+print each member's allowed CPUs before timing. This is not a record of where
+it ran. With CPUs 2 and 10 allowed on a Ryzen 9 9950X3D2, both members
+sometimes ran on CPU 10 and sometimes on opposite sides of the L3 and NUMA
+boundary. The TCP reader runs on its member's runtime thread, so it moves with
+that member. Restricting the pair to CPUs 2 and 3 kept both on the same side.
+
+To fix each member to one CPU, let [one run start both](#start-the-members-anywhere):
+
+```console
+$ target/release/clumsy-gang --slots 2 --starts 1 --setting sizes=4194304 \
+    --setting landing=kept -- sh -c '
+      CLUMSY_SLOT=0 taskset -c 2 "$@" & sender=$!
+      CLUMSY_SLOT=1 taskset -c 3 "$@"; status=$?
+      wait "$sender" && exit "$status"
+    ' pair target/release/examples/gang_rate
+```
+
+Moving only the receiver across that boundary slowed both examples. These
+are ranges across runs on that host, in the release profile over staged TCP:
+
+| Transfer | Both allowed 2,3 | Sender 2, receiver 3 | Sender 2, receiver 10 |
+| --- | ---: | ---: | ---: |
+| `gang_rate`, 4 MiB, mean of 256 transfers, six runs | 295–351 µs | 288–395 µs | 554–659 µs |
+| `mesh_rate`, 256 MiB, median of 32 tensors, four runs | 26.02–26.15 ms | 25.82–26.05 ms | 46.38–46.82 ms |
+
+Both slices used one RTX 4080 (`sizes=268435456`, `budget=8589934592`).
+Affinity doesn't reserve a core or eliminate other load: with just eight
+tensors one run under the `2,3` mask had a median of 59.7 ms.
+
+Record the placement with the rates. To measure a pair *across* nodes, choose
+one CPU on each explicitly or use [`--memory-node-per-run`](#keep-each-member-to-a-memory-node)
+with two runs. That option also places memory; it is a different experiment.
 
 ### Carry chunks over a fabric
 

@@ -1,8 +1,10 @@
 //! Members of a gang that time their routes: slot 0 sends every other slot transfers of one
 //! size after another, and each receiver prints how its route carries chunks and how fast
 //! the transfers landed.
-//! As a gang, once it and `clumsy-gang` are built:
-//! target/debug/clumsy-gang --slots 2 --setting sizes=4096:4194304 -- target/debug/examples/gang_rate
+//! To time TCP instead of shared slots, build this example with `CLUMSY_CONFIG_SET=clumsy.gang.route=Staged`.
+//! On Linux, choose two physical cores sharing one last-level
+//! cache and memory node (here CPUs 2 and 3). The launcher and both members inherit this mask:
+//! taskset -c 2,3 target/debug/clumsy-gang --slots 2 --setting sizes=4096:4194304 -- target/debug/examples/gang_rate
 //!
 //! The job-wide setting `sizes` names the lengths in bytes, with a colon between them, and `budget` the bytes that
 //! cross for each. With `landing=kept` a receiver lands every transfer of a size in one buffer, which
@@ -78,6 +80,9 @@ async fn member(bootstrap: &Bootstrap) -> io::Result<()> {
     let attempt = join(bootstrap, &Entries::default(), None).await?;
     let slot = attempt.slot();
     let peers = || (0..attempt.gang().slots).filter(move |peer| *peer != slot);
+    if let Ok(cpus) = clumsy_runtime::topology::CpuSet::of_current_thread() {
+        println!("slot {slot}: allowed CPUs {cpus}; keep a local TCP pair in one cache domain for comparisons");
+    }
     attempt.start().await?;
     if slot != 0 {
         let route = attempt.route(0)?;
