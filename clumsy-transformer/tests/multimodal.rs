@@ -1,7 +1,5 @@
 //! Projected-image decoder qualification against actual HF multimodal wrappers.
 //! Pixel processing and vision towers are deliberately outside this fixture.
-// The fixture composes profiled model, generation and checkpoint futures.
-#![recursion_limit = "256"]
 
 use anyhow::{
     Context,

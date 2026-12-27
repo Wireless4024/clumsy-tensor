@@ -4,8 +4,6 @@
 //! byte vocabulary and one EOS. Windows overlap one token and never join rows.
 //! The producer prepares the next document while the local trainer uses the
 //! current one. No checkpoint/tokenizer download or full-corpus collection occurs.
-// Leave room for tracing wrappers in the training future's layout.
-#![recursion_limit = "256"]
 
 use anyhow::{
     Context,
