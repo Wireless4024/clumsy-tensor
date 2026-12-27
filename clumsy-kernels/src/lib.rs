@@ -13,7 +13,7 @@ pub use catalogue::{
     ModuleId,
 };
 pub use clumsy_compute::launch;
-#[cfg(feature = "backend")]
+#[cfg(all(feature = "backend", not(target_arch = "wasm32")))]
 pub use clumsy_compute_macros::register_backend;
 #[cfg(not(target_arch = "wasm32"))]
 pub use clumsy_compute_macros::register_module as module;

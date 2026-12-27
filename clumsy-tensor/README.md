@@ -39,8 +39,8 @@ Views share backing, explicit copies own independent values, and
 device selection does not imply an automatic transfer. Native execution needs
 the backend feature and matching operation images.
 
-The optional `dynamic` feature connects separately registered providers through
-one erased device/buffer/dispatch interface. Link a provider crate explicitly,
+The optional `dynamic` feature connects providers through one erased
+device/buffer/dispatch interface. On native hosts link a provider crate explicitly,
 then use `Device::dynamic(name, args)?`, `"name(args)".parse::<Device>()?`, or
 `Device::from_env()`. Clones share one initialized owner; reopening the same
 provider creates another. Upload/readback and admitted binary, matmul, and custom
@@ -59,8 +59,12 @@ F32 `sum`, `mean`, `min`, `max` and `softmax` run along a selected axis,
 including backward, without automatic transfers to the CPU.
 Check the [Tensor capability table](../docs/src/features/clumsy-tensor.md#reductions-and-normalization)
 and [WGPU guide](../docs/src/backends/wgpu.md) for limits, exact-byte transfers
-and a runnable example. An external application can instead enable only
+and a runnable example. A native application can instead enable only
 `dynamic` and anchor the provider itself.
+
+On `wasm32-unknown-unknown`, use `Device::webgpu().await?` in a Web Worker.
+The [browser WebGPU example](../docs/src/backends/wgpu.md#browser-webgpu) uses
+the `wgpu` feature to check a WGSL kernel through the provider SDK.
 
 Use `clumsy_tensor::block_on(async { ... })` at a synchronous application
 boundary. It runs the owned local runtime and returns the future's output

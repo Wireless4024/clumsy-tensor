@@ -1,7 +1,7 @@
 # clumsy-wgpu-backend
 
 A separately linked implementation of the public `clumsy-kernels::backend` SDK.
-It registers the `wgpu` descriptor, owns concrete WGPU resources, and executes
+It registers the `wgpu` descriptor on native hosts, owns WGPU resources, and executes
 the SPIR-V or WGSL entries that `cargo xtask spirv` builds from the existing Clumsy
 kernels through the linked LLVM/SPIR-V path. Tensor uses its ordinary dynamic device, allocation,
 transfer, and operation contracts; this crate introduces no WGPU dispatch branch
@@ -12,13 +12,17 @@ names the tested toolchain.
 
 ## Selection and current support
 
-Enable Tensor's optional `wgpu` feature, or depend on this crate independently and
+For [browser WebGPU](../docs/src/backends/wgpu.md#browser-webgpu), enable Tensor's
+`wgpu` feature and call `Device::webgpu().await?` in a Web Worker. This opens a
+WGSL-only device without the native registry or synchronous discovery.
+
+On native hosts enable Tensor's optional `wgpu` feature, or depend on this crate independently and
 link it with `extern crate clumsy_wgpu_backend as _;`. The latter works with
 Tensor's generic `dynamic` feature; the separate
 [`wgpu-backend-example`](../tools/wgpu-backend-example/README.md) demonstrates it.
 Select `CLUMSY_DEVICE=wgpu` or `CLUMSY_DEVICE='wgpu(adapter=0)'`.
 
-The provider accepts `adapter=<ordinal>` and `features=<all|none>`, separated
+The native provider accepts `adapter=<ordinal>` and `features=<all|none>`, separated
 by a comma, each at most once; an empty argument string is `adapter=0,features=all`.
 `features=none` disables both optional shader features and [pass timestamps](../docs/src/backends/wgpu.md#prepared-kernel-timing).
 It selects a portable record where one exists; entries without a compatible record are refused.
@@ -90,7 +94,7 @@ cargo build --locked -p clumsy-wgpu-backend
 ```
 
 The provider defaults to SPIR-V on native targets, plus WGSL on Apple for
-Metal. To choose exactly what to embed, disable defaults and enable `spirv`,
+Metal. On `wasm32` it defaults to WGSL alone. To choose exactly what to embed, disable defaults and enable `spirv`,
 `wgsl` or both. A bundle needs the shared receipt and only the selected
 archives. Other dependencies can add formats through Cargo feature unification.
 
@@ -205,7 +209,11 @@ than a host read/modify/write. This preserves neighboring logical bytes even whe
 distinct byte writes share a physical word. Readbacks copy an enclosing aligned
 range into private staging and return only the requested bytes.
 
-Transfer futures drive nonblocking `Device::poll(Poll)` on their execution thread.
+In a browser, WebGPU callbacks wake the waiting worker for queue completion
+and readback. Normal `nested(...).await` exit waits for the queue; cancellation
+leaves submitted resources with WebGPU instead of blocking the event loop.
+
+Native transfer futures drive nonblocking `Device::poll(Poll)` on their execution thread.
 A queue callback records the boundary captured when a completion future is
 created; later submissions do not extend that wait. `CompletionWake` schedules
 another cooperative poll while pending. This active waiting can consume a CPU
@@ -213,7 +221,7 @@ core when no other work is runnable; WGPU has no private completion thread.
 Dropping a transfer releases or cancels its staging map, while WGPU retains
 submitted command resources.
 
-The runtime's [teardown registry](../clumsy-runtime/src/teardown.rs) retains the
+On native hosts the runtime's [teardown registry](../clumsy-runtime/src/teardown.rs) retains the
 pending commands, native device and admission reservation independently of awaiting tasks. It
 retires abandoned owners during execution and drains registered work at the end
 of each invocation. Normal `nested(...).await` completion polls cooperatively;
@@ -226,7 +234,7 @@ caches are released. Unproven cleanup retains native ownership on error.
 Finishing native destruction before returning also avoids detached teardown
 racing process exit, as described in
 [WGPU issue 8365](https://github.com/gfx-rs/wgpu/issues/8365).
-Device opening is synchronous. WGPU uses `clumsy_runtime::block_on_bare` to resolve
+Native device opening is synchronous. WGPU uses `clumsy_runtime::block_on_bare` to resolve
 adapter enumeration and device creation without installing another runtime. Allocation,
 module loading and dispatch preparation return local futures through the SDK.
 Error scopes are all closed before awaiting their results, so other local tasks

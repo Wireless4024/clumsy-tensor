@@ -31,10 +31,12 @@ These columns describe native hosts. The [browser CPU example](https://github.co
 on `wasm32-unknown-unknown` checks F32 construction, multiplication, sum and
 readback with asynchronous inputs. It runs in one Web Worker without shared
 memory or, with atomics and cross-origin isolation, with two additional Rayon
-workers. There is no `mesh` module or dynamic provider in this example. The
-WGPU column does not imply browser WebGPU support.
+workers. There is no `mesh` module or dynamic provider in this example.
+Separately, `Device::webgpu().await?` opens a [browser WebGPU](../backends/wgpu.md#browser-webgpu)
+owner with the `wgpu` feature. Its SDK fill example does not establish coverage
+of the WGPU column in a browser.
 
-Tensor has no WGPU code of its own. A dynamic device runs the entries its
+Tensor has no WGPU-specific dispatch. A dynamic device runs the entries its
 provider publishes, so the WGPU column is the WGPU provider's list seen through
 Tensor, and [another provider](../backends/dynamic.md) fills that column
 differently. The provider's own table is on the [WGPU page](../backends/wgpu.md).

@@ -6,6 +6,10 @@ move values between owners; matching physical hardware is not a substitute for
 matching execution identity. See [environment variables](environment.md) for SDK
 and visibility controls.
 
+For [browser WebGPU](../backends/wgpu.md#browser-webgpu), enable `wgpu` and
+call `Device::webgpu().await?` in a dedicated Web Worker. The browser selects
+the adapter; native enumeration, environment selection and registration do not apply.
+
 ## List physical devices
 
 ```rust
@@ -115,7 +119,7 @@ discovery itself does not load Tensor family modules.
 
 ## Registered providers
 
-Enable Tensor's `dynamic` feature and link a provider crate with an explicit
+On native hosts enable Tensor's `dynamic` feature and link a provider crate with an explicit
 anchor such as `extern crate clumsy_backend_example as _;`. A Cargo dependency
 alone may be removed by the linker. `Device::dynamic(name, arguments)?` opens the
 provider directly. `"name(arguments)".parse::<Device>()?` always opens one

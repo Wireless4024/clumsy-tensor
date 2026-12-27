@@ -83,7 +83,12 @@ fn offsets_consume_handles_and_cast_preserves_the_exact_address() {
     let byte_first = base.cast::<u8>().offset_elements(1);
     let expected = input.0[0].to_ne_bytes()[1];
     assert_eq!(unsafe { byte_first.load::<u8>() }, expected);
-    assert_eq!(size_of::<Global<f32>>(), size_of::<usize>());
+    let handle_bytes = if cfg!(target_arch = "wasm32") {
+        8
+    } else {
+        size_of::<usize>()
+    };
+    assert_eq!(size_of::<Global<f32>>(), handle_bytes);
 }
 #[test]
 fn byte_offsets_preserve_typed_handles_without_preserving_alignment() {

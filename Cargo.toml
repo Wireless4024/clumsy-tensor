@@ -233,6 +233,9 @@ rmp-serde = "1.3"
 shlex = "2"
 naga = "30.0.2"
 wgpu = { version = "30.0.1", default-features = false }
+# Browser examples use the same JS bindings as WGPU's WebGPU target.
+wasm-bindgen = "0.2.127"
+wasm-bindgen-futures = "0.4.77"
 # The Vulkan bindings WGPU's own backend links, at its version.
 ash = "0.38.0"
 tar = "0.4.46"

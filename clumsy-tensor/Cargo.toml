@@ -39,6 +39,10 @@ clumsy-simd = { workspace = true, features = ["std"] }
 clap.workspace = true
 safetensors.workspace = true
 
+[target.'cfg(target_arch = "wasm32")'.dev-dependencies]
+wasm-bindgen.workspace = true
+wasm-bindgen-futures.workspace = true
+
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
 # Native provider registration and the trace collector need linker sections
 # and OS randomness, respectively, even for examples that never use them.
@@ -97,6 +101,11 @@ required-features = ["cuda"]
 [[example]]
 name = "browser_cpu"
 crate-type = ["cdylib"]
+
+[[example]]
+name = "browser_webgpu"
+crate-type = ["cdylib"]
+required-features = ["wgpu"]
 
 [[example]]
 name = "trace_probe"

@@ -15,15 +15,21 @@ clumsy-kernels = { workspace = true, features = ["autotune", "backend", "shaders
 clumsy-gpu-driver.workspace = true
 clumsy-runtime.workspace = true
 serde.workspace = true
-wgpu = { workspace = true, features = ["std", "vulkan", "metal", "wgsl"] }
-# WGPU keeps neither the float-controls nor the subgroup properties of a
-# Vulkan device; a record that declares such an execution mode or operation
-# is granted from the driver's own answer.
-ash.workspace = true
+wgpu = { workspace = true, features = ["std", "wgsl"] }
 futures-channel = { workspace = true, features = ["std"] }
 # Native and shader archives use the same zstd implementation at module load.
 libzstd.workspace = true
 tar.workspace = true
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+wgpu = { workspace = true, features = ["webgpu"] }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+wgpu = { workspace = true, features = ["vulkan", "metal"] }
+# WGPU keeps neither the float-controls nor the subgroup properties of a
+# Vulkan device; a record that declares such an execution mode or operation
+# is granted from the driver's own answer.
+ash.workspace = true
 
 # WGPU builds its Vulkan backend for Apple targets only on request. With it, a
 # Mac that has MoltenVK loads the entries' SPIR-V as a Vulkan device does.

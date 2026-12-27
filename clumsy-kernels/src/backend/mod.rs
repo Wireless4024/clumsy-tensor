@@ -4,8 +4,11 @@
 //! implement [`Backend`]; [`Adapter`] owns erasure, initialized-owner checks and
 //! dependency retention. Semantic operations do not require shader modules.
 //! Tensor's storage guards remain responsible for access and publication.
+//! On `wasm32`, use [`Adapter::new`] after asynchronous device setup. The
+//! linker registry and its synchronous initializer are native-only.
 mod adapter;
 mod operation;
+#[cfg(not(target_arch = "wasm32"))]
 mod registry;
 mod resource;
 
@@ -20,6 +23,7 @@ pub use operation::{
     TensorSpec,
     Value,
 };
+#[cfg(not(target_arch = "wasm32"))]
 pub use registry::{
     DYNAMIC_DEVICES,
     DynamicDevice,
@@ -134,6 +138,7 @@ pub unsafe trait Backend: Sized + 'static {
     type Module: 'static;
     type Dispatch: 'static;
 
+    #[cfg(not(target_arch = "wasm32"))]
     fn init(arguments: &str) -> Result<Self::Device>;
     /// Stable provider-local ID shared by owners spending the same capacity.
     /// Return None if sharing is unknown. Never use this for resource access.

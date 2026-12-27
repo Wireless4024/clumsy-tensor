@@ -100,7 +100,7 @@ fn planning_uses_host_work_and_clamps_blocks_without_reading_packet() {
     let args = UploadManyArgs {
         packet: Global::new(core::ptr::null()),
     };
-    assert_eq!(size_of::<UploadManyArgs>(), size_of::<usize>());
+    assert_eq!(size_of::<UploadManyArgs>(), size_of_val(&args.packet));
     for (backend, lanes) in [(Backend::Cuda, 32), (Backend::Hip, 32), (Backend::Hip, 64)] {
         let gpu = Gpu {
             backend,

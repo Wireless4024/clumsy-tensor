@@ -58,7 +58,9 @@ Verify `F32_MAPPING_MATCH`, `WORKER_WAKE_PASS` and `BROWSER_CPU_PASS` for the
 module you built. For the [Rayon build](../../../clumsy-tensor/README.md#add-two-rayon-workers)
 also check cross-origin isolation, `RAYON_PASS workers=2` and a positive wake
 count. Use the unshared build for a local file. Shader bitcode builds and native
-WGPU tests do not execute Tensor in a browser.
+WGPU tests do not execute Tensor in a browser. For [browser WebGPU](../../../docs/src/backends/wgpu.md#browser-webgpu),
+check `WEBGPU_FILL_PASS` and the adapter in the worker example. This covers
+the provider SDK, not the native Tensor operation list.
 
 Run the smallest reproducer or use `cargo test -p <owner>` with `--lib` or
 `--test <target>` and `-- --exact <test-name>`. Confirm the intended case ran

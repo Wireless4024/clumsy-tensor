@@ -262,6 +262,13 @@ const SUBGROUP_OPERATIONS: [&str; 7] = [
     "clustered",
 ];
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct MatrixGrant {
+    pub shape: [u32; 3],
+    pub subgroup_size: u32,
+    pub int8: bool,
+}
+
 /// What a device lets the SPIR-V it is handed declare.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Grants {
@@ -270,7 +277,7 @@ pub(crate) struct Grants {
     pub workgroup_bytes: u32,
     pub float_controls: FloatControls,
     pub subgroups: Subgroups,
-    pub bf16_mma: Option<crate::device::matrix::Grant>,
+    pub bf16_mma: Option<MatrixGrant>,
 }
 
 /// What a Vulkan driver's subgroups offer a compute shader: its
@@ -313,8 +320,10 @@ pub(crate) enum Independence {
     #[default]
     None,
     /// 32-bit floats have their own mode; the other widths share one.
+    #[cfg(not(target_arch = "wasm32"))]
     Only32,
     /// Each width has its own mode.
+    #[cfg(not(target_arch = "wasm32"))]
     All,
 }
 
@@ -467,7 +476,9 @@ fn refusal(record: &ShaderRecord, grants: &Grants) -> Option<String> {
                 .map(|[mode, _]| *mode)
         };
         let tied: &[[u32; 2]] = match independence {
+            #[cfg(not(target_arch = "wasm32"))]
             Independence::All => &[],
+            #[cfg(not(target_arch = "wasm32"))]
             Independence::Only32 => &[[16, 64]],
             Independence::None => &[[16, 32], [16, 64], [32, 64]],
         };
@@ -738,7 +749,7 @@ impl Loaded {
 
 /// Compile each admitted record of the built-in modules, without dispatching the kernels.
 /// Returns false only when the selected hardware cannot take SPIR-V.
-#[cfg(feature = "verify-pipelines")]
+#[cfg(all(feature = "verify-pipelines", not(target_arch = "wasm32")))]
 pub fn verify_pipelines() -> Result<bool> {
     let Some(device) = Device::try_open("", true)? else {
         return Ok(false);
@@ -1113,12 +1124,12 @@ mod tests {
             ..Default::default()
         };
         assert!(granted(&entry, &grants, true).is_err());
-        let grant = crate::device::matrix::Grant {
+        let grant = MatrixGrant {
             shape: [16, 16, 16],
             subgroup_size: 64,
             int8: true,
         };
-        grants.bf16_mma = Some(crate::device::matrix::Grant {
+        grants.bf16_mma = Some(MatrixGrant {
             shape: [16, 16, 8],
             ..grant
         });
@@ -1140,7 +1151,7 @@ mod tests {
             )
             .is_some()
         );
-        grants.bf16_mma = Some(crate::device::matrix::Grant { int8: false, ..grant });
+        grants.bf16_mma = Some(MatrixGrant { int8: false, ..grant });
         assert!(refusal(&MATRIX, &grants).unwrap().contains("capability 39"));
     }
 

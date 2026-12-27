@@ -7,7 +7,10 @@ use clumsy_compute::{
     RawTensor,
     Simd128,
     Strided,
-    memory::Memory,
+    memory::{
+        Global,
+        Memory,
+    },
     ops::{
         Add,
         BinaryOp,
@@ -25,7 +28,7 @@ fn views_reuse_existing_handles_layouts_and_access_permissions() {
     let mut output = [0u32; 5];
     let a = RawTensor::from_raw_parts(input.as_ptr(), Contiguous::new(input.len()));
     let out = RawTensor::from_raw_parts_mut(output.as_mut_ptr(), Contiguous::new(input.len()));
-    assert_eq!(size_of_val(&a), size_of::<*const u32>() + size_of::<Contiguous>());
+    assert_eq!(size_of_val(&a), size_of::<(Global<u32>, Contiguous)>());
     assert_eq!(a.as_ptr(), input.as_ptr());
     assert!(!a.is_empty());
     unsafe {

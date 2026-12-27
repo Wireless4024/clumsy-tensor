@@ -5,9 +5,10 @@ selection adjoints and the built-in dense and packed GEMM routes. Native
 selection requires a compatible loaded image and a launch that fits the
 device's reported resources.
 
-On a `wasm32-unknown-unknown` CPU host, the catalogue uses the built-in family
-list. Linker registration (`#[clumsy_kernels::module]` and the `backend` SDK)
-is not available. This is separate from using `wasm32` to build shader bitcode.
+On `wasm32-unknown-unknown` the catalogue uses the built-in family list. The
+`backend` SDK supports initialized devices through `Adapter::new`, but linker
+registration of modules and providers is native-only. This is separate from
+using `wasm32` to build shader bitcode.
 
 The `backend` SDK supports optional [memory domains, capacity snapshots
 and recoverable allocation errors](../backends/dynamic.md#capacity-and-allocation-errors).
@@ -27,8 +28,8 @@ helpers, including the CUDA scheduler source. See
 
 For WGPU, [select SPIR-V, WGSL or both](../backends/wgpu.md#enable-and-select)
 independently of generation. WGSL-only catalogues expose only the entries
-that translated. The archive selection also works on `wasm32`; it does not
-enable browser WebGPU execution.
+that translated. [Browser WebGPU](../backends/wgpu.md#browser-webgpu) uses
+WGSL and the same eight-byte packet slots for view offsets as a 64-bit host.
 
 The standalone SPIR-V compiler preserves exact byte offsets and element stride
 for ordinary initialized storage. Every touched physical U32 word, including

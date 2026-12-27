@@ -373,9 +373,9 @@ reports the grouping phase separately from physical `is_aligned_by` guarantees.
 
 ## Index and size limits
 
-Layout arithmetic is `usize`, so plain contiguous and strided traversal has no
-32-bit limit and no rank limit. The limits below belong to the compact forms,
-which trade range for a smaller argument packet and 32-bit index arithmetic.
+Contiguous and strided traversal uses `usize` (32 bits on `wasm32`) and has no
+rank limit. Compact forms trade range for a smaller argument packet and 32-bit
+index arithmetic.
 
 | Form | Limit | Past the limit |
 | --- | --- | --- |
@@ -386,6 +386,7 @@ which trade range for a smaller argument packet and 32-bit index arithmetic.
 | `map2_inline_strided`, `generate_inline_strided` | Rank ≤ 6; element count ≤ `i32::MAX` | `LaunchError::InvalidWork` |
 | Sort and scan | Length ≤ `u32::MAX` | `LaunchError::InvalidWork` |
 | Launch-sized shared memory | End offset ≤ `u32::MAX` | Assertion |
+| Shader argument encoding | 64-bit and `wasm32` hosts; each `Global` takes an eight-byte slot, including nonzero byte offsets | Other hosts expose no shader form on kernel descriptors |
 | SPIR-V | Fewer than 2^31 elements and bytes, 32-bit extents and strides. Ordinary `Axes` accepts flat or inline geometry within capacity, never external addresses. `BoundAxes` requires an external read-only binding with an aligned U64 offset and all metadata planes within the byte limit. | The WGPU provider refuses packets outside the shader representation before dispatch |
 
 1. The build setting `clumsy.layout.inline_rank`, 0 to 255, default 6.

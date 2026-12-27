@@ -9,10 +9,9 @@
 //! - **Bindings.** Each [`Global`] field takes the next storage binding in field order, nested packets included; the
 //!   metadata buffer takes the binding after the last one. A shader binding must be a constant, so the field position,
 //!   not the packet data, selects it.
-//! - **Offsets.** Field offsets are the host's, and the host must be a 64-bit target. `Global` keeps eight bytes on the
-//!   32-bit shader donor, and the leaf types here have the same size and alignment there as on a 64-bit host, so
-//!   `offset_of!` agrees on both sides. A 32-bit host lays out `Global` and 64-bit integers differently; encoding a
-//!   `Global` there fails at build time. `usize` and raw pointer fields have no shader argument form.
+//! - **Offsets.** On 64-bit hosts and `wasm32`, `Global` and 64-bit integers have the same eight-byte size and
+//!   alignment as on the shader donor. Field offsets and array strides agree even with four-byte pointers. `usize` and
+//!   raw pointer fields have no shader argument form.
 //! - **Values.** A `Global` field holds the byte offset of its view within its binding, which the host stores as the
 //!   handle's address. Values the shader cannot represent make [`ShaderArg::decode`] return `None`: a `Global` offset
 //!   that is misaligned for its element or 2^31 or more, and an ordinary 64-bit integer outside the 32-bit range. The
@@ -32,6 +31,7 @@
 //! byte layout. The artifact builder still validates the arithmetic that consumes
 //! those bits; the annotation does not grant a shader wider operations.
 use crate::memory::{
+    Access,
     Global,
     Memory,
     NoAlias,
@@ -183,14 +183,14 @@ impl<A> ShaderForm<A> {
 /// Selects a packet's [`ShaderForm`] for `#[kernel]`, which sees only the
 /// packet's tokens: the inherent constant exists when the packet implements
 /// [`ShaderArg`] and otherwise the trait's `None` is found. Packets encode on
-/// 64-bit hosts only, so other hosts always find `None`.
+/// 64-bit hosts and `wasm32`; other hosts always find `None`.
 #[cfg(not(any(clumsy_cuda, clumsy_hip, clumsy_spirv)))]
 #[doc(hidden)]
 pub mod __form {
     use super::*;
 
     pub struct Probe<A>(PhantomData<A>);
-    #[cfg(target_pointer_width = "64")]
+    #[cfg(any(target_pointer_width = "64", target_arch = "wasm32"))]
     impl<A: ShaderArg> Probe<A> {
         pub const FORM: Option<ShaderForm<A>> = Some(ShaderForm::of());
     }
@@ -396,6 +396,12 @@ unsafe fn view_offset<T, S: ShaderArgSource>(source: &S, byte: u32) -> Option<u3
     (high == 0 && offset <= i32::MAX as u32 && offset & (align_of::<T>() as u32 - 1) == 0).then_some(offset)
 }
 
+#[inline(always)]
+fn encode_view<T, A: Access, K: ShaderArgSink + ?Sized>(view: &Global<T, A>, sink: &mut K, byte: u32) {
+    const { assert!(size_of::<Global<T, A>>() == 8 && align_of::<Global<T, A>>() == 8) };
+    sink.view(byte, view.as_ptr().addr() as u64);
+}
+
 impl<T> ShaderArg for Global<T, ReadOnly> {
     const BINDINGS: u32 = 1;
     #[inline(always)]
@@ -405,9 +411,7 @@ impl<T> ShaderArg for Global<T, ReadOnly> {
     }
     #[inline(always)]
     fn encode<K: ShaderArgSink + ?Sized>(&self, sink: &mut K, byte: u32) {
-        // A 32-bit host's `Global` is four bytes, so its packet layout differs from the donor's.
-        const { assert!(size_of::<Self>() == 8, "shader packets are encoded on a 64-bit host") };
-        sink.view(byte, self.as_ptr().addr() as u64);
+        encode_view(self, sink, byte);
     }
 }
 
@@ -420,9 +424,7 @@ impl<T> ShaderArg for Global<T, ReadWrite> {
     }
     #[inline(always)]
     fn encode<K: ShaderArgSink + ?Sized>(&self, sink: &mut K, byte: u32) {
-        // A 32-bit host's `Global` is four bytes, so its packet layout differs from the donor's.
-        const { assert!(size_of::<Self>() == 8, "shader packets are encoded on a 64-bit host") };
-        sink.view(byte, self.as_ptr().addr() as u64);
+        encode_view(self, sink, byte);
     }
 }
 
@@ -436,8 +438,7 @@ impl<T> ShaderArg for Global<T, NoAlias> {
     }
     #[inline(always)]
     fn encode<K: ShaderArgSink + ?Sized>(&self, sink: &mut K, byte: u32) {
-        const { assert!(size_of::<Self>() == 8, "shader packets are encoded on a 64-bit host") };
-        sink.view(byte, self.as_ptr().addr() as u64);
+        encode_view(self, sink, byte);
     }
 }
 

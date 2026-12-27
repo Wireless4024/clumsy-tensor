@@ -1,7 +1,7 @@
 # WGPU provider
 
-`clumsy-wgpu-backend` is a separate registered execution provider for native
-Vulkan and, on Apple platforms, Metal. It implements the public
+`clumsy-wgpu-backend` is a separate execution provider for native Vulkan,
+Metal on Apple platforms, and [browser WebGPU](#browser-webgpu). It implements the public
 [backend SDK](dynamic.md), keeps its concrete
 device/buffer/module/dispatch types inside the provider, and launches the
 embedded shader entries of the built-in kernel families. It registers no
@@ -14,11 +14,12 @@ CPU/CUDA/HIP device selection or their concrete dispatch paths.
 ## Enable and select
 
 Tensor's `wgpu` feature includes `dynamic` and anchors the provider with its
-platform defaults: SPIR-V on native targets and also WGSL on Apple.
+platform defaults: SPIR-V on native targets, also WGSL on Apple, and WGSL alone
+on `wasm32`.
 The provider embeds the shader entries that `cargo xtask spirv` builds into the
 image store, so build them once first; without them the build still succeeds
 and the first shader operation fails naming that command. This applies to every
-consumer below. The existing small device example uses ordinary Tensor Add:
+consumer below. On native hosts the small device example uses ordinary Tensor Add:
 
 ```sh
 cargo xtask spirv --locked
@@ -32,7 +33,7 @@ validate every published SPIR-V record without a device. The separate
 also asks a Vulkan driver to compile every record the adapter supports, including
 fallbacks. Normal applications still compile only the selected record on demand.
 
-An application can instead enable only Tensor's `dynamic` feature, add
+On native hosts an application can instead enable only Tensor's `dynamic` feature, add
 `clumsy-wgpu-backend` separately and choose exactly which archives to embed.
 Set `default-features = false` and `features = ["wgsl"]`, `["spirv"]` or
 `["spirv", "wgsl"]` on the provider. Other dependencies can still add formats.
@@ -57,6 +58,35 @@ different execution owner even when it selects the same adapter.
 WGPU adapter indices need not match CUDA/HIP ordinals. For development on a
 shared machine, [select the physical card and its lock together](../getting-started/environment.md#share-a-vulkan-card-with-cuda-or-hip-tests).
 Normal workloads leave locking off.
+
+### Browser WebGPU
+
+Enable Tensor's `wgpu` feature on `wasm32-unknown-unknown` and call
+`Device::webgpu().await?` in a dedicated Web Worker. The browser chooses the
+adapter. There is no linker registry, adapter ordinal, or synchronous device
+opening. The provider requests no optional features and uses only translated
+WGSL entries. The native operation tables below are **not** a browser support list.
+
+To check the provider, build the `data` family with the [shader prerequisites](spirv.md#prerequisites).
+Use the workspace nightly with `rust-src` and a `wasm-bindgen` CLI matching the
+`wasm-bindgen` package in `Cargo.lock`. From the workspace root:
+
+```sh
+cargo xtask spirv --locked --family data
+cargo build --locked -Zbuild-std=std,panic_abort --target wasm32-unknown-unknown \
+  -p clumsy-tensor --example browser_webgpu --no-default-features --features fast-cpu-compile,wgpu
+wasm-bindgen --target web --out-dir target/browser-webgpu \
+  target/wasm32-unknown-unknown/debug/examples/browser_webgpu.wasm
+cp clumsy-tensor/examples/browser_webgpu.html clumsy-tensor/examples/browser_webgpu_worker.js target/browser-webgpu/
+python3 -m http.server --bind 127.0.0.1 --directory target/browser-webgpu 8000
+```
+
+Open `http://127.0.0.1:8000/browser_webgpu.html` in a browser with worker
+WebGPU enabled. Expect `WEBGPU_FILL_PASS` and the adapter information. The
+[example](https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-tensor/examples/browser_webgpu.rs)
+uses Tensor's device and the backend SDK, not a Tensor operation. It checks
+the 24-byte U32 fill packet, submits a fill of 65 words starting four bytes
+into a view at byte eight, then checks the result and both guards on readback.
 
 ### Device limits
 
@@ -178,7 +208,6 @@ These comparisons do not qualify the WGSL translations.
 The nn family's matrix product uses [work-items](spirv.md#work-items-and-workgroup-values)
 without requiring subgroups.
 
-This provider does not enable browser WebGPU or other native WGPU backends.
 Byte transfer of a physical format does not establish arithmetic or decoding
 support for that format.
 Native shader math is retained; the provider does not add a numerical policy.
@@ -448,16 +477,16 @@ resource of a kernel launch ends below 2^31 bytes of its root buffer, and that
 the entry can rebuild the packet. A kernel's accesses inside its resources are
 the caller's contract.
 
-Device opening remains synchronous. Allocation, loading and preparation are
+Native device opening remains synchronous. Allocation, loading and preparation are
 awaited through the SDK; prepared replay enqueues synchronously.
-Opening uses `clumsy_runtime::block_on_bare`, which preserves enclosing runtime
+Native opening uses `clumsy_runtime::block_on_bare`, which preserves enclosing runtime
 context without setting up another scheduler or I/O driver.
 Native adapter creation and pipeline compilation remain synchronous WGPU calls
 on the execution thread, and shared GPU
 admission in `wait` mode uses a blocking file lock. An async signature does not
 preempt these cold operations.
 
-Ordinary kernels each get a compute pass. The device submits up to four passes
+Ordinary kernels each get a compute pass. A native device submits up to four passes
 together, preserving order across prepared dispatches. On Vulkan 1.2+ RADV it
 keeps one pass per submission to avoid slower prefill. A transfer, explicit
 timing, synchronization or teardown submits earlier work first. Use
@@ -467,13 +496,19 @@ later boundary. If teardown first reports the error, normal Clumsy runtime
 exit panics rather than returning a successful result. Cancellation and
 final release outside the runtime log an unreported failure instead.
 
-Readback and synchronization return owned local futures. They poll WGPU without
+Readback and synchronization return owned local futures. Native futures poll WGPU without
 blocking on the execution thread and cooperatively reschedule while pending. Tensor
 continues to hold its normal Storage guards while awaiting transfers; prepared
 kernel work retains input read and output write guards until dropped. Encoded
-work retains its device resources through native queue completion.
+work retains its device resources through queue completion.
 
-The runtime [teardown registry](../runtime/resources.md#runtime-owned-teardown)
+The browser submits each pass immediately. Queue completion and staging maps
+wake the worker through WebGPU callbacks. Use `clumsy_runtime::nested(...).await`
+to let the event loop drive both the work and the final drain. Cancellation
+cannot wait synchronously: WebGPU keeps submitted resources alive without
+borrowing WASM memory. Synchronous pass timing is native-only.
+
+On native hosts the runtime [teardown registry](../runtime/resources.md#runtime-owned-teardown)
 retains native completion ownership independently of cancelled futures. Normal
 nested exit drains cooperatively; synchronous runtime exit or cancellation uses
 a blocking safety drain. A returned live device remains usable. Without a Clumsy

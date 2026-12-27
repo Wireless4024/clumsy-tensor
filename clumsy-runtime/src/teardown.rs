@@ -40,6 +40,9 @@ pub trait Teardown: 'static {
     fn poll_finish(&self, cx: &mut Context<'_>) -> Poll<io::Result<()>>;
 
     /// Finish accepted work synchronously, including after partial polling.
+    /// On a browser event loop this barrier covers work that can still access
+    /// host resources. Work wholly transferred to WebGPU, with no borrowed WASM
+    /// memory, may outlive cancellation. Normal async exit still waits for it.
     fn finish_blocking(&self) -> io::Result<()>;
 
     /// After a successful finish, report an execution failure not already

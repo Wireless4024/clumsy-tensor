@@ -100,7 +100,7 @@ pub(crate) async fn byte_copy(
 
 /// Unmapping also cancels a pending map request. WGPU retains command resources,
 /// and the runtime registry retains the native device until submitted work ends.
-/// Without a runtime, final-owner destruction drains on this same thread.
+/// Outside a runtime the native owner drains on this thread; WebGPU owns its submissions.
 struct Readback(wgpu::Buffer);
 impl Drop for Readback {
     fn drop(&mut self) {
