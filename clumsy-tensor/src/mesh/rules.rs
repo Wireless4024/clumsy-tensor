@@ -264,8 +264,8 @@ pub(super) fn cotangent_exchange(
 }
 
 /// How a value sits on one mesh axis, as the rules read it.
-#[derive(Clone, Copy)]
-enum Slot<'a> {
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Slot<'a> {
     Replica,
     Shard {
         tensor_axis: usize,
@@ -275,7 +275,7 @@ enum Slot<'a> {
     At(u32),
 }
 
-fn slot(layout: &MeshLayout, axis: MeshAxis) -> Slot<'_> {
+pub(super) fn slot(layout: &MeshLayout, axis: MeshAxis) -> Slot<'_> {
     match layout.spread(axis) {
         Some(Spread::Replica) => Slot::Replica,
         Some(Spread::Shard { tensor_axis, pieces }) => Slot::Shard {

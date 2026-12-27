@@ -1,10 +1,7 @@
 //! A logical parameter and the three views of it in a mesh program.
 use std::rc::Rc;
 
-use anyhow::{
-    Context,
-    ensure,
-};
+use anyhow::ensure;
 use clumsy_tensor::StorageFormat;
 use clumsy_tensor::mesh::{
     Declared,
@@ -69,6 +66,9 @@ impl Parameter {
     /// Each element of a selected weight has one updater. Pin or shard each nontrivial
     /// storage axis; replicas belong in `compute` or `gradient`. A frozen weight can be
     /// stored in replicas and has no gradient layout.
+    /// This cannot distribute a trained weight across gangs: their replica axis only
+    /// carries the sum of input gradients. Use [`InputBinding`] with replicated storage
+    /// for data parallelism where each gang steps its own copy.
     pub fn place(
         self,
         storage: MeshLayout,
@@ -173,19 +173,34 @@ impl PlacedParameter {
 
 /// Supply a region's named inputs from the store and the other inputs (samples, for
 /// example) from `operand`. Check the actual ranges, not just the tensor dimensions:
-/// equal-sized shards are not interchangeable.
+/// equal-sized shards are not interchangeable. A parameter without declared ranges
+/// is a whole value. Invalid bindings are refusals; errors from `operand` pass through.
 pub fn inputs<const I: usize>(
     plan: &SemanticPlan,
     coord: MeshCoord,
     model: &VarStore,
     mut operand: impl FnMut(usize) -> Result<Option<Tensor>>,
 ) -> Result<[Option<Tensor>; I]> {
+    // Validate the entire binding before asking the caller to read any samples.
+    let mut inputs = super::refusing(stored_inputs::<I>(plan, coord, model))?;
+    for (index, input) in inputs.iter_mut().enumerate() {
+        if plan.binding(index).is_none() {
+            *input = operand(index)?;
+        }
+    }
+    Ok(inputs)
+}
+
+fn stored_inputs<const I: usize>(
+    plan: &SemanticPlan,
+    coord: MeshCoord,
+    model: &VarStore,
+) -> Result<[Option<Tensor>; I]> {
     plan.mesh().check(coord)?;
     ensure!(plan.inputs() == I, "expected {} inputs, got {I}", plan.inputs());
     let mut inputs = [const { None }; I];
     for (index, input) in inputs.iter_mut().enumerate() {
         let Some(binding) = plan.binding(index) else {
-            *input = operand(index)?;
             continue;
         };
         let name = &*binding.name;
@@ -209,10 +224,11 @@ pub(super) fn check_variable(
 ) -> Result<()> {
     ensure!(variable.name() == name, "{name} is not a canonical name");
     let expected = super::held(&stored.label, coord)?;
-    let held = variable
-        .held()
-        .with_context(|| format!("no ranges declared for {name}"))?;
-    ensure!(held == &expected, "{coord} holds the wrong ranges of {name}");
+    let matches = match variable.held() {
+        Some(held) => held == &expected,
+        None => !expected.is_cut() && variable.whole_dims() == expected.whole(),
+    };
+    ensure!(matches, "{coord} holds the wrong ranges of {name}");
     ensure!(
         variable.policy().enabled == stored.tracked,
         "selection mismatch for {name}"

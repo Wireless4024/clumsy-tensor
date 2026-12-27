@@ -5,9 +5,11 @@ use crate::{
     Result,
 };
 use anyhow::{
+    Error,
     bail,
     ensure,
 };
+use clumsy_runtime::gang;
 use clumsy_tensor::mesh::{
     MeshAxis,
     MeshCoord,
@@ -22,6 +24,19 @@ mod parameter;
 #[cfg(feature = "fastrace")]
 mod tracing;
 mod train;
+
+/// A program error that another attempt would meet again. A launcher must not restart
+/// a gang for a configuration or binding mistake.
+fn refused(reason: String) -> Error {
+    gang::Refusal::new(reason).into()
+}
+
+fn refusing<T>(made: Result<T>) -> Result<T> {
+    made.map_err(|error| match error.is::<gang::Refusal>() {
+        true => error,
+        false => refused(format!("{error:#}")),
+    })
+}
 
 pub use lineage::{
     Checkpoint,

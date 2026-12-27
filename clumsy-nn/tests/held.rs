@@ -17,6 +17,7 @@ use clumsy_tensor::mesh::{
     ValueLabel,
     World,
     dry_run,
+    exit_status,
     follow,
 };
 use futures_util::future::try_join_all;
@@ -176,8 +177,14 @@ async fn placed_block(slices: u32) -> Result<(Vec<Vec<f64>>, Box<[mesh::Seat<f64
         let wrong = VarStore::for_training()?;
         let part = mesh::held(&swapped, MeshCoord::ORIGIN)?;
         wrong.insert_parameter("gate", TensorMut::from_slice(&[0f64; 10], &part.dims())?)?;
+        // A local tensor of the right shape, without ranges, denotes a whole value.
+        let bind = || mesh::inputs::<5>(&plan, MeshCoord::ORIGIN, &wrong, |_| Ok(None)).unwrap_err();
+        let refused = bind();
+        assert_eq!(exit_status(&refused), 78, "{refused:#}");
+        assert!(refused.to_string().contains("wrong ranges of gate"), "{refused:#}");
         wrong.declare_held("gate", part)?;
-        let refused = mesh::inputs::<5>(&plan, MeshCoord::ORIGIN, &wrong, |_| Ok(None)).unwrap_err();
+        let refused = bind();
+        assert_eq!(exit_status(&refused), 78, "{refused:#}");
         assert!(refused.to_string().contains("wrong ranges of gate"), "{refused:#}");
     }
     let mut trainer = mesh::Trainer::new(&world, seats, &samples, 0, mesh::Position::default())?;
@@ -338,6 +345,82 @@ async fn the_parts_take_the_steps_of_the_whole<T: Real>() -> Result<()> {
 async fn adamw_on_the_parts_of_a_value_is_adamw_on_the_whole() -> Result<()> {
     the_parts_take_the_steps_of_the_whole::<f64>().await?;
     the_parts_take_the_steps_of_the_whole::<f32>().await
+}
+
+#[clumsy_compute_macros::test]
+async fn placement_of_whole_inputs_preserves_bnb8_and_optimizer_exclusions() -> Result<()> {
+    let shape = MeshShape::ONE;
+    let world = World::enter(shape, &Device::Cpu).await?;
+    let labels = labels(
+        shape,
+        &Arc::new(PieceMap::whole(SAMPLES)),
+        &Arc::new(PieceMap::whole(INNER)),
+        DType::F32,
+    );
+    let plan = Rc::new(dry_run(shape, replicated(&labels), block).await?);
+    world.agree(&plan).await?;
+    let mut unknown = replicated(&labels);
+    unknown[1].binding.as_mut().unwrap().name = "missing".into();
+    let unknown = dry_run(shape, unknown, block).await?;
+
+    let model = VarStore::for_training()?;
+    for input in 1..5 {
+        let values: Vec<f32> = wave(DIMS[input], 0.4 + input as f64)
+            .into_iter()
+            .map(|v| v as f32)
+            .collect();
+        model.insert_parameter(NAMES[input], TensorMut::from_slice(&values, DIMS[input])?)?;
+    }
+    let before = |name| read::<f32>(&model.get(name)?);
+    let (scale, gate) = (before("scale")?, before("gate")?);
+    let mut parameters = model.parameters();
+    parameters.exclude_names(&["scale"])?;
+    let state = VarStore::new();
+    let adam = AdamW::new_typed(parameters, config(), builder::<f32>(&state)).await?;
+    let seat = mesh::Seat::new(MeshCoord::ORIGIN, model, state, adam)?;
+    let mut trainer = mesh::Trainer::new(&world, vec![seat], &labels[0], 0, mesh::Position::default())?;
+    world.start().await?;
+    let x = tensor::<f32>(&wave(DIMS[0], 0.4), DIMS[0])?;
+    let each = async |at: &mesh::At<'_, f32>| {
+        let bad = at.inputs::<5>(&unknown, |_| Ok(None)).unwrap_err();
+        assert_eq!(exit_status(&bad), 78, "{bad:#}");
+        assert!(bad.to_string().contains("missing"), "{bad:#}");
+        let transient = at
+            .inputs::<5>(&plan, |_| anyhow::bail!("sample read failed"))
+            .unwrap_err();
+        assert_eq!(exit_status(&transient), 1, "{transient:#}");
+        let inputs = at.inputs(&plan, |_| Ok(Some(x.clone())))?;
+        let run = follow(
+            &plan,
+            at.coord(),
+            at.pass(),
+            &Device::Cpu,
+            world.exchange(),
+            inputs,
+            block,
+        )
+        .await?;
+        let seed = run.outputs()[0].clone();
+        at.backward(run, [seed]).await
+    };
+    let until = mesh::Position {
+        version: 1,
+        cursor: SAMPLES as u64,
+    };
+    assert_eq!(
+        trainer.step(until, each).await?.unwrap().verdict,
+        mesh::Decision::Commit
+    );
+    let seat = &trainer.seats()[0];
+    assert!(seat.optimizer().encoded_moments("gate").is_ok());
+    assert_eq!(seat.optimizer().parameter_update_count("gate")?, 1);
+    assert_ne!(read::<f32>(&seat.model().get("gate")?)?, gate);
+    assert!(seat.optimizer().encoded_moments("scale").is_err());
+    assert!(seat.optimizer().moments("scale").is_err());
+    assert_eq!(seat.optimizer().parameter_update_count("scale")?, 0);
+    assert_eq!(read::<f32>(&seat.model().get("scale")?)?, scale);
+    world.finish().await?;
+    Ok(())
 }
 
 #[clumsy_compute_macros::test]

@@ -226,9 +226,13 @@ live on one slice and be broadcast to the others each forward. A coordinate
 without storage reads no bytes and keeps no moments for that weight. For
 a frozen weight set `policy.enabled` to `false` and use `None` for the
 gradient: its operation can still send gradients to earlier inputs.
+Excluding a parameter only from the optimizer with `exclude_names` skips
+its moments and update without turning off gradient tracking.
 
 The same [mesh row](../tensors/mesh.md#going-backward) describes the views
-for one owner or many. `mesh::inputs` binds named inputs to the store;
+for one owner or many. For data parallelism across gangs, use
+[replicated bindings](mesh-training.md#bind-the-weights) instead of a
+single updater. `mesh::inputs` binds named inputs to the store and
 `Run::backward` returns cotangents in storage order. For a full example see
 [the CPU training fixture](https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-nn/tests/held.rs).
 
@@ -238,9 +242,12 @@ another mesh that holds the same ranges describes the value alike.
 [`clumsy_nn::mesh::held`][nn-mesh] derives it from a value's label and a
 coordinate, and `Held::new` and `Held::entire` build one by hand. Describe a
 value that is held whole too when other holders have parts of its neighbours:
-it is the description that makes the rules below apply. The steps of such
-optimizers are settled together by the driver in
-[Training a mesh program in windows](mesh-training.md).
+the [window driver](mesh-training.md) settles their steps together.
+
+An ordinary parameter without `Held` can bind only to a whole value of
+the declared shape. It keeps the usual AdamW moment policy, including
+BNB8 when supported. `PlacedParameter::load` declares `Held` even for
+a whole value; the table below applies to these described values.
 
 | What | For a described value |
 | --- | --- |

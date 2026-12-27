@@ -151,9 +151,11 @@ the input label describes storage. Before the region runs, the row brings
 the weight to its gradient layout (if tracked) and then its compute layout.
 An unchanged layout needs no step. A changed axis uses a broadcast from a
 pin or a gather of shards, then takes the requested pieces if needed. This
-can materialize a replica; it is not a direct shard-to-shard transfer. A
-view cannot introduce or move a pin. Agreement includes the canonical name
-and the two layouts, even when the sequence of steps is the same.
+can materialize a replica; it is not a direct shard-to-shard transfer. On
+an axis longer than one a view cannot introduce or move a pin. On a
+length-one axis a pin is equivalent to a replica and needs no exchange.
+Agreement includes the canonical name and the two layouts, even when the
+sequence of steps is the same.
 
 On the way back, the ordinary adjoints combine the contributions of the
 uses, assemble the specified gradient view and return only the stored

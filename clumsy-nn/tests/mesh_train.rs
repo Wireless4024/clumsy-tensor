@@ -2600,6 +2600,48 @@ fn a_checkpoint_that_is_not_one_state_has_no_mark_and_the_run_goes_on() {
     }
 }
 
+#[clumsy_compute_macros::test]
+async fn placement_with_different_optimizer_bindings_is_refused_before_the_first_window() -> Result<()> {
+    let shape = MeshShape::new(1, 1, 2)?;
+    let world = World::enter(shape, &Device::Cpu).await?;
+    let root = MeshLayout::at(shape, MeshCoord::ORIGIN)?;
+    let samples = ValueLabel {
+        layout: root.clone().across(SLICE, clumsy_tensor::mesh::Spread::Replica)?,
+        dims: [1, WIDTH].into(),
+        format: clumsy_tensor::StorageFormat::Dense(DType::F64),
+    };
+    let scale = mesh::Parameter {
+        name: "scale".into(),
+        dims: [WIDTH].into(),
+        dtype: DType::F64,
+        policy: ParameterPolicy::default(),
+    }
+    .place(root.clone(), Some(root), samples.layout.clone())?;
+    let mut seats = Vec::new();
+    for coord in shape.coords() {
+        let model = VarStore::for_training()?;
+        model.insert_parameter("other", TensorMut::from_slice(&[1f64], &[1])?)?;
+        scale
+            .load(coord, &model, async |held| {
+                TensorMut::from_slice(&[1f64; WIDTH], &held.dims())
+            })
+            .await?;
+        let state = VarStore::new();
+        let adam = AdamW::new_typed(model.parameters(), config::<f64>(), builder::<f64>(&state)).await?;
+        seats.push(Seat::new(coord, model, state, adam)?);
+    }
+    let directory = scratch("pinned");
+    let lineage = Lineage::enter(&world, Some(&directory))?;
+    let error = Trainer::resume(&world, seats, &samples, 0, &lineage)
+        .await
+        .err()
+        .expect("incompatible checkpoint");
+    assert_eq!(exit_status(&error), 78, "{error:#}");
+    assert!(format!("{error:#}").contains("optimizer"), "{error:#}");
+    assert!(!log_path(&directory, 1).exists());
+    Ok(())
+}
+
 #[test]
 fn what_a_lineage_cannot_give_a_run_is_refused() {
     // A member whose epoch has no record in the lineage of its job, and a job that was

@@ -55,6 +55,10 @@ use super::log::{
 };
 #[cfg(feature = "fastrace")]
 use super::tracing;
+use super::{
+    refused,
+    refusing,
+};
 use crate::optim::all_finite;
 use crate::{
     AdamW,
@@ -67,21 +71,6 @@ use crate::{
 };
 
 const REPLICA: MeshAxis = MeshAxis::Replica;
-
-/// An error of the program's own, which another attempt would meet again in every process. A
-/// member of a job that leaves with one ends the job, and no gang is started again for it.
-fn refused(reason: String) -> Error {
-    gang::Refusal::new(reason).into()
-}
-
-/// `made`, with an error of it [refused](gang::Refusal): what is wrong with what a program
-/// hands its driver is wrong the same way in every attempt.
-fn refusing<T>(made: Result<T>) -> Result<T> {
-    made.map_err(|error| match error.is::<gang::Refusal>() {
-        true => error,
-        false => refused(format!("{error:#}")),
-    })
-}
 
 /// How many bytes the loss of a step takes at most in what a process says of its window: the
 /// longest an `f64` and a `u64` are written.
@@ -587,6 +576,9 @@ impl<'w, T: OptimizerElement + Serialize + DeserializeOwned> Trainer<'w, T> {
     /// process that runs every coordinate also holds every value the checkpoint does. An epoch
     /// without a base starts at sample 0 and at the version its optimizers have counted to.
     ///
+    /// Even on a fresh start, all seats in this process must accept the same optimizer
+    /// record. Different cuts of the same parameters qualify, different sets of names do not.
+    ///
     /// A seat that holds a value that is encoded and described as held of a value is
     /// [refused](gang::Refusal) here: a checkpoint cuts dense values only, and the first one
     /// asked of the driver would be refused after the training up to it. So is a mesh whose
@@ -638,7 +630,17 @@ impl<'w, T: OptimizerElement + Serialize + DeserializeOwned> Trainer<'w, T> {
                 checkpoint.position()
             }
             None => {
-                let first = seats.first().context("this process was given no seat")?;
+                let (first, others) = seats.split_first().context("this process was given no seat")?;
+                // Restore checks every seat against the same saved record. With no base yet,
+                // use the first seat's record, before training up to an impossible checkpoint.
+                for seat in others {
+                    seat.optimizer.accepts(&first.state.metadata()).with_context(|| {
+                        format!(
+                            "the optimizers at {} and {} cannot share a checkpoint",
+                            first.coord, seat.coord
+                        )
+                    })?;
+                }
                 Position {
                     version: first.optimizer.step_count()?,
                     cursor: 0,
@@ -1547,12 +1549,13 @@ impl<T: OptimizerElement + Serialize + DeserializeOwned> At<'_, T> {
             };
             let variable = parameter.variable();
             refusing(super::parameter::check_variable(variable, name, stored, coord))?;
-            if !parameter.options().enabled || !run.tracks_input(input, variable.tensor()) {
-                return Err(refused(format!(
-                    "input {input} is not the active parameter {name} at {coord}"
-                )));
+            if !run.tracks_input(input, variable.tensor()) {
+                return Err(refused(format!("input {input} is not the parameter {name} at {coord}")));
             }
-            updates.push((input, parameter));
+            // An optimizer exclusion skips the update, not the input's autograd history.
+            if parameter.options().enabled {
+                updates.push((input, parameter));
+            }
         }
         let returned = run.backward(sent).await?;
         let mut cotangents: Vec<(Box<str>, Tensor)> = Vec::with_capacity(updates.len());

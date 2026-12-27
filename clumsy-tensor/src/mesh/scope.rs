@@ -21,7 +21,11 @@ use super::refusal::{
     Refusal,
     RefusedAt,
 };
-use super::rules::compose;
+use super::rules::{
+    Slot,
+    compose,
+    slot,
+};
 use super::tape::Tape;
 use super::value::Handle;
 use super::{
@@ -38,7 +42,6 @@ use super::{
     RegionOutput,
     Run,
     SemanticPlan,
-    Spread,
     Step,
     ValueId,
     ValueLabel,
@@ -140,7 +143,7 @@ impl Declared {
                 // A broadcast can leave a pin, but no transition moves a value onto one.
                 if MeshAxis::ALL
                     .into_iter()
-                    .any(|axis| to.pinned(axis).is_some() && to.pinned(axis) != from.pinned(axis))
+                    .any(|axis| matches!(slot(to, axis), Slot::At(root) if slot(from, axis) != Slot::At(root)))
                 {
                     return Err(InputFault::Placement);
                 }
@@ -157,19 +160,19 @@ impl InputBinding {
     async fn present(&self, value: &mut MeshValue, storage: &MeshLayout) -> crate::Result<()> {
         let mut from = storage;
         for to in self.gradient.iter().chain([&self.compute]) {
-            let changed = |&axis: &MeshAxis| from.spread(axis) != to.spread(axis);
+            let changed = |&axis: &MeshAxis| slot(from, axis) != slot(to, axis);
             // Free every changing tensor axis before cutting any of them: two mesh axes
             // can trade the tensor axes they cut.
             for axis in MeshAxis::ALL.into_iter().filter(changed) {
-                if let Some(root) = from.pinned(axis) {
-                    *value = value.broadcast_from(axis, root).await?;
-                } else if matches!(from.spread(axis), Some(Spread::Shard { .. })) {
-                    *value = value.all_gather(axis).await?;
+                match slot(from, axis) {
+                    Slot::At(root) => *value = value.broadcast_from(axis, root).await?,
+                    Slot::Shard { .. } => *value = value.all_gather(axis).await?,
+                    _ => {}
                 }
             }
             for axis in MeshAxis::ALL.into_iter().filter(changed) {
-                if let Some(Spread::Shard { tensor_axis, pieces }) = to.spread(axis) {
-                    *value = value.take_shard(axis, *tensor_axis, pieces.clone()).await?;
+                if let Slot::Shard { tensor_axis, pieces } = slot(to, axis) {
+                    *value = value.take_shard(axis, tensor_axis, pieces.clone()).await?;
                 }
             }
             from = to;

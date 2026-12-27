@@ -60,6 +60,7 @@ use sha2::{
 };
 
 use super::log::Position;
+use super::refused;
 use super::train::Seat;
 pub(super) use crate::checkpoint::Room;
 use crate::checkpoint::{
@@ -82,10 +83,6 @@ const VERSION: u32 = 2;
 /// The header entry of a part that says what the part is of.
 const PART_KEY: &str = "clumsy.checkpoint.part";
 const MANIFEST: &str = "manifest.json";
-
-fn refused(reason: String) -> anyhow::Error {
-    gang::Refusal::new(reason).into()
-}
 
 fn hex(bytes: &[u8]) -> Box<str> {
     bytes

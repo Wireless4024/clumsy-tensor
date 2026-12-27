@@ -558,6 +558,24 @@ fn hex(digest: [u8; 32]) -> String {
 }
 
 #[clumsy_compute_macros::test]
+async fn placement_at_the_only_index_is_a_replica_in_both_directions() -> Result<()> {
+    let pin = MeshLayout::world_of_one();
+    let replica = pin.clone().across(SLICE, Spread::Replica)?;
+    for (storage, gradient) in [(&pin, &replica), (&replica, &pin)] {
+        let mut input = declared(storage.clone(), &[WIDTH]);
+        input.binding = Some(InputBinding {
+            name: "scale".into(),
+            gradient: Some(gradient.clone()),
+            compute: storage.clone(),
+        });
+        let plan = dry_run(slices(1), [input], async |[weight]| Ok([RegionOutput::from(weight)])).await?;
+        assert!(plan.steps().is_empty());
+        assert!(plan.entries().is_empty());
+    }
+    Ok(())
+}
+
+#[clumsy_compute_macros::test]
 async fn agreement_includes_names_and_the_gradient_boundary_even_for_identical_steps() -> Result<()> {
     let mesh = slices(2);
     let owner = MeshLayout::at(mesh, MeshCoord::ORIGIN)?;

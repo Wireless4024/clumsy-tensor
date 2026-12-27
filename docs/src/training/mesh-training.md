@@ -2,10 +2,11 @@
 
 A [mesh program](../tensors/mesh.md) that trains runs each step in a window:
 every process computes its part, and the step is applied by all of them or by
-none. `clumsy_nn::mesh::Trainer` is the driver of those steps. One program
-uses it the same way in a process alone and in a
+none. `clumsy_nn::mesh::Trainer` uses the same window protocol in a
+process alone and in a
 [job of gangs](../runtime/gangs.md#run-several-gangs-as-one-job), where each
-gang runs one replica.
+gang runs one replica. [Where the weights can live](#bind-the-weights)
+depends on which exchanges the processes support.
 
 ```rust
 use clumsy_nn::mesh::{At, Decision, Lineage, Position, Seat, Trainer};
@@ -35,7 +36,10 @@ let each = async |at: &At<'_, f32>| {
 while let Some(settled) = trainer.step(until, &each).await? {
     println!("window {} {:?} at {:?}", settled.window, settled.verdict, settled.at);
     if settled.verdict == Decision::Commit && settled.at.version % 100 == 0 {
-        trainer.checkpoint(Duration::from_secs(120)).await?;
+        let Some(saved) = trainer.checkpoint(Duration::from_secs(120)).await? else { break };
+        if let Err(reason) = saved.kept {
+            anyhow::bail!("checkpoint {} was not marked: {reason}", saved.window);
+        }
     }
 }
 world.finish().await?;
@@ -45,15 +49,46 @@ Each `step` is one window. The driver calls `each` once for every coordinate
 the process runs, all of them together, because a coordinate waits for its
 peers inside the row. Inside it the program follows its row under `at.pass()`
 on the samples of `at.samples()`, and hands the run and its seeds to
-`at.backward`. Bind [parameters](optimizers.md#values-held-in-parts) when
-declaring the inputs, not again on the way back. `at.inputs` looks them up
-in this seat's store and calls the closure only for unnamed operands (here
-just the samples). The row's names, ranges and training selection determine
-which gradients the seat keeps for `Commit`.
+`at.backward`.
+
+Bind parameters when declaring the inputs, not again on the way back.
+`at.inputs` looks them up in this seat's store and calls the closure only
+for unnamed operands (here just the samples). The row identifies the gradients
+returned to this seat. The optimizer keeps only those for parameters it updates.
 
 A run that keeps nothing is built with
 `Trainer::new(&world, seats, &samples, 0, Position::default())` and enters no
 lineage: it has no log and takes no checkpoint.
+
+## Bind the weights
+
+In one process, [place a parameter](optimizers.md#values-held-in-parts)
+with `Parameter::place` to give each range one updater even when several
+slices use it. The mesh can broadcast a stored weight or gather its pieces.
+
+In a [job of gangs](../tensors/mesh.md#replicas-in-gangs), only the sum of
+an input's gradient crosses between gangs. A weight cannot be broadcast or
+gathered from another gang. Use a data-parallel `InputBinding` instead:
+each replica stores and updates its own copy. For example, for a weight
+whose `label` is replicated along `MeshAxis::Replica` and may be sharded
+along `MeshAxis::Slice`:
+
+```rust,ignore
+use clumsy_tensor::mesh::{Declared, InputBinding};
+
+let gate = Declared {
+    binding: Some(InputBinding {
+        name: "gate".into(),
+        gradient: Some(label.layout.clone()),
+        compute: label.layout.clone(),
+    }),
+    label,
+    tracked: true,
+};
+```
+
+Give `gate` to `dry_run` alongside the samples cut across replicas.
+`at.inputs` and `at.backward` work the same way for both placements.
 
 ## What the driver settles
 
@@ -369,12 +404,14 @@ window, and a launcher ends the job without starting a gang again:
 - a lineage the run cannot enter: a job that was launched without one, an
   epoch the lineage has no record of, a process alone that was given no
   directory;
-- seats that hold other values than the checkpoint they resume from, and a
-  seat of a driver that keeps a lineage with a value that is both encoded and
-  described as held of a value, whole or in part;
+- when keeping a lineage, seats in this process that cannot share an optimizer
+  record, seats that hold other values than the checkpoint they resume from,
+  or an encoded value described by `Held`, whole or in part;
 - a coordinate whose closure never calls `at.backward`, or calls it twice;
-- an input named as a parameter the optimizer does not hold, and two inputs
-  named as one parameter;
+- a binding that disagrees with the store's name, ranges, selection or
+  format, a tracked parameter the optimizer does not hold, or two inputs
+  named as one parameter. Errors from the program's operand closure keep
+  their own status;
 - a parameter the optimizer updates that no cotangent comes back for, or one
   of other dims or another element type than its parameter declares, or one
   that is not an F32, an F64 or a BF16 tensor;
@@ -476,6 +513,9 @@ lists them.
 - Every process of a run sees the directory of its lineage, on a filesystem
   with hard links. The coordinates of replica 0 hold the same host metadata
   in their stores, so every one of them trains the same named values.
+  `Trainer::resume` checks the optimizer bindings of the seats in this
+  process before training. Checks across processes still happen at
+  publication: inspect `Saved::kept` before relying on a checkpoint.
 - A checkpoint cuts dense values. A value that is both encoded, as a BNB8
   weight is, and described as held of a value, whole or in part, is refused
   where the driver that keeps a lineage is built, before a window is run. A

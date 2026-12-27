@@ -834,8 +834,8 @@ partials do not compile.
 
 Named [mesh inputs](../tensors/mesh.md#going-backward) can use separate
 storage, gradient and compute layouts. Changing layouts uses the transitions
-above; it can require a full replica. The row cannot move a pin or introduce
-one on an axis that was spread.
+above; it can require a full replica. On an axis longer than one the row
+cannot introduce or move a pin. A pin at the only index is a replica.
 
 A value whose uses send back cotangents spread otherwise than its own gets
 them through a backward exchange, which is an all-reduce, an all-gather or a
