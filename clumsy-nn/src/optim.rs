@@ -2,6 +2,7 @@
 use crate::{
     DType,
     DTypeCapabilities,
+    Held,
     Init,
     NamedVar,
     ParameterPolicy,
@@ -211,8 +212,8 @@ pub struct AdamW<T = f32> {
 impl AdamW<f32> {
     /// F32 working precision with BNB8 moments for native F32/BF16 parameters,
     /// dense moments otherwise, and no separate master weights for fresh state.
-    /// A parameter that its store [describes as held](crate::VarStore::declare_held)
-    /// has dense moments.
+    /// A [held](crate::VarStore::declare_held) parameter must keep each BNB8 block
+    /// intact in storage. Use [`MomentPolicy::Dense`] for cuts inside a block.
     pub async fn new(parameters: Parameters, config: AdamWConfig, variables: VarBuilder) -> Result<Self> {
         Self::new_typed(parameters, config, variables).await
     }
@@ -269,9 +270,16 @@ impl<T: OptimizerElement + Serialize + DeserializeOwned> AdamW<T> {
         let mut selected: Vec<_> = parameters.iter().collect();
         selected.sort_by(|a, b| a.name().cmp(b.name()));
         let mut bindings = Vec::with_capacity(selected.len());
-        for p in &selected {
-            let value = p.variable().tensor();
+        let mut active = Vec::with_capacity(parameters.active_len());
+        for p in selected {
+            let variable = p.variable();
+            let value = variable.tensor();
             let policy = p.resolved_policy();
+            let bnb8_supported = value
+                .format()
+                .supports_optimizer_state(T::DTYPE, clumsy_tensor::OptimizerStateFormat::Bnb8);
+            let moment_format = options.moments.resolve(variable, bnb8_supported);
+            let encoded = matches!(moment_format, MomentFormat::Bnb8 { .. });
             if policy.enabled {
                 ensure!(
                     value.format().supports_optimizer_dtype(T::DTYPE),
@@ -283,36 +291,25 @@ impl<T: OptimizerElement + Serialize + DeserializeOwned> AdamW<T> {
                     "AdamW execution owner mismatch for {}",
                     p.name()
                 );
-            }
-            if policy.enabled {
                 let mut resolved = config;
                 resolved.weight_decay = policy.decay.resolve_typed(config.weight_decay)?;
                 resolved.validate()?;
-            }
-            let bnb8_supported = value
-                .format()
-                .supports_optimizer_state(T::DTYPE, clumsy_tensor::OptimizerStateFormat::Bnb8);
-            // A value that is held in parts keeps state that is cut as the value is, and the
-            // codes and scales of BNB8 are blocks over one tensor's own order. So such a
-            // parameter has dense moments wherever it is held, also where that is all of it:
-            // its record is then the same on every holder.
-            let moment_format = match p.variable().held() {
-                None => options.moments.resolve(value.numel(), bnb8_supported),
-                Some(_) => {
+                // Check every cut before writing the record or allocating any state. Only
+                // the buffers carry local ranges; the binding is the same on every owner.
+                let blocks = if encoded {
                     ensure!(
-                        !policy.enabled || !matches!(options.moments, MomentPolicy::Bnb8 { .. }),
-                        "AdamW parameter {} is described as held and keeps dense moments, not BNB8",
-                        p.name()
+                        bnb8_supported,
+                        "BNB8 moments require F32 arithmetic and a registered native parameter kernel"
                     );
-                    MomentFormat::Dense
-                }
-            };
-            let encoded = matches!(moment_format, MomentFormat::Bnb8 { .. });
-            if policy.enabled && encoded {
-                ensure!(
-                    bnb8_supported,
-                    "BNB8 moments require F32 arithmetic and a registered native parameter kernel"
-                );
+                    variable
+                        .held()
+                        .map(|held| held.block_ranges(Bnb8Moments::BLOCK))
+                        .transpose()
+                        .with_context(|| format!("BNB8 storage for {}", p.name()))?
+                } else {
+                    None
+                };
+                active.push((bindings.len(), variable, blocks));
             }
             let (first, second) = if encoded {
                 ("first_codes", "second_codes")
@@ -320,8 +317,8 @@ impl<T: OptimizerElement + Serialize + DeserializeOwned> AdamW<T> {
                 ("first_moment", "second_moment")
             };
             bindings.push(Binding {
-                name: p.variable().shared_name(),
-                shape: p.variable().whole_dims(),
+                name: variable.shared_name(),
+                shape: variable.whole_dims(),
                 dtype: value.dtype(),
                 gradient_dtype: p.resolved_gradient_dtype()?,
                 policy: policy.clone(),
@@ -403,15 +400,12 @@ impl<T: OptimizerElement + Serialize + DeserializeOwned> AdamW<T> {
         // Test write capability before creating buffers. On later failure, retain
         // the incomplete marker instead of silently initializing a partial resume.
         variables.set_metadata(STATE, &record)?;
-        let mut slots = Vec::with_capacity(parameters.active_len());
-        for (record_index, p) in selected.iter().enumerate().filter(|(_, p)| p.options().enabled) {
-            // State has the dims of the tensor that is held, and holds of its own value what
-            // the parameter holds of its.
-            let shape: Vec<usize> = p.variable().tensor().layout().dims().collect();
-            let (shape, held) = (shape.as_slice(), p.variable().held());
-            let dense = async |suffix: &str| {
-                let name = moment(p.name(), suffix);
+        let mut slots = Vec::with_capacity(active.len());
+        for (record_index, variable, blocks) in active {
+            let buffer = async |suffix: &str, dtype: DType, shape: &[usize], held: Option<&Held>| {
+                let name = moment(variable.name(), suffix);
                 let buffer = variables
+                    .with_dtype(dtype)
                     .request_buffer_mut(shape, &name, fresh.then_some(Init::Zeros))
                     .await?;
                 if let Some(held) = held {
@@ -419,47 +413,26 @@ impl<T: OptimizerElement + Serialize + DeserializeOwned> AdamW<T> {
                 }
                 anyhow::Ok(buffer)
             };
+            let shape: Box<[_]> = variable.tensor().layout().dims().collect();
+            let dense = |suffix| buffer(suffix, T::DTYPE, &shape, variable.held());
             let moments = match &bindings[record_index].moment_format {
                 MomentFormat::Dense => Moments::Dense {
                     first: dense("first_moment").await?,
                     second: dense("second_moment").await?,
                 },
                 MomentFormat::Bnb8 { .. } => {
-                    let numel = p.variable().tensor().numel();
-                    let blocks = numel.div_ceil(Bnb8Moments::BLOCK);
-                    let first = variables
-                        .with_dtype(DType::U8)
-                        .request_buffer_mut(&[numel], &moment(p.name(), "first_codes"), fresh.then_some(Init::Zeros))
-                        .await?;
+                    let numel = variable.tensor().numel();
+                    let count = numel.div_ceil(Bnb8Moments::BLOCK);
+                    let (codes, scales) = blocks.as_ref().map(|(codes, scales)| (codes, scales)).unzip();
+                    let first = buffer("first_codes", DType::U8, &[numel], codes).await?;
                     if fresh {
                         first.clone().fill(127u8).await?;
                     }
                     Moments::Bnb8(Bnb8Moments {
                         first,
-                        second: variables
-                            .with_dtype(DType::U8)
-                            .request_buffer_mut(
-                                &[numel],
-                                &moment(p.name(), "second_codes"),
-                                fresh.then_some(Init::Zeros),
-                            )
-                            .await?,
-                        first_scale: variables
-                            .with_dtype(DType::F32)
-                            .request_buffer_mut(
-                                &[blocks],
-                                &moment(p.name(), "first_scale"),
-                                fresh.then_some(Init::Zeros),
-                            )
-                            .await?,
-                        second_scale: variables
-                            .with_dtype(DType::F32)
-                            .request_buffer_mut(
-                                &[blocks],
-                                &moment(p.name(), "second_scale"),
-                                fresh.then_some(Init::Zeros),
-                            )
-                            .await?,
+                        second: buffer("second_codes", DType::U8, &[numel], codes).await?,
+                        first_scale: buffer("first_scale", DType::F32, &[count], scales).await?,
+                        second_scale: buffer("second_scale", DType::F32, &[count], scales).await?,
                     })
                 }
             };
@@ -467,9 +440,7 @@ impl<T: OptimizerElement + Serialize + DeserializeOwned> AdamW<T> {
                 let mut value = dense("master").await?;
                 if fresh {
                     clumsy_tensor::no_grad(async {
-                        value
-                            .set(&p.variable().tensor().detach().to_dtype(T::DTYPE).await?)
-                            .await
+                        value.set(&variable.tensor().detach().to_dtype(T::DTYPE).await?).await
                     })
                     .await?;
                 }
@@ -478,7 +449,7 @@ impl<T: OptimizerElement + Serialize + DeserializeOwned> AdamW<T> {
                 None
             };
             slots.push(Slot {
-                variable: p.variable().clone(),
+                variable: variable.clone(),
                 moments,
                 master,
                 record_index,

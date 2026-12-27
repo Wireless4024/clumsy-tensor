@@ -836,6 +836,8 @@ Named [mesh inputs](../tensors/mesh.md#going-backward) can use separate
 storage, gradient and compute layouts. Changing layouts uses the transitions
 above; it can require a full replica. On an axis longer than one the row
 cannot introduce or move a pin. A pin at the only index is a replica.
+For [AdamW in `clumsy-nn`](../training/optimizers.md#values-held-in-parts),
+BNB8 blocks must stay intact in storage but can span compute slices.
 
 A value whose uses send back cotangents spread otherwise than its own gets
 them through a backward exchange, which is an all-reduce, an all-gather or a

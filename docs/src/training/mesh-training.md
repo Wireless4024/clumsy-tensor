@@ -227,8 +227,8 @@ window is left without one, with its cause, when:
 
 A checkpoint restores into seats that hold the same values as it does:
 the same names, element types and roles, each described as held of a whole of
-the same dims. What part of a value a seat holds is free, so the checkpoint of
-one mesh loads on another that cuts the values differently. A mesh of one
+the same dims. Another mesh may cut the values differently, subject to the
+optimizer's [storage boundaries](optimizers.md#values-held-in-parts). A mesh of one
 coordinate holds every value whole, and says so with `Held::entire`. A value
 nobody describes is restored whole into a tensor of its shape. A process
 reads a value only from the parts that hold some of what its seats hold of
@@ -516,10 +516,10 @@ lists them.
   `Trainer::resume` checks the optimizer bindings of the seats in this
   process before training. Checks across processes still happen at
   publication: inspect `Saved::kept` before relying on a checkpoint.
-- A checkpoint cuts dense values. A value that is both encoded, as a BNB8
-  weight is, and described as held of a value, whole or in part, is refused
-  where the driver that keeps a lineage is built, before a window is run. A
-  driver that keeps none trains with it.
+- A checkpoint cuts dense tensors. This includes the U8 codes and F32 scales
+  of [BNB8 moments](optimizers.md#values-held-in-parts). A model weight in
+  an encoded storage format with a `Held` description, whole or in part,
+  is refused when the driver enters a lineage.
 - Publishing a checkpoint reads no value: it compares what the parts say
   they hold, range by range. Restoring one has a value at a time in host
   memory: what a part holds of the value it is writing, beside it the value
@@ -535,7 +535,7 @@ lists them.
   gives the memory back instead. The writing leaves that thread and puts a
   part in its file a value at a time.
 - The largest checkpoint that has been taken and restored holds 1,073,741,824
-  F32 parameters and the moments of their AdamW: 12 GiB over 8 slices, in one
+  F32 parameters and dense AdamW moments: 12 GiB over 8 slices, in one
   process on a HIP card, by
   [mesh_checkpoint.rs](https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-nn/examples/mesh_checkpoint.rs)
   in a release build, which takes two. The stores were read and hashed in 1.7

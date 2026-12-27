@@ -274,6 +274,22 @@ fn record(state: &VarStore) -> BTreeMap<String, Rc<str>> {
 
 const STEPS: usize = 5;
 
+// These tiny projections split a single BNB8 block. Choose dense moments on every holder.
+async fn dense_adam<T: Real>(model: &VarStore, state: &VarStore) -> Result<AdamW<T>> {
+    let options = AdamWOptions {
+        moments: MomentPolicy::Dense,
+        ..Default::default()
+    };
+    AdamW::new_with_options(
+        model.parameters(),
+        config(),
+        StepSchedules::default(),
+        options,
+        builder::<T>(state),
+    )
+    .await
+}
+
 /// AdamW over the parts of a value against AdamW over all of it, with the same cotangents.
 async fn the_parts_take_the_steps_of_the_whole<T: Real>() -> Result<()> {
     let whole = [6, 4];
@@ -288,7 +304,7 @@ async fn the_parts_take_the_steps_of_the_whole<T: Real>() -> Result<()> {
     for held in &cuts {
         let model = holder::<T>(&[("weight", weights.clone(), held.clone())])?;
         let state = VarStore::new();
-        let adam = AdamW::<T>::new_typed(model.parameters(), config(), builder::<T>(&state)).await?;
+        let adam = dense_adam::<T>(&model, &state).await?;
         stores.push((model, state, adam));
     }
     for step in 0..STEPS {
@@ -424,51 +440,56 @@ async fn placement_of_whole_inputs_preserves_bnb8_and_optimizer_exclusions() -> 
 }
 
 #[clumsy_compute_macros::test]
-async fn a_value_that_is_described_keeps_dense_moments() -> Result<()> {
-    let whole = [300, 4];
+async fn bnb8_policy_and_block_boundaries_use_global_positions() -> Result<()> {
+    let whole = [2, 768];
     let weights = wave(&whole, 0.4);
-    let moments = |state: &VarStore| {
-        let names = state.info().into_iter().map(|info| info.name.to_string());
-        names
-            .filter(|name| name.contains("parameters.weight."))
-            .collect::<Vec<_>>()
+    let model = |held| holder::<f32>(&[("weight", weights.clone(), held)]);
+    let columns = |range| Held::new(&whole, [(1, range)]);
+    let options = AdamWOptions {
+        moments: MomentPolicy::Bnb8 { min_elements: 1024 },
+        ..Default::default()
     };
-    // A plain F32 value takes the compressed moments by default.
-    let plain = VarStore::new();
-    let values: Vec<f32> = weights.iter().map(|value| *value as f32).collect();
-    plain.insert_parameter("weight", TensorMut::from_slice(&values, &whole)?)?;
-    let state = VarStore::new();
-    AdamW::<f32>::new_typed(plain.parameters(), config(), builder::<f32>(&state)).await?;
-    assert!(moments(&state).iter().any(|name| name.ends_with("first_codes")));
-
-    // A described value has dense ones, held whole or in part, and its holders write one record.
-    let mut records = Vec::new();
-    for held in [Held::entire(&whole), Held::new(&whole, [(0, 100..300)])?] {
-        let model = holder::<f32>(&[("weight", weights.clone(), held.clone())])?;
-        let state = VarStore::new();
-        AdamW::<f32>::new_typed(model.parameters(), config(), builder::<f32>(&state)).await?;
-        let names = moments(&state);
-        assert!(names.iter().any(|name| name.ends_with("first_moment")), "{names:?}");
-        assert!(!names.iter().any(|name| name.ends_with("first_codes")), "{names:?}");
-        records.push(record(&state));
-
-        // Asking for the compressed moments by name is refused.
-        let options = AdamWOptions {
-            moments: MomentPolicy::Bnb8 { min_elements: 0 },
-            ..Default::default()
-        };
-        let state = VarStore::new();
-        let asked = AdamW::<f32>::new_with_options(
-            model.parameters(),
-            config(),
+    let make = async |held, state: &VarStore, options| {
+        AdamW::new_with_options(
+            model(held)?.parameters(),
+            config::<f32>(),
             StepSchedules::default(),
             options,
-            builder::<f32>(&state),
-        );
-        let refused = asked.await.err().expect("compressed moments of a described value");
-        assert!(refused.to_string().contains("dense moments"), "{refused:#}");
+            builder::<f32>(state),
+        )
+        .await
+    };
+
+    // 512 local elements, but 1,536 in the parameter. The middle block of
+    // each row is held here: two disjoint ranges of both codes and scales.
+    let state = VarStore::new();
+    let adam = make(columns(256..512)?, &state, options).await?;
+    assert_eq!(adam.encoded_moments("weight")?.first_scale.numel(), 2);
+    let full = VarStore::new();
+    make(Held::entire(&whole), &full, options).await?;
+    assert_eq!(record(&state), record(&full));
+    let codes = Held::new(&[1536], [(0, 256..512), (0, 1024..1280)])?;
+    let scales = Held::new(&[6], [(0, 1..2), (0, 4..5)])?;
+    for info in state.info() {
+        let expected = if info.dtype == DType::U8 { &codes } else { &scales };
+        assert_eq!(info.held.as_ref(), Some(expected), "{}", info.name);
     }
-    assert_eq!(records[0], records[1]);
+    // Equal local shapes are not interchangeable on direct state lookup.
+    assert!(make(columns(0..256)?, &state, options).await.is_err());
+
+    // Even a multiple of 256 elements can contain pieces of different blocks.
+    for (cut, options) in [(0..128, AdamWOptions::default()), (128..384, options)] {
+        let state = VarStore::new();
+        let error = make(columns(cut)?, &state, options).await.err().expect("split block");
+        assert!(format!("{error:#}").contains("splits"), "{error:#}");
+        assert!(state.is_empty() && state.metadata().is_empty());
+    }
+    let dense = AdamWOptions {
+        moments: MomentPolicy::Bnb8 { min_elements: 1537 },
+        ..options
+    };
+    let adam = make(columns(0..128)?, &VarStore::new(), dense).await?;
+    assert!(adam.moments("weight").is_ok());
     Ok(())
 }
 
@@ -570,7 +591,7 @@ async fn trained<T: Real>(mesh: MeshShape, samples: &[usize], inner: &[usize]) -
             .collect();
         let model = holder::<T>(&wholes)?;
         let state = VarStore::new();
-        let adam = AdamW::<T>::new_typed(model.parameters(), config(), builder::<T>(&state)).await?;
+        let adam = dense_adam::<T>(&model, &state).await?;
         let samples = tensor::<T>(&part(&wave(DIMS[0], 0.4), &held[0]), &held[0].dims())?;
         seats.push(Seat {
             coord,
@@ -640,9 +661,7 @@ async fn the_coordinates_of_a_mesh_train_what_a_world_of_one_trains() -> Result<
     let began = wave(DIMS[2], 2.4);
     assert_ne!(read::<f64>(&alone.model.get(NAMES[2])?)?, began);
 
-    // In F32 moments that were dense only where a value is cut would give the World of one,
-    // which holds every value whole, another record than the mesh. A described value has dense
-    // ones wherever it is held, so the records of the two worlds are one.
+    // The F32 record must also agree between the world of one and the mesh.
     let one = trained::<f32>(MeshShape::new(1, 1, 1)?, &[], &[]).await?;
     let six = trained::<f32>(MeshShape::new(3, 1, 2)?, &[1, 3], &[2]).await?;
     for seat in &six {

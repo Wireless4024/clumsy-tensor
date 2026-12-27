@@ -104,8 +104,18 @@ async fn seats(world: &World, label: &ValueLabel, device: &Device, init: Init) -
             .await?;
         let kept = VarStore::new();
         let state = VarBuilder::from_store(kept.clone(), DType::F32, device.clone()).pp("optimizer");
-        let schedules = StepSchedules::default();
-        let optimizer = AdamW::<f32>::new_scheduled(model.parameters(), AdamWConfig::default(), schedules, state);
+        // Measure the dense three-tensor checkpoint, independent of the automatic moment policy.
+        let options = AdamWOptions {
+            moments: MomentPolicy::Dense,
+            ..Default::default()
+        };
+        let optimizer = AdamW::<f32>::new_with_options(
+            model.parameters(),
+            AdamWConfig::default(),
+            StepSchedules::default(),
+            options,
+            state,
+        );
         seats.push(Seat::new(*coord, model, kept, optimizer.await?)?);
     }
     Ok(seats)

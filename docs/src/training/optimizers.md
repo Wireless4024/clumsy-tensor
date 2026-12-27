@@ -100,11 +100,13 @@ define the admitted combinations.
 retained representation independently of the update coefficients.
 
 - `MomentPolicy::Auto` uses BNB8 whenever supported, with **no size threshold**.
-  A value that is [described as held](#values-held-in-parts) keeps dense
-  moments instead.
 - `Dense` keeps both moments in the working dtype.
-- `Bnb8 { min_elements }` explicitly keeps smaller tensors dense; parameters
+- `Bnb8 { min_elements }` compares the threshold with the **whole parameter**,
+  not the part held here. Smaller parameters stay dense; enabled parameters
   meeting the threshold must support BNB8.
+
+If the policy selects BNB8, [storage cuts](#values-held-in-parts) must keep
+each block intact. A split block is an error, not a reason to switch formats.
 
 For [first-order training on WGPU](../backends/wgpu.md#first-order-training),
 `Auto` selects by format, not by device limits. Vulkan SPIR-V needs nine
@@ -202,14 +204,15 @@ A process of a [mesh program](../tensors/mesh.md) may hold a part of a value,
 some rows of a weight say, beside values it holds whole. Declare a dense
 parameter by its canonical name, global dimensions, element type and training
 policy. Place it separately. For example, store a projection by column, form
-the complete gradient on each slice and use the weight by output row:
+the complete gradient on each slice and use the weight by output row. For
+two slices, cut the 768 columns at 256 and the five rows at two:
 
 ```rust,ignore
 use clumsy_nn::{DType, ParameterPolicy, VarStore, mesh::Parameter};
 use clumsy_tensor::mesh::dry_run;
 
 let gate = Parameter {
-    name: "gate".into(), dims: [5, 4].into(), dtype: DType::F32,
+    name: "gate".into(), dims: [5, 768].into(), dtype: DType::F32,
     policy: ParameterPolicy::default(),
 }.place(columns, Some(replicated), rows)?;
 let plan = dry_run(mesh, [samples, gate.declared()], project).await?;
@@ -245,22 +248,29 @@ value that is held whole too when other holders have parts of its neighbours:
 the [window driver](mesh-training.md) settles their steps together.
 
 An ordinary parameter without `Held` can bind only to a whole value of
-the declared shape. It keeps the usual AdamW moment policy, including
-BNB8 when supported. `PlacedParameter::load` declares `Held` even for
-a whole value; the table below applies to these described values.
+the declared shape. `PlacedParameter::load` declares `Held` even for a
+whole value, so a mesh checkpoint can restore it under another legal cut.
+
+For **BNB8**, number each parameter's elements in global row-major order.
+Each group of 256 belongs to one updater, including a shorter group at the
+very end. In the example, the first slice owns blocks 0, 3, 6, 9 and 12.
+Moving the column cut to 128 would split a block in every row. AdamW rejects
+that storage when constructed. Change the storage cut or choose `Dense`
+explicitly. A compute cut can cross blocks: backward returns the gradient to
+the owner before the update.
 
 | What | For a described value |
 | --- | --- |
 | Optimizer record | Keeps the dims of the whole value. Holders with the same named parameters write the same record regardless of their cuts |
-| Moments and master weights | Dense, of the dims of the tensor held, and described as the parameter is. `MomentPolicy::Auto` means dense, and `Bnb8 { .. }` is refused for a parameter the optimizer updates: BNB8 blocks follow one tensor's own order. Dense F32 moments take 8 bytes an element where BNB8 takes about 2 |
+| Dense moments and optional master weight | Same shape and ranges as the stored parameter |
+| BNB8 moments | Both U8 code arrays follow the flat element ranges. Both F32 scale arrays follow the corresponding block indices. A new cut moves these bytes without decoding or requantizing |
 | Checkpoint | The [state manifest][checkpoint] says what each tensor holds. A store's own file is restored only into a store that holds the same part of every value, so a file of another holder with tensors of the same shape is refused. The [checkpoint of a mesh program](mesh-training.md#keep-a-lineage-and-go-on-from-a-checkpoint) is the files of every holder, and restores a value into whatever part of it a store holds |
 | `Sgd`, `Muon`, `clip_grad_norm` | Refuse a parameter that holds a part. Muon's update and a gradient norm are functions of the whole value. All three take a value that is described as whole |
 
-An update is one element at a time, so nothing crosses between the holders for
-it: a holder of a part ends with the bits one owner of the whole has at those
-elements, given the same cotangents. Hand on what `Run::backward` returns as it
-is, zeros included, since a cotangent that is left out skips the step for that
-value in one process only. Every process must take the same steps.
+The update needs no exchange between holders once each has its cotangents:
+dense moments update per element, BNB8 per intact block. Hand on what
+`Run::backward` returns, zeros included. Omitting a cotangent skips the
+step for that value in one process only. Every process must take the same steps.
 
 The [window driver and checkpoint limits](mesh-training.md#limits) still
 apply. In particular, pinning storage can give seats different sets of names:

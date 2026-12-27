@@ -416,7 +416,12 @@ async fn train<T: Real>(world: &World, asked: &Asked, until: Position, replay: V
         }
         let kept = VarStore::new();
         let state = VarBuilder::from_store(kept.clone(), T::DTYPE, device.clone()).pp("optimizer");
-        let mut adam = AdamW::<T>::new_scheduled(model.parameters(), config(), schedules, state).await?;
+        // The tiny projections split a single BNB8 block and this fixture inspects dense moments.
+        let options = AdamWOptions {
+            moments: MomentPolicy::Dense,
+            ..Default::default()
+        };
+        let mut adam = AdamW::<T>::new_with_options(model.parameters(), config(), schedules, options, state).await?;
         if asked.ahead && odd {
             let nothing = async |parameter: &NamedVar| {
                 let dims: Vec<usize> = parameter.tensor().layout().dims().collect();
@@ -697,12 +702,19 @@ async fn coded(device: &Device) -> Result<Tensor> {
     coded.with_dequant_dtype(DType::BF16)?.reshape(&[4, 64])
 }
 
-/// An empty directory of this test process under `name`.
+/// Parallel tests can launch jobs with the same name. Claim a fresh directory for each call.
 fn scratch(name: &str) -> PathBuf {
-    let directory = std::env::temp_dir().join(format!("clumsy-train-{name}-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&directory);
-    std::fs::create_dir_all(&directory).unwrap();
-    directory
+    let root = std::env::temp_dir();
+    let pid = std::process::id();
+    let mut index = 0;
+    loop {
+        let directory = root.join(format!("clumsy-train-{name}-{pid}-{index}"));
+        match std::fs::create_dir(&directory) {
+            Ok(()) => return directory,
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => index += 1,
+            Err(error) => panic!("create {}: {error}", directory.display()),
+        }
+    }
 }
 
 fn verdicts(left: &Left) -> Vec<Decision> {
@@ -1791,6 +1803,157 @@ fn the_seeds_of_a_window_are_weighed_by_the_samples_of_its_cut() {
             }
         }
     }
+}
+
+/// Train through a row cut inside a block, moving only whole blocks between updaters.
+/// Each row is half a block; the last row of the matrix is the short global tail.
+#[clumsy_compute_macros::test]
+async fn bnb8_checkpoint_changes_block_owners_without_requantizing() -> Result<()> {
+    use clumsy_compute::{
+        BF16,
+        Cast,
+    };
+    use clumsy_tensor::bytes::to_le_bytes;
+    use clumsy_tensor::mesh::{
+        MeshValue,
+        RegionOutput,
+        Spread,
+    };
+
+    let dims = [7, 128];
+    let weights = wave(&dims, 0.4);
+    let load = |held: &Held| {
+        let values: Vec<_> = part(&weights, held)
+            .into_iter()
+            .map(|x| (x as f32).conv::<BF16>())
+            .collect();
+        TensorMut::from_slice(&values, &held.dims())
+    };
+    let model = VarStore::for_training()?;
+    model.insert_parameter("weight", load(&Held::entire(&dims))?)?;
+    let state = VarStore::new();
+    let mut owner = AdamW::new(model.parameters(), config(), builder::<f32>(&state)).await?;
+    let directory = scratch("bnb8");
+    let shape = MeshShape::new(1, 1, 2)?;
+    let replica = MeshLayout::at(shape, MeshCoord::ORIGIN)?.across(SLICE, Spread::Replica)?;
+    let rows = |pieces| {
+        replica.clone().across(
+            SLICE,
+            Spread::Shard {
+                tensor_axis: 0,
+                pieces: Arc::new(pieces),
+            },
+        )
+    };
+    let compute = rows(PieceMap::new(7, 1, &[3], &[0, 1], 2)?)?;
+    let samples = ValueLabel {
+        layout: replica.clone(),
+        dims: [1].into(),
+        format: clumsy_tensor::StorageFormat::Dense(DType::F32),
+    };
+    let first: [&[usize]; 2] = [&[0, 2, 3], &[1]];
+    let second: [&[usize]; 2] = [&[0, 1, 2], &[3]];
+    let epochs = [
+        (PieceMap::new(7, 1, &[2, 4], &[0, 1, 0], 2)?, first),
+        (PieceMap::new(7, 1, &[6], &[0, 1], 2)?, second),
+    ];
+    for (epoch, (pieces, blocks)) in epochs.into_iter().enumerate() {
+        let world = World::enter(shape, &Device::Cpu).await?;
+        let weight = mesh::Parameter {
+            name: "weight".into(),
+            dims: dims.into(),
+            dtype: DType::BF16,
+            policy: ParameterPolicy::default(),
+        }
+        .place(rows(pieces)?, Some(replica.clone()), compute.clone())?;
+        let region = async |[value]: [MeshValue; 1]| Ok([RegionOutput::from(value)]);
+        let plan = Rc::new(dry_run(shape, [weight.declared()], region).await?);
+        world.agree(&plan).await?;
+        let mut seats = Vec::new();
+        for coord in shape.coords() {
+            let part = VarStore::for_training()?;
+            weight.load(coord, &part, async |held| load(held)).await?;
+            let kept = VarStore::new();
+            let adam = AdamW::new(part.parameters(), config(), builder::<f32>(&kept)).await?;
+            assert!(adam.master_weight("weight")?.is_none());
+            assert_eq!(
+                adam.encoded_moments("weight")?.first_scale.numel(),
+                blocks[coord.index(SLICE) as usize].len()
+            );
+            seats.push(Seat::new(coord, part, kept, adam)?);
+        }
+        let lineage = Lineage::enter(&world, Some(&directory))?;
+        let mut trainer = Trainer::resume(&world, seats, &samples, 0, &lineage).await?;
+        let check = async |trainer: &Trainer<'_, f32>, version: u64| -> Result<()> {
+            assert_eq!(
+                trainer.position(),
+                Position {
+                    version,
+                    cursor: version
+                }
+            );
+            for seat in trainer.seats() {
+                let mine = blocks[seat.coord().index(SLICE) as usize];
+                assert_eq!(seat.optimizer().parameter_update_count("weight")?, version);
+                assert_eq!(*seat.state().metadata(), *state.metadata());
+                for (local, whole) in [(seat.model(), &model), (seat.state(), &state)] {
+                    for info in whole.info() {
+                        let bytes = to_le_bytes(&whole.get(&info.name)?).await?;
+                        let width = match info.dtype {
+                            DType::BF16 => 2 * 256,
+                            DType::U8 => 256,
+                            DType::F32 => 4,
+                            other => panic!("unexpected storage {other:?}"),
+                        };
+                        let parts: Vec<_> = bytes.chunks(width).collect();
+                        let expected: Vec<_> = mine.iter().flat_map(|&block| parts[block]).copied().collect();
+                        assert_eq!(to_le_bytes(&local.get(&info.name)?).await?, expected, "{}", info.name);
+                    }
+                }
+            }
+            Ok(())
+        };
+        if epoch == 1 {
+            check(&trainer, 1).await?;
+        }
+        world.start().await?;
+        let mut gradient = wave(&dims, 1.3 + epoch as f64);
+        for (index, value) in gradient.iter_mut().enumerate() {
+            *value *= (1 + index / 256) as f64;
+        }
+        let each = async |at: &At<'_, f32>| {
+            let inputs = at.inputs(&plan, |_| unreachable!())?;
+            let run = follow(
+                &plan,
+                at.coord(),
+                at.pass(),
+                &Device::Cpu,
+                world.exchange(),
+                inputs,
+                region,
+            )
+            .await?;
+            let held = weight.local(at.coord())?.compute.unwrap();
+            let seed = tensor::<f32>(&part(&gradient, &held), &held.dims())?;
+            at.backward(run, [Some(seed)]).await
+        };
+        let version = epoch as u64 + 1;
+        let until = Position {
+            version,
+            cursor: version,
+        };
+        assert_eq!(trainer.step(until, each).await?.unwrap().verdict, Commit);
+        let seed = tensor::<f32>(&gradient, &dims)?;
+        owner.step_with(async |_| Ok(Some(seed.clone()))).await?;
+        check(&trainer, version).await?;
+        if epoch == 0 {
+            let saved = trainer.checkpoint(Duration::from_secs(30)).await?.unwrap();
+            saved.kept.expect("complete block coverage");
+        }
+        world.finish().await?;
+    }
+    std::fs::remove_dir_all(directory)?;
+    Ok(())
 }
 
 #[test]

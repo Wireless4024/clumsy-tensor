@@ -421,7 +421,8 @@ impl VarStore {
     ///
     /// A described value is saved with its description, and a checkpoint is restored only
     /// into a store that holds the same part of every value. An optimizer keeps the dims of
-    /// the whole value in its record and dense state for it.
+    /// the whole value in its record. For AdamW, the storage cut must respect the
+    /// chosen [moment policy](crate::MomentPolicy).
     pub fn declare_held(&self, name: &str, held: Held) -> Result<()> {
         let mut state = self.state.try_borrow_mut().context("named state is borrowed")?;
         let canonical = state.aliases.get(name).map_or(name, AsRef::as_ref);
