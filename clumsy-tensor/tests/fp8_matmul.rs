@@ -824,7 +824,7 @@ async fn vendor_contiguous(
         retained.push((input, allocation, output, warm, raw));
     }
     for (_, allocation, _, _, raw) in &retained {
-        assert_eq!(clumsy_tensor::quantized::encoded_bytes(&allocation).await?, *raw);
+        assert_eq!(clumsy_tensor::quantized::encoded_bytes(allocation).await?, *raw);
     }
     let after = vendor_stats(device);
     assert_eq!(after.executions - before.executions, if required { 6 } else { 0 });

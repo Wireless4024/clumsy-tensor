@@ -3,21 +3,21 @@
 use crate::arguments::InlineMatmulArgs;
 use clumsy_compute::{
     BF16,
-    launch::LaunchError,
-    memory::MemoryInfo,
     nn::gemm::cooperative::{
         self,
-        SIDE,
         WORKGROUP,
     },
 };
 
 #[clumsy_compute::kernel(plan)]
-pub fn admit(args: &InlineMatmulArgs<BF16>) -> Result<u64, LaunchError> {
+pub fn admit(args: &InlineMatmulArgs<BF16>) -> Result<u64, clumsy_compute::launch::LaunchError> {
+    use clumsy_compute::memory::MemoryInfo;
     super::alu::admit_inline(args)?;
     if args.batches != 1
         || args.k == 0
-        || ![args.m, args.n, args.k].into_iter().all(|d| d.is_multiple_of(SIDE))
+        || ![args.m, args.n, args.k]
+            .into_iter()
+            .all(|d| d.is_multiple_of(cooperative::SIDE))
         || args.lhs_strides.row != args.k
         || args.lhs_strides.column != 1
         || args.rhs_strides.row != 1
@@ -26,7 +26,7 @@ pub fn admit(args: &InlineMatmulArgs<BF16>) -> Result<u64, LaunchError> {
         || !args.rhs.is_aligned_by(16)
         || !args.output.is_aligned_by(4)
     {
-        return Err(LaunchError::InvalidWork(
+        return Err(clumsy_compute::launch::LaunchError::InvalidWork(
             "cooperative BF16 GEMM requires aligned dense rows and transposed weights in whole 16×16×16 tiles",
         ));
     }

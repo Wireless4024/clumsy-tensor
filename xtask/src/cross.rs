@@ -45,6 +45,7 @@ const C_HEADERS: [(&str, &str); 5] = [
 ];
 /// Minimum macOS version of the stub libraries; rustc's default for Apple Silicon.
 const MACOS_MINIMUM: &str = "11.0";
+pub(super) const MACOS_TARGET: &str = "aarch64-apple-darwin";
 /// The variables by which cc-rs lets a user name the C compiler for the macOS target.
 const MACOS_CC_VARIABLES: [&str; 3] = ["CC_aarch64-apple-darwin", "CC_aarch64_apple_darwin", "TARGET_CC"];
 
@@ -60,7 +61,7 @@ impl Platform {
     const fn triple(self) -> &'static str {
         match self {
             Self::Windows => "x86_64-pc-windows-gnullvm",
-            Self::Macos => "aarch64-apple-darwin",
+            Self::Macos => MACOS_TARGET,
         }
     }
 }
@@ -328,8 +329,7 @@ fn succeed(command: &mut Command, what: &str) -> Result<()> {
 /// Writes one stub per surface library below `root` and returns the directory
 /// they sit in, laid out as an SDK. A stub defines the listed symbols and carries
 /// the real library's install name, so the linker resolves imports against it and
-/// dyld binds the same names in the real library on the Mac. The C headers go
-/// under `usr/include`, where a C compiler given this root looks for them.
+/// dyld binds the same names in the real libraries on the Mac.
 fn generate_stubs(surface: &Surface, root: &Path, llc: &Path, lld: &Path) -> Result<PathBuf> {
     let objects = root.join("objects");
     let sysroot = root.join("sysroot");
@@ -377,13 +377,35 @@ fn generate_stubs(surface: &Surface, root: &Path, llc: &Path, lld: &Path) -> Res
         }
         fs::copy(&target, &alias).with_context(|| format!("copy {} to {}", target.display(), alias.display()))?;
     }
+    Ok(sysroot)
+}
+
+fn default_macos_cc() -> bool {
+    MACOS_CC_VARIABLES.iter().all(|name| env::var_os(name).is_none())
+}
+
+pub(super) fn missing_macos_cc() -> bool {
+    !cfg!(target_vendor = "apple") && default_macos_cc() && on_path("clang").is_none()
+}
+
+/// Even metadata-only checks compile the WGPU provider's C dependencies. Only
+/// a cross build that actually links needs the stub libraries alongside them.
+pub(super) fn configure_macos_c(command: &mut Command, sysroot: &Path) -> Result<()> {
+    if cfg!(target_vendor = "apple") {
+        return Ok(()); // Use the real SDK, including for host build scripts.
+    }
     let include = sysroot.join("usr/include");
     fs::create_dir_all(&include).with_context(|| format!("create {}", include.display()))?;
     for (name, text) in C_HEADERS {
         let header = include.join(name);
         fs::write(&header, text).with_context(|| format!("write {}", header.display()))?;
     }
-    Ok(sysroot)
+    command.env("SDKROOT", sysroot);
+    // The host's GNU cc rejects the Apple flags cc-rs adds for the target.
+    if default_macos_cc() {
+        command.env("CC_aarch64_apple_darwin", "clang");
+    }
+    Ok(())
 }
 
 /// The rustflags a caller exported, in Cargo's order of preference.
@@ -424,17 +446,7 @@ fn build(root: &Path, platform: Platform, found: &Found, arguments: &[OsString])
                 llc,
                 lld,
             )?;
-            // The stubs are laid out like an SDK, so rustc passes them to the linker
-            // as the system root and the linker finds libraries and frameworks there.
-            // A dependency's C is compiled against the same root.
-            command.env("SDKROOT", &sysroot);
-            // cc-rs would hand this target's C to the host `cc`, and a GNU `cc`
-            // rejects the Apple flags it adds. clang takes them, so it is the
-            // compiler unless one is named for the target. Build scripts for the
-            // host keep theirs.
-            if MACOS_CC_VARIABLES.iter().all(|name| env::var_os(name).is_none()) {
-                command.env("CC_aarch64_apple_darwin", "clang");
-            }
+            configure_macos_c(&mut command, &sysroot)?;
             // rustc drives its own lld, so no Apple SDK or cross linker takes part.
             // Cargo reads rustflags from one source and the environment outranks a
             // target table, so exported flags join this target's table; left in the

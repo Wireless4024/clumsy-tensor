@@ -8,9 +8,10 @@ use polling::{
     Events,
     Poller,
 };
+#[cfg(target_os = "linux")]
+use std::os::fd::AsRawFd;
 #[cfg(unix)]
 use std::os::fd::{
-    AsRawFd,
     BorrowedFd,
     RawFd,
 };
@@ -122,8 +123,6 @@ impl Driver {
         #[cfg(not(target_arch = "wasm32"))]
         let poller = Arc::new(Poller::new()?);
         #[cfg(target_os = "linux")]
-        let mut selected = Backend::Poll;
-        #[cfg(target_os = "linux")]
         let mut fallback_reason = None;
         #[cfg(target_os = "linux")]
         let uring = if backend == Backend::Poll {
@@ -136,16 +135,19 @@ impl Driver {
                 Ok(ring)
             });
             match ring {
-                Ok(ring) => {
-                    selected = Backend::IoUring;
-                    Some(Rc::new(RefCell::new(ring)))
-                }
+                Ok(ring) => Some(Rc::new(RefCell::new(ring))),
                 Err(error) if backend == Backend::Auto => {
                     fallback_reason = Some(format!("io_uring initialization: {error}"));
                     None
                 }
                 Err(error) => return Err(error),
             }
+        };
+        #[cfg(target_os = "linux")]
+        let selected = if uring.is_some() {
+            Backend::IoUring
+        } else {
+            Backend::Poll
         };
         #[cfg(not(any(target_os = "linux", target_arch = "wasm32")))]
         let (selected, fallback_reason) = {

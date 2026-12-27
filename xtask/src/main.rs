@@ -65,7 +65,7 @@ enum Task {
     },
     /// Prepare reusable per-crate fixtures once; tests never generate them.
     Fixture,
-    /// Lint the host feature sets and cross-compiled kernels, or one named case.
+    /// Lint the host feature sets, macOS and cross-compiled kernels, or one named case.
     Clippy(clippy::Options),
     /// Run the fixed pre-release suite, or a single named case.
     Test(release_test::Options),

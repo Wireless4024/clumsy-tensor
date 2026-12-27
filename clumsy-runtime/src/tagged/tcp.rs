@@ -82,7 +82,7 @@ struct State {
     waiters: Vec<(u64, u64, Waker)>,
     next: u64,
     error: Option<String>,
-    /// Why the session is [ending](Tcp::end), while frames may still be unread.
+    /// Why the fabric is ending the session, while frames may still be unread.
     ending: Option<String>,
 }
 pub(super) struct Tcp {
@@ -110,6 +110,7 @@ impl Tcp {
     /// the peer answers by closing, and the reader [fails](Self::fail) the session with `cause` when it reaches
     /// the end: a frame that waits unread in the socket is still taken. A wait for a frame lasts until the peer
     /// has answered, so a peer that does not run keeps it.
+    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
     pub fn end(&self, cause: String) {
         let mut s = self.state.borrow_mut();
         if s.error.is_some() || s.ending.is_some() {
@@ -120,7 +121,7 @@ impl Tcp {
         let _ = self.socket.shutdown(Shutdown::Write);
     }
     /// End the session now. Frames that were read stay to be taken, and every wait past them gives the cause:
-    /// the one the session was [ending](Self::end) for, when there is one, and `msg` otherwise.
+    /// the fabric's reason when it is already ending the session, and `msg` otherwise.
     pub fn fail(&self, msg: String) {
         let mut s = self.state.borrow_mut();
         if s.error.is_some() {

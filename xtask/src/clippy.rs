@@ -1,6 +1,7 @@
-//! Strict host feature and kernel target checks. A failing case must not hide its neighbours.
+//! Strict host, cross-platform and kernel checks. A failing case must not hide its neighbours.
 use crate::{
     Family,
+    cross,
     toolchain,
 };
 use anyhow::{
@@ -51,6 +52,9 @@ enum Case {
     /// Host CUDA, HIP, WGPU, GGML, fastrace and driver profiling together.
     #[value(name = "clippy-host-combined")]
     Combined,
+    /// Apple Silicon macOS libraries and the portable WGPU benchmark.
+    #[value(name = "clippy-macos")]
+    Macos,
     /// Generic AArch64 Linux compute and kernel libraries.
     #[value(name = "clippy-aarch64")]
     Aarch64,
@@ -80,6 +84,10 @@ impl Case {
         )
     }
 
+    fn target_dir(self, root: &Path) -> std::path::PathBuf {
+        root.join("target/clippy").join(&*self.name())
+    }
+
     fn command(self, root: &Path) -> Result<Command> {
         let mut cargo = Command::new(toolchain::tool("CARGO", "cargo"));
         cargo.current_dir(root).args([
@@ -96,10 +104,16 @@ impl Case {
             // compile concurrently without contending with the host build.
             cargo
                 .arg("--target-dir")
-                .arg(root.join("target/clippy").join(&*self.name()))
-                .args(["--lib", "--no-default-features", "-p", "clumsy-compute"])
+                .arg(self.target_dir(root))
+                .args(["--lib", "--no-default-features"])
                 .env_remove("RUSTFLAGS")
                 .env_remove("CARGO_ENCODED_RUSTFLAGS");
+        }
+        if matches!(
+            self,
+            Self::Aarch64 | Self::Nvptx64 | Self::Wave32 | Self::Wave64 | Self::Spirv
+        ) {
+            cargo.args(["-p", "clumsy-compute"]);
             for &family in Family::ALL {
                 let package = family.package();
                 cargo.args(["-p", &package]);
@@ -145,6 +159,28 @@ impl Case {
                     ]);
                 }
             }
+            Self::Macos => {
+                // Select the libraries explicitly: linting the example alone
+                // would leave warnings in its dependencies out of the gate.
+                cargo.args([
+                    "--target",
+                    cross::MACOS_TARGET,
+                    "-p",
+                    "clumsy-runtime",
+                    "-p",
+                    "clumsy-gpu-driver",
+                    "-p",
+                    "clumsy-wgpu-backend",
+                    "-p",
+                    "clumsy-tensor",
+                    "--features",
+                    "clumsy-tensor/wgpu",
+                    "--example",
+                    "clumsy-bench",
+                ]);
+                // Use rustc's target defaults, not the build machine's CPU.
+                cargo.env("CARGO_ENCODED_RUSTFLAGS", "");
+            }
             Self::Aarch64 => {
                 cargo
                     .args(["--target", "aarch64-unknown-linux-gnu", "-Zbuild-std=std,panic_abort"])
@@ -164,6 +200,10 @@ impl Case {
     fn prerequisite(self, sysroot: &Path) -> Option<&'static str> {
         let rustlib = sysroot.join("lib/rustlib");
         match self {
+            Self::Macos if !rustlib.join(cross::MACOS_TARGET).join("lib").is_dir() => {
+                Some("missing aarch64-apple-darwin target; run rustup target add aarch64-apple-darwin")
+            }
+            Self::Macos if cross::missing_macos_cc() => Some("missing clang; set CC_aarch64_apple_darwin"),
             Self::Nvptx64 if !rustlib.join("nvptx64-nvidia-cuda/lib").is_dir() => {
                 Some("missing nvptx64-nvidia-cuda target")
             }
@@ -255,6 +295,9 @@ pub fn run(root: &Path, options: Options) -> Result<()> {
                 Ok(Outcome::Unverified(reason))
             } else {
                 case.command(root).and_then(|mut command| {
+                    if case == Case::Macos {
+                        cross::configure_macos_c(&mut command, &case.target_dir(root).join("sysroot"))?;
+                    }
                     server.configure(&mut command);
                     check(&mut command)
                 })
@@ -324,7 +367,13 @@ mod tests {
             assert!(args.contains(&"--locked") && args.contains(&"--keep-going"), "{name}");
             assert!(args.ends_with(&["--", "-D", "warnings"]), "{name}");
             assert_eq!(args.contains(&"--all-targets"), case.is_host(), "{name}");
-            if !case.is_host() {
+            if case == Case::Macos {
+                assert!(args.windows(2).any(|pair| pair == ["--target", "aarch64-apple-darwin"]));
+                assert!(args.windows(2).any(|pair| pair == ["--example", "clumsy-bench"]));
+                assert!(args.contains(&"--lib") && args.contains(&"clumsy-tensor/wgpu"));
+                assert!(args.windows(2).any(|pair| pair == ["-p", "clumsy-runtime"]));
+                assert!(!args.contains(&"clumsy-kernels-ggml/ggml"));
+            } else if !case.is_host() {
                 assert!(args.contains(&"--lib") && args.contains(&"--target"), "{name}");
                 for &family in Family::ALL {
                     assert!(args.contains(&family.package().as_str()), "{name}: {family:?}");
@@ -347,6 +396,8 @@ mod tests {
         let missing = Case::Spirv.prerequisite(Path::new("no-such-sysroot")).unwrap();
         let err = report([(Case::Spirv, Ok(Outcome::Unverified(missing)))]).unwrap_err();
         assert!(err.to_string().contains("UNVERIFIED cases=clippy-spirv"));
+        let missing = Case::Macos.prerequisite(Path::new("no-such-sysroot")).unwrap();
+        assert!(missing.contains("aarch64-apple-darwin"));
         report([(Case::Host, Ok(Outcome::Passed))]).unwrap();
     }
 }

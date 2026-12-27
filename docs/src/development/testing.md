@@ -44,16 +44,25 @@ and examples), not every CPU or GPU architecture.
 ```sh
 cargo xtask clippy --list
 cargo xtask clippy
+cargo xtask clippy --case clippy-macos
 cargo xtask clippy --case clippy-amdgcn-wave32
 ```
 
 Each case uses `cargo clippy --locked --keep-going` with `-D warnings`. The host
 checks cover the workspace's default members, then the driver through Transformer
 with no backend, CUDA, HIP and combined features. The combined case also enables
-WGPU, GGML, tracing and driver profiling. Cross checks select `clumsy-compute`
+WGPU, GGML, tracing and driver profiling. The kernel checks select `clumsy-compute`
 and every kernel family as libraries, not host tests: generic AArch64 Linux,
 the workspace NVPTX target, AMD wave32 and wave64, and the Rust SPIR-V donor.
 Linting the donor does not verify lowered shaders or run kernels.
+
+`clippy-macos` checks the Apple Silicon build of `clumsy-bench` with WGPU and
+no default features. It lints the runtime, GPU driver, WGPU backend and Tensor
+libraries explicitly, so a warning in a dependency cannot slip past the example.
+Install the target with `rustup target add aarch64-apple-darwin`. On a non-Apple
+host, the check uses [the cross build's C headers and compiler](../getting-started/cross-compiling.md#macos)
+for zstd: provide `clang` or set `CC_aarch64_apple_darwin`. Clippy does not link
+the executable, check macOS imports or run Metal.
 
 Use the [pinned toolchain](../getting-started/installation.md#rust-toolchain)
 with Clippy, `rust-src` and the NVPTX target. No GPU is needed. Independent

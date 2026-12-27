@@ -28,10 +28,9 @@ use super::wire::{
     receive_frame,
     send_frame,
 };
-use crate::{
-    buf::ReadBuffers,
-    net::TcpStream,
-};
+#[cfg(target_os = "linux")]
+use crate::buf::ReadBuffers;
+use crate::net::TcpStream;
 use std::{
     any::Any,
     future::Future,
@@ -152,6 +151,7 @@ pub(super) async fn carried(session: &TcpStream, ours: TransportChoice) -> io::R
 pub(super) enum Agreed {
     /// Memory both ends map: the slots this end made, which it receives in, and the slots
     /// the other end made, which it sends in.
+    #[cfg(target_os = "linux")]
     Shared {
         inward: ReadBuffers,
         outward: ReadBuffers,
@@ -169,6 +169,7 @@ pub(super) enum Cards {
     /// end's card, which this end sends into. Each holds a twin for every slot of its
     /// direction, and is what the [lender](Lender) of this end gave for it. `doors` hands the
     /// other end what this end lends later, and takes what that end does.
+    #[cfg(target_os = "linux")]
     Linked {
         inward: Rc<dyn Any>,
         outward: Rc<dyn Any>,

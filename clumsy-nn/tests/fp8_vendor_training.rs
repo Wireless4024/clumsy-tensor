@@ -139,8 +139,8 @@ async fn values(value: &Tensor) -> Result<Vec<f32>> {
 async fn checked_encoding(source: &Tensor, format: Format, expected: &Encoded) -> Result<Tensor> {
     let value = no_grad(async {
         match format {
-            Format::E4 => clumsy_tensor::quantized::quantize_with::<ScaledF8E4M3FN>(&source, Fp8Scale::AbsMax).await,
-            Format::E5 => clumsy_tensor::quantized::quantize_with::<ScaledF8E5M2>(&source, Fp8Scale::AbsMax).await,
+            Format::E4 => clumsy_tensor::quantized::quantize_with::<ScaledF8E4M3FN>(source, Fp8Scale::AbsMax).await,
+            Format::E5 => clumsy_tensor::quantized::quantize_with::<ScaledF8E5M2>(source, Fp8Scale::AbsMax).await,
         }
     })
     .await?;

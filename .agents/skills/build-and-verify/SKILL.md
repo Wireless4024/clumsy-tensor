@@ -84,6 +84,9 @@ Do not enumerate feature combinations, wrap Cargo or schedule rustc.
 For a requested cross-architecture lint sweep, use
 [`cargo xtask clippy`](../../../docs/src/development/testing.md#cross-architecture-clippy).
 Use `--list` to see configurations and `--case <name>` to reproduce a failure.
+For Apple Silicon runtime or WGPU warnings, select `--case clippy-macos`
+with the [macOS C prerequisites](../../../docs/src/getting-started/cross-compiling.md#macos)
+and `aarch64-apple-darwin` installed. `clippy-aarch64` checks Linux kernels instead.
 Keep focused package checks for ordinary edits. A lint pass is not GPU execution.
 
 Use `cargo xtask <command>` for its built-in tasks. Its automatic release

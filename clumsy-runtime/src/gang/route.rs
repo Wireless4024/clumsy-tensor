@@ -879,6 +879,7 @@ impl Route {
             Err(error) => return Err(error),
         };
         let (inward, outward, staged, cards) = match agreed {
+            #[cfg(target_os = "linux")]
             Agreed::Shared { inward, outward, cards } => (inward, outward, None, cards),
             Agreed::Staged { why, failed } => {
                 if failed {
@@ -898,6 +899,7 @@ impl Route {
         };
         let (inward_card, outward_card, lending, apart) = match cards {
             // Only a pair with a lender at each end links.
+            #[cfg(target_os = "linux")]
             Cards::Linked { inward, outward, doors } => {
                 (Some(inward), Some(outward), lender.map(|lender| (doors, lender)), None)
             }
