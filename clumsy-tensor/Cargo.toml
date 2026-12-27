@@ -97,3 +97,7 @@ required-features = ["fastrace"]
 [[example]]
 name = "packed_profile"
 required-features = ["ggml"]
+
+[[example]]
+name = "clumsy-bench"
+required-features = ["wgpu"]

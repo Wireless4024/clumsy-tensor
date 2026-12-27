@@ -44,6 +44,7 @@ driver path still loads the host's `libcuda` at run time.
 | Version check | None. A missing symbol is the only signal | None. `Context::runtime_version` reports the runtime's version on request |
 | Device listing | Name, `sm_XY` target and total device-memory capacity, without creating a context. `integrated` is always false | Name, processor (`gcnArchName`), total device-memory capacity and `integrated` from ordinal properties, without creating an execution owner |
 | Open and close | Retains the primary context and makes it current. Close releases it | `hipSetDevice`. Close does nothing: the context belongs to the process |
+| Opened card information | `Context::pci_bus_id` returns domain:bus:device.function. `Context::driver_version` reports the supported CUDA API version | `Context::pci_bus_id` on Linux |
 | Device allocation | Stream-ordered where the device reports memory pools, synchronous otherwise | Synchronous even where pools are reported. `CLUMSY_HIP_FORCE_STREAM_ORDERED=1` opts in, and fails without pools |
 | Pool retention | The default pool keeps its memory unless `CLUMSY_MEMPOOL_RETAIN=0` | The same |
 | Pinned host memory | Registers the host mapping | The same |

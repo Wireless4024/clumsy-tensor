@@ -2,6 +2,7 @@
 from dataclasses import dataclass
 import json
 import math
+import re
 import statistics
 
 
@@ -143,6 +144,14 @@ def label(backend, implementation, case):
             "direct": f"Prepared {lt}", "torch": "PyTorch"}[implementation]
 
 
+def validate_samples(row, clock, count):
+    samples = row[f"{clock}_samples_us"]
+    if (not isinstance(samples, list) or len(samples) != count
+            or not all(type(v) in (float, int) and math.isfinite(v) and v > 0 for v in samples)
+            or row[f"{clock}_us"] != statistics.median(samples)):
+        raise ValueError(f"invalid {clock} samples: {row['case']}")
+
+
 def validate(card, row):
     """Validate both live output and saved samples, before assigning a graph or ratio."""
     case = CASES[row["case"]]
@@ -179,11 +188,71 @@ def validate(card, row):
                 or row.get("vendor_matrices", executions if case.batch == 1 else None) != products):
             raise ValueError(f"unexpected BLASLt execution or matrix count: {impl} {case.key}")
     for clock in ("event", "wall"):
-        samples = row[f"{clock}_samples_us"]
-        if (len(samples) != row["samples"] or not all(math.isfinite(v) and v > 0 for v in samples)
-                or row[f"{clock}_us"] != statistics.median(samples)):
-            raise ValueError(f"invalid {clock} samples: {impl} {case.key}")
+        validate_samples(row, clock, row["samples"])
     return case
+
+
+def validate_standalone(run):
+    """Only a single invocation on one card can supply a wall-time comparison."""
+    if (run.get("format") != "clumsy-bench/v1" or "error" in run or not run.get("revision")
+            or (run["os"], run["arch"]) not in (("linux", "x86_64"), ("macos", "aarch64"))
+            or run["fixture"] != "fp32-lcg-141-v1" or run["numerical_policy"] != "Pytorch"
+            or (run["clock"], run["scope"]) != ("synchronized-wall", "tensor-call")
+            or (run["warmup"], run["samples"], run["iterations"]) != (10, 15, 50)):
+        raise ValueError("incompatible standalone build, fixture or timing contract")
+    card = run["card"]
+    if (card["backend"] != "wgpu" or "wgpu" not in run["backends"] or not card["name"]
+            or (card["api"], card["shader"]) not in (("Vulkan", "SPIR-V"), ("Vulkan", "WGSL"), ("Metal", "WGSL"))
+            or (card["api"] == "Metal" and run["os"] != "macos")):
+        raise ValueError("invalid WGPU adapter or shader path")
+    native = run.get("native")
+    if native is not None:
+        if (run["os"] != "linux" or (card["api"], card["shader"]) != ("Vulkan", "SPIR-V")
+                or native["backend"] not in run["backends"] or native["backend"] not in ("cuda", "hip")
+                or run["compare"] != f"{native['backend']}:{native['ordinal']}"
+                or not re.fullmatch(r"[0-9a-f]{4,8}:[0-9a-f]{2}:[01][0-9a-f]\.[0-7]", card["pci"].lower())
+                or native["pci"].lower() != card["pci"].lower()):
+            raise ValueError("native comparison requires the same physical Vulkan card")
+    elif "compare" in run:
+        raise ValueError("missing native comparison")
+    allowed = {c.key for c in CASES.values() if c.dtype == "F32" and c.layout in LAYOUTS
+               and (c.op, c.shape) in (("add", (64, 64)), ("rms_norm", (1024, 1024)))}
+    if set(run["cases"]) != allowed or len(run["cases"]) != len(allowed):
+        raise ValueError("invalid standalone catalog")
+    selected = {key for key in allowed if run["workload"] in ("all", key, CASES[key].op)}
+    if {r["case"] for r in run["rows"]} != selected or len(run["rows"]) != len(selected):
+        raise ValueError("wrong or duplicate standalone cases")
+    measured = False
+    for row in run["rows"]:
+        case = CASES[row["case"]]
+        if ("native" in row) != (native is not None):
+            raise ValueError(f"wrong comparison: {case.key}")
+        results = [row] if native is None else [row, row["native"]]
+        for result in results:
+            # The invocation owns the device pair and timing contract. In v1
+            # a row cannot override either, or smuggle in an event comparison.
+            fields = {"case", "status", "shape", "input_shapes", "strides", "tensor_bytes", "wall_us", "wall_samples_us"}
+            if result["status"] == "unsupported":
+                fields = {"case", "status", "reason"}
+            if result is row and native:
+                fields.update(("native", "wgpu_over_native"))
+            if result["case"] != case.key or result.keys() - fields:
+                raise ValueError(f"wrong measurement: {case.key}")
+            if result["status"] == "unsupported" and result.get("reason"):
+                continue
+            if (result["status"] != "verified" or result["shape"] != case.output_shape
+                    or result["input_shapes"] != case.input_shapes() or result["strides"] != case.strides()):
+                raise ValueError(f"unverified case or wrong layout: {case.key}")
+            validate_samples(result, "wall", run["samples"])
+            measured = True
+        if native and all(r["status"] == "verified" for r in results):
+            ratio = row["wall_us"] / row["native"]["wall_us"]
+            if not math.isclose(row.get("wgpu_over_native", 0), ratio, rel_tol=1e-14):
+                raise ValueError(f"wrong WGPU/native ratio: {case.key}")
+        elif "wgpu_over_native" in row:
+            raise ValueError(f"ratio without a verified pair: {case.key}")
+    if not measured:
+        raise ValueError("no standalone measurements")
 
 
 def ratios(rows):

@@ -302,6 +302,7 @@ fn main() {
             "cuDeviceGetCount",
             "cuDeviceGet",
             "cuDeviceGetName",
+            "cuDeviceGetPCIBusId",
             "cuDeviceTotalMem_v2",
             "cuDeviceGetAttribute",
             "cuDevicePrimaryCtxRetain",

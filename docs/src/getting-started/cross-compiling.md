@@ -76,12 +76,13 @@ under the same root, and `clang` compiles zstd for the target against them.
   the target there with the real SDK.
 - The surface holds what three groups of binaries import: the Tensor examples,
   with and without the default features; Tensor's `device` example and
-  `wgpu_backend` test with the `wgpu` feature; and the
+  `wgpu_backend` test and `clumsy-bench` example with the `wgpu` feature; and the
   [WGPU provider](../backends/wgpu.md)'s consumer example and tests. The WGPU
   ones add `libobjc` and the Metal, QuartzCore, CoreGraphics, Foundation and
   CoreFoundation frameworks. On an Apple Silicon Mac the Tensor examples start.
-  The WGPU binaries build and link with zstd's C in them and have not been run
-  on a Mac in that form; no other binary has been tried there.
+  The [copyable benchmark](https://github.com/Wireless4024/clumsy-tensor/blob/main/tools/phoronix/README.md#copy-a-runner-to-another-machine)
+  linked with zstd and ran on an M4 through Metal/WGSL. Its FP32 add passed;
+  RMSNorm did not meet its accuracy gate.
 - An import that the surface does not list fails the link and names the
   symbol. Add a `symbol` line for it under the library that exports it, and a
   `library` line first if that library is new.

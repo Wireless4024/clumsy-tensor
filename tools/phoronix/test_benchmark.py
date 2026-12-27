@@ -58,6 +58,91 @@ class Launcher(unittest.TestCase):
         self.directory = Path(temp.name).resolve()
         self.card = benchmark.Card('cuda', 1, 'sm_89', 'test card')
 
+    def standalone(self):
+        case = CASES['add-f32-64x64-transposed']
+        card = dict(name='Test GPU', ordinal=2, backend='wgpu', api='Vulkan', shader='SPIR-V',
+                    pci='0000:0a:00.0', driver='test', timestamp_query=False,
+                    max_workgroup_invocations=256, max_storage_binding_bytes=1 << 28)
+        row = dict(case=case.key, status='verified', shape=case.output_shape, input_shapes=case.input_shapes(),
+                   strides=case.strides(), wall_us=20., wall_samples_us=[20.] * 15)
+        return dict(format='clumsy-bench/v1', revision='abc-dirty', debug_assertions=True, os='linux',
+                    arch='x86_64', fixture='fp32-lcg-141-v1', numerical_policy='Pytorch', backends=['wgpu'],
+                    clock='synchronized-wall', scope='tensor-call', warmup=10, samples=15, iterations=50,
+                    cases=[f'{name}{layout}' for name in ('add-f32-64x64', 'rms_norm-f32-1024x1024')
+                           for layout in ('', '-transposed')], workload=case.key, card=card, rows=[row])
+
+    def test_explicit_runner_without_build_tools(self):
+        run = self.standalone()
+        executable = self.directory / 'local runner'
+        executable.write_text('#!/bin/sh\nset -eu\n'
+                              f'test "$1 $2 $3 $4 $5" = "--run {run["workload"]} --adapter 2 --output"\n'
+                              'test "$CLUMSY_DEVICE_LOCK" = wait\n'
+                              f"printf '%s' '{json.dumps(run)}' > \"$6\"\n")
+        executable.chmod(0o755)
+        dest = self.directory / 'results'
+        command = [sys.executable, '-B', '-S', benchmark.__file__, '--runner', executable, '--adapter', '2',
+                   '--workload', run['workload'], '--output', dest]
+        # The child has neither site packages nor a PATH containing Cargo, Git or LLVM.
+        env = dict(PATH=str(self.directory))
+        subprocess.run(command, env=env, check=True)
+        tree = report.composite(dest / 'results.json')
+        self.assertIn('abc-dirty', tree.findtext('System/Software'))
+        self.assertIn('SPIR-V', tree.findtext('System/Notes'))
+        self.assertEqual(list(report.entries([tree]).values()), [('Microseconds', 20.)])
+        for flag in ('--no-torch', '--portable-only', '--pts=pts', '--device=cuda:0', '--compare=cpu'):
+            failed = subprocess.run([*command, flag], env=env, capture_output=True)
+            self.assertEqual(failed.returncode, 2)
+            self.assertIn(b'--runner', failed.stderr)
+
+    def test_source_is_still_the_default(self):
+        dest = self.directory / 'source'
+        with (patch.object(sys, 'argv', ['benchmark.py', '--workload', 'softmax', '--output', str(dest)]),
+              patch.dict(os.environ, {}), patch.object(benchmark, 'discover', return_value=[self.card]),
+              patch.object(benchmark, 'output', side_effect=['rustc', '23.1', str(self.directory), 'abc', '']),
+              patch.object(benchmark, 'plan', return_value=dict(variants=['portable'])),
+              patch.object(benchmark, 'build') as build, patch.object(benchmark, 'fixture'),
+              patch.object(benchmark, 'run') as run):
+            (self.directory / 'lib/rustlib/src/rust/library').mkdir(parents=True)
+            benchmark.main()
+        self.assertEqual(build.call_args.args[:3], ([self.card], {'cuda': dict(variants=['portable'])}, [SOFTMAX]))
+        self.assertEqual(run.call_args.args[2], dest / 'cuda-1.json')
+
+    def test_standalone_accepts_only_verified_wall_pairs(self):
+        run = self.standalone()
+        run['backends'].append('hip')
+        run.update(compare='hip:0', native=dict(backend='hip', ordinal=0, pci='0000:0A:00.0',
+                                               driver='HIP', target='gfx1201'))
+        row = run['rows'][0]
+        native = dict(row, wall_us=10., wall_samples_us=[10.] * 15)
+        row.update(native=native, wgpu_over_native=2.)
+        result = self.directory / 'card.json'
+        result.write_text(json.dumps(run))
+        tree = report.composite(result)
+        self.assertCountEqual(report.entries([tree]).values(), [('Microseconds', 20.), ('Microseconds', 10.),
+                                                                 ('Time / native', 2.)])
+        for obj, change in [(run['native'], dict(pci='0000:0b:00.0')), (run, dict(scope='prepared-blas')),
+                            (run, dict(clock='event')), (run, dict(fixture='numpy')), (run, dict(rows=[])),
+                            (run, dict(rows=[row, row])), (run, dict(error='failed')),
+                            (row, dict(wgpu_over_native=.5)), (row, dict(wall_us=0.)),
+                            (native, dict(clock='event')), (native, dict(input_dtype='F16')),
+                            (native, dict(pci='0000:0b:00.0')), (native, dict(scope='prepared-blas')),
+                            (row, dict(strides=native['input_shapes'])), (row, dict(status='eligible')),
+                            (native, dict(case='add-f32-64x64')), (native, dict(status='failed')),
+                            (native, dict(wall_samples_us=[float('nan')] * 15))]:
+            with self.subTest(change), patch.dict(obj, change), self.assertRaises(ValueError):
+                report.composite(result, run)
+        row.pop('wgpu_over_native')
+        row['native'] = dict(case=row['case'], status='unsupported', reason='missing image')
+        self.assertEqual(list(report.entries([report.composite(result, run)]).values()), [('Microseconds', 20.)])
+
+    def test_incompatible_reports_are_rejected_before_pts(self):
+        run = self.standalone()
+        (self.directory / 'one.json').write_text(json.dumps(run))
+        for other in (dict(run, debug_assertions=False), dict(card=vars(self.card), rows=[])):
+            (self.directory / 'two.json').write_text(json.dumps(other))
+            with self.assertRaisesRegex(ValueError, 'separately'):
+                report.export('no-pts', [self.directory], self.directory)
+
     def handoff(self, fail):
         path = self.directory / 'card.lock'
         other = self.directory / 'other.lock'

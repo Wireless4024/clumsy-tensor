@@ -176,6 +176,7 @@ symbol	libSystem	_readdir
 symbol	libSystem	_readv
 symbol	libSystem	_realloc
 symbol	libSystem	_realpath$DARWIN_EXTSN
+symbol	libSystem	_rename
 symbol	libSystem	_sched_yield
 symbol	libSystem	_setgid
 symbol	libSystem	_setgroups
@@ -207,11 +208,15 @@ symbol	libSystem	_writev
 symbol	libSystem	dyld_stub_binder
 symbol	libobjc	_class_addIvar
 symbol	libobjc	_class_addMethod
+symbol	libobjc	_class_getInstanceMethod
 symbol	libobjc	_class_getInstanceVariable
 symbol	libobjc	_class_getName
+symbol	libobjc	_class_getSuperclass
 symbol	libobjc	_class_isMetaClass
 symbol	libobjc	_class_respondsToSelector
 symbol	libobjc	_ivar_getOffset
+symbol	libobjc	_method_getName
+symbol	libobjc	_method_getTypeEncoding
 symbol	libobjc	_objc_alloc
 symbol	libobjc	_objc_allocateClassPair
 symbol	libobjc	_objc_autoreleasePoolPop

@@ -401,6 +401,16 @@ impl Context {
             used_bytes,
         }))
     }
+    /// Domain:bus:device.function of the opened card, independent of ordinal remapping.
+    #[cfg(target_os = "linux")]
+    pub fn pci_bus_id(&self) -> Result<Box<str>> {
+        // HIP's interprocess card identity is the driver-provided PCI address.
+        CStr::from_bytes_until_nul(&self.card()?)
+            .ok()
+            .and_then(|id| id.to_str().ok())
+            .map(Box::from)
+            .ok_or(Error::Invalid("HIP returned an invalid PCI bus ID"))
+    }
     pub fn runtime_version(&self) -> Result<i32> {
         let mut version = 0;
         unsafe {
@@ -476,6 +486,17 @@ impl Stream {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "requires a HIP device and ROCr"]
+    fn pci_bus_id_selects_the_opened_agent() -> Result<()> {
+        let context = Context::new(0)?;
+        let id = context.pci_bus_id()?;
+        assert_eq!(crate::sys::rocr::compute_units(&id)?, context.gpu().compute_unit_count);
+        println!("HIP PCI {id}: {}", context.gfx_arch()?);
+        Ok(())
+    }
+
     #[test]
     fn allocation_override_is_explicit_and_preserves_capability() {
         for pools in [false, true] {

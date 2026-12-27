@@ -1,5 +1,8 @@
 # Compare Clumsy and PyTorch on your GPUs
 
+**Taking a benchmark to another machine?** [Build a copyable runner](#copy-a-runner-to-another-machine)
+and bring back JSON. The destination needs no checkout or build tools.
+
 From the checkout root on Linux, start with one FP32 softmax case on every
 visible CUDA and HIP card:
 
@@ -80,6 +83,110 @@ bool before timing.
 FMA compares Clumsy `Fma(Full)` with eager `torch.addcmul`, not a two-call
 multiply and add. The reference computes `input * rhs + addend` in FP64
 before rounding to FP32; the two APIs need not round intermediate values identically.
+
+## Copy a runner to another machine
+
+On the Linux builder, with the [shader tools](../../docs/src/backends/spirv.md)
+and [cross-build prerequisites](../../docs/src/getting-started/cross-compiling.md#macos),
+build the shaders once. Build only the host targets you need:
+
+```bash
+cargo xtask spirv --locked --family binary,reduce,data --verify
+export CLUMSY_BUILD_REVISION="$(git rev-parse HEAD)"
+if test -n "$(git status --porcelain)"; then CLUMSY_BUILD_REVISION+=-dirty; fi
+cargo build --locked -p clumsy-tensor --no-default-features --features wgpu \
+  --example clumsy-bench --target x86_64-unknown-linux-gnu \
+  --config 'target.x86_64-unknown-linux-gnu.rustflags=["-Ctarget-cpu=x86-64"]'
+cargo xtask cross macos -- -p clumsy-tensor --no-default-features --features wgpu --example clumsy-bench
+```
+
+Start from a shell without exported Rust flags. The Linux target flag avoids
+inheriting the builder's CPU. Copy `target/<target>/debug/examples/clumsy-bench`
+for `x86_64-unknown-linux-gnu` or `aarch64-apple-darwin`. These are **correctness
+builds**. For performance, pass `--release` to the host build (after `--` for
+`xtask cross`) and copy from `release/examples` instead. Use the same profile
+for all measurements. For example, on the builder:
+
+```sh
+scp target/x86_64-unknown-linux-gnu/debug/examples/clumsy-bench laptop:./clumsy-bench
+```
+
+On the destination with a compatible OS, system libraries and GPU driver:
+
+```sh
+./clumsy-bench --list
+CLUMSY_DEVICE_LOCK=wait ./clumsy-bench --probe
+CLUMSY_DEVICE_LOCK=wait ./clumsy-bench --run add --output results.json
+```
+
+`--list` describes the binary without opening a GPU. `--probe` opens WGPU
+adapter 0 (change with `--adapter N`) and checks each case once. A capable case
+is `eligible`; a backend refusal is `unsupported` with a reason. A wrong answer
+is `failed`, **not** a skip. Failures exit nonzero and the JSON retains the
+diagnostics. A measured case is `verified` only after checks both before and
+after timing. Use a new output path; omit `--output` to print JSON.
+
+The runner embeds the shaders. Linux uses Vulkan (SPIR-V on Vulkan 1.2+).
+Apple Silicon uses Metal/WGSL without MoltenVK, or [Vulkan through
+MoltenVK](../../docs/src/backends/wgpu.md#apple-platforms) when available.
+No CPU fallback. Inspect the reported API, shader, driver and granted limits;
+the adapter may leave PCI or driver fields blank. Timestamp support does not
+change the clock. On Apple M4 with Metal/WGSL, both add layouts passed but
+FP32 RMSNorm failed the accuracy check. Keep failed probes out of result folders.
+
+Choose `add` (64 × 64), `rms_norm` (1024 × 1024), `all`, or one listed case.
+Both operations use FP32 with contiguous and transposed first inputs. Each case
+owns its data only until the next case. At most 8,392,704 logical tensor bytes
+for inputs and output; this is **not** a process or GPU memory cap. Host copies,
+workspaces, pipeline caches and the driver also need memory. The portable
+fixture (`fp32-lcg-141-v1`) starts the same stream per case, independently of
+the source suite's NumPy stream. It rounds a scalar FP64 reference to FP32:
+exact add, RMSNorm epsilon `1e-5`, `atol=1e-6`, `rtol=1e-5`.
+
+Back on the reporting host, collect successful files into a directory:
+
+```sh
+mkdir -p target/phoronix/collected
+scp laptop:./results.json target/phoronix/collected/intel.json
+python3 tools/phoronix/report.py target/phoronix/collected
+```
+
+This needs Python and PTS only. `report.html` shows absolute synchronized wall
+times. It never constructs a ratio from separate files. Each sample times 50
+resident Tensor calls, including output allocation and one final synchronization;
+the median of 15 samples follows 10 warmups. Keep GPU events, prepared BLAS
+and PyTorch comparisons in the source suite's own reports.
+
+For a local prebuilt binary, `python3 tools/phoronix/benchmark.py --runner ./clumsy-bench
+--workload add --output target/phoronix/local` saves `results.json` without
+NumPy, Cargo, SDK detection or compilation. Omit `--runner` for the ordinary
+source workflow. Use `report.py` separately, not `--pts` with `--runner`.
+
+### Compare Vulkan with CUDA or HIP on Linux
+
+Build the Linux runner above with `--features wgpu,cuda,hip` (or just `wgpu`
+and one native backend). For this no-default-features build, supply matching
+native images for `binary,data,reduce` from the same checkout. Use the
+[native card's lock and Vulkan driver together](../../docs/src/getting-started/environment.md#share-a-vulkan-card-with-cuda-or-hip-tests).
+For example, with the NVIDIA card selected by that guide:
+
+```sh
+export CLUMSY_KERNEL_IMAGES="$PWD/target/phoronix/cuda/sm_89/portable"
+CLUMSY_CUDA_PORTABLE_MATH=1 cargo xtask cuda --locked --sm 89 --ptx 8.8 \
+  --family binary,data,reduce --out-dir "$CLUMSY_KERNEL_IMAGES"
+python3 tools/phoronix/benchmark.py --runner target/x86_64-unknown-linux-gnu/debug/examples/clumsy-bench \
+  --adapter 0 --compare cuda:0 --output target/phoronix/paired
+python3 tools/phoronix/report.py target/phoronix/paired
+```
+
+For AMD select its ICD and HIP lock, set `CLUMSY_KERNEL_IMAGES` to a separate
+store and use `cargo xtask amdgpu --locked --gfx gfx1201 --family binary,data,reduce
+--out-dir "$CLUMSY_KERNEL_IMAGES"` and `--compare hip:0`. Adjust targets and
+ordinals to your cards. The executable also accepts `--compare` directly with
+`CLUMSY_DEVICE_LOCK=wait` and `CLUMSY_DEVICE_LOCK_PATH` set. It checks both
+opened PCI addresses before timing, not equality of ordinals. A verified pair
+uses the exact same input buffers on the host and the same Tensor timing loop.
+The ratio is **WGPU wall time / native wall time**; below 1 favors WGPU.
 
 ## Local setup
 
