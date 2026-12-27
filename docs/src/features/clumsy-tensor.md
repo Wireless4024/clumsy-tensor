@@ -833,6 +833,11 @@ partials do not compile.
 | `take_shard` | Replica to shard | Nothing | Is gathered from every peer |
 | `broadcast_from` | Pinned to replica | The root sends the value to every peer | The root keeps what it holds |
 
+When `all_reduce` or `reduce_scatter` sums terms from multiple coordinates,
+the element type must support Tensor addition with the same result type.
+This does not apply to collecting maximum candidates or to a sum computed
+entirely inside a local operation.
+
 Named [mesh inputs](../tensors/mesh.md#going-backward) can use separate
 storage, gradient and compute layouts. Changing layouts uses the transitions
 above; it can require a full replica. On an axis longer than one the row

@@ -165,15 +165,20 @@ families is a replica along both cuts.
 `UnitAxis::shard` translates a `PieceMap` of units into tensor pieces.
 Section widths `[2, 1]` put two rows per head in the first section and one
 per head in the second. Both sections must assign each complete head to the
-same holder, as must every other input carrying heads. The dry run refuses
-split units, missing carriers and cuts on undeclared axes. The row includes
-the key, version, port names, canonical JSON configuration and declaration.
+same holder, as must every other input carrying heads. A kept axis reuses the
+pieces of the first input packed the same way, so adjacent pieces on one
+holder still line up with a residual. For other output widths, it scales the
+piece boundaries from the first section of the first carrier. The dry run
+refuses split units, missing carriers and cuts on undeclared axes. The row
+includes the key, version, port names, canonical JSON configuration and
+declaration.
 
 `LocalOperation::forward` receives only the local tensors and one `PieceSet`
 per family. The operation owns the math and any fallback. The mesh checks the
 result against its row and sums each cut of a summed family **before** the
-next operation, so the residual above is added once. A layout check cannot
-prove the math is independent: compare the output and each input gradient
+next operation, so the residual above is added once. If the mesh needs to add
+terms, the dry run checks that Tensor addition supports the output dtype.
+Layout checks cannot prove independence. Compare the output and each gradient
 with one owner, as in the [CPU fixture](https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-tensor/tests/mesh_local.rs).
 
 ## Going backward

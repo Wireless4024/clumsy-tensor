@@ -76,8 +76,11 @@ pub struct UnitFamily {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum UnitOutput {
     /// Keep units separate on this output axis.
+    /// Reuse the pieces of the first carrier with the same section widths.
+    /// For new widths, project the first carrier's first section onto each output section.
     Keep(UnitAxis),
     /// Sum the contributions; the mesh adds the holders' results before returning a value.
+    /// A sum across multiple coordinates requires Tensor addition in the output dtype.
     Sum,
 }
 
@@ -124,8 +127,8 @@ impl UnitAxis {
         })
     }
 
-    // Compare owners, not raw cuts. Adjacent pieces at one holder need not be delimited
-    // alike in different sections. A cut *inside* a unit is never a legal boundary.
+    // Keep the first section's piece boundaries for projection. Other sections
+    // must give each unit to the same holder. No section may cut inside a unit.
     fn units(&self, count: usize, pieces: &PieceMap) -> Option<PieceMap> {
         let mut first = None;
         let mut start = 0;
@@ -137,12 +140,10 @@ impl UnitAxis {
             while pos < end {
                 let piece = pieces.piece_of(pos)?;
                 let holder = pieces.holder(piece)?;
-                if holders.last() != Some(&holder) {
-                    if pos != start {
-                        cuts.push((pos - start) / width);
-                    }
-                    holders.push(holder);
+                if pos != start {
+                    cuts.push((pos - start) / width);
                 }
+                holders.push(holder);
                 pos = pieces.range(piece)?.end.min(end);
                 if !(pos - start).is_multiple_of(width) {
                     return None;
@@ -150,7 +151,7 @@ impl UnitAxis {
             }
             let map = PieceMap::new(count, 1, &cuts, &holders, pieces.holder_extent()).ok()?;
             match &first {
-                Some(held) if held != &map => return None,
+                Some(held) if !map.same_holders(held) => return None,
                 Some(_) => {}
                 None => first = Some(map),
             }
@@ -325,26 +326,40 @@ impl LocalStep {
                         if pin.is_some()
                             || cut
                                 .as_ref()
-                                .is_some_and(|(other, map)| index != *other || *map != units)
+                                .is_some_and(|(other, map)| index != *other || !units.same_holders(map))
                         {
                             return Err(refuse(i, Rule::SpreadsDisagree, TransitionKind::AllGather));
                         }
-                        cut = Some((index, units));
+                        cut.get_or_insert((index, units));
                     }
                 }
             }
             if let Some((index, units)) = cut {
                 let family = &families[index];
+                let mut matching = None;
                 for (i, carrier) in family.inputs.iter().enumerate() {
-                    if carrier.is_none() {
+                    let Some(carrier) = carrier else {
                         back[i] = back[i].clone().across(axis, Spread::Partial(ReduceKind::Sum))?;
-                    } else if slot(&operands[i].layout, axis) == Slot::Replica {
+                        continue;
+                    };
+                    let Slot::Shard { pieces, .. } = slot(&operands[i].layout, axis) else {
                         return Err(refuse(i, Rule::SpreadsDisagree, TransitionKind::TakeShard));
+                    };
+                    // Reuse an identically packed carrier, including any boundaries
+                    // that differ between sections. A residual needs those exact pieces.
+                    if let UnitOutput::Keep(out) = &family.output
+                        && out.sections == carrier.sections
+                    {
+                        matching.get_or_insert(pieces);
                     }
                 }
-                let spread = match &family.output {
-                    UnitOutput::Keep(out) => out.shard(&units)?,
-                    UnitOutput::Sum => Spread::Partial(ReduceKind::Sum),
+                let spread = match (&family.output, matching) {
+                    (UnitOutput::Keep(out), Some(pieces)) => Spread::Shard {
+                        tensor_axis: out.tensor_axis,
+                        pieces: pieces.clone(),
+                    },
+                    (UnitOutput::Keep(out), None) => out.shard(&units)?,
+                    (UnitOutput::Sum, _) => Spread::Partial(ReduceKind::Sum),
                 };
                 cuts[index] = Units::Cut(axis, units);
                 layout = layout.across(axis, spread)?;

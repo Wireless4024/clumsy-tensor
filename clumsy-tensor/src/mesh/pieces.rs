@@ -138,6 +138,18 @@ impl PieceMap {
         self.bounds == other.bounds && self.holders == other.holders && self.holder_extent == other.holder_extent
     }
 
+    /// Unit carriers must agree on the holder of every index, even when one
+    /// marks a boundary between neighbouring pieces on the same holder.
+    pub(super) fn same_holders(&self, other: &Self) -> bool {
+        fn runs(map: &PieceMap) -> impl Iterator<Item = (usize, u32)> + '_ {
+            map.holders
+                .iter()
+                .enumerate()
+                .filter_map(|(i, &holder)| (i == 0 || map.holders[i - 1] != holder).then_some((map.bounds[i], holder)))
+        }
+        self.extent() == other.extent() && self.holder_extent == other.holder_extent && runs(self).eq(runs(other))
+    }
+
     /// What one holder holds. A holder with no piece gets an empty set.
     pub fn held_by(&self, holder: u32) -> PieceSet {
         let mut pieces = Vec::new();

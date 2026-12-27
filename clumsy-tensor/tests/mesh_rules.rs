@@ -388,8 +388,7 @@ fn each_transition_consumes_one_spread() {
         assert_eq!(refused(&OpClass::Transition(transition.clone()), &[source]), wrong);
     }
 
-    // The rulebook leaves the element type of a dense value to the tensor operations of the run.
-    // An encoded value is decoded first.
+    // I32 has addition. Scale codes can move but not be summed. An encoded value is decoded first.
     for (transition, source) in [
         (&all_reduce, &contributions),
         (&all_gather, &sharded),
@@ -401,6 +400,15 @@ fn each_transition_consumes_one_spread() {
         let mut source = source.clone();
         source.format = StorageFormat::Dense(DType::I32);
         assert_eq!(compose(&class, &[&source]).unwrap().format, source.format);
+        source.format = StorageFormat::Dense(DType::F8E8M0FNU);
+        if matches!(
+            transition,
+            Transition::AllReduce { .. } | Transition::ReduceScatter { .. }
+        ) {
+            assert_eq!(refused(&class, &[&source]), Cause::Format { operand: 0 });
+        } else {
+            assert_eq!(compose(&class, &[&source]).unwrap().format, source.format);
+        }
         source.format = StorageFormat::Encoded(QuantizedFormat::ScaledF8E4M3FN);
         assert_eq!(refused(&class, &[&source]), Cause::Format { operand: 0 });
     }

@@ -216,7 +216,7 @@ impl fmt::Display for Cause {
             }
             Self::Operands { expected } => write!(f, "the operation takes {expected} operands"),
             Self::Shape { operand } => write!(f, "the global shape of operand {operand} does not fit"),
-            Self::Format { operand } => write!(f, "operand {operand} is not dense or has another element type"),
+            Self::Format { operand } => write!(f, "the operation does not accept the format of operand {operand}"),
             Self::Mesh { operand } => write!(f, "operand {operand} lives on another mesh"),
             Self::Label(error) => write!(f, "the result has no layout: {error}"),
             Self::Input { input, fault } => write!(f, "a region cannot start from input {input}: {fault:?}"),

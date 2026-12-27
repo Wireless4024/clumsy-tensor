@@ -986,6 +986,17 @@ fn transit(transition: &Transition, slot: Slot<'_>, operand: &ValueLabel, axis: 
         };
         return Ok(AxisRule::unary(Out::Like(0), back));
     }
+    // A sum folds the terms with Tensor addition; a maximum only collects
+    // candidates. An axis with one coordinate has no second term to add.
+    if matches!(
+        transition,
+        Transition::AllReduce { .. } | Transition::ReduceScatter { .. }
+    ) && matches!(slot, Slot::Partial(kind) if kind != ReduceKind::MaxWithIndex)
+        && operand.layout.mesh().extent(axis) > 1
+        && !crate::execution::supports_add(operand.format.value_dtype())
+    {
+        return Err(Cause::Format { operand: 0 });
+    }
     Ok(match (transition, slot) {
         (Transition::AllReduce { .. }, Slot::Partial(_)) => AxisRule::unary(replica(), replica()),
         // Each coordinate takes its own pieces of the gathered cotangent.

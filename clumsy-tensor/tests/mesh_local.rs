@@ -71,6 +71,7 @@ fn axis(tensor_axis: usize, sections: &[usize]) -> UnitAxis {
 enum Mode {
     Keep,
     SumHeads,
+    SumHeadsFp4,
     SumBoth,
     Double,
     WrongShape,
@@ -114,7 +115,7 @@ impl<const V: u32, const SAMPLES: bool> LocalOperation for Mixer<V, SAMPLES> {
         let mut families = vec![UnitFamily {
             count: 3,
             inputs: [Some(axis(1, &[1])), Some(axis(0, &[2, 1])), None, None].into(),
-            output: result(1, matches!(self.0, Mode::SumHeads | Mode::SumBoth)),
+            output: result(1, matches!(self.0, Mode::SumHeads | Mode::SumHeadsFp4 | Mode::SumBoth)),
         }];
         if SAMPLES {
             families.push(UnitFamily {
@@ -123,8 +124,13 @@ impl<const V: u32, const SAMPLES: bool> LocalOperation for Mixer<V, SAMPLES> {
                 output: result(0, self.0 == Mode::SumBoth),
             });
         }
+        let format = if self.0 == Mode::SumHeadsFp4 {
+            StorageFormat::Dense(DType::F4E2M1FN)
+        } else {
+            F64
+        };
         Ok(LocalDeclaration {
-            output: LogicalTensor { dims, format: F64 },
+            output: LogicalTensor { dims, format },
             families: families.into(),
         })
     }
@@ -144,6 +150,7 @@ impl<const V: u32, const SAMPLES: bool> LocalOperation for Mixer<V, SAMPLES> {
         match self.0 {
             Mode::Keep => Ok(mixed),
             Mode::SumHeads => mixed.sum(1, true).await,
+            Mode::SumHeadsFp4 => mixed.sum(1, true).await?.to_dtype(DType::F4E2M1FN).await,
             Mode::SumBoth => mixed.sum(.., true).await,
             Mode::Double => mixed.add(&mixed).await,
             Mode::WrongShape => mixed.sum(0, false).await,
@@ -279,6 +286,78 @@ async fn same_forward_and_all_four_cotangents_on_whole_and_split_units() -> Resu
             assert_eq!(exchange.pending(), 0);
         }
     }
+    Ok(())
+}
+
+#[clumsy_compute_macros::test]
+async fn kept_units_still_line_up_with_the_residual() -> Result<()> {
+    let mesh = MeshShape::new(1, 1, 2)?;
+    let mut inputs = inputs(mesh)?;
+    let heads = PieceMap::new(3, 1, &[1, 2], &[0, 0, 1], 2)?;
+    let x = &mut inputs[0].label.layout;
+    *x = x.clone().across(Slice, axis(1, &[1]).shard(&heads)?)?;
+    // The packed rows put the same heads on each slice. Only the second
+    // section marks the boundary between the two heads on slice zero.
+    let packed = &mut inputs[1].label.layout;
+    let packed_pieces = Arc::new(PieceMap::new(9, 1, &[4, 6, 7, 8], &[0, 1, 0, 0, 1], 2)?);
+    *packed = packed.clone().across(
+        Slice,
+        Spread::Shard {
+            tensor_axis: 0,
+            pieces: packed_pieces.clone(),
+        },
+    )?;
+    let plan = dry_run(mesh, inputs, async |[x, packed, offset, gain]| {
+        let projected = local(&Mixer::<1, true>(Mode::Keep), &[&x, &packed, &offset, &gain]).await?;
+        Ok([RegionOutput::from(projected.add(&x).await?)])
+    })
+    .await?;
+    assert_eq!(plan.values()[plan.inputs()].label, plan.values()[0].label);
+
+    // Keeping heads in packed form preserves both sections. A new width
+    // instead projects the first carrier's cut, including the adjacent heads.
+    let labels: Vec<_> = plan.values()[..plan.inputs()].iter().map(|v| &v.label).collect();
+    let OpClass::Local(step) = &plan.steps()[0].class else {
+        unreachable!()
+    };
+    for (widths, pieces) in [
+        (&[2, 1][..], packed_pieces),
+        (&[2][..], Arc::new(PieceMap::new(6, 1, &[2, 4], &[0, 0, 1], 2)?)),
+    ] {
+        let mut projection = step.clone();
+        projection.declaration.families[0].output = UnitOutput::Keep(axis(1, widths));
+        projection.declaration.output.dims[1] = pieces.extent();
+        let label = compose(&OpClass::Local(projection), &labels)?;
+        assert_eq!(
+            label.layout.spread(Slice),
+            Some(&Spread::Shard { tensor_axis: 1, pieces })
+        );
+    }
+    Ok(())
+}
+
+#[clumsy_compute_macros::test]
+async fn a_cut_sum_requires_addition_in_the_output_format() -> Result<()> {
+    let op = Mixer::<1, true>(Mode::SumHeadsFp4);
+    let region = async |inputs| model(&op, inputs).await;
+    let one = Rc::new(dry_run(MeshShape::ONE, inputs(MeshShape::ONE)?, region).await?);
+    let run = follow(
+        &one,
+        MeshCoord::ORIGIN,
+        0,
+        &Device::Cpu,
+        Rc::new(LocalExchange::new()),
+        SHAPES.map(|dims| Some(ramp(dims))),
+        region,
+    )
+    .await?;
+    assert_eq!(run.outputs()[0].as_ref().unwrap().dtype(), DType::F4E2M1FN);
+
+    let mesh = MeshShape::new(1, 1, 2)?;
+    let err = dry_run(mesh, inputs(mesh)?, region).await.unwrap_err();
+    let refused = err.downcast_ref::<Refusal>().unwrap();
+    assert_eq!(refused.at.unwrap().op.key, "clumsy.mesh.all_reduce");
+    assert_eq!(refused.cause, Cause::Format { operand: 0 });
     Ok(())
 }
 
