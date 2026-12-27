@@ -247,6 +247,13 @@ impl Case {
     }
 }
 
+fn shader_archives(module: &clumsy_kernels::Module) -> Value {
+    clumsy_kernels::catalogue::with_variant(module, provider::KEY, |_, variant| {
+        let shaders = variant.and_then(clumsy_kernels::Variant::shaders);
+        json!({"spirv": shaders.is_some(), "wgsl": shaders.is_some_and(|s| s.wgsl.is_some())})
+    })
+}
+
 fn adapter(device: &Device, ordinal: usize) -> Result<Value> {
     let Device::Dynamic(owner) = device else {
         bail!("expected WGPU")
@@ -292,6 +299,13 @@ fn check_pair(card: &Value, native: &Value) -> Result<()> {
     ensure!(
         card["api"] == "Vulkan" && card["shader"] == "SPIR-V",
         "comparison requires Vulkan/SPIR-V"
+    );
+    ensure!(
+        matches!(
+            (card["vendor_id"].as_u64(), native["backend"].as_str()),
+            (Some(0x10de), Some("cuda")) | (Some(0x1002), Some("hip"))
+        ),
+        "comparison requires NVIDIA for CUDA or AMD for HIP"
     );
     let pci = card["pci"]
         .as_str()
@@ -380,10 +394,19 @@ fn main() -> Result<ExitCode> {
         #[cfg(feature = "hip")]
         "hip",
     ];
+    let mut archives = json!({});
+    for module in [
+        provider::binary_module(),
+        provider::data_module(),
+        provider::reduce_module(),
+    ] {
+        archives[module.name()] = shader_archives(&module);
+    }
     let mut report = json!({
         "format":"clumsy-bench/v1", "revision":option_env!("CLUMSY_BUILD_REVISION").unwrap_or("unknown"),
         "os":env::consts::OS, "arch":env::consts::ARCH, "debug_assertions":cfg!(debug_assertions),
         "backends":backends, "cases":Case::catalog().map(Case::key).collect::<Vec<_>>(),
+        "shader_archives":archives,
         "fixture":"fp32-lcg-141-v1", "numerical_policy":format!("{:?}",clumsy_compute::ops::NumericalPolicy::default()),
         "clock":"synchronized-wall", "scope":"tensor-call", "warmup":WARMUP, "iterations":ITERATIONS, "samples":SAMPLES,
     });
@@ -450,11 +473,25 @@ mod tests {
     }
 
     #[test]
+    fn catalogue_name_alone_does_not_imply_embedded_shaders() {
+        let missing = clumsy_kernels::Module::new("binary");
+        assert_eq!(shader_archives(&missing), json!({"spirv":false, "wgsl":false}));
+    }
+
+    #[test]
     fn ordinals_do_not_establish_a_pair() {
-        let card = json!({"api":"Vulkan", "shader":"SPIR-V", "pci":"0000:0a:00.0", "ordinal":1});
-        assert!(check_pair(&card, &json!({"pci":"0000:0A:00.0", "ordinal":0})).is_ok());
+        let mut card =
+            json!({"api":"Vulkan", "shader":"SPIR-V", "vendor_id":0x10de, "pci":"0000:0a:00.0", "ordinal":1});
+        let mut native = json!({"backend":"cuda", "pci":"0000:0A:00.0", "ordinal":0});
+        assert!(check_pair(&card, &native).is_ok());
+        card["vendor_id"] = json!(0x1002);
+        assert!(check_pair(&card, &native).is_err());
+        native["backend"] = json!("hip");
+        assert!(check_pair(&card, &native).is_ok());
+        native["ordinal"] = json!(1);
         for pci in ["", "0000:0a:00.1", "0001:0a:00.0"] {
-            assert!(check_pair(&card, &json!({"pci":pci, "ordinal":1})).is_err());
+            native["pci"] = json!(pci);
+            assert!(check_pair(&card, &native).is_err());
         }
     }
 }

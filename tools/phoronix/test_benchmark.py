@@ -61,7 +61,7 @@ class Launcher(unittest.TestCase):
     def standalone(self):
         case = CASES['add-f32-64x64-transposed']
         card = dict(name='Test GPU', ordinal=2, backend='wgpu', api='Vulkan', shader='SPIR-V',
-                    pci='0000:0a:00.0', driver='test', timestamp_query=False,
+                    pci='0000:0a:00.0', vendor_id=0x1002, driver='test', timestamp_query=False,
                     max_workgroup_invocations=256, max_storage_binding_bytes=1 << 28)
         row = dict(case=case.key, status='verified', shape=case.output_shape, input_shapes=case.input_shapes(),
                    strides=case.strides(), wall_us=20., wall_samples_us=[20.] * 15)
@@ -121,6 +121,7 @@ class Launcher(unittest.TestCase):
         self.assertCountEqual(report.entries([tree]).values(), [('Microseconds', 20.), ('Microseconds', 10.),
                                                                  ('Time / native', 2.)])
         for obj, change in [(run['native'], dict(pci='0000:0b:00.0')), (run, dict(scope='prepared-blas')),
+                            (run['card'], dict(vendor_id=0x10DE)), (run['card'], dict(vendor_id=None)),
                             (run, dict(clock='event')), (run, dict(fixture='numpy')), (run, dict(rows=[])),
                             (run, dict(rows=[row, row])), (run, dict(error='failed')),
                             (row, dict(wgpu_over_native=.5)), (row, dict(wall_us=0.)),

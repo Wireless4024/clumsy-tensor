@@ -119,7 +119,11 @@ CLUMSY_DEVICE_LOCK=wait ./clumsy-bench --probe
 CLUMSY_DEVICE_LOCK=wait ./clumsy-bench --run add --output results.json
 ```
 
-`--list` describes the binary without opening a GPU. `--probe` opens WGPU
+`--list` shows the case catalog separately from `shader_archives`, the SPIR-V and
+WGSL archives actually embedded for `binary`, `data` and `reduce`. It doesn't
+open a GPU, so you can check a matching binary on the builder before copying.
+If a needed archive is absent, build the shaders and rebuild the executable.
+Archive presence alone doesn't guarantee adapter support. `--probe` opens WGPU
 adapter 0 (change with `--adapter N`) and checks each case once. A capable case
 is `eligible`; a backend refusal is `unsupported` with a reason. A wrong answer
 is `failed`, **not** a skip. Failures exit nonzero and the JSON retains the
@@ -184,7 +188,8 @@ store and use `cargo xtask amdgpu --locked --gfx gfx1201 --family binary,data,re
 --out-dir "$CLUMSY_KERNEL_IMAGES"` and `--compare hip:0`. Adjust targets and
 ordinals to your cards. The executable also accepts `--compare` directly with
 `CLUMSY_DEVICE_LOCK=wait` and `CLUMSY_DEVICE_LOCK_PATH` set. It checks both
-opened PCI addresses before timing, not equality of ordinals. A verified pair
+opened PCI addresses and requires NVIDIA for CUDA or AMD for HIP before timing.
+Equal ordinals aren't evidence of a match. A verified pair
 uses the exact same input buffers on the host and the same Tensor timing loop.
 The ratio is **WGPU wall time / native wall time**; below 1 favors WGPU.
 

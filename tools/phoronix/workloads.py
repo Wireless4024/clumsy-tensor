@@ -208,7 +208,8 @@ def validate_standalone(run):
     native = run.get("native")
     if native is not None:
         if (run["os"] != "linux" or (card["api"], card["shader"]) != ("Vulkan", "SPIR-V")
-                or native["backend"] not in run["backends"] or native["backend"] not in ("cuda", "hip")
+                or native["backend"] not in run["backends"]
+                or (native["backend"], card.get("vendor_id")) not in (("cuda", 0x10DE), ("hip", 0x1002))
                 or run["compare"] != f"{native['backend']}:{native['ordinal']}"
                 or not re.fullmatch(r"[0-9a-f]{4,8}:[0-9a-f]{2}:[01][0-9a-f]\.[0-7]", card["pci"].lower())
                 or native["pci"].lower() != card["pci"].lower()):
