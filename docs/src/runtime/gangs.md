@@ -1607,9 +1607,10 @@ one once for each attempt.
   7.12.0 its card has back what it lets go of. That was run on one `gfx1201`
   card with ROCm 7.2.4 and with the runtime of 7.14.1, both members on one
   release each time. The borrower's runtime decides it: between two plain
-  processes a borrower on 7.2.4 held what a lender on 7.14.1 lent until it
-  ended. So a member on 7.12.0 or later whose peer loaded an older runtime
-  lets go of memory that the card holds until the peer ends.
+  processes a borrower on 7.2.4 that stayed gave back none of what a lender
+  on 7.14.1 lent. So a member on 7.12.0 or later whose peer loaded an older
+  runtime lets go of memory that the card holds until the peer ends, with no
+  bound, until the card is full.
 - **Card to card is measured on one card and between two A100.** A tensor of
   4 MiB or more lands with one copy where its card lends memory for it. A
   shorter one crosses through the memory the pair lent each other when it

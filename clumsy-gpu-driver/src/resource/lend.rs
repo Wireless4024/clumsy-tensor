@@ -56,9 +56,9 @@ impl<B: GpuBackend> Stream<B> {
     }
     /// Map memory that another process lent. The driver refuses a card that cannot reach the
     /// one holding the memory. Dropping the buffer unmaps it and leaves the lender's memory as
-    /// it is. Where [`Device::keeps_borrowed`] says so, the memory still counts as held by this
-    /// process until it ends, so such a process keeps what it borrowed rather than borrowing
-    /// again.
+    /// it is. Where [`Device::keeps_borrowed`] says so, which is HIP with ROCm older than
+    /// 7.12.0, the memory still counts as held by this process until it ends, so such a
+    /// process keeps what it borrowed rather than borrowing again.
     /// # Safety
     /// `lent` is what [`Self::lend`] returned in a process using this backend, with the
     /// descriptor that process passed on. The backend maps the stated extent unchecked. The

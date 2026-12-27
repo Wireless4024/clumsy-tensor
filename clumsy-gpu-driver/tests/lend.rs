@@ -173,6 +173,7 @@ fn filled_by_a_borrower<B: Vendor>(borrower: &str) -> Outcome {
 fn given_back_by_a_borrower_that_stays<B: Vendor>(borrower: &str) -> Outcome {
     let stream = Device::<B>::new(0)?.new_stream()?;
     let keeps = stream.context().keeps_borrowed()?;
+    let before = B::unused(stream.context())?;
     let (slab, lent) = stream.lend(256 << 20)?;
     let bytes = lent.bytes;
     let (child, mut talk) = started(&stream, borrower, "returns", lent)?;
@@ -196,16 +197,19 @@ fn given_back_by_a_borrower_that_stays<B: Vendor>(borrower: &str) -> Outcome {
         back < bytes / 2,
         "the card has {back} bytes back of {bytes} that the borrower's runtime keeps until it ends"
     );
-    // A card takes back what a process held a moment after the process has ended.
+    // A card takes back what a process held a moment after the process has ended. The
+    // borrower held more of the card than the slab, so the card is held against what it had
+    // before the loan.
     let until = Instant::now() + PATIENCE;
     loop {
-        let back = B::unused(stream.context())?.saturating_sub(held);
-        if back > bytes / 2 {
+        let short = before.saturating_sub(B::unused(stream.context())?);
+        if short < bytes / 2 {
+            eprintln!("once the borrower had ended the card was {short} bytes short of what it had before the loan");
             return Ok(());
         }
         assert!(
             Instant::now() < until,
-            "the card has {back} bytes back of the {bytes} that a borrower held until it ended"
+            "the card is {short} bytes short of what it had before {bytes} were lent to a borrower that has ended"
         );
         std::thread::sleep(Duration::from_millis(5));
     }

@@ -51,12 +51,19 @@ pub fn check(code: sys::hipError_t) -> Result<()> {
 /// with ROCm 7.2.4 and with 7.10.0 and 7.11.0, whose runtimes count themselves as 7.2, and
 /// all of it with 7.12.0, 7.13.0, 7.14.0 and 7.14.1
 /// ([#129](https://github.com/Wireless4024/clumsy-tensor/issues/129)). The borrower's runtime
-/// decides it whatever the lender's is: a borrower on 7.2.4 kept what a lender on 7.14.1
-/// lent, and one on 7.14.1 gave back what a lender on 7.2.4 lent.
+/// decides it whatever the lender's is: a borrower on 7.2.4 that stayed gave back none of
+/// what a lender on 7.14.1 lent, and one on 7.14.1 gave back what a lender on 7.2.4 lent.
 /// `hip_has_back_what_a_staying_borrower_gives` in `tests/lend.rs` holds the loaded runtime
 /// to what this says of it.
 #[cfg(target_os = "linux")]
 const GIVES_BACK: i32 = 71_200_000;
+fn runtime_version(api: &sys::Api) -> Result<i32> {
+    let mut version = 0;
+    unsafe {
+        check(api.hipRuntimeGetVersion(&mut version))?;
+    }
+    Ok(version)
+}
 impl GpuBackend for Hip {
     type Native = Native;
     type Api = sys::Api;
@@ -350,11 +357,7 @@ impl GpuBackend for Hip {
     }
     #[cfg(target_os = "linux")]
     unsafe fn keeps_borrowed(d: &Native) -> Result<bool> {
-        let mut version = 0;
-        unsafe {
-            check(d.api.hipRuntimeGetVersion(&mut version))?;
-        }
-        Ok(version < GIVES_BACK)
+        Ok(runtime_version(d.api)? < GIVES_BACK)
     }
     /// The card's PCI address, which every process on a host reads alike.
     #[cfg(target_os = "linux")]
@@ -421,11 +424,7 @@ impl Context {
         }))
     }
     pub fn runtime_version(&self) -> Result<i32> {
-        let mut version = 0;
-        unsafe {
-            check(self.api().hipRuntimeGetVersion(&mut version))?;
-        }
-        Ok(version)
+        runtime_version(self.api())
     }
     pub fn gfx_arch(&self) -> Result<String> {
         self.bind_to_thread()?;
