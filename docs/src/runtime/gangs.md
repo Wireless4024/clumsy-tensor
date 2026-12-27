@@ -1297,25 +1297,29 @@ copies nothing out. A chunk the sender does not write there, because its
 tensor is in host memory or the chunk is shorter than 1 MiB, comes in a slot
 and is uploaded into the same memory. When the tensor is dropped the memory
 waits for the next tensor of as many bytes from that peer, because lending
-memory and letting it go cost more than the copy they save. A CUDA member
-keeps up to 1 GiB waiting for each direction of a pair and lets go of what
-has waited longest. A HIP member keeps all that it may lend again, and lends
-up to 1 GiB in all for each direction: after that a tensor lands so only
-where memory of its length waits, and every other lands as a shorter one
-does.
+memory and letting it go cost more than the copy they save. A member keeps
+up to 1 GiB waiting for each direction of a pair and lets go of what has
+waited longest. A HIP member under ROCm older than 7.12.0 cannot let go:
+there a card holds what its process borrowed until the process ends,
+whatever the process unmaps. Such a member keeps all that it may lend again,
+and lends up to 1 GiB in all for each direction: after that a tensor lands so
+only where memory of its length waits, and every other lands as a shorter one
+does. A member asks the runtime it loaded which rule is its own, so two
+members on one HIP card are to load one ROCm release.
 [`clumsy.mesh.card.idle_block_bytes`](../kernels/build-configuration.md#how-a-route-carries-its-chunks)
 sets that length. Memory that a member lets go of stays on its card until
 the sender has unmapped it, which the sender does with the next tensor it
 sends that way.
 
-So for each direction of a pair a CUDA member's card holds lent, at rest, the
+So for each direction of a pair a member's card holds lent, at rest, the
 memory that waits, up to 1 GiB, and what the member let go of and the sender
 has not unmapped yet. At its peak it holds the memory of every live tensor
 that landed so as well. No setting bounds what live tensors hold or what
 waits for the sender to unmap it: a program that keeps the tensors it
 receives keeps their memory lent, and one that drops them and is sent no more
-that way keeps what it let go of until the route ends. A HIP member's card
-holds all that it ever lent for that direction, at rest as at its peak. A
+that way keeps what it let go of until the route ends. Under ROCm older than
+7.12.0 a HIP member's card holds all that it ever lent for that direction, at
+rest as at its peak. A
 card lends whole units of its own, so memory may be longer than its tensor.
 Beside this each end holds the memory
 [it lent as the pair linked](../kernels/build-configuration.md#how-a-route-carries-its-chunks),
@@ -1594,11 +1598,19 @@ one once for each attempt.
   and between two A100 over NVLink and two over PCIe alone
   ([#138](https://github.com/Wireless4024/clumsy-tensor/issues/138)). Two
   RTX 4090 that their driver kept apart crossed in host memory. Cards behind
-  an NVSwitch have not been run. Two HIP cards do not link. With ROCm 7.2 a
-  HIP member keeps what it borrowed from a peer until its process ends: the
-  128 MiB of the link, and the memory lent for the tensors it sent, up to
-  1 GiB unless `clumsy.mesh.card.idle_block_bytes` set another length
-  ([#129](https://github.com/Wireless4024/clumsy-tensor/issues/129)).
+  an NVSwitch have not been run. Two HIP cards do not link. With ROCm older
+  than 7.12.0 a HIP member keeps what it borrowed from a peer until its
+  process ends: the 128 MiB of the link, and the memory lent for the tensors
+  it sent, up to 1 GiB unless `clumsy.mesh.card.idle_block_bytes` set
+  another length
+  ([#129](https://github.com/Wireless4024/clumsy-tensor/issues/129)). From
+  7.12.0 its card has back what it lets go of. That was run on one `gfx1201`
+  card with ROCm 7.2.4 and with the runtime of 7.14.1, both members on one
+  release each time. The borrower's runtime decides it: between two plain
+  processes a borrower on 7.2.4 that stayed gave back none of what a lender
+  on 7.14.1 lent. So a member on 7.12.0 or later whose peer loaded an older
+  runtime lets go of memory that the card holds until the peer ends. Nothing
+  limits how much, so the card can fill up.
 - **Card to card is measured on one card and between two A100.** A tensor of
   4 MiB or more lands with one copy where its card lends memory for it. A
   shorter one crosses through the memory the pair lent each other when it
@@ -1624,20 +1636,27 @@ one once for each attempt.
   costs more than the copy: built with `clumsy.mesh.card.idle_block_bytes=0`,
   the pair on NVLink landed 4 MiB in 1.2 ms and the pair on PCIe in 2.8 to
   3.0 ms.
-- **On HIP a long tensor may find no memory lent for it.** A HIP member lends
-  1 GiB in all for a direction unless `clumsy.mesh.card.idle_block_bytes` set
-  another length, and what it lent for one length counts against the next.
-  `mesh_rate` holds one tensor while the next lands. On the `gfx1201` card
+- **On HIP under ROCm older than 7.12.0 a long tensor may find no memory
+  lent for it.** A HIP member there lends 1 GiB in all for a direction unless
+  `clumsy.mesh.card.idle_block_bytes` set another length, and what it lent
+  for one length counts against the next. `mesh_rate` holds one tensor while
+  the next lands. On the `gfx1201` card with ROCm 7.2.4
   every tensor of 256 MiB it timed landed in lent memory. Of 16 tensors of
   1 GiB, 6 did when no other size was timed before them: the soonest landed
   in 4.2 ms and the median was 9.6 to 10.1 ms, which is what a tensor with no
   such memory mostly takes. After tensors of 256 MiB none of the 16 did.
   Built with `clumsy.mesh.card.idle_block_bytes=3221225472`, 11 of the 16
   landed so after the same tensors of 256 MiB, and the median was 4.2 to 4.3
-  ms.
+  ms. With the runtime of ROCm 7.14.1 on that card all 16 landed so after the
+  same tensors of 256 MiB, at a median of 4.3 ms against 9.3 to 9.5 ms for a
+  build that kept the older rule there. Tensors of 1.5 GiB, each longer than
+  what a member keeps waiting, landed so at 6.5 to 6.6 ms against 14.0 to
+  14.1 ms, and 42 of them, 63 GiB in all, each landed in memory lent for it
+  alone on the card's 15.9 GiB.
 - **On the `gfx1201` card a tensor of 1 GiB with no memory lent for it
   mostly lands about 8% later than one earlier build landed it.** Built with
-  `clumsy.mesh.card.idle_block_bytes=0`, which lends none there, it took 9.7
+  `clumsy.mesh.card.idle_block_bytes=0`, which lends none under the ROCm
+  7.2.4 that all of this was timed with, it took 9.7
   to 10.1 ms in 65 of 68 runs and 9.0 to 9.1 ms in three. One build from
   before a card lent memory for a tensor, which copies twice as that one
   does, took 8.9 to 9.3 ms in 81 of 98 runs and 9.5 to 10.0 ms in 17. Two

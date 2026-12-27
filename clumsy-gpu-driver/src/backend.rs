@@ -211,6 +211,8 @@ pub trait GpuBackend: sealed::Sealed + fmt::Debug + 'static {
         #[cfg(target_os = "linux")]
         unshare(device:&Self::Native,base:u64,bytes:usize,owner:u64)->Result<()>;
         #[cfg(target_os = "linux")]
+        keeps_borrowed(device:&Self::Native)->Result<bool>;
+        #[cfg(target_os = "linux")]
         card(device:&Self::Native)->Result<[u8;16]>;
     }
 }

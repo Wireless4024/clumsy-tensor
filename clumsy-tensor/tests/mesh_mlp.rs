@@ -1119,8 +1119,9 @@ fn a_gang_on_two_kinds_of_card_computes_what_the_slices_of_one_thread_do() {
 /// tensor. A build that sends a card every chunk (`clumsy.mesh.card.min_chunk_bytes=0`)
 /// moves the short values there too, and the counts follow the build. A build that sends a
 /// card no chunk as short as a slot sends it nothing, and one whose
-/// `clumsy.mesh.card.idle_block_bytes` is less than the three long values a HIP member
-/// receives may lend no memory for some of them: this test is for neither.
+/// `clumsy.mesh.card.idle_block_bytes` is less than the three long values a member receives
+/// may lend no memory for some of them where its runtime keeps what it borrowed, as HIP's
+/// does before ROCm 7.12.0: this test is for neither.
 ///
 /// Two processes open the card at once, so neither takes the development lock: whoever runs
 /// this holds it around the run.

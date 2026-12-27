@@ -341,6 +341,10 @@ impl GpuBackend for Cuda {
         unsafe { shared::unshare(d, base, bytes) }
     }
     #[cfg(target_os = "linux")]
+    unsafe fn keeps_borrowed(_: &Native) -> Result<bool> {
+        Ok(false)
+    }
+    #[cfg(target_os = "linux")]
     unsafe fn card(d: &Native) -> Result<[u8; 16]> {
         shared::card(d)
     }
