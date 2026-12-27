@@ -501,12 +501,20 @@ unsafe fn radix_run<T: Float, U, const INDICES: bool, const N: usize>(
         |local_id| {
             #[rustc_unroll(full)]
             for item in 0..N {
-                let at = local_id + item as u32 * 128;
+                let stripe = item as u32 * 128;
+                let at = local_id + stripe;
                 if at < cols {
                     if INDICES {
-                        output
-                            .cast::<u32>()
-                            .set(Elements32(at), exchange.cast::<u32>().get(padded(at)) + index_base);
+                        let indices = exchange.cast::<u32>();
+                        // At 32 keys per lane, keeping separate F64 key and U32 index
+                        // addresses live can cause spills. F32 reuses the same addresses.
+                        // A stripe spans four padding periods, so one lane base suffices.
+                        let index = if N == 32 && T::BITS > u32::BITS {
+                            indices.offset_by(padded(local_id)).get(padded(stripe))
+                        } else {
+                            indices.get(padded(at))
+                        };
+                        output.cast::<u32>().set(Elements32(at), index + index_base);
                     } else {
                         output
                             .cast::<T>()
