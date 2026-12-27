@@ -1,4 +1,4 @@
-"""Build local GPU workloads, then run them standalone or through the local PTS suite."""
+"""Build local GPU workloads or run an explicit, prebuilt clumsy-bench executable."""
 import argparse
 from contextlib import contextmanager
 import ctypes
@@ -15,10 +15,8 @@ import subprocess
 import sys
 import tempfile
 
-import numpy as np
-
 import pts
-from workloads import WORKLOADS, families, fixture, label, ratios, selected, validate
+from workloads import WORKLOADS, families, fixture, label, ratios, selected, validate, validate_standalone
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -307,15 +305,45 @@ def run(job, folder, dest):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--runner", type=Path, help="run this local executable instead of building from source")
+    parser.add_argument("--adapter", type=int, help="WGPU adapter index for --runner (default: 0)")
+    parser.add_argument("--compare", help="native GPU on the same PCI address for --runner, e.g. cuda:0")
     parser.add_argument("--device", help="one visible GPU, e.g. cuda:0 or hip:1 (default: all)")
     parser.add_argument("--output", type=Path, required=True, help="new results directory")
     parser.add_argument("--portable-only", action="store_true")
-    parser.add_argument("--workload", choices=WORKLOADS, default="all")
+    parser.add_argument("--workload", default="all", help=f"{', '.join(WORKLOADS)} or a selection from --runner")
     parser.add_argument("--pts", metavar="EXECUTABLE", help="launch through Phoronix Test Suite and render")
     parser.add_argument("--no-torch", action="store_true")
-    parser.add_argument("--torch-cuda", default=sys.executable)
-    parser.add_argument("--torch-hip", default=sys.executable)
+    parser.add_argument("--torch-cuda")
+    parser.add_argument("--torch-hip")
     args = parser.parse_args()
+    if args.runner:
+        if any((args.device, args.portable_only, args.pts, args.no_torch, args.torch_cuda, args.torch_hip)):
+            parser.error("--runner doesn't build native suites or use PyTorch/PTS; use --adapter and report.py")
+        if args.compare is not None and not re.fullmatch(r"(cuda|hip):(0|[1-9][0-9]*)", args.compare):
+            parser.error("--runner comparisons require --compare cuda:N or hip:N")
+        dest = args.output.resolve()
+        dest.mkdir(parents=True)
+        path = dest / "results.json"
+        adapter = args.adapter if args.adapter is not None else 0
+        command = [args.runner.resolve(), "--run", args.workload, "--adapter", str(adapter), "--output", path]
+        if args.compare:
+            command.extend(["--compare", args.compare])
+        subprocess.run(command, check=True, env=dict(os.environ, CLUMSY_DEVICE_LOCK="wait"))
+        result = json.loads(path.read_text())
+        validate_standalone(result)
+        if (result["workload"], result["card"]["ordinal"], result.get("compare")) != (args.workload, adapter, args.compare):
+            raise ValueError("runner did not return the requested selection")
+        print(f"Saved: {path}")
+        return
+    if args.adapter is not None or args.compare is not None:
+        parser.error("--adapter and --compare require --runner")
+    if args.workload not in WORKLOADS:
+        parser.error("unknown workload; choose from " + ", ".join(WORKLOADS))
+    args.torch_cuda = args.torch_cuda or sys.executable
+    args.torch_hip = args.torch_hip or sys.executable
+    import numpy as np
+
     if args.pts and not shutil.which(args.pts):
         parser.error("PTS executable not found")
     if any(os.getenv(key) for key in ("CLUMSY_CONFIG", "CLUMSY_CONFIG_SET", "TORCH_ALLOW_TF32_CUBLAS_OVERRIDE")):

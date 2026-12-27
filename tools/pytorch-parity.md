@@ -68,9 +68,14 @@ numerical parity qualification. Only benchmark mode (`--bench` in Rust) accepts
 reference for each selected backend. The Rust benchmark honors
 `CLUMSY_KERNEL_IMAGES`; the [PyTorch timer](benchmark-pytorch-parity.py) requires
 a CUDA or ROCm build matching the selected GPU for GPU timing.
-Both timers skip matmul unless **both operands are rank two**. Selecting only
-excluded cases is an error. The parity runner still checks batched matmul
-without `--bench`.
+Both timers accept matmul on two matrices or two rank-three tensors with a
+single broadcastable batch axis. They skip other rank combinations. Selecting
+only excluded cases is an error. These restrictions don't apply to parity.
+
+For transposed weights, the Phoronix manifest sets `transpose_rhs: true`.
+Both runners load contiguous `[..., N, K]` storage and swap the final two axes
+before timing. Each matrix is transposed without interleaving the batches.
+
 The [elementwise selection](phoronix/README.md) also supplies maximum, minimum,
 tensor-bound clamp, where and FMA fixtures. Both timers use the same row
 broadcasts and strides. Where masks are U8 in the saved inputs and bool in
@@ -94,10 +99,12 @@ epsilon: `1/512` for FP16 and `1/64` for BF16. No outliers are allowed.
 Both timers use FP32 accumulation for FP16 and BF16 GEMMs. FP16 accumulation
 and FP16 split-K reduction are disabled. BF16 permits rounding split-K
 partials through BF16; this doesn't mean a particular plan uses split-K.
-For a suite of dense two-dimensional FP32, FP16 or BF16 matmuls,
+For dense FP32, FP16 or BF16 matmuls, including strided batches,
 `--bench --prepared-blas` in the Rust runner times the selected GPU's BLASLt
-adapter directly with a cached plan and resident output. This requires the
-matching `cublaslt` or `hipblaslt` feature and is not Tensor API timing.
+adapter directly with a cached plan and resident output. A shared weight
+matrix uses zero batch stride. No plan means a skipped comparison, not a
+loop of single-matrix calls. This requires the matching `cublaslt` or
+`hipblaslt` feature and is not Tensor API timing.
 
 ## Cases and interpretation
 

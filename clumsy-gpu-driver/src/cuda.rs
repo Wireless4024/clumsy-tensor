@@ -393,6 +393,31 @@ impl Context {
             used_bytes,
         }))
     }
+    /// Domain:bus:device.function of the opened card, independent of ordinal remapping.
+    pub fn pci_bus_id(&self) -> Result<Box<str>> {
+        self.bind_to_thread()?;
+        let mut address = [0u8; 32];
+        // SAFETY: the device is retained and the buffer holds the advertised byte count.
+        unsafe {
+            check(self.api().cuDeviceGetPCIBusId(
+                address.as_mut_ptr().cast(),
+                address.len() as i32,
+                self.native.ordinal,
+            ))?;
+        }
+        CStr::from_bytes_until_nul(&address)
+            .ok()
+            .and_then(|id| id.to_str().ok())
+            .map(Box::from)
+            .ok_or(Error::Invalid("CUDA returned an invalid PCI bus ID"))
+    }
+    /// CUDA API version supported by the loaded driver, not a toolkit version.
+    pub fn driver_version(&self) -> Result<i32> {
+        let mut version = 0;
+        // SAFETY: the driver writes one int to this live output.
+        unsafe { check(self.api().cuDriverGetVersion(&mut version))? };
+        Ok(version)
+    }
     pub fn name(&self) -> Result<std::string::String> {
         self.bind_to_thread()?;
         let mut name = [0u8; 256];

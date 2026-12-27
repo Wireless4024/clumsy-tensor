@@ -6,6 +6,7 @@ native_api! {
     fn cuDeviceGet(device:*mut CUdevice,ordinal:core::ffi::c_int)->CUresult;
     fn cuDeviceGetCount(count:*mut core::ffi::c_int)->CUresult;
     fn cuDeviceGetName(name:*mut core::ffi::c_char,len:core::ffi::c_int,dev:CUdevice)->CUresult;
+    fn cuDeviceGetPCIBusId(pciBusId:*mut core::ffi::c_char,len:core::ffi::c_int,dev:CUdevice)->CUresult;
     fn cuDeviceTotalMem_v2(bytes:*mut usize,dev:CUdevice)->CUresult;
     fn cuDeviceGetAttribute(pi:*mut core::ffi::c_int,attrib:CUdevice_attribute,dev:CUdevice)->CUresult;
     fn cuDeviceGetDefaultMemPool(pool_out:*mut CUmemoryPool,dev:CUdevice)->CUresult;

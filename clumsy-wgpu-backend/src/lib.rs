@@ -78,6 +78,13 @@ pub fn adapter_info(device: &dyn ErasedDevice) -> Option<wgpu::AdapterInfo> {
         .downcast_ref::<Adapter<Wgpu>>()
         .map(|owner| owner.device().raw.adapter_info())
 }
+/// Limits granted to this opened device, not the adapter's advertised maxima.
+pub fn device_limits(device: &dyn ErasedDevice) -> Option<wgpu::Limits> {
+    device
+        .as_any()
+        .downcast_ref::<Adapter<Wgpu>>()
+        .map(|owner| owner.device().raw.limits())
+}
 /// Loading SPIR-V without WGPU's translation, which the provider requests on
 /// a Vulkan 1.2 or newer adapter.
 pub const SHADER_PASSTHROUGH: wgpu::Features = wgpu::Features::PASSTHROUGH_SHADERS;

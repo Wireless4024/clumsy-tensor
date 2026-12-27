@@ -60,6 +60,9 @@ pub struct BiasedMatmul {
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct Stats {
     pub executions: u64,
+    /// Matrices covered by those enqueues. One strided call can cover a whole
+    /// batch; a single successful unbatched call before fallback cannot.
+    pub matrices: u64,
     pub cache_hits: u64,
     pub cached_plans: usize,
     pub workspace_bytes: usize,
@@ -482,6 +485,7 @@ macro_rules! implementation {
                     result?;
                 }
                 self.stats.executions += 1;
+                self.stats.matrices += args.batch_count;
                 Ok(true)
             }
             fn prepare(

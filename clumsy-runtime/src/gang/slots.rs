@@ -234,7 +234,8 @@ pub(super) async fn agree(
     _: Option<&dyn Lender>,
 ) -> io::Result<Agreed> {
     let why: Box<str> = "this system hands no memory from one process to another".into();
-    exchange(session, &Err(why.clone())).await?;
+    // Consume the peer's word, but our refusal alone settles the route.
+    let _peer_offer = exchange(session, &Err(why.clone())).await?;
     Ok(Agreed::Staged { why, failed: false })
 }
 

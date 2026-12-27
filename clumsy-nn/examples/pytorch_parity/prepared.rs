@@ -21,6 +21,7 @@ use clumsy_gpu_driver::{
     Stream,
     blaslt::Matmul,
 };
+use clumsy_kernels::nn::PreparedMatmul;
 use clumsy_tensor::{
     BF16,
     Cast,
@@ -48,7 +49,7 @@ pub(super) async fn measure(
     values: &BTreeMap<String, Tensor>,
     expected: &HostTensor,
     timing: &Timing,
-) -> Result<Option<(Vec<f64>, Vec<f64>, u64)>> {
+) -> Result<Option<(Vec<f64>, Vec<f64>, u64, u64)>> {
     let product = Product {
         device,
         case,
@@ -78,7 +79,7 @@ pub(super) async fn measure(
         stats.cache_hits == (timing.warmup + timing.samples * timing.iterations) as u64,
         "prepared BLASLt plan was not reused: {stats:?}"
     );
-    Ok(Some((wall, gpu, stats.executions)))
+    Ok(Some((wall, gpu, stats.executions, stats.matrices)))
 }
 
 impl Product<'_> {
@@ -103,21 +104,29 @@ impl Product<'_> {
     where
         f32: CastImpl<T>,
     {
-        let [m, k] = matrix(self.lhs)?;
-        let [inner, n] = matrix(self.rhs)?;
-        ensure!(k == inner && self.expected.shape == [m, n], "GEMM shape mismatch");
-        let strides: Vec<_> = self.rhs.layout().strides().collect();
-        let (rhs, rhs_strides) = if strides == [1, k] {
-            (self.rhs.permute([1, 0])?, [1, k as u64])
-        } else {
-            ensure!(strides == [n, 1], "unsupported weight layout");
-            (self.rhs.clone(), [n as u64, 1])
+        let product = PreparedMatmul::new(self.lhs.layout(), self.rhs.layout())?;
+        let layout = product.output_layout();
+        let t = product.traversal();
+        ensure!(t.len != 0 && t.k != 0, "prepared BLASLt requires nonempty matrices");
+        ensure!(
+            layout.dims().eq(self.expected.shape.iter().copied()),
+            "GEMM shape mismatch"
+        );
+        let (batch_count, batch_strides) = match t.batch_dims {
+            [] => (1, [0; 2]),
+            &[count] => (count, [t.lhs_batch_strides[0], t.rhs_batch_strides[0]]),
+            _ => bail!("prepared BLASLt supports one batch axis"),
         };
-        ensure!(self.lhs.layout().strides().eq([k, 1]), "expected row-major input");
+        // Upload the contiguous backing matrices, not a packed copy of the view.
+        // The descriptor keeps the original strides, including zero for broadcast.
+        let rhs = if self.rhs.layout().is_contiguous() {
+            self.rhs.clone()
+        } else {
+            self.rhs.transpose(-2, -1)?
+        };
         let a = stream.clone_htod::<T>(&self.lhs.as_slice::<T>()?)?;
         let b = stream.clone_htod::<T>(&rhs.as_slice::<T>()?)?;
-        let elements = m.checked_mul(n).context("output size overflow")?;
-        let mut out = stream.clone_htod(&vec![f32::NAN.conv::<T>(); elements])?;
+        let mut out = stream.clone_htod(&vec![f32::NAN.conv::<T>(); layout.numel()])?;
         let (lhs, _a) = a.device_ptr(stream)?;
         let (rhs, _b) = b.device_ptr(stream)?;
         let descriptor = |output: u64| Matmul {
@@ -126,15 +135,15 @@ impl Product<'_> {
             output: output as _,
             dtype: T::DTYPE,
             operation: clumsy_compute::nn::Gemm::default(),
-            shape: [m as u64, n as u64, k as u64],
-            lhs_strides: [k as u64, 1],
-            rhs_strides,
-            batch_count: 1,
-            batch_strides: [0; 2],
+            shape: [t.m, t.n, t.k],
+            lhs_strides: t.lhs_strides,
+            rhs_strides: t.rhs_strides,
+            batch_count,
+            batch_strides,
         };
         let check = |values: Vec<T>| {
             let actual = HostTensor {
-                shape: vec![m, n],
+                shape: layout.dims().collect(),
                 values: HostValues::floats(&values),
             };
             ensure!(
@@ -168,13 +177,5 @@ impl Product<'_> {
         };
         check(stream.clone_dtoh(&out)?)?;
         Ok(Some(times))
-    }
-}
-
-fn matrix(tensor: &Tensor) -> Result<[usize; 2]> {
-    let mut dims = tensor.layout().dims();
-    match (dims.next(), dims.next(), dims.next()) {
-        (Some(m), Some(n), None) if m > 0 && n > 0 => Ok([m, n]),
-        _ => bail!("prepared BLASLt requires nonempty matrices"),
     }
 }

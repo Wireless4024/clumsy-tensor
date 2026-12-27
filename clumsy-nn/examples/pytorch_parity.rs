@@ -51,6 +51,9 @@ struct Case {
     inputs: BTreeMap<String, PathBuf>,
     /// (start, length) of the logical input columns in a padded NPY matrix.
     input_columns: Option<[usize; 2]>,
+    /// Restore the last two axes of weights saved as contiguous `[..., N, K]`.
+    #[serde(default)]
+    transpose_rhs: bool,
     /// NumPy has no native BF16: the input and reference files hold its U16 bits.
     #[serde(default)]
     bf16_bits: bool,
@@ -191,6 +194,9 @@ async fn input(root: &Path, case: &Case, name: &str, device: &Device) -> Result<
         && let Some([start, length]) = case.input_columns
     {
         return value.narrow(1, start, length);
+    }
+    if name == "rhs" && case.transpose_rhs {
+        return value.transpose(-2, -1);
     }
     Ok(value)
 }
@@ -539,13 +545,15 @@ async fn gpu_samples<B: clumsy_gpu_driver::GpuBackend>(
 #[path = "pytorch_parity/prepared.rs"]
 mod prepared;
 
-fn vendor_executions(device: &Device) -> u64 {
+fn vendor_counts(device: &Device) -> (u64, u64) {
+    #[cfg(any(feature = "cublaslt", feature = "hipblaslt"))]
+    let counts = |stats: clumsy_gpu_driver::blaslt::Stats| (stats.executions, stats.matrices);
     match device {
         #[cfg(feature = "cublaslt")]
-        Device::Cuda(d) => d.vendor_gemm_stats().executions,
+        Device::Cuda(d) => counts(d.vendor_gemm_stats()),
         #[cfg(feature = "hipblaslt")]
-        Device::Hip(d) => d.vendor_gemm_stats().executions,
-        _ => 0,
+        Device::Hip(d) => counts(d.vendor_gemm_stats()),
+        _ => (0, 0),
     }
 }
 
@@ -578,8 +586,12 @@ async fn benchmark(root: &Path, suite: &Suite, backend: &str, ordinal: usize, ti
         if case.op == Operation::Matmul {
             let lhs = values.get("input").context("missing input")?;
             let rhs = values.get("rhs").context("missing rhs")?;
-            if lhs.layout().rank() != 2 || rhs.layout().rank() != 2 {
-                eprintln!("SKIP {}: matmul timing requires two matrices", case.name);
+            let rank = lhs.layout().rank();
+            if !matches!(rank, 2 | 3) || rhs.layout().rank() != rank {
+                eprintln!(
+                    "SKIP {}: matmul timing requires two matrices or two rank-three tensors",
+                    case.name
+                );
                 continue;
             }
         }
@@ -593,9 +605,8 @@ async fn benchmark(root: &Path, suite: &Suite, backend: &str, ordinal: usize, ti
             .await?,
         )
         .await?;
-        let first = vendor_executions(&device);
         let output_dtype;
-        let (mut wall, mut gpu, executions) = if prepared_blas {
+        let (mut wall, mut gpu, executions, matrices) = if prepared_blas {
             #[cfg(any(feature = "cublaslt", feature = "hipblaslt"))]
             {
                 let Some(times) = prepared::measure(&device, case, &values, &expected, timing).await? else {
@@ -608,6 +619,7 @@ async fn benchmark(root: &Path, suite: &Suite, backend: &str, ordinal: usize, ti
             #[cfg(not(any(feature = "cublaslt", feature = "hipblaslt")))]
             bail!("prepared GEMM requires cublaslt or hipblaslt");
         } else {
+            let (first, first_matrices) = vendor_counts(&device);
             let output = evaluate(case, &values).await?;
             ensure!(output.device() == device.as_ref(), "benchmark output on wrong device");
             output_dtype = output.dtype();
@@ -652,7 +664,8 @@ async fn benchmark(root: &Path, suite: &Suite, backend: &str, ordinal: usize, ti
                 ),
                 "post-benchmark correctness failed"
             );
-            (wall, gpu, vendor_executions(&device) - first)
+            let (last, last_matrices) = vendor_counts(&device);
+            (wall, gpu, last - first, last_matrices - first_matrices)
         };
         for time in wall.iter_mut().chain(&mut gpu) {
             *time /= iterations as f64;
@@ -671,7 +684,8 @@ async fn benchmark(root: &Path, suite: &Suite, backend: &str, ordinal: usize, ti
             "input_offset":values["input"].start_offset(),
             "output_dtype":format!("{output_dtype:?}"),
             "numerical_policy":format!("{:?}",clumsy_compute::ops::NumericalPolicy::default()),
-            "vendor_executions":executions,"shape":expected.shape,"warmup":warmup,"samples":samples,"iterations":iterations,
+            "vendor_executions":executions,"vendor_matrices":matrices,"shape":expected.shape,
+            "warmup":warmup,"samples":samples,"iterations":iterations,
             "wall_us":wall[samples/2],"wall_samples_us":wall,"event_us":gpu.get(samples/2),"event_samples_us":gpu,
             "scope":if prepared_blas {"prepared-blas; inputs and output resident; cached plan"} else {"tensor-call; inputs resident; output allocation included; GPU events may include host submission gaps"}})
         );

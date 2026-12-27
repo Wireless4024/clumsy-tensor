@@ -2,6 +2,7 @@
 from dataclasses import dataclass
 import json
 import math
+import re
 import statistics
 
 
@@ -21,6 +22,8 @@ class Case:
     shape: tuple[int, ...]
     layout: str = "contiguous"
     dtype: str = "F32"
+    batch: int = 1
+    broadcast_rhs: bool = False
 
     @property
     def torch_dtype(self):
@@ -29,6 +32,8 @@ class Case:
     @property
     def key(self):
         dims = 'x'.join(map(str, self.shape))
+        if self.batch > 1:
+            dims = f"{self.batch}x{dims}" + ("-broadcast" if self.broadcast_rhs else "")
         suffix = "" if self.layout == "contiguous" else f"-{self.layout}"
         return f"{self.op}-{self.dtype.lower()}-{dims}{suffix}"
 
@@ -37,14 +42,17 @@ class Case:
         precision = {"F32": "FP32", "F16": "FP16", "BF16": "BF16"}[self.dtype]
         if self.op == "matmul":
             m, k, n = self.shape
-            return f"{precision} - {m} x {k} x {n} (M K N) - B {self.layout}"
+            batches = f"{self.batch} batches of " if self.batch > 1 else ""
+            weights = "shared B" if self.broadcast_rhs else "B"
+            return f"{precision} - {batches}{m} x {k} x {n} (M K N) - {weights} {self.layout}"
         rows, cols = self.shape
         layout = "Row broadcast" if self.layout == "broadcast" else self.layout.title()
         return f"{precision} - {rows} x {cols} - {layout}"
 
     @property
     def output_shape(self):
-        return [self.shape[0], 1 if self.op == "sum" else self.shape[-1]]
+        matrix = [self.shape[0], 1 if self.op == "sum" else self.shape[-1]]
+        return [self.batch, *matrix] if self.batch > 1 else matrix
 
     @property
     def input_offset(self):
@@ -55,6 +63,9 @@ class Case:
         shapes = {"input": list(self.shape[:2])}
         if self.op == "matmul":
             shapes["rhs"] = list(self.shape[1:])
+            if self.batch > 1:
+                shapes["input"].insert(0, self.batch)
+                shapes["rhs"].insert(0, 1 if self.broadcast_rhs else self.batch)
         elif self.op == "rms_norm":
             shapes["weight"] = [self.shape[-1]]
         else:
@@ -65,11 +76,11 @@ class Case:
 
     def strides(self):
         shapes = self.input_shapes()
-        strides = {name: [1] if len(shape) == 1 else [shape[1], 1] for name, shape in shapes.items()}
+        strides = {name: [math.prod(shape[i + 1:]) for i in range(len(shape))] for name, shape in shapes.items()}
         strides["input"][0] += self.input_offset
         if self.layout == "transposed":
             name = "rhs" if self.op == "matmul" else "input"
-            strides[name] = [1, shapes[name][0]]
+            strides[name][-2:] = [1, shapes[name][-2]]
         return strides
 
 
@@ -99,13 +110,18 @@ TENSOR = [Case(op, shape, layout, dtype)
           for dtype in dtypes for layout in LAYOUTS]
 # Vary the token count at a fixed projection width: decode, then short prompts.
 SKINNY_SHAPES = tuple((m, 4096, 4096) for m in (1, 8, 32))
-GEMM = [Case("matmul", shape, layout, dtype) for dtype in ("F32", "F16", "BF16")
-        for shape in ((1024, 1024, 1024), (512, 768, 1024), *SKINNY_SHAPES) for layout in LAYOUTS]
+GEMM_DTYPES = ("F32", "F16", "BF16")
+# Attention-sized products: vary whether the 16 heads share a weight matrix.
+BATCHED = [Case("matmul", (128, 64, 128), layout, dtype, batch=16, broadcast_rhs=shared)
+           for dtype in GEMM_DTYPES for shared in (False, True) for layout in LAYOUTS]
+GEMM = [Case("matmul", shape, layout, dtype) for dtype in GEMM_DTYPES
+        for shape in ((1024, 1024, 1024), (512, 768, 1024), *SKINNY_SHAPES) for layout in LAYOUTS] + BATCHED
 # The short Tensor selection and the elementwise sweep share exp and SiLU.
 WORKLOADS = {"softmax": [SOFTMAX], "tensor": TENSOR, "gemm": GEMM, "unary": UNARY_CASES,
              "binary": BINARY_CASES, "ternary": TERNARY_CASES, "elementwise": ELEMENTWISE,
              "irregular": [case for case in ELEMENTWISE if case.shape in IRREGULAR_SHAPES],
              "skinny": [case for case in GEMM if case.shape in SKINNY_SHAPES],
+             "batched": BATCHED,
              "reduced": [case for case in TENSOR + GEMM if case.dtype != "F32"],
              "all": list(dict.fromkeys(TENSOR + ELEMENTWISE + GEMM))}
 CASES = {case.key: case for case in WORKLOADS["all"]}
@@ -126,6 +142,14 @@ def label(backend, implementation, case):
     return {"portable": "Clumsy Native" if case.op == "matmul" else "Clumsy Portable",
             "vendor": "Clumsy Vendor Math", "blas": f"Clumsy {lt}",
             "direct": f"Prepared {lt}", "torch": "PyTorch"}[implementation]
+
+
+def validate_samples(row, clock, count):
+    samples = row[f"{clock}_samples_us"]
+    if (not isinstance(samples, list) or len(samples) != count
+            or not all(type(v) in (float, int) and math.isfinite(v) and v > 0 for v in samples)
+            or row[f"{clock}_us"] != statistics.median(samples)):
+        raise ValueError(f"invalid {clock} samples: {row['case']}")
 
 
 def validate(card, row):
@@ -154,14 +178,91 @@ def validate(card, row):
         if (row["framework"], row["numerical_policy"]) != ("clumsy", "Pytorch"):
             raise ValueError("wrong Clumsy precision or policy")
         calls = row["warmup"] + row["iterations"] * row["samples"] + (1 if direct else 2)
-        if row["vendor_executions"] != (calls if impl in ("blas", "direct") else 0):
-            raise ValueError(f"unexpected BLASLt execution count: {impl} {case.key}")
+        if impl not in ("blas", "direct"):
+            calls = 0
+        # Tensor can submit one strided GEMM or one GEMM per matrix. Counting
+        # calls alone can't distinguish a whole batch from a partial fallback.
+        products = calls * case.batch
+        executions = row["vendor_executions"]
+        if (executions not in (calls, products if impl == "blas" else calls)
+                or row.get("vendor_matrices", executions if case.batch == 1 else None) != products):
+            raise ValueError(f"unexpected BLASLt execution or matrix count: {impl} {case.key}")
     for clock in ("event", "wall"):
-        samples = row[f"{clock}_samples_us"]
-        if (len(samples) != row["samples"] or not all(math.isfinite(v) and v > 0 for v in samples)
-                or row[f"{clock}_us"] != statistics.median(samples)):
-            raise ValueError(f"invalid {clock} samples: {impl} {case.key}")
+        validate_samples(row, clock, row["samples"])
     return case
+
+
+def validate_standalone(run):
+    """Only a single invocation on one card can supply a wall-time comparison."""
+    if (run.get("format") != "clumsy-bench/v1" or "error" in run or not run.get("revision")
+            or (run["os"], run["arch"]) not in (("linux", "x86_64"), ("macos", "aarch64"))
+            or run["fixture"] != "fp32-lcg-141-v1" or run["numerical_policy"] != "Pytorch"
+            or (run["clock"], run["scope"]) != ("synchronized-wall", "tensor-call")
+            or (run["warmup"], run["samples"], run["iterations"]) != (10, 15, 50)):
+        raise ValueError("incompatible standalone build, fixture or timing contract")
+    card = run["card"]
+    if (card["backend"] != "wgpu" or "wgpu" not in run["backends"] or not card["name"]
+            or (card["api"], card["shader"]) not in (("Vulkan", "SPIR-V"), ("Vulkan", "WGSL"), ("Metal", "WGSL"))
+            or (card["api"] == "Metal" and run["os"] != "macos")):
+        raise ValueError("invalid WGPU adapter or shader path")
+    native = run.get("native")
+    if native is not None:
+        if (run["os"] != "linux" or (card["api"], card["shader"]) != ("Vulkan", "SPIR-V")
+                or native["backend"] not in run["backends"]
+                or (native["backend"], card.get("vendor_id")) not in (("cuda", 0x10DE), ("hip", 0x1002))
+                or run["compare"] != f"{native['backend']}:{native['ordinal']}"
+                or not re.fullmatch(r"[0-9a-f]{4,8}:[0-9a-f]{2}:[01][0-9a-f]\.[0-7]", card["pci"].lower())
+                or native["pci"].lower() != card["pci"].lower()):
+            raise ValueError("native comparison requires the same physical Vulkan card")
+    elif "compare" in run:
+        raise ValueError("missing native comparison")
+    allowed = {c.key for c in CASES.values() if c.dtype == "F32" and c.layout in LAYOUTS
+               and (c.op, c.shape) in (("add", (64, 64)), ("rms_norm", (1024, 1024)))}
+    if set(run["cases"]) != allowed or len(run["cases"]) != len(allowed):
+        raise ValueError("invalid standalone catalog")
+    selected = {key for key in allowed if run["workload"] in ("all", key, CASES[key].op)}
+    if {r["case"] for r in run["rows"]} != selected or len(run["rows"]) != len(selected):
+        raise ValueError("wrong or duplicate standalone cases")
+    measured = False
+    for row in run["rows"]:
+        case = CASES[row["case"]]
+        if ("native" in row) != (native is not None):
+            raise ValueError(f"wrong comparison: {case.key}")
+        results = [row] if native is None else [row, row["native"]]
+        for result in results:
+            # The invocation owns the device pair and timing contract. In v1
+            # a row cannot override either, or smuggle in an event comparison.
+            fields = {"case", "status", "shape", "input_shapes", "strides", "tensor_bytes", "wall_us", "wall_samples_us"}
+            if result["status"] == "unsupported":
+                fields = {"case", "status", "reason"}
+            if result is row and native:
+                fields.update(("native", "wgpu_over_native"))
+            if result["case"] != case.key or result.keys() - fields:
+                raise ValueError(f"wrong measurement: {case.key}")
+            if result["status"] == "unsupported" and result.get("reason"):
+                continue
+            if (result["status"] != "verified" or result["shape"] != case.output_shape
+                    or result["input_shapes"] != case.input_shapes() or result["strides"] != case.strides()):
+                raise ValueError(f"unverified case or wrong layout: {case.key}")
+            validate_samples(result, "wall", run["samples"])
+            measured = True
+        if native and all(r["status"] == "verified" for r in results):
+            ratio = row["wall_us"] / row["native"]["wall_us"]
+            if not math.isclose(row.get("wgpu_over_native", 0), ratio, rel_tol=1e-14):
+                raise ValueError(f"wrong WGPU/native ratio: {case.key}")
+        elif "wgpu_over_native" in row:
+            raise ValueError(f"ratio without a verified pair: {case.key}")
+    if not measured:
+        raise ValueError("no standalone measurements")
+    if "shader_archives" in run:
+        # An unsupported WGPU row may still carry a valid native measurement.
+        verified = (CASES[row["case"]] for row in run["rows"] if row["status"] == "verified")
+        archives = run["shader_archives"]
+        shader = "spirv" if card["shader"] == "SPIR-V" else "wgsl"
+        for family in families(verified):
+            forms = archives.get(family) if isinstance(archives, dict) else None
+            if not isinstance(forms, dict) or forms.get(shader) is not True:
+                raise ValueError(f"verified WGPU measurement without a {family} {shader} archive")
 
 
 def ratios(rows):
@@ -244,16 +345,16 @@ def fixture(folder, cases):
     import numpy as np
 
     # Restart the stream for each workload so a subset and a full run use the
-    # same logical values. Fortran NPY keeps the view strided on both backends.
+    # same logical values, including across the two weight layouts.
     records = {}
     for case in cases:
         rng = np.random.default_rng(141)
         op = case.op
         arrays = {}
         if op == "matmul":
-            m, k, n = case.shape
-            x = storage(rng.uniform(-0.25, 0.25, (m, k)), case.dtype)
-            arrays["rhs"] = storage(rng.uniform(-0.25, 0.25, (k, n)), case.dtype)
+            shapes = case.input_shapes()
+            x = storage(rng.uniform(-0.25, 0.25, shapes["input"]), case.dtype)
+            arrays["rhs"] = storage(rng.uniform(-0.25, 0.25, shapes["rhs"]), case.dtype)
             expected = wide(x) @ wide(arrays["rhs"])
             atol, rtol = 2e-4, 1e-4
         else:
@@ -288,9 +389,13 @@ def fixture(folder, cases):
             else:
                 raise ValueError(op)
         arrays["input"] = x
-        if case.layout == "transposed":
-            name = "rhs" if op == "matmul" else "input"
-            arrays[name] = np.asfortranarray(arrays[name])
+        transpose_rhs = op == "matmul" and case.layout == "transposed"
+        if transpose_rhs:
+            # Fortran order would interleave the batches. Store dense [..., N, K]
+            # and let each runner swap only the matrix axes after transfer.
+            arrays["rhs"] = np.ascontiguousarray(arrays["rhs"].swapaxes(-2, -1))
+        elif case.layout == "transposed":
+            arrays["input"] = np.asfortranarray(x)
         elif case.input_offset:
             # NPY would pack a slice. Save the full backing rows instead, so both
             # runners can narrow after transfer without timing a copy.
@@ -308,6 +413,8 @@ def fixture(folder, cases):
                                  expected=dict.fromkeys(("cuda", "hip", "cpu"), f"../{ref.name}"))
         if case.dtype == "BF16":
             records[case.key]["bf16_bits"] = True
+        if transpose_rhs:
+            records[case.key]["transpose_rhs"] = True
         if case.input_offset:
             records[case.key]["input_columns"] = [case.input_offset, x.shape[1]]
         if op == "rms_norm":
