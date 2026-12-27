@@ -68,14 +68,14 @@ opening. The provider requests no optional features and uses only translated
 WGSL entries. The native operation tables below are **not** a browser support list.
 
 To check [Tensor operations and gradients](../features/clumsy-tensor.md#browser-operation-coverage)
-on both the CPU and WebGPU, build the five shader families below. Check the
+on both the CPU and WebGPU, build the six shader families below. Check the
 [shader prerequisites](spirv.md#prerequisites), including BF16 support in
 SPIR-V Tools for the full `nn` family.
 Use the workspace nightly with `rust-src` and a `wasm-bindgen` CLI matching the
 `wasm-bindgen` package in `Cargo.lock`. From the workspace root:
 
 ```sh
-cargo xtask spirv --locked --family data,unary,binary,reduce,nn
+cargo xtask spirv --locked --family data,unary,binary,reduce,nn,indexing
 cargo build --locked -Zbuild-std=std,panic_abort --target wasm32-unknown-unknown \
   -p clumsy-tensor --example browser_webgpu --no-default-features --features fast-cpu-compile,wgpu
 wasm-bindgen --target web --out-dir target/browser-webgpu \
@@ -90,9 +90,10 @@ and a report from the actual `GPUDevice`. The check requires
 `isFallbackAdapter: false`; the browser may hide the adapter's name.
 Append `?cpu` to run the same operation and gradient checks in the same WASM
 without requesting an adapter. Expect `CPU_AUTOGRAD_PASS`.
+For a full model step in that worker, add the [SmolLM3 fixture](#smollm3-in-a-browser-worker).
 
 Serve the WASM as a binary response, not a string. A default-profile build
-with a subset of the five families was about 534 MiB after `wasm-bindgen`.
+with a subset of the six families was about 627 MiB after `wasm-bindgen`.
 
 The
 [example](https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-tensor/examples/browser_webgpu.rs)
@@ -114,7 +115,9 @@ For 22,289 inputs it checks both SiLU variants:
   preserve `+∞`. The portable shader reports dropped NaNs without failing.
 
 The worker then checks first-order gradients with automatic transfers still
-off. It tests fallback separately: WGSL cannot square F64 values, so only the
+off. It also checks that masked IDs are ignored and the first out-of-bounds
+ID is reported even when a later ballot finds another error. It tests fallback
+separately: WGSL cannot square F64 values, so only the
 untracked call with explicit transfer permission may run on the CPU and return
 its result to WebGPU. This does not count as GPU arithmetic.
 
@@ -122,6 +125,44 @@ On wasm32, Tensor reserves part of each 32-bit address for the resource
 number. With two or three resources (inputs, outputs and scratch combined),
 each view's byte origin plus length must be **below 1 GiB**. More resources
 leave fewer offset bits. The device limits below still apply.
+
+#### SmolLM3 in a browser worker
+
+Use the page above with `?smollm3` for hardware WebGPU or `?smollm3&cpu`
+for WASM without an adapter. First generate `smollm3.safetensors` once in the
+served directory. Use the [reference Python environment](../development/testing.md#generated-binary-fixtures)
+from the workspace root. CPU generation is sufficient; no model download is needed.
+
+```sh
+py=${CLUMSY_TEST_PYTHON:-.venv-test-references/bin/python}
+generator=clumsy-transformer/tests/fixture_generators/smollm3.py
+"$py" "$generator" --fixture target/browser-smollm3
+"$py" "$generator" --browser-fixture target/browser-smollm3 \
+  --output target/browser-webgpu/smollm3.safetensors
+```
+
+Expect `SMOLLM3_PASS prefill=3 decode=3 gradients=38 updates=38`, the loss
+falling from about 3.45 to 3.18, maximum absolute errors and the device.
+Only static files cross the network. The [Tensor example](https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-tensor/examples/browser_webgpu/smollm3.rs)
+uses a fixed four-layer SmolLM3 with seeded weights widened from BF16 to F32,
+not SmolLM3-3B or the [native BF16 training path](#one-bf16-smollm3-step).
+
+- Prefill three tokens, then feed three known continuation tokens one at a
+  time, reusing each layer's keys and values. Compare all 32 logits at every
+  position against independent Hugging Face runs on fresh prefixes.
+- Start again with all six tokens. Train on the last three next-token labels
+  with mean cross-entropy. Check logits, loss and every parameter gradient,
+  including the shared embedding and output weight. Apply SGD at `1/32` using
+  the worker's gradients, then check every weight, fresh logits and loss.
+
+The second generator command uses PyTorch and Transformers eager attention;
+add `--device cuda:0` for the CUDA training reference used in the
+[device checks](../features/clumsy-tensor.md#browser-operation-coverage).
+The bound is `t + t * abs(reference)` with `t = 3e-5` for logits, losses and
+gradients and `1e-6` for updated weights. The worker also checks the F32 SGD
+calculation exactly against its own gradients. Neither mode enables automatic
+transfers. The host prepares token IDs, labels, rotary factors and the causal
+mask, and reads back validation status and results for comparison.
 
 ### Device limits
 

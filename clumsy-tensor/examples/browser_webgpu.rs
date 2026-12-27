@@ -4,6 +4,8 @@
 
 #[path = "browser_webgpu/operations.rs"]
 mod operations;
+#[path = "browser_webgpu/smollm3.rs"]
+mod smollm3;
 
 use anyhow::{
     Context,
@@ -53,8 +55,28 @@ pub async fn check_cpu() -> Result<String, JsError> {
 
 #[wasm_bindgen]
 extern "C" {
+    #[wasm_bindgen(catch, js_namespace = globalThis, js_name = verifyAdapter)]
+    fn verify_adapter(device: &JsValue) -> Result<String, JsValue>;
+
     #[wasm_bindgen(catch, js_namespace = globalThis, js_name = verifySilu)]
     async fn verify_silu(device: &JsValue, native: Box<[f32]>, accurate: Box<[f32]>) -> Result<JsValue, JsValue>;
+}
+
+/// Run the same seeded transformer and SGD step on either browser device.
+#[wasm_bindgen]
+pub async fn check_smollm3(cpu: bool, fixture: Box<[u8]>) -> Result<String, JsError> {
+    clumsy_runtime::nested(async {
+        let (device, info) = if cpu {
+            (Device::Cpu, "CPU".to_owned())
+        } else {
+            let (owner, info) = webgpu().await?;
+            (Device::Dynamic(owner), info)
+        };
+        let report = smollm3::check(&device, &fixture).await?;
+        Ok::<_, anyhow::Error>(format!("SMOLLM3_PASS {report} device={info}"))
+    })
+    .await
+    .map_err(|error| JsError::new(&format!("{error:#}")))
 }
 
 /// Resolve the JS promise only after the runtime drains the device.
@@ -169,12 +191,20 @@ async fn run_silu(device: &Device, input: &Tensor, variant: SiluVariant) -> Resu
     Ok(Box::from(&*values))
 }
 
-async fn fill() -> Result<(DynamicDevice, String)> {
+async fn webgpu() -> Result<(DynamicDevice, String)> {
     let Device::Dynamic(owner) = Device::webgpu().await? else {
         anyhow::bail!("expected a WebGPU owner");
     };
     let device = owner.erased();
     let info = clumsy_wgpu_backend::adapter_info(device).context("expected the WGPU provider")?;
+    let gpu = clumsy_wgpu_backend::webgpu_device(device).context("expected a browser GPUDevice")?;
+    let report = verify_adapter(gpu.as_ref()).map_err(|error| anyhow::anyhow!("WebGPU adapter: {error:?}"))?;
+    Ok((owner, format!("{report} {info:?}")))
+}
+
+async fn fill() -> Result<(DynamicDevice, String)> {
+    let (owner, info) = webgpu().await?;
+    let device = owner.erased();
     let module = clumsy_wgpu_backend::data_module();
     let loaded = owner.load_module(&module).await?;
 
@@ -217,5 +247,5 @@ async fn fill() -> Result<(DynamicDevice, String)> {
         bytes == expected.as_flattened(),
         "WebGPU fill or guard mismatch: {bytes:?}"
     );
-    Ok((owner, format!("{info:?}")))
+    Ok((owner, info))
 }

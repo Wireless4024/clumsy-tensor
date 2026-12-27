@@ -32,13 +32,14 @@ pub(super) async fn check(device: &Device) -> Result<()> {
             .with_context(|| format!("unary stride {stride}"))?;
     }
     broadcast(device).await.context("broadcast and reduction")?;
+    indexing(device).await.context("index validation")?;
     matmul(device).await.context("matmul")?;
     wide_square(device).await.context("F64 square")?;
     ensure!(!transfer::auto_transfer_enabled());
     Ok(())
 }
 
-async fn read(device: &Device, value: &Tensor, shape: &[usize]) -> Result<Tensor> {
+pub(super) async fn read(device: &Device, value: &Tensor, shape: &[usize]) -> Result<Tensor> {
     ensure!(
         value.device().same_device(&device.as_ref()),
         "unexpected execution owner"
@@ -145,6 +146,23 @@ async fn broadcast(device: &Device) -> Result<()> {
     )
     .await?;
     exact(device, gradient(&grads, &bias)?, &[3], &[14f32, -36., 88.]).await
+}
+
+// Portable ballot uses barriers: later rounds must run without replacing
+// the first error, and a masked index is not an error at all.
+async fn indexing(device: &Device) -> Result<()> {
+    let x = Tensor::from_slice_on(&[3f32, 7.], &[2], device).await?;
+    let mut ids = [u32::MAX; 65];
+    ids[31] = 2;
+    ids[64] = 4;
+    let indices = Tensor::from_slice_on(&ids, &[ids.len()], device).await?;
+    let error = x
+        .index_select(&indices, 0)
+        .await
+        .err()
+        .context("invalid IDs accepted")?;
+    ensure!(format!("{error:#}").contains("logical position 31 "), "{error:#}");
+    Ok(())
 }
 
 async fn matmul(device: &Device) -> Result<()> {

@@ -1,4 +1,4 @@
-import init, { check_cpu, check_webgpu } from "./browser_webgpu.js";
+import init, { check_cpu, check_smollm3, check_webgpu } from "./browser_webgpu.js";
 
 // The shader qualification corpus: endpoints, both tails and arbitrary F32 bits.
 function activationInputs() {
@@ -19,8 +19,10 @@ function activationInputs() {
   return values;
 }
 
-const cpu = self.location.search === "?cpu";
-const cases = cpu ? null : activationInputs();
+const params = new URLSearchParams(self.location.search);
+const cpu = params.has("cpu");
+const model = params.has("smollm3");
+const cases = cpu || model ? null : activationInputs();
 
 // Compile the mathematical definition separately on Tensor's own GPUDevice.
 // A CPU exp has different rounding and underflow, especially in the tails.
@@ -66,9 +68,13 @@ function ordered(bits) {
   return bits >= 0x80000000 ? 0xffffffff - bits : 0x80000000 + bits;
 }
 
-globalThis.verifySilu = async (device, native, accurate) => {
+globalThis.verifyAdapter = device => {
   const { vendor, architecture, description, isFallbackAdapter } = device.adapterInfo;
   if (isFallbackAdapter !== false) throw Error("Expected a non-fallback WebGPU adapter");
+  return JSON.stringify({ vendor, architecture, description, isFallbackAdapter });
+};
+
+globalThis.verifySilu = async (device, native, accurate) => {
   if (native.length !== cases.length || accurate.length !== cases.length) throw Error("Wrong SiLU length");
   const ref = await reference(device);
   const actualBits = new Uint32Array(accurate.buffer, accurate.byteOffset, accurate.length);
@@ -101,13 +107,19 @@ globalThis.verifySilu = async (device, native, accurate) => {
       }
     }
   }
-  return JSON.stringify({ vendor, architecture, description, isFallbackAdapter, rows: cases.length,
+  return JSON.stringify({ rows: cases.length,
     maxDeviceUlp, maxScaledNative, tails, droppedNan, negativeInfinity: "-0" });
 };
 
 try {
   await init();
-  self.postMessage(cpu ? await check_cpu() : await check_webgpu(cases));
+  if (model) {
+    const response = await fetch("./smollm3.safetensors");
+    if (!response.ok) throw Error(`SmolLM3 fixture: HTTP ${response.status}`);
+    self.postMessage(await check_smollm3(cpu, new Uint8Array(await response.arrayBuffer())));
+  } else {
+    self.postMessage(cpu ? await check_cpu() : await check_webgpu(cases));
+  }
 } catch (error) {
   self.postMessage(`${cpu ? "CPU" : "WebGPU"} failed: ${error}`);
 } finally {

@@ -76,7 +76,10 @@ column to the browser. Untested cases are not refusals.
 | Multiply and add, broadcasting a `[3]` bias | F32, transposed `[2,3]` times bias, dense product plus bias | Forward and both gradients | Forward and both gradients |
 | Sum, mean and vector add | F32, axis 0 of dense and transposed `[2,3]` respectively, then add the two `[3]` results | Forward and accumulated gradients | Forward and accumulated gradients |
 | Matrix product | F32, dense `[2,3]` times transposed `[3,2]` | Forward and both gradients | Forward and both gradients |
+| Index validation | 65 U32 IDs, masked except two out of range, F32 source | First error at 31 | First error at 31 |
 | Square | F64, two contiguous elements | Forward and F64 gradient | Unsupported; CPU fallback only for an untracked input with transfers enabled |
+| [Tiny SmolLM3](../backends/wgpu.md#smollm3-in-a-browser-worker) inference | F32 `[32,16]` embedding, U32 IDs; four query and two KV heads of width 4, dense `[tokens,2,4]` KV per layer | Prefill 3, then 3 cached steps | Prefill 3, then 3 cached steps |
+| SmolLM3 training | Same weights, F32 `[6,32]` logits and U32 targets, three supervised rows | Loss, 38 gradients and SGD updates, post-step logits and loss | Loss, 38 gradients and SGD updates, post-step logits and loss |
 
 The [checks](https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-tensor/examples/browser_webgpu/operations.rs)
 use nonuniform seeds and detached first-order backward. For unary views the
@@ -86,6 +89,12 @@ accumulate two contributions. Checks cover the result and gradient owners,
 shapes, dtypes and values. The small cases use exact values except Accurate
 SiLU, which uses an independent F64 formula with absolute error at most
 `3e-6 * max(1, abs(reference))` for both value and seeded derivative.
+
+The model runs checked embedding lookup, RMSNorm, split-half rotary on three
+of four layers, broadcast batched matrix products, causal softmax, residual
+adds, a SiLU-gated MLP and a tied output projection. Both devices ran the
+full graph, including mean cross-entropy and detached backward for training.
+The gradient comparisons are at the parameters, not individual activations.
 
 Automatic transfers are off for all device coverage. For F64 square the
 worker checks the WGPU refusal, enables transfers in a scope and checks that

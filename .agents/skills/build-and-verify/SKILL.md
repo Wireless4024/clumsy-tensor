@@ -64,6 +64,9 @@ check `WEBGPU_FILL_PASS`, `WEBGPU_DRAIN_PASS`, `WEBGPU_SILU_PASS`,
 `F64_SQR_CPU_FALLBACK_PASS` checks an explicit CPU round trip, not GPU F64.
 Use `?cpu` on the same page for `CPU_AUTOGRAD_PASS`. Report only the
 [tested operations and layouts](../../../docs/src/features/clumsy-tensor.md#browser-operation-coverage).
+For the [browser SmolLM3 check](../../../docs/src/backends/wgpu.md#smollm3-in-a-browser-worker),
+generate the local fixture, then require `SMOLLM3_PASS prefill=3 decode=3 gradients=38 updates=38`
+and falling loss on `?smollm3` (non-fallback adapter) and `?smollm3&cpu` (no adapter).
 
 Run the smallest reproducer or use `cargo test -p <owner>` with `--lib` or
 `--test <target>` and `-- --exact <test-name>`. Confirm the intended case ran

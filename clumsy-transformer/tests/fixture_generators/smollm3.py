@@ -228,6 +228,37 @@ def write_bf16_fixture(directory, output, device):
     print(f"SMOLLM3_BF16_REFERENCE_WRITTEN {output}", flush=True)
 
 
+def write_browser_fixture(directory, output, device):
+    """One self-contained F32 example, not the native BF16/FlashAttention fixture."""
+    import transformers
+    saved = json.loads((directory / "reference.json").read_text())
+    tokens = torch.tensor([saved["tokens"]], device=device)
+    model = SmolLM3ForCausalLM.from_pretrained(directory, dtype=torch.float32,
+        attn_implementation="eager", local_files_only=True).to(device).eval()
+    labels = tokens.clone()
+    labels[:, :3] = -100
+    result = model(input_ids=tokens, labels=labels, use_cache=False)
+    # A single teacher-forced pass must agree with the independent fresh prefixes.
+    prefixes = torch.tensor(saved["prefix_logits"])
+    torch.testing.assert_close(result.logits[0].detach().cpu(), prefixes, atol=3e-5, rtol=3e-5)
+    result.loss.backward()
+    tensors = {"tokens": tokens[0].to(device="cpu", dtype=torch.uint32), "prefixes": prefixes,
+               "loss": result.loss.detach().cpu()}
+    for name, parameter in model.named_parameters():
+        tensors[name] = parameter.detach().cpu().clone()
+        tensors[f"grad.{name}"] = parameter.grad.detach().cpu()
+    torch.optim.SGD(model.parameters(), lr=1 / 32, foreach=False).step()
+    for name, parameter in model.named_parameters():
+        tensors[f"updated.{name}"] = parameter.detach().cpu()
+    with torch.no_grad():
+        updated = model(input_ids=tokens, labels=labels, use_cache=False)
+    tensors["updated.loss"] = updated.loss.cpu()
+    tensors["updated.logits"] = updated.logits[0].cpu().contiguous()
+    save_file(tensors, str(output))
+    print(f"SMOLLM3_BROWSER_REFERENCE {output} torch={torch.__version__} transformers={transformers.__version__} "
+          f"device={device} loss={result.loss.item()} updated={updated.loss.item()}", flush=True)
+
+
 def write_training_fixture(directory, output, device):
     model = SmolLM3ForCausalLM.from_pretrained(directory, dtype=torch.bfloat16,
         attn_implementation="sdpa", local_files_only=True).to(device).train()
@@ -438,6 +469,7 @@ def main():
     mode.add_argument("--checkpoint", type=Path)
     mode.add_argument("--bf16-fixture", type=Path, help="read an existing tiny fixture and write BF16-attention reference logits")
     mode.add_argument("--training-fixture", type=Path, help="read a tiny fixture and write BF16 SFT and dense AdamW references")
+    mode.add_argument("--browser-fixture", type=Path, help="read a tiny fixture and write F32 prefixes and one SGD step")
     mode.add_argument("--fp8-training-fixture", type=Path, help="read a tiny fixture and write FP8-linear/BF16-attention SFT reference values")
     parser.add_argument("--output", type=Path)
     parser.add_argument("--device", default="cpu", help="checkpoint reference backend, e.g. cpu or cuda:0")
@@ -453,6 +485,10 @@ def main():
         if args.device != "cpu":
             parser.error("--fixture uses the seeded CPU reference backend")
         write_fixture(args.fixture)
+    elif args.browser_fixture:
+        if args.output is None:
+            parser.error("--browser-fixture requires an --output safetensors file")
+        write_browser_fixture(args.browser_fixture, args.output, args.device)
     elif args.fp8_training_fixture:
         if args.output is None or args.fp8_format is None or not args.device.startswith("cuda"):
             parser.error("--fp8-training-fixture requires --output, --fp8-format and the CUDA FlashAttention reference backend")

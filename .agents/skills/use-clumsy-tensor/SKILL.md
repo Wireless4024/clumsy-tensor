@@ -190,6 +190,8 @@ For [first-order gradients](../../../docs/src/features/clumsy-tensor.md#browser-
 run the [Tensor worker](../../../docs/src/backends/wgpu.md#browser-webgpu) on
 WebGPU or add `?cpu` for the CPU. Use `Device::webgpu().await?` rather than a
 native adapter index. Do not count an explicit CPU fallback as GPU coverage.
+For cached decoding and a checked SGD step, use the [tiny F32 SmolLM3 example](../../../docs/src/backends/wgpu.md#smollm3-in-a-browser-worker).
+It uses Tensor operations, not the native checkpoint loader.
 
 Trace public exports in [lib.rs](../../../clumsy-tensor/src/lib.rs), then the
 actual methods in [tensor.rs](../../../clumsy-tensor/src/tensor.rs),
