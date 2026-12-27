@@ -185,6 +185,8 @@ CLUMSY_DEVICE=cpu cargo run --locked -j 2 -p clumsy-tensor \
 [device.rs](../../../clumsy-tensor/examples/device.rs) adds `[1,2,3,4]` to
 itself. If it only lists devices, check for inherited `CLUMSY_DEVICE_LIST=1`.
 Use [build-and-verify](../build-and-verify/SKILL.md) before native execution.
+For a browser, start with the [single-threaded CPU example](../../../clumsy-tensor/README.md#run-on-the-browser-cpu),
+not the native WGPU provider.
 
 Trace public exports in [lib.rs](../../../clumsy-tensor/src/lib.rs), then the
 actual methods in [tensor.rs](../../../clumsy-tensor/src/tensor.rs),

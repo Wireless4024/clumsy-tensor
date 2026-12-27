@@ -422,6 +422,7 @@ impl HostBuffers {
             kind,
         })
     }
+    #[cfg(not(target_arch = "wasm32"))]
     /// Slots that another owner made and keeps the leases of, such as the ones a
     /// gang route shares with its peer: a card registers them once here, and a
     /// transfer takes the slot its owner [lends](Self::lend). Nothing is

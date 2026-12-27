@@ -44,6 +44,7 @@ pub(crate) enum Slot {
     ),
 }
 impl Slot {
+    #[cfg(not(target_arch = "wasm32"))]
     /// The lease by itself, for the owner that [lent](HostBuffers::lend) it.
     pub(crate) fn into_buffer(self) -> ReadBuffer {
         match self {
@@ -159,6 +160,7 @@ impl HostBuffers {
         };
         self.download_into(slot, source).await
     }
+    #[cfg(not(target_arch = "wasm32"))]
     /// A slot of these buffers that its owner holds, as the host side of one
     /// transfer. [`Slot::into_buffer`] gives the lease back afterwards.
     pub(crate) fn lend(&self, buffer: ReadBuffer) -> Result<Slot> {

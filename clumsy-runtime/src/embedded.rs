@@ -1,7 +1,8 @@
+#[cfg(not(target_arch = "wasm32"))]
+use crate::driver_wait::Waiter;
 use crate::{
     Runtime,
     driver::Driver,
-    driver_wait::Waiter,
     task::Runner,
 };
 use std::{
@@ -18,7 +19,8 @@ use std::{
 ///
 /// This future is `!Send`: poll it in the outer executor's root future or local
 /// task set, keeping application buffers and destructors on their owner thread.
-/// Each poll runs a bounded task batch. A helper waits for OS readiness and timer
+/// Each poll runs a bounded task batch. On `wasm32`, the outer executor receives
+/// wakes directly. On native hosts a helper waits for OS readiness and timer
 /// deadlines, forwarding only event records and wake notifications. Clumsy's
 /// futures, I/O buffers, permits and completion processing stay on the caller.
 /// An idle session sleeps; it does not repeatedly self-wake to poll for I/O.
@@ -63,6 +65,7 @@ pub(crate) struct Nested<F: Future> {
     future: Option<Pin<Box<F>>>,
     output: Option<F::Output>,
     runner: Option<Runner>,
+    #[cfg(not(target_arch = "wasm32"))]
     waiter: Option<Waiter>,
     started: bool,
     finished: bool,
@@ -80,6 +83,7 @@ impl<F: Future> Nested<F> {
             future: Some(Box::pin(future)),
             output: None,
             runner: None,
+            #[cfg(not(target_arch = "wasm32"))]
             waiter: None,
             started: false,
             finished: false,
@@ -95,13 +99,17 @@ impl<F: Future> Nested<F> {
             self.started = true;
             self.runner = Some(Runner::new(&self.driver, None, self.gpu_poll_gap));
         }
+        #[cfg(not(target_arch = "wasm32"))]
         let events = self
             .waiter
             .as_ref()
             .map_or_else(|| Ok(Vec::new()), |waiter| waiter.take(cx))
             .expect("wait for nested Clumsy I/O");
         let runner = self.runner.as_mut().unwrap();
-        let (deadline, ready) = runner.enter(|runner| {
+        #[cfg(not(target_arch = "wasm32"))]
+        let mut deadline = None;
+        let ready = runner.enter(|runner| {
+            #[cfg(not(target_arch = "wasm32"))]
             self.driver.service(events).expect("service nested Clumsy I/O");
             if let Some(future) = &mut self.future
                 && let Poll::Ready(output) = runner.poll(future.as_mut(), self.budget)
@@ -112,24 +120,31 @@ impl<F: Future> Nested<F> {
                 runner.close();
                 self.driver.begin_shutdown();
             }
-            let deadline = self.driver.service(Vec::new()).expect("service nested Clumsy I/O");
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                deadline = self.driver.service(Vec::new()).expect("service nested Clumsy I/O");
+            }
             // Task wakes are closed after root completion. Cleanup must use the
             // outer executor's context, which remains live throughout draining.
             self.driver.poll_teardowns(cx).expect("service nested Clumsy teardown");
             runner.reset_budget();
-            let retry = !self.driver.prepare_wait();
-            (
-                if retry {
-                    Some(std::time::Instant::now())
-                } else {
-                    deadline
-                },
-                retry || !runner.idle(),
-            )
+            #[cfg(not(target_arch = "wasm32"))]
+            if !self.driver.prepare_wait() {
+                deadline = Some(std::time::Instant::now());
+                return true;
+            }
+            // Subscribe only when parking. Recheck the inbox after registering
+            // in case a wake raced us. Teardowns use cx directly.
+            #[cfg(target_arch = "wasm32")]
+            if self.output.is_none() && runner.idle() {
+                self.driver.outer.register(cx.waker());
+            }
+            !runner.idle()
         });
         if self.output.is_some() && self.driver.is_drained() {
             // Stop the sole wait consumer before a reused runtime can wait on
             // this poller again. All accepted file I/O is already terminal.
+            #[cfg(not(target_arch = "wasm32"))]
             self.waiter.take();
             runner.enter(|_| self.driver.shutdown().expect("finish nested Clumsy I/O"));
             self.runner = None;
@@ -137,6 +152,16 @@ impl<F: Future> Nested<F> {
             self.finished = true;
             return Poll::Ready(self.output.take().unwrap());
         }
+        #[cfg(not(target_arch = "wasm32"))]
+        self.arm(cx, deadline);
+        if ready {
+            cx.waker().wake_by_ref();
+        }
+        Poll::Pending
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn arm(&mut self, cx: &Context<'_>, deadline: Option<std::time::Instant>) {
         if self.waiter.is_none() {
             self.waiter = Some(
                 Waiter::new(self.driver.poller.clone(), self.driver.helper_cpus.clone())
@@ -148,10 +173,6 @@ impl<F: Future> Nested<F> {
             .unwrap()
             .arm(cx, deadline)
             .expect("arm Clumsy event waiter");
-        if ready {
-            cx.waker().wake_by_ref();
-        }
-        Poll::Pending
     }
 }
 impl<F: Future> Future for Nested<F> {
@@ -175,6 +196,7 @@ impl<F: Future> Drop for Nested<F> {
                     runner.close();
                 });
             }
+            #[cfg(not(target_arch = "wasm32"))]
             self.waiter.take();
             if let Err(error) = self.driver.shutdown() {
                 eprintln!("clumsy-runtime: nested cancellation drain failed: {error}");

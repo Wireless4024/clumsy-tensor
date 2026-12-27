@@ -1,0 +1,34 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Clumsy Tensor · WebAssembly CPU</title>
+<h1>Clumsy Tensor on the browser CPU</h1>
+<label>Choose browser_cpu.wasm <input id="file" type="file" accept=".wasm"></label>
+<p>The module runs locally. No server or GPU is needed.</p>
+<pre id="result" aria-live="polite"></pre>
+<script type="module">
+const file = document.querySelector('#file');
+const result = document.querySelector('#result');
+file.onchange = async () => {
+    if (!file.files.length) return;
+    file.disabled = true;
+    result.textContent = 'Loading…';
+    try {
+        const bytes = await file.files[0].arrayBuffer();
+        const {instance} = await WebAssembly.instantiate(bytes);
+        const dot = instance.exports.clumsy_weighted_sum;
+        const lines = [];
+        for (const [x, y, expected] of [[3, 4, 2], [-1.5, 2, -5]]) {
+            const value = dot(x, y);
+            if (value !== expected) throw Error(`Expected ${expected}, got ${value}`);
+            lines.push(`[${x}, ${y}] · [2, -1] = ${value}`);
+        }
+        result.textContent = [...lines, 'BROWSER_CPU_PASS'].join('\n');
+    } catch (error) {
+        result.textContent = `Failed: ${error}`;
+    } finally {
+        file.disabled = false;
+    }
+};
+</script>
+</html>

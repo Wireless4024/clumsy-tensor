@@ -40,7 +40,8 @@ pub enum PoolSelector {
     /// the domain's runtime has ended; it never falls back to another pool.
     Bound(Domain),
     /// Ordinary Rayon: the current pool on a Rayon worker, the global pool
-    /// elsewhere. It promises no placement.
+    /// elsewhere. It promises no placement. On `wasm32` without a worker
+    /// pool, Clumsy runs these submissions inline.
     Ambient,
 }
 
@@ -88,9 +89,12 @@ impl PoolSelector {
     pub(crate) fn target(&self) -> Result<Target, RayonError> {
         match self {
             Self::Inline => Ok(Target::Inline),
+            // Rayon's single-thread fallback can queue a spawn with nobody
+            // to drive it while the caller awaits the result.
+            Self::Ambient if cfg!(target_arch = "wasm32") => Ok(Target::Inline),
             Self::Ambient => Ok(Target::Current),
             Self::Bound(domain) => domain.pool().map(Target::Pool),
-            Self::Inherit if rayon::current_thread_index().is_some() => Ok(Target::Current),
+            Self::Inherit if rayon::current_thread_index().is_some() => Self::Ambient.target(),
             Self::Inherit => Self::inherited_off_worker().target(),
         }
     }

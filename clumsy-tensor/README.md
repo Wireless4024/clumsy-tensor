@@ -109,6 +109,26 @@ change packing, native context scheduling or allocation policy. See
 | Select native execution | [CUDA](../docs/src/backends/cuda.md), [HIP](../docs/src/backends/hip.md), [environment reference](../docs/src/getting-started/environment.md) |
 | Link a provider for selected operations | [Dynamic backends](../docs/src/backends/dynamic.md), [device selection](../docs/src/getting-started/devices.md) |
 
+## Run on the browser CPU
+
+Build the [WebAssembly example](examples/browser_cpu.rs) from the workspace root
+with the pinned nightly and its `rust-src` component:
+
+```sh
+cargo build --locked -j 8 -Zbuild-std=std,panic_abort \
+  --target wasm32-unknown-unknown -p clumsy-tensor --example browser_cpu \
+  --no-default-features --features fast-cpu-compile
+```
+
+Open [browser_cpu.html](examples/browser_cpu.html) locally and choose
+`target/wasm32-unknown-unknown/debug/examples/browser_cpu.wasm`. Expect dot
+products `2` and `-5` followed by `BROWSER_CPU_PASS`. No server, JS bindings
+generator or GPU is needed. The debug module is large (hundreds of MB).
+
+This is a single-threaded F32 example. The page calls Rust synchronously, so
+long computations would block the page. It does not use WebGPU, worker pools
+or the native `mesh` API.
+
 ## Trace host work and native GPU compute
 
 Source: [trace_probe.rs](examples/trace_probe.rs). This small example checks its

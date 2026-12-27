@@ -1,7 +1,7 @@
 //! Conversion leaves for narrow storage formats. Ordinary F16 and BF16 casts
-//! expose Rust `f16` and LLVM `bfloat` to the backend, respectively, except on
-//! a shader build, which converts in software (`SOFTWARE`) unless the record
-//! being built has native `half` values.
+//! use Rust `f16` and LLVM `bfloat` where available. WebAssembly uses the
+//! portable BF16 codec. Shaders also use the F16 codec unless the record
+//! has native `half` values.
 //!
 //! Native instruction gates are specific; E2M1 requires Blackwell a targets,
 //! not SM90. Scalar outputs retain only the low lane of packed conversion results.
@@ -15,26 +15,13 @@ use crate::narrow::Binary;
 /// uses this policy for F16 FMA/add/sub/mul; it does not promise native div/sqrt.
 pub const FP16_NATIVE: bool = cfg!(clumsy_half_arithmetic);
 
-/// Whether F16 and BF16 convert through the `Binary` codec rather than the
-/// target's `half` and `bfloat` values. Shader integer representations are
-/// legalized by the compiler; F64 inputs separately require a Float64 record.
-/// The shared codec rounds to nearest, ties to even, on every device.
-///
-/// F16 alone has a native shader form: a record built for
-/// `spirv::Native::Float16` converts unsaturated values to and from F32 with
-/// the device's `half`.
-const SOFTWARE: bool = cfg!(clumsy_spirv);
-
 /// FP8 E4M3/E5M2 conversion instructions enabled in this device compilation.
 /// On NVPTX they need `sm_89` and PTX 8.1; a compilation without either
 /// converts the same values in software.
 pub const FP8_NATIVE_CONVERSION: bool = cfg!(clumsy_ocp_fp8_conversion);
 
 pub(crate) mod f16 {
-    use super::{
-        Binary,
-        SOFTWARE,
-    };
+    use super::Binary;
     type Format = Binary<5, 10, 15, 0>;
 
     /// Whether F32 conversions take the shared codec: on a shader, in
@@ -84,7 +71,7 @@ pub(crate) mod f16 {
 
     #[inline(always)]
     pub(crate) fn from_f64(value: f64, saturate: bool) -> u16 {
-        if saturate || SOFTWARE {
+        if saturate || cfg!(clumsy_spirv) {
             return Format::encode64(value, saturate);
         }
         (value as f16).to_bits()
@@ -92,11 +79,10 @@ pub(crate) mod f16 {
 }
 
 pub(crate) mod bf16 {
-    use super::{
-        Binary,
-        SOFTWARE,
-    };
+    use super::Binary;
     type Format = Binary<8, 7, 127, 0>;
+    // Both the WASM host and the wasm32 LLVM donor for SPIR-V use this codec.
+    const SOFTWARE: bool = cfg!(target_arch = "wasm32");
     unsafe extern "C" {
         fn clumsy_bf16_to_f32(bits: u64) -> f32;
         fn clumsy_f32_to_bf16(value: f32) -> u64;

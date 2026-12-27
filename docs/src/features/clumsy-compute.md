@@ -296,7 +296,7 @@ operation. The build configuration chapter can
 | Conversion | Native on | Elsewhere |
 | --- | --- | --- |
 | F16 to and from F32 or F64 | CPU, CUDA and HIP, as Rust `f16` casts | SPIR-V: portable codec, or the device's `half` in a record built for `float16` |
-| BF16 to and from F32 or F64 | CPU, CUDA and HIP, as LLVM `bfloat` casts | SPIR-V: portable codec |
+| BF16 to and from F32 or F64 | CPU except `wasm32`, CUDA and HIP, as LLVM `bfloat` casts | `wasm32` and SPIR-V: portable codec |
 | FP8 to and from F32 or F16, saturating | `sm_89+` with PTX 8.1; `gfx1200` and `gfx1201`, where F16 goes through F32 | Portable codec |
 | FP4 encode and decode, F32 to E8M0 | `sm_100a`, `sm_101a`, `sm_120a` | Portable codec |
 

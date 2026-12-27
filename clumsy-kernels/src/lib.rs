@@ -15,6 +15,7 @@ pub use catalogue::{
 pub use clumsy_compute::launch;
 #[cfg(feature = "backend")]
 pub use clumsy_compute_macros::register_backend;
+#[cfg(not(target_arch = "wasm32"))]
 pub use clumsy_compute_macros::register_module as module;
 /// The profile and logical subgroup size of the embedded shader archives.
 #[cfg(feature = "spirv")]
@@ -22,6 +23,7 @@ pub use clumsy_kernels_artifact::{
     SHADER_LOGICAL_SUBGROUP_SIZE,
     SHADER_PROFILE,
 };
+#[cfg(not(target_arch = "wasm32"))]
 #[doc(hidden)]
 pub use linkme as __linkme;
 #[cfg(feature = "autotune")]
@@ -654,7 +656,7 @@ macro_rules! modules {
                     Module::registered($name)
                 }
             )+
-            mod registration {
+            pub(crate) mod registration {
                 use super::*;
                 $(
                     fn $alias() -> catalogue::Registration {
@@ -666,9 +668,14 @@ macro_rules! modules {
                         let module = module.with_builtin_cubins(include!(concat!(env!("OUT_DIR"), "/", $name, "_cubins.rs")));
                         catalogue::Registration::new(catalogue::RegistrationRole::Default, module)
                     }
+                    #[cfg(not(target_arch = "wasm32"))]
                     #[linkme::distributed_slice(catalogue::MODULES)]
                     static $constant: fn() -> catalogue::Registration = $alias;
                 )+
+                // WebAssembly has no linkme distributed slices. Keep the same
+                // factories and role validation, in family declaration order.
+                #[cfg(target_arch = "wasm32")]
+                pub static MODULES: &[fn() -> catalogue::Registration] = &[$($alias),+];
             }
         }
         $(pub static $constant: Module = builtin::$alias();)+

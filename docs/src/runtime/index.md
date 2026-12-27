@@ -8,8 +8,10 @@ Choose the entry point by who drives the application:
   a root future or local task. The wrapper is `!Send`. A synchronous `block_on`
   would occupy the thread that the outer executor needs to make progress.
 
-Both paths use the same local scheduler, timers, TCP/UDP sockets and owned file
-I/O, independent of Cargo feature unification. For other entry points, see
+Both paths use the same local scheduler. On native hosts it services timers,
+TCP/UDP sockets and owned file I/O, independent of Cargo feature unification.
+On `wasm32-unknown-unknown`, use `block_on` only for work that can finish
+without waiting on the browser. Use `nested` for external wakes. See
 the [API and source map](https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-runtime/README.md#choose-the-execution-boundary).
 
 ## Start from synchronous code

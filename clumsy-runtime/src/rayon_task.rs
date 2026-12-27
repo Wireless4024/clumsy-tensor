@@ -98,7 +98,7 @@ impl<T> Future for RayonTask<T> {
 
 /// Schedule owned CPU work in the pool [`PoolSelector::Inherit`] finds: the
 /// current Rayon pool on a worker, else a scoped selector's, else the entered
-/// runtime's domain, else Rayon's global pool.
+/// runtime's domain, else ambient Rayon (inline on `wasm32`).
 ///
 /// Scheduling happens immediately, before the returned future is polled. No
 /// Clumsy file worker or admission slot is occupied. Parallel iterators used by

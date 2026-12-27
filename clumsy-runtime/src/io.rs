@@ -10,6 +10,7 @@ use crate::{
 };
 use std::future::Future;
 
+#[cfg(not(target_arch = "wasm32"))]
 pub mod readiness;
 
 /// A source that takes ownership of its destination buffer for each read.

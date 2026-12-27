@@ -70,6 +70,10 @@ signature alone.
 
 ## Downstream extensions and optional built-ins
 
+These extensions require a native host. On `wasm32-unknown-unknown`, the
+[CPU example](../clumsy-tensor/README.md#run-on-the-browser-cpu) uses the
+built-in catalogue without linker registration or a backend provider.
+
 The independent `backend` feature exposes the typed
 [`Backend` SDK](src/backend/mod.rs), its generic erased `Adapter`, and
 `#[register_backend]` provider registration. Providers can implement only

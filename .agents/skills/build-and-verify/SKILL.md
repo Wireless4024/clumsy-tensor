@@ -53,6 +53,10 @@ CLUMSY_DEVICE=cpu cargo run --locked -p clumsy-tensor \
   --no-default-features --example paged_kv
 ```
 
+For a browser CPU check use the [WebAssembly example](../../../clumsy-tensor/README.md#run-on-the-browser-cpu).
+Verify the page reports `BROWSER_CPU_PASS` for the module you built. Shader
+bitcode builds and native WGPU tests do not execute Tensor in a browser.
+
 Run the smallest reproducer or use `cargo test -p <owner>` with `--lib` or
 `--test <target>` and `-- --exact <test-name>`. Confirm the intended case ran
 and stop. Keep pre-commit checks separate. Use the default

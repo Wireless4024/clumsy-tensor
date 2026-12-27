@@ -278,6 +278,11 @@ fn main() {
         !spirv || target == "wasm32",
         "clumsy_spirv requires the wasm32 LLVM donor target"
     );
+    // LLVM cannot lower bfloat casts to WebAssembly. The shader donor still
+    // needs the bitcode link inputs below, not a WebAssembly object.
+    if target == "wasm32" && !spirv {
+        return;
+    }
     let mut libraries = match target.as_str() {
         "nvptx64" if math => {
             let override_path = variable("CLUMSY_LIBDEVICE");

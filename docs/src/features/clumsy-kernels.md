@@ -5,6 +5,10 @@ selection adjoints and the built-in dense and packed GEMM routes. Native
 selection requires a compatible loaded image and a launch that fits the
 device's reported resources.
 
+On a `wasm32-unknown-unknown` CPU host, the catalogue uses the built-in family
+list. Linker registration (`#[clumsy_kernels::module]` and the `backend` SDK)
+is not available. This is separate from using `wasm32` to build shader bitcode.
+
 The `backend` SDK supports optional [memory domains, capacity snapshots
 and recoverable allocation errors](../backends/dynamic.md#capacity-and-allocation-errors).
 WGPU reports a domain when PCI information is available, but not free bytes.

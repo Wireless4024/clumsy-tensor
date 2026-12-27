@@ -250,13 +250,13 @@ fn submit<F: Future + 'static>(future: F, finish: Finish<F::Output>) {
     }
 }
 
-// Only IDs, notification atomics and the OS poller cross threads. Ordinary
+// Only IDs, notification atomics and a wake handle cross threads. Ordinary
 // wakers may outlive their futures without retaining any local resources.
 struct Inbox {
     ready: Mutex<VecDeque<u64>>,
     has_ready: AtomicBool,
     closed: AtomicBool,
-    poller: Arc<polling::Poller>,
+    notify: crate::driver::Notify,
     standalone_owner: Option<std::thread::ThreadId>,
 }
 struct TaskWake {
@@ -284,7 +284,7 @@ impl TaskWake {
             .standalone_owner
             .is_none_or(|owner| owner != std::thread::current().id())
         {
-            self.inbox.poller.notify().expect("notify Clumsy event loop");
+            self.inbox.notify.signal().expect("notify Clumsy event loop");
         }
     }
 }
@@ -342,7 +342,7 @@ impl<F> LocalWake for Callback<F> {
             // A local clone can be used by the outer executor while a nested
             // runtime sleeps. Only then do we need to interrupt the waiter.
             if scheduler.parked.replace(false) {
-                scheduler.inbox.poller.notify().expect("notify Clumsy event loop");
+                scheduler.inbox.notify.signal().expect("notify Clumsy event loop");
             }
         }
     }
@@ -409,16 +409,20 @@ struct Scheduler {
     parked: Cell<bool>,
     inbox: Arc<Inbox>,
     next_id: Cell<u64>,
+    #[cfg(not(target_arch = "wasm32"))]
     checkpoints: CheckpointBudget,
     force_driver_turn: Cell<bool>,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 const CHECKPOINT_BUDGET: usize = 32;
+#[cfg(not(target_arch = "wasm32"))]
 const CHECKPOINT_INTERVAL: Duration = Duration::from_millis(1);
 
 // This clock only controls advisory CPU cooperation. Timer deadlines retain
 // std::time::Instant and never enter this counter-derived time domain.
 // An overflowing deadline uses the current sample so the next checkpoint yields.
+#[cfg(not(target_arch = "wasm32"))]
 struct CheckpointBudget {
     clock: quanta::Clock,
     remaining: Cell<usize>,
@@ -426,6 +430,7 @@ struct CheckpointBudget {
     deadline: Cell<quanta::Instant>,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl CheckpointBudget {
     fn new(clock: quanta::Clock) -> Self {
         let now = clock.now();
@@ -520,14 +525,14 @@ pub(crate) fn completion_queue() -> Option<Rc<crate::CompletionQueue>> {
 pub(crate) fn checkpoint_should_yield() -> bool {
     CURRENT
         .try_with(|scheduler| {
+            // The browser's executor owns the event loop. Give it a turn at
+            // every checkpoint instead of sampling a native clock.
+            #[cfg(not(target_arch = "wasm32"))]
             if !scheduler.has_ready() && scheduler.checkpoints.take() {
-                false
-            } else {
-                // A ready queue cannot report undispatched socket events or timers.
-                // Finish this task batch so a checkpoint also services the driver.
-                scheduler.force_driver_turn.set(true);
-                true
+                return false;
             }
+            scheduler.force_driver_turn.set(true);
+            true
         })
         .unwrap_or(true)
 }
@@ -559,7 +564,7 @@ impl Runner {
             ready: Mutex::new(VecDeque::with_capacity(READY_SLOTS)),
             has_ready: AtomicBool::new(false),
             closed: AtomicBool::new(false),
-            poller: driver.poller.clone(),
+            notify: driver.notifier(),
             standalone_owner,
         });
         let scheduler = Rc::new(Scheduler {
@@ -573,6 +578,7 @@ impl Runner {
             parked: Cell::new(false),
             inbox: inbox.clone(),
             next_id: Cell::new(1),
+            #[cfg(not(target_arch = "wasm32"))]
             checkpoints: CheckpointBudget::new(quanta::Clock::new()),
             force_driver_turn: Cell::new(false),
         });
@@ -636,6 +642,7 @@ impl Runner {
     }
 
     pub(crate) fn reset_budget(&self) {
+        #[cfg(not(target_arch = "wasm32"))]
         self.scheduler.checkpoints.reset();
     }
 
