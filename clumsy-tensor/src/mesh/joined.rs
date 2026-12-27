@@ -103,7 +103,7 @@ impl Seating {
 /// Runs that follow one another are kept apart by their keys.
 pub struct GangExchange {
     attempt: Rc<Attempt>,
-    seating: Seating,
+    pub(super) seating: Seating,
 }
 
 impl GangExchange {

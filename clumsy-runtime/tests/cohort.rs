@@ -148,9 +148,6 @@ impl State {
     }
 }
 
-/// How many bytes a share is.
-const SHARE: usize = 16;
-
 /// A gang's share of a window: its number and one more, and a count of one.
 fn share(gang: u32) -> Vec<u8> {
     [(u64::from(gang) + 1).to_be_bytes(), 1u64.to_be_bytes()].concat()
@@ -161,21 +158,16 @@ fn read(sum: &[u8]) -> (u64, u64) {
     (half(0), half(8))
 }
 
-/// A fold that adds the shares of the other gangs to `own`, the hub's.
-fn add(own: Vec<u8>) -> impl AsyncFnOnce(Vec<(u32, Vec<u8>)>) -> io::Result<Vec<u8>> {
-    async move |shares| {
-        assert!(
-            shares.is_sorted_by_key(|(gang, _)| *gang) && shares.iter().all(|(gang, _)| *gang != 0),
-            "the shares are not those of the other gangs in their order"
-        );
-        let shares = core::iter::once(&own).chain(shares.iter().map(|(_, share)| share));
-        let (numbers, counts): (Vec<u64>, Vec<u64>) = shares.map(|share| read(share)).unzip();
-        Ok([
-            numbers.iter().sum::<u64>().to_be_bytes(),
-            counts.iter().sum::<u64>().to_be_bytes(),
-        ]
-        .concat())
-    }
+async fn add(shares: Vec<(u32, Vec<u8>)>) -> io::Result<Vec<u8>> {
+    assert!(shares.is_sorted_by_key(|(gang, _)| *gang));
+    assert_eq!(shares[0].0, 0);
+    let shares = shares.iter().map(|(_, share)| share);
+    let (numbers, counts): (Vec<u64>, Vec<u64>) = shares.map(|share| read(share)).unzip();
+    Ok([
+        numbers.iter().sum::<u64>().to_be_bytes(),
+        counts.iter().sum::<u64>().to_be_bytes(),
+    ]
+    .concat())
 }
 
 type Seen = (Window, (u64, u64), Outcome);
@@ -183,7 +175,7 @@ type Seen = (Window, (u64, u64), Outcome);
 /// The hub's part of one window.
 async fn lead(hub: &Publisher, state: &mut State) -> io::Result<Seen> {
     let window = hub.open(state.version, b"go").await?;
-    let sum = read(&hub.reduce(&window, 0, SHARE, add(share(0))).await?);
+    let sum = read(&hub.reduce(&window, 0, share(0), add).await?);
     let outcome = hub.decide(&window, Finding::Holds, &says(0, 0), noted).await?;
     state.apply(&outcome, sum);
     Ok((window, sum, outcome))
@@ -203,7 +195,7 @@ async fn noted(reports: &Reports<'_>) -> io::Result<Vec<u8>> {
 /// A spoke's part of one window, which it reports on with `finding`.
 async fn follow(spoke: &Spoke, gang: u32, state: &mut State, finding: Finding) -> io::Result<Seen> {
     let window = spoke.opened().await?.expect("the hub parted");
-    let sum = read(&spoke.share(&window, 0, &share(gang)).await?);
+    let sum = read(&spoke.reduce(&window, 0, share(gang), add).await?);
     spoke.report(&window, state.version, finding, &says(gang, 0)).await?;
     let outcome = spoke.outcome(&window).await?;
     state.apply(&outcome, sum);
@@ -313,6 +305,68 @@ fn a_gang_that_holds_other_bytes_is_refused_and_the_hub_goes_on() {
 }
 
 #[test]
+fn losing_the_spoke_doing_the_fold_voids_the_window_not_the_other_spoke() {
+    cohort(LONG, LONG, async |cast| {
+        let mut hub = State::default();
+        let mut second = State::default();
+        let reducer = async {
+            let first = &cast.spokes[0];
+            let window = first.opened().await?.unwrap();
+            let fail = async |shares: Vec<(u32, Vec<u8>)>| {
+                assert_eq!(shares, vec![(0, share(0)), (1, share(1)), (2, share(2))]);
+                Err(io::Error::other("lost in the fold"))
+            };
+            first.reduce(&window, 0, share(1), fail).await
+        };
+        let (led, failed, followed) = join3(
+            lead(&cast.hub, &mut hub),
+            reducer,
+            follow(&cast.spokes[1], 2, &mut second, Finding::Holds),
+        )
+        .await;
+        assert!(failed.unwrap_err().to_string().contains("lost in the fold"));
+        assert_eq!(led.unwrap().2.verdict, Verdict::Void);
+        assert_eq!(followed.unwrap().2.verdict, Verdict::Void);
+        let (led, followed) = both(
+            lead(&cast.hub, &mut hub),
+            follow(&cast.spokes[1], 2, &mut second, Finding::Holds),
+        )
+        .await;
+        let next = led.unwrap();
+        assert_eq!(next, followed.unwrap());
+        assert_eq!((next.1, next.2.verdict), ((4, 2), Verdict::Commit));
+        part(&cast, &[1]).await;
+    });
+}
+
+#[test]
+fn a_broken_direct_transfer_cannot_commit_even_when_every_gang_reports() {
+    cohort(LONG, LONG, async |cast| {
+        let [mut hub, mut first] = [State::default(); 2];
+        // Only the direct route from gang 2 to the reducer (gang 1) sees the
+        // wrong-sized share. Every member still reports Holds on its control link.
+        let short = async {
+            let spoke = &cast.spokes[1];
+            let window = spoke.opened().await?.unwrap();
+            spoke.reduce(&window, 0, vec![0], add).await?;
+            spoke.report(&window, 0, Finding::Holds, b"").await?;
+            spoke.outcome(&window).await
+        };
+        let (led, reducer, spoke) = join3(
+            lead(&cast.hub, &mut hub),
+            follow(&cast.spokes[0], 1, &mut first, Finding::Holds),
+            short,
+        )
+        .await;
+        assert_eq!(led.unwrap().2.verdict, Verdict::Void);
+        assert_eq!(spoke.unwrap().verdict, Verdict::Void);
+        assert!(reducer.is_err());
+        assert_eq!([hub, first], [State::default(); 2]);
+        part(&cast, &[1]).await;
+    });
+}
+
+#[test]
 fn a_spoke_lost_before_its_share_voids_the_window() {
     cohort(LONG, LONG, async |cast| {
         let [mut hub, mut first] = [State::default(); 2];
@@ -350,7 +404,7 @@ fn a_spoke_lost_after_the_result_voids_the_window() {
         let [mut hub, mut first] = [State::default(); 2];
         let lost = async {
             let window = cast.spokes[1].opened().await?.expect("the hub parted");
-            let sum = read(&cast.spokes[1].share(&window, 0, &share(2)).await?);
+            let sum = read(&cast.spokes[1].reduce(&window, 0, share(2), add).await?);
             cast.attempts[2].poison("killed");
             io::Result::Ok(sum)
         };
@@ -431,7 +485,7 @@ fn a_veto_or_another_state_skips_the_window() {
         // So does a window the hub itself would not apply.
         let vetoes = async {
             let window = cast.hub.open(hub.version, b"go").await?;
-            cast.hub.reduce(&window, 0, SHARE, add(share(0))).await?;
+            cast.hub.reduce(&window, 0, share(0), add).await?;
             cast.hub.decide(&window, Finding::Veto, b"", noted).await
         };
         let (decided, one, two) = join3(
@@ -462,13 +516,13 @@ fn the_hub_times_a_spoke_and_a_spoke_waits_for_the_hub() {
             // The spokes wait for their shares to be asked for, past the deadline of their own
             // gangs.
             sleep(Duration::from_millis(160)).await;
-            let sum = read(&cast.hub.reduce(&window, 0, SHARE, add(share(0))).await?);
+            let sum = read(&cast.hub.reduce(&window, 0, share(0), add).await?);
             let outcome = cast.hub.decide(&window, Finding::Holds, b"", noted).await?;
             io::Result::Ok((window, sum, outcome))
         };
         let silent = async {
             let window = cast.spokes[1].opened().await?.expect("the hub parted");
-            cast.spokes[1].share(&window, 0, &share(2)).await?;
+            cast.spokes[1].reduce(&window, 0, share(2), add).await?;
             cast.spokes[1].outcome(&window).await
         };
         let (led, followed, silent) = join3(led, follow(&cast.spokes[0], 1, &mut first, Finding::Holds), silent).await;
@@ -567,7 +621,7 @@ fn a_note_too_long_to_say_ends_the_attempt_of_the_hub() {
         let wordy = async {
             // The longest note a window takes is said.
             let window = cast.hub.open(hub.version, &vec![0; window_note_max(3)]).await?;
-            cast.hub.reduce(&window, 0, SHARE, add(share(0))).await?;
+            cast.hub.reduce(&window, 0, share(0), add).await?;
             let long = async |_: &Reports<'_>| Ok(vec![0; OUTCOME_NOTE_MAX + 1]);
             cast.hub.decide(&window, Finding::Holds, b"", long).await
         };
@@ -598,7 +652,7 @@ fn a_decision_is_recorded_before_any_member_hears_it() {
         let [made, reached] = [const { std::cell::Cell::new(0) }; 2];
         let recorded = async {
             let window = cast.hub.open(0, b"go").await?;
-            cast.hub.reduce(&window, 0, SHARE, add(share(0))).await?;
+            cast.hub.reduce(&window, 0, share(0), add).await?;
             let record = async |reports: &Reports<'_>| {
                 made.set(made.get() + 1);
                 assert_eq!(reports.verdict(), Verdict::Commit);
@@ -627,7 +681,7 @@ fn a_decision_is_recorded_before_any_member_hears_it() {
         let [mut first, mut second] = [State::default(); 2];
         let unrecorded = async {
             let window = cast.hub.open(0, b"go").await?;
-            cast.hub.reduce(&window, 0, SHARE, add(share(0))).await?;
+            cast.hub.reduce(&window, 0, share(0), add).await?;
             let full = async |_: &Reports<'_>| Err(io::Error::other("the disk is full"));
             cast.hub.decide(&window, Finding::Holds, b"", full).await
         };
@@ -908,7 +962,7 @@ fn part_of(gang: u32, slot: u32) -> Vec<u8> {
 /// The relay's part of one window, which it reports on with `finding`.
 async fn pass_on(relay: &Relay, state: &mut State, finding: Finding) -> io::Result<Seen> {
     let window = relay.opened().await?.expect("the publisher parted");
-    let sum = read(&relay.reduce(&window, 0, SHARE, add(part_of(0, 1))).await?);
+    let sum = read(&relay.reduce(&window, 0, part_of(0, 1), add).await?);
     relay.report(&window, state.version, finding, &says(0, 1)).await?;
     let outcome = relay.outcome(&window).await?;
     state.apply(&outcome, sum);
@@ -930,7 +984,7 @@ async fn round(cast: &Wide, states: &mut [[State; 2]], stand: &[u32], vetoes: Op
     let follows = follows.map(|(state, gang, slot)| async move {
         let spoke = &cast.spokes[gang as usize - 1][slot as usize];
         let window = spoke.opened().await?.expect("the hub parted");
-        let sum = read(&spoke.share(&window, 0, &part_of(gang, slot)).await?);
+        let sum = read(&spoke.reduce(&window, 0, part_of(gang, slot), add).await?);
         spoke
             .report(&window, state.version, finding(gang, slot), &says(gang, slot))
             .await?;
@@ -1029,7 +1083,7 @@ fn a_gang_lost_in_one_slot_is_void_and_expelled_in_every_slot() {
         let follow = async |slot: u32, state: &mut State| {
             let spoke = &cast.spokes[0][slot as usize];
             let window = spoke.opened().await?.expect("the hub parted");
-            let sum = read(&spoke.share(&window, 0, &part_of(1, slot)).await?);
+            let sum = read(&spoke.reduce(&window, 0, part_of(1, slot), add).await?);
             spoke
                 .report(&window, state.version, Finding::Holds, &says(1, slot))
                 .await?;
@@ -1042,14 +1096,14 @@ fn a_gang_lost_in_one_slot_is_void_and_expelled_in_every_slot() {
         let whole = async {
             let spoke = &cast.spokes[1][0];
             let window = spoke.opened().await?.expect("the hub parted");
-            spoke.share(&window, 0, &part_of(2, 0)).await?;
+            spoke.reduce(&window, 0, part_of(2, 0), add).await?;
             spoke.report(&window, 0, Finding::Holds, &says(2, 0)).await?;
             spoke.outcome(&window).await
         };
         let silent = async {
             let spoke = &cast.spokes[1][1];
             let window = spoke.opened().await?.expect("the hub parted");
-            spoke.share(&window, 0, &part_of(2, 1)).await?;
+            spoke.reduce(&window, 0, part_of(2, 1), add).await?;
             spoke.outcome(&window).await
         };
         let hub = both(lead(&cast.hub, publisher), pass_on(&cast.relay, relay, Finding::Holds));
@@ -1094,7 +1148,7 @@ fn a_report_holds_a_note_that_every_gang_can_say_in_one_slot() {
                 .zip(seats)
                 .map(|(spoke, (gang, slot))| async move {
                     let window = spoke.opened().await?.expect("the hub parted");
-                    spoke.share(&window, 0, &part_of(gang, slot)).await?;
+                    spoke.reduce(&window, 0, part_of(gang, slot), add).await?;
                     if wordy == Some((gang, slot)) {
                         let told = spoke.report(&window, state, Finding::Holds, long).await;
                         let told = told.unwrap_err().to_string();
@@ -1106,7 +1160,7 @@ fn a_report_holds_a_note_that_every_gang_can_say_in_one_slot() {
                 });
             let leads = async {
                 let window = cast.hub.open(state, b"go").await?;
-                cast.hub.reduce(&window, 0, SHARE, add(share(0))).await?;
+                cast.hub.reduce(&window, 0, share(0), add).await?;
                 let counted = async |reports: &Reports<'_>| {
                     let whole = reports.notes().filter(|(_, _, note)| note.len() == longest);
                     Ok(vec![whole.count() as u8])
@@ -1115,7 +1169,7 @@ fn a_report_holds_a_note_that_every_gang_can_say_in_one_slot() {
             };
             let relays = async {
                 let window = cast.relay.opened().await?.expect("the publisher parted");
-                cast.relay.reduce(&window, 0, SHARE, add(part_of(0, 1))).await?;
+                cast.relay.reduce(&window, 0, part_of(0, 1), add).await?;
                 cast.relay.report(&window, state, Finding::Holds, full).await?;
                 cast.relay.outcome(&window).await
             };
@@ -1411,7 +1465,7 @@ fn a_relay_that_gathers_late_waits_for_no_gang_its_first_window_is_sealed_with()
             let began = Instant::now();
             let window = relay.opened().await?.expect("the publisher parted");
             let waited = began.elapsed();
-            let sum = read(&relay.reduce(&window, 0, SHARE, add(part_of(0, 1))).await?);
+            let sum = read(&relay.reduce(&window, 0, part_of(0, 1), add).await?);
             relay.report(&window, 0, Finding::Holds, &says(0, 1)).await?;
             let outcome = relay.outcome(&window).await?;
             io::Result::Ok((relay, waited, (window, sum, outcome)))
@@ -1429,12 +1483,12 @@ fn a_relay_that_gathers_late_waits_for_no_gang_its_first_window_is_sealed_with()
             let lower = Spoke::call(&attempts[2][1]).await?;
             let follows = [(&first, 1, 0), (&second, 2, 0), (&lower, 2, 1)].map(|(spoke, gang, slot)| async move {
                 let window = spoke.opened().await?.expect("the hub parted");
-                spoke.share(&window, 0, &part_of(gang, slot)).await?;
+                spoke.reduce(&window, 0, part_of(gang, slot), add).await?;
                 spoke.report(&window, 0, Finding::Holds, &says(gang, slot)).await?;
                 spoke.outcome(&window).await
             });
             let decides = async {
-                let sum = read(&hub.reduce(&window, 0, SHARE, add(share(0))).await?);
+                let sum = read(&hub.reduce(&window, 0, share(0), add).await?);
                 let outcome = hub.decide(&window, Finding::Holds, &says(0, 0), noted).await?;
                 io::Result::Ok((sum, outcome))
             };

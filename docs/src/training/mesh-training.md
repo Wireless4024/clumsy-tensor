@@ -2,10 +2,9 @@
 
 A [mesh program](../tensors/mesh.md) that trains runs each step in a window:
 every process computes its part, and the step is applied by all of them or by
-none. `clumsy_nn::mesh::Trainer` uses the same window protocol in a
-process alone and in a
-[job of gangs](../runtime/gangs.md#run-several-gangs-as-one-job), where each
-gang runs one replica. [Where the weights can live](#bind-the-weights)
+none. `clumsy_nn::mesh::Trainer` uses the same window protocol on one owner,
+on the slices of one gang and in a [job of several gangs](../runtime/gangs.md#run-several-gangs-as-one-job).
+In the last case each gang runs one replica. [Where the weights can live](#bind-the-weights)
 depends on which exchanges the processes support.
 
 ```rust
@@ -30,7 +29,7 @@ let each = async |at: &At<'_, f32>| {
     let inputs = at.inputs(&plan, |_| Ok(Some(batch.clone())))?;
     let run = follow(&plan, at.coord(), at.pass(), &device, world.exchange(), inputs, block).await?;
     let (sum, seed) = loss_of(&run)?;
-    at.loss(sum, at.samples().count() as u64);
+    at.loss(sum);
     at.backward(run, [Some(seed)]).await
 };
 while let Some(settled) = trainer.step(until, &each).await? {
@@ -62,11 +61,11 @@ lineage: it has no log and takes no checkpoint.
 
 ## Bind the weights
 
-In one process, [place a parameter](optimizers.md#values-held-in-parts)
+In one process or one gang, [place a parameter](optimizers.md#values-held-in-parts)
 with `Parameter::place` to give each range one updater even when several
 slices use it. The mesh can broadcast a stored weight or gather its pieces.
 
-In a [job of gangs](../tensors/mesh.md#replicas-in-gangs), only the sum of
+In a [job of several gangs](../tensors/mesh.md#replicas-in-gangs), only the sum of
 an input's gradient crosses between gangs. A weight cannot be broadcast or
 gathered from another gang. Use a data-parallel `InputBinding` instead:
 each replica stores and updates its own copy. For example, for a weight
@@ -95,7 +94,9 @@ Give `gate` to `dry_run` alongside the samples cut across replicas.
 - **The samples.** A replica takes as many samples in a window as it holds of
   the sample input, so the label the row was derived from also cuts the data.
   The replicas of a window take theirs one after another from the cursor, and
-  `at.samples()` is the range of one coordinate's replica.
+  `at.samples()` gives every slice and stage of a replica the same range.
+  Cutting the sample axis between slices or stages is refused. Slices exchange
+  activations within the gang, not with slices processing other samples.
 - **The weight.** A seed is the cotangent of the summed loss of a coordinate's
   own samples. The driver weighs every seed by the number of samples the
   window takes over all its replicas, so the update is that of the mean loss
@@ -116,9 +117,12 @@ whichever comes first, so a run whose every window is skipped still ends at
 the end of its data. A window that is opened takes all of its samples, so the
 cursor may end past the bound.
 
-`at.loss(sum, count)` says the summed loss of a coordinate's samples. The
-window's loss is the sum over every coordinate that says one, so a loss that
-every slice of a replica holds is said at one of them.
+`at.loss(sum)` reports the summed loss over `at.samples()`. Report the whole
+loss on any or all of the coordinates that have it. The driver adds repeated
+calls at one coordinate, then counts the first reporting coordinate of each
+replica in mesh order, both for the loss and for the sample count. A nonfinite
+report anywhere still vetoes the step. Only `Commit` changes weights, moments
+and the optimizer step count.
 
 ## Keep a lineage and go on from a checkpoint
 
@@ -318,9 +322,8 @@ What it costs, and where it stops:
   ran is another build, which the hub
   [refuses](../runtime/gangs.md#what-ends-a-gang), and a refusal ends the
   job.
-- Taking a gang back has run in F64, on one machine and one local filesystem,
-  as three gangs of two members: with every gang on the CPU, and with the
-  gang that comes back on a CUDA card or on a HIP card.
+- Taking a gang back has run on the CPU in F64, on one machine and one local
+  filesystem, as three gangs of two members. For GPU evidence see below.
 
 ## Replicas on other devices
 
@@ -329,6 +332,8 @@ opens, and the replicas of one job may be on the CPU, on a CUDA card and on a
 HIP card at once. The program holds the stores of its seats there, builds the
 state of its optimizers there and follows its row there, as it would alone.
 
+The measurements below used gang 0 for all replica sums. They do not qualify
+the [rotating reducer](../runtime/gangs.md#run-several-gangs-as-one-job) on cards.
 On the cards below such replicas held one state, bit for bit. The cotangents
 of a window are summed in one order and reach every replica as the same bits,
 and in the default build the AdamW step left the same bits on the three
@@ -505,8 +510,6 @@ lists them.
 
 - The driver trains with AdamW and each seat needs at least one active
   parameter. `Sgd` and `Muon` train a mesh by hand.
-- A World of one gang has no windows, so a mesh in one gang of several
-  processes trains by hand.
 - A checkpoint holds the two stores of each seat, the version and the cursor.
   What a program keeps elsewhere, such as a random stream or its place in a
   shuffled order, is the program's to restore.

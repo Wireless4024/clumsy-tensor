@@ -4,6 +4,7 @@ use std::alloc::{
     Layout,
     System,
 };
+use std::cell::RefCell;
 use std::ops::Range;
 use std::path::PathBuf;
 use std::process::{
@@ -166,6 +167,8 @@ struct Asked {
     ahead: bool,
     /// The epoch, the replica and the window of each kill of the last slice of a replica.
     dies: Vec<(u64, u32, u64)>,
+    /// Kill after the last reduction instead of before the forward pass.
+    after_backward: bool,
     /// The epoch, the replica and the slice of the process that is killed where it would take
     /// the checkpoint of a version, or else once it has taken it.
     falls: Option<(u64, u32, u32, u64, bool)>,
@@ -238,6 +241,8 @@ enum Shows {
     Parameters,
     /// Its first moment after the run.
     Moments,
+    /// The first forward pass and both stores after every decision, including failed windows.
+    Windows,
     /// Its cotangent in the first window, followed with no driver: each replica takes the
     /// samples from its first number to its second, or none, and the seeds are the mean over
     /// all that are taken.
@@ -278,6 +283,7 @@ type Value = (String, String, Vec<usize>, Vec<u64>);
 struct Left {
     settled: Vec<(u64, Decision, Position, Option<(u64, u64)>)>,
     parameters: Vec<Vec<u64>>,
+    outputs: Vec<(Range<u64>, Vec<u64>)>,
     /// The window and the position of each checkpoint, with its token or why it has none.
     saved: Vec<(u64, Position, core::result::Result<String, String>)>,
     /// Every value of both stores at each coordinate the process runs: once an epoch has
@@ -350,7 +356,7 @@ async fn train<T: Real>(world: &World, asked: &Asked, until: Position, replay: V
     // An axis of one holder is left whole.
     let cut = |extent: u32, cuts: &'static [usize]| if extent == 1 { &[][..] } else { cuts };
     let pieces = |cuts| PieceMap::new(SAMPLES, 1, cut(replicas, cuts), &holders(replicas), replicas);
-    let samples = Arc::new(pieces(&[1, 3])?);
+    let samples = Arc::new(pieces(if replicas == 2 { &[2] } else { &[1, 3] })?);
     let inner = Arc::new(PieceMap::new(INNER, 1, cut(slices, &[2]), &holders(slices), slices)?);
     // What the driver is told the replicas take, which a program may get wrong.
     let counted = match asked.miscounts {
@@ -489,6 +495,7 @@ async fn train<T: Real>(world: &World, asked: &Asked, until: Position, replay: V
         let parameters = try_join_all(coords.iter().map(hand)).await?;
         world.finish().await?;
         return Ok(Left {
+            outputs: Vec::new(),
             settled: Vec::new(),
             parameters: parameters.into_iter().flatten().collect(),
             saved: Vec::new(),
@@ -552,32 +559,49 @@ async fn train<T: Real>(world: &World, asked: &Asked, until: Position, replay: V
         }
     }
 
+    let outputs = RefCell::new(Vec::new());
+    let observe = asked.shows == Shows::Windows;
     let each = async |at: &At<'_, T>| -> Result<()> {
         let coord = at.coord();
         let (replica, slice, taken) = (coord.index(REPLICA), coord.index(SLICE), at.samples());
-        if asked.dies.contains(&(world.epoch(), replica, at.pass())) && slice + 1 == slices {
+        let dies = asked.dies.contains(&(world.epoch(), replica, at.pass())) && slice + 1 == slices;
+        if dies && !asked.after_backward {
             die();
         }
         let fed = inputs(coord, taken.clone()).await?;
         let run = follow(&plan, coord, at.pass(), &device, world.exchange(), fed, block).await?;
         // The loss is half the square of the output, so its cotangent is the output. Every
-        // slice of a replica holds the output, and one of them says the loss.
+        // slice holds the output and reports the same samples.
         let output = run.outputs()[0].clone().expect("every coordinate has its samples");
+        if observe && at.pass() == 0 {
+            let values = bits::<T>(&output).await?;
+            outputs.borrow_mut().push((taken.clone(), values));
+        }
+        at.backward(run, [Some(output.clone())]).await?;
+        if dies {
+            die();
+        }
         // Samples that are not numbers leave no loss to say: what vetoes their window is the
         // cotangent that comes back.
         let poisoned = taken.clone().any(|index| asked.poison.contains(&index));
-        if slice == 0 && !poisoned {
+        if !poisoned {
             let half: f64 = (host::<T>(&output).await?.iter()).map(|value| value * value / 2.).sum();
-            let lost = asked.lossless == Some(at.pass());
-            at.loss(if lost { f64::NAN } else { half }, taken.count() as u64);
+            let lost = asked.lossless == Some(at.pass()) && replica == 0 && slice + 1 == slices;
+            at.loss(if lost { f64::NAN } else { half });
         }
-        at.backward(run, [Some(output)]).await
+        Ok(())
     };
     let mut settled = Vec::new();
     loop {
         while let Some(window) = trainer.step(until, &each).await? {
             let loss = window.loss.map(|(sum, count)| (sum.to_bits(), count));
             settled.push((window.window, window.verdict, window.at, loss));
+            if observe {
+                for seat in trainer.seats() {
+                    assert_eq!(seat.optimizer().step_count()?, window.at.version);
+                }
+                held.push(holds(&trainer).await?);
+            }
             // A gang that was lost takes longer to start again than the windows that are left
             // take, so the process that would take it back waits for it.
             if asked.admits.is_some() && world.opens() && window.verdict == Decision::Void {
@@ -629,7 +653,9 @@ async fn train<T: Real>(world: &World, asked: &Asked, until: Position, replay: V
                 if let Some(taken) = taken {
                     let kept = taken.kept.map(String::from).map_err(String::from);
                     saved.push((taken.window, taken.at, kept));
-                    held.push(holds(&trainer).await?);
+                    if !observe {
+                        held.push(holds(&trainer).await?);
+                    }
                 }
             }
         }
@@ -657,6 +683,7 @@ async fn train<T: Real>(world: &World, asked: &Asked, until: Position, replay: V
         }
     }
     Ok(Left {
+        outputs: outputs.into_inner(),
         settled,
         parameters,
         saved,
@@ -901,7 +928,8 @@ fn a_member_of_a_job_that_trains() {
             named.expect("a device for each gang").parse::<Device>()
         });
         let device = device.transpose()?;
-        let world = World::enter(MeshShape::new(3, 1, 2)?, device.as_ref().unwrap_or(&Device::Cpu)).await?;
+        let mesh = MeshShape::new(bootstrap.gangs, 1, bootstrap.gang.slots)?;
+        let world = World::enter(mesh, device.as_ref().unwrap_or(&Device::Cpu)).await?;
         let numbers = |text: &str| -> Vec<u64> { text.split(':').map(|part| part.parse().unwrap()).collect() };
         // Each kill as an epoch, a replica and a window, with a `+` between two.
         let dies = world.setting("dies").map_or_else(Vec::new, |dies| {
@@ -940,6 +968,13 @@ fn a_member_of_a_job_that_trains() {
         // other strays. What a checkpoint holds cannot differ so, since the gang restores it.
         let strays = world.setting("strays").is_some() && bootstrap.gang.incarnation == 4;
         let asked = Asked {
+            shows: if world.setting("observe").is_some() {
+                Shows::Windows
+            } else {
+                Shows::Parameters
+            },
+            lossless: world.setting("lossless").map(|window| numbers(window)[0]),
+            after_backward: world.setting("after_backward").is_some(),
             forgets: world.setting("forgets").is_some(),
             log: world.setting("log").map(PathBuf::from),
             checkpoints: world.setting("checkpoint").map_or_else(Vec::new, numbers),
@@ -1096,7 +1131,10 @@ fn job_traced(
         pass_deadline,
         settings: Entries::new(all).unwrap(),
         members: vec![Entries::default(); 2].into(),
-        gangs: 3,
+        gangs: settings
+            .iter()
+            .find(|(key, _)| *key == "gangs")
+            .map_or(3, |(_, n)| n.parse().unwrap()),
         starts: None,
         memory_node_per_run: false,
         fabric: Fabric::LOOPBACK,
@@ -1167,6 +1205,121 @@ fn agree(seen: &std::path::Path, gangs: &[u32], alone: &Left, bits: bool) {
 }
 
 #[test]
+fn slices_cannot_take_different_samples() -> Result<()> {
+    clumsy_runtime::run(async {
+        let shape = MeshShape::new(1, 1, 2)?;
+        let world = World::enter(shape, &Device::Cpu).await?;
+        let split = clumsy_tensor::mesh::Spread::Shard {
+            tensor_axis: 0,
+            pieces: Arc::new(PieceMap::new(SAMPLES, 1, &[2], &[0, 1], 2)?),
+        };
+        let samples = ValueLabel {
+            layout: MeshLayout::at(shape, MeshCoord::ORIGIN)?.across(SLICE, split)?,
+            dims: DIMS[0].into(),
+            format: clumsy_tensor::StorageFormat::Dense(DType::F64),
+        };
+        let refused = Trainer::<f64>::new(&world, Vec::new(), &samples, 0, Position::default())
+            .err()
+            .expect("the samples are split between slices");
+        assert_eq!(exit_status(&refused), 78);
+        assert!(format!("{refused:#}").contains("only replicas take different samples"));
+        world.finish().await
+    })
+}
+
+/// The same six samples on one owner, two slices and two uneven batches of two slices.
+/// Compare by global element, not by the order of the local buffers.
+#[test]
+fn one_window_protocol_counts_each_sample_once() {
+    let asked = Asked {
+        log: Some(scratch("owner")),
+        shows: Shows::Windows,
+        checkpoints: vec![1],
+        lossless: Some(2), // window 1 is the checkpoint
+        ..Default::default()
+    };
+    let until = Position { version: 2, ..UNTIL };
+    let owner = alone_on([1, 1, 1], asked, until, Vec::new()).unwrap();
+    assert_eq!(verdicts(&owner), [Commit, Skip, Commit]);
+    assert_eq!(owner.settled[1].2, Position { version: 1, cursor: 12 });
+    assert_eq!(owner.settled[2].2, Position { version: 2, cursor: 18 });
+    assert_eq!(owner.held[0], owner.held[1]);
+    for gangs in [1, 2] {
+        let logs = scratch("windows");
+        let settings = [
+            ("gangs", gangs.to_string()),
+            ("log", logs.to_str().unwrap().to_owned()),
+            ("observe", String::new()),
+            ("checkpoint", "1".to_owned()),
+            ("lossless", "2".to_owned()),
+            ("until", "2".to_owned()),
+        ];
+        let (end, seen) = job("windows", &settings, 0);
+        assert_eq!(end, End::Finished);
+        let log = Log::<f64>::read(&log_path(&logs, 1)).unwrap();
+        let counts = if gangs == 1 { vec![[0, 6]] } else { vec![[0, 2], [1, 4]] };
+        assert!(log.heard && log.windows.iter().all(|line| *line.cut == counts));
+        let mut worst = [0f64; 4];
+        let mut check = |field: usize, here: u64, there: u64, scale: f64| {
+            let diff = (f64::from_bits(here) - f64::from_bits(there)).abs() / scale;
+            assert!(diff <= 1e-12, "field {field} differs by {diff:e} with {gangs} gangs");
+            worst[field] = worst[field].max(diff);
+        };
+        for gang in 0..gangs {
+            let range = match (gangs, gang) {
+                (1, _) => 0..6,
+                (_, 0) => 0..2,
+                _ => 2..6,
+            };
+            for slot in 0..2 {
+                let left = member(&seen, gang, slot);
+                assert!(left.saved[0].2.is_ok());
+                assert_eq!(left.held[0], left.held[1], "Skip changed gang {gang}, slot {slot}");
+                let (taken, output) = &left.outputs[0];
+                assert_eq!(*taken, range);
+                let whole = &owner.outputs[0].1[range.start as usize * WIDTH..range.end as usize * WIDTH];
+                assert_eq!(output.len(), whole.len());
+                for (&here, &there) in output.iter().zip(whole) {
+                    check(0, here, there, 1.);
+                }
+                assert_eq!(left.settled.len(), owner.settled.len());
+                for kind in ["first_moment", "second_moment"] {
+                    let moments = left.held[0][0]
+                        .iter()
+                        .filter(|(_, name, _, bits)| name.contains(kind) && !bits.is_empty());
+                    assert_eq!(moments.count(), NAMES.len() - 1, "{kind} of every weight");
+                }
+                for (i, (ours, reference)) in left.settled.iter().zip(&owner.settled).enumerate() {
+                    assert_eq!((ours.0, ours.1, ours.2), (reference.0, reference.1, reference.2));
+                    if ours.1 == Commit {
+                        let (sum, count) = ours.3.unwrap();
+                        assert_eq!(count, SAMPLES as u64);
+                        check(1, sum, reference.3.unwrap().0, 1.);
+                    } else {
+                        assert!(ours.3.is_none());
+                    }
+                    let full = &owner.held[i][0];
+                    assert_eq!(left.held[i][0].len(), full.len());
+                    for (store, name, places, bits) in &left.held[i][0] {
+                        let value = full.iter().find(|v| (&v.0, &v.1) == (store, name)).unwrap();
+                        assert_eq!(places.len(), bits.len());
+                        for (&place, &here) in places.iter().zip(bits) {
+                            let there = value.3[place];
+                            check(3, here, there, 1.);
+                            // From zero moments, m1 = (1 - beta1) * the applied gradient.
+                            if i == 0 && name.contains("first_moment") {
+                                check(2, here, there, 1. - config::<f64>().beta1);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        eprintln!("{gangs} × 2 vs one owner: max |Δ| [output, loss, gradient, state] = {worst:?}");
+    }
+}
+
+#[test]
 fn the_gangs_of_a_job_train_what_a_process_alone_trains() {
     let (logs, own) = (scratch("job-log"), scratch("own-log"));
     let (ended, seen) = job("job", &[("log", logs.to_str().unwrap().to_owned())], 0);
@@ -1203,10 +1356,15 @@ fn the_gangs_of_a_job_train_what_a_process_alone_trains() {
 #[test]
 fn the_gangs_that_stand_train_on_without_a_gang_that_is_lost() {
     let logs = scratch("lost-log");
-    // The last member of gang 1 is killed inside window 1. Its gang starts again alone and
+    // The last member of gang 1 is killed after backward in window 1. Its gang starts again alone and
     // waits at the hub, which takes no gang back: the job ends for it once the gangs that
     // stand have finished.
-    let settings = [("log", logs.to_str().unwrap().to_owned()), ("dies", "1:1:1".to_owned())];
+    let settings = [
+        ("observe", String::new()),
+        ("log", logs.to_str().unwrap().to_owned()),
+        ("dies", "1:1:1".to_owned()),
+        ("after_backward", String::new()),
+    ];
     let (ended, seen) = job("lost", &settings, 2);
     let End::Failed(reason) = ended else {
         panic!("a job outlived its gang: {ended:?}");
@@ -1217,6 +1375,13 @@ fn the_gangs_that_stand_train_on_without_a_gang_that_is_lost() {
     let came: Vec<_> = log.windows.iter().map(|window| window.verdict).collect();
     assert_eq!((came, log.heard), (vec![Commit, Void, Commit, Commit, Commit], true));
     assert_eq!((log.windows[1].sealed.len(), log.windows[1].cursor), (3, 6));
+    for gang in [0, 2] {
+        for slot in 0..2 {
+            let left = member(&seen, gang, slot);
+            assert_eq!(left.settled[0].2, left.settled[1].2);
+            assert_eq!(left.held[0], left.held[1], "Void changed gang {gang}, slot {slot}");
+        }
+    }
     for window in &log.windows[2..] {
         assert_eq!((&*window.cut, window.generation), (&[[0, 1], [2, 3]][..], 1));
         let gangs: Vec<u64> = window.sealed.iter().map(|[gang, _]| *gang).collect();

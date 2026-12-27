@@ -2104,12 +2104,10 @@ fn a_member_that_is_not_seen_gone_ends_its_job_as_lost() {
     );
 }
 
-/// What a member of the hub holds of an entry: the share of its own gang and those of the
-/// other gangs.
-fn total(own: &[u8], shares: &[(u32, Vec<u8>)]) -> Vec<u8> {
-    let shares = core::iter::once(own).chain(shares.iter().map(|(_, share)| &share[..]));
+async fn total(shares: Vec<(u32, Vec<u8>)>) -> io::Result<Vec<u8>> {
+    let shares = shares.iter().map(|(_, share)| &share[..]);
     let numbers = shares.map(|share| u64::from_be_bytes(share.try_into().unwrap()));
-    numbers.sum::<u64>().to_be_bytes().to_vec()
+    Ok(numbers.sum::<u64>().to_be_bytes().to_vec())
 }
 
 /// A member of a job of several gangs: it meets its gang, joins the cohort and takes part in
@@ -2135,7 +2133,6 @@ async fn cohort(bootstrap: &Bootstrap, part: &str) -> io::Result<()> {
         }
     }
     let share = (u64::from(gang.gang) + 1).to_be_bytes();
-    let add = async |shares: Vec<(u32, Vec<u8>)>| Ok(total(&share, &shares));
     // In the part where the gangs agree before their window, one member of gang 1 holds
     // other bytes than its hub.
     let agrees = part == "spoke-disagrees";
@@ -2178,7 +2175,7 @@ async fn cohort(bootstrap: &Bootstrap, part: &str) -> io::Result<()> {
                 _ => {}
             }
         }
-        let shared = spoke.share(&window, 0, &share);
+        let shared = spoke.reduce(&window, 0, share.to_vec(), total);
         let sum = of_pass("cohort.share", window.number, shared).await?;
         spoke.report(&window, window.state, Finding::Holds, b"").await?;
         let outcome = spoke.outcome(&window).await?;
@@ -2221,7 +2218,7 @@ async fn cohort(bootstrap: &Bootstrap, part: &str) -> io::Result<()> {
             "hub-stops-briefly" => stop_briefly(),
             _ => {}
         }
-        let reduced = hub.reduce(&window, 0, share.len(), add);
+        let reduced = hub.reduce(&window, 0, share.to_vec(), total);
         let sum = of_pass("cohort.share", window.number, reduced).await?;
         let outcome = hub
             .decide(&window, Finding::Holds, b"", async |_| Ok(Vec::new()))
@@ -2241,7 +2238,7 @@ async fn cohort(bootstrap: &Bootstrap, part: &str) -> io::Result<()> {
         if part == "relay-dies-once" && last && first {
             signal_self(libc::SIGKILL);
         }
-        let reduced = relay.reduce(&window, 0, share.len(), add);
+        let reduced = relay.reduce(&window, 0, share.to_vec(), total);
         let sum = of_pass("cohort.share", window.number, reduced).await?;
         relay.report(&window, window.state, Finding::Holds, b"").await?;
         let outcome = relay.outcome(&window).await?;
@@ -2284,7 +2281,7 @@ async fn windows(bootstrap: &Bootstrap, takes: bool, dies: bool) -> io::Result<(
             if dies {
                 signal_self(libc::SIGKILL);
             }
-            let sum = spoke.share(&window, 0, &share).await?;
+            let sum = spoke.reduce(&window, 0, share.to_vec(), total).await?;
             spoke.report(&window, window.state, Finding::Holds, b"").await?;
             holds(window.number, &sum, spoke.outcome(&window).await?.verdict);
         }
@@ -2313,8 +2310,7 @@ async fn windows(bootstrap: &Bootstrap, takes: bool, dies: bool) -> io::Result<(
                 // sealed with every gang it gathered.
                 attempt.point("the.sealed").await?;
             }
-            let add = async |shares: Vec<(u32, Vec<u8>)>| Ok(total(&share, &shares));
-            let sum = hub.reduce(&window, 0, share.len(), add).await?;
+            let sum = hub.reduce(&window, 0, share.to_vec(), total).await?;
             let outcome = hub
                 .decide(&window, Finding::Holds, b"", async |_| Ok(Vec::new()))
                 .await?;
@@ -2324,8 +2320,7 @@ async fn windows(bootstrap: &Bootstrap, takes: bool, dies: bool) -> io::Result<(
     } else {
         let relay = Relay::gather(&attempt).await?;
         while let Some(window) = relay.opened().await? {
-            let add = async |shares: Vec<(u32, Vec<u8>)>| Ok(total(&share, &shares));
-            let sum = relay.reduce(&window, 0, share.len(), add).await?;
+            let sum = relay.reduce(&window, 0, share.to_vec(), total).await?;
             relay.report(&window, window.state, Finding::Holds, b"").await?;
             holds(window.number, &sum, relay.outcome(&window).await?.verdict);
         }

@@ -72,11 +72,9 @@ Every region goes through the same four steps:
      accepted one tells the others each pass and they wait for it.
    - In a job of several gangs each member holds a hand-off that keeps the
      exchanges of its own gang as above and carries the one sum that crosses
-     between [replicas in gangs](#replicas-in-gangs). The member of gang 0 in
-     a slot times the other gangs: its wait for a share ends at the pass
-     deadline, and a gang that is late is
-     [lost to the cohort](../runtime/gangs.md#run-several-gangs-as-one-job).
-     A member of another gang waits for the sum as long as gang 0 lives.
+     between [replicas in gangs](#replicas-in-gangs). The runtime chooses
+     a reducer in each slot; gang 0 coordinates the window and
+     [times the other gangs](../runtime/gangs.md#run-several-gangs-as-one-job).
 4. **Send cotangents back.** `Run::backward` takes the cotangent of each
    output and returns one per input. Every coordinate that ran the region
    calls it, again together.
@@ -228,7 +226,8 @@ with AdamW as one owner would train the whole.
 
 ## Replicas in gangs
 
-With `clumsy-gang --gangs N` the gangs of a job are the replicas of the mesh.
+One gang seats the entire mesh in coordinate order. With `clumsy-gang --gangs N`
+for *N* greater than one, the gangs of a job are the replicas of the mesh.
 The mesh has *N* replicas, gang *g* runs replica *g*, and each gang has one
 member for every stage and slice. `World::enter` refuses a mesh with another
 number of replicas than the job has gangs, and `World::agree` refuses a row
@@ -238,17 +237,16 @@ Between gangs one thing crosses: the sum that brings the cotangent of a
 region's input to every replica. Cut the sample axis of a batch along the
 replica axis and leave what is trained a replica there. Each replica then
 computes its own samples, nothing crosses on the way forward, and on the way
-back the cotangent of each trained input is one share per replica. The member
-of gang 0 in the same slot adds the shares, its own first and then each other
-gang's in the order of their numbers, and sends every gang the sum. That is
-the order a coordinate adds in, so a job of gangs computes bit for bit what
-the same replicas compute as tasks of one thread, where the device of that
-member adds as the device of each coordinate does. A row that moves anything
+back the cotangent of each trained input is one share per replica. The runtime
+sends shares directly to the reducer for the corresponding slot. It adds them
+in gang order, including its own in place, and sends every gang the same sum.
+This matches the order used in one thread, so the results agree bit for bit
+when the devices compute alike. A row that moves anything
 else along the replica axis is refused by `World::agree` in every gang: a
 reduction on the way forward, a gather, or a sum at a value inside the region.
 
-The replicas meet in *windows*, the [rounds of the cohort](../runtime/gangs.md#run-several-gangs-as-one-job)
-their gangs join into when the `World` starts. One process opens a window on
+One gang and several use the same *windows*, the [rounds of the cohort](../runtime/gangs.md#run-several-gangs-as-one-job)
+formed when the `World` starts. Slot 0 of gang 0 opens a window on
 a version of the state, every process follows its row with the window's
 number as the pass, and each closes the window with what it found:
 
@@ -301,9 +299,10 @@ lengths they have in a job of one gang for each replica, so a program that
 runs alone says nothing a job could not. A note that is longer, or a record
 that fails, ends its windows as it ends a member's attempt: the window stays
 undecided and every later call to open, await or close one returns the cause.
-`world.replicas(&window)`
-says which replicas a window has terms of: every one alone, and those of the
-gangs that stand in a job.
+`world.replicas(&window)` says which replicas a window has terms of: all of
+them alone or in one gang, and those of the gangs that stand in a job of several.
+`world.coord_of(gang, slot)` maps a job member's report to its coordinate. A
+process alone reports for all its coordinates at once.
 
 What a program gets wrong about its windows it gets wrong in every attempt,
 so the process is refused, with status 78 and no restart, alone and in a job
@@ -322,8 +321,8 @@ without a refusal. A program whose step failed leaves with that error, and
 does not finish first.
 
 A window is committed when every process holds its results, computed from the
-window's version, and only a committed window is applied. A gang that is lost
-inside a window makes it void: its sums may be short of that replica's share,
+window's version, and only a committed window is applied. A spoke gang lost
+inside a window makes it void: its sums may be partial,
 and the program computes the window again under the next number. A window
 that is opened without the lost gang has the sums of the replicas that are
 left: what an owner of everything computes when the lost replica's samples
@@ -401,16 +400,13 @@ value would find there, however the value is cut.
   window, and a window carries one run. Anything else that would cross
   refuses the process. In a `World` of one gang, or of a
   process alone, the replicas hand their shares to each other as its slices
-  do. A process alone has windows of its own. One gang has none, however
-  many processes it has, and refuses one: its members have no way to tell
-  each other what they found. A gang that was lost joins again only when the
+  do. A gang that was lost joins again only when the
   program [takes it back](#replicas-in-gangs). A `World` weighs nothing:
   `world.replicas(&window)` says which replicas a window is left with, and
   the [training driver](../training/mesh-training.md#what-the-driver-settles)
-  weighs their samples. Replicas in gangs have run as three gangs of two
-  members, in F64 and F32: on the CPU, and
-  [on a CUDA card and a HIP card](../training/mesh-training.md#replicas-on-other-devices)
-  where they train.
+  weighs their samples. The rotating reduction has run on the CPU. See
+  [replicas on other devices](../training/mesh-training.md#replicas-on-other-devices)
+  for the scope of the CUDA and HIP measurements.
 - **A gang carries one run at a time.** A `LocalExchange` keeps several
   passes in flight apart by their keys. Between two members of a gang one
   transfer moves each way at a time, so a second run in flight can ask for

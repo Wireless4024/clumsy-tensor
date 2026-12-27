@@ -55,35 +55,20 @@ use crate::{
 enum Carrier {
     /// Every coordinate is a task of this thread.
     Alone(Rc<LocalExchange>),
-    /// This process is one member of a gang and runs one coordinate.
-    Joined(Rc<GangExchange>),
-    /// This process is one member of one of the gangs of a job, each of which runs a replica.
+    /// One coordinate in this process. Slot 0 of gang 0 coordinates the windows.
     Among(Rc<CohortExchange>),
 }
 
 impl Carrier {
     /// The gang this process is a member of.
     fn gang(&self) -> Option<&GangExchange> {
-        match self {
-            Self::Alone(_) => None,
-            Self::Joined(exchange) => Some(exchange),
-            Self::Among(exchange) => Some(exchange.gang()),
-        }
+        self.cohort().map(CohortExchange::gang)
     }
 
-    /// The cohort a window runs in, in a job of several gangs. Nothing for a process alone,
-    /// which decides its windows itself. One gang has no windows, however many processes it
-    /// has: its members have no way to tell each other what they found, which another attempt
-    /// would not change.
-    fn cohort(&self) -> Result<Option<&CohortExchange>> {
+    fn cohort(&self) -> Option<&CohortExchange> {
         match self {
-            Self::Alone(_) => Ok(None),
-            Self::Among(exchange) => Ok(Some(exchange)),
-            Self::Joined(_) => {
-                let reason = "a World of one gang has no windows: a job of several gangs, with one replica in \
-                              each, has them, and so has a process alone";
-                Err(gang::Refusal::new(reason).into())
-            }
+            Self::Alone(_) => None,
+            Self::Among(exchange) => Some(exchange),
         }
     }
 }
@@ -106,8 +91,7 @@ impl Carrier {
 /// process follows its row under the window's number as the pass, and each
 /// [closes](Self::close) the window with what it found, to learn whether the window's
 /// results are to be applied. In a job of several gangs each gang runs one replica of the
-/// mesh, and the replicas meet in the window. A process alone opens and decides its own. A
-/// World of one gang has no windows, and [refuses](gang::Refusal) to open, await or close one.
+/// mesh. One gang runs the entire mesh. A process alone opens and decides its own windows.
 pub struct World {
     mesh: MeshShape,
     carrier: Carrier,
@@ -209,15 +193,11 @@ impl World {
             return Err(gang::Refusal::new(reason).into());
         }
         let settings = [("mesh", extents(mesh)), ("build", build()?)];
-        let alike: [u8; 32] = Sha256::digest(format!("{settings:?}")).into();
+        let alike = several.then(|| Sha256::digest(format!("{settings:?}")).into());
         let published = Entries::new(settings)?;
         let attempt = Rc::new(gang::join(&bootstrap, &published, lender(device)?).await?);
         let exchange = GangExchange::new(attempt, seating)?;
-        let carrier = if several {
-            Carrier::Among(Rc::new(CohortExchange::new(exchange, alike)))
-        } else {
-            Carrier::Joined(Rc::new(exchange))
-        };
+        let carrier = Carrier::Among(Rc::new(CohortExchange::new(exchange, alike)));
         Ok(Self {
             mesh,
             carrier,
@@ -297,11 +277,23 @@ impl World {
         }
     }
 
+    /// The coordinate of a job member, for instance the author of one of the
+    /// [reports](Decided::notes). A process alone runs every coordinate, not a single seat.
+    pub fn coord_of(&self, gang: u32, slot: u32) -> Option<MeshCoord> {
+        let cohort = self.carrier.cohort()?;
+        let coord = cohort.gang().seating.coord(slot)?;
+        if cohort.several() {
+            let coord = coord.with(MeshAxis::Replica, gang);
+            self.mesh.contains(coord).then_some(coord)
+        } else {
+            (gang == 0).then_some(coord)
+        }
+    }
+
     /// The hand-off between the coordinates of this World.
     pub fn exchange(&self) -> Rc<dyn Exchange> {
         match &self.carrier {
             Carrier::Alone(exchange) => exchange.clone(),
-            Carrier::Joined(exchange) => exchange.clone(),
             Carrier::Among(exchange) => exchange.clone(),
         }
     }
@@ -331,30 +323,25 @@ impl World {
         }
         match &self.carrier {
             Carrier::Alone(_) => Ok(()),
-            Carrier::Joined(exchange) => exchange.agree(plan).await,
             Carrier::Among(exchange) => exchange.agree(plan).await,
         }
     }
 
     /// Wait until every process of this World is ready. The passes follow. The gangs of a job
-    /// join each other here, each once its own members are ready, and their World starts
-    /// once: a process of a job of several gangs that starts it again is
-    /// [refused](gang::Refusal).
+    /// join each other here, each once its own members are ready. A member that starts its
+    /// World again is [refused](gang::Refusal).
     pub async fn start(&self) -> Result<()> {
         match &self.carrier {
             Carrier::Alone(_) => Ok(()),
-            Carrier::Joined(exchange) => exchange.start().await,
             Carrier::Among(exchange) => exchange.start().await,
         }
     }
 
     /// Whether this process opens the windows of its World and decides them: the member in
-    /// slot 0 of gang 0 in a job of several gangs, and a process alone. A World of one gang
-    /// has no windows.
+    /// slot 0 of gang 0 in a job, and a process alone.
     pub fn opens(&self) -> bool {
         match &self.carrier {
             Carrier::Alone(_) => true,
-            Carrier::Joined(_) => false,
             Carrier::Among(exchange) => exchange.opens(),
         }
     }
@@ -403,7 +390,7 @@ impl World {
     /// otherwise.
     pub fn replicas(&self, window: &Window) -> Box<[u32]> {
         match &self.carrier {
-            Carrier::Among(_) => window.sealed.iter().map(|member| member.gang).collect(),
+            Carrier::Among(exchange) if exchange.several() => window.sealed.iter().map(|member| member.gang).collect(),
             _ => (0..self.mesh.extent(MeshAxis::Replica)).collect(),
         }
     }
@@ -436,7 +423,7 @@ impl World {
     /// before the World has [started](Self::start), and one that does not
     /// [open the windows](Self::opens).
     pub async fn open(&self, state: u64, note: &[u8]) -> Result<Rc<Window>> {
-        if let Some(cohort) = self.carrier.cohort()? {
+        if let Some(cohort) = self.carrier.cohort() {
             return cohort.open(state, note).await;
         }
         self.standing()?;
@@ -463,7 +450,7 @@ impl World {
     /// itself, is [refused](gang::Refusal), and so is one in a job that awaits a window
     /// before the World has [started](Self::start).
     pub async fn opened(&self) -> Result<Option<Rc<Window>>> {
-        match self.carrier.cohort()? {
+        match self.carrier.cohort() {
             Some(cohort) => cohort.opened().await,
             None => {
                 self.standing()?;
@@ -480,9 +467,9 @@ impl World {
     /// The process that opened the window decides it once every process has said what it
     /// found. A window is [committed](gang::Verdict::Commit) when every process holds its
     /// results, computed from the window's state. Its results are to be applied then, and
-    /// only then: a veto or another state [skips](gang::Verdict::Skip) it, and a gang lost
-    /// inside the window makes it [void](gang::Verdict::Void), with sums that may be short of
-    /// that replica's term.
+    /// only then: a veto or another state [skips](gang::Verdict::Skip) it, and losing a
+    /// spoke gang inside the window makes it [void](gang::Verdict::Void). Sums can be
+    /// partial in that case and must not be applied.
     ///
     /// `record` is called in the process that decides, once, when the verdict stands and
     /// before any other process hears it, with the verdict and [the notes](Decided::notes).
@@ -507,7 +494,7 @@ impl World {
         note: &[u8],
         record: impl AsyncFnOnce(&Decided<'_>) -> Result<Vec<u8>>,
     ) -> Result<Outcome> {
-        if let Some(cohort) = self.carrier.cohort()? {
+        if let Some(cohort) = self.carrier.cohort() {
             return cohort.close(window, state, finding, note, record).await;
         }
         self.standing()?;
@@ -640,7 +627,6 @@ impl World {
                 }
                 _ => Ok(()),
             },
-            Carrier::Joined(exchange) => exchange.finish().await,
             Carrier::Among(exchange) => exchange.finish().await,
         }
     }

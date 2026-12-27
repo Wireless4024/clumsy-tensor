@@ -195,8 +195,8 @@ pub struct Settled {
     pub verdict: Decision,
     /// Where the run stands after the window.
     pub at: Position,
-    /// The sum of the losses the coordinates said and the number of samples it is over, for a
-    /// committed window in which any said one.
+    /// The summed loss and sample count of the replicas that reported a loss, once per
+    /// replica. Only a committed window can have one. See [`At::loss`].
     pub loss: Option<(f64, u64)>,
 }
 
@@ -322,11 +322,16 @@ struct Said {
     loss: Option<(f64, u64)>,
 }
 
-/// The losses of `said`, added in their order. Nothing when nobody said one, and nothing for
-/// a sum that is not finite, which a note has no way to say.
-fn total(said: impl IntoIterator<Item = Option<(f64, u64)>>) -> Option<(f64, u64)> {
+/// Each replica reports its whole loss. Use its first reporting coordinate, in mesh
+/// order both locally and on the wire. Every coordinate still has a veto.
+fn total(said: impl IntoIterator<Item = (u32, Option<(f64, u64)>)>) -> Option<(f64, u64)> {
     let mut all = None;
-    for (sum, count) in said.into_iter().flatten() {
+    let mut previous = None;
+    for (replica, loss) in said {
+        let Some((sum, count)) = loss else { continue };
+        if previous.replace(replica) == Some(replica) {
+            continue;
+        }
         let (so_far, counted): (f64, u64) = all.unwrap_or((0.0, 0));
         all = Some((so_far + sum, counted.saturating_add(count)));
     }
@@ -394,6 +399,14 @@ fn takes(world: &World, samples: &ValueLabel, axis: usize) -> Result<Box<[u64]>>
         "the samples are a value of another mesh than the World's"
     );
     let replicas = mesh.extent(REPLICA);
+    for other in [MeshAxis::Slice, MeshAxis::Stage] {
+        if let Some(Spread::Shard { tensor_axis, .. }) = samples.layout.spread(other)
+            && *tensor_axis == axis
+            && mesh.extent(other) > 1
+        {
+            bail!("the samples are cut along {other:?}: only replicas take different samples");
+        }
+    }
     let takes: Box<[u64]> = match samples.layout.spread(REPLICA) {
         Some(Spread::Shard { tensor_axis, pieces }) => {
             ensure!(
@@ -450,7 +463,8 @@ impl<'w, T: OptimizerElement + Serialize + DeserializeOwned> Trainer<'w, T> {
     /// `samples` is the label of the row's input of samples, which are counted along its
     /// tensor axis `axis`. A replica takes as many samples in a window as it holds of that
     /// value, so the label the row was derived from is also what cuts the data. A mesh of one
-    /// replica takes the whole axis.
+    /// replica takes the whole axis. Only the replica axis may split the samples: slices
+    /// and stages of a replica work on the same range.
     ///
     /// Every optimizer has taken as many steps as `from` has versions. What is wrong with the
     /// seats, the samples or the start is [refused](gang::Refusal): another attempt would be
@@ -1236,7 +1250,9 @@ impl<'w, T: OptimizerElement + Serialize + DeserializeOwned> Trainer<'w, T> {
                 let read = |(gang, slot, note): (u32, u32, &[u8])| {
                     let said = serde_json::from_slice::<Said>(note);
                     let said = said.with_context(|| format!("the note of gang {gang}, slot {slot}"))?;
-                    Ok(said.loss)
+                    // A process alone sends one already totalled report.
+                    let replica = world.coord_of(gang, slot).map_or(0, |coord| coord.index(REPLICA));
+                    Ok((replica, said.loss))
                 };
                 total(decided.notes().map(read).collect::<Result<Vec<_>>>()?)
             } else {
@@ -1395,7 +1411,7 @@ async fn run<T: OptimizerElement + Serialize + DeserializeOwned>(
         // A replica the window has no term of says nothing of it.
         if at.weight.is_some() {
             veto |= kept.veto;
-            losses.push(kept.loss);
+            losses.push((coord.index(REPLICA), kept.loss));
         }
     }
     Ok(Found {
@@ -1483,19 +1499,19 @@ impl<T: OptimizerElement + Serialize + DeserializeOwned> At<'_, T> {
         self.controls
     }
 
-    /// Say the sum of the losses of `count` samples this coordinate computed. The window's
-    /// loss is the sum over every coordinate that says one, in the order of the coordinates,
-    /// so a loss that every slice of a replica holds is said at one of them. A sum that is not
-    /// finite vetoes the window.
-    pub fn loss(&self, sum: f64, count: u64) {
+    /// Report a summed loss over [`Self::samples`]. Multiple calls at one coordinate
+    /// contribute to the same sum. If several coordinates hold it, report it at any
+    /// or all of them. The first reporting coordinate of each replica in mesh order
+    /// supplies its loss once; a nonfinite sum at **any** coordinate vetoes the window.
+    pub fn loss(&self, sum: f64) {
         if self.weight.is_none() {
             return;
         }
         let mut kept = self.seat.kept.borrow_mut();
-        let (so_far, counted) = kept.loss.unwrap_or((0.0, 0));
+        let (so_far, _) = kept.loss.unwrap_or_default();
         let sum = so_far + sum;
         kept.veto |= !sum.is_finite();
-        kept.loss = Some((sum, counted.saturating_add(count)));
+        kept.loss = Some((sum, self.samples.end - self.samples.start));
     }
 
     /// Send the seeds of `run` back, and keep what returns for the optimizer of this

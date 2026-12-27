@@ -549,11 +549,8 @@ fn a_member_of_a_gang_of_processes() {
         };
         let at = coord.index(SLICE);
         let device = named.as_ref().unwrap_or(&Device::Cpu);
-        // One gang of several processes has no windows, and no member of it opens them.
-        assert!(!world.opens());
-        if world.setting("window").is_some() {
-            world.open(0, b"").await?;
-        }
+        assert_eq!(world.opens(), bootstrap.slot == 0);
+        assert_eq!(world.coord_of(0, bootstrap.slot), Some(coord));
         // The member a job names is killed in the first incarnation of its gang, while it
         // holds an input on its device and its peers wait to hear from it.
         let dies = world.setting("dies").map(|slot| slot.parse::<u32>().unwrap());
@@ -935,22 +932,6 @@ fn the_processes_of_a_gang_compute_what_the_slices_of_one_thread_do() {
         if members == 3 {
             let settings = Entries::new([("seats", "2")]).unwrap();
             let job = Job { settings, ..job };
-            program.stderr(Stdio::null());
-            let ended = launch(&job, &mut program).unwrap();
-            assert!(matches!(ended, End::Refused { .. }), "{ended:?}");
-        } else {
-            // So is a program that opens a window in one gang: its members have no way to
-            // tell each other what they found, and another attempt would have none either.
-            let settings = Entries::new([("window", "open")]).unwrap();
-            let job = Job {
-                settings,
-                restarts: 1,
-                lineage: None,
-                base: None,
-                holds: Box::default(),
-                trace: None,
-                ..job
-            };
             program.stderr(Stdio::null());
             let ended = launch(&job, &mut program).unwrap();
             assert!(matches!(ended, End::Refused { .. }), "{ended:?}");
@@ -1929,8 +1910,7 @@ fn a_member_of_a_job_of_gangs() {
             }
             match (outcome.verdict, window.sealed.len()) {
                 // The same operations on the same bytes in the same order, with the other
-                // replicas in other gangs: the member of gang 0 adds the terms as each
-                // coordinate would.
+                // replicas in other gangs: the reducer adds the terms as each coordinate would.
                 (Verdict::Commit, 3) => assert_eq!(seen_values(&[seen]).await?, alone),
                 // The sums of a window that is sealed without a gang have no term of its
                 // replica: they are those of an owner whose samples of that replica send

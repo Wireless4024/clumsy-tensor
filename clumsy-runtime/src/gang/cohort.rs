@@ -7,16 +7,17 @@
 //! hub is a [relay](Relay): it holds one session to the publisher, passes what the publisher
 //! says on to the spokes in its slot, and tells the publisher what it finds there.
 //!
-//! In a window each spoke [sends its shares](Spoke::share), the hub's member in its slot
-//! [reduces](Publisher::reduce) them with its own and sends each result back, each spoke
-//! [reports](Spoke::report), each relay [reports on its slot](Relay::report), and the
-//! publisher [decides](Publisher::decide) once for every slot. A report carries a short note
-//! of its member's, and before anyone hears a decision the publisher's program is handed the
-//! verdict and every note, to write down what it must.
+//! In a window the members of each slot [reduce](Publisher::reduce) entries together. One
+//! of them takes the shares and sends the result back; the publisher need not be on the
+//! path between two spokes. Each spoke [reports](Spoke::report), each relay
+//! [reports on its slot](Relay::report), and the publisher [decides](Publisher::decide)
+//! once for every slot. A report carries a short note of its member's, and before anyone
+//! hears a decision the publisher's program is handed the verdict and every note, to
+//! write down what it must.
 //!
 //! Once a cohort has gathered, the loss of a spoke is a value at the hub and never the end of
-//! the hub's attempt. A transfer that began runs to its end with the lost gang's term left
-//! out, and the window is void for every member once it is decided, whichever slot the gang
+//! the hub's attempt. Surviving members complete the row, possibly with partial results,
+//! and the window is void for every member once it is decided, whichever slot the gang
 //! was lost in. A gang that is out in one slot is out in all: before the publisher opens a
 //! window, every member of the hub closes its session with each gang the publisher knows to
 //! be out, and the window opens without them under the next generation. A relay says to the
@@ -131,7 +132,9 @@ use zerocopy::{
     },
 };
 
-const PREAMBLE: &str = "clumsy cohort session 5";
+mod reduction;
+
+const PREAMBLE: &str = "clumsy cohort session 6";
 
 // What one end says to the other, ahead of its fields.
 const OPEN: u8 = 1;
@@ -140,10 +143,12 @@ const EXPEL: u8 = 3;
 const REPORT: u8 = 4;
 const COLUMN: u8 = 5;
 const HOLDS: u8 = 6;
+const INCOMPLETE: u8 = 7;
 
 // Which way a transfer of a window goes.
-const TO_HUB: u8 = 0;
-const FROM_HUB: u8 = 1;
+const TERM: u8 = 0;
+const SUM: u8 = 1;
+const READY: u8 = 2;
 
 /// One incarnation of one gang.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -295,6 +300,8 @@ enum Peer {
     /// The loss of either ends the attempt of the other, and a wait on it lasts as long as
     /// the session stands.
     Own,
+    /// A route between spokes, scoped to a window. Only the control sessions decide membership.
+    Direct,
 }
 
 /// One end of a cohort session: what its route answers to.
@@ -344,7 +351,7 @@ impl End {
     fn there(&self) -> String {
         match self.kind {
             Peer::Own => format!("slot {} of the hub", self.slot),
-            Peer::Spoke | Peer::Hub => format!("gang {} slot {}", self.peer.gang, self.slot),
+            Peer::Spoke | Peer::Hub | Peer::Direct => format!("gang {} slot {}", self.peer.gang, self.slot),
         }
     }
 
@@ -376,6 +383,7 @@ impl End {
                 self.own.wake();
             }
             Peer::Hub => self.own.poison(&format!("the hub is gone: {cause}")),
+            Peer::Direct => self.own.wake(),
             Peer::Own => self.own.poison(&format!("{} is gone: {cause}", self.there())),
         }
         self.wake();
@@ -437,7 +445,7 @@ impl Scope for End {
     }
 
     fn deadline(&self) -> Option<Duration> {
-        (self.kind == Peer::Spoke).then_some(self.own.pass_deadline)
+        matches!(self.kind, Peer::Spoke | Peer::Direct).then_some(self.own.pass_deadline)
     }
 
     fn moved(&self) {
@@ -487,6 +495,9 @@ impl Scope for End {
 /// One cohort session and what has crossed it.
 struct Link {
     end: Rc<End>,
+    /// Where the peer joined. A spoke can disappear between readiness and the hub's
+    /// introduction; asking a disconnected socket then would fail the hub itself.
+    address: std::net::SocketAddr,
     route: Route,
     /// How many times this end has said something. What is said is numbered, so both ends
     /// hold the same order.
@@ -524,6 +535,7 @@ impl Link {
             waiting: RefCell::default(),
         });
         Ok(Self {
+            address: session.peer_addr()?,
             route: Route::over(
                 end.clone(),
                 slot,
@@ -590,14 +602,15 @@ impl Link {
         };
         let read = |said: &[u8]| {
             let mut from = Reader(said);
-            if (from.u8().ok()?, from.u64().ok()?) != (REPORT, window) {
+            let tag = from.u8().ok()?;
+            if !matches!(tag, REPORT | INCOMPLETE) || from.u64().ok()? != window {
                 return None;
             }
             let (state, found) = (from.u64().ok()?, finding(from.u8().ok()?).ok()?);
-            Some((state, found, Box::<[u8]>::from(from.0)))
+            Some((state, found, Box::<[u8]>::from(from.0), tag == INCOMPLETE))
         };
         match heard.and_then(|said| read(&said)) {
-            Some((_, _, note)) if note.len() > longest => {
+            Some((_, _, note, _)) if note.len() > longest => {
                 let long = note.len();
                 self.end.lose(&format!(
                     "its note on window {window} takes {long} bytes, and a report holds {longest}"
@@ -720,7 +733,7 @@ fn apart(ours: &Identity, theirs: &Identity) -> Option<&'static str> {
 }
 
 /// The other end of a session that has not carried anything yet: its gang, its slot and the
-/// hub it means.
+/// hub or reducer it means.
 async fn introduced(session: &TcpStream, ours: &Identity) -> io::Result<(Member, u32, Member)> {
     let fields = receive_frame(session).await?;
     let mut from = Reader(&fields);
@@ -729,7 +742,7 @@ async fn introduced(session: &TcpStream, ours: &Identity) -> io::Result<(Member,
     }
     let theirs = Identity::read(&mut from)?;
     let slot = from.u32()?;
-    let hub = member(&mut from)?;
+    let meant = member(&mut from)?;
     from.end()?;
     if let Some(field) = apart(ours, &theirs) {
         return Err(io::Error::other(format!(
@@ -740,16 +753,16 @@ async fn introduced(session: &TcpStream, ours: &Identity) -> io::Result<(Member,
         gang: theirs.gang,
         incarnation: theirs.incarnation,
     };
-    Ok((theirs, slot, hub))
+    Ok((theirs, slot, meant))
 }
 
-fn preamble(ours: &Identity, slot: u32, hub: Member) -> Vec<u8> {
+fn preamble(ours: &Identity, slot: u32, meant: Member) -> Vec<u8> {
     let mut out = Writer::default();
     out.text(PREAMBLE);
     ours.write(&mut out);
     out.u32(slot);
-    out.u32(hub.gang);
-    out.u64(hub.incarnation);
+    out.u32(meant.gang);
+    out.u64(meant.incarnation);
     out.frame()
 }
 
@@ -760,15 +773,15 @@ fn of(gang: &Identity) -> Member {
     }
 }
 
-/// What a member says of a window: the state it computed from, what it found, and its note.
-type Report = (u64, Finding, Box<[u8]>);
+/// The state, finding and note, and whether a direct route failed during the window.
+type Report = (u64, Finding, Box<[u8]>, bool);
 
 /// What a relay says of a window in its slot: what it found there, the gangs that are out
 /// there, and the note of each gang that reported there.
 type Said = (Finding, Vec<Member>, Vec<(u32, Box<[u8]>)>);
 
-fn report(window: u64, state: u64, finding: Finding, note: &[u8]) -> Vec<u8> {
-    let mut said = vec![REPORT];
+fn report(window: u64, state: u64, finding: Finding, note: &[u8], incomplete: bool) -> Vec<u8> {
+    let mut said = vec![if incomplete { INCOMPLETE } else { REPORT }];
     said.extend(window.to_be_bytes());
     said.extend(state.to_be_bytes());
     said.push(finding as u8);
@@ -1291,33 +1304,6 @@ impl Column {
         join_all(sealed.iter().map(|link| link.say_under(said.to_vec(), above))).await;
     }
 
-    async fn reduce(
-        &self,
-        window: &Window,
-        entry: u32,
-        bytes: usize,
-        fold: impl AsyncFnOnce(Vec<(u32, Vec<u8>)>) -> io::Result<Vec<u8>>,
-    ) -> io::Result<Vec<u8>> {
-        self.own.check()?;
-        let asked = label(TO_HUB, window, entry);
-        let sealed = self.sealed(window);
-        let taken = sealed.iter().map(|link| async {
-            let mut landing = HostLanding::new(bytes);
-            link.route.receive(&asked, bytes, &mut landing).await.ok()?;
-            Some((link.end.peer.gang, landing.into_bytes()))
-        });
-        let shares: Vec<(u32, Vec<u8>)> = join_all(taken).await.into_iter().flatten().collect();
-        let reduced = fold(shares).await.map_err(|error| self.own.failed(error))?;
-        if reduced.len() != bytes {
-            let length = format!("the reduction of entry {entry} is not as long as a share");
-            return Err(self.own.failed(io::Error::other(length)));
-        }
-        let given = label(FROM_HUB, window, entry);
-        join_all(sealed.iter().map(|link| link.route.send(&given, &reduced))).await;
-        self.own.check()?;
-        Ok(reduced)
-    }
-
     /// Check that every gang that stands holds `ours` under the name `what` in this slot,
     /// and every caller this member holds. A gang that holds other bytes is lost here and
     /// [refused](super::Refusal) at its own end. The agreement is kept: a caller that is
@@ -1348,13 +1334,23 @@ impl Column {
             (link.end.peer.gang, report)
         });
         let (mut held, mut notes) = (true, Vec::new());
+        let mut incomplete = false;
         for (gang, report) in join_all(heard).await {
-            let Some((state, found, note)) = report else {
+            let Some((state, found, note, short)) = report else {
                 held = false;
                 continue;
             };
+            incomplete |= short;
             held &= state == window.state && found == Finding::Holds;
             notes.push((gang, note));
+        }
+        // A broken spoke-to-spoke route must void the window even if both control sessions
+        // survived. Lose the unreachable reducer in that case, not every caller that lost it.
+        if incomplete && sealed.iter().all(|link| !link.end.gone()) {
+            let reducer = window.reducer(self.own.slot);
+            if let Some(link) = sealed.iter().find(|link| link.end.peer == reducer) {
+                link.end.lose("the slot could not complete a direct reduction");
+            }
         }
         (held, notes)
     }
@@ -1398,7 +1394,7 @@ impl Publisher {
     /// that still gathers is not waited for. A gather that is not whole within the job's
     /// rendezvous deadline, counted from here, ends this member's attempt.
     ///
-    /// The member is the one in slot 0 of the hub, gang 0 of a job of several, and gathers
+    /// The member is the one in slot 0 of gang 0, and gathers
     /// once: any other is [refused](super::Refusal).
     pub async fn gather(attempt: &Attempt) -> io::Result<Self> {
         let gathering = Self::gathering(attempt);
@@ -1578,22 +1574,21 @@ impl Publisher {
         Ok(window)
     }
 
-    /// Reduce the entry `entry` of `window` in this member's slot: take a share of `bytes`
-    /// bytes from every other sealed gang, hand `fold` the shares by gang in the order of the
-    /// gangs' numbers, and send what it gives, which is as long as a share, back to each of
-    /// those gangs. The hub's own share is the fold's to add: its gang is the first in that
-    /// order.
+    /// Reduce `entry` of `window` across corresponding slots. Every member supplies a
+    /// `share` of the same length and the same `fold`. The runtime picks one member in
+    /// the slot to fold **all** shares, including its own, in gang order. The result is
+    /// as long as a share. All members reduce the entries of a window in the same order.
     ///
-    /// The share of a lost gang is left out, and the transfer still runs to its end for the
-    /// others. Both ends reduce the entries of a window in the same order.
+    /// A lost member voids the window. The others still complete the row; their results
+    /// may be partial and must not be applied before the verdict.
     pub async fn reduce(
         &self,
         window: &Window,
         entry: u32,
-        bytes: usize,
+        share: Vec<u8>,
         fold: impl AsyncFnOnce(Vec<(u32, Vec<u8>)>) -> io::Result<Vec<u8>>,
     ) -> io::Result<Vec<u8>> {
-        self.column.reduce(window, entry, bytes, fold).await
+        self.column.reduce(window, entry, share, fold).await
     }
 
     /// Check that the member in slot 0 of every gang that stands holds `ours` under the name
@@ -1831,7 +1826,7 @@ impl Relay {
     /// whole within the job's rendezvous deadline, counted from here, ends this member's
     /// attempt.
     ///
-    /// The member is one of the hub, gang 0 of a job of several, in another slot than 0, and
+    /// The member is one of gang 0 in another slot than 0, and
     /// gathers once: any other is [refused](super::Refusal).
     pub async fn gather(attempt: &Attempt) -> io::Result<Self> {
         let gathering = Self::gathering(attempt);
@@ -1927,10 +1922,10 @@ impl Relay {
         &self,
         window: &Window,
         entry: u32,
-        bytes: usize,
+        share: Vec<u8>,
         fold: impl AsyncFnOnce(Vec<(u32, Vec<u8>)>) -> io::Result<Vec<u8>>,
     ) -> io::Result<Vec<u8>> {
-        self.column.reduce(window, entry, bytes, fold).await
+        self.column.reduce(window, entry, share, fold).await
     }
 
     /// Check that the member in this slot of every gang that stands holds `ours` under the
@@ -2029,6 +2024,9 @@ impl Relay {
 /// A spoke's end of a cohort, at one member of a gang that is not the hub.
 pub struct Spoke {
     hub: Follower,
+    /// Data routes for this slot and this window only, and whether any failed.
+    direct: Cell<Option<Box<[Link]>>>,
+    incomplete: Cell<bool>,
     /// How many gangs the job has.
     gangs: u32,
 }
@@ -2084,6 +2082,8 @@ impl Spoke {
                 decided: Ledger::default(),
             },
             gangs: among.gangs,
+            direct: Cell::default(),
+            incomplete: Cell::default(),
         })
     }
 
@@ -2115,6 +2115,8 @@ impl Spoke {
         match self.next().await? {
             None => Ok(None),
             Some(Word::Open(window)) if window.sealed.contains(&self.me()) => {
+                self.direct.take();
+                self.incomplete.set(false);
                 #[cfg(feature = "fastrace")]
                 super::tracing::taken(window.number, &self.hub.link.above.get());
                 Ok(Some(window))
@@ -2127,21 +2129,21 @@ impl Spoke {
         }
     }
 
-    /// Send `share` as this gang's part of the entry `entry` of `window`, and take what the
-    /// hub reduced the shares to. Both ends reduce the entries of a window in the same order.
+    /// Reduce `entry` of `window` in this slot, as [the publisher does](Publisher::reduce).
     ///
-    /// The member passes the [point](Attempt::point) `window.share.before` before it sends,
-    /// and `window.result.after` once it holds what the hub reduced.
-    pub async fn share(&self, window: &Window, entry: u32, share: &[u8]) -> io::Result<Vec<u8>> {
+    /// The member passes the [point](Attempt::point) `window.share.before` before joining in,
+    /// and `window.result.after` once it holds the result.
+    pub async fn reduce(
+        &self,
+        window: &Window,
+        entry: u32,
+        share: Vec<u8>,
+        fold: impl AsyncFnOnce(Vec<(u32, Vec<u8>)>) -> io::Result<Vec<u8>>,
+    ) -> io::Result<Vec<u8>> {
         self.hub.own.point("window.share.before").await?;
-        let mut landing = HostLanding::new(share.len());
-        let (asked, given) = (label(TO_HUB, window, entry), label(FROM_HUB, window, entry));
-        let route = &self.hub.link.route;
-        let sent = route.send(&asked, &share);
-        let taken = route.receive(&given, share.len(), &mut landing);
-        self.hub.idle(try_join(sent, taken)).await?;
+        let reduced = self.reducing(window, entry, share, fold).await?;
         self.hub.own.point("window.result.after").await?;
-        Ok(landing.into_bytes())
+        Ok(reduced)
     }
 
     /// Check that the hub's member in this slot holds `ours` under the name `what`, as long
@@ -2168,7 +2170,8 @@ impl Spoke {
     /// [`report`](Self::report), which the span of the step is around.
     async fn reporting(&self, window: &Window, state: u64, finding: Finding, note: &[u8]) -> io::Result<()> {
         short(&self.hub.own, "a report", self.gangs, report_note_max(self.gangs), note)?;
-        self.hub.link.say(report(window.number, state, finding, note)).await
+        let said = report(window.number, state, finding, note, self.incomplete.get());
+        self.hub.link.say(said).await
     }
 
     /// Wait for the decision on `window`, as long as that takes. A word of the hub's that is
@@ -2279,9 +2282,9 @@ mod tests {
             generation: 3,
             ..window.clone()
         };
-        assert_ne!(label(TO_HUB, &window, 1), label(FROM_HUB, &window, 1));
-        assert_ne!(label(TO_HUB, &window, 1), label(TO_HUB, &window, 2));
-        assert_ne!(label(TO_HUB, &window, 1), label(TO_HUB, &next, 1));
+        assert_ne!(label(TERM, &window, 1), label(SUM, &window, 1));
+        assert_ne!(label(TERM, &window, 1), label(TERM, &window, 2));
+        assert_ne!(label(TERM, &window, 1), label(TERM, &next, 1));
     }
 
     #[test]
@@ -2294,7 +2297,7 @@ mod tests {
             let out: Vec<Member> = (1..gangs).map(member).collect();
             let notes: Vec<(u32, &[u8])> = (0..gangs).map(|gang| (gang, &note[..])).collect();
             fits(&column(7, Finding::Holds, &out, &notes), "a relay's report").unwrap();
-            fits(&report(7, 3, Finding::Holds, &note), "a report").unwrap();
+            fits(&report(7, 3, Finding::Holds, &note, false), "a report").unwrap();
             // A window that is sealed with every gang, and an outcome, fill their words.
             let window = Window {
                 generation: 1,
@@ -2322,11 +2325,11 @@ mod tests {
             state: 0,
             note: [].into(),
         };
-        let mut bytes = vec![TO_HUB];
+        let mut bytes = vec![TERM];
         bytes.extend(0x0102_0304_0506_0708_u64.to_be_bytes());
         bytes.extend(0x1112_1314_1516_1718_u64.to_be_bytes());
         bytes.extend(0x2122_2324_u32.to_be_bytes());
-        assert_eq!(label(TO_HUB, &window, 0x2122_2324)[..], bytes[..]);
+        assert_eq!(label(TERM, &window, 0x2122_2324)[..], bytes[..]);
         assert_eq!(align_of::<Label>(), 1);
     }
 }

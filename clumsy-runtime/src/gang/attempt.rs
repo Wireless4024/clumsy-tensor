@@ -564,10 +564,9 @@ async fn gather(
     meeting.set_nodelay(true)?;
     // Peers reach this member the way it reaches the meeting point.
     let listener = TcpListener::bind((meeting.local_addr()?.ip(), 0)).await?;
-    // A member of the hub listens for the other gangs from before it meets its own: they are
-    // started once every member of the hub has said where.
-    let cohort = match (gang.gang, bootstrap.gangs) {
-        (0, 2..) => Some(TcpListener::bind((meeting.local_addr()?.ip(), 0)).await?),
+    // The publisher also gathers the relays of its own gang, even in a one-gang job.
+    let cohort = match gang.gang {
+        0 => Some(TcpListener::bind((meeting.local_addr()?.ip(), 0)).await?),
         _ => None,
     };
     let listens = cohort.as_ref().map(TcpListener::local_addr).transpose()?;

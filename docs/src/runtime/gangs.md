@@ -145,10 +145,11 @@ and the other gangs once every member of the hub has said where it listens
 for them.
 
 The gangs of a job join into a *cohort*, slot by slot. Each member of another
-gang, a *spoke*, holds one session with the hub's member in its own slot, and
-nothing else joins two gangs. The hub's member in slot 0 is the *publisher*:
+gang, a *spoke*, holds a control session with the hub's member in its own slot.
+The hub's member in slot 0 is the *publisher*:
 it alone opens the rounds of the cohort and decides what each comes to. Every
-other member of the hub is a *relay*, with one session to the publisher. A
+other member of the hub is a *relay*, with one session to the publisher.
+One gang uses the same protocol without spokes. A
 program that joins its gang through `clumsy_runtime::gang::join` takes its
 end of the cohort after `start`:
 
@@ -160,9 +161,8 @@ end of the cohort after `start`:
 
 Each has the rendezvous deadline, counted from the call, of the
 [time it runs](#what-ends-a-gang). The publisher then
-opens numbered *windows*, one round of the cohort each. In a window every
-spoke sends a share of each entry to the hub's member in its slot, which
-reduces the shares with its own and sends the result back. Every spoke
+opens numbered *windows*, one round of the cohort each. Members in corresponding
+slots reduce each entry together. Every spoke
 reports what it found, every relay reports on its slot, and the publisher
 decides once for all of them. Each member says a short note with what it
 found, and before anyone hears the decision the publisher's program is handed
@@ -174,7 +174,7 @@ attempt.start().await?;
 if attempt.gang().gang != 0 {
     let spoke = Spoke::call(&attempt).await?;
     while let Some(window) = spoke.opened().await? {
-        let sum = spoke.share(&window, 0, &share).await?;
+        let sum = spoke.reduce(&window, 0, share.clone(), add).await?;
         spoke.report(&window, state, Finding::Holds, &note).await?;
         let outcome = spoke.outcome(&window).await?;
         state = apply(state, &sum, outcome.verdict);
@@ -184,7 +184,7 @@ if attempt.gang().gang != 0 {
     let hub = Publisher::gather(&attempt).await?;
     for _ in 0..rounds {
         let window = hub.open(state, b"").await?;
-        let sum = hub.reduce(&window, 0, share.len(), add).await?;
+        let sum = hub.reduce(&window, 0, share.clone(), add).await?;
         let record = async |reports: &Reports<'_>| write_down(&window, reports).await;
         let outcome = hub.decide(&window, Finding::Holds, &note, record).await?;
         state = apply(state, &sum, outcome.verdict);
@@ -193,7 +193,7 @@ if attempt.gang().gang != 0 {
 } else {
     let relay = Relay::gather(&attempt).await?;
     while let Some(window) = relay.opened().await? {
-        let sum = relay.reduce(&window, 0, share.len(), add).await?;
+        let sum = relay.reduce(&window, 0, share.clone(), add).await?;
         relay.report(&window, state, Finding::Holds, &note).await?;
         let outcome = relay.outcome(&window).await?;
         state = apply(state, &sum, outcome.verdict);
@@ -205,9 +205,19 @@ attempt.finish().await?;
 
 A share is bytes of the program's own, and so is a short note on a window, a
 report or an outcome: the cohort carries no tensor. `add` is the program's
-too. A member of the hub hands it the shares of the other gangs in the order
-of their numbers, it adds the hub's own, and what it gives back is as long as
-a share. Either end can also check that the other holds the same bytes under
+too. Every member supplies a `Vec<u8>` and the same fold for an entry. One
+member in the slot runs `add` on **all** shares, including its own, in gang
+order as `Vec<(u32, Vec<u8>)>`. The result must be as long as a share.
+
+With two gangs the only edge is already open. With three or more sealed
+gangs, the reducer rotates by slot and window. For a spoke reducer the hub
+checks readiness for each entry and introduces the peers. Other spokes send
+their shares directly to the reducer and take the result on the same route.
+Those routes last for the window, not across a change of membership. They
+require the peers to reach each other on the job's network. Only the hub
+collects reports and decides membership.
+
+Either end of a control session can also check that the other holds the same bytes under
 a name with `agree`, as the members of one gang do with a plan: a spoke that
 holds other bytes than its hub is refused, also when its attempt has ended
 for another cause by the time it finds out, unless the build
@@ -241,9 +251,11 @@ ways, the same for every member of every gang it was opened with:
 
 The hub times a spoke: each of its waits on one has the pass deadline. Once
 the cohort has gathered, a spoke that is late or gone is lost to the cohort,
-and the hub's attempt goes on. A transfer that began runs to its end with the
-lost gang's share left out, and the window is void in every slot, also where
-the gang's share was reduced. A gang that is lost in one slot is out in all:
+and the hub's attempt goes on. Direct transfers also have the pass deadline.
+An incomplete transfer between spokes is reported to the hub. If no control
+session in that slot was lost, the hub drops the unreachable reducer. Survivors
+finish the row, but results may be partial and the window is void in every slot.
+A gang that is lost in one slot is out in all:
 before the publisher opens a window, every member of the hub closes its
 session with each gang the publisher knows to be lost, and the window is
 opened without them. A relay tells the publisher which gangs it holds
@@ -292,9 +304,9 @@ calls `admit` leaves the gang waiting: the job goes on without it, and when
 the hub finishes the gang's sessions are closed and the job ends with status
 1 and the gang's name.
 
-A mesh program takes its end of the cohort through its `World`. Started with
-`--gangs N` each gang runs one replica of the mesh, and the sum that brings a
-cotangent to every replica is added by the hub's member in each slot. The
+A mesh program takes its end of the cohort through its `World`. With several
+gangs each runs one replica of the mesh, and members in corresponding slots
+sum the cotangents across replicas. The
 `World` hands `asking` and `admit` on to the program, and the driver of a
 mesh program that trains takes a gang back
 [on a checkpoint](../training/mesh-training.md#take-a-lost-gang-back). The
@@ -818,7 +830,7 @@ The file holds every span its process collects, those below among them.
 | `gang.agree` | Both ends | [Where the caller is](#where-a-span-goes) | One agreement with one peer: `what` is compared and how many `bytes` of it |
 | `gang.send`, `gang.receive` | The end that sends, the end that receives | Where the caller is | One transfer with one peer: its `label`, the `bytes` asked for and how many `moved` |
 | `gang.announce` | The member that announces | Where the caller is | One call of `begin`, until the announcement is handed over for every other member, which does not say that they heard it: the `pass` and the `bytes` of its note |
-| `gang.gather`, `gang.call` | Each member of the hub, each member of another gang | Where the caller is | In a [job of several gangs](#run-several-gangs-as-one-job), from the call until the member holds a session with the gangs it gathers, or with the member of the hub it calls |
+| `gang.gather`, `gang.call` | Each member of the hub, each member of another gang | Where the caller is | Joining the [cohort](#run-several-gangs-as-one-job), from the call until the member holds the sessions it gathers or the session to the hub it calls |
 | `gang.window` | The member of the hub that opens a window | Where the caller is | The opening of a window, from when its gangs are sealed until that member has handed it to the gangs in its own slot and to the other members of the hub, or has lost the ones it could not reach: the `window`, its `generation` and `state`, how many `gangs` it is sealed with, the gangs that are `taken_back` with it and the `bytes` of its note |
 | `gang.report` | Every member but the one that opened the window | The `gang.window` of the window | One call of `report`: the `window`, its `generation`, the member's own `finding` and the `bytes` of its note. A member of the hub hears the gangs in its slot first |
 | `gang.decide` | The member that opened the window | The `gang.window` of the window | One call of `decide`, from the wait for the reports until the outcome is handed on: the member's own `finding`, the `verdict` (`commit`, `skip` or `void`) and the `bytes` of the note on it |
@@ -892,7 +904,7 @@ announcing. A span of a program's own for its part of a pass is made with
 `clumsy_runtime::gang::pass_span`, and what the program moves inside it goes
 under it.
 
-A window of a job of several gangs is such a tree across the gangs. The
+A window of one gang or several is such a tree across the job. The
 member of the hub that opens it does so in a span, `gang.window`, and the
 window carries the context of that span to every member of every gang it is
 sealed with. What a member does of the window under the window's number goes
@@ -1033,8 +1045,8 @@ The runtime has these of its own. The last one holds the launcher itself:
 | Point | Who passes it | Where |
 | --- | --- | --- |
 | `cohort.call.before` | a member of a gang other than the hub | Before it calls the hub's member in its slot, which waits for the call while it gathers, up to the rendezvous deadline |
-| `window.share.before` | the same member, in a [window](#run-several-gangs-as-one-job) | Before it sends its share of an entry |
-| `window.result.after` | the same member | Once it holds what the hub reduced the shares of that entry to |
+| `window.share.before` | the same member, in a [window](#run-several-gangs-as-one-job) | Before joining the reduction of an entry |
+| `window.result.after` | the same member | Once it holds the result of that reduction |
 | `window.outcome.after` | the same member | Once it has the decision on the window |
 | `mint.looked` | the launcher of a job with a [lineage](#keep-a-lineage) | Between its look at the epochs of the lineage and the link of the record of the next one. A second launcher that begins an epoch meanwhile takes the name, and the one that held begins nothing |
 
@@ -1567,8 +1579,8 @@ one once for each attempt.
   to another member.
 - **A `World` carries one thing between gangs.** The sum of the cotangent
   of a region's input along the replica axis, in a window. A row that moves
-  anything else along that axis is refused, and a `World` of one gang has no
-  windows. The cohort itself carries bytes and no tensor.
+  anything else between gangs is refused. Within one gang the same windows
+  are available without that restriction. The cohort carries bytes and no tensor.
 - **Serving is the program's.** A gang has its idle time and its announced
   passes from the library, and no more. One member announces, and the gang
   runs one pass at a time. `clumsy-inference` does not run as a gang.

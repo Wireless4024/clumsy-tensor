@@ -162,7 +162,7 @@ pub struct Record<T> {
     pub cut: Box<[[u64; 2]]>,
     pub controls: StepControls<T>,
     pub verdict: Decision,
-    /// The sum of the losses the processes reported and the number of samples it is over. A
+    /// The summed loss, counted once per reporting replica, and the number of samples it covers. A
     /// window that was not committed has none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub loss: Option<(f64, u64)>,
