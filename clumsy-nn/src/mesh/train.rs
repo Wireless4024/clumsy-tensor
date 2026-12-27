@@ -1386,7 +1386,7 @@ async fn run<T: OptimizerElement + Serialize + DeserializeOwned>(
             if !kept.cotangents.iter().any(|(known, _)| **known == *name) {
                 return Err(refused(format!(
                     "no cotangent came back for the parameter {name}, which the optimizer at {coord} updates: \
-                     `At::backward` is told which input each parameter is"
+                     the row must bind each trained input by name"
                 )));
             }
         }
@@ -1452,6 +1452,16 @@ impl<T: OptimizerElement + Serialize + DeserializeOwned> At<'_, T> {
         self.seat.coord
     }
 
+    /// Bind named inputs to this seat's weights, leaving the program to supply only its
+    /// other operands. See [`inputs`](super::inputs).
+    pub fn inputs<const I: usize>(
+        &self,
+        plan: &clumsy_tensor::mesh::SemanticPlan,
+        operand: impl FnMut(usize) -> Result<Option<Tensor>>,
+    ) -> Result<[Option<Tensor>; I]> {
+        super::inputs(plan, self.coord(), &self.seat.model, operand)
+    }
+
     /// The pass to follow the row under: the window's number. It is not a count of steps: a
     /// window that is void has a number too, and its samples are taken again under the next.
     pub fn pass(&self) -> u64 {
@@ -1494,16 +1504,17 @@ impl<T: OptimizerElement + Serialize + DeserializeOwned> At<'_, T> {
     /// the window takes over all its replicas, so the program weighs nothing itself. A
     /// coordinate of a replica the window has no term of sends none.
     ///
-    /// `parameters` says which parameter each input of the row is, by the name the seat's
-    /// optimizer knows it under, and nothing for an input that is not trained. A window
-    /// carries one run, so a coordinate calls this once in each.
+    /// Named inputs in the agreed row identify the parameters. Only the coordinates that
+    /// store them keep their cotangents. A window carries one run, so call this once in each.
     pub async fn backward<const I: usize, const O: usize>(
         &self,
         run: Run<I, O>,
         seeds: [Option<Tensor>; O],
-        parameters: [Option<&str>; I],
     ) -> Result<()> {
         let (coord, pass) = (self.seat.coord, self.pass);
+        if run.coord() != coord || run.pass() != pass {
+            return Err(refused(format!("the run is not for {coord} in window {pass}")));
+        }
         let again = core::mem::replace(&mut self.seat.kept.borrow_mut().returned, true);
         if again {
             return Err(refused(format!(
@@ -1518,25 +1529,36 @@ impl<T: OptimizerElement + Serialize + DeserializeOwned> At<'_, T> {
                 }
             }
         }
-        let returned = run.backward(sent).await?;
-
         let selected = self.seat.optimizer.parameters();
-        let mut cotangents: Vec<(Box<str>, Tensor)> = Vec::new();
-        let mut veto = false;
-        for (input, name) in parameters.iter().enumerate() {
-            let Some(name) = name else { continue };
+        let mut updates = Vec::new();
+        for input in 0..I {
+            let Some(binding) = run.plan().binding(input) else {
+                continue;
+            };
+            let name = &*binding.name;
+            let stored = &run.plan().values()[input];
+            if !stored.tracked || !stored.label.layout.holds(coord) {
+                continue;
+            }
             let Ok(parameter) = selected.get(name) else {
                 return Err(refused(format!(
                     "input {input} is said to be the parameter {name}, which the optimizer at {coord} does not hold"
                 )));
             };
-            if !parameter.options().enabled {
-                continue;
+            let variable = parameter.variable();
+            refusing(super::parameter::check_variable(variable, name, stored, coord))?;
+            if !parameter.options().enabled || !run.tracks_input(input, variable.tensor()) {
+                return Err(refused(format!(
+                    "input {input} is not the active parameter {name} at {coord}"
+                )));
             }
+            updates.push((input, parameter));
+        }
+        let returned = run.backward(sent).await?;
+        let mut cotangents: Vec<(Box<str>, Tensor)> = Vec::with_capacity(updates.len());
+        let mut veto = false;
+        for (input, parameter) in updates {
             let name = parameter.name();
-            if cotangents.iter().any(|(known, _)| **known == *name) {
-                return Err(refused(format!("two inputs are said to be the parameter {name}")));
-            }
             let Some(cotangent) = &returned[input] else {
                 return Err(refused(format!(
                     "nothing came back for input {input} at {coord}, which is the parameter {name}: its optimizer \

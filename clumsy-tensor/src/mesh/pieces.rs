@@ -94,6 +94,11 @@ impl PieceMap {
         self.bounds[self.bounds.len() - 1]
     }
 
+    /// Whether these pieces cover exactly one tensor axis of the logical value.
+    pub fn fits(&self, dims: &[usize], tensor_axis: usize) -> bool {
+        dims.get(tensor_axis) == Some(&self.extent())
+    }
+
     pub fn granule(&self) -> usize {
         self.granule
     }

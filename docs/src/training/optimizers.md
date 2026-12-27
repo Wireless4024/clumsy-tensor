@@ -199,23 +199,38 @@ still follows the backend's own error contract.
 ## Values held in parts
 
 A process of a [mesh program](../tensors/mesh.md) may hold a part of a value,
-some rows of a weight say, beside values it holds whole. Tell the store what
-each of its tensors holds, and AdamW trains the part as one owner would train
-those elements of the whole:
+some rows of a weight say, beside values it holds whole. Declare a dense
+parameter by its canonical name, global dimensions, element type and training
+policy. Place it separately. For example, store a projection by column, form
+the complete gradient on each slice and use the weight by output row:
 
 ```rust,ignore
-use clumsy_nn::{AdamW, VarStore};
+use clumsy_nn::{DType, ParameterPolicy, VarStore, mesh::Parameter};
+use clumsy_tensor::mesh::dry_run;
 
-let model = VarStore::new();
-model.insert_parameter("gate", rows)?;
-// What this coordinate holds of the value the label describes: here rows 2..5 of 5.
-model.declare_held("gate", clumsy_nn::mesh::held(&label, coord)?)?;
+let gate = Parameter {
+    name: "gate".into(), dims: [5, 4].into(), dtype: DType::F32,
+    policy: ParameterPolicy::default(),
+}.place(columns, Some(replicated), rows)?;
+let plan = dry_run(mesh, [samples, gate.declared()], project).await?;
 
-let mut adam = AdamW::new(model.parameters(), config, state.pp("optimizer")).await?;
-let run = follow(&plan, coord, pass, &device, exchange, inputs, region).await?;
-let cotangents = run.backward([Some(seed)]).await?;
-adam.step_with(async |parameter| Ok(cotangents[input_of(parameter.name())].clone())).await?;
+let model = VarStore::for_training()?;
+gate.load(coord, &model, async |held| read_columns(held).await).await?;
+let parameters = model.parameters(); // Give these to AdamW on this coordinate.
 ```
+
+`gate.local(coord)` describes all three views as ranges. Only the storage
+view is persistent. For a selected weight each range has **one** updater:
+pin or shard storage on every mesh axis longer than one. A shared scale can
+live on one slice and be broadcast to the others each forward. A coordinate
+without storage reads no bytes and keeps no moments for that weight. For
+a frozen weight set `policy.enabled` to `false` and use `None` for the
+gradient: its operation can still send gradients to earlier inputs.
+
+The same [mesh row](../tensors/mesh.md#going-backward) describes the views
+for one owner or many. `mesh::inputs` binds named inputs to the store;
+`Run::backward` returns cotangents in storage order. For a full example see
+[the CPU training fixture](https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-nn/tests/held.rs).
 
 [`Held`][held] is the dims of the whole value and the ranges of it that the
 tensor lists along each axis it is cut on. It names no mesh, so a store on
@@ -229,7 +244,7 @@ optimizers are settled together by the driver in
 
 | What | For a described value |
 | --- | --- |
-| Optimizer record | Keeps the dims of the whole value. Every holder writes the same record, and a record written over one cut is taken up over another |
+| Optimizer record | Keeps the dims of the whole value. Holders with the same named parameters write the same record regardless of their cuts |
 | Moments and master weights | Dense, of the dims of the tensor held, and described as the parameter is. `MomentPolicy::Auto` means dense, and `Bnb8 { .. }` is refused for a parameter the optimizer updates: BNB8 blocks follow one tensor's own order. Dense F32 moments take 8 bytes an element where BNB8 takes about 2 |
 | Checkpoint | The [state manifest][checkpoint] says what each tensor holds. A store's own file is restored only into a store that holds the same part of every value, so a file of another holder with tensors of the same shape is refused. The [checkpoint of a mesh program](mesh-training.md#keep-a-lineage-and-go-on-from-a-checkpoint) is the files of every holder, and restores a value into whatever part of it a store holds |
 | `Sgd`, `Muon`, `clip_grad_norm` | Refuse a parameter that holds a part. Muon's update and a gradient norm are functions of the whole value. All three take a value that is described as whole |
@@ -240,12 +255,10 @@ elements, given the same cotangents. Hand on what `Run::backward` returns as it
 is, zeros included, since a cotangent that is left out skips the step for that
 value in one process only. Every process must take the same steps.
 
-Three things are not offered. `clip_grad_norm` refuses a parameter that holds
-a part: it reads a `GradStore` and would see one process's part of the norm.
-`clumsy_nn::mesh::held` describes no value that lives at one index of a mesh
-axis longer than one: its holders and the processes without it would write
-different records. And BNB8 moments do not follow a value from one cut to
-another, so no described value has them.
+The [window driver and checkpoint limits](mesh-training.md#limits) still
+apply. In particular, pinning storage can give seats different sets of names:
+they can train without a lineage but cannot share a checkpoint that expects
+the same names on all seats.
 
 ## Named state and strict resume
 

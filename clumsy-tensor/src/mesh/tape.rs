@@ -21,6 +21,7 @@ use super::refusal::{
 use super::scope::Seat;
 use super::{
     ExchangeEntry,
+    MeshCoord,
     OpClass,
     ReduceKind,
     SemanticPlan,
@@ -149,6 +150,32 @@ impl<const I: usize, const O: usize> core::fmt::Debug for Run<I, O> {
 }
 
 impl<const I: usize, const O: usize> Run<I, O> {
+    /// The agreed row, including the storage labels and names of the inputs that receive
+    /// cotangents. A caller need not describe them a second time for backward.
+    pub fn plan(&self) -> &SemanticPlan {
+        &self.seat.plan
+    }
+
+    /// Whether a tracked input was cut from this exact view. The tape starts a fresh
+    /// history, but does not copy the weight or change its layout.
+    pub fn tracks_input(&self, input: usize, tensor: &Tensor) -> bool {
+        input < I
+            && self.seat.tape.borrow().locals[input].as_ref().is_some_and(|local| {
+                local.shares_storage(tensor)
+                    && local.start_offset() == tensor.start_offset()
+                    && local.layout() == tensor.layout()
+                    && local.format() == tensor.format()
+            })
+    }
+
+    pub fn coord(&self) -> MeshCoord {
+        self.seat.coord
+    }
+
+    pub fn pass(&self) -> u64 {
+        self.seat.pass
+    }
+
     /// This coordinate's local tensors of the outputs: a replica whole, a shard as the held
     /// pieces, `None` for a value that does not live here. An output the row tracks is a leaf,
     /// so a caller that computes on it and takes a gradient reads the output's cotangent

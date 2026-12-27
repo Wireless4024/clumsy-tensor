@@ -10,6 +10,7 @@ use clumsy_tensor::autograd::{
 use clumsy_tensor::mesh::{
     Cause,
     Declared,
+    InputBinding,
     InputFault,
     LocalExchange,
     MeshAxis,
@@ -69,7 +70,7 @@ fn declared(layout: MeshLayout, dims: &[usize], tracked: bool) -> Declared {
         dims: dims.into(),
         format: StorageFormat::Dense(DType::F64),
     };
-    Declared { label, tracked }
+    Declared::new(label, tracked)
 }
 
 /// What one owner of everything gets for `input` and `weight` when `seed` is the cotangent of
@@ -193,6 +194,54 @@ async fn shards_and_their_gathering_send_one_whole_back() -> Result<()> {
     for [cotangent] in [cotangents.0, cotangents.1] {
         assert_eq!(values(&cotangent.unwrap()).await?, expected);
     }
+    assert_eq!(exchange.pending(), 0);
+    Ok(())
+}
+
+#[clumsy_compute_macros::test]
+async fn a_replicated_use_returns_the_distinct_terms_via_the_requested_gradient_shards() -> Result<()> {
+    let shard = |extent| Spread::Shard {
+        tensor_axis: 0,
+        pieces: Arc::new(PieceMap::new(extent, 1, &[1], &[0, 1], 2).unwrap()),
+    };
+    let samples = declared(over(shard(3)), &[3, 4], false);
+    let gradient = over(shard(4));
+    let mut gain = declared(MeshLayout::at(two(), at(1))?, &[4], true);
+    gain.binding = Some(InputBinding {
+        name: "gain".into(),
+        gradient: Some(gradient.clone()),
+        compute: over(Spread::Replica),
+    });
+    let region = async |[x, gain]: [MeshValue; 2]| Ok([RegionOutput::from(x.mul(&gain).await?)]);
+    let plan = Rc::new(dry_run(two(), [samples, gain], region).await?);
+    // Inputs 0 and 1, then broadcast, take the gradient cut, gather and multiply. Going
+    // straight from storage to compute would miss the middle view and its return exchange.
+    assert_eq!(
+        plan.cotangent(clumsy_tensor::mesh::ValueId(3)).unwrap().layout,
+        gradient
+    );
+    assert_eq!(plan.backward_entries().len(), 2);
+    let exchange = Rc::new(LocalExchange::new());
+    let run = async |slice| {
+        let rows = if slice == 0 { 1 } else { 2 };
+        let x = Tensor::from_slice(&vec![1. + f64::from(slice); rows * 4], &[rows, 4])?;
+        let gain = (slice == 1).then(|| ramp(&[4], 1.));
+        let run = follow(
+            &plan,
+            at(slice),
+            PASS,
+            &Device::Cpu,
+            exchange.clone(),
+            [Some(x), gain],
+            region,
+        )
+        .await?;
+        let seed = Tensor::from_slice(&vec![1f64; rows * 4], &[rows, 4])?;
+        run.backward([Some(seed)]).await
+    };
+    let ([first, absent], [second, gain]) = try_join(run(0), run(1)).await?;
+    assert!(first.is_none() && second.is_none() && absent.is_none());
+    assert_eq!(values(&gain.unwrap()).await?, [5.; 4]);
     assert_eq!(exchange.pending(), 0);
     Ok(())
 }

@@ -21,16 +21,15 @@ use super::refusal::{
     Refusal,
     RefusedAt,
 };
-use super::rules::{
-    compose,
-    shards_fit,
-};
+use super::rules::compose;
 use super::tape::Tape;
 use super::value::Handle;
 use super::{
     Exchange,
+    InputBinding,
     MeshAxis,
     MeshCoord,
+    MeshLayout,
     MeshShape,
     MeshValue,
     OpClass,
@@ -87,9 +86,96 @@ pub(super) struct Recorded {
 /// An input of a region as its author declares it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Declared {
+    /// The value as supplied to [`follow`] and returned by [`Run::backward`].
     pub label: ValueLabel,
     /// Whether a cotangent flows back to it.
     pub tracked: bool,
+    /// Named state may have different storage, reduction and compute layouts.
+    pub binding: Option<InputBinding>,
+}
+
+impl Declared {
+    /// An ordinary operand, used where it is supplied.
+    pub fn new(label: ValueLabel, tracked: bool) -> Self {
+        Self {
+            label,
+            tracked,
+            binding: None,
+        }
+    }
+
+    /// Validate one declaration independently of the other inputs of the row.
+    pub fn check(&self) -> Result<(), InputFault> {
+        let Self {
+            label,
+            tracked,
+            binding,
+        } = self;
+        let check = |layout: &MeshLayout| {
+            if layout.mesh() != label.layout.mesh() {
+                Err(InputFault::OtherMesh)
+            } else if !layout.shards_fit(&label.dims) {
+                Err(InputFault::Shape)
+            } else if layout.partial_kind().is_some() {
+                Err(InputFault::Partial)
+            } else if binding.is_some()
+                && let Some(axis) = layout.empty_shard()
+            {
+                Err(InputFault::EmptyShard(axis))
+            } else {
+                Ok(())
+            }
+        };
+        check(&label.layout)?;
+        if *tracked && label.cotangent().is_none() {
+            return Err(InputFault::Cotangent);
+        }
+        if let Some(binding) = binding {
+            if binding.name.is_empty() || binding.gradient.is_some() != *tracked {
+                return Err(InputFault::Binding);
+            }
+            let mut from = &label.layout;
+            for to in binding.gradient.iter().chain([&binding.compute]) {
+                check(to)?;
+                // A broadcast can leave a pin, but no transition moves a value onto one.
+                if MeshAxis::ALL
+                    .into_iter()
+                    .any(|axis| to.pinned(axis).is_some() && to.pinned(axis) != from.pinned(axis))
+                {
+                    return Err(InputFault::Placement);
+                }
+                from = to;
+            }
+        }
+        Ok(())
+    }
+}
+
+impl InputBinding {
+    // Lower both edges to ordinary steps. The adjoints visit the gradient view first and
+    // return only the pieces of the stored input. Equal layouts add no step to the row.
+    async fn present(&self, value: &mut MeshValue, storage: &MeshLayout) -> crate::Result<()> {
+        let mut from = storage;
+        for to in self.gradient.iter().chain([&self.compute]) {
+            let changed = |&axis: &MeshAxis| from.spread(axis) != to.spread(axis);
+            // Free every changing tensor axis before cutting any of them: two mesh axes
+            // can trade the tensor axes they cut.
+            for axis in MeshAxis::ALL.into_iter().filter(changed) {
+                if let Some(root) = from.pinned(axis) {
+                    *value = value.broadcast_from(axis, root).await?;
+                } else if matches!(from.spread(axis), Some(Spread::Shard { .. })) {
+                    *value = value.all_gather(axis).await?;
+                }
+            }
+            for axis in MeshAxis::ALL.into_iter().filter(changed) {
+                if let Some(Spread::Shard { tensor_axis, pieces }) = to.spread(axis) {
+                    *value = value.take_shard(axis, *tensor_axis, pieces.clone()).await?;
+                }
+            }
+            from = to;
+        }
+        Ok(())
+    }
 }
 
 /// Derive the plan row of `region` from the labels of its inputs. Nothing is computed: each
@@ -109,33 +195,45 @@ pub async fn dry_run<const I: usize, const O: usize>(
     inputs: [Declared; I],
     region: impl AsyncFnOnce([MeshValue; I]) -> crate::Result<[RegionOutput; O]>,
 ) -> crate::Result<SemanticPlan> {
-    let mut values = Vec::with_capacity(I);
-    for (input, Declared { label, tracked }) in inputs.into_iter().enumerate() {
-        let fault = if label.layout.mesh() != mesh {
+    let mut names = std::collections::BTreeSet::new();
+    for (input, declared) in inputs.iter().enumerate() {
+        let fault = if declared.label.layout.mesh() != mesh {
             Some(InputFault::OtherMesh)
-        } else if !shards_fit(&label) {
-            Some(InputFault::Shape)
-        } else if label.layout.partial_kind().is_some() {
-            Some(InputFault::Partial)
-        } else if tracked && label.cotangent().is_none() {
-            Some(InputFault::Cotangent)
+        } else if declared
+            .binding
+            .as_ref()
+            .is_some_and(|binding| !names.insert(&binding.name))
+        {
+            Some(InputFault::Binding)
         } else {
-            None
+            declared.check().err()
         };
         if let Some(fault) = fault {
             let input = input as u32;
             return Err(Refusal::from(Cause::Input { input, fault }).into());
         }
-        values.push(PlannedValue { label, tracked });
     }
+    let bindings = inputs.iter().map(|input| input.binding.clone()).collect();
+    let values = inputs
+        .iter()
+        .map(|input| PlannedValue {
+            label: input.label.clone(),
+            tracked: input.tracked,
+        })
+        .collect();
     let id = NEXT_SCOPE.fetch_add(1, Ordering::Relaxed);
     let scope = Scope {
         id,
-        mode: Mode::Record(RefCell::new(PlanBuilder::new(mesh, values))),
+        mode: Mode::Record(RefCell::new(PlanBuilder::new(mesh, bindings, values))),
     };
-    let handles = core::array::from_fn(|input| MeshValue::input(id, ValueId(input as u32), None));
+    let mut handles = core::array::from_fn(|input| MeshValue::input(id, ValueId(input as u32), None));
     SCOPE
         .scope(scope, async move {
+            for (value, input) in handles.iter_mut().zip(&inputs) {
+                if let Some(binding) = &input.binding {
+                    binding.present(value, &input.label.layout).await?;
+                }
+            }
             let outputs = region(handles).await?;
             SCOPE.with(|scope| scope.close(&outputs)?.context("a dry run closes with its row"))
         })
@@ -191,14 +289,9 @@ async fn seat_and_run<const I: usize, const O: usize>(
     let mesh = plan.mesh();
     mesh.check(coord)?;
     for (value, planned) in plan.values().iter().enumerate() {
-        for axis in MeshAxis::ALL {
-            let Some(Spread::Shard { pieces, .. }) = planned.label.layout.spread(axis) else {
-                continue;
-            };
-            if (0..mesh.extent(axis)).any(|holder| pieces.held_by(holder).is_empty()) {
-                let value = value as u32;
-                return Err(Refusal::from(Cause::EmptyShard { value, axis }).into());
-            }
+        if let Some(axis) = planned.label.layout.empty_shard() {
+            let value = value as u32;
+            return Err(Refusal::from(Cause::EmptyShard { value, axis }).into());
         }
     }
     let refuse = |input: usize, fault| {
@@ -246,7 +339,8 @@ async fn seat_and_run<const I: usize, const O: usize>(
         });
     }
     let mut locals = locals.into_iter();
-    let handles = core::array::from_fn(|input| MeshValue::input(id, ValueId(input as u32), locals.next().flatten()));
+    let mut handles =
+        core::array::from_fn(|input| MeshValue::input(id, ValueId(input as u32), locals.next().flatten()));
     let scope = Scope {
         id,
         mode: Mode::Follow {
@@ -256,6 +350,11 @@ async fn seat_and_run<const I: usize, const O: usize>(
     };
     let mut outputs = SCOPE
         .scope(scope, async move {
+            for (input, value) in handles.iter_mut().enumerate() {
+                if let Some(binding) = plan.binding(input) {
+                    binding.present(value, &plan.values()[input].label.layout).await?;
+                }
+            }
             let outputs = region(handles).await?;
             SCOPE.with(|scope| scope.close(&outputs))?;
             Ok::<_, anyhow::Error>(outputs.map(RegionOutput::into_local))

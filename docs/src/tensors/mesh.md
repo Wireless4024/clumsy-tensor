@@ -45,7 +45,8 @@ Every region goes through the same four steps:
 
 1. **Label the inputs.** A `ValueLabel` is the global shape, a dense element
    type and a `MeshLayout`: how the value lies on the mesh. A label holds no
-   tensor.
+   tensor. `Declared::new(label, tracked)` supplies an operand as it is.
+   A named state input can also specify an `InputBinding`.
 2. **Dry-run the region.** `dry_run` runs the function on labels alone. It
    returns a `SemanticPlan`, the row of steps and exchanges, or the `Refusal`
    that names the step that does not fit and the transition that would repair
@@ -144,6 +145,19 @@ A region takes its steps one at a time and awaits each before the next. The
 row lists them in that order.
 
 ## Going backward
+
+For a [named weight](../training/optimizers.md#values-held-in-parts),
+the input label describes storage. Before the region runs, the row brings
+the weight to its gradient layout (if tracked) and then its compute layout.
+An unchanged layout needs no step. A changed axis uses a broadcast from a
+pin or a gather of shards, then takes the requested pieces if needed. This
+can materialize a replica; it is not a direct shard-to-shard transfer. A
+view cannot introduce or move a pin. Agreement includes the canonical name
+and the two layouts, even when the sequence of steps is the same.
+
+On the way back, the ordinary adjoints combine the contributions of the
+uses, assemble the specified gradient view and return only the stored
+ranges. A broadcast does not sum copies of an already complete gradient.
 
 `Declared::tracked` says which inputs get a cotangent, and the dry run derives
 the rest under the recording mode around it: a row derived under `no_grad`

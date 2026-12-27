@@ -233,7 +233,7 @@ async fn declared(mesh: MeshShape, pieces: &Arc<PieceMap>, dtype: DType, tracked
             dims: DIMS[input].into(),
             format: StorageFormat::Dense(dtype),
         };
-        Declared { label, tracked }
+        Declared::new(label, tracked)
     });
     Ok(Rc::new(dry_run(mesh, inputs, block).await?))
 }
@@ -1627,7 +1627,7 @@ async fn replicated_row(rank: usize, dtype: DType) -> Result<Rc<SemanticPlan>> {
     let inputs = core::array::from_fn(|input| {
         if input == 0 {
             let label = samples_of(rank, dtype);
-            return Declared { label, tracked: true };
+            return Declared::new(label, true);
         }
         let along_slice = match CUT[input] {
             Some(tensor_axis) => Spread::Shard {
@@ -1643,7 +1643,7 @@ async fn replicated_row(rank: usize, dtype: DType) -> Result<Rc<SemanticPlan>> {
             dims: dims[input].into(),
             format: StorageFormat::Dense(dtype),
         };
-        Declared { label, tracked: true }
+        Declared::new(label, true)
     });
     Ok(Rc::new(dry_run(mesh, inputs, block).await?))
 }
@@ -1815,7 +1815,7 @@ fn a_member_of_a_job_of_gangs() {
         let plan = match bootstrap.job.get("row") {
             Some("reduced") => {
                 let label = samples_of(2, dtype);
-                Rc::new(dry_run(mesh, [Declared { label, tracked: false }], reduced).await?)
+                Rc::new(dry_run(mesh, [Declared::new(label, false)], reduced).await?)
             }
             // The row of a mesh with one replica more than the job has gangs.
             Some("wide") => {
@@ -1827,7 +1827,7 @@ fn a_member_of_a_job_of_gangs() {
                     dims: sampled(2)[0].into(),
                     format: StorageFormat::Dense(dtype),
                 };
-                Rc::new(dry_run(wide, [Declared { label, tracked: false }], activated).await?)
+                Rc::new(dry_run(wide, [Declared::new(label, false)], activated).await?)
             }
             _ => replicated_row(RANK, dtype).await?,
         };

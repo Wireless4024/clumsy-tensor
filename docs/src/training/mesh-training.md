@@ -25,11 +25,12 @@ world.start().await?;
 
 let until = Position { version: 1000, cursor: data_len };
 let each = async |at: &At<'_, f32>| {
-    let inputs = inputs_of(at.coord(), at.samples())?;
+    let batch = samples_of(at.coord(), at.samples())?;
+    let inputs = at.inputs(&plan, |_| Ok(Some(batch.clone())))?;
     let run = follow(&plan, at.coord(), at.pass(), &device, world.exchange(), inputs, block).await?;
     let (sum, seed) = loss_of(&run)?;
     at.loss(sum, at.samples().count() as u64);
-    at.backward(run, [Some(seed)], [None, Some("scale"), Some("gate")]).await
+    at.backward(run, [Some(seed)]).await
 };
 while let Some(settled) = trainer.step(until, &each).await? {
     println!("window {} {:?} at {:?}", settled.window, settled.verdict, settled.at);
@@ -44,7 +45,11 @@ Each `step` is one window. The driver calls `each` once for every coordinate
 the process runs, all of them together, because a coordinate waits for its
 peers inside the row. Inside it the program follows its row under `at.pass()`
 on the samples of `at.samples()`, and hands the run and its seeds to
-`at.backward` with the name of the parameter each input is.
+`at.backward`. Bind [parameters](optimizers.md#values-held-in-parts) when
+declaring the inputs, not again on the way back. `at.inputs` looks them up
+in this seat's store and calls the closure only for unnamed operands (here
+just the samples). The row's names, ranges and training selection determine
+which gradients the seat keeps for `Commit`.
 
 A run that keeps nothing is built with
 `Trainer::new(&world, seats, &samples, 0, Position::default())` and enters no
@@ -461,7 +466,8 @@ lists them.
 
 ## Limits
 
-- The driver trains with AdamW. `Sgd` and `Muon` train a mesh by hand.
+- The driver trains with AdamW and each seat needs at least one active
+  parameter. `Sgd` and `Muon` train a mesh by hand.
 - A World of one gang has no windows, so a mesh in one gang of several
   processes trains by hand.
 - A checkpoint holds the two stores of each seat, the version and the cursor.

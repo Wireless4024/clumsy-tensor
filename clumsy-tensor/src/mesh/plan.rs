@@ -39,7 +39,7 @@ use super::{
 /// tag, the order of fields, the magic or what is derived beside the row. A rulebook or an
 /// operation that changes moves the digest through the content of the row or of what is
 /// derived from it instead.
-const ENCODING: u32 = 1;
+const ENCODING: u32 = 2;
 
 /// The identity of an operation: its key and the version of its numerical contract.
 ///
@@ -70,6 +70,17 @@ impl OpKey {
         };
         Self { key, version: 1 }
     }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InputBinding {
+    /// Canonical name of the stored input, unique within the row.
+    pub name: Box<str>,
+    /// Where the complete cotangent is assembled before returning to storage. None for a
+    /// frozen input. The input label itself says where storage lives.
+    pub gradient: Option<MeshLayout>,
+    /// The view passed to the region, not necessarily the view in storage.
+    pub compute: MeshLayout,
 }
 
 /// A value of a region. The inputs come first, then the result of each step in order.
@@ -117,7 +128,7 @@ pub enum ExchangeEntry {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SemanticPlan {
     mesh: MeshShape,
-    inputs: u32,
+    inputs: Box<[Option<InputBinding>]>,
     values: Box<[PlannedValue]>,
     steps: Box<[Step]>,
     entries: Box<[ExchangeEntry]>,
@@ -132,7 +143,12 @@ impl SemanticPlan {
 
     /// How many of the values are inputs of the region.
     pub fn inputs(&self) -> usize {
-        self.inputs as usize
+        self.inputs.len()
+    }
+
+    /// The binding of a named state input. An ordinary operand has none.
+    pub fn binding(&self, input: usize) -> Option<&InputBinding> {
+        self.inputs.get(input)?.as_ref()
     }
 
     pub fn values(&self) -> &[PlannedValue] {
@@ -213,7 +229,7 @@ impl SemanticPlan {
         out.bytes(b"clumsy.mesh.plan");
         out.u32(ENCODING);
         out.put(mesh);
-        out.u32(*inputs);
+        out.put(&inputs[..]);
         out.put(&values[..]);
         out.put(&steps[..]);
         out.put(&entries[..]);
@@ -254,17 +270,17 @@ impl SemanticPlan {
 /// The row of a region while it is being recorded.
 pub(super) struct PlanBuilder {
     mesh: MeshShape,
-    inputs: u32,
+    inputs: Box<[Option<InputBinding>]>,
     values: Vec<PlannedValue>,
     steps: Vec<Step>,
 }
 
 impl PlanBuilder {
-    pub(super) fn new(mesh: MeshShape, inputs: Vec<PlannedValue>) -> Self {
+    pub(super) fn new(mesh: MeshShape, inputs: Box<[Option<InputBinding>]>, values: Vec<PlannedValue>) -> Self {
         Self {
             mesh,
-            inputs: inputs.len() as u32,
-            values: inputs,
+            inputs,
+            values,
             steps: Vec::new(),
         }
     }
@@ -315,7 +331,7 @@ impl PlanBuilder {
             // Every use of a value comes after the step that produces it, so by now each use
             // has said what it sends back.
             entries.extend(self.backward(value, core::mem::take(&mut contributions[value]))?);
-            let Some(index) = value.checked_sub(self.inputs as usize) else {
+            let Some(index) = value.checked_sub(self.inputs.len()) else {
                 continue;
             };
             if !(reached[value] && self.values[value].tracked) {
@@ -345,7 +361,7 @@ impl PlanBuilder {
         }
         Ok(SemanticPlan {
             mesh: self.mesh,
-            inputs: self.inputs,
+            inputs: self.inputs.clone(),
             values: self.values.as_slice().into(),
             steps: self.steps.as_slice().into(),
             entries: entries.into(),
@@ -403,6 +419,19 @@ impl PlanBuilder {
                 uses: uses.into(),
             })
             .collect())
+    }
+}
+
+impl Canon for InputBinding {
+    fn canon(&self, out: &mut Sink) {
+        let Self {
+            name,
+            gradient,
+            compute,
+        } = self;
+        out.bytes(name.as_bytes());
+        out.put(gradient);
+        out.put(compute);
     }
 }
 

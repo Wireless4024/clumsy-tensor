@@ -53,7 +53,6 @@ use clumsy_runtime::gang::{
 };
 use clumsy_runtime::time::sleep;
 use clumsy_tensor::mesh::{
-    Declared,
     MeshCoord,
     MeshLayout,
     MeshShape,
@@ -158,7 +157,7 @@ struct Asked {
     poison: Range<u64>,
     /// The window in which the loss that is said is not a number.
     lossless: Option<u64>,
-    /// Whether the last parameter goes unnamed on the way back.
+    /// Whether the last parameter goes unnamed in the row.
     forgets: bool,
     /// The learning rate of the optimizer at the last coordinate before its first step and
     /// after it. The others take 1e-2 at every step.
@@ -360,7 +359,10 @@ async fn train<T: Real>(world: &World, asked: &Asked, until: Position, replay: V
     };
     let labels = labels(mesh, &samples, &inner, T::DTYPE);
     let counted = counted.unwrap_or_else(|| labels[0].clone());
-    let declared = labels.clone().map(|label| Declared { label, tracked: true });
+    let mut declared = replicated(&labels);
+    if asked.forgets {
+        declared[4].binding = None;
+    }
     let plan: Rc<SemanticPlan> = Rc::new(dry_run(mesh, declared, block).await?);
     world.agree(&plan).await?;
 
@@ -446,12 +448,13 @@ async fn train<T: Real>(world: &World, asked: &Asked, until: Position, replay: V
                 };
             }
         }
-        let mut inputs = vec![Some(on(&tensor::<T>(&values, &[count, WIDTH])?, &device).await?)];
+        let samples = on(&tensor::<T>(&values, &[count, WIDTH])?, &device).await?;
         let (_, model) = models.iter().find(|(seated, _)| *seated == coord).unwrap();
-        for name in &NAMES[1..] {
-            inputs.push(Some(model.get(name)?));
-        }
-        Ok(<[Option<Tensor>; 5]>::try_from(inputs).expect("five inputs"))
+        clumsy_nn::mesh::inputs(&plan, coord, model, |input| match input {
+            0 => Ok(Some(samples.clone())),
+            4 if asked.forgets => Ok(Some(model.get(NAMES[4])?)),
+            _ => unreachable!("a named parameter"),
+        })
     };
     if let Shows::ByHand(taken) = asked.shows {
         world.start().await?;
@@ -563,9 +566,7 @@ async fn train<T: Real>(world: &World, asked: &Asked, until: Position, replay: V
             let lost = asked.lossless == Some(at.pass());
             at.loss(if lost { f64::NAN } else { half }, taken.count() as u64);
         }
-        let named = |input: usize| (!(asked.forgets && input == 4)).then_some(NAMES[input]);
-        let parameters = [None, named(1), named(2), named(3), named(4)];
-        at.backward(run, [Some(output)], parameters).await
+        at.backward(run, [Some(output)]).await
     };
     let mut settled = Vec::new();
     loop {

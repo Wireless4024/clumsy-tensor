@@ -25,6 +25,7 @@ use anyhow::Context;
 use clumsy_nn::mesh::{
     Checkpoint,
     Lineage,
+    Parameter,
     Seat,
     Trainer,
 };
@@ -84,13 +85,23 @@ fn label(mesh: MeshShape, rows: usize) -> Result<ValueLabel> {
 /// A seat for each coordinate of `world`, which holds its part of the matrix `label` on
 /// `device`, drawn as `init` says, with the moments of an AdamW over it.
 async fn seats(world: &World, label: &ValueLabel, device: &Device, init: Init) -> Result<Vec<Seat<f32>>> {
+    let parameter = Parameter {
+        name: "weight".into(),
+        dims: label.dims.clone(),
+        dtype: label.format.value_dtype(),
+        policy: ParameterPolicy::default(),
+    }
+    .place(label.layout.clone(), Some(label.layout.clone()), label.layout.clone())?;
     let mut seats = Vec::new();
     for (at, coord) in world.coords().iter().enumerate() {
-        let held = clumsy_nn::mesh::held(label, *coord)?;
-        let model = VarStore::new();
-        let variables = VarBuilder::from_store(model.clone(), DType::F32, device.clone()).with_rng(Rng::new(at as u64));
-        variables.get_with_hints(&held.dims(), "weight", init).await?;
-        model.declare_held("weight", held)?;
+        let model = VarStore::for_training()?;
+        let rng = Rng::new(at as u64);
+        parameter
+            .load(*coord, &model, async |held| {
+                init.tensor(&held.dims(), parameter.parameter().dtype, device, &rng)
+                    .await
+            })
+            .await?;
         let kept = VarStore::new();
         let state = VarBuilder::from_store(kept.clone(), DType::F32, device.clone()).pp("optimizer");
         let schedules = StepSchedules::default();

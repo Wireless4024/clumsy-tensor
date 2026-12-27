@@ -81,6 +81,12 @@ pub enum Cause {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum InputFault {
+    /// A state name is empty or repeated, or its gradient view disagrees with tracking.
+    Binding,
+    /// The requested view cannot be formed from the preceding one.
+    Placement,
+    /// A named input would have an empty shard in storage, gradient or compute.
+    EmptyShard(MeshAxis),
     /// It lives on another mesh than the region.
     OtherMesh,
     /// One of its piece maps does not cut the tensor axis it names.

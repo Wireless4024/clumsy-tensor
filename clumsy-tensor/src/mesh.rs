@@ -81,6 +81,7 @@ pub use pieces::{
 };
 pub use plan::{
     ExchangeEntry,
+    InputBinding,
     OpKey,
     PlannedValue,
     SemanticPlan,

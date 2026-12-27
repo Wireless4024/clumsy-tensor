@@ -61,7 +61,7 @@ fn declared(layout: MeshLayout, dims: &[usize]) -> Declared {
         dims: dims.into(),
         format: StorageFormat::Dense(DType::F64),
     };
-    Declared { label, tracked: false }
+    Declared::new(label, false)
 }
 
 fn across(dims: &[usize], spread: Spread) -> Declared {

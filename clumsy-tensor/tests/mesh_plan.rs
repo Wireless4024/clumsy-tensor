@@ -7,6 +7,7 @@ use clumsy_tensor::mesh::{
     Cause,
     Declared,
     ExchangeEntry,
+    InputBinding,
     InputFault,
     Lowering,
     MeshAxis,
@@ -53,7 +54,7 @@ fn declared(layout: MeshLayout, dims: &[usize]) -> Declared {
         dims: dims.into(),
         format: StorageFormat::Dense(DType::F32),
     };
-    Declared { label, tracked: true }
+    Declared::new(label, true)
 }
 
 /// The inner axis of the MLP, cut evenly over the slices of `mesh`.
@@ -557,6 +558,41 @@ fn hex(digest: [u8; 32]) -> String {
 }
 
 #[clumsy_compute_macros::test]
+async fn agreement_includes_names_and_the_gradient_boundary_even_for_identical_steps() -> Result<()> {
+    let mesh = slices(2);
+    let owner = MeshLayout::at(mesh, MeshCoord::ORIGIN)?;
+    let compute = owner.clone().across(SLICE, Spread::Replica)?;
+    let bound = |name: &str, gradient: &MeshLayout| {
+        let mut input = declared(owner.clone(), &[WIDTH]);
+        input.binding = Some(InputBinding {
+            name: name.into(),
+            gradient: Some(gradient.clone()),
+            compute: compute.clone(),
+        });
+        input
+    };
+    let region = async |[value]: [MeshValue; 1]| Ok([RegionOutput::from(value.silu().await?)]);
+    let plan = dry_run(mesh, [bound("a", &owner)], region).await?;
+    for other in [bound("b", &owner), bound("a", &compute)] {
+        let other = dry_run(mesh, [other], region).await?;
+        assert_eq!(plan.steps(), other.steps());
+        assert_ne!(plan.digest(), other.digest());
+    }
+    let repeated = [bound("a", &owner), bound("a", &compute)];
+    let refused = dry_run(mesh, repeated, async |[a, _]| Ok([RegionOutput::from(a)]))
+        .await
+        .unwrap_err();
+    assert_eq!(
+        refused.downcast_ref::<Refusal>().unwrap().cause,
+        Cause::Input {
+            input: 1,
+            fault: InputFault::Binding
+        }
+    );
+    Ok(())
+}
+
+#[clumsy_compute_macros::test]
 async fn a_row_has_one_digest() -> Result<()> {
     let mesh = slices(2);
     let plan = dry_run(mesh, mlp_inputs(mesh), mlp).await?;
@@ -567,7 +603,7 @@ async fn a_row_has_one_digest() -> Result<()> {
     // serialised form or cotangent type of its element type moves.
     assert_eq!(
         hex(plan.digest()),
-        "17659333f9874372a1bd74c6e5ef9c9ce4b20afb0311967b80a7857a0ac29be6"
+        "85d6c1a40294add9668a8f9de5df0b2b37f8799d345fcbec5ae329dd1fc39802"
     );
     Ok(())
 }

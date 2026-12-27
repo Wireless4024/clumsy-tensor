@@ -832,6 +832,11 @@ partials do not compile.
 | `take_shard` | Replica to shard | Nothing | Is gathered from every peer |
 | `broadcast_from` | Pinned to replica | The root sends the value to every peer | The root keeps what it holds |
 
+Named [mesh inputs](../tensors/mesh.md#going-backward) can use separate
+storage, gradient and compute layouts. Changing layouts uses the transitions
+above; it can require a full replica. The row cannot move a pin or introduce
+one on an axis that was spread.
+
 A value whose uses send back cotangents spread otherwise than its own gets
 them through a backward exchange, which is an all-reduce, an all-gather or a
 broadcast: a replica read together with shards is owed a sum over the

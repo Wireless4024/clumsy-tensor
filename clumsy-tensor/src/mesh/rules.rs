@@ -263,11 +263,6 @@ pub(super) fn cotangent_exchange(
     Ok(exchange)
 }
 
-/// Whether `pieces` cuts tensor axis `tensor_axis` of a value with these global dims.
-fn fits(dims: &[usize], tensor_axis: usize, pieces: &PieceMap) -> bool {
-    dims.get(tensor_axis) == Some(&pieces.extent())
-}
-
 /// How a value sits on one mesh axis, as the rules read it.
 #[derive(Clone, Copy)]
 enum Slot<'a> {
@@ -411,7 +406,7 @@ fn resolve(class: &OpClass, operands: &[&ValueLabel]) -> Result<(ValueLabel, Box
         }
         for axis in MeshAxis::ALL {
             match slot(&operand.layout, axis) {
-                Slot::Shard { tensor_axis, pieces } if !fits(&operand.dims, tensor_axis, pieces) => {
+                Slot::Shard { tensor_axis, pieces } if !pieces.fits(&operand.dims, tensor_axis) => {
                     return Err(Cause::Shape { operand: operand_index });
                 }
                 // The halves of a pair are sums and their quotient is not, and a candidate is
@@ -549,18 +544,19 @@ fn resolve(class: &OpClass, operands: &[&ValueLabel]) -> Result<(ValueLabel, Box
     Ok((label, cotangents))
 }
 
-/// Whether every shard of the label cuts a tensor axis its shape has, with pieces that cover
-/// it.
-pub(super) fn shards_fit(label: &ValueLabel) -> bool {
-    MeshAxis::ALL.into_iter().all(|axis| match label.layout.spread(axis) {
-        Some(Spread::Shard { tensor_axis, pieces }) => fits(&label.dims, *tensor_axis, pieces),
-        _ => true,
-    })
+impl MeshLayout {
+    /// Whether every shard cuts a tensor axis its shape has, with pieces that cover it.
+    pub(super) fn shards_fit(&self, dims: &[usize]) -> bool {
+        MeshAxis::ALL.into_iter().all(|axis| match self.spread(axis) {
+            Some(Spread::Shard { tensor_axis, pieces }) => pieces.fits(dims, *tensor_axis),
+            _ => true,
+        })
+    }
 }
 
 /// What stops a draw from making a value with this label, if anything.
 fn drawn(label: &ValueLabel, distribution: Distribution) -> Result<(), DrawFault> {
-    if !shards_fit(label) {
+    if !label.layout.shards_fit(&label.dims) {
         return Err(DrawFault::Shape);
     }
     if label.layout.partial_kind().is_some() {
@@ -1022,7 +1018,7 @@ fn transit(transition: &Transition, slot: Slot<'_>, operand: &ValueLabel, axis: 
             }
             // The pair axis of a weighted mean is not one of the mean's own.
             let pair = matches!(slot, Slot::Partial(ReduceKind::WeightedMean)) && tensor_axis + 1 == operand.dims.len();
-            if pair || !fits(&operand.dims, *tensor_axis, pieces) {
+            if pair || !pieces.fits(&operand.dims, *tensor_axis) {
                 return Err(Cause::Shape { operand: 0 });
             }
             AxisRule::unary(shard(*tensor_axis, pieces), shard(*tensor_axis, pieces))
