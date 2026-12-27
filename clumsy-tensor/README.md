@@ -122,12 +122,16 @@ cargo build --locked -j 8 -Zbuild-std=std,panic_abort \
 
 Open [browser_cpu.html](examples/browser_cpu.html) locally and choose
 `target/wasm32-unknown-unknown/debug/examples/browser_cpu.wasm`. Expect dot
-products `2` and `-5` followed by `BROWSER_CPU_PASS`. No server, JS bindings
-generator or GPU is needed. The debug module is large (hundreds of MB).
+products `2` and `-5`, then `WORKER_WAKE_PASS` and `BROWSER_CPU_PASS`.
+No server, JS bindings generator, GPU or cross-origin isolation is needed.
+The debug module is large (hundreds of MB).
 
-This is a single-threaded F32 example. The page calls Rust synchronously, so
-long computations would block the page. It does not use WebGPU, worker pools
-or the native `mesh` API.
+One dedicated Web Worker loads the file and runs the F32 operations. Before
+each dot product the Rust future waits for inputs from the page. The example
+checks that the reply wakes the runtime and that the worker processes a
+JavaScript event between batches. A synchronous kernel still occupies the
+worker, not the page. This uses neither shared memory nor a Rayon pool,
+WebGPU or the native `mesh` API.
 
 ## Trace host work and native GPU compute
 

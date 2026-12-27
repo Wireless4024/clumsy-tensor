@@ -1,6 +1,6 @@
 //! Local cooperative execution with owned-buffer I/O.
 //!
-//! On `wasm32`, await [`nested`] on a local executor for asynchronous work.
+//! On `wasm32`, use `BrowserTask` in a Web Worker or await [`nested`] on a local executor.
 //! [`block_on`] can only run work that makes progress within the call. The
 //! browser has no OS readiness driver, file workers, sockets or runtime timers.
 //!
@@ -45,6 +45,8 @@
 mod bare;
 mod blocking;
 mod blocking_io;
+#[cfg(any(target_arch = "wasm32", test))]
+mod browser;
 pub mod buf;
 mod cache_groups;
 mod completion;
@@ -87,6 +89,8 @@ pub use blocking::{
     block_on,
     run,
 };
+#[cfg(target_arch = "wasm32")]
+pub use browser::BrowserTask;
 pub use buf::{
     IoBuf,
     IoBufMut,

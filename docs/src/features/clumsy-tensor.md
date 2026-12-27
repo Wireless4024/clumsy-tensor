@@ -29,8 +29,9 @@ there?".
 
 These columns describe native hosts. The [browser CPU example](https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-tensor/README.md#run-on-the-browser-cpu)
 on `wasm32-unknown-unknown` checks F32 construction from slices, multiplication,
-sum and scalar readback. It runs on one thread, without the `mesh` module or
-dynamic providers. The WGPU column does not imply browser WebGPU support.
+sum and scalar readback in one Web Worker. It accepts asynchronous inputs
+without shared memory. There is no `mesh` module or dynamic provider in this
+example. The WGPU column does not imply browser WebGPU support.
 
 Tensor has no WGPU code of its own. A dynamic device runs the entries its
 provider publishes, so the WGPU column is the WGPU provider's list seen through

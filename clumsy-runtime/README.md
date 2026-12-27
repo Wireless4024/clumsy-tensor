@@ -48,12 +48,17 @@ cannot take it. Another executor alone does not install the Clumsy driver.
 ## Choose the execution boundary
 
 On `wasm32-unknown-unknown`, `Backend::Auto` selects `Backend::Browser`.
-For [synchronous CPU work](../clumsy-tensor/README.md#run-on-the-browser-cpu),
-`block_on` drives local tasks but panics rather than parking for an external
-event. For external wakes, await `nested` on a local executor. Each `cooperate`
-ends a task batch; the outer executor decides when to resume it. Rayon submissions
-run inline. The native services below (OS readiness, timers, file workers,
-networking, gangs and CPU domains) aren't available in the browser.
+For a dedicated Web Worker, keep a [`BrowserTask`](src/browser.rs) on the
+worker and pass `BrowserTask::start` a local future and a function that posts
+a message to the worker's own `MessageChannel`. Call `turn` once per message.
+`None` means wait for another notification, not poll in a loop. The
+[Tensor example](../clumsy-tensor/README.md#run-on-the-browser-cpu) shows
+both a page reply waking the task and `cooperate` yielding to JavaScript.
+
+With an existing local executor, await `nested` instead. `block_on` drives
+local tasks synchronously but panics rather than parking for a browser event.
+Rayon submissions run inline. The native services below (OS readiness, timers,
+file workers, networking, gangs and CPU domains) aren't available in the browser.
 
 | Need | Entry point and contract owner |
 | --- | --- |

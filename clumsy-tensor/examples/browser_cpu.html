@@ -4,29 +4,93 @@
 <title>Clumsy Tensor · WebAssembly CPU</title>
 <h1>Clumsy Tensor on the browser CPU</h1>
 <label>Choose browser_cpu.wasm <input id="file" type="file" accept=".wasm"></label>
-<p>The module runs locally. No server or GPU is needed.</p>
+<p>One Web Worker runs the module locally. No server, shared memory or GPU is needed.</p>
 <pre id="result" aria-live="polite"></pre>
 <script type="module">
+// A blob worker also works when this page is opened directly from disk.
+function workerMain() {
+    self.onmessage = async ({data: {file, count}}) => {
+        try {
+            const turns = new MessageChannel();
+            let waiting = false;
+            let queued = false;
+            let yielded = false;
+            const {instance} = await WebAssembly.instantiate(await file.arrayBuffer(), {
+                worker: {
+                    schedule() {
+                        if (waiting || queued) throw Error('Unexpected poll while idle or already queued');
+                        queued = true;
+                        turns.port2.postMessage('turn');
+                    },
+                    request_input() {
+                        waiting = true;
+                        postMessage('input');
+                    },
+                    output(value) {
+                        if (!yielded) throw Error('Computation did not yield to the worker');
+                        postMessage(value);
+                    },
+                },
+            });
+            const cpu = instance.exports;
+            turns.port1.onmessage = ({data}) => {
+                if (data === 'probe') {
+                    if (!queued) throw Error('Checkpoint did not schedule the next batch');
+                    yielded = true;
+                    return;
+                }
+                queued = false;
+                if (waiting) throw Error('Polled before the page sent input');
+                if (cpu.clumsy_turn()) postMessage('done');
+            };
+            self.onmessage = ({data: [x, y]}) => {
+                waiting = false;
+                yielded = false;
+                cpu.clumsy_input(x, y);
+                if (!queued) throw Error('Input did not wake the runtime');
+                // FIFO: the wake queues one batch before this probe. The next
+                // batch, queued by cooperate(), must run after the probe.
+                turns.port2.postMessage('probe');
+            };
+            cpu.clumsy_start(count);
+        } catch (error) {
+            postMessage({error: String(error)});
+        }
+    };
+}
+
 const file = document.querySelector('#file');
 const result = document.querySelector('#result');
 file.onchange = async () => {
     if (!file.files.length) return;
     file.disabled = true;
     result.textContent = 'Loading…';
+    const url = URL.createObjectURL(new Blob([`(${workerMain})()`], {type: 'text/javascript'}));
+    let worker;
     try {
-        const bytes = await file.files[0].arrayBuffer();
-        const {instance} = await WebAssembly.instantiate(bytes);
-        const dot = instance.exports.clumsy_weighted_sum;
+        worker = new Worker(url);
+        const cases = [[3, 4, 2], [-1.5, 2, -5]];
         const lines = [];
-        for (const [x, y, expected] of [[3, 4, 2], [-1.5, 2, -5]]) {
-            const value = dot(x, y);
-            if (value !== expected) throw Error(`Expected ${expected}, got ${value}`);
-            lines.push(`[${x}, ${y}] · [2, -1] = ${value}`);
-        }
-        result.textContent = [...lines, 'BROWSER_CPU_PASS'].join('\n');
+        await new Promise((resolve, reject) => {
+            worker.onerror = event => reject(Error(event.message));
+            worker.onmessage = ({data}) => {
+                if (data.error) return reject(Error(data.error));
+                if (data === 'done') return resolve();
+                if (lines.length === cases.length) return reject(Error('Unexpected extra worker message'));
+                const [x, y, expected] = cases[lines.length];
+                if (data === 'input') return worker.postMessage([x, y]);
+                if (data !== expected) return reject(Error(`Expected ${expected}, got ${data}`));
+                lines.push(`[${x}, ${y}] · [2, -1] = ${data}`);
+            };
+            worker.postMessage({file: file.files[0], count: cases.length});
+        });
+        if (lines.length !== cases.length) throw Error('Incomplete worker results');
+        result.textContent = [...lines, 'WORKER_WAKE_PASS', 'BROWSER_CPU_PASS'].join('\n');
     } catch (error) {
         result.textContent = `Failed: ${error}`;
     } finally {
+        worker?.terminate();
+        URL.revokeObjectURL(url);
         file.disabled = false;
     }
 };

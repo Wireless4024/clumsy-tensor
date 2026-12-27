@@ -11,8 +11,11 @@ Choose the entry point by who drives the application:
 Both paths use the same local scheduler. On native hosts it services timers,
 TCP/UDP sockets and owned file I/O, independent of Cargo feature unification.
 On `wasm32-unknown-unknown`, use `block_on` only for work that can finish
-without waiting on the browser. Use `nested` for external wakes. See
-the [API and source map](https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-runtime/README.md#choose-the-execution-boundary).
+without waiting on the browser. In a dedicated Web Worker, drive a
+[`BrowserTask`](https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-runtime/README.md#choose-the-execution-boundary)
+from JavaScript messages. If you already have a local executor, await `nested`
+on it instead. A synchronous operation still runs to completion; use `cooperate`
+between operations to give the worker's event loop a turn.
 
 ## Start from synchronous code
 
