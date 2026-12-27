@@ -1048,6 +1048,7 @@ The runtime has these of its own. The last one holds the launcher itself:
 | `window.share.before` | the same member, in a [window](#run-several-gangs-as-one-job) | Before joining the reduction of an entry |
 | `window.result.after` | the same member | Once it holds the result of that reduction |
 | `window.outcome.after` | the same member | Once it has the decision on the window |
+| `window.hub.result.before` | the hub's member in a slot where a spoke reduces | Before asking the reducer for the result, without holding up the hub's outgoing share |
 | `mint.looked` | the launcher of a job with a [lineage](#keep-a-lineage) | Between its look at the epochs of the lineage and the link of the record of the next one. A second launcher that begins an epoch meanwhile takes the name, and the one that held begins nothing |
 
 A [mesh program](../tensors/mesh.md#replicas-in-gangs) passes a point with

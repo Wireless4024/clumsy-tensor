@@ -2391,6 +2391,21 @@ fn a_spoke_that_waits_for_its_hub_is_not_taken_for_stuck() {
     );
 }
 
+#[test]
+fn a_spoke_reducer_waits_for_the_hub_to_take_the_result() {
+    // The direct peer can take its result at once. Only the hub withholds its
+    // request, for longer than the launcher allows a running member to stand still.
+    let (launcher, took) = gang(&job(
+        "cohort=window",
+        &["--pass-deadline-ms", "500", "--hold", "0:window.hub.result.before=3000"],
+    ));
+    let (said, told) = (written(&launcher.stdout), written(&launcher.stderr));
+    assert!(told.contains("slot 0 holds at window.hub.result.before"), "{told}");
+    assert!(took >= REQUEST, "the hub did not hold: {took:?}");
+    assert!(launcher.status.success(), "{told}");
+    assert_eq!(holders(&launcher, "of epoch 1 holds 6 as Commit"), 6, "{said}{told}");
+}
+
 /// The options of a job of three gangs of two members that runs the part `part` of a cohort.
 fn job<'a>(part: &'a str, more: &[&'a str]) -> Vec<&'a str> {
     [&["--slots", "2", "--gangs", "3", "--setting", part], more].concat()

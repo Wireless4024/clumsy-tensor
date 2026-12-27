@@ -20,13 +20,27 @@ impl Window {
 }
 
 impl Link {
+    /// A spoke waits idle for its hub, whichever end does the fold. Guard just
+    /// that link's transfer: direct peers keep their deadlines and the reducer
+    /// runs while folding. A contributor's two directions share one guard.
+    async fn transfer<T>(&self, exchange: impl Future<Output = T>) -> T {
+        let _idle = self.end.deadline().is_none().then(|| self.end.own.waiting());
+        exchange.await
+    }
+
     /// Exchange one share for the result on the very same route.
     async fn contribute(&self, window: &Window, entry: u32, share: &[u8]) -> io::Result<Vec<u8>> {
         let mut landing = HostLanding::new(share.len());
         let (term, sum) = (label(TERM, window, entry), label(SUM, window, entry));
         let sent = self.route.send(&term, &share);
-        let taken = self.route.receive(&sum, share.len(), &mut landing);
-        try_join(sent, taken).await?;
+        let taken = async {
+            // Hold only the hub's request for the result, not its outgoing share.
+            if self.end.kind == Peer::Spoke {
+                self.end.own.point("window.hub.result.before").await?;
+            }
+            self.route.receive(&sum, share.len(), &mut landing).await
+        };
+        self.transfer(try_join(sent, taken)).await?;
         Ok(landing.into_bytes())
     }
 }
@@ -45,7 +59,9 @@ async fn collect(
     let asked = label(TERM, window, entry);
     let taken = peers.iter().map(|link| async {
         let mut landing = HostLanding::new(bytes);
-        link.route.receive(&asked, bytes, &mut landing).await.ok()?;
+        link.transfer(link.route.receive(&asked, bytes, &mut landing))
+            .await
+            .ok()?;
         Some((link.end.peer.gang, landing.into_bytes()))
     });
     let mut shares: Vec<_> = join_all(taken).await.into_iter().flatten().collect();
@@ -59,7 +75,10 @@ async fn collect(
         return Err(own.failed(io::Error::other(length)));
     }
     let given = label(SUM, window, entry);
-    let sent = join_all(peers.iter().map(|link| link.route.send(&given, &reduced))).await;
+    let sent = peers
+        .iter()
+        .map(|link| link.transfer(link.route.send(&given, &reduced)));
+    let sent = join_all(sent).await;
     own.check()?;
     Ok((reduced, whole && sent.iter().all(Result::is_ok)))
 }
@@ -126,7 +145,7 @@ impl Spoke {
         let own = &hub.own;
         let reducer = window.reducer(own.slot);
         if reducer.gang == 0 {
-            return hub.idle(hub.link.contribute(window, entry, &share)).await;
+            return hub.link.contribute(window, entry, &share).await;
         }
 
         let mut direct = self.direct.take();
@@ -152,7 +171,7 @@ impl Spoke {
             .await?;
         if address.is_empty() {
             self.direct.set(direct);
-            return hub.idle(hub.link.contribute(window, entry, &share)).await;
+            return hub.link.contribute(window, entry, &share).await;
         }
 
         if direct.is_none() {

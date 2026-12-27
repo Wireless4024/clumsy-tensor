@@ -1579,6 +1579,10 @@ impl Publisher {
     /// the slot to fold **all** shares, including its own, in gang order. The result is
     /// as long as a share. All members reduce the entries of a window in the same order.
     ///
+    /// When a spoke folds, the hub passes the [point](Attempt::point)
+    /// `window.hub.result.before` before requesting the result, independently
+    /// of sending its share.
+    ///
     /// A lost member voids the window. The others still complete the row; their results
     /// may be partial and must not be applied before the verdict.
     pub async fn reduce(
