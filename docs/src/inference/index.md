@@ -8,9 +8,9 @@ image generation and speech, or connect an OpenAI-compatible client.
 
 ## 1. Start the server
 
-If you have the Linux `clumsy-inference` file, open a terminal in its folder
-and paste this line. The combined build includes its GPU kernels; you don't
-need to unpack separate CUDA or HIP archives.
+If you downloaded `clumsy-inference.zst`, [verify and decompress it](../getting-started/installation.md#binary-release)
+first. The executable includes its GPU kernels; you don't need separate CUDA
+or HIP archives. Open a terminal in the folder containing `clumsy-inference`:
 
 ```sh
 chmod +x ./clumsy-inference && ./clumsy-inference serve
