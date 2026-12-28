@@ -113,6 +113,7 @@ change packing, native context scheduling or allocation policy. See
 | Quantize model weights | [Weight quantization](../docs/src/tensors/quantization.md) |
 | Take gradients, JVPs or Taylor coefficients | [Derivative transforms](../docs/src/tensors/derivative-transforms.md), [Taylor mode](../docs/src/tensors/taylor.md) |
 | Differentiate uniformly sampled histories | [Caputo L1](../docs/src/tensors/caputo.md), [physical examples](examples/caputo_l1.rs) |
+| Infer tracer order and diffusivity from eight sensor readings | [Inverse fPINN walkthrough](../docs/src/tensors/caputo.md#infer-tracer-transport), [CPU example](examples/inverse_fpinn.rs) |
 | Load models and bound weight residency | [Transformer loading](../docs/src/models/transformers.md), [streaming](../docs/src/models/streaming.md) |
 | Preflight additional allocations on shared GPUs | [Persistent allocation preflight](../docs/src/models/resource-preflight.md), [`memory`](src/memory.rs) |
 | Inspect host and GPU operation time | [Trace client](examples/trace_probe.rs), [profiling guide](../docs/src/development/profiling.md#fastrace-host-spans-and-gpu-durations) |

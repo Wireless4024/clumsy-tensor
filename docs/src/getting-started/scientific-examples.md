@@ -213,6 +213,8 @@ walkthrough run on CPU.
 
 For measured histories, try the [Caputo L1 example](../tensors/caputo.md#try-five-physical-examples)
 on CPU. It includes a thermal order fit and a held-out power prediction.
+For sparse readings, the [inverse fPINN](../tensors/caputo.md#infer-tracer-transport)
+fits a tracer field and diffusivity, then selects a fractional order by validation error.
 
 The [autograd example index](../tensors/autograd.md#higher-order-derivatives-and-examples),
 [Taylor examples](../tensors/taylor.md#runnable-examples), and

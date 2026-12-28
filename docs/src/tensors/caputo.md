@@ -75,3 +75,65 @@ CLUMSY_DEVICE=cpu cargo run --locked -p clumsy-tensor --no-default-features --ex
 - **Viscoelasticity.** A springpot under a strain ramp gives stress proportional
   to `t^(1−α)`. Increasing α takes the response from spring-like linear growth
   toward the constant stress of a viscous damper.
+
+## Infer tracer transport
+
+Can eight measurements tell ordinary diffusion from subdiffusion? Run the
+[inverse fPINN](https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-tensor/examples/inverse_fpinn.rs)
+on CPU, including the independent one-neuron gradient check:
+
+```sh
+CLUMSY_DEVICE=cpu cargo test --locked -p clumsy-tensor --no-default-features --example inverse_fpinn
+CLUMSY_DEVICE=cpu cargo run --locked -p clumsy-tensor --no-default-features --example inverse_fpinn
+```
+
+On the dimensionless unit square, solve `Dᵅ_t u = κ u_xx` for `t > 0` with
+lower limit zero, `u(x,0) = sin(πx)` and zero values at both ends. The sensor
+generator uses `sin(πx) E_α(−κπ² t^α)` with `α = 0.8`, `κ = 0.1` and a
+25-term Mittag–Leffler series, not an L1 rollout. Only the generator and final
+comparison know these parameters. Each row samples every position at every time:
+
+| Use | Positions | Times |
+| --- | --- | --- |
+| Fit the network and κ | 0.24, 0.57 | 0.06, 0.21, 0.47, 0.93 |
+| Select α | 0.38, 0.76 | 0.035, 0.14, 0.34, 0.69, 0.98 |
+| Final field error | 16 equal-cell midpoints | 64 equal-cell midpoints |
+
+The network adds `4x(1−x) √t Nθ(x−0.5, √t)` to the prescribed initial field,
+so the initial and boundary conditions hold for any weights. One batched
+[Taylor expansion](taylor.md) along x gives the predicted histories and
+`u_xx = 2 c₂` at fixed time. Apply L1 to those **predictions**, not the
+irregular sensor readings. One set of weights covers all prefixes at
+`x = 0.1, 0.3, 0.5, 0.7, 0.9` and `t = j/64`, `j = 0,…,64`. Score the PDE only
+at positive times. The ordinary PINN uses a JVP for the first time derivative
+there, not L1 at 1.
+
+Every fit starts from the same F64 six-unit tanh layer (seed 42) and `κ = 0.2`.
+Train all 24 network parameters and `log κ` together, minimizing
+`(PDE MSE + 4 × sensor MSE) / 2`. Each fit gets up to 20 damped
+[Gauss–Newton steps](../training/optimizers.md#residual-based-gaussnewton)
+with up to 32 conjugate-gradient iterations per step. Damping starts at
+`10⁻³` and halves after each update down to `10⁻⁵`.
+
+Rank `α = 0.50, 0.55, …, 0.95` by validation relative L2 error
+`‖prediction − reference‖₂ / ‖reference‖₂`. Inspect the full printed curve:
+near ties matter more than extra decimal places in the winning score.
+The known-order control reuses the fit at the true order **after** selection.
+The total includes all ten candidates and the ordinary baseline, counting
+line-search trials as residual evaluations. Only then generate the test field
+at positions and times absent from the sensor and collocation grids.
+
+For example, a seeded CPU run gave validation errors of 0.00790, 0.00390 and
+0.01447 at orders 0.75, 0.80 and 0.85 respectively. The inverse fit therefore
+picked the same network as the known-order control:
+
+| Fit | Order | κ | Absolute κ error | Test relative L2 |
+| --- | ---: | ---: | ---: | ---: |
+| Ordinary PINN | 1 (fixed) | 0.108284 | 0.008284 | 4.61% |
+| Known-order fPINN | 0.80 (fixed) | 0.101505 | 0.001505 | 0.30% |
+| Inverse fPINN | 0.80 (selected) | 0.101505 | 0.001505 | 0.30% |
+
+This compares a fixed budget, not converged optima. All 11 fits used 20 updates
+each (644 residual evaluations and 4,415 CG products in total). Measurements
+are noiseless and the true order is on the search grid. A different grid,
+training budget or sensor noise can change the winner.

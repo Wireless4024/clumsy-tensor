@@ -2,9 +2,9 @@
 name: run-scientific-workloads
 description: >-
   Run or adapt Clumsy scientific examples for fluid dynamics, Navier-Stokes,
-  Taylor-Green fields, cylinder PINNs, beam equations, Taylor ODE rollouts,
-  Hamiltonian dynamics and sampled Caputo derivatives. Use for bounded experiments
-  and numerical qualification.
+  Taylor-Green fields, cylinder PINNs, inverse fPINNs, beam equations, Taylor ODE
+  rollouts, Hamiltonian dynamics and sampled Caputo derivatives. Use for bounded
+  experiments and numerical qualification.
 ---
 
 # Run a scientific workload with a useful oracle
@@ -26,6 +26,7 @@ below before extending an application.
 | Automatic Taylor derivatives for a beam PINN | [taylor_pinn.rs](../../../clumsy-tensor/examples/taylor_pinn.rs) and [Taylor guide](../../../docs/src/tensors/taylor.md) |
 | Symplectic dynamics and potential fitting | [Hamiltonian guide](../../../docs/src/tensors/autograd.md) and [hamiltonian_fit.rs](../../../clumsy-tensor/examples/common/hamiltonian_fit.rs) |
 | Fractional derivatives of uniform samples and thermal order fitting | [Caputo L1 guide](../../../docs/src/tensors/caputo.md) and [caputo_l1.rs](../../../clumsy-tensor/examples/caputo_l1.rs) |
+| Recover tracer order and diffusivity with a CPU fPINN | [inverse_fpinn.rs](../../../clumsy-tensor/examples/inverse_fpinn.rs) and [data split and training budget](../../../docs/src/tensors/caputo.md#infer-tracer-transport) |
 
 These applications live in `clumsy-tensor` examples. Read
 [scientific.rs](../../../clumsy-tensor/examples/scientific.rs) for task-specific
