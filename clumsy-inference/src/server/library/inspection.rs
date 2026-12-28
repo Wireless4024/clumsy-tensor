@@ -62,7 +62,7 @@ impl Source {
             subfolder: url
                 .subfolder
                 .map(Into::into)
-                .or_else(|| source.ends_with('/').then(String::new)),
+                .or_else(|| source.split(['?', '#']).next()?.ends_with('/').then(String::new)),
             file: url.file.map(Into::into),
         }
         .select(request.file.as_deref())

@@ -3,6 +3,7 @@
 const sourceKey = source => JSON.stringify([source.id, source.revision || "main", source.subfolder || ""]);
 const matchingSourceHint = (hint, value) => hint && (hint.value === value || hint.kind === "directory" && hint.value.endsWith("/") && value.startsWith(hint.value)) ? hint : null;
 const SchemaTypes = typeof module !== "undefined" ? require("./schema-form.js") : { SchemaDraft, SchemaForm, copyJson };
+const completionUrl = typeof module !== "undefined" ? require("./source-picker.js").sourceCompletionUrl : sourceCompletionUrl;
 const emptyDraft = () => ({ model: "" });
 let sourceDiscovery = null;
 function managementError(message) {
@@ -406,16 +407,16 @@ function modelManager(request = api) {
       });
     },
 
-    complete(query, scope, signal, revision = "") { return request(`/api/sources/complete?q=${encodeURIComponent(query)}&scope=${scope}${revision ? `&revision=${encodeURIComponent(revision)}` : ""}`, { signal }); },
+    complete(query, scope, signal, revision, prefix) { return request(completionUrl(query, scope, revision, prefix), { signal }); },
     mountSourceControls() {
       if (typeof SourcePicker === "undefined" || !this.$refs) return;
-      this.sourcePicker = new SourcePicker(this.$refs.sourceInput, (query, signal) => this.complete(query, this.sourceKind, signal, this.sourceRevision), {
+      this.sourcePicker = new SourcePicker(this.$refs.sourceInput, (query, signal, prefix) => this.complete(query, this.sourceKind, signal, this.sourceRevision, prefix), {
         label: "Model source suggestions", minLength: 2, cooldownKey: () => this.sourceKind,
         onInput: value => { this.sourceInput = value; this.sourceSelection = null; if (!this.sourceRevisionTouched) this.sourceRevision = ""; this.invalidateSourceInspection(); this.suggestAlias(); },
         onSelect: item => this.selectSourceHint(item)
       });
-      this.modelPicker = new SourcePicker(this.$refs.modelInput, async (query, signal) => {
-        const result = await this.complete(query, "all", signal, matchingSourceHint(this.modelHint, query)?.revision);
+      this.modelPicker = new SourcePicker(this.$refs.modelInput, async (query, signal, prefix) => {
+        const result = await this.complete(query, "all", signal, matchingSourceHint(this.modelHint, query)?.revision, prefix);
         const items = [...(result.items || [])], seen = new Set(items.map(item => item.value));
         for (const item of this.options) if (!seen.has(item.source.id) && (!query || item.label.toLowerCase().includes(query.toLowerCase()))) {
           items.push({ value: item.source.id, label: item.label, description: "Saved model source", kind: "model", saved_source: item.source });
@@ -428,7 +429,7 @@ function modelManager(request = api) {
       this.$refs.modelInput.addEventListener("keydown", event => {
         if (event.key === "Enter" && !event.defaultPrevented && !event.isComposing) { event.preventDefault(); this.useTypedModel(); }
       });
-      this.adapterPicker = new SourcePicker(this.$refs.adapterInput, (query, signal) => this.complete(query, "all", signal, this.adapterRevision), {
+      this.adapterPicker = new SourcePicker(this.$refs.adapterInput, (query, signal, prefix) => this.complete(query, "all", signal, this.adapterRevision, prefix), {
         label: "PEFT adapter sources", cooldownKey: query => sourceSearchKey(query), onSelect: item => {
           this.adapterHint = item;
           if (!this.adapterRevisionTouched) this.adapterRevision = item.value.startsWith("@") ? "" : item.revision || "";
@@ -480,12 +481,13 @@ function modelManager(request = api) {
     },
     resetSourceReview() { this.invalidateSourceInspection(); this.sourcePicker?.reset(); },
     sourceRevisionEdited() { this.sourceRevisionTouched = true; this.resetSourceReview(); },
-    sourceBody() {
+    sourceBody(inspection) {
       const selected = this.selectedSource, body = { source: selected?.source || this.sourceInput.trim() };
-      const revision = this.sourceRevision || selected?.revision;
+      const revision = inspection?.revision || this.sourceRevision || selected?.revision;
       if (revision) body.revision = revision;
-      if (selected?.subfolder) body.subfolder = selected.subfolder;
-      if (selected?.file) body.file = selected.file;
+      if (selected?.subfolder != null) body.subfolder = selected.subfolder;
+      if (inspection) { body.files = this.selectedFiles; body.entrypoint = this.sourceEntrypoint; }
+      else if (selected?.file) body.file = selected.file;
       return body;
     },
     async inspectSource(skipExactFile = false) {
@@ -545,10 +547,7 @@ function modelManager(request = api) {
       if (this.pending || this.inspectingSource || !this.sourceInput.trim() || !this.aliasInput.trim()) return;
       if (this.sourceKind === "hub" && !this.currentInspection && !await this.inspectSource(true)) return;
       if (!this.selectionReady) { this.addError = "Select the files to download and the checkpoint or component this alias should open."; return; }
-      const inspection = this.currentInspection;
-      const selection = inspection ? { source: this.selectedSource.source, revision: inspection.revision, files: this.selectedFiles, entrypoint: this.sourceEntrypoint } : this.sourceBody();
-      if (inspection?.subfolder) selection.subfolder = inspection.subfolder;
-      const body = { alias: this.aliasInput.trim(), ...selection, download: this.sourceKind === "hub" && this.downloadNow };
+      const body = { alias: this.aliasInput.trim(), ...this.sourceBody(this.currentInspection), download: this.sourceKind === "hub" && this.downloadNow };
       if (this.sourceBinding !== "auto") body.kind = this.sourceBinding;
       this.pending = "library"; this.addError = "";
       try {

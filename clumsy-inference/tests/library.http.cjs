@@ -52,6 +52,7 @@ repository("variants", {
   "split-Q8_0-00002-of-00002.gguf": "synthetic second split",
   "README.md": "not acquired"
 });
+repository("nested", { "weights/a.gguf": "synthetic nested file" });
 repository("components", {
   "text_encoder/config.json": "{}", "text_encoder/model.safetensors": "synthetic encoder",
   "vae/config.json": "{}", "vae/diffusion_pytorch_model.safetensors": "synthetic decoder",
@@ -245,8 +246,7 @@ async function browserAcceptance(base, adapterPath) {
     await page.setViewportSize({ width: 1440, height: 1000 });
     await page.screenshot({ path: path.join(root, "library-file-chooser.png"), fullPage: true });
     await pause(350); await page.locator("#add-model-submit").click();
-    await page.waitForFunction(() => Alpine.$data(document.body).notification?.title.startsWith("Downloading"));
-    assert.equal(await page.locator(".download-notice").isVisible(), true);
+    await page.getByRole("status").filter({ hasText: "Downloading: gui-q8" }).waitFor({ state: "visible" });
     await page.screenshot({ path: path.join(root, "library-downloading.png"), fullPage: true });
     await cached("gui-q8");
     assert.deepEqual(additions.at(-1).files, ["gui-Q8_0.gguf"]);
@@ -279,6 +279,19 @@ async function browserAcceptance(base, adapterPath) {
       assert(additions.at(-1).files.every(filename => filename.startsWith(folder + "/")));
     }
     await page.screenshot({ path: path.join(root, "library-cached.png"), fullPage: true });
+
+    await openAdd();
+    const input = page.locator("#model-source"), options = page.locator("#model-source-suggestions").getByRole("option");
+    await input.fill(`https://hf.co/fixture/components/tree/${commit}`);
+    await options.filter({ hasText: "text_encoder" }).click();
+    await options.filter({ hasText: "config.json" }).waitFor();
+    await input.pressSequentially("Mo");
+    await options.filter({ hasText: "model.safetensors" }).waitFor();
+    assert.equal(await options.count(), 1);
+    await options.click();
+    assert.equal(await input.inputValue(), `https://hf.co/models/fixture/components/blob/${commit}/text_encoder/model.safetensors`);
+    await page.locator("#add-model-dialog").getByRole("button", { name: "Cancel" }).click();
+    checks.push("selected URL folder narrows by child prefix without changing origin or revision");
 
     await openAdd();
     await page.getByRole("button", { name: "Server path", exact: true }).click();
@@ -506,6 +519,26 @@ async function main() {
     await add({ alias: "partial-split", source: "fixture/variants", files: ["split-Q8_0-00001-of-00002.gguf"], entrypoint: "split-Q8_0-00001-of-00002.gguf", download: true }, 400);
     await add({ alias: "ambiguous", source: "fixture/variants", files: ["model-Q8_0.gguf", "model-Q4_K_M.gguf"], entrypoint: "", download: false }, 400);
     checks.push("explicit GGUF selection, exact-file shortcuts, numbered siblings and immutable alias bindings");
+
+    const nested = { alias: "nested", source: "fixture/nested", subfolder: "weights", files: ["weights/a.gguf"], entrypoint: "weights/a.gguf", download: false };
+    await add(nested, 200);
+    for (const location of ["blob/main/weights/a.gguf", "tree/main"]) {
+      const form = modelManager(async (url, options) => {
+        const body = JSON.parse(options.body);
+        if (url !== "/api/library") return api(url, body);
+        const rejected = await api(url, body, 409);
+        throw new Error(rejected.error.code);
+      });
+      form.aliasInput = nested.alias; form.aliasTouched = true; form.downloadNow = false;
+      form.sourceInput = `https://hf.co/${nested.source}/${location}`;
+      await pause(350); await form.addSource();
+      if (form.currentInspection) {
+        form.selectedFiles = nested.files; form.sourceEntrypoint = nested.entrypoint;
+        await form.addSource();
+      }
+      assert.equal(form.addError, "library_alias_exists", location);
+    }
+    checks.push("dashboard exact and reviewed URL roots cannot replay a nested alias");
 
     const components = await inspect("fixture/components");
     assert.equal(components.requires_selection, true); assert.equal(components.groups.length, 2);

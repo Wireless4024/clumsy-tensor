@@ -2,11 +2,19 @@
 
 function sourceSearchKey(query, scope = "all") { return scope === "all" && /^(?:@|[./~\\])/.test(query) ? "local" : scope; }
 
+function sourceCompletionUrl(query, scope, revision, prefix) {
+  let url = `/api/sources/complete?q=${encodeURIComponent(query)}&scope=${encodeURIComponent(scope)}`;
+  if (revision) url += `&revision=${encodeURIComponent(revision)}`;
+  if (prefix) url += `&prefix=${encodeURIComponent(prefix)}`;
+  return url;
+}
+
 // One request owner for all described autocomplete controls. A result may fill
 // an input; downloading, saving and loading remain explicit form actions.
 class SourceSuggestions {
   constructor(request, changed = () => {}, options = {}) {
     this.request = request; this.changed = changed; this.options = options;
+    this.directoryUrl = "";
     this.items = []; this.query = ""; this.message = ""; this.searching = false;
     this.revision = 0; this.timer = null; this.controller = null; this.cooldowns = new Map(); this.composing = false;
   }
@@ -15,9 +23,10 @@ class SourceSuggestions {
     if (this.timer !== null) clearTimeout(this.timer);
     this.timer = null; this.controller?.abort(); this.controller = null; this.searching = false;
   }
-  reset() { this.cancel(); this.items = []; this.message = ""; this.changed(); }
+  reset() { this.cancel(); this.directoryUrl = ""; this.items = []; this.message = ""; this.changed(); }
   schedule(query, immediate = false) {
     this.cancel(); this.query = query.trim(); this.items = []; this.message = "";
+    if (!this.query.startsWith(this.directoryUrl)) this.directoryUrl = "";
     if (this.composing || this.query.length < (this.options.minLength ?? 0)) { this.changed(); return; }
     if (Date.now() < (this.cooldowns.get(this.options.cooldownKey?.(this.query) || "default") || 0)) { this.message = "Search is temporarily limited. You can still enter an exact source."; this.changed(); return; }
     const revision = this.revision;
@@ -30,7 +39,10 @@ class SourceSuggestions {
     const cooldownKey = this.options.cooldownKey?.(query) || "default";
     const controller = new AbortController(); this.controller = controller; this.searching = true; this.changed();
     try {
-      const result = await this.request(query, controller.signal);
+      // A copied tree URL always names a folder. Only text typed after a
+      // directory selection is a partial child name, not another folder.
+      const parent = this.directoryUrl || query;
+      const result = await this.request(parent, controller.signal, query.slice(parent.length));
       if (revision !== this.revision) return;
       this.items = (Array.isArray(result) ? result : result.items || []).slice(0, this.options.limit ?? 20);
       this.message = this.items.length ? "" : "No suggestions. You can enter an exact value.";
@@ -72,6 +84,7 @@ class SourcePicker {
   destroy() { this.search.cancel(); for (const [event, callback] of this.listeners) this.input.removeEventListener(event, callback); }
   select(item) {
     if (!item || item.disabled) return;
+    this.search.directoryUrl = item.kind === "directory" && item.subfolder && item.value.includes("://") ? item.value : "";
     this.committing = true; this.input.value = item.value; this.input.dispatchEvent(new Event("input", { bubbles: true })); this.committing = false;
     this.options.onSelect?.(item); this.close(); this.input.focus();
     if (item.kind === "directory" && item.value.endsWith("/")) { this.open = true; this.search.schedule(item.value); }
@@ -110,4 +123,4 @@ class SourcePicker {
     else this.input.removeAttribute("aria-activedescendant");
   }
 }
-if (typeof module !== "undefined") module.exports = { SourceSuggestions, SourcePicker, sourceSearchKey };
+if (typeof module !== "undefined") module.exports = { SourceSuggestions, SourcePicker, sourceSearchKey, sourceCompletionUrl };

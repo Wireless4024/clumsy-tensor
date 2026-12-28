@@ -46,7 +46,7 @@ const server = http.createServer(async (request, response) => {
     if(url.pathname==="/api/sources/complete") return json(response,{items:[]});
     if(url.pathname==="/api/sources/normalize") return json(response,body.source.includes("/blob/")
       ?{source:"https://hf.co/models/owner/repo",revision:"release",subfolder:"",file:"model-q4.gguf"}
-      :{source:"owner/assets",revision:"main",subfolder:"",file:null});
+      :{source:"owner/assets",revision:"main",subfolder:null,file:null});
     if(url.pathname==="/api/library/inspect") return json(response,{source:"owner/assets",revision:"pinned-assets",subfolder:"",requested_revision:"main",
       files:[{path:"vl.safetensors",bytes:100,kind:"weights",group:"",cached:false},{path:"vae.safetensors",bytes:50,kind:"weights",group:"",cached:true}],
       groups:[],selected_files:[],entrypoint:null,requires_selection:true,reason:"Choose the component files.",truncated:false});
@@ -89,7 +89,7 @@ async function main() {
     await page.locator("#model-source").fill("https://huggingface.co/owner/repo/blob/release/model-q4.gguf?download=true");
     await page.locator("#model-alias").fill("url-model");await page.locator("#add-model-submit").click();await add.waitFor({state:"hidden"});
     assert.deepEqual(posts.find(post=>post.path==="/api/sources/normalize").body,{source:"https://huggingface.co/owner/repo/blob/release/model-q4.gguf?download=true"});
-    assert.deepEqual(posts.find(post=>post.path==="/api/library").body,{alias:"url-model",source:"https://hf.co/models/owner/repo",revision:"release",file:"model-q4.gguf",download:true});
+    assert.deepEqual(posts.find(post=>post.path==="/api/library").body,{alias:"url-model",source:"https://hf.co/models/owner/repo",revision:"release",subfolder:"",file:"model-q4.gguf",download:true});
     assert(!posts.some(post=>post.path==="/api/library/inspect"));
 
     await panel.getByRole("button",{name:"Add model",exact:true}).click();await page.locator("#model-source").fill("owner/assets");await page.locator("#model-alias").fill("image-assets");

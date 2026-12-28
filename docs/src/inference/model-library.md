@@ -252,8 +252,11 @@ merely because a physical GPU is installed.
 
 For Hub locations, use the normalized `source` with its separate `revision`,
 `subfolder` and `file` fields. A pasted URL returns a repository URL, not a
-bare ID. When registering reviewed files, keep this source and send the
+bare ID. Preserve `subfolder: ""` (explicit root) separately from `null`
+(no folder specified). When registering reviewed files, keep this source and send the
 inspection's pinned `revision` so later branch changes cannot move the selection.
+To narrow the children of a selected Hub tree URL, send that URL as `q` to
+`/api/sources/complete` and the text typed after it as `prefix`.
 
 For example, register existing server files and preview the alias as a text model:
 

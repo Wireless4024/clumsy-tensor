@@ -49,24 +49,37 @@ impl Query {
         let raw = raw
             .filter(|raw| raw.len() <= 16384)
             .ok_or_else(|| ApiError::invalid("query", "provide a source query"))?;
-        let [value, scope, revision] = query::fields(
+        let [value, scope, revision, prefix] = query::fields(
             raw,
-            ["q", "scope", "revision"],
+            ["q", "scope", "revision", "prefix"],
             || ApiError::invalid("query", "use URL-encoded query parameters"),
-            || ApiError::invalid("query", "use one q, scope and optional revision"),
+            || ApiError::invalid("query", "use one q, scope and optional revision and prefix"),
         )?;
         let value = query::text(value.ok_or_else(|| ApiError::invalid("q", "provide a source query"))?)?;
         let scope = scope.map(query::text).transpose()?.unwrap_or_else(|| "all".into());
         let revision = revision.map(query::text).transpose()?;
         let reference = pretrained::HubReference::resolve_url(value.trim(), revision.as_deref(), None)
             .map_err(|error| ApiError::source_field("q", error))?;
+        let prefix = prefix.map(query::text).transpose()?.unwrap_or_default();
+        if !prefix.is_empty()
+            && (!matches!(scope.as_str(), "all" | "hub")
+                || !reference
+                    .as_ref()
+                    .is_some_and(|url| url.subfolder.is_some() && url.file.is_none()))
+        {
+            return Err(ApiError::invalid("prefix", "a child prefix needs a Hub folder URL"));
+        }
         #[cfg(feature = "hf-hub")]
-        let normalized = reference.as_ref().map(pretrained::HubReference::completion_query);
+        let normalized = reference.as_ref().map(|url| {
+            let mut path = url.completion_query().into_string();
+            path.push_str(&prefix);
+            path.into_boxed_str()
+        });
         let revision = reference
             .and_then(|url| url.revision)
             .or_else(|| revision.map(String::into_boxed_str))
             .unwrap_or_else(|| "main".into());
-        if value.len() > pretrained::MAX_SOURCE_BYTES || value.chars().any(char::is_control) {
+        if value.len() + prefix.len() > pretrained::MAX_SOURCE_BYTES || value.chars().any(char::is_control) {
             return Err(ApiError::invalid(
                 "q",
                 "source query must be at most 4096 bytes without control characters",

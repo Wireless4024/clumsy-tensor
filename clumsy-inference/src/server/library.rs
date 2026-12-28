@@ -88,7 +88,7 @@ pub(super) async fn normalize(
     Ok(json_response(
         StatusCode::OK,
         json!({"source":source_completion::repository_source(&source.repository, source.from_url),
-        "revision":source.revision(),"subfolder":source.subfolder(),"file":source.file}),
+        "revision":source.revision(),"subfolder":source.subfolder,"file":source.file}),
     ))
 }
 
@@ -1423,7 +1423,9 @@ mod tests {
         folder.source.subfolder = Some("weights".into());
         for (source, expected) in [
             ("https://hf.co/org/repo", true),
+            ("https://hf.co/org/repo?view=/", true),
             ("https://hf.co/org/repo/", false),
+            ("https://hf.co/org/repo/?view=files", false),
             ("org/repo/", false),
             ("https://hf.co/org/repo/tree/main/weights", true),
         ] {

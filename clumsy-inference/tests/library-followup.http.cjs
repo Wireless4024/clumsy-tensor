@@ -104,7 +104,7 @@ async function run({ api, inspect, add, finish, complete, base, root, cache, com
   const beforeNormalize = requests.length;
   const repository = "https://hf.co/models/fixture/encoding";
   for (const [source, expected] of [
-    ["https://huggingface.co/fixture/encoding", { source: repository, revision: "main", subfolder: "", file: null }],
+    ["https://huggingface.co/fixture/encoding", { source: repository, revision: "main", subfolder: null, file: null }],
     [`https://huggingface.co/fixture/encoding/tree/${commit}/weights`, { source: repository, revision: commit, subfolder: "weights", file: null }],
     [`https://huggingface.co/fixture/encoding/blob/${commit}/model.safetensors?download=true#weights`, { source: repository, revision: commit, subfolder: "", file: "model.safetensors" }]
   ]) assert.deepEqual(await api("/api/sources/normalize", { source }), expected);

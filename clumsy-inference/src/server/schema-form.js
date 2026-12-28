@@ -295,7 +295,8 @@ class SchemaForm {
         const device = schema["x-widget"] === "device";
         const request = device ? async query => (this.discovery?.devices || []).filter(item =>
           !query || [item.value, item.name, item.description].join(" ").toLowerCase().includes(query.toLowerCase()))
-          : (query, signal) => (this.options.request || api)(`/api/sources/complete?q=${encodeURIComponent(query)}&scope=${encodeURIComponent(schema["x-source-scope"] || "all")}&revision=${encodeURIComponent(this.draft.get(["overrides", "revision"]) || this.draft.get(["overrides", "revision"], true) || "main")}`, { signal });
+          : (query, signal, prefix) => (this.options.request || api)(sourceCompletionUrl(query, schema["x-source-scope"] || "all",
+            this.draft.get(["overrides", "revision"]) || this.draft.get(["overrides", "revision"], true) || "main", prefix), { signal });
         this.pickers.push(new SourcePicker(input, request, { label: device ? "Available devices" : "Model sources", allOnFocus: device, delay: device ? 0 : 300,
           cooldownKey: query => sourceSearchKey(query, schema["x-source-scope"] || "all") }));
       }

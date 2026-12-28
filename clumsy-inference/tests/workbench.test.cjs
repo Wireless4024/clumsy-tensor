@@ -254,7 +254,7 @@ function libraryManager(request) {
   manager.sourceInput = "owner/checkpoint"; manager.aliasInput = "My checkpoint"; manager.aliasTouched = true;
   return manager;
 }
-const checkpointLocation = (revision = "main") => ({source: "owner/checkpoint", revision, subfolder: "", file: null});
+const checkpointLocation = (revision = "main") => ({source: "owner/checkpoint", revision, subfolder: null, file: null});
 const checkpointInspection = () => ({source: "owner/checkpoint", revision: "pinned-commit", requested_revision: "main", subfolder: "",
   files: [{path: "config.json", bytes: 100, kind: "config", group: "", cached: true},
     {path: "model.safetensors", bytes: 900, kind: "weights", group: "", cached: false}],
@@ -298,7 +298,7 @@ test("exact GGUF and server sources bypass repository review with truthful downl
   for (const local of [false, true]) {
     const calls = [], manager = libraryManager(async (url, options) => {
       calls.push({url, body: options?.body && JSON.parse(options.body)});
-      if (url === "/api/sources/normalize") return {source: "owner/repo", revision: "release", subfolder: "", file: "model-q4.gguf"};
+      if (url === "/api/sources/normalize") return {source: "owner/repo", revision: "release", subfolder: null, file: "model-q4.gguf"};
       return options ? {entry: {id: "chosen"}, job: null} : {items: []};
     });
     manager.sourceKind = local ? "local" : "hub"; manager.sourceInput = local ? "/models/checkpoint" : "owner/repo/model-q4.gguf";
@@ -472,7 +472,7 @@ test("pasted Hub file URLs use server normalization and preserve their embedded 
   });
   manager.sourceInput = url; manager.aliasTouched = false; await manager.addSource();
   assert.deepEqual(calls[0], {path: "/api/sources/normalize", body: {source: url}});
-  assert.deepEqual(calls[1].body, {alias: "model-q4.gguf", source, revision: "release", file: "model-q4.gguf", download: true});
+  assert.deepEqual(calls[1].body, {alias: "model-q4.gguf", source, revision: "release", subfolder: "", file: "model-q4.gguf", download: true});
   assert.equal(manager.sourceRevision, "release");
   manager.selectSourceHint({value: "owner/other/folder/", source: "owner/other", revision: "refs/pr/7", subfolder: "folder"});
   assert.deepEqual(manager.sourceBody(), {source: "owner/other", revision: "refs/pr/7", subfolder: "folder"});
