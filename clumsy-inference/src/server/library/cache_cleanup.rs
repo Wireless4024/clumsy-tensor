@@ -677,7 +677,7 @@ fn protection(plan: &Plan, layout: &Layout, member: &Member, records: &[Record])
             if Path::new(remote).is_absolute() {
                 continue;
             }
-            if let Ok((repository, suffix)) = hub_parts(remote)
+            if let Some((repository, suffix)) = pretrained::split_repository(remote)
                 && repository == &*plan.repository
                 && !suffix.is_empty()
                 && same_cache(record, &plan.cache_dir, remote)?

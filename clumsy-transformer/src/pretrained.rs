@@ -147,10 +147,7 @@ impl HubFiles {
         anchor: &str,
         reports_revision: bool,
     ) -> Result<(Self, PathBuf)> {
-        ensure!(
-            clumsy_nn::is_asset_path(anchor),
-            "asset filename must be a relative repository path"
-        );
+        validate_relative(anchor)?;
         ensure!(
             options.subfolder.is_empty(),
             "asset resolution uses explicit repository-relative filenames"

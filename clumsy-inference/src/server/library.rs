@@ -93,8 +93,12 @@ pub(super) fn relative(value: &str) -> Result<(), ApiError> {
 
 /// Split an explicitly Hub-shaped source. A trailing path belongs to that repo.
 pub(super) fn hub_parts(value: &str) -> Result<(&str, &str), ApiError> {
-    pretrained::split_repository(value)
-        .ok_or_else(|| ApiError::invalid("source", "use a Hub source in owner/repository form"))
+    let (repository, suffix) = pretrained::split_repository(value)
+        .ok_or_else(|| ApiError::invalid("source", "use a Hub source in owner/repository form"))?;
+    if !suffix.is_empty() {
+        relative(suffix.strip_suffix('/').unwrap_or(suffix))?;
+    }
+    Ok((repository, suffix))
 }
 
 fn path_of(record: &Record) -> Option<PathBuf> {
@@ -1390,6 +1394,12 @@ mod tests {
         );
         assert!(hub_parts("https://example/repo").is_err());
         assert!(hub_parts("/mnt/model").is_err());
+        for suffix in ["/file", "/", "folder//"] {
+            assert!(hub_parts(&format!("org/repo/{suffix}")).is_err());
+        }
+        for suffix in ["", "folder/", "folder/pre"] {
+            assert_eq!(hub_parts(&format!("org/repo/{suffix}")).unwrap().1, suffix);
+        }
         for path in ["../weights", "/weights", "weights//a", "weights/*", "weights/../a"] {
             assert!(relative(path).is_err());
         }

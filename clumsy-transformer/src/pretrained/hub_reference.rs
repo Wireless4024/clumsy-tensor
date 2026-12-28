@@ -36,7 +36,13 @@ pub fn is_repository(value: &str) -> bool {
 
 /// Hub refs can contain slashes (`refs/pr/42`), but also become paths under `refs/`.
 pub fn is_revision(value: &str) -> bool {
-    value.len() <= MAX_REVISION_BYTES && clumsy_nn::is_asset_path(value)
+    validate_revision(value).is_ok()
+}
+
+pub(super) fn validate_revision(value: &str) -> Result<()> {
+    super::validate_relative(value)?;
+    ensure!(value.len() <= MAX_REVISION_BYTES, "invalid Hub revision");
+    Ok(())
 }
 
 /// A model repository and the location named by a public Hugging Face URL.

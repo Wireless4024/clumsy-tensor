@@ -244,7 +244,7 @@ async fn download_file(
     progress: Option<LoadProgress>,
 ) -> Result<PathBuf> {
     super::validate_relative(filename)?;
-    ensure!(super::is_revision(revision), "invalid Hub revision");
+    super::hub_reference::validate_revision(revision)?;
     let download = repo.download_file().filename(filename);
     let pinned = is_commit(revision);
     if offline || pinned {

@@ -503,18 +503,6 @@ impl Manager {
             retry_after: None,
         })?;
         let (parent, prefix) = path.rsplit_once('/').unwrap_or(("", path));
-        if !parent.is_empty() {
-            library::relative(parent).map_err(|error| SearchError {
-                error,
-                retry_after: None,
-            })?;
-        }
-        if !prefix.is_empty() {
-            library::relative(prefix).map_err(|error| SearchError {
-                error,
-                retry_after: None,
-            })?;
-        }
         let (entries, truncated) = self.tree(repository, revision, parent).await?;
         let matches = source_completion::child_prefix(prefix);
         let mut matching: Vec<_> = entries

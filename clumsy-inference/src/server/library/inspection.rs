@@ -54,13 +54,10 @@ impl Source {
                 .unwrap_or_default()
                 .to_owned()
         } else {
-            request.subfolder.clone().unwrap_or_else(|| {
-                if source.ends_with('/') {
-                    suffix.trim_end_matches('/').into()
-                } else {
-                    String::new()
-                }
-            })
+            request
+                .subfolder
+                .clone()
+                .unwrap_or_else(|| suffix.strip_suffix('/').unwrap_or_default().into())
         };
         let file = request
             .file
