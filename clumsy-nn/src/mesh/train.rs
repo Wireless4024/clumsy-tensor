@@ -24,6 +24,7 @@ use clumsy_tensor::mesh::{
     Decided,
     MeshAxis,
     MeshCoord,
+    RegionInputs,
     Run,
     Spread,
     ValueLabel,
@@ -1473,11 +1474,11 @@ impl<T: OptimizerElement + Serialize + DeserializeOwned> At<'_, T> {
 
     /// Bind named inputs to this seat's weights, leaving the program to supply only its
     /// other operands. See [`inputs`](super::inputs).
-    pub fn inputs<const I: usize>(
+    pub fn inputs<P: RegionInputs<Option<Tensor>>>(
         &self,
         plan: &clumsy_tensor::mesh::SemanticPlan,
         operand: impl FnMut(usize) -> Result<Option<Tensor>>,
-    ) -> Result<[Option<Tensor>; I]> {
+    ) -> Result<P> {
         super::inputs(plan, self.coord(), &self.seat.model, operand)
     }
 
@@ -1525,7 +1526,7 @@ impl<T: OptimizerElement + Serialize + DeserializeOwned> At<'_, T> {
     ///
     /// Named inputs in the agreed row identify the parameters. Only the coordinates that
     /// store them keep their cotangents. A window carries one run, so call this once in each.
-    pub async fn backward<const I: usize, const O: usize>(
+    pub async fn backward<I: RegionInputs, const O: usize>(
         &self,
         run: Run<I, O>,
         seeds: [Option<Tensor>; O],
@@ -1550,7 +1551,7 @@ impl<T: OptimizerElement + Serialize + DeserializeOwned> At<'_, T> {
         }
         let selected = self.seat.optimizer.parameters();
         let mut updates = Vec::new();
-        for input in 0..I {
+        for input in 0..run.plan().inputs() {
             let Some(binding) = run.plan().binding(input) else {
                 continue;
             };
@@ -1579,7 +1580,7 @@ impl<T: OptimizerElement + Serialize + DeserializeOwned> At<'_, T> {
         let mut veto = false;
         for (input, parameter) in updates {
             let name = parameter.name();
-            let Some(cotangent) = &returned[input] else {
+            let Some(cotangent) = &returned.as_ref()[input] else {
                 return Err(refused(format!(
                     "nothing came back for input {input} at {coord}, which is the parameter {name}: its optimizer \
                      updates it, so the row tracks it"

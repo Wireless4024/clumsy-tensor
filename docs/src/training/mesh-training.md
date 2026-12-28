@@ -89,6 +89,52 @@ Use `Trainer::new` when the seats own different parameters. The
 optimizer records. An explicit data-parallel `InputBinding` with replicated
 storage still steps a separate copy per replica; that is not a single updater.
 
+## Qwen3.5 text on slices
+
+Use [`qwen3_5::mesh::Training`](https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-transformer/src/qwen/qwen3_5/mesh.rs)
+for full sequences from dense HF safetensors. Keep one stage. Give `Slices`
+four `PieceMap`s: vocabulary rows, KV heads, delta key heads and MLP neurons.
+Unequal cuts are fine. Each KV head takes its queries and gates with it;
+each delta key takes its value heads, including their sections in the packed
+projection and convolution. The decoder adds an output bias or residual only
+after summing the slices. A tied head uses the embedding's parameter and cut.
+
+```rust,ignore
+let decoder = Training::declare(config, &archive, mesh, samples, length, &cuts, &selection).await?;
+world.agree(decoder.plan()).await?;
+let weights = decoder.load(coord, &mut archive, &device).await?;
+```
+
+The declaration checks the ordinary decoder inventory and resolves `FullRank`
+without reading payloads. Each seat loads only its storage ranges, including
+columns of output projections. Trainable ranges live on replica 0; frozen
+copies load where they compute. Use `AdamW::for_seat` and `Trainer::new` with
+`decoder.samples()`. As elsewhere, [BNB8 blocks](optimizers.md#values-held-in-parts)
+must be intact in storage.
+
+In each window bind U24 tokens and unshifted labels at ports 0 and 1 with
+`at.inputs`. Both have shape `[local sequences, length]`. Run `decoder.forward`
+inside `follow`. It gathers the logits over vocabulary rows and returns them
+with a vector of mean next-token losses, one per sequence. `U24::MAX` masks a
+label, not its context. Report the sum of those means and seed them with ones;
+the driver averages **sequences**, not unmasked tokens across the batch.
+
+See the [small training window](https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-transformer/tests/qwen3_5_mesh.rs):
+
+```sh
+cargo test --locked --no-default-features -p clumsy-transformer --lib -- qwen3_5::mesh::tests::declared_operations
+cargo test --locked --no-default-features -p clumsy-transformer --test qwen3_5_mesh
+```
+
+These CPU checks compare individual operations and a training window on one
+owner, two slices, and two gangs of two slices. The [CUDA + HIP checks](https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-transformer/manual-tests/qwen/qwen3_5.md#qwen35-on-two-slices)
+compare the pair with CUDA alone. Split BF16 sums [round differently](../tensors/mesh.md#limits).
+The fixture uses dense F32 moments without a master weight, not BNB8.
+
+This path does not run cached generation, vision or draft heads. It materializes
+all-row logits and retains gradients through the window decision. A small
+decoder check does not establish a memory bound for a large checkpoint.
+
 ## What the driver settles
 
 - **The samples.** A replica takes as many samples in a window as it holds of

@@ -577,7 +577,10 @@ async fn placement_at_the_only_index_is_a_replica_in_both_directions() -> Result
             gradient: Some(gradient.clone()),
             compute: storage.clone(),
         });
-        let plan = dry_run(slices(1), [input], async |[weight]| Ok([RegionOutput::from(weight)])).await?;
+        let plan = dry_run(slices(1), [input], async |[weight]: [MeshValue; 1]| {
+            Ok([RegionOutput::from(weight)])
+        })
+        .await?;
         assert!(plan.steps().is_empty());
         assert!(plan.entries().is_empty());
     }
@@ -606,9 +609,11 @@ async fn agreement_includes_names_and_the_gradient_boundary_even_for_identical_s
         assert_ne!(plan.digest(), other.digest());
     }
     let repeated = [bound("a", &owner), bound("a", &compute)];
-    let refused = dry_run(mesh, repeated, async |[a, _]| Ok([RegionOutput::from(a)]))
-        .await
-        .unwrap_err();
+    let refused = dry_run(mesh, repeated, async |[a, _]: [MeshValue; 2]| {
+        Ok([RegionOutput::from(a)])
+    })
+    .await
+    .unwrap_err();
     assert_eq!(
         refused.downcast_ref::<Refusal>().unwrap().cause,
         Cause::Input {

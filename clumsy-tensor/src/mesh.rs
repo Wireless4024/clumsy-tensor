@@ -122,6 +122,7 @@ pub use rules::{
 };
 pub use scope::{
     Declared,
+    RegionInputs,
     dry_run,
     follow,
 };

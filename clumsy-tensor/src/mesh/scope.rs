@@ -186,6 +186,28 @@ impl InputBinding {
     }
 }
 
+// Conversion must preserve port order, including at the optimizer boundary.
+mod sealed {
+    pub trait Inputs<T> {}
+    impl<T, const N: usize> Inputs<T> for [T; N] {}
+    impl<T> Inputs<T> for Box<[T]> {}
+}
+
+/// A region can bind a fixed list (`[MeshValue; N]`) or an inventory whose
+/// length comes from the model (`Box<[MeshValue]>`). Declarations, local
+/// payloads and returned cotangents have the same arity as the handles.
+pub trait RegionInputs<T = MeshValue>: sealed::Inputs<T> + TryFrom<Vec<T>> + AsRef<[T]> + AsMut<[T]> {
+    type Ports<U>: RegionInputs<U>;
+}
+
+impl<T, const N: usize> RegionInputs<T> for [T; N] {
+    type Ports<U> = [U; N];
+}
+
+impl<T> RegionInputs<T> for Box<[T]> {
+    type Ports<U> = Box<[U]>;
+}
+
 /// Derive the plan row of `region` from the labels of its inputs. Nothing is computed: each
 /// operation checks the rulebook and records its step.
 ///
@@ -198,11 +220,12 @@ impl InputBinding {
 /// A region takes its steps one at a time: it awaits each before it starts the next. The row
 /// lists them in that order, and a run that starts two at once may meet them in another one and
 /// be refused.
-pub async fn dry_run<const I: usize, const O: usize>(
+pub async fn dry_run<I: RegionInputs, const O: usize>(
     mesh: MeshShape,
-    inputs: [Declared; I],
-    region: impl AsyncFnOnce([MeshValue; I]) -> crate::Result<[RegionOutput; O]>,
+    inputs: I::Ports<Declared>,
+    region: impl AsyncFnOnce(I) -> crate::Result<[RegionOutput; O]>,
 ) -> crate::Result<SemanticPlan> {
+    let inputs = inputs.as_ref();
     let mut names = std::collections::BTreeSet::new();
     for (input, declared) in inputs.iter().enumerate() {
         let fault = if declared.label.layout.mesh() != mesh {
@@ -234,10 +257,13 @@ pub async fn dry_run<const I: usize, const O: usize>(
         id,
         mode: Mode::Record(RefCell::new(PlanBuilder::new(mesh, bindings, values))),
     };
-    let mut handles = core::array::from_fn(|input| MeshValue::input(id, ValueId(input as u32), None));
+    let handles = (0..inputs.len())
+        .map(|input| MeshValue::input(id, ValueId(input as u32), None))
+        .collect::<Vec<_>>();
+    let mut handles = I::try_from(handles).ok().context("wrong region arity")?;
     SCOPE
         .scope(scope, async move {
-            for (value, input) in handles.iter_mut().zip(&inputs) {
+            for (value, input) in handles.as_mut().iter_mut().zip(inputs) {
                 if let Some(binding) = &input.binding {
                     binding.present(value, &input.label.layout).await?;
                 }
@@ -269,14 +295,14 @@ pub async fn dry_run<const I: usize, const O: usize>(
 /// starts at the first poll of this future. The poison is the exchange's and stays: every
 /// other pass in flight on it ends as well and no later one is carried, so trying again takes
 /// a new exchange.
-pub async fn follow<const I: usize, const O: usize>(
+pub async fn follow<I: RegionInputs, const O: usize>(
     plan: &Rc<SemanticPlan>,
     coord: MeshCoord,
     pass: u64,
     device: &Device,
     exchange: Rc<dyn Exchange>,
-    inputs: [Option<Tensor>; I],
-    region: impl AsyncFnOnce([MeshValue; I]) -> crate::Result<[RegionOutput; O]>,
+    inputs: I::Ports<Option<Tensor>>,
+    region: impl AsyncFnOnce(I) -> crate::Result<[RegionOutput; O]>,
 ) -> crate::Result<Run<I, O>> {
     let underway = Underway::new(exchange.clone());
     let run = seat_and_run(plan, coord, pass, device, exchange, inputs, region);
@@ -285,15 +311,16 @@ pub async fn follow<const I: usize, const O: usize>(
     underway.end(run.await)
 }
 
-async fn seat_and_run<const I: usize, const O: usize>(
+async fn seat_and_run<I: RegionInputs, const O: usize>(
     plan: &Rc<SemanticPlan>,
     coord: MeshCoord,
     pass: u64,
     device: &Device,
     exchange: Rc<dyn Exchange>,
-    inputs: [Option<Tensor>; I],
-    region: impl AsyncFnOnce([MeshValue; I]) -> crate::Result<[RegionOutput; O]>,
+    inputs: I::Ports<Option<Tensor>>,
+    region: impl AsyncFnOnce(I) -> crate::Result<[RegionOutput; O]>,
 ) -> crate::Result<Run<I, O>> {
+    let inputs = inputs.as_ref();
     let mesh = plan.mesh();
     mesh.check(coord)?;
     for (value, planned) in plan.values().iter().enumerate() {
@@ -306,8 +333,8 @@ async fn seat_and_run<const I: usize, const O: usize>(
         let input = input as u32;
         Refusal::from(Cause::Input { input, fault })
     };
-    if plan.inputs() != I {
-        return Err(refuse(plan.inputs().min(I), InputFault::Count).into());
+    if plan.inputs() != inputs.len() {
+        return Err(refuse(plan.inputs().min(inputs.len()), InputFault::Count).into());
     }
     for (input, local) in inputs.iter().enumerate() {
         let label = &plan.values()[input].label;
@@ -339,16 +366,15 @@ async fn seat_and_run<const I: usize, const O: usize>(
         exchange,
         tape: Tape::new(plan),
     };
-    let mut locals = Vec::with_capacity(I);
+    let mut handles = Vec::with_capacity(inputs.len());
     for (input, local) in inputs.iter().enumerate() {
-        locals.push(match local {
+        let local = match local {
             Some(local) => Some(seat.cut(ValueId(input as u32), local)?),
             None => None,
-        });
+        };
+        handles.push(MeshValue::input(id, ValueId(input as u32), local));
     }
-    let mut locals = locals.into_iter();
-    let mut handles =
-        core::array::from_fn(|input| MeshValue::input(id, ValueId(input as u32), locals.next().flatten()));
+    let mut handles = I::try_from(handles).map_err(|_| refuse(0, InputFault::Count))?;
     let scope = Scope {
         id,
         mode: Mode::Follow {
@@ -358,7 +384,7 @@ async fn seat_and_run<const I: usize, const O: usize>(
     };
     let mut outputs = SCOPE
         .scope(scope, async move {
-            for (input, value) in handles.iter_mut().enumerate() {
+            for (input, value) in handles.as_mut().iter_mut().enumerate() {
                 if let Some(binding) = plan.binding(input) {
                     binding.present(value, &plan.values()[input].label.layout).await?;
                 }
@@ -373,7 +399,11 @@ async fn seat_and_run<const I: usize, const O: usize>(
             *tensor = seat.hand_out(plan.outputs()[output], tensor)?;
         }
     }
-    Ok(Run { seat, outputs })
+    Ok(Run {
+        seat,
+        outputs,
+        inputs: core::marker::PhantomData,
+    })
 }
 
 /// Check one operation of the current region and record it as the next step. `partial` is the

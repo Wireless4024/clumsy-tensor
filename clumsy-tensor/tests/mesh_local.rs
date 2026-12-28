@@ -307,7 +307,7 @@ async fn kept_units_still_line_up_with_the_residual() -> Result<()> {
             pieces: packed_pieces.clone(),
         },
     )?;
-    let plan = dry_run(mesh, inputs, async |[x, packed, offset, gain]| {
+    let plan = dry_run(mesh, inputs, async |[x, packed, offset, gain]: [MeshValue; 4]| {
         let projected = local(&Mixer::<1, true>(Mode::Keep), &[&x, &packed, &offset, &gain]).await?;
         Ok([RegionOutput::from(projected.add(&x).await?)])
     })
@@ -392,7 +392,7 @@ async fn dry_run_refuses_split_misplaced_missing_and_undeclared_units() -> Resul
             "{err}"
         );
     }
-    let missing = dry_run(mesh, inputs(mesh)?, async |[x, packed, offset, _]| {
+    let missing = dry_run(mesh, inputs(mesh)?, async |[x, packed, offset, _]: [MeshValue; 4]| {
         Ok([RegionOutput::from(local(&op, &[&x, &packed, &offset]).await?)])
     })
     .await

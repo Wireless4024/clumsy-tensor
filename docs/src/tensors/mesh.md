@@ -46,7 +46,10 @@ Every region goes through the same four steps:
 1. **Label the inputs.** A `ValueLabel` is the global shape, a dense element
    type and a `MeshLayout`: how the value lies on the mesh. A label holds no
    tensor. `Declared::new(label, tracked)` supplies an operand as it is.
-   A named state input can also specify an `InputBinding`.
+   A named state input can also specify an `InputBinding`. Use an array of
+   declarations for `[MeshValue; N]` or a boxed slice for `Box<[MeshValue]>`
+   when a model supplies the count. The same choice applies to local inputs
+   and returned cotangents; outputs are a fixed array in either case.
 2. **Dry-run the region.** `dry_run` runs the function on labels alone. It
    returns a `SemanticPlan`, the row of steps and exchanges, or the `Refusal`
    that names the step that does not fit and the transition that would repair
@@ -208,7 +211,10 @@ A cotangent is spread like its value, with a replica where the value is
 partial. So the example's activations get their whole cotangent at both
 slices, and each weight gets the cotangent of the pieces its slice holds. Its
 element type is the one a leaf of that format takes by convention: F32 for
-BF16 values.
+BF16 values. If the last operation inside `local` produces BF16 with a BF16
+cotangent, the mesh still combines contributions in F32. The cast adjoint
+converts that combined seed once at the local boundary, without changing
+the forward value.
 
 The exchanges a backward pass needs are entries of the row, beside the forward
 ones. A replica that the slices read together with their shards is owed a
@@ -417,8 +423,9 @@ value would find there, however the value is cut.
   `MeshShape::ONE`, is the plain arithmetic bit for bit.
 - **Local operations** take one or more whole dense values and return one
   dense value. The operation must support the local formats and device. There
-  are no built-in mesh operations for normalization or attention. Declared
-  operations and multi-axis cotangent routes have been checked on CPU only.
+  are no built-in mesh operations for normalization or attention. The
+  [Qwen3.5 decoder](../training/mesh-training.md#qwen35-text-on-slices)
+  declares its own. Multi-axis cotangent routes are checked on CPU only.
 - **An input is never a partial.** A region takes replicas, shards and pinned
   values, and may hand back a `MeshPartial`. A `MeshMean` and a `MeshMax` are
   reduced inside the region.
@@ -431,8 +438,8 @@ value would find there, however the value is cut.
   owner while it chooses, and `reduce_scatter` of a maximum sends what
   `all_reduce` sends before each coordinate keeps its pieces. The maximum uses
   only operations the CPU, CUDA and HIP have, and has run on the CPU.
-- **Checked on the CPU**, with F64, F32 and BF16 values. On cards three cases
-  are tested: a block like the one above in F32 as a
+- **Checked on the CPU**, with F64, F32 and BF16 values. Card tests include
+  a small BF16 Qwen3.5 training window and a block like the one above in F32 as a
   [gang](../runtime/gangs.md#limits), with CUDA at slot 0 and HIP at slot 1,
   a value of several chunks handed between those two cards either way,
   and a job that trains such a block in F32 and F64 with

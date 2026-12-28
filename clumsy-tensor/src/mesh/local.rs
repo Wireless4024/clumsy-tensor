@@ -47,6 +47,9 @@ pub trait LocalOperation: OperationConfig<Config: PartialEq> + Sized {
     /// Compute on just the held pieces, with ordinary differentiable tensor operations.
     /// `units` maps local indices to global units in declaration order. For a summed
     /// family return this holder's sum, not a bias or residual shared by all holders.
+    /// BF16 results can end in a BF16 cotangent (e.g. an F32-to-BF16 cast).
+    /// The mesh accumulates in F32 and returns that seed through the cast
+    /// once, after combining contributions.
     async fn forward(self, inputs: &[Tensor], units: &[PieceSet]) -> Result<Tensor>;
 }
 

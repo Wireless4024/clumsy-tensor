@@ -134,6 +134,8 @@ matrices](../training/resident-models.md#select-full-rank-weights) instead of al
 dense weights. Select `ModelLoadOptions::lora` for a frozen resident checkpoint
 and [trainable Linear factors](../training/lora.md#resident-adapters-through-auto-or-placement). These are first-order training
 paths, not a guarantee of higher-order differentiation or training quality.
+To train Qwen3.5 across slices, use the [mesh binding](../training/mesh-training.md#qwen35-text-on-slices)
+instead of a resident Auto load.
 A SmolLM3, Qwen3.5 or Gemma 4 text inference load takes the same selection with `ModelLoadOptions::lora_factors`
 and [applies the saved factors](../training/lora.md#apply-saved-factors-without-training) unmerged.
 `ModelLoadOptions::adapter` supplies both from a [PEFT adapter](../training/lora.md#load-a-peft-adapter)

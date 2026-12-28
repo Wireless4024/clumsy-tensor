@@ -178,7 +178,7 @@ async fn placed_block(slices: u32) -> Result<(Vec<Vec<f64>>, Box<[mesh::Seat<f64
         let part = mesh::held(&swapped, MeshCoord::ORIGIN)?;
         wrong.insert_parameter("gate", TensorMut::from_slice(&[0f64; 10], &part.dims())?)?;
         // A local tensor of the right shape, without ranges, denotes a whole value.
-        let bind = || mesh::inputs::<5>(&plan, MeshCoord::ORIGIN, &wrong, |_| Ok(None)).unwrap_err();
+        let bind = || mesh::inputs::<[_; 5]>(&plan, MeshCoord::ORIGIN, &wrong, |_| Ok(None)).unwrap_err();
         let refused = bind();
         assert_eq!(exit_status(&refused), 78, "{refused:#}");
         assert!(refused.to_string().contains("wrong ranges of gate"), "{refused:#}");
@@ -398,11 +398,11 @@ async fn placement_of_whole_inputs_preserves_bnb8_and_optimizer_exclusions() -> 
     world.start().await?;
     let x = tensor::<f32>(&wave(DIMS[0], 0.4), DIMS[0])?;
     let each = async |at: &mesh::At<'_, f32>| {
-        let bad = at.inputs::<5>(&unknown, |_| Ok(None)).unwrap_err();
+        let bad = at.inputs::<[_; 5]>(&unknown, |_| Ok(None)).unwrap_err();
         assert_eq!(exit_status(&bad), 78, "{bad:#}");
         assert!(bad.to_string().contains("missing"), "{bad:#}");
         let transient = at
-            .inputs::<5>(&plan, |_| anyhow::bail!("sample read failed"))
+            .inputs::<[_; 5]>(&plan, |_| anyhow::bail!("sample read failed"))
             .unwrap_err();
         assert_eq!(exit_status(&transient), 1, "{transient:#}");
         let inputs = at.inputs(&plan, |_| Ok(Some(x.clone())))?;

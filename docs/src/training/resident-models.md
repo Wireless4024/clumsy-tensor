@@ -55,7 +55,10 @@ with respect to tracked inputs.
 
 For a [mesh program](mesh-training.md#bind-the-weights), use
 `selection.select(&mut parameters, &aliases)?` before `Parameter::place`.
-Use `StateAliases::new()` when there are no aliases.
+Use `StateAliases::new()` when there are no aliases. `placement.mesh_parameters()?`
+returns the dense inventory after resolution, before materialization. The
+[Qwen3.5 binding](mesh-training.md#qwen35-text-on-slices) handles the tied
+head and placement for you.
 
 ## Canonical state, not mutable replicas
 

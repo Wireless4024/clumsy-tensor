@@ -789,7 +789,9 @@ before widening it for an F32 cotangent request.
 ### Distributed values
 
 `clumsy_tensor::mesh` computes [values spread over a mesh](../tensors/mesh.md):
-a region runs once per coordinate on local tensors. Along one mesh axis a
+a region runs once per coordinate on local tensors. Input ports are a fixed
+array or a boxed slice, as in [Qwen3.5 text training](../training/mesh-training.md#qwen35-text-on-slices).
+Along one mesh axis a
 value is a replica, a shard of one tensor axis, a partial (a contribution to a
 reduction that has not happened yet), or pinned to one index. The operands of
 a built-in step have one dense element type, except that the choice of a
@@ -859,7 +861,7 @@ across both axes, slices before replicas. The cross-gang limit still applies.
 | Card to card between two members | Linux, CUDA and HIP. `World::enter(mesh, &device)` names the card; a dense, contiguous tensor on it lands in a tensor on the other member's card through memory the two cards lend each other, a chunk of 1 MiB or more at a time, and through host memory otherwise. Where its card lends [memory for it](../runtime/gangs.md#how-a-payload-crosses), a tensor of 4 MiB or more lands there with one copy and keeps that memory lent while it lives. Run with two members on one card of each vendor and between two CUDA cards; HIP links one card only. `World::card_bytes` counts what crossed so and `World::block_bytes` what landed with one copy |
 | Windows of a state that changes in steps | `World::open`, `opened` and `close` in a process alone, one gang or several. Slot 0 of gang 0 decides in a job. With several gangs, `asking` and `admit` take back a gang that was lost |
 | Differentiation | First order, through `Run::backward`. The cotangent of a BF16 value is F32 |
-| Element types run | F64, F32 and BF16 on the CPU. F32 in a gang with CUDA at slot 0 and HIP at slot 1, within the F32 reference bound of the CPU. F32 and F64 in a job that trains with a CUDA card or a HIP card for each replica. No region has run on WGPU |
+| Element types run | F64, F32 and BF16 on the CPU. F32 in a gang with CUDA at slot 0 and HIP at slot 1, within the F32 reference bound of the CPU; BF16 in a [small Qwen3.5 training window](../training/mesh-training.md#qwen35-text-on-slices) on the same pair of backends. F32 and F64 in a job that trains with a CUDA card or a HIP card for each replica. No region has run on WGPU |
 
 ## Runtime
 

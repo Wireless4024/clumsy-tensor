@@ -3,6 +3,22 @@
 Recipes for one architecture. What architectures share, including the numerical policy and the
 cross-architecture qualification lists, is in the [crate guide](../../MANUAL_TESTS.md).
 
+## Qwen3.5 on two slices
+
+The [dense text training fixture](../../../docs/src/training/mesh-training.md#qwen35-text-on-slices)
+needs no checkpoint or Python setup. The operation test compares each local
+declaration and its input gradients with one owner. The training window compares
+one CUDA owner with CUDA slot 0 and HIP slot 1, including the shared norm,
+nonzero attention bias and both decoder block types. With `CLUMSY_KERNEL_IMAGES`
+pointing to a directory containing images for both cards, run:
+
+```sh
+CLUMSY_DEVICE_LOCK=wait RUST_TEST_THREADS=1 \
+  cargo test --locked --no-default-features -p clumsy-transformer \
+  --features built-in,cuda,hip --lib --test qwen3_5_mesh -- --ignored --exact \
+  qwen::qwen3_5::mesh::tests::native_declared_operations cuda_and_hip_decoder_training --nocapture
+```
+
 ## Qwen3.5 image training
 
 The [MNIST recipe](../../../docs/src/training/datasets.md#pull-a-labeled-image-from-the-hub)

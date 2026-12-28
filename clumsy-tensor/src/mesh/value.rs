@@ -242,7 +242,12 @@ pub async fn local<Op: LocalOperation>(operation: &Op, inputs: &[&MeshValue]) ->
                 .enumerate()
                 .map(|(i, input)| seat.operand(step, i, payload(&input.0)?))
                 .collect::<Result<Box<[_]>>>()?;
-            Some(seat.compute(step, bound.forward(&tensors, &units)).await?)
+            Some(
+                seat.compute(step, async {
+                    crate::cast::wide_bf16_cotangent(bound.forward(&tensors, &units).await?)
+                })
+                .await?,
+            )
         }
         None => None,
     };

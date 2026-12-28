@@ -9,6 +9,7 @@ use clumsy_tensor::mesh::{
     MeshAxis,
     MeshCoord,
     MeshLayout,
+    RegionInputs,
     SemanticPlan,
     Spread,
     ValueLabel,
@@ -22,10 +23,12 @@ use crate::store::{
 use crate::{
     DType,
     DTypeCapabilities,
+    Device,
     Held,
     ParameterPolicy,
     Result,
     Role,
+    SourceArchive,
     StateInfo,
     Tensor,
     TensorMut,
@@ -138,6 +141,42 @@ impl PlacedParameter {
         })
     }
 
+    /// Load a dense, whole source parameter directly into this seat's packed
+    /// storage. The same row-major runs used for checkpoint overlap cover
+    /// section-major projections as well as cuts across matrix columns.
+    pub async fn load_dense(
+        &self,
+        coord: MeshCoord,
+        model: &VarStore,
+        source: &mut SourceArchive<'_>,
+        device: &Device,
+    ) -> Result<()> {
+        let p = &self.parameter;
+        let info = source.tensor(&p.name)?;
+        ensure!(
+            info.shape == *p.dims && info.tensor_dtype()? == p.dtype,
+            "dense source does not match {}",
+            p.name
+        );
+        let file = source.range(&p.name)?;
+        self.load(coord, model, async |held| {
+            let dims = held.dims();
+            let mut bytes = vec![0; StorageFormat::Dense(p.dtype).bytes_for_shape(&dims)?];
+            let width = p.dtype.size_in_bytes();
+            let mut runs = Vec::new();
+            held.runs(&Held::entire(&p.dims), |at, from, len| {
+                runs.push((at * width, from * width..(from + len) * width));
+            });
+            for (to, from) in runs {
+                source
+                    .read_owned_range_at(&file.subrange(from)?, &mut bytes, to)
+                    .await?;
+            }
+            TensorMut::from_le_bytes(&bytes, p.dtype, &dims, device).await
+        })
+        .await
+    }
+
     /// Request only the ranges that live here. A coordinate that merely computes on the
     /// weight never calls `read` or registers an optimizer parameter for it.
     pub async fn load(
@@ -175,15 +214,15 @@ impl PlacedParameter {
 /// example) from `operand`. Check the actual ranges, not just the tensor dimensions:
 /// equal-sized shards are not interchangeable. A parameter without declared ranges
 /// is a whole value. Invalid bindings are refusals; errors from `operand` pass through.
-pub fn inputs<const I: usize>(
+pub fn inputs<P: RegionInputs<Option<Tensor>>>(
     plan: &SemanticPlan,
     coord: MeshCoord,
     model: &VarStore,
     mut operand: impl FnMut(usize) -> Result<Option<Tensor>>,
-) -> Result<[Option<Tensor>; I]> {
+) -> Result<P> {
     // Validate the entire binding before asking the caller to read any samples.
-    let mut inputs = super::refusing(stored_inputs::<I>(plan, coord, model))?;
-    for (index, input) in inputs.iter_mut().enumerate() {
+    let mut inputs = super::refusing(stored_inputs::<P>(plan, coord, model))?;
+    for (index, input) in inputs.as_mut().iter_mut().enumerate() {
         if plan.binding(index).is_none() {
             *input = operand(index)?;
         }
@@ -191,15 +230,15 @@ pub fn inputs<const I: usize>(
     Ok(inputs)
 }
 
-fn stored_inputs<const I: usize>(
+fn stored_inputs<P: RegionInputs<Option<Tensor>>>(
     plan: &SemanticPlan,
     coord: MeshCoord,
     model: &VarStore,
-) -> Result<[Option<Tensor>; I]> {
+) -> Result<P> {
     plan.mesh().check(coord)?;
-    ensure!(plan.inputs() == I, "expected {} inputs, got {I}", plan.inputs());
-    let mut inputs = [const { None }; I];
-    for (index, input) in inputs.iter_mut().enumerate() {
+    let mut inputs =
+        P::try_from(vec![None; plan.inputs()]).map_err(|_| anyhow::anyhow!("expected {} inputs", plan.inputs()))?;
+    for (index, input) in inputs.as_mut().iter_mut().enumerate() {
         let Some(binding) = plan.binding(index) else {
             continue;
         };

@@ -19,6 +19,43 @@ use anyhow::{
 use clumsy_tensor::bytes::from_le_bytes;
 
 impl Placement {
+    /// Take the model's dense declaration to a mesh without materializing
+    /// resident weights. The caller places the canonical parameters, not the
+    /// constructor groups (which may mention the same weight many times).
+    pub fn mesh_parameters(&self) -> Result<Box<[crate::mesh::Parameter]>> {
+        let runtime = self.inner.runtime.try_borrow()?;
+        runtime.ready()?;
+        ensure!(
+            runtime.training.is_none()
+                && self.inner.lora.try_borrow()?.is_none()
+                && runtime.pending_qat_scopes.is_none()
+                && runtime.qat.is_none(),
+            "mesh parameters require a dense declaration before materialization"
+        );
+        runtime
+            .entries
+            .iter()
+            .map(|entry| {
+                let info = &entry.info;
+                ensure!(
+                    info.role == Role::Parameter && info.encoding.is_none() && info.held.is_none(),
+                    "{} is not a whole dense parameter",
+                    info.name
+                );
+                let mut policy = info.policy.clone().unwrap_or_default();
+                if let Some(selected) = &runtime.full_rank {
+                    policy.enabled = selected.contains(&info.name);
+                }
+                Ok(crate::mesh::Parameter {
+                    name: info.name.clone(),
+                    dims: info.shape.as_slice().into(),
+                    dtype: info.dtype,
+                    policy,
+                })
+            })
+            .collect()
+    }
+
     /// Select full-rank weights after resolving the complete declaration and before
     /// materializing training state. Reject unmatched paths before any payload I/O.
     pub fn select_full_rank(&self, selection: &crate::FullRank) -> Result<()> {

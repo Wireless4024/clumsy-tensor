@@ -24,6 +24,7 @@ use super::{
     MeshCoord,
     OpClass,
     ReduceKind,
+    RegionInputs,
     SemanticPlan,
     Spread,
     Transition,
@@ -138,12 +139,13 @@ impl Seat {
 }
 
 /// A region run at one coordinate: its local outputs, and what its backward pass needs.
-pub struct Run<const I: usize, const O: usize> {
+pub struct Run<I, const O: usize> {
+    pub(super) inputs: core::marker::PhantomData<I>,
     pub(super) seat: Seat,
     pub(super) outputs: [Option<Tensor>; O],
 }
 
-impl<const I: usize, const O: usize> core::fmt::Debug for Run<I, O> {
+impl<I, const O: usize> core::fmt::Debug for Run<I, O> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("Run")
             .field("coord", &self.seat.coord)
@@ -153,7 +155,7 @@ impl<const I: usize, const O: usize> core::fmt::Debug for Run<I, O> {
     }
 }
 
-impl<const I: usize, const O: usize> Run<I, O> {
+impl<I: RegionInputs, const O: usize> Run<I, O> {
     /// The agreed row, including the storage labels and names of the inputs that receive
     /// cotangents. A caller need not describe them a second time for backward.
     pub fn plan(&self) -> &SemanticPlan {
@@ -163,7 +165,7 @@ impl<const I: usize, const O: usize> Run<I, O> {
     /// Whether a tracked input was cut from this exact view. The tape starts a fresh
     /// history, but does not copy the weight or change its layout.
     pub fn tracks_input(&self, input: usize, tensor: &Tensor) -> bool {
-        input < I
+        input < self.plan().inputs()
             && self.seat.tape.borrow().locals[input].as_ref().is_some_and(|local| {
                 local.shares_storage(tensor)
                     && local.start_offset() == tensor.start_offset()
@@ -207,7 +209,7 @@ impl<const I: usize, const O: usize> Run<I, O> {
     ///
     /// A pass that has started and is then refused, fails or is dropped before it ends poisons
     /// the exchange of the run, as [`follow`](super::follow) does.
-    pub async fn backward(self, cotangents: [Option<Tensor>; O]) -> Result<[Option<Tensor>; I]> {
+    pub async fn backward(self, cotangents: [Option<Tensor>; O]) -> Result<I::Ports<Option<Tensor>>> {
         let underway = Underway::new(self.seat.exchange.clone());
         #[cfg(feature = "fastrace")]
         let (pass, coord) = (self.seat.pass, self.seat.coord);
@@ -217,7 +219,7 @@ impl<const I: usize, const O: usize> Run<I, O> {
         underway.end(returned.await)
     }
 
-    async fn send_back(self, cotangents: [Option<Tensor>; O]) -> Result<[Option<Tensor>; I]> {
+    async fn send_back(self, cotangents: [Option<Tensor>; O]) -> Result<I::Ports<Option<Tensor>>> {
         let seat = &self.seat;
         let plan = &seat.plan;
         // The run is over, so its tape no longer changes: these are its handles, and no borrow
@@ -379,8 +381,8 @@ impl<const I: usize, const O: usize> Run<I, O> {
             }
         }
 
-        let mut results = Vec::with_capacity(I);
-        for input in 0..I {
+        let mut results = Vec::with_capacity(plan.inputs());
+        for input in 0..plan.inputs() {
             let id = ValueId(input as u32);
             let label = plan.cotangent(id);
             results.push(match label.as_ref().and_then(own) {
@@ -391,8 +393,7 @@ impl<const I: usize, const O: usize> Run<I, O> {
                 None => None,
             });
         }
-        let mut results = results.into_iter();
-        Ok(core::array::from_fn(|_| results.next().flatten()))
+        results.try_into().ok().context("wrong cotangent arity")
     }
 }
 
