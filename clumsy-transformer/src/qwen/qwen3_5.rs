@@ -1399,12 +1399,13 @@ impl Model {
             && lanes[0].tokens.len() == 1
             && let Some(step) = feedback
         {
-            return replay::run(
+            let replayed = replay::run_block(
                 cache,
                 step,
                 &hidden,
                 &[&rotary.cos, &rotary.sin],
                 Some(&self.placement),
+                None,
                 async |cache, input| {
                     let rotary = Rotary {
                         cos: input.parameters[0].to_tensor(),
@@ -1425,7 +1426,10 @@ impl Model {
                     .await
                 },
             )
-            .await;
+            .await?;
+            // Record the fresh rows after every launch, not just while capturing the graph.
+            self.speculator.record(cache, &lanes[0], &replayed.hidden).await?;
+            return Ok(replayed.logits);
         }
         #[cfg(any(feature = "cuda", feature = "hip"))]
         let mut speculation = speculation;
@@ -1514,6 +1518,9 @@ impl Model {
             layers.await?
         };
         debug_assert!(output.next.is_empty(), "eager forward stages recurrence directly");
+        if let [lane] = lanes {
+            self.speculator.record(cache, lane, &output.hidden).await?;
+        }
         Ok(output.logits)
     }
     async fn forward_layers(
@@ -1540,7 +1547,6 @@ impl Model {
         let checkpoint = self.activation_checkpointing && cache.is_none() && observe.is_none() && bound.is_none();
         let drafted = model.speculator.active()
             && cache.is_some()
-            && bound.is_none()
             && speculation.is_none()
             && matches!(lanes, [lane] if lane.prepared.is_none());
         let inputs = model.speculator.inputs();
@@ -1718,9 +1724,6 @@ impl Model {
             };
             model.norm.projection(&hidden, rotary.cached_decode).await?
         };
-        if let (Some(slots), Some(cache), [lane]) = (tapped, cache, lanes) {
-            model.speculator.record(cache, lane, slots).await?;
-        }
         let logits = hidden
             .project(async |hidden| {
                 if let Some(observe) = &mut observe {
@@ -1745,7 +1748,11 @@ impl Model {
         if trim {
             model.placement.trim_evictable().await?;
         }
-        Ok(DecodeOutput::new(logits, next))
+        let mut output = DecodeOutput::new(logits, next);
+        if let Some(slots) = tapped {
+            output.hidden = DraftInputs::collect(slots)?.into_vec();
+        }
+        Ok(output)
     }
 }
 

@@ -274,11 +274,12 @@ requests fail locally with `400 kv_capacity_exceeded`; queue exhaustion uses
 temperature-zero text request. `auto`, the default, uses the checkpoint's own
 MTP head when the load can use it, or the draft model when one is named; `none`
 loads no drafter; `draft-mtp` fails the load without a usable head and
-`draft-dspark` without a DSpark draft model. No request drafts while KV is
-backed off the device, which is `--cache-mode disk` always and `host` unless
-`--max-host-bytes` is 0: there `auto` loads no drafter and `draft-mtp` and
-`draft-dspark` are rejected. The default Host backing therefore loads no drafter.
-Use `--cache-mode resident` or `--max-host-bytes 0` when requesting drafting.
+`draft-dspark` without a DSpark draft model. Drafting requires non-FP8 KV
+without off-device backing. With `--kv-format fp8`, `--cache-mode disk` or
+`host` with a nonzero host budget, `auto` skips the checkpoint's head and
+explicit drafters and draft models are rejected. The default Host backing
+therefore loads no drafter. Use `--cache-mode resident` or `--max-host-bytes 0`
+with Host when requesting drafting.
 `--spec-draft-n-max` is the most proposals per
 round, at most 16; left unset, the caps are 4 for DSpark and 2 for a Qwen3.5
 MTP head or a Gemma 4 assistant. A SmolLM3 MTP head proposes one whatever the
@@ -293,9 +294,8 @@ checkpoint (a safetensors file, index or directory) gives its MTP head to a
 model that carries none, such as a GGUF file. For resident SmolLM3, use an
 external [MTP file or DSpark directory](../models/decoding.md#drafted-rounds).
 Either head accepts `--kv-format turboquant:6:4` for the target. An explicit
-donor must load; it is rejected with `--spec-type none` or with offload-enabled
-backing. A resident FP8 target can load the head but generates with ordinary
-steps. Only the head's tensors are read, but a directory or index needs every
+donor must load; `--spec-type none` also rejects it. Only the head's tensors
+are read, but a directory or index needs every
 shard present; naming the one shard that holds `mtp.*` avoids that. The load
 overrides are `spec_type`, `spec_draft_n_max` and `spec_draft_model`, and a
 saved profile keeps all three; `--spec-draft-model ""` or a `null` override

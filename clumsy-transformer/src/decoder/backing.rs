@@ -557,17 +557,17 @@ impl BackingStore {
     }
     /// Join existing CPU allocations without copying them or releasing their
     /// charges. Old handles and in-flight producers follow the same budget root.
-    pub(super) fn merge(&self, other: &Self, capacity: u64) -> Result<Self> {
+    pub(super) fn merge(&self, other: &Self) -> Result<()> {
         let root = self.root();
         let other = other.root();
+        if Rc::ptr_eq(&root.0, &other.0) {
+            return Ok(());
+        }
         ensure!(
-            (root.0.disk.is_none() && other.0.disk.is_none()) || root.same_owner(&other),
+            root.0.disk.is_none() && other.0.disk.is_none(),
             "disk checkpoint must retain its original managed store"
         );
-        if root.same_owner(&other) {
-            root.set_capacity(capacity)?;
-            return Ok(root);
-        }
+        let capacity = root.usage().capacity_bytes;
         let required = root
             .usage()
             .retained_bytes
@@ -575,6 +575,17 @@ impl BackingStore {
             .saturating_add(other.usage().retained_bytes)
             .saturating_add(other.usage().reserved_bytes);
         if required > capacity {
+            // Do not evict reusable copies for a join that cannot fit even after eviction.
+            let protected = root
+                .protected_bytes_except([])
+                .saturating_add(other.protected_bytes_except([]));
+            if protected > capacity {
+                return Err(CapacityError::BackingBudget {
+                    required_bytes: protected,
+                    capacity_bytes: capacity,
+                }
+                .into());
+            }
             root.clear_unused();
             other.clear_unused();
         }
@@ -596,7 +607,6 @@ impl BackingStore {
             }
             .into());
         }
-        root.0.budget.limit.set(capacity);
         root.0.budget.retained.set(retained);
         root.0.budget.reserved.set(reserved);
         root.0
@@ -624,7 +634,7 @@ impl BackingStore {
         stats.failures += added.failures;
         root.0.counters.set(stats);
         *other.0.parent.borrow_mut() = Some(root.clone());
-        Ok(root)
+        Ok(())
     }
     pub(super) fn set_capacity(&self, bytes: u64) -> Result<()> {
         if let Some(parent) = self.0.parent.borrow().clone() {

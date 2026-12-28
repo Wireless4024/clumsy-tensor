@@ -251,7 +251,8 @@ pub(crate) struct Serve {
     #[arg(long, default_value_t = configuration::LoadOptions::default().prefill_chunk_size)]
     prefill_chunk_size: std::num::NonZeroUsize,
     /// Drafter for a lone greedy request: auto uses the draft model when one is named, else the
-    /// checkpoint's MTP head when it has one.
+    /// checkpoint's MTP head when available. FP8 KV or off-device KV backing disables automatic
+    /// drafting and rejects explicit drafters and draft models.
     #[arg(long, value_enum, default_value_t = configuration::SpecType::Auto)]
     spec_type: configuration::SpecType,
     /// Most tokens the drafter proposes per round, 1 to 16 [default: 4 for a DSpark draft model, 2

@@ -41,8 +41,7 @@ pub(crate) struct DecodeOutput {
     /// Single-lane results for copied inputs. A paired-slot recording instead
     /// writes inactive rows directly. Neither path publishes decoder state.
     pub next: Vec<(RecurrentId, Vec<Tensor>)>,
-    /// Requested layer outputs of a speculative block, in request order.
-    #[cfg(any(feature = "cuda", feature = "hip"))]
+    /// Draft features of an ordinary step or requested outputs of a speculative block.
     pub hidden: Vec<Tensor>,
     /// For each recurrent group of a speculative block: its convolution
     /// history and the recurrent state after every row.
@@ -55,7 +54,6 @@ impl DecodeOutput {
         DecodeOutput {
             logits,
             next,
-            #[cfg(any(feature = "cuda", feature = "hip"))]
             hidden: Vec::new(),
             #[cfg(any(feature = "cuda", feature = "hip"))]
             rows: Vec::new(),

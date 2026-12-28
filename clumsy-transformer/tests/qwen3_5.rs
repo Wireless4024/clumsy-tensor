@@ -1608,6 +1608,7 @@ async fn check_mtp_generation(device: Device, kv_format: Option<KvFormat>) -> Re
                      eos: bool,
                      max_seq_len: u32,
                      limits: [u32; 2],
+                     single_first: bool,
                      base: Option<&std::path::Path>|
            -> Result<Run> {
         let model = AutoTransformerModel::load_with_options(
@@ -1637,8 +1638,18 @@ async fn check_mtp_generation(device: Device, kv_format: Option<KvFormat>) -> Re
         let mut tokens = prompt.clone();
         for limit in limits {
             match context {
-                None => context = Some(generator.submit_retained(tokens.clone(), limit, Sampling::default())?.1),
+                None => {
+                    let (request, retained) = generator.submit_retained(tokens.clone(), limit, Sampling::default())?;
+                    if single_first {
+                        generator.single_steps(request)?;
+                    }
+                    context = Some(retained);
+                }
                 Some(context) => {
+                    if single_first && !matches!(device, Device::Cpu) {
+                        let stats = generator.replay_stats();
+                        ensure!(stats.replays > 0, "first turn did not replay: {stats:?}");
+                    }
                     let resumed = generator.resume_context(context, tokens.clone(), limit, Sampling::default())?;
                     ensure!(
                         matches!(resumed, ResumeContext::Submitted(_)),
@@ -1668,8 +1679,8 @@ async fn check_mtp_generation(device: Device, kv_format: Option<KvFormat>) -> Re
         (true, 64, [12, 9]),
         (false, 30, [12, 40]),
     ] {
-        let (plain, single) = run(Drafter::None, eos, max_seq_len, limits, None).await?;
-        let (drafted, rounds) = run(Drafter::Mtp, eos, max_seq_len, limits, None).await?;
+        let (plain, single) = run(Drafter::None, eos, max_seq_len, limits, false, None).await?;
+        let (drafted, rounds) = run(Drafter::Mtp, eos, max_seq_len, limits, false, None).await?;
         ensure!(
             drafted == plain,
             "eos {eos} context {max_seq_len} limits {limits:?}: drafted {drafted:?}, plain {plain:?}"
@@ -1705,11 +1716,20 @@ async fn check_mtp_generation(device: Device, kv_format: Option<KvFormat>) -> Re
     // The head drafts the same rounds when a checkpoint without one takes it
     // from a second file.
     let base = fixtures::fixture("qwen3_5");
-    let own = run(Drafter::Mtp, false, 64, [12, 9], None).await?;
-    let attached = run(Drafter::Auto, false, 64, [12, 9], Some(&base)).await?;
+    let own = run(Drafter::Mtp, false, 64, [12, 9], false, None).await?;
+    let attached = run(Drafter::Auto, false, 64, [12, 9], false, Some(&base)).await?;
     ensure!(
         own == attached,
         "a head from a second file drafted {attached:?}, the checkpoint's own {own:?}"
+    );
+    // A single-step restriction belongs to the request, not the retained lane.
+    let (continued, rows) = run(Drafter::Mtp, false, 64, [12, 9], true, None).await?;
+    assert_eq!(continued, own.0);
+    let (first, resumed) = rows.split_at(continued[0].len() - 1);
+    assert!(first.iter().all(|&n| n == 1));
+    assert!(
+        !resumed.is_empty() && resumed.iter().all(|&n| n == 1 + DRAFTS),
+        "{rows:?}"
     );
     println!("QWEN3_5_MTP_GENERATION_PASS device={device:?} kv={kv_format:?} kept_proposals={kept}");
     Ok(())

@@ -168,14 +168,11 @@ impl Speculator {
             Self::Dspark(head) => head.context_from_layers(captured).await,
         }
     }
-    pub(super) async fn record(
-        &self,
-        cache: &mut Cache,
-        lane: &LaneStep<'_>,
-        captured: Box<[Option<Tensor>]>,
-    ) -> Result<()> {
-        let captured = DraftInputs::collect(captured)?;
-        let rows = self.context(&captured).await?;
+    pub(super) async fn record(&self, cache: &mut Cache, lane: &LaneStep<'_>, captured: &[Tensor]) -> Result<()> {
+        if captured.is_empty() {
+            return Ok(());
+        }
+        let rows = self.context(captured).await?;
         let revision = cache.state.lane_revision(lane.lane as usize);
         if let Some(state) = cache.draft.lane(lane.lane) {
             state

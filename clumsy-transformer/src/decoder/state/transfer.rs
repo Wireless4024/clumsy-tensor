@@ -60,12 +60,13 @@ pub(in crate::decoder) struct RestoredState {
 }
 
 impl LaneStorage {
-    pub(in crate::decoder) fn alias_snapshot(
+    pub(in crate::decoder) fn snapshot_aliases<'a>(
         &self,
-        snapshot: &StateCheckpoint,
+        snapshot: &'a StateCheckpoint,
         versions: &[Rc<()>],
         identity: &Rc<()>,
-    ) -> Result<()> {
+    ) -> Result<Vec<(CopyKey, &'a CopyLease)>> {
+        let mut aliases = Vec::new();
         for (group, objects) in snapshot.history_objects.iter().enumerate() {
             let id = self.histories[group].id;
             let layout = self.pools[id.pool].encoded_layout();
@@ -77,26 +78,24 @@ impl LaneStorage {
                     let tokens = history.tokens();
                     let page = tokens.start / layout.block_size as usize;
                     let version = versions.get(page).context("restored page version is missing")?;
-                    snapshot
-                        .host
-                        .alias(CopyKey::history(version, group, tokens.start, tokens.end), object);
+                    aliases.push((CopyKey::history(version, group, tokens.start, tokens.end), object));
                 }
             }
             if let Some(parameter) = snapshot.manifest.histories[group].parameters {
-                snapshot.host.alias(
+                aliases.push((
                     CopyKey::parameters(&self.identity, id.pool),
                     &snapshot.objects[parameter],
-                );
+                ));
             }
         }
-        snapshot.host.alias(
+        aliases.push((
             CopyKey::recurrent(identity, snapshot.manifest.end),
             snapshot
                 .objects
                 .last()
                 .context("restored recurrence object is missing")?,
-        );
-        Ok(())
+        ));
+        Ok(aliases)
     }
     pub(crate) fn transfer_queue(&self) -> Result<TransferQueue> {
         if self.transfers.get().is_none() {
@@ -490,13 +489,18 @@ impl LaneStorage {
         let plan = self.prepare_restore(lane, blocks, snapshot).await?;
         let job = permit.spawn(async move { plan.execute(&queue).await });
         let ready = job.await?.into_result()?;
-        self.publish_restore(lane, ready).await
+        self.stage_restore(lane, ready).await?.finish();
+        Ok(())
     }
-    pub(in crate::decoder) async fn publish_restore(&mut self, lane: usize, restored: RestoredState) -> Result<()> {
+    pub(in crate::decoder) async fn stage_restore(
+        &mut self,
+        lane: usize,
+        restored: RestoredState,
+    ) -> Result<RestoreGuard<'_>> {
         self.rollback();
-        self.revisions[lane] += 1;
-        let mut transaction = RestoreGuard {
+        let transaction = RestoreGuard {
             storage: self,
+            lane,
             complete: false,
         };
         for (index, values) in restored.recurrent.into_iter().enumerate() {
@@ -517,8 +521,7 @@ impl LaneStorage {
                 transaction.storage.recurrent[index].pending[lane] = Some(false);
             }
         }
-        transaction.complete = true;
-        Ok(())
+        Ok(transaction)
     }
 }
 impl StateExport {

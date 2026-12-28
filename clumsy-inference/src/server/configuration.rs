@@ -521,6 +521,9 @@ impl LoadOptions {
     /// while its KV store has capacity off the device: a Disk store always has
     /// its file budget, and a Host store has the host budget, which may be zero.
     fn drafts(&self) -> bool {
+        if !self.kv_format.is_none_or(KvFormat::supports_drafted_prefix) {
+            return false;
+        }
         match self.cache_mode {
             CacheMode::Resident => true,
             CacheMode::Host => self.host_cache_budget() == CacheBudget::Bytes(0),
@@ -620,7 +623,7 @@ impl LoadOptions {
         );
         ensure!(
             !matches!(self.spec_type, SpecType::DraftMtp | SpecType::DraftDspark) || self.drafts(),
-            "spec_type draft-mtp and draft-dspark require KV without host or disk backing, where no request drafts"
+            "spec_type draft-mtp and draft-dspark require non-FP8 KV without host or disk backing"
         );
         ensure!(
             self.spec_type != SpecType::DraftDspark || self.spec_draft_model.is_some(),
@@ -630,7 +633,7 @@ impl LoadOptions {
             self.spec_draft_model.as_ref().is_none_or(|path| {
                 !path.as_os_str().is_empty() && self.spec_type != SpecType::None && self.drafts()
             }),
-            "spec_draft_model requires a drafter and KV without host or disk backing, where no request drafts"
+            "spec_draft_model requires a drafter and non-FP8 KV without host or disk backing"
         );
         ensure!(self.lanes > 0, "lanes must be positive");
         ensure!(
@@ -867,6 +870,22 @@ mod tests {
         strict(CacheMode::Host, Some(0)).unwrap();
         let error = strict(CacheMode::Host, None).unwrap_err().to_string();
         assert!(error.contains("draft-mtp"), "{error}");
+        let fp8 = |spec_type, donor: bool| LoadOptions {
+            kv_format: Some(KvFormat::Fp8),
+            spec_draft_model: donor.then(|| "head".into()),
+            ..options(spec_type, CacheMode::Resident, None)
+        };
+        let automatic = fp8(SpecType::Auto, false);
+        automatic.validate(&Overrides::default()).unwrap();
+        assert_eq!(automatic.drafting().drafter, Drafter::None);
+        for load in [
+            fp8(SpecType::DraftMtp, false),
+            fp8(SpecType::DraftDspark, true),
+            fp8(SpecType::Auto, true),
+        ] {
+            let error = load.validate(&Overrides::default()).unwrap_err().to_string();
+            assert!(error.contains("FP8"), "{error}");
+        }
         let disk = LoadOptions {
             disk_cache_dir: Some("kv-files".into()),
             max_disk_bytes: Some(1 << 20),

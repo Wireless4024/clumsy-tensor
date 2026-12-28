@@ -49,7 +49,7 @@ pub(super) fn host_backup_policy(_: &mut SchemaGenerator) -> Schema {
 }
 pub(super) fn spec_type(_: &mut SchemaGenerator) -> Schema {
     json_schema!({"type":"string", "enum":["auto","none","draft-mtp","draft-dspark"], "title":"Drafter",
-        "description":"What proposes tokens ahead of the model for a lone greedy request. Auto uses the draft model when one is named, else the checkpoint's own drafting head, when the load can use it. None loads no drafter. Draft-mtp requires a multi-token prediction head and draft-dspark a DSpark draft model; either fails the load without its drafter, or with KV backed by the host or disk, where no request drafts."})
+        "description":"What proposes tokens ahead of the model for a lone greedy request. Auto uses the draft model when one is named, else the checkpoint's own drafting head, when the load can use it. None loads no drafter. Draft-mtp requires a multi-token prediction head and draft-dspark a DSpark draft model. FP8 KV or host or disk backing disables automatic drafting and rejects explicit drafters and draft models."})
 }
 pub(super) fn response() -> Response<ResponseBody> {
     json_response(StatusCode::OK, schemas())

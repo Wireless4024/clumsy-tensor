@@ -266,6 +266,54 @@ async fn preservation_live_requests_oversubscribe_and_keep_exact_forced_cursors(
 }
 
 #[clumsy_compute_macros::test]
+async fn waiting_disk_prefix_is_restored_only_on_admission() -> Result<()> {
+    let directory = crate::decoder::disk::tests::Fixture::new("waiting-prefix");
+    let model = HistoryModel::default();
+    let mut batcher = ContinuousBatcher::new(
+        &model,
+        DecoderConfig {
+            cache_mode: CacheMode::Disk,
+            host_backup_policy: crate::decoder::HostBackupPolicy::Pressure,
+            ..config(2, 4)
+        },
+        NonZeroUsize::new(2).unwrap(),
+    )
+    .await?;
+    // Each six-token request can reserve the disk budget, but not both at once.
+    let store = BackingStore::disk(directory.config(768)).await?;
+    batcher.set_backing_store(store.clone())?;
+    let prefix = tokens(&[1, 2]);
+    let (_, context) = batcher.submit_retained(prefix.clone(), 1, Sampling::default())?;
+    batcher.step().await?;
+    batcher.export_context(context).await?.unwrap();
+    assert!(batcher.release_context(context));
+    assert_eq!(batcher.evict_prefix(&prefix, 0), 1);
+    let before = store.disk_status().unwrap();
+    batcher.submit(tokens(&[7]), 6)?;
+    let waiting = batcher.submit(tokens(&[1, 2, 3]), 4)?;
+    for _ in 0..2 {
+        let step = batcher.step().await?;
+        assert!(step.failed.is_empty() && step.admitted.iter().all(|event| event.request != waiting));
+    }
+    assert!(batcher.generation_usage().pressure_waits >= 2);
+    let blocked = store.disk_status().unwrap();
+    assert_eq!(blocked["io"], before["io"]);
+    assert_eq!(blocked["prefix_matches"], 0);
+    assert_eq!(blocked["prefix_restores"], 0);
+    let mut reused = None;
+    while !batcher.is_idle() {
+        let step = batcher.step().await?;
+        assert!(step.failed.is_empty());
+        if let Some(event) = step.admitted.iter().find(|event| event.request == waiting) {
+            reused = Some(event.cached_tokens);
+        }
+    }
+    assert_eq!(reused, Some(2));
+    assert_eq!(store.disk_status().unwrap()["prefix_restores"], 1);
+    Ok(())
+}
+
+#[clumsy_compute_macros::test]
 async fn disk_replaced_checkpoint_allows_single_file_export() -> Result<()> {
     let directory = crate::decoder::disk::tests::Fixture::new("replaced-checkpoint");
     let model = HistoryModel::default();

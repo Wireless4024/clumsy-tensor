@@ -765,6 +765,55 @@ async fn trained_factors(
     Ok((adapted, factors))
 }
 
+// A prefill emits the first token, capture the second and replays the rest.
+async fn generate(model: AutoTransformerModel, prompt: &[U24]) -> Result<(Vec<U24>, ReplayStats)> {
+    let mut generator = model
+        .without_eos_stops()
+        .into_generator(NonZeroUsize::new(16).unwrap())?;
+    generator.submit(prompt.to_vec(), 6)?;
+    let mut generated = Vec::new();
+    while !generator.is_idle() {
+        let step = generator.step().await?;
+        assert!(step.failed.is_empty());
+        generated.extend(step.tokens.into_iter().map(|token| token.token));
+    }
+    assert_eq!(generated.len(), 6);
+    Ok((generated, generator.replay_stats()))
+}
+
+#[cfg(feature = "ggml")]
+#[clumsy_compute_macros::test]
+async fn smollm3_q8_generation_matches_eager() -> Result<()> {
+    let device = Device::from_env()?;
+    let (config, bytes) = fixture(true).await?;
+    let load = async || {
+        AutoTransformerModel::from_archive(
+            config.clone(),
+            SourceArchive::from_bytes(&bytes)?,
+            device.clone(),
+            inference_options(),
+        )
+        .await
+    };
+    let model = load().await?;
+    let bundle = model.placement().resource_bundle()?;
+    assert!(
+        bundle
+            .backings
+            .iter()
+            .flat_map(|b| &b.members)
+            .any(|m| m.encoding.is_some())
+    );
+    let prompt = [1, 7].map(U24::new);
+    let (tokens, stats) = generate(model, &prompt).await?;
+    let (eager, disabled) = generate(load().await?.without_native_replay(), &prompt).await?;
+    assert_eq!(disabled, ReplayStats::default());
+    assert_eq!(stats.replays > 0, !matches!(device, Device::Cpu), "{stats:?}");
+    assert_eq!(tokens, eager);
+    println!("SmolLM3 Q8_0: {tokens:?}, {stats:?}");
+    Ok(())
+}
+
 /// Saved factors on an inference load: the uncached forward reproduces the trained model
 /// bit for bit, cached decoding matches a training load that carries the same factors, and
 /// generation emits the adapter's tokens with and without decode replay. `packed` is the
@@ -853,24 +902,10 @@ async fn frozen_adapter(
     }
     drop((base, frozen, resumed));
 
-    // Generated feedback is the path that replays a captured decode step on a native device:
-    // the prefill emits the first token, the captured step the second, replayed steps the rest.
-    let generate = async |model: AutoTransformerModel| -> Result<(Vec<U24>, ReplayStats)> {
-        let mut generator = model
-            .without_eos_stops()
-            .into_generator(NonZeroUsize::new(16).unwrap())?;
-        generator.submit(tokens[..2].to_vec(), 6)?;
-        let mut generated = Vec::new();
-        while !generator.is_idle() {
-            let step = generator.step().await?;
-            assert!(step.failed.is_empty());
-            generated.extend(step.tokens.into_iter().map(|token| token.token));
-        }
-        Ok((generated, generator.replay_stats()))
-    };
-    let (plain, plain_stats) = generate(load(inference_options()).await?).await?;
-    let (replayed, stats) = generate(load(serving()).await?).await?;
-    let (eager, eager_stats) = generate(load(serving()).await?.without_native_replay()).await?;
+    let prompt = &tokens[..2];
+    let (plain, plain_stats) = generate(load(inference_options()).await?, prompt).await?;
+    let (replayed, stats) = generate(load(serving()).await?, prompt).await?;
+    let (eager, eager_stats) = generate(load(serving()).await?.without_native_replay(), prompt).await?;
     // Replay must reproduce the eager tokens. The base model emits other tokens from the
     // third on, so the compared sequences are ones the adapter decides.
     assert_eq!(replayed, eager);

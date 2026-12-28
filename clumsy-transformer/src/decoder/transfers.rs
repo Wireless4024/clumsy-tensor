@@ -47,7 +47,13 @@ impl DownloadedSnapshot {
     }
 }
 impl<M: TokenModel> TokenDecoder<'_, M> {
-    pub(super) async fn reuse_disk_prefix(&mut self, lane: u32, tokens: &[U24], service_pages: usize) -> Result<usize> {
+    pub(super) async fn reuse_disk_prefix(
+        &mut self,
+        lane: u32,
+        tokens: &[U24],
+        service_pages: usize,
+        backing_headroom: Option<u64>,
+    ) -> Result<usize> {
         let Some(snapshot) = self.host.lookup_disk(tokens) else {
             return Ok(0);
         };
@@ -56,6 +62,11 @@ impl<M: TokenModel> TokenDecoder<'_, M> {
             || end > tokens.len()
             || end > self.config.max_seq_len as usize
             || self.history_blocks(end).saturating_add(service_pages) > self.pool.available()
+            // A restored prefix can pin part of a larger coalesced file. Skip
+            // optional reuse rather than exceeding an admission based on backing.
+            || backing_headroom.is_some_and(|free| {
+                BackingStore::file_overhang(snapshot.history_objects.iter().flatten().cloned()) > free
+            })
         {
             return Ok(0);
         }
@@ -242,7 +253,6 @@ impl<M: TokenModel> TokenDecoder<'_, M> {
     ) -> Result<SnapshotRestore> {
         let state = self.lanes.get(lane as usize).context("invalid restore lane")?;
         ensure!(state.restoring.strong_count() == 0, "lane has an unfinished restore");
-        self.host = self.host.merge(&snapshot.host, self.host.usage().capacity_bytes)?;
         self.check_pages(
             self.history_blocks(metadata.tokens.len()),
             self.history_blocks(metadata.tokens.len()),
@@ -293,10 +303,17 @@ impl<M: TokenModel> TokenDecoder<'_, M> {
         self.validate_boundary(&ready.boundary)?;
         let lane = ready.boundary.lane as usize;
         let identity = Rc::new(());
-        self.cache
-            .storage()
-            .alias_snapshot(&ready.snapshot, &self.pool.versions(&ready.blocks), &identity)?;
-        self.cache.storage_mut().publish_restore(lane, ready.state).await?;
+        let aliases =
+            self.cache
+                .storage()
+                .snapshot_aliases(&ready.snapshot, &self.pool.versions(&ready.blocks), &identity)?;
+        let staged = self.cache.storage_mut().stage_restore(lane, ready.state).await?;
+        // Joining stores is permanent. Nothing after it may fail or suspend.
+        self.host.merge(&ready.snapshot.host)?;
+        for (key, lease) in aliases {
+            self.host.alias(key, lease);
+        }
+        staged.finish();
         self.cache.storage_mut().commit();
         ready.reservation.committed = true;
         let state = &mut self.lanes[lane];

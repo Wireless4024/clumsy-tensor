@@ -113,6 +113,16 @@ impl std::fmt::Display for KvFormat {
 impl KvFormat {
     pub const BUILD_DEFAULT: Self = if cfg!(feature = "ggml") { Self::Q8_0 } else { Self::Bf16 };
 
+    /// Can verification discard later rows without changing earlier results?
+    /// FP8 shares a K/V scale across a page and a query scale across the batch.
+    /// Even one-token pages do not isolate the query from rejected proposals.
+    pub fn supports_drafted_prefix(self) -> bool {
+        match self {
+            Self::Fp8 => false,
+            Self::Bf16 | Self::TurboQuant { .. } | Self::Q8_0 => true,
+        }
+    }
+
     /// Check codec availability and parameters without allocating a cache.
     pub fn validate(self) -> Result<()> {
         ensure!(self.is_compiled(), "Q8_0 KV requires the ggml feature");
@@ -789,16 +799,11 @@ impl LaneStorage {
     pub(crate) fn versioned_pages(&self) -> bool {
         self.versioned_pages
     }
-    /// Can verification discard later rows without changing earlier results?
-    /// FP8 shares a K/V scale across a page and a query scale across the batch.
-    /// Even one-token pages do not isolate the query from rejected proposals.
     pub(crate) fn supports_drafted_prefix(&self) -> bool {
-        self.pools.iter().all(|pool| match pool {
-            HistoryPool::Fp8(_) => false,
-            HistoryPool::Bf16(_) | HistoryPool::TurboQuant { .. } => true,
-            #[cfg(feature = "ggml")]
-            HistoryPool::Q8 { .. } => true,
-        })
+        self.schema
+            .histories
+            .iter()
+            .all(|(format, ..)| format.supports_drafted_prefix())
     }
     pub(crate) async fn copy_page(&mut self, source: u32, destination: u32) -> Result<()> {
         for pool in &mut self.pools {
@@ -1337,9 +1342,16 @@ impl StateCheckpoint {
         self.recurrent.iter().filter(|state| state.is_some()).count()
     }
 }
-struct RestoreGuard<'a> {
+pub(super) struct RestoreGuard<'a> {
     storage: &'a mut LaneStorage,
+    lane: usize,
     complete: bool,
+}
+impl RestoreGuard<'_> {
+    pub(super) fn finish(mut self) {
+        self.storage.revisions[self.lane] += 1;
+        self.complete = true;
+    }
 }
 impl Drop for RestoreGuard<'_> {
     fn drop(&mut self) {
