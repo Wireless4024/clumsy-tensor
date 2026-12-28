@@ -1122,13 +1122,13 @@ fn source_identity(source: &str) -> Result<String> {
     })
 }
 
-async fn load_and_generate(
+async fn load_text_model(
     profile: &profiles::Profile,
     prepared_source: Option<Box<PretrainedSource>>,
     save_profile: bool,
-    service: Rc<Service>,
+    service: &Rc<Service>,
     models: Rc<RefCell<profiles::models::Registry>>,
-) -> Result<()> {
+) -> Result<residency::TextWorker> {
     let options = &profile.options;
     let (generator, receiver, recipe, generation_defaults, effective, adapter_commit) =
         observability::trace("inference.load", async {
@@ -1149,7 +1149,7 @@ async fn load_and_generate(
             };
             let source = match prepared_source {
                 Some(source) => *source,
-                None => resolve_source(profile, &service).await?,
+                None => resolve_source(profile, service).await?,
             };
             let config = source.config();
             service.configuration.borrow_mut()["capabilities"] = configuration::capabilities(config);
@@ -1250,7 +1250,7 @@ async fn load_and_generate(
                     ..Default::default()
                 },
             });
-            let (generator, receiver) = recipe.load(&service).await?;
+            let (generator, receiver) = recipe.load(service).await?;
             let tools_protocol = service.ready()?.tools;
             let tools_error = service.require_tools().err();
             let tools_supported = tools_error.is_none();
@@ -1340,16 +1340,7 @@ async fn load_and_generate(
             service.configuration.borrow()["capabilities"].clone(),
         )
         .context("register loaded model")?;
-    service.mark_ready();
-    log::info!(
-        "server_ready model={} lanes={} context={} request_capacity={} startup_ms={}",
-        service.model,
-        service.lanes,
-        service.max_seq_len.get(),
-        service.capacity,
-        service.started.elapsed().as_millis()
-    );
-    engine::generate(generator, receiver, service).await
+    Ok((generator, receiver))
 }
 
 async fn body(request: Request<Incoming>) -> std::result::Result<hyper::body::Bytes, ApiError> {

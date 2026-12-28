@@ -24,18 +24,8 @@ pub(super) enum ModelState {
 }
 
 pub(super) enum Change {
-    Suspend {
-        instance_id: u64,
-        reply: oneshot::Sender<Result<(), ApiError>>,
-        cancel: Rc<engine::Cancellation>,
-        permit: Rc<Admission>,
-    },
-    Resume {
-        instance_id: u64,
-        reply: oneshot::Sender<Result<(), ApiError>>,
-        cancel: Rc<engine::Cancellation>,
-        permit: Rc<Admission>,
-    },
+    Release(residency::Transition),
+    Restore(residency::Transition),
     Load {
         service: Rc<Service>,
         profile: Box<profiles::Profile>,
@@ -44,22 +34,6 @@ pub(super) enum Change {
     },
     Unload {
         done: oneshot::Sender<Value>,
-    },
-    Release {
-        instance_id: u64,
-        request_id: String,
-        reply: oneshot::Sender<Result<(), ApiError>>,
-        cancel: Rc<engine::Cancellation>,
-        permit: Rc<Admission>,
-        accounting: Rc<RefCell<tools::Accounting>>,
-    },
-    Restore {
-        instance_id: u64,
-        request_id: String,
-        reply: oneshot::Sender<Result<(), ApiError>>,
-        cancel: Rc<engine::Cancellation>,
-        permit: Rc<Admission>,
-        accounting: Rc<RefCell<tools::Accounting>>,
     },
 }
 
@@ -534,11 +508,9 @@ impl Controller {
                             let owner = service.clone();
                             let models = self.models.clone();
                             let worker = clumsy_runtime::spawn(async move {
-                                let result = load_and_generate(&profile, source, save, owner.clone(), models).await;
-                                owner.ready.borrow_mut().take();
-                                owner.drain_transfers().await;
+                                let loaded = load_text_model(&profile, source, save, &owner, models).await;
+                                let result = owner.serve(loaded, None).await;
                                 if let Err(error) = &result {
-                                    owner.fail(format!("{error:#}"));
                                     log::error!("model_failed instance_id={} error={error:#}", owner.instance_id);
                                     #[cfg(not(feature = "logforth"))]
                                     eprintln!("Error loading model: {error:#}");
@@ -553,45 +525,27 @@ impl Controller {
                             self.changed.notify_waiters();
                             let _ = done.send(self.status());
                         },
-                        Change::Release { instance_id, request_id, reply, cancel, permit, accounting } => {
-                            let result = if cancel.is_cancelled() {
+                        Change::Release(request) => {
+                            let result = if request.cancel.is_cancelled() {
                                 Err(ApiError::cancelled())
-                            } else if let Some(instance) = active.as_mut().filter(|owner| owner.service.instance_id == instance_id) {
-                                instance.release(&permit, false).await.map(|release| instance.service.observe_release(&request_id, &accounting, release))
+                            } else if let Some(instance) = active.as_mut().filter(|owner| owner.service.instance_id == request.instance_id) {
+                                instance.release(&request.permit, request.tool.is_none()).await.map(|release| {
+                                    if let Some(tool) = request.tool {
+                                        instance.service.observe_release(&tool.request_id, &tool.accounting, release);
+                                    }
+                                })
                             } else {
                                 Err(ApiError::unavailable())
                             };
                             // The driver owns the permit through destruction even
                             // when the response stopped waiting for its reply.
-                            let _ = reply.send(result);
-                            drop(permit);
+                            let _ = request.reply.send(result);
                         },
-                        Change::Suspend { instance_id, reply, cancel, permit } => {
-                            let result = if cancel.is_cancelled() { Err(ApiError::cancelled()) }
-                            else if let Some(instance) = active.as_mut().filter(|owner| owner.service.instance_id == instance_id) {
-                                instance.release(&permit, true).await.map(|_| ())
-                            } else { Err(ApiError::unavailable()) };
-                            let _ = reply.send(result);
-                            drop(permit);
-                        },
-                        Change::Resume { instance_id, reply, cancel, permit } => {
-                            if let Some(instance) = active.as_mut().filter(|owner| owner.service.instance_id == instance_id) {
-                                instance.resume(cancel, permit, reply).await;
-                            } else { let _ = reply.send(Err(ApiError::unavailable())); }
-                        },
-                        Change::Restore { instance_id, request_id, reply, cancel, permit, accounting } => {
-                            if let Some(instance) = active.as_mut().filter(|owner| owner.service.instance_id == instance_id
-                                && owner.worker.is_none() && owner.service.phase.get() == ModelState::Released)
-                                && let Some(recipe) = instance.service.reload.borrow().clone()
-                            {
-                                instance.service.phase.set(ModelState::Reloading);
-                                instance.service.progress.stage("reloading_model");
-                                self.changed.notify_waiters();
-                                instance.worker = Some(clumsy_runtime::spawn(residency::restore(
-                                    instance.service.clone(), request_id, recipe, cancel, permit, accounting, reply,
-                                )));
+                        Change::Restore(request) => {
+                            if let Some(instance) = active.as_mut().filter(|owner| owner.service.instance_id == request.instance_id) {
+                                instance.restore(request).await;
                             } else {
-                                let _ = reply.send(Err(ApiError::unavailable()));
+                                let _ = request.reply.send(Err(ApiError::unavailable()));
                             }
                         },
                     }
@@ -604,12 +558,14 @@ impl Controller {
                 }.fuse() => {
                     let instance = active.as_mut().unwrap();
                     instance.worker.take(); // Never poll an already-completed handle again.
-                    instance.service.ready.borrow_mut().take();
-                    instance.service.drain_transfers().await;
                     match result {
                         Ok(Err(_)) => {}, // The worker already published its error.
                         Ok(Ok(())) => instance.service.fail("generation owner stopped"),
-                        Err(error) => instance.service.fail(format!("inference owner stopped: {error}")),
+                        Err(error) => {
+                            instance.service.ready.borrow_mut().take();
+                            instance.service.drain_transfers().await;
+                            instance.service.fail(format!("inference owner stopped: {error}"));
+                        }
                     }
                 },
             }
@@ -679,15 +635,12 @@ struct OwnedInstance {
     worker: Option<clumsy_runtime::JoinHandle<Result<()>>>,
 }
 impl OwnedInstance {
-    async fn resume(
-        &mut self,
-        cancel: Rc<engine::Cancellation>,
-        permit: Rc<Admission>,
-        reply: oneshot::Sender<Result<(), ApiError>>,
-    ) {
+    async fn restore(&mut self, request: residency::Transition) {
         let recipe = self.service.reload.borrow().clone();
-        let Some(recipe) = recipe.filter(|_| self.service.phase.get() == ModelState::Released) else {
-            let _ = reply.send(Err(ApiError::unavailable()));
+        let Some(recipe) = recipe.filter(|_| {
+            self.service.phase.get() == ModelState::Released && (request.tool.is_none() || self.worker.is_none())
+        }) else {
+            let _ = request.reply.send(Err(ApiError::unavailable()));
             return;
         };
         // A failed restore publishes Released before its final return. A queued
@@ -698,12 +651,10 @@ impl OwnedInstance {
         self.service.phase.set(ModelState::Reloading);
         self.service.progress.stage("reloading_model");
         self.service.changed.notify_waiters();
-        self.worker = Some(clumsy_runtime::spawn(residency::restore_fifo(
+        self.worker = Some(clumsy_runtime::spawn(residency::restore(
             self.service.clone(),
             recipe,
-            cancel,
-            permit,
-            reply,
+            request,
         )));
     }
     async fn release(&mut self, permit: &Rc<Admission>, fifo_suspend: bool) -> Result<residency::Release, ApiError> {

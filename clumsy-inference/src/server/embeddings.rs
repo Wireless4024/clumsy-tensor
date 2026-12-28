@@ -1114,14 +1114,8 @@ mod tests {
         let (release, gate) = oneshot::channel();
         *service.embeddings.extra.retirement_gate.borrow_mut() = Some(gate);
         let cancel = Rc::new(engine::Cancellation::default());
-        let (reply, response) = oneshot::channel();
-        let mut restore = Box::pin(residency::restore_fifo(
-            service.clone(),
-            recipe,
-            cancel.clone(),
-            first,
-            reply,
-        ));
+        let (request, response) = service.transition(first, cancel.clone(), None);
+        let mut restore = Box::pin(residency::restore(service.clone(), recipe, request));
         while !service.embeddings.extra.cache.retiring.get() {
             assert!(futures_util::poll!(&mut restore).is_pending());
             clumsy_runtime::yield_now().await;

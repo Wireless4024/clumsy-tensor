@@ -234,10 +234,8 @@ async fn fifo_resident_release_checks_idle_without_creating_a_host_checkpoint() 
     assert_eq!(service.host_cache_bytes(), 0);
     assert!(service.suspended.borrow().is_none());
     assert!(service.text_context.get().is_none());
-    let (reply, result) = oneshot::channel();
-    instance
-        .resume(Rc::new(engine::Cancellation::default()), permit.clone(), reply)
-        .await;
+    let (request, result) = service.transition(permit.clone(), Rc::default(), None);
+    instance.restore(request).await;
     clumsy_runtime::time::timeout(Duration::from_secs(5), result).await???;
     let (operation, _output, _) = service.operation(None, 16, Sampling::default(), None, permit);
     let result = service
@@ -388,8 +386,8 @@ async fn fifo_cancelled_restore_can_retry_before_driver_reaps_its_worker() -> Re
     cancelled.cancel(ApiError::cancelled());
     let first = service.admit()?;
     first.wait_turn().await?;
-    let (reply, result) = oneshot::channel();
-    instance.resume(cancelled, first.clone(), reply).await;
+    let (request, result) = service.transition(first.clone(), cancelled, None);
+    instance.restore(request).await;
     assert_eq!(result.await?.unwrap_err().code, "request_cancelled");
     assert_eq!(service.phase.get(), ModelState::Released);
     assert_eq!(service.host_cache_bytes(), bytes);
@@ -402,10 +400,8 @@ async fn fifo_cancelled_restore_can_retry_before_driver_reaps_its_worker() -> Re
     *service.reload.borrow_mut() = Some(incompatible);
     let rejected = service.admit()?;
     rejected.wait_turn().await?;
-    let (reply, result) = oneshot::channel();
-    instance
-        .resume(Rc::new(engine::Cancellation::default()), rejected.clone(), reply)
-        .await;
+    let (request, result) = service.transition(rejected.clone(), Rc::default(), None);
+    instance.restore(request).await;
     let error = clumsy_runtime::time::timeout(Duration::from_secs(5), result)
         .await??
         .unwrap_err();
@@ -418,10 +414,8 @@ async fn fifo_cancelled_restore_can_retry_before_driver_reaps_its_worker() -> Re
     *service.reload.borrow_mut() = Some(recipe);
     let second = service.admit()?;
     second.wait_turn().await?;
-    let (reply, result) = oneshot::channel();
-    instance
-        .resume(Rc::new(engine::Cancellation::default()), second.clone(), reply)
-        .await;
+    let (request, result) = service.transition(second.clone(), Rc::default(), None);
+    instance.restore(request).await;
     clumsy_runtime::time::timeout(Duration::from_secs(5), result).await???;
     assert_eq!(service.phase.get(), ModelState::Ready);
     assert_eq!(service.instance_id, instance_id);
@@ -496,16 +490,12 @@ async fn numerical_worker_release_and_reload_keeps_one_logical_owner() -> Result
         assert_eq!(service.phase.get(), ModelState::Released);
         assert_eq!(controller.can_change().unwrap_err().code, "model_busy");
         operation.accounting.borrow_mut().releases.push(release);
-        let (reply, result) = oneshot::channel();
-        let restoring = residency::restore(
-            service.clone(),
-            operation.meta.id.clone(),
-            recipe.clone(),
-            operation.cancel.clone(),
+        let (request, result) = service.transition(
             operation.permit.clone(),
-            operation.accounting.clone(),
-            reply,
+            operation.cancel.clone(),
+            Some((&operation).into()),
         );
+        let restoring = residency::restore(service.clone(), recipe.clone(), request);
         stopped.set(false);
         let probe = Dropped(stopped.clone());
         instance.worker = Some(clumsy_runtime::spawn(async move {
@@ -569,7 +559,6 @@ async fn real_restore_cancellation_and_source_failure_release_partial_owners() -
         service.phase.set(ModelState::Reloading);
         let cancel = Rc::new(engine::Cancellation::default());
         let accounting = Rc::new(RefCell::new(tools::Accounting::default()));
-        let (reply, result) = oneshot::channel();
         if stage == "source" {
             // Corrupt only this test's captured source, never the shared fixture.
             std::fs::write(directory.0.join("model.safetensors"), b"truncated retained generation")?;
@@ -606,15 +595,15 @@ async fn real_restore_cancellation_and_source_failure_release_partial_owners() -
             }));
             progress.stage("before_restore");
         }
-        let mut restoring = Box::pin(residency::restore(
-            service.clone(),
-            "restore_fixture".into(),
-            recipe,
-            cancel.clone(),
+        let (request, result) = service.transition(
             permit,
-            accounting.clone(),
-            reply,
-        ));
+            cancel.clone(),
+            Some(residency::ToolObservation {
+                request_id: "restore_fixture".into(),
+                accounting: accounting.clone(),
+            }),
+        );
+        let mut restoring = Box::pin(residency::restore(service.clone(), recipe, request));
         if cancelled {
             clumsy_runtime::time::timeout(Duration::from_secs(5), async {
                 loop {
@@ -769,20 +758,15 @@ async fn loader_memory_denial_retains_structured_error_and_artifact() -> Result<
     service.mark_released();
     service.phase.set(ModelState::Reloading);
     let accounting = Rc::new(RefCell::new(tools::Accounting::default()));
-    let (reply, result) = oneshot::channel();
-    assert!(
-        residency::restore(
-            service.clone(),
-            "loader_denial".into(),
-            recipe,
-            Rc::new(engine::Cancellation::default()),
-            permit,
-            accounting.clone(),
-            reply
-        )
-        .await
-        .is_err()
+    let (request, result) = service.transition(
+        permit,
+        Rc::default(),
+        Some(residency::ToolObservation {
+            request_id: "loader_denial".into(),
+            accounting: accounting.clone(),
+        }),
     );
+    assert!(residency::restore(service.clone(), recipe, request).await.is_err());
     let error = result.await?.unwrap_err();
     assert_eq!(error.status, StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(error.code, "memory_admission_failed");

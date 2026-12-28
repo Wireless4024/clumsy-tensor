@@ -1193,7 +1193,8 @@ mod enabled {
             {
                 let mut prepare = Box::pin(prepare_image(&text, Some(&text), &image, &cancel, &config, 0));
                 assert!(futures_util::poll!(&mut prepare).is_pending());
-                let lifecycle::Change::Suspend { reply, .. } = changes.try_recv()? else {
+                let lifecycle::Change::Release(residency::Transition { reply, tool: None, .. }) = changes.try_recv()?
+                else {
                     panic!("expected suspend")
                 };
                 text.mark_released();
@@ -1204,7 +1205,8 @@ mod enabled {
             assert!(changes.is_empty());
             drop(image);
             assert!(futures_util::poll!(&mut resume).is_pending());
-            let lifecycle::Change::Resume { reply, .. } = changes.try_recv()? else {
+            let lifecycle::Change::Restore(residency::Transition { reply, tool: None, .. }) = changes.try_recv()?
+            else {
                 panic!("expected resume")
             };
             *text.ready.borrow_mut() = Some(ready);

@@ -734,7 +734,13 @@ async fn post_release_return_denial_rolls_back_before_publication() -> Result<()
     let change = clumsy_runtime::time::timeout(Duration::from_secs(5), changes.recv())
         .await?
         .unwrap();
-    let lifecycle::Change::Release { reply, permit, .. } = change else {
+    let lifecycle::Change::Release(residency::Transition {
+        reply,
+        permit,
+        tool: Some(_),
+        ..
+    }) = change
+    else {
         panic!("expected release");
     };
     let ready = service.ready.borrow_mut().take().unwrap();
@@ -744,12 +750,12 @@ async fn post_release_return_denial_rolls_back_before_publication() -> Result<()
     let change = clumsy_runtime::time::timeout(Duration::from_secs(5), changes.recv())
         .await?
         .unwrap();
-    let lifecycle::Change::Restore {
+    let lifecycle::Change::Restore(residency::Transition {
         reply,
         permit,
-        accounting,
+        tool: Some(residency::ToolObservation { accounting, .. }),
         ..
-    } = change
+    }) = change
     else {
         panic!("expected rollback restore");
     };
@@ -1273,12 +1279,12 @@ async fn simulate_transition(
     let release = clumsy_runtime::time::timeout(Duration::from_secs(5), changes.recv())
         .await?
         .unwrap();
-    let lifecycle::Change::Release {
+    let lifecycle::Change::Release(residency::Transition {
         reply,
-        accounting,
+        tool: Some(residency::ToolObservation { accounting, .. }),
         permit,
         ..
-    } = release
+    }) = release
     else {
         panic!("expected release");
     };
@@ -1304,12 +1310,12 @@ async fn simulate_transition(
     let restore = clumsy_runtime::time::timeout(Duration::from_secs(5), changes.recv())
         .await?
         .unwrap();
-    let lifecycle::Change::Restore {
+    let lifecycle::Change::Restore(residency::Transition {
         reply,
-        accounting,
+        tool: Some(residency::ToolObservation { accounting, .. }),
         permit,
         ..
-    } = restore
+    }) = restore
     else {
         panic!("expected restore");
     };
@@ -1394,7 +1400,13 @@ async fn interrupted_transitions_keep_cleanup_admission_and_published_results() 
         let change = clumsy_runtime::time::timeout(Duration::from_secs(5), changes.recv())
             .await?
             .unwrap();
-        let lifecycle::Change::Release { reply, permit, .. } = change else {
+        let lifecycle::Change::Release(residency::Transition {
+            reply,
+            permit,
+            tool: Some(_),
+            ..
+        }) = change
+        else {
             panic!("release missing");
         };
         service.mark_released();
@@ -1406,7 +1418,13 @@ async fn interrupted_transitions_keep_cleanup_admission_and_published_results() 
             let change = clumsy_runtime::time::timeout(Duration::from_secs(5), changes.recv())
                 .await?
                 .unwrap();
-            let lifecycle::Change::Restore { reply, permit, .. } = change else {
+            let lifecycle::Change::Restore(residency::Transition {
+                reply,
+                permit,
+                tool: Some(_),
+                ..
+            }) = change
+            else {
                 panic!("restore missing");
             };
             (reply, permit)
