@@ -26,15 +26,18 @@ fn plan<T: Float, U, const INDICES: bool>(args: &RowSortArgs<T, U>, context: &La
         return Ok(reference);
     }
     let capacity = (args.cols as usize).next_power_of_two();
-    // Counters, key exchange and index exchange alias across workgroup barriers.
-    let shared = if capacity <= 128 {
-        capacity * (size_of::<T>() + if INDICES { 4 } else { 0 })
+    let slots = row::NETWORK_KEYS as usize;
+    let (groups, workgroup_size, shared) = if capacity <= slots {
+        let groups = args.rows.div_ceil((slots / capacity) as u64);
+        let shared = slots * (size_of::<T>() + if INDICES { 4 } else { 0 });
+        (groups, row::NETWORK_WORKERS, shared)
     } else {
-        ((capacity + capacity / 32) * size_of::<T>()).max((9 * 128 + 4) * 4)
+        // Counters, key exchange and index exchange alias across workgroup barriers.
+        let shared = ((capacity + capacity / 32) * size_of::<T>()).max((9 * 128 + 4) * 4);
+        (args.rows, 128, shared)
     };
-    let workgroup_size = if capacity <= 128 { 64 } else { 128 };
     let config = LaunchConfig {
-        workgroup_count: [args.rows.min(u64::from(gpu.max_grid(0, workgroup_size))) as u32, 1, 1],
+        workgroup_count: [groups.min(u64::from(gpu.max_grid(0, workgroup_size))) as u32, 1, 1],
         workgroup_size: [workgroup_size, 1, 1],
         dynamic_shared_bytes: shared,
         cooperative: false,

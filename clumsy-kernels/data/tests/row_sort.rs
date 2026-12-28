@@ -72,7 +72,9 @@ fn shared_float_tiles_preserve_bits_stability_and_row_ownership() {
         2, 17, 127, 128, 129, 256, 257, 512, 513, 1024, 1025, 2048, 2049, 4096, 4097,
     ] {
         let mut state = 17u64;
-        let values = (0..3 * cols)
+        // Fill several comparison tiles and leave the last one partially occupied.
+        let rows = if cols <= 64 { 131 } else { 3 };
+        let values = (0..rows * cols)
             .map(|i| {
                 state ^= state << 13;
                 state ^= state >> 7;
@@ -83,6 +85,7 @@ fn shared_float_tiles_preserve_bits_stability_and_row_ownership() {
                     2 => u64::MAX,
                     3 => 0x7ff8000000001234,
                     4 => 0x7ff0000000000001,
+                    5 | 6 => u64::MAX >> 1,
                     _ => state,
                 }
             })
@@ -95,7 +98,7 @@ fn shared_float_tiles_preserve_bits_stability_and_row_ownership() {
         check_rows(
             &values
                 .iter()
-                .map(|&bits| f32::from_bits((bits ^ (bits >> 32)) as u32))
+                .map(|&bits| f32::from_bits((bits >> 32) as u32))
                 .collect::<Vec<_>>(),
             cols,
             f32::total_cmp,
@@ -257,9 +260,15 @@ fn launch_checks_flags_indices_extents_and_empty_work() {
     let LaunchDecision::Run(tile) = plan(&args).unwrap() else {
         panic!("nonempty row sort")
     };
-    assert_eq!(tile.config.workgroup_count, [3, 1, 1]);
+    assert_eq!(tile.config.workgroup_count, [1, 1, 1]);
     assert_eq!(tile.config.workgroup_size, [64, 1, 1]);
-    assert_eq!(tile.config.dynamic_shared_bytes, 32 * 8);
+    assert_eq!(tile.config.dynamic_shared_bytes, 128 * 8);
+    assert_eq!(tile.work_items, args.rows);
+    args.rows = 5;
+    let LaunchDecision::Run(tile) = plan(&args).unwrap() else {
+        panic!("partial tile")
+    };
+    assert_eq!(tile.config.workgroup_count, [2, 1, 1]);
     args.cols = 256;
     let LaunchDecision::Run(tile) = plan(&args).unwrap() else {
         panic!("radix row sort")

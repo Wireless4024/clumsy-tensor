@@ -49,6 +49,10 @@ macro_rules! floats {($($ty:ty=>$bits:ty),+) => {$(
 )+};}
 floats!(f32=>u32,f64=>u64);
 
+/// A comparison tile packs whole power-of-two padded rows, two slots per worker.
+pub const NETWORK_KEYS: u32 = 128;
+pub const NETWORK_WORKERS: u32 = NETWORK_KEYS / 2;
+
 /// Whether a row fits the comparison network or a register-blocked radix tile.
 pub fn tiled(cols: u64) -> bool {
     (2..=4096).contains(&cols)
@@ -94,8 +98,8 @@ unsafe fn dispatch<T: Float, U, const INDICES: bool>(
     flags: u32,
 ) {
     match columns {
-        0..=128 => small::<T, U, INDICES>(src, dst, row_count, columns, flags),
-        129..=256 => sort::<T, U, INDICES, 2>(src, dst, row_count, columns, flags),
+        n if n <= u64::from(NETWORK_KEYS) => small::<T, U, INDICES>(src, dst, row_count, columns, flags),
+        ..=256 => sort::<T, U, INDICES, 2>(src, dst, row_count, columns, flags),
         257..=512 => sort::<T, U, INDICES, 4>(src, dst, row_count, columns, flags),
         513..=1024 => sort::<T, U, INDICES, 8>(src, dst, row_count, columns, flags),
         1025..=2048 => sort::<T, U, INDICES, 16>(src, dst, row_count, columns, flags),
@@ -140,42 +144,48 @@ unsafe fn small<T: Float, U, const INDICES: bool>(
 ) {
     let cols = columns as u32;
     let capacity = cols.next_power_of_two();
+    let shift = capacity.trailing_zeros();
+    let rows_per_group = (NETWORK_KEYS >> shift) as usize;
     #[cfg(any(clumsy_cuda, clumsy_hip))]
-    let layout = crate::memory::LaunchShared::<T::Bits>::first(capacity as usize);
+    let layout = crate::memory::LaunchShared::<T::Bits>::first(NETWORK_KEYS as usize);
     #[cfg(any(clumsy_cuda, clumsy_hip))]
     let (keys, indices) = (
         layout.view(),
-        crate::memory::LaunchShared::<u32>::after(&layout, if INDICES { capacity as usize } else { 0 }).view(),
+        crate::memory::LaunchShared::<u32>::after(&layout, if INDICES { NETWORK_KEYS as usize } else { 0 }).view(),
     );
     #[cfg(not(any(clumsy_cuda, clumsy_hip)))]
-    let (mut key_storage, mut index_storage) = ([T::PAD; 128], [0u32; 128]);
+    let (mut key_storage, mut index_storage) = ([T::PAD; NETWORK_KEYS as usize], [0u32; NETWORK_KEYS as usize]);
     #[cfg(not(any(clumsy_cuda, clumsy_hip)))]
     let (keys, indices) = (
         crate::memory::Global::new_mut(key_storage.as_mut_ptr()),
         crate::memory::Global::new_mut(index_storage.as_mut_ptr()),
     );
     let descending = flags & 1 != 0;
-    let (mut row, step) = rows();
+    let (batch, step) = rows();
+    let mut row = batch * rows_per_group;
     while row < row_count as usize {
         let source = src.offset_elements(row * cols as usize);
         let output = dst.offset_elements(row * cols as usize);
-        workgroup::WorkItemDomain::Full(64).for_each_item(
+        let live = (row_count as usize - row).min(rows_per_group) as u32;
+        // Both directions skip column padding and unoccupied rows in the last batch.
+        let position = |at: u32| {
+            let local_row = at >> shift;
+            let col = at & (capacity - 1);
+            (local_row < live && col < cols).then_some((Elements32(local_row * cols + col), col))
+        };
+        workgroup::WorkItemDomain::Full(NETWORK_WORKERS).for_each_item(
             #[inline(always)]
             |local_id| {
-                let mut at = local_id;
-                while at < capacity {
-                    keys.set(
-                        Elements32(at),
-                        if at < cols {
-                            T::key(source.get(Elements32(at)), descending)
-                        } else {
-                            T::PAD
-                        },
-                    );
+                for stripe in 0..2 {
+                    let at = local_id + stripe * NETWORK_WORKERS;
+                    let (key, index) = match position(at) {
+                        Some((offset, col)) => (T::key(source.get(offset), descending), col),
+                        None => (T::PAD, u32::MAX),
+                    };
+                    keys.set(Elements32(at), key);
                     if INDICES {
-                        indices.set(Elements32(at), if at < cols { at } else { u32::MAX });
+                        indices.set(Elements32(at), index);
                     }
-                    at += 64;
                 }
             },
         );
@@ -184,27 +194,27 @@ unsafe fn small<T: Float, U, const INDICES: bool>(
         while group <= capacity {
             let mut distance = group / 2;
             while distance != 0 {
-                workgroup::WorkItemDomain::Full(64).for_each_item(
+                workgroup::WorkItemDomain::Full(NETWORK_WORKERS).for_each_item(
                     #[inline(always)]
                     |local_id| {
-                        if local_id < capacity / 2 {
-                            let left = ((local_id & !(distance - 1)) << 1) | (local_id & (distance - 1));
-                            let ascending = left & group == 0;
-                            let right = Elements32(left + distance);
-                            let left = Elements32(left);
-                            let a = keys.get(left);
-                            let b = keys.get(right);
-                            let ia = if INDICES { indices.get(left) } else { 0 };
-                            let ib = if INDICES { indices.get(right) } else { 0 };
-                            let after = a > b || (INDICES && a == b && ia > ib);
-                            let before = a < b || (INDICES && a == b && ia < ib);
-                            if if ascending { after } else { before } {
-                                keys.set(left, b);
-                                keys.set(right, a);
-                                if INDICES {
-                                    indices.set(left, ib);
-                                    indices.set(right, ia);
-                                }
+                        // Distance stays within a row. Mask off its number too, or the
+                        // final merge would sort every other row backwards.
+                        let left = ((local_id & !(distance - 1)) << 1) | (local_id & (distance - 1));
+                        let ascending = left & (capacity - 1) & group == 0;
+                        let right = Elements32(left + distance);
+                        let left = Elements32(left);
+                        let a = keys.get(left);
+                        let b = keys.get(right);
+                        let ia = if INDICES { indices.get(left) } else { 0 };
+                        let ib = if INDICES { indices.get(right) } else { 0 };
+                        let after = a > b || (INDICES && a == b && ia > ib);
+                        let before = a < b || (INDICES && a == b && ia < ib);
+                        if if ascending { after } else { before } {
+                            keys.set(left, b);
+                            keys.set(right, a);
+                            if INDICES {
+                                indices.set(left, ib);
+                                indices.set(right, ia);
                             }
                         }
                     },
@@ -214,24 +224,25 @@ unsafe fn small<T: Float, U, const INDICES: bool>(
             }
             group *= 2;
         }
-        workgroup::WorkItemDomain::Full(64).for_each_item(
+        workgroup::WorkItemDomain::Full(NETWORK_WORKERS).for_each_item(
             #[inline(always)]
             |local_id| {
-                let mut at = local_id;
-                while at < cols {
-                    if INDICES {
-                        output.cast::<u32>().set(Elements32(at), indices.get(Elements32(at)));
-                    } else {
-                        output
-                            .cast::<T>()
-                            .set(Elements32(at), T::value(keys.get(Elements32(at)), descending));
+                for stripe in 0..2 {
+                    let at = local_id + stripe * NETWORK_WORKERS;
+                    if let Some((offset, _)) = position(at) {
+                        if INDICES {
+                            output.cast::<u32>().set(offset, indices.get(Elements32(at)));
+                        } else {
+                            output
+                                .cast::<T>()
+                                .set(offset, T::value(keys.get(Elements32(at)), descending));
+                        }
                     }
-                    at += 64;
                 }
             },
         );
         workgroup::shared_barrier();
-        row += step;
+        row += step * rows_per_group;
     }
 }
 
