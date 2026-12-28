@@ -4,7 +4,9 @@
 //! generation, activity accounting or the retirement boundary.
 use super::*;
 
+#[cfg(feature = "ggml")]
 struct Preparing<'a>(&'a Cell<bool>);
+#[cfg(feature = "ggml")]
 impl Drop for Preparing<'_> {
     fn drop(&mut self) {
         self.0.set(false);
@@ -228,36 +230,27 @@ impl Controller {
         Admission::acquire(&self.transports, self.capacity)
     }
     pub fn resolve(&self, request: &configuration::LoadRequest) -> Result<profiles::Profile, ApiError> {
+        self.resolve_intent(request).map(|(profile, _)| profile)
+    }
+    fn resolve_intent(
+        &self,
+        request: &configuration::LoadRequest,
+    ) -> Result<(profiles::Profile, profiles::catalog::SourceRequest), ApiError> {
         let mut profile =
             profiles::Profile::resolve(self.profiles_root.as_deref(), request, self.discovery.default_device())
                 .map_err(|error| ApiError::invalid("configuration", format!("{error:#}")))?;
-        let source = self.validated_source(&profile.options)?;
-        profile.options.cache_dir = source.cache_dir;
+        let source = self.validated_source(&profile)?;
+        profile.selection.cache_dir.clone_from(&source.cache_dir);
         profile
             .options
             .validate_capacity(self.capacity)
             .map_err(|error| ApiError::invalid("configuration", error.to_string()))?;
-        Ok(profile)
+        Ok((profile, source))
     }
-    fn validated_source(
-        &self,
-        options: &configuration::LoadOptions,
-    ) -> Result<profiles::catalog::SourceRequest, ApiError> {
+    fn validated_source(&self, profile: &profiles::Profile) -> Result<profiles::catalog::SourceRequest, ApiError> {
         self.models
             .borrow()
-            .validate_load(
-                &options.served_id(),
-                &profiles::catalog::SourceRequest {
-                    model: options.model.clone(),
-                    revision: Some(options.revision.clone()),
-                    subfolder: Some(options.subfolder.clone()),
-                    chat_assets: options.chat_assets.clone(),
-                    cache_dir: options.cache_dir.clone(),
-                    offline: options.offline,
-                    adapter: options.adapter.clone(),
-                    adapter_revision: options.adapter_revision.clone(),
-                },
-            )
+            .validate_load(&profile.options.served_id(), &profile.selection)
             .map_err(|error| ApiError::invalid("configuration", format!("{error:#}")))
     }
     pub fn cache_in_use(&self, id: &str, cache: &std::path::Path) -> Result<bool> {
@@ -312,32 +305,37 @@ impl Controller {
         }
         Ok(())
     }
-    fn load_profile(&self, request: &configuration::LoadRequest) -> Result<profiles::Profile, ApiError> {
+    fn load_profile(&self, request: &configuration::LoadRequest) -> Result<(profiles::Profile, Rc<Service>), ApiError> {
         self.can_change()?;
         // Pure profile/configuration rejection must preserve a healthy model.
-        let profile = observability::trace_sync("inference.profile.resolve", || self.resolve(request))?;
-        self.check_load_source(&profile.options)?;
-        if let Some(directory) = &profile.directory {
+        let (profile, source) =
+            observability::trace_sync("inference.profile.resolve", || self.resolve_intent(request))?;
+        self.check_load_source(&profile, &source)?;
+        if let Some(directory) = profile.directory() {
             eprintln!(
                 "Profile: {} (source: {}; request overrides: {:?}; environment placement: {})",
                 directory.display(),
-                profile.options.model,
+                profile.selection.model.identifier(),
                 request.overrides,
                 request.overrides.placement.is_none() && std::env::var_os("CLUMSY_PLACEMENT").is_some()
             );
         }
-        Ok(profile)
+        let service = Service::new(self.shared.clone(), &profile.options, Some(&source), profile.snapshot());
+        Ok((profile, service))
     }
-    fn check_load_source(&self, options: &configuration::LoadOptions) -> Result<(), ApiError> {
-        let source = self.validated_source(options)?;
-        if source.cache_dir != options.cache_dir {
+    fn check_load_source(
+        &self,
+        profile: &profiles::Profile,
+        source: &profiles::catalog::SourceRequest,
+    ) -> Result<(), ApiError> {
+        if source.cache_dir != profile.selection.cache_dir {
             return Err(ApiError::new(
                 StatusCode::CONFLICT,
                 "model_source_changed",
                 "model cache changed while preparing the source; retry the load request",
             ));
         }
-        if self.downloads.blocks_load(&source) {
+        if self.downloads.blocks_load(source) {
             return Err(ApiError::new(
                 StatusCode::CONFLICT,
                 "download_busy",
@@ -347,14 +345,14 @@ impl Controller {
         Ok(())
     }
     pub async fn load(&self, request: &configuration::LoadRequest, save: bool) -> Result<u64, ApiError> {
-        let profile = self.load_profile(request)?;
-        let service = Service::new(self.shared.clone(), &profile.options, profile.snapshot());
-        let source = if configuration::split_source(&profile.options.model, &profile.options.subfolder).is_some() {
+        let (profile, service) = self.load_profile(request)?;
+        #[cfg(feature = "ggml")]
+        let source = if profile.selection.model.is_split() {
             // Keep the selected worker live while opening the complete split set.
             // A dropped load future releases this management reservation.
             self.preparing.set(true);
             let preparing = Preparing(&self.preparing);
-            let source = resolve_source(&profile, &service)
+            let source = PretrainedSource::from_source(profile.selection.checkpoint(service.progress.clone()))
                 .await
                 .map_err(|error| ApiError::invalid("model", format!("{error:#}")))?;
             drop(preparing);
@@ -362,6 +360,8 @@ impl Controller {
         } else {
             None
         };
+        #[cfg(not(feature = "ggml"))]
+        let source = None;
         self.commit_load(profile, service, source, save)
     }
     fn commit_load(
@@ -372,8 +372,10 @@ impl Controller {
         save: bool,
     ) -> Result<u64, ApiError> {
         // Resolution may await I/O while the current worker admits new requests.
-        self.can_change()?;
-        self.check_load_source(&profile.options)?;
+        if source.is_some() {
+            self.can_change()?;
+            self.check_load_source(&profile, &self.validated_source(&profile)?)?;
+        }
         *service.lifecycle.borrow_mut() = Some(self.changes.clone());
         self.changes
             .try_send(Change::Load {
@@ -392,22 +394,21 @@ impl Controller {
         Ok(service.instance_id)
     }
     pub fn preload(&self, request: &configuration::LoadRequest, save: bool) {
-        let result = self.load_profile(request).and_then(|profile| {
-            let service = Service::new(self.shared.clone(), &profile.options, profile.snapshot());
-            self.commit_load(profile, service, None, save)
-        });
+        let result = self
+            .load_profile(request)
+            .and_then(|(profile, service)| self.commit_load(profile, service, None, save));
         if let Err(error) = result {
             // Startup configuration errors are observable/retryable over HTTP,
             // while ordinary rejected API loads preserve the current attempt.
             let options = configuration::LoadOptions {
-                model: request.model.clone(),
-                adapter: request.adapter.clone(),
+                default_id: configuration::default_model_id(&request.model, request.adapter.as_deref()),
                 served_model_name: request.served_model_name.clone(),
                 ..Default::default()
             };
             let service = Service::new(
                 self.shared.clone(),
                 &options,
+                None,
                 json!({"saved":null,"requested":null,"effective":null,"capabilities":null}),
             );
             service.fail(error.message.clone());
@@ -587,41 +588,14 @@ impl Controller {
 /// Preserve every local lookup path needed by a load. A resolved @alias can have
 /// a different served name and no cache override, so identity alone is not a
 /// storage-use test. Keep link paths for the storage owner's symlink checks.
-pub(super) fn source_paths(options: &configuration::LoadOptions) -> Box<[PathBuf]> {
-    let mut paths = Vec::new();
-    let model = Path::new(&options.model);
-    if model.is_absolute() {
-        paths.push(model.to_path_buf());
-        if !options.subfolder.is_empty() {
-            paths.push(model.join(&options.subfolder));
-        }
-    }
-    paths.extend(
-        options
-            .adapter
-            .as_deref()
-            .map(Path::new)
-            .filter(|path| path.is_absolute())
-            .map(Path::to_path_buf),
-    );
-    paths.extend(profiles::models::effective_cache_dir(
-        &options.model,
-        options.cache_dir.as_deref(),
-    ));
-    if let Some(adapter) = &options.adapter {
-        paths.extend(profiles::models::effective_cache_dir(
-            adapter,
-            options.cache_dir.as_deref(),
-        ));
-    }
-    for path in [
-        &options.chat_assets,
-        &options.cache_dir,
-        &options.spec_draft_model,
-        &options.disk_cache_dir,
-    ]
-    .into_iter()
-    .flatten()
+pub(super) fn source_paths(
+    source: &profiles::catalog::SourceRequest,
+    options: &configuration::LoadOptions,
+) -> Box<[PathBuf]> {
+    let mut paths = source.storage_paths();
+    for path in [&options.spec_draft_model, &options.disk_cache_dir]
+        .into_iter()
+        .flatten()
     {
         if path.is_absolute() {
             paths.push(path.clone());

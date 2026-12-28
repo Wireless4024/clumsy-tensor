@@ -802,7 +802,7 @@ pub(super) async fn add(
         let library = record
             .library
             .ok_or_else(|| ApiError::invalid("alias", "use the existing text model's download controls"))?;
-        let selection = Selection::resolve(controller.profiles_root.as_deref(), &record.source)
+        let selection = Selection::captured(controller.profiles_root.as_deref(), &record.source)
             .map_err(|error| ApiError::invalid("source", format!("{error:#}")))?;
         (selection, library)
     } else {
@@ -868,7 +868,7 @@ pub(super) async fn add(
                 };
                 let library =
                     inspected.selection(request.files.as_deref(), request.entrypoint.as_deref(), request.kind)?;
-                let selection = Selection::resolve(
+                let selection = Selection::captured(
                     controller.profiles_root.as_deref(),
                     &SourceRequest {
                         model: source.repository,
@@ -891,14 +891,13 @@ pub(super) async fn add(
             ));
         }
     };
-    if Path::new(&selection.model).is_absolute()
-        && local_source(&selection.model, &selection.subfolder).await?.is_none()
-    {
+    let model = selection.model.identifier();
+    if selection.is_local() && local_source(&model, selection.subfolder()).await?.is_none() {
         return Err(ApiError::invalid("source", "this server source no longer exists"));
     }
     let prepared = selection.is_local().then(|| {
         json!({
-        "local_path":descendant(Path::new(&selection.model), &selection.subfolder),"availability":"local"})
+        "local_path":descendant(Path::new(model.as_ref()), selection.subfolder()),"availability":"local"})
     });
     #[cfg(feature = "hf-hub")]
     let prepared = {
@@ -907,8 +906,8 @@ pub(super) async fn add(
             && let Ok(cached) = controller
                 .hub_search
                 .cached_files(
-                    &selection.model,
-                    &selection.revision,
+                    &model,
+                    selection.revision(),
                     library.files.iter().map(|file| file.path.clone()).collect(),
                 )
                 .await
@@ -916,7 +915,7 @@ pub(super) async fn add(
         {
             let paths = library.files.iter().map(|file| file.path.clone()).zip(paths).collect();
             let library = library.clone();
-            let revision = selection.revision.clone();
+            let revision = selection.revision().to_owned();
             prepared = clumsy_runtime::run_blocking(move || prepared_files(library, revision, paths).ok())
                 .await
                 .map_err(|error| ApiError::internal(error.to_string()))?;
@@ -1242,8 +1241,10 @@ pub(super) async fn prepare(acquisition: Acquisition, progress: LoadProgress) ->
         StreamExt,
         TryStreamExt,
     };
-    let (repository, _) = hub_parts(&acquisition.source.model).map_err(|error| anyhow::anyhow!(error.message))?;
-    let revision = acquisition.source.revision;
+    let pretrained::Origin::Hub { repository, .. } = acquisition.source.model.origin() else {
+        anyhow::bail!("expected a Hub library source");
+    };
+    let revision = acquisition.source.revision().to_owned();
     let hub = pretrained::HubFiles::from_client(&acquisition.client, repository, &revision, progress.clone())?;
     ensure!(
         !acquisition.library.files.is_empty(),
@@ -1454,21 +1455,16 @@ mod tests {
         assert_eq!(request.adapter.as_deref(), adapter.to_str());
         assert_eq!(request.served_model_name.as_deref(), Some("@base+@adapter"));
         assert_eq!(request.chat_assets, Some(base.clone()));
-        let source = SourceRequest {
-            model: request.model,
-            revision: None,
-            subfolder: None,
-            chat_assets: request.chat_assets,
-            cache_dir: None,
-            offline: false,
-            adapter: request.adapter,
-            adapter_revision: None,
-        };
+        let source = controller.resolve(&request)?.selection;
         controller.models.borrow().validate_load("@base+@adapter", &source)?;
-        controller
-            .models
-            .borrow_mut()
-            .record_loaded("@base+@adapter", source, None, false, json!({"chat":true}))?;
+        controller.models.borrow_mut().record_loaded(
+            "@base+@adapter",
+            &source,
+            None,
+            None,
+            false,
+            json!({"chat":true}),
+        )?;
         assert_eq!(controller.models.borrow().get("base").unwrap().source.model, "org/repo");
         assert!(controller.models.borrow().get("base").unwrap().library.is_some());
         assert!(resolve_reference(&controller, "@base/../adapter").await.is_err());
@@ -1592,15 +1588,13 @@ mod tests {
         assert_eq!(request.model, output.to_str().unwrap());
         assert_eq!(request.cache_dir, record.source.cache_dir);
         assert_eq!(request.served_model_name.as_deref(), Some("@encoded"));
-        let source: SourceRequest =
-            serde_json::from_value(json!({"model":request.model,"cache_dir":request.cache_dir}))?;
-        controller.models.borrow().validate_load("@encoded", &source)?;
+        controller.resolve(&request)?;
         let mut inspect: SourceRequest = serde_json::from_value(json!({"model":"@encoded"}))?;
         resolve_source_request(&controller, &mut inspect).await?;
-        controller
-            .models
-            .borrow()
-            .validate_load("encoded-inspection", &inspect)?;
+        controller.models.borrow().validate_load(
+            "encoded-inspection",
+            &Selection::resolve(controller.profiles_root.as_deref(), &inspect)?,
+        )?;
         let mut conflict: configuration::LoadRequest =
             serde_json::from_value(json!({"model":"@encoded","cache_dir":directory.0.join("elsewhere")}))?;
         assert!(resolve_load_request(&controller, &mut conflict).await.is_err());

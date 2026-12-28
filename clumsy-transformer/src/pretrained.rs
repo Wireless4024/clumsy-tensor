@@ -327,10 +327,10 @@ pub struct PretrainedOptions {
     pub hub_runtime: HubRuntime,
 }
 impl PretrainedOptions {
-    fn revision(&self) -> &str {
+    pub fn revision(&self) -> &str {
         self.revision.as_deref().unwrap_or("main")
     }
-    pub(crate) fn subfolder(&self) -> &str {
+    pub fn subfolder(&self) -> &str {
         self.subfolder.as_deref().unwrap_or_default()
     }
 }

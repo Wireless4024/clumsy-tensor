@@ -74,12 +74,8 @@ fn aliased_local_sources_protect_managed_files_without_a_cache_override() -> Res
     let result = (|| {
         let cache = root.join("allocation/hub");
         let file = cache.join("model.safetensors");
-        let options = configuration::LoadOptions {
-            model: file.to_string_lossy().into_owned(),
-            served_model_name: Some("different-served-name".into()),
-            ..Default::default()
-        };
-        Rc::get_mut(&mut service).unwrap().source_paths = source_paths(&options);
+        let source = serde_json::from_value(json!({"model":file}))?;
+        Rc::get_mut(&mut service).unwrap().source_paths = source_paths(&source, &Default::default());
         assert!(service.cache_dir.is_none());
         let (controller, _changes) = Controller::with_instance(service.clone());
         for phase in [
@@ -94,14 +90,14 @@ fn aliased_local_sources_protect_managed_files_without_a_cache_override() -> Res
         }
         service.phase.set(ModelState::Retired);
         assert!(!controller.cache_in_use("library-alias", &cache)?);
+        let source = serde_json::from_value(
+            json!({"model":"org/repo", "adapter":cache.join("adapter.safetensors"), "chat_assets":cache.join("tokenizer")}),
+        )?;
         let options = configuration::LoadOptions {
-            model: "org/repo".into(),
-            adapter: Some(cache.join("adapter.safetensors").to_string_lossy().into_owned()),
-            chat_assets: Some(cache.join("tokenizer")),
             spec_draft_model: Some(cache.join("drafter")),
             ..Default::default()
         };
-        let paths = source_paths(&options);
+        let paths = source_paths(&source, &options);
         for member in ["adapter.safetensors", "tokenizer", "drafter"] {
             assert!(paths.contains(&cache.join(member)));
         }
@@ -912,9 +908,10 @@ fn instance_activity_and_publications_are_independent_of_default_selection() -> 
     let second = Service::new(
         first.shared.clone(),
         &configuration::LoadOptions {
-            model: "same-profile-name".into(),
+            default_id: "same-profile-name".into(),
             ..Default::default()
         },
+        None,
         Value::Null,
     );
     assert_ne!(first.instance_id, second.instance_id);

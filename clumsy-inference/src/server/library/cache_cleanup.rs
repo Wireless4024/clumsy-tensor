@@ -634,7 +634,8 @@ fn snapshot_references(layout: &Layout) -> Result<References> {
 }
 
 fn same_cache(record: &Record, cache: &Path, source: &str) -> Result<bool> {
-    let Some(other) = profiles::models::effective_cache_dir(source, record.source.cache_dir.as_deref()) else {
+    let Some(other) = profiles::models::cache_for(!Path::new(source).is_absolute(), record.source.cache_dir.as_deref())
+    else {
         return Ok(false);
     };
     match other.canonicalize() {

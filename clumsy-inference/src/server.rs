@@ -28,7 +28,6 @@ use clumsy_transformer::decoder::{
 use clumsy_transformer::pretrained;
 use clumsy_transformer::progress::LoadProgress;
 use clumsy_transformer::{
-    AdapterSource,
     AutoGenerator,
     HubRuntime,
     ModelLoadOptions,
@@ -278,9 +277,9 @@ pub(crate) struct Serve {
     /// Includes body readers, preprocessing, compaction, queued and running work.
     #[arg(long, default_value_t = 16)]
     max_pending_requests: usize,
-    #[arg(long, default_value_t = configuration::LoadOptions::default().revision)]
+    #[arg(long, default_value = "main")]
     revision: String,
-    #[arg(long, default_value_t = configuration::LoadOptions::default().subfolder)]
+    #[arg(long, default_value = "")]
     subfolder: String,
     #[arg(long)]
     cache_dir: Option<PathBuf>,
@@ -316,6 +315,7 @@ impl Serve {
                 .map(|budget_mib| StreamingSource::Pinned { budget_mib })
         };
         Some(LoadRequest {
+            registered: false,
             model: self.model.clone()?,
             chat_assets: self.chat_assets.clone(),
             adapter: self.adapter.clone(),
@@ -758,7 +758,12 @@ impl std::ops::Deref for Service {
     }
 }
 impl Service {
-    fn new(shared: Rc<Shared>, options: &configuration::LoadOptions, configuration: Value) -> Rc<Self> {
+    fn new(
+        shared: Rc<Shared>,
+        options: &configuration::LoadOptions,
+        source: Option<&profiles::catalog::SourceRequest>,
+        configuration: Value,
+    ) -> Rc<Self> {
         let instance_id = shared.serial();
         let progress = LoadProgress::default();
         progress.stage("starting");
@@ -770,8 +775,10 @@ impl Service {
             phase: Cell::new(ModelState::Loading),
             configuration: RefCell::new(configuration),
             model: options.served_id(),
-            cache_dir: options.cache_dir.clone(),
-            source_paths: lifecycle::source_paths(options),
+            cache_dir: source.and_then(|source| source.cache_dir.clone()),
+            source_paths: source
+                .map(|source| lifecycle::source_paths(source, options))
+                .unwrap_or_default(),
             accepts_images: options.images,
             cache_mode: options.cache_mode,
             max_seq_len: Cell::new(
@@ -1073,58 +1080,6 @@ async fn shutdown_signal() -> std::io::Result<()> {
     }
 }
 
-async fn resolve_source(profile: &profiles::Profile, service: &Service) -> Result<PretrainedSource> {
-    let options = &profile.options;
-    PretrainedSource::resolve(
-        &options.model,
-        PretrainedOptions {
-            revision: Some(options.revision.as_str().into()),
-            subfolder: Some(options.subfolder.as_str().into()),
-            cache_dir: options.cache_dir.clone(),
-            local_files_only: options.offline,
-            progress: Some(service.progress.clone()),
-            hub_runtime: HubRuntime::CurrentTokio,
-            ..Default::default()
-        },
-    )
-    .await
-}
-
-/// Resolve a named adapter beside its model: the same cache, offline setting and
-/// progress handle, at its own revision.
-async fn resolve_adapter(
-    adapter: &str,
-    revision: Option<&str>,
-    cache_dir: Option<&Path>,
-    offline: bool,
-    progress: LoadProgress,
-) -> Result<AdapterSource> {
-    progress.stage("resolving_adapter");
-    AdapterSource::resolve(
-        adapter,
-        PretrainedOptions {
-            revision: revision.map(Into::into),
-            cache_dir: cache_dir.map(Path::to_path_buf),
-            local_files_only: offline,
-            progress: Some(progress),
-            hub_runtime: HubRuntime::CurrentTokio,
-            ..Default::default()
-        },
-    )
-    .await
-    .with_context(|| format!("resolve adapter {adapter}"))
-}
-
-/// A local source keeps its meaning from another working directory.
-fn source_identity(source: &str) -> Result<String> {
-    let path = Path::new(source);
-    Ok(if path.is_file() || path.is_dir() {
-        std::env::current_dir()?.join(path).to_string_lossy().into_owned()
-    } else {
-        source.to_owned()
-    })
-}
-
 async fn load_text_model(
     profile: &profiles::Profile,
     prepared_source: Option<Box<PretrainedSource>>,
@@ -1133,26 +1088,15 @@ async fn load_text_model(
     models: Rc<RefCell<profiles::models::Registry>>,
 ) -> Result<residency::TextWorker> {
     let options = &profile.options;
-    let (generator, receiver, recipe, generation_defaults, effective, adapter_commit) =
+    let selection = &profile.selection;
+    let (generator, receiver, recipe, generation_defaults, effective, resolved_revision, adapter_commit) =
         observability::trace("inference.load", async {
             // The adapter is checked before this load resolves its model, so a refusal
             // costs no base acquisition. A split GGUF set arrives already opened.
-            let adapter = match &options.adapter {
-                Some(adapter) => Some(
-                    resolve_adapter(
-                        adapter,
-                        options.adapter_revision.as_deref(),
-                        options.cache_dir.as_deref(),
-                        options.offline,
-                        service.progress.clone(),
-                    )
-                    .await?,
-                ),
-                None => None,
-            };
+            let adapter = selection.acquire_adapter(service.progress.clone()).await?;
             let source = match prepared_source {
                 Some(source) => *source,
-                None => resolve_source(profile, service).await?,
+                None => PretrainedSource::from_source(selection.checkpoint(service.progress.clone())).await?,
             };
             let config = source.config();
             service.configuration.borrow_mut()["capabilities"] = configuration::capabilities(config);
@@ -1177,7 +1121,7 @@ async fn load_text_model(
             service.max_seq_len.set(context);
             let vocab_size = config.vocab_size();
             let model_max_seq_len = config.max_seq_len();
-            let tokenizer = Rc::new(match &options.chat_assets {
+            let tokenizer = Rc::new(match &selection.chat_assets {
                 Some(directory) => ChatTokenizer::load(directory)
                     .with_context(|| format!("load chat assets from {}", directory.display()))?,
                 None => source.load_chat_tokenizer().await.context(
@@ -1213,9 +1157,10 @@ async fn load_text_model(
                 )
                 .await?;
             if service.tuning.active() {
+                let identity = selection.request()?;
                 let mut workload = json!({
-                    "source": source_identity(&options.model)?, "revision": resolved_revision,
-                    "subfolder": options.subfolder,
+                    "source": identity.model, "revision": resolved_revision,
+                    "subfolder": selection.subfolder(),
                     "metadata": plan.source_metadata()?,
                     "kv_format": kv_format.to_string(), "images": options.images,
                     "weight_budget_mib": options.weight_budget_mib,
@@ -1227,9 +1172,9 @@ async fn load_text_model(
                 // belongs to the identity. Without one the key is absent and the identity
                 // is that of the model alone. A profile holds one history: the same base
                 // under another adapter, or under none, replaces it.
-                if let (Some(named), Some(adapter)) = (&options.adapter, &adapter) {
+                if let (Some(named), Some(adapter)) = (&identity.adapter, &adapter) {
                     workload["adapter"] = json!({
-                        "source": source_identity(named)?, "revision": adapter.resolved_revision(),
+                        "source": named, "revision": adapter.resolved_revision(),
                         "rank": adapter.file().rank(), "modules": adapter.file().modules(),
                     });
                 }
@@ -1286,7 +1231,7 @@ async fn load_text_model(
                 generator.backing_store().host_usage().capacity_bytes,
                 kv_format,
                 sampling,
-                resolved_revision,
+                resolved_revision.clone(),
                 generator.placement().report()?,
                 adapter.as_ref(),
             );
@@ -1300,6 +1245,7 @@ async fn load_text_model(
                 recipe,
                 generation_defaults,
                 effective,
+                resolved_revision,
                 adapter_commit,
             ))
         })
@@ -1316,28 +1262,12 @@ async fn load_text_model(
     }
     // Registration follows successful numerical admission and profile saving,
     // just like existing launch defaults. Failed first loads leave no new record.
-    let source = profiles::catalog::SourceRequest {
-        model: options.model.clone(),
-        revision: Some(
-            service
-                .progress
-                .snapshot()
-                .revision
-                .unwrap_or_else(|| options.revision.clone()),
-        ),
-        subfolder: Some(options.subfolder.clone()),
-        chat_assets: options.chat_assets.clone(),
-        cache_dir: options.cache_dir.clone(),
-        offline: options.offline,
-        adapter: options.adapter.clone(),
-        adapter_revision: options.adapter_revision.clone(),
-    };
-    let source = profiles::catalog::Selection::resolve(service.profiles_root.as_deref(), &source)?.request()?;
     models
         .borrow_mut()
         .record_loaded(
             &service.model,
-            source,
+            selection,
+            resolved_revision,
             adapter_commit,
             options.images,
             service.configuration.borrow()["capabilities"].clone(),

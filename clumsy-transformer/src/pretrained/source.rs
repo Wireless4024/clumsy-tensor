@@ -13,6 +13,7 @@ use anyhow::{
     ensure,
 };
 use std::{
+    borrow::Cow,
     fmt,
     path::{
         Path,
@@ -72,6 +73,11 @@ impl Source {
         Self::parse_as(identifier, options, Lookup::Model)
     }
 
+    /// Apply the same local-first lookup to a PEFT adapter, not a model shard.
+    pub fn adapter(identifier: &str, options: PretrainedOptions) -> Result<Self, SourceError> {
+        Self::parse_as(identifier, options, Lookup::Peft)
+    }
+
     /// Interpret a repository selector already known to be remote, e.g. a
     /// saved Hub registration or a repository browser request.
     pub fn hub(identifier: &str, options: PretrainedOptions) -> Result<Self, SourceError> {
@@ -109,17 +115,24 @@ impl Source {
                 file: reference.file,
             }
         } else {
-            let origin = origin(identifier, label, lookup).map_err(Identifier)?;
-            if !options.subfolder().is_empty() {
-                validate_relative(options.subfolder()).map_err(Subfolder)?;
-            }
-            if matches!(origin, Origin::Hub { .. })
-                && let Some(revision) = &options.revision
-            {
-                super::hub_reference::validate_revision(revision).map_err(Revision)?;
-            }
-            origin
+            origin(identifier, label, lookup).map_err(Identifier)?
         };
+        Self::checked(origin, options, label)
+    }
+
+    fn checked(origin: Origin, options: PretrainedOptions, label: &str) -> Result<Self, SourceError> {
+        use SourceError::{
+            Revision,
+            Subfolder,
+        };
+        if !options.subfolder().is_empty() {
+            validate_relative(options.subfolder()).map_err(Subfolder)?;
+        }
+        if matches!(origin, Origin::Hub { .. })
+            && let Some(revision) = &options.revision
+        {
+            super::hub_reference::validate_revision(revision).map_err(Revision)?;
+        }
         if !options.subfolder().is_empty() && matches!(origin, Origin::File(_) | Origin::Hub { file: Some(_), .. }) {
             return Err(Subfolder(anyhow!("a {label} file cannot have a subfolder")));
         }
@@ -131,6 +144,46 @@ impl Source {
     }
     pub fn options(&self) -> &PretrainedOptions {
         &self.options
+    }
+
+    /// Local spelling or canonical repository[/file], without URL selectors.
+    pub fn identifier(&self) -> Cow<'_, str> {
+        match &self.origin {
+            Origin::Directory(path) | Origin::File(path) => path.to_string_lossy(),
+            Origin::Hub { repository, file: None } => Cow::Borrowed(repository),
+            Origin::Hub {
+                repository,
+                file: Some(file),
+            } => Cow::Owned(format!("{repository}/{file}")),
+        }
+    }
+
+    /// Apply saved model preferences *after* looking up the canonical identity.
+    /// An explicit root (including a file URL) wins over a saved subfolder.
+    pub fn with_defaults(mut self, revision: Option<&str>, subfolder: Option<&str>) -> Result<Self, SourceError> {
+        if self.options.revision.is_none() {
+            self.options.revision = revision.map(Into::into);
+        }
+        if self.options.subfolder.is_none() {
+            self.options.subfolder = subfolder.map(Into::into);
+        }
+        Self::checked(self.origin, self.options, "model")
+    }
+
+    /// Attach the cache allocation and execution context of this attempt
+    /// without changing the location, selectors or endpoint.
+    pub fn with_transfer(
+        mut self,
+        cache: Option<PathBuf>,
+        offline: bool,
+        runtime: super::HubRuntime,
+        progress: crate::progress::LoadProgress,
+    ) -> Self {
+        self.options.cache_dir = cache;
+        self.options.local_files_only = offline;
+        self.options.hub_runtime = runtime;
+        self.options.progress = Some(progress);
+        self
     }
 
     /// Reopen a comparison or retry at the commit reported by the initial

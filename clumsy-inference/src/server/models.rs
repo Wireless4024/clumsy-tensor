@@ -149,22 +149,13 @@ pub(super) async fn download(
     // A request that names an adapter is a source, registered under its own ID.
     let id = configuration::default_model_id(&request.model, request.adapter.as_deref());
     let saved = controller.models.borrow().get(&id).cloned();
-    let source = if let Some(saved) = saved {
-        profiles::catalog::SourceRequest {
-            model: saved.source.model,
-            revision: request.revision.or(saved.source.revision),
-            subfolder: request.subfolder.or(saved.source.subfolder),
-            chat_assets: request.chat_assets.or(saved.source.chat_assets),
-            cache_dir: request.cache_dir.or(saved.source.cache_dir),
-            offline: request.offline || saved.source.offline,
-            adapter: saved.source.adapter,
-            adapter_revision: request.adapter_revision.or(saved.source.adapter_revision),
-        }
+    let root = controller.profiles_root.as_deref();
+    let selection = if let Some(saved) = saved {
+        profiles::catalog::Selection::captured(root, &request.override_registered(saved.source))
     } else {
-        request
-    };
-    let selection = profiles::catalog::Selection::resolve(controller.profiles_root.as_deref(), &source)
-        .map_err(|error| ApiError::invalid("model", format!("{error:#}")))?;
+        profiles::catalog::Selection::resolve(root, &request)
+    }
+    .map_err(|error| ApiError::invalid("model", format!("{error:#}")))?;
     controller
         .downloads
         .start_as(controller.id("download"), id, selection)?;
@@ -218,18 +209,27 @@ pub(super) async fn load(
             "wait for model acquisition to finish before loading",
         ));
     }
-    let source = controller
-        .models
-        .borrow()
-        .selection(&operation.model)
-        .map_err(|error| ApiError::invalid("model", format!("{error:#}")))?;
-    let request: configuration::LoadRequest = serde_json::from_value(json!({
-        "model":source.model,"served_model_name":record.id,"images":record.images,
-        "chat_assets":source.chat_assets,"cache_dir":source.cache_dir,"offline":source.offline,
-        "adapter":source.adapter,"adapter_revision":source.adapter_revision,
-        "overrides":{"revision":source.revision,"subfolder":source.subfolder}
-    }))
-    .map_err(|error| ApiError::internal(format!("registered load intent: {error}")))?;
+    if record.owned_cache.as_ref().is_some_and(|owned| owned.removing) {
+        return Err(ApiError::invalid("model", "model removal is pending"));
+    }
+    let source = record.source;
+    let request = configuration::LoadRequest {
+        registered: true,
+        model: source.model,
+        served_model_name: Some(record.id),
+        images: record.images,
+        chat_assets: source.chat_assets,
+        cache_dir: source.cache_dir,
+        offline: source.offline,
+        adapter: source.adapter,
+        adapter_revision: source.adapter_revision,
+        generation: None,
+        overrides: configuration::Overrides {
+            revision: source.revision,
+            subfolder: source.subfolder,
+            ..Default::default()
+        },
+    };
     let instance = controller.load(&request, false).await?;
     Ok(json_response(
         StatusCode::OK,

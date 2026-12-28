@@ -62,7 +62,11 @@ impl AdapterSource {
     /// known to leave the forward unchanged, and any tensor that is not such a
     /// factor.
     pub async fn resolve(identifier: impl AsRef<str>, options: PretrainedOptions) -> Result<Self> {
-        let source = Source::parse_as(identifier.as_ref(), options, Lookup::Peft)?;
+        Self::from_source(Source::adapter(identifier.as_ref(), options)?).await
+    }
+
+    /// Acquire PEFT factors without reconsidering a previously chosen origin.
+    pub async fn from_source(source: Source) -> Result<Self> {
         Self::acquire(source, Format::Peft).await
     }
 

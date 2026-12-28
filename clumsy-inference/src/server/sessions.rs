@@ -1088,9 +1088,10 @@ mod lifecycle_tests {
         let second = Service::new(
             first.shared.clone(),
             &configuration::LoadOptions {
-                model: "other-model".into(),
+                default_id: "other-model".into(),
                 ..Default::default()
             },
+            None,
             Value::Null,
         );
         second.phase.set(ModelState::Ready);

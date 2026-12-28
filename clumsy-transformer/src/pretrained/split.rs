@@ -16,6 +16,20 @@ use std::path::{
 
 #[cfg(feature = "ggml")]
 impl super::Source {
+    /// Whether admission needs to open a complete numbered set before replacing
+    /// the current worker. A local directory can select a part by subfolder.
+    pub fn is_split(&self) -> bool {
+        use super::Origin;
+        match &self.origin {
+            Origin::Directory(path) => {
+                let selected = path.join(self.options.subfolder());
+                !selected.is_dir() && GgufSplit::from_path(&selected).is_some()
+            }
+            Origin::File(path) => GgufSplit::from_path(path).is_some(),
+            Origin::Hub { file, .. } => file.as_deref().and_then(GgufSplit::select).is_some(),
+        }
+    }
+
     /// Acquire a selected numbered set without reclassifying the normalized
     /// Hub filename or a local directory's relative selection.
     pub async fn acquire_split(self) -> Result<PreparedGgufSplit> {

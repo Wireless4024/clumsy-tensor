@@ -39,29 +39,6 @@ use std::path::PathBuf;
 
 pub(super) const MAX_MODEL_ID_BYTES: usize = 4096;
 
-pub(super) fn split_source(model: &str, subfolder: &str) -> Option<PathBuf> {
-    #[cfg(feature = "ggml")]
-    {
-        let path = std::path::Path::new(model);
-        let selected = if path.is_dir() {
-            path.join(subfolder)
-        } else {
-            path.to_path_buf()
-        };
-        (!selected.is_dir()
-            && selected
-                .to_str()
-                .and_then(clumsy_transformer::pretrained::GgufSplit::select)
-                .is_some())
-        .then_some(selected)
-    }
-    #[cfg(not(feature = "ggml"))]
-    {
-        let _ = (model, subfolder);
-        None
-    }
-}
-
 /// Validate public identity before model replacement and when reading records.
 pub(super) fn validate_model_id(id: &str) -> Result<()> {
     ensure!(
@@ -85,6 +62,9 @@ pub(super) fn default_model_id(model: &str, adapter: Option<&str>) -> String {
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(super) struct LoadRequest {
+    /// Only registry replay uses canonical, already classified source names.
+    #[serde(skip)]
+    pub registered: bool,
     #[schemars(length(min = 1), title = "Model source", extend("x-hidden" = true))]
     pub model: String,
     /// Enable image attachments for a supported vision model. This uses additional
@@ -394,12 +374,6 @@ impl Overrides {
         if let Some(value) = self.compaction_max_tokens {
             options.compaction_max_tokens = value;
         }
-        if let Some(value) = &self.revision {
-            options.revision.clone_from(value);
-        }
-        if let Some(value) = &self.subfolder {
-            options.subfolder.clone_from(value);
-        }
         if let Some(value) = self.weight_block_mib {
             options.weight_block_mib = value;
         }
@@ -429,13 +403,8 @@ impl Overrides {
 pub(super) struct LoadOptions {
     pub tuning: TuningOptions,
     pub phase_memory: clumsy_nn::resource::MemoryPolicy,
-    pub model: String,
+    pub default_id: String,
     pub images: bool,
-    pub chat_assets: Option<PathBuf>,
-    pub adapter: Option<String>,
-    pub adapter_revision: Option<String>,
-    pub cache_dir: Option<PathBuf>,
-    pub offline: bool,
     pub served_model_name: Option<String>,
     pub device: DeviceSelector,
     pub max_seq_len: Option<u32>,
@@ -457,8 +426,6 @@ pub(super) struct LoadOptions {
     pub spec_draft_n_max: Option<usize>,
     pub spec_draft_model: Option<PathBuf>,
     pub compaction_max_tokens: u32,
-    pub revision: String,
-    pub subfolder: String,
     pub weight_block_mib: u64,
     pub weight_budget_mib: Option<u64>,
     pub weight_slots: u32,
@@ -471,13 +438,8 @@ impl Default for LoadOptions {
         Self {
             tuning: Default::default(),
             phase_memory: Default::default(),
-            model: String::new(),
+            default_id: String::new(),
             images: false,
-            chat_assets: None,
-            adapter: None,
-            adapter_revision: None,
-            cache_dir: None,
-            offline: false,
             served_model_name: None,
             device: DeviceSelector::Cpu,
             max_seq_len: None,
@@ -499,8 +461,6 @@ impl Default for LoadOptions {
             // Leave room for template overhead and normal turns at the automatic
             // 4096-token context. The tokenizer still decides compaction support.
             compaction_max_tokens: 1024,
-            revision: "main".into(),
-            subfolder: String::new(),
             weight_block_mib: ModelLoadOptions::default().weight_block_bytes.unwrap_or(0) / (1024 * 1024),
             weight_budget_mib: None,
             weight_slots: 2,
@@ -553,26 +513,10 @@ impl LoadOptions {
             (_, None) => CacheBudget::Automatic,
         }
     }
-    pub(super) fn for_request(request: &LoadRequest) -> Self {
-        Self {
-            model: request.model.clone(),
-            images: request.images,
-            chat_assets: request.chat_assets.clone(),
-            adapter: request.adapter.clone(),
-            adapter_revision: request.adapter_revision.clone(),
-            cache_dir: request.cache_dir.clone(),
-            offline: request.offline,
-            served_model_name: request.served_model_name.clone(),
-            ..Self::default()
-        }
-    }
 
     /// The ID clients address this load by.
     pub(super) fn served_id(&self) -> String {
-        match &self.served_model_name {
-            Some(name) => name.clone(),
-            None => default_model_id(&self.model, self.adapter.as_deref()),
-        }
+        self.served_model_name.as_ref().unwrap_or(&self.default_id).clone()
     }
 
     fn set_weight_source(&mut self, source: StreamingSource) {
@@ -605,7 +549,6 @@ impl LoadOptions {
             self.phase_memory == Default::default() || self.weight_budget_mib.is_none(),
             "phase memory policy requires resident inference loading"
         );
-        ensure!(!self.model.is_empty(), "model source must not be empty");
         validate_model_id(&self.served_id())?;
         ensure!(
             !self.images || cfg!(feature = "image-io"),
@@ -838,7 +781,7 @@ mod tests {
     fn a_head_loads_only_where_the_generator_can_draft() {
         use clumsy_transformer::Drafter;
         let options = |spec_type, cache_mode, max_host_bytes| LoadOptions {
-            model: "owner/repository".into(),
+            default_id: "owner/repository".into(),
             spec_type,
             cache_mode,
             max_host_bytes,
@@ -975,13 +918,13 @@ mod tests {
             "é".repeat(MAX_MODEL_ID_BYTES / 2 + 1),
         ] {
             let aliased = LoadOptions {
-                model: "owner/repository".into(),
+                default_id: "owner/repository".into(),
                 served_model_name: Some(id.clone()),
                 ..Default::default()
             };
             assert!(aliased.validate(&Overrides::default()).is_err(), "alias {id:?}");
             let implicit = LoadOptions {
-                model: id.clone(),
+                default_id: id.clone(),
                 ..Default::default()
             };
             assert!(implicit.validate(&Overrides::default()).is_err(), "source ID {id:?}");
@@ -992,14 +935,14 @@ mod tests {
             "é".repeat(MAX_MODEL_ID_BYTES / 2),
         ] {
             LoadOptions {
-                model: id,
+                default_id: id,
                 ..Default::default()
             }
             .validate(&Overrides::default())?;
         }
         // The alias supplies public identity; the source remains a loader input.
         LoadOptions {
-            model: "x".repeat(MAX_MODEL_ID_BYTES + 1),
+            default_id: "x".repeat(MAX_MODEL_ID_BYTES + 1),
             served_model_name: Some("valid-alias".into()),
             ..Default::default()
         }

@@ -1,5 +1,8 @@
 use super::*;
 
+const MODEL_COMMIT: &str = "1111111111111111111111111111111111111111";
+const ADAPTER_COMMIT: &str = "2222222222222222222222222222222222222222";
+
 fn selection() -> Selection {
     Selection::resolve(
         None,
@@ -31,7 +34,7 @@ fn prepared() -> PreparedSource {
     PreparedSource {
         architecture: "fixture",
         model_type: "fixture",
-        resolved_revision: Some("acquired-commit".into()),
+        resolved_revision: Some(MODEL_COMMIT.into()),
         weight_files: 1,
         weight_bytes: 16,
         tensors: 1,
@@ -145,7 +148,7 @@ async fn owned_download_uses_its_allocation_and_removed_jobs_cannot_retry() -> R
     let reopened = profiles::models::Registry::open(Some(&root.0))?;
     let record = reopened.get("alias").unwrap();
     assert!(record.owned_cache.is_some());
-    assert_eq!(record.source.revision.as_deref(), Some("acquired-commit"));
+    assert_eq!(record.source.revision.as_deref(), Some(MODEL_COMMIT));
     assert_eq!(record.acquisition.as_ref().unwrap().phase, AcquisitionPhase::Succeeded);
     let cache = record.source.cache_dir.clone().unwrap();
     assert!(cache.join("completed-part").exists());
@@ -198,12 +201,12 @@ async fn prepared_source_pins_revision_and_keeps_matching_model_metadata() -> Re
     assert_eq!(downloads.model_jobs().len(), 1);
     let job = terminal(&downloads, "attempt").await;
     assert_eq!(job["state"], "succeeded");
-    record.source.revision = Some("acquired-commit".into());
+    record.source.revision = Some(MODEL_COMMIT.into());
     record.prepared = Some(serde_json::to_value(prepared())?);
     record.acquisition = Some(SavedAcquisition {
         id: "attempt".into(),
         phase: AcquisitionPhase::Succeeded,
-        resolved_revision: Some("acquired-commit".into()),
+        resolved_revision: Some(MODEL_COMMIT.into()),
         error: None,
     });
     assert_eq!(downloads.models.borrow().get("alias"), Some(&record));
@@ -221,7 +224,7 @@ async fn prepared_source_pins_its_adapter_and_stays_the_download_of_that_commit(
     )?;
     let id = selection.default_id();
     let mut result = serde_json::to_value(prepared())?;
-    result[ADAPTER_REVISION] = json!("adapter-commit");
+    result[ADAPTER_REVISION] = json!(ADAPTER_COMMIT);
     downloads
         .spawn("attempt".into(), selection.clone(), {
             let result = result.clone();
@@ -231,25 +234,27 @@ async fn prepared_source_pins_its_adapter_and_stays_the_download_of_that_commit(
     let job = terminal(&downloads, "attempt").await;
     assert_eq!(job["state"], "succeeded");
     let source = |downloads: &Downloads| downloads.models.borrow().get(&id).unwrap().source.clone();
-    assert_eq!(source(&downloads).revision.as_deref(), Some("acquired-commit"));
-    assert_eq!(source(&downloads).adapter_revision.as_deref(), Some("adapter-commit"));
+    assert_eq!(source(&downloads).revision.as_deref(), Some(MODEL_COMMIT));
+    assert_eq!(source(&downloads).adapter_revision.as_deref(), Some(ADAPTER_COMMIT));
     assert_eq!(downloads.models.borrow().get(&id).unwrap().prepared, Some(result));
     assert_eq!(downloads.model_jobs(), vec![job.clone()]);
 
     // A load reports the model's commit and names the adapter's branch.
     let loaded = |commit: &str| {
-        let mut branch = selection.request()?;
-        branch.revision = Some("acquired-commit".into());
-        downloads
-            .models
-            .borrow_mut()
-            .record_loaded(&id, branch, Some(commit.into()), false, json!({}))
+        downloads.models.borrow_mut().record_loaded(
+            &id,
+            &selection,
+            Some(MODEL_COMMIT.into()),
+            Some(commit.into()),
+            false,
+            json!({}),
+        )
     };
-    loaded("adapter-commit")?;
+    loaded(ADAPTER_COMMIT)?;
     assert_eq!(downloads.model_jobs(), vec![job]);
     let retry = downloads.retry("attempt", "again".into()).unwrap();
-    assert_eq!(retry["source"]["revision"], "acquired-commit");
-    assert_eq!(retry["source"]["adapter_revision"], "adapter-commit");
+    assert_eq!(retry["source"]["revision"], MODEL_COMMIT);
+    assert_eq!(retry["source"]["adapter_revision"], ADAPTER_COMMIT);
     // Nothing is cached for the fixture names, so the offline retry stops at its adapter.
     let again = terminal(&downloads, "again").await;
     assert_eq!(again["state"], "failed");
@@ -260,7 +265,7 @@ async fn prepared_source_pins_its_adapter_and_stays_the_download_of_that_commit(
             .contains("resolve adapter test/adapter"),
         "{again}"
     );
-    assert_eq!(source(&downloads).adapter_revision.as_deref(), Some("adapter-commit"));
+    assert_eq!(source(&downloads).adapter_revision.as_deref(), Some(ADAPTER_COMMIT));
 
     // Once a load follows the branch to another commit, neither attempt is
     // the record's download.

@@ -63,15 +63,22 @@ pub(super) fn within(path: &Path, root: &Path) -> Result<bool> {
 }
 
 pub(crate) fn effective_cache_dir(source: &str, explicit: Option<&Path>) -> Option<PathBuf> {
+    cache_for(
+        !Path::new(source).is_absolute() && !Path::new(source).exists(),
+        explicit,
+    )
+}
+
+pub(crate) fn cache_for(hub: bool, explicit: Option<&Path>) -> Option<PathBuf> {
     if let Some(path) = explicit {
         return Some(path.to_path_buf());
     }
     #[cfg(feature = "hf-hub")]
-    if !Path::new(source).is_absolute() && !Path::new(source).exists() {
+    if hub {
         return Some(clumsy_transformer::pretrained::default_hub_cache_dir());
     }
     #[cfg(not(feature = "hf-hub"))]
-    let _ = source;
+    let _ = hub;
     None
 }
 

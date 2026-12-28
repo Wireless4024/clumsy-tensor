@@ -46,7 +46,7 @@ struct State {
 #[derive(Clone, Serialize)]
 #[serde(untagged)]
 enum Acquisition {
-    Text(Selection),
+    Text(Box<Selection>),
     Preset(Box<presets::Selection>),
     #[cfg(feature = "hf-hub")]
     Library(Box<library::Acquisition>),
@@ -247,12 +247,12 @@ impl Downloads {
         self.spawn_job(
             id,
             Some(model),
-            Acquisition::Text(selection),
+            Acquisition::Text(Box::new(selection)),
             move |selection, progress| {
                 let Acquisition::Text(selection) = selection else {
                     unreachable!()
                 };
-                prepare(selection, progress)
+                prepare(*selection, progress)
             },
         )
     }
@@ -468,16 +468,22 @@ impl Downloads {
                     ));
                 }
                 if let Some(revision) = job.revision() {
-                    selected.revision = revision;
+                    selected.model.pin(&revision).map_err(ApiError::internal)?;
                 }
                 if let Some(revision) = job.adapter_revision() {
-                    selected.adapter_revision = Some(revision);
+                    selected
+                        .adapter
+                        .as_mut()
+                        .context("missing registered adapter")
+                        .map_err(ApiError::internal)?
+                        .pin(&revision)
+                        .map_err(ApiError::internal)?;
                 }
             }
             (selection, job.model.clone())
         };
         match selection {
-            Acquisition::Text(selection) => self.start_as(next_id, model.expect("text model ID"), selection),
+            Acquisition::Text(selection) => self.start_as(next_id, model.expect("text model ID"), *selection),
             Acquisition::Preset(selection) => self.start_preset(next_id, *selection),
             #[cfg(feature = "hf-hub")]
             Acquisition::Library(selection) => self.start_library(next_id, model.expect("library ID"), *selection),
@@ -571,54 +577,20 @@ fn not_found() -> ApiError {
 
 async fn prepare(selection: &Selection, progress: LoadProgress) -> (Result<Value>, Option<Value>) {
     // An acquisition that names an adapter is complete only with its files.
-    let adapter = match &selection.adapter {
-        Some(adapter) => {
-            match resolve_adapter(
-                adapter,
-                selection.adapter_revision.as_deref(),
-                selection.cache_dir.as_deref(),
-                selection.offline,
-                progress.clone(),
-            )
-            .await
-            {
-                Ok(adapter) => adapter.resolved_revision().map(str::to_owned),
-                Err(error) => return (Err(error), None),
-            }
-        }
-        None => None,
+    let adapter = match selection.acquire_adapter(progress.clone()).await {
+        Ok(adapter) => adapter.and_then(|adapter| adapter.resolved_revision().map(str::to_owned)),
+        Err(error) => return (Err(error), None),
     };
-    let options = PretrainedOptions {
-        revision: Some(selection.revision.as_str().into()),
-        subfolder: Some(selection.subfolder.as_str().into()),
-        cache_dir: selection.cache_dir.clone(),
-        local_files_only: selection.offline,
-        progress: Some(progress),
-        hub_runtime: HubRuntime::CurrentTokio,
-        ..Default::default()
-    };
+    let checkpoint = selection.checkpoint(progress);
     #[cfg(feature = "ggml")]
-    if let Some(selected) = configuration::split_source(&selection.model, &selection.subfolder) {
-        let result = async {
-            let selected = if selection.is_local() {
-                std::path::absolute(selected)?
-            } else {
-                selected
-            };
-            let mut options = options;
-            if std::path::Path::new(&selection.model).is_dir() {
-                options.subfolder = None;
-            }
-            let split = clumsy_transformer::pretrained::GgufSplit::select(
-                selected.to_str().context("GGUF split selector is not UTF-8")?,
-            )
-            .context("invalid GGUF split selector")?;
-            Ok(serde_json::to_value(split.acquire(options).await?)?)
-        }
-        .await;
+    if checkpoint.is_split() {
+        let result = checkpoint
+            .acquire_split()
+            .await
+            .and_then(|split| Ok(serde_json::to_value(split)?));
         return (with_adapter_revision(result, adapter.as_deref()), None);
     }
-    let source = match PretrainedSource::resolve(&selection.model, options).await {
+    let source = match PretrainedSource::from_source(checkpoint).await {
         Ok(source) => source,
         Err(error) => return (Err(error), None),
     };
@@ -665,12 +637,7 @@ pub(super) async fn inspect(
     let source = controller
         .models
         .borrow()
-        .validate_load(
-            &selection.default_id(),
-            &selection
-                .request()
-                .map_err(|error| ApiError::invalid("source", format!("{error:#}")))?,
-        )
+        .validate_load(&selection.default_id(), &selection)
         .map_err(|error| ApiError::invalid("source", format!("{error:#}")))?;
     selection.cache_dir = source.cache_dir;
     selection.offline = true;

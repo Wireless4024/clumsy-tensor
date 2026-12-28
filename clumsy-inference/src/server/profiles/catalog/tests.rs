@@ -1,6 +1,67 @@
 use super::*;
 
 use crate::server::fixture::Directory;
+fn profile_key(id: &str) -> Result<PathBuf> {
+    super::profile_key(&Location::parse(id, Default::default())?)
+}
+
+#[test]
+fn explicit_hub_origins_survive_profile_edits_and_registry_replay() -> Result<()> {
+    let root = Directory::new()?;
+    let profiles = root.0.join("profiles");
+    let directory = profiles.join("src/server");
+    fs::create_dir_all(&directory)?;
+    let path = directory.join("settings.json");
+    fs::write(
+        &path,
+        json!({"format":FORMAT,"source":{"kind":"hub", "id":"unused/model", "revision":"saved", "subfolder":"nested"}})
+            .to_string(),
+    )?;
+    let request = serde_json::from_value(
+        json!({"model":"https://hf.co/src/server", "adapter":"https://hf.co/src/server/tree/trained", "offline":true}),
+    )?;
+    let profile = Profile::resolve_with_environment(Some(&profiles), &request, None, DeviceSelector::Cpu)?;
+    let selection = &profile.selection;
+    assert_eq!(profile.directory(), Some(directory.as_path()));
+    assert_eq!(selection.revision(), "saved");
+    assert_eq!(selection.subfolder(), "nested");
+    assert_eq!(profile.snapshot()["requested"]["settings"]["source"]["kind"], "hub");
+    assert!(Selection::resolve(None, &self::request(Path::new("src/server")))?.is_local());
+    let mut registry = models::Registry::open(Some(&profiles))?;
+    fs::write(path, "{")?;
+    registry.validate_load("alias", selection)?;
+    let started = registry.begin_acquisition("alias", selection.clone(), "attempt")?;
+    assert!(started.cache_dir.is_some());
+    let reopened = models::Registry::open(Some(&profiles))?.selection("alias")?;
+    for selected in [started, reopened] {
+        assert!(matches!(
+            selected.checkpoint(LoadProgress::default()).origin(),
+            Origin::Hub { .. }
+        ));
+        assert!(matches!(
+            selected.adapter.as_ref().unwrap().origin(),
+            Origin::Hub { .. }
+        ));
+        assert_eq!(selected.revision(), "saved");
+        assert_eq!(selected.adapter_revision(), Some("trained"));
+        assert_eq!(selected.request()?.model, "src/server");
+    }
+    Ok(())
+}
+
+#[test]
+fn rechecking_a_missing_local_model_never_redirects_it() -> Result<()> {
+    let root = Directory::new()?;
+    let model = root.0.join("model");
+    fs::create_dir(&model)?;
+    let selection = Selection::resolve(None, &request(&model))?;
+    let registry = models::Registry::open(None)?;
+    registry.validate_load("local", &selection)?;
+    fs::remove_dir(&model)?;
+    assert!(registry.validate_load("local", &selection).is_err());
+    Ok(())
+}
+
 fn request(model: &Path) -> SourceRequest {
     serde_json::from_value(json!({"model":model})).unwrap()
 }
@@ -19,9 +80,9 @@ fn copied_urls_share_canonical_profiles_and_override_only_inherited_selectors() 
     let input: SourceRequest = serde_json::from_value(json!({
         "model":"https://huggingface.co/org/repo/tree/release/encoder/"}))?;
     let selected = Selection::resolve(Some(&profiles), &input)?;
-    assert_eq!(selected.model, "org/repo");
-    assert_eq!(selected.revision, "release");
-    assert_eq!(selected.subfolder, "encoder");
+    assert_eq!(selected.model.identifier(), "org/repo");
+    assert_eq!(selected.revision(), "release");
+    assert_eq!(selected.subfolder(), "encoder");
     assert_eq!(selected.profile_directory, Some(profiles.join("org/repo")));
     let mut conflict = input;
     conflict.revision = Some("main".into());
@@ -31,9 +92,9 @@ fn copied_urls_share_canonical_profiles_and_override_only_inherited_selectors() 
         &serde_json::from_value(json!({
         "model":"https://huggingface.co/org/repo/resolve/v1/weights/Q4.gguf?download=true"}))?,
     )?;
-    assert_eq!(exact.model, "org/repo/weights/Q4.gguf");
-    assert_eq!(exact.revision, "v1");
-    assert_eq!(exact.subfolder, "");
+    assert_eq!(exact.model.identifier(), "org/repo/weights/Q4.gguf");
+    assert_eq!(exact.revision(), "v1");
+    assert_eq!(exact.subfolder(), "");
     assert_eq!(exact.profile_directory, Some(profiles.join("org/repo/weights/Q4.gguf")));
     Ok(())
 }
@@ -55,9 +116,9 @@ fn adapter_url_folders_select_the_peft_factor_file_and_keep_their_revision() -> 
             None,
             &serde_json::from_value(json!({"model":"base/model", "adapter":url}))?,
         )?;
-        assert_eq!(selected.adapter.as_deref(), Some(expected));
-        assert_eq!(selected.adapter_revision.as_deref(), Some("trained"));
-        assert_eq!(selected.request()?.adapter, selected.adapter);
+        assert_eq!(selected.adapter_id().as_deref(), Some(expected));
+        assert_eq!(selected.adapter_revision(), Some("trained"));
+        assert_eq!(selected.request()?.adapter.as_deref(), Some(expected));
         assert!(
             Selection::resolve(
                 None,
@@ -125,17 +186,17 @@ fn preparation_inherits_only_source_preferences_and_keeps_explicit_source() -> R
     // Invalid numerical preferences and environment placement do not gate acquisition.
     fs::write(profiles.join("model/placement.json"), "{")?;
     let selected = Selection::resolve(Some(&profiles), &request(&model))?;
-    assert_eq!(selected.model, model.to_str().unwrap());
-    assert_eq!(selected.revision, "saved");
-    assert_eq!(selected.subfolder, "nested");
+    assert_eq!(selected.model.identifier(), model.to_str().unwrap());
+    assert_eq!(selected.revision(), "saved");
+    assert_eq!(selected.subfolder(), "nested");
     assert!(
         Settings::read(&path).is_err(),
         "deployment loading must still reject invalid settings"
     );
     let explicit: SourceRequest = serde_json::from_value(json!({"model":model,"revision":"new","subfolder":""}))?;
     let explicit = Selection::resolve(Some(&profiles), &explicit)?;
-    assert_eq!(explicit.revision, "new");
-    assert_eq!(explicit.subfolder, "");
+    assert_eq!(explicit.revision(), "new");
+    assert_eq!(explicit.subfolder(), "");
     assert_eq!(serde_json::from_slice::<Value>(&fs::read(path)?)?, settings);
     assert!(!profiles.join("model/catalog.json").exists());
     for body in [
@@ -150,13 +211,12 @@ fn preparation_inherits_only_source_preferences_and_keeps_explicit_source() -> R
 #[test]
 fn a_full_catalog_replaces_only_the_oldest_distinct_hint() -> Result<()> {
     let directory = Directory::new()?;
-    let request = serde_json::from_value(json!({"model":"owner/repo"}))?;
-    let mut selected = Selection::resolve(Some(&directory.0), &request)?;
+    let mut request: SourceRequest = serde_json::from_value(json!({"model":"owner/repo"}))?;
     for index in (0..MAX_LOCATIONS).chain([0, MAX_LOCATIONS]) {
-        selected.revision = index.to_string();
-        selected.remember()?;
+        request.revision = Some(index.to_string());
+        Selection::resolve(Some(&directory.0), &request)?.remember()?;
     }
-    let catalog = Catalog::read(selected.profile_directory.as_ref().unwrap())?;
+    let catalog = Catalog::read(&directory.0.join("owner/repo"))?;
     assert_eq!(catalog.sources.len(), MAX_LOCATIONS);
     for (index, source) in catalog.sources.iter().enumerate() {
         assert_eq!(source.revision, Some((index + 1).to_string()));

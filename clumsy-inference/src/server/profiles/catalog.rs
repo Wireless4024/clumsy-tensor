@@ -1,6 +1,17 @@
 //! Discovery hints are independent of deployment preferences and load admission.
 //! A recorded location never redirects an explicit acquisition or load request.
 use super::*;
+use clumsy_transformer::{
+    AdapterSource,
+    HubRuntime,
+    PretrainedOptions,
+    pretrained::{
+        Origin,
+        Source as Location,
+    },
+    progress::LoadProgress,
+};
+use std::borrow::Cow;
 
 const CATALOG_FORMAT: &str = "clumsy.inference.catalog.v1";
 const CATALOG_FILE: &str = "catalog.json";
@@ -25,52 +36,46 @@ pub(crate) struct SourceRequest {
     pub adapter_revision: Option<String>,
 }
 
-/// Adapter requests carry no separate subfolder selector. A copied folder URL
-/// selects the ordinary PEFT factor file within that folder.
-pub(super) fn normalize_adapter(
-    identifier: Option<&str>,
-    revision: Option<&str>,
-) -> Result<(Option<String>, Option<String>)> {
-    let Some(identifier) = identifier else {
-        return Ok((None, revision.map(str::to_owned)));
-    };
-    let Some(reference) = clumsy_transformer::pretrained::HubReference::parse_url(identifier)? else {
-        return Ok((Some(identifier.to_owned()), revision.map(str::to_owned)));
-    };
-    ensure!(
-        reference
-            .file
-            .as_deref()
-            .is_none_or(|file| file.ends_with(".safetensors")),
-        "an adapter file URL must select safetensors factors"
-    );
-    let source = match reference.subfolder.as_deref().filter(|folder| !folder.is_empty()) {
-        Some(folder) => format!("{}/{folder}/{}", reference.repository, clumsy_nn::peft::WEIGHTS),
-        None => reference.source().into_string(),
-    };
-    Ok((Some(source), reference.resolve_revision(revision)?.map(str::to_owned)))
+impl SourceRequest {
+    /// A registered name refers to its captured origins; explicit acquisition
+    /// selectors still override the recorded ones.
+    pub fn override_registered(self, mut saved: Self) -> Self {
+        saved.revision = self.revision.or(saved.revision);
+        saved.subfolder = self.subfolder.or(saved.subfolder);
+        saved.chat_assets = self.chat_assets.or(saved.chat_assets);
+        saved.cache_dir = self.cache_dir.or(saved.cache_dir);
+        saved.offline |= self.offline;
+        saved.adapter_revision = self.adapter_revision.or(saved.adapter_revision);
+        saved
+    }
 }
 
 /// Acquisition intent is resolved once. Retry keeps this snapshot rather than
 /// re-reading preferences that may have changed since the original request.
-#[derive(Clone, Serialize)]
+#[derive(Clone, Debug)]
 pub(crate) struct Selection {
-    pub model: String,
-    pub revision: String,
-    pub subfolder: String,
+    pub model: Location,
+    pub adapter: Option<Location>,
     pub chat_assets: Option<PathBuf>,
     pub cache_dir: Option<PathBuf>,
     pub offline: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub adapter: Option<String>,
-    /// Present exactly when an adapter is.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub adapter_revision: Option<String>,
     pub profile_directory: Option<PathBuf>,
-    #[serde(skip)]
-    kind: SourceKind,
-    #[serde(skip)]
-    local_adapter: bool,
+}
+
+impl Serialize for Selection {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        #[derive(Serialize)]
+        struct View<'a> {
+            #[serde(flatten)]
+            source: SourceRequest,
+            profile_directory: Option<&'a Path>,
+        }
+        View {
+            source: self.intent(),
+            profile_directory: self.profile_directory.as_deref(),
+        }
+        .serialize(serializer)
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -99,15 +104,52 @@ impl Catalog {
 
 impl Selection {
     pub fn is_local(&self) -> bool {
-        matches!(self.kind, SourceKind::Local)
+        !matches!(self.model.origin(), Origin::Hub { .. })
+    }
+
+    pub fn revision(&self) -> &str {
+        self.model.options().revision()
+    }
+    pub fn subfolder(&self) -> &str {
+        self.model.options().subfolder()
+    }
+
+    /// The wire format has no separate adapter subfolder selector.
+    pub fn adapter_id(&self) -> Option<Cow<'_, str>> {
+        self.adapter.as_ref().map(|adapter| {
+            let folder = adapter.options().subfolder();
+            if folder.is_empty() {
+                adapter.identifier()
+            } else {
+                Cow::Owned(format!(
+                    "{}/{folder}/{}",
+                    adapter.identifier(),
+                    clumsy_nn::peft::WEIGHTS
+                ))
+            }
+        })
+    }
+
+    pub fn adapter_revision(&self) -> Option<&str> {
+        self.adapter.as_ref().map(|adapter| adapter.options().revision())
     }
 
     /// The ID this source registers under when its request names none.
     pub fn default_id(&self) -> String {
-        super::super::configuration::default_model_id(&self.model, self.adapter.as_deref())
+        super::super::configuration::default_model_id(&self.model.identifier(), self.adapter_id().as_deref())
     }
 
     pub fn resolve(root: Option<&Path>, request: &SourceRequest) -> Result<Self> {
+        Self::select(root, request, false, Self::preferences)
+    }
+
+    /// Captured local paths are absolute. A relative registration is always a
+    /// Hub source, even if a local namesake has appeared since registration.
+    pub fn captured(root: Option<&Path>, request: &SourceRequest) -> Result<Self> {
+        Self::select(root, request, true, |_| Ok(None))
+    }
+
+    fn preferences(path: &Path) -> Result<Option<Source>> {
         // Deployment selectors validate during deserialization. Read only the
         // source projection here so invalid device/KV/numerical preferences do
         // not prevent acquiring files that can be loaded with corrected settings.
@@ -116,66 +158,72 @@ impl Selection {
             format: String,
             source: Option<Source>,
         }
-        let reference = clumsy_transformer::pretrained::HubReference::parse_url(&request.model)?;
-        let normalized = reference
-            .as_ref()
-            .map(clumsy_transformer::pretrained::HubReference::source);
-        let identifier = normalized.as_deref().unwrap_or(&request.model);
-        let key = profile_key(identifier)?;
-        let directory = root.map(|root| root.join(key));
-        let model = Path::new(identifier);
-        let saved = if let Some(directory) = &directory {
-            ensure_separate_profile(directory, model)?;
-            let path = directory.join("settings.json");
-            if let Some(json) = read_optional(&path)? {
-                let saved: SourcePreferences = serde_json::from_str(&json)
-                    .with_context(|| format!("parse source preferences {}", path.display()))?;
-                ensure!(
-                    saved.format == FORMAT,
-                    "unsupported settings format {:?} in {}",
-                    saved.format,
-                    path.display()
-                );
-                saved.source
+        let saved = read_settings::<SourcePreferences>(path, |s| &s.format)?;
+        Ok(saved.and_then(|s| s.source))
+    }
+
+    pub(super) fn for_load(root: Option<&Path>, request: &LoadRequest) -> Result<(Self, Option<Settings>)> {
+        let source = SourceRequest {
+            model: request.model.clone(),
+            revision: request.overrides.revision.clone(),
+            subfolder: request.overrides.subfolder.clone(),
+            chat_assets: request.chat_assets.clone(),
+            cache_dir: request.cache_dir.clone(),
+            offline: request.offline,
+            adapter: request.adapter.clone(),
+            adapter_revision: request.adapter_revision.clone(),
+        };
+        let mut settings = None;
+        let selection = Self::select(root, &source, request.registered, |path| {
+            settings = Settings::read(path)?;
+            Ok(settings.as_ref().and_then(|s| s.source.clone()))
+        })?;
+        Ok((selection, settings))
+    }
+
+    fn select(
+        root: Option<&Path>,
+        request: &SourceRequest,
+        captured: bool,
+        preferences: impl FnOnce(&Path) -> Result<Option<Source>>,
+    ) -> Result<Self> {
+        let parse = |id: &str, options, adapter| {
+            if captured && !Path::new(id).is_absolute() {
+                Location::hub(id, options)
+            } else if adapter {
+                Location::adapter(id, options)
             } else {
-                None
+                Location::parse(id, options)
             }
-        } else {
-            None
         };
-        let explicit_revision = match &reference {
-            Some(reference) => reference.resolve_revision(request.revision.as_deref())?,
-            None => request.revision.as_deref(),
-        };
-        let explicit_subfolder = match &reference {
-            Some(reference) => reference.resolve_subfolder(request.subfolder.as_deref())?,
-            None => request.subfolder.as_deref(),
-        };
-        let revision = explicit_revision
-            .map(str::to_owned)
-            .or_else(|| saved.as_ref().and_then(|source| source.revision.clone()))
-            .unwrap_or_else(|| "main".into());
-        let subfolder = explicit_subfolder
-            .map(str::to_owned)
-            .or_else(|| saved.as_ref().and_then(|source| source.subfolder.clone()))
-            .unwrap_or_default();
-        ensure!(!revision.is_empty(), "revision must not be empty");
-        ensure!(
-            subfolder.is_empty() || clumsy_nn::is_asset_path(&subfolder),
-            "subfolder must be relative without parent traversal"
-        );
-        let checkpoint_file =
-            model.is_file() || (!model.is_dir() && identifier.ends_with(".gguf") && identifier.split('/').count() > 2);
-        ensure!(
-            !checkpoint_file || subfolder.is_empty(),
-            "a checkpoint file cannot have a subfolder"
-        );
-        if let Some(directory) = &directory
-            && model.is_dir()
-            && !subfolder.is_empty()
-        {
-            ensure_separate_profile(directory, &model.join(&subfolder))?;
+        let mut model = parse(
+            &request.model,
+            PretrainedOptions {
+                revision: request.revision.as_deref().map(Into::into),
+                subfolder: request.subfolder.as_deref().map(Into::into),
+                ..Default::default()
+            },
+            false,
+        )?;
+        // Disposable loads need no profile lookup. As before, report invalid
+        // deployment settings before enforcing server naming at admission.
+        let directory = root
+            .map(|root| profile_key(&model).map(|key| root.join(key)))
+            .transpose()?;
+        if let Some(directory) = &directory {
+            if let Origin::Directory(path) = model.origin() {
+                ensure_separate_profile(directory, path)?;
+            }
+            if let Some(saved) = preferences(&directory.join("settings.json"))? {
+                model = model.with_defaults(saved.revision.as_deref(), saved.subfolder.as_deref())?;
+            }
+            if let Origin::Directory(path) = model.origin()
+                && !model.options().subfolder().is_empty()
+            {
+                ensure_separate_profile(directory, &path.join(model.options().subfolder()))?;
+            }
         }
+        ensure!(!model.options().revision().is_empty(), "revision must not be empty");
         ensure!(
             request
                 .adapter
@@ -187,32 +235,105 @@ impl Selection {
             request.adapter.is_some() || request.adapter_revision.is_none(),
             "an adapter revision requires an adapter"
         );
-        let (adapter, adapter_revision) =
-            normalize_adapter(request.adapter.as_deref(), request.adapter_revision.as_deref())?;
-        let adapter_revision = adapter
-            .as_ref()
-            .map(|_| adapter_revision.unwrap_or_else(|| "main".into()));
-        ensure!(
-            adapter_revision.as_ref().is_none_or(|revision| !revision.is_empty()),
-            "adapter revision must not be empty"
-        );
+        let adapter = request
+            .adapter
+            .as_deref()
+            .map(|id| {
+                parse(
+                    id,
+                    PretrainedOptions {
+                        revision: request.adapter_revision.as_deref().map(Into::into),
+                        ..Default::default()
+                    },
+                    true,
+                )
+            })
+            .transpose()?;
+        if let Some(adapter) = &adapter {
+            ensure!(
+                !adapter.options().revision().is_empty(),
+                "adapter revision must not be empty"
+            );
+            if let Origin::Hub { file: Some(file), .. } = adapter.origin() {
+                ensure!(
+                    file.ends_with(".safetensors"),
+                    "an adapter file URL must select safetensors factors"
+                );
+            }
+        }
         Ok(Self {
-            model: identifier.to_owned(),
-            revision,
-            subfolder,
+            model,
+            adapter,
             chat_assets: request.chat_assets.clone(),
             cache_dir: request.cache_dir.clone(),
             offline: request.offline,
-            local_adapter: adapter.as_ref().is_some_and(|adapter| Path::new(adapter).exists()),
-            adapter,
-            adapter_revision,
             profile_directory: directory,
-            kind: if model.is_dir() || model.is_file() {
+        })
+    }
+
+    fn intent(&self) -> SourceRequest {
+        SourceRequest {
+            model: self.model.identifier().into_owned(),
+            revision: Some(self.revision().into()),
+            subfolder: Some(self.subfolder().into()),
+            cache_dir: self.cache_dir.clone(),
+            chat_assets: self.chat_assets.clone(),
+            offline: self.offline,
+            adapter: self.adapter_id().map(Cow::into_owned),
+            adapter_revision: self.adapter_revision().map(Into::into),
+        }
+    }
+
+    pub(super) fn hint(&self) -> Source {
+        Source {
+            kind: if self.is_local() {
                 SourceKind::Local
             } else {
                 SourceKind::Hub
             },
-        })
+            id: self.model.identifier().into_owned(),
+            revision: Some(self.revision().into()),
+            subfolder: Some(self.subfolder().into()),
+        }
+    }
+
+    pub fn recheck(&self) -> Result<()> {
+        if self.profile_directory.is_none() {
+            profile_key(&self.model)?;
+        }
+        for source in std::iter::once(&self.model).chain(&self.adapter) {
+            match source.origin() {
+                Origin::File(path) => ensure!(path.is_file(), "local file unavailable: {}", path.display()),
+                Origin::Directory(path) => ensure!(path.is_dir(), "local directory unavailable: {}", path.display()),
+                Origin::Hub { .. } => (),
+            }
+        }
+        if let (Some(directory), Origin::Directory(path)) = (&self.profile_directory, self.model.origin()) {
+            ensure_separate_profile(directory, path)?;
+            if !self.subfolder().is_empty() {
+                ensure_separate_profile(directory, &path.join(self.subfolder()))?;
+            }
+        }
+        Ok(())
+    }
+
+    fn transfer(&self, location: &Location, progress: LoadProgress) -> Location {
+        location
+            .clone()
+            .with_transfer(self.cache_dir.clone(), self.offline, HubRuntime::CurrentTokio, progress)
+    }
+
+    pub fn checkpoint(&self, progress: LoadProgress) -> Location {
+        self.transfer(&self.model, progress)
+    }
+
+    pub async fn acquire_adapter(&self, progress: LoadProgress) -> Result<Option<AdapterSource>> {
+        let Some(adapter) = &self.adapter else { return Ok(None) };
+        progress.stage("resolving_adapter");
+        AdapterSource::from_source(self.transfer(adapter, progress))
+            .await
+            .map(Some)
+            .with_context(|| format!("resolve adapter {}", adapter.identifier()))
     }
 
     /// Capture acquisition intent without derived profile paths or source kinds.
@@ -230,33 +351,20 @@ impl Selection {
                     .join(path))
             }
         }
-        let model = if matches!(&self.kind, SourceKind::Local) {
-            absolute(Path::new(&self.model))?
-                .into_os_string()
-                .into_string()
-                .map_err(|_| anyhow::anyhow!("local model source is not UTF-8"))?
-        } else {
-            self.model.clone()
-        };
-        let adapter = match &self.adapter {
-            Some(adapter) if self.local_adapter => Some(
-                absolute(Path::new(adapter))?
+        let mut source = self.intent();
+        for (location, id) in
+            std::iter::once((&self.model, &mut source.model)).chain(self.adapter.iter().zip(&mut source.adapter))
+        {
+            if let Origin::File(path) | Origin::Directory(path) = location.origin() {
+                *id = absolute(path)?
                     .into_os_string()
                     .into_string()
-                    .map_err(|_| anyhow::anyhow!("local adapter source is not UTF-8"))?,
-            ),
-            adapter => adapter.clone(),
-        };
-        Ok(SourceRequest {
-            model,
-            revision: Some(self.revision.clone()),
-            subfolder: Some(self.subfolder.clone()),
-            chat_assets: self.chat_assets.as_deref().map(absolute).transpose()?,
-            cache_dir: self.cache_dir.as_deref().map(absolute).transpose()?,
-            offline: self.offline,
-            adapter,
-            adapter_revision: self.adapter_revision.clone(),
-        })
+                    .map_err(|_| anyhow::anyhow!("local source is not UTF-8"))?;
+            }
+        }
+        source.chat_assets = self.chat_assets.as_deref().map(absolute).transpose()?;
+        source.cache_dir = self.cache_dir.as_deref().map(absolute).transpose()?;
+        Ok(source)
     }
 
     /// Only source hints are persisted. Device/placement/sampling preferences,
@@ -266,18 +374,9 @@ impl Selection {
             return Ok(());
         };
         // Recheck the write boundary even for a retry after filesystem changes.
-        let model = Path::new(&self.model);
-        ensure_separate_profile(directory, model)?;
-        if model.is_dir() && !self.subfolder.is_empty() {
-            ensure_separate_profile(directory, &model.join(&self.subfolder))?;
-        }
+        self.recheck()?;
         let mut catalog = Catalog::read(directory)?;
-        let source = Source {
-            kind: self.kind.clone(),
-            id: self.model.clone(),
-            revision: Some(self.revision.clone()),
-            subfolder: Some(self.subfolder.clone()),
-        };
+        let source = self.hint();
         if catalog.sources.contains(&source) {
             return Ok(());
         }

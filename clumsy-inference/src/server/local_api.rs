@@ -42,7 +42,7 @@ pub(super) async fn save_defaults(
         serde_json::from_slice(&bytes).map_err(|error| ApiError::invalid("body", error.to_string()))?;
     library::resolve_load_request(controller, &mut request).await?;
     let profile = controller.resolve(&request)?;
-    if profile.directory.is_none() || request.generation.is_none() {
+    if profile.directory().is_none() || request.generation.is_none() {
         return Err(ApiError::invalid(
             "profile",
             "saving requires profiles enabled and complete generation defaults",
