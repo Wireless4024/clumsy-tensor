@@ -23,18 +23,8 @@ pub(super) struct Import {
 impl Import {
     pub fn from_gguf_layout(c: &Config, source: &SourceArchive<'_>, prefix: &str) -> Result<Self> {
         let mut import = Self::default();
-        let state = source.saved_state()?;
-        // GGUF supplies its bindings in the container; native full exports
-        // carry those same logical names as state aliases.
-        let info = |name: &str| {
-            state.state_info(if source.is_gguf() {
-                source.weight_name(name)?
-            } else {
-                name
-            })
-        };
         let mut record_dtype = |name: String| -> Result<()> {
-            let dtype = info(&name)?.dtype;
+            let dtype = source.saved_weight(&name)?.dtype;
             import.dtypes.insert(name, dtype);
             Ok(())
         };
@@ -59,8 +49,12 @@ impl Import {
             }
             record_dtype(format!("{prefix}.layers.{i}.layer_scalar"))?;
         }
-        import.packed_tokens = info(&format!("{prefix}.embed_tokens.weight"))?.encoding.is_some();
-        import.packed_ple = info(&format!("{prefix}.embed_tokens_per_layer.weight"))?
+        import.packed_tokens = source
+            .saved_weight(&format!("{prefix}.embed_tokens.weight"))?
+            .encoding
+            .is_some();
+        import.packed_ple = source
+            .saved_weight(&format!("{prefix}.embed_tokens_per_layer.weight"))?
             .encoding
             .is_some();
         // The converter represents proportional global RoPE with one divisor per
@@ -74,7 +68,7 @@ impl Import {
                 c.rope["full_attention"].rope_type != crate::rotary::RopeType::Yarn,
                 "Gemma global YaRN cannot be combined with a GGUF frequency table"
             );
-            let info = state.state_info("rope_freqs.weight")?;
+            let info = source.saved_weight("rope_freqs.weight")?;
             ensure!(
                 info.dtype == DType::F32
                     && info.encoding.is_none()

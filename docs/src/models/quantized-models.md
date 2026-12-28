@@ -179,6 +179,7 @@ After the projection list and output mode, supply AdamW steps, tokens per window
 
 - `trainable-only`: complete packed replacements for the selected weights, not deltas. Set `ModelLoadOptions::qat_replacements` to the file when loading the original GGUF. Reload verifies the content of the base, including split parts.
 - `full`: a standalone Clumsy-native inference checkpoint. `AutoTransformerModel::from_checkpoint` needs no original GGUF. Unselected weights are copied without decoding. The tokenizer is separate in both modes; neither file contains optimizer state.
+  Qwen3.5 checkpoints with GGUF layout must include the [DeltaNet aliases](../tensors/quantization.md#ggml-blocks-and-gguf-imports). Older full exports without them cannot be loaded by name.
 - `gguf`: writes `trained.safetensors` (trainable-only), then applies it to a **new copy** of the local single-file GGUF and scores `trained.gguf`. The input stays untouched; both outputs are kept. In-place patching remains a separate, explicit operation below.
 
 #### Apply packed replacements to a GGUF

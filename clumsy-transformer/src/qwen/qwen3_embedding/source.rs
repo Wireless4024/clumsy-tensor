@@ -311,28 +311,30 @@ async fn open_weights(path: &Path, config: &Config) -> Result<SourceArchive<'sta
     if path.extension().is_some_and(|extension| extension == "gguf") {
         #[cfg(feature = "ggml")]
         {
-            use clumsy_nn::MetadataValue;
+            use crate::model::gguf::{
+                HeadGeometry,
+                TextGeometry,
+            };
             let archive = clumsy_nn::GgufArchive::open(path).await?;
-            crate::qwen::gguf::TextHeader {
-                block_count: config.backbone.num_hidden_layers.try_into()?,
-                context_length: config.backbone.max_position_embeddings.try_into()?,
-                embedding_length: config.embedding.hidden_size.try_into()?,
+            TextGeometry {
+                num_hidden_layers: config.backbone.num_hidden_layers.try_into()?,
+                max_position_embeddings: config.backbone.max_position_embeddings.try_into()?,
+                hidden_size: config.embedding.hidden_size.try_into()?,
                 feed_forward_length: config.backbone.intermediate_size.try_into()?,
-                heads: config.backbone.num_attention_heads.try_into()?,
-                kv_heads: config.backbone.num_key_value_heads.try_into()?,
-                rms_epsilon: config.backbone.rms_norm_eps,
-                rope_base: config.rope.rope_theta,
+                num_attention_heads: config.backbone.num_attention_heads.try_into()?,
+                num_key_value_heads: config.backbone.num_key_value_heads.try_into()?,
+                rms_norm_eps: config.backbone.rms_norm_eps,
+                rope_theta: config.rope.rope_theta,
             }
             .check(&archive, "qwen3", "embed_tokens.weight", config.embedding.vocab_size)?;
-            let metadata = archive.metadata();
-            for field in ["attention.key_length", "attention.value_length", "rope.dimension_count"] {
-                if let Some(value) = metadata.get(format!("qwen3.{field}").as_str()) {
-                    ensure!(
-                        matches!(value, MetadataValue::U32(value) if *value as usize == config.backbone.head_dim),
-                        "GGUF {field} disagrees with embedding head width"
-                    );
-                }
-            }
+            let head: HeadGeometry<Option<u32>, Option<u32>> = archive.deserialize_metadata("qwen3")?;
+            ensure!(
+                [head.key_length, head.value_length, head.rotary]
+                    .into_iter()
+                    .flatten()
+                    .all(|width| width as usize == config.backbone.head_dim),
+                "GGUF disagrees with embedding head width"
+            );
             return archive.into_inference_weight_source();
         }
         #[cfg(not(feature = "ggml"))]

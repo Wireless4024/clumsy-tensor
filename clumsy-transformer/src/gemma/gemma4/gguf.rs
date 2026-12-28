@@ -108,6 +108,7 @@ pub(super) fn tokenizer(archive: &GgufArchive<'_>, vocab_size: usize) -> Result<
 pub(super) fn config(a: &GgufArchive<'_>) -> Result<Config> {
     use crate::model::gguf::{
         Eos,
+        HeadGeometry,
         TextGeometry,
     };
     #[derive(serde::Deserialize)]
@@ -119,7 +120,6 @@ pub(super) fn config(a: &GgufArchive<'_>) -> Result<Config> {
     }
     #[derive(serde::Deserialize)]
     struct Gemma {
-        feed_forward_length: MetadataSizes,
         #[serde(rename = "attention.shared_kv_layers")]
         shared: u32,
         #[serde(rename = "attention.sliding_window_pattern")]
@@ -139,7 +139,8 @@ pub(super) fn config(a: &GgufArchive<'_>) -> Result<Config> {
         window: u32,
         final_logit_softcapping: Option<f32>,
     }
-    let common: TextGeometry = a.deserialize_metadata("gemma4")?;
+    let common: TextGeometry<MetadataSizes> = a.deserialize_metadata("gemma4")?;
+    let head: HeadGeometry = a.deserialize_metadata("gemma4")?;
     let fields: Gemma = a.deserialize_metadata("gemma4")?;
     // JSON has no non-finite numbers; a present cap must not turn into null.
     ensure!(
@@ -155,15 +156,14 @@ pub(super) fn config(a: &GgufArchive<'_>) -> Result<Config> {
         "Gemma GGUF supports global frequency factors, not explicit rotary scaling"
     );
     let tokenizer: TokenIds = a.deserialize_metadata("")?;
-    let layers = common.num_hidden_layers as usize;
+    let layers = common.layers(a)?;
     let shared = fields.shared as usize;
-    ensure!(
-        layers > shared && layers <= a.tensors().len(),
-        "invalid Gemma shared-KV geometry"
-    );
+    ensure!(layers > shared, "invalid Gemma shared-KV geometry");
+    let scope = super::decoder_scope(a.tensors());
+    let vocab = common.embedding_rows(a, &format!("{scope}.embed_tokens.weight"))?;
     let sliding = fields.sliding;
     ensure!(sliding.len() == layers, "Gemma layer pattern length mismatch");
-    let widths = fields
+    let widths = common
         .feed_forward_length
         .or_repeat(layers)
         .context("gemma4.feed_forward_length")?;
@@ -177,11 +177,6 @@ pub(super) fn config(a: &GgufArchive<'_>) -> Result<Config> {
             && (!double || base.checked_mul(2) == Some(wide)),
         "unsupported Gemma MLP width pattern"
     );
-    let scope = super::decoder_scope(a.tensors());
-    let table = &a
-        .weight_tensor(&format!("{scope}.embed_tokens.weight"))?
-        .context("missing GGUF token embedding")?
-        .shape;
     let ple = &a
         .weight_tensor(&format!("{scope}.embed_tokens_per_layer.weight"))?
         .context("missing Gemma per-layer token embedding")?
@@ -189,14 +184,14 @@ pub(super) fn config(a: &GgufArchive<'_>) -> Result<Config> {
     let h = common.hidden_size as usize;
     let p = fields.embedding_length_per_layer_input as usize;
     ensure!(
-        table.len() == 2 && table[1] == h && ple.len() == 2 && Some(ple[1]) == p.checked_mul(layers),
+        ple.len() == 2 && Some(ple[1]) == p.checked_mul(layers),
         "invalid Gemma embedding tables"
     );
-    let global = common.key_length as usize;
+    let global = head.key_length as usize;
     let local = fields.key_swa as usize;
     ensure!(
-        common.value_length == common.key_length
-            && common.rotary == common.key_length
+        head.value_length == head.key_length
+            && head.rotary == head.key_length
             && fields.value_swa == fields.key_swa
             && fields.rotary_swa == fields.key_swa,
         "unsupported Gemma key/value or rotary dimensions"
@@ -225,7 +220,7 @@ pub(super) fn config(a: &GgufArchive<'_>) -> Result<Config> {
     }
     Ok(serde_json::from_value(serde_json::json!({
         "model_type": super::ARCHITECTURE.model_type,
-        "vocab_size": table[0],
+        "vocab_size": vocab,
         "bos_token_id": tokenizer.bos_token_id,
         "eos_token_id": a.deserialize_metadata::<Eos<Option<u32>>>("")?.eos_token_id,
         "pad_token_id": tokenizer.pad_token_id,

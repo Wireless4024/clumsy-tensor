@@ -221,6 +221,19 @@ pub enum EncodingRole {
     LinearAttentionOutput,
 }
 impl EncodingRole {
+    /// Full-attention and MLP modules shared by the encoder and HF adapter writer.
+    pub(crate) fn attention_or_mlp(module: &str) -> Option<Self> {
+        Some(match module {
+            "self_attn.q_proj" => Self::AttentionQuery,
+            "self_attn.k_proj" => Self::AttentionKey,
+            "self_attn.v_proj" => Self::AttentionValue,
+            "self_attn.o_proj" => Self::AttentionOutput,
+            "mlp.gate_proj" => Self::FfnGate,
+            "mlp.up_proj" => Self::FfnUp,
+            "mlp.down_proj" => Self::FfnDown,
+            _ => return None,
+        })
+    }
     pub const fn name(self) -> &'static str {
         match self {
             Self::AttentionQuery => "attention_query",
@@ -331,20 +344,13 @@ fn projection_role(name: &str) -> Option<(usize, EncodingRole)> {
         .or_else(|| name.strip_prefix("model.layers."))?;
     let (layer, rest) = rest.split_once('.')?;
     let layer = layer.parse::<usize>().ok()?;
-    let role = match rest {
-        "self_attn.q_proj.weight" => EncodingRole::AttentionQuery,
-        "self_attn.k_proj.weight" => EncodingRole::AttentionKey,
-        "self_attn.v_proj.weight" => EncodingRole::AttentionValue,
-        "self_attn.o_proj.weight" => EncodingRole::AttentionOutput,
-        "mlp.gate_proj.weight" => EncodingRole::FfnGate,
-        "mlp.up_proj.weight" => EncodingRole::FfnUp,
-        "mlp.down_proj.weight" => EncodingRole::FfnDown,
-        "linear_attn.in_proj_qkv.weight" => EncodingRole::LinearAttentionQkv,
-        "linear_attn.in_proj_z.weight" => EncodingRole::LinearAttentionGate,
-        "linear_attn.in_proj_a.weight" => EncodingRole::LinearAttentionA,
-        "linear_attn.in_proj_b.weight" => EncodingRole::LinearAttentionB,
-        "linear_attn.out_proj.weight" => EncodingRole::LinearAttentionOutput,
-        _ => return None,
+    let role = match rest.strip_suffix(".weight")? {
+        "linear_attn.in_proj_qkv" => EncodingRole::LinearAttentionQkv,
+        "linear_attn.in_proj_z" => EncodingRole::LinearAttentionGate,
+        "linear_attn.in_proj_a" => EncodingRole::LinearAttentionA,
+        "linear_attn.in_proj_b" => EncodingRole::LinearAttentionB,
+        "linear_attn.out_proj" => EncodingRole::LinearAttentionOutput,
+        module => EncodingRole::attention_or_mlp(module)?,
     };
     Some((layer, role))
 }

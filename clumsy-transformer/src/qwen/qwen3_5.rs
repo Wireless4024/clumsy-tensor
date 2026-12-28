@@ -745,7 +745,6 @@ impl Model {
             "Qwen layer schedule differs from the decoder layer count"
         );
         let layout = WeightLayout::from_archive(&source)?;
-        let bindings = layout.bindings(&config);
         let state = crate::vision::stored_state(&source)?;
         if paired_training {
             crate::vision::require_dense_training_source(&source, state.as_deref())?;
@@ -757,11 +756,10 @@ impl Model {
             if kind.as_ref() == "linear_attention" {
                 for (slot, name) in ["A_log", "dt_bias", "norm.weight"].into_iter().enumerate() {
                     let local = format!("{prefix}.layers.{index}.linear_attn.{name}");
-                    let key = bindings.get(&local).map_or(local.as_str(), AsRef::as_ref);
-                    // Native aliases and logical dtypes are header metadata, not physical payload names/types.
-                    let dtype = match &state {
-                        Some(state) => state.state_info(key)?.dtype,
-                        None => source.tensor(key)?.tensor_dtype()?,
+                    let dtype = if state.is_some() {
+                        source.saved_weight(&local)?.dtype
+                    } else {
+                        source.tensor(&local)?.tensor_dtype()?
                     };
                     ensure!(
                         matches!(dtype, DType::BF16 | DType::F32),
@@ -773,10 +771,8 @@ impl Model {
             delta_dtypes.push(dtypes);
         }
         let packed_table = layout == WeightLayout::Ggml
-            && state
-                .as_ref()
-                .context("missing GGUF weight descriptors")?
-                .state_info("token_embd.weight")?
+            && source
+                .saved_weight(&format!("{prefix}.embed_tokens.weight"))?
                 .encoding
                 .is_some();
         let replay_weights = packed_table
@@ -794,9 +790,7 @@ impl Model {
             source.into_owned(),
             vec![PlacementOwner::new("model", device.clone(), weight_budget)],
         )?;
-        let root = options
-            .projection_builder(&placement, prefix, paired_training.then_some("model.visual"))?
-            .with_bindings(&bindings)?;
+        let root = options.projection_builder(&placement, prefix, paired_training.then_some("model.visual"))?;
         let variables = root.pp(prefix);
         let (embedding, lm_head) = variables
             .pp("embed_tokens")

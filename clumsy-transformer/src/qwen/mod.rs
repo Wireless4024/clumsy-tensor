@@ -1,8 +1,6 @@
 //! Qwen model family.
 
 pub(crate) mod dense;
-#[cfg(feature = "ggml")]
-mod gguf;
 pub mod image2_1;
 pub mod qwen3_5;
 pub mod qwen3_asr;

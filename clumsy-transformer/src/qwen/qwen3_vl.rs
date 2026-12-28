@@ -153,19 +153,23 @@ impl Config {
     /// vocabulary projection are not part of text conditioning.
     #[cfg(feature = "ggml")]
     pub fn validate_gguf(&self, archive: &clumsy_nn::GgufArchive<'_>) -> Result<()> {
+        use crate::model::gguf::{
+            HeadGeometry,
+            TextGeometry,
+        };
         use clumsy_nn::{
             MetadataArray,
             MetadataValue,
         };
-        super::gguf::TextHeader {
-            block_count: self.decoder.num_hidden_layers.try_into()?,
-            context_length: self.decoder.max_position_embeddings.try_into()?,
-            embedding_length: self.embedding.hidden_size.try_into()?,
+        TextGeometry {
+            num_hidden_layers: self.decoder.num_hidden_layers.try_into()?,
+            max_position_embeddings: self.decoder.max_position_embeddings.try_into()?,
+            hidden_size: self.embedding.hidden_size.try_into()?,
             feed_forward_length: self.layer.intermediate_size.try_into()?,
-            heads: self.layer.num_attention_heads.try_into()?,
-            kv_heads: self.layer.num_key_value_heads.try_into()?,
-            rms_epsilon: self.layer.rms_norm_eps,
-            rope_base: self.rope.rope_theta,
+            num_attention_heads: self.layer.num_attention_heads.try_into()?,
+            num_key_value_heads: self.layer.num_key_value_heads.try_into()?,
+            rms_norm_eps: self.layer.rms_norm_eps,
+            rope_theta: self.rope.rope_theta,
         }
         .check(
             archive,
@@ -173,14 +177,14 @@ impl Config {
             &format!("{TEXT_SCOPE}.embed_tokens.weight"),
             self.embedding.vocab_size,
         )?;
-        let metadata = archive.metadata();
-        for key in ["qwen3vl.attention.key_length", "qwen3vl.attention.value_length"] {
-            ensure!(
-                matches!(metadata.get(key), Some(MetadataValue::U32(value)) if *value as usize == self.layer.head_dim),
-                "GGUF {key} disagrees with conditioning head width"
-            );
-        }
+        // The conditioning tower uses MRoPE sections, not a global rotary width.
+        let head: HeadGeometry<u32, Option<serde::de::IgnoredAny>> = archive.deserialize_metadata("qwen3vl")?;
+        ensure!(
+            head.key_length as usize == self.layer.head_dim && head.value_length == head.key_length,
+            "GGUF disagrees with conditioning head width"
+        );
         if let Some(sections) = self.rope.mrope_section {
+            let metadata = archive.metadata();
             let [t, h, w] = sections.map(i32::try_from);
             let expected = [t?, h?, w?, 0];
             ensure!(
@@ -411,17 +415,13 @@ impl TextEncoder {
             !(gguf && dense_training),
             "Qwen3-VL full-weight training requires dense BF16 weights, not GGUF"
         );
-        let state = gguf.then(|| source.saved_state()).transpose()?;
-        let packed_table = if let Some(state) = &state {
-            state
-                .state_info(source.weight_name(&format!("{TEXT_SCOPE}.embed_tokens.weight"))?)?
+        let packed_table = gguf
+            && source
+                .saved_weight(&format!("{TEXT_SCOPE}.embed_tokens.weight"))?
                 .encoding
-                .is_some()
-        } else {
-            false
-        };
+                .is_some();
         let mut norm_dtypes = Vec::new();
-        if let Some(state) = &state {
+        if gguf {
             for i in 0..config.decoder.num_hidden_layers {
                 let mut dtypes = [DType::BF16; 4];
                 for (slot, name) in [
@@ -434,7 +434,7 @@ impl TextEncoder {
                 .enumerate()
                 {
                     let name = format!("{TEXT_SCOPE}.layers.{i}.{name}.weight");
-                    let info = state.state_info(source.weight_name(&name)?)?;
+                    let info = source.saved_weight(&name)?;
                     ensure!(info.encoding.is_none(), "Qwen3-VL norms must remain dense");
                     dtypes[slot] = info.dtype;
                 }

@@ -192,14 +192,7 @@ impl Architecture {
             .as_ref()
             .context("architecture has no GGUF importer")?
             .architecture;
-        let found = source
-            .deserialize_metadata::<super::gguf::Architecture>("general")?
-            .architecture;
-        ensure!(
-            found == expected,
-            "expected GGUF architecture {expected}, found {found}"
-        );
-        Ok(())
+        super::gguf::check_architecture(source, expected)
     }
 }
 // Families own their model registrations; no model-name dispatch in forward or serving.
@@ -238,9 +231,7 @@ impl ArchiveConfig for TransformerConfig {
     /// Select the model-owned importer using the GGUF header, independent of its filename.
     #[cfg(feature = "ggml")]
     fn from_gguf_archive(archive: &clumsy_nn::GgufArchive<'_>) -> Result<Self> {
-        let name = archive
-            .deserialize_metadata::<super::gguf::Architecture>("general")?
-            .architecture;
+        let name = super::gguf::architecture(archive)?;
         let registration = registered_architectures()
             .filter_map(|registration| registration.gguf.as_ref())
             .find(|gguf| gguf.architecture == name)

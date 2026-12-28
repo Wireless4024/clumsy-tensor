@@ -349,6 +349,55 @@ async fn archive_bindings_require_unambiguous_architecture_specific_weights() ->
 }
 
 #[clumsy_compute_macros::test]
+async fn qwen35_delta_names_survive_full_native_export() -> Result<()> {
+    let packed = "blk.0.attn_qkv.weight";
+    let scalar = "blk.0.ssm_a";
+    let entries = [
+        (packed, vec![1, 32], 8, q8()),
+        (scalar, vec![1], 0, 2f32.to_le_bytes().into()),
+    ];
+    let (bytes, _) = file_with_arch(&entries, None, "gemma4");
+    let projection = "model.layers.0.linear_attn.in_proj_qkv";
+    let name = format!("{projection}.weight");
+    assert!(GgufArchive::from_bytes(&bytes)?.weight_tensor(&name)?.is_none());
+
+    let (bytes, _) = file_with_arch(&entries, None, "qwen35");
+    let archive = GgufArchive::from_bytes(&bytes)?;
+    assert!(std::ptr::eq(
+        archive.weight_tensor(&name)?.unwrap(),
+        archive.tensor(packed)?
+    ));
+    let source = archive.into_inference_weight_source()?.into_owned();
+    let placement = Placement::from_profile_with_budget(source.fork(), Device::Cpu, &Default::default(), None)?;
+    placement.configure_qat_projections(&[projection.into()], None)?;
+    let builder = placement.builder(DType::BF16)?;
+    clumsy_nn::linear_b(32, 1, false, builder.pp(projection)).await?;
+    builder
+        .with_dtype(DType::F32)
+        .with_group("delta", async |v| {
+            v.get_weight(&[1], "model.layers.0.linear_attn.A_log").await
+        })
+        .await?;
+    placement.resolve(None)?;
+    placement.materialize_training().await?;
+    let temp = Temp::new();
+    let full = temp.0.join("full.safetensors");
+    placement
+        .export_weight_qat(&full, clumsy_nn::QatExport::Full, &BTreeMap::new())
+        .await?;
+    for archive in [source, SourceArchive::open(full).await?] {
+        for prefix in ["model", "model.language_model"] {
+            let layer = format!("{prefix}.layers.0.linear_attn");
+            let qkv = format!("{layer}.in_proj_qkv.weight");
+            assert_eq!(archive.saved_weight(&qkv)?.name.as_ref(), packed);
+            assert_eq!(archive.saved_weight(&format!("{layer}.A_log"))?.name.as_ref(), scalar);
+            assert!(archive.range(&qkv).is_err());
+        }
+    }
+    Ok(())
+}
+
+#[clumsy_compute_macros::test]
 async fn specialist_text_aliases_agree_with_loaded_weights() -> Result<()> {
     for (arch, scope, norm, other, local) in [
         (

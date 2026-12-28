@@ -707,6 +707,28 @@ fn text_fixture(
 }
 
 #[test]
+fn gguf_head_width_requirements_follow_the_importer() -> Result<()> {
+    for family in ["qwen35", "gemma4", "smollm3"] {
+        let mut bytes = text_fixture(family, 2, 0, UNSCALED, None, None);
+        // Hide the key without shifting the payload or changing the other fields.
+        let key = format!("{family}.attention.key_length");
+        let at = bytes
+            .windows(key.len())
+            .position(|s| s == key.as_bytes())
+            .context("fixture head width")?;
+        bytes[at] = b'_';
+        let config = clumsy_transformer::TransformerConfig::from_gguf_archive(&GgufArchive::from_bytes(&bytes)?);
+        if family == "smollm3" {
+            config?;
+        } else {
+            let error = config.unwrap_err().to_string();
+            assert!(error.contains("missing") && error.contains(&key), "{error}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn layer_inventory_and_inactive_feature_declarations() -> Result<()> {
     let config =
         |layers, mtp| Config::from_gguf_archive(&GgufArchive::from_bytes(&text_header(layers, mtp, UNSCALED, None))?);

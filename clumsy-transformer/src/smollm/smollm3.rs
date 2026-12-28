@@ -1081,19 +1081,15 @@ impl WeightLayout {
         if !source.uses_gguf_layout()? {
             return Ok(Self::default());
         }
-        let state = source.saved_state()?;
-        let info = |name: &str| {
-            state.state_info(if source.is_gguf() {
-                source.weight_name(name)?
-            } else {
-                name
-            })
-        };
         // A GGUF container can hold model-order rows. The converter binds the
         // query to a physical GGUF key; native QAT exports retain that alias.
         Ok(Self {
-            converted: info("model.layers.0.self_attn.q_proj.weight")?.name.as_ref() == "blk.0.attn_q.weight",
-            packed_tokens: info("model.embed_tokens.weight")?.encoding.is_some(),
+            converted: source
+                .saved_weight("model.layers.0.self_attn.q_proj.weight")?
+                .name
+                .as_ref()
+                == "blk.0.attn_q.weight",
+            packed_tokens: source.saved_weight("model.embed_tokens.weight")?.encoding.is_some(),
         })
     }
     fn peft_target(self, module: &str, head_dim: usize) -> Result<String> {

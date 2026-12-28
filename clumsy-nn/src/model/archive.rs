@@ -935,8 +935,21 @@ impl<'a> SourceArchive<'a> {
     /// Read and validate the logical state once, without reading tensor payloads.
     /// A retained view describes this generation even after the archive is edited.
     pub fn saved_state(&self) -> Result<Rc<SavedState>> {
+        self.state_manifest().cloned()
+    }
+    /// Inspect a logical weight without reading its payload. Explicit state aliases
+    /// take precedence over inferred archive bindings, just as in placement.
+    pub fn saved_weight(&self, name: &str) -> Result<&StateInfo> {
+        let saved = self.state_manifest()?;
+        let key = saved
+            .aliases
+            .get(name)
+            .map_or_else(|| weight_key(name, &self.metadata.bindings), AsRef::as_ref);
+        saved.state_info(key)
+    }
+    fn state_manifest(&self) -> Result<&Rc<SavedState>> {
         if let Some(saved) = self.native.state.get() {
-            return Ok(saved.clone());
+            return Ok(saved);
         }
         let Manifest { header, mut saved } = self.schema(crate::STATE_METADATA_KEY)?;
         let Header::FormatVersion(version) = header else {
@@ -944,7 +957,7 @@ impl<'a> SourceArchive<'a> {
         };
         ensure!(version == 1, "unsupported state format version {version}");
         validate_state(&mut saved.state, &mut saved.aliases, self)?;
-        Ok(self.native.state.get_or_init(|| Rc::new(saved)).clone())
+        Ok(self.native.state.get_or_init(|| Rc::new(saved)))
     }
     pub(super) fn model_manifest(&self) -> Result<(Rc<crate::ModelSpec>, Rc<SavedState>)> {
         if let Some(manifest) = self.native.model.get() {

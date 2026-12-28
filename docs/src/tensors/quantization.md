@@ -401,7 +401,8 @@ the physical blocks and packed activations.
 For `qwen35`, `gemma4` and `smollm3`, archive-backed builders accept the HF decoder prefix
 `model.` or `model.language_model.` for the token embedding, final norm, and numbered
 decoder weights: gated MLP projections, attention Q/K/V/O projections, Q/K norms,
-input layer norm and post-attention layer norm. A separate output head is
+input layer norm and post-attention layer norm. For `qwen35` both prefixes also
+cover DeltaNet projections, convolution, `A_log`, `dt_bias` and norm. A separate output head is
 `lm_head.weight`, outside either decoder prefix. Only weights present in the
 archive get a binding. Qwen3-Embedding uses bare text names and Qwen3-VL uses
 `model.language_model.` for its text tower. For example, `vb.pp("model.layers.12.mlp").get_weight(&shape, "up_proj.weight")`
@@ -411,7 +412,9 @@ padding trimmed by Gemma's converter or reorder projections. Inspect a weight
 with `archive.weight_tensor("model.embed_tokens.weight")?` or resolve its name
 after conversion with `SourceArchive::weight_name`. Both use the archive alias
 when present, otherwise the exact key. A stored key shadowing an alias is an
-error; raw tensor and range lookups stay exact.
+error; raw tensor and range lookups stay exact. Use `SourceArchive::saved_weight`
+for logical dtype, shape and encoding in either the GGUF weight source or its
+full native QAT export. The latter carries the bindings as explicit state aliases.
 
 An opened archive also supplies a lazy construction backend for the ordinary
 `VarBuilder`, retaining loaded tensors in an existing `VarStore`:

@@ -59,16 +59,7 @@ fn projection(scope: &str) -> Result<&str> {
     // DeltaNet's value heads can be ordered differently in GGUF and HF.
     // Its factors cannot in general be exported by renaming the projection.
     ensure!(
-        matches!(
-            module,
-            "self_attn.q_proj"
-                | "self_attn.k_proj"
-                | "self_attn.v_proj"
-                | "self_attn.o_proj"
-                | "mlp.gate_proj"
-                | "mlp.up_proj"
-                | "mlp.down_proj"
-        ),
+        crate::EncodingRole::attention_or_mlp(module).is_some(),
         "unsupported Qwen PEFT export target: {scope}; expected a full-attention or MLP projection"
     );
     Ok(path)
