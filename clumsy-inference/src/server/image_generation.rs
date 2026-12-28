@@ -237,7 +237,7 @@ mod enabled {
             let request = Generate {
                 model: None,
                 prompt,
-                size: Some("512x512".into()),
+                size: Some(tools::image::SIZE.into()),
                 n: Some(1),
                 response_format: None,
                 output_format: None,
