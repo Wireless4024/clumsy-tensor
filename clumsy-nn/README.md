@@ -30,5 +30,7 @@ from a direct `clumsy-runtime` dependency.
 
 See the [model construction and round-trip example](src/lib.rs) for building,
 saving and running a model on the CPU.
-For distributed training, [place a parameter](../docs/src/training/optimizers.md#values-held-in-parts)
+For [selected full-rank training](../docs/src/training/resident-models.md#select-full-rank-weights),
+choose layers or matrices before loading. To distribute training,
+[place each parameter](../docs/src/training/optimizers.md#values-held-in-parts)
 and [train in windows](../docs/src/training/mesh-training.md).

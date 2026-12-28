@@ -556,13 +556,6 @@ impl<'w, T: OptimizerElement + Serialize + DeserializeOwned> Trainer<'w, T> {
         if let Some(stray) = seats.first() {
             bail!("this process does not run {}, and was given a seat for it", stray.coord);
         }
-        for seat in &placed {
-            ensure!(
-                seat.optimizer.parameters().active_len() > 0,
-                "the optimizer at {} updates no parameter",
-                seat.coord
-            );
-        }
         let trainer = Self {
             world,
             seats: placed.into(),
@@ -630,6 +623,14 @@ impl<'w, T: OptimizerElement + Serialize + DeserializeOwned> Trainer<'w, T> {
         lineage: &Lineage,
     ) -> Result<Self> {
         roomy(extents(world), true)?;
+        // The lineage format still requires matching optimizer bindings on all seats.
+        for seat in &seats {
+            ensure!(
+                seat.optimizer.parameters().active_len() > 0,
+                "the optimizer at {} updates no parameter and cannot share a checkpoint",
+                seat.coord
+            );
+        }
         let start = match lineage.base() {
             Some(base) => {
                 let checkpoint = Checkpoint::open(lineage.directory(), base.epoch, base.window)?;
@@ -1431,7 +1432,7 @@ async fn apply<T: OptimizerElement + Serialize + DeserializeOwned>(seats: &mut [
         };
         let updated = seat.optimizer.parameters().active_len();
         let taken = (seat.optimizer)
-            .step_with(async |parameter| Ok(held(parameter.name())))
+            .step_window(async |parameter| Ok(held(parameter.name())))
             .await?;
         ensure!(
             taken == updated,

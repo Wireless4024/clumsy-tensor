@@ -76,6 +76,8 @@ use sha2::{
     Sha256,
 };
 
+#[path = "common/full_rank.rs"]
+mod full_rank;
 #[path = "common/mesh_block.rs"]
 mod mesh_block;
 use mesh_block::*;
@@ -930,6 +932,9 @@ fn a_member_of_a_job_that_trains() {
         let device = device.transpose()?;
         let mesh = MeshShape::new(bootstrap.gangs, 1, bootstrap.gang.slots)?;
         let world = World::enter(mesh, device.as_ref().unwrap_or(&Device::Cpu)).await?;
+        if world.setting("full_rank").is_some() {
+            return full_rank::train(&world).await;
+        }
         let numbers = |text: &str| -> Vec<u64> { text.split(':').map(|part| part.parse().unwrap()).collect() };
         // Each kill as an epoch, a replica and a window, with a `+` between two.
         let dies = world.setting("dies").map_or_else(Vec::new, |dies| {

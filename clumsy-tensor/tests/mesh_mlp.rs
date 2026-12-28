@@ -1863,8 +1863,8 @@ fn a_member_of_a_job_of_gangs() {
                 // opens one.
                 Some("awaits") if world.opens() => drop(world.opened().await?),
                 Some("intrudes") if !world.opens() => drop(world.open(committed, b"").await?),
-                // Nothing but the sum of an input's cotangent goes to another gang, and a
-                // gang gives that sum the term of its own replica.
+                // Point-to-point traffic stays inside a gang. A gang contributes
+                // only its own replica's term to a window sum.
                 Some("crosses") => {
                     let key = ExchangeKey::new(window.number, 0, coord, abroad);
                     world.exchange().send(key, &term).await?;
@@ -2023,11 +2023,7 @@ fn the_gangs_of_a_job_compute_what_the_replicas_of_one_thread_do() {
             "intrudes",
             "the member in slot 0 of gang 0 opens the windows of a job",
         ),
-        (
-            "misuse",
-            "crosses",
-            "crosses between gangs, where only the sum of an input's cotangent does",
-        ),
+        ("misuse", "crosses", "crosses between gangs outside a window collective"),
         (
             "misuse",
             "strays",
@@ -2039,7 +2035,7 @@ fn the_gangs_of_a_job_compute_what_the_replicas_of_one_thread_do() {
         (
             "misuse",
             "sums",
-            "adds a cotangent across gangs outside a window of its number",
+            "exchanges data across gangs outside a window of its number",
         ),
     ];
     for (name, value, cause) in refused {

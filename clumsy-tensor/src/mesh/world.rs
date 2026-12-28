@@ -307,9 +307,9 @@ impl World {
     /// or miss the terms of replicas no gang runs.
     ///
     /// The gangs of a job compare their rows when the World starts, and a gang that holds
-    /// another row than gang 0 is refused there. Between gangs one thing crosses: the sum
-    /// that brings the cotangent of a region's input to every replica. A row that moves
-    /// anything else along the replica axis is refused here, in every gang.
+    /// another row than gang 0 is refused there. Across gangs a window can broadcast
+    /// named state from gang 0 and sum input cotangents, including those of the
+    /// distributed views. Other replica-axis exchanges are refused in every gang.
     ///
     /// A gang that [asks to be taken back](Self::asking) is held to the same rows in the same
     /// order when its own World starts. A row that is checked after the start is not said to

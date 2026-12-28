@@ -84,6 +84,15 @@ async fn collect(
 }
 
 impl Column {
+    pub(super) async fn broadcast(&self, window: &Window, entry: u32, bytes: &[u8]) -> io::Result<()> {
+        self.own.check()?;
+        let tag = label(BROADCAST, window, entry);
+        // Each failed route loses its spoke. As for a sum, finish the row on
+        // the other links and let the window verdict account for the loss.
+        join_all(self.sealed(window).iter().map(|link| link.route.send(&tag, &bytes))).await;
+        self.own.check()
+    }
+
     pub(super) async fn reduce(
         &self,
         window: &Window,

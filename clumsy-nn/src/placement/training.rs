@@ -19,6 +19,36 @@ use anyhow::{
 use clumsy_tensor::bytes::from_le_bytes;
 
 impl Placement {
+    /// Select full-rank weights after resolving the complete declaration and before
+    /// materializing training state. Reject unmatched paths before any payload I/O.
+    pub fn select_full_rank(&self, selection: &crate::FullRank) -> Result<()> {
+        ensure!(
+            self.inner.lora.try_borrow()?.is_none(),
+            "full-rank selection excludes LoRA"
+        );
+        let mut runtime = self
+            .inner
+            .runtime
+            .try_borrow_mut()
+            .context("placement store is borrowed")?;
+        runtime.ready()?;
+        ensure!(runtime.training.is_none(), "training state is already materialized");
+        ensure!(
+            runtime.pending_qat_scopes.is_none() && runtime.qat.is_none(),
+            "full-rank selection excludes QAT"
+        );
+        let inventory = runtime.entries.iter().map(|entry| {
+            let info = &entry.info;
+            let enabled = info.role == Role::Parameter
+                && info.encoding.is_none()
+                && info.policy.as_ref().is_none_or(|p| p.enabled);
+            (&info.name, info.shape.as_slice(), enabled)
+        });
+        let selected = selection.resolve(inventory, &runtime.aliases)?;
+        runtime.full_rank = Some(selected);
+        Ok(())
+    }
+
     /// Select whole opted-in projection weights before declaring groups. Dense BF16/F32 targets require
     /// an explicit deployment encoding; original GGUF targets keep their individual formats.
     /// With no selection, restore the inference arithmetic of a native GGUF QAT export.
@@ -111,8 +141,9 @@ impl Placement {
     /// dense base, BF16 for GGUF) with F32 gradients. Other weights stay frozen.
     /// Otherwise materialize all declared protected weights into an ordinary training
     /// VarStore on their resolved owners. Resident AND deferred groups are loaded
-    /// explicitly. Dense BF16/F32/F64 parameters become tracked; encoded parameters
-    /// remain frozen. Groups retain the exact canonical training values, not stale copies.
+    /// explicitly. Dense BF16/F32/F64 parameters are tracked unless frozen by
+    /// [`Self::select_full_rank`]; encoded parameters remain frozen. Groups retain
+    /// the exact canonical training values, not stale copies.
     ///
     /// Call after resolve and before any acquisition or concurrent loader setup.
     /// Each canonical state needs one owner; tied cross-owner replicas and streamed
@@ -271,8 +302,16 @@ impl Placement {
                         from_le_bytes(&bytes[..count], info.dtype, &info.shape, device).await
                     } else if info.role == Role::Parameter {
                         let value = TensorMut::from_le_bytes(&bytes[..count], info.dtype, &info.shape, device).await?;
-                        let value = value.with_grad_dtype(info.gradient_dtype.unwrap_or(info.dtype))?;
-                        store.insert_state(&info, crate::store::Entry::Parameter(value), true)
+                        let tracked = runtime
+                            .full_rank
+                            .as_ref()
+                            .is_none_or(|names| names.contains(&info.name));
+                        let value = if tracked {
+                            value.with_grad_dtype(info.gradient_dtype.unwrap_or(info.dtype))?
+                        } else {
+                            value
+                        };
+                        store.insert_state(&info, crate::store::Entry::Parameter(value), tracked)
                     } else {
                         store.insert_state(
                             &info,

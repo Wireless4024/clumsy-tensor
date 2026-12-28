@@ -162,7 +162,9 @@ end of the cohort after `start`:
 Each has the rendezvous deadline, counted from the call, of the
 [time it runs](#what-ends-a-gang). The publisher then
 opens numbered *windows*, one round of the cohort each. Members in corresponding
-slots reduce each entry together. Every spoke
+slots reduce shares together or broadcast bytes from the hub. For a broadcast
+the publisher or relay passes `broadcast(&window, entry, &bytes)` and each
+sealed spoke in that slot calls `broadcast(&window, entry, bytes.len())`. Every spoke
 reports what it found, every relay reports on its slot, and the publisher
 decides once for all of them. Each member says a short note with what it
 found, and before anyone hears the decision the publisher's program is handed
@@ -1578,9 +1580,9 @@ one once for each attempt.
   which is how long that agreement takes the hub.
 - **The publisher is the hub's member in slot 0.** No setting gives the part
   to another member.
-- **A `World` carries one thing between gangs.** The sum of the cotangent
-  of a region's input along the replica axis, in a window. A row that moves
-  anything else between gangs is refused. Within one gang the same windows
+- **A `World` exchanges only [named inputs from gang 0 and sums of input
+  cotangents](../tensors/mesh.md#replicas-in-gangs) between gangs.** A row that
+  moves anything else between gangs is refused. Within one gang the same windows
   are available without that restriction. The cohort carries bytes and no tensor.
 - **Serving is the program's.** A gang has its idle time and its announced
   passes from the library, and no more. One member announces, and the gang

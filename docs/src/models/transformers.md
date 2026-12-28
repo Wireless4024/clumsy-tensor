@@ -129,7 +129,9 @@ for inference. Training can omit lanes and use independent full forward.
 `LoadMode::Training` admits SmolLM3, Qwen3.5 and Gemma4 text. Gemma4's
 per-layer output scalars are checkpoint constants, not optimizer parameters.
 By default training keeps mutable individual parameters and ignores inference
-weight packing. Select `ModelLoadOptions::lora` for a frozen resident checkpoint
+weight packing. Set `ModelLoadOptions::full_rank` to [train selected layers or
+matrices](../training/resident-models.md#select-full-rank-weights) instead of all
+dense weights. Select `ModelLoadOptions::lora` for a frozen resident checkpoint
 and [trainable Linear factors](../training/lora.md#resident-adapters-through-auto-or-placement). These are first-order training
 paths, not a guarantee of higher-order differentiation or training quality.
 A SmolLM3, Qwen3.5 or Gemma 4 text inference load takes the same selection with `ModelLoadOptions::lora_factors`

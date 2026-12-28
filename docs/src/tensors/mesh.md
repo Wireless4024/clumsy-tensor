@@ -233,17 +233,17 @@ member for every stage and slice. `World::enter` refuses a mesh with another
 number of replicas than the job has gangs, and `World::agree` refuses a row
 that was derived for another mesh than the `World`'s.
 
-Between gangs one thing crosses: the sum that brings the cotangent of a
-region's input to every replica. Cut the sample axis of a batch along the
-replica axis and leave what is trained a replica there. Each replica then
-computes its own samples, nothing crosses on the way forward, and on the way
-back the cotangent of each trained input is one share per replica. The runtime
+Cut the sample axis of a batch along the replica axis. Each replica computes
+on its own samples. A named weight pinned on replica 0 can be broadcast to
+the corresponding slots of the sealed gangs on the way forward. On the way
+back each replica contributes its share of the input's cotangent, including
+when the region uses a distributed view of a [single owner's weight](../training/mesh-training.md#bind-the-weights). The runtime
 sends shares directly to the reducer for the corresponding slot. It adds them
 in gang order, including its own in place, and sends every gang the same sum.
 This matches the order used in one thread, so the results agree bit for bit
 when the devices compute alike. A row that moves anything
 else along the replica axis is refused by `World::agree` in every gang: a
-reduction on the way forward, a gather, or a sum at a value inside the region.
+reduction on the way forward, a gather, or a sum of an activation's cotangent.
 
 One gang and several use the same *windows*, the [rounds of the cohort](../runtime/gangs.md#run-several-gangs-as-one-job)
 formed when the `World` starts. Slot 0 of gang 0 opens a window on
@@ -396,8 +396,8 @@ value would find there, however the value is cut.
   on [one machine](../runtime/gangs.md#limits). Each opens the device
   its program chooses, and a launcher's setting
   [can name one](../runtime/gangs.md#write-a-program-for-a-gang).
-- **Between gangs only the sum of an input's cotangent crosses**, inside a
-  window, and a window carries one run. Anything else that would cross
+- **Between gangs only named weights from gang 0 and sums of input cotangents
+  cross**, inside a window, and a window carries one run. Anything else that would cross
   refuses the process. In a `World` of one gang, or of a
   process alone, the replicas hand their shares to each other as its slices
   do. A gang that was lost joins again only when the

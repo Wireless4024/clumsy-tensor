@@ -367,6 +367,42 @@ fn a_broken_direct_transfer_cannot_commit_even_when_every_gang_reports() {
 }
 
 #[test]
+fn a_broadcast_finishes_on_the_surviving_links_and_follows_the_next_seal() {
+    cohort(LONG, LONG, async |cast| {
+        let first = &cast.spokes[0];
+        for verdict in [Verdict::Void, Verdict::Commit] {
+            let (opened, followed) = both(cast.hub.open(0, b""), first.opened()).await;
+            let window = opened.unwrap();
+            assert_eq!(followed.unwrap().as_ref(), Some(&window));
+            if verdict == Verdict::Void {
+                assert_eq!(window.sealed.len(), 3);
+                assert_eq!(cast.spokes[1].opened().await.unwrap().as_ref(), Some(&window));
+                cast.attempts[2].poison("lost before receiving the weight");
+            } else {
+                assert_eq!(*window.sealed, [member(0), member(1)]);
+            }
+            let weight = window.number.to_be_bytes();
+            let (sent, received) = both(
+                cast.hub.broadcast(&window, 0, &weight),
+                first.broadcast(&window, 0, weight.len()),
+            )
+            .await;
+            sent.unwrap();
+            assert_eq!(received.unwrap(), weight);
+            first.report(&window, 0, Finding::Holds, b"").await.unwrap();
+            let (decided, heard) = both(
+                cast.hub.decide(&window, Finding::Holds, b"", noted),
+                first.outcome(&window),
+            )
+            .await;
+            assert_eq!(decided.unwrap().verdict, verdict);
+            assert_eq!(heard.unwrap().verdict, verdict);
+        }
+        part(&cast, &[0]).await;
+    });
+}
+
+#[test]
 fn a_spoke_lost_before_its_share_voids_the_window() {
     cohort(LONG, LONG, async |cast| {
         let [mut hub, mut first] = [State::default(); 2];

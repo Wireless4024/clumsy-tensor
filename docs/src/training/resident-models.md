@@ -14,17 +14,54 @@ Choose which state the optimizer should own:
 | Frozen resident base, trainable Linear adapters | Select [exact Linear scopes](lora.md#resident-adapters-through-auto-or-placement) before building. `materialize_training()` returns only their factors. |
 | Trainable projection masters (QAT) | Call `placement.configure_qat_projections(&targets, format)` before declaring weights. `materialize_training()` returns only the selected masters, with F32 gradients; save them with `export_weight_qat` (`ggml`). See [QAT training and export](../models/quantized-models.md#training-and-export). |
 | Trainable protected state | Call `materialize_training()` after `resolve`, before ordinary acquisition or concurrent loader setup. It returns the authoritative `VarStore` used by the logical groups. |
+| Selected full-rank weights | [Choose scopes](#select-full-rank-weights) before materialization. The same store holds the frozen weights, without tracking them. |
 
 Both `Resident` and `Deferred` policies protect loaded weights from eviction.
 Full-parameter `materialize_training` explicitly loads both; it does not defer mutable state to
 the inference cache. `Streamed` groups still reject training or tracked inputs
 before loading or reserving payloads.
 
+## Select full-rank weights
+
+`FullRank` selects from the complete parameter list before a device loads its
+share. For example, train every other decoder layer and one more projection:
+
+```rust,ignore
+use clumsy_nn::{FullRank, WeightKinds};
+
+let selection = FullRank {
+    subtrees: (0..depth).step_by(2)
+        .map(|i| format!("model.layers.{i}").into_boxed_str()).collect(),
+    matrices: ["model.layers.1.mlp.down_proj".into()].into(),
+    kinds: WeightKinds::All,
+};
+```
+
+Use `model.layers` for all layers, or list just the desired subtrees.
+`model.layers.1` does not include layer 10. An exact matrix scope selects only
+its rank-two `.weight`, not the bias. `WeightKinds::Matrices` also limits
+subtrees to rank-two weight leaves; `All` includes norms and biases. Paths use
+the model's actual weight names, including its prefix. Aliases and overlapping
+paths select the same canonical weight once. Empty selections and paths with
+no eligible weight fail. Already disabled and encoded parameters stay frozen.
+
+For a resident Auto model, set `mode: LoadMode::Training` and
+`full_rank: Some(selection)` in `ModelLoadOptions`, without LoRA or QAT. For
+`Placement`, call `placement.select_full_rank(&selection)?` after `resolve`
+and before `materialize_training`. The store retains the original declarations
+for saving; reapply the selection on load. `parameters()` includes frozen
+dense parameters with updates disabled. Their operations still differentiate
+with respect to tracked inputs.
+
+For a [mesh program](mesh-training.md#bind-the-weights), use
+`selection.select(&mut parameters, &aliases)?` before `Parameter::place`.
+Use `StateAliases::new()` when there are no aliases.
+
 ## Canonical state, not mutable replicas
 
 [`materialize_training`](https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-nn/src/placement/training.rs)
 without an adapter selection creates BF16/F32/F64 dense parameters on their resolved
-owners. Logical groups retain those same tracked Tensor handles, so updates through
+owners. Logical groups retain those same Tensor handles, so updates through
 the store are visible on the next forward. Repeating `materialize_training`
 returns the same state identities; it does not reread the source or create new
 gradient leaves. Aliases and parameter policies remain canonical.

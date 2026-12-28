@@ -61,33 +61,33 @@ lineage: it has no log and takes no checkpoint.
 
 ## Bind the weights
 
-In one process or one gang, [place a parameter](optimizers.md#values-held-in-parts)
-with `Parameter::place` to give each range one updater even when several
-slices use it. The mesh can broadcast a stored weight or gather its pieces.
-
-In a [job of several gangs](../tensors/mesh.md#replicas-in-gangs), only the sum of
-an input's gradient crosses between gangs. A weight cannot be broadcast or
-gathered from another gang. Use a data-parallel `InputBinding` instead:
-each replica stores and updates its own copy. For example, for a weight
-whose `label` is replicated along `MeshAxis::Replica` and may be sharded
-along `MeshAxis::Slice`:
+[Select weights](resident-models.md#select-full-rank-weights) before choosing
+their [placement](optimizers.md#values-held-in-parts). For a shared trainable
+norm, pin storage to one slice of replica 0 and replicate the compute view:
 
 ```rust,ignore
-use clumsy_tensor::mesh::{Declared, InputBinding};
+use clumsy_tensor::mesh::{MeshAxis, MeshCoord, MeshLayout, Spread};
 
-let gate = Declared {
-    binding: Some(InputBinding {
-        name: "gate".into(),
-        gradient: Some(label.layout.clone()),
-        compute: label.layout.clone(),
-    }),
-    label,
-    tracked: true,
-};
+let owner = MeshLayout::at(mesh, MeshCoord::ORIGIN)?;
+let compute = owner.clone()
+    .across(MeshAxis::Replica, Spread::Replica)?
+    .across(MeshAxis::Slice, Spread::Replica)?;
+let norm = norm.place(owner.clone(), Some(owner), compute)?;
 ```
 
-Give `gate` to `dry_run` alongside the samples cut across replicas.
-`at.inputs` and `at.backward` work the same way for both placements.
+Only the owner loads the norm, holds its moments and updates it on `Commit`.
+Each forward broadcasts its current value to the corresponding slots of the
+[sealed gangs](../tensors/mesh.md#replicas-in-gangs), then across slices.
+Backward sums distinct contributions, not identical copies of a gradient.
+A matrix can instead have one owner per slice, still on replica 0. Other
+gangs may leave a window, so cannot supply its weights. Use `AdamW::for_seat`
+for the local optimizer: even a seat with no updates follows the schedule
+and advances its step on `Commit`. See the [two-window CPU example](https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-nn/tests/common/full_rank.rs).
+
+Use `Trainer::new` when the seats own different parameters. The
+[lineage](#keep-a-lineage-and-go-on-from-a-checkpoint) requires matching
+optimizer records. An explicit data-parallel `InputBinding` with replicated
+storage still steps a separate copy per replica; that is not a single updater.
 
 ## What the driver settles
 
@@ -332,8 +332,9 @@ opens, and the replicas of one job may be on the CPU, on a CUDA card and on a
 HIP card at once. The program holds the stores of its seats there, builds the
 state of its optimizers there and follows its row there, as it would alone.
 
-The measurements below used gang 0 for all replica sums. They do not qualify
-the [rotating reducer](../runtime/gangs.md#run-several-gangs-as-one-job) on cards.
+The measurements below used replicated storage and gang 0 for all replica
+sums. They do not qualify [single-owner broadcasts](#bind-the-weights) or the
+[rotating reducer](../runtime/gangs.md#run-several-gangs-as-one-job) on cards.
 On the cards below such replicas held one state, bit for bit. The cotangents
 of a window are summed in one order and reach every replica as the same bits,
 and in the default build the AdamW step left the same bits on the three
@@ -400,8 +401,8 @@ so it is refused with exit status 78 before the process says anything of the
 window, and a launcher ends the job without starting a gang again:
 
 - what the driver is built from: a coordinate with no seat or a seat with no
-  coordinate, an optimizer that updates nothing or has taken another number of
-  steps than the start has versions, samples the replicas do not cut;
+  coordinate, an optimizer that has taken another number of steps than the
+  start has versions, samples the replicas do not cut;
 - a mesh of more replicas than leave a process
   [room for what it says of a window](#limits): more than 53;
 - a seat whose optimizer updates a tensor its model store does not hold under
@@ -409,8 +410,9 @@ window, and a launcher ends the job without starting a gang again:
 - a lineage the run cannot enter: a job that was launched without one, an
   epoch the lineage has no record of, a process alone that was given no
   directory;
-- when keeping a lineage, seats in this process that cannot share an optimizer
-  record, seats that hold other values than the checkpoint they resume from,
+- when keeping a lineage, a seat with no active parameter, seats in this
+  process that cannot share an optimizer record, seats that hold other
+  values than the checkpoint they resume from,
   or an encoded value described by `Held`, whole or in part;
 - a coordinate whose closure never calls `at.backward`, or calls it twice;
 - a binding that disagrees with the store's name, ranges, selection or
@@ -508,8 +510,8 @@ lists them.
 
 ## Limits
 
-- The driver trains with AdamW and each seat needs at least one active
-  parameter. `Sgd` and `Muon` train a mesh by hand.
+- The driver trains with AdamW. Only a run with a lineage requires at least
+  one active parameter per seat. `Sgd` and `Muon` train a mesh by hand.
 - A checkpoint holds the two stores of each seat, the version and the cursor.
   What a program keeps elsewhere, such as a random stream or its place in a
   shuffled order, is the program's to restore.

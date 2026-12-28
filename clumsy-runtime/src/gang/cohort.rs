@@ -7,8 +7,9 @@
 //! hub is a [relay](Relay): it holds one session to the publisher, passes what the publisher
 //! says on to the spokes in its slot, and tells the publisher what it finds there.
 //!
-//! In a window the members of each slot [reduce](Publisher::reduce) entries together. One
-//! of them takes the shares and sends the result back; the publisher need not be on the
+//! In a window the hub can [broadcast](Publisher::broadcast) entries to the spokes of
+//! each slot. The members of a slot also [reduce](Publisher::reduce) entries together:
+//! one takes the shares and sends the result back. The publisher need not be on the
 //! path between two spokes. Each spoke [reports](Spoke::report), each relay
 //! [reports on its slot](Relay::report), and the publisher [decides](Publisher::decide)
 //! once for every slot. A report carries a short note of its member's, and before anyone
@@ -134,7 +135,7 @@ use zerocopy::{
 
 mod reduction;
 
-const PREAMBLE: &str = "clumsy cohort session 6";
+const PREAMBLE: &str = "clumsy cohort session 7";
 
 // What one end says to the other, ahead of its fields.
 const OPEN: u8 = 1;
@@ -149,6 +150,7 @@ const INCOMPLETE: u8 = 7;
 const TERM: u8 = 0;
 const SUM: u8 = 1;
 const READY: u8 = 2;
+const BROADCAST: u8 = 3;
 
 /// One incarnation of one gang.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1574,6 +1576,13 @@ impl Publisher {
         Ok(window)
     }
 
+    /// Send one payload from this slot of gang 0 to the corresponding slot of
+    /// each other sealed gang. Like reductions, broadcasts run in entry order;
+    /// losing a spoke voids the window without stranding the remaining gangs.
+    pub async fn broadcast(&self, window: &Window, entry: u32, bytes: &[u8]) -> io::Result<()> {
+        self.column.broadcast(window, entry, bytes).await
+    }
+
     /// Reduce `entry` of `window` across corresponding slots. Every member supplies a
     /// `share` of the same length and the same `fold`. The runtime picks one member in
     /// the slot to fold **all** shares, including its own, in gang order. The result is
@@ -1920,6 +1929,11 @@ impl Relay {
         }
     }
 
+    /// Broadcast from this slot, as [the publisher does in its own](Publisher::broadcast).
+    pub async fn broadcast(&self, window: &Window, entry: u32, bytes: &[u8]) -> io::Result<()> {
+        self.column.broadcast(window, entry, bytes).await
+    }
+
     /// Reduce the entry `entry` of `window` in this member's slot, as
     /// [the publisher does in its own](Publisher::reduce).
     pub async fn reduce(
@@ -2131,6 +2145,16 @@ impl Spoke {
             }
             Some(_) => Err(self.hub.out("the hub said something other than the next window")),
         }
+    }
+
+    /// Receive the [broadcast](Publisher::broadcast) from this slot of gang 0.
+    pub async fn broadcast(&self, window: &Window, entry: u32, bytes: usize) -> io::Result<Vec<u8>> {
+        let mut landing = HostLanding::new(bytes);
+        let tag = label(BROADCAST, window, entry);
+        self.hub
+            .idle(self.hub.link.route.receive(&tag, bytes, &mut landing))
+            .await?;
+        Ok(landing.into_bytes())
     }
 
     /// Reduce `entry` of `window` in this slot, as [the publisher does](Publisher::reduce).

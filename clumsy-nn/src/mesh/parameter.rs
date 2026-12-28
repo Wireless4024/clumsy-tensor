@@ -66,9 +66,9 @@ impl Parameter {
     /// Each element of a selected weight has one updater. Pin or shard each nontrivial
     /// storage axis; replicas belong in `compute` or `gradient`. A frozen weight can be
     /// stored in replicas and has no gradient layout.
-    /// This cannot distribute a trained weight across gangs: their replica axis only
-    /// carries the sum of input gradients. Use [`InputBinding`] with replicated storage
-    /// for data parallelism where each gang steps its own copy.
+    /// To share a trained weight across gangs, pin storage to replica 0 (the gang
+    /// every window includes) and replicate its compute view. Each forward
+    /// distributes the owner's current value, not a separately updated copy.
     pub fn place(
         self,
         storage: MeshLayout,

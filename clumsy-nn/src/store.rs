@@ -359,21 +359,14 @@ impl VarStore {
     }
     /// Canonical mutable parameters only; encoded weights are excluded.
     /// Aliases cannot make an optimizer update twice.
+    /// In training stores, frozen leaves are disabled in both collection and
+    /// individual lookups, without changing the declaration saved by the store.
     pub fn parameters(&self) -> Parameters {
         let state = self.state.borrow();
         let values = state
             .entries
             .iter()
-            .filter_map(|(name, value)| match value {
-                Entry::Parameter(value) => Some(NamedVar::new(
-                    name.clone(),
-                    value.clone(),
-                    state.policies.get(name).cloned().unwrap_or_default(),
-                    state.gradients.get(name).copied(),
-                    state.held.get(name).cloned(),
-                )),
-                _ => None,
-            })
+            .filter_map(|(name, entry)| self.parameter(&state, name, entry))
             .collect();
         Parameters::from_store(values, state.aliases.clone())
     }
@@ -384,13 +377,22 @@ impl VarStore {
             .entries
             .get_key_value(canonical)
             .with_context(|| format!("unknown parameter {name}"))?;
+        self.parameter(&state, name, entry)
+            .with_context(|| format!("state {name} is not a mutable parameter"))
+    }
+    fn parameter(&self, state: &State, name: &Rc<str>, entry: &Entry) -> Option<NamedVar> {
         let Entry::Parameter(value) = entry else {
-            bail!("state {name} is not a mutable parameter")
+            return None;
         };
-        Ok(NamedVar::new(
+        let mut policy = state.policies.get(name).cloned().unwrap_or_default();
+        // Ordinary untracked stores accept explicit gradients.
+        if self.track_gradients {
+            policy.enabled &= value.requires_grad();
+        }
+        Some(NamedVar::new(
             name.clone(),
             value.clone(),
-            state.policies.get(name).cloned().unwrap_or_default(),
+            policy,
             state.gradients.get(name).copied(),
             state.held.get(name).cloned(),
         ))

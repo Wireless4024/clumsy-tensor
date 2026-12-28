@@ -151,8 +151,10 @@ weight-decay curves. Choose `Constant`, `Linear`, `Cosine` or `Piecewise`,
 and use `new_scheduled` or AdamW's `new_with_options`.
 
 The clock counts completed updates with at least one present gradient, starting
-at zero. Missing gradients and present zeros differ. `next_controls().await`
-previews the next controls; `last_controls()` reports the last completed update.
+at zero. In a [mesh window](mesh-training.md#bind-the-weights), a compute-only
+seat follows the owners' clock. Missing gradients and present zeros differ.
+`next_controls().await` previews the next controls; `last_controls()` reports
+the last completed update.
 Replace curves with `set_schedules()`; direct rate setters reject changes while
 that field has an active schedule.
 
@@ -233,9 +235,8 @@ Excluding a parameter only from the optimizer with `exclude_names` skips
 its moments and update without turning off gradient tracking.
 
 The same [mesh row](../tensors/mesh.md#going-backward) describes the views
-for one owner or many. For data parallelism across gangs, use
-[replicated bindings](mesh-training.md#bind-the-weights) instead of a
-single updater. `mesh::inputs` binds named inputs to the store and
+for one owner or many. To [share weights across gangs](mesh-training.md#bind-the-weights),
+pin storage on replica 0. `mesh::inputs` binds named inputs to the store and
 `Run::backward` returns cotangents in storage order. For a full example see
 [the CPU training fixture](https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-nn/tests/held.rs).
 

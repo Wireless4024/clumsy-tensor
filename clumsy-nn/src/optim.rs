@@ -254,14 +254,26 @@ impl<T: OptimizerElement + Serialize + DeserializeOwned> AdamW<T> {
         options: AdamWOptions,
         variables: VarBuilder,
     ) -> Result<Self> {
-        reject_capture()?;
-        config.validate()?;
-        schedules.validate()?;
-        parameters.validate()?;
         ensure!(
             parameters.active_len() != 0,
             "AdamW requires a nonempty active parameter selection"
         );
+        Self::for_seat(parameters, config, schedules, options, variables).await
+    }
+
+    /// Build the local part of a mesh optimizer. A compute-only seat may own
+    /// no updates: it keeps the schedule and committed step, but no moments.
+    pub async fn for_seat(
+        parameters: Parameters,
+        config: AdamWConfig<T>,
+        schedules: StepSchedules<T>,
+        options: AdamWOptions,
+        variables: VarBuilder,
+    ) -> Result<Self> {
+        reject_capture()?;
+        config.validate()?;
+        schedules.validate()?;
+        parameters.validate()?;
         ensure!(
             variables.dtype() == T::DTYPE,
             "AdamW state builder must match working dtype {:?}",
@@ -631,7 +643,15 @@ impl<T: OptimizerElement + Serialize + DeserializeOwned> AdamW<T> {
     /// Shape/type/device/alias/borrow/count errors precede all parameter writes.
     /// Strided gradients are explicitly copied to dense temporary storage; dense
     /// gradients retain their existing backing. Returns parameters updated.
-    pub async fn step_with(
+    pub async fn step_with(&mut self, gradient: impl AsyncFnMut(&NamedVar) -> Result<Option<Tensor>>) -> Result<usize> {
+        if self.slots.is_empty() {
+            return Ok(0);
+        }
+        self.step_window(gradient).await
+    }
+
+    // Only a committed mesh window advances a seat with no local updates.
+    pub(crate) async fn step_window(
         &mut self,
         mut gradient: impl AsyncFnMut(&NamedVar) -> Result<Option<Tensor>>,
     ) -> Result<usize> {
@@ -641,7 +661,7 @@ impl<T: OptimizerElement + Serialize + DeserializeOwned> AdamW<T> {
         for slot in &self.slots {
             incoming.push(gradient(&slot.variable).await?);
         }
-        if incoming.iter().all(Option::is_none) {
+        if !incoming.is_empty() && incoming.iter().all(Option::is_none) {
             return Ok(0);
         }
         let controls = record
@@ -735,9 +755,6 @@ impl<T: OptimizerElement + Serialize + DeserializeOwned> AdamW<T> {
             updates.push(update);
         }
         let count = updates.iter().filter(|update| update.is_some()).count();
-        if count == 0 {
-            return Ok(0);
-        }
         record.step = record.step.checked_add(1).context("AdamW step count overflow")?;
         record.last_controls = Some(controls);
         record.in_progress = true;
