@@ -273,10 +273,14 @@ impl<T: ExpansionBase, const N: usize> FromStr for FloatExpansion<T, N> {
                 residual_negative = !residual_negative;
             }
         }
-        // Each component above is a rounded residual, so normalizing can only
-        // carry a tie upward. The carry overflows exactly when the normalized
-        // lower components reach half of the last place of a leading component
-        // that is already the largest finite one.
+        // Each component above is a rounded residual, so the lower components
+        // sum to at most half of the leading component's last place. They reach
+        // that half when a residual just below it rounds up, directly or through
+        // ties in the components after it. `normalized()` adds their running sum
+        // to the leading component, which overflows when that component is the
+        // largest finite one and the sum is that half. Later components are too
+        // small to move the sum off it again, so the lower components normalized
+        // alone have it as their leading component.
         let mut lower = result;
         lower.limbs[0] = T::ZERO;
         if !(result.limbs[0] + lower.normalized().limbs[0]).is_finite() {

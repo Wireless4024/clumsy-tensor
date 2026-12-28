@@ -157,12 +157,16 @@ center, layout, seed path or backend.
 each width has a largest working precision and never tries more digits.
 
 - Directed rounding has to know on which side of a representable decimal the
-  value lies. `gamma` and `digamma` at tiny arguments, zeta and deflated zeta
-  near zero and high-order coefficients at small arguments lie closer to such a
-  decimal than DECIMAL128 can resolve: `gamma(1e-200)` is `1e200` less Euler's
-  constant, and `zeta(1e-1000)` is just below `-1/2`. Half-even rounding returns
-  those values. DECIMAL512 has more working digits and still resolves
-  `gamma(1e-200)`.
+  value lies, and returns the error wherever the value is closer to such a
+  decimal than the width can resolve. Half-even rounding returns the value
+  there. With DECIMAL128 this covers `gamma` and `digamma` at tiny arguments
+  (`gamma(1e-200)` is `1e200` less Euler's constant), zeta and deflated zeta
+  near zero (`zeta(1e-1000)` is just below `-1/2`), high-order coefficients at
+  small arguments, `polygamma` at huge arguments (`polygamma(1)` at `1e200` is
+  just above `1e-200`) and deflated zeta coefficients of order one and above at
+  large arguments whose pole term is a finite decimal (order one at `s=1001`
+  is just below `1e-6`). DECIMAL512 has more working digits and resolves, for
+  example, `gamma(1e-200)`.
 - `log_gamma` of a DECIMAL512 argument within about `1e-140` of its zeros at 1
   and 2 has a result of the size of that distance, which the working precision
   cannot certify together with the requested digits.
@@ -171,9 +175,11 @@ each width has a largest working precision and never tries more digits.
   as zeta does at 1 for large arguments, it returns `RoundingUncertain` instead
   of `Inexact`.
 
-Zeta and deflated zeta of order zero have no upper argument limit. Once `2^-s`
-is below the working precision the value is enclosed from its first term, so
-`zeta(1e1000)` rounds to 1 or to its upper neighbor as the mode directs.
+Zeta and deflated zeta of order zero have no upper argument limit. Above one
+the enclosure is intersected with `1 < zeta(s) < 1 + 1/(s-1)`, less the pole
+term for the deflated form, and the series is skipped once every term after the
+first is below the working precision, so `zeta(1e1000)` rounds to 1 or to its
+upper neighbor as the mode directs.
 Coefficients of order one and above, and coefficient ranges that include them,
 evaluate `q^-s` and return `ScaleOverflow` where that leaves the exponential's
 range: from about s=1.2e9 at 144 digits and s=1.5e9 at 28, although the

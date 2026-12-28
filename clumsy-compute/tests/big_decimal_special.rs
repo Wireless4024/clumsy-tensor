@@ -299,3 +299,45 @@ fn equal_width_workspace_rounds_zeta_toward_its_first_term() {
         Ok("0.99000001".parse().unwrap())
     );
 }
+
+#[test]
+fn uncertified_rounding_is_an_error_instead_of_a_guess() {
+    use RoundingMode::*;
+    type Decimal = BigDecimal<3>;
+    let context = |rounding| MathContext::new(28, rounding).unwrap();
+    let power = |exponent: i32| Decimal::from_parts(BigInteger::ONE, -exponent);
+    let uncertain = Err(DecimalError::RoundingUncertain);
+    // Each value lies closer to a representable decimal than the working
+    // precision resolves: half-even returns that decimal, a directed mode
+    // cannot tell its side.
+    assert_eq!(power(-200).gamma_with_context(&context(HalfEven)), Ok(power(200)));
+    assert_eq!(power(-200).gamma_with_context(&context(TowardZero)), uncertain);
+    let half = Decimal::from_parts(BigInteger::from(-5), 1);
+    assert_eq!(power(-1000).zeta_with_context(&context(HalfEven)), Ok(half));
+    assert_eq!(power(-1000).zeta_with_context(&context(TowardPositive)), uncertain);
+    assert_eq!(
+        power(200).polygamma_with_context(1, &context(HalfEven)),
+        Ok(power(-200))
+    );
+    assert_eq!(
+        power(200).polygamma_with_context(1, &context(TowardNegative)),
+        uncertain
+    );
+    // The pole term 1/1000^2 is a finite decimal and the rest is about 2^-1001.
+    let s = Decimal::from(BigInteger::from(1001));
+    assert_eq!(
+        s.zeta_coefficient_with_context(1, true, &context(HalfEven)),
+        Ok(power(-6))
+    );
+    assert_eq!(
+        s.zeta_coefficient_with_context(1, true, &context(TowardZero)),
+        uncertain
+    );
+    // An enclosure that ends at the candidate cannot prove the result inexact.
+    let s = Decimal::from(BigInteger::from(1000));
+    assert_eq!(s.zeta_with_context(&context(Unnecessary)), uncertain);
+    assert_eq!(
+        Decimal::TWO.zeta_with_context(&context(Unnecessary)),
+        Err(DecimalError::Inexact)
+    );
+}

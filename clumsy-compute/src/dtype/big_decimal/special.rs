@@ -380,8 +380,9 @@ fn zeta_limits<const A: usize>(
 }
 
 // Order zero without the series. Beyond s=4p+1 at working precision p the
-// terms after the first sum to less than 2^(1-s) < 16^-p < 10^-p, and q^-s may
-// no longer fit the exponent range that the series needs.
+// terms after the first sum to less than 2^(1-s) < 16^-p < 10^-p, so 1+10^-p
+// rounded up is a strict upper endpoint, and q^-s may no longer fit the
+// exponent range that the series needs.
 #[inline(never)]
 fn zeta_without_series<const A: usize>(
     s: Work<A>,
