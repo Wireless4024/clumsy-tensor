@@ -25,8 +25,9 @@ pub(crate) struct Options {
     audio: PathBuf,
     #[arg(long, default_value = "cpu")]
     device: DeviceSelector,
-    #[arg(long, default_value = "main")]
-    revision: String,
+    /// Hub revision (default: main).
+    #[arg(long)]
+    revision: Option<Box<str>>,
     #[arg(long)]
     cache_dir: Option<PathBuf>,
     #[arg(long)]

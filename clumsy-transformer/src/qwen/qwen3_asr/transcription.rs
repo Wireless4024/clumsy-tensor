@@ -94,7 +94,7 @@ impl Transcriber {
     pub async fn resolve(identifier: impl AsRef<str>, options: PretrainedOptions) -> Result<Self> {
         let identifier = identifier.as_ref();
         ensure!(
-            !identifier.is_empty() && options.subfolder.is_empty(),
+            !identifier.is_empty() && options.subfolder().is_empty(),
             "ASR needs a nonempty source at the checkpoint root"
         );
         let path = Path::new(identifier);

@@ -239,7 +239,7 @@ async fn resolve_assets(selection: &Selection, progress: LoadProgress) -> Result
         let hub = HubFiles::new(
             &repo.repository,
             PretrainedOptions {
-                revision: repo.revision.clone(),
+                revision: Some(repo.revision.as_str().into()),
                 cache_dir: selection.cache_dir.clone(),
                 local_files_only: selection.offline,
                 progress: Some(progress.clone()),

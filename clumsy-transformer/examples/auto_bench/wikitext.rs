@@ -294,10 +294,10 @@ fn cell(row: &[Option<Measurements>; 3]) -> Box<str> {
 fn comparison_target(checkpoint: &str, revision: Option<&str>) -> Result<(Box<str>, PretrainedOptions)> {
     let mut options = PretrainedOptions::default();
     if let Some(revision) = revision {
-        revision.clone_into(&mut options.revision);
+        options.revision = Some(revision.into());
         if let Some(url) = HubReference::parse_url(checkpoint)? {
             let source = url.source();
-            options.subfolder = url.subfolder.unwrap_or_default().into_string();
+            options.subfolder = url.subfolder;
             return Ok((source, options));
         }
     }
@@ -400,8 +400,8 @@ mod tests {
             let url = format!("https://huggingface.co/org/model/{path}");
             let (id, options) = comparison_target(&url, Some("deadbeef"))?;
             assert_eq!(&*id, source);
-            assert_eq!(options.revision, "deadbeef");
-            assert_eq!(options.subfolder, folder);
+            assert_eq!(options.revision.as_deref(), Some("deadbeef"));
+            assert_eq!(options.subfolder.as_deref().unwrap_or_default(), folder);
         }
         Ok(())
     }

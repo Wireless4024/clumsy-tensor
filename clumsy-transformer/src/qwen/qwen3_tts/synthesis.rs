@@ -140,7 +140,7 @@ impl Synthesizer {
     pub async fn resolve(identifier: impl AsRef<str>, options: PretrainedOptions) -> Result<Self> {
         let identifier = identifier.as_ref();
         ensure!(
-            !identifier.is_empty() && options.subfolder.is_empty(),
+            !identifier.is_empty() && options.subfolder().is_empty(),
             "TTS requires a nonempty root Qwen3-TTS bundle source"
         );
         let local = Path::new(identifier).exists();

@@ -182,17 +182,17 @@ impl HubFiles {
     ) -> Result<(Self, PathBuf)> {
         validate_relative(anchor)?;
         ensure!(
-            options.subfolder.is_empty(),
+            options.subfolder().is_empty(),
             "asset resolution uses explicit repository-relative filenames"
         );
-        ensure!(!options.revision.is_empty(), "Hub revision must not be empty");
+        ensure!(!options.revision().is_empty(), "Hub revision must not be empty");
         let hub = hub::Hub::for_kind(kind, repository, &options).await?;
         if let Some(progress) = &options.progress {
             progress.stage("resolving");
         }
         let mut files = Self {
             hub,
-            revision: options.revision.into(),
+            revision: options.revision.unwrap_or_else(|| "main".into()),
             offline: options.local_files_only,
             progress: options.progress,
             scope,
@@ -217,18 +217,19 @@ impl HubFiles {
         &self.revision
     }
 
-    pub async fn new(repository: &str, options: PretrainedOptions) -> Result<Self> {
+    pub async fn new(repository: &str, mut options: PretrainedOptions) -> Result<Self> {
+        let revision = options
+            .revision
+            .take()
+            .filter(|revision| is_commit(revision))
+            .context("asset recipes require an immutable 40-digit Hub commit")?;
         ensure!(
-            is_commit(&options.revision),
-            "asset recipes require an immutable 40-digit Hub commit"
-        );
-        ensure!(
-            options.subfolder.is_empty(),
+            options.subfolder().is_empty(),
             "asset recipes use explicit repository-relative filenames"
         );
         Ok(Self {
             hub: hub::Hub::for_kind(hf_hub::RepoTypeAny::Model, repository, &options).await?,
-            revision: options.revision.into(),
+            revision,
             scope: AssetScope::Companion,
             offline: options.local_files_only,
             progress: options.progress,
@@ -317,10 +318,14 @@ pub enum HubRuntime {
     CurrentTokio,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct PretrainedOptions {
-    pub revision: String,
-    pub subfolder: String,
+    /// Omit to inherit a Hub URL's revision, otherwise defaulting to `main`.
+    /// An explicit revision (even `main`) must agree with the URL.
+    pub revision: Option<Box<str>>,
+    /// Omit to inherit a Hub URL's folder, otherwise defaulting to the root.
+    /// `Some("".into())` explicitly selects the root.
+    pub subfolder: Option<Box<str>>,
     pub cache_dir: Option<PathBuf>,
     pub local_files_only: bool,
     /// Optional Hub mirror; authentication otherwise follows the Hub client's
@@ -330,17 +335,12 @@ pub struct PretrainedOptions {
     /// Hub execution policy. Defaults to an independently owned runtime.
     pub hub_runtime: HubRuntime,
 }
-impl Default for PretrainedOptions {
-    fn default() -> Self {
-        Self {
-            revision: "main".into(),
-            subfolder: String::new(),
-            cache_dir: None,
-            local_files_only: false,
-            endpoint: None,
-            progress: None,
-            hub_runtime: HubRuntime::default(),
-        }
+impl PretrainedOptions {
+    fn revision(&self) -> &str {
+        self.revision.as_deref().unwrap_or("main")
+    }
+    pub(crate) fn subfolder(&self) -> &str {
+        self.subfolder.as_deref().unwrap_or_default()
     }
 }
 enum Location {
@@ -358,7 +358,7 @@ enum Location {
     #[cfg(feature = "hf-hub")]
     Hub {
         files: HubFiles,
-        subfolder: String,
+        subfolder: Box<str>,
     },
 }
 
@@ -585,20 +585,20 @@ impl PretrainedSource {
         }
         log::debug!(
             "resolving_pretrained source={identifier} revision={} subfolder={} offline={}",
-            options.revision,
-            options.subfolder,
+            options.revision(),
+            options.subfolder(),
             options.local_files_only
         );
         ensure!(!identifier.is_empty(), "pretrained source must not be empty");
-        if !options.subfolder.is_empty() {
-            validate_relative(&options.subfolder)?;
+        if !options.subfolder().is_empty() {
+            validate_relative(options.subfolder())?;
         }
         let path = Path::new(identifier);
         if path.is_dir() {
-            return Self::resolve_local(&path.join(&options.subfolder), progress).await;
+            return Self::resolve_local(&path.join(options.subfolder()), progress).await;
         } else if path.is_file() {
             ensure!(
-                options.subfolder.is_empty(),
+                options.subfolder().is_empty(),
                 "a native checkpoint file cannot have a subfolder"
             );
             return Self::resolve_local(path, progress).await;
@@ -617,7 +617,7 @@ impl PretrainedSource {
         anyhow::bail!("Hub model IDs require the hf-hub feature; a local model path also works");
         #[cfg(feature = "hf-hub")]
         {
-            ensure!(!options.revision.is_empty(), "Hub revision must not be empty");
+            ensure!(!options.revision().is_empty(), "Hub revision must not be empty");
             if identifier.ends_with(".gguf")
                 && let Some((owner, rest)) = identifier.split_once('/')
                 && let Some((repo, file)) = rest.split_once('/')
@@ -632,7 +632,7 @@ impl PretrainedSource {
                     return Self::gguf(&path, Some(hub.revision().to_owned()), progress).await;
                 }
             }
-            let subfolder = std::mem::take(&mut options.subfolder);
+            let subfolder = options.subfolder.take().unwrap_or_default();
             let filename = repo_file(&subfolder, "config.json");
             let (files, path) = HubFiles::resolve_kind(
                 hf_hub::RepoTypeAny::Model,

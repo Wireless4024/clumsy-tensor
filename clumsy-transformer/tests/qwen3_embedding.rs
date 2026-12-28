@@ -70,7 +70,7 @@ async fn cached_config_and_explicit_gguf_match_packed_embedding() -> Result<()> 
     // The snapshot has no default weights; the override must be sufficient.
     let options = PretrainedOptions {
         cache_dir: Some(cache.0.clone()),
-        revision: revision.into(),
+        revision: Some(revision.into()),
         local_files_only: true,
         ..Default::default()
     };

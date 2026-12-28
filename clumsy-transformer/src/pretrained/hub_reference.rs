@@ -212,15 +212,8 @@ impl HubReference {
     }
 
     pub(super) fn apply_options(&self, options: &mut super::PretrainedOptions) -> Result<()> {
-        // Here `main` and an empty subfolder are defaults, not explicit selectors.
-        let revision = self.resolve_revision((options.revision != "main").then_some(options.revision.as_str()))?;
-        if let Some(revision) = revision {
-            options.revision = revision.to_owned();
-        }
-        let folder = self.resolve_subfolder((!options.subfolder.is_empty()).then_some(options.subfolder.as_str()))?;
-        if let Some(folder) = folder {
-            options.subfolder = folder.to_owned();
-        }
+        options.revision = self.resolve_revision(options.revision.as_deref())?.map(Into::into);
+        options.subfolder = self.resolve_subfolder(options.subfolder.as_deref())?.map(Into::into);
         Ok(())
     }
 }
@@ -396,9 +389,12 @@ mod tests {
         assert!(reference.resolve_subfolder(Some("transformer")).is_err());
         let mut options = super::super::PretrainedOptions::default();
         reference.apply_options(&mut options).unwrap();
-        assert_eq!(options.revision, "release");
-        assert_eq!(options.subfolder, "vae");
-        options.revision = "different".into();
+        assert_eq!(options.revision.as_deref(), Some("release"));
+        assert_eq!(options.subfolder.as_deref(), Some("vae"));
+        options.revision = Some("main".into());
+        assert!(reference.apply_options(&mut options).is_err());
+        options.revision = None;
+        options.subfolder = Some("".into());
         assert!(reference.apply_options(&mut options).is_err());
         let file = HubReference::parse_url("https://huggingface.co/org/repo/resolve/main/Q4.gguf")
             .unwrap()

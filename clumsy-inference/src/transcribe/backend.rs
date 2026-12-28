@@ -261,7 +261,7 @@ fn read_config(path: &Path) -> Result<Value> {
 async fn hub_config(identifier: &str, mut options: PretrainedOptions) -> Result<(Value, PretrainedOptions)> {
     let (hub, path) =
         clumsy_transformer::pretrained::HubFiles::resolve(identifier, options.clone(), "config.json").await?;
-    options.revision = hub.revision().to_owned();
+    options.revision = Some(hub.revision().into());
     Ok((read_config(&path)?, options))
 }
 #[cfg(not(feature = "hf-hub"))]

@@ -27,7 +27,7 @@ pub struct Embedder {
 impl Embedder {
     pub async fn resolve(identifier: &str, weights: Option<&WeightSource>, options: PretrainedOptions) -> Result<Self> {
         ensure!(
-            !identifier.is_empty() && options.subfolder.is_empty(),
+            !identifier.is_empty() && options.subfolder().is_empty(),
             "embedding source requires a checkpoint root"
         );
         let path = Path::new(identifier);
@@ -380,7 +380,7 @@ async fn hub_metadata(_: &str, _: &PretrainedOptions, _: bool) -> Result<(Config
 #[cfg(feature = "hf-hub")]
 async fn hub_weight(repository: &str, filename: &str, revision: &str, options: &PretrainedOptions) -> Result<PathBuf> {
     let mut options = options.clone();
-    options.revision = revision.to_owned();
+    options.revision = Some(revision.into());
     let hub = crate::pretrained::HubFiles::new(repository, options).await?;
     hub.file(filename).await
 }

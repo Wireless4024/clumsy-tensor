@@ -589,8 +589,8 @@ async fn prepare(selection: &Selection, progress: LoadProgress) -> (Result<Value
         None => None,
     };
     let options = PretrainedOptions {
-        revision: selection.revision.clone(),
-        subfolder: selection.subfolder.clone(),
+        revision: Some(selection.revision.as_str().into()),
+        subfolder: Some(selection.subfolder.as_str().into()),
         cache_dir: selection.cache_dir.clone(),
         local_files_only: selection.offline,
         progress: Some(progress),
@@ -607,7 +607,7 @@ async fn prepare(selection: &Selection, progress: LoadProgress) -> (Result<Value
             };
             let mut options = options;
             if std::path::Path::new(&selection.model).is_dir() {
-                options.subfolder.clear();
+                options.subfolder = None;
             }
             let split = clumsy_transformer::pretrained::GgufSplit::select(
                 selected.to_str().context("GGUF split selector is not UTF-8")?,

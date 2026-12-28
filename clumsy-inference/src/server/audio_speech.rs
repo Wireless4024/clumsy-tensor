@@ -189,7 +189,7 @@ mod enabled {
                 let source = Synthesizer::resolve(
                     &settings.source,
                     PretrainedOptions {
-                        revision: settings.revision.clone(),
+                        revision: Some(settings.revision.as_str().into()),
                         cache_dir: settings.cache_dir.clone(),
                         local_files_only: settings.offline,
                         progress: Some(progress.clone()),
@@ -235,7 +235,7 @@ mod enabled {
             let opening = Synthesizer::resolve(
                 source,
                 PretrainedOptions {
-                    revision: settings.designer_revision.clone(),
+                    revision: Some(settings.designer_revision.as_str().into()),
                     cache_dir: settings.cache_dir.clone(),
                     local_files_only: settings.offline,
                     progress: Some(progress),

@@ -73,14 +73,17 @@ impl AdapterSource {
         }
         let identifier = normalized.as_deref().unwrap_or(identifier);
         ensure!(!identifier.is_empty(), "adapter source must not be empty");
-        if !options.subfolder.is_empty() {
-            super::validate_relative(&options.subfolder)?;
+        if !options.subfolder().is_empty() {
+            super::validate_relative(options.subfolder())?;
         }
         let path = Path::new(identifier);
         let (file, revision) = if path.is_dir() {
-            (AdapterFile::open_directory(path.join(&options.subfolder)).await?, None)
+            (AdapterFile::open_directory(path.join(options.subfolder())).await?, None)
         } else if path.is_file() {
-            ensure!(options.subfolder.is_empty(), "an adapter file cannot have a subfolder");
+            ensure!(
+                options.subfolder().is_empty(),
+                "an adapter file cannot have a subfolder"
+            );
             (AdapterFile::open(path).await?, None)
         } else {
             ensure!(
@@ -105,13 +108,16 @@ async fn hub(identifier: &str, mut options: PretrainedOptions) -> Result<(PathBu
     let mut parts = identifier.splitn(3, '/');
     let (repository, directory, file) = match (parts.next(), parts.next(), parts.next()) {
         (Some(owner), Some(repo), Some(file)) if file.ends_with(".safetensors") => {
-            ensure!(options.subfolder.is_empty(), "an adapter file cannot have a subfolder");
+            ensure!(
+                options.subfolder().is_empty(),
+                "an adapter file cannot have a subfolder"
+            );
             let (directory, name) = file.rsplit_once('/').unwrap_or(("", file));
-            (format!("{owner}/{repo}"), directory.to_owned(), name.to_owned())
+            (format!("{owner}/{repo}"), Box::<str>::from(directory), name.to_owned())
         }
         _ => (
             identifier.to_owned(),
-            std::mem::take(&mut options.subfolder),
+            options.subfolder.take().unwrap_or_default(),
             WEIGHTS.to_owned(),
         ),
     };

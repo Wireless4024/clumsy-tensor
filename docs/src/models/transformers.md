@@ -854,8 +854,12 @@ same continuous generation adapter and `serve <MODEL>` command.
 Qwen3.5 and causal Gemma4 E2B can explicitly load the paired visual component
 through `ModelLoadOptions::images`; default loading remains text-only.
 `from_pretrained_with_options` accepts explicit model options and
-`PretrainedOptions`: revision, subfolder, cache directory, offline mode and
-optional endpoint and Hub runtime policy. `PretrainedSource::resolve` reads HF
+`PretrainedOptions`: optional revision and subfolder, cache directory, offline
+mode, endpoint and Hub runtime policy. Leave `revision` and `subfolder` as
+`None` to inherit a copied Hub URL's selectors, falling back to `main` and the
+repository root. Explicit values must agree with the URL, even
+`revision: Some("main".into())` or `subfolder: Some("".into())`.
+`PretrainedSource::resolve` reads HF
 configuration or native checkpoint headers without reading tensor payloads;
 `load_chat_tokenizer` and `load_model` acquire their assets independently.
 The requested load mode and capabilities are checked before weight acquisition,

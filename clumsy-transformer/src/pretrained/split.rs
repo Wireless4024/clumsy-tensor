@@ -82,7 +82,7 @@ impl<'a> GgufSplit<'a> {
     #[cfg(feature = "ggml")]
     pub async fn acquire(self, options: PretrainedOptions) -> Result<PreparedGgufSplit> {
         let (part, count) = self.parts()?;
-        ensure!(options.subfolder.is_empty(), "select a GGUF part by its full path");
+        ensure!(options.subfolder().is_empty(), "select a GGUF part by its full path");
         let selected = self.selected;
         let hub_id = if selected.is_absolute() || selected.try_exists()? {
             None

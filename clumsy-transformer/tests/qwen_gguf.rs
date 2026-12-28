@@ -993,7 +993,7 @@ async fn preparation_reports_gguf_inventory_without_model_or_chat_construction()
         let source = clumsy_transformer::PretrainedSource::resolve(
             path.to_str().unwrap(),
             clumsy_transformer::PretrainedOptions {
-                subfolder: subfolder.into(),
+                subfolder: Some(subfolder.into()),
                 ..Default::default()
             },
         )

@@ -75,7 +75,7 @@ async fn local_voice_identity_ignores_requested_hub_revision() -> Result<()> {
     let second = Synthesizer::resolve(
         path,
         PretrainedOptions {
-            revision: "another-branch".into(),
+            revision: Some("another-branch".into()),
             ..Default::default()
         },
     )

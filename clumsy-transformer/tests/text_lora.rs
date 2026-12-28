@@ -1792,7 +1792,7 @@ async fn peft_adapters_are_refused_by_name() -> Result<()> {
     let nested = AdapterSource::resolve(
         scratch_root().to_string_lossy(),
         PretrainedOptions {
-            subfolder: directory.0.file_name().unwrap().to_string_lossy().into_owned(),
+            subfolder: Some(directory.0.file_name().unwrap().to_string_lossy().into()),
             ..Default::default()
         },
     )

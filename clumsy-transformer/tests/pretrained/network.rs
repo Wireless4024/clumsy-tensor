@@ -118,7 +118,7 @@ impl MockHub {
         PretrainedOptions {
             endpoint: Some(format!("http://{}", self.address)),
             cache_dir: Some(root.to_owned()),
-            subfolder: "nested/text".into(),
+            subfolder: Some("nested/text".into()),
             ..Default::default()
         }
     }
@@ -138,7 +138,7 @@ async fn split_gguf_download_pins_siblings_then_works_offline() -> Result<()> {
     ]))?;
     let dir = Directory::new()?;
     let mut options = hub.options(&dir.0);
-    options.subfolder.clear();
+    options.subfolder = None;
     hub.mode.store(3, Ordering::SeqCst); // Advance main immediately after resolving the selected part.
     let id = format!("clumsy-test/gguf/nested/{SECOND}");
     let select = || GgufSplit::select(&id).unwrap();
@@ -194,11 +194,11 @@ async fn missing_local_split_selection_never_falls_back_to_hub() -> Result<()> {
     let identifier = local.0.to_str().unwrap();
     let selected = format!("{identifier}/nested/{SECOND}");
     let mut options = hub.options(&cache.0);
-    options.subfolder.clear();
+    options.subfolder = None;
     // A matching Hub set is available both online and in the offline cache.
     GgufSplit::select(&selected).unwrap().acquire(options.clone()).await?;
     let requests = hub.requests.lock().unwrap().clone();
-    options.subfolder = format!("nested/{SECOND}");
+    options.subfolder = Some(format!("nested/{SECOND}").into());
     for offline in [false, true] {
         options.local_files_only = offline;
         let error = PretrainedSource::resolve(identifier, options.clone())
@@ -249,13 +249,13 @@ async fn hub_adapter_pins_one_revision_then_works_offline() -> Result<()> {
     // A repository with a subfolder, and the same adapter named by its factor file.
     let progress = clumsy_transformer::progress::LoadProgress::default();
     for (identifier, subfolder) in [
-        ("clumsy-test/adapter", options.subfolder.as_str()),
-        ("clumsy-test/adapter/nested/text/adapter_model.safetensors", ""),
+        ("clumsy-test/adapter", options.subfolder.clone()),
+        ("clumsy-test/adapter/nested/text/adapter_model.safetensors", None),
     ] {
         let adapter = AdapterSource::resolve(
             identifier,
             PretrainedOptions {
-                subfolder: subfolder.to_owned(),
+                subfolder,
                 progress: Some(progress.clone()),
                 ..options.clone()
             },
@@ -298,10 +298,7 @@ async fn hub_adapter_pins_one_revision_then_works_offline() -> Result<()> {
     };
     for (identifier, subfolder) in [
         ("clumsy-test/adapter", offline.subfolder.clone()),
-        (
-            "clumsy-test/adapter/nested/text/adapter_model.safetensors",
-            String::new(),
-        ),
+        ("clumsy-test/adapter/nested/text/adapter_model.safetensors", None),
     ] {
         let adapter = AdapterSource::resolve(
             identifier,
@@ -354,7 +351,7 @@ async fn short_hub_body_is_not_published_and_retry_downloads_again() -> Result<(
     let hub = MockHub::with_files(BTreeMap::from([("asset.bin".to_owned(), bytes.clone())]))?;
     let dir = Directory::new()?;
     let mut options = hub.options(&dir.0);
-    options.subfolder.clear();
+    options.subfolder = None;
     hub.mode.store(5, Ordering::SeqCst);
     let first =
         clumsy_transformer::pretrained::HubFiles::resolve("clumsy-test/short-body", options.clone(), "asset.bin").await;
@@ -394,7 +391,7 @@ async fn unknown_or_redirect_body_size_does_not_reject_a_complete_asset() -> Res
         let hub = MockHub::with_files(BTreeMap::from([("asset.bin".to_owned(), bytes.clone())]))?;
         let dir = Directory::new()?;
         let mut options = hub.options(&dir.0);
-        options.subfolder.clear();
+        options.subfolder = None;
         hub.mode.store(mode, Ordering::SeqCst);
         let (_, path) =
             clumsy_transformer::pretrained::HubFiles::resolve("clumsy-test/unknown-size", options, "asset.bin").await?;
@@ -409,7 +406,7 @@ fn failed_hub_get_is_not_cached_even_when_the_size_matches() -> Result<()> {
     let hub = MockHub::with_files(BTreeMap::from([("asset.bin".to_owned(), b"denied".to_vec())]))?;
     let dir = Directory::new()?;
     let mut options = hub.options(&dir.0);
-    options.subfolder.clear();
+    options.subfolder = None;
     options.hub_runtime = HubRuntime::CurrentTokio;
     hub.mode.store(8, Ordering::SeqCst);
     current_tokio(async {
@@ -420,7 +417,7 @@ fn failed_hub_get_is_not_cached_even_when_the_size_matches() -> Result<()> {
             Some(hf_hub::HFError::AuthRequired { .. })
         ));
         options.local_files_only = true;
-        options.revision = COMMIT.into();
+        options.revision = Some(COMMIT.into());
         assert!(
             HubFiles::resolve("clumsy-test/auth", options, "asset.bin")
                 .await
@@ -459,7 +456,7 @@ async fn forbidden_hub_lookup_does_not_retry_a_cached_branch() -> Result<()> {
     let hub = MockHub::with_files(BTreeMap::from([("asset.bin".into(), b"cached".to_vec())]))?;
     let dir = Directory::new()?;
     let mut options = hub.options(&dir.0);
-    options.subfolder.clear();
+    options.subfolder = None;
     let resolve = || HubFiles::resolve("clumsy-test/forbidden", options.clone(), "asset.bin");
     resolve().await?;
     hub.mode.store(10, Ordering::SeqCst);

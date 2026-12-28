@@ -27,7 +27,7 @@ impl LoraAdapter {
     /// or a Hub repository ID optionally followed by a safetensors path.
     pub async fn resolve(identifier: &str, options: PretrainedOptions) -> Result<Self> {
         let path = Path::new(identifier);
-        let subfolder = &options.subfolder;
+        let subfolder = options.subfolder();
         if !subfolder.is_empty() {
             crate::pretrained::validate_relative(subfolder)?;
         }
@@ -61,7 +61,7 @@ impl LoraAdapter {
                     None => (rest, crate::pretrained::repo_file(subfolder, Self::DIRECTORY_WEIGHTS)),
                 };
                 let mut options = options;
-                options.subfolder.clear();
+                options.subfolder = None;
                 let (hub, path) =
                     crate::pretrained::HubFiles::resolve_beside_model(&format!("{owner}/{repo}"), options, &file)
                         .await?;

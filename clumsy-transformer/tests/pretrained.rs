@@ -531,7 +531,7 @@ async fn local_model_loading_is_independent_of_tokenizer_assets() -> Result<()> 
             PretrainedSource::resolve(
                 fixture("smollm3").to_str().unwrap(),
                 PretrainedOptions {
-                    subfolder: subfolder.into(),
+                    subfolder: Some(subfolder.into()),
                     ..Default::default()
                 }
             )
@@ -655,7 +655,7 @@ async fn native_sources_resolve_without_sidecars_and_keep_hf_directory_precedenc
         PretrainedSource::resolve(
             single.to_str().unwrap(),
             PretrainedOptions {
-                subfolder: "nested".into(),
+                subfolder: Some("nested".into()),
                 ..Default::default()
             }
         )
@@ -928,7 +928,7 @@ mod hub {
     fn options(root: &Path) -> PretrainedOptions {
         PretrainedOptions {
             cache_dir: Some(root.to_owned()),
-            subfolder: FOLDER.into(),
+            subfolder: Some(FOLDER.into()),
             local_files_only: true,
             endpoint: Some("http://127.0.0.1:1".into()),
             ..Default::default()
@@ -967,7 +967,7 @@ mod hub {
         let local = AutoTransformerModel::from_pretrained(snapshot.to_str().unwrap(), Device::Cpu, lanes()).await?;
         same(&local, "smollm3").await?;
         let mut pinned = options(&directory.0);
-        pinned.revision = COMMIT.into();
+        pinned.revision = Some(COMMIT.into());
         let source = PretrainedSource::resolve("clumsy-test/smollm3", pinned).await?;
         fs::remove_file(
             directory

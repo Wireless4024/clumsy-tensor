@@ -1078,8 +1078,8 @@ async fn resolve_source(profile: &profiles::Profile, service: &Service) -> Resul
     PretrainedSource::resolve(
         &options.model,
         PretrainedOptions {
-            revision: options.revision.clone(),
-            subfolder: options.subfolder.clone(),
+            revision: Some(options.revision.as_str().into()),
+            subfolder: Some(options.subfolder.as_str().into()),
             cache_dir: options.cache_dir.clone(),
             local_files_only: options.offline,
             progress: Some(service.progress.clone()),
@@ -1103,7 +1103,7 @@ async fn resolve_adapter(
     AdapterSource::resolve(
         adapter,
         PretrainedOptions {
-            revision: revision.unwrap_or("main").to_owned(),
+            revision: revision.map(Into::into),
             cache_dir: cache_dir.map(Path::to_path_buf),
             local_files_only: offline,
             progress: Some(progress),

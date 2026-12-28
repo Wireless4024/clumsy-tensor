@@ -329,7 +329,7 @@ pub(super) async fn configure(
                 &settings.source,
                 settings.weights.as_ref(),
                 PretrainedOptions {
-                    revision: settings.revision.clone(),
+                    revision: Some(settings.revision.as_str().into()),
                     cache_dir: settings.cache_dir.clone(),
                     local_files_only: settings.offline,
                     progress: Some(progress),

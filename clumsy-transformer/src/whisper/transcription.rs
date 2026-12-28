@@ -89,7 +89,7 @@ impl Transcriber {
         let identifier = identifier.as_ref();
         ensure!(!identifier.is_empty(), "Whisper source must not be empty");
         ensure!(
-            options.subfolder.is_empty(),
+            options.subfolder().is_empty(),
             "Whisper currently resolves a checkpoint at the repository root"
         );
         let path = Path::new(identifier);
