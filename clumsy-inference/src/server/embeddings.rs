@@ -46,9 +46,8 @@ impl Default for Settings {
 impl Settings {
     fn validate(&self) -> Result<DeviceSelector, ApiError> {
         if self.source.trim().is_empty()
-            || self.source.len() > 4096
-            || self.revision.is_empty()
-            || self.revision.len() > 256
+            || self.source.len() > pretrained::MAX_SOURCE_BYTES
+            || !pretrained::is_revision(&self.revision)
         {
             return Err(ApiError::invalid(
                 "source",

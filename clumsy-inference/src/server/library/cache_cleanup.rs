@@ -86,34 +86,25 @@ pub(crate) struct Outcome {
 
 struct Layout {
     cache: PathBuf,
-    repository: PathBuf,
-    folder: String,
-    snapshots: PathBuf,
+    paths: pretrained::HubCache,
     snapshot: PathBuf,
-    blobs: PathBuf,
 }
 impl Layout {
     fn new(cache: &Path, repository: &str, revision: &str) -> Result<Self> {
-        let (repo, suffix) = hub_parts(repository).map_err(|error| anyhow::anyhow!(error.message))?;
         ensure!(
-            repo == repository && suffix.is_empty(),
+            pretrained::is_repository(repository),
             "cache removal requires a repository identity"
         );
         ensure!(
-            revision.len() == 40 && revision.bytes().all(|byte| byte.is_ascii_hexdigit()),
+            pretrained::is_commit(revision),
             "cache removal requires a pinned 40-character Hub commit"
         );
         ensure!(cache.is_absolute(), "cache directory must be absolute");
-        let folder = format!("models--{}", repository.replace('/', "--"));
-        let repository = cache.join(&folder);
-        let snapshots = repository.join("snapshots");
+        let paths = pretrained::HubCache::model(cache, repository);
         Ok(Self {
             cache: cache.into(),
-            snapshot: snapshots.join(revision),
-            blobs: repository.join("blobs"),
-            repository,
-            folder,
-            snapshots,
+            snapshot: paths.snapshots.join(revision),
+            paths,
         })
     }
 
@@ -125,12 +116,12 @@ impl Layout {
             self.cache.canonicalize()? == self.cache,
             "cache root changed since inspection"
         );
-        if !real_directory(&self.repository, true)? {
+        if !real_directory(&self.paths.repository, true)? {
             return Ok(false);
         }
-        real_directory(&self.snapshots, true)?;
+        real_directory(&self.paths.snapshots, true)?;
         real_directory(&self.snapshot, true)?;
-        real_directory(&self.blobs, true)?;
+        real_directory(&self.paths.blobs, true)?;
         Ok(true)
     }
 
@@ -154,14 +145,14 @@ impl Layout {
                     .all(|byte| byte.is_ascii_alphanumeric() || b"-_.".contains(&byte)),
             "invalid cache blob name"
         );
-        Ok(self.blobs.join(name))
+        Ok(self.paths.blobs.join(name))
     }
 
     fn linked_blob(&self, pointer: &Path) -> Result<Box<str>> {
         let link = fs::read_link(pointer).context("read cached snapshot link")?;
         let target = lexical(&pointer.parent().context("cache pointer has no parent")?.join(link))?;
         ensure!(
-            target.parent() == Some(self.blobs.as_path()),
+            target.parent() == Some(self.paths.blobs.as_path()),
             "snapshot link does not point to a blob in this repository"
         );
         let name = target
@@ -239,7 +230,7 @@ impl Plan {
             .as_ref()
             .context("cache cleanup requires an exact Library selection")?;
         ensure!(
-            !library.files.is_empty() && library.files.len() <= 4096,
+            !library.files.is_empty() && library.files.len() <= profiles::models::LIBRARY_FILE_LIMIT,
             "no bounded cache selection is recorded"
         );
         let cache_dir = record
@@ -316,21 +307,14 @@ impl Plan {
         Ok(plan)
     }
 
-    pub fn snapshot_path(&self) -> PathBuf {
-        self.cache_dir
-            .join(format!("models--{}", self.repository.replace('/', "--")))
-            .join("snapshots")
-            .join(&*self.revision)
-    }
-
     pub fn affected_paths(&self) -> Vec<PathBuf> {
-        let snapshot = self.snapshot_path();
-        let blobs = snapshot.parent().unwrap().parent().unwrap().join("blobs");
+        let cache = pretrained::HubCache::model(&self.cache_dir, &self.repository);
+        let snapshot = cache.snapshots.join(&*self.revision);
         let mut paths = BTreeSet::new();
         for member in &self.members {
             paths.insert(snapshot.join(&*member.path));
             if let Some(blob) = &member.blob {
-                paths.insert(blobs.join(&**blob));
+                paths.insert(cache.blobs.join(&**blob));
             }
         }
         paths.into_iter().collect()
@@ -351,7 +335,7 @@ impl Plan {
 
     fn layout(&self) -> Result<Layout> {
         ensure!(
-            !self.members.is_empty() && self.members.len() <= 4096,
+            !self.members.is_empty() && self.members.len() <= profiles::models::LIBRARY_FILE_LIMIT,
             "invalid cache removal selection"
         );
         let mut seen = BTreeSet::new();
@@ -616,10 +600,10 @@ struct References {
 
 fn snapshot_references(layout: &Layout) -> Result<References> {
     let mut result = References::default();
-    if !real_directory(&layout.snapshots, true)? {
+    if !real_directory(&layout.paths.snapshots, true)? {
         return Ok(result);
     }
-    let mut pending = vec![(layout.snapshots.clone(), 0usize)];
+    let mut pending = vec![(layout.paths.snapshots.clone(), 0usize)];
     let mut count = 0usize;
     while let Some((directory, depth)) = pending.pop() {
         ensure!(
@@ -787,8 +771,8 @@ fn lock_blobs(layout: &Layout, members: &[Member]) -> Result<Vec<File>> {
     if names.is_empty() {
         return Ok(Vec::new());
     }
-    let locks = layout.cache.join(".locks");
-    for path in [&locks, &locks.join(&layout.folder)] {
+    let locks = &layout.paths.locks;
+    for path in [locks.parent().unwrap(), locks.as_path()] {
         match fs::create_dir(path) {
             Ok(()) => (),
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
@@ -800,7 +784,7 @@ fn lock_blobs(layout: &Layout, members: &[Member]) -> Result<Vec<File>> {
     let mut held = Vec::with_capacity(names.len());
     for name in names {
         layout.blob(name)?;
-        let path = locks.join(&layout.folder).join(format!("{name}.lock"));
+        let path = layout.paths.blob_lock(name);
         if let Some(metadata) = metadata(&path)? {
             ensure!(metadata.file_type().is_file(), "cache lock is not a regular file");
         }
@@ -845,7 +829,7 @@ mod tests {
         fn layout(&self, revision: &str) -> Result<Layout> {
             let layout = Layout::new(&self.0, "owner/repo", revision)?;
             fs::create_dir_all(&layout.snapshot)?;
-            fs::create_dir_all(&layout.blobs)?;
+            fs::create_dir_all(&layout.paths.blobs)?;
             Ok(layout)
         }
         fn record(&self, alias: &str, revision: &str, files: &[(&str, u64)]) -> Result<Record> {

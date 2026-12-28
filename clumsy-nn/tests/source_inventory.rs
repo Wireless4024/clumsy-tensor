@@ -143,6 +143,10 @@ fn index_metadata_lists_unique_shards_without_file_access() -> Result<()> {
         br#"{"weight_map":{"a":"../outside.safetensors"}}"#,
         br#"{"weight_map":{"a":"/absolute.safetensors"}}"#,
         br#"{"weight_map":{"a":"part\\shard.safetensors"}}"#,
+        br#"{"weight_map":{"a":"part/./shard.safetensors"}}"#,
+        br#"{"weight_map":{"a":"part//shard.safetensors"}}"#,
+        br#"{"weight_map":{"a":"part/shard.safetensors/"}}"#,
+        br#"{"weight_map":{"a":"part/\nshard.safetensors"}}"#,
         br#"{"weight_map":{"a":""}}"#,
         br#"{"weight_map":{},"unexpected":1}"#,
     ] {

@@ -284,6 +284,7 @@ pub use model::archive::{
     SourceShard,
     SourceTensor,
     TransformerCheckpointRecord,
+    is_asset_path,
 };
 pub use model::{
     LoadMode,

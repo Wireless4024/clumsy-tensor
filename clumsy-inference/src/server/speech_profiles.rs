@@ -91,17 +91,24 @@ impl Settings {
 
     pub(super) fn validate(&self) -> Result<()> {
         self.validate_draft()?;
-        bounded_text("source", &self.source, 4096)?;
+        bounded_text("source", &self.source, pretrained::MAX_SOURCE_BYTES)?;
         Ok(())
     }
     fn validate_draft(&self) -> Result<()> {
-        ensure!(self.source.len() <= 4096, "source exceeds 4096 bytes");
+        ensure!(
+            self.source.len() <= pretrained::MAX_SOURCE_BYTES,
+            "source exceeds 4096 bytes"
+        );
         bounded_text("model alias", &self.model, 128)?;
-        bounded_text("revision", &self.revision, 256)?;
-        bounded_text("designer revision", &self.designer_revision, 256)?;
+        bounded_text("revision", &self.revision, pretrained::MAX_REVISION_BYTES)?;
+        bounded_text(
+            "designer revision",
+            &self.designer_revision,
+            pretrained::MAX_REVISION_BYTES,
+        )?;
         bounded_text("device", &self.device, 64)?;
         if let Some(source) = &self.designer_source {
-            bounded_text("designer source", source, 4096)?;
+            bounded_text("designer source", source, pretrained::MAX_SOURCE_BYTES)?;
         }
         ensure!(
             (1..=300).contains(&self.max_frames)
@@ -452,7 +459,7 @@ impl VoiceMetadata {
         bounded_text("preview input", &self.input, MAX_TEXT_BYTES)?;
         bounded_text("preview language", &self.language, 64)?;
         for identity in [&self.base, &self.designer] {
-            bounded_text("model source identity", &identity.source, 4096)?;
+            bounded_text("model source identity", &identity.source, pretrained::MAX_SOURCE_BYTES)?;
             bounded_text("model revision identity", &identity.revision, 4096)?;
         }
         ensure!(

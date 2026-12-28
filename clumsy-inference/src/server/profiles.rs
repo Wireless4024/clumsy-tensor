@@ -638,12 +638,9 @@ fn profile_key(source: &str) -> Result<PathBuf> {
     );
     ensure!(
         (parts.len() == 2 || ((3..=MAX_PROFILE_DEPTH).contains(&parts.len()) && source.ends_with(".gguf")))
-            && parts.iter().all(|part| !part.is_empty()
-                && *part != "."
-                && *part != ".."
-                && part
-                    .bytes()
-                    .all(|byte| byte.is_ascii_alphanumeric() || b"-_.".contains(&byte))),
+            && parts
+                .iter()
+                .all(|part| clumsy_transformer::pretrained::is_repo_component(part)),
         "expected a local model path, Hub owner/repository ID or owner/repository/file.gguf selector, got {source:?}"
     );
     Ok(parts.iter().collect())

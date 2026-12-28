@@ -7,7 +7,7 @@ use std::collections::{
 };
 
 #[cfg(any(feature = "hf-hub", test))]
-pub(super) const FILE_LIMIT: usize = 4096;
+pub(super) use profiles::models::LIBRARY_FILE_LIMIT as FILE_LIMIT;
 #[cfg(any(feature = "hf-hub", test))]
 const ADAPTER_INDEX: &str = "adapter_model.safetensors.index.json";
 #[cfg(feature = "hf-hub")]
@@ -34,7 +34,7 @@ pub(crate) struct Source {
 impl Source {
     pub fn parse(request: &Request) -> Result<Self, ApiError> {
         let source = request.source.trim();
-        if source.len() > 4096 || source.chars().any(char::is_control) {
+        if source.len() > pretrained::MAX_SOURCE_BYTES || source.chars().any(char::is_control) {
             return Err(ApiError::invalid(
                 "source",
                 "use a repository source of at most 4096 bytes",
@@ -90,7 +90,7 @@ impl Source {
         } else {
             request.revision.clone().unwrap_or_else(|| "main".into())
         };
-        if revision.is_empty() || revision.len() > 256 || revision.chars().any(char::is_control) {
+        if !pretrained::is_revision(&revision) {
             return Err(ApiError::invalid(
                 "revision",
                 "use a revision of 1 to 256 bytes without control characters",

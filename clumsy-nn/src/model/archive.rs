@@ -91,16 +91,26 @@ struct ShardIndex {
     weight_map: BTreeMap<String, String>,
 }
 
+/// A checkpoint member denotes exactly one relative path, before any filesystem
+/// normalization. In particular, `Path::components` alone hides `a/./b` and `a//b`.
+pub fn is_asset_path(name: &str) -> bool {
+    !name.contains('\\')
+        && !name.chars().any(char::is_control)
+        && name
+            .split('/')
+            .all(|part| !part.is_empty() && !matches!(part, "." | ".."))
+        && Path::new(name)
+            .components()
+            .all(|part| matches!(part, Component::Normal(_)))
+}
+
 impl ShardIndex {
     fn parse(bytes: &[u8]) -> Result<Self> {
         ensure!(bytes.len() as u64 <= MAX_HEADER, "shard index exceeds metadata bound");
         let index: Self = serde_json::from_slice(bytes).context("parse shard index")?;
         for name in index.weight_map.values() {
-            let relative = Path::new(name);
             ensure!(
-                !name.is_empty()
-                    && !name.contains('\\')
-                    && relative.components().all(|c| matches!(c, Component::Normal(_))),
+                is_asset_path(name),
                 "shard filename must be relative without parent traversal: {name}"
             );
         }

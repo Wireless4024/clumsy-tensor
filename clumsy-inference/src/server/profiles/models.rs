@@ -85,15 +85,11 @@ pub(crate) struct LibraryFile {
     pub bytes: u64,
 }
 
+pub(crate) const LIBRARY_FILE_LIMIT: usize = 4096;
+
 /// Persisted library paths and incoming selections share one traversal boundary.
 pub(crate) fn valid_library_path(path: &str) -> bool {
-    !path.is_empty()
-        && path.len() <= 2048
-        && !path.contains(['\\', ':', '*', '?', '[', ']'])
-        && !path.chars().any(char::is_control)
-        && path
-            .split('/')
-            .all(|part| !part.is_empty() && !matches!(part, "." | ".."))
+    path.len() <= 2048 && !path.contains([':', '*', '?', '[', ']']) && clumsy_nn::is_asset_path(path)
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -145,7 +141,10 @@ impl Record {
             );
         }
         if let Some(library) = &self.library {
-            ensure!(library.files.len() <= 4096, "library selection exceeds 4096 files");
+            ensure!(
+                library.files.len() <= LIBRARY_FILE_LIMIT,
+                "library selection exceeds 4096 files"
+            );
             ensure!(
                 !library.requested_revision.is_empty(),
                 "library revision must not be empty"

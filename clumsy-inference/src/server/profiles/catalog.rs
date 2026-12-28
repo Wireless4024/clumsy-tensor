@@ -161,11 +161,7 @@ impl Selection {
             .unwrap_or_default();
         ensure!(!revision.is_empty(), "revision must not be empty");
         ensure!(
-            subfolder.is_empty()
-                || (!subfolder.contains('\\')
-                    && Path::new(&subfolder)
-                        .components()
-                        .all(|part| matches!(part, Component::Normal(_)))),
+            subfolder.is_empty() || clumsy_nn::is_asset_path(&subfolder),
             "subfolder must be relative without parent traversal"
         );
         let checkpoint_file =

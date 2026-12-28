@@ -93,21 +93,8 @@ pub(super) fn relative(value: &str) -> Result<(), ApiError> {
 
 /// Split an explicitly Hub-shaped source. A trailing path belongs to that repo.
 pub(super) fn hub_parts(value: &str) -> Result<(&str, &str), ApiError> {
-    let mut parts = value.splitn(3, '/');
-    let owner = parts.next().unwrap_or_default();
-    let name = parts.next().unwrap_or_default();
-    for part in [owner, name] {
-        if part.is_empty()
-            || matches!(part, "." | "..")
-            || !part
-                .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || b"-_.".contains(&byte))
-        {
-            return Err(ApiError::invalid("source", "use a Hub source in owner/repository form"));
-        }
-    }
-    let length = owner.len() + 1 + name.len();
-    Ok((&value[..length], parts.next().unwrap_or_default()))
+    pretrained::split_repository(value)
+        .ok_or_else(|| ApiError::invalid("source", "use a Hub source in owner/repository form"))
 }
 
 fn path_of(record: &Record) -> Option<PathBuf> {
@@ -757,7 +744,10 @@ pub(super) async fn add(
     if alias.starts_with('@') {
         return Err(ApiError::invalid("alias", "alias names must not start with @"));
     }
-    if request.source.trim().is_empty() || request.source.len() > 4096 || request.source.chars().any(char::is_control) {
+    if request.source.trim().is_empty()
+        || request.source.len() > pretrained::MAX_SOURCE_BYTES
+        || request.source.chars().any(char::is_control)
+    {
         return Err(ApiError::invalid("source", "enter a source path or Hub repository"));
     }
     let previous = controller.models.borrow().get(&alias).cloned();
@@ -1292,10 +1282,8 @@ pub(super) async fn prepare(acquisition: Acquisition, progress: LoadProgress) ->
 #[cfg(feature = "hf-hub")]
 fn prepared_files(library: LibrarySource, revision: String, paths: Vec<(String, PathBuf)>) -> Result<Value> {
     let (first, downloaded) = paths.first().context("no selected files were acquired")?;
-    let root = downloaded
-        .ancestors()
-        .nth(first.split('/').count())
-        .context("Hub snapshot path is malformed")?;
+    let (root, commit) = pretrained::snapshot_for_file(downloaded, first)?;
+    ensure!(commit == revision, "Hub returned a different asset revision");
     for (file, path) in &paths {
         ensure!(
             path == &root.join(file),

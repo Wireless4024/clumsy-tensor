@@ -1,8 +1,10 @@
 //! Keep Hub transport/runtime ownership separate from local model execution.
 use super::{
     DownloadLog,
+    HubCache,
     HubRuntime,
     PretrainedOptions,
+    is_commit,
 };
 use crate::progress::LoadProgress;
 use anyhow::{
@@ -67,6 +69,10 @@ impl Hub {
         Self::for_kind(hf_hub::RepoTypeAny::Model, identifier, options).await
     }
     pub async fn for_kind(kind: hf_hub::RepoTypeAny, identifier: &str, options: &PretrainedOptions) -> Result<Self> {
+        ensure!(
+            super::is_repo_component(identifier) || super::is_repository(identifier),
+            "invalid Hub repository ID"
+        );
         if options.hub_runtime == HubRuntime::CurrentTokio {
             let runtime = current_runtime()?;
             return Ok(Self {
@@ -217,10 +223,6 @@ fn open_repository(
     Ok(client.repository(kind, owner, name))
 }
 
-pub(super) fn is_commit(revision: &str) -> bool {
-    revision.len() == 40 && revision.bytes().all(|byte| byte.is_ascii_hexdigit())
-}
-
 // Only the initial lookup can establish that an optional asset is absent.
 // A 404 after resolution is a failed transfer, not permission to use defaults.
 fn transfer_error(error: HFError) -> HFError {
@@ -242,7 +244,7 @@ async fn download_file(
     progress: Option<LoadProgress>,
 ) -> Result<PathBuf> {
     super::validate_relative(filename)?;
-    super::validate_relative(revision)?;
+    ensure!(super::is_revision(revision), "invalid Hub revision");
     let download = repo.download_file().filename(filename);
     let pinned = is_commit(revision);
     if offline || pinned {
@@ -280,15 +282,14 @@ async fn download_file(
     );
     super::validate_relative(&meta.etag)?;
     ensure!(!meta.etag.contains('/'), "invalid Hub ETag for {filename}");
-    let folder = format!("{}--{}", repo.repo_type().plural(), repo.repo_path().replace('/', "--"));
-    let root = repo.client().cache_dir().join(folder);
-    let blob = root.join("blobs").join(&meta.etag);
+    let cache = HubCache::for_kind(repo.client().cache_dir(), repo.repo_type().plural(), &repo.repo_path());
+    let blob = cache.blobs.join(&meta.etag);
     let download = download.revision(commit);
     if !blob.try_exists()? {
         // Unlike the cache GET, local_dir checks HTTP status. Keep the bytes
         // private until the transfer agrees with the Hub's advertised size.
-        fs::create_dir_all(root.join("blobs"))?;
-        let stage = StagingDir::new(&root)?;
+        fs::create_dir_all(&cache.blobs)?;
+        let stage = StagingDir::new(&cache.repository)?;
         let file = download
             .clone()
             .local_dir(stage.0.clone())
@@ -310,11 +311,11 @@ async fn download_file(
     // doesn't save the original branch or tag for offline lookups.
     let path = download.send().await.map_err(transfer_error)?;
     ensure!(
-        super::snapshot_revision(&path, filename)? == commit,
+        super::snapshot_for_file(&path, filename)?.1 == commit,
         "Hub returned a different commit"
     );
     if !pinned {
-        let reference = root.join("refs").join(revision);
+        let reference = cache.repository.join("refs").join(revision);
         fs::create_dir_all(reference.parent().context("missing Hub ref parent")?)?;
         fs::write(reference, commit)?;
     }

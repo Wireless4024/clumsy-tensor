@@ -1,11 +1,8 @@
 //! Curated acquisition recipes describe Hub identity, never transport URLs.
 use super::*;
+use std::collections::BTreeSet;
 #[cfg(feature = "hf-hub")]
 use std::fs;
-use std::{
-    collections::BTreeSet,
-    path::Path,
-};
 
 #[derive(Clone, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -108,32 +105,20 @@ impl Recipe {
         ensure!(!self.repositories.is_empty(), "preset has no repositories");
         let mut repositories = BTreeSet::new();
         for repo in &self.repositories {
-            let parts: Vec<_> = repo.repository.split('/').collect();
             ensure!(
-                parts.len() == 2
-                    && parts.iter().all(|part| !part.is_empty()
-                        && *part != "."
-                        && *part != ".."
-                        && part.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))),
+                pretrained::is_repository(&repo.repository),
                 "invalid preset repository ID"
             );
             ensure!(repositories.insert(&repo.repository), "duplicate preset repository");
             ensure!(
-                repo.revision.len() == 40 && repo.revision.bytes().all(|b| b.is_ascii_hexdigit()),
+                pretrained::is_commit(&repo.revision),
                 "preset revision must be an immutable Hub commit"
             );
             let mut files = BTreeSet::new();
             ensure!(!repo.files.is_empty(), "preset repository has no files");
             for file in &repo.files {
                 ensure!(
-                    !file.path.is_empty()
-                        && !file.path.contains('\\')
-                        && file.bytes > 0
-                        && file.path.split('/').all(|p| !p.is_empty() && p != "." && p != "..")
-                        && Path::new(&file.path)
-                            .components()
-                            .all(|p| matches!(p, std::path::Component::Normal(_)))
-                        && files.insert(&file.path),
+                    clumsy_nn::is_asset_path(&file.path) && file.bytes > 0 && files.insert(&file.path),
                     "invalid or duplicate preset file"
                 );
             }

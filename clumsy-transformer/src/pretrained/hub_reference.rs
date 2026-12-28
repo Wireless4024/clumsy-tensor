@@ -5,6 +5,40 @@ use anyhow::{
     ensure,
 };
 
+pub const MAX_SOURCE_BYTES: usize = 4096;
+pub const MAX_REVISION_BYTES: usize = 256;
+
+/// One owner or repository name, not a path or a partial search string.
+pub fn is_repo_component(part: &str) -> bool {
+    !part.is_empty()
+        && !matches!(part, "." | "..")
+        && part
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"-_.".contains(&byte))
+}
+
+/// Split an `owner/repository` prefix from an optional filename or completion
+/// suffix. The caller decides whether to allow a partial path or require a file.
+pub fn split_repository(value: &str) -> Option<(&str, &str)> {
+    let mut parts = value.splitn(3, '/');
+    let owner = parts.next()?;
+    let name = parts.next()?;
+    if !is_repo_component(owner) || !is_repo_component(name) {
+        return None;
+    }
+    Some((&value[..owner.len() + 1 + name.len()], parts.next().unwrap_or_default()))
+}
+
+/// A complete owner/repository pair, with no file or trailing slash.
+pub fn is_repository(value: &str) -> bool {
+    split_repository(value).is_some_and(|(repository, _)| repository == value)
+}
+
+/// Hub refs can contain slashes (`refs/pr/42`), but also become paths under `refs/`.
+pub fn is_revision(value: &str) -> bool {
+    value.len() <= MAX_REVISION_BYTES && clumsy_nn::is_asset_path(value)
+}
+
 /// A model repository and the location named by a public Hugging Face URL.
 /// Paths are repository-relative; a folder and a file cannot both be present.
 /// An empty folder explicitly selects the repository root at a revision.
@@ -34,7 +68,7 @@ impl HubReference {
             return Ok(None);
         }
         ensure!(
-            value.len() <= 4096 && !value.chars().any(char::is_control),
+            value.len() <= MAX_SOURCE_BYTES && !value.chars().any(char::is_control),
             "Hub URL must be at most 4096 bytes without control characters"
         );
         ensure!(
@@ -78,15 +112,10 @@ impl HubReference {
         );
         let owner = decode(parts[0])?;
         let name = decode(parts[1])?;
-        for part in [&owner, &name] {
-            ensure!(
-                !matches!(part.as_str(), "." | "..")
-                    && part
-                        .bytes()
-                        .all(|byte| byte.is_ascii_alphanumeric() || b"-_.".contains(&byte)),
-                "Hub URL must name an owner and repository"
-            );
-        }
+        ensure!(
+            is_repo_component(&owner) && is_repo_component(&name),
+            "Hub URL must name an owner and repository"
+        );
         let mut result = Self {
             repository: format!("{owner}/{name}").into_boxed_str(),
             revision: None,
@@ -192,7 +221,7 @@ impl HubReference {
 
 fn valid_revision(value: &str) -> Result<()> {
     ensure!(
-        !value.is_empty() && value.len() <= 256 && !value.chars().any(char::is_control),
+        is_revision(value),
         "use a Hub revision of 1 to 256 bytes without control characters"
     );
     Ok(())
@@ -200,11 +229,7 @@ fn valid_revision(value: &str) -> Result<()> {
 
 fn valid_path(value: &str) -> Result<()> {
     ensure!(
-        !value.contains(['\\', '*', '?'])
-            && !value.chars().any(char::is_control)
-            && value
-                .split('/')
-                .all(|part| !part.is_empty() && !matches!(part, "." | "..")),
+        !value.contains(['*', '?']) && clumsy_nn::is_asset_path(value),
         "use a relative Hub path without traversal or wildcards"
     );
     Ok(())
@@ -334,6 +359,9 @@ mod tests {
             "https://huggingface.co/org/repo/commit/main",
             "https://huggingface.co/org/repo/blob/main",
             "https://huggingface.co/org/repo/tree/refs/pr",
+            "https://huggingface.co/org/repo/tree/feature%2F..%2Fother",
+            "https://huggingface.co/org/repo/tree/%2Fabsolute",
+            "https://huggingface.co/org/repo/tree/feature%2F%2Fother",
             "https://huggingface.co/org/repo/blob/main/../file",
             "https://huggingface.co/org/repo/blob/main/%2e%2e/file",
             "https://huggingface.co/org/repo/blob/main/a%2f..%2ffile",

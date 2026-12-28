@@ -26,7 +26,6 @@ use clumsy_nn::{
 };
 use clumsy_tensor::bytes::to_le_bytes;
 use std::path::{
-    Component,
     Path,
     PathBuf,
 };
@@ -41,6 +40,7 @@ use std::{
 
 mod adapter;
 mod archive;
+mod cache;
 mod generation;
 mod hub_reference;
 pub use adapter::AdapterSource;
@@ -50,13 +50,26 @@ pub(crate) use archive::{
     checkpoint_sidecar,
     open_sidecar_directory,
 };
+pub use cache::{
+    HubCache,
+    is_commit,
+    snapshot_for_file,
+};
 use generation::GenerationConfig;
 pub(crate) use generation::{
     EosTokens,
     GreedyControls,
     one_or_many,
 };
-pub use hub_reference::HubReference;
+pub use hub_reference::{
+    HubReference,
+    MAX_REVISION_BYTES,
+    MAX_SOURCE_BYTES,
+    is_repo_component,
+    is_repository,
+    is_revision,
+    split_repository,
+};
 #[cfg(feature = "hf-hub")]
 mod hub;
 /// Resolve the cache used by Hub requests without an explicit cache directory.
@@ -134,11 +147,8 @@ impl HubFiles {
         anchor: &str,
         reports_revision: bool,
     ) -> Result<(Self, PathBuf)> {
-        validate_relative(anchor)?;
         ensure!(
-            !anchor
-                .split('/')
-                .any(|part| part.is_empty() || part == "." || part == ".."),
+            clumsy_nn::is_asset_path(anchor),
             "asset filename must be a relative repository path"
         );
         ensure!(
@@ -161,7 +171,7 @@ impl HubFiles {
                 options.progress.clone(),
             )
             .await?;
-        let revision = snapshot_revision(&path, anchor)?;
+        let revision = snapshot_for_file(&path, anchor)?.1.to_owned();
         ensure!(path.is_file(), "required Hub asset is missing: {anchor}");
         if let Some(progress) = &options.progress {
             progress.asset(&name, true);
@@ -186,7 +196,7 @@ impl HubFiles {
 
     pub async fn new(repository: &str, options: PretrainedOptions) -> Result<Self> {
         ensure!(
-            hub::is_commit(&options.revision),
+            is_commit(&options.revision),
             "asset recipes require an immutable 40-digit Hub commit"
         );
         ensure!(
@@ -204,14 +214,7 @@ impl HubFiles {
     /// Acquire exactly this required file. A partial snapshot is not success.
     pub async fn file(&self, filename: &str) -> Result<PathBuf> {
         ensure!(
-            !filename.is_empty()
-                && !filename.contains('\\')
-                && filename
-                    .split('/')
-                    .all(|part| !part.is_empty() && part != "." && part != "..")
-                && Path::new(filename)
-                    .components()
-                    .all(|part| matches!(part, Component::Normal(_))),
+            clumsy_nn::is_asset_path(filename),
             "asset filename must be a relative repository path"
         );
         let name = format!("{}@{}/{}", self.hub.repository(), self.revision, filename);
@@ -229,7 +232,7 @@ impl HubFiles {
             )
             .await?;
         ensure!(
-            snapshot_revision(&path, filename)? == self.revision,
+            snapshot_for_file(&path, filename)?.1 == self.revision,
             "Hub returned a different asset revision"
         );
         ensure!(path.is_file(), "required Hub asset is missing: {filename}");
@@ -598,7 +601,7 @@ impl PretrainedSource {
                 progress.asset(&filename, true);
             }
             // Keep the snapshot pointer: canonicalizing it would select a blob.
-            let revision = snapshot_revision(&path, &filename)?;
+            let revision = snapshot_for_file(&path, &filename)?.1.to_owned();
             let directory = path.parent().context("Hub config has no parent directory")?.to_owned();
             Self::from_location(
                 directory,
@@ -1072,11 +1075,7 @@ impl PretrainedSource {
 }
 pub(crate) fn validate_relative(name: &str) -> Result<()> {
     ensure!(
-        !name.is_empty()
-            && !name.contains('\\')
-            && Path::new(name)
-                .components()
-                .all(|part| matches!(part, Component::Normal(_))),
+        clumsy_nn::is_asset_path(name),
         "pretrained filename must be relative without parent traversal: {name}"
     );
     Ok(())
@@ -1088,30 +1087,6 @@ pub(crate) fn repo_file(subfolder: &str, name: &str) -> String {
     } else {
         format!("{subfolder}/{name}")
     }
-}
-#[cfg(feature = "hf-hub")]
-fn snapshot_revision(path: &Path, filename: &str) -> Result<String> {
-    ensure!(
-        path.ends_with(filename),
-        "Hub cache path does not match requested file {filename}"
-    );
-    let mut snapshot = path;
-    for _ in Path::new(filename).components() {
-        snapshot = snapshot.parent().context("invalid Hub snapshot path")?;
-    }
-    ensure!(
-        snapshot
-            .parent()
-            .and_then(Path::file_name)
-            .is_some_and(|name| name == "snapshots"),
-        "expected a Hub cache snapshot"
-    );
-    let revision = snapshot
-        .file_name()
-        .and_then(|name| name.to_str())
-        .context("invalid Hub revision")?;
-    ensure!(hub::is_commit(revision), "invalid resolved Hub commit");
-    Ok(revision.to_owned())
 }
 
 impl AutoTransformerModel {

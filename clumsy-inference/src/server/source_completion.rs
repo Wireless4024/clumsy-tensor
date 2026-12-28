@@ -44,7 +44,7 @@ impl Query {
         } else {
             revision.unwrap_or_else(|| "main".into())
         };
-        if value.len() > 4096 || value.chars().any(char::is_control) {
+        if value.len() > pretrained::MAX_SOURCE_BYTES || value.chars().any(char::is_control) {
             return Err(ApiError::invalid(
                 "q",
                 "source query must be at most 4096 bytes without control characters",
@@ -56,7 +56,7 @@ impl Query {
                 "choose all, hub, local, library or filesystem",
             ));
         }
-        if revision.is_empty() || revision.len() > 256 || revision.chars().any(char::is_control) {
+        if !pretrained::is_revision(&revision) {
             return Err(ApiError::invalid(
                 "revision",
                 "use a nonempty revision of at most 256 bytes",

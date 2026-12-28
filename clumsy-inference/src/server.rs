@@ -25,6 +25,7 @@ use clumsy_transformer::decoder::{
     RequestId,
     Sampling,
 };
+use clumsy_transformer::pretrained;
 use clumsy_transformer::progress::LoadProgress;
 use clumsy_transformer::{
     AdapterSource,

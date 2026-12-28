@@ -820,6 +820,10 @@ See [server file preparation](../inference/serving.md#split-gguf-files) for an e
 For sharded HF safetensors, pass
 the model directory or Hub ID: the loader resolves all files referenced by
 `model.safetensors.index.json` at the same revision.
+Use `/` between repository path components. Shard names and repository paths
+cannot contain empty, `.` or `..` components, backslashes or control characters.
+Hub revisions may include slashes (such as `refs/pr/42`) but must also obey
+these component rules and fit in 256 bytes.
 Repository IDs require the optional `hf-hub` feature, not a workspace patch.
 For ordinary HTTP downloads with Hub metadata, Clumsy requests the resolved
 commit and checks the advertised nonzero size before sharing new cache entries.

@@ -78,7 +78,7 @@ mod enabled {
         }
 
         fn validate(&self) -> Result<DeviceSelector, ApiError> {
-            if self.source.trim().is_empty() || self.source.len() > 4096 {
+            if self.source.trim().is_empty() || self.source.len() > pretrained::MAX_SOURCE_BYTES {
                 return Err(ApiError::invalid(
                     "source",
                     "source must contain a local model path or Hub ID",
@@ -87,7 +87,7 @@ mod enabled {
             if self.model.trim().is_empty() || self.model.len() > 128 {
                 return Err(ApiError::invalid("model", "model alias must contain 1–128 bytes"));
             }
-            if self.revision.trim().is_empty() || self.revision.len() > 256 {
+            if self.revision.trim().is_empty() || !pretrained::is_revision(&self.revision) {
                 return Err(ApiError::invalid("revision", "revision must contain 1–256 bytes"));
             }
             if !(1..=Recognizer::MAX_NEW_TOKENS).contains(&self.max_new_tokens)

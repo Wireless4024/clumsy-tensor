@@ -421,7 +421,10 @@ pub(super) async fn start(
         serde_json::from_slice(&body(request).await?).map_err(|error| ApiError::invalid("body", error.to_string()))?;
     request.source = request.source.trim().to_owned();
     request.alias = request.alias.trim().to_owned();
-    if !request.source.starts_with('@') || request.source.len() > 4096 || request.source.chars().any(char::is_control) {
+    if !request.source.starts_with('@')
+        || request.source.len() > pretrained::MAX_SOURCE_BYTES
+        || request.source.chars().any(char::is_control)
+    {
         return Err(ApiError::invalid(
             "source",
             "choose a downloaded Library @alias or @alias/path",
