@@ -354,7 +354,8 @@ fn deflated_integral<const A: usize>(
 //     1 < zeta(s) < 1 + 1/(s-1),      1 - 1/(s-1) < zeta(s) - 1/(s-1) < 1.
 // Once 2^-s is below the working precision the series cannot show on which
 // side of 1, or of 1-1/(s-1), its value lies. Directed rounding needs that
-// side, so the enclosure is intersected with these bounds.
+// side, so the enclosure is cut at 1 for zeta and at both of its bounds for
+// the deflated form.
 #[inline(never)]
 fn zeta_limits<const A: usize>(
     value: Bounds<A>,

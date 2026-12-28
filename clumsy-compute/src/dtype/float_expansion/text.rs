@@ -274,13 +274,14 @@ impl<T: ExpansionBase, const N: usize> FromStr for FloatExpansion<T, N> {
             }
         }
         // Each component above is a rounded residual, so the lower components
-        // sum to at most half of the leading component's last place. They reach
-        // that half when a residual just below it rounds up, directly or through
-        // ties in the components after it. `normalized()` adds their running sum
-        // to the leading component, which overflows when that component is the
-        // largest finite one and the sum is that half. Later components are too
-        // small to move the sum off it again, so the lower components normalized
-        // alone have it as their leading component.
+        // sum to at most half of the leading component's last place.
+        // `normalized()` adds their rounded running sum to the leading
+        // component. The rounded sum is that half when the second component
+        // rounded up to it, or when a later component rounded up to a tie
+        // that carries into it, and adding the half overflows a leading
+        // component that is the largest finite one. Components after that are
+        // too small to move the rounded sum off the half, so the lower
+        // components normalized alone have it as their leading component.
         let mut lower = result;
         lower.limbs[0] = T::ZERO;
         if !(result.limbs[0] + lower.normalized().limbs[0]).is_finite() {
