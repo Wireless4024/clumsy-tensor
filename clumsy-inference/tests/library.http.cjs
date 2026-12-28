@@ -148,6 +148,12 @@ const mock = http.createServer(async (request, response) => {
         file.failOnce = false;
         return sendJson(response, 503, { error: "temporary transfer failure" });
       }
+      if (request.method === "GET" && file.shortOnce) {
+        file.shortOnce = false;
+        const short = file.bytes.subarray(0, 3);
+        response.writeHead(200, { "Content-Length": short.length, "ETag": `"${file.oid}"`, "X-Repo-Commit": pinned });
+        return response.end(short);
+      }
       response.writeHead(200, { "Content-Type": filename.endsWith(".json") ? "application/json" : "application/octet-stream",
         "Content-Length": file.bytes.length, "ETag": `"${file.oid}"`, "X-Repo-Commit": pinned });
       if (request.method === "GET" && file.delay) {
@@ -364,8 +370,7 @@ async function main() {
     async function add(value, expected = 202) {
       await pause(350); return api("/api/library", value, expected);
     }
-    async function finish(result) {
-      if (!result.job) return result.entry;
+    async function terminalJob(result) {
       const deadline = Date.now() + 12000;
       let job;
       do {
@@ -373,7 +378,14 @@ async function main() {
         if (!["running", "cancelling"].includes(job.state)) break;
         await pause(25);
       } while (Date.now() < deadline);
+      return job;
+    }
+    async function finish(result) {
+      if (!result.job) return result.entry;
+      const job = await terminalJob(result);
       assert.equal(job.state, "succeeded", JSON.stringify(job));
+      assert.equal(job.progress.revision, job.result.resolved_revision);
+      assert.deepEqual(job.progress.assets.map(asset => asset.name).sort(), [...result.entry.files].sort());
       const entry = (await api("/api/library")).items.find(item => item.id === result.entry.id);
       assert(entry, "completed acquisition remains in the Library");
       assert.equal(entry.availability, "downloaded"); assert.equal(entry.can_delete_files, true);
@@ -472,11 +484,19 @@ async function main() {
     assert(q8.local_path.endsWith("/model-Q8_0.gguf"));
     assert.deepEqual(payloads("fixture/variants"), ["model-Q8_0.gguf"]);
     await add({ alias: "q8", source: "fixture/variants", files: ["model-Q4_K_M.gguf"], entrypoint: "model-Q4_K_M.gguf", download: true }, 409);
-    const exact = await finish(await add({ alias: "q4", source: "fixture/variants/model-Q4_K_M.gguf", download: true }));
+    const q4 = { alias: "q4", source: "fixture/variants/model-Q4_K_M.gguf", download: true };
+    const weight = repos.get("fixture/variants").versions.get(commit).get("model-Q4_K_M.gguf");
+    weight.shortOnce = true;
+    const failed = await terminalJob(await add(q4));
+    assert.equal(failed.state, "failed", JSON.stringify(failed));
+    assert.match(failed.error, /download size mismatch/);
+    assert.equal(fs.existsSync(path.join(cache, "models--fixture--variants", "blobs", weight.oid)), false);
+    const exact = await finish(await add(q4));
+    checks.push("short Library GET is rejected before cache publication and a fresh job can retry");
     assert(exact.local_path.endsWith("/model-Q4_K_M.gguf"));
     const split = await finish(await add({ alias: "split", source: "fixture/variants/split-Q8_0-00002-of-00002.gguf", download: true }));
     assert(split.local_path.endsWith("/split-Q8_0-00002-of-00002.gguf"));
-    assert.deepEqual(payloads("fixture/variants"), ["model-Q4_K_M.gguf", "model-Q8_0.gguf", "split-Q8_0-00001-of-00002.gguf", "split-Q8_0-00002-of-00002.gguf"]);
+    assert.deepEqual(payloads("fixture/variants"), ["model-Q4_K_M.gguf", "model-Q4_K_M.gguf", "model-Q8_0.gguf", "split-Q8_0-00001-of-00002.gguf", "split-Q8_0-00002-of-00002.gguf"]);
     await add({ alias: "partial-split", source: "fixture/variants", files: ["split-Q8_0-00001-of-00002.gguf"], entrypoint: "split-Q8_0-00001-of-00002.gguf", download: true }, 400);
     await add({ alias: "ambiguous", source: "fixture/variants", files: ["model-Q8_0.gguf", "model-Q4_K_M.gguf"], entrypoint: "", download: false }, 400);
     checks.push("explicit GGUF selection, exact-file shortcuts, numbered siblings and immutable alias bindings");

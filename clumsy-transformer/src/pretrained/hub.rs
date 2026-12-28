@@ -51,9 +51,9 @@ enum Transport {
 }
 
 struct Download {
-    filename: String,
-    progress_name: String,
-    revision: String,
+    filename: Box<str>,
+    progress_name: Box<str>,
+    revision: Box<str>,
     offline: bool,
     progress: Option<LoadProgress>,
     reply: oneshot::Sender<Result<PathBuf>>,
@@ -61,27 +61,34 @@ struct Download {
 }
 
 pub(super) struct Hub {
-    identifier: String,
+    identifier: Box<str>,
     transport: Transport,
 }
 impl Hub {
-    pub async fn new(identifier: &str, options: &PretrainedOptions) -> Result<Self> {
-        Self::for_kind(hf_hub::RepoTypeAny::Model, identifier, options).await
+    pub fn current(client: &hf_hub::HFClient, kind: hf_hub::RepoTypeAny, identifier: &str) -> Result<Self> {
+        validate_repository(identifier)?;
+        Ok(Self::attach(client, kind, identifier, current_runtime()?))
+    }
+    fn attach(
+        client: &hf_hub::HFClient,
+        kind: hf_hub::RepoTypeAny,
+        identifier: &str,
+        runtime: tokio::runtime::Id,
+    ) -> Self {
+        Self {
+            identifier: identifier.into(),
+            transport: Transport::CurrentTokio {
+                repo: repository(client, kind, identifier),
+                runtime,
+            },
+        }
     }
     pub async fn for_kind(kind: hf_hub::RepoTypeAny, identifier: &str, options: &PretrainedOptions) -> Result<Self> {
-        ensure!(
-            super::is_repo_component(identifier) || super::is_repository(identifier),
-            "invalid Hub repository ID"
-        );
+        validate_repository(identifier)?;
         if options.hub_runtime == HubRuntime::CurrentTokio {
             let runtime = current_runtime()?;
-            return Ok(Self {
-                identifier: identifier.into(),
-                transport: Transport::CurrentTokio {
-                    repo: open_repository(kind, identifier, options.cache_dir.clone(), options.endpoint.clone())?,
-                    runtime,
-                },
-            });
+            let client = open_client(options.cache_dir.clone(), options.endpoint.clone())?;
+            return Ok(Self::attach(&client, kind, identifier, runtime));
         }
         let (requests, mut incoming) = mpsc::channel::<Download>(1);
         let (ready, initialized) = oneshot::channel();
@@ -104,7 +111,9 @@ impl Hub {
                 };
                 let result = catch_unwind(AssertUnwindSafe(|| {
                     runtime.block_on(async move {
-                        let repo = match open_repository(kind, &identifier, cache_dir, endpoint) {
+                        let repo = match open_client(cache_dir, endpoint)
+                            .map(|client| repository(&client, kind, &identifier))
+                        {
                             Ok(repo) => repo,
                             Err(error) => {
                                 let _ = ready.send(Err(error));
@@ -152,19 +161,9 @@ impl Hub {
     }
     pub async fn download(
         &self,
-        filename: String,
-        revision: String,
-        offline: bool,
-        progress: Option<LoadProgress>,
-    ) -> Result<PathBuf> {
-        self.download_named(filename.clone(), filename, revision, offline, progress)
-            .await
-    }
-    pub async fn download_named(
-        &self,
-        filename: String,
-        progress_name: String,
-        revision: String,
+        filename: &str,
+        progress_name: &str,
+        revision: &str,
         offline: bool,
         progress: Option<LoadProgress>,
     ) -> Result<PathBuf> {
@@ -174,7 +173,7 @@ impl Hub {
                     current_runtime()? == *runtime,
                     "HubRuntime::CurrentTokio source must use the same Tokio runtime for every download"
                 );
-                return download_file(repo, &filename, &progress_name, &revision, offline, progress).await;
+                return download_file(repo, filename, progress_name, revision, offline, progress).await;
             }
             Transport::Owned(requests) => requests,
         };
@@ -182,9 +181,9 @@ impl Hub {
         let (cancel, cancelled) = oneshot::channel();
         requests
             .send(Download {
-                filename,
-                progress_name,
-                revision,
+                filename: filename.into(),
+                progress_name: progress_name.into(),
+                revision: revision.into(),
                 offline,
                 progress,
                 reply,
@@ -205,12 +204,7 @@ fn current_runtime() -> Result<tokio::runtime::Id> {
         .id())
 }
 
-fn open_repository(
-    kind: hf_hub::RepoTypeAny,
-    identifier: &str,
-    cache_dir: Option<PathBuf>,
-    endpoint: Option<String>,
-) -> Result<Repository> {
+fn open_client(cache_dir: Option<PathBuf>, endpoint: Option<String>) -> Result<hf_hub::HFClient> {
     let mut builder = hf_hub::HFClient::builder();
     if let Some(cache_dir) = cache_dir {
         builder = builder.cache_dir(cache_dir);
@@ -218,9 +212,20 @@ fn open_repository(
     if let Some(endpoint) = endpoint {
         builder = builder.endpoint(endpoint);
     }
-    let client = builder.build()?;
+    Ok(builder.build()?)
+}
+
+fn validate_repository(identifier: &str) -> Result<()> {
+    ensure!(
+        super::is_repo_component(identifier) || super::is_repository(identifier),
+        "invalid Hub repository ID"
+    );
+    Ok(())
+}
+
+fn repository(client: &hf_hub::HFClient, kind: hf_hub::RepoTypeAny, identifier: &str) -> Repository {
     let (owner, name) = hf_hub::split_id(identifier);
-    Ok(client.repository(kind, owner, name))
+    client.repository(kind, owner, name)
 }
 
 // Only the initial lookup can establish that an optional asset is absent.

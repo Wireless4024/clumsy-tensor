@@ -1243,9 +1243,8 @@ pub(super) async fn prepare(acquisition: Acquisition, progress: LoadProgress) ->
         TryStreamExt,
     };
     let (repository, _) = hub_parts(&acquisition.source.model).map_err(|error| anyhow::anyhow!(error.message))?;
-    let (owner, name) = repository.split_once('/').unwrap();
-    let repo = acquisition.client.model(owner, name);
-    let revision = acquisition.source.revision.clone();
+    let revision = acquisition.source.revision;
+    let hub = pretrained::HubFiles::from_client(&acquisition.client, repository, &revision, progress.clone())?;
     ensure!(
         !acquisition.library.files.is_empty(),
         "select files before starting an acquisition"
@@ -1260,18 +1259,9 @@ pub(super) async fn prepare(acquisition: Acquisition, progress: LoadProgress) ->
         progress.asset(&file.path, false);
     }
     let paths = futures_util::stream::iter(acquisition.library.files.iter().map(|file| {
-        let repo = &repo;
-        let revision = revision.clone();
-        let progress = progress.clone();
+        let hub = &hub;
         async move {
-            let path = repo
-                .download_file()
-                .filename(file.path.clone())
-                .revision(revision)
-                .progress(Transfer(progress.clone()))
-                .send()
-                .await?;
-            progress.asset(&file.path, true);
+            let path = hub.file(&file.path).await?;
             Ok::<_, anyhow::Error>((file.path.clone(), path))
         }
     }))
@@ -1313,19 +1303,6 @@ fn prepared_files(library: LibrarySource, revision: String, paths: Vec<(String, 
         "resolved_revision":revision,"files":library.files.len(),
         "entrypoint":library.entrypoint,"scope":if library.file.is_some(){"file"}else{"selection"}}),
     )
-}
-
-#[cfg(feature = "hf-hub")]
-struct Transfer(LoadProgress);
-#[cfg(feature = "hf-hub")]
-impl hf_hub::progress::ProgressHandler for Transfer {
-    fn on_progress(&self, event: &hf_hub::progress::ProgressEvent) {
-        if let hf_hub::progress::ProgressEvent::Download(hf_hub::progress::DownloadEvent::Progress { files }) = event {
-            for file in files {
-                self.0.download(&file.filename, file.bytes_completed, file.total_bytes);
-            }
-        }
-    }
 }
 
 #[cfg(test)]
