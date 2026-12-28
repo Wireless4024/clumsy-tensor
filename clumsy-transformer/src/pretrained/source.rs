@@ -58,29 +58,29 @@ impl fmt::Display for SourceError {
 impl std::error::Error for SourceError {}
 
 pub(super) enum Lookup {
-    LocalFirst,
+    Model,
+    Peft,
     HubOnly,
     /// Narrow APIs that accept paths or repository IDs but not URLs.
-    PathOrId,
+    PathOrId(&'static str),
 }
 
 impl Source {
     /// Existing local paths win over bare IDs. A copied Hub URL never probes
     /// a same-named directory or file. No network access is required.
     pub fn parse(identifier: &str, options: PretrainedOptions) -> Result<Self, SourceError> {
-        Self::parse_as(identifier, options, "model", Lookup::LocalFirst)
+        Self::parse_as(identifier, options, Lookup::Model)
     }
 
     /// Interpret a repository selector already known to be remote, e.g. a
     /// saved Hub registration or a repository browser request.
     pub fn hub(identifier: &str, options: PretrainedOptions) -> Result<Self, SourceError> {
-        Self::parse_as(identifier, options, "model", Lookup::HubOnly)
+        Self::parse_as(identifier, options, Lookup::HubOnly)
     }
 
     pub(super) fn parse_as(
         identifier: &str,
         mut options: PretrainedOptions,
-        label: &str,
         lookup: Lookup,
     ) -> Result<Self, SourceError> {
         use SourceError::{
@@ -88,7 +88,12 @@ impl Source {
             Revision,
             Subfolder,
         };
-        let origin = if !matches!(lookup, Lookup::PathOrId)
+        let label = match lookup {
+            Lookup::Model | Lookup::HubOnly => "model",
+            Lookup::Peft => "adapter",
+            Lookup::PathOrId(label) => label,
+        };
+        let origin = if !matches!(lookup, Lookup::PathOrId(_))
             && let Some(reference) = HubReference::parse_url(identifier).map_err(Identifier)?
         {
             options.revision = reference
@@ -168,6 +173,12 @@ fn origin(identifier: &str, label: &str, lookup: Lookup) -> Result<Origin> {
         };
         (repository, file)
     };
+    // A numbered part needs owner/repo *and* a filename to select a Hub
+    // split. Never fetch config.json from a missing local part's namesake.
+    #[cfg(feature = "ggml")]
+    if matches!(lookup, Lookup::Model) && file.is_none() && super::GgufSplit::select(identifier).is_some() {
+        anyhow::bail!("local model path does not exist: {identifier}");
+    }
     Ok(Origin::Hub {
         repository: repository.into(),
         file,

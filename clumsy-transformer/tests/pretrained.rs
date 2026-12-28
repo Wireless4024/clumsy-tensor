@@ -305,15 +305,16 @@ async fn native_sampling_hints_survive_export_and_reload_without_sidecars() -> R
 struct Directory(PathBuf);
 impl Directory {
     fn new() -> Result<Self> {
-        let stamp = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)?
-            .as_nanos();
-        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .parent()
-            .unwrap()
-            .join("target")
-            .join(format!("pretrained-{}-{stamp}", std::process::id()));
-        fs::create_dir_all(&path)?;
+        use std::sync::atomic::{
+            AtomicUsize,
+            Ordering,
+        };
+        // Parallel tests can start on the same clock tick. Never let one
+        // Directory's Drop remove another test's live snapshot.
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let id = NEXT.fetch_add(1, Ordering::Relaxed);
+        let path = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("pretrained-{}-{id}", std::process::id()));
+        fs::create_dir(&path)?;
         Ok(Self(path))
     }
 }

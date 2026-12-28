@@ -826,6 +826,9 @@ first-part metadata while retaining each file's tensor offsets and opened source
 `clumsy_transformer::pretrained::GgufSplit::select(part)` recognizes a numbered
 part; `acquire(options).await?` returns the ordered local or cached paths, validating
 known on-disk layouts independently of model architecture or decoder support.
+For copied file URLs, including `?download=true`, use
+`pretrained::Source::parse(url, options)?.acquire_split().await?` so the URL
+is decoded before matching the numbered filename.
 See [server file preparation](../inference/serving.md#split-gguf-files) for an example.
 For sharded HF safetensors, pass
 the model directory or Hub ID: the loader resolves all files referenced by

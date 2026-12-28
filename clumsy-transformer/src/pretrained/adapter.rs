@@ -62,7 +62,7 @@ impl AdapterSource {
     /// known to leave the forward unchanged, and any tensor that is not such a
     /// factor.
     pub async fn resolve(identifier: impl AsRef<str>, options: PretrainedOptions) -> Result<Self> {
-        let source = Source::parse_as(identifier.as_ref(), options, "adapter", Lookup::LocalFirst)?;
+        let source = Source::parse_as(identifier.as_ref(), options, Lookup::Peft)?;
         Self::acquire(source, Format::Peft).await
     }
 
@@ -72,7 +72,7 @@ impl AdapterSource {
         name: &str,
         weights: &str,
     ) -> Result<Self> {
-        let source = Source::parse_as(identifier, options, "adapter", Lookup::PathOrId)?;
+        let source = Source::parse_as(identifier, options, Lookup::PathOrId("adapter"))?;
         Self::acquire(source, Format::Component { name, weights }).await
     }
 

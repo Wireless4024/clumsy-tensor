@@ -195,6 +195,21 @@ async fn split_selection_keeps_local_paths_local_and_urls_remote() -> Result<()>
     let selected = format!("{identifier}/nested/{SECOND}");
     let mut options = hub.options(&cache.0);
     options.subfolder = None;
+    for missing in [SECOND.to_owned(), format!("weights/{SECOND}")] {
+        let error = PretrainedSource::resolve(&missing, options.clone())
+            .await
+            .err()
+            .unwrap();
+        assert!(error.to_string().contains(&missing), "{error:#}");
+        assert!(
+            GgufSplit::select(&missing)
+                .unwrap()
+                .acquire(options.clone())
+                .await
+                .is_err()
+        );
+    }
+    assert!(hub.requests.lock().unwrap().is_empty());
     // A matching Hub set is available both online and in the offline cache.
     GgufSplit::select(&selected).unwrap().acquire(options.clone()).await?;
     let requests = hub.requests.lock().unwrap().clone();
@@ -219,6 +234,8 @@ async fn split_selection_keeps_local_paths_local_and_urls_remote() -> Result<()>
     options.subfolder = None;
     let set = GgufSplit::select(&url).unwrap().acquire(options.clone()).await?;
     assert_eq!(set.resolved_revision.as_deref(), Some(COMMIT));
+    let copied = clumsy_transformer::pretrained::Source::parse(&format!("{url}?download=true"), options.clone())?;
+    assert_eq!(copied.acquire_split().await?.files, set.files);
     let error = PretrainedSource::resolve(url, options).await.err().unwrap();
     assert!(
         format!("{error:#}").contains("unsupported GGUF architecture: qwen2"),
