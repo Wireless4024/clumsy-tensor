@@ -271,7 +271,6 @@ impl Body for ResponseBody {
 }
 struct Sse {
     chat_usage: Option<bool>,
-    chat_finished: bool,
     chat_calls: std::collections::BTreeMap<u64, usize>,
     items: Vec<Value>,
     text_open: bool,
@@ -286,21 +285,20 @@ struct Sse {
     ended: bool,
 }
 impl Sse {
+    fn chat_events(&mut self, events: impl IntoIterator<Item = Value>, terminal: bool) {
+        for event in events {
+            self.pending
+                .push_back(self.output.retention.bytes(format!("data: {event}\n\n").into_bytes()));
+        }
+        if terminal {
+            self.pending.push_back(Bytes::from_static(b"data: [DONE]\n\n"));
+        }
+    }
     fn event(&mut self, kind: &str, mut value: Value) {
         if let Some(include_usage) = self.chat_usage {
-            if self.chat_finished {
-                return;
-            }
             let (events, terminal) =
                 chat_completions::events(&self.output.meta, kind, &value, include_usage, &mut self.chat_calls);
-            for event in events {
-                self.pending
-                    .push_back(self.output.retention.bytes(format!("data: {event}\n\n").into_bytes()));
-            }
-            if terminal {
-                self.pending.push_back(Bytes::from_static(b"data: [DONE]\n\n"));
-                self.chat_finished = true;
-            }
+            self.chat_events(events, terminal);
             return;
         }
         value["type"] = kind.into();
@@ -320,7 +318,6 @@ impl Sse {
             .map(|state| reasoning::Stream::new(state.tool_boundary));
         let mut stream = Self {
             chat_usage,
-            chat_finished: false,
             chat_calls: Default::default(),
             items: Vec::new(),
             text_open: false,
@@ -474,6 +471,10 @@ impl Sse {
         self.output.cancel.cancel(error.clone());
         self.ended = true;
         self.peer.take();
+        if self.chat_usage.is_some() {
+            self.chat_events([error.value()], true);
+            return;
+        }
         self.event(
             "error",
             json!({"code":error.code,"message":error.message,"param":error.param}),

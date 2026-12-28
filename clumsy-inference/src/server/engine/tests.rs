@@ -1564,6 +1564,7 @@ async fn reasoning_items_stream_account_and_replay_without_entering_answer_text(
                     assert_eq!(answer, answer_text.unwrap_or_default());
                     if missing_end {
                         assert_eq!(events.last().unwrap()["error"]["code"], "generation_incomplete");
+                        assert_eq!(events.last().unwrap()["error"]["type"], "server_error");
                     } else {
                         let usage = events.last().unwrap();
                         assert_eq!(usage["choices"], json!([]));

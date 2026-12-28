@@ -160,6 +160,9 @@ with `choices: []`; ordinary chunks carry null usage. EOS maps to `stop`, and
 output/context exhaustion maps to `length`. Returned client calls use
 `finish_reason:"tool_calls"` and `message.tool_calls`; streamed calls use dense
 call indices and argument deltas. Other incomplete generations return an error.
+If a stream fails after the headers, the last event before `[DONE]` carries
+the same `error.type` as a buffered request: `invalid_request_error` for a
+client error (4xx) or `server_error` for a server failure (5xx).
 Thinking text stays separate in `reasoning_content`, including during streamed
 tool rounds; its token count remains in usage. Use Responses for server-owned tools.
 

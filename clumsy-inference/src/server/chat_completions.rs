@@ -333,10 +333,6 @@ fn chat_id(id: &str) -> String {
     format!("chatcmpl-{}", id.strip_prefix("resp_").unwrap_or(id))
 }
 
-fn error_event(error: ApiError) -> Value {
-    json!({"error":{"message":error.message,"type":"server_error","code":error.code,"param":error.param}})
-}
-
 /// Map structured events before SSE serialization, sharing cancellation and retention.
 pub(super) fn events(
     meta: &engine::ResponseMeta,
@@ -410,15 +406,9 @@ pub(super) fn events(
                     }
                     (events, true)
                 }
-                Err(error) => (vec![error_event(error)], true),
+                Err(error) => (vec![error.value()], true),
             }
         }
-        "error" => (
-            vec![
-                json!({"error":{"type":"server_error","message":value["message"],"code":value["code"],"param":value["param"]}}),
-            ],
-            true,
-        ),
         _ => (Vec::new(), false),
     }
 }
