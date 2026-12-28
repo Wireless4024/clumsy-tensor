@@ -887,7 +887,7 @@ async fn native_encoder_exports_hf_without_requantization() -> Result<()> {
 }
 
 #[clumsy_compute_macros::test]
-async fn hf_export_rejects_monolithic_destination() -> Result<()> {
+async fn hf_export_rejects_monolithic_weights_and_oversized_destination_config() -> Result<()> {
     let fixture = Fixture::new("monolithic")?;
     let path = fixture.0.join("source.safetensors");
     checkpoint(
@@ -934,6 +934,21 @@ async fn hf_export_rejects_monolithic_destination() -> Result<()> {
     assert_eq!(fs::read(output.join("config.json"))?, old_config);
     assert!(!output.join("model.safetensors.index.json").exists());
     assert_eq!(fs::read_dir(&output)?.count(), 2);
+
+    fs::remove_file(old)?;
+    let mut padded = old_config;
+    padded.resize(1024 * 1024 + 1, b' ');
+    fs::write(output.join("config.json"), &padded)?;
+    let error = placement
+        .export_hf_fp8(&output, ExportOptions::default(), &json)
+        .await
+        .expect_err("matching JSON still has to fit the sidecar limit");
+    assert!(
+        format!("{error:#}").contains("config.json exceeds 1048576 bytes"),
+        "{error:#}"
+    );
+    assert_eq!(fs::read(output.join("config.json"))?, padded);
+    assert_eq!(fs::read_dir(&output)?.count(), 1);
     Ok(())
 }
 

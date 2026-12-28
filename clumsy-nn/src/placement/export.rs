@@ -845,7 +845,7 @@ impl Placement {
             );
             let path = root.join("config.json");
             if path.exists() {
-                let existing: serde_json::Value = serde_json::from_slice(&fs::read(&path)?)?;
+                let existing: serde_json::Value = crate::Sidecar::Config.json(&path)?;
                 ensure!(
                     existing == *config,
                     "HF export destination has a different model configuration"
