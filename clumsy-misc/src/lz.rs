@@ -198,12 +198,11 @@ pub fn find_matches(device: &Device, input: &[u8], options: &MatchOptions) -> Re
         }
         #[cfg(any(feature = "cuda", feature = "hip"))]
         device => {
-            use crate::sort::words_of;
             let source = crate::buffer::Buffer::upload(device, input)?;
             let matches = match_buffers(device, &source, 0, len, options)?;
             // The candidate entry wrote every slot.
             Ok(Matches {
-                words: words_of(&unsafe { matches.download()? }, len * SLOT_WORDS)?,
+                words: unsafe { matches.download_words(len * SLOT_WORDS)? },
             })
         }
         #[cfg(not(any(feature = "cuda", feature = "hip")))]

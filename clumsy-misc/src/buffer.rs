@@ -1,5 +1,6 @@
 //! Exact device byte buffers for module launches without a tensor: one owner per
 //! backend's allocation type, selected by the `Device` that launches on them.
+use clumsy_compute::memory::MemoryValue;
 use clumsy_tensor::{
     Device,
     Result,
@@ -115,30 +116,33 @@ impl Buffer {
     /// # Safety
     /// Every byte has a successfully submitted initialization.
     pub unsafe fn download(&self) -> Result<Vec<u8>> {
-        let mut bytes = vec![0u8; self.len()];
-        // This synchronous byte-buffer API uses the driver's blocking readback.
+        unsafe { self.download_values(self.len()) }
+    }
+    /// Read exactly `len` native words into their final, aligned storage.
+    /// # Safety
+    /// Every word has a successfully submitted initialization.
+    pub(crate) unsafe fn download_words(&self, len: usize) -> Result<Vec<u32>> {
+        anyhow::ensure!(
+            len.checked_mul(size_of::<u32>()) == Some(self.len()),
+            "the download has {} bytes for {len} words",
+            self.len()
+        );
+        unsafe { self.download_values(len) }
+    }
+    /// # Safety
+    /// The buffer holds exactly `len` initialized values with valid `T` encodings.
+    unsafe fn download_values<T: MemoryValue>(&self, len: usize) -> Result<Vec<T>> {
         match &self.0 {
             #[cfg(feature = "cuda")]
             Backing::Cuda(allocation) => {
                 let (address, _guard) = allocation.read();
-                unsafe {
-                    allocation
-                        .device()
-                        .stream()
-                        .download_raw(address, bytes.as_mut_ptr(), bytes.len())?;
-                }
+                Ok(unsafe { allocation.device().stream().download_vec(address, len)? })
             }
             #[cfg(feature = "hip")]
             Backing::Hip(allocation) => {
                 let (address, _guard) = allocation.read();
-                unsafe {
-                    allocation
-                        .device()
-                        .stream()
-                        .download_raw(address, bytes.as_mut_ptr(), bytes.len())?;
-                }
+                Ok(unsafe { allocation.device().stream().download_vec(address, len)? })
             }
         }
-        Ok(bytes)
     }
 }

@@ -44,19 +44,17 @@ pub fn sort_pairs(device: &Device, keys: &[u32], values: &[u32], key_bits: u32) 
         #[cfg(any(feature = "cuda", feature = "hip"))]
         device => {
             use crate::buffer::Buffer;
+            use crate::words::bytes_of;
             let words = size_of_val(keys);
             let mut from = (
-                Buffer::upload(device, bytes(keys))?,
-                Buffer::upload(device, bytes(values))?,
+                Buffer::upload(device, bytes_of(keys))?,
+                Buffer::upload(device, bytes_of(values))?,
             );
             let mut to = (Buffer::new(device, words)?, Buffer::new(device, words)?);
             let mut counts = Buffer::new(device, count_words(len) * size_of::<u32>())?;
             sort_device(device, &mut from, &mut to, &mut counts, len, key_bits)?;
             // The last scatter wrote every pair of `from`.
-            Ok((
-                words_of(&unsafe { from.0.download()? }, len)?,
-                words_of(&unsafe { from.1.download()? }, len)?,
-            ))
+            unsafe { Ok((from.0.download_words(len)?, from.1.download_words(len)?)) }
         }
         #[cfg(not(any(feature = "cuda", feature = "hip")))]
         other => crate::words::unsupported(other),
@@ -169,20 +167,4 @@ pub fn sort_device(
         core::mem::swap(from, to);
     }
     Ok(())
-}
-
-#[cfg(any(feature = "cuda", feature = "hip"))]
-pub(crate) fn bytes(words: &[u32]) -> &[u8] {
-    // Every u32 bit pattern is valid as bytes; the slice covers exactly the words.
-    unsafe { core::slice::from_raw_parts(words.as_ptr().cast::<u8>(), size_of_val(words)) }
-}
-#[cfg(any(feature = "cuda", feature = "hip"))]
-pub(crate) fn words_of(bytes: &[u8], len: usize) -> Result<Vec<u32>> {
-    let (words, rest) = bytes.as_chunks::<{ size_of::<u32>() }>();
-    ensure!(
-        rest.is_empty() && words.len() == len,
-        "the download has {} bytes for {len} words",
-        bytes.len()
-    );
-    Ok(words.iter().map(|word| u32::from_ne_bytes(*word)).collect())
 }

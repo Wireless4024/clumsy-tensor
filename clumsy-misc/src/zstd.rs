@@ -421,10 +421,7 @@ pub fn compress(device: &Device, input: &[u8], options: &CompressOptions) -> Res
                     );
                 }
                 // The entry wrote every size; it wrote each compressed block's bytes within its slot.
-                (
-                    unsafe { output.download()? },
-                    crate::sort::words_of(&unsafe { sizes.download()? }, encoded)?,
-                )
+                (unsafe { output.download()? }, unsafe { sizes.download_words(encoded)? })
             }
             #[cfg(not(any(feature = "cuda", feature = "hip")))]
             other => return crate::words::unsupported(other),
