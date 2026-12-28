@@ -67,7 +67,8 @@ fn registered_url_downloads_still_reject_conflicting_selectors() {
     let request = json!({"model":model,"adapter":adapter,"offline":true,"cache_dir":server.root.join("empty")});
     operation(&server, "/models", &request);
     // Even a failed offline attempt registers the public ID.
-    let job = download_terminal(&server, &format!("{model}+{adapter}"));
+    let id = format!("{model}+{adapter}");
+    let job = download_terminal(&server, &id);
     assert_eq!(job["state"], "failed", "{job}");
     for (field, value) in [("revision", "main"), ("subfolder", ""), ("adapter_revision", "main")] {
         let mut conflict = request.clone();
@@ -82,6 +83,7 @@ fn registered_url_downloads_still_reject_conflicting_selectors() {
             "{rejected}"
         );
     }
+    operation(&server, "/models", &json!({"model":id,"revision":"release"}));
 }
 
 #[test]

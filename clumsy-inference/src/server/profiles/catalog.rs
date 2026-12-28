@@ -44,7 +44,10 @@ impl SourceRequest {
         // The registered ID can itself be the original URL. Check overrides
         // before losing that spelling, but never replace a pin with the URL's
         // symbolic revision when replaying the ID without an override.
-        if self.revision.is_some() || self.subfolder.is_some() {
+        // Without a separate adapter field, an adapted registration is named
+        // by one opaque ID. A model+adapter ID is not itself a model URL.
+        let by_adapter_id = saved.adapter.is_some() && self.adapter.is_none();
+        if !by_adapter_id && (self.revision.is_some() || self.subfolder.is_some()) {
             HubReference::resolve_url(&self.model, self.revision.as_deref(), self.subfolder.as_deref())?;
         }
         if let (Some(adapter), Some(revision)) = (&self.adapter, &self.adapter_revision) {
