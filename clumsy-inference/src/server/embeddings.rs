@@ -74,14 +74,7 @@ impl Settings {
         self.phase_memory
             .validate()
             .map_err(|e| ApiError::invalid("phase_memory", e.to_string()))?;
-        let selector: DeviceSelector = self
-            .device
-            .parse()
-            .map_err(|e: anyhow::Error| ApiError::invalid("device", e.to_string()))?;
-        if !selector.is_compiled() {
-            return Err(ApiError::invalid("device", "selected backend is not compiled"));
-        }
-        Ok(selector)
+        parse_device(&self.device).and_then(compiled_device)
     }
     fn paths(&self) -> Vec<PathBuf> {
         let mut paths = Vec::new();

@@ -116,6 +116,8 @@ rejected. A new successful configuration saves its initial defaults. Later
 `POST /api/speech/defaults` updates saved settings explicitly; configuring an
 existing profile can apply temporary overrides. `POST /api/speech/resolve`
 returns the merged settings, and `GET /api/speech/profiles` lists saved profiles.
+Saved preferences can name a device from another build. Configuring speech
+requires that backend to be compiled into the running server.
 After a restart, select the profile and configure it again before synthesis.
 Configuration/clearing returns 409 while inference or cleanup is active. Clear
 with `DELETE /api/speech/configuration`.

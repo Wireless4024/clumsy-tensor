@@ -881,7 +881,7 @@ pub(super) async fn add(
                         revision: Some(inspected.revision.clone()),
                         subfolder: Some(source.subfolder),
                         chat_assets: None,
-                        cache_dir: Some(controller.hub_search.client()?.cache_dir().to_path_buf()),
+                        cache_dir: Some(controller.hub_search.download_client()?.cache_dir().to_path_buf()),
                         offline: false,
                         adapter: None,
                         adapter_revision: None,
@@ -958,7 +958,7 @@ pub(super) async fn add(
         let acquisition = Acquisition {
             source: selection,
             library,
-            client: controller.hub_search.client()?,
+            client: controller.hub_search.download_client()?,
         };
         let job = controller
             .downloads
@@ -1084,13 +1084,14 @@ pub(super) async fn collection_hints(
         } else {
             format!("{parent}/")
         };
+        let matches = source_completion::child_prefix(prefix);
         let mut children = std::collections::BTreeMap::new();
         for (path, bytes) in files {
             let Some(child) = path.strip_prefix(&parent_prefix) else {
                 continue;
             };
             let (name, is_directory) = child.split_once('/').map_or((child, false), |(name, _)| (name, true));
-            if !name.starts_with(prefix) {
+            if !matches(name) {
                 continue;
             }
             let relative = format!("{parent_prefix}{name}{}", if is_directory { "/" } else { "" });
@@ -1575,6 +1576,12 @@ mod tests {
         let (items, _) = collection_hints(&controller, "@assets/components/", 12).await?.unwrap();
         assert_eq!(items.len(), 1);
         assert_eq!(items[0]["value"], "@assets/components/vae.safetensors");
+        let (items, _) = collection_hints(&controller, "@assets/components/VA", 12)
+            .await?
+            .unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0]["value"], "@assets/components/vae.safetensors");
+        assert_eq!(items[0]["label"], "vae.safetensors");
         assert_eq!(
             resolve_reference(&controller, "@assets/components/vae.safetensors").await?,
             component.join("vae.safetensors").to_str().unwrap()

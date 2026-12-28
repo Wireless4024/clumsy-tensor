@@ -8,6 +8,8 @@ use std::collections::{
 
 #[cfg(any(feature = "hf-hub", test))]
 pub(super) const FILE_LIMIT: usize = 4096;
+#[cfg(any(feature = "hf-hub", test))]
+const ADAPTER_INDEX: &str = "adapter_model.safetensors.index.json";
 #[cfg(feature = "hf-hub")]
 const JSON_LIMIT: usize = 4 * 1024 * 1024;
 #[cfg(feature = "hf-hub")]
@@ -198,6 +200,22 @@ impl Inspection {
             relative(entrypoint)?;
         }
         let is_file = unique.contains(entrypoint);
+        if !collection {
+            let sharded = if is_file {
+                kind == Some(LibraryKind::Adapter) && filename(entrypoint) == ADAPTER_INDEX
+            } else {
+                let index = join(entrypoint, ADAPTER_INDEX);
+                !unique.contains(join(entrypoint, clumsy_nn::peft::WEIGHTS).as_str())
+                    && (unique.contains(index.as_str())
+                        || kind == Some(LibraryKind::Adapter) && self.files.iter().any(|file| file.path == index))
+            };
+            if sharded {
+                return Err(ApiError::invalid(
+                    "files",
+                    "sharded adapters cannot be loaded; select adapter_model.safetensors or use an asset collection",
+                ));
+            }
+        }
         if collection && is_file {
             return Err(ApiError::invalid("entrypoint", "an asset collection opens a directory"));
         }
@@ -345,11 +363,11 @@ fn classify(
     let mut grouped = BTreeSet::new();
     for file in &files {
         let name = filename(&file.path);
-        if !matches!(name, "config.json" | "adapter_config.json") {
+        if !matches!(name, "config.json" | clumsy_nn::peft::CONFIG) {
             continue;
         }
         let folder = parent(&file.path);
-        let bases: &[&str] = if name == "adapter_config.json" {
+        let bases: &[&str] = if name == clumsy_nn::peft::CONFIG {
             &["adapter_model"]
         } else {
             &["model", "diffusion_pytorch_model"]
@@ -580,13 +598,14 @@ pub(crate) async fn fetch(client: &hf_hub::HFClient, source: &Source) -> Result<
     if source.file.is_none() {
         for file in &files {
             let name = filename(&file.path);
+            // Only read indexes understood by a loader. PEFT opens the single
+            // weights file; an adapter index and its shards are raw assets.
             if !matches!(
                 name,
                 "model.safetensors.index.json"
-                    | "adapter_model.safetensors.index.json"
                     | "diffusion_pytorch_model.safetensors.index.json"
                     | "config.json"
-                    | "adapter_config.json"
+                    | clumsy_nn::peft::CONFIG
             ) {
                 continue;
             }

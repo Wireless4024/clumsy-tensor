@@ -518,7 +518,7 @@ mod enabled {
         mut profile: Option<&mut image_profiles::Profile>,
     ) -> Result<(), ApiError> {
         settings.resolve_sources(controller).await?;
-        let selector = settings.validate()?;
+        let selector = compiled_device(settings.validate()?)?;
         if !controller.fifo.is_idle() {
             return Err(ApiError::new(
                 StatusCode::CONFLICT,
@@ -1274,6 +1274,20 @@ mod enabled {
             let permit = Admission::acquire(&shared.transports, shared.capacity)?;
             permit.enqueue(shared)?;
             Ok(permit)
+        }
+
+        #[cfg(not(all(feature = "cuda", feature = "hip")))]
+        #[clumsy_compute_macros::test]
+        async fn uncompiled_device_is_rejected_before_image_admission() -> Result<()> {
+            let (controller, _changes) = Controller::new(shared())?;
+            let _queued = admit(&controller)?;
+            let mut settings = fixture_settings();
+            settings.device = if cfg!(feature = "cuda") { "hip(0)" } else { "cuda(0)" }.into();
+            let error = configure_settings(settings, &controller, None).await.unwrap_err();
+            assert_eq!(error.status, StatusCode::BAD_REQUEST);
+            assert_eq!(error.param, Some("device"));
+            assert!(!controller.images.busy());
+            Ok(())
         }
 
         #[test]

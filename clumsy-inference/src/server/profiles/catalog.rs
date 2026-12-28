@@ -285,10 +285,9 @@ impl Selection {
         if catalog.sources.contains(&source) {
             return Ok(());
         }
-        ensure!(
-            catalog.sources.len() < MAX_LOCATIONS,
-            "source catalog has {MAX_LOCATIONS} locations"
-        );
+        if catalog.sources.len() == MAX_LOCATIONS {
+            catalog.sources.remove(0);
+        }
         catalog.sources.push(source);
         fs::create_dir_all(directory).context("create source catalog directory")?;
         write_atomic(

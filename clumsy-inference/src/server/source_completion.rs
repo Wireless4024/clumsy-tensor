@@ -179,6 +179,12 @@ async fn complete(query: &Query, controller: &Controller) -> Result<Response<Res
     ))
 }
 
+/// Fold only the child being completed. Keep the parent and suggested path exact.
+pub(super) fn child_prefix(prefix: &str) -> impl Fn(&str) -> bool {
+    let prefix = prefix.to_lowercase();
+    move |name| prefix.is_empty() || name.to_lowercase().starts_with(&prefix)
+}
+
 fn local_entries(mut path: PathBuf, typed: &str, alias: bool) -> Result<(Vec<Value>, bool), ApiError> {
     if !alias && (typed == "~" || typed.starts_with("~/")) {
         let home =
@@ -227,6 +233,7 @@ fn local_entries(mut path: PathBuf, typed: &str, alias: bool) -> Result<(Vec<Val
     };
     let mut items = Vec::new();
     let mut truncated = false;
+    let matches = child_prefix(&prefix);
     for (index, entry) in directory.enumerate() {
         if index >= SCAN_LIMIT {
             truncated = true;
@@ -236,7 +243,7 @@ fn local_entries(mut path: PathBuf, typed: &str, alias: bool) -> Result<(Vec<Val
         let Ok(name) = entry.file_name().into_string() else {
             continue;
         };
-        if !name.to_lowercase().starts_with(&prefix.to_lowercase()) {
+        if !matches(&name) {
             continue;
         }
         let Ok(metadata) = fs::metadata(entry.path()) else {

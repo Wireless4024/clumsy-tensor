@@ -223,9 +223,7 @@ impl Settings {
         self.phase_memory
             .validate()
             .map_err(|e| ApiError::invalid("phase_memory", e.to_string()))?;
-        self.device
-            .parse()
-            .map_err(|e: anyhow::Error| ApiError::invalid("device", e.to_string()))
+        super::parse_device(&self.device)
     }
 }
 

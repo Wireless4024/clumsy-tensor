@@ -562,8 +562,9 @@ work can outlive cancellation as described in the [execution guide](execution.md
 With profiles enabled, accepting a download records a source hint in a separate
 `catalog.json` beside that source's preferences. This remembers downloaded-only
 and failed sources across restart without creating or replacing deployment
-settings. A profile can retain up to 64 distinct source/revision/subfolder hints;
-same-basename local paths still intentionally share preferences. These hints omit
+settings. A profile retains up to 64 distinct source/revision/subfolder hints.
+A new hint replaces the oldest at capacity without removing any registered model
+or preferences. Local paths with the same basename share preferences. Hints omit
 chat overrides and cache paths; the separate [model registry](#explicit-provider-model-management)
 captures those acquisition options for registered IDs. Neither record guarantees
 current availability. `--no-profile` keeps registration in memory and disables
@@ -1351,7 +1352,9 @@ temporary sampling. The `overrides` object accepts
 Other scalar overrides reject `null`; explicit zero/empty values are accepted
 only where their setting allows them. A complete placement object uses individual
 allocations if `weight_blocks` is omitted or `null`. An explicit `weight_block_mib`
-overrides the object's packing policy.
+overrides the object's packing policy. The form shows zero for disabled packing
+and the size in MiB for whole-MiB compact blocks. For fixed or fractional-MiB
+blocks, the scalar is unset; see `placement.weight_blocks` for the exact policy.
 
 The preview validates settings, streaming relationships and lane/request capacity.
 Model geometry, source assets, placement owners and device execution still need

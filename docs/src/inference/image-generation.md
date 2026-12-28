@@ -244,6 +244,8 @@ the active pipeline. `POST /api/images/load` performs ordinary local component
 configuration, initializes an absent profile after successful validation, and
 preserves existing defaults. Supply the five local paths when first creating a
 local profile. Clearing the active pipeline does not remove saved preferences.
+You can save a device selector for another build. Loading or configuring the
+pipeline requires that backend to be compiled into the running server.
 Status includes the active profile ID and directory so a browser reload retains
 the correct editing identity.
 

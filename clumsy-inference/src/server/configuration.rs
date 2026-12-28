@@ -232,6 +232,8 @@ pub(super) struct Overrides {
     #[serde(deserialize_with = "provided")]
     #[schemars(with = "String")]
     pub subfolder: Option<String>,
+    /// Compact weight blocks in whole MiB, or zero to disable packing.
+    /// For fixed or fractional-MiB blocks, see placement.weight_blocks instead.
     #[serde(deserialize_with = "provided")]
     #[schemars(with = "u64", range(max = isize::MAX as u64 / (1024 * 1024)), extend("x-unit" = "MiB"))]
     pub weight_block_mib: Option<u64>,

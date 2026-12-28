@@ -33,6 +33,12 @@ const standard = repository("standard", {
   "config.json": configuration, "model.safetensors": "fixture weights; acquisition only",
   "tokenizer.json": "{}", "chat_template.jinja": "{{ messages }}", "README.md": "not acquired"
 });
+const adapterShards = {
+  "adapter_config.json": "{}", "adapter_model.safetensors.index.json": jsonBytes({ weight_map: { a: "part.safetensors" } }),
+  "part.safetensors": "adapter shard"
+};
+repository("adapter-shards", adapterShards);
+repository("adapter-both", { ...adapterShards, "adapter_model.safetensors": "plain adapter" });
 repository("sharded", {
   "config.json": configuration,
   "model.safetensors.index.json": jsonBytes({ weight_map: { a: "part-1.safetensors", b: "part-2.safetensors" } }),
@@ -138,6 +144,10 @@ const mock = http.createServer(async (request, response) => {
       if (!file) return sendJson(response, 404, { error: "fixture file missing" });
       assert(["GET", "HEAD"].includes(request.method));
       record.repo = repo.id; record.file = filename; record.revision = pinned;
+      if (request.method === "GET" && file.failOnce) {
+        file.failOnce = false;
+        return sendJson(response, 503, { error: "temporary transfer failure" });
+      }
       response.writeHead(200, { "Content-Type": filename.endsWith(".json") ? "application/json" : "application/octet-stream",
         "Content-Length": file.bytes.length, "ETag": `"${file.oid}"`, "X-Repo-Commit": pinned });
       if (request.method === "GET" && file.delay) {
@@ -417,9 +427,11 @@ async function main() {
     assert.deepEqual(payloads(standard.id), []);
     await api("/api/models/resolve", { model: "@chat" }, 400);
     assert.equal((await complete("@chat", "library")).items.find(item => item.value === "@chat").cached, false);
+    standard.versions.get(commit).get("model.safetensors").failOnce = true;
     const chat = await finish(await add({ alias: "chat", source: standard.id, download: true }));
     assert.equal(chat.local_path, knownSnapshot(standard.id));
-    assert.deepEqual(payloads(standard.id), ["model.safetensors"]);
+    assert.deepEqual(payloads(standard.id), ["model.safetensors", "model.safetensors"],
+      "the same Library job retries a transient GET failure");
     assert.equal(fs.existsSync(path.join(chat.local_path, "README.md")), false);
     const noRepeat = requests.length;
     const cached = await add({ alias: "chat", source: standard.id, download: true }, 200);
@@ -484,11 +496,22 @@ async function main() {
     assert.equal(speech.groups.length, 2);
     checks.push("independent component aliases share one snapshot and nested codecs require selection");
 
+    const shards = await inspect("fixture/adapter-shards");
+    assert(shards.requires_selection); assert.deepEqual(shards.groups, []);
+    const shardedAdapter = { alias: "raw-adapter", source: shards.source, files: Object.keys(adapterShards), entrypoint: "" };
+    await add({ ...shardedAdapter, kind: "adapter", download: true }, 400);
+    assert.deepEqual(payloads(shards.source), []);
+    await finish(await add({ ...shardedAdapter, kind: "directory", download: true }));
+    const both = await inspect("fixture/adapter-both");
+    assert.deepEqual(both.groups.map(group => group.files), [["adapter_config.json", "adapter_model.safetensors"]]);
+    checks.push("only plain adapters are checkpoints; sharded adapters remain available as assets");
+
     const adapterPath = localAdapter();
     const beforeLocal = requests.length;
     const adapter = await api("/api/library", { alias: "adapter", source: adapterPath, download: false }, 200);
     assert.equal(adapter.entry.availability, "local"); assert.equal(adapter.entry.local_path, adapterPath);
-    const text = await api("/api/models/resolve", { model: "@chat", adapter: "@adapter", chat_assets: "@chat", overrides: { spec_type: "auto", spec_draft_model: "@chat" } });
+    const text = await api("/api/models/resolve", { model: "@chat", adapter: "@adapter", chat_assets: "@chat",
+      overrides: { cache_mode: "resident", spec_type: "auto", spec_draft_model: "@chat" } });
     assert.equal(text.form_values.model, chat.local_path); assert.equal(text.form_values.adapter, adapterPath);
     assert.equal(text.form_values.chat_assets, chat.local_path); assert.equal(text.form_values.overrides.spec_draft_model, chat.local_path);
     assert.equal(text.form_values.served_model_name, "@chat+@adapter");

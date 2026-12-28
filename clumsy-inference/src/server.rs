@@ -358,6 +358,23 @@ impl Serve {
     }
 }
 
+fn parse_device(device: &str) -> Result<DeviceSelector, ApiError> {
+    device
+        .parse()
+        .map_err(|e: anyhow::Error| ApiError::invalid("device", e.to_string()))
+}
+
+/// Saved intent is portable. Check the executable before claiming numerical work.
+fn compiled_device(selector: DeviceSelector) -> Result<DeviceSelector, ApiError> {
+    if !selector.is_compiled() {
+        return Err(ApiError::invalid(
+            "device",
+            "the selected backend is not compiled into this executable",
+        ));
+    }
+    Ok(selector)
+}
+
 #[derive(Clone, Debug)]
 struct ApiError {
     status: StatusCode,

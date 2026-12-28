@@ -79,7 +79,9 @@ pub(super) struct Manager {
     #[cfg(feature = "hf-hub")]
     state: RefCell<State>,
     #[cfg(feature = "hf-hub")]
-    client: Result<hf_hub::HFClient, SearchError>,
+    search_client: Result<hf_hub::HFClient, SearchError>,
+    #[cfg(feature = "hf-hub")]
+    download_client: Result<hf_hub::HFClient, SearchError>,
 }
 
 impl Manager {
@@ -87,20 +89,35 @@ impl Manager {
     // The SDK may read a token file, so snapshot its configuration here rather
     // than performing credential I/O on an already-serving request thread.
     pub(super) fn new() -> Self {
+        #[cfg(not(feature = "hf-hub"))]
+        {
+            Self {}
+        }
+        #[cfg(feature = "hf-hub")]
+        {
+            Self::with_clients(hf_hub::HFClient::builder)
+        }
+    }
+
+    #[cfg(feature = "hf-hub")]
+    fn with_clients(builder: impl Fn() -> hf_hub::HFClientBuilder) -> Self {
+        // Discovery reports rate limits immediately. A selected file transfer
+        // uses the SDK's ordinary transient retries, like model preparation.
         Self {
-            #[cfg(feature = "hf-hub")]
             state: RefCell::new(State::default()),
-            #[cfg(feature = "hf-hub")]
-            client: hf_hub::HFClient::builder()
-                .cache_enabled(true)
+            search_client: builder()
                 .retry_max_attempts(0)
                 .build()
                 .map_err(SearchError::initialization),
+            download_client: builder().build().map_err(SearchError::initialization),
         }
     }
     #[cfg(feature = "hf-hub")]
-    pub(super) fn client(&self) -> Result<hf_hub::HFClient, ApiError> {
-        self.client.as_ref().cloned().map_err(|error| error.error.clone())
+    pub(super) fn download_client(&self) -> Result<hf_hub::HFClient, ApiError> {
+        self.download_client
+            .as_ref()
+            .cloned()
+            .map_err(|error| error.error.clone())
     }
 }
 
@@ -350,7 +367,7 @@ impl Manager {
         source: &library::inspection::Source,
     ) -> Result<Rc<library::inspection::Inspection>, SearchError> {
         let key = source.key();
-        let client = self.client.as_ref().map_err(Clone::clone)?;
+        let client = self.search_client.as_ref().map_err(Clone::clone)?;
         let cached = {
             let mut state = self.state.borrow_mut();
             state.inspections.retain(|entry| entry.expires > Instant::now());
@@ -499,15 +516,10 @@ impl Manager {
             })?;
         }
         let (entries, truncated) = self.tree(repository, revision, parent).await?;
+        let matches = source_completion::child_prefix(prefix);
         let mut matching: Vec<_> = entries
             .iter()
-            .filter(|entry| {
-                entry
-                    .path
-                    .rsplit('/')
-                    .next()
-                    .is_some_and(|name| name.to_lowercase().starts_with(&prefix.to_lowercase()))
-            })
+            .filter(|entry| entry.path.rsplit('/').next().is_some_and(&matches))
             .cloned()
             .collect();
         matching.sort_by(|a, b| b.directory.cmp(&a.directory).then_with(|| a.path.cmp(&b.path)));
@@ -541,7 +553,7 @@ impl Manager {
         if paths.is_empty() {
             return Ok(Vec::new());
         }
-        let client = self.client.as_ref().map_err(Clone::clone)?.clone();
+        let client = self.search_client.as_ref().map_err(Clone::clone)?.clone();
         let (owner, name) = repository.split_once('/').ok_or_else(|| {
             SearchError::failed(
                 "hub_search_failed",
@@ -595,7 +607,7 @@ impl Manager {
         let key = serde_json::to_string(&(repository, revision, parent))
             .expect("string tuple")
             .into_boxed_str();
-        let client = self.client.as_ref().map_err(Clone::clone)?;
+        let client = self.search_client.as_ref().map_err(Clone::clone)?;
         {
             let mut state = self.state.borrow_mut();
             state.trees.retain(|entry| entry.expires > Instant::now());
@@ -638,7 +650,7 @@ impl Manager {
     }
 
     async fn search(&self, request: &SearchRequest) -> Result<(Rc<[Suggestion]>, bool), SearchError> {
-        let client = self.client.as_ref().map_err(Clone::clone)?;
+        let client = self.search_client.as_ref().map_err(Clone::clone)?;
         if let Some(models) = self.state.borrow_mut().cached(&request.query, Instant::now()) {
             return Ok((models, true));
         }
@@ -881,34 +893,24 @@ mod tests {
             ).unwrap();
             String::from_utf8(request).unwrap()
         });
-        let client = hf_hub::HFClient::builder()
-            .endpoint(endpoint)
-            .token("test-token")
-            .cache_enabled(false)
-            .retry_max_attempts(0)
-            .build()
-            .unwrap();
-        (
-            Manager {
-                state: RefCell::new(State::default()),
-                client: Ok(client),
-            },
-            server,
-        )
+        let manager = Manager::with_clients(|| {
+            hf_hub::HFClient::builder()
+                .endpoint(&endpoint)
+                .token("test-token")
+                .cache_enabled(false)
+        });
+        (manager, server)
     }
 
     #[cfg(feature = "hf-hub")]
     #[test]
     fn initialization_failure_is_cached_sanitized_and_never_admits_a_search() {
-        let client = hf_hub::HFClient::builder()
-            .endpoint("not a URL containing private-init-data")
-            .token("test-token")
-            .build();
-        assert!(client.is_err());
-        let manager = Manager {
-            state: RefCell::new(State::default()),
-            client: client.map_err(SearchError::initialization),
-        };
+        let manager = Manager::with_clients(|| {
+            hf_hub::HFClient::builder()
+                .endpoint("not a URL containing private-init-data")
+                .token("test-token")
+        });
+        assert!(manager.download_client().is_err());
         for query in ["q=qwen", "q=other"] {
             let request = SearchRequest::parse(Some(query)).unwrap();
             let error = manager

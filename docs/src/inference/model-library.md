@@ -23,11 +23,15 @@ The browser sends requests to the Clumsy server, which uses its startup Hub
 endpoint and credentials. Server-path suggestions refer to the server's filesystem,
 including its home directory when using `~/`. They do not refer to the browser's
 computer. Alias and local-file completion work independently of Hub rate limits.
+When completing a child name, the picker ignores case in the typed prefix and
+keeps the original spelling in the suggestion. Parent paths still need to match.
 
 **Download now** is checked initially for Hub sources. A successful add starts a
 tracked acquisition and shows a persistent download notification. The Library and
 **Downloads** page report progress and terminal errors. A registered source can be
 downloaded later. An existing server path is registered without copying its files.
+Unlike search, file downloads use the Hub client's bounded retries for transient
+failures such as HTTP 429 or 503. Retrying an incomplete file starts at byte zero.
 
 Generic Library acquisitions use the ordinary shared Hugging Face cache. Distinct
 aliases can share the same snapshot and cached blobs. The Library records exactly
@@ -41,6 +45,9 @@ Repository inspection reads a bounded file listing and small configuration/index
 metadata before acquiring weights. A conventional checkpoint can suggest its
 configuration, sidecars and canonical safetensors file or indexed shards. The
 index is parsed by the same owner that validates safetensors loading.
+Adapters require a single `adapter_model.safetensors` alongside `adapter_config.json`.
+An adapter index and its shards can be downloaded as an asset collection, not
+loaded as an adapter.
 
 A repository containing several independent weight groups opens a file chooser.
 Review file sizes, choose the checkpoint or component files you need, and select

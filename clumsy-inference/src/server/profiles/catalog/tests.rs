@@ -168,6 +168,23 @@ fn preparation_inherits_only_source_preferences_and_keeps_explicit_source() -> R
 }
 
 #[test]
+fn a_full_catalog_replaces_only_the_oldest_distinct_hint() -> Result<()> {
+    let directory = Directory::new()?;
+    let request = serde_json::from_value(json!({"model":"owner/repo"}))?;
+    let mut selected = Selection::resolve(Some(&directory.0), &request)?;
+    for index in (0..MAX_LOCATIONS).chain([0, MAX_LOCATIONS]) {
+        selected.revision = index.to_string();
+        selected.remember()?;
+    }
+    let catalog = Catalog::read(selected.profile_directory.as_ref().unwrap())?;
+    assert_eq!(catalog.sources.len(), MAX_LOCATIONS);
+    for (index, source) in catalog.sources.iter().enumerate() {
+        assert_eq!(source.revision, Some((index + 1).to_string()));
+    }
+    Ok(())
+}
+
+#[test]
 fn named_gguf_sources_have_distinct_discoverable_profiles() -> Result<()> {
     let directory = Directory::new()?;
     let root = directory.0.join("profiles");

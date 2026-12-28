@@ -256,6 +256,14 @@ impl Profile {
     }
 
     pub(super) fn snapshot(&self) -> Value {
+        // The scalar override always selects compact packing. Only show it
+        // when it represents the resolved placement without changing policy.
+        const MIB: u64 = 1024 * 1024;
+        let weight_block_mib = match self.placement.weight_blocks {
+            None => Some(0),
+            Some(WeightBlocks::Compact(bytes)) if bytes.get().is_multiple_of(MIB) => Some(bytes.get() / MIB),
+            Some(_) => None,
+        };
         json!({
             "profile_directory": self.directory,
             "form_values": {
@@ -278,6 +286,7 @@ impl Profile {
                     "max_queued_tokens": self.settings.max_queued_tokens,
                     "compaction_max_tokens": self.settings.compaction_max_tokens,
                     "revision": self.options.revision, "subfolder": self.options.subfolder,
+                    "weight_block_mib": weight_block_mib,
                     "placement": self.placement, "weight_streaming": self.settings.weight_streaming,
                     "phase_memory": self.settings.phase_memory
                 }
@@ -827,6 +836,31 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.root);
         }
+    }
+
+    #[test]
+    fn form_weight_block_size_reflects_resolved_packing() -> Result<()> {
+        let fixture = ConfigurationFixture::new()?;
+        let defaults = fixture.resolve(json!({"placement":null}), None)?;
+        assert_eq!(
+            defaults.snapshot()["form_values"]["overrides"]["weight_block_mib"],
+            defaults.options.weight_block_mib
+        );
+        for (blocks, mib) in [
+            (json!(null), json!(0)),
+            (json!({"compact": 16 * 1024 * 1024}), json!(16)),
+            (json!({"compact": 65536}), json!(null)),
+            (json!({"fixed": 16 * 1024 * 1024}), json!(null)),
+        ] {
+            let profile = fixture.resolve(
+                json!({"placement":{"format":"clumsy.placement.v1", "weight_blocks":blocks}}),
+                None,
+            )?;
+            let form = &profile.snapshot()["form_values"]["overrides"];
+            assert_eq!(form["weight_block_mib"], mib);
+            assert_eq!(form["placement"]["weight_blocks"], blocks);
+        }
+        Ok(())
     }
 
     #[test]
