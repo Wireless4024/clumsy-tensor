@@ -211,6 +211,9 @@ walkthrough run on CPU.
 
 ## Choose another workload or precision
 
+For measured histories, try the [Caputo L1 example](../tensors/caputo.md#try-five-physical-examples)
+on CPU. It includes a thermal order fit and a held-out power prediction.
+
 The [autograd example index](../tensors/autograd.md#higher-order-derivatives-and-examples),
 [Taylor examples](../tensors/taylor.md#runnable-examples), and
 [optimizer applications](../training/optimizers.md#neural-ode-application) give the
