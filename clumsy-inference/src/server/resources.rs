@@ -11,6 +11,8 @@ use clumsy_tensor::memory::{
     AllocationMemory,
     MemoryDomain,
 };
+#[cfg(any(feature = "image-io", test))]
+use output::ByteBudget;
 
 impl ApiError {
     pub(super) fn is_memory_admission(&self) -> bool {

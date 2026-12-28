@@ -14,6 +14,7 @@ use clumsy_transformer::{
         RgbImage,
     },
 };
+use output::ByteBudget;
 use std::borrow::Cow;
 
 pub(super) const IMAGE_BODY_LIMIT: usize = 8 * 1024 * 1024;
@@ -176,21 +177,24 @@ impl Content {
 pub(super) struct MediaBudget {
     used: Cell<usize>,
 }
-#[cfg(any(feature = "image-io", test))]
-impl MediaBudget {
-    pub fn managed_bytes(&self) -> u64 {
+impl ByteBudget for Rc<MediaBudget> {
+    fn managed_bytes(&self) -> u64 {
         self.used.get() as u64
+    }
+    fn try_update(&self, update: impl Fn(u64) -> Option<u64>) -> bool {
+        let Some(next) = update(self.managed_bytes()).and_then(|bytes| usize::try_from(bytes).ok()) else {
+            return false;
+        };
+        self.used.set(next);
+        true
+    }
+    fn release(&self, bytes: u64) {
+        self.used.set(self.used.get() - bytes as usize);
     }
 }
 pub(super) struct Media {
     pub image: RgbImage,
-    budget: Rc<MediaBudget>,
-    bytes: usize,
-}
-impl Drop for Media {
-    fn drop(&mut self) {
-        self.budget.used.set(self.budget.used.get() - self.bytes);
-    }
+    _lease: output::Lease<Rc<MediaBudget>>,
 }
 
 #[derive(Clone)]
@@ -273,12 +277,11 @@ impl Service {
             )
             .map_err(|error| ApiError::invalid("input", format!("decode image: {error:#}")))?;
             let retained = url.len() + image.pixels().len();
-            self.media_budget.used.set(self.media_budget.used.get() + retained);
-            Ok(Rc::new(Media {
-                image,
-                budget: self.media_budget.clone(),
-                bytes: retained,
-            }))
+            let lease = self
+                .media_budget
+                .reserve_bytes(retained as u64, MAX_RETAINED_BYTES as u64)
+                .expect("decoder limited to available retained bytes");
+            Ok(Rc::new(Media { image, _lease: lease }))
         }
     }
     pub fn image_prompt(

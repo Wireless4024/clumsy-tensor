@@ -264,13 +264,22 @@ pub(super) async fn handle(
     if let Some(key) = api_key {
         key.authorize(request.headers())?;
     }
-    super::validate_browser_request(&request)?;
-    let matched = service
-        .routes
-        .paths
-        .at(request.uri().path())
-        .map_err(|_| ApiError::new(StatusCode::NOT_FOUND, "not_found", "route not found"))?;
-    let Some((_, endpoint)) = matched.value.iter().find(|(method, _)| method == request.method()) else {
+    let matched = service.routes.paths.at(request.uri().path());
+    let endpoint = matched.as_ref().ok().and_then(|path| {
+        path.value
+            .iter()
+            .find(|(method, _)| method == request.method())
+            .map(|(_, endpoint)| *endpoint)
+    });
+    // Unknown POSTs still require JSON: host, origin and media-type errors
+    // must take precedence over both 404 and 405, even with handlers disabled.
+    let expected = match endpoint {
+        Some(Endpoint::EditImage | Endpoint::TranscribeAudio) => "multipart/form-data",
+        _ => "application/json",
+    };
+    super::validate_browser_request(&request, expected)?;
+    let matched = matched.map_err(|_| ApiError::new(StatusCode::NOT_FOUND, "not_found", "route not found"))?;
+    let Some(endpoint) = endpoint else {
         let allow = matched
             .value
             .iter()
@@ -288,7 +297,6 @@ pub(super) async fn handle(
             .insert(hyper::header::ALLOW, allow.parse().expect("registered HTTP methods"));
         return Ok(response);
     };
-    let endpoint = *endpoint;
     let id = matched.params.get("id").map(str::to_owned);
     use Endpoint::*;
     match endpoint {

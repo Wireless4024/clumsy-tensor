@@ -1,11 +1,5 @@
 //! A generated PNG is output, not a vision attachment or an executable replay.
 use super::*;
-#[cfg(feature = "image-io")]
-use std::sync::Arc;
-use std::sync::atomic::{
-    AtomicU64,
-    Ordering,
-};
 
 pub(in crate::server) const SIZE: &str = "512x512";
 pub(in crate::server) const MAX_CALLS: u32 = 1;
@@ -225,55 +219,6 @@ fn canonical(call_id: &str, arguments: &Arguments, result: Value) -> Result<Vec<
     ])
 }
 
-#[derive(Default)]
-pub(super) struct Budget {
-    bytes: AtomicU64,
-}
-impl Budget {
-    pub fn managed_bytes(&self) -> u64 {
-        self.bytes.load(Ordering::Acquire)
-    }
-    #[cfg(feature = "image-io")]
-    fn reserve(self: &Arc<Self>, bytes: usize) -> Result<Lease, ApiError> {
-        if bytes == 0 || bytes > image_generation::TOOL_PNG_LIMIT {
-            return Err(ApiError::internal(
-                "PNG backing exceeds its bounded artifact allocation",
-            ));
-        }
-        self.bytes
-            .try_update(Ordering::AcqRel, Ordering::Acquire, |used| {
-                used.checked_add(bytes as u64)
-                    .filter(|&total| total <= MAX_IMAGE_STORE_BYTES)
-            })
-            .map_err(|_| capacity_error())?;
-        Ok(Lease {
-            budget: self.clone(),
-            bytes: bytes as u64,
-        })
-    }
-}
-#[cfg(feature = "image-io")]
-struct Lease {
-    budget: Arc<Budget>,
-    bytes: u64,
-}
-#[cfg(feature = "image-io")]
-impl Drop for Lease {
-    fn drop(&mut self) {
-        self.budget.bytes.fetch_sub(self.bytes, Ordering::AcqRel);
-    }
-}
-#[cfg(feature = "image-io")]
-struct Owned {
-    bytes: Vec<u8>,
-    _lease: Lease,
-}
-#[cfg(feature = "image-io")]
-impl AsRef<[u8]> for Owned {
-    fn as_ref(&self) -> &[u8] {
-        &self.bytes
-    }
-}
 fn capacity_error() -> ApiError {
     ApiError::new(
         StatusCode::TOO_MANY_REQUESTS,
@@ -307,6 +252,17 @@ impl Artifact {
     }
 }
 impl ArtifactStore {
+    #[cfg(feature = "image-io")]
+    fn reserve_png(&self, bytes: usize) -> Result<output::Lease, ApiError> {
+        if bytes == 0 || bytes > image_generation::TOOL_PNG_LIMIT {
+            return Err(ApiError::internal(
+                "PNG backing exceeds its bounded artifact allocation",
+            ));
+        }
+        self.image_budget
+            .reserve_bytes(bytes as u64, MAX_IMAGE_STORE_BYTES)
+            .ok_or_else(capacity_error)
+    }
     pub fn check_image_capacity(&self) -> Result<(), ApiError> {
         if self.entries.len() + self.images.len() >= MAX_ARTIFACTS
             || self.image_budget.managed_bytes() + image_generation::TOOL_PNG_LIMIT as u64 > MAX_IMAGE_STORE_BYTES
@@ -327,7 +283,7 @@ impl ArtifactStore {
             return Ok(existing.descriptor.clone());
         }
         self.check_image_capacity()?;
-        let lease = self.image_budget.reserve(image.png.capacity())?;
+        let lease = self.reserve_png(image.png.capacity())?;
         let descriptor = Descriptor {
             id: id.clone(),
             media_type: "image/png".into(),
@@ -345,10 +301,7 @@ impl ArtifactStore {
             session_id: meta.session_id.clone(),
             call_id: call_id.into(),
             created: image.created,
-            png: Bytes::from_owner(Owned {
-                bytes: image.png,
-                _lease: lease,
-            }),
+            png: lease.into_bytes(image.png)?,
         };
         self.images.insert(id, artifact);
         self.revision += 1;
@@ -659,7 +612,7 @@ mod tests {
         let store = ArtifactStore::default();
         let mut leases = Vec::new();
         for _ in 0..MAX_IMAGE_STORE_BYTES as usize / image_generation::TOOL_PNG_LIMIT {
-            leases.push(store.image_budget.reserve(image_generation::TOOL_PNG_LIMIT)?);
+            leases.push(store.reserve_png(image_generation::TOOL_PNG_LIMIT)?);
         }
         assert_eq!(store.image_budget.managed_bytes(), MAX_IMAGE_STORE_BYTES);
         assert_eq!(store.check_image_capacity().unwrap_err().code, "artifact_capacity");

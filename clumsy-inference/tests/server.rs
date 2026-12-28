@@ -1377,6 +1377,8 @@ fn idle_stdin_is_cancellable_and_stdio_only_drains_final_unterminated_line() {
 fn browser_origins_media_types_and_hosts_are_validated_before_admission() {
     let mut server = Server::start();
     for path in [
+        "/no-such-route",
+        "/api/status",
         "/api/sessions",
         "/api/models/resolve",
         "/api/models/defaults",

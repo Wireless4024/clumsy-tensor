@@ -654,19 +654,12 @@ mod enabled {
         });
         let result = match reply {
             Reply::Stream(body) => {
-                return Response::builder()
-                    .status(StatusCode::OK)
-                    .header(
-                        "content-type",
-                        if sse {
-                            "text/event-stream"
-                        } else {
-                            "application/octet-stream"
-                        },
-                    )
-                    .header("cache-control", "no-store")
-                    .header("x-accel-buffering", "no")
-                    .header("connection", "close")
+                let content_type = if sse {
+                    "text/event-stream"
+                } else {
+                    "application/octet-stream"
+                };
+                return transport::stream_headers(content_type, "no-store")
                     .header("x-request-id", response_id.as_ref())
                     .header("x-clumsy-sample-rate", "24000")
                     .header("x-clumsy-audio-format", "pcm_s16le")

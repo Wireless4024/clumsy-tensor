@@ -112,6 +112,8 @@ mod local_api;
 mod management_discovery;
 mod media;
 mod models;
+#[cfg(any(feature = "audio-io", feature = "image-io"))]
+mod multipart;
 mod openai;
 mod output;
 mod presets;
@@ -643,7 +645,7 @@ struct Shared {
     pub(super) images: image_generation::Manager,
     pub(super) embeddings: embeddings::Manager,
     artifacts: RefCell<tools::ArtifactStore>,
-    output_budget: std::sync::Arc<output::Budget>,
+    output_budget: output::Budget,
     routes: routes::Routes,
     hub_search: hub_search::Manager,
     discovery: management_discovery::Snapshot,
@@ -1366,7 +1368,7 @@ async fn body_limit(request: Request<Incoming>, limit: usize) -> std::result::Re
     })
     .map(|body| body.to_bytes())
 }
-fn validate_browser_request(request: &Request<Incoming>) -> std::result::Result<(), ApiError> {
+fn validate_browser_request(request: &Request<Incoming>, expected: &str) -> Result<(), ApiError> {
     let host = request
         .headers()
         .get(hyper::header::HOST)
@@ -1408,19 +1410,6 @@ fn validate_browser_request(request: &Request<Incoming>) -> std::result::Result<
             .next()
             .unwrap_or("")
             .trim();
-        let expected = if matches!(
-            request.uri().path(),
-            "/v1/images/edits"
-                | "/api/openai/images/edits"
-                | "/api/openai/v1/images/edits"
-                | "/v1/audio/transcriptions"
-                | "/api/openai/audio/transcriptions"
-                | "/api/openai/v1/audio/transcriptions"
-        ) {
-            "multipart/form-data"
-        } else {
-            "application/json"
-        };
         if !content_type.eq_ignore_ascii_case(expected) {
             return Err(ApiError::new(
                 StatusCode::UNSUPPORTED_MEDIA_TYPE,

@@ -269,6 +269,38 @@ impl Body for ResponseBody {
         hint
     }
 }
+pub(super) type PeerWatch = Option<futures_util::future::LocalBoxFuture<'static, io::Result<usize>>>;
+
+// Retain the pending peek across polls. Hyper's half-close setting leaves
+// response-time EOF/pipeline detection to this monitor.
+pub(super) fn poll_peer(peer: &mut PeerWatch, cx: &mut TaskContext<'_>) -> Option<ApiError> {
+    let Poll::Ready(read) = peer.as_mut()?.as_mut().poll(cx) else {
+        return None;
+    };
+    peer.take();
+    Some(peer_error(read))
+}
+
+pub(super) fn stream_headers(content_type: &'static str, cache: &'static str) -> hyper::http::response::Builder {
+    Response::builder()
+        .header("content-type", content_type)
+        .header("cache-control", cache)
+        .header("x-accel-buffering", "no")
+        .header("connection", "close")
+}
+
+pub(super) fn sse_frame(mut bytes: Vec<u8>, kind: Option<&str>, value: &Value) -> Vec<u8> {
+    if let Some(kind) = kind {
+        bytes.extend_from_slice(b"event: ");
+        bytes.extend_from_slice(kind.as_bytes());
+        bytes.push(b'\n');
+    }
+    bytes.extend_from_slice(b"data: ");
+    serde_json::to_writer(&mut bytes, value).expect("JSON events serialize");
+    bytes.extend_from_slice(b"\n\n");
+    bytes
+}
+
 struct Sse {
     chat_usage: Option<bool>,
     chat_calls: std::collections::BTreeMap<u64, usize>,
@@ -278,7 +310,7 @@ struct Sse {
     reasoning_text: String,
     reasoning: Option<reasoning::Stream>,
     output: Output,
-    peer: Option<futures_util::future::LocalBoxFuture<'static, std::io::Result<usize>>>,
+    peer: PeerWatch,
     pending: VecDeque<Bytes>,
     sequence: u64,
     local: bool,
@@ -288,7 +320,7 @@ impl Sse {
     fn chat_events(&mut self, events: impl IntoIterator<Item = Value>, terminal: bool) {
         for event in events {
             self.pending
-                .push_back(self.output.retention.bytes(format!("data: {event}\n\n").into_bytes()));
+                .push_back(self.output.retention.bytes(sse_frame(Vec::new(), None, &event)));
         }
         if terminal {
             self.pending.push_back(Bytes::from_static(b"data: [DONE]\n\n"));
@@ -304,11 +336,8 @@ impl Sse {
         value["type"] = kind.into();
         value["sequence_number"] = self.sequence.into();
         self.sequence += 1;
-        self.pending.push_back(
-            self.output
-                .retention
-                .bytes(format!("event: {kind}\ndata: {value}\n\n").into_bytes()),
-        );
+        self.pending
+            .push_back(self.output.retention.bytes(sse_frame(Vec::new(), Some(kind), &value)));
     }
     fn new(output: Output, peer: LocalSocket, local: bool, chat_usage: Option<bool>) -> Self {
         let reasoning = output
@@ -490,12 +519,8 @@ impl Sse {
         self.event("response.failed", json!({"response":response}));
     }
     fn poll(&mut self, cx: &mut TaskContext<'_>) -> Poll<Option<Bytes>> {
-        // Retain the pending peek across polls. Hyper's half-close
-        // setting leaves response-time EOF/pipeline detection to this monitor.
-        if let Some(peer) = &mut self.peer
-            && let Poll::Ready(read) = peer.as_mut().poll(cx)
-        {
-            self.failed(peer_error(read));
+        if let Some(error) = poll_peer(&mut self.peer, cx) {
+            self.failed(error);
         }
         loop {
             if let Some(bytes) = self.pending.pop_front() {
@@ -564,11 +589,7 @@ pub(super) async fn respond(
     chat_usage: Option<bool>,
 ) -> std::result::Result<Response<ResponseBody>, ApiError> {
     if stream {
-        return Ok(Response::builder()
-            .header("content-type", "text/event-stream")
-            .header("cache-control", "no-cache")
-            .header("x-accel-buffering", "no")
-            .header("connection", "close")
+        return Ok(stream_headers("text/event-stream", "no-cache")
             .body(ResponseBody {
                 full: None,
                 stream: Some(Sse::new(output, peer, local, chat_usage)),

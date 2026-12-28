@@ -411,10 +411,8 @@ fn removal_model(query: Option<&str>) -> Result<String, ApiError> {
 }
 
 fn frame(model: &str, event: &str, data: Value) -> Bytes {
-    Bytes::from(format!(
-        "data: {}\n\n",
-        json!({"model":model,"event":event,"data":data})
-    ))
+    let value = json!({"model":model,"event":event,"data":data});
+    Bytes::from(transport::sse_frame(Vec::new(), None, &value))
 }
 
 struct Snapshot {
@@ -539,11 +537,7 @@ pub(super) fn events(controller: Rc<Controller>, peer: LocalSocket) -> Result<Re
             }
         }
     });
-    Ok(Response::builder()
-        .header("content-type", "text/event-stream")
-        .header("cache-control", "no-cache")
-        .header("x-accel-buffering", "no")
-        .header("connection", "close")
+    Ok(transport::stream_headers("text/event-stream", "no-cache")
         .body(ResponseBody::models(Events {
             stream: Box::pin(stream),
             _permit: permit,

@@ -11,6 +11,7 @@ use clumsy_transformer::chat::{
         qwen3_visible_prefix,
     },
 };
+use output::ByteBudget;
 use std::collections::{
     BTreeMap,
     BTreeSet,
@@ -507,7 +508,7 @@ pub(super) struct Artifact {
 pub(super) struct ArtifactStore {
     entries: BTreeMap<String, Artifact>,
     images: BTreeMap<String, image::Artifact>,
-    image_budget: std::sync::Arc<image::Budget>,
+    image_budget: std::sync::Arc<std::sync::atomic::AtomicU64>,
     pub revision: u64,
 }
 impl ArtifactStore {

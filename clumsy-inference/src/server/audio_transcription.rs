@@ -18,12 +18,6 @@ mod enabled {
         Transcription,
     };
     use clumsy_nn::resource::MemoryPolicy;
-    use multer::{
-        Constraints,
-        Multipart,
-        SizeLimit,
-    };
-    use std::collections::BTreeSet;
     use std::path::Path;
 
     const AUDIO_BODY_LIMIT: usize = MAX_AUDIO_BYTES + 65_536;
@@ -218,130 +212,87 @@ mod enabled {
         format: Format,
         bytes: Vec<u8>,
     }
-    async fn parse(request: Request<Incoming>) -> Result<Upload, ApiError> {
-        let content_type = request
-            .headers()
-            .get(hyper::header::CONTENT_TYPE)
-            .and_then(|value| value.to_str().ok())
-            .ok_or_else(|| ApiError::invalid("body", "multipart Content-Type is required"))?;
-        let boundary = multer::parse_boundary(content_type).map_err(|e| ApiError::invalid("body", e.to_string()))?;
-        parse_bytes(body_limit(request, AUDIO_BODY_LIMIT).await?, &boundary).await
-    }
+    const FORM: multipart::Spec = multipart::Spec {
+        body_limit: AUDIO_BODY_LIMIT,
+        file_limit: MAX_AUDIO_BYTES,
+        file_error_param: "file",
+        scalar_limit: 4096,
+        files: &["file"],
+        scalars: &["model", "language", "prompt", "temperature", "response_format"],
+    };
+    #[cfg(test)]
     async fn parse_bytes(bytes: Bytes, boundary: &str) -> Result<Upload, ApiError> {
-        if bytes.len() > AUDIO_BODY_LIMIT {
-            return Err(ApiError::new(
-                StatusCode::PAYLOAD_TOO_LARGE,
-                "invalid_body",
-                "audio multipart body exceeds its bounded limit",
+        parse(FORM.parse(bytes, boundary)?).await
+    }
+    fn audio_format(index: usize, _: &str, mime: Option<&str>) -> Result<(), ApiError> {
+        if index != 0 {
+            return Err(ApiError::invalid("body", "duplicate multipart field file"));
+        }
+        if !matches!(
+            mime,
+            None | Some(
+                "audio/wav"
+                    | "audio/x-wav"
+                    | "audio/wave"
+                    | "audio/vnd.wave"
+                    | "audio/webm"
+                    | "video/webm"
+                    | "application/octet-stream"
+            )
+        ) {
+            return Err(ApiError::invalid(
+                "file",
+                "file must contain RIFF/WAVE or WebM/Opus audio",
             ));
         }
-        let stream = futures_util::stream::once(async move { Ok::<_, Infallible>(bytes) });
-        let constraints = Constraints::new()
-            .allowed_fields(vec![
-                "file",
-                "model",
-                "language",
-                "prompt",
-                "temperature",
-                "response_format",
-            ])
-            .size_limit(
-                SizeLimit::new()
-                    .whole_stream(AUDIO_BODY_LIMIT as u64)
-                    .per_field(4096)
-                    .for_field("file", MAX_AUDIO_BYTES as u64),
-            );
-        let mut multipart = Multipart::with_constraints(stream, boundary, constraints);
-        let mut fields = BTreeSet::new();
+        Ok(())
+    }
+    async fn parse(form: multipart::Form) -> Result<Upload, ApiError> {
         let mut model = None;
         let mut language = None;
         let mut prompt = None;
-        let mut upload = None;
         let mut format = Format::Json;
-        while let Some(field) = multipart
-            .next_field()
-            .await
-            .map_err(|e| ApiError::invalid("body", e.to_string()))?
-        {
-            let name = field
-                .name()
-                .ok_or_else(|| ApiError::invalid("body", "every multipart field needs a name"))?
-                .to_owned();
-            if !fields.insert(name.clone()) {
-                return Err(ApiError::invalid("body", format!("duplicate multipart field {name}")));
-            }
-            if name == "file" {
-                if !matches!(
-                    field.content_type().map(|mime| mime.essence_str()),
-                    None | Some(
-                        "audio/wav"
-                            | "audio/x-wav"
-                            | "audio/wave"
-                            | "audio/vnd.wave"
-                            | "audio/webm"
-                            | "video/webm"
-                            | "application/octet-stream"
-                    )
-                ) {
-                    return Err(ApiError::invalid(
-                        "file",
-                        "file must contain RIFF/WAVE or WebM/Opus audio",
-                    ));
-                }
-                let bytes = field
-                    .bytes()
-                    .await
-                    .map_err(|e| ApiError::invalid("file", e.to_string()))?;
-                if bytes.is_empty() || bytes.len() > MAX_AUDIO_BYTES {
-                    return Err(ApiError::invalid("file", "audio upload is empty or too large"));
-                }
-                // Detach the retained file from the complete multipart backing.
-                upload = Some(bytes.to_vec());
-                continue;
-            }
-            if field.file_name().is_some() {
-                return Err(ApiError::invalid("body", format!("{name} must be a scalar field")));
-            }
-            let bytes = field
-                .bytes()
-                .await
-                .map_err(|e| ApiError::invalid("body", e.to_string()))?;
-            let value = std::str::from_utf8(&bytes)
-                .map_err(|_| ApiError::invalid("body", "scalar fields must contain UTF-8"))?;
-            match name.as_str() {
-                "model" if !value.trim().is_empty() && value.len() <= 128 => model = Some(value.to_owned()),
-                "model" => return Err(ApiError::invalid("model", "model must contain 1–128 bytes")),
-                "language" if !value.is_empty() && value.len() <= 64 => language = Some(value.to_owned()),
-                "language" => return Err(ApiError::invalid("language", "language must contain 1–64 bytes")),
-                "prompt" => prompt = Some(value.to_owned()),
-                "temperature" if value.parse::<f64>().ok() == Some(0.) => {}
-                "temperature" => {
-                    return Err(ApiError::invalid(
-                        "temperature",
-                        "only greedy temperature=0 is supported",
-                    ));
-                }
-                "response_format" => {
-                    format = match value {
-                        "json" => Format::Json,
-                        "text" => Format::Text,
-                        _ => {
-                            return Err(ApiError::invalid(
-                                "response_format",
-                                "supported response formats are json and text",
-                            ));
+        let mut uploads = form
+            .uploads(audio_format, |name, value| {
+                match name {
+                    "model" if !value.trim().is_empty() && value.len() <= 128 => model = Some(value.to_owned()),
+                    "model" => return Err(ApiError::invalid("model", "model must contain 1–128 bytes")),
+                    "language" if !value.is_empty() && value.len() <= 64 => language = Some(value.to_owned()),
+                    "language" => return Err(ApiError::invalid("language", "language must contain 1–64 bytes")),
+                    "prompt" => prompt = Some(value.to_owned()),
+                    "temperature" if value.parse::<f64>().ok() == Some(0.) => {}
+                    "temperature" => {
+                        return Err(ApiError::invalid(
+                            "temperature",
+                            "only greedy temperature=0 is supported",
+                        ));
+                    }
+                    "response_format" => {
+                        format = match value {
+                            "json" => Format::Json,
+                            "text" => Format::Text,
+                            _ => {
+                                return Err(ApiError::invalid(
+                                    "response_format",
+                                    "supported response formats are json and text",
+                                ));
+                            }
                         }
                     }
+                    _ => return Err(ApiError::invalid("body", format!("unsupported multipart field {name}"))),
                 }
-                _ => return Err(ApiError::invalid("body", format!("unsupported multipart field {name}"))),
-            }
-        }
+                Ok(())
+            })
+            .await?;
         Ok(Upload {
             model: model.ok_or_else(|| ApiError::invalid("model", "model is required"))?,
             language,
             prompt,
             format,
-            bytes: upload.ok_or_else(|| ApiError::invalid("file", "one WAV or WebM/Opus file is required"))?,
+            bytes: uploads
+                .pop()
+                .ok_or_else(|| ApiError::invalid("file", "one WAV or WebM/Opus file is required"))?
+                .bytes,
         })
     }
     pub(crate) async fn transcribe(
@@ -350,7 +301,7 @@ mod enabled {
         peer: LocalSocket,
     ) -> Result<Response<ResponseBody>, ApiError> {
         let queued = lane::Queued::admit(controller)?;
-        let upload = parse(request).await?;
+        let upload = parse(FORM.read(request).await?).await?;
         let config = controller.audio.configuration()?;
         if upload.model != config.settings.model {
             return Err(ApiError::invalid(

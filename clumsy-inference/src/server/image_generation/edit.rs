@@ -29,11 +29,6 @@ use image::{
     Limits,
     metadata::Orientation,
 };
-use multer::{
-    Constraints,
-    Multipart,
-    SizeLimit,
-};
 use std::io::Cursor;
 
 mod resize;
@@ -54,125 +49,85 @@ const MAX_SOURCE_SIDE: u32 = 8192;
 // work and retained resized inputs before numerical phase admission.
 const MAX_REFERENCES: usize = 4;
 
-pub(super) struct Upload {
-    bytes: Vec<u8>,
-    declared_format: Option<ImageFormat>,
-}
+pub(super) type Upload = multipart::Upload<Option<ImageFormat>>;
+
+const FORM: multipart::Spec = multipart::Spec {
+    body_limit: IMAGE_BODY_LIMIT,
+    file_limit: MAX_ENCODED_BYTES,
+    file_error_param: "body",
+    scalar_limit: 32_000,
+    files: &["image", "image[]"],
+    scalars: &[
+        "model",
+        "prompt",
+        "n",
+        "size",
+        "response_format",
+        "output_format",
+        "stream",
+        "seed",
+        "steps",
+    ],
+};
 
 pub(super) async fn parse(request: Request<Incoming>) -> Result<(enabled::Generate, Vec<Upload>), ApiError> {
-    let content_type = request
-        .headers()
-        .get(hyper::header::CONTENT_TYPE)
-        .and_then(|value| value.to_str().ok())
-        .ok_or_else(|| ApiError::invalid("body", "multipart Content-Type is required"))?;
-    let boundary =
-        multer::parse_boundary(content_type).map_err(|error| ApiError::invalid("body", error.to_string()))?;
-    let bytes = body_limit(request, IMAGE_BODY_LIMIT).await?;
-    parse_bytes(bytes, &boundary).await
+    parse_form(FORM.read(request).await?).await
 }
 
+#[cfg(test)]
 async fn parse_bytes(bytes: Bytes, boundary: &str) -> Result<(enabled::Generate, Vec<Upload>), ApiError> {
-    if bytes.len() > IMAGE_BODY_LIMIT {
-        return Err(ApiError::new(
-            StatusCode::PAYLOAD_TOO_LARGE,
-            "invalid_body",
-            "image edit body exceeds 128 MiB",
-        ));
-    }
-    let stream = futures_util::stream::once(async move { Ok::<_, std::convert::Infallible>(bytes) });
-    let constraints = Constraints::new()
-        .allowed_fields(vec![
-            "image",
-            "image[]",
-            "model",
-            "prompt",
-            "n",
-            "size",
-            "response_format",
-            "output_format",
-            "stream",
-            "seed",
-            "steps",
-        ])
-        .size_limit(
-            SizeLimit::new()
-                .whole_stream(IMAGE_BODY_LIMIT as u64)
-                .per_field(32_000)
-                .for_field("image", MAX_ENCODED_BYTES as u64)
-                .for_field("image[]", MAX_ENCODED_BYTES as u64),
-        );
-    let mut multipart = Multipart::with_constraints(stream, boundary, constraints);
+    parse_form(FORM.parse(bytes, boundary)?).await
+}
+
+async fn parse_form(form: multipart::Form) -> Result<(enabled::Generate, Vec<Upload>), ApiError> {
     let mut fields = serde_json::Map::new();
-    let mut uploads = Vec::new();
     let mut image_field = None;
-    while let Some(field) = multipart.next_field().await.map_err(multipart_error)? {
-        let name = field
-            .name()
-            .ok_or_else(|| ApiError::invalid("body", "every multipart field needs a name"))?
-            .to_owned();
-        if matches!(name.as_str(), "image" | "image[]") {
-            if image_field.as_ref().is_some_and(|previous| previous != &name) {
-                return Err(ApiError::invalid(
-                    "image",
-                    "use image or image[] consistently for all references, not both",
-                ));
-            }
-            image_field = Some(name);
-            if uploads.len() == MAX_REFERENCES {
-                return Err(ApiError::invalid("image", "upload at most four reference images"));
-            }
-            let declared_format = match field.content_type().map(|mime| mime.essence_str()) {
-                Some("image/png") => Some(ImageFormat::Png),
-                Some("image/jpeg") => Some(ImageFormat::Jpeg),
-                Some("image/webp") => Some(ImageFormat::WebP),
-                None | Some("application/octet-stream") => None,
-                _ => return Err(ApiError::invalid("image", "image parts must contain PNG, JPEG or WebP")),
-            };
-            let bytes = field.bytes().await.map_err(multipart_error)?;
-            if bytes.is_empty() || bytes.len() > MAX_ENCODED_BYTES {
-                return Err(ApiError::invalid(
-                    "image",
-                    "encoded image must contain 1–33554432 bytes",
-                ));
-            }
-            // Detach from Multer's bounded whole-body backing before queuing.
-            uploads.push(Upload {
-                bytes: bytes.to_vec(),
-                declared_format,
-            });
-        } else {
-            if field.file_name().is_some() || fields.contains_key(&name) {
-                return Err(ApiError::invalid("body", format!("{name} must be one scalar field")));
-            }
-            let bytes = field.bytes().await.map_err(multipart_error)?;
-            let text = std::str::from_utf8(&bytes)
-                .map_err(|_| ApiError::invalid("body", format!("{name} must be valid UTF-8")))?;
-            let value = match name.as_str() {
-                "n" | "steps" | "seed" => {
-                    let number = text
-                        .parse::<u64>()
-                        .map_err(|_| ApiError::invalid("body", format!("{name} must be an unsigned integer")))?;
-                    Value::from(number)
+    let uploads = form
+        .uploads(
+            |index, name, mime| {
+                if image_field.as_deref().is_some_and(|previous| previous != name) {
+                    return Err(ApiError::invalid(
+                        "image",
+                        "use image or image[] consistently for all references, not both",
+                    ));
                 }
-                "stream" => Value::from(
-                    text.parse::<bool>()
-                        .map_err(|_| ApiError::invalid("body", "stream must be true or false"))?,
-                ),
-                _ => Value::String(text.to_owned()),
-            };
-            fields.insert(name, value);
-        }
-    }
+                image_field = Some(name.to_owned());
+                if index == MAX_REFERENCES {
+                    return Err(ApiError::invalid("image", "upload at most four reference images"));
+                }
+                Ok(match mime {
+                    Some("image/png") => Some(ImageFormat::Png),
+                    Some("image/jpeg") => Some(ImageFormat::Jpeg),
+                    Some("image/webp") => Some(ImageFormat::WebP),
+                    None | Some("application/octet-stream") => None,
+                    _ => return Err(ApiError::invalid("image", "image parts must contain PNG, JPEG or WebP")),
+                })
+            },
+            |name, text| {
+                let value = match name {
+                    "n" | "steps" | "seed" => {
+                        let number = text
+                            .parse::<u64>()
+                            .map_err(|_| ApiError::invalid("body", format!("{name} must be an unsigned integer")))?;
+                        Value::from(number)
+                    }
+                    "stream" => Value::from(
+                        text.parse::<bool>()
+                            .map_err(|_| ApiError::invalid("body", "stream must be true or false"))?,
+                    ),
+                    _ => Value::String(text.to_owned()),
+                };
+                fields.insert(name.to_owned(), value);
+                Ok(())
+            },
+        )
+        .await?;
     let request =
         serde_json::from_value(Value::Object(fields)).map_err(|error| ApiError::invalid("body", error.to_string()))?;
     if uploads.is_empty() {
         return Err(ApiError::invalid("image", "at least one uploaded image is required"));
     }
     Ok((request, uploads))
-}
-
-fn multipart_error(error: multer::Error) -> ApiError {
-    ApiError::invalid("body", error.to_string())
 }
 
 pub(super) fn prepare(upload: Upload, target_area: usize, max_pixels: usize) -> Result<ReferencePixels, ApiError> {
