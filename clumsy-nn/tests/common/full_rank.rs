@@ -1,5 +1,5 @@
-//! The same two updates with one owner, one gang and two gangs. No checkpoint
-//! or independent replica optimizers: a compute copy lives for one forward.
+//! The same two updates with one owner, one gang and two gangs. A compute copy
+//! lives for one forward, not in the checkpoint.
 use std::collections::BTreeSet;
 use std::convert::Infallible;
 
@@ -73,7 +73,7 @@ async fn forward([x, norm, frozen, out]: [MeshValue; 4]) -> Result<[RegionOutput
     Ok([expanded.linear_partial(&out).await?.all_reduce(SLICE).await?.into()])
 }
 
-pub(super) async fn train(world: &World) -> Result<Left> {
+pub(super) async fn train(world: &World, directory: Option<&std::path::Path>) -> Result<Left> {
     let mesh = world.mesh();
     let cut = |axis, size| -> Result<_> {
         Ok(Arc::new(if mesh.extent(axis) == 1 {
@@ -152,7 +152,12 @@ pub(super) async fn train(world: &World) -> Result<Left> {
         assert!(adam.moments(FROZEN).is_err());
         seats.push(Seat::new(coord, model, state, adam)?);
     }
-    let mut trainer = Trainer::new(world, seats, &samples, 0, Position::default())?;
+    let mut trainer = if directory.is_some() || world.lineage().is_some() {
+        let lineage = Lineage::enter(world, directory)?;
+        Trainer::resume(world, seats, &samples, 0, &lineage).await?
+    } else {
+        Trainer::new(world, seats, &samples, 0, Position::default())?
+    };
     world.start().await?;
     let outputs = RefCell::new(Vec::new());
     let data = wave(&[2 * SAMPLES, WIDTH], 0.4);
@@ -181,6 +186,16 @@ pub(super) async fn train(world: &World) -> Result<Left> {
         cursor: 2 * SAMPLES as u64,
     };
     let mut held = Vec::new();
+    if trainer.position().version != 0 {
+        assert_eq!(
+            trainer.position(),
+            Position {
+                version: 1,
+                cursor: SAMPLES as u64
+            }
+        );
+        held.push(holds(&trainer).await?);
+    }
     while let Some(step) = trainer.step(until, &each).await? {
         assert_eq!(step.verdict, Commit);
         for seat in trainer.seats() {
@@ -198,6 +213,10 @@ pub(super) async fn train(world: &World) -> Result<Left> {
             }
         }
         held.push(holds(&trainer).await?);
+        if world.lineage().is_some() && step.at.version == 1 {
+            let saved = trainer.checkpoint(Duration::from_secs(30)).await?.unwrap();
+            saved.kept.map_err(|cause| anyhow::anyhow!("checkpoint: {cause}"))?;
+        }
     }
     assert_eq!(trainer.position(), until);
     world.finish().await?;
@@ -214,21 +233,37 @@ pub(super) async fn train(world: &World) -> Result<Left> {
 fn replicated_norm_has_one_update_through_a_frozen_projection() -> Result<()> {
     let owner = clumsy_runtime::run(async {
         let world = World::enter(MeshShape::ONE, &Device::Cpu).await?;
-        train(&world).await
+        train(&world, None).await
     })?;
     for gangs in [1, 2] {
+        let directory = scratch("full-rank");
         let (end, seen) = job(
             "full-rank",
-            &[("gangs", gangs.to_string()), ("full_rank", String::new())],
+            &[
+                ("gangs", gangs.to_string()),
+                ("full_rank", String::new()),
+                ("log", directory.display().to_string()),
+            ],
             0,
         );
         assert_eq!(end, End::Finished, "{}", said(&seen, 0, 0));
+        let resumed = clumsy_runtime::run(async {
+            let world = World::enter(MeshShape::ONE, &Device::Cpu).await?;
+            train(&world, Some(&directory)).await
+        })?;
+        assert_eq!(resumed.outputs.len(), 1);
+        assert_eq!(resumed.held.len(), 2);
         let mut worst = [0f64; 3];
         let mut compare = |field: usize, value, reference| {
             let delta = (f64::from_bits(value) - f64::from_bits(reference)).abs();
             assert!(delta <= 1e-12, "field {field} differs by {delta:e} with {gangs} gangs");
             worst[field] = worst[field].max(delta);
         };
+        assert_eq!(resumed.outputs[0].0, owner.outputs[1].0);
+        assert_eq!(resumed.outputs[0].1.len(), owner.outputs[1].1.len());
+        for (&here, &there) in resumed.outputs[0].1.iter().zip(&owner.outputs[1].1) {
+            compare(0, here, there);
+        }
         let mut coverage = BTreeSet::new();
         for gang in 0..gangs {
             for slot in 0..2 {
@@ -248,7 +283,20 @@ fn replicated_norm_has_one_update_through_a_frozen_projection() -> Result<()> {
                             .find(|v| (&v.0, &v.1) == (store, name))
                             .unwrap();
                         assert_eq!(bits.len(), places.len());
+                        let restored = resumed.held[window][0]
+                            .iter()
+                            .find(|v| (&v.0, &v.1) == (store, name))
+                            .unwrap();
                         for (&place, &value) in places.iter().zip(bits) {
+                            if window == 0 {
+                                assert_eq!(value, restored.3[place], "restore {name} at {place}");
+                            } else {
+                                compare(
+                                    if name.contains("first_moment") { 1 } else { 2 },
+                                    restored.3[place],
+                                    full.3[place],
+                                );
+                            }
                             if name != FROZEN {
                                 assert!(
                                     coverage.insert((window, store.clone(), name.clone(), place)),

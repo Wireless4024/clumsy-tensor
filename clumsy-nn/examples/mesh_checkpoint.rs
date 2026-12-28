@@ -165,13 +165,19 @@ async fn main() -> Result<()> {
         rows * WIDTH * 12
     );
 
-    // No step is taken here, so what the driver counts as samples is of no matter: the rows
-    // of the matrix stand in for them.
+    // No step is taken, but the slices still share a batch. The matrix's
+    // row cut describes weight ownership, not a partition of the samples.
+    let samples = ValueLabel {
+        layout: MeshLayout::at(mesh, MeshCoord::ORIGIN)?.across(MeshAxis::Slice, Spread::Replica)?,
+        dims: [1].into(),
+        format: label.format,
+    };
     let began = Instant::now();
     let world = World::enter(mesh, &device).await?;
     let init = Init::Normal { mean: 0., std: 0.02 };
     let lineage = Lineage::enter(&world, Some(&directory))?;
-    let mut trainer = Trainer::resume(&world, seats(&world, &label, &device, init).await?, &label, 0, &lineage).await?;
+    let filled = seats(&world, &label, &device, init).await?;
+    let mut trainer = Trainer::resume(&world, filled, &samples, 0, &lineage).await?;
     let held = sums(&trainer).await?;
     say("built", began.elapsed());
 
@@ -219,7 +225,7 @@ async fn main() -> Result<()> {
     peak();
     let began = Instant::now();
     let lineage = Lineage::enter(&world, Some(&directory))?;
-    let trainer = Trainer::resume(&world, empty, &label, 0, &lineage).await?;
+    let trainer = Trainer::resume(&world, empty, &samples, 0, &lineage).await?;
     say("restored", began.elapsed());
     anyhow::ensure!(lineage.base().is_some(), "the epoch resumed from no checkpoint");
     let restored = sums(&trainer).await?;

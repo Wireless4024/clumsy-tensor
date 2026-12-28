@@ -317,14 +317,17 @@ async fn holds<T: Real>(trainer: &Trainer<'_, T>) -> Result<Vec<Vec<Value>>> {
     Ok(seats)
 }
 
-/// The hash a checkpoint says of itself, from what the coordinates of replica 0 hold: `parts`
-/// in the order of their stages and slices.
+/// Each range contributes once, in first-holder order.
 fn digest(parts: &[&Vec<Value>]) -> String {
     let hex = |bytes: &[u8]| bytes.iter().map(|byte| format!("{byte:02x}")).collect::<String>();
     let mut all = Sha256::new();
+    let mut written = std::collections::BTreeSet::new();
     for part in parts {
         let mut one = Sha256::new();
-        for (store, name, _, bits) in part.iter() {
+        for (store, name, places, bits) in part.iter() {
+            if !written.insert((store, name, places)) {
+                continue;
+            }
             let bytes: Vec<u8> = bits.iter().flat_map(|bits| bits.to_le_bytes()).collect();
             let hash = twox_hash::XxHash3_128::oneshot(&bytes).to_be_bytes();
             for text in [store, name, &hex(&hash)] {
@@ -942,7 +945,7 @@ fn a_member_of_a_job_that_trains() {
         let mesh = MeshShape::new(bootstrap.gangs, 1, bootstrap.gang.slots)?;
         let world = World::enter(mesh, device.as_ref().unwrap_or(&Device::Cpu)).await?;
         if world.setting("full_rank").is_some() {
-            return full_rank::train(&world).await;
+            return full_rank::train(&world, None).await;
         }
         let numbers = |text: &str| -> Vec<u64> { text.split(':').map(|part| part.parse().unwrap()).collect() };
         // Each kill as an epoch, a replica and a window, with a `+` between two.
@@ -2038,13 +2041,29 @@ async fn bnb8_checkpoint_changes_block_owners_without_requantizing() -> Result<(
     ];
     for (epoch, (pieces, blocks)) in epochs.into_iter().enumerate() {
         let world = World::enter(shape, &Device::Cpu).await?;
+        let storage = rows(pieces)?;
         let weight = mesh::Parameter {
             name: "weight".into(),
             dims: dims.into(),
             dtype: DType::BF16,
             policy: ParameterPolicy::default(),
         }
-        .place(rows(pieces)?, Some(replica.clone()), compute.clone())?;
+        .place(storage.clone(), Some(replica.clone()), compute.clone())?;
+        #[cfg(feature = "ggml")]
+        let frozen = {
+            let mut frozen = mesh::Parameter {
+                name: "frozen".into(),
+                dims: dims.into(),
+                dtype: DType::BF16,
+                policy: ParameterPolicy {
+                    enabled: false,
+                    ..Default::default()
+                },
+            }
+            .place(storage.clone(), None, storage)?;
+            frozen.encode_frozen_rows()?;
+            frozen
+        };
         let region = async |[value]: [MeshValue; 1]| Ok([RegionOutput::from(value)]);
         let plan = Rc::new(dry_run(shape, [weight.declared()], region).await?);
         world.agree(&plan).await?;
@@ -2052,6 +2071,10 @@ async fn bnb8_checkpoint_changes_block_owners_without_requantizing() -> Result<(
         for coord in shape.coords() {
             let part = VarStore::for_training()?;
             weight.load(coord, &part, async |held| load(held)).await?;
+            // Immutable encoded bytes must match even when a new row run
+            // crosses the boundary between two parts of the checkpoint.
+            #[cfg(feature = "ggml")]
+            frozen.load(coord, &part, async |held| load(held)).await?;
             let kept = VarStore::new();
             let adam = AdamW::new(part.parameters(), config(), builder::<f32>(&kept)).await?;
             assert!(adam.master_weight("weight")?.is_none());
@@ -2220,7 +2243,7 @@ fn a_checkpoint_that_was_changed_is_not_loaded() {
     };
     // The last byte of a part is of one of its values, which is read against its hash.
     let kept = saved("changed-part");
-    let part = kept.join("checkpoint-1-2/model-0-1.safetensors");
+    let part = kept.join("checkpoint-1-2/model-0-0-1.safetensors");
     let mut bytes = std::fs::read(&part).unwrap();
     *bytes.last_mut().unwrap() ^= 1;
     std::fs::write(&part, bytes).unwrap();
@@ -2243,9 +2266,9 @@ fn a_checkpoint_that_was_changed_is_not_loaded() {
     assert!(loads(&kept).unwrap_err().contains("is not the manifest the mark"));
     // A part that is gone is found out too.
     let kept = saved("lost-part");
-    std::fs::remove_file(kept.join("checkpoint-1-2/state-0-0.safetensors")).unwrap();
+    std::fs::remove_file(kept.join("checkpoint-1-2/state-0-0-0.safetensors")).unwrap();
     let told = loads(&kept).unwrap_err();
-    assert!(told.contains("state-0-0.safetensors"), "{told}");
+    assert!(told.contains("state-0-0-0.safetensors"), "{told}");
 }
 
 /// What `CLUMSY_CONFIG_SET` chooses for `key` in the environment of this test, which is the
@@ -2863,10 +2886,13 @@ fn a_checkpoint_that_is_not_one_state_has_no_mark_and_the_run_goes_on() {
     };
     let cases = [
         (None, "slot 0: a part was not written"),
-        (Some(Odd::Slices), "the copies of odd of the model stores differ"),
+        (
+            Some(Odd::Slices),
+            "(replica 0, stage 0, slice 1) holds another state than the checkpoint owners wrote",
+        ),
         (
             Some(Odd::Replicas),
-            "(replica 1, stage 0, slice 0) holds another state than replica 0 wrote",
+            "(replica 1, stage 0, slice 0) holds another state than the checkpoint owners wrote",
         ),
         (Some(Odd::Short), "the parts of odd of the model stores do not cover it"),
         (
@@ -2877,7 +2903,7 @@ fn a_checkpoint_that_is_not_one_state_has_no_mark_and_the_run_goes_on() {
     for (case, (odd, cause)) in cases.into_iter().enumerate() {
         let kept = scratch(&format!("unmarked-{case}"));
         if odd.is_none() {
-            taken(&kept, "state-0-1.safetensors");
+            taken(&kept, "state-0-0-1.safetensors");
         }
         let asked = Asked {
             log: Some(kept.clone()),
@@ -2910,7 +2936,7 @@ fn a_checkpoint_that_is_not_one_state_has_no_mark_and_the_run_goes_on() {
         (
             "apart",
             Some("replicas"),
-            "gang 1, slot 0 holds another state at stage 0, slice 0 than replica 0 wrote",
+            "gang 1, slot 0 holds another state than the checkpoint owners wrote",
         ),
     ];
     for (name, odd, cause) in cases {
@@ -2921,7 +2947,7 @@ fn a_checkpoint_that_is_not_one_state_has_no_mark_and_the_run_goes_on() {
         ];
         match odd {
             Some(odd) => settings.push(("odd", odd.to_owned())),
-            None => taken(&kept, "state-0-1.safetensors"),
+            None => taken(&kept, "state-0-0-1.safetensors"),
         }
         let (ended, seen) = job(name, &settings, 0);
         assert_eq!(ended, End::Finished, "{name}");
@@ -2943,44 +2969,74 @@ fn a_checkpoint_that_is_not_one_state_has_no_mark_and_the_run_goes_on() {
 }
 
 #[clumsy_compute_macros::test]
-async fn placement_with_different_optimizer_bindings_is_refused_before_the_first_window() -> Result<()> {
-    let shape = MeshShape::new(1, 1, 2)?;
-    let world = World::enter(shape, &Device::Cpu).await?;
+async fn a_parameter_can_move_from_replica_one_to_an_empty_seat_but_not_disappear() -> Result<()> {
+    use clumsy_tensor::mesh::Spread;
+    let shape = MeshShape::new(2, 1, 1)?;
     let root = MeshLayout::at(shape, MeshCoord::ORIGIN)?;
     let samples = ValueLabel {
-        layout: root.clone().across(SLICE, clumsy_tensor::mesh::Spread::Replica)?,
-        dims: [1, WIDTH].into(),
+        layout: root.across(
+            REPLICA,
+            Spread::Shard {
+                tensor_axis: 0,
+                pieces: Arc::new(PieceMap::new(2, 1, &[1], &[0, 1], 2)?),
+            },
+        )?,
+        dims: [2, WIDTH].into(),
         format: clumsy_tensor::StorageFormat::Dense(DType::F64),
     };
-    let scale = mesh::Parameter {
-        name: "scale".into(),
-        dims: [WIDTH].into(),
-        dtype: DType::F64,
-        policy: ParameterPolicy::default(),
-    }
-    .place(root.clone(), Some(root), samples.layout.clone())?;
-    let mut seats = Vec::new();
-    for coord in shape.coords() {
-        let model = VarStore::for_training()?;
-        model.insert_parameter("other", TensorMut::from_slice(&[1f64], &[1])?)?;
-        scale
-            .load(coord, &model, async |held| {
-                TensorMut::from_slice(&[1f64; WIDTH], &held.dims())
-            })
-            .await?;
-        let state = VarStore::new();
-        let adam = AdamW::new_typed(model.parameters(), config::<f64>(), builder::<f64>(&state)).await?;
-        seats.push(Seat::new(coord, model, state, adam)?);
-    }
     let directory = scratch("pinned");
-    let lineage = Lineage::enter(&world, Some(&directory))?;
-    let error = Trainer::resume(&world, seats, &samples, 0, &lineage)
-        .await
-        .err()
-        .expect("incompatible checkpoint");
-    assert_eq!(exit_status(&error), 78, "{error:#}");
-    assert!(format!("{error:#}").contains("optimizer"), "{error:#}");
-    assert!(!log_path(&directory, 1).exists());
+    for (epoch, owner, length) in [(1, 1, WIDTH), (2, 0, WIDTH), (3, 0, WIDTH - 1), (4, 0, 0)] {
+        let world = World::enter(shape, &Device::Cpu).await?;
+        let mut seats = Vec::new();
+        for coord in shape.coords() {
+            let model = VarStore::for_training()?;
+            if coord.index(REPLICA) == owner && length != 0 {
+                let value = if epoch == 1 { 1f64 } else { 0. };
+                model.insert_parameter("scale", TensorMut::from_slice(&vec![value; length], &[length])?)?;
+                model.declare_held("scale", Held::new(&[WIDTH], [(0, 0..length)])?)?;
+                model.alias("tied", "scale")?;
+            }
+            let state = VarStore::new();
+            let adam = AdamW::for_seat(
+                model.parameters(),
+                config::<f64>(),
+                Default::default(),
+                Default::default(),
+                builder::<f64>(&state),
+            )
+            .await?;
+            seats.push(Seat::new(coord, model, state, adam)?);
+        }
+        let lineage = Lineage::enter(&world, Some(&directory))?;
+        let result = Trainer::resume(&world, seats, &samples, 0, &lineage).await;
+        if length != WIDTH {
+            let error = result.err().expect("incomplete destination");
+            assert_eq!(exit_status(&error), 78, "{error:#}");
+            assert!(format!("{error:#}").contains("scale"), "{error:#}");
+            assert!(!log_path(&directory, epoch).exists());
+            continue;
+        }
+        let mut trainer = result?;
+        world.start().await?;
+        if epoch == 1 {
+            trainer
+                .checkpoint(Duration::from_secs(30))
+                .await?
+                .unwrap()
+                .kept
+                .expect("one writer");
+            let parts = directory.join("checkpoint-1-0");
+            assert!(parts.join("model-1-0-0.safetensors").is_file());
+            assert!(!parts.join("model-0-0-0.safetensors").exists());
+        } else {
+            let seat = &trainer.seats()[0];
+            assert_eq!(bits::<f64>(&seat.model().get("tied")?).await?, [1f64.to_bits(); WIDTH]);
+            assert!(seat.optimizer().moments("tied").is_ok());
+            assert!(trainer.seats()[1].state().info().is_empty());
+        }
+        world.finish().await?;
+    }
+    std::fs::remove_dir_all(directory)?;
     Ok(())
 }
 
@@ -3024,7 +3080,7 @@ fn what_a_lineage_cannot_give_a_run_is_refused() {
         encoded: true,
         ..Default::default()
     };
-    let cause = "is encoded and described as held of a value, and a checkpoint cuts dense values only";
+    let cause = "is encoded; a checkpoint cuts only dense values and whole Q8_0 rows";
     refused([1, 1, 1], coded(Some(scratch("coded"))), cause);
     alone_on([1, 1, 1], coded(None), UNTIL, Vec::new()).unwrap();
 
@@ -3048,6 +3104,14 @@ fn what_a_lineage_cannot_give_a_run_is_refused() {
     // A checkpoint holds a value the program lacks, and a program a value its checkpoint lacks.
     let cause = "the checkpoint holds odd in its model stores, and no seat of this process does";
     refused([3, 1, 2], loads(&more, None, false), cause);
+    // Each member can fit its local subset. The union still has to cover the
+    // base before any member may run another step.
+    let (end, seen) = job("missing-owner", &[("log", more.display().to_string())], 0);
+    let End::Refused { gang, slot } = end else {
+        panic!("{end:?}")
+    };
+    let cause = said(&seen, gang, slot);
+    assert!(cause.contains("no seat holds odd"), "{cause}");
     let cause = "holds odd in its model store, and the checkpoint does not";
     refused([3, 1, 2], loads(&kept, Some(Odd::Same), false), cause);
     // A mesh of one coordinate that does not say its tensors are whole values.
@@ -3087,10 +3151,6 @@ fn a_mesh_whose_reports_have_no_room_is_refused_where_its_driver_is_built() {
     };
     // What a driver says of a window fits the reports of 53 replicas, and not those of 54.
     let narrow = "a mesh of 54 replicas leaves what a process says of a window 55 bytes, and this driver says up to 56";
-    // A driver that keeps a lineage also says the hash of what a coordinate holds, with the
-    // numbers of its stage and its slice.
-    let numbered =
-        "a mesh of 53 replicas leaves what a process says of a window 56 bytes, and this driver says up to 57";
     let unseated = "this process was given no seat";
     let uncut = "the samples are not cut along the replica axis, which has 53";
     for keeps in [false, true] {
@@ -3099,9 +3159,6 @@ fn a_mesh_whose_reports_have_no_room_is_refused_where_its_driver_is_built() {
         assert!(status == 78 && told.contains(narrow), "{keeps}: {status}, {told}");
         let (status, told) = built([53, 1, 1], kept("roomy"));
         let handed = if keeps { unseated } else { uncut };
-        assert!(status == 78 && told.contains(handed), "{keeps}: {status}, {told}");
-        let (status, told) = built([53, 10_000_000, 10], kept("numbered"));
-        let handed = if keeps { numbered } else { uncut };
         assert!(status == 78 && told.contains(handed), "{keeps}: {status}, {told}");
     }
 }

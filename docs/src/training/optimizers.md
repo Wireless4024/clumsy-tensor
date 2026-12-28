@@ -269,7 +269,7 @@ the owner before the update.
 | Optimizer record | Keeps the dims of the whole value. Holders with the same named parameters write the same record regardless of their cuts |
 | Dense moments and optional master weight | Same shape and ranges as the stored parameter |
 | BNB8 moments | Both U8 code arrays follow the flat element ranges. Both F32 scale arrays follow the corresponding block indices. A new cut moves these bytes without decoding or requantizing |
-| Checkpoint | The [state manifest][checkpoint] says what each tensor holds. A store's own file is restored only into a store that holds the same part of every value, so a file of another holder with tensors of the same shape is refused. The [checkpoint of a mesh program](mesh-training.md#keep-a-lineage-and-go-on-from-a-checkpoint) is the files of every holder, and restores a value into whatever part of it a store holds |
+| Checkpoint | The [state manifest][checkpoint] says what each tensor holds. Restoring a store's own file requires the same ranges, not just the same local shapes. A [mesh checkpoint](mesh-training.md#what-restores-and-into-what) saves each named range once and can restore it across different owners |
 | `Sgd`, `Muon`, `clip_grad_norm` | Refuse a parameter that holds a part. Muon's update and a gradient norm are functions of the whole value. All three take a value that is described as whole |
 
 The update needs no exchange between holders once each has its cotangents:
@@ -277,10 +277,9 @@ dense moments update per element, BNB8 per intact block. Hand on what
 `Run::backward` returns, zeros included. Omitting a cotangent skips the
 step for that value in one process only. Every process must take the same steps.
 
-The [window driver and checkpoint limits](mesh-training.md#limits) still
-apply. In particular, pinning storage can give seats different sets of names:
-they can train without a lineage but cannot share a checkpoint that expects
-the same names on all seats.
+With the [window driver](mesh-training.md#bind-the-weights), an optimizer can
+have a different subset of the parameters on each seat. The checkpoint merges
+bindings and counters by name, not by their position in a local record.
 
 ## Named state and strict resume
 

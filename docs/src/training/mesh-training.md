@@ -84,9 +84,9 @@ gangs may leave a window, so cannot supply its weights. Use `AdamW::for_seat`
 for the local optimizer: even a seat with no updates follows the schedule
 and advances its step on `Commit`. See the [two-window CPU example](https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-nn/tests/common/full_rank.rs).
 
-Use `Trainer::new` when the seats own different parameters. The
-[lineage](#keep-a-lineage-and-go-on-from-a-checkpoint) requires matching
-optimizer records. An explicit data-parallel `InputBinding` with replicated
+Use `Trainer::resume` to [keep a lineage](#keep-a-lineage-and-go-on-from-a-checkpoint),
+even when the seats own different parameters. An explicit data-parallel
+`InputBinding` with replicated
 storage still steps a separate copy per replica; that is not a single updater.
 
 ## Qwen3.5 text on slices
@@ -109,8 +109,8 @@ let weights = decoder.load(coord, &mut archive, &device).await?;
 The declaration checks the ordinary decoder inventory and resolves `FullRank`
 without reading payloads. Each seat loads only its storage ranges, including
 columns of output projections. Trainable ranges live on replica 0; frozen
-copies load where they compute. Use `AdamW::for_seat` and `Trainer::new` with
-`decoder.samples()`. As elsewhere, [BNB8 blocks](optimizers.md#values-held-in-parts)
+copies load where they compute. Use `AdamW::for_seat` and `Trainer::new` or
+`Trainer::resume` with `decoder.samples()`. As elsewhere, [BNB8 blocks](optimizers.md#values-held-in-parts)
 must be intact in storage.
 
 `Weights` keeps the source precision by default. With `ggml`, set
@@ -119,7 +119,8 @@ blocks as Q8_0 at load. Each seat encodes complete rows (34 bytes per 32
 elements instead of 64); row lengths must be multiples of 32. This is **lossy**.
 Compare placements using the same policy, not against the original BF16 values.
 Selected weights, tables, column cuts, convolutions, norms and biases stay dense.
-Encoded weights have no optimizer slots and cannot use the dense lineage format.
+Encoded weights have no optimizer slots. Restoring checks that the frozen
+rows you loaded have exactly the saved bytes, not just similar decoded values.
 
 In each window bind U24 tokens and unshifted labels at ports 0 and 1 with
 `at.inputs`. Both have shape `[local sequences, length]`. Run `decoder.forward`
@@ -212,10 +213,17 @@ have the time they are given to meet.
 
 - An epoch with a *base* resumes from that checkpoint. Every value of both
   stores of every seat is restored, whatever part of it the seat holds, with
-  the record of its optimizer, and the run stands at the checkpoint's version
-  and cursor.
+  the local subset of the AdamW record. The run stands at the checkpoint's
+  version and cursor.
 - An epoch without one starts at sample 0, at the version its optimizers have
   counted to.
+
+Each member of a job declares its ranges and aliases in the lineage before
+`World::start`. The first window checks the combined restore against those
+declarations before training. A lost gang can take a copy with it, but if it
+takes the last holder of any range, the remaining seats cannot continue or
+publish a partial checkpoint. A gang coming back within the same epoch must
+hold the same ranges. Change placement by starting another epoch.
 
 The base of an epoch is the newest marked window when the epoch begins, as
 [the ledger counts it](../runtime/gangs.md#keep-a-lineage), or the one that
@@ -233,16 +241,16 @@ leave the call to the process that opens the windows. A process that has
 reached the bound of its last `step` waits for no window: a checkpoint after
 the last step is one every process calls.
 
-1. Each process of replica 0 writes the two stores of its seat, off the
-   thread that serves its routes and within `within`. The other replicas hold
-   copies of the same values and write nothing: each says a hash of what it
-   holds. A process is idle to its launcher while it reads, hashes and writes
+1. The first participating holder of each named range in coordinate order
+   writes it off the thread that serves its routes, within `within`. Every
+   member reports a digest of its values and host metadata, even if it writes
+   nothing. A process is idle to its launcher while it reads, hashes and writes
    its stores, so its launcher does not hold this step to the
    [pass deadline](../runtime/gangs.md#options), unless
    [the build](../kernels/build-configuration.md#how-a-checkpoint-is-read)
    has it judge the read. A replica above 0 has that
-   deadline to say its hash once the process of replica 0 in its slot has
-   written its part, and the publication of the next step is held to it too.
+   deadline to report once the process of replica 0 in its slot has finished
+   its own work. Publication in the next step is held to it too.
 2. The process that decides the window reads the headers of what was
    written, sees that it is one state, lists it in `manifest.json`, and marks
    the window in the ledger of the lineage. The token of the mark is the
@@ -272,11 +280,12 @@ runs/mlp/
   start-1  start-2          the record of each epoch
   done-1-7                  the mark of window 7 of epoch 1
   windows-1.jsonl           the log of epoch 1
+  seat-1-0-0-0.json         one declaration per job member, by epoch and coordinate
   checkpoint-1-7/
-    model-0-0.safetensors   what replica 0 holds at stage 0, slice 0
-    state-0-0.safetensors   what its optimizer keeps there
-    model-0-1.safetensors
-    state-0-1.safetensors
+    model-0-0-0.safetensors   model ranges written by replica 0, stage 0, slice 0
+    state-0-0-0.safetensors   optimizer state written there
+    model-0-0-1.safetensors
+    state-0-0-1.safetensors
     manifest.json
 ```
 
@@ -290,15 +299,20 @@ window is left without one, with its cause, when:
   coordinate that holds it, or an alias names two values;
 - two copies of a value differ, or the parts that are held of a described
   value overlap or do not cover it;
-- another replica holds another state than replica 0 wrote. A replica above 0
-  is compared by the hashes of its values, and not by the aliases it knows
-  them by;
-- the stores of two coordinates hold other host metadata, such as optimizer
-  records that differ;
+- optimizer settings, step or schedules disagree, holders of one parameter
+  disagree on its binding or update count, or other host metadata differs;
 - in a job, the publication took longer than the
   [pass deadline](../runtime/gangs.md#options).
 
 ### What restores, and into what
+
+The version 3 manifest records the resolved selection by canonical name,
+including each binding's policy, whole shape and update count. It lists the
+saved ranges once, even for weights with several copies. Restore projects
+the record onto each seat's model and checks it against the live optimizer.
+Moving a parameter is fine; dropping it from training is not. The files are
+located by the writer's coordinate, not by the new owner's. Earlier mesh
+checkpoint formats are not supported.
 
 A checkpoint restores into seats that hold the same values as it does:
 the same names, element types and roles, each described as held of a whole of
@@ -312,11 +326,10 @@ The hash is the XXH128 of the value's bytes, which costs a small part of what
 reading them does. It finds a value that decayed where it was kept and a copy that
 differs from another, and is no guard against bytes that were forged.
 
-Seats that hold other values than the checkpoint are refused, and nothing is
-written: a value under another name or description, a value the checkpoint
-lacks, an optimizer whose options are not those of the saved record, and, in
-a process that runs every coordinate, a value of the checkpoint that no seat
-holds. A manifest that is not the one its mark names, a part that is not what
+Before writing, each process checks its local descriptions, aliases and
+optimizer bindings. A process alone also checks coverage then. A job can
+discover a gap across members after the local restores, at the first window.
+A manifest that is not the one its mark names, a part that is not what
 the manifest lists, a value that is not what its hash says and a part that
 cannot be read end the run the same way: another attempt would be given the
 same base, so the job ends with the cause, and `clumsy-gang --base` names
@@ -326,9 +339,8 @@ written other values by then.
 `Checkpoint::latest(directory)` is the checkpoint an epoch that began now
 would resume from, and `Checkpoint::open(directory, epoch, window)` the one of
 a marked window. They read only: the position, the mesh, the token and the
-digest. The digest is one hash over the parts, so it is the same for two runs
-on the same mesh that hold the same state, and differs between two cuts of
-the same values.
+digest. The digest hashes the values in writer and store order. A different
+cut can change the digest even when all the logical values are identical.
 
 ### Take a lost gang back
 
@@ -449,9 +461,8 @@ first of them window 38. In F64 the loss of every window was the same.
   state than the others. A checkpoint compares the copies, so it then has no
   mark and says which coordinate differs, nobody is taken back on it, and the
   run goes on. A replica that stands is not brought back to the
-  state of the others. One that is lost and taken back restores what replica
-  0 wrote, and so does every replica of a later epoch that starts from a
-  checkpoint.
+  state of the others. One that is lost and taken back restores from the
+  marked parts, just as a later epoch does.
 - The numbers are of dense F32 and F64 values under AdamW, with every member
   one default build. The replicas held one state as well with the replica on
   CUDA in one container and those on HIP and on the CPU in a second, a cable
@@ -481,10 +492,8 @@ window, and a launcher ends the job without starting a gang again:
 - a lineage the run cannot enter: a job that was launched without one, an
   epoch the lineage has no record of, a process alone that was given no
   directory;
-- when keeping a lineage, a seat with no active parameter, seats in this
-  process that cannot share an optimizer record, seats that hold other
-  values than the checkpoint they resume from,
-  or an encoded value described by `Held`, whole or in part;
+- when keeping a lineage, incompatible optimizer bindings, incomplete coverage
+  on restore, or an unsupported cut of an encoded value;
 - a coordinate whose closure never calls `at.backward`, or calls it twice;
 - a binding that disagrees with the store's name, ranges, selection or
   format, a tracked parameter the optimizer does not hold, or two inputs
@@ -581,21 +590,16 @@ lists them.
 
 ## Limits
 
-- The driver trains with AdamW. Only a run with a lineage requires at least
-  one active parameter per seat. `Sgd` and `Muon` train a mesh by hand.
-- A checkpoint holds the two stores of each seat, the version and the cursor.
+- The driver trains with AdamW. `Sgd` and `Muon` train a mesh by hand.
+- A checkpoint holds the model and state ranges, the version and the cursor.
   What a program keeps elsewhere, such as a random stream or its place in a
   shuffled order, is the program's to restore.
 - Every process of a run sees the directory of its lineage, on a filesystem
-  with hard links. The coordinates of replica 0 hold the same host metadata
-  in their stores, so every one of them trains the same named values.
-  `Trainer::resume` checks the optimizer bindings of the seats in this
-  process before training. Checks across processes still happen at
-  publication: inspect `Saved::kept` before relying on a checkpoint.
-- A checkpoint cuts dense tensors. This includes the U8 codes and F32 scales
-  of [BNB8 moments](optimizers.md#values-held-in-parts). A model weight in
-  an encoded storage format with a `Held` description, whole or in part,
-  is refused when the driver enters a lineage.
+  with hard links. Inspect `Saved::kept` before relying on a checkpoint.
+- The driver can recut dense tensors, including the U8 codes and F32 scales
+  of [BNB8 moments](optimizers.md#values-held-in-parts), and complete frozen
+  Q8_0 rows. Other encodings with a `Held` description, whole or in part,
+  are refused when the driver enters a lineage.
 - Publishing a checkpoint reads no value: it compares what the parts say
   they hold, range by range. Restoring one has a value at a time in host
   memory: what a part holds of the value it is writing, beside it the value
@@ -610,7 +614,7 @@ lists them.
   [`clumsy.mesh.checkpoint.room=Released`](../kernels/build-configuration.md#where-the-memory-of-a-checkpoint-goes)
   gives the memory back instead. The writing leaves that thread and puts a
   part in its file a value at a time.
-- The largest checkpoint that has been taken and restored holds 1,073,741,824
+- The largest dense replica-based checkpoint measured held 1,073,741,824
   F32 parameters and dense AdamW moments: 12 GiB over 8 slices, in one
   process on a HIP card, by
   [mesh_checkpoint.rs](https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-nn/examples/mesh_checkpoint.rs)
@@ -626,15 +630,12 @@ lists them.
   of a container, where zeros are written faster than other bytes. Neither a
   trained model nor parts read from a cold disk have been measured, no larger
   checkpoint has been taken or restored, and none of that size in a job or on
-  a CUDA card.
+  a CUDA card. These timings do not qualify the version 3 writer.
 - What a process says of a window is shorter the more replicas a mesh has: a
   report holds 4078 bytes divided by the replicas, less 20. The loss of a
   step takes up to 56 bytes, so a driver is refused where it is built on a
   mesh of more than 53 replicas, in a job and alone alike. A replay says
-  nothing and is not refused. The report of a checkpoint, in which a member
-  of a job says the hash of what it holds, takes no more bytes than that
-  unless the numbers of its stage and its slice have eight digits or more
-  between them.
+  nothing and is not refused. A checkpoint digest fits in the same budget.
 - A process that stalls while it reads its stores for a checkpoint is idle
   to its launcher, which does not end it. The processes of the gang that
   opens the windows wait within the pass deadline for what another gang says,
@@ -662,6 +663,9 @@ lists them.
   gang again under the next epoch and a new file, from its last checkpoint or
   else from the start.
 - A window carries one run of one row at each coordinate.
+- Version 3 has been exercised on CPU, including a two-gang F64 job resumed
+  on one owner and BF16 parameters with BNB8 moments recut across two slices.
+  The following device results concern dense replica-based checkpoints.
 - Checkpoints have been taken in F64 and F32, on the CPU and with
   [replicas on a CUDA card and on a HIP card](#replicas-on-other-devices).
   They have been restored in F64, and in F32 on the CPU and on a HIP card,

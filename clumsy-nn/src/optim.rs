@@ -33,6 +33,7 @@ use serde::{
     Serialize,
 };
 use std::{
+    collections::BTreeMap,
     marker::PhantomData,
     rc::Rc,
 };
@@ -544,15 +545,73 @@ impl<T: OptimizerElement + Serialize + DeserializeOwned> AdamW<T> {
         record.validate(&self.bindings, &self.aliases)?;
         Ok(record)
     }
-    /// Whether `saved`, the host metadata a store of this optimizer's state was saved with,
-    /// holds a record this optimizer goes on from: of the same parameters, with the same
-    /// storage options. The answer is the number of steps the record has taken.
-    pub(crate) fn accepts(&self, saved: &std::collections::BTreeMap<String, std::rc::Rc<str>>) -> Result<u64> {
-        let key = self.variables.path(STATE);
-        let text = saved
-            .get(&key)
-            .with_context(|| format!("no AdamW host metadata under {key}"))?;
-        let record: Record<T> = serde_json::from_str(text).with_context(|| format!("metadata {key}"))?;
+    pub(crate) fn record_key(&self) -> String {
+        self.variables.path(STATE)
+    }
+
+    /// A mesh checkpoint has one AdamW record. Only the bindings, their counters
+    /// and aliases are local. Keep the counters paired with their canonical names
+    /// while merging; an index in one seat's record says nothing about another's.
+    pub(crate) fn combined_record<'a>(records: impl IntoIterator<Item = &'a str>, version: u64) -> Result<Rc<str>> {
+        let mut common = None;
+        let mut bindings = BTreeMap::new();
+        let mut aliases = crate::StateAliases::new();
+        for text in records {
+            let mut record: Record<T> = serde_json::from_str(text)?;
+            record.validate(&record.parameters, &record.aliases)?;
+            ensure!(
+                record.step == version,
+                "AdamW step {} differs from checkpoint version {version}",
+                record.step
+            );
+            for (alias, name) in core::mem::take(&mut record.aliases) {
+                ensure!(
+                    aliases.entry(alias.clone()).or_insert_with(|| name.clone()) == &name,
+                    "conflicting AdamW alias {alias}"
+                );
+            }
+            for (binding, updates) in record.parameters.drain(..).zip(record.updates.drain(..)) {
+                let name = binding.name.clone();
+                let pair = (binding, updates);
+                match bindings.entry(name.clone()) {
+                    std::collections::btree_map::Entry::Vacant(entry) => {
+                        entry.insert(pair);
+                    }
+                    std::collections::btree_map::Entry::Occupied(entry) => {
+                        ensure!(entry.get() == &pair, "AdamW binding or update count differs for {name}");
+                    }
+                }
+            }
+            if let Some(first) = &common {
+                ensure!(first == &record, "AdamW settings or controls differ between owners");
+            } else {
+                common = Some(record);
+            }
+        }
+        let mut record = common.context("no AdamW record")?;
+        (record.parameters, record.updates) = bindings.into_values().unzip();
+        record.aliases = aliases;
+        Ok(serde_json::to_string(&record)?.into())
+    }
+
+    /// Resolve the saved selection against the model, not the requested optimizer
+    /// subset: dropping a trained leaf must not silently drop its update history.
+    pub(crate) fn local_record(text: &str, model: &[crate::StateInfo]) -> Result<Rc<str>> {
+        let mut record: Record<T> = serde_json::from_str(text)?;
+        record.validate(&record.parameters, &record.aliases)?;
+        let here: std::collections::BTreeSet<_> = model.iter().map(|info| &info.name).collect();
+        record.aliases.retain(|_, name| here.contains(name));
+        (record.parameters, record.updates) = record
+            .parameters
+            .into_iter()
+            .zip(record.updates)
+            .filter(|(binding, _)| here.contains(&binding.name))
+            .unzip();
+        Ok(serde_json::to_string(&record)?.into())
+    }
+
+    pub(crate) fn accepts(&self, text: &str) -> Result<u64> {
+        let record: Record<T> = serde_json::from_str(text)?;
         ensure!(
             record.options == self.options,
             "AdamW storage options differ from retained state owners"

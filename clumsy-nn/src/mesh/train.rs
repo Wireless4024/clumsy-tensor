@@ -80,22 +80,14 @@ const REPLICA: MeshAxis = MeshAxis::Replica;
 /// longest an `f64` and a `u64` are written.
 const LOSS_SAID: usize = 56;
 
-/// Refuse a mesh of these extents whose processes have no room for what a driver has them
-/// say of a window. A report is shorter the more replicas a mesh has, in a job and alone
-/// alike. The longest a driver says is the loss of a step, or, when it `keeps` checkpoints,
-/// the hash of what a coordinate holds. A longer report would end the process that says it
-/// in the window it is said in.
-fn roomy([replicas, stages, slices]: [u32; 3], keeps: bool) -> Result<()> {
+/// Reports get shorter with more replicas. A loss is the longest report;
+/// a checkpoint sends only the digest, not a coordinate or a list of ranges.
+fn roomy(replicas: u32) -> Result<()> {
     let holds = gang::report_note_max(replicas);
-    let held = match keeps {
-        true => lineage::Said::longest(stages, slices),
-        false => 0,
-    };
-    let longest = LOSS_SAID.max(held);
     ensure!(
-        longest <= holds,
+        LOSS_SAID <= holds,
         "a mesh of {replicas} replicas leaves what a process says of a window {holds} bytes, and this driver says \
-         up to {longest}"
+         up to {LOSS_SAID}"
     );
     Ok(())
 }
@@ -289,6 +281,7 @@ enum CheckpointRead {
 struct Keeps {
     root: Box<Path>,
     epoch: u64,
+    owners: lineage::Owners,
 }
 
 /// How the process that opens the windows takes back the gangs that ask.
@@ -483,7 +476,8 @@ impl<'w, T: OptimizerElement + Serialize + DeserializeOwned> Trainer<'w, T> {
             met: false,
             stepped: false,
         };
-        let made = roomy(extents(world), false).and_then(|()| Self::seated(world, seats, samples, axis, from, source));
+        let made =
+            roomy(world.mesh().extent(REPLICA)).and_then(|()| Self::seated(world, seats, samples, axis, from, source));
         refusing(made)
     }
 
@@ -583,12 +577,12 @@ impl<'w, T: OptimizerElement + Serialize + DeserializeOwned> Trainer<'w, T> {
     /// process that runs every coordinate also holds every value the checkpoint does. An epoch
     /// without a base starts at sample 0 and at the version its optimizers have counted to.
     ///
-    /// Even on a fresh start, all seats in this process must accept the same optimizer
-    /// record. Different cuts of the same parameters qualify, different sets of names do not.
+    /// A seat can own any subset of the selection, including no parameters.
+    /// Each seat declares its ranges before the World starts. A job checks the
+    /// combined coverage of a restore at its first window, before doing work.
     ///
-    /// A seat that holds a value that is encoded and described as held of a value is
-    /// [refused](gang::Refusal) here: a checkpoint cuts dense values only, and the first one
-    /// asked of the driver would be refused after the training up to it. So is a mesh whose
+    /// Checkpoints cut dense values and frozen Q8_0 rows only. Other encoded
+    /// cuts are [refused](gang::Refusal) here. So is a mesh whose
     /// reports have no room for the loss of a step, or for the hash of what a coordinate
     /// holds in a checkpoint.
     ///
@@ -622,16 +616,8 @@ impl<'w, T: OptimizerElement + Serialize + DeserializeOwned> Trainer<'w, T> {
         axis: usize,
         lineage: &Lineage,
     ) -> Result<Self> {
-        roomy(extents(world), true)?;
-        // The lineage format still requires matching optimizer bindings on all seats.
-        for seat in &seats {
-            ensure!(
-                seat.optimizer.parameters().active_len() > 0,
-                "the optimizer at {} updates no parameter and cannot share a checkpoint",
-                seat.coord
-            );
-        }
-        let start = match lineage.base() {
+        roomy(world.mesh().extent(REPLICA))?;
+        let (start, checkpoint) = match lineage.base() {
             Some(base) => {
                 let checkpoint = Checkpoint::open(lineage.directory(), base.epoch, base.window)?;
                 ensure!(
@@ -642,24 +628,26 @@ impl<'w, T: OptimizerElement + Serialize + DeserializeOwned> Trainer<'w, T> {
                     lineage.epoch()
                 );
                 checkpoint.restore(&seats, world.epoch() == 0).await?;
-                checkpoint.position()
+                (checkpoint.position(), Some(checkpoint))
             }
             None => {
                 let (first, others) = seats.split_first().context("this process was given no seat")?;
-                // Restore checks every seat against the same saved record. With no base yet,
-                // use the first seat's record, before training up to an impossible checkpoint.
-                for seat in others {
-                    seat.optimizer.accepts(&first.state.metadata()).with_context(|| {
-                        format!(
-                            "the optimizers at {} and {} cannot share a checkpoint",
-                            first.coord, seat.coord
-                        )
-                    })?;
-                }
-                Position {
-                    version: first.optimizer.step_count()?,
-                    cursor: 0,
-                }
+                let version = first.optimizer.step_count()?;
+                let key = first.optimizer.record_key();
+                ensure!(
+                    others.iter().all(|seat| seat.optimizer.record_key() == key),
+                    "different AdamW metadata keys"
+                );
+                let records = seats
+                    .iter()
+                    .map(|seat| {
+                        seat.state
+                            .get_metadata(&key)
+                            .with_context(|| format!("no AdamW host metadata under {key}"))
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                AdamW::<T>::combined_record(records.iter().map(|record| record.as_ref()), version)?;
+                (Position { version, cursor: 0 }, None)
             }
         };
         let source = Source::World {
@@ -672,6 +660,7 @@ impl<'w, T: OptimizerElement + Serialize + DeserializeOwned> Trainer<'w, T> {
         trainer.kept = Some(Keeps {
             root: lineage.directory().into(),
             epoch: lineage.epoch(),
+            owners: lineage::Owners::register(world, lineage, &trainer.seats, checkpoint.as_ref())?,
         });
         Ok(trainer)
     }
@@ -838,7 +827,7 @@ impl<'w, T: OptimizerElement + Serialize + DeserializeOwned> Trainer<'w, T> {
     /// last step reached its bound waits for no window, so a checkpoint after the last step
     /// is asked of every process.
     ///
-    /// Each process of replica 0 writes the two stores of its seat, off the thread that
+    /// One holder writes each range, off the thread that
     /// serves its routes and within `within` of the process that opened the window. A
     /// process is idle to its launcher while it reads, hashes and writes its stores: a write
     /// ends at `within`, and a process that stalls while it reads or hashes is found only by
@@ -847,7 +836,7 @@ impl<'w, T: OptimizerElement + Serialize + DeserializeOwned> Trainer<'w, T> {
     /// judges a pass.
     ///
     /// The process that decides the window then sees that the parts are one state and that
-    /// every other replica holds the same, lists them, and marks the window in the ledger of
+    /// every other copy agrees, lists them, and marks the window in the ledger of
     /// the lineage. In a job it gives that up at the deadline of a pass, and is idle to its
     /// launcher until then: the line it writes in the log afterwards has the time of a pass
     /// of its own. What it finds wrong leaves the window without a mark and is the cause in
@@ -963,18 +952,22 @@ impl<'w, T: OptimizerElement + Serialize + DeserializeOwned> Trainer<'w, T> {
     async fn serving(&mut self, window: Rc<gang::Window>, within: Duration) -> Result<Saved> {
         let world = self.world;
         let number = window.number;
-        let keeps = self.kept.as_ref().ok_or_else(|| {
+        let keeps = self.kept.as_mut().ok_or_else(|| {
             refused(format!(
                 "window {number} takes a checkpoint, and this driver was built without a lineage to keep one in"
             ))
         })?;
         let identity = Identity {
             root: keeps.root.clone(),
+            optimizer: self.seats[0].optimizer.record_key(),
             epoch: keeps.epoch,
             window: number,
             at: self.at,
         };
-        let take = lineage::take(&self.seats, &identity, &mut self.room);
+        let replicas = world.replicas(&window);
+        keeps.owners.ready(world, &keeps.root, keeps.epoch)?;
+        let writers = keeps.owners.writers(&replicas)?;
+        let take = lineage::take(&self.seats, &identity, &mut self.room, &writers);
         let mut taken = match CheckpointRead::default() {
             CheckpointRead::Idle => world.idle(take).await??,
             CheckpointRead::Running => take.await?,
@@ -992,10 +985,9 @@ impl<'w, T: OptimizerElement + Serialize + DeserializeOwned> Trainer<'w, T> {
             cursor: self.at.cursor,
             kept: Err("".into()),
         };
-        let mesh = extents(world);
-        // A process of one coordinate says what it holds in its note. One that runs more
-        // compares them here.
-        let own: &[_] = if taken.digests.len() == 1 { &[] } else { &taken.digests };
+        // In a job the World identifies every report's author. A process
+        // alone has the full digests for all its coordinates here.
+        let own: &[_] = if world.epoch() == 0 { &taken.digests } else { &[] };
         let record = async |decided: &Decided<'_>| {
             let read = |(gang, slot, note): (u32, u32, &[u8])| {
                 let said = serde_json::from_slice::<lineage::Said>(note);
@@ -1008,7 +1000,8 @@ impl<'w, T: OptimizerElement + Serialize + DeserializeOwned> Trainer<'w, T> {
                     Err("a process holds another version of the state than the window was opened on".into())
                 }
                 Ok(said) => {
-                    let publishing = lineage::publish(world, &identity, mesh, &said, own, world.pass_deadline());
+                    let publishing =
+                        lineage::publish::<T>(world, &identity, &writers, &said, own, world.pass_deadline());
                     #[cfg(feature = "fastrace")]
                     let publishing =
                         tracing::under(tracing::of_window("mesh.publish", number), publishing, tracing::kept);
@@ -1218,6 +1211,14 @@ impl<'w, T: OptimizerElement + Serialize + DeserializeOwned> Trainer<'w, T> {
         // The cut is derived from the gangs the window is sealed with, never sent: the note
         // was taken before they were sealed.
         let replicas = world.replicas(&window);
+        if let Some(keeps) = &mut self.kept {
+            keeps.owners.ready(world, &keeps.root, keeps.epoch)?;
+            if replicas.len() < self.takes.len() {
+                // Losing a gang voids the step. Missing a sole owner in a
+                // subsequent seal must not turn that into a partial update.
+                keeps.owners.writers(&replicas)?;
+            }
+        }
         let cut = replicas
             .iter()
             .map(|replica| [u64::from(*replica), self.takes[*replica as usize]]);
@@ -1644,19 +1645,10 @@ mod tests {
         });
         assert_eq!(longest.unwrap().len(), LOSS_SAID);
         // 53 replicas leave a report that many bytes, and one more does not.
-        roomy([53, 1, 1], false).unwrap();
-        roomy([53, 9, 9], true).unwrap();
-        let told = roomy([54, 1, 1], false).unwrap_err().to_string();
+        roomy(53).unwrap();
+        let told = roomy(54).unwrap_err().to_string();
         assert!(
             told.contains("a mesh of 54 replicas leaves") && told.contains("55 bytes"),
-            "{told}"
-        );
-        // A driver that keeps checkpoints says the hash of a coordinate with the numbers of its
-        // stage and slice, which take more room the more digits they have.
-        roomy([53, 10_000_000, 10], false).unwrap();
-        let told = roomy([53, 10_000_000, 10], true).unwrap_err().to_string();
-        assert!(
-            told.contains("a mesh of 53 replicas leaves") && told.contains("up to 57"),
             "{told}"
         );
     }
