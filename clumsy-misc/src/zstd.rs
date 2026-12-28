@@ -383,7 +383,9 @@ pub fn compress(device: &Device, input: &[u8], options: &CompressOptions) -> Res
                 let matches = crate::lz::match_buffers(device, source, base, scan_end - base, &finder)?;
                 let mut sequences = Buffer::new(device, sequence_words * size_of::<u64>())?;
                 let mut literals = Buffer::new(device, encoded * block_bytes)?;
-                let mut output = Buffer::new(device, encoded * slot_bytes)?;
+                // We download whole slots, but the encoder only guarantees a compressed
+                // prefix and may abandon a slot entirely when the block is stored raw.
+                let mut output = Buffer::zeroed(device, encoded * slot_bytes)?;
                 let mut sizes = Buffer::new(device, encoded * size_of::<u32>())?;
                 let mut opt = Buffer::new(device, opt_words * size_of::<u32>())?;
                 let mut counts = Buffer::new(device, 2 * encoded * size_of::<u32>())?;
@@ -420,7 +422,7 @@ pub fn compress(device: &Device, input: &[u8], options: &CompressOptions) -> Res
                         end - start
                     );
                 }
-                // The entry wrote every size; it wrote each compressed block's bytes within its slot.
+                // Every slot was initialized before encoding, and the entry wrote every size.
                 (unsafe { output.download()? }, unsafe { sizes.download_words(encoded)? })
             }
             #[cfg(not(any(feature = "cuda", feature = "hip")))]

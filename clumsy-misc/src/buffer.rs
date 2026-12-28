@@ -38,6 +38,28 @@ impl Buffer {
             other => Self::unsupported(other),
         }
     }
+    /// Initialize the entire allocation on its own stream, without a host upload.
+    #[cfg(feature = "zstd")]
+    pub(crate) fn zeroed(device: &Device, bytes: usize) -> Result<Self> {
+        let mut buffer = Self::new(device, bytes)?;
+        // SAFETY: the write guard covers exactly `bytes` through submission.
+        // The allocation's stream orders later uses and the eventual free.
+        match &mut buffer.0 {
+            #[cfg(feature = "cuda")]
+            Backing::Cuda(allocation) => {
+                let stream = allocation.device().stream().clone();
+                let (address, _guard) = allocation.write();
+                unsafe { stream.memset_d8(address, 0, bytes)? };
+            }
+            #[cfg(feature = "hip")]
+            Backing::Hip(allocation) => {
+                let stream = allocation.device().stream().clone();
+                let (address, _guard) = allocation.write();
+                unsafe { stream.memset_d8(address, 0, bytes)? };
+            }
+        }
+        Ok(buffer)
+    }
     /// A copy of `bytes` on `device`; the host slice may be released on return.
     pub fn upload(device: &Device, bytes: &[u8]) -> Result<Self> {
         match device {
