@@ -183,7 +183,8 @@ impl ChatAssets {
     }
     pub(crate) fn from_archive(source: &clumsy_nn::SourceArchive<'_>) -> Result<Option<Self>> {
         source
-            .state_metadata()?
+            .saved_state()?
+            .metadata
             .get(CHAT_METADATA_KEY)
             .map(|json| {
                 let assets: Self = serde_json::from_str(json).context("parse embedded chat assets")?;

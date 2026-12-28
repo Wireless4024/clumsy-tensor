@@ -1,7 +1,10 @@
 //! Own-format JSON construction data inside standard safetensors string metadata.
 //! File bytes never become executable pointers, borrowed typed slices, or graph IDs.
 use crate::checkpoint::{
+    Header,
+    Manifest,
     NamedBytes,
+    SavedState,
     snapshot_values,
     views,
 };
@@ -94,17 +97,6 @@ impl ModelSpec {
         }
         Ok(())
     }
-}
-
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Manifest {
-    model: ModelSpec,
-    state: Vec<StateInfo>,
-    #[serde(default)]
-    aliases: crate::StateAliases,
-    #[serde(default)]
-    metadata: BTreeMap<String, Rc<str>>,
 }
 
 pub struct Model {
@@ -240,8 +232,8 @@ impl Model {
         let device = self.store.get(&plan.layers()[0].weight)?.device().to_owned();
         Self::construct(spec, store, device, registry, None).await
     }
-    pub async fn forward(&self, inputs: &[Tensor]) -> Result<Vec<Tensor>> {
-        self.forward_t(inputs, false).await
+    pub fn forward(&self, inputs: &[Tensor]) -> impl Future<Output = Result<Vec<Tensor>>> {
+        self.forward_t(inputs, false)
     }
     pub async fn forward_t(&self, inputs: &[Tensor], train: bool) -> Result<Vec<Tensor>> {
         let scope = crate::capture::adaptation_scope(self.spec.lora.as_ref())?;
@@ -249,12 +241,12 @@ impl Model {
         scope.complete(self.spec.lora.as_ref(), &self.store, result).await
     }
     /// Evaluate one borrowed input; the model may return multiple outputs.
-    pub async fn forward_single(&self, input: &Tensor) -> Result<Vec<Tensor>> {
-        self.forward(std::slice::from_ref(input)).await
+    pub fn forward_single(&self, input: &Tensor) -> impl Future<Output = Result<Vec<Tensor>>> {
+        self.forward_t(std::slice::from_ref(input), false)
     }
     /// Forward one borrowed input with an explicit training mode.
-    pub async fn forward_single_t(&self, input: &Tensor, train: bool) -> Result<Vec<Tensor>> {
-        self.forward_t(std::slice::from_ref(input), train).await
+    pub fn forward_single_t(&self, input: &Tensor, train: bool) -> impl Future<Output = Result<Vec<Tensor>>> {
+        self.forward_t(std::slice::from_ref(input), train)
     }
     /// Reuse the caller's result-vector capacity. Numerical output allocations
     /// and autograd recording are the existing Tensor operations' responsibility.
@@ -272,8 +264,8 @@ impl Model {
     }
     /// Save the canonical recipe and a logical, bit-preserving snapshot of values.
     /// No model downcast, pointer serialization, or per-module config rediscovery.
-    pub async fn save(&self, path: impl AsRef<Path>) -> Result<()> {
-        self.spec.save_with_state(&self.store, path).await
+    pub fn save(&self, path: impl AsRef<Path>) -> impl Future<Output = Result<()>> {
+        self.spec.save_with_state(&self.store, path)
     }
     /// Read a validated header and one tensor at a time, not the whole file.
     /// Scratch is bounded by the largest stored tensor; final weights are owned.
@@ -283,8 +275,7 @@ impl Model {
         mode: LoadMode,
         registry: &ModuleRegistry,
     ) -> Result<Self> {
-        let (manifest, tensors) = SourceArchive::model_open(path.as_ref()).await?;
-        Self::materialize(manifest, tensors, device, mode, registry).await
+        Self::from_archive(SourceArchive::open(path).await?, device, mode, registry).await
     }
     /// Fresh F32 LoRA startup on a supported owner from a dense checkpoint. Constructors run once
     /// for strict discovery and once with adapters. Only discovered model state
@@ -297,8 +288,7 @@ impl Model {
         config: crate::LoraConfig,
         init_a: impl AsyncFnMut(&crate::Request<'_>) -> Result<crate::TensorMut>,
     ) -> Result<Self> {
-        let (manifest, tensors) = SourceArchive::model_open(path.as_ref()).await?;
-        Self::materialize_with_lora(manifest, tensors, device, registry, config, init_a).await
+        Self::materialize_with_lora(SourceArchive::open(path).await?, device, registry, config, init_a).await
     }
     /// Byte-source equivalent of load_with_lora; fresh adaptation only.
     pub async fn from_safetensors_with_lora(
@@ -308,33 +298,30 @@ impl Model {
         config: crate::LoraConfig,
         init_a: impl AsyncFnMut(&crate::Request<'_>) -> Result<crate::TensorMut>,
     ) -> Result<Self> {
-        let (manifest, tensors) = SourceArchive::model_bytes(bytes)?;
-        Self::materialize_with_lora(manifest, tensors, device, registry, config, init_a).await
+        Self::materialize_with_lora(SourceArchive::from_bytes(bytes)?, device, registry, config, init_a).await
     }
     async fn materialize_with_lora(
-        manifest: Manifest,
         tensors: SourceArchive<'_>,
         device: Device,
         registry: &ModuleRegistry,
         config: crate::LoraConfig,
         init_a: impl AsyncFnMut(&crate::Request<'_>) -> Result<crate::TensorMut>,
     ) -> Result<Self> {
-        manifest.model.check()?;
+        let (model, saved) = tensors.model_manifest()?;
         ensure!(
-            manifest.model.lora.is_none(),
+            model.lora.is_none(),
             "fresh LoRA startup requires a dense recipe; use Model::load to resume"
         );
-        let store = crate::checkpoint::materialize(
-            &manifest.state,
-            &manifest.aliases,
-            manifest.metadata,
-            tensors,
+        let store = crate::checkpoint::materialize(&saved, tensors, device.clone(), LoadMode::Inference, None).await?;
+        let (spec, store) = crate::adaptation::prepare(
+            Rc::unwrap_or_clone(model),
+            store,
             device.clone(),
-            LoadMode::Inference,
+            registry,
+            config,
+            init_a,
         )
         .await?;
-        let (spec, store) =
-            crate::adaptation::prepare(manifest.model, store, device.clone(), registry, config, init_a).await?;
         Self::construct(spec, store, device, registry, None).await
     }
     /// Construct an inference model from a caller-supplied recipe and plain dense
@@ -372,8 +359,14 @@ impl Model {
         mode: LoadMode,
         registry: &ModuleRegistry,
     ) -> Result<Self> {
-        let manifest = tensors.model_manifest()?;
-        Self::materialize(manifest, tensors, device, mode, registry).await
+        let (model, saved) = tensors.model_manifest()?;
+        if let Some(plan) = &model.lora {
+            plan.check_snapshot(&saved.state, &saved.aliases, &saved.metadata)?;
+        }
+        let tracked = model.lora.as_ref().map(crate::LoraPlan::adapter_names);
+        let store = crate::checkpoint::materialize(&saved, tensors, device.clone(), mode, tracked.as_ref()).await?;
+        // Strict loading: native module initialization hints cannot hide a missing weight.
+        Self::construct(Rc::unwrap_or_clone(model), store, device, registry, None).await
     }
     pub async fn from_safetensors(
         bytes: &[u8],
@@ -381,59 +374,25 @@ impl Model {
         mode: LoadMode,
         registry: &ModuleRegistry,
     ) -> Result<Self> {
-        let (manifest, tensors) = SourceArchive::model_bytes(bytes)?;
-        Self::materialize(manifest, tensors, device, mode, registry).await
-    }
-    async fn materialize(
-        manifest: Manifest,
-        tensors: SourceArchive<'_>,
-        device: Device,
-        mode: LoadMode,
-        registry: &ModuleRegistry,
-    ) -> Result<Self> {
-        manifest.model.check()?;
-        if let Some(plan) = &manifest.model.lora {
-            plan.check_snapshot(&manifest.state, &manifest.aliases, &manifest.metadata)?;
-        }
-        let tracked = manifest.model.lora.as_ref().map(crate::LoraPlan::adapter_names);
-        let store = crate::checkpoint::materialize_selected(
-            &manifest.state,
-            &manifest.aliases,
-            manifest.metadata,
-            tensors,
-            device.clone(),
-            mode,
-            tracked.as_ref(),
-        )
-        .await?;
-        // Strict loading: native module initialization hints cannot hide a missing weight.
-        Self::construct(manifest.model, store, device, registry, None).await
+        Self::from_archive(SourceArchive::from_bytes(bytes)?, device, mode, registry).await
     }
     pub async fn restore(&self, path: impl AsRef<Path>) -> Result<()> {
-        let (manifest, tensors) = SourceArchive::model_open(path.as_ref()).await?;
-        self.restore_archive(manifest, tensors).await
+        self.restore_archive(SourceArchive::open(path).await?).await
     }
     /// Preflight schema/shape/dtype/constants before mutation. Existing mutable
     /// identities survive. Backend failures may leave partial updates; no rollback
     /// buffer or safe mutation of still-needed forward values is promised.
     pub async fn restore_safetensors(&self, bytes: &[u8]) -> Result<()> {
-        let (manifest, tensors) = SourceArchive::model_bytes(bytes)?;
-        self.restore_archive(manifest, tensors).await
+        self.restore_archive(SourceArchive::from_bytes(bytes)?).await
     }
-    async fn restore_archive(&self, manifest: Manifest, tensors: SourceArchive<'_>) -> Result<()> {
-        ensure!(manifest.model == self.spec, "restore architecture mismatch");
+    async fn restore_archive(&self, tensors: SourceArchive<'_>) -> Result<()> {
+        let (model, saved) = tensors.model_manifest()?;
+        ensure!(*model == self.spec, "restore architecture mismatch");
         if let Some(plan) = &self.spec.lora {
             plan.check_store(&self.store)?;
-            plan.check_snapshot(&manifest.state, &manifest.aliases, &manifest.metadata)?;
+            plan.check_snapshot(&saved.state, &saved.aliases, &saved.metadata)?;
         }
-        crate::checkpoint::restore(
-            &self.store,
-            &manifest.state,
-            &manifest.aliases,
-            manifest.metadata,
-            tensors,
-        )
-        .await
+        crate::checkpoint::restore(&self.store, &saved, tensors).await
     }
 }
 pub(crate) fn immutable_schema(spec: &ModelSpec, state: &[StateInfo], aliases: &crate::StateAliases) -> Result<String> {
@@ -443,10 +402,12 @@ pub(crate) fn immutable_schema(spec: &ModelSpec, state: &[StateInfo], aliases: &
         "streamed export does not serialize a mutable adapter plan"
     );
     Ok(serde_json::to_string(&Manifest {
-        model: spec.clone(),
-        state: state.to_vec(),
-        aliases: aliases.clone(),
-        metadata: BTreeMap::new(),
+        header: Header::Model(Box::new(spec.clone())),
+        saved: SavedState {
+            state: state.into(),
+            aliases: aliases.clone(),
+            metadata: BTreeMap::new(),
+        },
     })?)
 }
 async fn snapshot(spec: &ModelSpec, store: &VarStore) -> Result<(Manifest, Vec<NamedBytes>)> {
@@ -458,10 +419,8 @@ async fn snapshot(spec: &ModelSpec, store: &VarStore) -> Result<(Manifest, Vec<N
     let data = snapshot_values(store, &mut crate::checkpoint::Room::default()).await?;
     Ok((
         Manifest {
-            model: spec.clone(),
-            state: store.info(),
-            aliases: store.aliases(),
-            metadata: store.metadata().clone(),
+            header: Header::Model(Box::new(spec.clone())),
+            saved: SavedState::snapshot(store),
         },
         data,
     ))

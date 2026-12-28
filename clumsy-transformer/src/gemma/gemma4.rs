@@ -855,7 +855,7 @@ impl Model {
         });
         let paired_training = options.images.is_some() && options.mode == clumsy_nn::LoadMode::Training;
         if paired_training {
-            crate::vision::require_dense_training_source(&source, crate::vision::stored_state(&source)?.as_ref())?;
+            crate::vision::require_dense_training_source(&source, crate::vision::stored_state(&source)?.as_deref())?;
         }
         let replay_weights = replay::hf_weights(&source, |_| false, |_| false);
         let placement = Placement::from_archive(

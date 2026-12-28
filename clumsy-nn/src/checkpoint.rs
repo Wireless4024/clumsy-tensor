@@ -1,8 +1,5 @@
 //! State-only checkpoints share the model's validated container and value codec.
-use crate::model::archive::{
-    SourceArchive,
-    validate_state,
-};
+use crate::model::archive::SourceArchive;
 use crate::{
     DType,
     Device,
@@ -41,32 +38,104 @@ use std::{
 };
 
 pub const STATE_METADATA_KEY: &str = "clumsy.state.v1";
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Manifest {
-    format_version: u32,
-    state: Vec<StateInfo>,
-    aliases: crate::StateAliases,
-    metadata: BTreeMap<String, Rc<str>>,
+
+/// Validated logical values, aliases and host metadata. Unlike a placement
+/// report, this view shares the archive's names and needs no physical inventory copy.
+#[derive(Clone, Debug, Serialize)]
+pub struct SavedState {
+    pub state: Box<[StateInfo]>,
+    pub aliases: crate::StateAliases,
+    pub metadata: BTreeMap<String, Rc<str>>,
 }
-impl Manifest {
-    fn snapshot(store: &VarStore) -> Self {
+
+impl SavedState {
+    pub(crate) fn snapshot(store: &VarStore) -> Self {
         Self {
-            format_version: 1,
-            state: store.info(),
+            state: store.info().into_boxed_slice(),
             aliases: store.aliases(),
             metadata: store.metadata().clone(),
         }
     }
-    fn read(archive: &SourceArchive<'_>) -> Result<Self> {
-        let mut manifest: Self = archive.schema(STATE_METADATA_KEY)?;
-        ensure!(
-            manifest.format_version == 1,
-            "unsupported state format version {}",
-            manifest.format_version
-        );
-        validate_state(&mut manifest.state, &mut manifest.aliases, archive)?;
-        Ok(manifest)
+
+    /// Look up a canonical declaration or one of its aliases.
+    pub fn state_info(&self, name: &str) -> Result<&StateInfo> {
+        lookup(&self.state, &self.aliases, name)
+    }
+}
+
+pub(crate) fn lookup<'a>(state: &'a [StateInfo], aliases: &crate::StateAliases, name: &str) -> Result<&'a StateInfo> {
+    let canonical = aliases.get(name).map_or(name, AsRef::as_ref);
+    state
+        .binary_search_by(|s| s.name.as_ref().cmp(canonical))
+        .ok()
+        .map(|i| &state[i])
+        .with_context(|| format!("missing model state {name}"))
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum Header {
+    FormatVersion(u32),
+    Model(Box<crate::ModelSpec>),
+}
+
+#[derive(Clone, Serialize)]
+pub(crate) struct Manifest {
+    #[serde(flatten)]
+    pub(crate) header: Header,
+    #[serde(flatten)]
+    pub(crate) saved: SavedState,
+}
+
+// The model wire format permits omitted aliases and host metadata, but the
+// state format requires both. Neither format permits null in place of a field.
+impl<'de> Deserialize<'de> for Manifest {
+    fn deserialize<D: serde::Deserializer<'de>>(input: D) -> Result<Self, D::Error> {
+        use serde::de::Error;
+        fn present<'de, T: Deserialize<'de>, D: serde::Deserializer<'de>>(input: D) -> Result<Option<T>, D::Error> {
+            T::deserialize(input).map(Some)
+        }
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Fields {
+            #[serde(default, deserialize_with = "present")]
+            format_version: Option<u32>,
+            #[serde(default, deserialize_with = "present")]
+            model: Option<Box<crate::ModelSpec>>,
+            state: Box<[StateInfo]>,
+            #[serde(default, deserialize_with = "present")]
+            aliases: Option<crate::StateAliases>,
+            #[serde(default, deserialize_with = "present")]
+            metadata: Option<BTreeMap<String, Rc<str>>>,
+        }
+        let fields = Fields::deserialize(input)?;
+        let header = match (fields.format_version, fields.model) {
+            (Some(version), None) => {
+                if fields.aliases.is_none() || fields.metadata.is_none() {
+                    return Err(D::Error::custom("state requires aliases and metadata"));
+                }
+                Header::FormatVersion(version)
+            }
+            (None, Some(model)) => Header::Model(model),
+            _ => return Err(D::Error::custom("expected exactly one of format_version or model")),
+        };
+        Ok(Self {
+            header,
+            saved: SavedState {
+                state: fields.state,
+                aliases: fields.aliases.unwrap_or_default(),
+                metadata: fields.metadata.unwrap_or_default(),
+            },
+        })
+    }
+}
+
+impl Manifest {
+    fn snapshot(store: &VarStore) -> Self {
+        Self {
+            header: Header::FormatVersion(1),
+            saved: SavedState::snapshot(store),
+        }
     }
 }
 pub(crate) fn immutable_schema(
@@ -75,10 +144,12 @@ pub(crate) fn immutable_schema(
     metadata: &BTreeMap<String, Rc<str>>,
 ) -> Result<String> {
     Ok(serde_json::to_string(&Manifest {
-        format_version: 1,
-        state: state.to_vec(),
-        aliases: aliases.clone(),
-        metadata: metadata.clone(),
+        header: Header::FormatVersion(1),
+        saved: SavedState {
+            state: state.into(),
+            aliases: aliases.clone(),
+            metadata: metadata.clone(),
+        },
     })?)
 }
 impl<'a> SourceArchive<'a> {
@@ -103,7 +174,8 @@ impl<'a> SourceArchive<'a> {
         // The schema is complete before a tensor moves, so a refusal leaves
         // this archive as it was.
         let schema = if self.has_schema(STATE_METADATA_KEY) {
-            let mut manifest = Manifest::read(self)?;
+            let manifest = self.saved_state()?;
+            let mut state = manifest.state.to_vec();
             for (source, name) in &selected {
                 crate::store::valid_name(name)?;
                 ensure!(
@@ -111,7 +183,7 @@ impl<'a> SourceArchive<'a> {
                     "tensor conflicts with target alias: {name}"
                 );
                 let tensor = &other.tensors()[source];
-                manifest.state.push(StateInfo {
+                state.push(StateInfo {
                     name: name.clone(),
                     role: crate::Role::Parameter,
                     dtype: tensor.tensor_dtype()?,
@@ -122,11 +194,7 @@ impl<'a> SourceArchive<'a> {
                     held: None,
                 });
             }
-            Some(immutable_schema(
-                &manifest.state,
-                &manifest.aliases,
-                &manifest.metadata,
-            )?)
+            Some(immutable_schema(&state, &manifest.aliases, &manifest.metadata)?)
         } else {
             None
         };
@@ -141,51 +209,8 @@ impl SourceArchive<'_> {
     /// Read opaque host metadata through the validated native state schema.
     /// This reads no tensor payload; the metadata's consumer owns its interpretation.
     pub fn state_metadata(&self) -> Result<BTreeMap<String, Rc<str>>> {
-        Ok(Manifest::read(self)?.metadata)
+        Ok(self.saved_state()?.metadata.clone())
     }
-    /// Inspect the validated native state schema without reading tensor payloads.
-    /// Groups and placement remain caller-owned; this does not materialize state.
-    pub fn inspect_state(&self) -> Result<crate::PlacementInventory> {
-        let manifest = Manifest::read(self)?;
-        let mut report = self.inspect()?;
-        report.state = manifest.state;
-        report.aliases = manifest.aliases;
-        Ok(report)
-    }
-}
-impl crate::Placement {
-    /// Load dense safetensors or a native state checkpoint through the same
-    /// placement owner. Native metadata selects representation and aliases, never
-    /// devices or residency; validation reads no tensor payload.
-    pub fn from_archive(source: SourceArchive<'static>, owners: Vec<crate::PlacementOwner>) -> Result<Self> {
-        if source.has_schema(STATE_METADATA_KEY) {
-            let manifest = Manifest::read(&source)?;
-            Self::with_state(source, manifest.state, manifest.aliases, owners)
-        } else {
-            Self::new(source, owners)
-        }
-    }
-}
-/// The state an archive was saved from: its values in their order, its aliases, and its
-/// host metadata.
-pub(crate) struct SavedState {
-    pub(crate) state: Vec<StateInfo>,
-    pub(crate) aliases: crate::StateAliases,
-    pub(crate) metadata: BTreeMap<String, Rc<str>>,
-}
-/// The state `archive` says it was saved from, checked against what the archive holds.
-pub(crate) fn saved_state(archive: &SourceArchive<'_>) -> Result<SavedState> {
-    let Manifest {
-        state,
-        aliases,
-        metadata,
-        ..
-    } = Manifest::read(archive)?;
-    Ok(SavedState {
-        state,
-        aliases,
-        metadata,
-    })
 }
 /// The hash a checkpoint keeps of the bytes of a value: XXH3 of 128 bits, which `xxhsum`
 /// calls XXH128, in its canonical byte order. It costs a small part of what copying the
@@ -303,9 +328,8 @@ impl VarStore {
     /// Snapshot named parameters/buffers/constants and host metadata without a
     /// forward recipe. A separate optimizer store saves only its own state.
     pub async fn to_safetensors(&self) -> Result<Vec<u8>> {
-        let metadata = self.safetensors_metadata(STATE_METADATA_KEY, &Manifest::snapshot(self))?;
-        let data = snapshot_values(self, &mut Room::default()).await?;
-        Ok(safetensors::serialize(views(&data)?, Some(metadata))?)
+        let Snapshot { header, data } = self.snapshot(&mut Room::default()).await?;
+        Ok(safetensors::serialize(views(&data)?, Some(header))?)
     }
     /// Save a complete state snapshot through safetensors' same-directory
     /// temporary-file replacement. Readers holding the old file keep its values;
@@ -313,84 +337,48 @@ impl VarStore {
     /// all selected values in host memory and does not promise crash durability.
     #[cfg_attr(feature = "fastrace", fastrace::trace(name = "checkpoint.save"))]
     pub async fn save(&self, path: impl AsRef<Path>) -> Result<()> {
-        let metadata = self.safetensors_metadata(STATE_METADATA_KEY, &Manifest::snapshot(self))?;
-        let data = snapshot_values(self, &mut Room::default()).await?;
-        safetensors::serialize_to_file(views(&data)?, Some(metadata), path.as_ref()).context("save state safetensors")
+        let Snapshot { header, data } = self.snapshot(&mut Room::default()).await?;
+        safetensors::serialize_to_file(views(&data)?, Some(header), path.as_ref()).context("save state safetensors")
     }
     /// Materialize a single-file or sharded state source with its Clumsy schema.
     pub async fn from_archive(archive: SourceArchive<'_>, device: Device, mode: LoadMode) -> Result<Self> {
-        let manifest = Manifest::read(&archive)?;
-        materialize(
-            &manifest.state,
-            &manifest.aliases,
-            manifest.metadata,
-            archive,
-            device,
-            mode,
-        )
-        .await
+        let saved = archive.saved_state()?;
+        materialize(&saved, archive, device, mode, None).await
     }
     pub async fn from_safetensors(bytes: &[u8], device: Device, mode: LoadMode) -> Result<Self> {
-        let archive = SourceArchive::from_bytes(bytes)?;
-        let manifest = Manifest::read(&archive)?;
-        materialize(
-            &manifest.state,
-            &manifest.aliases,
-            manifest.metadata,
-            archive,
-            device,
-            mode,
-        )
-        .await
+        Self::from_archive(SourceArchive::from_bytes(bytes)?, device, mode).await
     }
     /// Safe file loading stages at most one tensor's payload at a time.
     pub async fn load(path: impl AsRef<Path>, device: Device, mode: LoadMode) -> Result<Self> {
-        let archive = SourceArchive::open(path.as_ref()).await?;
-        let manifest = Manifest::read(&archive)?;
-        materialize(
-            &manifest.state,
-            &manifest.aliases,
-            manifest.metadata,
-            archive,
-            device,
-            mode,
-        )
-        .await
+        Self::from_archive(SourceArchive::open(path).await?, device, mode).await
     }
     /// Preflight complete schema/aliases/constants, then restore existing owners.
     /// Metadata is opaque here; its typed consumer validates it before use.
     /// Backend failures may leave partial values; there is no rollback buffer.
     pub async fn restore_safetensors(&self, bytes: &[u8]) -> Result<()> {
-        let archive = SourceArchive::from_bytes(bytes)?;
-        let manifest = Manifest::read(&archive)?;
-        restore(self, &manifest.state, &manifest.aliases, manifest.metadata, archive).await
+        self.restore_archive(SourceArchive::from_bytes(bytes)?).await
     }
     pub async fn restore(&self, path: impl AsRef<Path>) -> Result<()> {
-        let archive = SourceArchive::open(path.as_ref()).await?;
-        let manifest = Manifest::read(&archive)?;
-        restore(self, &manifest.state, &manifest.aliases, manifest.metadata, archive).await
+        self.restore_archive(SourceArchive::open(path).await?).await
+    }
+    async fn restore_archive(&self, archive: SourceArchive<'_>) -> Result<()> {
+        let saved = archive.saved_state()?;
+        restore(self, &saved, archive).await
     }
 }
 
 pub(crate) async fn materialize(
-    state: &[StateInfo],
-    aliases: &crate::StateAliases,
-    metadata: BTreeMap<String, Rc<str>>,
-    tensors: SourceArchive<'_>,
-    device: Device,
-    mode: LoadMode,
-) -> Result<VarStore> {
-    materialize_selected(state, aliases, metadata, tensors, device, mode, None).await
-}
-pub(crate) async fn materialize_selected(
-    state: &[StateInfo],
-    aliases: &crate::StateAliases,
-    metadata: BTreeMap<String, Rc<str>>,
+    saved: &SavedState,
     mut tensors: SourceArchive<'_>,
     device: Device,
     mode: LoadMode,
     tracked: Option<&BTreeSet<&str>>,
 ) -> Result<VarStore> {
+    let SavedState {
+        state,
+        aliases,
+        metadata,
+    } = saved;
     if let Some(names) = tracked {
         for &name in names {
             ensure!(
@@ -439,19 +427,13 @@ pub(crate) async fn materialize_selected(
     for (alias, canonical) in aliases {
         store.alias(alias.clone(), canonical)?;
     }
-    store.restore_metadata(metadata, tensors.metadata())?;
+    store.restore_metadata(metadata.clone(), tensors.metadata())?;
     Ok(store.into_existing())
 }
-pub(crate) async fn restore(
-    store: &VarStore,
-    state: &[StateInfo],
-    aliases: &crate::StateAliases,
-    metadata: BTreeMap<String, Rc<str>>,
-    mut tensors: SourceArchive<'_>,
-) -> Result<()> {
-    same_state(store, state, aliases)?;
+pub(crate) async fn restore(store: &VarStore, saved: &SavedState, mut tensors: SourceArchive<'_>) -> Result<()> {
+    same_state(store, &saved.state, &saved.aliases)?;
     write_values(store, &mut tensors).await?;
-    store.restore_metadata(metadata, tensors.metadata())
+    store.restore_metadata(saved.metadata.clone(), tensors.metadata())
 }
 /// Whether `state` and `aliases`, as they were saved, are those of `store`: the same values
 /// in the same order, each with the same role, element type, policy and gradient

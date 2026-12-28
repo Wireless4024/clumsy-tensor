@@ -673,7 +673,9 @@ async fn encoded_schema(device: Device, label: &str) -> Result<()> {
         .builder(DType::BF16)?
         .pp("projection")
         .with_bindings(&BTreeMap::from([("weight".into(), "tied".into())]))?;
+    placement.require_dense_weights(DType::BF16)?; // The encoded base isn't declared yet.
     let layer = linear_b(32, 2, false, vb).await?;
+    assert!(placement.require_dense_weights(DType::BF16).is_err());
     let report = placement.resolve(Some(&profile))?;
     assert_eq!(&*report.groups[0].members, &["base".into()]);
     assert_eq!(report.weight_bytes[owner], 104);

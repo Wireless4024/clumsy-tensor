@@ -118,9 +118,8 @@ impl Weight {
                 );
                 anyhow::ensure!(
                     !runtime
-                        .aliases
-                        .values()
-                        .any(|target| target == &runtime.entries[*entry].info.name),
+                        .aliases()
+                        .any(|(_, target)| target == &runtime.entries[*entry].info.name),
                     "QAT projection {scope} must not share its deployment weight"
                 );
                 format

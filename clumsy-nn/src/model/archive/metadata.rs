@@ -215,36 +215,38 @@ impl SourceArchive<'_> {
             *target = self.tensor_entry(target)?.0.clone();
         }
         if metadata.source == MetadataSource::Gguf || !metadata.documents.is_empty() {
-            let host = self.native_metadata()?;
+            let host = self.native_state()?;
             ensure!(
                 metadata.source != MetadataSource::Gguf || host.is_some(),
                 "GGUF weights require a logical schema"
             );
-            metadata.check_documents(&host.unwrap_or_default())?;
+            metadata.check_documents(host.as_ref().map_or(&BTreeMap::new(), |s| &s.metadata))?;
         }
         Ok(metadata)
     }
 
-    fn native_metadata(&self) -> crate::Result<Option<BTreeMap<String, Rc<str>>>> {
+    fn native_state(&self) -> crate::Result<Option<Rc<crate::SavedState>>> {
         if self.has_schema(crate::STATE_METADATA_KEY) {
-            Ok(Some(self.state_metadata()?))
+            Ok(Some(self.saved_state()?))
         } else if self.has_schema(crate::MODEL_METADATA_KEY) {
-            Ok(Some(self.model_manifest()?.metadata))
+            Ok(Some(self.model_manifest()?.1))
         } else {
             Ok(None)
         }
     }
 
     fn embedded_document(&self, name: &str) -> Result<Option<NativeDocument>, MetadataError> {
-        let mut entries = self.host_documents(name)?;
-        let literal = entries.remove(name);
+        let Some(host) = self.host_documents(name)? else {
+            return Ok(None);
+        };
+        let literal = host.metadata.get(name).cloned();
         if name == TransformerCheckpointRecord::MODEL_CONFIG
-            && let Some(record) = entries.remove(TransformerCheckpointRecord::KEY)
+            && let Some(record) = host.metadata.get(TransformerCheckpointRecord::KEY)
         {
             if literal.is_some() {
                 return Err(MetadataError::Conflict { name: name.into() });
             }
-            return Ok(Some(NativeDocument::TransformerConfig(record)));
+            return Ok(Some(NativeDocument::TransformerConfig(record.clone())));
         }
         Ok(literal.map(NativeDocument::Literal))
     }
@@ -253,21 +255,22 @@ impl SourceArchive<'_> {
     /// changing unrelated metadata. Reads and conflict checks resolve the same name.
     pub fn attach_metadata(&mut self, name: &str, document: Value) -> Result<(), MetadataError> {
         let host = self.host_documents(name)?;
-        self.metadata
-            .attach(name, Document::Json(Rc::new(document.into())), &host)
+        self.metadata.attach(
+            name,
+            Document::Json(Rc::new(document.into())),
+            host.as_ref().map_or(&BTreeMap::new(), |s| &s.metadata),
+        )
     }
 
     /// Attach a document whose numeric widths are explicit, not inferred.
     pub fn attach_typed_metadata(&mut self, name: &str, document: MetadataValue) -> Result<(), MetadataError> {
         let host = self.host_documents(name)?;
-        self.metadata.attach_typed(name, document, &host)
+        self.metadata
+            .attach_typed(name, document, host.as_ref().map_or(&BTreeMap::new(), |s| &s.metadata))
     }
 
-    fn host_documents(&self, name: &str) -> Result<BTreeMap<String, Rc<str>>, MetadataError> {
-        Ok(self
-            .native_metadata()
-            .map_err(|e| MetadataError::invalid(name, e))?
-            .unwrap_or_default())
+    fn host_documents(&self, name: &str) -> Result<Option<Rc<crate::SavedState>>, MetadataError> {
+        self.native_state().map_err(|e| MetadataError::invalid(name, e))
     }
 
     /// Read a named attached/native document, or a GGUF namespace (empty for the

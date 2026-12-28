@@ -33,6 +33,78 @@ fn value(name: &str, metadata: Option<HashMap<String, String>>) -> Result<Vec<u8
         metadata,
     )?)
 }
+
+#[test]
+fn saved_views_follow_the_inventory_not_the_reader() -> Result<()> {
+    use serde_json::json;
+    use std::rc::Rc;
+
+    let entry = json!({"name":"w", "role":"parameter", "dtype":DType::F32, "shape":[1]});
+    let state = json!({"format_version":1, "state":[entry], "aliases":{}, "metadata":{}});
+    let spec = ModelSpec::new(ModuleSpec::new("test", 1, ())?, DType::F32);
+    let model = json!({"model":spec, "state":[entry], "aliases":{"shared":"w"}});
+    let bytes = value(
+        "w",
+        Some(HashMap::from([
+            (STATE_METADATA_KEY.into(), state.to_string()),
+            (MODEL_METADATA_KEY.into(), model.to_string()),
+        ])),
+    )?;
+    let archive = SourceArchive::from_bytes(&bytes)?;
+    let mut fork = archive.fork().into_owned();
+    let saved = archive.saved_state()?;
+    assert!(Rc::ptr_eq(&saved, &fork.saved_state()?));
+    assert!(saved.aliases.is_empty());
+    assert_eq!(&*fork.inspect_model()?.state_info("shared")?.name, "w");
+    let extra = value("b", None)?;
+    fork.adopt(SourceArchive::from_bytes(&extra)?.into_owned(), |name| {
+        Some(name.clone())
+    })?;
+    assert!(fork.saved_state()?.state_info("b").is_ok());
+    assert!(
+        fork.inspect_model().is_err(),
+        "the old model no longer covers all tensors"
+    );
+    assert!(Rc::ptr_eq(&saved, &archive.saved_state()?));
+    assert_eq!(archive.stats().requested_bytes, 0);
+    let dense = archive.into_dense_parameters()?;
+    assert!(dense.saved_state().is_err());
+    assert_eq!(dense.inspect_model()?.model, Some(spec));
+    Ok(())
+}
+
+#[test]
+fn native_schema_keys_enforce_their_own_wire_contracts() -> Result<()> {
+    use serde_json::json;
+    let entry = json!({"name":"w", "role":"parameter", "dtype":DType::F32, "shape":[1]});
+    let spec = ModelSpec::new(ModuleSpec::new("test", 1, ())?, DType::F32);
+    let state = json!({"format_version":1, "state":[entry], "aliases":{}, "metadata":{}});
+    let model = json!({"model":spec, "state":[entry]});
+    for (state, model) in [
+        (model.to_string(), state.to_string()),
+        (
+            json!({"format_version":1, "state":[entry]}).to_string(),
+            json!({"model":spec, "state":[entry], "metadata":null}).to_string(),
+        ),
+        (
+            format!(r#"{{"format_version":1,{}"#, &state.to_string()[1..]),
+            format!(r#"{{"state":[],{}"#, &model.to_string()[1..]),
+        ),
+    ] {
+        let bytes = value(
+            "w",
+            Some(HashMap::from([
+                (STATE_METADATA_KEY.into(), state),
+                (MODEL_METADATA_KEY.into(), model),
+            ])),
+        )?;
+        let archive = SourceArchive::from_bytes(&bytes)?;
+        assert!(archive.saved_state().is_err());
+        assert!(archive.inspect_model().is_err());
+    }
+    Ok(())
+}
+
 #[clumsy_compute_macros::test]
 async fn raw_inventory_needs_no_model_recipe() -> Result<()> {
     let f = Files::new("raw")?;

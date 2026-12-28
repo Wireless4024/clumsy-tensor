@@ -1081,7 +1081,7 @@ impl WeightLayout {
         if !source.uses_gguf_layout()? {
             return Ok(Self::default());
         }
-        let state = source.inspect_state()?;
+        let state = source.saved_state()?;
         let info = |name: &str| {
             state.state_info(if source.is_gguf() {
                 source.weight_name(name)?

@@ -411,8 +411,7 @@ impl TextEncoder {
             !(gguf && dense_training),
             "Qwen3-VL full-weight training requires dense BF16 weights, not GGUF"
         );
-        let training_inventory = dense_training.then(|| dense_inventory(&source)).transpose()?;
-        let state = gguf.then(|| source.inspect_state()).transpose()?;
+        let state = gguf.then(|| source.saved_state()).transpose()?;
         let packed_table = if let Some(state) = &state {
             state
                 .state_info(source.weight_name(&format!("{TEXT_SCOPE}.embed_tokens.weight"))?)?
@@ -507,8 +506,8 @@ impl TextEncoder {
             layers.push(PlacedLayer::load(variables.pp(format!("layers.{index}")), &config.layer, dtypes).await?);
         }
         let frequencies = Frequencies::from_config(&ROPE, &config.rope, config.layer.head_dim)?;
-        if let Some(inventory) = training_inventory {
-            require_dense_weights(&placement, &inventory)?;
+        if dense_training {
+            placement.require_dense_weights(DType::BF16)?;
         }
         let training = loading
             .materialize_admitted(&placement, None, || Ok(crate::decoder::StateSpec::default()), admit)
@@ -759,33 +758,6 @@ impl TextEncoder {
         }
         Ok(hidden)
     }
-}
-
-fn dense_inventory(source: &SourceArchive<'_>) -> Result<clumsy_nn::PlacementInventory> {
-    if source.has_schema(clumsy_nn::STATE_METADATA_KEY) {
-        source.inspect_state()
-    } else {
-        source.inspect()
-    }
-}
-
-/// Only enforce the dense BF16 contract on the component's declared weights.
-fn require_dense_weights(placement: &Placement, inventory: &clumsy_nn::PlacementInventory) -> Result<()> {
-    for name in placement.groups()?.into_iter().flat_map(|group| group.members) {
-        let dense = if inventory.state.is_empty() {
-            inventory
-                .tensors
-                .get(&name)
-                .with_context(|| format!("missing weight {name}"))?
-                .tensor_dtype()?
-                == DType::BF16
-        } else {
-            let info = inventory.state_info(&name)?;
-            info.dtype == DType::BF16 && info.encoding.is_none()
-        };
-        ensure!(dense, "Qwen3-VL weight {name} must have dense BF16 storage");
-    }
-    Ok(())
 }
 
 async fn replace_rows(input: &Tensor, range: &Range<usize>, rows: &Tensor) -> Result<Tensor> {

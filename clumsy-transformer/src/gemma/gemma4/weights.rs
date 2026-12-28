@@ -23,7 +23,7 @@ pub(super) struct Import {
 impl Import {
     pub fn from_gguf_layout(c: &Config, source: &SourceArchive<'_>, prefix: &str) -> Result<Self> {
         let mut import = Self::default();
-        let state = source.inspect_state()?;
+        let state = source.saved_state()?;
         // GGUF supplies its bindings in the container; native full exports
         // carry those same logical names as state aliases.
         let info = |name: &str| {

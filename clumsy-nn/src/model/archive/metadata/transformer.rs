@@ -53,8 +53,8 @@ impl TransformerCheckpointRecord {
 
     /// Read the persisted native record, not an attached sidecar or a literal config.
     pub fn read_native(source: &crate::SourceArchive<'_>) -> Result<Self> {
-        let metadata = source.state_metadata()?;
-        let record = metadata.get(Self::KEY).with_context(|| {
+        let saved = source.saved_state()?;
+        let record = saved.metadata.get(Self::KEY).with_context(|| {
             format!(
                 "missing model_config metadata: native checkpoints require {}",
                 Self::KEY

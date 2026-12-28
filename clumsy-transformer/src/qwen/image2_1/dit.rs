@@ -323,7 +323,7 @@ impl Transformer {
                 .collect();
             ensure!(prefixes.len() == 1, "expected exactly one Image 2.1 GGUF prefix");
             let prefix = prefixes[0];
-            let state = source.inspect_state()?;
+            let state = source.saved_state()?;
             for name in source.tensors().keys() {
                 if let Some(local) = name.strip_prefix(prefix) {
                     bindings.insert(local.to_owned(), name.clone());

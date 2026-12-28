@@ -384,7 +384,7 @@ impl Model {
                     .strip_suffix(".weight")
                     .is_some_and(|scope| config.is_decoder_cross_value(scope))
             {
-                let inventory = source.inspect_state()?;
+                let inventory = source.saved_state()?;
                 let info = inventory.state_info(name)?;
                 ensure!(
                     info.dtype == DType::F32

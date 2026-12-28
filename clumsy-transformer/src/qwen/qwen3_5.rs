@@ -479,7 +479,7 @@ impl ModelConfig for Config {
         adapter: &'a crate::AdapterSource,
     ) -> AdapterFuture<'a> {
         Box::pin(async move {
-            let decoder = decoder_scope(weights, crate::vision::stored_state(weights)?.as_ref())?;
+            let decoder = decoder_scope(weights, crate::vision::stored_state(weights)?.as_deref())?;
             let layout = WeightLayout::from_archive(weights)?;
             adapter
                 .file()
@@ -676,7 +676,7 @@ pub struct Model {
 /// Scope of the text decoder in the selected source: `model.language_model`
 /// where the weights are those of the multimodal model, `model` for a text-only
 /// checkpoint or a GGUF.
-fn decoder_scope(source: &SourceArchive<'_>, state: Option<&clumsy_nn::PlacementInventory>) -> Result<&'static str> {
+fn decoder_scope(source: &SourceArchive<'_>, state: Option<&clumsy_nn::SavedState>) -> Result<&'static str> {
     let embedding = "model.language_model.embed_tokens.weight";
     // GGUF exposes both decoder prefixes for the same tensor. The alias in a
     // full GGUF-layout checkpoint is not evidence of a separate text tower.
@@ -748,9 +748,9 @@ impl Model {
         let bindings = layout.bindings(&config);
         let state = crate::vision::stored_state(&source)?;
         if paired_training {
-            crate::vision::require_dense_training_source(&source, state.as_ref())?;
+            crate::vision::require_dense_training_source(&source, state.as_deref())?;
         }
-        let prefix = decoder_scope(&source, state.as_ref())?;
+        let prefix = decoder_scope(&source, state.as_deref())?;
         let mut delta_dtypes = Vec::new();
         for (index, kind) in config.decoder.layer_types.iter().enumerate() {
             let mut dtypes = [DType::BF16; 3];

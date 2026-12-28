@@ -491,13 +491,13 @@ impl Placement {
         runtime.source.check_generation().await?;
         let mut values = if let Some(json) = hf_config {
             ensure!(
-                runtime.source.hf_fp8_config().is_some() || runtime.aliases.is_empty(),
+                runtime.source.hf_fp8_config().is_some() || runtime.aliases().next().is_none(),
                 "native HF FP8 export cannot represent alias mappings; use canonical HF names or native export"
             );
             let config =
                 crate::HfFp8Config::from_model_json(json)?.context("HF FP8 export requires quantization_config")?;
             let schema = runtime.schema.clone();
-            hf_values(&mut runtime.source, schema.as_ref(), &config, options.buffer_bytes).await?
+            hf_values(&mut runtime.source, schema.as_deref(), &config, options.buffer_bytes).await?
         } else {
             runtime
                 .entries
@@ -513,10 +513,7 @@ impl Placement {
                 (info.clone(), ValueSource::Contiguous(range.clone()))
             } else {
                 let info = if let Some(schema) = &runtime.schema {
-                    schema
-                        .get(name)
-                        .context("presence dependency missing from logical schema")?
-                        .clone()
+                    schema.state_info(name)?.clone()
                 } else {
                     let physical = runtime.source.tensor(name)?;
                     let dtype = physical.tensor_dtype()?;
@@ -537,7 +534,7 @@ impl Placement {
         }
         ensure!(!values.is_empty(), "no logical weights to export");
         if copy_gguf {
-            let inventory = runtime.source.inspect_state()?;
+            let inventory = runtime.source.saved_state()?;
             ensure!(
                 inventory.state.len() == values.len()
                     && inventory.state.iter().all(|original| {
@@ -589,8 +586,7 @@ impl Placement {
             );
         }
         let mut aliases = runtime
-            .aliases
-            .iter()
+            .aliases()
             .filter(|(_, target)| values.contains_key(*target))
             .map(|(a, b)| (a.clone(), b.clone()))
             .collect::<BTreeMap<_, _>>();
@@ -1348,7 +1344,7 @@ async fn validate_fp8_scales(
 
 async fn hf_values(
     source: &mut crate::SourceArchive<'_>,
-    schema: Option<&BTreeMap<Rc<str>, StateInfo>>,
+    schema: Option<&crate::SavedState>,
     config: &crate::HfFp8Config,
     buffer_bytes: usize,
 ) -> Result<BTreeMap<Rc<str>, (StateInfo, ValueSource)>> {
@@ -1416,9 +1412,7 @@ async fn hf_values(
             );
             continue;
         }
-        let state = schema
-            .and_then(|s| s.get(&name))
-            .with_context(|| format!("native HF export lacks schema for {name}"))?;
+        let state = schema.context("native HF export lacks a schema")?.state_info(&name)?;
         ensure!(state.name == name, "native HF export schema name mismatch");
         if let Some(encoding) = state.encoding {
             let QuantizedFormat::BlockScaledF8E4M3FN(layout) = encoding else {

@@ -275,7 +275,7 @@ impl Model {
         config.supports()?;
         options.phase_memory.validate()?;
         ensure!(options.weight_budget > 0, "embedding weight budget must be positive");
-        let state = source.is_gguf().then(|| source.inspect_state()).transpose()?;
+        let state = source.is_gguf().then(|| source.saved_state()).transpose()?;
         let info = |name: &str| -> Result<(DType, bool)> {
             if let Some(state) = &state {
                 let info = state.state_info(source.weight_name(name)?)?;

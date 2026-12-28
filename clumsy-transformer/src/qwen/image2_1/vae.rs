@@ -165,7 +165,7 @@ const POST_QUANT: &str = "post_quant_conv";
 pub(super) async fn component_source(location: ComponentSource<'_>) -> Result<(Config, SourceArchive<'static>)> {
     if location.weights.is_none() && location.config.is_file() {
         let source = SourceArchive::open(location.config).await?;
-        let metadata = source.state_metadata()?;
+        let metadata = &source.saved_state()?.metadata;
         let config = metadata
             .get(CONFIG_METADATA_KEY)
             .context("prepared VAE artifact lacks configuration metadata")?;
@@ -580,7 +580,7 @@ impl Decoder {
         ensure!(!source.is_gguf(), "VAE requires Diffusers/native safetensors names");
         let dtype = match source.tensors().get("post_quant_conv.weight") {
             Some(tensor) => tensor.tensor_dtype()?,
-            None => source.inspect_state()?.state_info("post_quant_conv.weight")?.dtype,
+            None => source.saved_state()?.state_info("post_quant_conv.weight")?.dtype,
         };
         ensure!(
             matches!(dtype, DType::F32 | DType::BF16),

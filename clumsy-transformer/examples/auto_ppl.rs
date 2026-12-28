@@ -189,7 +189,7 @@ async fn main() -> Result<()> {
             ..options
         };
         let source = SourceArchive::open(&checkpoint).await?;
-        for info in source.inspect_state()?.state {
+        for info in &source.saved_state()?.state {
             if let Some(format) = info.encoding {
                 ensure!(
                     info.dtype == DType::BF16,

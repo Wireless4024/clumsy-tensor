@@ -100,7 +100,7 @@ impl Decoder {
         );
         let state = source
             .has_schema(clumsy_nn::STATE_METADATA_KEY)
-            .then(|| source.inspect_state())
+            .then(|| source.saved_state())
             .transpose()?;
         let mut names = source
             .tensors()

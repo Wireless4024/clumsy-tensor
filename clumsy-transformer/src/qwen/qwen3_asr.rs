@@ -242,7 +242,7 @@ impl Model {
                 && options.adapter.is_none()
             {
                 // Packed bytes acquire a dtype and geometry only from a validated native manifest.
-                let inventory = source.inspect_state()?;
+                let inventory = source.saved_state()?;
                 let info = inventory.state_info(name)?;
                 ensure!(
                     info.dtype == DType::BF16

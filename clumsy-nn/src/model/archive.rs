@@ -1,10 +1,12 @@
 //! Validated weight sources. Inventory reads metadata only; one scratch buffer
 //! serves resident loading across all shards. No file bytes are executable state.
-use super::{
-    MODEL_METADATA_KEY,
+use super::MODEL_METADATA_KEY;
+use crate::checkpoint::{
+    Header,
     Manifest,
+    SavedState,
+    file_dtype,
 };
-use crate::checkpoint::file_dtype;
 use crate::{
     Result,
     StateInfo,
@@ -31,6 +33,7 @@ use serde::{
 };
 use std::{
     borrow::Cow,
+    cell::OnceCell,
     collections::{
         BTreeMap,
         BTreeSet,
@@ -192,12 +195,21 @@ impl SourceRange {
     }
 }
 
+// A streamed export can carry both schemas. Forks share these until their
+// inventories or headers diverge. Plain-weight consumers need neither.
+#[derive(Default)]
+struct NativeSchemas {
+    state: OnceCell<Rc<SavedState>>,
+    model: OnceCell<(Rc<crate::ModelSpec>, Rc<SavedState>)>,
+}
+
 /// Single file, in-memory bytes, explicit shards, a Hugging Face weight_map,
 /// or aligned archive blocks.
 /// File handles stay open. The caller must keep this source generation immutable:
 /// length/mtime checks detect common changes, but do not certify a snapshot.
 /// Opening reads headers only; headers never select I/O policy or device allocations.
 pub struct SourceArchive<'a> {
+    native: Rc<NativeSchemas>,
     block: Option<Rc<BlockMetadata>>,
     metadata: ArchiveMetadata,
     original_gguf_parts: usize,
@@ -241,6 +253,7 @@ impl<'a> SourceArchive<'a> {
     /// The original length/mtime checks and immutable-source contract still apply.
     pub fn fork(&self) -> Self {
         Self {
+            native: self.native.clone(),
             block: self.block.clone(),
             metadata: self.metadata.clone(),
             original_gguf_parts: self.original_gguf_parts,
@@ -289,6 +302,7 @@ impl<'a> SourceArchive<'a> {
     }
     fn empty() -> Self {
         Self {
+            native: Rc::default(),
             block: None,
             metadata: ArchiveMetadata::default(),
             original_gguf_parts: 0,
@@ -316,21 +330,12 @@ impl<'a> SourceArchive<'a> {
             bytes.len() as u64,
         )?;
         let start = 8 + length;
-        let metadata = parse_header(&bytes[8..start])?;
-        ensure!(
-            (start as u64).checked_add(metadata.data_len() as u64) == Some(bytes.len() as u64),
-            "safetensors payload extent differs from file length"
-        );
         let mut archive = Self::empty();
         archive.add(
-            metadata,
+            &bytes[8..start],
             Source::Bytes(Cow::Borrowed(bytes)),
-            SourceShard {
-                name: "<bytes>".into(),
-                length: bytes.len() as u64,
-                header_bytes: start as u64,
-                metadata: BTreeMap::new(),
-            },
+            "<bytes>".into(),
+            bytes.len() as u64,
         )?;
         archive.read_metadata()?;
         Ok(archive)
@@ -358,6 +363,7 @@ impl<'a> SourceArchive<'a> {
             })
             .collect();
         SourceArchive {
+            native: self.native,
             block: self.block,
             metadata: self.metadata,
             original_gguf_parts: self.original_gguf_parts,
@@ -518,30 +524,20 @@ impl<'a> SourceArchive<'a> {
         io::read_exact(&file, 8, &mut header, length, crate::IoOptions::default())
             .await
             .context("read safetensors header")?;
-        let metadata = parse_header(&header)?;
-        let start = 8 + length as u64;
-        ensure!(
-            start.checked_add(metadata.data_len() as u64) == Some(stat.length),
-            "safetensors payload extent differs from file length"
-        );
         ensure!(
             file.metadata().await? == stat,
             "source generation changed while reading header"
         );
         self.add(
-            metadata,
+            &header,
             Source::File {
                 file,
                 length: stat.length,
                 modified: stat.modified,
                 failed: false,
             },
-            SourceShard {
-                name,
-                length: stat.length,
-                header_bytes: start,
-                metadata: BTreeMap::new(),
-            },
+            name,
+            stat.length,
         )
     }
     // Only an explicitly selected own-format consumer interprets a global schema.
@@ -552,27 +548,37 @@ impl<'a> SourceArchive<'a> {
             .get(key)
             .map(|v| v.as_str().context("Clumsy index schema must be a JSON string"))
             .transpose()?;
-        let mut result: Option<T> = None;
-        for json in self
+        let mut schemas = self
             .shards
             .iter()
             .filter_map(|s| s.metadata.get(key).map(String::as_str))
-            .chain(index)
-        {
-            let value: T = serde_json::from_str(json).with_context(|| format!("parse {key} schema"))?;
-            if let Some(old) = &result {
-                ensure!(
-                    serde_json::to_value(old)? == serde_json::to_value(&value)?,
-                    "conflicting shard schema {key}"
-                );
-            } else {
-                result = Some(value);
-            }
+            .chain(index);
+        let first = schemas.next().with_context(|| {
+            format!("missing {key} schema; plain weights require caller-supplied model configuration")
+        })?;
+        let parse = |json: &str| serde_json::from_str::<T>(json).with_context(|| format!("parse {key} schema"));
+        let value = parse(first)?;
+        for json in schemas.filter(|&json| json != first) {
+            ensure!(
+                serde_json::to_value(&value)? == serde_json::to_value(parse(json)?)?,
+                "conflicting shard schema {key}"
+            );
         }
-        result
-            .with_context(|| format!("missing {key} schema; plain weights require caller-supplied model configuration"))
+        Ok(value)
     }
-    fn add(&mut self, metadata: Metadata, source: Source<'a>, mut shard: SourceShard) -> Result<()> {
+    fn add(&mut self, header: &[u8], source: Source<'a>, name: String, length: u64) -> Result<()> {
+        let metadata = parse_header(header)?;
+        let header_bytes = 8 + header.len() as u64;
+        ensure!(
+            header_bytes.checked_add(metadata.data_len() as u64) == Some(length),
+            "safetensors payload extent differs from file length"
+        );
+        let mut shard = SourceShard {
+            name,
+            length,
+            header_bytes,
+            metadata: BTreeMap::new(),
+        };
         if let Some(values) = metadata.metadata() {
             shard.metadata = values.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
         }
@@ -649,6 +655,7 @@ impl<'a> SourceArchive<'a> {
             }
         }
         let count = taken.len();
+        self.native = Rc::default();
         for (name, tensor) in taken {
             let shard = first + used.range(..tensor.shard).count();
             self.tensors.insert(name, SourceTensor { shard, ..tensor });
@@ -677,9 +684,9 @@ impl<'a> SourceArchive<'a> {
         ensure!(!self.is_gguf(), "GGUF weights require their logical state schema");
         let key = crate::STATE_METADATA_KEY;
         if self.has_schema(key) {
-            let inventory = self.inspect_state()?;
+            let inventory = self.saved_state()?;
             ensure!(
-                self.state_metadata()?.is_empty()
+                inventory.metadata.is_empty()
                     && inventory.aliases.is_empty()
                     && inventory
                         .state
@@ -687,6 +694,7 @@ impl<'a> SourceArchive<'a> {
                         .all(|s| s.role == crate::Role::Parameter && s.encoding.is_none() && s.policy.is_none()),
                 "inference weight view requires plain dense parameters without aliases or additional state"
             );
+            self.native = Rc::default();
             self.index_metadata.remove(key);
             for shard in &mut self.shards {
                 shard.metadata.remove(key);
@@ -696,6 +704,7 @@ impl<'a> SourceArchive<'a> {
     }
     /// Replace the schema `key` in every place this archive stores it.
     pub(crate) fn replace_schema(&mut self, key: &str, schema: String) {
+        self.native = Rc::default();
         if let Some(value) = self.index_metadata.get_mut(key) {
             *value = serde_json::Value::String(schema.clone());
         }
@@ -711,7 +720,11 @@ impl<'a> SourceArchive<'a> {
     /// Record `value` under `key` in the index metadata, where a loader finds
     /// what a component taken from another file needs beside its tensors.
     pub fn set_index_metadata(&mut self, key: impl Into<String>, value: serde_json::Value) {
-        self.index_metadata.insert(key.into(), value);
+        let key = key.into();
+        if matches!(key.as_str(), crate::STATE_METADATA_KEY | MODEL_METADATA_KEY) {
+            self.native = Rc::default();
+        }
+        self.index_metadata.insert(key, value);
     }
     pub fn tensors(&self) -> &BTreeMap<Rc<str>, SourceTensor> {
         &self.tensors
@@ -939,21 +952,35 @@ impl<'a> SourceArchive<'a> {
         self.scratch.resize(length, 0);
         Ok(())
     }
-    pub(super) fn model_bytes(bytes: &'a [u8]) -> Result<(Manifest, Self)> {
-        let archive = Self::from_bytes(bytes)?;
-        let manifest = archive.model_manifest()?;
-        Ok((manifest, archive))
+    /// Read and validate the logical state once, without reading tensor payloads.
+    /// A retained view describes this generation even after the archive is edited.
+    pub fn saved_state(&self) -> Result<Rc<SavedState>> {
+        if let Some(saved) = self.native.state.get() {
+            return Ok(saved.clone());
+        }
+        let Manifest { header, mut saved } = self.schema(crate::STATE_METADATA_KEY)?;
+        let Header::FormatVersion(version) = header else {
+            anyhow::bail!("expected a state schema, not a model")
+        };
+        ensure!(version == 1, "unsupported state format version {version}");
+        validate_state(&mut saved.state, &mut saved.aliases, self)?;
+        Ok(self.native.state.get_or_init(|| Rc::new(saved)).clone())
     }
-    pub(super) async fn model_open(path: &Path) -> Result<(Manifest, SourceArchive<'static>)> {
-        let archive = Self::open(path).await?;
-        let manifest = archive.model_manifest()?;
-        Ok((manifest, archive))
-    }
-    pub(super) fn model_manifest(&self) -> Result<Manifest> {
-        let mut manifest: Manifest = self.schema(MODEL_METADATA_KEY)?;
-        manifest.model.check()?;
-        validate_state(&mut manifest.state, &mut manifest.aliases, self)?;
-        Ok(manifest)
+    pub(super) fn model_manifest(&self) -> Result<(Rc<crate::ModelSpec>, Rc<SavedState>)> {
+        if let Some(manifest) = self.native.model.get() {
+            return Ok(manifest.clone());
+        }
+        let Manifest { header, mut saved } = self.schema(MODEL_METADATA_KEY)?;
+        let Header::Model(model) = header else {
+            anyhow::bail!("expected a model schema, not state alone")
+        };
+        model.check()?;
+        validate_state(&mut saved.state, &mut saved.aliases, self)?;
+        Ok(self
+            .native
+            .model
+            .get_or_init(|| (Rc::from(model), Rc::new(saved)))
+            .clone())
     }
 }
 fn header_length(bytes: &[u8], file_len: u64) -> Result<usize> {

@@ -40,17 +40,17 @@ pub(crate) async fn weight(shape: &[usize], name: &str, variables: &VarBuilder) 
     );
     Ok(weight)
 }
-pub(crate) fn stored_state(source: &SourceArchive<'_>) -> Result<Option<clumsy_nn::PlacementInventory>> {
+pub(crate) fn stored_state(source: &SourceArchive<'_>) -> Result<Option<std::rc::Rc<clumsy_nn::SavedState>>> {
     source
         .has_schema(clumsy_nn::STATE_METADATA_KEY)
-        .then(|| source.inspect_state())
+        .then(|| source.saved_state())
         .transpose()
 }
 /// Check the actual paired source, not just the model config: a pre-adapted
 /// HF archive, like a packed native checkpoint, has no dense training master.
 pub(crate) fn require_dense_training_source(
     source: &SourceArchive<'_>,
-    state: Option<&clumsy_nn::PlacementInventory>,
+    state: Option<&clumsy_nn::SavedState>,
 ) -> Result<()> {
     let encoded = match state {
         Some(state) => state

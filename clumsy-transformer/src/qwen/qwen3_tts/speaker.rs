@@ -161,7 +161,7 @@ impl Encoder {
         ensure!(!source.is_gguf(), "speaker encoder requires native safetensors");
         let state = source
             .has_schema(clumsy_nn::STATE_METADATA_KEY)
-            .then(|| source.inspect_state())
+            .then(|| source.saved_state())
             .transpose()?;
         let names = source
             .tensors()

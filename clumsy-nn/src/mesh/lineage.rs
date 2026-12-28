@@ -65,7 +65,6 @@ pub(super) use crate::checkpoint::Room;
 use crate::checkpoint::{
     SavedValues,
     Staged,
-    saved_state,
     value_hash,
     write_values,
 };
@@ -534,10 +533,10 @@ async fn part(directory: &Path, kind: Kind, at: [u32; 2]) -> Result<(SourceArchi
     let described: Described = archive
         .schema(PART_KEY)
         .with_context(|| format!("{}", path.display()))?;
-    let saved = saved_state(&archive).with_context(|| format!("{}", path.display()))?;
+    let saved = archive.saved_state().with_context(|| format!("{}", path.display()))?;
     let stored = Stored {
-        state: saved.state,
-        aliases: saved.aliases,
+        state: saved.state.to_vec(),
+        aliases: saved.aliases.clone(),
         hashes: described.hashes.clone(),
     };
     Ok((archive, described, stored))
@@ -631,15 +630,15 @@ async fn published(
                     let file = kind.file([stage, slice]);
                     return Ok(Err(format!("{file} is not a part of this window").into()));
                 }
-                let metadata = saved_state(&archive)?.metadata;
+                let saved = archive.saved_state()?;
                 let first = stage == 0 && slice == 0;
                 let kept = match kind {
                     Kind::Model => &mut manifest.model,
                     Kind::State => &mut manifest.state,
                 };
                 if first {
-                    *kept = metadata;
-                } else if *kept != metadata {
+                    kept.clone_from(&saved.metadata);
+                } else if *kept != saved.metadata {
                     let name = kind.name();
                     return Ok(Err(format!(
                         "the {name} stores of stage {stage}, slice {slice} and of stage 0, slice 0 hold other host metadata"
@@ -1086,7 +1085,7 @@ impl Parts<'_> {
             };
             let same = described == ours
                 && stored == *listed.stored(kind)
-                && saved_state(&archive)?.metadata == *manifest.metadata(kind);
+                && archive.saved_state()?.metadata == *manifest.metadata(kind);
             ensure!(
                 same,
                 "{} in {} is not the part its manifest lists",

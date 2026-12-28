@@ -182,7 +182,7 @@ impl Encoder {
         ensure!(!source.is_gguf(), "VAE requires Diffusers/native safetensors names");
         let dtype = match source.tensors().get("quant_conv.weight") {
             Some(tensor) => tensor.tensor_dtype()?,
-            None => source.inspect_state()?.state_info("quant_conv.weight")?.dtype,
+            None => source.saved_state()?.state_info("quant_conv.weight")?.dtype,
         };
         ensure!(
             matches!(dtype, DType::F32 | DType::BF16),

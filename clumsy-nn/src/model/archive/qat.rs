@@ -21,7 +21,8 @@ impl<'a> SourceArchive<'a> {
         if !self.has_schema(crate::STATE_METADATA_KEY) {
             return Ok(None);
         }
-        self.state_metadata()?
+        self.saved_state()?
+            .metadata
             .get(KEY)
             .map(|record| serde_json::from_str(record).context("invalid GGUF QAT layout"))
             .transpose()
@@ -62,7 +63,7 @@ impl<'a> SourceArchive<'a> {
     /// tensor descriptors switch backing files. Frozen data stays on the base.
     pub async fn with_gguf_replacements(mut self, other: SourceArchive<'a>) -> Result<Self> {
         let (layout, original) = self.validate_replacements(&other).await?;
-        let mut metadata = self.state_metadata()?;
+        let mut metadata = original.metadata.clone();
         metadata.insert(KEY.into(), serde_json::to_string(&layout)?.into());
         let schema = crate::checkpoint::immutable_schema(&original.state, &original.aliases, &metadata)?;
         self.replace_schema(crate::STATE_METADATA_KEY, schema);
@@ -78,15 +79,15 @@ impl<'a> SourceArchive<'a> {
         }
         Ok(self)
     }
-    pub(super) async fn validate_replacements(&self, other: &Self) -> Result<(Layout, crate::PlacementInventory)> {
+    pub(super) async fn validate_replacements(&self, other: &Self) -> Result<(Layout, Rc<SavedState>)> {
         ensure!(self.is_original_gguf(), "replacements need an original GGUF");
         let mut layout = other.qat_layout()?.context("missing GGUF replacements record")?;
         let digest = layout
             .base_sha256
             .take()
             .context("expected trainable-only export, not full weights")?;
-        let original = self.inspect_state()?;
-        let replacements = other.inspect_state()?;
+        let original = self.saved_state()?;
+        let replacements = other.saved_state()?;
         ensure!(
             !layout.selected.is_empty()
                 && other.tensors.keys().eq(layout.selected.iter())

@@ -237,6 +237,7 @@ pub use adaptation::{
 pub use batch::BatchBuffer;
 pub use checkpoint::{
     STATE_METADATA_KEY,
+    SavedState,
     save_plain_safetensors,
 };
 pub use clumsy_nn_macros::{

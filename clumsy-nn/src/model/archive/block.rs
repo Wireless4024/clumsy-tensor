@@ -190,9 +190,9 @@ impl BlockIndex {
                 {
                     // Compare typed schemas, not their JSON whitespace.
                     if key == crate::STATE_METADATA_KEY {
-                        source.inspect_state()?;
+                        source.saved_state()?;
                     } else {
-                        source.inspect_model()?;
+                        source.model_manifest()?;
                     }
                 }
             }

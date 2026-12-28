@@ -238,7 +238,7 @@ impl Model {
         // is stored outside `talker.`. Check the representation placement will use.
         let state = source
             .has_schema(clumsy_nn::STATE_METADATA_KEY)
-            .then(|| source.inspect_state())
+            .then(|| source.saved_state())
             .transpose()?;
         let mut talker_names = source
             .tensors()

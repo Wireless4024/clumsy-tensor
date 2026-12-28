@@ -69,8 +69,9 @@ impl Placement {
                 let info = runtime
                     .schema
                     .as_ref()
-                    .and_then(|s| s.get(name))
-                    .with_context(|| format!("missing GGUF projection {name}"))?;
+                    .context("missing GGUF schema")?
+                    .state_info(name)?;
+                ensure!(info.name == *name, "GGUF projection must be canonical: {name}");
                 ensure!(
                     info.encoding.is_some_and(|f| f.is_ggml()) && info.dtype == DType::BF16 && info.shape.len() == 2,
                     "expected a packed BF16 GGUF projection: {name}"
@@ -291,7 +292,7 @@ impl Placement {
                 runtime.cache.stats.peak_allocated_bytes[owner] =
                     runtime.cache.stats.peak_allocated_bytes[owner].max(allocated[owner]);
             }
-            for (alias, target) in &runtime.aliases {
+            for (alias, target) in runtime.aliases() {
                 if store.contains(target)? {
                     store.alias(alias.clone(), target)?;
                 }
