@@ -49,20 +49,17 @@ async fn gguf_pooled_embedding_adapter() -> Result<()> {
     check_pooled_adapter(Some(path("CLUMSY_EMBEDDING_GGUF")?.as_path())).await
 }
 
-#[cfg(all(feature = "hf-hub", feature = "ggml"))]
-#[clumsy_compute_macros::test]
-#[ignore = "requires a matching embedding GGUF and config; no network access"]
-async fn cached_config_and_explicit_gguf_match_packed_embedding() -> Result<()> {
-    let weights = path("CLUMSY_EMBEDDING_GGUF")?;
-    let mut config: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(path("CLUMSY_EMBEDDING_MODEL")?.join("config.json"))?)?;
+#[cfg(feature = "hf-hub")]
+fn cached_metadata(name: &str, config: &serde_json::Value) -> Result<(peft::Directory, PathBuf, PretrainedOptions)> {
     let cache = peft::Directory(
-        PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("embedding-hub-{}", std::process::id())),
+        PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("embedding-hub-{name}-{}", std::process::id())),
     );
     let revision = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
-    let snapshot = cache.0.join("models--clumsy-test--embedding/snapshots").join(revision);
+    let snapshot = clumsy_transformer::pretrained::HubCache::model(&cache.0, "clumsy-test/embedding")
+        .snapshots
+        .join(revision);
     std::fs::create_dir_all(&snapshot)?;
-    std::fs::write(snapshot.join("config.json"), serde_json::to_vec(&config)?)?;
+    std::fs::write(snapshot.join("config.json"), serde_json::to_vec(config)?)?;
     std::fs::write(
         snapshot.join("tokenizer.json"),
         br#"{"model":{"type":"WordLevel","vocab":{"[UNK]":0},"unk_token":"[UNK]"}}"#,
@@ -74,6 +71,36 @@ async fn cached_config_and_explicit_gguf_match_packed_embedding() -> Result<()> 
         local_files_only: true,
         ..Default::default()
     };
+    Ok((cache, snapshot, options))
+}
+
+#[cfg(feature = "hf-hub")]
+#[clumsy_compute_macros::test]
+async fn embedding_uses_override_instead_of_fetching_default_weights() -> Result<()> {
+    let (cache, _, options) = cached_metadata("dense", &tiny_config())?;
+    let weights = cache.0.join("override.safetensors");
+    std::fs::write(&weights, tiny_weights()?)?;
+    let source = WeightSource::Local(weights.clone());
+    Embedder::resolve("clumsy-test/embedding", Some(&source), options.clone()).await?;
+    let error = Embedder::resolve(weights.to_str().unwrap(), None, options)
+        .await
+        .err()
+        .context("accepted a file instead of a directory")?;
+    assert!(
+        error.to_string().contains("expected a checkpoint directory"),
+        "{error:#}"
+    );
+    Ok(())
+}
+
+#[cfg(all(feature = "hf-hub", feature = "ggml"))]
+#[clumsy_compute_macros::test]
+#[ignore = "requires a matching embedding GGUF and config; no network access"]
+async fn cached_config_and_explicit_gguf_match_packed_embedding() -> Result<()> {
+    let weights = path("CLUMSY_EMBEDDING_GGUF")?;
+    let mut config: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(path("CLUMSY_EMBEDDING_MODEL")?.join("config.json"))?)?;
+    let (_cache, snapshot, options) = cached_metadata("gguf", &config)?;
     let selected = WeightSource::Local(weights.clone());
     let embedder = Embedder::resolve("clumsy-test/embedding", Some(&selected), options.clone()).await?;
     let device = Device::from_env()?;

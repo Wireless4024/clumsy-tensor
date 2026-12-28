@@ -646,6 +646,58 @@ fn serve(
 }
 
 #[clumsy_compute_macros::test]
+#[ignore = "generated Whisper serving checkpoint"]
+async fn recognition_dispatch_keeps_the_configuration_and_its_snapshot() -> Result<()> {
+    use clumsy_transformer::{
+        pretrained::RootCheckpoint,
+        whisper::Transcriber,
+    };
+    let directory = Directory::new()?;
+    let source = fixture("whisper-serving");
+    let hub = MockHub::with_files(
+        [
+            "config.json",
+            "preprocessor_config.json",
+            "generation_config.json",
+            "tokenizer.json",
+            "tokenizer_config.json",
+            "model.safetensors",
+        ]
+        .into_iter()
+        .map(|name| Ok((name.to_owned(), fs::read(source.join(name))?)))
+        .collect::<Result<_>>()?,
+    )?;
+    hub.mode.store(3, Ordering::SeqCst); // Move main after the config lookup.
+    let mut options = hub.options(&directory.0);
+    let id = "clumsy-test/recognition";
+    assert!(RootCheckpoint::resolve(id, options.clone()).await.is_err());
+    options.subfolder = None;
+    for invalid in [
+        "https://hf.co/clumsy-test/recognition",
+        "clumsy-test/recognition/model.safetensors",
+    ] {
+        assert!(RootCheckpoint::resolve(invalid, options.clone()).await.is_err());
+    }
+    assert!(hub.requests.lock().unwrap().is_empty());
+    let checkpoint = RootCheckpoint::resolve(id, options).await?;
+    assert_eq!(checkpoint.model_type(), Some("whisper"));
+    let before = hub.requests.lock().unwrap().len();
+    // A second reader would now have to fetch config.json again or fail.
+    let cache = clumsy_transformer::pretrained::HubCache::model(&directory.0, id);
+    fs::remove_file(cache.snapshots.join(COMMIT).join("config.json"))?;
+    Transcriber::from_checkpoint(checkpoint).await?;
+    let requests = hub.requests.lock().unwrap();
+    let rest = &requests[before..];
+    assert!(rest.iter().any(|(_, path)| path.ends_with("/model.safetensors")));
+    assert!(
+        rest.iter()
+            .all(|(_, path)| path.contains(&format!("/resolve/{COMMIT}/")) && !path.ends_with("/config.json")),
+        "{rest:?}"
+    );
+    Ok(())
+}
+
+#[clumsy_compute_macros::test]
 #[ignore = "generated HF fixtures: see clumsy-transformer/MANUAL_TESTS.md"]
 async fn owned_runtime_loads_uncached_hub_assets_without_entering_tokio() -> Result<()> {
     assert!(tokio::runtime::Handle::try_current().is_err());

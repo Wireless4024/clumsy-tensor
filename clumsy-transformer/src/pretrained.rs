@@ -41,6 +41,7 @@ use std::{
 mod adapter;
 mod archive;
 mod cache;
+mod checkpoint;
 mod generation;
 mod hub_reference;
 mod source;
@@ -56,6 +57,8 @@ pub use cache::{
     is_commit,
     snapshot_for_file,
 };
+pub(crate) use checkpoint::LocalRoot;
+pub use checkpoint::RootCheckpoint;
 use generation::GenerationConfig;
 pub(crate) use generation::{
     EosTokens,

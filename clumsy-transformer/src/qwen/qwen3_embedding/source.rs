@@ -1,5 +1,9 @@
 //! Captured checkpoint metadata and independently admitted embedding batches.
 use super::*;
+use crate::pretrained::{
+    LocalRoot,
+    RootCheckpoint,
+};
 use clumsy_nn::resource::{
     Arena,
     Phase,
@@ -26,29 +30,18 @@ pub struct Embedder {
 }
 impl Embedder {
     pub async fn resolve(identifier: &str, weights: Option<&WeightSource>, options: PretrainedOptions) -> Result<Self> {
-        ensure!(
-            !identifier.is_empty() && options.subfolder().is_empty(),
-            "embedding source requires a checkpoint root"
-        );
-        let path = Path::new(identifier);
-        let (config, directory, default_weights) = if path.is_dir() {
-            (
-                read_config(&path.join("config.json"))?,
-                path.to_owned(),
-                path.to_owned(),
-            )
-        } else {
-            ensure!(
-                !path.is_absolute() && !identifier.starts_with('.'),
-                "local embedding checkpoint directory does not exist"
-            );
-            hub_metadata(identifier, &options, weights.is_none()).await?
-        };
+        let RootCheckpoint {
+            config,
+            directory,
+            files,
+        } = RootCheckpoint::open(identifier, options.clone(), LocalRoot::Directory).await?;
+        let config = admit_config(config)?;
+        files.fetch(&["tokenizer.json"]).await?;
         // Reject an overlong request ourselves; never silently change a stored
         // document through a tokenizer's saved truncation/padding settings.
         let tokenizer = crate::chat::load_text_tokenizer(directory.join("tokenizer.json"))?;
         let weights = match weights {
-            None => default_weights,
+            None => files.weights().await?,
             Some(WeightSource::Local(path)) => path.clone(),
             Some(WeightSource::Hub {
                 repository,
@@ -302,14 +295,14 @@ pub(super) fn resident_resources(placement: &Placement, device: &Device) -> Resu
     Ok(bundle)
 }
 
-fn read_config(path: &Path) -> Result<Config> {
-    let config = Config::from_json(clumsy_nn::Sidecar::Config.json(path)?)?;
+fn admit_config(json: serde_json::Value) -> Result<Config> {
+    let config = Config::from_json(json)?;
     config.supports()?;
     Ok(config)
 }
 
 pub(super) async fn open_local(directory: &Path, weights: Option<&Path>) -> Result<(Config, SourceArchive<'static>)> {
-    let config = read_config(&directory.join("config.json"))?;
+    let config = admit_config(clumsy_nn::Sidecar::Config.json(directory.join("config.json"))?)?;
     let source = open_weights(weights.unwrap_or(directory), &config).await?;
     Ok((config, source))
 }
@@ -349,27 +342,6 @@ async fn open_weights(path: &Path, config: &Config) -> Result<SourceArchive<'sta
     SourceArchive::open(path).await
 }
 
-#[cfg(feature = "hf-hub")]
-async fn hub_metadata(
-    identifier: &str,
-    options: &PretrainedOptions,
-    acquire_weights: bool,
-) -> Result<(Config, PathBuf, PathBuf)> {
-    let (hub, path) = crate::pretrained::HubFiles::resolve(identifier, options.clone(), "config.json").await?;
-    let config = read_config(&path)?;
-    hub.file("tokenizer.json").await?;
-    let directory = path.parent().context("embedding config has no parent")?.to_owned();
-    let weights = if acquire_weights {
-        hub.file("model.safetensors").await?
-    } else {
-        directory.clone()
-    };
-    Ok((config, directory, weights))
-}
-#[cfg(not(feature = "hf-hub"))]
-async fn hub_metadata(_: &str, _: &PretrainedOptions, _: bool) -> Result<(Config, PathBuf, PathBuf)> {
-    anyhow::bail!("Hub embedding sources require hf-hub; local checkpoint directories also work")
-}
 #[cfg(feature = "hf-hub")]
 async fn hub_weight(repository: &str, filename: &str, revision: &str, options: &PretrainedOptions) -> Result<PathBuf> {
     let mut options = options.clone();
