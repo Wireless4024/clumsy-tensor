@@ -24,26 +24,22 @@ pub(super) const MAX_DECODED_BYTES: usize = 16 * 1024 * 1024;
 #[cfg(feature = "image-io")]
 const MAX_RETAINED_BYTES: usize = 128 * 1024 * 1024;
 
-pub(super) fn validate_image_url(url: &str) -> Result<(), ApiError> {
+pub(super) fn validate_image_url(url: &str) -> Result<(&str, &str), ApiError> {
     let (header, encoded) = url
         .split_once(',')
         .ok_or_else(|| ApiError::invalid("input", "image_url must be a base64 data URL"))?;
-    if !matches!(
-        header,
-        "data:image/png;base64" | "data:image/jpeg;base64" | "data:image/webp;base64"
-    ) {
-        return Err(ApiError::invalid(
-            "input",
-            "image_url accepts only base64 PNG, JPEG or WebP data URLs",
-        ));
-    }
+    let media_type = header
+        .strip_prefix("data:")
+        .and_then(|s| s.strip_suffix(";base64"))
+        .filter(|s| matches!(*s, "image/png" | "image/jpeg" | "image/webp"))
+        .ok_or_else(|| ApiError::invalid("input", "image_url accepts only base64 PNG, JPEG or WebP data URLs"))?;
     if encoded.is_empty() || encoded.len() > MAX_ENCODED_BYTES.div_ceil(3) * 4 {
         return Err(ApiError::invalid(
             "input",
             "image payload is empty or exceeds the 4 MiB limit",
         ));
     }
-    Ok(())
+    Ok((media_type, encoded))
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -234,10 +230,9 @@ impl Service {
     }
     pub fn decode_image(&self, url: &str) -> Result<Rc<Media>, ApiError> {
         self.require_images()?;
-        validate_image_url(url)?;
         #[cfg(not(feature = "image-io"))]
         {
-            let _ = url;
+            validate_image_url(url)?;
             Err(ApiError::invalid("input", "this build does not enable image-io"))
         }
         #[cfg(feature = "image-io")]
@@ -247,29 +242,12 @@ impl Service {
                 engine::general_purpose::STANDARD,
             };
             use clumsy_transformer::image::DecodeOptions;
-            let (header, encoded) = url
-                .split_once(',')
-                .ok_or_else(|| ApiError::invalid("input", "image_url must be a base64 data URL"))?;
-            let signature: &[u8] = match header {
-                "data:image/png;base64" => b"\x89PNG\r\n\x1a\n",
-                "data:image/jpeg;base64" => b"\xff\xd8\xff",
-                "data:image/webp;base64" => b"RIFF",
-                _ => {
-                    return Err(ApiError::invalid(
-                        "input",
-                        "image_url accepts only base64 PNG, JPEG or WebP data URLs",
-                    ));
-                }
-            };
-            if encoded.len() > MAX_ENCODED_BYTES.div_ceil(3) * 4 {
-                return Err(ApiError::invalid("input", "encoded image exceeds the 4 MiB limit"));
-            }
+            let (media_type, encoded) = validate_image_url(url)?;
             let bytes = STANDARD
                 .decode(encoded)
                 .map_err(|_| ApiError::invalid("input", "invalid image base64"))?;
             if bytes.len() > MAX_ENCODED_BYTES
-                || !bytes.starts_with(signature)
-                || (header == "data:image/webp;base64" && bytes.get(8..12) != Some(b"WEBP"))
+                || image::guess_format(&bytes).ok().map(|format| format.to_mime_type()) != Some(media_type)
             {
                 return Err(ApiError::invalid(
                     "input",

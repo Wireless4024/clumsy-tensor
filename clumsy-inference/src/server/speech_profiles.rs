@@ -160,29 +160,6 @@ fn profile_directory(root: Option<&Path>, id: &str) -> Result<Option<PathBuf>> {
     validate_id(id)?;
     Ok(root.map(|root| root.join("speech").join(id)))
 }
-fn require_directory(path: &Path) -> Result<()> {
-    let metadata = fs::symlink_metadata(path).with_context(|| format!("inspect directory {}", path.display()))?;
-    ensure!(
-        metadata.is_dir() && !metadata.file_type().is_symlink(),
-        "expected a real directory: {}",
-        path.display()
-    );
-    Ok(())
-}
-fn existing_directory(path: &Path) -> Result<bool> {
-    match fs::symlink_metadata(path) {
-        Ok(metadata) => {
-            ensure!(
-                metadata.is_dir() && !metadata.file_type().is_symlink(),
-                "expected a real directory: {}",
-                path.display()
-            );
-            Ok(true)
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
-        Err(error) => Err(error).with_context(|| format!("inspect {}", path.display())),
-    }
-}
 fn bounded_file_size(path: &Path, maximum: usize) -> Result<usize> {
     let metadata = fs::symlink_metadata(path).with_context(|| format!("inspect {}", path.display()))?;
     ensure!(
@@ -205,7 +182,7 @@ fn read_bounded(path: &Path, maximum: usize) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 fn read_profile(directory: &Path) -> Result<Option<Saved>> {
-    if !existing_directory(directory)? {
+    if !profiles::real_directory(directory, true)? {
         return Ok(None);
     }
     let path = directory.join(FILE);
@@ -299,7 +276,7 @@ impl Profile {
         let directory = self.path()?;
         self.guard_directory(directory)?;
         let parent = directory.parent().context("speech profile parent")?;
-        if !existing_directory(directory)? {
+        if !profiles::real_directory(directory, true)? {
             let count = entries(parent, MAX_PROFILES + 4)?
                 .iter()
                 .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
@@ -307,7 +284,7 @@ impl Profile {
             ensure!(count < MAX_PROFILES, "speech profile limit ({MAX_PROFILES}) reached");
         }
         fs::create_dir_all(directory)?;
-        require_directory(directory)?;
+        profiles::real_directory(directory, false)?;
         Ok(directory)
     }
     pub(super) fn save(&mut self, replace: bool) -> Result<()> {
@@ -336,7 +313,7 @@ impl Profile {
         };
         self.guard_directory(directory)?;
         let voices = directory.join("voices");
-        if !existing_directory(&voices)? {
+        if !profiles::real_directory(&voices, true)? {
             return Ok(Vec::new());
         }
         let mut found = Vec::new();
@@ -370,7 +347,7 @@ impl Profile {
     pub(super) fn load_voice(&self, id: &str, expected_base: &ModelIdentity) -> Result<SavedVoice> {
         let directory = self.voice_directory(id)?;
         self.guard_directory(&directory)?;
-        require_directory(directory.parent().context("voices directory")?)?;
+        profiles::real_directory(directory.parent().context("voices directory")?, false)?;
         let metadata = read_voice_metadata(&directory)?;
         ensure!(metadata.id == id, "saved voice ID does not match its directory");
         ensure!(
@@ -395,9 +372,7 @@ impl Profile {
         let profile = self.prepare_directory()?;
         let voices = profile.join("voices");
         self.guard_directory(&voices)?;
-        if existing_directory(&voices)? {
-            require_directory(&voices)?;
-        } else {
+        if !profiles::real_directory(&voices, true)? {
             fs::create_dir(&voices)?;
         }
         let count = entries(&voices, MAX_VOICES + 4)?
@@ -500,7 +475,7 @@ pub(super) struct SavedVoice {
     pub prompt: Vec<u8>,
 }
 fn read_voice_metadata(directory: &Path) -> Result<VoiceMetadata> {
-    require_directory(directory)?;
+    profiles::real_directory(directory, false)?;
     let metadata: VoiceMetadata =
         serde_json::from_slice(&read_bounded(&directory.join("voice.json"), MAX_METADATA_BYTES)?)
             .context("parse saved voice metadata")?;
@@ -558,7 +533,7 @@ pub(super) fn discover(root: Option<&Path>) -> Result<Vec<Value>> {
         return Ok(Vec::new());
     };
     let directory = root.join("speech");
-    if !existing_directory(&directory)? {
+    if !profiles::real_directory(&directory, true)? {
         return Ok(Vec::new());
     }
     let mut found = Vec::new();
@@ -580,28 +555,7 @@ pub(super) fn discover(root: Option<&Path>) -> Result<Vec<Value>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    struct Directory(PathBuf);
-    impl Directory {
-        fn new() -> Self {
-            Self(
-                PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-                    .join("../target")
-                    .join(format!(
-                        "speech-profiles-{}-{}",
-                        std::process::id(),
-                        std::time::SystemTime::now()
-                            .duration_since(std::time::UNIX_EPOCH)
-                            .unwrap()
-                            .as_nanos()
-                    )),
-            )
-        }
-    }
-    impl Drop for Directory {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
-        }
-    }
+    use crate::server::fixture::Directory;
     fn profile(directory: &Path) -> Result<Profile> {
         let overrides = serde_json::from_value(json!({
             "source":"Qwen/example-base", "designer_source":"Qwen/example-designer",
@@ -612,7 +566,7 @@ mod tests {
 
     #[test]
     fn discovered_device_is_only_the_unsaved_default() -> Result<()> {
-        let directory = Directory::new();
+        let directory = Directory::new()?;
         let overrides = serde_json::from_value(json!({"source":"Qwen/example-base"}))?;
         let mut profile = Profile::resolve(Some(&directory.0), "device-default", overrides, DeviceSelector::Hip(2))?;
         assert_eq!(profile.requested.settings.device, "hip(2)");
@@ -669,7 +623,7 @@ mod tests {
     }
     #[test]
     fn speech_profile_and_voice_survive_reopen_without_changing_sources() -> Result<()> {
-        let directory = Directory::new();
+        let directory = Directory::new()?;
         let mut profile = profile(&directory.0)?;
         profile.save(false)?;
         let voice = metadata("warm-narrator");
@@ -703,7 +657,7 @@ mod tests {
     }
     #[test]
     fn completed_voice_is_immutable_and_incomplete_staging_is_not_listed() -> Result<()> {
-        let directory = Directory::new();
+        let directory = Directory::new()?;
         let mut profile = profile(&directory.0)?;
         profile.save(false)?;
         let voice = metadata("accepted");
@@ -729,7 +683,7 @@ mod tests {
     }
     #[test]
     fn ids_and_source_guard_are_checked_before_writing() -> Result<()> {
-        let directory = Directory::new();
+        let directory = Directory::new()?;
         for id in ["", "../escape", "Uppercase", "a/b", "-first", "last-", "a--b", "a_b"] {
             assert!(Profile::resolve(Some(&directory.0), id, serde_json::Map::new(), DeviceSelector::Cpu).is_err());
         }

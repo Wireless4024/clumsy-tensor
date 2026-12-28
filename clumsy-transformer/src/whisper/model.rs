@@ -162,7 +162,6 @@ impl Config {
         );
         ensure!(
             [
-                self.vocab_size,
                 self.num_mel_bins,
                 self.d_model,
                 self.encoder_layers,
@@ -178,10 +177,7 @@ impl Config {
             .all(|&n| n > 0 && u32::try_from(n).is_ok()),
             "Whisper dimensions must be positive and fit u32"
         );
-        ensure!(
-            self.vocab_size <= U24::MAX as usize,
-            "Whisper vocabulary exceeds U24 capacity"
-        );
+        crate::text_config::checked_vocab_size(self.vocab_size)?;
         ensure!(
             self.d_model >= 4
                 && self.d_model.is_multiple_of(2)

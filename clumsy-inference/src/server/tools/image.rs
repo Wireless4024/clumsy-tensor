@@ -7,6 +7,8 @@ use std::sync::atomic::{
     Ordering,
 };
 
+pub(in crate::server) const SIZE: &str = "512x512";
+pub(in crate::server) const MAX_CALLS: u32 = 1;
 const MAX_PROMPT_BYTES: usize = 4000;
 const MAX_IMAGE_STORE_BYTES: u64 = 32 * 1024 * 1024;
 
@@ -134,7 +136,7 @@ impl Input<'_> {
             || !valid_id(&self.clumsy.call_id)
             || self.id != format!("artifact_{}", self.clumsy.call_id)
             || self.output_format != "png"
-            || self.size != "512x512"
+            || self.size != SIZE
         {
             return Err(ApiError::invalid("input", "invalid generated-image item"));
         }
@@ -426,7 +428,7 @@ pub(super) fn complete(
     let history = canonical(call_id, arguments, result)?;
     let item = json!({"type":"image_generation_call","id":format!("artifact_{call_id}"),
         "status":if error.is_some() {"failed"} else {"completed"},
-        "output_format":"png","size":"512x512","revised_prompt":arguments.prompt,"result":encoded,
+        "output_format":"png","size":SIZE,"revised_prompt":arguments.prompt,"result":encoded,
         "clumsy":Metadata {call_id:call_id.into(),artifact},"error":error});
     Ok((item, history))
 }

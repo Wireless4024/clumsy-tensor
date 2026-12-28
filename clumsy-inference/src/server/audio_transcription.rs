@@ -99,14 +99,17 @@ mod enabled {
             if self.revision.trim().is_empty() || self.revision.len() > 256 {
                 return Err(ApiError::invalid("revision", "revision must contain 1–256 bytes"));
             }
-            if !(1..=512).contains(&self.max_new_tokens)
+            if !(1..=Recognizer::MAX_NEW_TOKENS).contains(&self.max_new_tokens)
                 || !(1..=MAX_SAMPLES).contains(&self.max_samples)
                 || self.weight_budget == 0
                 || self.workspace_bytes > isize::MAX as u64
             {
                 return Err(ApiError::invalid(
                     "configuration",
-                    "audio limits require 1–512 new tokens within backend capacity, 1–480000 samples and a positive weight budget",
+                    format!(
+                        "audio limits require 1–{} new tokens within backend capacity, 1–{MAX_SAMPLES} samples and a positive weight budget",
+                        Recognizer::MAX_NEW_TOKENS
+                    ),
                 ));
             }
             self.phase_memory
@@ -136,12 +139,6 @@ mod enabled {
             self.0.cancel.borrow_mut().take();
             self.0.busy.set(false);
             self.0.changed.notify_waiters();
-        }
-    }
-    struct ResponseOwner(Rc<engine::Cancellation>);
-    impl Drop for ResponseOwner {
-        fn drop(&mut self) {
-            self.0.cancel(ApiError::cancelled());
         }
     }
     #[derive(Default)]
@@ -252,7 +249,7 @@ mod enabled {
         *operation.0.job.borrow_mut() = None;
         let cancel = Rc::new(engine::Cancellation::default());
         *operation.0.cancel.borrow_mut() = Some(cancel.clone());
-        let owner = ResponseOwner(cancel.clone());
+        let owner = residency::CancelOnDrop(cancel.clone());
         let transcriber = {
             let opening = async {
                 let mut transcriber = Recognizer::resolve(
@@ -574,7 +571,7 @@ mod enabled {
         *state.cancel.borrow_mut() = Some(cancel.clone());
         *state.job.borrow_mut() = Some(json!({"id":id,"state":"running","phase":"opening",
             "samples":samples.len(),"duration_seconds":duration_seconds,"error":null}));
-        let owner = ResponseOwner(cancel.clone());
+        let owner = residency::CancelOnDrop(cancel.clone());
         let (done, result) = oneshot::channel::<Result<Transcription, ApiError>>();
         let shared = controller.shared.clone();
         let worker = clumsy_runtime::spawn(async move {
@@ -701,7 +698,7 @@ mod enabled {
                     let operation = Operation(state.clone());
                     let cancel = Rc::new(engine::Cancellation::default());
                     *state.cancel.borrow_mut() = Some(cancel.clone());
-                    let response_owner = ResponseOwner(cancel.clone());
+                    let response_owner = residency::CancelOnDrop(cancel.clone());
                     let queue = fifo::Queue::new(2, Rc::new(Notify::new()));
                     let first = queue.enqueue()?;
                     first.wait().await;

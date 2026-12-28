@@ -530,7 +530,7 @@ async fn run(
         let _ = done.send(result);
     });
     controller.speech.worker.borrow_mut().replace(worker);
-    let owner = ResponseOwner(response_cancel);
+    let owner = residency::CancelOnDrop(response_cancel);
     let result = futures_util::select_biased! {
         result = result.fuse() => result.map_err(|_| ApiError::internal("speech worker stopped"))??,
         read = peer.peer_read().fuse() => return Err(transport::peer_error(read)),

@@ -49,7 +49,7 @@ impl Frontend {
             .await?;
         Self::new(filters).await
     }
-    /// Supplied F32 [128,513] coefficients permit independent frontend fixtures.
+    /// Supplied F32 `[128,513]` coefficients permit independent frontend fixtures.
     pub async fn new(filters: Tensor) -> Result<Self> {
         ensure!(
             filters.shape() == [MEL_BINS, N_FFT / 2 + 1]
@@ -103,7 +103,7 @@ impl Frontend {
     pub async fn extract(&self, waveform: &Tensor, sample_rate: u32) -> Result<Tensor> {
         self.extract_observed(waveform, sample_rate, |_, _| {}).await
     }
-    /// Return F32 [1,frames,128]. No normalization, tail padding, last-frame
+    /// Return F32 `[1,frames,128]`. No normalization, tail padding, last-frame
     /// removal or ASR dynamic-range compression is applied.
     pub async fn extract_observed(
         &self,
@@ -182,7 +182,7 @@ impl Frontend {
 //
 // Changes: fixed checked 24 kHz/1024/128 geometry, no NumPy dependency, and
 // explicit F32 assignment before Slaney area normalization as in the donor.
-/// F32 row-major [128,513] Slaney bank. Host-only deterministic coefficients.
+/// F32 row-major `[128,513]` Slaney bank. Host-only deterministic coefficients.
 pub fn mel_filters() -> Vec<f32> {
     let linear_step = 200.0f64 / 3.0;
     let minimum_log_mel = 1000.0 / linear_step;

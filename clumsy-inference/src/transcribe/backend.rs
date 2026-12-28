@@ -63,6 +63,9 @@ pub(crate) struct Transcription {
 }
 
 impl Recognizer {
+    /// Reject impossible requests before resolving a model. Each loaded backend
+    /// can impose a smaller limit based on its decoder context.
+    pub const MAX_NEW_TOKENS: usize = qwen3_asr::Transcriber::MAX_NEW_TOKENS;
     pub async fn resolve(identifier: &str, options: PretrainedOptions) -> Result<Self> {
         let path = Path::new(identifier);
         let (config, options) = if path.exists() {
@@ -117,7 +120,7 @@ impl Recognizer {
     pub fn max_new_tokens(&self) -> usize {
         match self {
             Self::Whisper(model, _) => model.config().max_target_positions.saturating_sub(2).min(446),
-            Self::Qwen3Asr(model, _) => model.max_new_tokens(),
+            Self::Qwen3Asr(..) => qwen3_asr::Transcriber::MAX_NEW_TOKENS,
         }
     }
 
@@ -135,9 +138,9 @@ impl Recognizer {
         };
         json!({"task":"audio_transcription", "architecture":architecture, "languages":languages,
             "language_detection":detection, "prompt":prompt, "timestamps":false,
-            "formats":["audio/wav","audio/webm"], "sample_rate":16000,
-            "input_sample_rate":{"min":8000,"max":48000}, "channels":1,
-            "max_duration_seconds":30, "max_new_tokens":self.max_new_tokens(),
+            "formats":["audio/wav","audio/webm"], "sample_rate":crate::audio_input::SAMPLE_RATE,
+            "input_sample_rate":{"min":8000,"max":crate::audio_input::MAX_INPUT_RATE}, "channels":1,
+            "max_duration_seconds":crate::audio_input::MAX_SECONDS, "max_new_tokens":self.max_new_tokens(),
             "dtype":dtype, "cached_decoding":cached})
     }
 

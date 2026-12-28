@@ -604,6 +604,7 @@ fn ensure_head(permit: &Admission) -> Result<(), ApiError> {
         Err(ApiError::internal("model transition requires the FIFO head"))
     }
 }
+/// Cancelling the HTTP future must not abandon the numerical worker.
 pub(super) struct CancelOnDrop(pub Rc<engine::Cancellation>);
 impl Drop for CancelOnDrop {
     fn drop(&mut self) {

@@ -515,7 +515,7 @@ impl Controller {
     /// cannot cancel a transition between retiring the old model and publishing
     /// the new attempt. The single slot is policy; retirement is per instance.
     pub async fn run(self: Rc<Self>, mut changes: mpsc::Receiver<Change>, stop: oneshot::Receiver<()>) {
-        let mut stop = Box::pin(stop.fuse());
+        let mut stop = stop.fuse();
         let mut active: Option<OwnedInstance> = None;
         loop {
             futures_util::select_biased! {

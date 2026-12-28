@@ -19,6 +19,7 @@ use std::collections::{
 pub(super) mod client;
 pub(super) mod image;
 
+pub(super) const DEFAULT_CALLS: u32 = 2;
 pub(super) const MAX_CALLS: u32 = 8;
 pub(super) const MAX_TITLE_BYTES: usize = 120;
 pub(super) const MAX_TEXT_BYTES: usize = 16 * 1024;
@@ -58,7 +59,7 @@ impl Default for Policy {
     fn default() -> Self {
         Self {
             tools: Vec::new(),
-            max_calls: 2,
+            max_calls: DEFAULT_CALLS,
             residency: residency::Policy::Resident,
             choice: client::Choice::default(),
             parallel: true,
@@ -112,11 +113,11 @@ impl Policy {
             ));
         }
         let max_calls = max_calls.unwrap_or(if image {
-            1
+            image::MAX_CALLS
         } else if tools.iter().any(|tool| matches!(tool, Selection::Function(_))) {
             MAX_CALLS
         } else {
-            2
+            DEFAULT_CALLS
         });
         if !(1..=MAX_CALLS).contains(&max_calls) {
             return Err(ApiError::invalid(
@@ -124,7 +125,7 @@ impl Policy {
                 "max_tool_calls must be between 1 and 8",
             ));
         }
-        if image && max_calls != 1 {
+        if image && max_calls != image::MAX_CALLS {
             return Err(ApiError::invalid(
                 "max_tool_calls",
                 "image_generation supports one image per response",

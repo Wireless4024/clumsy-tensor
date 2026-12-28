@@ -51,13 +51,6 @@ pub struct Message {
     pub content: String,
 }
 
-/// A message view for callers that already own their request text.
-#[derive(Clone, Copy, Debug, Serialize)]
-pub struct MessageRef<'a> {
-    pub role: Role,
-    pub content: &'a str,
-}
-
 /// Template-facing content. Image bytes stay with the caller; templates receive
 /// only an image marker in its original position among the text parts.
 #[derive(Clone, Debug, Serialize)]
@@ -102,11 +95,6 @@ trait ChatMessage: Serialize {
     fn role(&self) -> Role;
 }
 impl ChatMessage for Message {
-    fn role(&self) -> Role {
-        self.role
-    }
-}
-impl ChatMessage for MessageRef<'_> {
     fn role(&self) -> Role {
         self.role
     }
@@ -327,15 +315,6 @@ impl ChatTokenizer {
     pub fn render<'a>(
         &self,
         messages: &[Message],
-        options: impl Into<ChatOptions<'a>>,
-        today: ChatDate,
-    ) -> Result<String> {
-        self.render_messages(messages, options.into(), today, true)
-    }
-    /// Render borrowed message text without first allocating owned Message strings.
-    pub fn render_borrowed<'a>(
-        &self,
-        messages: &[MessageRef<'_>],
         options: impl Into<ChatOptions<'a>>,
         today: ChatDate,
     ) -> Result<String> {
@@ -608,22 +587,23 @@ mod tests {
                 content: "line\nnext".into(),
             },
         ];
-        let borrowed = owned.each_ref().map(|message| MessageRef {
+        let mut borrowed = owned.each_ref().map(|message| StructuredMessageRef {
             role: message.role,
-            content: &message.content,
+            content: ContentRef::Text(&message.content),
         });
         assert_eq!(
             tokenizer.render(&owned, false, "14 November 2026".parse()?)?,
-            tokenizer.render_borrowed(&borrowed, false, "14 November 2026".parse()?)?
+            tokenizer.render_structured(&borrowed, false, "14 November 2026".parse()?)?
         );
+        borrowed.reverse();
         assert!(
             tokenizer
-                .render_borrowed(&[borrowed[1], borrowed[0]], false, "14 November 2026".parse()?)
+                .render_structured(&borrowed, false, "14 November 2026".parse()?)
                 .is_err()
         );
         assert!(
             tokenizer
-                .render_borrowed(&[], false, "14 November 2026".parse()?)
+                .render_structured(&[], false, "14 November 2026".parse()?)
                 .is_err()
         );
         Ok(())
@@ -638,12 +618,12 @@ mod tests {
             "{% set literal = '%} {% generation %}' %}{{ literal }}",
             "{# {% generation %} #}"
         ))?;
-        let message = MessageRef {
+        let message = StructuredMessageRef {
             role: Role::User,
-            content: "hello",
+            content: ContentRef::Text("hello"),
         };
         assert_eq!(
-            tokenizer.render_borrowed(&[message], false, "14 November 2026".parse()?)?,
+            tokenizer.render_structured(&[message], false, "14 November 2026".parse()?)?,
             "A{% generation %}{% endgeneration %}%} {% generation %}"
         );
         Ok(())
@@ -705,10 +685,6 @@ mod tests {
             role: Role::User,
             content: "question".into(),
         }];
-        let borrowed = [MessageRef {
-            role: Role::User,
-            content: "question",
-        }];
         let structured = [StructuredMessageRef {
             role: Role::User,
             content: ContentRef::Text("question"),
@@ -729,7 +705,6 @@ mod tests {
             };
             let expected = format!("true:{level}:generate");
             assert_eq!(tokenizer.render(&messages, options, date)?, expected);
-            assert_eq!(tokenizer.render_borrowed(&borrowed, options, date)?, expected);
             assert_eq!(tokenizer.render_structured(&structured, options, date)?, expected);
             assert_eq!(tokenizer.render_with_tools(&tools, &[], options, date)?, expected);
             assert_eq!(

@@ -763,7 +763,7 @@ pub(super) fn capabilities(config: &TransformerConfig) -> Value {
 
 /// Serde invokes this only for a present field; container/field defaults cover
 /// omission. In particular, Some(None) retains an explicit JSON null.
-fn provided<'de, T: Deserialize<'de>, D: Deserializer<'de>>(
+pub(super) fn provided<'de, T: Deserialize<'de>, D: Deserializer<'de>>(
     deserializer: D,
 ) -> std::result::Result<Option<T>, D::Error> {
     T::deserialize(deserializer).map(Some)

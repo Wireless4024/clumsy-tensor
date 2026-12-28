@@ -332,7 +332,7 @@ impl Encoder {
         self.frontend.validate_waveform(waveform, sample_rate)?;
         self.config.validate_samples(waveform.numel(), sample_rate)
     }
-    /// Native embedding [enc_dim], with no L2 normalization or speaker-token
+    /// Native embedding `[enc_dim]`, with no L2 normalization or speaker-token
     /// lookup. The caller binds its serialized representation to this Base model.
     pub async fn encode(&self, waveform: &Tensor, sample_rate: u32) -> Result<Tensor> {
         self.encode_observed(waveform, sample_rate, |_, _| {}).await
@@ -358,8 +358,8 @@ impl Encoder {
         execution.finish().await?;
         result
     }
-    /// Direct [1,frames,128] native-dtype boundary for independent encoder
-    /// fixtures. Returns [1,enc_dim]; this bypasses waveform feature extraction.
+    /// Direct `[1,frames,128]` native-dtype boundary for independent encoder
+    /// fixtures. Returns `[1,enc_dim]`; this bypasses waveform feature extraction.
     pub async fn forward_features_observed(
         &self,
         features: &Tensor,

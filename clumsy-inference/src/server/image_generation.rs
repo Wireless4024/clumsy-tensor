@@ -102,13 +102,8 @@ mod enabled {
             .await
             .map_err(|e| ApiError::invalid("configuration", format!("{e:#}")))?;
             if let Some(directory) = &self.text_encoder_adapter {
-                use clumsy_nn::peft::{
-                    AdapterFile,
-                    CONFIG,
-                    WEIGHTS,
-                };
                 let invalid = |e| ApiError::invalid("text_encoder_adapter", format!("{e:#}"));
-                let file = AdapterFile::open_peft_files(directory.join(CONFIG), directory.join(WEIGHTS))
+                let file = clumsy_nn::peft::AdapterFile::open_directory(directory)
                     .await
                     .map_err(invalid)?;
                 sources = sources.with_text_encoder_adapter(file).map_err(invalid)?;
@@ -288,13 +283,6 @@ mod enabled {
             self.0.progress.borrow_mut().take();
             self.0.busy.set(false);
             self.0.changed.notify_waiters();
-        }
-    }
-    /// Cancelling the HTTP future must not abandon the numerical worker.
-    struct ResponseOwner(Rc<engine::Cancellation>);
-    impl Drop for ResponseOwner {
-        fn drop(&mut self) {
-            self.0.cancel(ApiError::cancelled());
         }
     }
     #[derive(Default)]
@@ -1070,7 +1058,7 @@ mod enabled {
         // Known conversion/PNG/base64/JSON backing, separate from the pipeline's
         // own latent/prefix/RGBA charges. This is not an activation estimator.
         let workspace = (parameters.width * parameters.height) as u64 * 64 + 1024 * 1024;
-        let owner = ResponseOwner(cancel.clone());
+        let owner = residency::CancelOnDrop(cancel.clone());
         let (done, result) = oneshot::channel();
         let shared = controller.shared.clone();
         let worker = clumsy_runtime::spawn(async move {
@@ -1307,7 +1295,7 @@ mod enabled {
                     let cancel = Rc::new(engine::Cancellation::default());
                     *state.cancel.borrow_mut() = Some(cancel.clone());
                     *state.job.borrow_mut() = Some(json!({"state":"running"}));
-                    let response_owner = ResponseOwner(cancel.clone());
+                    let response_owner = residency::CancelOnDrop(cancel.clone());
                     let mut request_runtime = runtime()?;
                     let (work, gate) = gated_read().await?;
                     let cleanup = async {

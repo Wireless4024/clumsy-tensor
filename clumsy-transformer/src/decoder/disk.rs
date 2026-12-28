@@ -7,6 +7,7 @@ use super::{
         CopyValue,
     },
     state::{
+        HOST_COPY_CHUNK,
         StateCheckpoint,
         StateData,
     },
@@ -68,7 +69,6 @@ use std::{
 
 const MAX_RESTART_RECORDS: usize = 64;
 const MAX_INDEX_BYTES: u64 = 1024 * 1024;
-const MAX_CHUNK_BYTES: usize = 4 * 1024 * 1024;
 const RESTART_VERSION: u32 = 2;
 
 /// Each namespace identifies immutable model artifacts and interpretation. It
@@ -220,9 +220,10 @@ impl PendingFile {
         let mut end = 0u64;
         for part in &checksums {
             ensure!(
-                part.bytes != 0 && part.bytes <= MAX_CHUNK_BYTES && part.offset == end,
-                "disk record writes have a gap or overlap"
+                (1..=HOST_COPY_CHUNK).contains(&part.bytes),
+                "invalid disk record chunk size"
             );
+            ensure!(part.offset == end, "disk record writes have a gap or overlap");
             end = end
                 .checked_add(part.bytes as u64)
                 .context("disk record extent overflow")?;
@@ -1117,9 +1118,10 @@ fn verify_file(path: &Path, record: &RecordMetadata) -> Result<()> {
     let mut buffer = vec![0u8; 64 * 1024];
     for checksum in &record.checksums {
         ensure!(
-            checksum.offset == cursor && checksum.bytes > 0 && checksum.bytes <= MAX_CHUNK_BYTES,
-            "invalid disk integrity extent"
+            (1..=HOST_COPY_CHUNK).contains(&checksum.bytes),
+            "invalid disk record chunk size"
         );
+        ensure!(checksum.offset == cursor, "invalid disk integrity extent");
         file.seek(SeekFrom::Start(cursor))?;
         let mut remaining = checksum.bytes;
         let mut digest = Sha256::new();

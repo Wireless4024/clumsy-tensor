@@ -3,6 +3,7 @@
 use super::{
     DecodedAudio,
     MAX_AUDIO_BYTES,
+    MAX_SECONDS,
     resample,
 };
 use anyhow::{
@@ -26,7 +27,7 @@ use webm_iterable::{
 
 const RATE: usize = 48_000;
 const MAX_PACKET_SAMPLES: usize = RATE * 120 / 1000;
-const MAX_SAMPLES: usize = RATE * 30;
+const MAX_OPUS_SAMPLES: usize = RATE * MAX_SECONDS;
 
 #[derive(Default)]
 struct Track {
@@ -107,7 +108,7 @@ impl Audio {
             decoded: 0,
             // Priming and one final padded packet may extend the encoded stream
             // beyond 30 seconds; discarded packets cannot authorize unbounded work.
-            decode_limit: MAX_SAMPLES + skip + MAX_PACKET_SAMPLES,
+            decode_limit: MAX_OPUS_SAMPLES + skip + MAX_PACKET_SAMPLES,
             pcm: Vec::new(),
             frame: vec![0; MAX_PACKET_SAMPLES * channels],
         })
@@ -138,7 +139,7 @@ impl Audio {
         self.decoded = self.decoded.checked_add(count).context("Opus sample count overflow")?;
         ensure!(
             self.decoded <= self.decode_limit,
-            "WebM decoded duration exceeds the 30-second ingress bound"
+            "WebM decoded duration exceeds the {MAX_SECONDS}-second ingress bound"
         );
         let trim = ns_samples(padding.unsigned_abs())?;
         ensure!(trim <= count, "WebM discard padding exceeds its block");
@@ -148,8 +149,8 @@ impl Audio {
         let end = count - if padding > 0 { trim } else { 0 };
         ensure!(start <= end, "WebM priming and discard padding overlap");
         ensure!(
-            self.pcm.len() + end - start <= MAX_SAMPLES,
-            "WebM duration exceeds 30 seconds"
+            self.pcm.len() + end - start <= MAX_OPUS_SAMPLES,
+            "WebM duration exceeds {MAX_SECONDS} seconds"
         );
         self.pcm.extend(
             self.frame[start * self.channels..end * self.channels]

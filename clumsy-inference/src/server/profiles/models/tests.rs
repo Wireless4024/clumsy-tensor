@@ -1,26 +1,6 @@
 use super::*;
 
-struct Directory(PathBuf);
-impl Directory {
-    fn new() -> Result<Self> {
-        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../target")
-            .join(format!(
-                "model-registry-{}-{}",
-                std::process::id(),
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)?
-                    .as_nanos()
-            ));
-        fs::create_dir_all(&path)?;
-        Ok(Self(path))
-    }
-}
-impl Drop for Directory {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
+use crate::server::fixture::Directory;
 fn record(id: &str, model: &str) -> Record {
     Record {
         id: id.into(),

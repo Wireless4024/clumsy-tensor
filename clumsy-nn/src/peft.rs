@@ -98,14 +98,19 @@ impl AdapterFile {
     pub async fn open(path: impl AsRef<Path>) -> Result<Self> {
         let path = path.as_ref();
         if path.is_dir() {
-            return Self::open_peft_files(path.join(CONFIG), path.join(WEIGHTS)).await;
+            return Self::open_directory(path).await;
         }
         ensure!(
             path.extension().is_some_and(|e| e == "safetensors"),
-            "expected PEFT directory or .safetensors file, not {}",
+            "adapter factors are read from safetensors and {} is not a .safetensors file; a pickled adapter_model.bin is not read",
             path.display()
         );
         Self::open_peft_files(path.with_file_name(CONFIG), path).await
+    }
+    /// Open only the standard PEFT pair in a directory, not a named factor file.
+    pub async fn open_directory(directory: impl AsRef<Path>) -> Result<Self> {
+        let directory = directory.as_ref();
+        Self::open_peft_files(directory.join(CONFIG), directory.join(WEIGHTS)).await
     }
     /// Open the configuration and factor files already resolved by a transport.
     pub async fn open_peft_files(config: impl AsRef<Path>, weights: impl AsRef<Path>) -> Result<Self> {

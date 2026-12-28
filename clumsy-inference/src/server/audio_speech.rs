@@ -140,12 +140,6 @@ mod enabled {
             self.0.changed.notify_waiters();
         }
     }
-    struct ResponseOwner(Rc<engine::Cancellation>);
-    impl Drop for ResponseOwner {
-        fn drop(&mut self) {
-            self.0.cancel(ApiError::cancelled());
-        }
-    }
     #[derive(Default)]
     pub(crate) struct Manager {
         configured: RefCell<Option<Rc<Configured>>>,
@@ -273,7 +267,7 @@ mod enabled {
         *operation.0.job.borrow_mut() = None;
         let cancel = Rc::new(engine::Cancellation::default());
         *operation.0.cancel.borrow_mut() = Some(cancel.clone());
-        let owner = ResponseOwner(cancel.clone());
+        let owner = residency::CancelOnDrop(cancel.clone());
         let synthesizer = {
             let opening = async {
                 let source = Synthesizer::resolve(
@@ -890,7 +884,7 @@ mod enabled {
                     .map_err(ApiError::internal);
             }
             Reply::Wav(result) => {
-                let owner = ResponseOwner(response_cancel);
+                let owner = residency::CancelOnDrop(response_cancel);
                 let result = futures_util::select_biased! {
                     result = result.fuse() => result.map_err(|_| ApiError::internal("speech worker stopped"))??,
                     read = peer.peer_read().fuse() => return Err(transport::peer_error(read)),

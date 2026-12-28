@@ -1,16 +1,16 @@
 //! Resolve a model's adapter from a local path or immutable Hub snapshot.
 use super::PretrainedOptions;
-use anyhow::{
-    Context,
-    ensure,
+#[cfg(feature = "hf-hub")]
+use anyhow::Context;
+use anyhow::ensure;
+#[cfg(feature = "hf-hub")]
+use clumsy_nn::peft::{
+    CONFIG,
+    WEIGHTS,
 };
 use clumsy_nn::{
     Result,
-    peft::{
-        AdapterFile,
-        CONFIG,
-        WEIGHTS,
-    },
+    peft::AdapterFile,
 };
 use std::path::{
     Path,
@@ -77,26 +77,19 @@ impl AdapterSource {
             super::validate_relative(&options.subfolder)?;
         }
         let path = Path::new(identifier);
-        let (config, weights, revision) = if path.is_dir() {
-            let directory = path.join(&options.subfolder);
-            (directory.join(CONFIG), directory.join(WEIGHTS), None)
+        let (file, revision) = if path.is_dir() {
+            (AdapterFile::open_directory(path.join(&options.subfolder)).await?, None)
         } else if path.is_file() {
-            ensure!(
-                path.extension().is_some_and(|extension| extension == "safetensors"),
-                "adapter factors are read from safetensors and {identifier} is not a .safetensors file; a pickled \
-                 adapter_model.bin is not read"
-            );
             ensure!(options.subfolder.is_empty(), "an adapter file cannot have a subfolder");
-            let directory = path.parent().context("adapter file has no parent directory")?;
-            (directory.join(CONFIG), path.to_owned(), None)
+            (AdapterFile::open(path).await?, None)
         } else {
             ensure!(
                 !path.is_absolute() && !identifier.starts_with('.'),
                 "local adapter path does not exist: {identifier}"
             );
-            hub(identifier, options).await?
+            let (config, weights, revision) = hub(identifier, options).await?;
+            (AdapterFile::open_peft_files(config, weights).await?, revision)
         };
-        let file = AdapterFile::open_peft_files(config, weights).await?;
         log::info!(
             "adapter_resolved source={identifier} revision={} modules={} rank={} alpha={}",
             revision.as_deref().unwrap_or("local"),

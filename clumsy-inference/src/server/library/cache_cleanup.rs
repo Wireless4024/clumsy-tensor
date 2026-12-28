@@ -6,6 +6,7 @@
 //! Other applications' live readers are not registered here. The caller excludes
 //! Clumsy's active owners and durably stores the plan before executing it.
 use super::*;
+use crate::server::profiles::real_directory;
 use std::{
     collections::{
         BTreeMap,
@@ -169,21 +170,6 @@ impl Layout {
             .context("cache blob name is not UTF-8")?;
         self.blob(name)?;
         Ok(name.into())
-    }
-}
-
-fn real_directory(path: &Path, missing: bool) -> Result<bool> {
-    match fs::symlink_metadata(path) {
-        Ok(metadata) => {
-            ensure!(
-                metadata.file_type().is_dir(),
-                "cache parent is not a real directory: {}",
-                path.display()
-            );
-            Ok(true)
-        }
-        Err(error) if missing && error.kind() == io::ErrorKind::NotFound => Ok(false),
-        Err(error) => Err(error).with_context(|| format!("inspect cache directory {}", path.display())),
     }
 }
 

@@ -177,9 +177,7 @@ impl HubReference {
     }
 
     pub(super) fn apply_options(&self, options: &mut super::PretrainedOptions) -> Result<()> {
-        // This API predates optional selectors: its concrete `main` and empty
-        // subfolder are defaults. Request-facing APIs retain optional selectors
-        // and reject conflicts before reaching this lower-level boundary.
+        // Here `main` and an empty subfolder are defaults, not explicit selectors.
         let revision = self.resolve_revision((options.revision != "main").then_some(options.revision.as_str()))?;
         if let Some(revision) = revision {
             options.revision = revision.to_owned();

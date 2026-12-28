@@ -14,20 +14,21 @@ struct Phase {
 /// The caller has validated nonempty, finite normalized samples, an integer
 /// source rate in 8000..=48000, and a source duration of at most 30 seconds.
 pub(super) fn to_16khz(samples: Vec<f32>, rate: u32) -> Vec<f32> {
+    const TARGET_RATE: u32 = super::SAMPLE_RATE as u32;
     // Preserve every input bit, including signed zero, at the model's rate.
-    if rate == 16_000 {
+    if rate == TARGET_RATE {
         return samples;
     }
-    let (mut a, mut b) = (rate, 16_000);
+    let (mut a, mut b) = (rate, TARGET_RATE);
     while b != 0 {
         (a, b) = (b, a % b);
     }
     let down = (rate / a) as usize;
-    let up = (16_000 / a) as usize;
+    let up = (TARGET_RATE / a) as usize;
     let base = down.min(up) as f64 * 0.99;
     let width = (6. * down as f64 / base).ceil() as isize;
     // U64 also covers the largest permitted numerator on 32-bit hosts.
-    let length = (samples.len() as u64 * 16_000).div_ceil(u64::from(rate)) as usize;
+    let length = (samples.len() as u64 * u64::from(TARGET_RATE)).div_ceil(u64::from(rate)) as usize;
     // Only the compact support around each phase's center can contribute.
     // This bounds each phase to at most 39 taps, even for coprime source rates;
     // a dense rational-rate filter bank could otherwise require gigabytes.

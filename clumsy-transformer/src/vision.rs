@@ -41,13 +41,10 @@ pub(crate) async fn weight(shape: &[usize], name: &str, variables: &VarBuilder) 
     Ok(weight)
 }
 pub(crate) fn stored_state(source: &SourceArchive<'_>) -> Result<Option<clumsy_nn::PlacementInventory>> {
-    (source.index_metadata().contains_key(clumsy_nn::STATE_METADATA_KEY)
-        || source
-            .shards()
-            .iter()
-            .any(|shard| shard.metadata.contains_key(clumsy_nn::STATE_METADATA_KEY)))
-    .then(|| source.inspect_state())
-    .transpose()
+    source
+        .has_schema(clumsy_nn::STATE_METADATA_KEY)
+        .then(|| source.inspect_state())
+        .transpose()
 }
 /// Check the actual paired source, not just the model config: a pre-adapted
 /// HF archive, like a packed native checkpoint, has no dense training master.

@@ -764,12 +764,7 @@ impl TextEncoder {
 }
 
 fn dense_inventory(source: &SourceArchive<'_>) -> Result<clumsy_nn::PlacementInventory> {
-    if source.index_metadata().contains_key(clumsy_nn::STATE_METADATA_KEY)
-        || source
-            .shards()
-            .iter()
-            .any(|s| s.metadata.contains_key(clumsy_nn::STATE_METADATA_KEY))
-    {
+    if source.has_schema(clumsy_nn::STATE_METADATA_KEY) {
         source.inspect_state()
     } else {
         source.inspect()

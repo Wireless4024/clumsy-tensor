@@ -117,13 +117,7 @@ impl<'a> SourceArchive<'a> {
             return Ok(self);
         }
         ensure!(
-            !self.index_metadata.contains_key(crate::STATE_METADATA_KEY)
-                && !self.index_metadata.contains_key(super::MODEL_METADATA_KEY)
-                && !self
-                    .shards
-                    .iter()
-                    .any(|shard| shard.metadata.contains_key(crate::STATE_METADATA_KEY)
-                        || shard.metadata.contains_key(super::MODEL_METADATA_KEY)),
+            !self.has_schema(crate::STATE_METADATA_KEY) && !self.has_schema(super::MODEL_METADATA_KEY),
             "HF FP8 interpretation conflicts with native checkpoint metadata"
         );
         let mut weights = BTreeMap::new();

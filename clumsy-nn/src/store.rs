@@ -512,6 +512,18 @@ impl VarStore {
         })
         .await
     }
+    fn existing(&self, request: &Request<'_>) -> Result<Option<Tensor>> {
+        validate_policy(request)?;
+        let Some(entry) = self.lookup(request.name)? else {
+            return Ok(None);
+        };
+        ensure!(entry.role() == request.role, "state role mismatch for {}", request.name);
+        validate(entry.tensor(), request)?;
+        if let Some(policy) = &request.policy {
+            self.declare_parameter_policy(request.name, policy.clone())?;
+        }
+        Ok(Some(entry.tensor().clone()))
+    }
     /// Call user initialization only on a miss and outside the registry borrow.
     /// A conflicting reentrant insertion is an error, never silently replaced.
     pub async fn get_or_init_with(
@@ -520,14 +532,8 @@ impl VarStore {
         init: impl AsyncFnOnce() -> Result<TensorMut>,
     ) -> Result<Tensor> {
         valid_name(request.name)?;
-        validate_policy(request)?;
-        if let Some(entry) = self.lookup(request.name)? {
-            ensure!(entry.role() == request.role, "state role mismatch for {}", request.name);
-            validate(entry.tensor(), request)?;
-            if let Some(policy) = &request.policy {
-                self.declare_parameter_policy(request.name, policy.clone())?;
-            }
-            return Ok(entry.tensor().clone());
+        if let Some(tensor) = self.existing(request)? {
+            return Ok(tensor);
         }
         ensure!(!self.lookup_only, "missing checkpoint value {}", request.name);
         ensure!(
@@ -619,14 +625,8 @@ impl crate::Backend for VarStore {
         if let Some(init) = init.filter(|_| !self.lookup_only) {
             return self.get_or_init(request, init).await;
         }
-        validate_policy(request)?;
-        let entry = self.entry(request.name)?;
-        ensure!(entry.role() == request.role, "state role mismatch for {}", request.name);
-        validate(entry.tensor(), request)?;
-        if let Some(policy) = &request.policy {
-            self.declare_parameter_policy(request.name, policy.clone())?;
-        }
-        Ok(entry.tensor().clone())
+        self.existing(request)?
+            .with_context(|| format!("unknown state {}", request.name))
     }
     async fn get_existing(&self, name: &str) -> Result<Tensor> {
         self.get(name)

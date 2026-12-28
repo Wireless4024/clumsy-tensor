@@ -128,21 +128,6 @@ pub(crate) fn paths_reference_storage<'a>(storage: &Path, paths: impl IntoIterat
     Ok(false)
 }
 
-fn real_directory(path: &Path, missing: bool) -> Result<bool> {
-    match fs::symlink_metadata(path) {
-        Ok(metadata) => {
-            ensure!(
-                metadata.file_type().is_dir(),
-                "managed path is not a real directory: {}",
-                path.display()
-            );
-            Ok(true)
-        }
-        Err(error) if missing && error.kind() == std::io::ErrorKind::NotFound => Ok(false),
-        Err(error) => Err(error).with_context(|| format!("inspect managed directory {}", path.display())),
-    }
-}
-
 #[derive(Clone, Debug)]
 pub(crate) struct Removal {
     root: PathBuf,
@@ -289,15 +274,7 @@ mod tests {
 
     #[test]
     fn file_references_resolve_relative_paths_symlinks_and_missing_descendants() -> Result<()> {
-        struct Directory(PathBuf);
-        impl Drop for Directory {
-            fn drop(&mut self) {
-                let _ = fs::remove_dir_all(&self.0);
-            }
-        }
-        let root = Directory(std::env::current_dir()?.join("target").join(format!(
-            "storage-references-{}-{}", std::process::id(),
-            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_nanos())));
+        let root = crate::server::fixture::Directory::new()?;
         let storage = root.0.join("owned");
         let outside = root.0.join("outside");
         fs::create_dir_all(storage.join("hub"))?;

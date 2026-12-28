@@ -21,11 +21,7 @@ pub(crate) fn hf_weights(
     host_only: impl Fn(&str) -> bool,
 ) -> bool {
     !source.is_gguf()
-        && !source.index_metadata().contains_key(clumsy_nn::STATE_METADATA_KEY)
-        && !source
-            .shards()
-            .iter()
-            .any(|s| s.metadata.contains_key(clumsy_nn::STATE_METADATA_KEY))
+        && !source.has_schema(clumsy_nn::STATE_METADATA_KEY)
         && source.tensors().iter().all(|(name, t)| {
             host_only(name)
                 || matches!(t.tensor_dtype(), Ok(clumsy_nn::DType::BF16 | clumsy_nn::DType::F32))

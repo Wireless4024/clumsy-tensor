@@ -28,7 +28,13 @@ use std::{
 /// Maximum number of lanes the workload observer can record in a single shape.
 pub const MAX_LANES: usize = 64;
 const MAX_ENTRIES: usize = 256;
-const MAX_JSON_BYTES: usize = 2 * 1024 * 1024;
+/// Upper bound for a serialized workload snapshot. Read one extra byte to detect truncation.
+pub const MAX_JSON_BYTES: usize = 2 * 1024 * 1024;
+
+fn check_json_size(json: &str) -> Result<()> {
+    ensure!(json.len() <= MAX_JSON_BYTES, "workload snapshot exceeds 2 MiB");
+    Ok(())
+}
 
 /// Collection costs are bounded independently of request count and context size.
 /// Sampling is a deterministic stride over successful appends. Every decay
@@ -217,6 +223,13 @@ pub struct WorkloadSnapshot {
     pub entries: Vec<WorkloadEntry>,
 }
 impl WorkloadSnapshot {
+    /// Serialize a snapshot for later restoration by [`WorkloadObserver::from_json`].
+    pub fn to_json(&self) -> Result<String> {
+        self.validate()?;
+        let json = serde_json::to_string(self)?;
+        check_json_size(&json)?;
+        Ok(json)
+    }
     fn validate(&self) -> Result<()> {
         ensure!(self.version == 1, "unsupported workload snapshot version");
         self.config.validate()?;
@@ -506,7 +519,7 @@ impl WorkloadObserver {
     /// Validate a bounded sidecar against the application's current identity.
     /// Save/load outside the token path; this method does not access a filesystem.
     pub fn from_json(expected: &WorkloadIdentity, config: WorkloadConfig, json: &str) -> Result<Self> {
-        ensure!(json.len() <= MAX_JSON_BYTES, "workload snapshot exceeds 2 MiB");
+        check_json_size(json)?;
         let mut snapshot: WorkloadSnapshot = serde_json::from_str(json).context("invalid workload snapshot")?;
         snapshot.validate()?;
         ensure!(&snapshot.identity == expected, "workload snapshot identity mismatch");

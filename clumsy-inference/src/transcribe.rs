@@ -68,8 +68,9 @@ pub(crate) async fn run(options: Options) -> anyhow::Result<()> {
     };
 
     ensure!(
-        (1..=512).contains(&options.max_new_tokens),
-        "max-new-tokens must be in 1..=512 and fit the selected backend"
+        (1..=Recognizer::MAX_NEW_TOKENS).contains(&options.max_new_tokens),
+        "max-new-tokens must be in 1..={} and fit the selected backend",
+        Recognizer::MAX_NEW_TOKENS
     );
     let file = File::open(&options.audio).with_context(|| format!("open {}", options.audio.display()))?;
     let mut bytes = Vec::new();

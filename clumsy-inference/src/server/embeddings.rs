@@ -384,12 +384,9 @@ pub(super) async fn configure(
             .await
             .map_err(|e| ApiError::invalid("source", format!("{e:#}")))?;
             if let Some(directory) = &settings.adapter {
-                let file = clumsy_nn::peft::AdapterFile::open_peft_files(
-                    directory.join(clumsy_nn::peft::CONFIG),
-                    directory.join(clumsy_nn::peft::WEIGHTS),
-                )
-                .await
-                .map_err(|e| ApiError::invalid("adapter", format!("{e:#}")))?;
+                let file = clumsy_nn::peft::AdapterFile::open_directory(directory)
+                    .await
+                    .map_err(|e| ApiError::invalid("adapter", format!("{e:#}")))?;
                 embedder
                     .with_adapter(file)
                     .map_err(|e| ApiError::invalid("adapter", format!("{e:#}")))

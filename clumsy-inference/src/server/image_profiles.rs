@@ -233,16 +233,13 @@ pub(super) struct RequestSettings {
     #[schemars(extend("pattern" = "^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$", "x-hidden" = true))]
     pub profile: String,
     /// Select a built-in recipe; omit to preserve the saved source, null for local paths.
-    #[serde(default, deserialize_with = "provided")]
+    #[serde(default, deserialize_with = "configuration::provided")]
     #[schemars(with = "Option<String>", extend("x-hidden" = true))]
     pub preset: Option<Option<String>>,
     /// Omitted members inherit saved settings. Supplied objects replace that member.
     #[serde(default)]
     #[schemars(with = "Settings", title = "Image settings", extend("x-group" = true))]
     pub overrides: serde_json::Map<String, Value>,
-}
-fn provided<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Option<Option<String>>, D::Error> {
-    Option::<String>::deserialize(d).map(Some)
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -429,35 +426,14 @@ pub(super) async fn handle(
 #[cfg(test)]
 mod tests {
     use super::*;
-    struct Directory(PathBuf);
-    impl Directory {
-        fn new() -> Self {
-            Self(
-                PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-                    .join("../target")
-                    .join(format!(
-                        "image-profiles-{}-{}",
-                        std::process::id(),
-                        std::time::SystemTime::now()
-                            .duration_since(std::time::UNIX_EPOCH)
-                            .unwrap()
-                            .as_nanos()
-                    )),
-            )
-        }
-    }
-    impl Drop for Directory {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
-        }
-    }
+    use crate::server::fixture::Directory;
     fn request(value: Value) -> RequestSettings {
         serde_json::from_value(value).unwrap()
     }
 
     #[test]
     fn discovered_device_is_only_the_unsaved_default() -> Result<()> {
-        let directory = Directory::new();
+        let directory = Directory::new()?;
         let mut profile = Profile::resolve(
             Some(&directory.0),
             request(json!({"profile":"device-default","overrides":{
@@ -492,7 +468,7 @@ mod tests {
     #[cfg(all(unix, feature = "image-io"))]
     #[test]
     fn adapter_lookup_protects_both_link_and_weight_storage() -> Result<()> {
-        let root = Directory::new();
+        let root = Directory::new()?;
         let adapter = root.0.join("style");
         let storage = root.0.join("owned");
         fs::create_dir_all(&adapter)?;
@@ -539,7 +515,7 @@ mod tests {
 
     #[test]
     fn image_defaults_share_root_survive_reopen_and_preserve_explicit_resets() -> Result<()> {
-        let directory = Directory::new();
+        let directory = Directory::new()?;
         let mut profile = Profile::resolve(
             Some(&directory.0),
             request(json!({"profile":"local-image", "overrides":{
@@ -603,7 +579,7 @@ mod tests {
     }
     #[test]
     fn preset_profiles_retain_logical_sources_and_no_profile_is_disposable() -> Result<()> {
-        let directory = Directory::new();
+        let directory = Directory::new()?;
         let body = json!({"profile":"qwen-preset","preset":"qwen-image-2.1-q8-gguf","overrides":{"device":"cuda(0)"}});
         let mut profile = Profile::resolve(Some(&directory.0), request(body.clone()), DeviceSelector::Cpu)?;
         profile.save(true)?;
@@ -630,7 +606,7 @@ mod tests {
 
     #[test]
     fn selecting_edit_recipe_resets_source_defaults_only_when_explicitly_changed() -> Result<()> {
-        let directory = Directory::new();
+        let directory = Directory::new()?;
         let mut generation = Profile::resolve(
             Some(&directory.0),
             request(

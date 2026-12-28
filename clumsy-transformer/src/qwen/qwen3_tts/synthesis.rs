@@ -1034,7 +1034,7 @@ fn attention_work(c: &crate::qwen::dense::Config, rows: usize, keys: usize, sms:
     } else {
         c.num_attention_heads
     };
-    // The owner caps split-KV at128 and one split per key block, and uses one
+    // The owner caps split-KV at 128 and one split per key block, and uses one
     // split when query tiles already occupy the device. Sixteen is the smallest
     // exported key tile, so this bounds every successful inference dispatch.
     let splits = if sms == 0

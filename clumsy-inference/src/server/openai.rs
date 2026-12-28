@@ -480,7 +480,7 @@ pub(super) async fn execute(
         spec.reasoning.as_ref(),
         spec.thinking_budget,
         spec.answer_reserve_tokens,
-        spec.max_output_tokens.unwrap_or(128),
+        spec.max_output_tokens.unwrap_or(DEFAULT_MAX_OUTPUT_TOKENS),
     )?;
     let policy = tools::Policy::new(
         &spec.tools,
@@ -501,7 +501,7 @@ pub(super) async fn execute(
     if policy.enabled() || tool_history {
         let history = history(&spec.input, spec.instructions)?;
         let stream = spec.stream;
-        let requested = spec.max_output_tokens.unwrap_or(128);
+        let requested = spec.max_output_tokens.unwrap_or(DEFAULT_MAX_OUTPUT_TOKENS);
         let instructions = spec.instructions.map(str::to_owned);
         // The saved image is client output, not server inference input. Release
         // its transport body before the response, including nonstreaming waits.
@@ -522,7 +522,7 @@ pub(super) async fn execute(
     let input = reasoning::prepare(
         service,
         reasoning.as_ref(),
-        spec.max_output_tokens.unwrap_or(128),
+        spec.max_output_tokens.unwrap_or(DEFAULT_MAX_OUTPUT_TOKENS),
         0,
         |state| {
             let (rendered, _) = reasoning::render(&ready.tokenizer, &messages, date, state.cloned())?;
@@ -543,7 +543,7 @@ pub(super) async fn execute(
         sampling,
         input,
         instructions: spec.instructions.map(str::to_owned),
-        requested_limit: spec.max_output_tokens.unwrap_or(128),
+        requested_limit: spec.max_output_tokens.unwrap_or(DEFAULT_MAX_OUTPUT_TOKENS),
     };
     let output = service.start_prepared(prepared, permit.clone())?;
     transport::respond(output, spec.stream, peer, false, chat_usage).await

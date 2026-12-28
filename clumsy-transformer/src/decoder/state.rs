@@ -1169,7 +1169,7 @@ impl TransferRetirement {
     }
 }
 const HOST_COPY_JOBS: usize = 2;
-const HOST_COPY_CHUNK: usize = 4 * 1024 * 1024;
+pub(super) const HOST_COPY_CHUNK: usize = 4 * 1024 * 1024;
 const HOST_COPY_SLOTS: usize = 2;
 fn host_resources<'a>(
     config: super::DecoderConfig,
@@ -1249,12 +1249,6 @@ pub struct RecurrentManifest {
 impl StateManifest {
     pub fn end(&self) -> usize {
         self.end
-    }
-    pub fn histories(&self) -> &[HistoryManifest] {
-        &self.histories
-    }
-    pub fn recurrent(&self) -> &[RecurrentManifest] {
-        &self.recurrent
     }
 }
 #[derive(Clone)]

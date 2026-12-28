@@ -54,6 +54,18 @@ const MAX_PROFILE_DEPTH: usize = 32;
 pub(super) mod catalog;
 pub(super) mod models;
 
+/// Do not follow a symlink in place of a profile or cache directory.
+pub(super) fn real_directory(path: &Path, allow_missing: bool) -> Result<bool> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) => {
+            ensure!(metadata.is_dir(), "expected a real directory: {}", path.display());
+            Ok(true)
+        }
+        Err(error) if allow_missing && error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error).with_context(|| format!("inspect directory {}", path.display())),
+    }
+}
+
 /// A complete deployment policy; omitted request fields come from this snapshot,
 /// never from the installed binary's first-boot template.
 #[derive(Clone, Copy, Serialize, Deserialize)]
@@ -676,23 +688,7 @@ mod tests {
 
     #[test]
     fn hub_namespace_and_streaming_overrides_use_the_merged_settings() -> Result<()> {
-        struct Directory(PathBuf);
-        impl Drop for Directory {
-            fn drop(&mut self) {
-                let _ = fs::remove_dir_all(&self.0);
-            }
-        }
-        let directory = Directory(
-            PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-                .join("../target")
-                .join(format!(
-                    "inference-profiles-{}-{}",
-                    std::process::id(),
-                    std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)?
-                        .as_nanos()
-                )),
-        );
+        let directory = crate::server::fixture::Directory::new()?;
         let key = profile_key("Qwen/Qwen3.5-0.8B")?;
         assert_eq!(key, Path::new("Qwen/Qwen3.5-0.8B"));
         for source in ["org/../model", "org/..", "org/", "org//model", "../missing-model"] {

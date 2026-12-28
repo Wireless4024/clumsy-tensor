@@ -339,7 +339,7 @@ mod linux {
                             }}
                         },
                         Input::Create {instructions,max_output_tokens,auto_compact}=>{
-                            let settings=SessionSettings {instructions:instructions.unwrap_or_default(),max_output_tokens:max_output_tokens.unwrap_or(128),auto_compact:auto_compact.unwrap_or(true)};
+                            let settings=SessionSettings {instructions:instructions.unwrap_or_default(),max_output_tokens:max_output_tokens.unwrap_or(DEFAULT_MAX_OUTPUT_TOKENS),auto_compact:auto_compact.unwrap_or(true)};
                             match service.create_session(settings) {Ok(id)=>{current=Some(id.clone());writer.value("session.selected",json!({"session_id":id})).await?;},Err(error)=>writer.error(error).await?}
                         },
                         Input::Select {session_id}=>{

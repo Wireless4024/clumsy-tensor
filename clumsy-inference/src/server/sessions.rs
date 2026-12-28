@@ -20,7 +20,7 @@ pub(super) struct CompactionSupport {
 }
 
 fn default_limit() -> u32 {
-    128
+    DEFAULT_MAX_OUTPUT_TOKENS
 }
 fn default_auto() -> bool {
     true
@@ -39,7 +39,7 @@ impl Default for SessionSettings {
     fn default() -> Self {
         Self {
             instructions: String::new(),
-            max_output_tokens: 128,
+            max_output_tokens: DEFAULT_MAX_OUTPUT_TOKENS,
             auto_compact: true,
         }
     }

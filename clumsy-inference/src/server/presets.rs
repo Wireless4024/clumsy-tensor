@@ -188,13 +188,10 @@ pub(super) fn list() -> Value {
 struct RequestPreset {
     preset: String,
     profile: Option<String>,
-    #[serde(default, deserialize_with = "provided_path")]
+    #[serde(default, deserialize_with = "configuration::provided")]
     cache_dir: Option<Option<PathBuf>>,
     #[serde(default)]
     offline: bool,
-}
-fn provided_path<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Option<Option<PathBuf>>, D::Error> {
-    Option::<PathBuf>::deserialize(d).map(Some)
 }
 #[derive(Clone, Serialize)]
 pub(super) struct Selection {
@@ -363,18 +360,10 @@ pub(super) async fn handle(
 #[cfg(all(test, feature = "hf-hub"))]
 mod tests {
     use super::*;
+    use crate::server::fixture::Directory;
     #[test]
     fn cached_recipe_resolves_independent_sources_without_rewriting_intent() -> Result<()> {
-        struct Directory(PathBuf);
-        impl Drop for Directory {
-            fn drop(&mut self) {
-                let _ = fs::remove_dir_all(&self.0);
-            }
-        }
-        let root = Directory(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../target").join(
-            format!("recipe-sources-{}-{}", std::process::id(),
-                std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_nanos()),
-        ));
+        let root = Directory::new()?;
         let cache = root.0.join("cache");
         let revision = "0123456789abcdef0123456789abcdef01234567";
         let snapshot = cache.join(format!("models--test--image/snapshots/{revision}"));
@@ -566,16 +555,7 @@ mod tests {
 
     #[test]
     fn cache_selection_inherits_saved_location_and_supports_null_reset() -> Result<()> {
-        struct Directory(PathBuf);
-        impl Drop for Directory {
-            fn drop(&mut self) {
-                let _ = fs::remove_dir_all(&self.0);
-            }
-        }
-        let root = Directory(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../target").join(
-            format!("recipe-selection-{}-{}", std::process::id(),
-                std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_nanos()),
-        ));
+        let root = Directory::new()?;
         let cache = root.0.join("cache");
         let mut profile = image_profiles::Profile::resolve(
             Some(&root.0),
@@ -614,16 +594,7 @@ mod tests {
     }
     #[test]
     fn complete_pinned_assets_are_required_before_publishing_a_profile() -> Result<()> {
-        struct Directory(PathBuf);
-        impl Drop for Directory {
-            fn drop(&mut self) {
-                let _ = fs::remove_dir_all(&self.0);
-            }
-        }
-        let root = Directory(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../target").join(
-            format!("recipe-cache-{}-{}",
-            std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_nanos()),
-        ));
+        let root = Directory::new()?;
         let commit = "0123456789abcdef0123456789abcdef01234567";
         let mut recipe = find("qwen-image-2.1-q8-gguf")?;
         assert_eq!(

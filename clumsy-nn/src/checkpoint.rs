@@ -163,12 +163,7 @@ impl crate::Placement {
     /// placement owner. Native metadata selects representation and aliases, never
     /// devices or residency; validation reads no tensor payload.
     pub fn from_archive(source: SourceArchive<'static>, owners: Vec<crate::PlacementOwner>) -> Result<Self> {
-        if source.index_metadata().contains_key(STATE_METADATA_KEY)
-            || source
-                .shards()
-                .iter()
-                .any(|shard| shard.metadata.contains_key(STATE_METADATA_KEY))
-        {
+        if source.has_schema(STATE_METADATA_KEY) {
             let manifest = Manifest::read(&source)?;
             Self::with_state(source, manifest.state, manifest.aliases, owners)
         } else {

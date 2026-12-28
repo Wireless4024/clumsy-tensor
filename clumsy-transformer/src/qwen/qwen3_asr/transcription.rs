@@ -179,9 +179,7 @@ impl Transcriber {
     }
 
     /// The short-form adapter bounds output independently of the model context.
-    pub fn max_new_tokens(&self) -> usize {
-        512
-    }
+    pub const MAX_NEW_TOKENS: usize = 512;
 
     pub fn validate_request(
         &self,
@@ -206,8 +204,9 @@ impl Transcriber {
             "ASR requires 1..=480000 mono 16-kHz samples"
         );
         ensure!(
-            (1..=self.max_new_tokens()).contains(&max_new_tokens),
-            "ASR max_new_tokens must be in 1..=512"
+            (1..=Self::MAX_NEW_TOKENS).contains(&max_new_tokens),
+            "ASR max_new_tokens must be in 1..={}",
+            Self::MAX_NEW_TOKENS
         );
         let prefix = self
             .text

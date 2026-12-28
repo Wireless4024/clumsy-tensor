@@ -99,6 +99,8 @@ mod embeddings;
 mod engine;
 mod extensions;
 mod fifo;
+#[cfg(test)]
+mod fixture;
 mod hub_search;
 mod image_generation;
 mod image_profiles;
@@ -126,6 +128,8 @@ mod terminal;
 mod tools;
 mod transport;
 mod tuning;
+
+const DEFAULT_MAX_OUTPUT_TOKENS: u32 = 128;
 
 use engine::{
     Command,
@@ -980,7 +984,7 @@ pub(crate) async fn run(options: Serve, matches: &clap::ArgMatches) -> Result<()
         .stdin_json
         .then(|| clumsy_runtime::spawn(terminal::run(controller.clone(), options.no_http)));
     let mut shutdown = Box::pin(shutdown_signal().fuse());
-    let mut stop = Box::pin(shutdown_requested.fuse());
+    let mut stop = shutdown_requested.fuse();
     let accept = || async {
         match &listener {
             Some(listener) => listener.accept().await,
@@ -1241,7 +1245,7 @@ async fn load_and_generate(
                 generation_limits: clumsy_transformer::decoder::GenerationLimits {
                     max_batch_tokens: options.max_batch_tokens,
                     max_queued_tokens: options.max_queued_tokens,
-                    max_queued_requests: service.capacity,
+                    ..Default::default()
                 },
             });
             let (generator, receiver) = recipe.load(&service).await?;
@@ -1250,15 +1254,15 @@ async fn load_and_generate(
             let tools_supported = tools_error.is_none();
             let mut available_tools = vec![json!({"type":"text_artifact","max_title_bytes":tools::MAX_TITLE_BYTES,"max_text_bytes":tools::MAX_TEXT_BYTES})];
             if cfg!(feature="image-io") && service.can_release.get() {
-                available_tools.push(json!({"type":"image_generation","size":"512x512","max_tool_calls":1,
+                available_tools.push(json!({"type":"image_generation","size":tools::image::SIZE,"max_tool_calls":tools::image::MAX_CALLS,
                     "tool_residency":"release_replay","requires_configured_image_pipeline":true}));
             }
             service.configuration.borrow_mut()["capabilities"]["tools"] = json!({
                 "supported":tools_supported,"protocol":if tools_protocol {Some("qwen3_xml")} else {None},
                 "available":available_tools,
-                "default_max_tool_calls":2,"max_tool_calls":tools::MAX_CALLS,"images":false,
+                "default_max_tool_calls":tools::DEFAULT_CALLS,"max_tool_calls":tools::MAX_CALLS,"images":false,
                 "client_functions":{"supported":tools_protocol,"strict":false,"parallel":true,
-                    "max_definitions":128,"default_max_tool_calls":tools::MAX_CALLS,
+                    "max_definitions":tools::client::MAX_FUNCTIONS,"default_max_tool_calls":tools::MAX_CALLS,
                     "endpoints":["responses","chat/completions"],"result_content":["text"]},
                 "residency":{"default":"resident","release_replay":service.can_release.get(),"continuation":"transcript_replay",
                     "reason":if service.can_release.get(){Value::Null}else{json!("Requires one lane, text-only loading and resident weights on one execution owner")}},
