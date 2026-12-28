@@ -500,7 +500,12 @@ async function main() {
     assert(shards.requires_selection); assert.deepEqual(shards.groups, []);
     const shardedAdapter = { alias: "raw-adapter", source: shards.source, files: Object.keys(adapterShards), entrypoint: "" };
     await add({ ...shardedAdapter, kind: "adapter", download: true }, 400);
+    const index = "adapter_model.safetensors.index.json";
+    for (const kind of ["model", "adapter"]) {
+      await add({ ...shardedAdapter, kind, entrypoint: index, download: true }, 400);
+    }
     assert.deepEqual(payloads(shards.source), []);
+    await add({ alias: "adapter-index", source: shards.source, files: [index], kind: "file", download: false }, 200);
     await finish(await add({ ...shardedAdapter, kind: "directory", download: true }));
     const both = await inspect("fixture/adapter-both");
     assert.deepEqual(both.groups.map(group => group.files), [["adapter_config.json", "adapter_model.safetensors"]]);

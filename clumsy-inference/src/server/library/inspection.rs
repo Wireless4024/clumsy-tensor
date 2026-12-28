@@ -200,14 +200,15 @@ impl Inspection {
             relative(entrypoint)?;
         }
         let is_file = unique.contains(entrypoint);
-        if !collection {
+        let kind = kind.unwrap_or(if is_file { LibraryKind::File } else { LibraryKind::Model });
+        if matches!(kind, LibraryKind::Model | LibraryKind::Adapter) {
             let sharded = if is_file {
-                kind == Some(LibraryKind::Adapter) && filename(entrypoint) == ADAPTER_INDEX
+                filename(entrypoint) == ADAPTER_INDEX
             } else {
                 let index = join(entrypoint, ADAPTER_INDEX);
                 !unique.contains(join(entrypoint, clumsy_nn::peft::WEIGHTS).as_str())
                     && (unique.contains(index.as_str())
-                        || kind == Some(LibraryKind::Adapter) && self.files.iter().any(|file| file.path == index))
+                        || kind == LibraryKind::Adapter && self.files.iter().any(|file| file.path == index))
             };
             if sharded {
                 return Err(ApiError::invalid(
@@ -219,7 +220,7 @@ impl Inspection {
         if collection && is_file {
             return Err(ApiError::invalid("entrypoint", "an asset collection opens a directory"));
         }
-        if kind == Some(LibraryKind::File) && !is_file {
+        if kind == LibraryKind::File && !is_file {
             return Err(ApiError::invalid(
                 "entrypoint",
                 "choose the file this asset alias should open",
@@ -259,7 +260,7 @@ impl Inspection {
             }
         }
         Ok(LibrarySource {
-            kind: kind.unwrap_or(if is_file { LibraryKind::File } else { LibraryKind::Model }),
+            kind,
             file: is_file.then(|| entrypoint.to_owned()),
             files: required.into_boxed_slice(),
             entrypoint: entrypoint.into(),

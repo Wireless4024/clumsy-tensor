@@ -45,7 +45,9 @@ Repository inspection reads a bounded file listing and small configuration/index
 metadata before acquiring weights. A conventional checkpoint can suggest its
 configuration, sidecars and canonical safetensors file or indexed shards. The
 index is parsed by the same owner that validates safetensors loading.
-Adapters require a single `adapter_model.safetensors` alongside `adapter_config.json`.
+Adapter directory discovery looks for `adapter_model.safetensors` alongside
+`adapter_config.json`. You can also select a single `.safetensors` file by
+another name with the configuration beside it.
 An adapter index and its shards can be downloaded as an asset collection, not
 loaded as an adapter.
 
