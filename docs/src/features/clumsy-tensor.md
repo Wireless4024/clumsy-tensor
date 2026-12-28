@@ -680,14 +680,20 @@ recurrence and the zero gradient for diagonal/upper matrix entries are preserved
 On Vulkan, tracking either input needs I64 index selection. Only a matrix gradient
 also needs an F32 matrix product, negation and U8 mask selection.
 
-### Fractional derivatives
+### Fractional calculus
 
-[`operation::fractional::caputo_l1`](../tensors/caputo.md) accepts dense F32 and F64
-histories, including strided views. Gradients are with respect to the samples;
-order and spacing are fixed scalars. The operation uses ordinary views, subtraction
-and [`conv1d`](#spatial) with one shared weight vector on the input device.
-It needs those operations for the selected dtype and backend, and their adjoints
-for backward. A singleton history uses an empty sum. No capture or Taylor rule.
+[`operation::fractional`](../tensors/caputo.md) supports dense F32 and F64
+histories along one axis, including strided views. `caputo_l1` uses adjacent
+differences; `riemann_liouville` uses left endpoints and may pack strided
+histories. Both use [`conv1d`](#spatial) with one shared weight vector on the
+input device, or an empty sum for one sample. Gradients are with respect to
+samples, not order or spacing. The selected backend must support the component
+operations and, for backward, their adjoints. No capture or Taylor rule for
+the quadrature itself.
+
+`caputo_from_taylor` consumes existing [Taylor rows](../tensors/taylor.md)
+before quadrature. Exact integer orders need only the corresponding ordinary
+derivative. Parameter gradients require retained rows and differentiable operations.
 
 ### Spectral
 
