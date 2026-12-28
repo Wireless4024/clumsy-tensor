@@ -10,6 +10,8 @@
 //! staged in shared memory with coalesced loads, and the scatter orders the tile
 //! in shared memory first so that its writes to each digit's run are coalesced
 //! too. The CPU reference uses local stack arrays for that storage.
+mod key;
+pub use key::SortKey;
 #[cfg(not(clumsy_spirv))]
 pub mod pairs;
 #[cfg(not(clumsy_spirv))]

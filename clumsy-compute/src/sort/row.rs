@@ -1,14 +1,14 @@
-//! Shared F32/F64 row comparison network and register-blocked radix passes.
+//! Packed row comparison network and register-blocked F32/F64 radix passes.
 //! Native workgroups and CPU logical lanes execute the same stages. Packed
 //! histogram fields bound each radix tile or sorted seed run to 4096 keys.
 //! Barriers publish shared exchanges and protect scratch reuse. Each tile or run has one
 //! workgroup owner; no phase consumes another work item's global-memory writes.
+use super::SortKey;
 use crate::subgroup::SubgroupValue;
 use crate::{
     execution,
     memory::{
         Memory,
-        MemoryValue,
         RelativeOffset::{
             self,
             Elements32,
@@ -22,50 +22,30 @@ use crate::{
     },
 };
 
-mod sealed {
-    pub trait Key {}
-}
-/// F32 and F64 use an invertible total-order key; padding sorts last.
-pub trait Float: MemoryValue + sealed::Key {
-    type Bits: MemoryValue + Ord;
-    const BITS: u32;
-    const PAD: Self::Bits;
-    fn key(self, descending: bool) -> Self::Bits;
-    fn value(key: Self::Bits, descending: bool) -> Self;
-    fn digit(key: Self::Bits, shift: u32) -> u32;
-}
-macro_rules! floats {($($ty:ty=>$bits:ty),+) => {$(
-    impl sealed::Key for $ty {}
-    impl Float for $ty {
-        type Bits=$bits;
-        const BITS:u32=<$bits>::BITS;const PAD:$bits=<$bits>::MAX;
-        #[inline(always)] fn key(self,descending:bool)->$bits {let bits=self.to_bits();let sign=(1 as $bits)<<(<$bits>::BITS-1);let key=if bits&sign!=0 {!bits}else{bits^sign};if descending {!key}else{key}}
-        #[inline(always)] fn value(key:$bits,descending:bool)->Self {
-            let key=if descending {!key}else{key};let sign=(1 as $bits)<<(<$bits>::BITS-1);
-            Self::from_bits(if key&sign!=0 {key^sign}else{!key})
-        }
-        #[inline(always)] fn digit(key:$bits,shift:u32)->u32 {((key>>shift)&15) as u32}
-    }
-)+};}
-floats!(f32=>u32,f64=>u64);
+/// Large-row seed runs require native-width radix keys.
+pub trait Float: SortKey {}
+impl Float for f32 {}
+impl Float for f64 {}
 
 /// A comparison tile packs whole power-of-two padded rows, two slots per worker.
 pub const NETWORK_KEYS: u32 = 128;
 pub const NETWORK_WORKERS: u32 = NETWORK_KEYS / 2;
 
 /// Whether a row fits the comparison network or a register-blocked radix tile.
-pub fn tiled(cols: u64) -> bool {
-    (2..=4096).contains(&cols)
+#[inline(always)]
+pub fn tiled<T: SortKey>(cols: u64) -> bool {
+    let limit = if T::RADIX { 4096 } else { u64::from(NETWORK_KEYS) };
+    (2..=limit).contains(&cols)
 }
 /// Sorts dense tiled rows into column indices.
 /// # Safety
-/// `tiled(cols)` holds. The dense source and output are valid for `rows * cols`
+/// `tiled::<T>(cols)` holds. The dense source and output are valid for `rows * cols`
 /// elements, disjoint from each other and from the workgroup's launch-shared scratch.
 /// Use the argsort tile plan's workgroup dimensions and shared bytes, with a 1-D
 /// grid so each row has one owning workgroup. All work items in each workgroup must call
 /// this function together with the same arguments; the tile uses workgroup barriers.
 #[inline(always)]
-pub unsafe fn argsort<T: Float>(
+pub unsafe fn argsort<T: SortKey>(
     source: impl Memory<T>,
     output: impl Memory<u32, Access: Writable>,
     rows: u64,
@@ -80,7 +60,7 @@ pub unsafe fn argsort<T: Float>(
 /// requirements of [`argsort`] apply. Use the keys-only tile plan's workgroup
 /// dimensions and shared bytes.
 #[inline(always)]
-pub unsafe fn keys<T: Float>(
+pub unsafe fn keys<T: SortKey>(
     source: impl Memory<T>,
     output: impl Memory<T, Access: Writable>,
     rows: u64,
@@ -90,7 +70,7 @@ pub unsafe fn keys<T: Float>(
     dispatch::<T, T, false>(source, output, rows, cols, flags);
 }
 #[inline(always)]
-unsafe fn dispatch<T: Float, U, const INDICES: bool>(
+unsafe fn dispatch<T: SortKey, U, const INDICES: bool>(
     src: impl Memory<T>,
     dst: impl Memory<U, Access: Writable>,
     row_count: u64,
@@ -98,7 +78,7 @@ unsafe fn dispatch<T: Float, U, const INDICES: bool>(
     flags: u32,
 ) {
     match columns {
-        n if n <= u64::from(NETWORK_KEYS) => small::<T, U, INDICES>(src, dst, row_count, columns, flags),
+        n if !T::RADIX || n <= u64::from(NETWORK_KEYS) => small::<T, U, INDICES>(src, dst, row_count, columns, flags),
         ..=256 => sort::<T, U, INDICES, 2>(src, dst, row_count, columns, flags),
         257..=512 => sort::<T, U, INDICES, 4>(src, dst, row_count, columns, flags),
         513..=1024 => sort::<T, U, INDICES, 8>(src, dst, row_count, columns, flags),
@@ -135,7 +115,7 @@ struct RadixState<B: Copy, const N: usize> {
 // Short rows retain the comparison network: radix histogram/scan setup costs
 // more than the saved comparisons here, particularly for sixteen F64 passes.
 #[inline(always)]
-unsafe fn small<T: Float, U, const INDICES: bool>(
+unsafe fn small<T: SortKey, U, const INDICES: bool>(
     src: impl Memory<T>,
     dst: impl Memory<U, Access: Writable>,
     row_count: u64,
@@ -250,7 +230,7 @@ unsafe fn small<T: Float, U, const INDICES: bool>(
 // lanes' counts. Two 16-bit counters share each word; 4096 keys prevent carry.
 // The ninth zero counter lane makes each nine-word scan segment bank-friendly.
 #[inline(always)]
-unsafe fn sort<T: Float, U, const INDICES: bool, const N: usize>(
+unsafe fn sort<T: SortKey, U, const INDICES: bool, const N: usize>(
     src: impl Memory<T>,
     dst: impl Memory<U, Access: Writable>,
     row_count: u64,
@@ -283,7 +263,7 @@ unsafe fn sort<T: Float, U, const INDICES: bool, const N: usize>(
 // One sorted run. Global source/output regions are exclusive to this workgroup;
 // the shared exchange may be reused only after the terminal barrier.
 #[inline(always)]
-unsafe fn radix_run<T: Float, U, const INDICES: bool, const N: usize>(
+unsafe fn radix_run<T: SortKey, U, const INDICES: bool, const N: usize>(
     source: impl Memory<T>,
     output: impl Memory<U, Access: Writable>,
     exchange: impl Memory<T::Bits, Access: Writable>,

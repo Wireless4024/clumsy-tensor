@@ -164,6 +164,19 @@ fn reference_order_stability_and_guards() {
     // All equal keys must retain their positions under Stable in both directions.
     check(&[5u32; 17], u32::cmp);
 }
+
+#[test]
+fn integer_rows_keep_extrema_and_column_ties_across_tile_boundaries() {
+    let pattern = [0, -1, i64::MIN, i64::MAX, 1, 1 << 53, (1 << 53) + 1, -1, 0];
+    for (rows, cols) in [(67, 2), (9, 17), (3, 64), (3, 65), (3, 128), (3, 129)] {
+        let values = pattern.into_iter().cycle().take(rows * cols).collect::<Vec<_>>();
+        check_rows(&values, cols, i64::cmp);
+        check_rows(&values.iter().map(|&x| x as u32).collect::<Vec<_>>(), cols, u32::cmp);
+        check_rows(&values.iter().map(|&x| x as u16).collect::<Vec<_>>(), cols, u16::cmp);
+        check_rows(&values.iter().map(|&x| x as u8).collect::<Vec<_>>(), cols, u8::cmp);
+    }
+}
+
 #[test]
 fn narrow_total_order_and_empty_pointer_contract() {
     // Independently ordered bit patterns include both NaN signs and signaling,
@@ -178,16 +191,15 @@ fn narrow_total_order_and_empty_pointer_contract() {
     let b = bf.map(clumsy_compute::BF16::from_bits);
     assert!(h.windows(2).all(|w| w[0].sort_key() < w[1].sort_key()));
     assert!(b.windows(2).all(|w| w[0].sort_key() < w[1].sort_key()));
-    let mut h = h.to_vec();
-    h.reverse();
-    let mut b = b.to_vec();
-    b.reverse();
-    check(&h, |a, b| {
+    // Repeated encodings exercise stable ties, with one row in the last tile.
+    let h = h.into_iter().rev().cycle().take(5 * 17).collect::<Vec<_>>();
+    let b = b.into_iter().rev().cycle().take(5 * 17).collect::<Vec<_>>();
+    check_rows(&h, 17, |a, b| {
         half.iter()
             .position(|&v| v == a.to_bits())
             .cmp(&half.iter().position(|&v| v == b.to_bits()))
     });
-    check(&b, |a, b| {
+    check_rows(&b, 17, |a, b| {
         bf.iter()
             .position(|&v| v == a.to_bits())
             .cmp(&bf.iter().position(|&v| v == b.to_bits()))
@@ -246,17 +258,32 @@ fn launch_checks_flags_indices_extents_and_empty_work() {
         local_bytes: 0,
         max_dynamic_shared_bytes: 49152,
     };
-    let mut args = RowSortArgs::<f32, u32>::new(std::ptr::null(), std::ptr::null_mut(), 3, 17, Sort::default());
-    let plan = |args: &RowSortArgs<f32, u32>| {
-        f32::ARGSORT.plan(
-            args,
-            &(),
-            &LaunchContext {
-                gpu: &gpu,
-                function: &resources,
-            },
-        )
+    let context = LaunchContext {
+        gpu: &gpu,
+        function: &resources,
     };
+    // U8 tiles stage whole words, not bytes; only argsort needs the index plane.
+    for (cols, words) in [(1, 0), (16, 128), (17, 128), (128, 128), (129, 0)] {
+        let keys = RowSortArgs::new(std::ptr::null(), std::ptr::null_mut(), 2049, cols, Sort::default());
+        let indices = RowSortArgs::new(std::ptr::null(), std::ptr::null_mut(), 2049, cols, Sort::default());
+        let LaunchDecision::Run(values) = u8::KEYS.plan(&keys, &(), &context).unwrap() else {
+            panic!("nonempty keys")
+        };
+        let LaunchDecision::Run(order) = u8::ARGSORT.plan(&indices, &(), &context).unwrap() else {
+            panic!("nonempty indices")
+        };
+        assert_eq!(values.config.dynamic_shared_bytes, words * 4);
+        assert_eq!(order.config.dynamic_shared_bytes, words * 8);
+        // The short grid reuses its scratch without truncating the logical extent.
+        assert_eq!(order.work_items, indices.rows);
+        if cols == 16 {
+            assert_eq!(order.config.workgroup_count, [192, 1, 1]);
+        } else if cols == 17 {
+            assert_eq!(order.config.workgroup_count, [513, 1, 1]);
+        }
+    }
+    let mut args = RowSortArgs::<f32, u32>::new(std::ptr::null(), std::ptr::null_mut(), 3, 17, Sort::default());
+    let plan = |args: &RowSortArgs<f32, u32>| f32::ARGSORT.plan(args, &(), &context);
     let LaunchDecision::Run(tile) = plan(&args).unwrap() else {
         panic!("nonempty row sort")
     };

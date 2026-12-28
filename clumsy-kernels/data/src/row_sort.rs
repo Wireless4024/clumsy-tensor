@@ -101,45 +101,7 @@ pub fn plan<T, U>(args: &RowSortArgs<T, U>, _: &(), context: &LaunchContext<'_>)
     LaunchPlan::linear(admit(args)?, 256, 4, context)
 }
 
-mod sealed {
-    pub trait Key {}
-}
-/// Injective ascending key: equality means identical stored bits. Narrow floats
-/// are compared in their own encodings, never rounded through an intermediate.
-pub trait SortKey: MemoryValue + sealed::Key {
-    fn sort_key(self) -> u64;
-}
-macro_rules! unsigned {($($ty:ty),+) => {$(
-    impl sealed::Key for $ty {}
-    impl SortKey for $ty {#[inline(always)] fn sort_key(self)->u64 {self as u64}}
-)+};}
-unsigned!(u8, u16, u32);
-impl sealed::Key for i64 {}
-impl SortKey for i64 {
-    #[inline(always)]
-    fn sort_key(self) -> u64 {
-        (self as u64) ^ (1u64 << 63)
-    }
-}
-macro_rules! floats {($($ty:ty => $bits:ty),+) => {$(
-    impl sealed::Key for $ty {}
-    impl SortKey for $ty {
-        #[inline(always)] fn sort_key(self)->u64 {
-            let bits=self.to_bits();let sign=(1 as $bits)<<(<$bits>::BITS-1);
-            (if bits&sign!=0 {!bits} else {bits^sign}) as u64
-        }
-    }
-)+};}
-floats!(clumsy_compute::F16=>u16,clumsy_compute::BF16=>u16);
-#[cfg(not(clumsy_spirv))]
-macro_rules! tile_keys {($($ty:ty),+) => {$(
-    impl sealed::Key for $ty {}
-    impl SortKey for $ty {
-        #[inline(always)] fn sort_key(self)->u64 {clumsy_compute::sort::row::Float::key(self,false) as u64}
-    }
-)+};}
-#[cfg(not(clumsy_spirv))]
-tile_keys!(f32, f64);
+pub use clumsy_compute::sort::SortKey;
 #[cfg(not(clumsy_spirv))]
 pub trait RowSortKernel: SortKey {
     const ARGSORT: TypedKernel<RowSortArgs<Self, u32>>;
@@ -258,16 +220,26 @@ macro_rules! large_entries {
         }
     };
 }
-macro_rules! entries {($keys_cfg:meta,$large:ident,$argsort_plan:path,$keys_plan:path,$argsort:path,$keys:path;$($symbol:ident=>$ty:ty),+) => {paste::paste! {$(
-    #[clumsy_compute::kernel(launch=$argsort_plan, admit=admit)]
+macro_rules! entries {($keys_cfg:meta,$large:ident;$($symbol:ident=>$ty:ty),+) => {paste::paste! {$(
+    #[clumsy_compute::kernel(launch=tile::argsort_plan, admit=admit)]
     /// # Safety
-    /// Arguments satisfy row_sort::argsort's full extent, flags and alias contract.
-    pub unsafe fn [<clumsy_argsort_last_ $symbol>](args:RowSortArgs<$ty,u32>) {$argsort(&args);}
+    /// Satisfy `row_sort::argsort`'s extent, flags and alias contract. Use this entry's launch plan.
+    pub unsafe fn [<clumsy_argsort_last_ $symbol>](args:RowSortArgs<$ty,u32>) {
+        #[cfg(clumsy_spirv)]
+        argsort(&args);
+        #[cfg(not(clumsy_spirv))]
+        tile::argsort(&args);
+    }
     #[cfg($keys_cfg)]
-    #[clumsy_compute::kernel(launch=$keys_plan, admit=admit)]
+    #[clumsy_compute::kernel(launch=tile::keys_plan, admit=admit)]
     /// # Safety
-    /// Arguments satisfy row_sort::keys's full extent, flags and alias contract.
-    pub unsafe fn [<clumsy_sort_keys_last_ $symbol>](args:RowSortArgs<$ty,$ty>) {$keys(&args);}
+    /// Satisfy `row_sort::keys`' extent, flags and alias contract. Use this entry's launch plan.
+    pub unsafe fn [<clumsy_sort_keys_last_ $symbol>](args:RowSortArgs<$ty,$ty>) {
+        #[cfg(clumsy_spirv)]
+        keys(&args);
+        #[cfg(not(clumsy_spirv))]
+        tile::keys(&args);
+    }
     #[cfg(not(clumsy_spirv))]
     impl RowSortKernel for $ty {
         const ARGSORT:TypedKernel<RowSortArgs<Self,u32>>=[<clumsy_argsort_last_ $symbol>]::TYPED;
@@ -277,7 +249,7 @@ macro_rules! entries {($keys_cfg:meta,$large:ident,$argsort_plan:path,$keys_plan
 )+}};}
 // Argsort writes only U32 indices, even when its read-only keys are narrow.
 // Keys-only narrow rows can share a physical word with a different row owner.
-entries!(not(clumsy_spirv),heap,plan,plan,argsort,keys;u8=>u8,u16=>u16,f16=>clumsy_compute::F16,bf16=>clumsy_compute::BF16);
-entries!(all(),heap,plan,plan,argsort,keys;u32=>u32,i64=>i64);
+entries!(not(clumsy_spirv),heap;u8=>u8,u16=>u16,f16=>clumsy_compute::F16,bf16=>clumsy_compute::BF16);
+entries!(all(),heap;u32=>u32,i64=>i64);
 #[cfg(not(clumsy_spirv))]
-entries!(all(),float,tile::argsort_plan,tile::keys_plan,tile::argsort,tile::keys;f32=>f32,f64=>f64);
+entries!(all(),float;f32=>f32,f64=>f64);

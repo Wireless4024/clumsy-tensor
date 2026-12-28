@@ -134,15 +134,16 @@ Flags encode descending in bit zero and stable in bit one; other bits reject.
 dispatch. Zero rows or columns do no work. Raw callers retain the full pointer,
 extent, flags, initialization and launch-lifetime obligations in the API docs.
 
-U8/U16/U32/I64/F16/BF16 rows are serially heap-sorted using the output as
-workspace, with no shared memory, recursion or scratch allocation. F32/F64 rows
-of 2 to 4096 columns take the tile path in [`compute::sort::row`](../../clumsy-compute/src/sort/row.rs), a comparison
-network for short rows and register-blocked radix passes for longer ones, which
-plans dynamic shared memory on a GPU. These ordinary entries retain the heap
-fallback for wider rows; use the separate large-row plan below for parallel
-F32/F64 sorting beyond 4096 columns. Float order uses a
-sign-bit transform (complement negative encodings, flip the sign bit of positive
-encodings); signed integers flip their sign bit. Descending complements the key.
+On CPU, CUDA and HIP, all eight dtypes use a packed comparison network for
+2 to 128 columns. F32/F64 also use register-blocked radix tiles for 129 to
+4096 columns. Both paths in [`compute::sort::row`](../../clumsy-compute/src/sort/row.rs)
+use dynamic shared memory on a GPU. Outside those ranges, and for all supported
+WGPU rows, the ordinary entries use iterative heapsort with the output as
+workspace. Use the separate large-row plan below for parallel F32/F64 sorting
+beyond 4096 columns.
+
+Float order complements negative encodings and flips the sign bit of positive
+encodings. Signed integers flip their sign bit. Descending complements the key.
 Stable argsort appends the original column as a tie-break, without reversing it
 for descending. Unstable heap sorting compares keys alone; the tile path keeps
 equal keys in column order whenever it carries indices. Equal transformed keys have equal

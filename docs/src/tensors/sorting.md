@@ -71,15 +71,19 @@ materialized in logical order on their existing owner before sorting.
 Empty supported tensors preserve shape. CPU/CUDA/HIP empty execution needs no
 numerical kernel image.
 
-F32/F64 rows of 2 to 128 columns use a shared comparison network; rows of
-129 to 4096 columns use register-blocked radix tiles. Wider F32/F64 rows sort
-4096-element runs in parallel, then merge the runs in ordered passes. This path
-uses one temporary allocation the same size as the output: U32 indices for
-argsort or the original value dtype for keys-only sorting. It submits one seed
-pass plus `ceil(log2(ceil(cols / 4096)))` merge passes, at most 21 dispatches in
-total. Alternating the output and temporary buffers leaves the result in its
-final allocation without a terminal copy. Other dtypes use iterative serial
-heapsort, with the output as workspace and no additional device scratch.
+On CPU, CUDA and HIP, all supported dtypes use a packed comparison network
+for 2 to 128 columns. F32/F64 rows of 129 to 4096 columns use register-blocked
+radix tiles. Wider F32/F64 rows sort 4096-element runs in parallel, then merge
+the runs in ordered passes. This path uses one temporary allocation the same
+size as the output: U32 indices for argsort or the original value dtype for
+keys-only sorting. It submits one seed pass plus `ceil(log2(ceil(cols / 4096)))`
+merge passes, at most 21 dispatches in total. Alternating the output and
+temporary buffers leaves the result in its final allocation without a terminal copy.
+
+WGPU uses iterative heapsort for every supported width. CPU, CUDA and HIP use
+it for single-column rows and for integer or half-precision rows wider than 128
+columns. One worker sorts each row using the output as workspace.
+
 Stable argsort preserves original column order for equal keys. Unstable sorting
 permits equal-key reordering; the tile and merge paths keep column order when
 they carry indices. Keys-only sorting writes just values.

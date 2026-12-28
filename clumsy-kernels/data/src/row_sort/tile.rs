@@ -1,4 +1,4 @@
-//! Launch sizing and the tiled/heap choice for floating-point rows.
+//! Native launch sizing and the tiled/heap choice shared with CPU dispatch.
 #[cfg(clumsy_host)]
 use super::RowSortArgs;
 use super::{
@@ -13,27 +13,31 @@ use clumsy_compute::launch::{
     LaunchPlan,
     PlanResult,
 };
-use clumsy_compute::sort::row::{
-    self,
-    Float,
-    tiled,
-};
+use clumsy_compute::sort::row;
 #[clumsy_compute::kernel(plan)]
-fn plan<T: Float, U, const INDICES: bool>(args: &RowSortArgs<T, U>, context: &LaunchContext<'_>) -> PlanResult {
+fn plan<T: SortKey, U, const INDICES: bool>(args: &RowSortArgs<T, U>, context: &LaunchContext<'_>) -> PlanResult {
     let gpu = context.gpu;
     let reference = super::plan(args, &(), context)?;
-    if args.rows == 0 || !tiled(args.cols) {
+    if args.rows == 0 || !row::tiled::<T>(args.cols) {
         return Ok(reference);
     }
     let capacity = (args.cols as usize).next_power_of_two();
     let slots = row::NETWORK_KEYS as usize;
     let (groups, workgroup_size, shared) = if capacity <= slots {
-        let groups = args.rows.div_ceil((slots / capacity) as u64);
-        let shared = slots * (size_of::<T>() + if INDICES { 4 } else { 0 });
+        let rows_per_group = slots / capacity;
+        let mut groups = args.rows.div_ceil(rows_per_group as u64);
+        // Short network-only tiles need little work per batch. Reuse up to
+        // twelve groups per CU to avoid the dispatch cliff seen near a full
+        // wave of workgroups. Longer networks lose throughput to serial reuse;
+        // entries sharing registers with radix keep their own full grid too.
+        if !T::RADIX && rows_per_group >= 8 {
+            groups = groups.min(12 * u64::from(gpu.compute_unit_count));
+        }
+        let shared = slots * (size_of::<T::Bits>() + if INDICES { 4 } else { 0 });
         (groups, row::NETWORK_WORKERS, shared)
     } else {
         // Counters, key exchange and index exchange alias across workgroup barriers.
-        let shared = ((capacity + capacity / 32) * size_of::<T>()).max((9 * 128 + 4) * 4);
+        let shared = ((capacity + capacity / 32) * size_of::<T::Bits>()).max((9 * 128 + 4) * 4);
         (args.rows, 128, shared)
     };
     let config = LaunchConfig {
@@ -49,25 +53,25 @@ fn plan<T: Float, U, const INDICES: bool>(args: &RowSortArgs<T, U>, context: &La
     }))
 }
 #[clumsy_compute::kernel(plan)]
-pub(super) fn argsort_plan<T: Float>(args: &RowSortArgs<T, u32>, _: &(), context: &LaunchContext<'_>) -> PlanResult {
+pub(super) fn argsort_plan<T: SortKey>(args: &RowSortArgs<T, u32>, _: &(), context: &LaunchContext<'_>) -> PlanResult {
     plan::<T, u32, true>(args, context)
 }
 #[clumsy_compute::kernel(plan)]
-pub(super) fn keys_plan<T: Float>(args: &RowSortArgs<T, T>, _: &(), context: &LaunchContext<'_>) -> PlanResult {
+pub(super) fn keys_plan<T: SortKey>(args: &RowSortArgs<T, T>, _: &(), context: &LaunchContext<'_>) -> PlanResult {
     plan::<T, T, false>(args, context)
 }
 
 #[inline(always)]
-pub(super) unsafe fn argsort<T: Float + SortKey>(args: &impl RowSortArgsView<T, u32>) {
-    if tiled(args.cols()) {
+pub(super) unsafe fn argsort<T: SortKey>(args: &impl RowSortArgsView<T, u32>) {
+    if row::tiled::<T>(args.cols()) {
         row::argsort(args.source(), args.output(), args.rows(), args.cols(), args.flags());
         return;
     }
     super::argsort(args);
 }
 #[inline(always)]
-pub(super) unsafe fn keys<T: Float + SortKey>(args: &impl RowSortArgsView<T, T>) {
-    if tiled(args.cols()) {
+pub(super) unsafe fn keys<T: SortKey>(args: &impl RowSortArgsView<T, T>) {
+    if row::tiled::<T>(args.cols()) {
         row::keys(args.source(), args.output(), args.rows(), args.cols(), args.flags());
         return;
     }
