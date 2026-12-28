@@ -14,7 +14,6 @@ function sourceCompletionUrl(query, scope, revision, prefix) {
 class SourceSuggestions {
   constructor(request, changed = () => {}, options = {}) {
     this.request = request; this.changed = changed; this.options = options;
-    this.directoryUrl = "";
     this.items = []; this.query = ""; this.message = ""; this.searching = false;
     this.revision = 0; this.timer = null; this.controller = null; this.cooldowns = new Map(); this.composing = false;
   }
@@ -23,10 +22,9 @@ class SourceSuggestions {
     if (this.timer !== null) clearTimeout(this.timer);
     this.timer = null; this.controller?.abort(); this.controller = null; this.searching = false;
   }
-  reset() { this.cancel(); this.directoryUrl = ""; this.items = []; this.message = ""; this.changed(); }
+  reset() { this.cancel(); this.items = []; this.message = ""; this.changed(); }
   schedule(query, immediate = false) {
     this.cancel(); this.query = query.trim(); this.items = []; this.message = "";
-    if (!this.query.startsWith(this.directoryUrl)) this.directoryUrl = "";
     if (this.composing || this.query.length < (this.options.minLength ?? 0)) { this.changed(); return; }
     if (Date.now() < (this.cooldowns.get(this.options.cooldownKey?.(this.query) || "default") || 0)) { this.message = "Search is temporarily limited. You can still enter an exact source."; this.changed(); return; }
     const revision = this.revision;
@@ -39,10 +37,7 @@ class SourceSuggestions {
     const cooldownKey = this.options.cooldownKey?.(query) || "default";
     const controller = new AbortController(); this.controller = controller; this.searching = true; this.changed();
     try {
-      // A copied tree URL always names a folder. Only text typed after a
-      // directory selection is a partial child name, not another folder.
-      const parent = this.directoryUrl || query;
-      const result = await this.request(parent, controller.signal, query.slice(parent.length));
+      const result = await this.request(query, controller.signal);
       if (revision !== this.revision) return;
       this.items = (Array.isArray(result) ? result : result.items || []).slice(0, this.options.limit ?? 20);
       this.message = this.items.length ? "" : "No suggestions. You can enter an exact value.";
@@ -68,23 +63,32 @@ class SourcePicker {
     this.popup.append(this.list, this.status); this.wrapper.append(this.popup);
     input.autocomplete = "off"; input.setAttribute("role", "combobox"); input.setAttribute("aria-autocomplete", "list");
     input.setAttribute("aria-controls", this.list.id); input.setAttribute("aria-expanded", "false");
-    this.search = new SourceSuggestions(request, () => this.render(), options);
+    // The selected URL is an editable range, not a property of a search.
+    // Editing within it (including pasting over it) starts a fresh location;
+    // composing a child name after it may cancel searches without losing it.
+    this.directoryUrl = "";
+    this.onBeforeInput = () => { if (input.selectionStart < this.directoryUrl.length) this.directoryUrl = ""; };
+    this.search = new SourceSuggestions((query, signal) => {
+      if (!query.startsWith(this.directoryUrl)) this.directoryUrl = "";
+      const parent = this.directoryUrl || query;
+      return request(parent, signal, query.slice(parent.length));
+    }, () => this.render(), options);
     this.onInput = () => { if (!this.committing) { this.index = -1; this.open = true; options.onInput?.(input.value); this.search.schedule(input.value); } };
     this.onFocus = () => { this.open = true; this.index = -1; this.search.schedule(options.allOnFocus ? "" : input.value, true); };
     this.onBlur = event => { if (!this.wrapper.contains(event.relatedTarget)) this.close(); };
     this.onKey = event => this.keydown(event);
     this.onCompositionStart = () => { this.search.composing = true; this.search.reset(); };
     this.onCompositionEnd = () => { this.search.composing = false; this.onInput(); };
-    for (const [event, callback] of this.listeners = [["input", this.onInput], ["focus", this.onFocus], ["blur", this.onBlur],
+    for (const [event, callback] of this.listeners = [["beforeinput", this.onBeforeInput], ["input", this.onInput], ["focus", this.onFocus], ["blur", this.onBlur],
       ["keydown", this.onKey], ["compositionstart", this.onCompositionStart], ["compositionend", this.onCompositionEnd]]) input.addEventListener(event, callback);
   }
   close() { this.open = false; this.index = -1; this.search.cancel(); this.render(); }
-  reset() { this.open = false; this.index = -1; this.search.reset(); }
+  reset() { this.open = false; this.index = -1; this.directoryUrl = ""; this.search.reset(); }
   refresh() { if (this.open) this.search.schedule(this.options.allOnFocus ? "" : this.input.value, true); }
   destroy() { this.search.cancel(); for (const [event, callback] of this.listeners) this.input.removeEventListener(event, callback); }
   select(item) {
     if (!item || item.disabled) return;
-    this.search.directoryUrl = item.kind === "directory" && item.subfolder && item.value.includes("://") ? item.value : "";
+    this.directoryUrl = item.kind === "directory" && item.subfolder && item.value.includes("://") ? item.value : "";
     this.committing = true; this.input.value = item.value; this.input.dispatchEvent(new Event("input", { bubbles: true })); this.committing = false;
     this.options.onSelect?.(item); this.close(); this.input.focus();
     if (item.kind === "directory" && item.value.endsWith("/")) { this.open = true; this.search.schedule(item.value); }
