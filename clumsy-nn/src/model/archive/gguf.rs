@@ -1,7 +1,10 @@
 //! Checked, read-only GGUF v3 sources. The format feature does not add a writer.
 use super::{
+    ArchiveReadStats,
+    MAX_HEADER,
     MetadataArray,
     MetadataValue,
+    Source,
     metadata::de,
 };
 use crate::{
@@ -22,16 +25,16 @@ use clumsy_tensor::{
 };
 use std::{
     borrow::Cow,
-    cell::OnceCell,
+    cell::{
+        Cell,
+        OnceCell,
+    },
     collections::BTreeMap,
     path::Path,
     rc::Rc,
-    time::SystemTime,
 };
-mod backend;
 mod patch;
 
-const MAX_HEADER: usize = 100_000_000;
 const MAX_ENTRIES: usize = 100_000;
 const MAX_ARRAY: usize = 1_000_000;
 const MAX_STRING: usize = 16_000_000;
@@ -53,14 +56,6 @@ impl GgufTensor {
         self.source_format
     }
 }
-enum Source<'a> {
-    Bytes(&'a [u8]),
-    File {
-        file: File,
-        length: u64,
-        modified: Option<SystemTime>,
-    },
-}
 struct Part<'a> {
     source: Source<'a>,
     header_bytes: usize,
@@ -75,6 +70,8 @@ pub struct GgufArchive<'a> {
     // The logical view is requested only after any split inventories are merged.
     text_bindings: OnceCell<Rc<crate::StateAliases>>,
     header_bytes: usize,
+    io_options: crate::IoOptions,
+    reads: Cell<ArchiveReadStats>,
 }
 impl<'a> GgufArchive<'a> {
     /// GGML tensor type that this reader imports as the given physical encoding.
@@ -91,13 +88,15 @@ impl<'a> GgufArchive<'a> {
         let (metadata, tensors, header_bytes) = parse(bytes, bytes.len() as u64)?;
         Ok(Self {
             parts: vec![Part {
-                source: Source::Bytes(bytes),
+                source: Source::borrowed(bytes),
                 header_bytes,
             }],
             metadata,
             tensors,
             text_bindings: OnceCell::new(),
             header_bytes,
+            io_options: crate::IoOptions::default(),
+            reads: Cell::default(),
         })
     }
     pub fn metadata(&self) -> &BTreeMap<Box<str>, MetadataValue> {
@@ -124,6 +123,23 @@ impl<'a> GgufArchive<'a> {
     }
     pub fn shard_count(&self) -> usize {
         self.parts.len()
+    }
+    /// Select the portable payload reader before the first direct import.
+    pub fn with_io_options(mut self, options: crate::IoOptions) -> Result<Self> {
+        ensure!(
+            self.reads.get().requested_bytes == 0,
+            "select I/O policy before reading payload"
+        );
+        options.validate()?;
+        self.io_options = options;
+        Ok(self)
+    }
+    /// Direct imports only. Converting the inventory creates a fresh reader.
+    pub fn stats(&self) -> ArchiveReadStats {
+        ArchiveReadStats {
+            header_bytes: self.header_bytes as u64,
+            ..self.reads.get()
+        }
     }
     /// Hand the original ranges to placement without reading tensor payloads.
     /// Dense weights retain their dtype; encoded weights keep their blocks with
@@ -171,27 +187,18 @@ impl<'a> GgufArchive<'a> {
         archive.metadata.values = Rc::new(self.metadata);
         archive.metadata.bindings = bindings;
         archive.original_gguf_parts = self.parts.len();
-        archive.stats.header_bytes = self.header_bytes as u64;
+        archive.io_options = self.io_options;
         for (index, part) in self.parts.into_iter().enumerate() {
-            let (source, length) = match part.source {
-                Source::Bytes(bytes) => (super::Source::Bytes(Cow::Borrowed(bytes)), bytes.len() as u64),
-                Source::File { file, length, modified } => (
-                    super::Source::File {
-                        file,
-                        length,
-                        modified,
-                        failed: false,
-                    },
+            let length = part.source.length();
+            archive.append_shard(
+                part.source,
+                super::SourceShard {
+                    name: format!("<gguf:{index}>"),
                     length,
-                ),
-            };
-            archive.sources.push(source);
-            archive.shards.push(super::SourceShard {
-                name: format!("<gguf:{index}>"),
-                length,
-                header_bytes: part.header_bytes as u64,
-                metadata: BTreeMap::new(),
-            });
+                    header_bytes: part.header_bytes as u64,
+                    metadata: BTreeMap::new(),
+                },
+            )?;
         }
         // One schema describes the entire logical model, including all parts.
         archive.shards[0]
@@ -204,8 +211,7 @@ impl<'a> GgufArchive<'a> {
     /// satisfy its 'static bound; borrowed-byte builders require 'static bytes.
     /// Existing store entries win; source misses never consume initializers.
     pub fn into_backend(self, store: crate::VarStore, device: Device) -> Result<impl crate::Backend + 'a> {
-        let bindings = self.text_weight_bindings()?;
-        Ok(backend::GgufWeights::new(self, store, device, bindings))
+        crate::weights::Weights::gguf(self.into_inference_weight_source()?, store, device)
     }
 
     /// HF layer-local weight for a standard GGUF block suffix. Does not imply
@@ -310,31 +316,19 @@ impl<'a> GgufArchive<'a> {
     /// blocks and default to F32 reconstruction; use `with_dequant_dtype` to select F16/BF16.
     pub async fn load_tensor(&self, name: &str, device: &Device) -> Result<Tensor> {
         let info = self.tensor(name)?;
-        let bytes = self.bytes(name).await?;
+        let mut scratch = Vec::new();
+        let bytes = self.parts[info.shard]
+            .source
+            .bytes(info.offset, info.length, &mut scratch, self.io_options, &self.reads)
+            .await
+            .with_context(|| format!("read GGUF tensor {name}"))?;
         match info.source_format {
-            StorageFormat::Dense(dtype) => from_le_bytes(&bytes, dtype, &info.shape, device).await,
-            StorageFormat::Encoded(format) => clumsy_tensor::quantized::from_encoded_format(format, &bytes, device)
+            StorageFormat::Dense(dtype) => from_le_bytes(bytes, dtype, &info.shape, device).await,
+            StorageFormat::Encoded(format) => clumsy_tensor::quantized::from_encoded_format(format, bytes, device)
                 .await?
                 .reshape(&info.shape),
         }
         .with_context(|| format!("import GGUF tensor {name}"))
-    }
-    async fn bytes(&self, name: &str) -> Result<Cow<'_, [u8]>> {
-        let info = self.tensor(name)?;
-        Ok(match &self.parts[info.shard].source {
-            Source::Bytes(bytes) => Cow::Borrowed(&bytes[info.offset as usize..info.offset as usize + info.length]),
-            Source::File { file, length, modified } => {
-                super::io::check_generation(file, *length, *modified).await?;
-                let mut bytes = Vec::new();
-                bytes.try_reserve_exact(info.length)?;
-                bytes.resize(info.length, 0);
-                super::io::read_exact(file, info.offset, &mut bytes, info.length, crate::IoOptions::default())
-                    .await
-                    .with_context(|| format!("read GGUF tensor {name}"))?;
-                super::io::check_generation(file, *length, *modified).await?;
-                Cow::Owned(bytes)
-            }
-        })
     }
 }
 impl GgufArchive<'static> {
@@ -359,6 +353,8 @@ impl GgufArchive<'static> {
             tensors,
             text_bindings: OnceCell::new(),
             header_bytes,
+            io_options: crate::IoOptions::default(),
+            reads: Cell::default(),
         })
     }
 
@@ -445,7 +441,7 @@ async fn read_file_header<T>(
         stat.length <= i64::MAX as u64,
         "GGUF file exceeds supported offset range"
     );
-    let limit = usize::try_from(stat.length.min(MAX_HEADER as u64))?;
+    let limit = usize::try_from(stat.length.min(MAX_HEADER))?;
     let mut bytes = Vec::new();
     let mut wanted = limit.min(65536);
     let inventory = loop {
@@ -467,14 +463,7 @@ async fn read_file_header<T>(
         file.metadata().await? == stat,
         "GGUF source generation changed while reading header"
     );
-    Ok((
-        Source::File {
-            file,
-            length: stat.length,
-            modified: stat.modified,
-        },
-        inventory,
-    ))
+    Ok((Source::file(file, stat), inventory))
 }
 #[derive(Debug)]
 struct IncompleteHeader(usize);
@@ -493,7 +482,7 @@ impl<'a> Cursor<'a> {
         let end = self
             .position
             .checked_add(n)
-            .filter(|&n| n <= MAX_HEADER)
+            .filter(|&n| n as u64 <= MAX_HEADER)
             .context("GGUF header exceeds 100 MB bound")?;
         let bytes = self.bytes.get(self.position..end).ok_or(IncompleteHeader(end))?;
         self.position = end;

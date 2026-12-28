@@ -283,7 +283,6 @@ pub use model::archive::{
     MetadataValue,
     SamplingHints,
     SourceArchive,
-    SourceIoStats,
     SourceRange,
     SourceShard,
     SourceTensor,

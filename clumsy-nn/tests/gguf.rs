@@ -802,6 +802,9 @@ async fn dense_and_q8_0_import_preserve_shape_and_source_bytes() -> Result<()> {
     std::fs::write(&path, &bytes)?;
     let opened = GgufArchive::open(&path).await?;
     assert_eq!(opened.tensors(), archive.tensors());
+    assert_eq!(archive.stats().requests, 4);
+    assert_eq!(archive.stats().payload_bytes, (24 + 6 * q8().len()) as u64);
+    assert_eq!(opened.stats().requests, 0);
     assert_eq!(
         clumsy_tensor::quantized::dequantize::<f32>(&opened.load_tensor("q8", &Device::Cpu).await?)
             .await?
@@ -824,6 +827,10 @@ async fn dense_and_q8_0_import_preserve_shape_and_source_bytes() -> Result<()> {
     assert_eq!(payload, pair);
     std::fs::write(path, b"changed")?;
     assert!(opened.load_tensor("dense", &Device::Cpu).await.is_err());
+    assert_eq!((opened.stats().requests, opened.stats().errors), (2, 1));
+    assert_eq!(opened.stats().payload_bytes, pair.len() as u64);
+    assert_eq!(opened.stats().requested_bytes, pair.len() as u64 + 24);
+    assert!(opened.with_io_options(Default::default()).is_err());
     assert!(source.read_range(&range, &mut payload).await.is_err());
     Ok(())
 }
@@ -1393,6 +1400,10 @@ async fn backend_preflight_preserves_dense_types_roles_and_compressed_decode_dty
         ),
         ("iq", vec![1, 256], 22, vec![0; 82]),
     ]);
+    let borrowed = GgufArchive::from_bytes(&bytes)?.into_backend(VarStore::new(), Device::Cpu)?;
+    let first = clumsy_nn::Backend::get_existing(&borrowed, "iq").await?;
+    assert_eq!(first.dtype(), DType::F32);
+    assert_eq!(first.quantization(), Some(QuantizedFormat::IQ2_S));
     let temp = Temp::new();
     let path = temp.0.join("weights.gguf");
     std::fs::write(&path, &bytes)?;
@@ -1499,6 +1510,35 @@ async fn qat_master_expands_only_a_source_sized_budget() -> Result<()> {
             assert_eq!(placement.stats()?.source.payload_bytes, 0);
         }
     }
+    Ok(())
+}
+
+#[clumsy_compute_macros::test]
+async fn qat_replacements_account_for_both_sources_before_payload_loading() -> Result<()> {
+    let temp = Temp::new();
+    let base = temp.0.join("base.gguf");
+    let patch = temp.0.join("selected.safetensors");
+    let (bytes, _) = file(&[("q.weight", vec![1, 32], 8, q8()), ("k.weight", vec![1, 32], 8, q8())]);
+    std::fs::write(&base, bytes)?;
+    let source = GgufArchive::open(base).await?.into_inference_weight_source()?;
+    let placement = Placement::from_profile_with_budget(source.fork(), Device::Cpu, &Default::default(), None)?;
+    placement.configure_qat_projections(&["q".into()], None)?;
+    let builder = placement.builder(DType::BF16)?;
+    for name in ["q", "k"] {
+        clumsy_nn::linear_b(32, 1, false, builder.pp(name)).await?;
+    }
+    placement.resolve(None)?;
+    placement.materialize_training().await?;
+    placement
+        .export_weight_qat(&patch, clumsy_nn::QatExport::TrainableOnly, &BTreeMap::new())
+        .await?;
+    let update = SourceArchive::open(patch).await?;
+    let headers = source.stats().header_bytes + update.stats().header_bytes;
+    let replaced = source.with_gguf_replacements(update).await?;
+    assert_eq!(replaced.stats().header_bytes, headers);
+    assert_eq!(replaced.stats().requested_bytes, 0);
+    assert_eq!(replaced.range("q.weight")?.shard(), 1);
+    assert_eq!(replaced.range("k.weight")?.shard(), 0);
     Ok(())
 }
 

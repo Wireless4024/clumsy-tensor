@@ -79,7 +79,7 @@ async fn compare_provider(provider: IoProvider, device: Device, label: &str) -> 
         .await?
         .with_io_options(options(provider))?;
     assert_eq!(source.stats().payload_bytes, 0);
-    assert_eq!(source.io_stats().requests, 0);
+    assert_eq!(source.stats().requests, 0);
     let before = fs::read(fixture.0.join("weights.safetensors"))?;
     let placement = Placement::new(source, vec![PlacementOwner::new("compute", device.clone(), 24)])?;
     let vb = placement.builder(DType::F32)?;
@@ -108,10 +108,8 @@ async fn compare_provider(provider: IoProvider, device: Device, label: &str) -> 
     }
     let stats = placement.stats()?;
     assert_eq!(stats.source.payload_bytes, 96);
-    assert_eq!(stats.io.completed_bytes, 96);
-    assert_eq!(stats.io.last_direct, Some(false));
+    assert_eq!(stats.source.last_direct, Some(false));
     assert!(stats.cache.reused_allocations >= 2);
-    assert_eq!(stats.io.portable_bytes, 96);
     placement.trim_evictable().await?;
     placement
         .export(
@@ -182,7 +180,7 @@ async fn changed_provider_source_never_publishes_a_partial_group() -> Result<()>
     let stats = p.stats()?;
     assert_eq!(stats.resident_weight_bytes["cpu"], 0);
     assert!(stats.failure.is_some());
-    assert!(stats.io.errors > 0);
+    assert!(stats.source.errors > 0);
     assert!(layer.weight().acquire().await.is_err());
     Ok(())
 }

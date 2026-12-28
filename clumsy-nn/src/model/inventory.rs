@@ -40,7 +40,21 @@ pub struct PlacementInventory {
     pub ungrouped: Box<[Rc<str>]>,
     pub shards: Vec<SourceShard>,
     pub tensors: BTreeMap<Rc<str>, SourceTensor>,
+    #[serde(serialize_with = "inventory_reads")]
     pub reads: ArchiveReadStats,
+}
+// The versioned inventory records byte counts, not runtime provider diagnostics.
+fn inventory_reads<S: serde::Serializer>(
+    reads: &ArchiveReadStats,
+    serializer: S,
+) -> std::result::Result<S::Ok, S::Error> {
+    use serde::ser::SerializeStruct;
+    let mut counts = serializer.serialize_struct("ArchiveReadStats", 4)?;
+    counts.serialize_field("header_bytes", &reads.header_bytes)?;
+    counts.serialize_field("index_bytes", &reads.index_bytes)?;
+    counts.serialize_field("requested_bytes", &reads.requested_bytes)?;
+    counts.serialize_field("payload_bytes", &reads.payload_bytes)?;
+    counts.end()
 }
 impl PlacementInventory {
     pub fn to_json(&self) -> Result<String> {

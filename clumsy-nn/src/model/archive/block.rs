@@ -544,7 +544,6 @@ impl SourceArchive<'static> {
         }
         let mut archive = Self::empty();
         archive.stats.index_bytes = index.len() as u64;
-        archive.stats.header_bytes = (HEADER * regions.len()) as u64;
         archive.index_metadata = metadata.index_metadata.clone();
         archive.tensors = metadata.tensors.clone();
         for t in archive.tensors.values_mut() {
@@ -552,22 +551,19 @@ impl SourceArchive<'static> {
             t.offset += parts[&t.shard].base;
         }
         for (i, part) in parts {
-            archive.shards.push(SourceShard {
-                name: format!("<block:{i}>"),
-                length: part.stat.length,
-                header_bytes: HEADER as u64,
-                metadata: if i == 0 {
-                    metadata.shard_metadata[0].clone()
-                } else {
-                    BTreeMap::new()
+            archive.append_shard(
+                Source::file(part.file, part.stat),
+                SourceShard {
+                    name: format!("<block:{i}>"),
+                    length: part.stat.length,
+                    header_bytes: HEADER as u64,
+                    metadata: if i == 0 {
+                        metadata.shard_metadata[0].clone()
+                    } else {
+                        BTreeMap::new()
+                    },
                 },
-            });
-            archive.sources.push(Source::File {
-                file: part.file,
-                length: part.stat.length,
-                modified: part.stat.modified,
-                failed: false,
-            });
+            )?;
         }
         archive.check_generation().await?;
         archive.metadata = archive.resolve_metadata(metadata.metadata.clone())?;

@@ -43,9 +43,9 @@ impl<'a> SourceArchive<'a> {
             let length = shard.length;
             digest.update(length.to_le_bytes());
             match source {
-                Source::Bytes(bytes) => digest.update(bytes.as_ref()),
+                Source::Bytes { bytes, .. } => digest.update(bytes.as_ref()),
                 Source::File { file, failed, .. } => {
-                    ensure!(!failed, "cannot verify a failed source reader");
+                    ensure!(!failed.get(), "cannot verify a failed source reader");
                     let mut offset = 0;
                     while offset < length {
                         let count = (length - offset).min(buffer.len() as u64) as usize;
@@ -68,11 +68,10 @@ impl<'a> SourceArchive<'a> {
         let schema = crate::checkpoint::immutable_schema(&original.state, &original.aliases, &metadata)?;
         self.replace_schema(crate::STATE_METADATA_KEY, schema);
         let first = self.sources.len();
-        self.sources.extend(other.sources);
-        self.shards.extend(other.shards.into_iter().map(|mut s| {
-            s.metadata.clear();
-            s
-        }));
+        for (source, mut shard) in other.sources.into_iter().zip(other.shards) {
+            shard.metadata.clear();
+            self.append_shard(source, shard)?;
+        }
         for (name, mut tensor) in other.tensors {
             tensor.shard += first;
             self.tensors.insert(name, tensor);

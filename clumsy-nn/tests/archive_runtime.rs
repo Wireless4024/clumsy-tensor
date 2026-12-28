@@ -214,7 +214,7 @@ async fn block_streams_state_and_restores_aliases() -> Result<()> {
     assert!(source.attach_metadata("opaque", serde_json::Value::Null).is_err());
     let written = source.write_block(region).await?;
     assert_eq!(source.stats().payload_bytes, data.len() as u64);
-    assert_eq!(source.io_stats().requests, 2);
+    assert_eq!(source.stats().requests, 2);
     let archive = SourceArchive::open_block(region).await?;
     assert_eq!(archive.block_metadata(), Some(&written));
     assert!(archive.range("empty")?.is_empty());
@@ -420,16 +420,13 @@ fn archive_loading_preserves_ranges_policy_and_retained_generation() -> Result<(
         source.read_range(&range.subrange(4..8)?, &mut part).await?;
         assert_eq!(part, 2f32.to_le_bytes());
         source.read_range(&range.subrange(0..0)?, &mut []).await?;
-        assert_eq!(
-            (source.stats().payload_bytes, source.io_stats().completed_bytes),
-            (20, 20)
-        );
-        assert_eq!(source.io_stats().requests, 3);
+        assert_eq!(source.stats().payload_bytes, 20);
+        assert_eq!(source.stats().requests, 3);
         let mut fork = source.fork();
         assert!(fork.is_file_backed());
         assert_eq!(fork.io_options(), options);
         assert_eq!(fork.stats().payload_bytes, 0);
-        assert_eq!(fork.io_stats().requests, 0);
+        assert_eq!(fork.stats().requests, 0);
         fork.prepare_io().await?;
         fork.read_range(&range, &mut bytes).await?;
         assert_eq!(fork.stats().payload_bytes, 16);
@@ -484,7 +481,7 @@ fn archive_loading_preserves_ranges_policy_and_retained_generation() -> Result<(
         assert!(retained.read_range(&range, &mut bytes).await.is_err());
         assert_eq!(bytes, [7; 16]);
         assert_eq!(retained.stats().payload_bytes, before);
-        assert_eq!(retained.io_stats().errors, 1);
+        assert_eq!(retained.stats().errors, 1);
         let mut borrowed = SourceArchive::from_bytes(&fixture.bytes)?;
         assert!(!borrowed.is_file_backed());
         let owned = borrowed.fork().into_owned();

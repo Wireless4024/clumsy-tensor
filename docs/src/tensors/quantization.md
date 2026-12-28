@@ -437,6 +437,12 @@ explicit name bindings, parameter policies and residency groups use the usual
 builder/store contracts. GGUF metadata remains typed archive metadata; builder
 metadata reads/writes use the caller's store.
 
+For direct `load_tensor` imports, select `with_io_options` before the first
+payload read. `GgufArchive::stats()` reports requested and completed bytes,
+including partial progress on error. Conversion to a weight source carries the
+I/O policy but starts fresh payload counters. For placed loads, use
+`placement.stats()?.source` for both byte counts and provider diagnostics.
+
 | GGML format | Values per block | Bytes per block |
 |---|---:|---:|
 | IQ1_S | 256 | 50 |

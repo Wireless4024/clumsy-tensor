@@ -15,7 +15,7 @@ fn exact_read_retains_partial_progress_padding_and_diagnostics() {
         let file = File::from(clumsy_runtime::fs::StdFile::open(&path).await.unwrap());
         let options = IoOptions {
             provider: IoProvider::Portable,
-            policy: IoPolicy::Staged,
+            policy: crate::IoPolicy::Staged,
         };
         for destination in [0..5, 2..7] {
             let mut bytes = vec![9; 8];
@@ -32,16 +32,11 @@ fn exact_read_retains_partial_progress_padding_and_diagnostics() {
             assert_eq!(&bytes[start..start + 2], b"ab");
             assert_eq!(bytes.as_ptr(), pointer);
             assert!(bytes[..start].iter().chain(&bytes[start + 2..]).all(|&byte| byte == 9));
-            let mut stats = SourceIoStats::default();
+            let mut stats = ArchiveReadStats::default();
             stats.record(report, true);
             assert_eq!(
-                (
-                    stats.requests,
-                    stats.errors,
-                    stats.completed_bytes,
-                    stats.portable_bytes
-                ),
-                (1, 1, 2, 2)
+                (stats.requests, stats.errors, stats.requested_bytes, stats.payload_bytes),
+                (1, 1, 5, 2)
             );
         }
         let mut scratch = vec![b'a', b'b', 9, 9, 9];

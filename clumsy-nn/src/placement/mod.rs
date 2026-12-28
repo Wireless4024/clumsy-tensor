@@ -170,7 +170,6 @@ struct Group {
 #[derive(Clone, Debug, Serialize)]
 pub struct PlacementStats {
     pub source: ArchiveReadStats,
-    pub io: crate::SourceIoStats,
     pub resident_weight_bytes: BTreeMap<String, u64>,
     pub cache: CacheStats,
     pub outer_acquisitions: u64,
@@ -753,7 +752,6 @@ impl Placement {
         };
         Ok(PlacementStats {
             source: runtime.source.stats(),
-            io: runtime.source.io_stats(),
             resident_weight_bytes: bytes,
             cache,
             outer_acquisitions: runtime.outer_acquisitions,

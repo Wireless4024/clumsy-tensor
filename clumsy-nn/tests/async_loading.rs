@@ -1737,7 +1737,7 @@ async fn encoded_contract(device: Device, label: &str, copy_stream: bool) -> Res
     assert!(weight.quantization().is_some());
     (weight.finish()).await?;
     assert_eq!(p.stats()?.source.payload_bytes, 68);
-    assert_eq!(p.stats()?.io.requests, 2);
+    assert_eq!(p.stats()?.source.requests, 2);
     assert_eq!(loader.stats()?.staging_bytes, [34]);
     assert!(p.stats()?.cache.peak_allocated_bytes[0] <= 68);
     println!("ASYNC_Q8_PASS {label}: two complete 34-byte chunks, one selected 68-byte expert, BF16 decode policy");

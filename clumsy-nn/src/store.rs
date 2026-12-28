@@ -512,7 +512,7 @@ impl VarStore {
         })
         .await
     }
-    fn existing(&self, request: &Request<'_>) -> Result<Option<Tensor>> {
+    pub(crate) fn existing(&self, request: &Request<'_>) -> Result<Option<Tensor>> {
         validate_policy(request)?;
         let Some(entry) = self.lookup(request.name)? else {
             return Ok(None);

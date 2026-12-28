@@ -73,6 +73,25 @@ fn saved_views_follow_the_inventory_not_the_reader() -> Result<()> {
     Ok(())
 }
 
+#[clumsy_compute_macros::test]
+async fn forks_share_only_the_ranges_of_common_shards() -> Result<()> {
+    let base = value("w", None)?;
+    let extra = value("b", None)?;
+    let mut original = SourceArchive::from_bytes(&base)?;
+    let common = original.range("w")?;
+    let mut fork = original.fork();
+    fork.adopt(SourceArchive::from_bytes(&extra)?, |name| Some(name.clone()))?;
+    let appended = fork.range("b")?;
+    let mut bytes = [0; 4];
+    assert!(original.read_range(&appended, &mut bytes).await.is_err());
+    original.adopt(SourceArchive::from_bytes(&extra)?, |name| Some(name.clone()))?;
+    assert!(original.read_range(&appended, &mut bytes).await.is_err());
+    assert_eq!(original.stats().requested_bytes, 0);
+    fork.into_owned().read_range(&common, &mut bytes).await?;
+    assert_eq!(bytes, 1f32.to_le_bytes());
+    Ok(())
+}
+
 #[test]
 fn native_schema_keys_enforce_their_own_wire_contracts() -> Result<()> {
     use serde_json::json;
@@ -130,9 +149,13 @@ async fn raw_inventory_needs_no_model_recipe() -> Result<()> {
         [1f32, 3., 2., 4.].map(f32::to_le_bytes).as_flattened()
     );
     assert!(SourceArchive::from_bytes(&bytes)?.shards()[0].metadata.is_empty());
-    assert!(
-        Model::inspect(&path).await.is_ok(),
-        "plain weights must support header-only inspection"
+    let inventory = Model::inspect(&path).await?;
+    assert_eq!(
+        serde_json::to_value(&inventory)?["reads"],
+        serde_json::json!({
+            "header_bytes": inventory.shards[0].header_bytes, "index_bytes": 0,
+            "requested_bytes": 0, "payload_bytes": 0
+        })
     );
     Ok(())
 }
