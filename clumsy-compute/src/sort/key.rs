@@ -8,10 +8,13 @@ mod sealed {
 /// Equal keys have identical stored bits. Narrow values occupy a whole word in
 /// shared memory, but floating-point order is defined on the original encoding.
 pub trait SortKey: MemoryValue + sealed::Key {
-    type Bits: MemoryValue + Ord + Into<u64> + core::ops::Shr<u32, Output = Self::Bits>;
-    const BITS: u32 = (size_of::<Self::Bits>() * 8) as u32;
+    type Bits: MemoryValue + crate::subgroup::ShuffleValue + Ord + Into<u64> + core::ops::Shr<u32, Output = Self::Bits>;
+    /// Only the original encoding varies. Widening and descending inversion
+    /// leave uniform high bits; stable passes keep all-ones padding last.
+    const BITS: u32 = (size_of::<Self>() * 8) as u32;
     const PAD: Self::Bits;
-    const RADIX: bool = false;
+    /// Limit the register footprint shared by the packed and radix paths.
+    const COMPACT_TILES: bool = true;
     fn key(self, descending: bool) -> Self::Bits;
     fn value(key: Self::Bits, descending: bool) -> Self;
 
@@ -47,12 +50,12 @@ macro_rules! integers {($($ty:ty => $word:ty, $sign:expr);+ $(;)?) => {$(
 )+};}
 integers!(u8 => u32, 0; u16 => u32, 0; u32 => u32, 0; i64 => u64, 1 << 63);
 
-macro_rules! floats {($($ty:ty => $bits:ty, $word:ty, $radix:expr);+ $(;)?) => {$(
+macro_rules! floats {($($ty:ty => $bits:ty, $word:ty, $compact:expr);+ $(;)?) => {$(
     impl sealed::Key for $ty {}
     impl SortKey for $ty {
         type Bits = $word;
         const PAD: $word = <$word>::MAX;
-        const RADIX: bool = $radix;
+        const COMPACT_TILES: bool = $compact;
 
         #[inline(always)]
         fn key(self, descending: bool) -> $word {
@@ -69,6 +72,6 @@ macro_rules! floats {($($ty:ty => $bits:ty, $word:ty, $radix:expr);+ $(;)?) => {
         }
     }
 )+};}
-floats!(crate::F16 => u16, u32, false; crate::BF16 => u16, u32, false);
+floats!(crate::F16 => u16, u32, true; crate::BF16 => u16, u32, true);
 #[cfg(not(clumsy_spirv))]
-floats!(f32 => u32, u32, true; f64 => u64, u64, true);
+floats!(f32 => u32, u32, false; f64 => u64, u64, false);

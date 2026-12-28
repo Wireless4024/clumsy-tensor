@@ -135,7 +135,7 @@ dispatch. Zero rows or columns do no work. Raw callers retain the full pointer,
 extent, flags, initialization and launch-lifetime obligations in the API docs.
 
 On CPU, CUDA and HIP, all eight dtypes use a packed comparison network for
-2 to 128 columns. F32/F64 also use register-blocked radix tiles for 129 to
+2 to 128 columns and register-blocked radix tiles for 129 to
 4096 columns. Both paths in [`compute::sort::row`](../../clumsy-compute/src/sort/row.rs)
 use dynamic shared memory on a GPU. Outside those ranges, and for all supported
 WGPU rows, the ordinary entries use iterative heapsort with the output as

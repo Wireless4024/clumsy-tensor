@@ -111,13 +111,17 @@ macro_rules! codec {
                 input: &impl Memory<$ty>,
                 output: &impl Memory<Self, Access: Writable>,
             ) -> Result<(), BlockError> {
+                // Let the two independent loads overlap. Test both on the
+                // success path, but report a bad scale before a bad sample.
                 let scale = unsafe { parameters.cast::<f32>().load::<f32>() };
-                if !scale.is_finite() || scale <= 0. {
-                    return Err(BlockError::Scale);
-                }
                 let value = unsafe { input.load::<$ty>() }.conv::<f32>();
-                if !finite_input(value) {
-                    return Err(BlockError::NonFinite);
+                let bad_scale = !scale.is_finite() || scale <= 0.;
+                if bad_scale | !finite_input(value) {
+                    return Err(if bad_scale {
+                        BlockError::Scale
+                    } else {
+                        BlockError::NonFinite
+                    });
                 }
                 let code = <$fp8>::from_f32_saturating(scale_div(value, scale));
                 unsafe {

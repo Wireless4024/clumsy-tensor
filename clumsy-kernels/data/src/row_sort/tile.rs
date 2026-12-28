@@ -18,7 +18,7 @@ use clumsy_compute::sort::row;
 fn plan<T: SortKey, U, const INDICES: bool>(args: &RowSortArgs<T, U>, context: &LaunchContext<'_>) -> PlanResult {
     let gpu = context.gpu;
     let reference = super::plan(args, &(), context)?;
-    if args.rows == 0 || !row::tiled::<T>(args.cols) {
+    if args.rows == 0 || !row::tiled(args.cols) {
         return Ok(reference);
     }
     let capacity = (args.cols as usize).next_power_of_two();
@@ -26,19 +26,21 @@ fn plan<T: SortKey, U, const INDICES: bool>(args: &RowSortArgs<T, U>, context: &
     let (groups, workgroup_size, shared) = if capacity <= slots {
         let rows_per_group = slots / capacity;
         let mut groups = args.rows.div_ceil(rows_per_group as u64);
-        // Short network-only tiles need little work per batch. Reuse up to
+        // Short packed tiles need little work per batch. Reuse up to
         // twelve groups per CU to avoid the dispatch cliff seen near a full
         // wave of workgroups. Longer networks lose throughput to serial reuse;
-        // entries sharing registers with radix keep their own full grid too.
-        if !T::RADIX && rows_per_group >= 8 {
+        // entries with larger register footprints keep their full grid too.
+        if T::COMPACT_TILES && rows_per_group >= 8 {
             groups = groups.min(12 * u64::from(gpu.compute_unit_count));
         }
         let shared = slots * (size_of::<T::Bits>() + if INDICES { 4 } else { 0 });
         (groups, row::NETWORK_WORKERS, shared)
     } else {
         // Counters, key exchange and index exchange alias across workgroup barriers.
-        let shared = ((capacity + capacity / 32) * size_of::<T::Bits>()).max((9 * 128 + 4) * 4);
-        (args.rows, 128, shared)
+        let workers = row::radix_workers::<T>(args.cols);
+        let counters = (9 * workers + workers / 32) as usize * 4;
+        let exchange = (capacity + capacity / 32) * size_of::<T::Bits>();
+        (args.rows, workers, exchange.max(counters))
     };
     let config = LaunchConfig {
         workgroup_count: [groups.min(u64::from(gpu.max_grid(0, workgroup_size))) as u32, 1, 1],
@@ -63,7 +65,7 @@ pub(super) fn keys_plan<T: SortKey>(args: &RowSortArgs<T, T>, _: &(), context: &
 
 #[inline(always)]
 pub(super) unsafe fn argsort<T: SortKey>(args: &impl RowSortArgsView<T, u32>) {
-    if row::tiled::<T>(args.cols()) {
+    if row::tiled(args.cols()) {
         row::argsort(args.source(), args.output(), args.rows(), args.cols(), args.flags());
         return;
     }
@@ -71,7 +73,7 @@ pub(super) unsafe fn argsort<T: SortKey>(args: &impl RowSortArgsView<T, u32>) {
 }
 #[inline(always)]
 pub(super) unsafe fn keys<T: SortKey>(args: &impl RowSortArgsView<T, T>) {
-    if row::tiled::<T>(args.cols()) {
+    if row::tiled(args.cols()) {
         row::keys(args.source(), args.output(), args.rows(), args.cols(), args.flags());
         return;
     }

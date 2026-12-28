@@ -1,4 +1,4 @@
-//! Packed row comparison network and register-blocked F32/F64 radix passes.
+//! Packed row comparison network and register-blocked radix passes.
 //! Native workgroups and CPU logical lanes execute the same stages. Packed
 //! histogram fields bound each radix tile or sorted seed run to 4096 keys.
 //! Barriers publish shared exchanges and protect scratch reuse. Each tile or run has one
@@ -33,13 +33,19 @@ pub const NETWORK_WORKERS: u32 = NETWORK_KEYS / 2;
 
 /// Whether a row fits the comparison network or a register-blocked radix tile.
 #[inline(always)]
-pub fn tiled<T: SortKey>(cols: u64) -> bool {
-    let limit = if T::RADIX { 4096 } else { u64::from(NETWORK_KEYS) };
-    (2..=limit).contains(&cols)
+pub fn tiled(cols: u64) -> bool {
+    (2..=4096).contains(&cols)
+}
+
+/// Split the largest compact tile across twice as many workers. This keeps
+/// the entry's register allocation bounded even when it runs a short network.
+#[inline(always)]
+pub fn radix_workers<T: SortKey>(cols: u64) -> u32 {
+    if T::COMPACT_TILES && cols > 2048 { 256 } else { 128 }
 }
 /// Sorts dense tiled rows into column indices.
 /// # Safety
-/// `tiled::<T>(cols)` holds. The dense source and output are valid for `rows * cols`
+/// `tiled(cols)` holds. The dense source and output are valid for `rows * cols`
 /// elements, disjoint from each other and from the workgroup's launch-shared scratch.
 /// Use the argsort tile plan's workgroup dimensions and shared bytes, with a 1-D
 /// grid so each row has one owning workgroup. All work items in each workgroup must call
@@ -78,12 +84,13 @@ unsafe fn dispatch<T: SortKey, U, const INDICES: bool>(
     flags: u32,
 ) {
     match columns {
-        n if !T::RADIX || n <= u64::from(NETWORK_KEYS) => small::<T, U, INDICES>(src, dst, row_count, columns, flags),
-        ..=256 => sort::<T, U, INDICES, 2>(src, dst, row_count, columns, flags),
-        257..=512 => sort::<T, U, INDICES, 4>(src, dst, row_count, columns, flags),
-        513..=1024 => sort::<T, U, INDICES, 8>(src, dst, row_count, columns, flags),
-        1025..=2048 => sort::<T, U, INDICES, 16>(src, dst, row_count, columns, flags),
-        _ => sort::<T, U, INDICES, 32>(src, dst, row_count, columns, flags),
+        n if n <= u64::from(NETWORK_KEYS) => small::<T, U, INDICES>(src, dst, row_count, columns, flags),
+        ..=256 => sort::<T, U, INDICES, 128, 2>(src, dst, row_count, columns, flags),
+        257..=512 => sort::<T, U, INDICES, 128, 4>(src, dst, row_count, columns, flags),
+        513..=1024 => sort::<T, U, INDICES, 128, 8>(src, dst, row_count, columns, flags),
+        1025..=2048 => sort::<T, U, INDICES, 128, 16>(src, dst, row_count, columns, flags),
+        n if radix_workers::<T>(n) == 256 => sort::<T, U, INDICES, 256, 16>(src, dst, row_count, columns, flags),
+        _ => sort::<T, U, INDICES, 128, 32>(src, dst, row_count, columns, flags),
     }
 }
 #[inline(always)]
@@ -112,6 +119,56 @@ struct RadixState<B: Copy, const N: usize> {
     scan: u32,
     earlier: u32,
 }
+
+#[derive(Clone, Copy)]
+struct NetworkLane<B> {
+    slots: [(B, u32); 2],
+    peer: (B, u32),
+}
+
+const WORKERS: usize = NETWORK_WORKERS as usize;
+
+// Each stripe forms independent 32-column shuffle partitions. Their starting
+// columns differ by 64, so all bits used for direction within a partition agree.
+#[inline(always)]
+unsafe fn network_prefix<T: SortKey, const INDICES: bool>(
+    workers: &mut Workgroup<NetworkLane<T::Bits>, WORKERS>,
+    capacity: u32,
+) -> u32 {
+    let mut group = 2;
+    while T::COMPACT_TILES && group <= capacity.min(32) {
+        let mut distance = group / 2;
+        while distance != 0 {
+            let members = SubgroupValue::full_mask();
+            let mask = SubgroupValue::splat(distance);
+            #[rustc_unroll(full)]
+            for stripe in 0..2 {
+                workers.subgroup(
+                    |s| s.slots[stripe].0,
+                    |keys| keys.shuffle_xor::<32>(members, mask),
+                    |s, key| s.peer.0 = key,
+                );
+                if INDICES {
+                    workers.subgroup(
+                        |s| s.slots[stripe].1,
+                        |indices| indices.shuffle_xor::<32>(members, mask),
+                        |s, index| s.peer.1 = index,
+                    );
+                }
+                workers.phase::<WORKERS>(|item, state| {
+                    let reverse = item.index & (capacity - 1) & group != 0;
+                    let take_max = reverse ^ (item.index & distance != 0);
+                    if (state.slots[stripe] < state.peer) == take_max {
+                        state.slots[stripe] = state.peer;
+                    }
+                });
+            }
+            distance /= 2;
+        }
+        group *= 2;
+    }
+    group
+}
 // Short rows retain the comparison network: radix histogram/scan setup costs
 // more than the saved comparisons here, particularly for sixteen F64 passes.
 #[inline(always)]
@@ -126,6 +183,10 @@ unsafe fn small<T: SortKey, U, const INDICES: bool>(
     let capacity = cols.next_power_of_two();
     let shift = capacity.trailing_zeros();
     let rows_per_group = (NETWORK_KEYS >> shift) as usize;
+    let mut workers = Workgroup::<_, WORKERS>::new(NetworkLane {
+        slots: [(T::PAD, 0); 2],
+        peer: (T::PAD, 0),
+    });
     #[cfg(any(clumsy_cuda, clumsy_hip))]
     let layout = crate::memory::LaunchShared::<T::Bits>::first(NETWORK_KEYS as usize);
     #[cfg(any(clumsy_cuda, clumsy_hip))]
@@ -153,24 +214,30 @@ unsafe fn small<T: SortKey, U, const INDICES: bool>(
             let col = at & (capacity - 1);
             (local_row < live && col < cols).then_some((Elements32(local_row * cols + col), col))
         };
-        workgroup::WorkItemDomain::Full(NETWORK_WORKERS).for_each_item(
-            #[inline(always)]
-            |local_id| {
-                for stripe in 0..2 {
-                    let at = local_id + stripe * NETWORK_WORKERS;
-                    let (key, index) = match position(at) {
-                        Some((offset, col)) => (T::key(source.get(offset), descending), col),
-                        None => (T::PAD, u32::MAX),
-                    };
-                    keys.set(Elements32(at), key);
-                    if INDICES {
-                        indices.set(Elements32(at), index);
-                    }
+        workers.phase::<WORKERS>(|item, state| {
+            #[rustc_unroll(full)]
+            for stripe in 0..2 {
+                let at = item.index + stripe as u32 * NETWORK_WORKERS;
+                let (key, index) = match position(at) {
+                    Some((offset, col)) => (T::key(source.get(offset), descending), col),
+                    None => (T::PAD, u32::MAX),
+                };
+                state.slots[stripe] = (key, if INDICES { index } else { 0 });
+            }
+        });
+        let mut group = network_prefix::<T, INDICES>(&mut workers, capacity);
+        workers.phase::<WORKERS>(|item, state| {
+            #[rustc_unroll(full)]
+            for stripe in 0..2 {
+                let at = Elements32(item.index + stripe as u32 * NETWORK_WORKERS);
+                let (key, index) = state.slots[stripe];
+                keys.set(at, key);
+                if INDICES {
+                    indices.set(at, index);
                 }
-            },
-        );
+            }
+        });
         workgroup::shared_barrier();
-        let mut group = 2;
         while group <= capacity {
             let mut distance = group / 2;
             while distance != 0 {
@@ -230,7 +297,7 @@ unsafe fn small<T: SortKey, U, const INDICES: bool>(
 // lanes' counts. Two 16-bit counters share each word; 4096 keys prevent carry.
 // The ninth zero counter lane makes each nine-word scan segment bank-friendly.
 #[inline(always)]
-unsafe fn sort<T: SortKey, U, const INDICES: bool, const N: usize>(
+unsafe fn sort<T: SortKey, U, const INDICES: bool, const LANES: usize, const N: usize>(
     src: impl Memory<T>,
     dst: impl Memory<U, Access: Writable>,
     row_count: u64,
@@ -239,7 +306,7 @@ unsafe fn sort<T: SortKey, U, const INDICES: bool, const N: usize>(
 ) {
     let cols = columns as usize;
     #[cfg(any(clumsy_cuda, clumsy_hip))]
-    let capacity = 128 * N;
+    let capacity = LANES * N;
     #[cfg(any(clumsy_cuda, clumsy_hip))]
     let exchange = crate::memory::LaunchShared::<T::Bits>::first(capacity + capacity / 32).view();
     #[cfg(not(any(clumsy_cuda, clumsy_hip)))]
@@ -248,7 +315,7 @@ unsafe fn sort<T: SortKey, U, const INDICES: bool, const N: usize>(
     let exchange = crate::memory::Global::new_mut(storage.as_mut_ptr());
     let (mut row, step) = rows();
     while row < row_count as usize {
-        radix_run::<T, U, INDICES, N>(
+        radix_run::<T, U, INDICES, LANES, N>(
             src.offset_elements(row * cols),
             dst.offset_elements(row * cols),
             exchange,
@@ -263,7 +330,7 @@ unsafe fn sort<T: SortKey, U, const INDICES: bool, const N: usize>(
 // One sorted run. Global source/output regions are exclusive to this workgroup;
 // the shared exchange may be reused only after the terminal barrier.
 #[inline(always)]
-unsafe fn radix_run<T: SortKey, U, const INDICES: bool, const N: usize>(
+unsafe fn radix_run<T: SortKey, U, const INDICES: bool, const LANES: usize, const N: usize>(
     source: impl Memory<T>,
     output: impl Memory<U, Access: Writable>,
     exchange: impl Memory<T::Bits, Access: Writable>,
@@ -272,14 +339,15 @@ unsafe fn radix_run<T: SortKey, U, const INDICES: bool, const N: usize>(
     index_base: u32,
 ) {
     let counters = exchange.cast::<u32>();
+    let lanes = LANES as u32;
     // Runs contain at most 4096 elements. Keep striped staging coordinates
     // bounded to one word, widening only at the memory-index boundary.
-    workgroup::WorkItemDomain::Full(128).for_each_item(
+    workgroup::WorkItemDomain::Full(lanes).for_each_item(
         #[inline(always)]
         |local_id| {
             #[rustc_unroll(full)]
             for item in 0..N {
-                let at = local_id + item as u32 * 128;
+                let at = local_id + item as u32 * lanes;
                 exchange.set(
                     padded(at),
                     if at < cols {
@@ -292,7 +360,7 @@ unsafe fn radix_run<T: SortKey, U, const INDICES: bool, const N: usize>(
         },
     );
     workgroup::shared_barrier();
-    let mut workgroup = Workgroup::<_, 128>::new(RadixState {
+    let mut workgroup = Workgroup::<_, LANES>::new(RadixState {
         keys: [T::PAD; N],
         indices: [0; N],
         ranks: [0; N],
@@ -301,7 +369,7 @@ unsafe fn radix_run<T: SortKey, U, const INDICES: bool, const N: usize>(
         scan: 0,
         earlier: 0,
     });
-    workgroup.phase::<128>(
+    workgroup.phase::<LANES>(
         #[inline(always)]
         |WorkItem { index: local_id, .. }, state| {
             #[rustc_unroll(full)]
@@ -317,19 +385,19 @@ unsafe fn radix_run<T: SortKey, U, const INDICES: bool, const N: usize>(
     workgroup::shared_barrier();
     let mut shift = 0;
     while shift < T::BITS {
-        workgroup.phase::<128>(
+        workgroup.phase::<LANES>(
             #[inline(always)]
             |WorkItem { index: local_id, .. }, state| {
                 #[rustc_unroll(full)]
                 for bucket in 0..9 {
-                    counters.set(Elements32(bucket * 128 + local_id), 0u32);
+                    counters.set(Elements32(bucket * lanes + local_id), 0u32);
                 }
                 #[rustc_unroll(full)]
                 for item in 0..N {
                     let digit = T::digit(state.keys[item], shift);
                     let counter = counters
                         .cast::<u16>()
-                        .offset_by(Elements32(((digit & 7) * 128 + local_id) * 2 + (digit >> 3)));
+                        .offset_by(Elements32(((digit & 7) * lanes + local_id) * 2 + (digit >> 3)));
                     let previous = counter.load::<u16>();
                     state.ranks[item] = previous as u32;
                     counter.store(previous + 1);
@@ -337,7 +405,7 @@ unsafe fn radix_run<T: SortKey, U, const INDICES: bool, const N: usize>(
             },
         );
         workgroup::shared_barrier();
-        workgroup.phase::<128>(
+        workgroup.phase::<LANES>(
             #[inline(always)]
             |WorkItem { index: local_id, .. }, state| {
                 state.total = 0;
@@ -359,7 +427,7 @@ unsafe fn radix_run<T: SortKey, U, const INDICES: bool, const N: usize>(
                 |values| values.shuffle_up::<32>(members, SubgroupValue::splat(distance)),
                 |state, value| state.earlier = value,
             );
-            workgroup.phase::<128>(
+            workgroup.phase::<LANES>(
                 #[inline(always)]
                 |WorkItem { index: local_id, .. }, state| {
                     if local_id % 32 >= distance {
@@ -369,23 +437,23 @@ unsafe fn radix_run<T: SortKey, U, const INDICES: bool, const N: usize>(
             );
             distance *= 2;
         }
-        workgroup.phase::<128>(
+        workgroup.phase::<LANES>(
             #[inline(always)]
             |WorkItem { index: local_id, .. }, state| {
                 if local_id % 32 == 31 {
-                    counters.set(Elements32(9 * 128 + local_id / 32), state.scan);
+                    counters.set(Elements32(9 * lanes + local_id / 32), state.scan);
                 }
             },
         );
         workgroup::shared_barrier();
-        workgroup.phase::<128>(
+        workgroup.phase::<LANES>(
             #[inline(always)]
             |WorkItem { index: local_id, .. }, state| {
                 let mut prefix = state.scan - state.total;
                 let mut aggregate = 0u32;
                 #[rustc_unroll(full)]
-                for w in 0..4 {
-                    let sum = counters.get(Elements32(9 * 128 + w));
+                for w in 0..lanes / 32 {
+                    let sum = counters.get(Elements32(9 * lanes + w));
                     aggregate += sum;
                     if w < local_id / 32 {
                         prefix += sum;
@@ -402,7 +470,7 @@ unsafe fn radix_run<T: SortKey, U, const INDICES: bool, const N: usize>(
             },
         );
         workgroup::shared_barrier();
-        workgroup.phase::<128>(
+        workgroup.phase::<LANES>(
             #[inline(always)]
             |WorkItem { index: local_id, .. }, state| {
                 #[rustc_unroll(full)]
@@ -410,13 +478,13 @@ unsafe fn radix_run<T: SortKey, U, const INDICES: bool, const N: usize>(
                     let digit = T::digit(state.keys[item], shift);
                     state.ranks[item] += counters
                         .cast::<u16>()
-                        .get(Elements32(((digit & 7) * 128 + local_id) * 2 + (digit >> 3)))
+                        .get(Elements32(((digit & 7) * lanes + local_id) * 2 + (digit >> 3)))
                         as u32;
                 }
             },
         );
         workgroup::shared_barrier();
-        workgroup.phase::<128>(
+        workgroup.phase::<LANES>(
             #[inline(always)]
             |_, state| {
                 #[rustc_unroll(full)]
@@ -426,7 +494,7 @@ unsafe fn radix_run<T: SortKey, U, const INDICES: bool, const N: usize>(
             },
         );
         workgroup::shared_barrier();
-        workgroup.phase::<128>(
+        workgroup.phase::<LANES>(
             #[inline(always)]
             |WorkItem { index: local_id, .. }, state| {
                 #[rustc_unroll(full)]
@@ -441,7 +509,7 @@ unsafe fn radix_run<T: SortKey, U, const INDICES: bool, const N: usize>(
         );
         workgroup::shared_barrier();
         if INDICES {
-            workgroup.phase::<128>(
+            workgroup.phase::<LANES>(
                 #[inline(always)]
                 |_, state| {
                     #[rustc_unroll(full)]
@@ -453,7 +521,7 @@ unsafe fn radix_run<T: SortKey, U, const INDICES: bool, const N: usize>(
                 },
             );
             workgroup::shared_barrier();
-            workgroup.phase::<128>(
+            workgroup.phase::<LANES>(
                 #[inline(always)]
                 |WorkItem { index: local_id, .. }, state| {
                     #[rustc_unroll(full)]
@@ -472,7 +540,7 @@ unsafe fn radix_run<T: SortKey, U, const INDICES: bool, const N: usize>(
     }
     // Transpose blocked registers back to coalesced output. Padding starts
     // after real keys and remains after equal keys through every stable pass.
-    workgroup.phase::<128>(
+    workgroup.phase::<LANES>(
         #[inline(always)]
         |WorkItem { index: local_id, .. }, state| {
             #[rustc_unroll(full)]
@@ -487,12 +555,12 @@ unsafe fn radix_run<T: SortKey, U, const INDICES: bool, const N: usize>(
         },
     );
     workgroup::shared_barrier();
-    workgroup::WorkItemDomain::Full(128).for_each_item(
+    workgroup::WorkItemDomain::Full(lanes).for_each_item(
         #[inline(always)]
         |local_id| {
             #[rustc_unroll(full)]
             for item in 0..N {
-                let stripe = item as u32 * 128;
+                let stripe = item as u32 * lanes;
                 let at = local_id + stripe;
                 if at < cols {
                     if INDICES {
@@ -568,7 +636,7 @@ unsafe fn runs<T: Float, U, const INDICES: bool>(
     while job < row_count as usize * runs {
         let first = job % runs * 4096;
         let offset = job / runs * cols + first;
-        radix_run::<T, U, INDICES, 32>(
+        radix_run::<T, U, INDICES, 128, 32>(
             source.offset_elements(offset),
             output.offset_elements(offset),
             exchange,

@@ -372,7 +372,9 @@ requires validated framing and radix factors. Narrow keys-only sorting and
 the tiled/radix sorting routes remain excluded from shader exports because
 their write ownership or launch-sized scratch contracts differ. Tensor uses
 [heap argsort and checked gather](../tensors/sorting.md#layouts-and-execution-costs)
-for narrow sorted values on WGPU.
+for narrow sorted values on WGPU. CPU, CUDA and HIP use packed comparison
+networks for 2–128 columns and radix tiles for 129–4096 across all eight
+supported key types.
 
 The F64 ALU and F32 overlap shaders each use 12,544 bytes of workgroup storage.
 Their K8 panels keep the ordered contraction and fit the 16 KiB default;

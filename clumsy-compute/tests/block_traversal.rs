@@ -501,6 +501,29 @@ fn grid_policies_preserve_the_archive_descriptor_and_native_header() {
 }
 
 #[test]
+fn per_tensor_fp8_reports_a_bad_scale_before_a_nonfinite_sample() {
+    for (scale, error) in [(0., 2), (f32::NAN, 2), (1., 1)] {
+        let header = Fp8Header {
+            scale,
+            reserved: [0; 12],
+        };
+        let mut output = [ScaledF8E4M3FN::default()];
+        let mut status = 4u32;
+        // One initialized sample and header, with disjoint payload and status.
+        unsafe {
+            traversal::encode_blocks::<ScaledF8E4M3FN, f32>(
+                &Global::from(&[f32::NAN]),
+                &Global::new(&header),
+                &Global::from(&mut output[..]),
+                1,
+                &Global::new_mut(&raw mut status),
+            );
+        }
+        assert_eq!(status, 4 | error);
+    }
+}
+
+#[test]
 fn per_tensor_fp8_uses_the_header_scale_for_each_payload() {
     let header = Fp8Header {
         scale: 0.3,

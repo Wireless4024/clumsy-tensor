@@ -168,7 +168,17 @@ fn reference_order_stability_and_guards() {
 #[test]
 fn integer_rows_keep_extrema_and_column_ties_across_tile_boundaries() {
     let pattern = [0, -1, i64::MIN, i64::MAX, 1, 1 << 53, (1 << 53) + 1, -1, 0];
-    for (rows, cols) in [(67, 2), (9, 17), (3, 64), (3, 65), (3, 128), (3, 129)] {
+    for (rows, cols) in [
+        (67, 2),
+        (9, 17),
+        (3, 64),
+        (3, 65),
+        (3, 128),
+        (3, 129),
+        (2, 2048),
+        (2, 2049),
+        (2, 4096),
+    ] {
         let values = pattern.into_iter().cycle().take(rows * cols).collect::<Vec<_>>();
         check_rows(&values, cols, i64::cmp);
         check_rows(&values.iter().map(|&x| x as u32).collect::<Vec<_>>(), cols, u32::cmp);
@@ -182,28 +192,30 @@ fn narrow_total_order_and_empty_pointer_contract() {
     // Independently ordered bit patterns include both NaN signs and signaling,
     // subnormals, signed zero and infinities, without float conversion.
     let half = [
-        0xfe11u16, 0xfc01, 0xfc00, 0xc280, 0x8001, 0x8000, 0, 1, 0x4280, 0x7c00, 0x7c01, 0x7e11,
+        0xffffu16, 0xfe11, 0xfc01, 0xfc00, 0xc280, 0x8001, 0x8000, 0, 1, 0x4280, 0x7c00, 0x7c01, 0x7e11, 0x7fff,
     ];
     let bf = [
-        0xffd1u16, 0xff81, 0xff80, 0xc050, 0x8001, 0x8000, 0, 1, 0x4050, 0x7f80, 0x7f81, 0x7fd1,
+        0xffffu16, 0xffd1, 0xff81, 0xff80, 0xc050, 0x8001, 0x8000, 0, 1, 0x4050, 0x7f80, 0x7f81, 0x7fd1, 0x7fff,
     ];
     let h = half.map(clumsy_compute::F16::from_bits);
     let b = bf.map(clumsy_compute::BF16::from_bits);
     assert!(h.windows(2).all(|w| w[0].sort_key() < w[1].sort_key()));
     assert!(b.windows(2).all(|w| w[0].sort_key() < w[1].sort_key()));
-    // Repeated encodings exercise stable ties, with one row in the last tile.
-    let h = h.into_iter().rev().cycle().take(5 * 17).collect::<Vec<_>>();
-    let b = b.into_iter().rev().cycle().take(5 * 17).collect::<Vec<_>>();
-    check_rows(&h, 17, |a, b| {
-        half.iter()
-            .position(|&v| v == a.to_bits())
-            .cmp(&half.iter().position(|&v| v == b.to_bits()))
-    });
-    check_rows(&b, 17, |a, b| {
-        bf.iter()
-            .position(|&v| v == a.to_bits())
-            .cmp(&bf.iter().position(|&v| v == b.to_bits()))
-    });
+    // Repeated extremes tie the padding on all significant radix digits.
+    for (rows, cols) in [(5, 17), (2, 257), (2, 4095)] {
+        let values = h.into_iter().rev().cycle().take(rows * cols).collect::<Vec<_>>();
+        check_rows(&values, cols, |a, b| {
+            half.iter()
+                .position(|&v| v == a.to_bits())
+                .cmp(&half.iter().position(|&v| v == b.to_bits()))
+        });
+        let values = b.into_iter().rev().cycle().take(rows * cols).collect::<Vec<_>>();
+        check_rows(&values, cols, |a, b| {
+            bf.iter()
+                .position(|&v| v == a.to_bits())
+                .cmp(&bf.iter().position(|&v| v == b.to_bits()))
+        });
+    }
     for (rows, cols) in [(0, 17), (4, 0), (0, 0)] {
         unsafe {
             f32::ARGSORT.dispatch(RowSortArgs::new(
@@ -262,8 +274,16 @@ fn launch_checks_flags_indices_extents_and_empty_work() {
         gpu: &gpu,
         function: &resources,
     };
-    // U8 tiles stage whole words, not bytes; only argsort needs the index plane.
-    for (cols, words) in [(1, 0), (16, 128), (17, 128), (128, 128), (129, 0)] {
+    // U8 tiles stage whole words. Only packed argsort needs a separate index plane.
+    for (cols, words, index_words) in [
+        (1, 0, 0),
+        (16, 128, 256),
+        (17, 128, 256),
+        (128, 128, 256),
+        (129, 1156, 1156),
+        (2049, 4224, 4224),
+        (4097, 0, 0),
+    ] {
         let keys = RowSortArgs::new(std::ptr::null(), std::ptr::null_mut(), 2049, cols, Sort::default());
         let indices = RowSortArgs::new(std::ptr::null(), std::ptr::null_mut(), 2049, cols, Sort::default());
         let LaunchDecision::Run(values) = u8::KEYS.plan(&keys, &(), &context).unwrap() else {
@@ -273,13 +293,15 @@ fn launch_checks_flags_indices_extents_and_empty_work() {
             panic!("nonempty indices")
         };
         assert_eq!(values.config.dynamic_shared_bytes, words * 4);
-        assert_eq!(order.config.dynamic_shared_bytes, words * 8);
+        assert_eq!(order.config.dynamic_shared_bytes, index_words * 4);
         // The short grid reuses its scratch without truncating the logical extent.
         assert_eq!(order.work_items, indices.rows);
         if cols == 16 {
             assert_eq!(order.config.workgroup_count, [192, 1, 1]);
         } else if cols == 17 {
             assert_eq!(order.config.workgroup_count, [513, 1, 1]);
+        } else if cols == 2049 {
+            assert_eq!(order.config.workgroup_size, [256, 1, 1]);
         }
     }
     let mut args = RowSortArgs::<f32, u32>::new(std::ptr::null(), std::ptr::null_mut(), 3, 17, Sort::default());
