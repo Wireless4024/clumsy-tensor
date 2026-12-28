@@ -188,7 +188,7 @@ impl<'a> SourceArchive<'a> {
                     role: crate::Role::Parameter,
                     dtype: tensor.tensor_dtype()?,
                     encoding: None,
-                    shape: tensor.shape.clone(),
+                    shape: tensor.shape.to_vec(),
                     policy: None,
                     gradient_dtype: None,
                     held: None,

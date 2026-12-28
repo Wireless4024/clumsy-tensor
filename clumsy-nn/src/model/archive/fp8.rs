@@ -147,7 +147,7 @@ impl<'a> SourceArchive<'a> {
             let scales = self.tensor(&scale_name)?;
             let weight = if config.is_tensorwide() {
                 ensure!(
-                    scales.dtype == Dtype::F32 && matches!(scales.shape.as_slice(), [] | [1] | [1, 1]),
+                    scales.dtype == Dtype::F32 && matches!(scales.shape.as_ref(), [] | [1] | [1, 1]),
                     "HF tensorwide FP8 scale dtype/shape mismatch for {scale_name}"
                 );
                 HfFp8Weight {
@@ -165,7 +165,7 @@ impl<'a> SourceArchive<'a> {
                         "MXFP8 weight columns must be multiples of 32: {name}"
                     );
                     ensure!(
-                        scales.dtype == config.scale_file_dtype()? && scales.shape == [rows, columns / 32],
+                        scales.dtype == config.scale_file_dtype()? && scales.shape.as_ref() == [rows, columns / 32],
                         "MXFP8 scale dtype/shape mismatch for {scale_name}"
                     );
                     Fp8BlockLayout::new(rows, columns, Fp8Grid::Row32)?
@@ -175,7 +175,8 @@ impl<'a> SourceArchive<'a> {
                         "HF block FP8 weight dimensions must be multiples of 128: {name}"
                     );
                     ensure!(
-                        scales.dtype == config.scale_file_dtype()? && scales.shape == [rows / 128, columns / 128],
+                        scales.dtype == config.scale_file_dtype()?
+                            && scales.shape.as_ref() == [rows / 128, columns / 128],
                         "HF FP8 scale dtype/shape mismatch for {scale_name}"
                     );
                     Fp8BlockLayout::new(rows, columns, Fp8Grid::Cell128)?

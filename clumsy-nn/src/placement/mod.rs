@@ -994,7 +994,7 @@ impl Backend for Placement {
             ValueSource::Contiguous(range.clone())
         } else if let Some(weight) = hf_fp8 {
             ensure!(
-                runtime.source.tensor(&name)?.shape == info.shape,
+                runtime.source.tensor(&name)?.shape.as_ref() == info.shape,
                 "HF FP8 weight shape mismatch for {name}"
             );
             ensure!(
@@ -1017,13 +1017,13 @@ impl Backend for Placement {
                 ensure!(
                     encoding.supports_decode(info.dtype)
                         && physical.dtype == safetensors::Dtype::U8
-                        && physical.shape == [encoding.bytes_for_shape(&info.shape)?],
+                        && physical.shape.as_ref() == [encoding.bytes_for_shape(&info.shape)?],
                     "invalid encoded logical descriptor {name}"
                 );
             } else {
                 let (dtype, shape) = crate::checkpoint::file_layout(info.dtype, &info.shape)?;
                 ensure!(
-                    physical.dtype == dtype && physical.shape == shape,
+                    physical.dtype == dtype && physical.shape.as_ref() == shape,
                     "plain-weight dtype/shape mismatch for {name}"
                 );
             }

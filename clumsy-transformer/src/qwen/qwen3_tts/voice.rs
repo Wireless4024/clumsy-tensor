@@ -73,7 +73,7 @@ impl PreparedSpeaker {
         );
         let tensor = archive.tensor("speaker_embedding")?;
         ensure!(
-            tensor.dtype == safetensors::Dtype::F32 && tensor.shape == [width],
+            tensor.dtype == safetensors::Dtype::F32 && tensor.shape.as_ref() == [width],
             "invalid speaker prompt dtype or shape"
         );
         let start = tensor.offset as usize;

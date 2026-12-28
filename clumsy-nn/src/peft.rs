@@ -297,9 +297,9 @@ impl AdapterFile {
                 .zip([[inner.rank, input], [output, inner.rank]])
             {
                 let name = format!("{}{module}.{factor}.weight", inner.layout.prefix);
-                let shape = &inner.weights.tensors()[name.as_str()].shape;
+                let shape = inner.weights.tensors()[name.as_str()].shape.as_ref();
                 ensure!(
-                    shape == &expected,
+                    shape == expected,
                     "adapter tensor {name} has shape {shape:?}, expected {expected:?}"
                 );
             }
@@ -476,7 +476,7 @@ fn modules(weights: &SourceArchive<'_>, rank: usize, layout: &Layout) -> Result<
             "adapter tensor {name} has shape {:?}; only the matrix factors of Linear modules are read",
             tensor.shape
         );
-        found.entry(module).or_default()[slot] = Some(tensor.shape.as_slice());
+        found.entry(module).or_default()[slot] = Some(&tensor.shape);
     }
     ensure!(!found.is_empty(), "adapter holds no LoRA factors");
     found

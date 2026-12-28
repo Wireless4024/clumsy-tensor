@@ -217,7 +217,7 @@ async fn compressed_mxfp8_pairing_policy_and_roundtrips() -> Result<()> {
     assert_eq!(exported.tensors().len(), values.len());
     for (name, (dtype, shape, bytes)) in &values {
         assert_eq!(exported.tensor(name)?.dtype, *dtype);
-        assert_eq!(exported.tensor(name)?.shape, *shape);
+        assert_eq!(exported.tensor(name)?.shape.as_ref(), shape.as_slice());
         assert_eq!(
             &to_le_bytes(&exported.load_tensor(name, &Device::Cpu).await?).await?,
             bytes

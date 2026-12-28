@@ -174,7 +174,7 @@ impl Synthesizer {
             let mut revision = String::from("local");
             let mut files = vec![directory.join("config.json")];
             files.extend(generator.shards().iter().map(|shard| {
-                let file = PathBuf::from(&shard.name);
+                let file = PathBuf::from(shard.name.as_ref());
                 if file.is_absolute() { file } else { directory.join(file) }
             }));
             for file in files {

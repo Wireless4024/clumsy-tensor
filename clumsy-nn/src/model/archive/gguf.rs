@@ -152,13 +152,13 @@ impl<'a> GgufArchive<'a> {
         let mut state = Vec::with_capacity(self.tensors.len());
         for (name, t) in self.tensors {
             let (dtype, encoding, physical, shape) = match t.source_format {
-                StorageFormat::Dense(dtype) => (dtype, None, super::file_dtype(dtype)?, t.shape.to_vec()),
+                StorageFormat::Dense(dtype) => (dtype, None, super::file_dtype(dtype)?, t.shape.clone()),
                 StorageFormat::Encoded(format) => {
                     ensure!(
                         format.supports_decode(DType::BF16),
                         "unsupported BF16 decode for {name}"
                     );
-                    (DType::BF16, Some(format), safetensors::Dtype::U8, vec![t.length])
+                    (DType::BF16, Some(format), safetensors::Dtype::U8, Box::from([t.length]))
                 }
             };
             archive.tensors.insert(
@@ -193,7 +193,7 @@ impl<'a> GgufArchive<'a> {
             archive.append_shard(
                 part.source,
                 super::SourceShard {
-                    name: format!("<gguf:{index}>"),
+                    name: format!("<gguf:{index}>").into(),
                     length,
                     header_bytes: part.header_bytes as u64,
                     metadata: BTreeMap::new(),

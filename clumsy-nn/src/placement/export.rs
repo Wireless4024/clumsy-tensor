@@ -521,7 +521,7 @@ impl Placement {
                         name: name.clone(),
                         role: Role::Parameter,
                         dtype,
-                        shape: physical.shape.clone(),
+                        shape: physical.shape.to_vec(),
                         encoding: None,
                         policy: None,
                         gradient_dtype: None,
@@ -1406,7 +1406,7 @@ async fn hf_values(
             values.insert(
                 name.clone(),
                 (
-                    info(name, tensor.tensor_dtype()?, tensor.shape),
+                    info(name, tensor.tensor_dtype()?, tensor.shape.into_vec()),
                     ValueSource::Contiguous(range),
                 ),
             );
@@ -1435,7 +1435,7 @@ async fn hf_values(
             );
             ensure!(
                 tensor.dtype == safetensors::Dtype::U8
-                    && tensor.shape == [layout.byte_len()?]
+                    && tensor.shape.as_ref() == [layout.byte_len()?]
                     && range.len() == layout.byte_len()?,
                 "native FP8 physical extent/dtype mismatch for {name}"
             );
@@ -1481,7 +1481,7 @@ async fn hf_values(
             weights += 1;
         } else {
             ensure!(
-                tensor.tensor_dtype()? == state.dtype && tensor.shape == state.shape,
+                tensor.tensor_dtype()? == state.dtype && tensor.shape.as_ref() == state.shape,
                 "native dense dtype/shape mismatch for {name}"
             );
             ensure!(

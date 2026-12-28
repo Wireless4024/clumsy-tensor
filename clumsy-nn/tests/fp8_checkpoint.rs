@@ -856,12 +856,12 @@ async fn native_encoder_exports_hf_without_requantization() -> Result<()> {
     assert_eq!(report.tensors, 3);
     let mut exported = SourceArchive::open(&output).await?;
     assert_eq!(exported.tensor("proj.weight")?.dtype, Dtype::F8_E4M3);
-    assert_eq!(exported.tensor("proj.weight")?.shape, [128, 256]);
+    assert_eq!(exported.tensor("proj.weight")?.shape.as_ref(), [128, 256]);
     assert_eq!(
         to_le_bytes(&exported.load_tensor("proj.weight", &Device::Cpu).await?).await?,
         codes
     );
-    assert_eq!(exported.tensor("proj.weight_scale_inv")?.shape, [1, 2]);
+    assert_eq!(exported.tensor("proj.weight_scale_inv")?.shape.as_ref(), [1, 2]);
     assert_eq!(
         to_le_bytes(&exported.load_tensor("proj.weight_scale_inv", &Device::Cpu).await?).await?,
         scales.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>()

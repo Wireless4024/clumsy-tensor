@@ -86,7 +86,7 @@ impl<'a> Weights<'a> {
         };
         let (dtype, shape) = crate::checkpoint::file_layout(source_dtype, request.shape)?;
         ensure!(
-            physical.dtype == dtype && physical.shape == shape,
+            physical.dtype == dtype && physical.shape.as_ref() == shape,
             "plain-weight dtype/shape mismatch for {}; encoded interpretation requires an explicit representation schema",
             request.name
         );
@@ -205,7 +205,7 @@ impl Backend for Weights<'_> {
                 } else {
                     info.tensor_dtype()?
                 };
-                (info.shape.clone(), dtype)
+                (info.shape.to_vec(), dtype)
             }
         };
         // Raw files have no state roles. A first shape-free access defaults to an

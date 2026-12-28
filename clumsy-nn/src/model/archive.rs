@@ -126,7 +126,7 @@ impl ShardIndex {
 #[serde(deny_unknown_fields)]
 pub struct SourceTensor {
     pub dtype: safetensors::Dtype,
-    pub shape: Vec<usize>,
+    pub shape: Box<[usize]>,
     pub shard: usize,
     pub offset: u64,
     pub length: usize,
@@ -143,7 +143,7 @@ impl SourceTensor {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SourceShard {
-    pub name: String,
+    pub name: Box<str>,
     pub length: u64,
     pub header_bytes: u64,
     pub metadata: BTreeMap<String, String>,
@@ -427,7 +427,7 @@ impl<'a> SourceArchive<'a> {
         let mut archive = SourceArchive::empty();
         for path in paths {
             archive
-                .add_file(path.as_ref(), path.as_ref().to_string_lossy().into_owned())
+                .add_file(path.as_ref(), path.as_ref().to_string_lossy().into())
                 .await?;
         }
         ensure!(!archive.sources.is_empty(), "empty shard collection");
@@ -497,7 +497,7 @@ impl<'a> SourceArchive<'a> {
                 .await
                 .with_context(|| format!("resolve shard {name}"))?;
             ids.insert(name, archive.sources.len());
-            archive.add_file(&resolved, name.clone()).await?;
+            archive.add_file(&resolved, name.as_str().into()).await?;
         }
         ensure!(
             index.weight_map.len() == archive.tensors.len(),
@@ -525,7 +525,7 @@ impl<'a> SourceArchive<'a> {
         archive.read_metadata()?;
         Ok(archive)
     }
-    async fn add_file(&mut self, path: &Path, name: String) -> Result<()> {
+    async fn add_file(&mut self, path: &Path, name: Box<str>) -> Result<()> {
         let file = io::open(path)
             .await
             .with_context(|| format!("open shard {}", path.display()))?;
@@ -572,7 +572,7 @@ impl<'a> SourceArchive<'a> {
         }
         Ok(value)
     }
-    fn add(&mut self, header: &[u8], source: Source<'a>, name: String) -> Result<()> {
+    fn add(&mut self, header: &[u8], source: Source<'a>, name: Box<str>) -> Result<()> {
         let length = source.length();
         let metadata = parse_header(header)?;
         let header_bytes = 8 + header.len() as u64;
@@ -602,7 +602,7 @@ impl<'a> SourceArchive<'a> {
                 name.into(),
                 SourceTensor {
                     dtype: info.dtype,
-                    shape: info.shape.clone(),
+                    shape: info.shape.as_slice().into(),
                     shard: self.sources.len(),
                     offset,
                     length: info.data_offsets.1 - info.data_offsets.0,
@@ -1039,14 +1039,14 @@ fn validate_info(info: &StateInfo, view: &SourceTensor) -> Result<()> {
             info.name
         );
         ensure!(
-            view.dtype == safetensors::Dtype::U8 && view.shape == [format.bytes_for_shape(&info.shape)?],
+            view.dtype == safetensors::Dtype::U8 && view.shape.as_ref() == [format.bytes_for_shape(&info.shape)?],
             "encoded physical shape/dtype differs from schema for {}",
             info.name
         );
     } else {
         let (dtype, shape) = crate::checkpoint::file_layout(info.dtype, &info.shape)?;
         ensure!(
-            view.dtype == dtype && view.shape == shape,
+            view.dtype == dtype && view.shape.as_ref() == shape,
             "file dtype/shape differs from schema for {}",
             info.name
         );

@@ -134,9 +134,9 @@ impl PresetAdapter {
         ensure!(
             extra.tensors().len() == 2
                 && ids.tensor_dtype()? == DType::I32
-                && ids.shape == [expected.len()]
+                && ids.shape.as_ref() == [expected.len()]
                 && values.tensor_dtype()? == DType::F32
-                && values.shape == [expected.len(), width],
+                && values.shape.as_ref() == [expected.len(), width],
             "invalid preset row tensors"
         );
         let ids = extra.load_tensor(IDS, &Device::Cpu).await?;

@@ -554,7 +554,7 @@ impl SourceArchive<'static> {
             archive.append_shard(
                 Source::file(part.file, part.stat),
                 SourceShard {
-                    name: format!("<block:{i}>"),
+                    name: format!("<block:{i}>").into(),
                     length: part.stat.length,
                     header_bytes: HEADER as u64,
                     metadata: if i == 0 {
