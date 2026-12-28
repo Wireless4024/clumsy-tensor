@@ -663,10 +663,16 @@ lists them.
   gang again under the next epoch and a new file, from its last checkpoint or
   else from the start.
 - A window carries one run of one row at each coordinate.
-- Version 3 has been exercised on CPU, including a two-gang F64 job resumed
-  on one owner and BF16 parameters with BNB8 moments recut across two slices.
-  The following device results concern dense replica-based checkpoints.
-- Checkpoints have been taken in F64 and F32, on the CPU and with
+- Version 3 has been tested on CPU, CUDA and HIP. On each device, one process
+  restored a trained BF16 matrix with a different cut across two slices,
+  moving whole BNB8 blocks including a short final block. The weights, moment
+  codes and scales matched an uninterrupted single owner on that device byte
+  for byte at restore and after the next step. The update counts matched too.
+  Restore also checked the frozen Q8_0 rows. Each card separately restored a
+  small F32 checkpoint with dense moments. The two-gang F64 job that resumed
+  on one owner ran on CPU only.
+- The following results cover dense replica-based checkpoints, not version 3.
+  Checkpoints have been taken in F64 and F32, on the CPU and with
   [replicas on a CUDA card and on a HIP card](#replicas-on-other-devices).
   They have been restored in F64, and in F32 on the CPU and on a HIP card,
   on local filesystems and on meshes of one stage.

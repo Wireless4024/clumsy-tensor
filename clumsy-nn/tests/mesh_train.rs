@@ -1991,10 +1991,27 @@ fn the_seeds_of_a_window_are_weighed_by_the_samples_of_its_cut() {
     }
 }
 
-/// Train through a row cut inside a block, moving only whole blocks between updaters.
-/// Each row is half a block; the last row of the matrix is the short global tail.
 #[clumsy_compute_macros::test]
 async fn bnb8_checkpoint_changes_block_owners_without_requantizing() -> Result<()> {
+    bnb8_checkpoint_on(&Device::Cpu).await
+}
+
+#[cfg(any(feature = "cuda", feature = "hip"))]
+#[clumsy_compute_macros::test]
+#[ignore = "select a CUDA or HIP owner with CLUMSY_DEVICE and matching kernel images"]
+async fn native_bnb8_checkpoint_changes_block_owners_without_requantizing() -> Result<()> {
+    let device = Device::from_env()?;
+    assert!(
+        device.as_ref().native_gpu().is_some(),
+        "expected CUDA or HIP, got {device}"
+    );
+    println!("BNB8 checkpoint on {device}");
+    bnb8_checkpoint_on(&device).await
+}
+
+/// Train through a row cut inside a block, moving only whole blocks between updaters.
+/// Each row is half a block; the last row of the matrix is the short global tail.
+async fn bnb8_checkpoint_on(device: &Device) -> Result<()> {
     use clumsy_compute::{
         BF16,
         Cast,
@@ -2008,17 +2025,18 @@ async fn bnb8_checkpoint_changes_block_owners_without_requantizing() -> Result<(
 
     let dims = [7, 128];
     let weights = wave(&dims, 0.4);
-    let load = |held: &Held| {
+    let load = async |held: &Held| {
         let values: Vec<_> = part(&weights, held)
             .into_iter()
             .map(|x| (x as f32).conv::<BF16>())
             .collect();
-        TensorMut::from_slice(&values, &held.dims())
+        TensorMut::from_slice_on(&values, &held.dims(), device).await
     };
+    let builder = |store: &VarStore| VarBuilder::from_store(store.clone(), DType::F32, device.clone()).pp("optimizer");
     let model = VarStore::for_training()?;
-    model.insert_parameter("weight", load(&Held::entire(&dims))?)?;
+    model.insert_parameter("weight", load(&Held::entire(&dims)).await?)?;
     let state = VarStore::new();
-    let mut owner = AdamW::new(model.parameters(), config(), builder::<f32>(&state)).await?;
+    let mut owner = AdamW::new(model.parameters(), config(), builder(&state)).await?;
     let directory = scratch("bnb8");
     let shape = MeshShape::new(1, 1, 2)?;
     let replica = MeshLayout::at(shape, MeshCoord::ORIGIN)?.across(SLICE, Spread::Replica)?;
@@ -2044,7 +2062,7 @@ async fn bnb8_checkpoint_changes_block_owners_without_requantizing() -> Result<(
         (PieceMap::new(7, 1, &[6], &[0, 1], 2)?, second),
     ];
     for (epoch, (pieces, blocks)) in epochs.into_iter().enumerate() {
-        let world = World::enter(shape, &Device::Cpu).await?;
+        let world = World::enter(shape, device).await?;
         let storage = rows(pieces)?;
         let weight = mesh::Parameter {
             name: "weight".into(),
@@ -2074,13 +2092,13 @@ async fn bnb8_checkpoint_changes_block_owners_without_requantizing() -> Result<(
         let mut seats = Vec::new();
         for coord in shape.coords() {
             let part = VarStore::for_training()?;
-            weight.load(coord, &part, async |held| load(held)).await?;
+            weight.load(coord, &part, &load).await?;
             // Immutable encoded bytes must match even when a new row run
             // crosses the boundary between two parts of the checkpoint.
             #[cfg(feature = "ggml")]
-            frozen.load(coord, &part, async |held| load(held)).await?;
+            frozen.load(coord, &part, &load).await?;
             let kept = VarStore::new();
-            let adam = AdamW::new(part.parameters(), config(), builder::<f32>(&kept)).await?;
+            let adam = AdamW::new(part.parameters(), config(), builder(&kept)).await?;
             assert!(adam.master_weight("weight")?.is_none());
             assert_eq!(
                 adam.encoded_moments("weight")?.first_scale.numel(),
@@ -2104,7 +2122,11 @@ async fn bnb8_checkpoint_changes_block_owners_without_requantizing() -> Result<(
                 assert_eq!(*seat.state().metadata(), *state.metadata());
                 for (local, whole) in [(seat.model(), &model), (seat.state(), &state)] {
                     for info in whole.info() {
-                        let bytes = to_le_bytes(&whole.get(&info.name)?).await?;
+                        let reference = whole.get(&info.name)?;
+                        let shard = local.get(&info.name)?;
+                        assert!(reference.device().same_device(&device.as_ref()), "{}", info.name);
+                        assert!(shard.device().same_device(&device.as_ref()), "{}", info.name);
+                        let bytes = to_le_bytes(&reference).await?;
                         let width = match info.dtype {
                             DType::BF16 => 2 * 256,
                             DType::U8 => 256,
@@ -2113,7 +2135,7 @@ async fn bnb8_checkpoint_changes_block_owners_without_requantizing() -> Result<(
                         };
                         let parts: Vec<_> = bytes.chunks(width).collect();
                         let expected: Vec<_> = mine.iter().flat_map(|&block| parts[block]).copied().collect();
-                        assert_eq!(to_le_bytes(&local.get(&info.name)?).await?, expected, "{}", info.name);
+                        assert_eq!(to_le_bytes(&shard).await?, expected, "{}", info.name);
                     }
                 }
             }
@@ -2129,18 +2151,11 @@ async fn bnb8_checkpoint_changes_block_owners_without_requantizing() -> Result<(
         }
         let each = async |at: &At<'_, f32>| {
             let inputs = at.inputs(&plan, |_| unreachable!())?;
-            let run = follow(
-                &plan,
-                at.coord(),
-                at.pass(),
-                &Device::Cpu,
-                world.exchange(),
-                inputs,
-                region,
-            )
-            .await?;
+            let run = follow(&plan, at.coord(), at.pass(), device, world.exchange(), inputs, region).await?;
             let held = weight.local(at.coord())?.compute.unwrap();
-            let seed = tensor::<f32>(&part(&gradient, &held), &held.dims())?;
+            let seed = placed::<f32>(&part(&gradient, &held), &held.dims(), device)
+                .await?
+                .into_tensor();
             at.backward(run, [Some(seed)]).await
         };
         let version = epoch as u64 + 1;
@@ -2149,7 +2164,7 @@ async fn bnb8_checkpoint_changes_block_owners_without_requantizing() -> Result<(
             cursor: version,
         };
         assert_eq!(trainer.step(until, each).await?.unwrap().verdict, Commit);
-        let seed = tensor::<f32>(&gradient, &dims)?;
+        let seed = placed::<f32>(&gradient, &dims, device).await?.into_tensor();
         owner.step_with(async |_| Ok(Some(seed.clone()))).await?;
         check(&trainer, version).await?;
         if epoch == 0 {
