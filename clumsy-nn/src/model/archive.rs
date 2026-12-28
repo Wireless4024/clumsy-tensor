@@ -545,7 +545,7 @@ impl<'a> SourceArchive<'a> {
         )
     }
     // Only an explicitly selected own-format consumer interprets a global schema.
-    // Typed parsing preserves duplicate-field checks and discards legacy grouping.
+    // Parse directly into the selected type so duplicate fields cannot be hidden by a JSON map.
     pub(crate) fn schema<T: DeserializeOwned + Serialize>(&self, key: &str) -> Result<T> {
         let index = self
             .index_metadata
