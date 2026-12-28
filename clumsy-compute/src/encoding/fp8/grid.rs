@@ -331,7 +331,8 @@ fn full_row_code(value: f32) -> crate::F8E4M3FN {
 /// # Safety
 /// The validated header describes disjoint initialized source and writable output
 /// regions. Scales covers the complete grid; status is an initialized atomic U32.
-/// Groups equals the header's grid size. Native launches use complete subgroups.
+/// Groups equals the header's grid size. Native launches are one-dimensional
+/// with complete subgroups. All work items participate with the same arguments.
 /// The caller publishes output only after reading a zero status.
 #[inline(always)]
 pub unsafe fn encode_grid<X: crate::memory::MemoryValue + crate::CastImpl<f32>>(
@@ -352,14 +353,30 @@ pub unsafe fn encode_grid<X: crate::memory::MemoryValue + crate::CastImpl<f32>>(
         return;
     }
     if header.column_group == 0 {
-        encode_geometry::<X, true>(source, header, output, scales, status, groups);
-    } else {
-        encode_geometry::<X, false>(source, header, output, scales, status, groups);
+        encode_geometry::<X, true, 1>(source, header, output, scales, status, groups);
+        return;
     }
+    // With one 128-worker block per cell, every subgroup can help write
+    // its payload. A shader workgroup holds only one logical subgroup.
+    #[cfg(not(clumsy_spirv))]
+    if header.row_group == 128
+        && header.rows >= 128
+        && (cfg!(clumsy_host)
+            || (crate::execution::workgroup_size_x() == 128 && crate::execution::num_workgroups_x() as usize == groups))
+    {
+        const TEAM: usize = 128 / crate::subgroup::DEFAULT_LANES;
+        encode_geometry::<X, false, TEAM>(source, header, output, scales, status, groups);
+        return;
+    }
+    encode_geometry::<X, false, 1>(source, header, output, scales, status, groups);
 }
 
 #[inline(always)]
-unsafe fn encode_geometry<X: crate::memory::MemoryValue + crate::CastImpl<f32>, const FULL_ROWS: bool>(
+unsafe fn encode_geometry<
+    X: crate::memory::MemoryValue + crate::CastImpl<f32>,
+    const FULL_ROWS: bool,
+    const TEAM: usize,
+>(
     source: &impl crate::memory::Memory<X>,
     header: Fp8BlockHeader,
     output: &impl crate::memory::Memory<BlockScaledF8E4M3FN, Access: crate::memory::Writable>,
@@ -383,15 +400,23 @@ unsafe fn encode_geometry<X: crate::memory::MemoryValue + crate::CastImpl<f32>, 
     let full_rows = FULL_ROWS;
     let column_group = if full_rows { columns } else { 128 };
     let grid_columns = if full_rows { 1 } else { columns.div_ceil(128) };
-    crate::row::each_row(groups, row_group * column_group, || {
-        move |cell, row| {
+    #[cfg(not(clumsy_spirv))]
+    use crate::memory::Memory;
+    #[cfg(clumsy_host)]
+    let mut peak_slot = 0f32;
+    #[cfg(clumsy_host)]
+    let shared_peak = crate::memory::Global::new_mut(&raw mut peak_slot);
+    crate::row::each_row(groups * TEAM, row_group * column_group, || {
+        move |job, row| {
+            let (cell, part) = (job / TEAM, job % TEAM);
             let first_row = cell / grid_columns * row_group;
-            let row = if !FULL_ROWS && row_group == 128 {
+            let live = if !FULL_ROWS && row_group == 128 {
                 // Bottom cells keep the column pitch but omit nonexistent rows.
-                row.prefix((header.rows as usize - first_row).min(row_group) * 128)
+                (header.rows as usize - first_row).min(row_group) * 128
             } else {
-                row
+                column_group
             };
+            let row = row.prefix(live);
             let first_column = cell % grid_columns * column_group;
             let physical = |position: usize| {
                 if FULL_ROWS {
@@ -407,20 +432,39 @@ unsafe fn encode_geometry<X: crate::memory::MemoryValue + crate::CastImpl<f32>, 
                     }
                 }
             };
-            let peak = row.reduce(
-                crate::row::Value::splat(()),
-                0f32,
-                #[inline(always)]
-                |position, _| match physical(position) {
-                    Some(index) => {
-                        let value = source.get(index).conv::<f32>();
-                        if value.is_finite() { value.abs() } else { f32::INFINITY }
-                    }
-                    None => 0.,
-                },
-                #[inline(always)]
-                |a, b| a.max(b),
-            );
+            let reduce = || {
+                row.reduce(
+                    crate::row::Value::splat(()),
+                    0f32,
+                    #[inline(always)]
+                    |position, _| match physical(position) {
+                        Some(index) => {
+                            let value = source.get(index).conv::<f32>();
+                            if value.is_finite() { value.abs() } else { f32::INFINITY }
+                        }
+                        None => 0.,
+                    },
+                    #[inline(always)]
+                    |a, b| a.max(b),
+                )
+            };
+            // Keep the striped fold and butterfly entirely on subgroup zero.
+            // The team owns exactly one cell: no scratch reuse barrier is
+            // needed. On CPU the subgroups visit the same slot in order.
+            #[cfg(not(clumsy_spirv))]
+            let peak = if TEAM > 1 {
+                #[cfg(any(clumsy_cuda, clumsy_hip))]
+                crate::shared_memory!(shared_peak: [f32; 1]);
+                if part == 0 {
+                    reduce().write_lane(shared_peak, 0);
+                }
+                crate::workgroup::shared_barrier();
+                crate::row::Value::splat(shared_peak.get(0))
+            } else {
+                reduce()
+            };
+            #[cfg(clumsy_spirv)]
+            let peak = reduce();
             let fitted = peak.map(
                 #[inline(always)]
                 |peak| {
@@ -457,7 +501,7 @@ unsafe fn encode_geometry<X: crate::memory::MemoryValue + crate::CastImpl<f32>, 
             fitted.for_each(
                 #[inline(always)]
                 |lane, (scale, _, _, error)| {
-                    if lane == 0 {
+                    if part == 0 && lane == 0 {
                         scales.set(cell, scale);
                         if error != 0 {
                             KernelStatus::from_raw(error).accumulate(status);
@@ -465,11 +509,14 @@ unsafe fn encode_geometry<X: crate::memory::MemoryValue + crate::CastImpl<f32>, 
                     }
                 },
             );
-            row.for_each(
+            // Each live Cell128 row contributes 128 slots, divisible by the
+            // team size even when the last cell has just one row.
+            let stripe = live / TEAM;
+            row.prefix(stripe).for_each(
                 fitted,
                 #[inline(always)]
                 |position, (scale, multiplier, multiplies, error)| {
-                    if let Some(index) = physical(position) {
+                    if let Some(index) = physical(part * stripe + position) {
                         let value = source.get(index).conv::<f32>();
                         let scaled = if multiplies {
                             value * multiplier

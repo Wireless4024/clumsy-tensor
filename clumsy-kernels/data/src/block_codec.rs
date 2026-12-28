@@ -4,6 +4,7 @@ use clumsy_compute::encoding::FP8_TRANSCODE_CHUNK;
 use clumsy_compute::encoding::{
     BlockScaledF8E4M3FN,
     E5M2Source,
+    Fp8BlockLayout,
     Fp8Header,
     ScaledF8E4M3FN,
 };
@@ -50,16 +51,31 @@ fn fp8_block_jobs<X>(args: &Fp8BlockEncodeArgs<X>) -> Result<u64, clumsy_compute
 #[clumsy_compute::kernel(plan)]
 pub fn fp8_block_encode_plan<X>(
     args: &Fp8BlockEncodeArgs<X>,
-    _: &(),
+    layout: &Fp8BlockLayout,
     context: &LaunchContext<'_>,
 ) -> clumsy_compute::launch::PlanResult {
-    clumsy_compute::row::plan(args.groups, context)
+    let mut decision = clumsy_compute::row::plan(args.groups, context)?;
+    // Only grids containing full-height Cell128 cells can put the extra
+    // subgroups to work. Dedicate a block per cell while the grid fits.
+    if layout.grid == clumsy_compute::encoding::Fp8Grid::Cell128
+        && layout.rows >= 128
+        && let clumsy_compute::launch::LaunchDecision::Run(plan) = &mut decision
+    {
+        let gpu = context.gpu;
+        let limit = gpu
+            .compute_unit_count
+            .min(gpu.max_grid(0, plan.config.workgroup_size[0]));
+        if args.groups <= u64::from(limit) {
+            plan.config.workgroup_count[0] = args.groups as u32;
+        }
+    }
+    Ok(decision)
 }
 pub trait Fp8BlockEncodeKernel: MemoryValue {
-    const FP8_BLOCK_ENCODE: clumsy_compute::TypedKernel<Fp8BlockEncodeArgs<Self>>;
+    const FP8_BLOCK_ENCODE: clumsy_compute::TypedKernel<Fp8BlockEncodeArgs<Self>, Fp8BlockLayout>;
 }
 macro_rules! fp8_block_encoders {($($name:ident=>$ty:ty),+)=>{paste::paste! {$(
-    #[clumsy_compute::kernel(launch=fp8_block_encode_plan,admit=fp8_block_jobs,shader_workgroup=[32,1,1])]
+    #[clumsy_compute::kernel(launch=fp8_block_encode_plan,work=Fp8BlockLayout,admit=fp8_block_jobs,shader_workgroup=[32,1,1])]
     /// # Safety
     /// The packet satisfies compute::encoding::encode_grid's complete contract.
     pub unsafe fn [<clumsy_fp8_block_encode_ $name>](args:Fp8BlockEncodeArgs<$ty>) {
@@ -67,7 +83,7 @@ macro_rules! fp8_block_encoders {($($name:ident=>$ty:ty),+)=>{paste::paste! {$(
             &args.scales, &args.status, args.groups as usize);
     }
     impl Fp8BlockEncodeKernel for $ty {
-        const FP8_BLOCK_ENCODE:clumsy_compute::TypedKernel<Fp8BlockEncodeArgs<Self>>=[<clumsy_fp8_block_encode_ $name>]::TYPED;
+        const FP8_BLOCK_ENCODE:clumsy_compute::TypedKernel<Fp8BlockEncodeArgs<Self>, Fp8BlockLayout>=[<clumsy_fp8_block_encode_ $name>]::TYPED;
     }
 )+}};}
 fp8_block_encoders!(f32=>f32,f16=>clumsy_compute::F16,bf16=>clumsy_compute::BF16);

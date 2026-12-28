@@ -106,6 +106,20 @@ fn fp8_grid_physical_cells_and_partial_edges_preserve_all_source_types() {
 }
 
 #[test]
+fn fp8_grid_shares_the_last_peak_across_full_and_partial_cell_payloads() {
+    let layout = Fp8BlockLayout::new(255, 128, Fp8Grid::Cell128).unwrap();
+    let mut source = vec![2f32; 255 * 128];
+    let mut codes = vec![0x38; 255 * 128];
+    // The last position sets the scale even for the first subgroup's bytes.
+    source[128 * 128 - 1] = -896.;
+    codes[128 * 128 - 1] = 0xfe;
+    source[255 * 128 - 1] = 448.;
+    codes[128 * 128..].fill(0x40);
+    codes[255 * 128 - 1] = 0x7e;
+    check_grid_fixture(&source, layout, &codes, &[2., 1.], 0);
+}
+
+#[test]
 fn fp8_full_rows_keep_half_truncation_ties_and_signed_zeros() {
     let source = [448f32, 1.0624, 1.0625, 1.0626, -1.0624, -1.0625, -1.0626, 0., -0.];
     let expected = [0x7e, 0x38, 0x38, 0x38, 0xb8, 0xb8, 0xb8, 0, 0x80];

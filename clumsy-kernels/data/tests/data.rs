@@ -42,6 +42,52 @@ fn hardware() -> (clumsy_compute::launch::Gpu, clumsy_compute::launch::KernelRes
 }
 
 #[test]
+fn fp8_grid_dedicates_blocks_only_for_sparse_grids_with_full_height_cells() {
+    use clumsy_compute::encoding::{
+        Fp8BlockLayout,
+        Fp8Grid,
+    };
+    use clumsy_compute::memory::Global;
+    use clumsy_kernels_data::block_codec::{
+        Fp8BlockEncodeArgs,
+        Fp8BlockEncodeKernel,
+    };
+
+    let (mut gpu, function) = hardware();
+    for (grid, rows, columns, limit, expected) in [
+        (Fp8Grid::Cell128, 128, 512, 16, 4),
+        (Fp8Grid::Cell128, 129, 256, 16, 4),
+        (Fp8Grid::Cell128, 127, 512, 16, 1),
+        (Fp8Grid::Cell128, 128, 640, 16, 2),
+        (Fp8Grid::Cell128, 128, 512, 2, 1),
+        (Fp8Grid::FullRow, 3, 127, 16, 1),
+        (Fp8Grid::Row128, 4, 128, 16, 1),
+    ] {
+        let layout = Fp8BlockLayout::new(rows, columns, grid).unwrap();
+        let groups = layout.scale_count().unwrap() as u64;
+        gpu.max_grid_dim[0] = limit;
+        let context = LaunchContext {
+            gpu: &gpu,
+            function: &function,
+        };
+        let args = Fp8BlockEncodeArgs {
+            source: Global::new(std::ptr::null()),
+            parameters: Global::new(std::ptr::null()),
+            output: Global::new_mut(std::ptr::null_mut()),
+            scales: Global::new_mut(std::ptr::null_mut()),
+            status: Global::new_mut(std::ptr::null_mut()),
+            groups,
+        };
+        let LaunchDecision::Run(plan) = f32::FP8_BLOCK_ENCODE.plan(&args, &layout, &context).unwrap() else {
+            panic!("nonempty FP8 grid")
+        };
+        assert_eq!(plan.work_items, groups);
+        assert_eq!(plan.config.workgroup_count, [expected, 1, 1]);
+        assert_eq!(plan.config.workgroup_size, [128, 1, 1]);
+    }
+}
+
+#[test]
 fn shader_fill_preserves_the_high_word_only_for_the_value() {
     use clumsy_compute::shader_arg::ShaderArg;
 
