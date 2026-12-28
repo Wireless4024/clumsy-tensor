@@ -43,8 +43,8 @@ each, and prints the same sums. Built for it and asked to, the two write the pas
 
 Every region goes through the same four steps:
 
-1. **Label the inputs.** A `ValueLabel` is the global shape, a dense element
-   type and a `MeshLayout`: how the value lies on the mesh. A label holds no
+1. **Label the inputs.** A `ValueLabel` describes a value's global shape,
+   storage format and `MeshLayout` (how it lies on the mesh). It holds no
    tensor. `Declared::new(label, tracked)` supplies an operand as it is.
    A named state input can also specify an `InputBinding`. Use an array of
    declarations for `[MeshValue; N]` or a boxed slice for `Box<[MeshValue]>`
