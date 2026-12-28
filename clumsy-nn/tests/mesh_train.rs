@@ -227,6 +227,8 @@ enum Odd {
     Same,
     /// A value nobody describes, held alike everywhere, that one slice knows by another name.
     Known,
+    /// One slice's alias is another slice's canonical name for a different value.
+    Shadow,
     /// A value nobody describes, of which each slice holds another.
     Slices,
     /// A value nobody describes, of which each replica holds another.
@@ -397,18 +399,20 @@ async fn train<T: Real>(world: &World, asked: &Asked, until: Position, replay: V
         if let Some(odd) = asked.odd {
             let short = clumsy_nn::mesh::held(&labels[2], MeshCoord::new(coord.index(REPLICA), 0, 0))?;
             let (dims, phase) = match odd {
-                Odd::Same | Odd::Known => (vec![3], 0),
+                Odd::Same | Odd::Known | Odd::Shadow => (vec![3], 0),
                 Odd::Slices => (vec![3], coord.index(SLICE)),
                 Odd::Replicas => (vec![3], coord.index(REPLICA)),
                 Odd::Short => (short.dims(), 0),
             };
             let values = wave(&dims, 0.2 + f64::from(phase));
-            model.insert_buffer("odd", placed::<T>(&values, &dims, &device).await?)?;
+            let first = coord.index(SLICE) == 0;
+            let name = if odd == Odd::Shadow && !first { "other" } else { "odd" };
+            model.insert_buffer(name, placed::<T>(&values, &dims, &device).await?)?;
             if odd == Odd::Short {
-                model.declare_held("odd", short)?;
+                model.declare_held(name, short)?;
             }
-            if odd == Odd::Known && coord.index(SLICE) == 0 {
-                model.alias("other", "odd")?;
+            if matches!(odd, Odd::Known | Odd::Shadow) && first {
+                model.alias("other", name)?;
             }
         }
         if asked.lingers.is_some() {
@@ -2899,6 +2903,7 @@ fn a_checkpoint_that_is_not_one_state_has_no_mark_and_the_run_goes_on() {
             Some(Odd::Known),
             "odd of the model stores is not known as other by every holder",
         ),
+        (Some(Odd::Shadow), "other names two values of the model stores"),
     ];
     for (case, (odd, cause)) in cases.into_iter().enumerate() {
         let kept = scratch(&format!("unmarked-{case}"));
@@ -2966,6 +2971,39 @@ fn a_checkpoint_that_is_not_one_state_has_no_mark_and_the_run_goes_on() {
             );
         }
     }
+}
+
+#[clumsy_compute_macros::test]
+async fn adamw_cannot_merge_a_binding_with_another_owners_alias() -> Result<()> {
+    let shape = MeshShape::new(1, 1, 2)?;
+    let world = World::enter(shape, &Device::Cpu).await?;
+    let samples = ValueLabel {
+        layout: MeshLayout::at(shape, MeshCoord::ORIGIN)?,
+        dims: DIMS[0].into(),
+        format: clumsy_tensor::StorageFormat::Dense(DType::F64),
+    };
+    let mut seats = Vec::new();
+    for (coord, name) in shape.coords().zip(["tied", "weight"]) {
+        let model = VarStore::new();
+        model.insert_parameter(name, TensorMut::from_slice(&[1f64], &[1])?)?;
+        if name == "weight" {
+            model.alias("tied", name)?;
+        }
+        let state = VarStore::new();
+        let adam = AdamW::new_typed(model.parameters(), config::<f64>(), builder::<f64>(&state)).await?;
+        seats.push(Seat::new(coord, model, state, adam)?);
+    }
+    let directory = scratch("binding-alias");
+    let lineage = Lineage::enter(&world, Some(&directory))?;
+    let result = Trainer::resume(&world, seats, &samples, 0, &lineage).await;
+    let error = result.err().expect("incompatible AdamW bindings");
+    assert_eq!(exit_status(&error), 78, "{error:#}");
+    assert!(
+        format!("{error:#}").contains("conflicting AdamW alias tied"),
+        "{error:#}"
+    );
+    std::fs::remove_dir_all(directory)?;
+    Ok(())
 }
 
 #[clumsy_compute_macros::test]

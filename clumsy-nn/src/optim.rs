@@ -589,6 +589,9 @@ impl<T: OptimizerElement + Serialize + DeserializeOwned> AdamW<T> {
             }
         }
         let mut record = common.context("no AdamW record")?;
+        for alias in aliases.keys() {
+            ensure!(!bindings.contains_key(alias), "conflicting AdamW alias {alias}");
+        }
         (record.parameters, record.updates) = bindings.into_values().unzip();
         record.aliases = aliases;
         Ok(serde_json::to_string(&record)?.into())

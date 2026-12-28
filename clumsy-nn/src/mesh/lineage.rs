@@ -815,10 +815,18 @@ fn same_names(stored: &Stored) -> bool {
 fn one_state(parts: &[Part]) -> Outcome<(), Box<str>> {
     for kind in Kind::ALL {
         let store = kind.name();
+        let mut values: BTreeMap<&str, Vec<(&StateInfo, &str)>> = BTreeMap::new();
+        for part in parts {
+            let stored = part.stored(kind);
+            for info in &stored.state {
+                let hash = stored.hashes.get(&*info.name).map_or("", |hash| hash);
+                values.entry(&info.name).or_default().push((info, hash));
+            }
+        }
         let mut known: BTreeMap<&str, &str> = BTreeMap::new();
         for part in parts {
             for (alias, name) in &part.stored(kind).aliases {
-                if *known.entry(alias).or_insert(name) != &**name {
+                if values.contains_key(alias.as_ref()) || *known.entry(alias).or_insert(name) != &**name {
                     return Err(format!("{alias} names two values of the {store} stores").into());
                 }
             }
@@ -830,14 +838,6 @@ fn one_state(parts: &[Part]) -> Outcome<(), Box<str>> {
                 if holds && stored.aliases.get(*alias).map(|name| &**name) != Some(*name) {
                     return Err(format!("{name} of the {store} stores is not known as {alias} by every holder").into());
                 }
-            }
-        }
-        let mut values: BTreeMap<&str, Vec<(&StateInfo, &str)>> = BTreeMap::new();
-        for part in parts {
-            let stored = part.stored(kind);
-            for info in &stored.state {
-                let hash = stored.hashes.get(&*info.name).map_or("", |hash| hash);
-                values.entry(&info.name).or_default().push((info, hash));
             }
         }
         for (name, holders) in values {
