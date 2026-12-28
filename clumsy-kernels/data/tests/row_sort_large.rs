@@ -82,7 +82,16 @@ fn large_float_rows_preserve_bits_stability_and_run_tails() {
         0x7ff8000000000003,
         0xfff8000000000003,
     ];
-    for (rows, cols) in [(3, 4097), (2, 8191), (2, 8192), (2, 8193), (1, 16385), (1, 65537)] {
+    for (rows, cols) in [
+        (3, 4097),
+        (2, 3 * 4096 + 2047),
+        (2, 3 * 4096 + 2048),
+        (2, 8191),
+        (2, 8192),
+        (2, 8193),
+        (1, 16385),
+        (1, 65537),
+    ] {
         let source32 = (0..rows * cols)
             .map(|i| {
                 f32::from_bits(if i % 3 == 0 {

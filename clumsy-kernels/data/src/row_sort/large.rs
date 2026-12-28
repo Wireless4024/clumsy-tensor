@@ -1,5 +1,5 @@
 //! Parallel stable row sorting: bounded radix runs followed by merge dispatches.
-//! Each merge output independently finds its rank in two sorted input runs.
+//! Each pair of runs is merged by stable insertion ranks or output partitions.
 use super::{
     SortKey,
     ordered,
@@ -179,55 +179,73 @@ fn merge_plan<T, U>(args: &Args<T, U>, _: &(), context: &LaunchContext<'_>) -> P
 }
 
 #[inline(always)]
+fn partition(mut low: u32, mut high: u32, before: impl Fn(u32) -> bool) -> u32 {
+    while low < high {
+        let mid = low + (high - low) / 2;
+        if before(mid) {
+            low = mid + 1;
+        } else {
+            high = mid;
+        }
+    }
+    low
+}
+
+#[inline(always)]
 unsafe fn merge<T: SortKey, U: MemoryValue, const INDICES: bool>(args: &impl ArgsView<T, U>) {
     let cols = args.cols();
     let count = args.rows() * cols;
-    let width = args.run_cols();
-    let span = width * 2;
+    let width = args.run_cols() as u32;
     let mut at = execution::global_id_x() as u64;
     let step = execution::global_size_x() as u64;
     while at < count {
-        let row = at / cols * cols;
-        let column = at - row;
-        let first = column / span * span;
-        let left_len = width.min(cols - first);
-        let right = first + left_len;
-        let right_len = width.min(cols - right);
-        let rank = column - first;
-        let key = |col: u64| {
-            let pos = (row + col) as usize;
+        let column = (at % cols) as u32;
+        let row = (at - u64::from(column)) as usize;
+        // The checked power-of-two width is the bit distinguishing the two runs.
+        let run = column & !(width - 1);
+        let other = run ^ width;
+        let left = run.min(other);
+        let right = run.max(other);
+        let right_len = width.min((cols as u32).saturating_sub(right));
+        let key = |col: u32| {
+            let pos = row + col as usize;
             if INDICES {
                 let index = args.previous().cast::<u32>().get(pos);
-                (
-                    ordered(args.source().get(row as usize + index as usize), args.flags()),
-                    index,
-                )
+                (ordered(args.source().get(row + index as usize), args.flags()), index)
             } else {
                 (ordered(args.previous().cast::<T>().get(pos), args.flags()), 0)
             }
         };
-        // Greatest feasible left prefix. The upper midpoint is positive, so
-        // i-1 is valid; the strict rejection preserves left-first equal keys.
-        let mut low = rank.saturating_sub(right_len);
-        let mut high = rank.min(left_len);
-        while low < high {
-            let i = low + (high - low).div_ceil(2);
-            let j = rank - i;
-            if j < right_len && key(first + i - 1) > key(right + j) {
-                high = i - 1;
+        // Searching a full run takes up to log2(width) + 1 comparisons. Below
+        // half a run, partitioning the output prefix by its right-hand count
+        // shortens that worst case even with the final selection comparison.
+        let (from, to) = if right_len < width / 2 {
+            let rank = column - left;
+            let n = partition(rank.saturating_sub(width), rank.min(right_len), |j| {
+                // j < rank and j < right_len: both candidates exist.
+                key(right + j) < key(column - j - 1)
+            });
+            let i = column - n;
+            let j = right + n;
+            let from = if n == right_len || (i < right && key(i) <= key(j)) {
+                i
             } else {
-                low = i;
-            }
-        }
-        let i = low;
-        let j = rank - i;
-        let from = if i < left_len && (j == right_len || key(first + i) <= key(right + j)) {
-            first + i
+                j
+            };
+            (from, column)
         } else {
-            right + j
+            // A left input counts strictly smaller peers; a right input also
+            // counts equals. With its own run offset this is a unique stable rank.
+            let value = key(column);
+            let len = if run == right { width } else { right_len };
+            let earlier = partition(0, len, |j| {
+                let peer = key(other + j);
+                peer < value || (run == right && peer == value)
+            });
+            (column, left + (column - run) + earlier)
         };
         args.output()
-            .set(at as usize, args.previous().get((row + from) as usize));
+            .set(row + to as usize, args.previous().get(row + from as usize));
         at += step;
     }
 }
@@ -249,13 +267,15 @@ macro_rules! entries {($($name:ident=>$ty:ty),+) => {paste::paste! {$(
     #[clumsy_compute::kernel(launch=merge_plan)]
     /// # Safety
     /// Source and previous cover rows*cols initialized values; previous contains
-    /// in-range original columns sorted within run_cols runs. Output is disjoint
-    /// and writable for the same count. Sizes/flags satisfy merge_plan.
+    /// in-range original columns. For disjoint writes each run_cols run must be
+    /// sorted by (ordered source key, original column) under the supplied flags.
+    /// Output is disjoint and writable for the same count. Sizes/flags satisfy merge_plan.
     pub unsafe fn [<clumsy_argsort_merge_ $name>](args:Args<$ty,u32>) {merge::<$ty,u32,true>(&args);}
     #[clumsy_compute::kernel(launch=merge_plan)]
     /// # Safety
-    /// Previous is sorted within run_cols runs and initialized over rows*cols;
-    /// output is disjoint/writable. Sizes and flags satisfy merge_plan.
+    /// Previous covers rows*cols initialized keys. For disjoint writes each run_cols
+    /// run must be sorted under the supplied flags. Output is disjoint and writable
+    /// for the same count. Sizes/flags satisfy merge_plan.
     pub unsafe fn [<clumsy_sort_keys_merge_ $name>](args:Args<$ty,$ty>) {merge::<$ty,$ty,false>(&args);}
 )+}};}
 entries!(f32=>f32,f64=>f64);

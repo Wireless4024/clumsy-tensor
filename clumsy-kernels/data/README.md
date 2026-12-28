@@ -154,7 +154,7 @@ large-row pipeline. `row_sort::large::Plan` checks the nonempty shape, U32 colum
 limit and byte extents, and binds a bounded sequence of typed dispatches. Its
 56-byte `large::Args<T,U>` packet carries source, previous and output pointers,
 row/column counts, input run width and flags. The seed sorts independent
-4096-element runs; each merge finds every output's position in two sorted runs.
+4096-element runs; each merge combines adjacent sorted runs in parallel.
 Argsort compares the ordered source key and original column, retaining stable
 ties in both directions. Keys-only merges require no index tensor.
 
