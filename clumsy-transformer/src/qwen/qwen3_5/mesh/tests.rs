@@ -223,6 +223,56 @@ async fn operations(devices: [Device; 2]) -> Result<()> {
 }
 
 #[clumsy_compute_macros::test]
+async fn local_replay_keeps_only_the_declared_ports() -> Result<()> {
+    use clumsy_tensor::autograd::{
+        BackwardMode,
+        backward,
+    };
+    use clumsy_tensor::mesh::{
+        LocalDeclaration,
+        LocalOperation,
+        PieceSet,
+        UnitFamily,
+    };
+    use std::cell::RefCell;
+
+    thread_local! {
+        static INTERIORS: RefCell<Vec<Tensor>> = const { RefCell::new(Vec::new()) };
+    }
+    #[derive(Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+    struct Probe;
+    impl Kernel for Probe {
+        const KEY: &'static str = "probe";
+        const INPUTS: &'static [&'static str] = &["x"];
+        fn partition(&self) -> Option<UnitFamily> {
+            None
+        }
+        fn declare(&self, inputs: &[LogicalTensor]) -> Result<LocalDeclaration> {
+            Ok(LocalDeclaration {
+                output: inputs[0].clone(),
+                families: Box::new([]),
+            })
+        }
+        async fn apply(self, inputs: &[Tensor], _: &[PieceSet]) -> Result<Tensor> {
+            let hidden = inputs[0].mul(&inputs[0]).await?;
+            INTERIORS.with_borrow_mut(|values| values.push(hidden.detach()));
+            hidden.mul(&hidden).await
+        }
+    }
+    let x = Tensor::from_slice(&[2f32], &[1])?.with_grad()?;
+    let y = Op(Probe).forward(std::slice::from_ref(&x), &[]).await?;
+    let original = INTERIORS.take();
+    assert_eq!(original.len(), 1);
+    assert!(original[0].is_storage_unique());
+    let gradients = backward(&y, None, BackwardMode::Detached).await?;
+    let replay = INTERIORS.take();
+    assert_eq!(replay.len(), 1);
+    assert!(replay[0].is_storage_unique());
+    assert_eq!(gradients.get(&x)?.unwrap().as_slice::<f32>()?, &[32.]);
+    Ok(())
+}
+
+#[clumsy_compute_macros::test]
 async fn declared_operations() -> Result<()> {
     operations([Device::Cpu, Device::Cpu]).await
 }

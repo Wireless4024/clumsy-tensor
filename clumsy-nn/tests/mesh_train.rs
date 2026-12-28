@@ -580,6 +580,9 @@ async fn train<T: Real>(world: &World, asked: &Asked, until: Position, replay: V
             outputs.borrow_mut().push((taken.clone(), values));
         }
         at.backward(run, [Some(output.clone())]).await?;
+        if observe {
+            assert!(at.staged_gradient_bytes() > 0, "no reduced gradient before the verdict");
+        }
         if dies {
             die();
         }
@@ -601,6 +604,12 @@ async fn train<T: Real>(world: &World, asked: &Asked, until: Position, replay: V
             if observe {
                 for seat in trainer.seats() {
                     assert_eq!(seat.optimizer().step_count()?, window.at.version);
+                    for parameter in seat.optimizer().parameters().iter().filter(|p| p.options().enabled) {
+                        assert_eq!(
+                            seat.optimizer().parameter_update_count(parameter.name())?,
+                            window.at.version
+                        );
+                    }
                 }
                 held.push(holds(&trainer).await?);
             }

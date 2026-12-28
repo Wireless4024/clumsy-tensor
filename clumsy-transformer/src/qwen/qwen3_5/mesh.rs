@@ -66,6 +66,16 @@ pub struct Slices {
     pub mlp: PieceMap,
 }
 
+/// Weight policy independent of the cut. Selected weights are always dense.
+#[derive(Default)]
+pub struct Weights {
+    pub selection: FullRank,
+    /// Opt into lossy Q8_0 for frozen row-partitioned block projections.
+    /// Requires `ggml` and whole 32-element blocks per row. Tables, column
+    /// projections, convolutions, norms and biases stay in source precision.
+    pub q8_frozen_rows: bool,
+}
+
 /// An agreed region's logical weights and their placements. No tensors live
 /// here: the same program runs with every seat's current parameters.
 pub struct Training {
@@ -83,7 +93,7 @@ impl Training {
         samples: PieceMap,
         length: usize,
         cuts: &Slices,
-        selection: &FullRank,
+        weights: &Weights,
     ) -> Result<Self> {
         ensure!(mesh.extent(Stage) == 1, "decoder training does not use pipeline stages");
         ensure!(
@@ -123,7 +133,7 @@ impl Training {
                 source.weight_name(&format!("{prefix}.embed_tokens.weight"))?.clone(),
             );
         }
-        selection.select(&mut inventory, &aliases)?;
+        weights.selection.select(&mut inventory, &aliases)?;
         let origin = MeshLayout::at(mesh, MeshCoord::ORIGIN)?;
         let mut bind = Bind {
             inventory: inventory.into_vec().into_iter().map(|p| (p.name.clone(), p)).collect(),
@@ -136,7 +146,23 @@ impl Training {
             "unbound decoder parameters: {:?}",
             bind.inventory.keys()
         );
-        let parameters = bind.placed.into_boxed_slice();
+        let mut parameters = bind.placed.into_boxed_slice();
+        if weights.q8_frozen_rows {
+            for (i, parameter) in parameters.iter_mut().enumerate() {
+                let p = parameter.parameter();
+                if i != program.embedding.weights[0]
+                    && i != program.head
+                    && !p.policy.enabled
+                    && p.dims.len() == 2
+                    && matches!(
+                        parameter.declared().label.layout.spread(Slice),
+                        Some(Spread::Shard { tensor_axis: 0, .. })
+                    )
+                {
+                    parameter.encode_frozen_rows()?;
+                }
+            }
+        }
         let samples = ValueLabel {
             dims: [samples.extent(), length].into(),
             format: StorageFormat::Dense(DType::U24),

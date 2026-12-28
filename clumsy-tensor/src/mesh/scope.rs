@@ -135,6 +135,14 @@ impl Declared {
             }
         };
         check(&label.layout)?;
+        if matches!(label.format, crate::StorageFormat::Encoded(_)) {
+            if !label.local_format() || label.format.bytes_for_shape(&label.dims).is_err() {
+                return Err(InputFault::Shape);
+            }
+            if binding.as_ref().is_some_and(|binding| binding.compute != label.layout) {
+                return Err(InputFault::Placement);
+            }
+        }
         if *tracked && label.cotangent().is_none() {
             return Err(InputFault::Cotangent);
         }

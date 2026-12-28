@@ -2,7 +2,6 @@
 use std::rc::Rc;
 
 use anyhow::ensure;
-use clumsy_tensor::StorageFormat;
 use clumsy_tensor::mesh::{
     Declared,
     InputBinding,
@@ -13,6 +12,11 @@ use clumsy_tensor::mesh::{
     SemanticPlan,
     Spread,
     ValueLabel,
+};
+use clumsy_tensor::{
+    QuantizedFormat,
+    QuantizedType,
+    StorageFormat,
 };
 
 use super::ranges;
@@ -49,6 +53,7 @@ pub struct Parameter {
 #[derive(Clone, Debug)]
 pub struct PlacedParameter {
     parameter: Parameter,
+    format: StorageFormat,
     storage: MeshLayout,
     gradient: Option<MeshLayout>,
     compute: MeshLayout,
@@ -81,6 +86,7 @@ impl Parameter {
         valid_name(&self.name)?;
         self.policy.validate(&self.dims)?;
         let placed = PlacedParameter {
+            format: StorageFormat::Dense(self.dtype),
             parameter: self,
             storage,
             gradient,
@@ -108,6 +114,22 @@ impl PlacedParameter {
         &self.parameter
     }
 
+    /// Encode this frozen BF16 matrix by whole rows when loading it. Q8_0
+    /// changes the effective weights; it is not a lossless BF16 packing.
+    pub fn encode_frozen_rows(&mut self) -> Result<()> {
+        let p = &self.parameter;
+        let format = QuantizedFormat::Q8_0;
+        ensure!(QuantizedType::has_decoder(format, DType::BF16), "Q8_0 requires ggml");
+        ensure!(p.dtype == DType::BF16, "Q8_0 requires BF16 source rows");
+        let mut input = self.declared();
+        input.label.format = StorageFormat::Encoded(format);
+        input
+            .check()
+            .map_err(|fault| anyhow::anyhow!("invalid frozen Q8_0 rows of {}: {fault:?}", p.name))?;
+        self.format = input.label.format;
+        Ok(())
+    }
+
     /// Use this input in `dry_run`. The region sees the compute view, while `follow`
     /// takes the storage view and `Run::backward` returns its cotangent there.
     pub fn declared(&self) -> Declared {
@@ -115,7 +137,7 @@ impl PlacedParameter {
             label: ValueLabel {
                 layout: self.storage.clone(),
                 dims: self.parameter.dims.clone(),
-                format: StorageFormat::Dense(self.parameter.dtype),
+                format: self.format,
             },
             tracked: self.parameter.policy.enabled,
             binding: Some(InputBinding {
@@ -189,7 +211,13 @@ impl PlacedParameter {
             return Ok(());
         };
         let p = &self.parameter;
-        let value = read(&held).await?;
+        let dense = read(&held).await?;
+        let value = match self.format {
+            StorageFormat::Dense(_) => Entry::Parameter(dense),
+            StorageFormat::Encoded(format) => {
+                Entry::EncodedParameter(clumsy_tensor::quantized::quantize_direct(&dense, format).await?)
+            }
+        };
         let gradient_dtype = if p.policy.enabled {
             StorageFormat::Dense(p.dtype).default_gradient_dtype()
         } else {
@@ -200,12 +228,12 @@ impl PlacedParameter {
             role: Role::Parameter,
             dtype: p.dtype,
             shape: held.dims(),
-            encoding: None,
+            encoding: value.tensor().quantization(),
             policy: Some(p.policy.clone()),
             gradient_dtype,
             held: Some(held),
         };
-        model.insert_state(&info, Entry::Parameter(value), p.policy.enabled)?;
+        model.insert_state(&info, value, p.policy.enabled)?;
         Ok(())
     }
 }
@@ -246,6 +274,16 @@ fn stored_inputs<P: RegionInputs<Option<Tensor>>>(
         let stored = &plan.values()[index];
         if !stored.label.layout.holds(coord) {
             ensure!(!model.contains(name)?, "{coord} stores {name} outside its placement");
+            continue;
+        }
+        if let StorageFormat::Encoded(_) = stored.label.format {
+            let expected = super::held(&stored.label, coord)?;
+            let tensor = model.frozen_encoded(name, &expected)?;
+            ensure!(
+                !stored.tracked && tensor.format() == stored.label.format,
+                "encoded binding mismatch for {name}"
+            );
+            *input = Some(tensor);
             continue;
         }
         let variable = model.named_parameter(name)?;

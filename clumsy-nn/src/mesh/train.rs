@@ -60,7 +60,10 @@ use super::{
     refused,
     refusing,
 };
-use crate::optim::all_finite;
+use crate::optim::{
+    PreparedStep,
+    all_finite,
+};
 use crate::{
     AdamW,
     DType,
@@ -104,7 +107,6 @@ pub struct Seat<T> {
     model: VarStore,
     state: VarStore,
     optimizer: AdamW<T>,
-    kept: RefCell<Kept>,
 }
 
 /// What one window leaves at a seat.
@@ -112,8 +114,6 @@ pub struct Seat<T> {
 struct Kept {
     /// Whether the run of the window was sent back.
     returned: bool,
-    /// The cotangent of each parameter the seat's optimizer updates, by its name.
-    cotangents: Box<[(Box<str>, Tensor)]>,
     loss: Option<(f64, u64)>,
     /// A cotangent or a loss here is not finite.
     veto: bool,
@@ -163,7 +163,6 @@ impl<T: OptimizerElement + Serialize + DeserializeOwned> Seat<T> {
             model,
             state,
             optimizer,
-            kept: RefCell::default(),
         })
     }
 }
@@ -1276,7 +1275,7 @@ impl<'w, T: OptimizerElement + Serialize + DeserializeOwned> Trainer<'w, T> {
                 loss = said
                     .with_context(|| format!("the note on the outcome of window {number}"))?
                     .loss;
-                apply(&mut self.seats, number).await?;
+                apply(&mut self.seats, found.steps, number).await?;
                 self.at.version += 1;
                 self.at.cursor += samples;
                 self.in_step()?;
@@ -1338,7 +1337,7 @@ impl<'w, T: OptimizerElement + Serialize + DeserializeOwned> Trainer<'w, T> {
                 !found.veto,
                 "the log says window {number} was committed, and this run finds in it what is not finite"
             );
-            apply(&mut self.seats, number).await?;
+            apply(&mut self.seats, found.steps, number).await?;
             loss = found.loss;
         }
         self.at = record.after();
@@ -1353,7 +1352,8 @@ impl<'w, T: OptimizerElement + Serialize + DeserializeOwned> Trainer<'w, T> {
 }
 
 /// What the coordinates of one process found in a window.
-struct Found {
+struct Found<T: OptimizerElement> {
+    steps: Box<[PreparedStep<T>]>,
     veto: bool,
     loss: Option<(f64, u64)>,
 }
@@ -1368,19 +1368,20 @@ async fn run<T: OptimizerElement + Serialize + DeserializeOwned>(
     cut: &[[u64; 2]],
     controls: StepControls<T>,
     each: &impl AsyncFn(&At<'_, T>) -> Result<()>,
-) -> Result<Found> {
+) -> Result<Found<T>> {
     let samples: u64 = cut.iter().map(|[_, count]| count).sum();
     ensure!(samples > 0, "window {pass} takes no sample");
     // One division, the same in every process: the seeds of a window are weighed alike.
     let weight = 1.0 / samples as f64;
     let mut ats = Vec::with_capacity(seats.len());
     for seat in seats {
-        *seat.kept.borrow_mut() = Kept::default();
         let replica = u64::from(seat.coord.index(REPLICA));
         let earlier = cut.iter().filter(|[held, _]| *held < replica);
         let from = cursor + earlier.map(|[_, count]| count).sum::<u64>();
         let count = cut.iter().find(|[held, _]| *held == replica).map(|[_, count]| *count);
         ats.push(At {
+            kept: RefCell::default(),
+            step: RefCell::default(),
             seat,
             pass,
             samples: from..from + count.unwrap_or(0),
@@ -1393,23 +1394,21 @@ async fn run<T: OptimizerElement + Serialize + DeserializeOwned>(
 
     let mut veto = false;
     let mut losses = Vec::with_capacity(ats.len());
-    for at in &ats {
-        let (coord, kept) = (at.seat.coord, at.seat.kept.borrow());
-        if !kept.returned {
+    let mut steps = Vec::with_capacity(ats.len());
+    for at in ats {
+        let (coord, kept) = (at.seat.coord, at.kept.into_inner());
+        let Some(step) = at.step.into_inner() else {
             return Err(refused(format!(
                 "{coord} sent nothing back in window {pass}: every coordinate hands its run to `At::backward`"
             )));
-        }
-        let selected = at.seat.optimizer.parameters();
-        for parameter in selected.iter().filter(|parameter| parameter.options().enabled) {
-            let name = parameter.name();
-            if !kept.cotangents.iter().any(|(known, _)| **known == *name) {
-                return Err(refused(format!(
-                    "no cotangent came back for the parameter {name}, which the optimizer at {coord} updates: \
+        };
+        if let Some(name) = at.seat.optimizer.missing(&step) {
+            return Err(refused(format!(
+                "no cotangent came back for the parameter {name}, which the optimizer at {coord} updates: \
                      the row must bind each trained input by name"
-                )));
-            }
+            )));
         }
+        steps.push(step);
         // A replica the window has no term of says nothing of it.
         if at.weight.is_some() {
             veto |= kept.veto;
@@ -1417,6 +1416,7 @@ async fn run<T: OptimizerElement + Serialize + DeserializeOwned>(
         }
     }
     Ok(Found {
+        steps: steps.into(),
         veto,
         loss: total(losses),
     })
@@ -1424,17 +1424,14 @@ async fn run<T: OptimizerElement + Serialize + DeserializeOwned>(
 
 /// Take the step of the committed window `window` at every seat, with what its run left
 /// there.
-async fn apply<T: OptimizerElement + Serialize + DeserializeOwned>(seats: &mut [Seat<T>], window: u64) -> Result<()> {
-    for seat in seats {
-        let kept = core::mem::take(seat.kept.get_mut());
-        let held = |name: &str| {
-            let found = kept.cotangents.iter().find(|(known, _)| **known == *name);
-            found.map(|(_, cotangent)| cotangent.clone())
-        };
+async fn apply<T: OptimizerElement + Serialize + DeserializeOwned>(
+    seats: &mut [Seat<T>],
+    steps: Box<[PreparedStep<T>]>,
+    window: u64,
+) -> Result<()> {
+    for (seat, step) in seats.iter_mut().zip(steps) {
         let updated = seat.optimizer.parameters().active_len();
-        let taken = (seat.optimizer)
-            .step_window(async |parameter| Ok(held(parameter.name())))
-            .await?;
+        let taken = seat.optimizer.commit(step).await?;
         ensure!(
             taken == updated,
             "window {window} is committed, and the optimizer at {} took {taken} of its {updated} updates",
@@ -1457,7 +1454,9 @@ async fn weighed(seed: &Tensor, weight: f64) -> Result<Tensor> {
 }
 
 /// One coordinate's part in one window, as [`Trainer::step`] hands it to the program.
-pub struct At<'a, T> {
+pub struct At<'a, T: OptimizerElement> {
+    kept: RefCell<Kept>,
+    step: RefCell<Option<PreparedStep<T>>>,
     seat: &'a Seat<T>,
     pass: u64,
     samples: Range<u64>,
@@ -1509,11 +1508,17 @@ impl<T: OptimizerElement + Serialize + DeserializeOwned> At<'_, T> {
         if self.weight.is_none() {
             return;
         }
-        let mut kept = self.seat.kept.borrow_mut();
+        let mut kept = self.kept.borrow_mut();
         let (so_far, _) = kept.loss.unwrap_or_default();
         let sum = so_far + sum;
         kept.veto |= !sum.is_finite();
         kept.loss = Some((sum, self.samples.end - self.samples.start));
+    }
+
+    /// Logical bytes of prepared gradients on this seat's host awaiting the
+    /// verdict. Available after [`Self::backward`]; excludes optimizer metadata.
+    pub fn staged_gradient_bytes(&self) -> usize {
+        self.step.borrow().as_ref().map_or(0, PreparedStep::gradient_bytes)
     }
 
     /// Send the seeds of `run` back, and keep what returns for the optimizer of this
@@ -1535,7 +1540,7 @@ impl<T: OptimizerElement + Serialize + DeserializeOwned> At<'_, T> {
         if run.coord() != coord || run.pass() != pass {
             return Err(refused(format!("the run is not for {coord} in window {pass}")));
         }
-        let again = core::mem::replace(&mut self.seat.kept.borrow_mut().returned, true);
+        let again = core::mem::replace(&mut self.kept.borrow_mut().returned, true);
         if again {
             return Err(refused(format!(
                 "{coord} sends a second run back in window {pass}, and a window carries one"
@@ -1550,8 +1555,8 @@ impl<T: OptimizerElement + Serialize + DeserializeOwned> At<'_, T> {
             }
         }
         let selected = self.seat.optimizer.parameters();
-        let mut updates = Vec::new();
-        for input in 0..run.plan().inputs() {
+        let mut updates = vec![None; run.plan().inputs()];
+        for (input, update) in updates.iter_mut().enumerate() {
             let Some(binding) = run.plan().binding(input) else {
                 continue;
             };
@@ -1572,20 +1577,15 @@ impl<T: OptimizerElement + Serialize + DeserializeOwned> At<'_, T> {
             }
             // An optimizer exclusion skips the update, not the input's autograd history.
             if parameter.options().enabled {
-                updates.push((input, parameter));
+                *update = Some(parameter);
             }
         }
-        let returned = run.backward(sent).await?;
-        let mut cotangents: Vec<(Box<str>, Tensor)> = Vec::with_capacity(updates.len());
+        let optimizer = &self.seat.optimizer;
+        let mut step = optimizer.prepare_step(self.controls)?;
         let mut veto = false;
-        for (input, parameter) in updates {
+        run.backward_with(sent, async |input, cotangent| {
+            let Some(parameter) = updates[input] else { return Ok(()) };
             let name = parameter.name();
-            let Some(cotangent) = &returned.as_ref()[input] else {
-                return Err(refused(format!(
-                    "nothing came back for input {input} at {coord}, which is the parameter {name}: its optimizer \
-                     updates it, so the row tracks it"
-                )));
-            };
             let held = parameter.variable().tensor();
             if !cotangent.layout().dims().eq(held.layout().dims()) {
                 let (came, holds): (Vec<_>, Vec<_>) =
@@ -1611,14 +1611,14 @@ impl<T: OptimizerElement + Serialize + DeserializeOwned> At<'_, T> {
             // What a replica the window has no term of receives is the sum of the others'
             // terms, which they check themselves.
             if self.weight.is_some() {
-                let finite = all_finite(cotangent).await;
+                let finite = all_finite(&cotangent).await;
                 veto |= !finite.with_context(|| format!("the cotangent of the parameter {name} at {coord}"))?;
             }
-            cotangents.push((name.into(), cotangent.clone()));
-        }
-        let mut kept = self.seat.kept.borrow_mut();
-        kept.cotangents = cotangents.into();
-        kept.veto |= veto;
+            optimizer.stage(&mut step, name, &cotangent).await
+        })
+        .await?;
+        *self.step.borrow_mut() = Some(step);
+        self.kept.borrow_mut().veto |= veto;
         Ok(())
     }
 }

@@ -122,6 +122,53 @@ async fn held(whole: &Tensor, tensor_axis: usize, pieces: &PieceMap, holder: u32
 }
 
 #[clumsy_compute_macros::test]
+async fn completed_input_leaves_the_tape_while_the_next_vjp_runs() -> Result<()> {
+    let mesh = MeshShape::ONE;
+    let label = declared(MeshLayout::at(mesh, MeshCoord::ORIGIN)?, &[1], true);
+    // Give the last weight the lowest ID. Even the first weight has two
+    // uses: neither a reverse-ID walk nor handing off the first term works.
+    let region = async |[last, first]: [MeshValue; 2]| {
+        let hidden = first.mul(&first).await?;
+        Ok([RegionOutput::from(hidden.mul(&last).await?)])
+    };
+    let plan = Rc::new(dry_run(mesh, [label.clone(), label], region).await?);
+    let first = ramp(&[1], 3.);
+    let last = ramp(&[1], 2.);
+    let run = follow(
+        &plan,
+        MeshCoord::ORIGIN,
+        PASS,
+        &Device::Cpu,
+        Rc::new(LocalExchange::new()),
+        [Some(last.clone()), Some(first.clone())],
+        region,
+    )
+    .await?;
+    let mut seen = Vec::new();
+    run.backward_with([Some(ramp(&[1], 1.))], async |i, gradient| {
+        assert!(gradient.is_storage_unique(), "the tape kept a completed gradient");
+        seen.push((i, gradient.as_slice::<f64>()?[0]));
+        if i == 0 {
+            assert!(last.is_storage_unique());
+            assert!(!first.is_storage_unique(), "backward finished before handoff");
+            // Hold the transfer until the independent VJP releases its
+            // primal. CPU kernels can themselves yield to the worker pool.
+            clumsy_runtime::time::timeout(std::time::Duration::from_secs(5), async {
+                while !first.is_storage_unique() {
+                    clumsy_runtime::yield_now().await;
+                }
+            })
+            .await
+            .expect("backward waited for the transfer");
+        }
+        Ok(())
+    })
+    .await?;
+    assert_eq!(seen, [(0, 9.), (1, 12.)]);
+    Ok(())
+}
+
+#[clumsy_compute_macros::test]
 async fn a_reduction_hands_its_cotangent_to_every_share() -> Result<()> {
     let pieces = Arc::new(PieceMap::new(4, 1, &[2], &[0, 1], 2).unwrap());
     let shard = |tensor_axis| Spread::Shard {

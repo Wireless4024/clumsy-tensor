@@ -357,6 +357,22 @@ impl VarStore {
             .map(|(name, _)| name.clone())
             .with_context(|| format!("unknown state {name}"))
     }
+    /// Bind an immutable mesh parameter by canonical name and exact ranges,
+    /// without manufacturing a mutable optimizer owner for it.
+    pub(crate) fn frozen_encoded(&self, name: &str, held: &Held) -> Result<Tensor> {
+        let state = self.state.try_borrow().context("named state is mutably borrowed")?;
+        let Some(Entry::EncodedParameter(value)) = state.entries.get(name) else {
+            bail!("expected an encoded parameter {name}");
+        };
+        ensure!(
+            !value.requires_grad()
+                && state.policies.get(name).is_some_and(|p| !p.enabled)
+                && state.held.get(name) == Some(held),
+            "frozen parameter mismatch for {name}"
+        );
+        Ok(value.clone())
+    }
+
     /// Canonical mutable parameters only; encoded weights are excluded.
     /// Aliases cannot make an optimizer update twice.
     /// In training stores, frozen leaves are disabled in both collection and

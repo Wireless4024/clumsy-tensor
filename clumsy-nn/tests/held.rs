@@ -84,6 +84,38 @@ fn placement_checks_each_view_before_loading() -> Result<()> {
     Ok(())
 }
 
+#[cfg(feature = "ggml")]
+#[test]
+fn frozen_encoding_needs_local_whole_rows() -> Result<()> {
+    let mesh = MeshShape::new(1, 1, 2)?;
+    let root = MeshLayout::at(mesh, MeshCoord::ORIGIN)?;
+    let columns = root.clone().across(
+        SLICE,
+        Spread::Shard {
+            tensor_axis: 1,
+            pieces: Arc::new(PieceMap::new(64, 1, &[32], &[0, 1], 2)?),
+        },
+    )?;
+    let matrix = |enabled, width| mesh::Parameter {
+        dims: [2, width].into(),
+        dtype: DType::BF16,
+        policy: ParameterPolicy {
+            enabled,
+            ..Default::default()
+        },
+        ..parameter(4)
+    };
+    let encode = |p: mesh::Parameter, storage: MeshLayout, compute| {
+        let gradient = p.policy.enabled.then(|| storage.clone());
+        p.place(storage, gradient, compute)?.encode_frozen_rows()
+    };
+    assert!(encode(matrix(true, 64), root.clone(), root.clone()).is_err());
+    assert!(encode(matrix(false, 48), root.clone(), root.clone()).is_err());
+    assert!(encode(matrix(false, 64), columns.clone(), columns.clone()).is_err());
+    assert!(encode(matrix(false, 64), root.clone(), columns).is_err());
+    encode(matrix(false, 64), root.clone(), root)
+}
+
 /// The same block and windows, changing only the cuts. The scale lives on the last slice;
 /// `gate` is stored by column, has a replicated gradient and is computed by row. The frozen
 /// down projection still has to send a gradient back to both trainable input projections.

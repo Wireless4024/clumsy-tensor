@@ -800,7 +800,7 @@ and `linear` take element types that have a cotangent, so not an index.
 
 | Operation | Operands along a mesh axis | Result there |
 | --- | --- | --- |
-| [`mesh::local`](../tensors/mesh.md#declaring-a-local-operation) | Dense inputs of the declared formats, replicated or cut into matching complete units; shared inputs are replicas on that axis | Replica when uncut or summed, shard of the declared output axis when kept. One all-reduce per cut of a summed family |
+| [`mesh::local`](../tensors/mesh.md#declaring-a-local-operation) | Dense inputs or frozen Q8_0 matrices held by whole rows, replicated or cut into matching complete units; shared inputs are replicas on that axis | Replica when uncut or summed, shard of the declared output axis when kept. One all-reduce per cut of a summed family |
 | `silu` | Replica, shard or pinned | As the operand |
 | `add`, `mul` | Two replicas | Replica |
 | `add`, `mul` | Two shards with the same pieces of the tensor axes that broadcasting aligns | Shard |
@@ -851,6 +851,8 @@ The row derives the backward exchanges for each group of uses that contribute
 in the same layout. Each changed axis takes one all-reduce, all-gather or
 broadcast. A replica shared across both sample and head cuts gets the sum
 across both axes, slices before replicas. The cross-gang limit still applies.
+`Run::backward_with` delivers completed input gradients during backward;
+`Run::backward` collects them all.
 
 | Capability | Supported |
 | --- | --- |

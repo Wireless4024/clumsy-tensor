@@ -2,6 +2,7 @@
 use crate::{
     DType,
     DTypeCapabilities,
+    Device,
     Held,
     Init,
     NamedVar,
@@ -83,7 +84,7 @@ struct Binding {
     second_scale: Option<Rc<str>>,
     master: Option<Rc<str>>,
 }
-#[derive(Serialize, Deserialize)]
+#[derive(PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Record<T> {
     algorithm: String,
@@ -100,6 +101,18 @@ struct Record<T> {
     in_progress: bool,
 }
 impl<T: OptimizerElement + Serialize + DeserializeOwned> Record<T> {
+    async fn next_controls(&self) -> Result<StepControls<T>> {
+        self.schedules
+            .value_at(
+                StepControls {
+                    learning_rate: self.config.learning_rate,
+                    weight_decay: self.config.weight_decay,
+                },
+                self.step,
+            )
+            .await
+    }
+
     fn validate(&self, parameters: &[Binding], aliases: &crate::StateAliases) -> Result<()> {
         ensure!(
             self.algorithm == ALGORITHM && self.version == 3 && self.working_dtype == T::DTYPE,
@@ -167,6 +180,33 @@ impl Slot {
 enum Prepared<T: OptimizerElement> {
     Dense(AdamWUpdate<T>),
     Bnb8(Bnb8AdamWUpdate),
+}
+
+/// One read-only preflight. Only commit publishes counts or touches a slot.
+/// A mesh window parks prepared gradients on the host, not on the card.
+pub(crate) struct PreparedStep<T: OptimizerElement> {
+    record: Record<T>,
+    controls: StepControls<T>,
+    updates: Box<[Option<(Tensor, Prepared<T>)>]>,
+}
+
+impl<T: OptimizerElement> PreparedStep<T> {
+    fn new(record: Record<T>, controls: StepControls<T>, slots: usize) -> Self {
+        Self {
+            record,
+            controls,
+            updates: (0..slots).map(|_| None).collect(),
+        }
+    }
+
+    pub(crate) fn gradient_bytes(&self) -> usize {
+        self.updates
+            .iter()
+            .flatten()
+            .filter(|(value, _)| matches!(value.device(), clumsy_tensor::DeviceRef::Cpu))
+            .map(|(value, _)| value.numel() * value.dtype().size_in_bytes())
+            .sum()
+    }
 }
 
 /// AdamW with typed coefficients and automatic BNB8/dense moments on supported CPU/GPU owners. Gradients
@@ -533,17 +573,7 @@ impl<T: OptimizerElement + Serialize + DeserializeOwned> AdamW<T> {
         Ok(self.record()?.last_controls)
     }
     pub async fn next_controls(&self) -> Result<StepControls<T>> {
-        let record = self.record()?;
-        record
-            .schedules
-            .value_at(
-                StepControls {
-                    learning_rate: record.config.learning_rate,
-                    weight_decay: record.config.weight_decay,
-                },
-                record.step,
-            )
-            .await
+        self.record()?.next_controls().await
     }
     pub fn set_schedules(&mut self, schedules: StepSchedules<T>) -> Result<()> {
         reject_capture()?;
@@ -643,124 +673,165 @@ impl<T: OptimizerElement + Serialize + DeserializeOwned> AdamW<T> {
     /// Shape/type/device/alias/borrow/count errors precede all parameter writes.
     /// Strided gradients are explicitly copied to dense temporary storage; dense
     /// gradients retain their existing backing. Returns parameters updated.
-    pub async fn step_with(&mut self, gradient: impl AsyncFnMut(&NamedVar) -> Result<Option<Tensor>>) -> Result<usize> {
-        if self.slots.is_empty() {
-            return Ok(0);
-        }
-        self.step_window(gradient).await
-    }
-
-    // Only a committed mesh window advances a seat with no local updates.
-    pub(crate) async fn step_window(
+    pub async fn step_with(
         &mut self,
         mut gradient: impl AsyncFnMut(&NamedVar) -> Result<Option<Tensor>>,
     ) -> Result<usize> {
+        if self.slots.is_empty() {
+            return Ok(0);
+        }
         reject_capture()?;
-        let mut record = self.record()?;
+        let record = self.record()?;
         let mut incoming = Vec::with_capacity(self.slots.len());
         for slot in &self.slots {
             incoming.push(gradient(&slot.variable).await?);
         }
-        if !incoming.is_empty() && incoming.iter().all(Option::is_none) {
+        if incoming.iter().all(Option::is_none) {
             return Ok(0);
         }
-        let controls = record
-            .schedules
-            .value_at(
-                StepControls {
-                    learning_rate: record.config.learning_rate,
-                    weight_decay: record.config.weight_decay,
-                },
-                record.step,
-            )
-            .await?;
-        let mut gradients = Vec::with_capacity(self.slots.len());
-        let mut updates = Vec::with_capacity(self.slots.len());
-        for (slot, value) in self.slots.iter().zip(incoming) {
-            if let Some(value) = &value {
-                ensure!(
-                    self.bindings[slot.record_index]
-                        .gradient_dtype
-                        .is_none_or(|dtype| dtype == value.dtype()),
-                    "AdamW input gradient dtype differs from its declared policy"
-                );
-                let held: Vec<usize> = slot.variable.tensor().layout().dims().collect();
-                crate::store::validate(
-                    value,
-                    &crate::Request {
-                        name: slot.variable.name(),
-                        shape: &held,
-                        dtype: value.dtype(),
-                        device: self.variables.device(),
-                        role: crate::Role::Buffer,
-                        policy: None,
-                    },
-                )
-                .context("AdamW gradient")?;
-                for target in &self.slots {
-                    ensure!(
-                        !target.owners().iter().any(|owner| owner.shares_storage(value)),
-                        "AdamW gradient aliases writable optimizer state"
-                    );
-                }
+        let controls = record.next_controls().await?;
+        let mut batch = PreparedStep::new(record, controls, self.slots.len());
+        for (position, value) in incoming.into_iter().enumerate() {
+            if let Some(value) = value {
+                self.prepare(&mut batch, position, &value, self.variables.device())
+                    .await?;
             }
-            let value = match value {
-                Some(value) => Some(match &slot.moments {
-                    Moments::Dense { .. } => {
-                        clumsy_tensor::optim::prepare_gradient::<T>(slot.variable.tensor(), &value).await?
-                    }
-                    Moments::Bnb8(_) => {
-                        clumsy_tensor::no_grad(async {
-                            let value = if matches!(value.dtype(), DType::F32 | DType::BF16) {
-                                value.detach()
-                            } else {
-                                value.detach().to_dtype(DType::F32).await?
-                            };
-                            value.contiguous().await
-                        })
-                        .await?
-                    }
-                }),
-                None => None,
-            };
-            let update = if let Some(value) = &value {
-                let index = slot.record_index;
-                record.updates[index] = record.updates[index]
-                    .checked_add(1)
-                    .context("AdamW parameter update count overflow")?;
-                let mut config = record.config;
-                config.learning_rate = controls.learning_rate;
-                config.weight_decay = self.bindings[index].policy.decay.resolve_typed(controls.weight_decay)?;
-                let update = match &slot.moments {
-                    Moments::Dense { first, second } => {
-                        let update = AdamWUpdate::new(&config, record.updates[index])?;
-                        let parameter = slot.variable.mutable();
-                        if slot.master.is_some() {
-                            clumsy_tensor::optim::validate_dense_state::<T>(&parameter, &[first, second], value)?;
-                        }
-                        update.validate(slot.master.as_ref().unwrap_or(&parameter), first, second, value)?;
-                        Prepared::Dense(update)
-                    }
-                    Moments::Bnb8(moments) => {
-                        let update = Bnb8AdamWUpdate::new(&config, record.updates[index])?;
-                        update.validate(&slot.variable.mutable(), slot.master.as_ref(), moments, value)?;
-                        Prepared::Bnb8(update)
-                    }
-                };
-                Some(update)
-            } else {
-                None
-            };
-            gradients.push(value);
-            updates.push(update);
         }
-        let count = updates.iter().filter(|update| update.is_some()).count();
+        self.commit(batch).await
+    }
+
+    pub(crate) fn prepare_step(&self, controls: StepControls<T>) -> Result<PreparedStep<T>> {
+        reject_capture()?;
+        Ok(PreparedStep::new(self.record()?, controls, self.slots.len()))
+    }
+
+    pub(crate) async fn stage(&self, batch: &mut PreparedStep<T>, name: &str, gradient: &Tensor) -> Result<()> {
+        let position = self
+            .slots
+            .binary_search_by(|slot| slot.variable.name().cmp(name))
+            .ok()
+            .context("no active AdamW slot for mesh parameter")?;
+        self.prepare(batch, position, gradient, &Device::Cpu).await
+    }
+
+    pub(crate) fn missing(&self, batch: &PreparedStep<T>) -> Option<&str> {
+        self.slots
+            .iter()
+            .zip(&batch.updates)
+            .find(|(_, update)| update.is_none())
+            .map(|(slot, _)| slot.variable.name())
+    }
+
+    async fn prepare(
+        &self,
+        batch: &mut PreparedStep<T>,
+        position: usize,
+        value: &Tensor,
+        destination: &Device,
+    ) -> Result<()> {
+        let slot = &self.slots[position];
+        let record = &batch.record;
+        let controls = batch.controls;
+        ensure!(
+            self.bindings[slot.record_index]
+                .gradient_dtype
+                .is_none_or(|dtype| dtype == value.dtype()),
+            "AdamW input gradient dtype differs from its declared policy"
+        );
+        let held: Vec<usize> = slot.variable.tensor().layout().dims().collect();
+        crate::store::validate(
+            value,
+            &crate::Request {
+                name: slot.variable.name(),
+                shape: &held,
+                dtype: value.dtype(),
+                device: self.variables.device(),
+                role: crate::Role::Buffer,
+                policy: None,
+            },
+        )
+        .context("AdamW gradient")?;
+        for target in &self.slots {
+            ensure!(
+                !target.owners().iter().any(|owner| owner.shares_storage(value)),
+                "AdamW gradient aliases writable optimizer state"
+            );
+        }
+        let value = match &slot.moments {
+            Moments::Dense { .. } => clumsy_tensor::optim::prepare_gradient::<T>(slot.variable.tensor(), value).await?,
+            Moments::Bnb8(_) => {
+                clumsy_tensor::no_grad(async {
+                    let value = if matches!(value.dtype(), DType::F32 | DType::BF16) {
+                        value.detach()
+                    } else {
+                        value.detach().to_dtype(DType::F32).await?
+                    };
+                    value.contiguous().await
+                })
+                .await?
+            }
+        };
+        let index = slot.record_index;
+        let count = record.updates[index]
+            .checked_add(1)
+            .context("AdamW parameter update count overflow")?;
+        let mut config = record.config;
+        config.learning_rate = controls.learning_rate;
+        config.weight_decay = self.bindings[index].policy.decay.resolve_typed(controls.weight_decay)?;
+        let update = match &slot.moments {
+            Moments::Dense { first, second } => {
+                let update = AdamWUpdate::new(&config, count)?;
+                let parameter = slot.variable.mutable();
+                if slot.master.is_some() {
+                    clumsy_tensor::optim::validate_dense_state::<T>(&parameter, &[first, second], &value)?;
+                }
+                update.validate(slot.master.as_ref().unwrap_or(&parameter), first, second, &value)?;
+                Prepared::Dense(update)
+            }
+            Moments::Bnb8(moments) => {
+                let update = Bnb8AdamWUpdate::new(&config, count)?;
+                update.validate(&slot.variable.mutable(), slot.master.as_ref(), moments, &value)?;
+                Prepared::Bnb8(update)
+            }
+        };
+        let gradient = if value.device() == destination.as_ref() {
+            value
+        } else {
+            value.to_device(destination).await?
+        };
+        batch.updates[position] = Some((gradient, update));
+        Ok(())
+    }
+
+    // Even a seat with no updates advances its clock on a committed window.
+    pub(crate) async fn commit(&mut self, batch: PreparedStep<T>) -> Result<usize> {
+        reject_capture()?;
+        let PreparedStep {
+            mut record,
+            controls,
+            updates,
+        } = batch;
+        ensure!(self.record()? == record, "AdamW state changed during step preparation");
+        let mut count = 0;
+        for (slot, update) in self.slots.iter().zip(&updates) {
+            if update.is_some() {
+                // Preflight checked the increment against this exact record.
+                record.updates[slot.record_index] += 1;
+                count += 1;
+            }
+        }
         record.step = record.step.checked_add(1).context("AdamW step count overflow")?;
         record.last_controls = Some(controls);
         record.in_progress = true;
         self.variables.set_metadata(STATE, &record)?;
-        for ((slot, gradient), update) in self.slots.iter_mut().zip(&gradients).zip(updates) {
-            if let (Some(gradient), Some(update)) = (gradient, update) {
+        for (slot, update) in self.slots.iter_mut().zip(updates) {
+            if let Some((gradient, update)) = update {
+                let device = self.variables.device();
+                let gradient = &if gradient.device() == device.as_ref() {
+                    gradient
+                } else {
+                    gradient.to_device(device).await?
+                };
                 match (update, &mut slot.moments) {
                     (Prepared::Dense(update), Moments::Dense { first, second }) => {
                         if let Some(master) = &mut slot.master {

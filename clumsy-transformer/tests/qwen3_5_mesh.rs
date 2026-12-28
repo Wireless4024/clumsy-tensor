@@ -62,6 +62,7 @@ use clumsy_transformer::{
         mesh::{
             Slices,
             Training,
+            Weights,
         },
     },
 };
@@ -237,7 +238,7 @@ fn positions(held: &Held) -> Vec<usize> {
     positions
 }
 
-async fn train(path: &Path, mesh: MeshShape, device: Device) -> Result<Report> {
+async fn train(path: &Path, mesh: MeshShape, device: Device, q8_frozen_rows: bool) -> Result<Report> {
     let world = World::enter(mesh, &device).await?;
     let [coord] = *world.coords() else {
         anyhow::bail!("expected one local seat")
@@ -257,12 +258,18 @@ async fn train(path: &Path, mesh: MeshShape, device: Device) -> Result<Report> {
         mlp: cut(MeshAxis::Slice, 48, 16)?,
     };
     let samples = cut(MeshAxis::Replica, 2, 1)?;
-    let decoder = Training::declare(config, &file, mesh, samples, LENGTH, &slices, &selection()).await?;
+    let weights = Weights {
+        selection: selection(),
+        q8_frozen_rows,
+    };
+    let decoder = Training::declare(config, &file, mesh, samples, LENGTH, &slices, &weights).await?;
     let plan = decoder.plan();
     world.agree(plan).await?;
     assert_eq!(file.stats().requested_bytes, 0);
     let store = decoder.load(coord, &mut file, &device).await?;
     let mut bytes = 0;
+    let mut resident_bytes = 0;
+    let mut gradient_bytes = 0;
     let mut initial = BTreeMap::new();
     for (i, weight) in decoder.parameters().iter().enumerate() {
         let p = weight.parameter();
@@ -273,12 +280,25 @@ async fn train(path: &Path, mesh: MeshShape, device: Device) -> Result<Report> {
             let value = store.get(&p.name)?;
             assert_eq!(value.requires_grad(), p.policy.enabled);
             bytes += value.numel() * p.dtype.size_in_bytes();
+            resident_bytes += value.format().bytes_for_shape(&value.shape())?;
+            if p.policy.enabled {
+                gradient_bytes += value.numel() * 4;
+            }
+            let value = if value.quantization().is_some() {
+                assert!(q8_frozen_rows && !p.policy.enabled && store.named_parameter(&p.name).is_err());
+                clumsy_tensor::quantized::dequantize::<BF16>(&value).await?
+            } else {
+                value
+            };
             initial.insert(Box::from(&*p.name), (held, values(&value).await?));
         }
     }
     assert_eq!(file.stats().requested_bytes, bytes as u64);
     assert_eq!(file.stats().payload_bytes, bytes as u64);
-    eprintln!("{coord}: {bytes} payload bytes");
+    assert_eq!(resident_bytes < bytes, q8_frozen_rows);
+    eprintln!(
+        "{coord}: {bytes} payload bytes, {resident_bytes} stored, {gradient_bytes} gradient bytes staged on host"
+    );
     let state = VarStore::new();
     // With dense moments and beta1 zero the first moment is the actual
     // applied gradient. Small split matrices need not fill a BNB8 block.
@@ -330,7 +350,9 @@ async fn train(path: &Path, mesh: MeshShape, device: Device) -> Result<Report> {
             ..Default::default()
         };
         let seed = TensorMut::full(1f32, &[batch.len()], &device).await?.into_tensor();
-        at.backward(run, [None, Some(seed)]).await
+        at.backward(run, [None, Some(seed)]).await?;
+        assert_eq!(at.staged_gradient_bytes(), gradient_bytes);
+        Ok(())
     };
     let end = Position { version: 1, cursor: 2 };
     let step = trainer.step(end, &each).await?.context("missing window")?;
@@ -379,7 +401,13 @@ fn member() -> Result<()> {
             .parse::<clumsy_tensor::DeviceSelector>()?
             .open_with_env_images()?;
         eprintln!("gang {} slot {}: {device:?}", b.gang.gang, b.slot);
-        train(path, MeshShape::new(b.gangs, 1, b.gang.slots)?, device).await
+        train(
+            path,
+            MeshShape::new(b.gangs, 1, b.gang.slots)?,
+            device,
+            b.job.get("q8") == Some("yes"),
+        )
+        .await
     })?;
     std::fs::write(
         path.join(format!("{}-{}", b.gang.gang, b.slot)),
@@ -388,12 +416,12 @@ fn member() -> Result<()> {
     Ok(())
 }
 
-fn launch_mesh<const N: usize>(path: &Path, gangs: u32, devices: [&str; N]) -> Result<Box<[Report]>> {
+fn launch_mesh<const N: usize>(path: &Path, gangs: u32, devices: [&str; N], q8: bool) -> Result<Box<[Report]>> {
     let job = Job {
         name: "Qwen decoder".into(),
         rendezvous_deadline: Duration::from_secs(300),
         pass_deadline: Duration::from_secs(90),
-        settings: Entries::new([("path", path.to_str().unwrap())])?,
+        settings: Entries::new([("path", path.to_str().unwrap()), ("q8", if q8 { "yes" } else { "no" })])?,
         members: devices.map(|d| Entries::new([("device", d)]).unwrap()).into(),
         gangs,
         starts: None,
@@ -422,7 +450,7 @@ fn launch_mesh<const N: usize>(path: &Path, gangs: u32, devices: [&str; N]) -> R
 
 // A second reference for one owner: ordinary training without any mesh
 // operations. Each sequence sees only its own context and shifted labels.
-async fn resident(path: &Path, owner: &Report, tied: bool) -> Result<()> {
+async fn resident(path: &Path, owner: &Report, tied: bool, q8_frozen_rows: bool) -> Result<()> {
     let mut selected = selection();
     if tied {
         selected.subtrees[3] = "model.embed_tokens".into();
@@ -438,6 +466,19 @@ async fn resident(path: &Path, owner: &Report, tied: bool) -> Result<()> {
         },
     )
     .await?;
+    if q8_frozen_rows {
+        // Match the effective weights independently of the mesh loader. The
+        // resident decoder runs ordinary dense BF16 math without replay.
+        let parameters = model.parameters()?;
+        for projection in ["self_attn.q", "self_attn.k", "self_attn.v", "mlp.gate", "mlp.up"] {
+            let p = parameters.get(&format!("model.layers.1.{projection}_proj.weight"))?;
+            let rows =
+                clumsy_tensor::quantized::quantize_direct(p.variable().tensor(), clumsy_tensor::QuantizedFormat::Q8_0)
+                    .await?;
+            let dense = clumsy_tensor::quantized::dequantize::<BF16>(&rows).await?;
+            p.variable().mutable().set(&dense).await?;
+        }
+    }
     let mut losses = Vec::new();
     let mut logits = Vec::new();
     for row in TOKENS {
@@ -547,16 +588,28 @@ fn decoder_training_on_slices() -> Result<()> {
     for tied in [false, true] {
         let path = fixture(tied, "cpu")?;
         let owner = clumsy_runtime::run(async {
-            let owner = train(&path.0, MeshShape::ONE, Device::Cpu).await?;
-            resident(&path.0, &owner, tied).await?;
+            let owner = train(&path.0, MeshShape::ONE, Device::Cpu, false).await?;
+            resident(&path.0, &owner, tied, false).await?;
             Ok::<_, anyhow::Error>(owner)
         })?;
-        check(&owner, launch_mesh(&path.0, 1, ["cpu"; 2])?)?;
+        check(&owner, launch_mesh(&path.0, 1, ["cpu"; 2], false)?)?;
         if !tied {
-            check(&owner, launch_mesh(&path.0, 2, ["cpu"; 2])?)?;
+            check(&owner, launch_mesh(&path.0, 2, ["cpu"; 2], false)?)?;
         }
     }
     Ok(())
+}
+
+#[cfg(feature = "ggml")]
+#[test]
+fn frozen_rows_are_encoded_once_and_replayed_through_the_middle_block() -> Result<()> {
+    let path = fixture(false, "frozen")?;
+    let owner = clumsy_runtime::run(async {
+        let owner = train(&path.0, MeshShape::ONE, Device::Cpu, true).await?;
+        resident(&path.0, &owner, false, true).await?;
+        Ok::<_, anyhow::Error>(owner)
+    })?;
+    check(&owner, launch_mesh(&path.0, 2, ["cpu"; 2], true)?)
 }
 
 #[cfg(all(feature = "cuda", feature = "hip"))]
@@ -566,6 +619,9 @@ fn cuda_and_hip_decoder_training() -> Result<()> {
     let path = fixture(false, "native")?;
     // Only the members open cards and take device locks. The reference
     // exits before the pair starts, even with a process-wide device pool.
-    let owner = launch_mesh(&path.0, 1, ["cuda"])?;
-    check(&owner[0], launch_mesh(&path.0, 1, ["cuda", "hip"])?)
+    for q8 in [false, true].into_iter().filter(|q8| !q8 || cfg!(feature = "ggml")) {
+        let owner = launch_mesh(&path.0, 1, ["cuda"], q8)?;
+        check(&owner[0], launch_mesh(&path.0, 1, ["cuda", "hip"], q8)?)?;
+    }
+    Ok(())
 }

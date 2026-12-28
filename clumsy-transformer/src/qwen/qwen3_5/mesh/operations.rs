@@ -61,6 +61,8 @@ fn hidden<K: Kernel>(
         ensure!(
             *weight.dims == *shape
                 && (weight.format == StorageFormat::Dense(DType::BF16)
+                    || (shape.len() == 2
+                        && weight.format == StorageFormat::Encoded(clumsy_tensor::QuantizedFormat::Q8_0))
                     || (wide && weight.format == StorageFormat::Dense(DType::F32))),
             "invalid {name} port"
         );
@@ -96,7 +98,20 @@ impl<K: Kernel> LocalOperation for Op<K> {
         self.0.declare(inputs)
     }
     async fn forward(self, inputs: &[Tensor], units: &[PieceSet]) -> Result<Tensor> {
-        self.0.apply(inputs, units).await
+        // Keep the declared ports, never the decoded matrices or the
+        // interior activations. Replay only the local math, not exchanges.
+        let units: Box<[_]> = units.into();
+        let [value] = clumsy_nn::activation_checkpoint::inferred_region(inputs, async move |ports| {
+            let mut dense: Box<[_]> = ports.into();
+            for weight in &mut dense {
+                if weight.quantization().is_some() {
+                    *weight = clumsy_tensor::quantized::dequantize::<clumsy_nn::BF16>(weight).await?;
+                }
+            }
+            Ok([self.0.clone().apply(&dense, &units).await?])
+        })
+        .await?;
+        Ok(value)
     }
 }
 

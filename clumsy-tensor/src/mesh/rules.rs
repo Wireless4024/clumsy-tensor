@@ -51,6 +51,21 @@ pub struct ValueLabel {
 }
 
 impl ValueLabel {
+    // Only whole Q8_0 rows may be encoded independently at each holder.
+    // Neither the encoding blocks nor their scales may depend on the cut.
+    pub(super) fn local_format(&self) -> bool {
+        match self.format {
+            StorageFormat::Dense(_) => true,
+            StorageFormat::Encoded(crate::QuantizedFormat::Q8_0) => {
+                self.dims.len() == 2
+                    && !MeshAxis::ALL
+                        .into_iter()
+                        .any(|axis| matches!(self.layout.spread(axis), Some(Spread::Shard { tensor_axis: 1, .. })))
+            }
+            StorageFormat::Encoded(_) => false,
+        }
+    }
+
     /// The shape of the local tensor at `coord`, or `None` when the value does not live there.
     /// A sharded tensor axis is as long as the pieces the coordinate holds.
     pub fn local_dims(&self, coord: MeshCoord) -> Option<Box<[usize]>> {
@@ -68,8 +83,11 @@ impl ValueLabel {
 
     /// The label of this value's cotangent: spread as [`declared_cotangent`] says, of the same
     /// shape, and of the element type a leaf of this format takes by convention, whichever
-    /// operation sends it back. `None` when the format has no cotangent.
+    /// operation sends it back. Encoded inputs are frozen on the mesh.
     pub fn cotangent(&self) -> Option<Self> {
+        if matches!(self.format, StorageFormat::Encoded(_)) {
+            return None;
+        }
         let dtype = self.format.default_gradient_dtype()?;
         Some(Self {
             layout: declared_cotangent(&self.layout).ok()?,

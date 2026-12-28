@@ -100,7 +100,8 @@ projection and convolution. The decoder adds an output bias or residual only
 after summing the slices. A tied head uses the embedding's parameter and cut.
 
 ```rust,ignore
-let decoder = Training::declare(config, &archive, mesh, samples, length, &cuts, &selection).await?;
+let policy = Weights { selection, ..Default::default() };
+let decoder = Training::declare(config, &archive, mesh, samples, length, &cuts, &policy).await?;
 world.agree(decoder.plan()).await?;
 let weights = decoder.load(coord, &mut archive, &device).await?;
 ```
@@ -112,6 +113,14 @@ copies load where they compute. Use `AdamW::for_seat` and `Trainer::new` with
 `decoder.samples()`. As elsewhere, [BNB8 blocks](optimizers.md#values-held-in-parts)
 must be intact in storage.
 
+`Weights` keeps the source precision by default. With `ggml`, set
+`q8_frozen_rows: true` to encode frozen BF16 input projections of the decoder
+blocks as Q8_0 at load. Each seat encodes complete rows (34 bytes per 32
+elements instead of 64); row lengths must be multiples of 32. This is **lossy**.
+Compare placements using the same policy, not against the original BF16 values.
+Selected weights, tables, column cuts, convolutions, norms and biases stay dense.
+Encoded weights have no optimizer slots and cannot use the dense lineage format.
+
 In each window bind U24 tokens and unshifted labels at ports 0 and 1 with
 `at.inputs`. Both have shape `[local sequences, length]`. Run `decoder.forward`
 inside `follow`. It gathers the logits over vocabulary rows and returns them
@@ -119,11 +128,17 @@ with a vector of mean next-token losses, one per sequence. `U24::MAX` masks a
 label, not its context. Report the sum of those means and seed them with ones;
 the driver averages **sequences**, not unmasked tokens across the batch.
 
+Each tracked local operation keeps its ports and replays its ordinary forward
+for backward, including decoding any frozen rows to BF16. It does not retain
+those decoded matrices or interior activations between operations. Exchanges
+and residual joins are outside the replay. Gradients flow through a frozen
+block to selected layers before it.
+
 See the [small training window](https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-transformer/tests/qwen3_5_mesh.rs):
 
 ```sh
 cargo test --locked --no-default-features -p clumsy-transformer --lib -- qwen3_5::mesh::tests::declared_operations
-cargo test --locked --no-default-features -p clumsy-transformer --test qwen3_5_mesh
+cargo test --locked --no-default-features -p clumsy-transformer --features ggml --test qwen3_5_mesh
 ```
 
 These CPU checks compare individual operations and a training window on one
@@ -132,8 +147,9 @@ compare the pair with CUDA alone. Split BF16 sums [round differently](../tensors
 The fixture uses dense F32 moments without a master weight, not BNB8.
 
 This path does not run cached generation, vision or draft heads. It materializes
-all-row logits and retains gradients through the window decision. A small
-decoder check does not establish a memory bound for a large checkpoint.
+all-row logits. Budget for the boundary activations, live gradient contributions,
+decoded weights and workspaces of the current operations, and exchange buffers.
+A small decoder check does not establish that a large checkpoint fits.
 
 ## What the driver settles
 
@@ -155,6 +171,15 @@ decoder check does not establish a memory bound for a large checkpoint.
 | `Commit` | every process holds finite results | moves by one, and every seat takes its step | moves past the window's samples |
 | `Skip` | a process vetoed | stays | moves past the window's samples |
 | `Void` | a gang was lost inside the window | stays | stays: the gangs that stand take the samples again |
+
+`at.backward` [takes each completed input gradient](../tensors/mesh.md#going-backward)
+as it becomes ready. AdamW validates and prepares it on its owner, then holds
+it on the **host**, without changing its prepared precision. Budget host RAM for
+all those gradients until the verdict (four bytes per F32 element), plus the
+optimizer record and per-slot update coefficients. `at.staged_gradient_bytes()`
+reports the logical gradient payload after backward. Only `Commit` brings the
+gradients back to the owner, one slot at a time, and advances weights, moments
+and optimizer clocks. A skipped or void window drops the staged step.
 
 A run stands at a `Position`: the version counts the windows that were
 applied, and the cursor the samples the decided windows passed. `step` returns

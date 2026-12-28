@@ -234,6 +234,10 @@ gradient: its operation can still send gradients to earlier inputs.
 Excluding a parameter only from the optimizer with `exclude_names` skips
 its moments and update without turning off gradient tracking.
 
+`PlacedParameter::encode_frozen_rows()` opts a local frozen BF16 matrix into
+[Q8_0 storage](mesh-training.md#qwen35-text-on-slices) before declaration.
+Its compute and storage layouts must match; the local operation owns decoding.
+
 The same [mesh row](../tensors/mesh.md#going-backward) describes the views
 for one owner or many. To [share weights across gangs](mesh-training.md#bind-the-weights),
 pin storage on replica 0. `mesh::inputs` binds named inputs to the store and

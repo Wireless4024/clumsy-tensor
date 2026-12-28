@@ -225,6 +225,15 @@ each intermediate layout in slice, stage, replica order, skipping unchanged
 axes. Only the last result is added to the value's cotangent. A coordinate
 with nothing to send sends zeros, because silence would leave its peers waiting.
 
+The agreed row counts uses reachable from the outputs. After the last use
+of a value it combines its contributions and releases the local tape for
+that step. Ready input gradients and placement transitions take priority
+over the next local derivative. `Run::backward` collects all input gradients;
+`Run::backward_with` instead hands each tracked, locally held input to an
+async callback once, including zeros. One callback can overlap the walk to
+the next input. Do not update a weight there: backward may still need it,
+and [the window can still be vetoed](../training/mesh-training.md#what-the-driver-settles).
+
 The cotangents a coordinate gets back are those of the parts it holds, which
 is what an optimizer of its process takes: a store that is told what its
 tensors hold trains [values held in parts](../training/optimizers.md#values-held-in-parts)
@@ -421,8 +430,9 @@ value would find there, however the value is cut.
 - **A split sum is added in another order.** Two owners agree with one owner
   within rounding, not bit for bit. The forward pass of a World of one,
   `MeshShape::ONE`, is the plain arithmetic bit for bit.
-- **Local operations** take one or more whole dense values and return one
-  dense value. The operation must support the local formats and device. There
+- **Local operations** return one dense value. Inputs are dense or frozen
+  Q8_0 matrices held by whole rows, with no change of placement. The operation
+  must support the local formats and device and owns any decoding. There
   are no built-in mesh operations for normalization or attention. The
   [Qwen3.5 decoder](../training/mesh-training.md#qwen35-text-on-slices)
   declares its own. Multi-axis cotangent routes are checked on CPU only.

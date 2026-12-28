@@ -253,7 +253,7 @@ impl LocalStep {
             if label.layout.mesh() != mesh {
                 return Err(Cause::Mesh { operand });
             }
-            if !matches!(label.format, StorageFormat::Dense(_)) {
+            if !label.local_format() {
                 return Err(Cause::Format { operand });
             }
             if label.layout.empty_shard().is_some()

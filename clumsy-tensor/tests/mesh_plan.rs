@@ -635,7 +635,7 @@ async fn a_row_has_one_digest() -> Result<()> {
     // serialised form or cotangent type of its element type moves.
     assert_eq!(
         hex(plan.digest()),
-        "3d6c6119d129df91a854096f3e28255a3b02e056b5ddd0a06acc6ffc2eb41ef7"
+        "01d6b7a611c706edad2a37fa925a010111bd7272ea035dce6a4f18bab2174dc2"
     );
     Ok(())
 }

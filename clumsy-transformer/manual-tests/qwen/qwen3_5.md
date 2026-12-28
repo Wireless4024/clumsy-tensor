@@ -9,13 +9,21 @@ The [dense text training fixture](../../../docs/src/training/mesh-training.md#qw
 needs no checkpoint or Python setup. The operation test compares each local
 declaration and its input gradients with one owner. The training window compares
 one CUDA owner with CUDA slot 0 and HIP slot 1, including the shared norm,
-nonzero attention bias and both decoder block types. With `CLUMSY_KERNEL_IMAGES`
-pointing to a directory containing images for both cards, run:
+nonzero attention bias and both decoder block types. With `ggml` the window
+also checks frozen Q8_0 rows against the same policy on CUDA. Omit `ggml` for
+just the dense case.
+
+Point `CLUMSY_KERNEL_IMAGES` at the runtime images for both cards. For the
+encoded case build **both** `nn` and `ggml` with `--ggml` on each backend.
+The [HIP build](../../../docs/src/backends/hip.md#build-images-for-your-gpu)
+checks the embedded images separately. If those two code objects and their
+receipts are outside the default store, set `CLUMSY_AMDGPU_NN` and
+`CLUMSY_AMDGPU_GGML` to the corresponding `.hsaco` paths before running:
 
 ```sh
 CLUMSY_DEVICE_LOCK=wait RUST_TEST_THREADS=1 \
   cargo test --locked --no-default-features -p clumsy-transformer \
-  --features built-in,cuda,hip --lib --test qwen3_5_mesh -- --ignored --exact \
+  --features built-in,cuda,hip,ggml --lib --test qwen3_5_mesh -- --ignored --exact \
   qwen::qwen3_5::mesh::tests::native_declared_operations cuda_and_hip_decoder_training --nocapture
 ```
 

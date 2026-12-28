@@ -3,6 +3,7 @@
 //! A row names no coordinate. Every coordinate that runs the region derives it from the same
 //! labels, so two rows can be compared before anything is exchanged.
 
+use std::collections::BinaryHeap;
 use std::sync::Arc;
 
 use clumsy_compute::ops::Operation;
@@ -41,7 +42,7 @@ use super::{
 /// tag, the order of fields, the magic or what is derived beside the row. A rulebook or an
 /// operation that changes moves the digest through the content of the row or of what is
 /// derived from it instead.
-const ENCODING: u32 = 3;
+const ENCODING: u32 = 4;
 
 /// The identity of an operation: its key and the version of its numerical contract.
 ///
@@ -136,6 +137,7 @@ pub struct SemanticPlan {
     entries: Box<[ExchangeEntry]>,
     // One incoming layout per backward entry. Mesh extents affect the labels, not the schedule.
     incoming: Box<[MeshLayout]>,
+    pub(super) backward: Box<[ValueId]>,
     outputs: Box<[ValueId]>,
 }
 
@@ -229,6 +231,7 @@ impl SemanticPlan {
             steps,
             entries,
             incoming,
+            backward,
             outputs,
         } = self;
         let mut out = Sink::default();
@@ -240,6 +243,7 @@ impl SemanticPlan {
         out.put(&steps[..]);
         out.put(&entries[..]);
         out.put(&incoming[..]);
+        out.put(&backward[..]);
         out.put(&outputs[..]);
         // What the rulebook reads out of the row. Two builds that derive another cotangent
         // from the same row then differ here.
@@ -322,12 +326,6 @@ impl PlanBuilder {
         }
         let mut contributions: Vec<Vec<(Use, MeshLayout)>> = vec![Vec::new(); self.values.len()];
         for value in (0..self.values.len()).rev() {
-            // Every use of a value comes after the step that produces it, so by now each use
-            // has said what it sends back.
-            for (entry, layout) in self.backward(value, core::mem::take(&mut contributions[value]))? {
-                entries.push(entry);
-                incoming.push(layout);
-            }
             let Some(index) = value.checked_sub(self.inputs.len()) else {
                 continue;
             };
@@ -356,6 +354,43 @@ impl PlanBuilder {
                 }
             }
         }
+        // Seed all outputs first. Each operand is ready as soon as its last
+        // reachable use has run, even when it is an input (or a chain of
+        // placement transitions) numbered before the rest of the model.
+        // Drain those returns before computing another local VJP. Break ties
+        // in reverse row order, independently of local seeds and ownership.
+        let priority = |value: usize| {
+            let local = value
+                .checked_sub(self.inputs.len())
+                .is_some_and(|step| !matches!(self.steps[step].class, OpClass::Transition(_)));
+            (!local, value)
+        };
+        let mut pending: Vec<_> = contributions.iter().map(Vec::len).collect();
+        let mut ready = BinaryHeap::new();
+        for (value, &count) in pending.iter().enumerate() {
+            if count == 0 && self.values[value].tracked && (reached[value] || value < self.inputs.len()) {
+                ready.push(priority(value));
+            }
+        }
+        let mut backward = Vec::new();
+        while let Some((_, value)) = ready.pop() {
+            backward.push(ValueId(value as u32));
+            for (entry, layout) in self.backward(value, core::mem::take(&mut contributions[value]))? {
+                entries.push(entry);
+                incoming.push(layout);
+            }
+            if let Some(step) = value.checked_sub(self.inputs.len()) {
+                for operand in &self.steps[step].operands {
+                    let index = operand.0 as usize;
+                    if self.values[index].tracked {
+                        pending[index] -= 1;
+                        if pending[index] == 0 {
+                            ready.push(priority(index));
+                        }
+                    }
+                }
+            }
+        }
         Ok(SemanticPlan {
             mesh: self.mesh,
             inputs: self.inputs.clone(),
@@ -363,6 +398,7 @@ impl PlanBuilder {
             steps: self.steps.as_slice().into(),
             entries: entries.into(),
             incoming: incoming.into(),
+            backward: backward.into(),
             outputs,
         })
     }
