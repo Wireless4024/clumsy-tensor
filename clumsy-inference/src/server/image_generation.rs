@@ -212,13 +212,6 @@ mod enabled {
         profile: Option<String>,
         profile_directory: Option<PathBuf>,
     }
-    impl Configured {
-        fn open_execution(&self) -> Result<(clumsy_runtime::Runtime, Device), ApiError> {
-            let runtime = clumsy_runtime::Runtime::new().map_err(ApiError::internal)?;
-            let device = self.selector.open_with_env_images().map_err(ApiError::internal)?;
-            Ok((runtime, device))
-        }
-    }
     #[derive(Clone)]
     pub(crate) struct ToolBinding {
         config: Rc<Configured>,
@@ -255,13 +248,13 @@ mod enabled {
         }
     }
     use lane::{
-        Operation,
         Progress,
         State,
     };
     pub(in crate::server) type Manager = lane::Manager<Configured>;
     impl lane::Configuration for Configured {
         type Extra = Cell<u64>;
+        const PREFIX: &'static str = "image";
         const BUSY: &'static str = "image_busy";
         const NOT_FOUND: &'static str = "image_not_found";
         const NOT_CONFIGURED: (&'static str, &'static str) = (
@@ -274,7 +267,7 @@ mod enabled {
         fn settings(&self) -> &impl Serialize {
             &self.settings
         }
-        const SHOW_LOAD: bool = false;
+        const DETAILED_STATUS: bool = false;
         fn references_storage(&self, storage: &Path) -> Result<bool> {
             self.settings.references_storage(storage)
         }
@@ -282,17 +275,6 @@ mod enabled {
             let config = manager.configured.borrow();
             status["profile"] = json!(config.as_ref().and_then(|c| c.profile.as_ref()));
             status["profile_directory"] = json!(config.as_ref().and_then(|c| c.profile_directory.as_ref()));
-        }
-    }
-    impl Operation {
-        async fn run<T>(
-            &self,
-            runtime: &mut clumsy_runtime::Runtime,
-            cancel: &engine::Cancellation,
-            work: impl Future<Output = Result<T, ApiError>>,
-        ) -> Result<T, ApiError> {
-            let cancelled = cancel.wait().inspect(|_| cancelling(&self.0));
-            residency::run_request_work(runtime, cancelled, work).await
         }
     }
     impl Manager {
@@ -334,66 +316,40 @@ mod enabled {
                 parameters,
                 sources,
             } = prepared;
-            let state = operation.0.clone();
-            *state.cancel.borrow_mut() = Some(cancel.clone());
-            *state.observer.borrow_mut() = Some(progress);
-            *state.job.borrow_mut() = Some(json!({"id":id,"state":"running","phase":"opening","completed_steps":0,
-                "total_steps":parameters.steps,"seed":parameters.seed.to_string(),"width":parameters.width,"height":parameters.height,"error":null}));
-            state.phase("opening");
-            let (done, result) = oneshot::channel();
-            let worker = clumsy_runtime::spawn(async move {
-                let result = if cancel.is_cancelled() {
-                    cancelling(&state);
-                    Err(cancel.wait().await)
-                } else {
-                    match config.open_execution() {
-                        Ok((mut runtime, device)) => {
-                            let result = operation
-                                .run(&mut runtime, &cancel, async {
-                                    let pipeline = config.settings.pipeline_from_sources(
-                                        sources,
-                                        device.clone(),
-                                        config.settings.loading(retained_host_bytes),
-                                    )?;
-                                    let generated = execute_pipeline(
-                                        pipeline,
-                                        &config.settings,
-                                        &device,
-                                        &request,
-                                        &[],
-                                        &parameters,
-                                        &state,
-                                    )
-                                    .await?;
-                                    if generated.png.capacity() > TOOL_PNG_LIMIT {
-                                        return Err(ApiError::new(
-                                            StatusCode::INTERNAL_SERVER_ERROR,
-                                            "image_output_limit",
-                                            "generated PNG exceeds the 2 MiB tool artifact limit",
-                                        ));
-                                    }
-                                    Ok(generated)
-                                })
-                                .await;
-                            let cleanup = crate::drain(device).await.map_err(|error| {
-                                ApiError::new(
-                                    StatusCode::INTERNAL_SERVER_ERROR,
-                                    "image_cleanup_failed",
-                                    format!("image device cleanup failed: {error:#}"),
-                                )
-                            });
-                            cleanup.and(result)
-                        }
-                        Err(error) => Err(error),
+            *operation.0.observer.borrow_mut() = Some(progress);
+            let (worker, reply) = self.child(operation, permit, id, cancel);
+            worker.run(parameters.status(), async move |run| {
+                if run.cancel.is_cancelled() {
+                    return Err(run.cancelled().await);
+                }
+                run.on_device(config.selector, lane::DeviceWork::ImageTool, async |device| {
+                    let pipeline = config.settings.pipeline_from_sources(
+                        sources,
+                        device.clone(),
+                        config.settings.loading(retained_host_bytes),
+                    )?;
+                    let generated = execute_pipeline(
+                        pipeline,
+                        &config.settings,
+                        &device,
+                        &request,
+                        &[],
+                        &parameters,
+                        run.state(),
+                    )
+                    .await?;
+                    if generated.png.capacity() > TOOL_PNG_LIMIT {
+                        return Err(ApiError::new(
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            "image_output_limit",
+                            "generated PNG exceeds the 2 MiB tool artifact limit",
+                        ));
                     }
-                };
-                finished(&state, &result);
-                drop(operation);
-                drop(permit);
-                let _ = done.send(result);
+                    Ok(generated)
+                })
+                .await
             });
-            self.worker.borrow_mut().replace(worker);
-            result.await.map_err(|_| {
+            reply.result.await.map_err(|_| {
                 ApiError::new(
                     StatusCode::INTERNAL_SERVER_ERROR,
                     "image_cleanup_failed",
@@ -563,23 +519,10 @@ mod enabled {
             Phase::Decoding => "decoding",
         }
     }
-    fn cancelling(state: &State) {
-        if let Some(job) = state.job.borrow_mut().as_mut() {
-            job["state"] = "cancelling".into();
+    impl Parameters {
+        fn status(&self) -> Value {
+            json!({"completed_steps":0,"total_steps":self.steps,"seed":self.seed.to_string(),"width":self.width,"height":self.height})
         }
-        state.report("cancelling");
-    }
-    fn finished<T>(state: &State, result: &Result<T, ApiError>) {
-        if let Some(job) = state.job.borrow_mut().as_mut() {
-            job["state"] = match result {
-                Ok(_) => "succeeded",
-                Err(error) if error.code == "request_cancelled" => "cancelled",
-                Err(_) => "failed",
-            }
-            .into();
-            job["error"] = result.as_ref().err().map(ApiError::value).unwrap_or(Value::Null);
-        }
-        state.phase("finished");
     }
     // A peer keeps its own device budget. Its host allocations and reservations
     // spend the same RAM and pinned limits as every image phase. Pinned bytes
@@ -838,12 +781,8 @@ mod enabled {
         peer: LocalSocket,
         editing: bool,
     ) -> Result<Response<ResponseBody>, ApiError> {
-        let permit = controller.admit_transport()?;
-        permit.enqueue(controller)?;
-        // Bind the logical text generation before any await. Management rejects
-        // changes while this ticket exists, including while its body is read.
-        let text = controller.pending_instance().ok();
-        let config = controller.images.bind_direct(&permit)?;
+        let queued = lane::Queued::admit(controller)?;
+        let config = controller.images.bind_direct(&queued.permit)?;
         let options = extensions::read::<extensions::ImageOptions>(request.headers())?;
         let (mut request, upload) = if editing {
             let (request, upload) = edit::parse(request).await?;
@@ -865,10 +804,7 @@ mod enabled {
                 "configure vision_encoder_weights and a complete BF16 VAE archive for image edits",
             ));
         }
-        futures_util::select_biased! {
-            read = peer.peer_read().fuse() => return Err(transport::peer_error(read)),
-            ready = permit.wait_turn().fuse() => ready?,
-        }
+        queued.wait(&peer).await?;
         // Keep decoding and resizing behind the same FIFO as numerical work.
         // Invalid uploads never start an image job or acquire an execution device.
         let references = upload
@@ -886,55 +822,32 @@ mod enabled {
                 "image configuration changed; retry",
             ));
         }
-        let id = controller.id("image");
-        let state = operation.0.clone();
-        let cancel = Rc::new(engine::Cancellation::default());
-        *state.cancel.borrow_mut() = Some(cancel.clone());
-        *state.job.borrow_mut() = Some(json!({"id":id,"state":"running","phase":"opening","completed_steps":0,
-            "total_steps":parameters.steps,"seed":parameters.seed.to_string(),"width":parameters.width,"height":parameters.height,"error":null}));
         // Known conversion/PNG/base64/JSON backing, separate from the pipeline's
         // own latent/prefix/RGBA charges. This is not an activation estimator.
         let workspace = (parameters.width * parameters.height) as u64 * 64 + 1024 * 1024;
-        let owner = residency::CancelOnDrop(cancel.clone());
-        let (done, result) = oneshot::channel();
+        let (worker, reply) = controller.images.request(controller, operation, queued);
         let shared = controller.shared.clone();
-        let worker = clumsy_runtime::spawn(async move {
-            state.phase("preparing");
-            let prepared = futures_util::select_biased! {
-                error = cancel.wait().fuse() => {
-                    cancelling(&state);
-                    Err(error)
-                },
-                result = prepare_image(&shared, text.as_ref(), &permit, &cancel, &config, workspace).fuse() => result,
-            };
-            let result = match prepared.and_then(|loading| {
-                config
-                    .open_execution()
-                    .map(|(runtime, device)| (runtime, device, loading))
-            }) {
-                Ok((mut runtime, device, loading)) => {
-                    let work = execute(&config, &device, &request, &references, &parameters, &state, loading);
-                    let result = operation.run(&mut runtime, &cancel, work).await;
-                    // Do not retain a separate image execution owner when a text
-                    // model can next acquire the device.
-                    let cleanup = crate::drain(device).await.map_err(ApiError::internal);
-                    cleanup.and(result)
-                }
-                Err(error) => Err(error),
-            };
+        worker.run(parameters.status(), async move |run| {
+            let prepare = prepare_image(&shared, run.text.as_ref(), &run.permit, &run.cancel, &config, workspace);
+            let loading = run.prepare("preparing", prepare).await?;
+            let image = run
+                .on_device(config.selector, lane::DeviceWork::Image, async |device| {
+                    execute(
+                        &config,
+                        &device,
+                        &request,
+                        &references,
+                        &parameters,
+                        run.state(),
+                        loading,
+                    )
+                    .await
+                })
+                .await?;
             drop(references);
-            let result = result.map(|image| image.into_http_response(&id));
-            finished(&state, &result);
-            drop(operation);
-            drop(permit);
-            let _ = done.send(result);
+            Ok(image.into_http_response(&run.id))
         });
-        controller.images.worker.borrow_mut().replace(worker);
-        let response = futures_util::select_biased! {
-            result = result.fuse() => result.map_err(|_| ApiError::internal("image worker stopped"))??,
-            read = peer.peer_read().fuse() => return Err(transport::peer_error(read)),
-        };
-        drop(owner);
+        let response = reply.wait(peer).await?;
         Ok(json_response(StatusCode::OK, response))
     }
 
@@ -1138,7 +1051,7 @@ mod enabled {
                     let cleanup = async {
                         let result = operation.run(&mut request_runtime, &cancel, work).await;
                         crate::drain(Device::Cpu).await.map_err(ApiError::internal)?;
-                        finished(state, &result);
+                        state.finish(&result, None);
                         drop(operation);
                         drop(first);
                         result

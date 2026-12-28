@@ -124,6 +124,7 @@ mod enabled {
     pub(in crate::server) type Manager = lane::Manager<Configured>;
     impl lane::Configuration for Configured {
         type Extra = ();
+        const PREFIX: &'static str = "audio";
         const BUSY: &'static str = "audio_busy";
         const NOT_FOUND: &'static str = "audio_not_found";
         const NOT_CONFIGURED: (&'static str, &'static str) = (
@@ -348,10 +349,7 @@ mod enabled {
         controller: &Controller,
         peer: LocalSocket,
     ) -> Result<Response<ResponseBody>, ApiError> {
-        let permit = controller.admit_transport()?;
-        permit.enqueue(controller)?;
-        // Capture the current logical text generation before reading the body.
-        let text = controller.pending_instance().ok();
+        let queued = lane::Queued::admit(controller)?;
         let upload = parse(request).await?;
         let config = controller.audio.configuration()?;
         if upload.model != config.settings.model {
@@ -360,10 +358,7 @@ mod enabled {
                 "model does not match the configured transcription alias",
             ));
         }
-        futures_util::select_biased! {
-            read = peer.peer_read().fuse() => return Err(transport::peer_error(read)),
-            ready = permit.wait_turn().fuse() => ready?,
-        }
+        queued.wait(&peer).await?;
         // Unsupported media never releases text or opens a numerical owner.
         let audio = decode_audio(&upload.bytes).map_err(|e| ApiError::invalid("file", format!("{e:#}")))?;
         let samples = audio.samples;
@@ -389,108 +384,65 @@ mod enabled {
         // decoded PCM is charged by Transcriber separately.
         let retained = controller.retained_host(resources::HostPhase::Request(0))?.total;
         let operation = controller.audio.begin(controller)?;
-        let id = controller.id("audio");
-        let response_id = id.clone();
-        let state = operation.0.clone();
-        let progress = LoadProgress::default();
-        *state.progress.borrow_mut() = progress.clone();
-        let cancel = Rc::new(engine::Cancellation::default());
-        *state.cancel.borrow_mut() = Some(cancel.clone());
-        *state.job.borrow_mut() = Some(json!({"id":id,"state":"running","phase":"opening",
-            "samples":samples.len(),"duration_seconds":duration_seconds,"error":null}));
-        let owner = residency::CancelOnDrop(cancel.clone());
-        let (done, result) = oneshot::channel::<Result<Transcription, ApiError>>();
+        let (worker, reply) = controller.audio.request(controller, operation, queued);
+        let response_id = reply.id.clone();
         let shared = controller.shared.clone();
-        let worker = clumsy_runtime::spawn(async move {
-            let started = Instant::now();
-            state.phase("suspending_text");
-            let suspended = futures_util::select_biased! {
-                error = cancel.wait().fuse() => Err(error),
-                result = residency::prepare_media(&shared, text.as_ref(), &permit, &cancel).fuse() => result,
-            };
-            let retained = retained
-                .checked_add(text.as_ref().map_or(0, |text| text.host_cache_bytes()))
-                .ok_or_else(|| ApiError::invalid("configuration", "retained checkpoint extent overflow"));
-            let result = match suspended.and(retained).and_then(|retained| {
-                config
-                    .selector
-                    .open_with_env_images()
-                    .map(|device| (retained, device))
-                    .map_err(ApiError::internal)
-            }) {
-                Ok((retained, device)) => {
-                    state.phase("transcribing");
-                    let result = match clumsy_runtime::Runtime::new() {
-                        Ok(mut runtime) => {
-                            residency::run_request_work(&mut runtime, cancel.wait(), async {
-                                config
-                                    .transcriber
-                                    .transcribe(
-                                        &samples,
-                                        device.clone(),
-                                        RecognitionRequest {
-                                            max_new_tokens: config.settings.max_new_tokens,
-                                            language,
-                                            prompt,
-                                            weight_budget: config.settings.weight_budget,
-                                            phase_memory: config.settings.phase_memory,
-                                            retained_host_bytes: retained,
-                                            progress: Some(progress),
-                                            workspace_bytes: config.settings.workspace_bytes,
-                                        },
-                                    )
-                                    .await
-                                    .map(|mut result| {
-                                        result.duration_seconds = duration_seconds;
-                                        result
-                                    })
-                                    .map_err(|error| {
-                                        ApiError::execution(error, &state.job, None, config.settings.phase_memory)
-                                    })
-                            })
-                            .await
-                        }
-                        Err(error) => Err(ApiError::internal(error)),
-                    }; // Request work and accepted file I/O have drained.
-                    state.phase("draining");
-                    let cleanup = crate::drain(device).await.map_err(ApiError::internal);
-                    cleanup.and(result)
+        worker.run(
+            json!({"samples":samples.len(),"duration_seconds":duration_seconds}),
+            async move |run| {
+                let state = run.state();
+                let result = run
+                    .audio(
+                        &shared,
+                        config.selector,
+                        retained,
+                        async |device, retained, progress| {
+                            state.phase("transcribing");
+                            config
+                                .transcriber
+                                .transcribe(
+                                    &samples,
+                                    device,
+                                    RecognitionRequest {
+                                        max_new_tokens: config.settings.max_new_tokens,
+                                        language,
+                                        prompt,
+                                        weight_budget: config.settings.weight_budget,
+                                        phase_memory: config.settings.phase_memory,
+                                        retained_host_bytes: retained,
+                                        progress: Some(progress),
+                                        workspace_bytes: config.settings.workspace_bytes,
+                                    },
+                                )
+                                .await
+                                .map(|mut result| {
+                                    result.duration_seconds = duration_seconds;
+                                    result
+                                })
+                                .map_err(|error| {
+                                    ApiError::execution(error, &state.job, None, config.settings.phase_memory)
+                                })
+                        },
+                    )
+                    .await;
+                drop(samples);
+                if let Some(job) = state.job.borrow_mut().as_mut() {
+                    job["finish_reason"] = result
+                        .as_ref()
+                        .ok()
+                        .map(|value| json!(value.finish_reason))
+                        .unwrap_or(Value::Null);
                 }
-                Err(error) => Err(error),
-            };
-            drop(samples);
-            if let Some(job) = state.job.borrow_mut().as_mut() {
-                job["state"] = match &result {
-                    Ok(_) => "succeeded",
-                    Err(error) if error.code == "request_cancelled" => "cancelled",
-                    Err(_) => "failed",
-                }
-                .into();
-                job["phase"] = "finished".into();
-                job["elapsed_seconds"] = started.elapsed().as_secs_f64().into();
-                job["finish_reason"] = result
-                    .as_ref()
-                    .ok()
-                    .map(|value| json!(value.finish_reason))
-                    .unwrap_or(Value::Null);
-                job["error"] = result.as_ref().err().map(ApiError::value).unwrap_or(Value::Null);
-            }
-            drop(operation);
-            drop(permit);
-            let _ = done.send(result);
-        });
-        controller.audio.worker.borrow_mut().replace(worker);
-        let result = futures_util::select_biased! {
-            result = result.fuse() => result.map_err(|_| ApiError::internal("audio worker stopped"))??,
-            read = peer.peer_read().fuse() => return Err(transport::peer_error(read)),
-        };
-        drop(owner);
+                result
+            },
+        );
+        let result: Transcription = reply.wait(peer).await?;
         let finish = result.finish_reason.clone();
         let mut response = match format {
             Format::Json => {
                 let mut value = serde_json::to_value(result).map_err(ApiError::internal)?;
                 value["usage"] = json!({"type":"duration","seconds":duration_seconds});
-                value["clumsy"] = json!({"request_id":&response_id});
+                value["clumsy"] = json!({"request_id":response_id.as_ref()});
                 json_response(StatusCode::OK, value)
             }
             Format::Text => Response::builder()
@@ -533,7 +485,7 @@ mod enabled {
                     first.wait().await;
                     let next = queue.enqueue()?;
                     let cleanup = async {
-                        let result = residency::run_request_work(&mut request_runtime, cancel.wait(), work).await;
+                        let result = operation.run(&mut request_runtime, &cancel, work).await;
                         let drained = Device::Cpu.synchronize().await.map_err(ApiError::internal);
                         drop(operation);
                         drop(first);

@@ -229,8 +229,8 @@ fn prepare_job(action: Action, body: &[u8], config: &Configured, controller: &Co
     }
 }
 impl Job {
-    fn status(&self, id: &str, action: Action) -> Value {
-        let mut job = json!({"id":id,"kind":action.name(),"state":"running","phase":"opening","error":null});
+    fn status(&self, action: Action) -> Value {
+        let mut job = json!({"kind":action.name()});
         match self {
             Self::Design {
                 request, generation, ..
@@ -411,15 +411,10 @@ async fn run(
     peer: LocalSocket,
     action: Action,
 ) -> Result<Response<ResponseBody>, ApiError> {
-    let permit = controller.admit_transport()?;
-    permit.enqueue(controller)?;
-    let text = controller.pending_instance().ok();
+    let queued = lane::Queued::admit(controller)?;
     let body = body_limit(request, BODY_LIMIT).await?;
     let config = controller.speech.configuration()?;
-    futures_util::select_biased! {
-        read = peer.peer_read().fuse() => return Err(transport::peer_error(read)),
-        ready = permit.wait_turn().fuse() => ready?,
-    }
+    queued.wait(&peer).await?;
     // Own speech state before replacing a retained preview. A metadata
     // configuration operation can be busy even while the numerical FIFO is idle.
     let operation = controller.speech.begin(controller)?;
@@ -427,65 +422,24 @@ async fn run(
     drop(body);
     let retained = controller.retained_host(resources::HostPhase::Request(0))?.total;
     let previews = controller.speech.extra.clone();
-    let id = controller.id("speech");
-    let response_id = id.clone();
-    let state = operation.0.clone();
-    let progress = LoadProgress::default();
-    *state.progress.borrow_mut() = progress.clone();
-    let cancel = Rc::new(engine::Cancellation::default());
-    *state.cancel.borrow_mut() = Some(cancel.clone());
-    *state.job.borrow_mut() = Some(work.status(&id, action));
-    let response_cancel = cancel.clone();
-    let (done, result) = oneshot::channel::<Result<Completed, ApiError>>();
+    let (worker, reply) = controller.speech.request(controller, operation, queued);
+    let response_id = reply.id.clone();
     let shared = controller.shared.clone();
-    let worker = clumsy_runtime::spawn(async move {
-        let started = Instant::now();
-        state.phase("suspending_text");
-        let suspended = futures_util::select_biased! {
-            error = cancel.wait().fuse() => Err(error),
-            result = residency::prepare_media(&shared, text.as_ref(), &permit, &cancel).fuse() => result,
-        };
-        let retained = retained
-            .checked_add(text.as_ref().map_or(0, |text| text.host_cache_bytes()))
-            .ok_or_else(|| ApiError::internal("speech checkpoint extent overflow"));
-        let result = match suspended.and(retained).and_then(|retained| {
-            config
-                .selector
-                .open_with_env_images()
-                .map(|device| (retained, device))
-                .map_err(ApiError::internal)
-        }) {
-            Ok((retained, device)) => {
-                let result = match clumsy_runtime::Runtime::new() {
-                    Ok(mut runtime) => {
-                        residency::run_request_work(
-                            &mut runtime,
-                            cancel.wait(),
-                            work.execute(&config, device.clone(), retained, progress, &cancel, &state),
-                        )
+    worker.run(work.status(action), async move |run| {
+        let state = run.state();
+        let prepared = run
+            .audio(
+                &shared,
+                config.selector,
+                retained,
+                async |device, retained, progress| {
+                    work.execute(&config, device, retained, progress, &run.cancel, state)
                         .await
-                    }
-                    Err(error) => Err(ApiError::internal(error)),
-                };
-                // Drained accepted file I/O precedes the final device fence and
-                // the atomic persistence/response publication phase.
-                state.phase("draining");
-                let cleanup = crate::drain(device).await.map_err(ApiError::internal);
-                cleanup.and(result)
-            }
-            Err(error) => Err(error),
-        };
-        let result = result.and_then(|prepared| prepared.publish(&id, &config, &previews, &state, &cancel));
+                },
+            )
+            .await?;
+        let result = prepared.publish(&run.id, &config, &previews, state, &run.cancel);
         if let Some(job) = state.job.borrow_mut().as_mut() {
-            job["state"] = match &result {
-                Ok(_) => "succeeded",
-                Err(error) if error.code == "request_cancelled" => "cancelled",
-                Err(_) => "failed",
-            }
-            .into();
-            job["phase"] = "finished".into();
-            job["elapsed_seconds"] = started.elapsed().as_secs_f64().into();
-            job["error"] = result.as_ref().err().map(ApiError::value).unwrap_or(Value::Null);
             match &result {
                 Ok(Completed::Design(preview)) => {
                     job["preview_id"] = preview.id.clone().into();
@@ -503,23 +457,15 @@ async fn run(
                 Err(_) => (),
             }
         }
-        drop(operation);
-        drop(permit);
-        let _ = done.send(result);
+        result
     });
-    controller.speech.worker.borrow_mut().replace(worker);
-    let owner = residency::CancelOnDrop(response_cancel);
-    let result = futures_util::select_biased! {
-        result = result.fuse() => result.map_err(|_| ApiError::internal("speech worker stopped"))??,
-        read = peer.peer_read().fuse() => return Err(transport::peer_error(read)),
-    };
-    drop(owner);
+    let result = reply.wait(peer).await?;
     match result {
         Completed::Design(preview) => Response::builder()
             .status(StatusCode::OK)
             .header("content-type", "audio/wav")
             .header("cache-control", "no-store")
-            .header("x-request-id", response_id)
+            .header("x-request-id", response_id.as_ref())
             .header("x-clumsy-preview-id", preview.id.as_str())
             .header("x-clumsy-finish-reason", preview.finish)
             .header("x-clumsy-sample-rate", "24000")

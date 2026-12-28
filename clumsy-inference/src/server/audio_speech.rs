@@ -102,6 +102,7 @@ mod enabled {
         fn reset(extra: &Self::Extra) {
             extra.preview.borrow_mut().take();
         }
+        const PREFIX: &'static str = "speech";
         const BUSY: &'static str = "speech_busy";
         const NOT_FOUND: &'static str = "speech_not_found";
         const NOT_CONFIGURED: (&'static str, &'static str) = (
@@ -456,7 +457,7 @@ mod enabled {
         Stream(SynthesisSummary),
     }
     enum Reply {
-        Wav(oneshot::Receiver<Result<SpeechResult, ApiError>>),
+        Wav(lane::Reply<SpeechResult>),
         Stream(StreamBody),
     }
 
@@ -465,9 +466,7 @@ mod enabled {
         controller: &Controller,
         peer: LocalSocket,
     ) -> Result<Response<ResponseBody>, ApiError> {
-        let permit = controller.admit_transport()?;
-        permit.enqueue(controller)?;
-        let text = controller.pending_instance().ok();
+        let queued = lane::Queued::admit(controller)?;
         let header = extensions::read::<Controls>(request.headers())?;
         let mut request: SpeechRequest = serde_json::from_slice(&body_limit(request, BODY_LIMIT).await?)
             .map_err(|e| ApiError::invalid("body", e.to_string()))?;
@@ -482,10 +481,7 @@ mod enabled {
         let generation = request.options(&config.settings, &controls)?;
         let streaming = request.streaming(&controls)?;
         let sse = request.sse()?;
-        futures_util::select_biased! {
-            read = peer.peer_read().fuse() => return Err(transport::peer_error(read)),
-            ready = permit.wait_turn().fuse() => ready?,
-        }
+        queued.wait(&peer).await?;
         // Reject unsupported voice/text/context before releasing healthy text.
         let prepared = if config.synthesizer.config().tts_model_type == ModelKind::Base {
             let saved = config
@@ -517,120 +513,90 @@ mod enabled {
         // Numerical PCM and codec state remain separately admitted by Synthesizer.
         let retained = controller.retained_host(resources::HostPhase::Request(0))?.total;
         let operation = controller.speech.begin(controller)?;
-        let id = controller.id("speech");
-        let response_id = id.clone();
-        let state = operation.0.clone();
-        let progress = LoadProgress::default();
-        *state.progress.borrow_mut() = progress.clone();
-        let cancel = Rc::new(engine::Cancellation::default());
-        *state.cancel.borrow_mut() = Some(cancel.clone());
-        *state.job.borrow_mut() = Some(json!({"id":id,"state":"running","phase":"opening",
-            "voice":request.voice,"language":controls.language,"max_frames":generation.max_frames,
+        let (worker, terminal) = controller.speech.request(controller, operation, queued);
+        let response_id = terminal.id.clone();
+        let fields = json!({"voice":request.voice,"language":controls.language,"max_frames":generation.max_frames,
             "response_format":request.response_format.as_deref().unwrap_or("wav"),
             "stream_format":request.stream_format.as_deref().unwrap_or("audio"),
-            "streamed_samples":0,"first_chunk_seconds":null,"error":null}));
-        let (done, result) = oneshot::channel::<Result<SpeechResult, ApiError>>();
+            "streamed_samples":0,"first_chunk_seconds":null});
         let (mut stream_output, reply, output) = if let Some(options) = streaming {
             let (producer, body) = stream::channel(
                 sse,
                 options.chunk_frames,
                 output,
-                cancel.clone(),
+                terminal.cancel,
                 Some(peer.clone()),
-                result,
+                terminal.result,
             );
             (Some(producer), Reply::Stream(body), None)
         } else {
-            (None, Reply::Wav(result), Some(output))
+            (None, Reply::Wav(terminal), Some(output))
         };
-        let response_cancel = cancel.clone();
         let shared = controller.shared.clone();
-        let worker = clumsy_runtime::spawn(async move {
-            let started = Instant::now();
-            state.phase("suspending_text");
-            let suspended = futures_util::select_biased! {
-                error = cancel.wait().fuse() => Err(error),
-                result = residency::prepare_media(&shared, text.as_ref(), &permit, &cancel).fuse() => result,
-            };
-            let retained = retained
-                .checked_add(text.as_ref().map_or(0, |text| text.host_cache_bytes()))
-                .ok_or_else(|| ApiError::internal("speech checkpoint extent overflow"));
-            let result = match suspended.and(retained).and_then(|retained| {
-                config
-                    .selector
-                    .open_with_env_images()
-                    .map(|device| (retained, device))
-                    .map_err(ApiError::internal)
-            }) {
-                Ok((retained, device)) => {
-                    state.phase("synthesizing");
-                    let result =
-                        match clumsy_runtime::Runtime::new() {
-                            Ok(mut runtime) => {
-                                residency::run_request_work(&mut runtime, cancel.wait(), async {
-                                    let options = SynthesisOptions {
-                                        generation,
-                                        load: LoadOptions {
-                                            weight_budget: config.settings.weight_budget,
-                                            phase_memory: config.settings.phase_memory,
-                                            retained_host_bytes: retained,
-                                            progress: Some(progress),
-                                            ..Default::default()
-                                        },
-                                        workspace_bytes: config.settings.workspace_bytes,
-                                    };
-                                    let voice = prepared.as_ref().map_or(Voice::Preset(&request.voice), Voice::Speaker);
-                                    let result =
-                                        if let Some(producer) = &mut stream_output {
-                                            let streaming = StreamingOptions {
-                                                chunk_frames: producer.chunk_frames(),
-                                            };
-                                            config.synthesizer.synthesize_streaming(
-                                        &request.input, voice, &controls.language,
-                                        device.clone(), options, streaming,
-                                        async |chunk: clumsy_transformer::qwen::qwen3_tts::SynthesisChunk| {
-                                            let samples = chunk.sample_offset.saturating_add(chunk.samples.len());
-                                            producer.send(chunk).await.map_err(anyhow::Error::new)?;
-                                            if let Some(job) = state.job.borrow_mut().as_mut() {
-                                                job["streamed_samples"] = samples.into();
-                                                if job["first_chunk_seconds"].is_null() {
-                                                    job["first_chunk_seconds"] = started.elapsed().as_secs_f64().into();
-                                                }
+        worker.run(fields, async move |run| {
+            let state = run.state();
+            let result = run
+                .audio(
+                    &shared,
+                    config.selector,
+                    retained,
+                    async |device, retained, progress| {
+                        state.phase("synthesizing");
+                        let options = SynthesisOptions {
+                            generation,
+                            load: LoadOptions {
+                                weight_budget: config.settings.weight_budget,
+                                phase_memory: config.settings.phase_memory,
+                                retained_host_bytes: retained,
+                                progress: Some(progress),
+                                ..Default::default()
+                            },
+                            workspace_bytes: config.settings.workspace_bytes,
+                        };
+                        let voice = prepared.as_ref().map_or(Voice::Preset(&request.voice), Voice::Speaker);
+                        let result = if let Some(producer) = &mut stream_output {
+                            let streaming = StreamingOptions {
+                                chunk_frames: producer.chunk_frames(),
+                            };
+                            config
+                                .synthesizer
+                                .synthesize_streaming(
+                                    &request.input,
+                                    voice,
+                                    &controls.language,
+                                    device.clone(),
+                                    options,
+                                    streaming,
+                                    async |chunk: clumsy_transformer::qwen::qwen3_tts::SynthesisChunk| {
+                                        let samples = chunk.sample_offset.saturating_add(chunk.samples.len());
+                                        producer.send(chunk).await.map_err(anyhow::Error::new)?;
+                                        if let Some(job) = state.job.borrow_mut().as_mut() {
+                                            job["streamed_samples"] = samples.into();
+                                            if job["first_chunk_seconds"].is_null() {
+                                                job["first_chunk_seconds"] = run.started.elapsed().as_secs_f64().into();
                                             }
-                                            Ok(())
-                                        },
-                                    ).await.map(WorkResult::Stream)
-                                        } else {
-                                            config
-                                                .synthesizer
-                                                .synthesize(
-                                                    &request.input,
-                                                    voice,
-                                                    &controls.language,
-                                                    device.clone(),
-                                                    options,
-                                                )
-                                                .await
-                                                .map(WorkResult::Wav)
-                                        };
-                                    result.map_err(|error| {
-                                        ApiError::execution(error, &state.job, None, config.settings.phase_memory)
-                                    })
-                                })
+                                        }
+                                        Ok(())
+                                    },
+                                )
                                 .await
-                            }
-                            Err(error) => Err(ApiError::internal(error)),
-                        }; // Nested work has drained accepted loading I/O.
-                    state.phase("draining");
-                    let cleanup = crate::drain(device).await.map_err(ApiError::internal);
-                    cleanup.and(result)
-                }
-                Err(error) => Err(error),
-            };
+                                .map(WorkResult::Stream)
+                        } else {
+                            config
+                                .synthesizer
+                                .synthesize(&request.input, voice, &controls.language, device.clone(), options)
+                                .await
+                                .map(WorkResult::Wav)
+                        };
+                        result
+                            .map_err(|error| ApiError::execution(error, &state.job, None, config.settings.phase_memory))
+                    },
+                )
+                .await;
             // Encode offline PCM while admission is held. Streaming chunks have
             // already transferred only bounded Send backing to the transport.
             let result = result.and_then(|speech| {
-                if cancel.is_cancelled() {
+                if run.cancel.is_cancelled() {
                     return Err(ApiError::cancelled());
                 }
                 match speech {
@@ -672,32 +638,20 @@ mod enabled {
                     }
                 }
             });
-            if let Some(job) = state.job.borrow_mut().as_mut() {
-                job["state"] = match &result {
-                    Ok(_) => "succeeded",
-                    Err(e) if e.code == "request_cancelled" => "cancelled",
-                    Err(_) => "failed",
-                }
-                .into();
-                job["phase"] = "finished".into();
-                job["elapsed_seconds"] = started.elapsed().as_secs_f64().into();
-                job["error"] = result.as_ref().err().map(ApiError::value).unwrap_or(Value::Null);
-                if let Ok(speech) = &result {
-                    job["finish_reason"] = speech.finish.into();
-                    job["frames"] = speech.frames.into();
-                    job["samples"] = speech.samples.into();
-                    job["sample_rate"] = 24000.into();
-                    job["seed"] = speech.seed.to_string().into();
-                }
+            if let Ok(speech) = &result
+                && let Some(job) = state.job.borrow_mut().as_mut()
+            {
+                job["finish_reason"] = speech.finish.into();
+                job["frames"] = speech.frames.into();
+                job["samples"] = speech.samples.into();
+                job["sample_rate"] = 24_000.into();
+                job["seed"] = speech.seed.to_string().into();
             }
             // Close the delta queue before publishing the terminal result. A
             // slow terminal reader retains byte leases, never numerical work.
             drop(stream_output);
-            drop(operation);
-            drop(permit);
-            let _ = done.send(result);
+            result
         });
-        controller.speech.worker.borrow_mut().replace(worker);
         let result = match reply {
             Reply::Stream(body) => {
                 return Response::builder()
@@ -713,27 +667,19 @@ mod enabled {
                     .header("cache-control", "no-store")
                     .header("x-accel-buffering", "no")
                     .header("connection", "close")
-                    .header("x-request-id", response_id)
+                    .header("x-request-id", response_id.as_ref())
                     .header("x-clumsy-sample-rate", "24000")
                     .header("x-clumsy-audio-format", "pcm_s16le")
                     .body(ResponseBody::speech(body))
                     .map_err(ApiError::internal);
             }
-            Reply::Wav(result) => {
-                let owner = residency::CancelOnDrop(response_cancel);
-                let result = futures_util::select_biased! {
-                    result = result.fuse() => result.map_err(|_| ApiError::internal("speech worker stopped"))??,
-                    read = peer.peer_read().fuse() => return Err(transport::peer_error(read)),
-                };
-                drop(owner);
-                result
-            }
+            Reply::Wav(reply) => reply.wait(peer).await?,
         };
         Response::builder()
             .status(StatusCode::OK)
             .header("content-type", "audio/wav")
             .header("cache-control", "no-store")
-            .header("x-request-id", response_id)
+            .header("x-request-id", response_id.as_ref())
             .header("x-clumsy-finish-reason", result.finish)
             .header("x-clumsy-sample-rate", "24000")
             .header("x-clumsy-seed", result.seed.to_string())

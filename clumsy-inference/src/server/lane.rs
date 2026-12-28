@@ -1,13 +1,24 @@
 //! One numerical job at a time per endpoint, including setup and cleanup.
 use super::*;
 
+mod execution;
+#[cfg(feature = "image-io")]
+pub(super) use execution::DeviceWork;
+pub(super) use execution::Queued;
+#[cfg(feature = "audio-io")]
+pub(super) use execution::Reply;
+
 pub(super) trait Configuration: Sized {
     type Extra: Default;
+    const PREFIX: &'static str;
     const BUSY: &'static str;
     const NOT_FOUND: &'static str;
     const NOT_CONFIGURED: (&'static str, &'static str);
     const CANCEL_LIMIT: usize = BODY_LIMIT;
-    const SHOW_LOAD: bool = true;
+    const DETAILED_STATUS: bool = true;
+    fn reset_progress(_: &Self::Extra) -> bool {
+        Self::DETAILED_STATUS
+    }
 
     fn model(&self) -> &str;
     fn settings(&self) -> &impl Serialize;
@@ -117,7 +128,7 @@ impl<C: Configuration> Managed for Manager<C> {
         let mut status = json!({"enabled":true,"busy":self.busy(),
             "configuration":self.configured.borrow().as_deref().map(C::settings),
             "job":*self.state.job.borrow()});
-        if C::SHOW_LOAD {
+        if C::DETAILED_STATUS {
             status["load"] = json!(self.state.progress.borrow().snapshot());
             status["capabilities"] = self
                 .configured

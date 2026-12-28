@@ -184,6 +184,10 @@ impl Drop for Residency {
 pub(super) type Manager = lane::Manager<Configured>;
 impl lane::Configuration for Configured {
     type Extra = Residency;
+    fn reset_progress(extra: &Residency) -> bool {
+        extra.cache.resident.borrow().is_none()
+    }
+    const PREFIX: &'static str = "embedding";
     const BUSY: &'static str = "embedding_busy";
     const NOT_FOUND: &'static str = "embedding_not_found";
     const NOT_CONFIGURED: (&'static str, &'static str) = (
@@ -727,16 +731,11 @@ pub(super) async fn create(
     controller: &Controller,
     peer: LocalSocket,
 ) -> Result<Response<ResponseBody>, ApiError> {
-    let permit = controller.admit_transport()?;
-    permit.enqueue(controller)?;
-    let text = controller.pending_instance().ok();
+    let queued = lane::Queued::admit(controller)?;
     let request: EmbeddingRequest = serde_json::from_slice(&body_limit(request, EMBEDDING_BODY_LIMIT).await?)
         .map_err(|e| ApiError::invalid("body", e.to_string()))?;
     let config = controller.embeddings.configuration()?;
-    futures_util::select_biased! {
-        read = peer.peer_read().fuse() => return Err(transport::peer_error(read)),
-        ready = permit.wait_turn().fuse() => ready?,
-    }
+    queued.wait(&peer).await?;
     // Queued requests retain their bounded wire text, not an expanded token
     // batch. Validate before suspending the current text instance.
     let (inputs, dimensions) = request.validate(&config)?;
@@ -751,39 +750,27 @@ pub(super) async fn create(
     )?;
     let retained = controller.retained_host(resources::HostPhase::Request(0))?.total;
     let operation = controller.embeddings.begin(controller)?;
-    let state = operation.0.clone();
-    let id = controller.id("embedding");
-    let response_id = id.clone();
-    let model = config.settings.model.clone();
+    let (worker, reply) = controller.embeddings.request(controller, operation, queued);
+    let response_id = reply.id.clone();
     let cache = controller.embeddings.extra.cache.clone();
-    if cache.resident.borrow().is_none() {
-        *state.progress.borrow_mut() = LoadProgress::default();
-    }
-    let cancellation = Rc::new(engine::Cancellation::default());
-    *state.cancel.borrow_mut() = Some(cancellation.clone());
-    *state.job.borrow_mut() = Some(
-        json!({"id":id,"state":"running","phase":"opening","inputs":inputs.len(),"prompt_tokens":prompt_tokens,"error":null}),
-    );
-    let owner = CancelOnDrop(cancellation.clone());
-    let (done, result) = oneshot::channel();
-    let worker = clumsy_runtime::spawn(async move {
-        let started = Instant::now();
-        let result = execute(
-            &state,
-            &cache,
-            &config,
-            text.as_ref(),
-            &permit,
-            &cancellation,
-            BatchRequest {
-                inputs: &inputs,
-                dimensions,
-                retained,
-            },
-        )
-        .await;
-        let result = result.and_then(|vectors| {
-            if cancellation.is_cancelled() {
+    worker.run(
+        json!({"inputs":inputs.len(),"prompt_tokens":prompt_tokens}),
+        async move |run| {
+            let vectors = execute(
+                run.state(),
+                &cache,
+                &config,
+                run.text.as_ref(),
+                &run.permit,
+                &run.cancel,
+                BatchRequest {
+                    inputs: &inputs,
+                    dimensions,
+                    retained,
+                },
+            )
+            .await?;
+            if run.cancel.is_cancelled() {
                 return Err(ApiError::cancelled());
             }
             let mut bytes = Vec::with_capacity(wire_bytes as usize);
@@ -791,7 +778,7 @@ pub(super) async fn create(
                 &mut bytes,
                 &EmbeddingResponse {
                     object: "list",
-                    model: &model,
+                    model: &config.settings.model,
                     data: EmbeddingData(&vectors),
                     usage: Usage {
                         prompt_tokens,
@@ -801,28 +788,9 @@ pub(super) async fn create(
             )
             .map_err(ApiError::internal)?;
             output_lease.into_bytes(bytes)
-        });
-        if let Some(job) = state.job.borrow_mut().as_mut() {
-            job["state"] = match &result {
-                Ok(_) => "succeeded",
-                Err(e) if e.code == "request_cancelled" => "cancelled",
-                Err(_) => "failed",
-            }
-            .into();
-            job["phase"] = "finished".into();
-            job["elapsed_seconds"] = started.elapsed().as_secs_f64().into();
-            job["error"] = result.as_ref().err().map(ApiError::value).unwrap_or(Value::Null);
-        }
-        drop(operation);
-        drop(permit);
-        let _ = done.send(result);
-    });
-    controller.embeddings.worker.borrow_mut().replace(worker);
-    let output = futures_util::select_biased! {
-        result = result.fuse() => result.map_err(|_| ApiError::internal("embedding worker stopped"))??,
-        read = peer.peer_read().fuse() => return Err(transport::peer_error(read)),
-    };
-    drop(owner);
+        },
+    );
+    let output = reply.wait(peer).await?;
     let mut response = Response::builder()
         .status(StatusCode::OK)
         .header(hyper::header::CONTENT_TYPE, "application/json")
