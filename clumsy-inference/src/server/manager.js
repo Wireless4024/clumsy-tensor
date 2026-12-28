@@ -456,8 +456,8 @@ function modelManager(request = api) {
       if (this.sourcePicker) this.sourcePicker.search.options.minLength = kind === "hub" ? 2 : 1;
       this.$refs?.sourceInput?.focus();
     },
-    suggestAlias() {
-      if (!this.aliasTouched) this.aliasInput = this.sourceInput.replace(/[\\/]$/, "").split(/[\\/]/).pop()?.replace(/^@/, "") || "";
+    suggestAlias(value = this.sourceInput) {
+      if (!this.aliasTouched) this.aliasInput = value.replace(/[\\/]$/, "").split(/[\\/]/).pop()?.replace(/^@/, "") || "";
     },
     get selectedSource() { return this.sourceSelection?.value === this.sourceInput.trim() ? this.sourceSelection : null; },
     get sourceInspectionKey() { return JSON.stringify([this.sourceInput.trim(), this.sourceRevision, this.selectedSource]); },
@@ -494,11 +494,11 @@ function modelManager(request = api) {
       this.sourceInspectAbort?.abort(); const controller = new AbortController(); this.sourceInspectAbort = controller;
       this.inspectingSource = true; this.addError = "";
       try {
-        const normalized = await request("/api/sources/normalize", { ...this.post(this.sourceBody()), signal: controller.signal });
+        const input = { source: this.sourceInput.trim(), revision: this.sourceRevision || undefined };
+        const normalized = await request("/api/sources/normalize", { ...this.post(input), signal: controller.signal });
         if (revision !== this.sourceInspectRevision || initialKey !== this.sourceInspectionKey) return false;
-        const value = normalized.source + (normalized.file ? "/" + normalized.file : normalized.subfolder ? "/" + normalized.subfolder + "/" : "");
-        this.sourceInput = value; this.sourceRevision = normalized.revision;
-        this.sourceSelection = { ...normalized, value }; this.suggestAlias(); this.sourcePicker?.reset();
+        this.sourceRevision = normalized.revision; this.sourceSelection = { ...normalized, value: input.source };
+        this.suggestAlias(normalized.file || normalized.subfolder || normalized.source); this.sourcePicker?.reset();
         const key = this.sourceInspectionKey;
         if (skipExactFile && this.exactGguf) return true;
         const result = await request("/api/library/inspect", { ...this.post(this.sourceBody()), signal: controller.signal });
@@ -546,7 +546,7 @@ function modelManager(request = api) {
       if (this.sourceKind === "hub" && !this.currentInspection && !await this.inspectSource(true)) return;
       if (!this.selectionReady) { this.addError = "Select the files to download and the checkpoint or component this alias should open."; return; }
       const inspection = this.currentInspection;
-      const selection = inspection ? { source: inspection.source, revision: inspection.revision, files: this.selectedFiles, entrypoint: this.sourceEntrypoint } : this.sourceBody();
+      const selection = inspection ? { source: this.selectedSource.source, revision: inspection.revision, files: this.selectedFiles, entrypoint: this.sourceEntrypoint } : this.sourceBody();
       if (inspection?.subfolder) selection.subfolder = inspection.subfolder;
       const body = { alias: this.aliasInput.trim(), ...selection, download: this.sourceKind === "hub" && this.downloadNow };
       if (this.sourceBinding !== "auto") body.kind = this.sourceBinding;

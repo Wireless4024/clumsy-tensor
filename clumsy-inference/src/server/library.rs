@@ -87,7 +87,7 @@ pub(super) async fn normalize(
     let source = inspection::Source::parse(&request)?;
     Ok(json_response(
         StatusCode::OK,
-        json!({"source":source.repository,
+        json!({"source":source_completion::repository_source(&source.repository, source.from_url),
         "revision":source.revision(),"subfolder":source.subfolder(),"file":source.file}),
     ))
 }

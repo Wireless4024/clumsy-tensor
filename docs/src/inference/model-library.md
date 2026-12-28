@@ -17,6 +17,8 @@ Hub suggestions begin after two characters and a 300 ms typing pause. Type
 You can also paste a `https://huggingface.co/org/repo` URL, a `tree` folder URL,
 or a `blob`/`resolve` file URL. The source owner extracts its repository, revision
 and path; download query strings and page fragments do not become filenames.
+Use a URL to select the Hub even when the server has a directory named
+`org/repo`. A bare `org/repo` checks the server path first.
 An untouched Revision field uses the URL's revision, or `main` for a plain
 repository. An explicitly conflicting revision is rejected.
 The browser sends requests to the Clumsy server, which uses its startup Hub
@@ -247,6 +249,11 @@ merely because a physical GPU is installed.
 | `POST /api/library/removal-plan` | Preview selected-file retention and reclaimable bytes |
 | `POST /api/library/remove` | Remove an alias, optionally deleting eligible unused files |
 | `POST /api/library/restore` | Restore a retained managed allocation under an alias |
+
+For Hub locations, use the normalized `source` with its separate `revision`,
+`subfolder` and `file` fields. A pasted URL returns a repository URL, not a
+bare ID. When registering reviewed files, keep this source and send the
+inspection's pinned `revision` so later branch changes cannot move the selection.
 
 For example, register existing server files and preview the alias as a text model:
 

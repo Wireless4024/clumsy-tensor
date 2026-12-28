@@ -27,6 +27,7 @@ pub(crate) struct Request {
 /// Retain selector presence until alias matching. An omitted revision can
 /// replay a pin; an explicit `main` must match the requested or pinned ref.
 pub(crate) struct Source {
+    pub(super) from_url: bool,
     pub repository: String,
     pub revision: Option<String>,
     pub subfolder: Option<String>,
@@ -55,6 +56,7 @@ impl Source {
             return Ok(None);
         };
         Self {
+            from_url: true,
             repository: url.repository.into(),
             revision: url.revision.map(Into::into),
             subfolder: url
@@ -72,6 +74,7 @@ impl Source {
         let (repository, suffix) = hub_parts(source)?;
         let folder = source.ends_with('/');
         Self {
+            from_url: false,
             repository: repository.into(),
             revision: request.revision.clone(),
             subfolder: request
@@ -740,6 +743,7 @@ mod tests {
 
     fn source() -> Source {
         Source {
+            from_url: false,
             repository: "org/model".into(),
             revision: None,
             subfolder: None,

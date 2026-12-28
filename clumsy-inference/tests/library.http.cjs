@@ -8,6 +8,7 @@ const http = require("node:http");
 const path = require("node:path");
 const { spawn } = require("node:child_process");
 const { once } = require("node:events");
+const { modelManager } = require("../src/server/manager.js");
 
 const workspace = path.resolve(__dirname, "../..");
 const root = fs.mkdtempSync(path.join(workspace, "target/library-http-"));
@@ -338,9 +339,9 @@ async function main() {
   const env = { ...process.env, HF_ENDPOINT: `http://127.0.0.1:${mock.address().port}`, HF_TOKEN: "library-fixture-token",
     HF_HOME: path.join(root, "hf-home"), HF_HUB_CACHE: cache, NO_PROXY: "127.0.0.1,localhost", no_proxy: "127.0.0.1,localhost" };
   for (const key of ["CLUMSY_TRACE_FILE", "CLUMSY_PLACEMENT", "CLUMSY_INFERENCE_API_KEY", "HF_HUB_OFFLINE", "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"]) delete env[key];
-  const server = spawn(process.env.CLUMSY_INFERENCE_BIN || path.join(workspace, "target/debug/clumsy-inference"),
+  const server = spawn(path.resolve(process.env.CLUMSY_INFERENCE_BIN || path.join(workspace, "target/debug/clumsy-inference")),
     ["serve", "--listen", "127.0.0.1:0", "--profiles-dir", path.join(root, "profiles")],
-    { cwd: workspace, env, stdio: ["ignore", "ignore", "pipe"] });
+    { cwd: root, env, stdio: ["ignore", "ignore", "pipe"] });
   let log = ""; server.stderr.on("data", chunk => { log += chunk; });
   const exited = once(server, "exit");
   let base;
@@ -451,11 +452,15 @@ async function main() {
     assert.equal((await complete("@chat", "library")).items.find(item => item.value === "@chat").cached, true);
     const cacheOnlyStart = requests.length;
     const cacheOnlyAlias = await add({ alias: "chat-cached", source: `https://hf.co/${standard.id}/tree/${commit}`, download: false }, 200);
+    assert.equal(cacheOnlyAlias.entry.requested_revision, commit);
+    await add({ alias: "chat-cached", source: standard.id, revision: "main", download: false }, 409);
+    await add({ alias: "chat-cached", source: standard.id, download: true }, 200);
     assert.equal(requests.length, cacheOnlyStart, "a pinned URL shares the branch inspection and rechecks disk locally");
     assert.equal(cacheOnlyAlias.job, null); assert.equal(cacheOnlyAlias.entry.availability, "downloaded");
     assert.equal(cacheOnlyAlias.entry.local_path, chat.local_path);
     assert.deepEqual(payloads(standard.id, cacheOnlyStart), [], "registering a complete cached selection needs no tensor transfer or job");
     const cachedPlan = await inspect(standard.id);
+    assert.equal(cachedPlan.requested_revision, "main");
     assert(cachedPlan.files.filter(file => file.selected).every(file => file.cached), "reusing inspection metadata must refresh its file cache hints");
     assert.equal(cachedPlan.files.find(file => file.path === "README.md").cached, false);
     checks.push("canonical selection, registration without transfer, tracked download and idempotent cache reuse");
@@ -569,19 +574,31 @@ async function main() {
     assert(hubRepos.items.some(item => item.value === "fixture/standard"));
     checks.push("repository and org/repo/file completion with acquired-file cache hints");
 
-    const pendingPlan = await inspect("fixture/standard");
+    const shadow = path.join(root, standard.id);
+    fs.mkdirSync(shadow, { recursive: true });
+    const bare = await add({ alias: "bare", source: standard.id, download: false }, 200);
+    assert.equal(bare.entry.local_path, shadow);
+    const manager = modelManager((url, options) => api(url, options?.body && JSON.parse(options.body)));
+    manager.$refs = { addDialog: { close() {} } };
+    manager.sourceInput = `https://hf.co/${standard.id}/tree/main`;
+    manager.aliasInput = "pinned"; manager.aliasTouched = true;
+    await manager.addSource();
+    assert.equal(manager.currentInspection?.revision, commit, manager.addError);
     standard.versions.set(laterCommit, new Map([["other.gguf", { bytes: Buffer.from("new revision"), oid: "c".repeat(40) }]]));
     standard.current = laterCommit;
-    const pinned = await finish(await add({ alias: "pinned", source: standard.id, revision: pendingPlan.revision,
-      files: pendingPlan.selected_files, entrypoint: pendingPlan.entrypoint, download: true }, 200));
+    await manager.addSource();
+    assert.equal(manager.addError, "");
+    const pinned = manager.library.find(item => item.id === "pinned");
     assert.equal(pinned.local_path, chat.local_path); assert.equal(pinned.revision, commit);
+    assert.equal(pinned.requested_revision, commit);
+    checks.push("dashboard URL keeps its inspected pin despite a moving branch and a same-named local directory");
     await inspect("fixture/invalid-index", {}, 400);
     assert.deepEqual(payloads("fixture/invalid-index"), []);
     await add({ alias: "bad-path", source: "fixture/variants", files: ["../escape.gguf"], entrypoint: "../escape.gguf", download: false }, 400);
     await add({ alias: "bad-entry", source: "fixture/components", files: encoderFiles, entrypoint: "missing", download: false }, 400);
     await api("/api/models/resolve", { model: "@encoder/../outside" }, 400);
     await api("/api/models/resolve", { model: "@does-not-exist" }, 400);
-    checks.push("pinned revision survives moving branch and invalid indexes/paths/bindings fail before transfer");
+    checks.push("invalid indexes/paths/bindings fail before transfer");
 
     const finalStatus = await api("/api/status");
     assert.equal(finalStatus.instance_id, null); assert.equal(finalStatus.ready, false);

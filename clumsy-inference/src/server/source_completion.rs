@@ -19,6 +19,32 @@ impl Query {
         self.normalized.as_deref().unwrap_or_else(|| self.value.trim())
     }
 
+    #[cfg(feature = "hf-hub")]
+    pub(super) fn location(&self, repository: &str, path: &str, directory: bool) -> (String, String) {
+        let from_url = self.normalized.is_some();
+        let source = repository_source(repository, from_url);
+        // A directory value becomes the next query. Keep the URL and escape
+        // its delimiters, including slashes inside the revision component.
+        let value = if from_url {
+            let escape = |part: &str| {
+                part.replace('%', "%25")
+                    .replace('#', "%23")
+                    .replace('?', "%3F")
+                    .replace(' ', "%20")
+            };
+            let revision = escape(&self.revision).replace('/', "%2F");
+            let path = escape(path);
+            if directory {
+                format!("{source}/tree/{revision}/{path}/")
+            } else {
+                format!("{source}/blob/{revision}/{path}")
+            }
+        } else {
+            format!("{source}/{path}{}", if directory { "/" } else { "" })
+        };
+        (source, value)
+    }
+
     pub(super) fn parse(raw: Option<&str>) -> Result<Self, ApiError> {
         let raw = raw
             .filter(|raw| raw.len() <= 16384)
@@ -66,6 +92,17 @@ impl Query {
             #[cfg(feature = "hf-hub")]
             revision,
         })
+    }
+}
+
+/// Accept a separate revision (including an inspected pin) without losing
+/// a copied URL's precedence over a same-named server directory.
+pub(super) fn repository_source(repository: &str, from_url: bool) -> String {
+    if from_url {
+        // The explicit model namespace also permits owners like `docs`.
+        format!("https://hf.co/models/{repository}")
+    } else {
+        repository.to_owned()
     }
 }
 
@@ -361,6 +398,22 @@ mod tests {
         }
         Ok(())
     }
+    #[cfg(feature = "hf-hub")]
+    #[test]
+    fn selected_url_files_round_trip_with_slash_refs_and_literal_delimiters() {
+        let query = Query::parse(Some("q=https://hf.co/models/docs/repo&scope=hub&revision=refs/pr/7")).unwrap();
+        let file = "weights/3%23 #1.gguf";
+        let (source, value) = query.location("docs/repo", file, false);
+        let selected = pretrained::HubReference::parse_url(&value).unwrap().unwrap();
+        assert_eq!(selected.file.as_deref(), Some(file));
+        assert_eq!(selected.revision.as_deref(), Some("refs/pr/7"));
+        let pinned = pretrained::HubReference::resolve_url(&source, Some("pin"), None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(pinned.repository, selected.repository);
+        assert!(pinned.file.is_none());
+    }
+
     #[test]
     fn completion_query_is_bounded_and_has_explicit_scope() {
         let query = Query::parse(Some("q=org%2Frepo%2F&scope=hub&revision=main")).unwrap();

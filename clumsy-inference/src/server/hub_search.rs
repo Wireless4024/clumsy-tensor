@@ -390,7 +390,10 @@ impl Manager {
         let client = self.search_client.as_ref().map_err(Clone::clone)?;
         let cached = self.state.borrow_mut().inspections.get(&key, Instant::now());
         if let Some(cached) = cached {
-            return self.refresh_inspection_cache((*cached).clone()).await.map(Rc::new);
+            // A branch and its pin share metadata, not the caller's alias replay selector.
+            let mut inspected = (*cached).clone();
+            source.revision().clone_into(&mut inspected.requested_revision);
+            return self.refresh_inspection_cache(inspected).await.map(Rc::new);
         }
         let active = self.admit()?;
         let inspected = active
@@ -489,8 +492,8 @@ impl Manager {
         let cached = self.cached_files(repository, revision, files.clone()).await?;
         let items = matching.into_iter().map(|entry| {
             let cached = files.iter().position(|file| file == entry.path.as_ref()).is_some_and(|index| cached[index].is_some());
-            json!({"value":format!("{repository}/{}{}",entry.path, if entry.directory { "/" } else { "" }),
-                "label":entry.path,"source":repository,"revision":revision,
+            let (source, value) = input.location(repository, &entry.path, entry.directory);
+            json!({"value":value,"label":entry.path,"source":source,"revision":revision,
                 "kind":if entry.directory { "directory" } else { "file" },"bytes":entry.bytes,"cached":cached,
                 "cache_status":if cached { "file" } else { "unknown" },
                 "subfolder":entry.directory.then(|| entry.path.clone()),"file":(!entry.directory).then(|| entry.path.clone()),
@@ -940,10 +943,13 @@ mod tests {
                 let (items, truncated) = manager.complete(&input).await.unwrap();
                 assert!(!truncated);
                 assert_eq!(items.len(), 1);
-                assert_eq!(items[0]["source"], "owner/model");
+                assert_eq!(items[0]["source"], "https://hf.co/models/owner/model");
                 assert_eq!(items[0]["revision"], revision);
                 assert_eq!(items[0]["subfolder"], folder);
-                assert_eq!(items[0]["value"], format!("owner/model/{folder}/"));
+                assert_eq!(
+                    items[0]["value"],
+                    format!("https://hf.co/models/owner/model/tree/{revision}/{folder}/")
+                );
                 let request = server.join().unwrap();
                 assert!(request.lines().next().unwrap().contains(target));
             }

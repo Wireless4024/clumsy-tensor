@@ -254,6 +254,7 @@ function libraryManager(request) {
   manager.sourceInput = "owner/checkpoint"; manager.aliasInput = "My checkpoint"; manager.aliasTouched = true;
   return manager;
 }
+const checkpointLocation = (revision = "main") => ({source: "owner/checkpoint", revision, subfolder: "", file: null});
 const checkpointInspection = () => ({source: "owner/checkpoint", revision: "pinned-commit", requested_revision: "main", subfolder: "",
   files: [{path: "config.json", bytes: 100, kind: "config", group: "", cached: true},
     {path: "model.safetensors", bytes: 900, kind: "weights", group: "", cached: false}],
@@ -265,7 +266,7 @@ test("library review acquires nothing until selected files are submitted with a 
   const calls = [], job = {id: "download-1", state: "running", progress: {stage: "downloading"}};
   const manager = libraryManager(async (url, options) => {
     calls.push({url, body: options?.body && JSON.parse(options.body)});
-    if (url === "/api/sources/normalize") return {source: "owner/checkpoint", revision: "main", subfolder: "", file: null};
+    if (url === "/api/sources/normalize") return checkpointLocation();
     if (url === "/api/library/inspect") return checkpointInspection();
     return options?.method === "POST" ? {entry: {id: "My checkpoint"}, job} : {items: []};
   });
@@ -280,7 +281,7 @@ test("library review acquires nothing until selected files are submitted with a 
 });
 
 test("variant groups bind an alias to the chosen file and incomplete groups cannot retain a folder binding", async () => {
-  const manager = libraryManager(async () => checkpointInspection()); await manager.inspectSource();
+  const manager = libraryManager(async url => url === "/api/sources/normalize" ? checkpointLocation() : checkpointInspection()); await manager.inspectSource();
   manager.toggleInspectedFile(manager.currentInspection.files[1], false);
   assert.equal(manager.selectionReady, false); assert.equal(manager.sourceEntrypoint, "__choose__");
   manager.selectFileGroup(manager.currentInspection.groups[0]); assert.equal(manager.selectionReady, true);
@@ -319,14 +320,14 @@ test("changing revision and cancelling an inspection rejects obsolete metadata",
   const pendingFirst = manager.inspectSource();
   manager.sourceRevision = "release"; manager.invalidateSourceInspection(); assert.equal(calls[0].signal.aborted, true);
   const pendingSecond = manager.inspectSource(); assert.equal(calls[1].body.revision, "release");
-  second.resolve({source: "owner/checkpoint", revision: "release", subfolder: "", file: null}); await pendingSecond;
-  first.resolve({source: "owner/checkpoint", revision: "main", subfolder: "", file: null}); await pendingFirst;
+  second.resolve(checkpointLocation("release")); await pendingSecond;
+  first.resolve(checkpointLocation()); await pendingFirst;
   assert.equal(manager.currentInspection.revision, "release-commit"); manager.closeAdd(); assert.equal(manager.currentInspection, null);
 });
 
 test("register-only selection does not start a download and current availability wins over a stale successful job", async () => {
   const posts = [], manager = libraryManager(async (url, options) => {
-    if (url === "/api/sources/normalize") return {source: "owner/checkpoint", revision: "main", subfolder: "", file: null};
+    if (url === "/api/sources/normalize") return checkpointLocation();
     if (url === "/api/library/inspect") return checkpointInspection();
     if (options) {posts.push(JSON.parse(options.body)); return {entry: {id: "My checkpoint"}, job: null};}
     return {items: []};
@@ -446,7 +447,7 @@ test("inspected folder additions retain the reviewed subfolder with their pinned
   inspection.groups = [{id: "encoder", label: "Encoder checkpoint", files: inspection.selected_files, entrypoint: "encoder", entrypoint_kind: "directory"}];
   const manager = libraryManager(async (url, options) => {
     calls.push({url, body: options?.body && JSON.parse(options.body)});
-    if (url === "/api/sources/normalize") return {source: "owner/checkpoint", revision: "main", subfolder: "encoder", file: null};
+    if (url === "/api/sources/normalize") return {...checkpointLocation(), subfolder: "encoder"};
     if (url === "/api/library/inspect") return inspection;
     return options?.method === "POST" ? {entry: {id: "encoder"}, job: null} : {items: []};
   });
@@ -454,7 +455,7 @@ test("inspected folder additions retain the reviewed subfolder with their pinned
   manager.sourceSelection = {value: manager.sourceInput, source: "owner/checkpoint", subfolder: "encoder"};
   manager.aliasInput = "encoder";
   await manager.addSource(); await manager.addSource();
-  assert.deepEqual(calls[0].body, {source: "owner/checkpoint", subfolder: "encoder"});
+  assert.deepEqual(calls[0].body, {source: "owner/checkpoint/encoder/"});
   assert.deepEqual(calls[1].body, {source: "owner/checkpoint", revision: "main", subfolder: "encoder"});
   assert.deepEqual(calls[2].body, {alias: "encoder", source: "owner/checkpoint", revision: "pinned-commit", subfolder: "encoder",
     files: ["encoder/config.json", "encoder/model.safetensors"], entrypoint: "encoder", download: true});
@@ -462,15 +463,16 @@ test("inspected folder additions retain the reviewed subfolder with their pinned
 
 test("pasted Hub file URLs use server normalization and preserve their embedded revision", async () => {
   const calls = [], url = "https://huggingface.co/owner/repo/blob/release/model-q4.gguf?download=true";
+  const source = "https://hf.co/models/owner/repo";
   const manager = libraryManager(async (path, options) => {
     const body = options?.body && JSON.parse(options.body); calls.push({path, body});
-    if (path === "/api/sources/normalize") return {source: "owner/repo", revision: "release", subfolder: "", file: "model-q4.gguf"};
+    if (path === "/api/sources/normalize") return {source, revision: "release", subfolder: "", file: "model-q4.gguf"};
     if (path === "/api/library/inspect") throw new Error("An exact GGUF should skip the chooser.");
     return options ? {entry: {id: "My checkpoint"}, job: null} : {items: []};
   });
-  manager.sourceInput = url; await manager.addSource();
+  manager.sourceInput = url; manager.aliasTouched = false; await manager.addSource();
   assert.deepEqual(calls[0], {path: "/api/sources/normalize", body: {source: url}});
-  assert.deepEqual(calls[1].body, {alias: "My checkpoint", source: "owner/repo", revision: "release", file: "model-q4.gguf", download: true});
+  assert.deepEqual(calls[1].body, {alias: "model-q4.gguf", source, revision: "release", file: "model-q4.gguf", download: true});
   assert.equal(manager.sourceRevision, "release");
   manager.selectSourceHint({value: "owner/other/folder/", source: "owner/other", revision: "refs/pr/7", subfolder: "folder"});
   assert.deepEqual(manager.sourceBody(), {source: "owner/other", revision: "refs/pr/7", subfolder: "folder"});
@@ -486,7 +488,7 @@ test("a rejected URL conflict stays visible without starting an acquisition", as
 test("asset collections retain an explicit root and selected files without choosing a model entrypoint", async () => {
   const bodies = [], files = [{path:"vae/model.safetensors",bytes:20,kind:"weights"},{path:"custom-00001-of-00002.gguf",bytes:30,kind:"weights"}];
   const manager = libraryManager(async (path, options) => {
-    if (path === "/api/sources/normalize") return {source: "owner/checkpoint", revision: "main", subfolder: "", file: null};
+    if (path === "/api/sources/normalize") return checkpointLocation();
     if (path === "/api/library/inspect") return {...checkpointInspection(), files, groups: [], entrypoint: null, selected_files: [], requires_selection: true};
     if (options) { bodies.push(JSON.parse(options.body)); return {entry: {id: "My checkpoint"}, job: null}; }
     return {items: []};
