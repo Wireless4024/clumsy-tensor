@@ -6,6 +6,7 @@ use clumsy_transformer::{
     HubRuntime,
     PretrainedOptions,
     pretrained::{
+        HubReference,
         Origin,
         Source as Location,
     },
@@ -39,14 +40,23 @@ pub(crate) struct SourceRequest {
 impl SourceRequest {
     /// A registered name refers to its captured origins; explicit acquisition
     /// selectors still override the recorded ones.
-    pub fn override_registered(self, mut saved: Self) -> Self {
+    pub fn override_registered(self, mut saved: Self) -> Result<Self> {
+        // The registered ID can itself be the original URL. Check overrides
+        // before losing that spelling, but never replace a pin with the URL's
+        // symbolic revision when replaying the ID without an override.
+        if self.revision.is_some() || self.subfolder.is_some() {
+            HubReference::resolve_url(&self.model, self.revision.as_deref(), self.subfolder.as_deref())?;
+        }
+        if let (Some(adapter), Some(revision)) = (&self.adapter, &self.adapter_revision) {
+            HubReference::resolve_url(adapter, Some(revision), None)?;
+        }
         saved.revision = self.revision.or(saved.revision);
         saved.subfolder = self.subfolder.or(saved.subfolder);
         saved.chat_assets = self.chat_assets.or(saved.chat_assets);
         saved.cache_dir = self.cache_dir.or(saved.cache_dir);
         saved.offline |= self.offline;
         saved.adapter_revision = self.adapter_revision.or(saved.adapter_revision);
-        saved
+        Ok(saved)
     }
 }
 

@@ -46,8 +46,8 @@ pub(super) fn validate_revision(value: &str) -> Result<()> {
 }
 
 /// A model repository and the location named by a public Hugging Face URL.
-/// Paths are repository-relative; a folder and a file cannot both be present.
-/// An empty folder explicitly selects the repository root at a revision.
+/// Paths are repository-relative. An empty folder explicitly selects the root,
+/// including when a resolved file must clear an inherited folder preference.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HubReference {
     pub repository: Box<str>,
@@ -57,6 +57,29 @@ pub struct HubReference {
 }
 
 impl HubReference {
+    /// Reconcile a copied URL with explicit request fields. Non-URLs are left
+    /// to the caller's own grammar (local paths, registry IDs, partial input).
+    pub fn resolve_url(
+        value: &str,
+        revision: Option<&str>,
+        subfolder: Option<&str>,
+    ) -> Result<Option<Self>, super::SourceError> {
+        use super::SourceError::{
+            Identifier,
+            Revision,
+            Subfolder,
+        };
+        let Some(mut reference) = Self::parse_url(value).map_err(Identifier)? else {
+            return Ok(None);
+        };
+        reference.revision = reference.resolve_revision(revision).map_err(Revision)?.map(Into::into);
+        reference.subfolder = reference
+            .resolve_subfolder(subfolder)
+            .map_err(Subfolder)?
+            .map(Into::into);
+        Ok(Some(reference))
+    }
+
     /// Parse a copied model repository, tree, blob or resolve URL. Ordinary Hub
     /// IDs and local paths return `None`; other URLs fail instead of becoming
     /// arbitrary download targets. Queries and fragments do not identify files.

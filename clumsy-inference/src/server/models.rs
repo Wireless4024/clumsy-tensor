@@ -151,7 +151,9 @@ pub(super) async fn download(
     let saved = controller.models.borrow().get(&id).cloned();
     let root = controller.profiles_root.as_deref();
     let selection = if let Some(saved) = saved {
-        profiles::catalog::Selection::captured(root, &request.override_registered(saved.source))
+        request
+            .override_registered(saved.source)
+            .and_then(|source| profiles::catalog::Selection::captured(root, &source))
     } else {
         profiles::catalog::Selection::resolve(root, &request)
     }

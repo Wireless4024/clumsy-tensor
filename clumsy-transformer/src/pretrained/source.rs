@@ -89,33 +89,23 @@ impl Source {
         mut options: PretrainedOptions,
         lookup: Lookup,
     ) -> Result<Self, SourceError> {
-        use SourceError::{
-            Identifier,
-            Revision,
-            Subfolder,
-        };
         let label = match lookup {
             Lookup::Model | Lookup::HubOnly => "model",
             Lookup::Peft => "adapter",
             Lookup::PathOrId(label) => label,
         };
         let origin = if !matches!(lookup, Lookup::PathOrId(_))
-            && let Some(reference) = HubReference::parse_url(identifier).map_err(Identifier)?
+            && let Some(reference) =
+                HubReference::resolve_url(identifier, options.revision.as_deref(), options.subfolder.as_deref())?
         {
-            options.revision = reference
-                .resolve_revision(options.revision.as_deref())
-                .map_err(Revision)?
-                .map(Into::into);
-            options.subfolder = reference
-                .resolve_subfolder(options.subfolder.as_deref())
-                .map_err(Subfolder)?
-                .map(Into::into);
+            options.revision = reference.revision;
+            options.subfolder = reference.subfolder;
             Origin::Hub {
                 repository: reference.repository,
                 file: reference.file,
             }
         } else {
-            origin(identifier, label, lookup).map_err(Identifier)?
+            origin(identifier, label, lookup).map_err(SourceError::Identifier)?
         };
         Self::checked(origin, options, label)
     }

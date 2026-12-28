@@ -60,6 +60,31 @@ fn operation(server: &Server, path: &str, body: &Value) -> Value {
 }
 
 #[test]
+fn registered_url_downloads_still_reject_conflicting_selectors() {
+    let server = Server::start_idle(&[], false);
+    let model = "https://hf.co/org/repo/tree/release/nested";
+    let adapter = "https://hf.co/org/adapter/tree/trained";
+    let request = json!({"model":model,"adapter":adapter,"offline":true,"cache_dir":server.root.join("empty")});
+    operation(&server, "/models", &request);
+    // Even a failed offline attempt registers the public ID.
+    let job = download_terminal(&server, &format!("{model}+{adapter}"));
+    assert_eq!(job["state"], "failed", "{job}");
+    for (field, value) in [("revision", "main"), ("subfolder", ""), ("adapter_revision", "main")] {
+        let mut conflict = request.clone();
+        conflict[field] = json!(value);
+        let (code, rejected) = server.request("POST", "/models", &conflict.to_string());
+        assert_eq!(code, 400, "{field}: {rejected}");
+        assert!(
+            rejected["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("conflicts with the Hugging Face URL"),
+            "{rejected}"
+        );
+    }
+}
+
+#[test]
 #[ignore = "generated model fixtures: see clumsy-inference/MANUAL_TESTS.md"]
 fn invalid_model_ids_preserve_the_ready_instance_and_profiles() {
     let mut owner = Server::start_unloaded(&[], false);
