@@ -284,15 +284,19 @@ mod enabled {
                 Ok(())
             })
             .await?;
+        let model = model.ok_or_else(|| ApiError::invalid("model", "model is required"))?;
+        let multipart::Upload {
+            bytes,
+            declared_format: (),
+        } = uploads
+            .pop()
+            .ok_or_else(|| ApiError::invalid("file", "one WAV or WebM/Opus file is required"))?;
         Ok(Upload {
-            model: model.ok_or_else(|| ApiError::invalid("model", "model is required"))?,
+            model,
             language,
             prompt,
             format,
-            bytes: uploads
-                .pop()
-                .ok_or_else(|| ApiError::invalid("file", "one WAV or WebM/Opus file is required"))?
-                .bytes,
+            bytes,
         })
     }
     pub(crate) async fn transcribe(
