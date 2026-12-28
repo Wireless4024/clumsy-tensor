@@ -519,10 +519,7 @@ impl Placement {
                         .clone()
                 } else {
                     let physical = runtime.source.tensor(name)?;
-                    let dtype = DType::ALL
-                        .into_iter()
-                        .find(|d| crate::checkpoint::file_dtype(*d).ok() == Some(physical.dtype))
-                        .context("unsupported presence dependency dtype")?;
+                    let dtype = physical.tensor_dtype()?;
                     StateInfo {
                         name: name.clone(),
                         role: Role::Parameter,

@@ -20,6 +20,11 @@ Runtime groups, selected owners, and placement budgets are not saved in headers.
 
 Ordinary saves create a host snapshot. They are not the bounded exporter below.
 
+For a plain file without a recipe or state manifest, use
+`clumsy_nn::save_plain_safetensors(path, [("weight", tensor)]).await?`.
+Names must be unique and cannot be `__metadata__`. Use a native checkpoint
+for encoded weights or logical dtypes without a direct safetensors equivalent.
+
 Native saves and exports carry [typed archive metadata](loading.md#typed-metadata)
 in `clumsy.metadata.v1`, a string alongside the state or model manifest in the
 file header or shard index. Opaque host strings are not parsed to guess a type.

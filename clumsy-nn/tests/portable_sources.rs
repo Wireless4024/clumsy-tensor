@@ -37,7 +37,27 @@ fn value(name: &str, metadata: Option<HashMap<String, String>>) -> Result<Vec<u8
 async fn raw_inventory_needs_no_model_recipe() -> Result<()> {
     let f = Files::new("raw")?;
     let path = f.0.join("model.safetensors");
-    fs::write(&path, value("weight", None)?)?;
+    let weight = Tensor::from_slice_on(&[1f32, 2., 3., 4.], &[2, 2], &Device::Cpu)
+        .await?
+        .transpose(0, 1)?;
+    save_plain_safetensors(&path, [("weight", weight.clone())]).await?;
+    assert!(
+        save_plain_safetensors(&path, [("__metadata__", weight.clone())])
+            .await
+            .is_err()
+    );
+    assert!(
+        save_plain_safetensors(&path, [("w", weight.clone()), ("w", weight)])
+            .await
+            .is_err()
+    );
+    let bytes = fs::read(&path)?;
+    let file = SafeTensors::deserialize(&bytes)?;
+    assert_eq!(
+        file.tensor("weight")?.data(),
+        [1f32, 3., 2., 4.].map(f32::to_le_bytes).as_flattened()
+    );
+    assert!(SourceArchive::from_bytes(&bytes)?.shards()[0].metadata.is_empty());
     assert!(
         Model::inspect(&path).await.is_ok(),
         "plain weights must support header-only inspection"

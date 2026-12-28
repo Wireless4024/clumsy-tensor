@@ -2,6 +2,11 @@ use super::{
     CONFIG,
     WEIGHTS,
 };
+use crate::checkpoint::{
+    NamedBytes,
+    Room,
+    views,
+};
 use crate::{
     DType,
     LoraConfig,
@@ -11,11 +16,6 @@ use crate::{
 use anyhow::{
     Context,
     ensure,
-};
-use clumsy_tensor::bytes::to_le_bytes;
-use safetensors::{
-    Dtype,
-    tensor::TensorView,
 };
 use std::{
     fs,
@@ -91,6 +91,7 @@ async fn encode(config: &LoraConfig, factors: &LoraFactors, prefix: &str, scale:
         "adapter targets and factor count differ"
     );
     let mut tensors = Vec::new();
+    let mut room = Room::default();
     for target in &config.targets {
         ensure!(!target.is_empty(), "PEFT requires a named target");
         let [a, b] = factors
@@ -98,10 +99,14 @@ async fn encode(config: &LoraConfig, factors: &LoraFactors, prefix: &str, scale:
             .with_context(|| format!("missing LoRA factors for {target}"))?;
         ensure!(a.shape()[0] == config.rank, "LoRA rank does not match {target}");
         for (name, t) in [("A", a), ("B", b)] {
-            ensure!(t.dtype() == DType::F32, "expected F32 factors");
-            let mut data = to_le_bytes(t).await?;
+            ensure!(
+                t.dtype() == DType::F32 && t.quantization().is_none(),
+                "expected dense F32 factors"
+            );
+            let mut value =
+                NamedBytes::read(format!("{prefix}{target}.lora_{name}.weight").into(), t, &mut room).await?;
             if name == "B" && scale != 1. {
-                for word in data.as_chunks_mut::<4>().0 {
+                for word in value.bytes.as_chunks_mut::<4>().0 {
                     let value = f32::from_le_bytes(*word);
                     let scaled = value * scale;
                     ensure!(
@@ -111,15 +116,11 @@ async fn encode(config: &LoraConfig, factors: &LoraFactors, prefix: &str, scale:
                     word.copy_from_slice(&scaled.to_le_bytes());
                 }
             }
-            tensors.push((format!("{prefix}{target}.lora_{name}.weight"), t.shape(), data));
+            tensors.push(value);
         }
     }
-    let views = tensors
-        .iter()
-        .map(|(name, shape, data)| Ok((name, TensorView::new(Dtype::F32, shape.clone(), data)?)))
-        .collect::<Result<Vec<_>>>()?;
     Ok(safetensors::serialize(
-        views,
+        views(&tensors)?,
         Some([("format".into(), "pt".into())].into_iter().collect()),
     )?)
 }

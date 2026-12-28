@@ -66,15 +66,18 @@ impl PreparedSpeaker {
     }
     pub fn from_safetensors(bytes: &[u8], model: ModelIdentity, width: usize) -> Result<Self> {
         ensure!(bytes.len() <= Self::MAX_FILE_BYTES, "speaker prompt file exceeds limit");
-        let archive = safetensors::SafeTensors::deserialize(bytes)?;
-        ensure!(archive.len() == 1, "speaker prompt must contain exactly one tensor");
+        let archive = clumsy_nn::SourceArchive::from_bytes(bytes)?;
+        ensure!(
+            archive.tensors().len() == 1,
+            "speaker prompt must contain exactly one tensor"
+        );
         let tensor = archive.tensor("speaker_embedding")?;
         ensure!(
-            tensor.dtype() == safetensors::Dtype::F32 && tensor.shape() == [width],
+            tensor.dtype == safetensors::Dtype::F32 && tensor.shape == [width],
             "invalid speaker prompt dtype or shape"
         );
-        let values = tensor
-            .data()
+        let start = tensor.offset as usize;
+        let values = bytes[start..start + tensor.length]
             .as_chunks::<4>()
             .0
             .iter()
@@ -112,6 +115,11 @@ mod tests {
         };
         assert!(loaded.validate(&other, 2).is_err());
         assert!(PreparedSpeaker::from_safetensors(&bytes, identity.clone(), 3).is_err());
+        let header = br#"{"speaker_embedding":{"dtype":"F32","shape":[2],"data_offsets":[0,8]},"__metadata__":{},"__metadata__":{}}"#;
+        let mut duplicate = (header.len() as u64).to_le_bytes().to_vec();
+        duplicate.extend_from_slice(header);
+        duplicate.extend_from_slice(&[0; 8]);
+        assert!(PreparedSpeaker::from_safetensors(&duplicate, identity.clone(), 2).is_err());
         assert!(PreparedSpeaker::new(identity, vec![f32::NAN]).is_err());
         Ok(())
     }

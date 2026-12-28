@@ -135,10 +135,7 @@ impl Backend for Weights {
             .clone();
         let dtype = match self.cast {
             Some((_, to)) => to,
-            None => DType::ALL
-                .into_iter()
-                .find(|dtype| crate::checkpoint::file_dtype(*dtype).ok() == Some(info.dtype))
-                .with_context(|| format!("unsupported plain-weight dtype {:?}", info.dtype))?,
+            None => info.tensor_dtype()?,
         };
         // Raw files have no state roles. A first shape-free access defaults to an
         // parameter; explicit buffer requests must declare their role first.

@@ -518,11 +518,44 @@ pub(crate) async fn write_values(store: &VarStore, tensors: &mut impl SavedValue
     }
     Ok(())
 }
+
 pub(crate) async fn snapshot_values(store: &VarStore, room: &mut Room) -> Result<Vec<NamedBytes>> {
     let entries = store.entries();
     let mut data = Vec::with_capacity(entries.len());
     for (name, entry) in entries {
-        let tensor = entry.tensor();
+        data.push(NamedBytes::read(name, entry.tensor(), room).await?);
+    }
+    Ok(data)
+}
+
+/// Write named dense tensors in logical order without a Clumsy manifest.
+/// Only dtypes directly representable in safetensors are accepted. Like
+/// [`VarStore::save`], this snapshots all values on the host before replacing the file.
+pub async fn save_plain_safetensors(
+    path: impl AsRef<Path>,
+    tensors: impl IntoIterator<Item = (impl Into<Rc<str>>, Tensor)>,
+) -> Result<()> {
+    let mut names = BTreeSet::new();
+    let mut data = Vec::new();
+    let mut room = Room::default();
+    for (name, tensor) in tensors {
+        let name = name.into();
+        ensure!(
+            name.as_ref() != "__metadata__" && names.insert(name.clone()),
+            "reserved or duplicate tensor name: {name}"
+        );
+        ensure!(
+            tensor.quantization().is_none(),
+            "encoded tensor requires a manifest: {name}"
+        );
+        file_dtype(tensor.dtype())?;
+        data.push(NamedBytes::read(name, &tensor, &mut room).await?);
+    }
+    safetensors::serialize_to_file(views(&data)?, None, path.as_ref()).context("save plain safetensors")
+}
+
+impl NamedBytes {
+    pub(crate) async fn read(name: Rc<str>, tensor: &Tensor, room: &mut Room) -> Result<Self> {
         let bytes = state_bytes(tensor, room).await?;
         let (dtype, shape) = if let Some(format) = tensor.quantization() {
             let shape: Vec<_> = tensor.layout().dims().collect();
@@ -534,14 +567,13 @@ pub(crate) async fn snapshot_values(store: &VarStore, room: &mut Room) -> Result
         } else {
             file_layout(tensor.dtype(), &tensor.layout().dims().collect::<Vec<_>>())?
         };
-        data.push(NamedBytes {
+        Ok(Self {
             name,
             dtype,
             shape,
             bytes,
-        });
+        })
     }
-    Ok(data)
 }
 /// The bytes a file keeps of `tensor`. Those of a dense value are read into a buffer of
 /// `room`.
@@ -557,7 +589,7 @@ pub(crate) struct NamedBytes {
     name: Rc<str>,
     dtype: Dtype,
     shape: Vec<usize>,
-    bytes: Vec<u8>,
+    pub(crate) bytes: Vec<u8>,
 }
 pub(crate) fn views(data: &[NamedBytes]) -> Result<Vec<(&str, TensorView<'_>)>> {
     data.iter()

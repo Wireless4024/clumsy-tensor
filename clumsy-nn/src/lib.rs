@@ -235,7 +235,10 @@ pub use adaptation::{
     LoraPlan,
 };
 pub use batch::BatchBuffer;
-pub use checkpoint::STATE_METADATA_KEY;
+pub use checkpoint::{
+    STATE_METADATA_KEY,
+    save_plain_safetensors,
+};
 pub use clumsy_nn_macros::{
     Constructor,
     ModelConfiguration,
