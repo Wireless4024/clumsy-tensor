@@ -1,18 +1,10 @@
-//! Stable key/value radix sort on any owner: the same three entries per pass,
-//! dispatched in order by the CPU owner and launched on a GPU owner's stream.
+//! Stable byte radix sort on any owner. The CPU dispatches the same passes
+//! that GPU owners launch on their stream.
 use anyhow::ensure;
 use clumsy_compute::memory::Global;
-use clumsy_kernels::data::sort::{
-    clumsy_sort_count,
-    clumsy_sort_scan,
-    clumsy_sort_scatter,
-};
-use clumsy_misc_kernels::sort::{
-    DIGIT_BITS,
-    DIGITS,
-    SortArgs,
-    TILE,
-};
+use clumsy_compute::sort::pairs::PairArgs;
+pub use clumsy_compute::sort::pairs::count_words;
+use clumsy_kernels::data::sort::passes;
 use clumsy_tensor::{
     Device,
     Result,
@@ -20,7 +12,7 @@ use clumsy_tensor::{
 
 /// Reorder `values` by their `keys`, stably, comparing the low `key_bits` bits of
 /// each key rounded up to whole four-bit digits; both come back in sorted order.
-/// Four key bits cost one pass. At most `u32::MAX` pairs: the counts are 32-bit.
+/// Up to eight key bits per pass. At most `u32::MAX` pairs: the counts are 32-bit.
 pub fn sort_pairs(device: &Device, keys: &[u32], values: &[u32], key_bits: u32) -> Result<(Vec<u32>, Vec<u32>)> {
     ensure!(
         keys.len() == values.len(),
@@ -71,20 +63,16 @@ pub fn sort_pairs(device: &Device, keys: &[u32], values: &[u32], key_bits: u32) 
     }
 }
 
-/// Words the scratch `counts` of a sort over `len` pairs needs.
-pub fn count_words(len: usize) -> usize {
-    len.div_ceil(TILE) * DIGITS
-}
-fn passes(len: usize, key_bits: u32) -> Result<u32> {
+fn validate(len: usize, key_bits: u32) -> Result<()> {
     ensure!(
-        (1..=u32::BITS).contains(&key_bits),
+        len == 0 || (1..=u32::BITS).contains(&key_bits),
         "key bits must be between 1 and 32, not {key_bits}"
     );
     ensure!(
         len <= u32::MAX as usize,
         "{len} pairs exceed the 32-bit positions of a sort"
     );
-    Ok(key_bits.div_ceil(DIGIT_BITS))
+    Ok(())
 }
 
 /// Sort host pairs in place by dispatching the entries: `from` holds the input
@@ -107,25 +95,21 @@ pub fn sort_host(
         counts.len(),
         count_words(len)
     );
-    if len == 0 {
-        return Ok(());
-    }
-    for pass in 0..passes(len, key_bits)? {
-        let args = SortArgs {
+    validate(len, key_bits)?;
+    for (shift, kernels) in passes(len, key_bits, None) {
+        let args = PairArgs {
             keys: Global::from(&from.0[..]),
             values: Global::from(&from.1[..]),
             out_keys: Global::from(&mut to.0[..]),
             out_values: Global::from(&mut to.1[..]),
             counts: Global::from(&mut counts[..]),
             len: len as u64,
-            shift: pass * DIGIT_BITS,
-            reserved: [0; _],
+            shift,
+            key_bits,
         };
         // Every pointee is one of the live vectors above, of at least the extents the entries use.
-        unsafe {
-            clumsy_sort_count::TYPED.dispatch(args);
-            clumsy_sort_scan::TYPED.dispatch(args);
-            clumsy_sort_scatter::TYPED.dispatch(args);
+        for kernel in kernels {
+            unsafe { kernel.dispatch(args) };
         }
         core::mem::swap(from, to);
     }
@@ -153,33 +137,28 @@ pub fn sort_device(
         counts.len() >= count_words(len) * size_of::<u32>(),
         "sort scratch is too small for {len} pairs"
     );
-    if len == 0 {
-        return Ok(());
-    }
-    for pass in 0..passes(len, key_bits)? {
+    validate(len, key_bits)?;
+    let backend = device.as_ref().native_gpu().map(|gpu| gpu.backend);
+    for (shift, kernels) in passes(len, key_bits, backend) {
         {
             let (keys, _keys) = from.0.read();
             let (values, _values) = from.1.read();
             let (out_keys, _out_keys) = to.0.write();
             let (out_values, _out_values) = to.1.write();
             let (counts, _counts) = counts.write();
-            let args = SortArgs {
+            let args = PairArgs {
                 keys: Global::new(keys as *const u32),
                 values: Global::new(values as *const u32),
                 out_keys: Global::new_mut(out_keys as *mut u32),
                 out_values: Global::new_mut(out_values as *mut u32),
                 counts: Global::new_mut(counts as *mut u32),
                 len: len as u64,
-                shift: pass * DIGIT_BITS,
-                reserved: [0; _],
+                shift,
+                key_bits,
             };
-            for kernel in [
-                clumsy_sort_count::TYPED,
-                clumsy_sort_scan::TYPED,
-                clumsy_sort_scatter::TYPED,
-            ] {
+            for kernel in kernels {
                 // The addresses belong to `device` and their guards live through this pass's submissions.
-                let decision = unsafe { device.launch(&crate::MISC, &kernel, &args, &())? };
+                let decision = unsafe { device.launch(&crate::MISC, kernel, &args, &())? };
                 ensure!(
                     matches!(decision, clumsy_compute::launch::LaunchDecision::Run(_)),
                     "{} was skipped for {len} pairs",

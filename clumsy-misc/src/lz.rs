@@ -33,7 +33,7 @@ pub struct MatchOptions {
     /// Matches reach back at most `1 << window_log` bytes; 23 is zstd's `--long=23`.
     pub window_log: u32,
     /// Hash width of the `MIN_MATCH`-byte tier: buckets are `1 << hash_bits`,
-    /// and the sort costs one pass per four bits.
+    /// and the standalone sort consumes up to eight bits per pass.
     pub hash_bits: u32,
     /// Hash width of every other tier: the longer prefixes' keys are rarer, so
     /// more bits keep distinct prefixes out of each other's buckets, and 24 bits

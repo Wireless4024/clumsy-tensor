@@ -23,7 +23,6 @@ use clumsy_kernels::hip::{
     HipStream,
 };
 use clumsy_kernels::{
-    BackendKey,
     Module,
     catalogue::with_variant,
 };
@@ -38,7 +37,7 @@ const EXERCISED_FLOOR: &[(&str, usize)] = &[
     ("unary", 49),
     ("binary", 192),
     ("ternary", 32),
-    ("data", 270),
+    ("data", 272),
     ("nn", 11),
     ("optim", 1),
     ("reduce", 61),
@@ -310,15 +309,17 @@ impl Runner {
         eprintln!("family suite: {rejected} unsupported launches rejected before dispatch");
         Ok(())
     }
+    pub fn native_backend(&self) -> clumsy_compute::launch::Backend {
+        match &self.backend {
+            #[cfg(feature = "hip")]
+            Backend::Hip { modules, .. } => modules.gpu().backend,
+            #[cfg(feature = "cuda")]
+            Backend::Cuda { modules, .. } => modules.gpu().backend,
+        }
+    }
     /// Entries the selected backend's artifact declares for a module.
     fn declared(&self, module: &'static Module) -> Result<BTreeSet<String>> {
-        let backend = match &self.backend {
-            #[cfg(feature = "hip")]
-            Backend::Hip { .. } => BackendKey::HIP,
-            #[cfg(feature = "cuda")]
-            Backend::Cuda { .. } => BackendKey::CUDA,
-        };
-        with_variant(module, backend, |_, variant| {
+        with_variant(module, self.native_backend().into(), |_, variant| {
             if module.name() == clumsy_kernels::GGML.name() && !cfg!(feature = "ggml") {
                 ensure!(
                     variant.is_none_or(|variant| variant.symbols().is_empty()

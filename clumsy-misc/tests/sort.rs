@@ -15,9 +15,10 @@ fn keys(len: usize, bits: u32, seed: u64) -> Vec<u32> {
         })
         .collect()
 }
-fn expected(keys: &[u32], values: &[u32]) -> (Vec<u32>, Vec<u32>) {
+fn expected(keys: &[u32], values: &[u32], bits: u32) -> (Vec<u32>, Vec<u32>) {
     let mut order: Vec<usize> = (0..keys.len()).collect();
-    order.sort_by_key(|&index| keys[index]);
+    let mask = u32::MAX >> (32 - bits.next_multiple_of(4));
+    order.sort_by_key(|&index| keys[index] & mask);
     (
         order.iter().map(|&index| keys[index]).collect(),
         order.iter().map(|&index| values[index]).collect(),
@@ -29,7 +30,7 @@ fn check_pairs(device: &Device, keys: &[u32], bits: u32, label: &str) {
         .collect();
     assert_eq!(
         sort_pairs(device, keys, &values, bits).unwrap(),
-        expected(keys, &values),
+        expected(keys, &values, bits),
         "{label}"
     );
 }
@@ -54,7 +55,17 @@ fn check(device: &Device, large: usize) {
             &format!("random len {len} bits {bits}"),
         );
     }
-    check_pairs(device, &vec![5; 10_000], 32, "all equal keys keep input order");
+    check_pairs(
+        device,
+        &vec![u32::MAX; 10_000],
+        32,
+        "real keys precede identical padding",
+    );
+    // Unused high bits are payload; low nibble ties cross wave and tile boundaries.
+    let limit = clumsy_compute::sort::pairs::local_limit(device.as_ref().native_gpu().map(|gpu| gpu.backend));
+    for (len, bits) in [(257, 9), (4097, 3), (limit, 19), (limit + 1, 19)] {
+        check_pairs(device, &keys(len, 32, 17), bits, "rounded partial byte");
+    }
     check_pairs(device, &(0..20_000u32).collect::<Vec<_>>(), 32, "sorted input");
     check_pairs(device, &(0..20_000u32).rev().collect::<Vec<_>>(), 32, "reversed input");
     check_pairs(device, &[u32::MAX, 0, u32::MAX, 1], 32, "extremes");

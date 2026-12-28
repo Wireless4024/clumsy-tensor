@@ -171,26 +171,21 @@ materialization through the APIs in
 
 ### Radix pairs and prefix scan
 
-Six entries on CPU (with `alloc`), CUDA and HIP: `clumsy_sort_count`, `clumsy_sort_scan` and
-`clumsy_sort_scatter` are the three phases of one pass of a stable
-least-significant-digit radix sort of `u32` keys carrying `u32` values, four key
-bits per pass; `clumsy_scan_sums`, `clumsy_scan_tiles` and `clumsy_scan_apply`
-are the three phases of an in-place exclusive prefix sum of `u32` words. The
-bodies, argument records and launch plans are `clumsy_compute::sort` and
-`clumsy_compute::scan`; this family and `clumsy-misc-kernels` export the same
-entries over them (misc's on device targets only). The misc zstd frame kernel
-fuses the sort phases and its BPE kernels use `scan::for_each_item`.
+On CPU (with `alloc`), CUDA and HIP, `sort::passes` schedules a stable sort of
+up to `u32::MAX` `u32` key/value pairs. Compare the requested low 1–32 bits,
+rounded up to a multiple of four. Dispatch each pass on one `PairArgs` record
+and swap the input and output buffers afterwards. `clumsy_sort_runs` sorts
+up to 4096 pairs per workgroup. Two to eleven such runs (sixteen on HIP)
+need just one more launch, `clumsy_sort_merge`. Larger arrays use `clumsy_sort_histogram`,
+`clumsy_sort_offsets` and one `clumsy_sort_sweep` per byte. Provide
+`clumsy_compute::sort::pairs::count_words(len)` scratch words for the whole
+sequence. This bound covers every owner, including those that switch to
+the sweep sooner.
 
-A tile has 256 work-items, each owning 16 consecutive elements, with the
-tile's keys, digit counts, their scans and the sorted order in `LaunchShared`
-regions separated by barriers (24 KiB for the count, 40 KiB for the scatter);
-the CPU owner visits the work-items in order with caller-owned stack arrays.
-This family's CPU sort/scan exports are gated by `alloc`; the underlying compute
-workers are available without it. A pass
-reads `keys`/`values`, writes `out_keys`/`out_values` and `DIGITS * tiles`
-count words, digit-major; the host alternates the two pairs between passes.
-`shift` stays below 32, at most `u32::MAX` pairs because the counts are 32-bit,
-equal keys keep their input order, and key bits above the sorted width are
-ignored. The scan's `sums` holds `tiles + 1` words with the grand total last;
+The misc image exports the same entries on GPU. Its resident zstd encoder
+instead fuses four-bit phases on a smaller workgroup. `clumsy_scan_sums`,
+`clumsy_scan_tiles` and `clumsy_scan_apply` run the independent, in-place
+exclusive prefix sum of `u32` words from `clumsy_compute::scan`.
+The scan's `sums` holds `tiles + 1` words with the grand total last;
 no words still write the zero total. Tensor row sorting uses the separate entries above,
 not these multi-pass radix-pair entries.
