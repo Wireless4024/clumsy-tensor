@@ -384,30 +384,11 @@ pub(super) async fn remove(
 
 fn removal_model(query: Option<&str>) -> Result<String, ApiError> {
     let invalid = || ApiError::invalid("model", "supply exactly one URL-encoded model query parameter");
-    let value = query
-        .and_then(|query| query.strip_prefix("model="))
-        .filter(|value| !value.contains('&') && value.len() <= configuration::MAX_MODEL_ID_BYTES * 3)
+    let raw = query
+        .filter(|q| q.len() <= "model=".len() + configuration::MAX_MODEL_ID_BYTES * 3)
         .ok_or_else(invalid)?;
-    let mut decoded = Vec::with_capacity(value.len());
-    let mut bytes = value.bytes();
-    while let Some(byte) = bytes.next() {
-        decoded.push(match byte {
-            b'+' => b' ',
-            b'%' => {
-                let high = bytes
-                    .next()
-                    .and_then(|byte| (byte as char).to_digit(16))
-                    .ok_or_else(invalid)?;
-                let low = bytes
-                    .next()
-                    .and_then(|byte| (byte as char).to_digit(16))
-                    .ok_or_else(invalid)?;
-                (high * 16 + low) as u8
-            }
-            byte => byte,
-        });
-    }
-    let model = String::from_utf8(decoded).map_err(|_| invalid())?;
+    let [model] = query::fields(raw, ["model"], invalid, invalid)?;
+    let model = model.and_then(query::decode).ok_or_else(invalid)?;
     configuration::validate_model_id(&model).map_err(|error| ApiError::invalid("model", error.to_string()))?;
     Ok(model)
 }

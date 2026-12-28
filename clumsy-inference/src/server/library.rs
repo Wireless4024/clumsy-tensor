@@ -38,6 +38,17 @@ struct Add {
     kind: Option<LibraryKind>,
 }
 
+impl Add {
+    fn inspection(&self) -> inspection::Request {
+        inspection::Request {
+            source: self.source.clone(),
+            revision: self.revision.clone(),
+            subfolder: self.subfolder.clone(),
+            file: self.file.clone(),
+        }
+    }
+}
+
 fn download_by_default() -> bool {
     true
 }
@@ -77,7 +88,7 @@ pub(super) async fn normalize(
     Ok(json_response(
         StatusCode::OK,
         json!({"source":source.repository,
-        "revision":source.revision,"subfolder":source.subfolder,"file":source.file}),
+        "revision":source.revision(),"subfolder":source.subfolder(),"file":source.file}),
     ))
 }
 
@@ -634,9 +645,12 @@ async fn matches_request(request: &Add, record: &Record) -> Result<bool, ApiErro
     let Some(library) = &record.library else {
         return Ok(false);
     };
-    let source = request.source.trim();
-    if Path::new(&record.source.model).is_absolute() {
-        let source = source.to_owned();
+    let input = request.inspection();
+    let (revision, subfolder) = if Path::new(&record.source.model).is_absolute() {
+        if inspection::Source::url(&input)?.is_some() {
+            return Ok(false);
+        }
+        let source = input.source.trim().to_owned();
         let absolute = clumsy_runtime::run_blocking(move || std::path::absolute(source))
             .await
             .map_err(|error| ApiError::internal(error.to_string()))?
@@ -644,22 +658,10 @@ async fn matches_request(request: &Add, record: &Record) -> Result<bool, ApiErro
         if absolute != Path::new(&record.source.model) {
             return Ok(false);
         }
+        (input.revision, input.subfolder)
     } else {
-        let reference = clumsy_transformer::pretrained::HubReference::parse_url(source)
-            .map_err(|error| ApiError::invalid("source", error.to_string()))?;
-        let parsed = inspection::Source::parse(&inspection::Request {
-            source: source.into(),
-            revision: request.revision.clone(),
-            subfolder: request.subfolder.clone(),
-            file: request.file.clone(),
-        })?;
+        let parsed = inspection::Source::parse(&input)?;
         if parsed.repository != record.source.model {
-            return Ok(false);
-        }
-        if reference.as_ref().is_some_and(|reference| reference.revision.is_some())
-            && record.source.revision.as_deref() != Some(parsed.revision.as_str())
-            && library.requested_revision != parsed.revision
-        {
             return Ok(false);
         }
         if parsed
@@ -669,25 +671,16 @@ async fn matches_request(request: &Add, record: &Record) -> Result<bool, ApiErro
         {
             return Ok(false);
         }
-        if (request.subfolder.is_some()
-            || source.ends_with('/')
-            || reference
-                .as_ref()
-                .is_some_and(|reference| reference.subfolder.is_some()))
-            && record.source.subfolder.as_deref() != Some(parsed.subfolder.as_str())
-        {
-            return Ok(false);
-        }
-    }
-    if request.revision.as_ref().is_some_and(|revision| {
+        (parsed.revision, parsed.subfolder)
+    };
+    if revision.as_ref().is_some_and(|revision| {
         record.source.revision.as_ref() != Some(revision) && library.requested_revision != *revision
     }) || request.kind.is_some_and(|kind| library.kind != kind)
         || request
             .entrypoint
             .as_ref()
             .is_some_and(|entrypoint| library.entrypoint != *entrypoint)
-        || request
-            .subfolder
+        || subfolder
             .as_ref()
             .is_some_and(|folder| record.source.subfolder.as_ref() != Some(folder))
     {
@@ -807,7 +800,11 @@ pub(super) async fn add(
         (selection, library)
     } else {
         let folder = request.subfolder.as_deref().unwrap_or_default();
-        if let Some(local) = local_source(request.source.trim(), folder).await? {
+        let input = request.inspection();
+        let url = inspection::Source::url(&input)?;
+        if url.is_none()
+            && let Some(local) = local_source(request.source.trim(), folder).await?
+        {
             if request.file.is_some() || request.files.is_some() || request.entrypoint.is_some() {
                 return Err(ApiError::invalid(
                     "files",
@@ -856,12 +853,10 @@ pub(super) async fn add(
         } else {
             #[cfg(feature = "hf-hub")]
             {
-                let source = inspection::Source::parse(&inspection::Request {
-                    source: request.source.clone(),
-                    revision: request.revision.clone(),
-                    subfolder: request.subfolder.clone(),
-                    file: request.file.clone(),
-                })?;
+                let source = match url {
+                    Some(source) => source,
+                    None => inspection::Source::bare(&input)?,
+                };
                 let inspected = match controller.hub_search.inspect_library(&source).await {
                     Ok(inspected) => inspected,
                     Err(error) => return Ok(error.response()),
@@ -873,7 +868,7 @@ pub(super) async fn add(
                     &SourceRequest {
                         model: source.repository,
                         revision: Some(inspected.revision.clone()),
-                        subfolder: Some(source.subfolder),
+                        subfolder: Some(source.subfolder.unwrap_or_default()),
                         chat_assets: None,
                         cache_dir: Some(controller.hub_search.download_client()?.cache_dir().to_path_buf()),
                         offline: false,
@@ -1423,6 +1418,17 @@ mod tests {
             json!({"alias":"small","source":"https://huggingface.co/org/repo/tree/main/another-folder"}),
         ] {
             assert!(!matches_request(&serde_json::from_value(body)?, &record).await?);
+        }
+        let mut folder = remote_record("parts", &directory.0, "weights", &[("weights/a.gguf", 12)]);
+        folder.source.subfolder = Some("weights".into());
+        for (source, expected) in [
+            ("https://hf.co/org/repo", true),
+            ("https://hf.co/org/repo/", false),
+            ("org/repo/", false),
+            ("https://hf.co/org/repo/tree/main/weights", true),
+        ] {
+            let request = serde_json::from_value(json!({"alias":"parts","source":source}))?;
+            assert_eq!(matches_request(&request, &folder).await?, expected, "{source}");
         }
         Ok(())
     }

@@ -5,45 +5,41 @@ use std::fs;
 const LIMIT: usize = 12;
 const SCAN_LIMIT: usize = 1024;
 
-struct Query {
+pub(super) struct Query {
     value: String,
     scope: String,
     #[cfg(feature = "hf-hub")]
-    revision: String,
+    normalized: Option<Box<str>>,
+    #[cfg(feature = "hf-hub")]
+    pub(super) revision: Box<str>,
 }
 impl Query {
-    fn parse(raw: Option<&str>) -> Result<Self, ApiError> {
+    #[cfg(feature = "hf-hub")]
+    pub(super) fn hub_value(&self) -> &str {
+        self.normalized.as_deref().unwrap_or_else(|| self.value.trim())
+    }
+
+    pub(super) fn parse(raw: Option<&str>) -> Result<Self, ApiError> {
         let raw = raw
             .filter(|raw| raw.len() <= 16384)
             .ok_or_else(|| ApiError::invalid("query", "provide a source query"))?;
-        let mut value = None;
-        let mut scope = None;
-        let mut revision = None;
-        for part in raw.split('&') {
-            let (key, raw) = part
-                .split_once('=')
-                .ok_or_else(|| ApiError::invalid("query", "use URL-encoded query parameters"))?;
-            let decoded = hub_search::decode_query(raw)?;
-            match key {
-                "q" if value.is_none() => value = Some(decoded),
-                "scope" if scope.is_none() => scope = Some(decoded),
-                "revision" if revision.is_none() => revision = Some(decoded),
-                _ => return Err(ApiError::invalid("query", "use one q, scope and optional revision")),
-            }
-        }
-        let value = value.ok_or_else(|| ApiError::invalid("q", "provide a source query"))?;
-        let scope = scope.unwrap_or_else(|| "all".into());
-        let reference = clumsy_transformer::pretrained::HubReference::parse_url(value.trim())
-            .map_err(|error| ApiError::invalid("q", error.to_string()))?;
-        let revision = if let Some(reference) = &reference {
-            reference
-                .resolve_revision(revision.as_deref())
-                .map_err(|error| ApiError::invalid("revision", error.to_string()))?
-                .unwrap_or("main")
-                .to_owned()
-        } else {
-            revision.unwrap_or_else(|| "main".into())
-        };
+        let [value, scope, revision] = query::fields(
+            raw,
+            ["q", "scope", "revision"],
+            || ApiError::invalid("query", "use URL-encoded query parameters"),
+            || ApiError::invalid("query", "use one q, scope and optional revision"),
+        )?;
+        let value = query::text(value.ok_or_else(|| ApiError::invalid("q", "provide a source query"))?)?;
+        let scope = scope.map(query::text).transpose()?.unwrap_or_else(|| "all".into());
+        let revision = revision.map(query::text).transpose()?;
+        let reference = pretrained::HubReference::resolve_url(value.trim(), revision.as_deref(), None)
+            .map_err(|error| ApiError::source_field("q", error))?;
+        #[cfg(feature = "hf-hub")]
+        let normalized = reference.as_ref().map(pretrained::HubReference::completion_query);
+        let revision = reference
+            .and_then(|url| url.revision)
+            .or_else(|| revision.map(String::into_boxed_str))
+            .unwrap_or_else(|| "main".into());
         if value.len() > pretrained::MAX_SOURCE_BYTES || value.chars().any(char::is_control) {
             return Err(ApiError::invalid(
                 "q",
@@ -65,6 +61,8 @@ impl Query {
         Ok(Self {
             value,
             scope,
+            #[cfg(feature = "hf-hub")]
+            normalized,
             #[cfg(feature = "hf-hub")]
             revision,
         })
@@ -148,11 +146,7 @@ async fn complete(query: &Query, controller: &Controller) -> Result<Response<Res
     }
     #[cfg(feature = "hf-hub")]
     if (query.scope == "hub" || query.scope == "all" && !path_query) && query.value.chars().count() >= 2 {
-        match controller
-            .hub_search
-            .complete(query.value.trim(), &query.revision)
-            .await
-        {
+        match controller.hub_search.complete(query).await {
             Ok((mut hub, limited)) => {
                 items.append(&mut hub);
                 truncated |= limited;
@@ -331,12 +325,7 @@ mod tests {
         for scope in ["all", "local"] {
             for alias in ["encoder", "folder/encoder", "weights", "folder/weights"] {
                 let value = format!("@{alias}");
-                let query = Query {
-                    value: value.clone(),
-                    scope: scope.into(),
-                    #[cfg(feature = "hf-hub")]
-                    revision: "main".into(),
-                };
+                let query = Query::parse(Some(&format!("q={value}&scope={scope}")))?;
                 let response = complete(&query, &controller).await?;
                 let body: Value = serde_json::from_slice(&response.into_body().collect().await?.to_bytes())?;
                 let items = body["items"].as_array().unwrap();
@@ -349,16 +338,8 @@ mod tests {
                     );
                     library::resolve_reference(&controller, selected).await?;
                     if item["kind"] == "directory" {
-                        let next = complete(
-                            &Query {
-                                value: selected.into(),
-                                scope: scope.into(),
-                                #[cfg(feature = "hf-hub")]
-                                revision: "main".into(),
-                            },
-                            &controller,
-                        )
-                        .await?;
+                        let query = Query::parse(Some(&format!("q={selected}&scope={scope}")))?;
+                        let next = complete(&query, &controller).await?;
                         let next: Value = serde_json::from_slice(&next.into_body().collect().await?.to_bytes())?;
                         assert!(
                             next["items"]
@@ -390,7 +371,7 @@ mod tests {
         .unwrap();
         assert_eq!(query.scope, "hub");
         #[cfg(feature = "hf-hub")]
-        assert_eq!(query.revision, "release");
+        assert_eq!(&*query.revision, "release");
         assert!(
             Query::parse(Some(
                 "q=https%3A%2F%2Fhuggingface.co%2Forg%2Frepo%2Ftree%2Frelease&scope=hub&revision=main"

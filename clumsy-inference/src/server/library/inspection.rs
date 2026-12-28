@@ -24,15 +24,23 @@ pub(crate) struct Request {
     pub file: Option<String>,
 }
 
-#[derive(Clone, Serialize)]
+/// Retain selector presence until alias matching. An omitted revision can
+/// replay a pin; an explicit `main` must match the requested or pinned ref.
 pub(crate) struct Source {
     pub repository: String,
-    pub revision: String,
-    pub subfolder: String,
+    pub revision: Option<String>,
+    pub subfolder: Option<String>,
     pub file: Option<String>,
 }
 impl Source {
     pub fn parse(request: &Request) -> Result<Self, ApiError> {
+        match Self::url(request)? {
+            Some(source) => Ok(source),
+            None => Self::bare(request),
+        }
+    }
+
+    pub(super) fn url(request: &Request) -> Result<Option<Self>, ApiError> {
         let source = request.source.trim();
         if source.len() > pretrained::MAX_SOURCE_BYTES || source.chars().any(char::is_control) {
             return Err(ApiError::invalid(
@@ -40,69 +48,80 @@ impl Source {
                 "use a repository source of at most 4096 bytes",
             ));
         }
-        let reference = clumsy_transformer::pretrained::HubReference::parse_url(source)
-            .map_err(|error| ApiError::invalid("source", error.to_string()))?;
-        let normalized = reference
-            .as_ref()
-            .map(clumsy_transformer::pretrained::HubReference::source);
-        let source = normalized.as_deref().unwrap_or(source);
+        let Some(url) =
+            pretrained::HubReference::resolve_url(source, request.revision.as_deref(), request.subfolder.as_deref())
+                .map_err(|error| ApiError::source_field("source", error))?
+        else {
+            return Ok(None);
+        };
+        Self {
+            repository: url.repository.into(),
+            revision: url.revision.map(Into::into),
+            subfolder: url
+                .subfolder
+                .map(Into::into)
+                .or_else(|| source.ends_with('/').then(String::new)),
+            file: url.file.map(Into::into),
+        }
+        .select(request.file.as_deref())
+        .map(Some)
+    }
+
+    pub(super) fn bare(request: &Request) -> Result<Self, ApiError> {
+        let source = request.source.trim();
         let (repository, suffix) = hub_parts(source)?;
-        let folder = if let Some(reference) = &reference {
-            reference
-                .resolve_subfolder(request.subfolder.as_deref())
-                .map_err(|error| ApiError::invalid("subfolder", error.to_string()))?
-                .unwrap_or_default()
-                .to_owned()
-        } else {
-            request
+        let folder = source.ends_with('/');
+        Self {
+            repository: repository.into(),
+            revision: request.revision.clone(),
+            subfolder: request
                 .subfolder
                 .clone()
-                .unwrap_or_else(|| suffix.strip_suffix('/').unwrap_or_default().into())
-        };
-        let file = request
-            .file
-            .clone()
-            .or_else(|| (!suffix.is_empty() && !source.ends_with('/')).then(|| suffix.to_owned()));
-        if !folder.is_empty() {
-            relative(&folder)?;
+                .or_else(|| folder.then(|| suffix.strip_suffix('/').unwrap_or_default().into())),
+            file: (!suffix.is_empty() && !folder).then(|| suffix.into()),
         }
-        if let Some(file) = &file {
+        .select(request.file.as_deref())
+    }
+
+    fn select(mut self, explicit: Option<&str>) -> Result<Self, ApiError> {
+        let folder = self.subfolder();
+        if !folder.is_empty() {
+            relative(folder)?;
+        }
+        if let Some(file) = explicit.or(self.file.as_deref()) {
             relative(file)?;
             if !folder.is_empty() {
                 return Err(ApiError::invalid("source", "choose a repository file or a folder"));
             }
-            if !suffix.is_empty() && !source.ends_with('/') && file != suffix {
+            if self.file.as_deref().is_some_and(|embedded| file != embedded) {
                 return Err(ApiError::invalid(
                     "file",
                     "file selection conflicts with the source path",
                 ));
             }
         }
-        let revision = if let Some(reference) = &reference {
-            reference
-                .resolve_revision(request.revision.as_deref())
-                .map_err(|error| ApiError::invalid("revision", error.to_string()))?
-                .unwrap_or("main")
-                .to_owned()
-        } else {
-            request.revision.clone().unwrap_or_else(|| "main".into())
-        };
-        if !pretrained::is_revision(&revision) {
+        if self.file.is_none() {
+            self.file = explicit.map(Into::into);
+        }
+        if !pretrained::is_revision(self.revision()) {
             return Err(ApiError::invalid(
                 "revision",
                 "use a revision of 1 to 256 bytes without control characters",
             ));
         }
-        Ok(Self {
-            repository: repository.into(),
-            revision,
-            subfolder: folder,
-            file,
-        })
+        Ok(self)
+    }
+    pub fn revision(&self) -> &str {
+        self.revision.as_deref().unwrap_or("main")
+    }
+    pub fn subfolder(&self) -> &str {
+        self.subfolder.as_deref().unwrap_or_default()
     }
     #[cfg(feature = "hf-hub")]
-    pub fn key(&self) -> String {
-        serde_json::to_string(self).expect("source strings")
+    pub fn key(&self, revision: &str) -> Box<str> {
+        serde_json::to_string(&(&self.repository, revision, self.subfolder(), &self.file))
+            .expect("source strings")
+            .into()
     }
 }
 
@@ -499,8 +518,8 @@ fn classify(
     Ok(Inspection {
         source: source.repository.clone(),
         revision,
-        requested_revision: source.revision.clone(),
-        subfolder: source.subfolder.clone(),
+        requested_revision: source.revision().into(),
+        subfolder: source.subfolder().into(),
         files: files.into_boxed_slice(),
         groups: groups.into_boxed_slice(),
         selected_files: selected_files.into_boxed_slice(),
@@ -521,7 +540,7 @@ pub(crate) async fn fetch(client: &hf_hub::HFClient, source: &Source) -> Result<
     let repo = client.model(owner, name);
     let revision = repo
         .info()
-        .revision(source.revision.clone())
+        .revision(source.revision().to_owned())
         .send()
         .await
         .map_err(SearchError::upstream)?
@@ -537,7 +556,7 @@ pub(crate) async fn fetch(client: &hf_hub::HFClient, source: &Source) -> Result<
     let mut accept = |entry| -> Result<(), SearchError> {
         if let hf_hub::repository::RepoTreeEntry::File { path, size, .. } = entry {
             relative(&path).map_err(SearchError::from_api)?;
-            if !within(&path, &source.subfolder) {
+            if !within(&path, source.subfolder()) {
                 return Err(SearchError::from_api(ApiError::invalid(
                     "source",
                     "Hub returned a path outside the requested folder",
@@ -574,7 +593,7 @@ pub(crate) async fn fetch(client: &hf_hub::HFClient, source: &Source) -> Result<
         let listing = repo
             .list_tree()
             .revision(revision.clone())
-            .maybe_path_in_repo((!source.subfolder.is_empty()).then(|| source.subfolder.clone()))
+            .maybe_path_in_repo(source.subfolder.clone().filter(|folder| !folder.is_empty()))
             .recursive(true)
             .limit(FILE_LIMIT + 1)
             .send()
@@ -694,8 +713,8 @@ mod tests {
             };
             let source = Source::parse(&request).unwrap();
             assert!(!source.repository.contains("://"));
-            assert_eq!(source.revision, revision);
-            assert_eq!(source.subfolder, folder);
+            assert_eq!(source.revision(), revision);
+            assert_eq!(source.subfolder(), folder);
             assert_eq!(source.file.as_deref(), file);
         }
         let mut request = Request {
@@ -722,8 +741,8 @@ mod tests {
     fn source() -> Source {
         Source {
             repository: "org/model".into(),
-            revision: "main".into(),
-            subfolder: String::new(),
+            revision: None,
+            subfolder: None,
             file: None,
         }
     }
@@ -854,7 +873,7 @@ mod tests {
     #[test]
     fn asset_collection_defaults_to_the_inspected_folder_and_preserves_adapter_kind() {
         let mut folder = source();
-        folder.subfolder = "parts".into();
+        folder.subfolder = Some("parts".into());
         let inspection = classify(
             &folder,
             "commit".into(),

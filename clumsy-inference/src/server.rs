@@ -118,6 +118,7 @@ mod openai;
 mod output;
 mod presets;
 mod profiles;
+mod query;
 mod reasoning;
 mod residency;
 mod resources;
@@ -428,6 +429,15 @@ impl ApiError {
             retry_after_eviction: false,
         }
     }
+    fn source_field(field: &'static str, error: pretrained::SourceError) -> Self {
+        let param = match error {
+            pretrained::SourceError::Identifier(_) => field,
+            pretrained::SourceError::Revision(_) => "revision",
+            pretrained::SourceError::Subfolder(_) => "subfolder",
+        };
+        Self::invalid(param, error.to_string())
+    }
+
     fn invalid(param: &'static str, message: impl Into<String>) -> Self {
         Self {
             status: StatusCode::BAD_REQUEST,

@@ -450,7 +450,8 @@ async function main() {
     assert.equal(cached.job, null); assert.deepEqual(payloads(standard.id, noRepeat), []);
     assert.equal((await complete("@chat", "library")).items.find(item => item.value === "@chat").cached, true);
     const cacheOnlyStart = requests.length;
-    const cacheOnlyAlias = await add({ alias: "chat-cached", source: standard.id, download: false }, 200);
+    const cacheOnlyAlias = await add({ alias: "chat-cached", source: `https://hf.co/${standard.id}/tree/${commit}`, download: false }, 200);
+    assert.equal(requests.length, cacheOnlyStart, "a pinned URL shares the branch inspection and rechecks disk locally");
     assert.equal(cacheOnlyAlias.job, null); assert.equal(cacheOnlyAlias.entry.availability, "downloaded");
     assert.equal(cacheOnlyAlias.entry.local_path, chat.local_path);
     assert.deepEqual(payloads(standard.id, cacheOnlyStart), [], "registering a complete cached selection needs no tensor transfer or job");

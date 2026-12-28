@@ -59,6 +59,18 @@ fn operation(server: &Server, path: &str, body: &Value) -> Value {
     result
 }
 
+#[cfg(unix)]
+#[test]
+fn library_urls_do_not_register_a_literal_server_path() {
+    let server = Server::start_idle(&[], false);
+    let source = "https://hf.co/org/repo/tree/release";
+    fs::create_dir_all(server.root.join(source)).unwrap();
+    let request = json!({"alias":"remote","source":source,"revision":"main","download":false});
+    let (code, rejected) = server.request("POST", "/api/library", &request.to_string());
+    assert_eq!(code, 400, "{rejected}");
+    assert_eq!(rejected["error"]["param"], "revision", "{rejected}");
+}
+
 #[test]
 fn registered_url_downloads_still_reject_conflicting_selectors() {
     let server = Server::start_idle(&[], false);
