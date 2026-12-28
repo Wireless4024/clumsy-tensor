@@ -213,6 +213,9 @@ walkthrough run on CPU.
 
 For measured histories, try the [Caputo L1 example](../tensors/caputo.md#try-five-physical-examples)
 on CPU. It includes a thermal order fit and a held-out power prediction.
+The [fractional calculus example](../tensors/caputo.md#integrate-a-history)
+compares two half integrals with one full integral and combines Taylor and
+L1 for derivative orders above one.
 For sparse readings, the [inverse fPINN](../tensors/caputo.md#infer-tracer-transport)
 fits a tracer field and diffusivity, then selects a fractional order by validation error.
 

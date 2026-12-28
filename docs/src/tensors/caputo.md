@@ -1,4 +1,14 @@
-# Caputo derivatives of sampled histories
+# Fractional calculus on sampled histories
+
+Choose the operation by the data you have:
+
+| Goal | `clumsy_tensor::operation::fractional` |
+| --- | --- |
+| Caputo order between zero and one, given values | `caputo_l1` |
+| Negative derivative order, given values | [`riemann_liouville`](#integrate-a-history) with the positive integration order |
+| Higher Caputo order, given a smooth function | [`caputo_from_taylor`](#differentiate-above-order-one) with derivatives at every grid point |
+
+## Differentiate a history
 
 Use `clumsy_tensor::operation::fractional::caputo_l1` when the **path** to a
 measurement matters. Two devices can have the same temperature and cooling
@@ -44,8 +54,73 @@ Allow for cancellation in adjacent differences, noise amplified by `h^(−α)`
 and rounding in long sums. Prefer F64 for fine grids. Even when the leading
 weight fits, older weights can underflow. Computing all prefixes takes O(N²)
 work per history for N intervals. One length-N weight vector serves every
-prefix and batch member; there is no dense history matrix. See [Tensor support](../features/clumsy-tensor.md#fractional-derivatives)
+prefix and batch member; there is no dense history matrix. See [Tensor support](../features/clumsy-tensor.md#fractional-calculus)
 for gradients and device requirements.
+
+## Integrate a history
+
+Run the [fractional calculus example](https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-tensor/examples/fractional_calculus.rs)
+for both integrals and higher derivatives:
+
+```sh
+CLUMSY_DEVICE=cpu cargo run --locked -p clumsy-tensor --no-default-features --example fractional_calculus
+```
+
+A derivative order `q < 0` denotes the left-sided Riemann–Liouville integral
+of order `β = −q`. For `q = −2.1`, call `riemann_liouville(&samples, axis, 2.1, h)`
+**once**. It integrates values, not differences. No Taylor expansion is needed.
+
+```text
+Iᵝ f(t) = (1 / Γ(β)) ∫[a,t] (t−s)^(β−1) f(s) ds
+```
+
+The first sample sets `a`. The approximation holds the **left** value constant
+over each interval, so the first result is zero and the last input has no
+influence. At index `n`, weight `j` multiplies sample `n−1−j`. This is the same
+causal sum as L1, which instead integrates the interval slopes with `β = 1−α`.
+
+- For `f = 1`, expect `(t−a)^β / Γ(β+1)` up to rounding, even at a nonzero
+  lower limit. For `f = t−a`, refine the grid at a fixed elapsed time to approach
+  `(t−a)^(β+1) / Γ(β+2)`.
+- In continuous time two half integrals equal one ordinary integral. On a
+  finite grid the second pass samples an approximation. Compare the two answers
+  as `h` shrinks, not for exact equality.
+- Integrating a Caputo derivative cannot generally recover the initial data.
+  Even a nonzero constant and the zero function have identical half derivatives.
+
+Use a nonempty time axis and finite positive `β` and `h`. The same F32/F64
+shape, batch and cost rules apply as for L1. Extreme orders or spacings can
+overflow intermediate F64 powers or Gamma. A zero or nonfinite leading weight
+or a nonfinite later weight after conversion is rejected. Tiny contributions
+can round to zero and large sums can overflow.
+
+## Differentiate above order one
+
+Split `α = m + β`, where `m = floor(α)`. For `0 < β < 1`, apply L1 of order
+`β` to **the history of the ordinary m-th derivative**. For example, order 2.1
+means the 0.1 derivative of `f″`, not two derivatives of a fractional result.
+At exact integer orders return the ordinary derivative, including its value at
+`a`; order zero returns the original values.
+
+Use a smooth pointwise function with an absolutely continuous `f⁽ᵐ⁾` for the
+fractional step. Expand at **every** grid point, including `a`, not just at the
+last one. A [unit linear Taylor path](taylor.md) shifts every time by the same
+amount, holding other coordinates fixed. The outputs must not couple different
+times. Supplying `h` as the direction instead of one would scale the m-th
+derivative by `h^m`. These derivatives cannot be inferred from noisy samples.
+
+`caputo_from_taylor(&rows, output, axis, alpha, h)` selects the zero-based
+output and restores `m!` with `TaylorRows::derivative`. Use `taylor_graph_with`
+for [parameter gradients](https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-tensor/tests/caputo_taylor.rs),
+or `taylor_with` for values alone. The rows must reach degree `m`. Each active
+operation must support that Taylor order. High degrees can lose precision in
+the coefficients or overflow during rescaling. Orders are not snapped to
+integers, so check how a computed order rounds before splitting it.
+
+For several orders with the same fractional part, the example expands `t³`
+once through degree four, stacks derivatives zero through four along a new
+batch axis, then calls `caputo_l1` once with `0.1`. This shares the weights
+for orders 0.1 through 4.1; each history still needs its own weighted sums.
 
 ## Try five physical examples
 
