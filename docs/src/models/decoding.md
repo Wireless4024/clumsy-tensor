@@ -787,14 +787,15 @@ steps:
 - its caller has not asked for `single_steps`, which a caller needs when it
   decides after each token whether to `force_tokens` (the inference server does
   for a request under reasoning control);
-- the cache is device-resident, not [host-backed](#host-backed-live-scheduling);
+- the cache is device-resident, not [host-backed](#host-backed-live-scheduling),
+  and does not use FP8 KV, whose shared scales let rejected rows affect the prefix;
 - the head has seen the lane's whole prefix. In Qwen3.5, MTP pairs final normalized
   rows with their following tokens; DSpark consumes tapped layer outputs as soon as
   their positions are committed. Both use the same target verification and keep
-  the same accepted prefix. A lane that advanced any other way, by a
-  batched forward, a [replayed](#native-decode-replay) single step or a restored
-  snapshot, stops drafting until it starts over at position zero. A retained
-  context that only ever drafted keeps drafting when it is resumed.
+  the same accepted prefix. Ordinary single steps, including
+  [replayed](#native-decode-replay) steps, keep the head up to date, so a retained
+  lane can draft when it resumes greedy decoding. After a batched forward or a
+  snapshot restore, the lane cannot draft until it starts over at position zero.
 
 Forced tokens take the place of the model's choices inside a round, and stop
 tokens and the output and context limits end it at the same token as single
