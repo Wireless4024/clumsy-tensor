@@ -22,6 +22,7 @@ Load the [skills](docs/src/development/ai-skills.md) that fit the task.
 | --- | --- |
 | Find a component or first example | [learn-clumsy](.agents/skills/learn-clumsy/SKILL.md) |
 | Choose checks, rebuild images or clean caches | [build-and-verify](.agents/skills/build-and-verify/SKILL.md) |
+| Explicit “unclumsy” request to review a path or inventory an area for waste | [un-clumcy](.agents/skills/un-clumcy/SKILL.md) |
 | Port or optimize a kernel; investigate parity | [optimize-kernel](.agents/skills/optimize-kernel/SKILL.md) |
 | Reuse third-party material | [reuse-third-party-code](.agents/skills/reuse-third-party-code/SKILL.md) |
 | Open or classify an issue; select, claim or coordinate a task; integrate work for a PR | [github-development](.agents/skills/github-development/SKILL.md) |
@@ -36,7 +37,11 @@ Use the [design chapters](docs/src/design/index.md) for rationale and [CONTRIBUT
   Fix concrete correctness or safety defects in scope. Don’t redesign for a hypothetical caller or turn a reviewer’s proposed stronger guarantee into an acceptance gate.
   Keep approved numerical contracts. Fix stale assertions and docs when intended behavior changes.
 - **No backward compatibility before 1.0.** When replacing an API, update its in-tree callers and remove the old API in the same change. Do not retain aliases, deprecated wrappers or fallback paths to keep the old API working.
-- **Match owned storage to its lifetime.** Store uniquely owned strings and sequences whose length is fixed at runtime as `Box<str>` and `Box<[T]>`. Build with `String` or `Vec<T>` while the length changes. When multiple owners retain the same local string, carry one `Rc<str>` downstream and clone the handle, not the text. Borrow `&str` or `&[T]` for readers that need no ownership.
+- **Ask what the work buys.** When designing or reviewing a path, follow a real input to its last use. Separate setup from work repeated per call, token, launch or element. Check allocations, bytes copied or kept alive, device transfers and synchronization.
+  Prefer a view or compact representation when it avoids work. Spend memory on a reusable result when the computation saved justifies the extra memory traffic and peak footprint. Reuse it only while inputs, guards and ordering permit.
+  Compare the whole path, not just allocation counts. Don’t shift the same work to the caller or add a cache or fast path for a speculative gain.
+- **Match owned storage to its lifetime.** Borrow for inspection (`&str`, `&[T]`), move on last use, and check what a clone copies and why both owners must stay live.
+  Store uniquely owned strings and sequences whose length is fixed at runtime as `Box<str>` and `Box<[T]>`. Keep `String` or `Vec<T>` while the length changes, including removals. When multiple owners retain the same local string, carry one `Rc<str>` downstream and clone the handle, not the text.
 - **Keep async code simple.** Cloning a `Tensor` is cheap: it shares the header without allocating or copying tensor data. Borrow for inspection, move when possible, and clone when sharing ownership simplifies lifetimes across awaits.
   Avoid unnecessary async wrappers. Return the inner future directly when doing so preserves behavior and lifetimes. Keep hot paths concrete; prefer `.boxed_local()` when boxing is necessary.
 - **Share CPU/CUDA/HIP algorithms.** Put backend differences behind memory and execution adapters.
