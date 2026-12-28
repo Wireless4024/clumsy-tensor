@@ -35,6 +35,7 @@ use clumsy_tensor::{
         dry_run,
         local,
     },
+    optim::Bnb8Moments,
 };
 use std::{
     collections::BTreeMap,
@@ -86,6 +87,9 @@ pub struct Training {
 
 impl Training {
     /// `samples` assigns sequences to replicas. `length` includes masked rows.
+    /// Selected weights that fit in one BNB8 block have one update owner at
+    /// the origin, even with dense moments. `cuts` still governs computation.
+    /// For larger sharded weights, BNB8 requires block-aligned storage cuts.
     pub async fn declare(
         config: Config,
         source: &SourceArchive<'_>,
@@ -226,20 +230,23 @@ impl Bind {
             .inventory
             .remove(name)
             .with_context(|| format!("undeclared parameter {name}"))?;
-        let mut owner = self.origin.clone();
-        if let Some(shard) = &shard {
-            owner = owner.across(Slice, shard.clone())?;
-        }
         let compute = self
             .origin
             .clone()
-            .across(Slice, shard.unwrap_or(Spread::Replica))?
+            .across(Slice, shard.clone().unwrap_or(Spread::Replica))?
             .across(Replica, Spread::Replica)?;
-        // Frozen replicas can read the source independently. A shared
-        // trainable norm or bias has one updater even across slices.
         let (storage, gradient) = if p.policy.enabled {
+            // A single global block has no legal cut between updaters. The
+            // mesh distributes the weight and returns the complete gradient.
+            let owner = match shard {
+                Some(cut) if p.dims.iter().product::<usize>() > Bnb8Moments::BLOCK => {
+                    self.origin.clone().across(Slice, cut)?
+                }
+                _ => self.origin.clone(),
+            };
             (owner.clone(), Some(owner))
         } else {
+            // Frozen replicas read the source independently.
             (compute.clone(), None)
         };
         let index = self.placed.len();

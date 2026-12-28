@@ -5,16 +5,18 @@ cross-architecture qualification lists, is in the [crate guide](../../MANUAL_TES
 
 ## Qwen3.5 on two slices
 
-The [dense text training fixture](../../../docs/src/training/mesh-training.md#qwen35-text-on-slices)
+The [text training fixture](../../../docs/src/training/mesh-training.md#qwen35-text-on-slices)
 needs no checkpoint or Python setup. The operation test compares each local
 declaration and its input gradients with one owner. The training window compares
 one CUDA owner with CUDA slot 0 and HIP slot 1, including the shared norm,
-nonzero attention bias and both decoder block types. With `ggml` the window
-also checks frozen Q8_0 rows against the same policy on CUDA. Omit `ggml` for
-just the dense case.
+nonzero attention bias and both decoder block types. A BNB8 run trains the
+gated-delta weights with a 16+16 compute split of `A_log` and `dt_bias`, one
+updater per vector and sharded projections. It compares decoded moments and
+updated weights with CUDA alone. With `ggml` a separate run also checks
+frozen Q8_0 rows. Omit `ggml` to skip only that run.
 
 Point `CLUMSY_KERNEL_IMAGES` at the runtime images for both cards. For the
-encoded case build **both** `nn` and `ggml` with `--ggml` on each backend.
+Q8_0 case build **both** `nn` and `ggml` with `--ggml` on each backend.
 The [HIP build](../../../docs/src/backends/hip.md#build-images-for-your-gpu)
 checks the embedded images separately. If those two code objects and their
 receipts are outside the default store, set `CLUMSY_AMDGPU_NN` and

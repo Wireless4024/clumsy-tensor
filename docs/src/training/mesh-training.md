@@ -110,8 +110,16 @@ The declaration checks the ordinary decoder inventory and resolves `FullRank`
 without reading payloads. Each seat loads only its storage ranges, including
 columns of output projections. Trainable ranges live on replica 0; frozen
 copies load where they compute. Use `AdamW::for_seat` and `Trainer::new` or
-`Trainer::resume` with `decoder.samples()`. As elsewhere, [BNB8 blocks](optimizers.md#values-held-in-parts)
-must be intact in storage.
+`Trainer::resume` with `decoder.samples()`.
+
+The decoder keeps each selected parameter of at most 256 elements on slice 0
+of replica 0. It fits in one [BNB8 block](optimizers.md#values-held-in-parts),
+so there is no legal split between updaters. This placement also applies with
+dense moments. The **compute** cut is unchanged: for example, two slices can
+each use 16 entries of a 32-entry `A_log` or `dt_bias`. Their gradients return
+to the one owner. For larger sharded weights, choose cuts that keep whole
+blocks together when using BNB8. AdamW rejects a split block rather than
+switching to dense moments.
 
 `Weights` keeps the source precision by default. With `ggml`, set
 `q8_frozen_rows: true` to encode frozen BF16 input projections of the decoder
@@ -142,10 +150,12 @@ cargo test --locked --no-default-features -p clumsy-transformer --lib -- qwen3_5
 cargo test --locked --no-default-features -p clumsy-transformer --features ggml --test qwen3_5_mesh
 ```
 
-These CPU checks compare individual operations and a training window on one
-owner, two slices, and two gangs of two slices. The [CUDA + HIP checks](https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-transformer/manual-tests/qwen/qwen3_5.md#qwen35-on-two-slices)
+The CPU checks compare individual operations and a training window with
+dense F32 moments on one owner, two slices and two gangs of two slices. A
+separate BNB8 check trains the gated-delta weights on one owner and on two
+slices, comparing decoded moments and updated weights. Neither setup uses a
+master weight. The [CUDA + HIP checks](https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-transformer/manual-tests/qwen/qwen3_5.md#qwen35-on-two-slices)
 compare the pair with CUDA alone. Split BF16 sums [round differently](../tensors/mesh.md#limits).
-The fixture uses dense F32 moments without a master weight, not BNB8.
 
 This path does not run cached generation, vision or draft heads. It materializes
 all-row logits. Budget for the boundary activations, live gradient contributions,
