@@ -38,10 +38,13 @@ impl<'a> LocalInput<'a> {
                 let absolute = std::path::absolute(path)?;
                 let (anchor, archive) = if let Some(split) = super::GgufSplit::from_path(&absolute) {
                     let set = split
-                        .acquire(super::PretrainedOptions {
-                            progress: _progress.cloned(),
-                            ..Default::default()
-                        })
+                        .acquire_at(
+                            None,
+                            super::PretrainedOptions {
+                                progress: _progress.cloned(),
+                                ..Default::default()
+                            },
+                        )
                         .await?;
                     let archive = clumsy_nn::GgufArchive::open_split(&set.files).await?;
                     (set.files.into_iter().next().context("empty GGUF set")?, archive)

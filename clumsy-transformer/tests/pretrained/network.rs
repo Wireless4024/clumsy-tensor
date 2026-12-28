@@ -177,7 +177,7 @@ async fn split_gguf_download_pins_siblings_then_works_offline() -> Result<()> {
 }
 #[cfg(feature = "ggml")]
 #[clumsy_compute_macros::test]
-async fn missing_local_split_selection_never_falls_back_to_hub() -> Result<()> {
+async fn split_selection_keeps_local_paths_local_and_urls_remote() -> Result<()> {
     use super::split_gguf::{
         FIRST,
         SECOND,
@@ -212,6 +212,19 @@ async fn missing_local_split_selection_never_falls_back_to_hub() -> Result<()> {
             "local lookup must not contact the Hub"
         );
     }
+    // A normalized URL names an existing but invalid local file. Both forms
+    // of acquisition must still use the pinned Hub set, even offline.
+    fs::write(&selected, b"not a GGUF")?;
+    let url = format!("https://hf.co/{identifier}/resolve/main/nested/{SECOND}");
+    options.subfolder = None;
+    let set = GgufSplit::select(&url).unwrap().acquire(options.clone()).await?;
+    assert_eq!(set.resolved_revision.as_deref(), Some(COMMIT));
+    let error = PretrainedSource::resolve(url, options).await.err().unwrap();
+    assert!(
+        format!("{error:#}").contains("unsupported GGUF architecture: qwen2"),
+        "{error:#}"
+    );
+    assert_eq!(*hub.requests.lock().unwrap(), requests);
     Ok(())
 }
 
@@ -299,6 +312,11 @@ async fn hub_adapter_pins_one_revision_then_works_offline() -> Result<()> {
     for (identifier, subfolder) in [
         ("clumsy-test/adapter", offline.subfolder.clone()),
         ("clumsy-test/adapter/nested/text/adapter_model.safetensors", None),
+        ("https://hf.co/clumsy-test/adapter/tree/main/nested/text", None),
+        (
+            "https://hf.co/clumsy-test/adapter/blob/main/nested/text/adapter_model.safetensors",
+            None,
+        ),
     ] {
         let adapter = AdapterSource::resolve(
             identifier,
@@ -343,6 +361,35 @@ async fn hub_adapter_pins_one_revision_then_works_offline() -> Result<()> {
             && !error.contains("adapter_model.bin"),
         "{error}"
     );
+    Ok(())
+}
+
+#[clumsy_compute_macros::test]
+async fn component_adapter_pins_the_weights_without_a_peft_config() -> Result<()> {
+    use clumsy_transformer::qwen::image2_1::dit::LoraAdapter;
+    let factor = from_le_bytes(&1f32.to_le_bytes(), DType::F32, &[1, 1], &Device::Cpu).await?;
+    let bytes = peft::weights(&[
+        ("transformer.proj.lora_A.weight".into(), factor.clone()),
+        ("transformer.proj.lora_B.weight".into(), factor),
+    ])
+    .await?;
+    let hub = MockHub::with_files(BTreeMap::from([(LoraAdapter::DIRECTORY_WEIGHTS.to_owned(), bytes)]))?;
+    let dir = Directory::new()?;
+    let mut options = hub.options(&dir.0);
+    let adapter = LoraAdapter::resolve("clumsy-test/image", options.clone()).await?;
+    assert_eq!(adapter.source().resolved_revision(), Some(COMMIT));
+    assert_eq!(adapter.source().file().modules(), ["proj"]);
+    options.local_files_only = true;
+    options.subfolder = None;
+    let file = format!("clumsy-test/image/nested/text/{}", LoraAdapter::DIRECTORY_WEIGHTS);
+    let cached = LoraAdapter::resolve(&file, options.clone()).await?;
+    assert_eq!(cached.source().resolved_revision(), Some(COMMIT));
+    for invalid in [
+        "https://hf.co/clumsy-test/image/tree/main/nested/text",
+        "clumsy-test/image/model.bin",
+    ] {
+        assert!(LoraAdapter::resolve(invalid, options.clone()).await.is_err());
+    }
     Ok(())
 }
 #[clumsy_compute_macros::test]

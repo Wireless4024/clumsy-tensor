@@ -17,8 +17,7 @@ use anyhow::{
 use clumsy_transformer::{
     DraftOptions,
     Drafter,
-    PretrainedOptions,
-    pretrained::HubReference,
+    pretrained::Source,
 };
 use std::{
     num::NonZeroUsize,
@@ -289,21 +288,6 @@ fn cell(row: &[Option<Measurements>; 3]) -> Box<str> {
     format!("{:.1} ({}/{})", base.rate(), rate(1), rate(2)).into_boxed_str()
 }
 
-// The control resolved any symbolic Hub revision. Reopen the same file or
-// folder at that commit without submitting the URL's branch a second time.
-fn comparison_target(checkpoint: &str, revision: Option<&str>) -> Result<(Box<str>, PretrainedOptions)> {
-    let mut options = PretrainedOptions::default();
-    if let Some(revision) = revision {
-        options.revision = Some(revision.into());
-        if let Some(url) = HubReference::parse_url(checkpoint)? {
-            let source = url.source();
-            options.subfolder = url.subfolder;
-            return Ok((source, options));
-        }
-    }
-    Ok((checkpoint.into(), options))
-}
-
 pub(super) async fn run(args: Args, kv: KvFormat) -> Result<()> {
     ensure!(
         args.output_tokens >= 2,
@@ -313,8 +297,12 @@ pub(super) async fn run(args: Args, kv: KvFormat) -> Result<()> {
         .prompt_tokens
         .checked_add(args.output_tokens)
         .context("context length overflow")?;
-    let source = PretrainedSource::resolve(&args.checkpoint, Default::default()).await?;
+    let mut comparison = Source::parse(&args.checkpoint, Default::default())?;
+    let source = PretrainedSource::from_source(comparison.clone()).await?;
     let revision = source.resolved_revision().map(str::to_owned);
+    if let Some(commit) = &revision {
+        comparison.pin(commit)?;
+    }
     let tokenizer = match args.tokenizer {
         Some(path) => {
             let tokenizer = clumsy_transformer::chat::load_text_tokenizer(&path)?;
@@ -363,10 +351,7 @@ pub(super) async fn run(args: Args, kv: KvFormat) -> Result<()> {
         options.draft_model = donor;
         let target = match source.take() {
             Some(target) => target,
-            None => {
-                let (target, lookup) = comparison_target(&args.checkpoint, revision.as_deref())?;
-                PretrainedSource::resolve(target, lookup).await?
-            }
+            None => PretrainedSource::from_source(comparison.clone()).await?,
         };
         let plan = target.model_load_plan(options).await?;
         for (index, graph) in [false, true].into_iter().enumerate() {
@@ -391,15 +376,15 @@ mod tests {
 
     #[test]
     fn comparison_pins_the_control_revision_and_keeps_the_hub_location() -> Result<()> {
-        for (path, source, folder) in [
-            ("tree/main/small", "org/model", "small"),
-            ("resolve/main/files/m.gguf", "org/model/files/m.gguf", ""),
-        ] {
+        let commit = "0123456789abcdef0123456789abcdef01234567";
+        for (path, folder) in [("tree/main/small", "small"), ("resolve/main/files/m.gguf", "")] {
             let url = format!("https://huggingface.co/org/model/{path}");
-            let (id, options) = comparison_target(&url, Some("deadbeef"))?;
-            assert_eq!(&*id, source);
-            assert_eq!(options.revision.as_deref(), Some("deadbeef"));
-            assert_eq!(options.subfolder.as_deref().unwrap_or_default(), folder);
+            let mut target = Source::parse(&url, Default::default())?;
+            let origin = target.origin().clone();
+            target.pin(commit)?;
+            assert_eq!(target.origin(), &origin);
+            assert_eq!(target.options().revision.as_deref(), Some(commit));
+            assert_eq!(target.options().subfolder.as_deref().unwrap_or_default(), folder);
         }
         Ok(())
     }

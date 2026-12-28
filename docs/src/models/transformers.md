@@ -816,7 +816,9 @@ with Q4_K and Q2_K weights, not full-size native GPU inference.
 self-describing native file/index/configless directory, local supported GGUF,
 or Hub ID. With `hf-hub` and `ggml`, `organization/repository/path/to/file.gguf`
 selects one supported GGUF from a Hub repository instead of resolving `config.json`.
-Existing local paths take precedence. A numbered member of a standard GGUF split
+Existing local paths take precedence over bare IDs. A copied Hugging Face URL
+always selects the Hub, even if a local path matches the repository or file.
+A numbered member of a standard GGUF split
 selects the complete set for supported architectures and weight formats. When opening
 files directly, pass the ordered paths to `GgufArchive::open_split`; `GgufArchive::open`
 refuses a single member even if it was renamed. The loader combines the inventory and
@@ -867,6 +869,9 @@ mode, endpoint and Hub runtime policy. Leave `revision` and `subfolder` as
 `None` to inherit a copied Hub URL's selectors, falling back to `main` and the
 repository root. Explicit values must agree with the URL, even
 `revision: Some("main".into())` or `subfolder: Some("".into())`.
+To reuse a selection, pass the result of `pretrained::Source::parse` to
+`PretrainedSource::from_source` instead of reparsing a normalized repository name.
+For a known remote ID, `pretrained::Source::hub` skips local lookup.
 `PretrainedSource::resolve` reads HF
 configuration or native checkpoint headers without reading tensor payloads;
 `load_chat_tokenizer` and `load_model` acquire their assets independently.

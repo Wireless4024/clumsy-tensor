@@ -43,6 +43,7 @@ mod archive;
 mod cache;
 mod generation;
 mod hub_reference;
+mod source;
 pub use adapter::AdapterSource;
 pub(crate) use adapter::text_decoder_target;
 pub use archive::open_archive;
@@ -69,6 +70,11 @@ pub use hub_reference::{
     is_repository,
     is_revision,
     split_repository,
+};
+pub use source::{
+    Origin,
+    Source,
+    SourceError,
 };
 #[cfg(feature = "hf-hub")]
 mod hub;
@@ -548,84 +554,68 @@ impl ModelLoadPlan {
     }
 }
 impl PretrainedSource {
+    pub async fn resolve(identifier: impl AsRef<str>, options: PretrainedOptions) -> Result<Self> {
+        Self::from_source(Source::parse(identifier.as_ref(), options)?).await
+    }
+
+    /// Acquire a previously selected origin without repeating local-first lookup.
     #[cfg_attr(feature = "fastrace", fastrace::trace(name = "pretrained.resolve"))]
-    pub async fn resolve(identifier: impl AsRef<str>, mut options: PretrainedOptions) -> Result<Self> {
-        let identifier = identifier.as_ref();
-        let reference = HubReference::parse_url(identifier)?;
-        let normalized = reference.as_ref().map(HubReference::source);
-        if let Some(reference) = &reference {
-            ensure!(
-                reference.file.as_deref().is_none_or(|file| file.ends_with(".gguf")),
-                "a model file URL must select GGUF; use a repository or tree URL for a configured checkpoint"
-            );
-            reference.apply_options(&mut options)?;
-        }
-        let identifier = normalized.as_deref().unwrap_or(identifier);
+    pub async fn from_source(Source { origin, options }: Source) -> Result<Self> {
         let progress = options.progress.clone();
         if let Some(progress) = &progress {
             progress.stage("resolving");
         }
         log::debug!(
-            "resolving_pretrained source={identifier} revision={} subfolder={} offline={}",
+            "resolving_pretrained source={origin:?} revision={} subfolder={} offline={}",
             options.revision(),
             options.subfolder(),
             options.local_files_only
         );
-        ensure!(!identifier.is_empty(), "pretrained source must not be empty");
-        if !options.subfolder().is_empty() {
-            validate_relative(options.subfolder())?;
-        }
-        let path = Path::new(identifier);
-        if path.is_dir() {
-            return Self::resolve_local(&path.join(options.subfolder()), progress).await;
-        } else if path.is_file() {
-            ensure!(
-                options.subfolder().is_empty(),
-                "a native checkpoint file cannot have a subfolder"
-            );
-            return Self::resolve_local(path, progress).await;
-        }
-        #[cfg(feature = "ggml")]
-        if let Some(split) = GgufSplit::select(identifier) {
-            let set = split.acquire(options).await?;
-            let archive = clumsy_nn::GgufArchive::open_split(&set.files).await?;
-            return Self::from_gguf_archive(&set.files[0], archive, set.resolved_revision, progress);
-        }
-        ensure!(
-            !Path::new(identifier).is_absolute() && !identifier.starts_with('.'),
-            "local model path does not exist: {identifier}"
-        );
-        #[cfg(not(feature = "hf-hub"))]
-        anyhow::bail!("Hub model IDs require the hf-hub feature; a local model path also works");
-        #[cfg(feature = "hf-hub")]
-        {
-            ensure!(!options.revision().is_empty(), "Hub revision must not be empty");
-            if identifier.ends_with(".gguf")
-                && let Some((owner, rest)) = identifier.split_once('/')
-                && let Some((repo, file)) = rest.split_once('/')
-            {
-                validate_relative(owner)?;
-                validate_relative(repo)?;
+        match origin {
+            Origin::Directory(path) => Self::resolve_local(&path.join(options.subfolder()), progress).await,
+            Origin::File(path) => Self::resolve_local(&path, progress).await,
+            #[cfg(not(feature = "hf-hub"))]
+            Origin::Hub { .. } => {
+                anyhow::bail!("Hub model IDs require the hf-hub feature; a local model path also works")
+            }
+            #[cfg(feature = "hf-hub")]
+            Origin::Hub {
+                repository,
+                file: Some(file),
+            } => {
+                ensure!(
+                    file.ends_with(".gguf"),
+                    "a model file URL must select GGUF; use a repository or tree URL for a configured checkpoint"
+                );
                 #[cfg(not(feature = "ggml"))]
-                anyhow::bail!("Hub GGUF file {file} requires the ggml feature");
+                anyhow::bail!("Hub GGUF file {repository}/{file} requires the ggml feature");
                 #[cfg(feature = "ggml")]
                 {
-                    let (hub, path) = HubFiles::resolve(&format!("{owner}/{repo}"), options, file).await?;
-                    return Self::gguf(&path, Some(hub.revision().to_owned()), progress).await;
+                    if let Some(split) = GgufSplit::select(&file) {
+                        let set = split.acquire_at(Some(&repository), options).await?;
+                        let archive = clumsy_nn::GgufArchive::open_split(&set.files).await?;
+                        return Self::from_gguf_archive(&set.files[0], archive, set.resolved_revision, progress);
+                    }
+                    let (hub, path) = HubFiles::resolve(&repository, options, &file).await?;
+                    Self::gguf(&path, Some(hub.revision().to_owned()), progress).await
                 }
             }
-            let subfolder = options.subfolder.take().unwrap_or_default();
-            let filename = repo_file(&subfolder, "config.json");
-            let (files, path) = HubFiles::resolve_kind(
-                hf_hub::RepoTypeAny::Model,
-                identifier,
-                options,
-                &filename,
-                AssetScope::Relative,
-            )
-            .await?;
-            let directory = path.parent().context("Hub config has no parent directory")?.to_owned();
-            Self::from_location(directory, Location::Hub { files, subfolder }, progress)
+            #[cfg(feature = "hf-hub")]
+            Origin::Hub { repository, file: None } => {
+                let mut options = options;
+                let subfolder = options.subfolder.take().unwrap_or_default();
+                let filename = repo_file(&subfolder, "config.json");
+                let (files, path) = HubFiles::resolve_kind(
+                    hf_hub::RepoTypeAny::Model,
+                    &repository,
+                    options,
+                    &filename,
+                    AssetScope::Relative,
+                )
+                .await?;
+                let directory = path.parent().context("Hub config has no parent directory")?.to_owned();
+                Self::from_location(directory, Location::Hub { files, subfolder }, progress)
+            }
         }
     }
     #[cfg(all(feature = "ggml", feature = "hf-hub"))]

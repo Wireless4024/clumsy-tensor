@@ -210,12 +210,6 @@ impl HubReference {
         }
         Ok(embedded.or(explicit))
     }
-
-    pub(super) fn apply_options(&self, options: &mut super::PretrainedOptions) -> Result<()> {
-        options.revision = self.resolve_revision(options.revision.as_deref())?.map(Into::into);
-        options.subfolder = self.resolve_subfolder(options.subfolder.as_deref())?.map(Into::into);
-        Ok(())
-    }
 }
 
 fn valid_revision(value: &str) -> Result<()> {
@@ -378,24 +372,34 @@ mod tests {
 
     #[test]
     fn explicit_selectors_cannot_redirect_an_embedded_url_location() {
-        let reference = HubReference::parse_url("https://huggingface.co/org/repo/tree/release/vae")
-            .unwrap()
-            .unwrap();
+        use super::super::{
+            PretrainedOptions,
+            Source,
+            SourceError,
+        };
+        let url = "https://huggingface.co/org/repo/tree/release/vae";
+        let reference = HubReference::parse_url(url).unwrap().unwrap();
         assert_eq!(&*reference.source(), "org/repo");
         assert_eq!(&*reference.completion_query(), "org/repo/vae/");
         assert_eq!(reference.resolve_revision(None).unwrap(), Some("release"));
         assert_eq!(reference.resolve_revision(Some("release")).unwrap(), Some("release"));
         assert!(reference.resolve_revision(Some("main")).is_err());
         assert!(reference.resolve_subfolder(Some("transformer")).is_err());
-        let mut options = super::super::PretrainedOptions::default();
-        reference.apply_options(&mut options).unwrap();
-        assert_eq!(options.revision.as_deref(), Some("release"));
-        assert_eq!(options.subfolder.as_deref(), Some("vae"));
-        options.revision = Some("main".into());
-        assert!(reference.apply_options(&mut options).is_err());
-        options.revision = None;
-        options.subfolder = Some("".into());
-        assert!(reference.apply_options(&mut options).is_err());
+        let parse = |revision, subfolder| {
+            Source::parse(
+                url,
+                PretrainedOptions {
+                    revision,
+                    subfolder,
+                    ..Default::default()
+                },
+            )
+        };
+        assert!(matches!(
+            parse(Some("main".into()), None),
+            Err(SourceError::Revision(_))
+        ));
+        assert!(matches!(parse(None, Some("".into())), Err(SourceError::Subfolder(_))));
         let file = HubReference::parse_url("https://huggingface.co/org/repo/resolve/main/Q4.gguf")
             .unwrap()
             .unwrap();
