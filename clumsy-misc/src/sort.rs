@@ -43,18 +43,52 @@ pub fn sort_pairs(device: &Device, keys: &[u32], values: &[u32], key_bits: u32) 
         }
         #[cfg(any(feature = "cuda", feature = "hip"))]
         device => {
-            use crate::buffer::Buffer;
-            use crate::words::bytes_of;
-            let words = size_of_val(keys);
-            let mut from = (
-                Buffer::upload(device, bytes_of(keys))?,
-                Buffer::upload(device, bytes_of(values))?,
-            );
-            let mut to = (Buffer::new(device, words)?, Buffer::new(device, words)?);
-            let mut counts = Buffer::new(device, count_words(len) * size_of::<u32>())?;
-            sort_device(device, &mut from, &mut to, &mut counts, len, key_bits)?;
-            // The last scatter wrote every pair of `from`.
-            unsafe { Ok((from.0.download_words(len)?, from.1.download_words(len)?)) }
+            // All five views live for exactly one sort. Sharing their allocation
+            // lets a synchronous owner drain and free it just once.
+            let words = len
+                .checked_mul(4)
+                .and_then(|n| n.checked_add(count_words(len)))
+                .ok_or_else(|| anyhow::anyhow!("sort workspace size overflow"))?;
+            macro_rules! on_stream {
+                ($stream:expr) => {{
+                    let stream = $stream;
+                    // SAFETY: upload both inputs before use. The passes initialize
+                    // their scratch and write every pair of the final output.
+                    let storage = unsafe { stream.alloc::<u32>(words)? };
+                    let mut from = (storage.slice(0..len)?, storage.slice(len..2 * len)?);
+                    let mut to = (storage.slice(2 * len..3 * len)?, storage.slice(3 * len..4 * len)?);
+                    let mut counts = storage.slice(4 * len..words)?;
+                    stream.memcpy_htod(&mut from.0, keys)?;
+                    stream.memcpy_htod(&mut from.1, values)?;
+                    let swapped = {
+                        let (keys, _keys) = from.0.device_ptr_mut(stream)?;
+                        let (values, _values) = from.1.device_ptr_mut(stream)?;
+                        let (out_keys, _out_keys) = to.0.device_ptr_mut(stream)?;
+                        let (out_values, _out_values) = to.1.device_ptr_mut(stream)?;
+                        let (counts, _counts) = counts.device_ptr_mut(stream)?;
+                        // SAFETY: all disjoint views stay guarded on this stream through submission.
+                        unsafe {
+                            launch_pairs(
+                                device,
+                                (keys, values),
+                                (out_keys, out_values),
+                                counts,
+                                len,
+                                key_bits,
+                            )?
+                        }
+                    };
+                    let result = if swapped { to } else { from };
+                    Ok((stream.clone_dtoh(&result.0)?, stream.clone_dtoh(&result.1)?))
+                }};
+            }
+            match device {
+                #[cfg(feature = "cuda")]
+                Device::Cuda(cuda) => on_stream!(cuda.stream()),
+                #[cfg(feature = "hip")]
+                Device::Hip(hip) => on_stream!(hip.stream()),
+                other => crate::words::unsupported(other),
+            }
         }
         #[cfg(not(any(feature = "cuda", feature = "hip")))]
         other => crate::words::unsupported(other),
@@ -136,35 +170,58 @@ pub fn sort_device(
         "sort scratch is too small for {len} pairs"
     );
     validate(len, key_bits)?;
-    let backend = device.as_ref().native_gpu().map(|gpu| gpu.backend);
-    for (shift, kernels) in passes(len, key_bits, backend) {
-        {
-            let (keys, _keys) = from.0.read();
-            let (values, _values) = from.1.read();
-            let (out_keys, _out_keys) = to.0.write();
-            let (out_values, _out_values) = to.1.write();
-            let (counts, _counts) = counts.write();
-            let args = PairArgs {
-                keys: Global::new(keys as *const u32),
-                values: Global::new(values as *const u32),
-                out_keys: Global::new_mut(out_keys as *mut u32),
-                out_values: Global::new_mut(out_values as *mut u32),
-                counts: Global::new_mut(counts as *mut u32),
-                len: len as u64,
-                shift,
-                key_bits,
-            };
-            for kernel in kernels {
-                // The addresses belong to `device` and their guards live through this pass's submissions.
-                let decision = unsafe { device.launch(&crate::MISC, kernel, &args, &())? };
-                ensure!(
-                    matches!(decision, clumsy_compute::launch::LaunchDecision::Run(_)),
-                    "{} was skipped for {len} pairs",
-                    kernel.name()
-                );
-            }
-        }
+    let swapped = {
+        let (keys, _keys) = from.0.write();
+        let (values, _values) = from.1.write();
+        let (out_keys, _out_keys) = to.0.write();
+        let (out_values, _out_values) = to.1.write();
+        let (counts, _counts) = counts.write();
+        // SAFETY: the checked buffers stay guarded on their stream through all passes.
+        unsafe { launch_pairs(device, (keys, values), (out_keys, out_values), counts, len, key_bits)? }
+    };
+    if swapped {
         core::mem::swap(from, to);
     }
     Ok(())
+}
+
+/// Return whether the last pass wrote the alternate pair.
+/// # Safety
+/// Both pairs must be disjoint, writable for `len` words on `device` and guarded
+/// through submission. `from` is initialized; `counts` has `count_words(len)`
+/// separate writable words. Both pairs may serve as outputs as the passes alternate.
+#[cfg(any(feature = "cuda", feature = "hip"))]
+unsafe fn launch_pairs(
+    device: &Device,
+    mut from: (u64, u64),
+    mut to: (u64, u64),
+    counts: u64,
+    len: usize,
+    key_bits: u32,
+) -> Result<bool> {
+    let mut swapped = false;
+    let backend = device.as_ref().native_gpu().map(|gpu| gpu.backend);
+    for (shift, kernels) in passes(len, key_bits, backend) {
+        let args = PairArgs {
+            keys: Global::new(from.0 as *const u32),
+            values: Global::new(from.1 as *const u32),
+            out_keys: Global::new_mut(to.0 as *mut u32),
+            out_values: Global::new_mut(to.1 as *mut u32),
+            counts: Global::new_mut(counts as *mut u32),
+            len: len as u64,
+            shift,
+            key_bits,
+        };
+        for kernel in kernels {
+            let decision = unsafe { device.launch(&crate::MISC, kernel, &args, &())? };
+            ensure!(
+                matches!(decision, clumsy_compute::launch::LaunchDecision::Run(_)),
+                "{} was skipped for {len} pairs",
+                kernel.name()
+            );
+        }
+        core::mem::swap(&mut from, &mut to);
+        swapped = !swapped;
+    }
+    Ok(swapped)
 }
