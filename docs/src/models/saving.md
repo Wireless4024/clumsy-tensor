@@ -17,6 +17,8 @@ encodings, parameter policies, application metadata, and what a tensor holds of 
 [value held in parts](../training/optimizers.md#values-held-in-parts). Values use little-endian
 logical order. Padded one-byte Tensor FP4 is not mislabeled as packed safetensors F4.
 Runtime groups, selected owners, and placement budgets are not saved in headers.
+Native model and state loaders reject older manifests containing `groups`,
+even an empty list. Supply residency groups at construction instead.
 
 Ordinary saves create a host snapshot. They are not the bounded exporter below.
 
@@ -46,6 +48,8 @@ userspace buffer but does not synchronize the file and directory to durable stor
 existing mutable allocations. Model/optimizer handles and tracked identities stay
 valid. Constants, encoded parameters, and read-only shared-region values cannot be changed
 through this route. Metadata is replaced after success.
+Parameter policies must match exactly. A checkpoint that omits a policy declared
+by the live model can no longer restore into that model.
 
 A later backend or borrow failure can leave partial mutable updates; restore does
 not allocate a rollback copy of the model. Run it between training steps, not while

@@ -285,20 +285,18 @@ async fn model_and_state_archives_do_not_control_runtime_groups() -> Result<()> 
     let mut duplicate = expected.clone();
     duplicate.push(expected[0].clone());
     assert!(report.with_groups(duplicate).is_err());
-    // Old embedded data, even malformed or machine-specific, has no authority.
-    for legacy in [
-        serde_json::json!([{"id":"wrong","kind":"moe","members":["missing"]}]),
-        serde_json::json!({"compute":"hip(99)","budget":0}),
-    ] {
-        let old = rewrite(&bytes, |m| m["groups"] = legacy)?;
-        assert!(SourceArchive::from_bytes(&old)?.inspect_model()?.groups.is_none());
-        let loaded = Model::from_safetensors(&old, Device::Cpu, LoadMode::Inference, &registry).await?;
-        assert_eq!(loaded.store().residency_groups()?, expected);
-        assert_eq!(loaded.to_safetensors().await?, bytes);
-        model.store().get_mutable("net.in.weight")?.fill(9f32).await?;
-        model.restore_safetensors(&old).await?;
-        assert_eq!(model.to_safetensors().await?, bytes);
-    }
+    let old = rewrite(&bytes, |m| m["groups"] = serde_json::json!([]))?;
+    assert!(SourceArchive::from_bytes(&old)?.inspect_model().is_err());
+    assert!(
+        Model::from_safetensors(&old, Device::Cpu, LoadMode::Inference, &registry)
+            .await
+            .is_err()
+    );
+    model.store().get_mutable("net.in.weight")?.fill(9f32).await?;
+    assert!(model.restore_safetensors(&old).await.is_err());
+    model.restore_safetensors(&bytes).await?;
+    assert_eq!(model.store().residency_groups()?, expected);
+    assert_eq!(model.to_safetensors().await?, bytes);
     Ok(())
 }
 

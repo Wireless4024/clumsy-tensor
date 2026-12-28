@@ -78,20 +78,6 @@ impl ModelSpec {
     /// then safetensors replaces the destination through a same-directory temporary file.
     /// Failure before replacement preserves the previous file; crash durability is not promised.
     pub async fn save_with_state(&self, store: &VarStore, path: impl AsRef<Path>) -> Result<()> {
-        self.check()?;
-        if let Some(plan) = &self.lora {
-            plan.check_store(store)?;
-        }
-        if self.root.kind == "clumsy.graph"
-            && self.root.version == 1
-            && let Some(state) = self.root.config.get("state")
-        {
-            let state: Vec<crate::InputSpec> = serde_json::from_value(state.clone())?;
-            for expected in state {
-                let value = store.get(&expected.name)?;
-                expected.check(&value, &value.device().to_owned())?;
-            }
-        }
         let (manifest, data) = snapshot(self, store).await?;
         let views = views(&data)?;
         let metadata = store.safetensors_metadata(MODEL_METADATA_KEY, &manifest)?;
@@ -119,9 +105,6 @@ struct Manifest {
     aliases: crate::StateAliases,
     #[serde(default)]
     metadata: BTreeMap<String, Rc<str>>,
-    // Pre-correction groups are ignored, never installed or reserialized.
-    #[serde(default, skip_serializing, rename = "groups")]
-    _legacy_groups: serde::de::IgnoredAny,
 }
 
 pub struct Model {
@@ -282,7 +265,7 @@ impl Model {
     }
 
     pub async fn to_safetensors(&self) -> Result<Vec<u8>> {
-        let (manifest, data) = self.snapshot().await?;
+        let (manifest, data) = snapshot(&self.spec, &self.store).await?;
         let views = views(&data)?;
         let metadata = self.store.safetensors_metadata(MODEL_METADATA_KEY, &manifest)?;
         Ok(safetensors::serialize(views, Some(metadata))?)
@@ -452,9 +435,6 @@ impl Model {
         )
         .await
     }
-    async fn snapshot(&self) -> Result<(Manifest, Vec<NamedBytes>)> {
-        snapshot(&self.spec, &self.store).await
-    }
 }
 pub(crate) fn immutable_schema(spec: &ModelSpec, state: &[StateInfo], aliases: &crate::StateAliases) -> Result<String> {
     spec.check()?;
@@ -467,10 +447,11 @@ pub(crate) fn immutable_schema(spec: &ModelSpec, state: &[StateInfo], aliases: &
         state: state.to_vec(),
         aliases: aliases.clone(),
         metadata: BTreeMap::new(),
-        _legacy_groups: serde::de::IgnoredAny,
     })?)
 }
 async fn snapshot(spec: &ModelSpec, store: &VarStore) -> Result<(Manifest, Vec<NamedBytes>)> {
+    spec.check()?;
+    crate::Graph::check_snapshot(spec, store).await?;
     if let Some(plan) = &spec.lora {
         plan.check_store(store)?;
     }
@@ -481,7 +462,6 @@ async fn snapshot(spec: &ModelSpec, store: &VarStore) -> Result<(Manifest, Vec<N
             state: store.info(),
             aliases: store.aliases(),
             metadata: store.metadata().clone(),
-            _legacy_groups: serde::de::IgnoredAny,
         },
         data,
     ))

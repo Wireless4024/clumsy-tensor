@@ -362,7 +362,7 @@ async fn same_plain_checkpoint_runs_on_all_three_owners() -> Result<()> {
 }
 
 #[clumsy_compute_macros::test]
-async fn state_checkpoints_ignore_old_groups_and_ordinary_buffer_loading_stays_strict() -> Result<()> {
+async fn state_checkpoints_reject_old_groups_and_ordinary_buffer_loading_stays_strict() -> Result<()> {
     let f = plain_fixture("state-legacy")?;
     let vb = VarBuilder::from_archive(SourceArchive::open(&f.0).await?, DType::F32, Device::Cpu);
     vb.with_group("runtime", async |group| {
@@ -387,14 +387,20 @@ async fn state_checkpoints_ignore_old_groups_and_ordinary_buffer_loading_stays_s
     schema["groups"] = serde_json::json!({"compute":"hip(99)","members":["absent"]});
     metadata.insert(STATE_METADATA_KEY.into(), serde_json::to_string(&schema)?);
     let legacy = safetensors::serialize(SafeTensors::deserialize(&bytes)?.tensors(), Some(metadata))?;
-    let archive = SourceArchive::from_bytes(&legacy)?;
+    assert!(SourceArchive::from_bytes(&legacy)?.inspect_state().is_err());
+    assert!(
+        VarStore::from_safetensors(&legacy, Device::Cpu, LoadMode::Inference)
+            .await
+            .is_err()
+    );
+    let archive = SourceArchive::from_bytes(&bytes)?;
     let inventory = archive.inspect_state()?;
     assert_eq!(inventory.state.len(), 1);
     assert_eq!(inventory.state[0].name.as_ref(), "p");
     assert_eq!(inventory.state[0].dtype, DType::F32);
     assert!(inventory.groups.is_none() && inventory.model.is_none());
     assert_eq!(inventory.reads.payload_bytes, 0);
-    let loaded = VarStore::from_safetensors(&legacy, Device::Cpu, LoadMode::Inference).await?;
+    let loaded = VarStore::from_archive(archive, Device::Cpu, LoadMode::Inference).await?;
     assert!(loaded.residency_groups()?.is_empty());
     assert_eq!(loaded.to_safetensors().await?, bytes);
     let grouped = VarBuilder::from_store(loaded.clone(), DType::F32, Device::Cpu);
@@ -405,7 +411,9 @@ async fn state_checkpoints_ignore_old_groups_and_ordinary_buffer_loading_stays_s
         })
         .await?;
     loaded.get_mutable("p")?.fill(9f32).await?;
-    loaded.restore_safetensors(&legacy).await?;
+    assert!(loaded.restore_safetensors(&legacy).await.is_err());
+    assert_eq!(loaded.get("p")?.as_slice::<f32>()?, [9.]);
+    loaded.restore_safetensors(&bytes).await?;
     assert_eq!(loaded.get("p")?.as_slice::<f32>()?, [3.]);
     assert_eq!(loaded.residency_groups()?.len(), 1);
     Ok(())

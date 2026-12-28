@@ -700,6 +700,29 @@ impl Drop for CaptureFile {
 }
 
 #[clumsy_compute_macros::test]
+async fn packaging_checks_the_same_bound_state_as_graph_construction() -> Result<()> {
+    let file = CaptureFile::new("bound-state");
+    let store = state().await?;
+    let mut input = InputSpec::new("local");
+    input.dtype = Some(DType::F32);
+    let graph = GraphConfig {
+        state: vec![input],
+        outputs: vec![ValueRef::state("local")],
+        ..Default::default()
+    };
+    let root = ModuleSpec::typed::<Graph>(graph)?.scoped("block").bind("local", "gain");
+    let spec = ModelSpec::new(root, DType::F32);
+    spec.save_with_state(&store, &file.0).await?;
+    let wrong = VarStore::new();
+    wrong.insert_parameter("gain", TensorMut::full(1f64, &[], &Device::Cpu).await?)?;
+    assert!(spec.save_with_state(&wrong, &file.0).await.is_err());
+    let registry = ModuleRegistry::with_builtins()?;
+    let loaded = Model::load(&file.0, Device::Cpu, LoadMode::Inference, &registry).await?;
+    assert_eq!(loaded.forward(&[]).await?[0].as_slice::<f32>()?, [3.]);
+    Ok(())
+}
+
+#[clumsy_compute_macros::test]
 async fn anonymous_constants_snapshot_once_and_preserve_the_source_store() -> Result<()> {
     let store = VarStore::for_training()?;
     let gain = store.insert_parameter(

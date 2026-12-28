@@ -53,12 +53,7 @@ impl InputSpec {
             offset: None,
         }
     }
-    pub(crate) fn check(&self, tensor: &Tensor, device: &Device) -> Result<()> {
-        ensure!(
-            tensor.device().same_device(&device.as_ref()),
-            "graph input {} has a different execution owner",
-            self.name
-        );
+    fn check(&self, tensor: &Tensor) -> Result<()> {
         if let Some(dtype) = self.dtype {
             ensure!(tensor.dtype() == dtype, "graph input {} dtype mismatch", self.name);
         }
@@ -196,6 +191,31 @@ pub struct Graph {
     placed: bool,
     workspace: RefCell<Workspace>,
 }
+impl Graph {
+    /// Loading checks ownership in `get_existing`. A snapshot has no execution
+    /// device, but must resolve the same scoped names and check the same layouts.
+    pub(crate) async fn check_snapshot(spec: &crate::ModelSpec, store: &crate::VarStore) -> Result<()> {
+        let root = &spec.root;
+        if root.kind == Self::KEY
+            && root.version == Self::VERSION
+            && let Some(state) = root.config.get("state")
+        {
+            let state: Vec<InputSpec> = serde_json::from_value(state.clone())?;
+            let names = VarBuilder::from_existing(store.clone(), spec.dtype, Device::Cpu)
+                .pp(&root.scope)
+                .with_bindings(&root.bindings)?;
+            Self::check_state(&state, async |name| store.get(&names.resolve(name)?)).await?;
+        }
+        Ok(())
+    }
+
+    async fn check_state(state: &[InputSpec], get: impl AsyncFn(&str) -> Result<Tensor>) -> Result<()> {
+        for expected in state {
+            expected.check(&get(&expected.name).await?)?;
+        }
+        Ok(())
+    }
+}
 impl SerializableModule for Graph {
     type Config = GraphConfig;
     const KEY: &'static str = "clumsy.graph";
@@ -214,9 +234,7 @@ impl SerializableModule for Graph {
         );
         let signature = Signature::owned(config.inputs.iter().map(|input| &input.name), output_names);
         signature.validate()?;
-        for expected in &config.state {
-            expected.check(&variables.get_existing(&expected.name).await?, variables.device())?;
-        }
+        Self::check_state(&config.state, async |name| variables.get_existing(name).await).await?;
         let mut names = BTreeMap::new();
         for (index, node) in config.nodes.iter().enumerate() {
             ensure!(!node.name.is_empty(), "empty graph node name");
@@ -450,11 +468,12 @@ impl Module for Graph {
         for (spec, input) in self.config.inputs.iter().zip(inputs) {
             // Each placed node explicitly prepares to its resolved group owner.
             // The graph boundary still validates all numerical/layout contracts.
-            if self.placed {
-                spec.check(input, &input.device().to_owned())?;
-            } else {
-                spec.check(input, &self.device)?;
-            }
+            ensure!(
+                self.placed || input.device().same_device(&self.device.as_ref()),
+                "graph input {} has a different execution owner",
+                spec.name
+            );
+            spec.check(input)?;
         }
         let mut workspace = self
             .workspace

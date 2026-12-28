@@ -143,8 +143,8 @@ impl SourceArchive<'_> {
             reads: self.stats(),
         })
     }
-    /// Opt into the portable Clumsy recipe/representation schema. Old embedded
-    /// groups are discarded. Numerical payload validation still requires loading.
+    /// Opt into the portable Clumsy recipe/representation schema. Numerical
+    /// payload validation still requires loading.
     pub fn inspect_model(&self) -> Result<PlacementInventory> {
         let manifest = self.model_manifest()?;
         let mut report = self.inspect()?;

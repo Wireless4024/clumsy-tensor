@@ -48,9 +48,6 @@ struct Manifest {
     state: Vec<StateInfo>,
     aliases: crate::StateAliases,
     metadata: BTreeMap<String, Rc<str>>,
-    // Pre-correction groups are ignored, never installed or reserialized.
-    #[serde(default, skip_serializing, rename = "groups")]
-    _legacy_groups: serde::de::IgnoredAny,
 }
 impl Manifest {
     fn snapshot(store: &VarStore) -> Self {
@@ -59,7 +56,6 @@ impl Manifest {
             state: store.info(),
             aliases: store.aliases(),
             metadata: store.metadata().clone(),
-            _legacy_groups: serde::de::IgnoredAny,
         }
     }
     fn read(archive: &SourceArchive<'_>) -> Result<Self> {
@@ -83,7 +79,6 @@ pub(crate) fn immutable_schema(
         state: state.to_vec(),
         aliases: aliases.clone(),
         metadata: metadata.clone(),
-        _legacy_groups: serde::de::IgnoredAny,
     })?)
 }
 impl<'a> SourceArchive<'a> {
@@ -462,15 +457,7 @@ pub(crate) async fn restore(
 /// in the same order, each with the same role, element type, policy and gradient
 /// declaration, what it holds of its value, and the same aliases.
 fn same_state(store: &VarStore, state: &[StateInfo], aliases: &crate::StateAliases) -> Result<()> {
-    let mut current = store.info();
-    // Older archives leave policies undeclared. Retain declarations supplied by
-    // current constructors; explicit saved declarations still have to match.
-    for (saved, live) in state.iter().zip(&mut current) {
-        if saved.policy.is_none() {
-            live.policy = None;
-        }
-    }
-    ensure!(state == current, "restore state schema mismatch");
+    ensure!(state == store.info(), "restore state schema mismatch");
     ensure!(*aliases == store.aliases(), "restore parameter alias mismatch");
     Ok(())
 }

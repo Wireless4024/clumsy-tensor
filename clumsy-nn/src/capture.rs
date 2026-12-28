@@ -17,6 +17,7 @@ use crate::{
     ModuleSpec,
     Result,
     Rng,
+    SerializableModule,
     Tensor,
     ValueRef,
     VarBuilder,
@@ -185,9 +186,6 @@ pub(crate) fn typed_forward<M: ModuleImpl>(
                     input(name, value)?;
                 }
             }
-            if let Some(store) = module.var_store() {
-                variables(store)?;
-            }
             let value = checked_output::<M>(module.forward_impl_t(params, train).await?)?;
             if root {
                 for (name, tensor) in M::output_names().iter().zip(value.as_tensors()) {
@@ -244,7 +242,7 @@ impl<T> Captured<T> {
             return Ok((spec, store));
         }
         ensure!(
-            spec.root.kind == "clumsy.graph" && spec.root.version == 1,
+            spec.root.kind == Graph::KEY && spec.root.version == Graph::VERSION,
             "anonymous capture state requires its captured graph recipe"
         );
         let mut graph: GraphConfig = serde_json::from_value(spec.root.config.clone())?;
@@ -328,7 +326,7 @@ fn reserve_explicit_state(
             let inner: ModuleSpec = serde_json::from_value(module.config.clone())?;
             reserve_explicit_state(&inner, &variables, names)?;
         }
-        ("clumsy.graph", 1) => {
+        (Graph::KEY, Graph::VERSION) => {
             let graph: GraphConfig = serde_json::from_value(module.config.clone())?;
             for state in &graph.state {
                 names.insert(variables.resolve(&state.name)?);

@@ -4,7 +4,6 @@ use crate::{
     Result,
     Signature,
     Tensor,
-    VarStore,
 };
 use anyhow::ensure;
 
@@ -115,11 +114,6 @@ pub trait ModuleImpl {
     }
     fn module_name() -> &'static str {
         core::any::type_name::<Self>()
-    }
-    /// Optional legacy state source. Builder-created weights already carry their
-    /// canonical names; new models need not retain or enumerate a VarStore.
-    fn var_store(&self) -> Option<&VarStore> {
-        None
     }
     /// A grouped custom module retains its constructor's bound handle here.
     /// Typed and erased calls use the same preparation/completion boundary.
