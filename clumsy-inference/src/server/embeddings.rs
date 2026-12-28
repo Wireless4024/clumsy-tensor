@@ -3,10 +3,7 @@
 //! intent; restarting a server requires explicit configuration again.
 use super::residency::CancelOnDrop;
 use super::*;
-use clumsy_nn::resource::{
-    Denied,
-    MemoryPolicy,
-};
+use clumsy_nn::resource::MemoryPolicy;
 use clumsy_transformer::qwen::qwen3_embedding::{
     Embedder,
     LoadOptions,
@@ -149,7 +146,7 @@ fn resolve(root: Option<&Path>, request: Configuration) -> Result<(String, Optio
     }
     Ok((id, directory, settings))
 }
-struct Configured {
+pub(super) struct Configured {
     settings: Settings,
     selector: DeviceSelector,
     embedder: Embedder,
@@ -159,11 +156,7 @@ struct Loaded {
     numerical: residency::Resident<Model>,
 }
 #[derive(Default)]
-struct State {
-    busy: Cell<bool>,
-    cancel: RefCell<Option<Rc<engine::Cancellation>>>,
-    job: RefCell<Option<Value>>,
-    progress: RefCell<LoadProgress>,
+struct Cache {
     changed: Notify,
     resident: RefCell<Option<Loaded>>,
     in_use: Cell<bool>,
@@ -173,60 +166,69 @@ struct State {
     evictions: Cell<u64>,
     last_eviction: RefCell<Option<String>>,
 }
-struct Operation(Rc<State>);
-impl Drop for Operation {
-    fn drop(&mut self) {
-        self.0.cancel.borrow_mut().take();
-        self.0.busy.set(false);
-        self.0.changed.notify_waiters();
-    }
-}
 #[derive(Default)]
-pub(crate) struct Manager {
-    configured: RefCell<Option<Rc<Configured>>>,
-    state: Rc<State>,
-    worker: RefCell<Option<clumsy_runtime::JoinHandle<()>>>,
+pub(super) struct Residency {
+    cache: Rc<Cache>,
     retirement: RefCell<Option<clumsy_runtime::JoinHandle<()>>>,
     // Keep the real resident owner pending at the device-cleanup boundary.
     #[cfg(test)]
     retirement_gate: RefCell<Option<oneshot::Receiver<()>>>,
-    closing: Cell<bool>,
 }
-impl Drop for Manager {
+impl Drop for Residency {
     fn drop(&mut self) {
-        if let Some(worker) = self.worker.get_mut() {
-            worker.abort();
-        }
         if let Some(worker) = self.retirement.get_mut() {
             worker.abort();
         }
     }
 }
-impl Manager {
-    pub fn busy(&self) -> bool {
-        self.state.busy.get() || self.state.retiring.get()
+pub(super) type Manager = lane::Manager<Configured>;
+impl lane::Configuration for Configured {
+    type Extra = Residency;
+    const BUSY: &'static str = "embedding_busy";
+    const NOT_FOUND: &'static str = "embedding_not_found";
+    const NOT_CONFIGURED: (&'static str, &'static str) = (
+        "embeddings_not_configured",
+        "configure /api/embeddings/configuration first",
+    );
+    fn model(&self) -> &str {
+        &self.settings.model
     }
-    pub fn model(&self) -> Option<String> {
-        self.configured.borrow().as_ref().map(|c| c.settings.model.clone())
+    fn settings(&self) -> &impl Serialize {
+        &self.settings
     }
-    pub fn capabilities(&self) -> Value {
-        self.configured.borrow().as_ref().map_or(Value::Null, |c| {
-            json!({"chat":false,"embeddings":true,
-            "dimensions":c.embedder.config().embedding.hidden_size,"minimum_dimensions":32,
-            "model_max_tokens":c.embedder.config().backbone.max_position_embeddings,"max_batch":c.settings.max_batch,
-            "max_input_tokens":c.settings.max_input_tokens.unwrap_or(c.embedder.config().backbone.max_position_embeddings),
+    fn references_storage(&self, storage: &Path) -> Result<bool> {
+        profiles::models::paths_reference_storage(storage, self.settings.paths().iter().map(PathBuf::as_path))
+    }
+    fn capabilities(&self) -> Value {
+        json!({"chat":false,"embeddings":true,
+            "dimensions":self.embedder.config().embedding.hidden_size,"minimum_dimensions":32,
+            "model_max_tokens":self.embedder.config().backbone.max_position_embeddings,"max_batch":self.settings.max_batch,
+            "max_input_tokens":self.settings.max_input_tokens.unwrap_or(self.embedder.config().backbone.max_position_embeddings),
             "encoding_formats":["float"]})
-        })
     }
-    pub fn status(&self) -> Value {
-        json!({"enabled":true,"busy":self.busy(),"configuration":self.configured.borrow().as_ref().map(|c| &c.settings),
-            "capabilities":self.capabilities(),"job":*self.state.job.borrow(),"load":self.state.progress.borrow().snapshot(),
-            "residency":{"resident":self.state.resident.borrow().is_some() || self.state.in_use.get(),
-                "retiring":self.state.retiring.get(),"loads":self.state.loads.get(),"hits":self.state.hits.get(),
-                "evictions":self.state.evictions.get(),"last_eviction":*self.state.last_eviction.borrow()}})
+    fn extend_status(manager: &Manager, status: &mut Value) {
+        let cache = &manager.extra.cache;
+        status["residency"] = json!({"resident":cache.resident.borrow().is_some() || cache.in_use.get(),
+            "retiring":cache.retiring.get(),"loads":cache.loads.get(),"hits":cache.hits.get(),
+            "evictions":cache.evictions.get(),"last_eviction":*cache.last_eviction.borrow()});
     }
+    fn retiring(residency: &Residency) -> bool {
+        residency.cache.retiring.get()
+    }
+    async fn shutdown(manager: &Manager) {
+        let retirement = manager.extra.retirement.borrow_mut().take();
+        if let Some(retirement) = retirement {
+            let _ = retirement.await;
+        }
+        if let Err(error) = manager.evict(None, "shutdown").await {
+            log::error!("embedding shutdown: {}", error.message);
+        }
+    }
+}
+impl Manager {
     pub(super) fn retained_peer(&self) -> Option<clumsy_transformer::pretrained::RetainedPeer> {
-        self.state
+        self.extra
+            .cache
             .resident
             .borrow()
             .as_ref()
@@ -240,14 +242,16 @@ impl Manager {
         if let Some(api) = error.downcast_ref::<ApiError>() {
             return api.retry_after_eviction;
         }
-        self.state
+        self.extra
+            .cache
             .resident
             .borrow()
             .as_ref()
             .is_some_and(|entry| entry.numerical.resources.can_relieve(error, remaining))
     }
     pub(super) fn resident_device(&self) -> Option<Device> {
-        self.state
+        self.extra
+            .cache
             .resident
             .borrow()
             .as_ref()
@@ -256,22 +260,22 @@ impl Manager {
     /// Retirement keeps its own FIFO reference until device cleanup completes,
     /// even if the requesting transport or text operation disconnects.
     pub(super) async fn evict(&self, permit: Option<Rc<Admission>>, reason: &str) -> Result<(), ApiError> {
-        let entry = self.state.resident.borrow_mut().take();
+        let entry = self.extra.cache.resident.borrow_mut().take();
         let Some(entry) = entry else {
             loop {
-                let changed = self.state.changed.notified();
-                if !self.state.retiring.get() {
+                let changed = self.extra.cache.changed.notified();
+                if !self.extra.cache.retiring.get() {
                     return Ok(());
                 }
                 changed.await;
             }
         };
-        self.state.retiring.set(true);
-        let state = self.state.clone();
+        self.extra.cache.retiring.set(true);
+        let state = self.extra.cache.clone();
         let reason = reason.to_owned();
         let (done, result) = oneshot::channel();
         #[cfg(test)]
-        let gate = self.retirement_gate.borrow_mut().take();
+        let gate = self.extra.retirement_gate.borrow_mut().take();
         let worker = clumsy_runtime::spawn(async move {
             #[cfg(test)]
             if let Some(gate) = gate {
@@ -285,57 +289,10 @@ impl Manager {
             drop(permit);
             let _ = done.send(result);
         });
-        self.retirement.borrow_mut().replace(worker);
+        self.extra.retirement.borrow_mut().replace(worker);
         result
             .await
             .map_err(|_| ApiError::internal("embedding retirement stopped"))?
-    }
-    pub fn references_storage(&self, storage: &Path) -> Result<bool> {
-        self.configured.borrow().as_ref().map_or(Ok(false), |c| {
-            profiles::models::paths_reference_storage(storage, c.settings.paths().iter().map(PathBuf::as_path))
-        })
-    }
-    fn begin(&self, controller: &Controller) -> Result<Operation, ApiError> {
-        if self.closing.get() || controller.removing.get() || matches!(controller.state(), "stopping" | "unloading") {
-            return Err(ApiError::new(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "model_transition",
-                "wait for model cleanup",
-            ));
-        }
-        if self.state.busy.replace(true) {
-            return Err(ApiError::new(
-                StatusCode::CONFLICT,
-                "embedding_busy",
-                "wait for embedding cleanup",
-            ));
-        }
-        Ok(Operation(self.state.clone()))
-    }
-    pub async fn shutdown(&self) {
-        self.closing.set(true);
-        if let Some(cancel) = self.state.cancel.borrow().as_ref() {
-            cancel.cancel(ApiError::cancelled());
-        }
-        let worker = self.worker.borrow_mut().take();
-        if let Some(worker) = worker {
-            let _ = worker.await;
-        }
-        let retirement = self.retirement.borrow_mut().take();
-        if let Some(retirement) = retirement {
-            let _ = retirement.await;
-        }
-        loop {
-            let changed = self.state.changed.notified();
-            if !self.busy() {
-                break;
-            }
-            changed.await;
-        }
-        if let Err(error) = self.evict(None, "shutdown").await {
-            log::error!("embedding shutdown: {}", error.message);
-        }
-        self.configured.borrow_mut().take();
     }
 }
 pub(super) fn presets() -> Response<ResponseBody> {
@@ -360,11 +317,7 @@ pub(super) async fn configure(
     permit.enqueue(controller)?;
     permit.wait_turn().await?;
     let operation = controller.embeddings.begin(controller)?;
-    let progress = LoadProgress::default();
-    *operation.0.progress.borrow_mut() = progress.clone();
-    *operation.0.job.borrow_mut() = None;
-    let cancellation = Rc::new(engine::Cancellation::default());
-    *operation.0.cancel.borrow_mut() = Some(cancellation.clone());
+    let (cancellation, progress) = operation.configuring();
     let _owner = CancelOnDrop(cancellation.clone());
     let mut runtime = clumsy_runtime::Runtime::new().map_err(ApiError::internal)?;
     let embedder = {
@@ -443,7 +396,7 @@ pub(super) async fn configure(
         )
         .map_err(ApiError::internal)?;
     }
-    *controller.embeddings.configured.borrow_mut() = Some(Rc::new(Configured {
+    controller.embeddings.replace_configuration(Some(Configured {
         settings,
         selector,
         embedder,
@@ -461,39 +414,7 @@ pub(super) async fn clear(controller: &Controller) -> Result<Response<ResponseBo
     permit.wait_turn().await?;
     let operation = controller.embeddings.begin(controller)?;
     controller.embeddings.evict(Some(permit.clone()), "clear").await?;
-    controller.embeddings.configured.borrow_mut().take();
-    drop(operation);
-    Ok(json_response(StatusCode::OK, controller.embeddings.status()))
-}
-pub(super) async fn cancel(
-    request: Request<Incoming>,
-    controller: &Controller,
-    id: &str,
-) -> Result<Response<ResponseBody>, ApiError> {
-    #[derive(Deserialize)]
-    #[serde(deny_unknown_fields)]
-    struct Empty {}
-    let _: Empty =
-        serde_json::from_slice(&body(request).await?).map_err(|e| ApiError::invalid("body", e.to_string()))?;
-    let state = &controller.embeddings.state;
-    let mut job = state.job.borrow_mut();
-    let job = job
-        .as_mut()
-        .filter(|job| job["id"].as_str() == Some(id))
-        .ok_or_else(|| {
-            ApiError::new(
-                StatusCode::NOT_FOUND,
-                "embedding_not_found",
-                "embedding request not found",
-            )
-        })?;
-    if state.busy.get()
-        && let Some(cancel) = state.cancel.borrow().as_ref()
-    {
-        job["state"] = "cancelling".into();
-        cancel.cancel(ApiError::cancelled());
-    }
-    Ok(json_response(StatusCode::OK, job.clone()))
+    controller.embeddings.finish_clear(operation)
 }
 
 enum Input {
@@ -590,29 +511,6 @@ impl EmbeddingRequest {
         Ok((tokens, dimensions))
     }
 }
-fn phase(state: &State, phase: &str) {
-    if let Some(job) = state.job.borrow_mut().as_mut() {
-        job["phase"] = phase.into();
-    }
-}
-fn execution_error(
-    error: anyhow::Error,
-    state: &State,
-    peer: Option<&clumsy_nn::resource::Bundle>,
-    remaining: MemoryPolicy,
-) -> ApiError {
-    if let Some(denied) = error.downcast_ref::<Denied>()
-        && let Some(job) = state.job.borrow_mut().as_mut()
-    {
-        job["memory_admission"] = json!(denied.report);
-    }
-    if error.is::<Denied>() || clumsy_tensor::memory::is_memory_pressure(&error) {
-        ApiError::memory_admission(error, peer, remaining)
-    } else {
-        ApiError::internal(format!("{error:#}"))
-    }
-}
-
 struct BatchRequest<'a> {
     inputs: &'a [Vec<clumsy_nn::U24>],
     dimensions: usize,
@@ -625,7 +523,8 @@ impl Drop for InUse<'_> {
     }
 }
 async fn execute(
-    state: &Rc<State>,
+    state: &lane::State,
+    cache: &Cache,
     config: &Rc<Configured>,
     text: Option<&Rc<Service>>,
     permit: &Rc<Admission>,
@@ -633,7 +532,7 @@ async fn execute(
     batch: BatchRequest<'_>,
 ) -> Result<Vec<Vec<f32>>, ApiError> {
     let mut peer = if let Some(text) = text {
-        phase(state, "checking_text");
+        state.phase("checking_text");
         futures_util::select_biased! {
             error = cancel.wait().fuse() => return Err(error),
             result = text.prepare_for_peer(permit, cancel, config.settings.retention).fuse() => result?,
@@ -642,7 +541,7 @@ async fn execute(
         None
     };
     let mut runtime = clumsy_runtime::Runtime::new().map_err(ApiError::internal)?;
-    let mut loaded = state.resident.borrow_mut().take();
+    let mut loaded = cache.resident.borrow_mut().take();
     if loaded
         .as_ref()
         .is_some_and(|entry| !Rc::ptr_eq(&entry.configuration, config))
@@ -651,13 +550,13 @@ async fn execute(
     }
     let mut device = match &loaded {
         Some(entry) => {
-            state.hits.set(state.hits.get() + 1);
+            cache.hits.set(cache.hits.get() + 1);
             entry.numerical.device.clone()
         }
         None => config.selector.open_with_env_images().map_err(ApiError::internal)?,
     };
-    state.in_use.set(loaded.is_some());
-    let _in_use = InUse(&state.in_use);
+    cache.in_use.set(loaded.is_some());
+    let _in_use = InUse(&cache.in_use);
     let mut result;
     loop {
         let retained = batch
@@ -684,8 +583,15 @@ async fn execute(
             progress: Some(state.progress.borrow().clone()),
             ..Default::default()
         };
-        phase(state, "embedding");
-        let failure = |error| execution_error(error, state, peer.as_ref().map(|p| &p.0), config.settings.phase_memory);
+        state.phase("embedding");
+        let failure = |error| {
+            ApiError::execution(
+                error,
+                &state.job,
+                peer.as_ref().map(|p| &p.0),
+                config.settings.phase_memory,
+            )
+        };
         result = residency::run_request_work(&mut runtime, cancel.wait(), async {
             if loaded.is_none() {
                 let model = config
@@ -694,8 +600,8 @@ async fn execute(
                     .await
                     .map_err(failure)?;
                 let resources = model.resident_resources().map_err(ApiError::internal)?;
-                state.loads.set(state.loads.get() + 1);
-                state.in_use.set(true);
+                cache.loads.set(cache.loads.get() + 1);
+                cache.in_use.set(true);
                 loaded = Some(Loaded {
                     configuration: config.clone(),
                     numerical: residency::Resident {
@@ -715,7 +621,7 @@ async fn execute(
                 .map_err(failure)
         })
         .await;
-        phase(state, "draining");
+        state.phase("draining");
         if let Err(error) = device.synchronize().await {
             result = Err(ApiError::internal(error));
             break;
@@ -731,13 +637,13 @@ async fn execute(
                     result = Err(error);
                     break;
                 }
-                state.evictions.set(state.evictions.get() + 1);
-                *state.last_eviction.borrow_mut() = Some("embedding_pressure".into());
+                cache.evictions.set(cache.evictions.get() + 1);
+                *cache.last_eviction.borrow_mut() = Some("embedding_pressure".into());
             }
-            state.in_use.set(false);
+            cache.in_use.set(false);
             drop(std::mem::replace(&mut device, Device::Cpu));
             peer = None;
-            phase(state, "suspending_text");
+            state.phase("suspending_text");
             let suspended = futures_util::select_biased! {
                 error = cancel.wait().fuse() => Err(error),
                 result = text.unwrap().prepare_for_peer(permit, cancel, residency::Retention::Release).fuse() => result,
@@ -757,18 +663,15 @@ async fn execute(
         }
         break;
     }
-    let reusable = !cancel.is_cancelled()
-        && (result.is_ok()
-            || result
-                .as_ref()
-                .is_err_and(|error| error.code == "memory_admission_failed"));
+    let reusable =
+        !cancel.is_cancelled() && (result.is_ok() || result.as_ref().is_err_and(ApiError::is_memory_admission));
     if let Some(entry) = loaded {
         if reusable && config.settings.retention == residency::Retention::Auto {
-            *state.resident.borrow_mut() = Some(entry);
+            *cache.resident.borrow_mut() = Some(entry);
         } else {
             let cleanup = entry.numerical.retire().await;
-            state.evictions.set(state.evictions.get() + 1);
-            *state.last_eviction.borrow_mut() = Some(if reusable { "release" } else { "request_failed" }.into());
+            cache.evictions.set(cache.evictions.get() + 1);
+            *cache.last_eviction.borrow_mut() = Some(if reusable { "release" } else { "request_failed" }.into());
             if let Err(error) = cleanup {
                 result = Err(error);
             }
@@ -829,13 +732,7 @@ pub(super) async fn create(
     let text = controller.pending_instance().ok();
     let request: EmbeddingRequest = serde_json::from_slice(&body_limit(request, EMBEDDING_BODY_LIMIT).await?)
         .map_err(|e| ApiError::invalid("body", e.to_string()))?;
-    let config = controller.embeddings.configured.borrow().clone().ok_or_else(|| {
-        ApiError::new(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "embeddings_not_configured",
-            "configure /api/embeddings/configuration first",
-        )
-    })?;
+    let config = controller.embeddings.configuration()?;
     futures_util::select_biased! {
         read = peer.peer_read().fuse() => return Err(transport::peer_error(read)),
         ready = permit.wait_turn().fuse() => ready?,
@@ -852,20 +749,14 @@ pub(super) async fn create(
             config.embedder.config().embedding.hidden_size,
         )?,
     )?;
-    let retained = transport::retained_ingress_bytes(controller.capacity)?
-        .checked_add(controller.artifacts.borrow().managed_bytes())
-        .and_then(|bytes| bytes.checked_add(controller.output_budget.managed_bytes()))
-        .ok_or_else(|| ApiError::invalid("configuration", "retained embedding transport extent overflow"))?;
-    #[cfg(any(feature = "image-io", test))]
-    let retained = retained
-        .checked_add(controller.media_budget.managed_bytes())
-        .ok_or_else(|| ApiError::invalid("configuration", "retained media extent overflow"))?;
+    let retained = controller.retained_host(resources::HostPhase::Request(0))?.total;
     let operation = controller.embeddings.begin(controller)?;
     let state = operation.0.clone();
     let id = controller.id("embedding");
     let response_id = id.clone();
     let model = config.settings.model.clone();
-    if state.resident.borrow().is_none() {
+    let cache = controller.embeddings.extra.cache.clone();
+    if cache.resident.borrow().is_none() {
         *state.progress.borrow_mut() = LoadProgress::default();
     }
     let cancellation = Rc::new(engine::Cancellation::default());
@@ -879,6 +770,7 @@ pub(super) async fn create(
         let started = Instant::now();
         let result = execute(
             &state,
+            &cache,
             &config,
             text.as_ref(),
             &permit,
@@ -1009,7 +901,7 @@ mod tests {
         });
         let model = Model::load(&directory, None, Device::Cpu).await?;
         let resources = model.resident_resources()?;
-        *service.embeddings.state.resident.borrow_mut() = Some(Loaded {
+        *service.embeddings.extra.cache.resident.borrow_mut() = Some(Loaded {
             configuration,
             numerical: residency::Resident {
                 value: model,
@@ -1026,7 +918,7 @@ mod tests {
         let (service, _receiver) = crate::server::tests::service(64, 2, "{{ messages[0].content }}")?;
         let recipe = text_recipe(&service, "smollm3").await?;
         retain_embedding(&service, MemoryPolicy::default()).await?;
-        let state = &service.embeddings.state;
+        let state = &service.embeddings.extra.cache;
         let config = state.resident.borrow().as_ref().unwrap().configuration.clone();
         let inputs = [config.embedder.tokenize("alpha beta")?];
         let permit = service.admit()?;
@@ -1035,6 +927,7 @@ mod tests {
         service.mark_released();
         service.phase.set(ModelState::Loading);
         let mut request = std::pin::pin!(execute(
+            &service.embeddings.state,
             state,
             &config,
             Some(&service),
@@ -1074,7 +967,7 @@ mod tests {
         let a_bytes = a.plan.memory_admission().unwrap().peak_host_bytes + ingress;
         let c_bytes = c.plan.memory_admission().unwrap().peak_host_bytes + ingress;
         retain_embedding(&service, MemoryPolicy::default()).await?;
-        let state = &service.embeddings.state;
+        let state = &service.embeddings.extra.cache;
         {
             let mut resident = state.resident.borrow_mut();
             let resources = &mut resident.as_mut().unwrap().numerical.resources;
@@ -1115,7 +1008,7 @@ mod tests {
     async fn text_switch_retries_only_typed_pressure_after_cleanup() -> Result<()> {
         let (service, _receiver) = crate::server::tests::service(64, 2, "{{ messages[0].content }}")?;
         retain_embedding(&service, MemoryPolicy::default()).await?;
-        let state = &service.embeddings.state;
+        let state = &service.embeddings.extra.cache;
         for reason in ["shader out of memory", "validation", "device lost", "source read"] {
             let error = service
                 .load_text::<()>(None, async |peer| {
@@ -1174,7 +1067,7 @@ mod tests {
         let weights = bundle.backing("live", Arena::Provider { owner: 1, domain }, 64);
         bundle.component("text", [weights])?;
         *service.resources.bundle.borrow_mut() = Some(bundle);
-        let state = service.embeddings.state.clone();
+        let state = service.embeddings.extra.cache.clone();
         *service.resources.capacity.borrow_mut() = Some(Rc::new(move |requested| {
             if requested != domain {
                 return Ok(None);
@@ -1207,12 +1100,12 @@ mod tests {
                 })
                 .await
                 .unwrap_err();
-            assert!(error.is::<Denied>());
-            assert_eq!(service.embeddings.state.evictions.get(), 0);
+            assert!(error.is::<clumsy_nn::resource::Denied>());
+            assert_eq!(service.embeddings.extra.cache.evictions.get(), 0);
         }
         // The same peer can matter if it imposes the larger headroom.
         {
-            let mut resident = service.embeddings.state.resident.borrow_mut();
+            let mut resident = service.embeddings.extra.cache.resident.borrow_mut();
             let config = Rc::get_mut(&mut resident.as_mut().unwrap().configuration).unwrap();
             config.settings.phase_memory.device_headroom_bytes = 16;
         }
@@ -1251,7 +1144,7 @@ mod tests {
         let next = service.admit()?;
         assert!(next.wait_turn().now_or_never().is_none());
         let (release, gate) = oneshot::channel();
-        *service.embeddings.retirement_gate.borrow_mut() = Some(gate);
+        *service.embeddings.extra.retirement_gate.borrow_mut() = Some(gate);
         let cancel = Rc::new(engine::Cancellation::default());
         let (reply, response) = oneshot::channel();
         let mut restore = Box::pin(residency::restore_fifo(
@@ -1261,11 +1154,11 @@ mod tests {
             first,
             reply,
         ));
-        while !service.embeddings.state.retiring.get() {
+        while !service.embeddings.extra.cache.retiring.get() {
             assert!(futures_util::poll!(&mut restore).is_pending());
             clumsy_runtime::yield_now().await;
         }
-        assert!(service.embeddings.state.resident.borrow().is_none());
+        assert!(service.embeddings.extra.cache.resident.borrow().is_none());
         cancel.cancel(ApiError::cancelled());
         assert!(restore.await.is_err());
         assert_eq!(response.await?.unwrap_err().code, "request_cancelled");
@@ -1275,6 +1168,7 @@ mod tests {
         let _ = release.send(());
         let retirement = service
             .embeddings
+            .extra
             .retirement
             .borrow_mut()
             .take()

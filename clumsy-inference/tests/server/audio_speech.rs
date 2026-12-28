@@ -589,6 +589,9 @@ mod enabled {
 fn speech_routes_report_the_disabled_feature() {
     let server = Server::start_idle(&[], false);
     assert_eq!(server.request("POST", "/api/speech/configuration", "{}").0, 501);
-    assert_eq!(server.request("POST", "/v1/audio/speech", "{}").0, 501);
+    let (code, error) = server.request("POST", "/v1/audio/speech", "{}");
+    assert_eq!(code, 501, "{error}");
+    assert_eq!(error["error"]["code"], "audio_speech_unavailable");
+    assert_eq!(server.request("POST", "/api/speech/stale/cancel", "{}").0, 501);
     assert_eq!(server.request("DELETE", "/api/speech/configuration", "").0, 501);
 }

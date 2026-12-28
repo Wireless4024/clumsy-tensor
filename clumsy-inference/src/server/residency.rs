@@ -13,14 +13,6 @@ pub(super) enum Retention {
     Release,
 }
 
-fn memory_pressure(error: &anyhow::Error) -> bool {
-    error.is::<clumsy_nn::resource::Denied>()
-        || clumsy_tensor::memory::is_memory_pressure(error)
-        || error
-            .downcast_ref::<ApiError>()
-            .is_some_and(|e| e.code == "memory_admission_failed")
-}
-
 /// A numerical value stays bound to its execution owner and persistent backing.
 /// Request workspaces and outputs belong to their active operation instead.
 pub(super) struct Resident<T> {
@@ -136,20 +128,8 @@ impl Recipe {
         }
         // HTTP bodies can queue even during an initial load or replacement,
         // when the loader itself doesn't hold a request permit.
-        let workspace_bytes = transport::retained_ingress_bytes(service.capacity)?
-            .checked_add(permit.map_or(0, |permit| permit.phase_workspace.get()))
-            .context("text request workspace overflow")?;
-        let host_bytes = service
-            .artifacts
-            .borrow()
-            .managed_bytes()
-            .checked_add(workspace_bytes)
-            .and_then(|bytes| bytes.checked_add(service.output_budget.managed_bytes()))
-            .context("retained host extent overflow")?;
-        #[cfg(any(feature = "image-io", test))]
-        let host_bytes = host_bytes
-            .checked_add(service.media_budget.managed_bytes())
-            .context("retained source media extent overflow")?;
+        let workspace = permit.map_or(0, |permit| permit.phase_workspace.get());
+        let host = service.retained_host(resources::HostPhase::Request(workspace))?;
         let device = self.device.open().context("open serving device")?;
         *service.device.borrow_mut() = Some(device.clone());
         let _observation = LoadObservation {
@@ -159,7 +139,7 @@ impl Recipe {
         };
         let loaded = service
             .tuning
-            .serving(self.plan.load_with_resources(device.clone(), host_bytes, peer))
+            .serving(self.plan.load_with_resources(device.clone(), host.total, peer))
             .await;
         let mut model = loaded?;
         *service.resources.bundle.borrow_mut() = self.plan.resource_bundle();
@@ -202,7 +182,7 @@ impl Recipe {
             let workspace = inputs.reserve(
                 "text_request",
                 clumsy_nn::resource::Arena::Host { pinned: false },
-                workspace_bytes,
+                host.workspace,
             );
             inputs.component("text_request", [workspace])?;
             service.check_checkpoint_resources(&inputs)?;
@@ -671,12 +651,12 @@ pub(super) async fn restore(
                     if let Some(error) = error.downcast_ref::<ApiError>() {
                         return error.clone();
                     }
-                    let (status, code) = if memory_pressure(&error) {
-                        (StatusCode::SERVICE_UNAVAILABLE, "memory_admission_failed")
+                    let message = format!("restore original model: {error:#}");
+                    if resources::memory_pressure(&error) {
+                        ApiError::memory_failure(message)
                     } else {
-                        (StatusCode::INTERNAL_SERVER_ERROR, "model_restore_failed")
-                    };
-                    ApiError::new(status, code, format!("restore original model: {error:#}"))
+                        ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "model_restore_failed", message)
+                    }
                 })
         }.fuse() => result,
     };

@@ -1188,7 +1188,7 @@ impl Service {
                         cancel.cancel(ApiError::slow());
                     }
                 });
-                let retained = image::retained_host_bytes(self)?;
+                let retained = self.retained_host(resources::HostPhase::ImageTool)?.total;
                 let generated = self
                     .images
                     .run_tool(
@@ -1250,11 +1250,10 @@ impl Service {
                 if operation.meta.tools.residency == residency::Policy::ReleaseReplay
                     && let Err(rollback) = self.restore_after_tool(operation).await
                 {
-                    return Err(ApiError::new(
-                        StatusCode::SERVICE_UNAVAILABLE,
-                        "memory_admission_failed",
-                        format!("{}; rollback failed: {}", error.message, rollback.message),
-                    ));
+                    return Err(ApiError::memory_failure(format!(
+                        "{}; rollback failed: {}",
+                        error.message, rollback.message
+                    )));
                 }
                 return Err(error);
             }

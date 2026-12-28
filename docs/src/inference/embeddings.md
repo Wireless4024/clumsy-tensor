@@ -171,7 +171,9 @@ bytes are released, including slow clients that outlive numerical execution.
 Disconnecting the caller cancels its request. To cancel an observed active job,
 send `{}` to `POST /api/embeddings/<job-id>/cancel`. Wait for `busy:false` before
 reconfiguration or removal. Configuration and referenced model storage are
-protected while embedding work owns them. A resource denial returns HTTP 503
+protected while embedding work owns them. If owned model removal is in progress,
+starting an embedding job returns HTTP 409 with `model_removal_busy`.
+A resource denial returns HTTP 503
 with `memory_admission_failed`; invalid model, input, dimension or format fields
 return HTTP 400.
 

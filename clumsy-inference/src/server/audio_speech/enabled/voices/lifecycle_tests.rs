@@ -135,7 +135,7 @@ async fn save_memory_denial_retains_preview_and_retries_same_id() -> Result<()> 
     let status = settled(&controller, RESERVED).await;
     assert_eq!(status["audio_speech"]["job"]["state"], "succeeded");
     let retained = {
-        let preview = controller.speech.state.preview.borrow();
+        let preview = controller.speech.extra.preview.borrow();
         let preview = preview.as_ref().expect("successful Design retains its preview");
         assert_eq!(preview.id, preview_id);
         Rc::downgrade(preview)
@@ -170,7 +170,7 @@ async fn save_memory_denial_retains_preview_and_retries_same_id() -> Result<()> 
         "failed Save released the retained preview"
     );
     assert_eq!(
-        controller.speech.state.preview.borrow().as_ref().unwrap().id,
+        controller.speech.extra.preview.borrow().as_ref().unwrap().id,
         preview_id
     );
     fixture.assert_unpublished(VOICE);
@@ -185,7 +185,7 @@ async fn save_memory_denial_retains_preview_and_retries_same_id() -> Result<()> 
     assert_eq!(succeeded["audio_speech"]["job"]["state"], "succeeded");
     assert_eq!(succeeded["audio_speech"]["job"]["voice"], VOICE);
     assert_eq!(succeeded["audio_speech"]["job"]["preview_id"], preview_id);
-    assert!(controller.speech.state.preview.borrow().is_none());
+    assert!(controller.speech.extra.preview.borrow().is_none());
     assert!(retained.upgrade().is_none(), "successful Save retained a preview owner");
     let directory = fixture.voice_directory(VOICE);
     let mut files = std::fs::read_dir(&directory)?

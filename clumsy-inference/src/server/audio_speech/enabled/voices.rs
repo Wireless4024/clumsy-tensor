@@ -82,15 +82,6 @@ enum Completed {
     Design(Rc<Preview>),
     Save(Box<speech_profiles::VoiceMetadata>),
 }
-fn configured(controller: &Controller) -> Result<Rc<Configured>, ApiError> {
-    controller.speech.configured.borrow().clone().ok_or_else(|| {
-        ApiError::new(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "speech_not_configured",
-            "configure a speech profile through /api/speech/configuration",
-        )
-    })
-}
 fn designer(config: &Configured) -> Result<&Synthesizer, ApiError> {
     if config.synthesizer.config().tts_model_type != ModelKind::Base {
         return Err(ApiError::invalid(
@@ -121,7 +112,7 @@ fn cancelled(cancel: &engine::Cancellation) -> anyhow::Result<()> {
 }
 pub(crate) fn list_voices(controller: &Controller) -> Result<Response<ResponseBody>, ApiError> {
     let _permit = controller.admit_transport()?;
-    let config = configured(controller)?;
+    let config = controller.speech.configuration()?;
     let voices = config
         .profile
         .voices(Some(config.synthesizer.identity()))
@@ -173,7 +164,7 @@ fn prepare_job(action: Action, body: &[u8], config: &Configured, controller: &Co
                 .map_err(|error| ApiError::invalid("input", format!("{error:#}")))?;
             // A new validated design replaces the one retained preview. Releasing
             // it before reservation also permits regeneration at capacity one.
-            controller.speech.state.preview.borrow_mut().take();
+            controller.speech.extra.preview.borrow_mut().take();
             let bytes = 56 + generation.max_frames as u64 * 1920 * 4;
             let output = controller.output_budget.reserve(bytes)?;
             Ok(Job::Design {
@@ -207,7 +198,7 @@ fn prepare_job(action: Action, body: &[u8], config: &Configured, controller: &Co
             }
             let preview = controller
                 .speech
-                .state
+                .extra
                 .preview
                 .borrow()
                 .clone()
@@ -236,21 +227,6 @@ fn prepare_job(action: Action, body: &[u8], config: &Configured, controller: &Co
             })
         }
     }
-}
-fn retained_host(controller: &Controller) -> Result<u64, ApiError> {
-    let transport = transport::retained_ingress_bytes(controller.capacity)?;
-    let retained = controller
-        .artifacts
-        .borrow()
-        .managed_bytes()
-        .checked_add(controller.output_budget.managed_bytes())
-        .and_then(|bytes| bytes.checked_add(transport))
-        .ok_or_else(|| ApiError::internal("speech retained host extent overflow"))?;
-    #[cfg(any(feature = "image-io", test))]
-    let retained = retained
-        .checked_add(controller.media_budget.managed_bytes())
-        .ok_or_else(|| ApiError::internal("speech retained media extent overflow"))?;
-    Ok(retained)
 }
 impl Job {
     fn status(&self, id: &str, action: Action) -> Value {
@@ -300,7 +276,7 @@ impl Job {
         };
         match self {
             Self::Design { request, output, .. } => {
-                phase(state, "synthesizing");
+                state.phase("synthesizing");
                 let speech = designer(config)?
                     .synthesize_checked(
                         &request.input,
@@ -311,7 +287,7 @@ impl Job {
                         || cancelled(cancel),
                     )
                     .await
-                    .map_err(|error| execution_error(error, state))?;
+                    .map_err(|error| ApiError::execution(error, &state.job, None, config.settings.phase_memory))?;
                 Ok(Prepared::Design {
                     request,
                     speech,
@@ -323,14 +299,14 @@ impl Job {
                 preview,
                 samples,
             } => {
-                phase(state, "preparing");
+                state.phase("preparing");
                 // The native preparation owner includes the decoded samples in
                 // admission exactly once. The WAV is already in output_budget.
                 let speaker = config
                     .synthesizer
                     .prepare_speaker_checked(&samples, 24_000, device, options, || cancelled(cancel))
                     .await
-                    .map_err(|error| execution_error(error, state))?;
+                    .map_err(|error| ApiError::execution(error, &state.job, None, config.settings.phase_memory))?;
                 Ok(Prepared::Save {
                     request,
                     preview,
@@ -345,6 +321,7 @@ impl Prepared {
         self,
         id: &str,
         config: &Configured,
+        previews: &Previews,
         state: &State,
         cancel: &engine::Cancellation,
     ) -> Result<Completed, ApiError> {
@@ -357,7 +334,7 @@ impl Prepared {
                 speech,
                 output,
             } => {
-                phase(state, "encoding");
+                state.phase("encoding");
                 if speech.sample_rate != 24_000
                     || speech.frames == 0
                     || speech.frames > config.settings.max_frames
@@ -385,7 +362,7 @@ impl Prepared {
                 if cancel.is_cancelled() {
                     return Err(ApiError::cancelled());
                 }
-                *state.preview.borrow_mut() = Some(preview.clone());
+                *previews.preview.borrow_mut() = Some(preview.clone());
                 Ok(Completed::Design(preview))
             }
             Self::Save {
@@ -393,7 +370,7 @@ impl Prepared {
                 preview,
                 speaker,
             } => {
-                phase(state, "saving");
+                state.phase("saving");
                 let prompt = speaker.to_safetensors().map_err(ApiError::internal)?;
                 let metadata = speech_profiles::VoiceMetadata {
                     format: speech_profiles::VOICE_FORMAT.into(),
@@ -422,7 +399,7 @@ impl Prepared {
                     .map_err(|error| ApiError::invalid("voice", format!("{error:#}")))?;
                 // Publication is the terminal action; a successful saved voice
                 // no longer needs a server-retained preview byte reservation.
-                state.preview.borrow_mut().take();
+                previews.preview.borrow_mut().take();
                 Ok(Completed::Save(Box::new(metadata)))
             }
         }
@@ -438,7 +415,7 @@ async fn run(
     permit.enqueue(controller)?;
     let text = controller.pending_instance().ok();
     let body = body_limit(request, BODY_LIMIT).await?;
-    let config = configured(controller)?;
+    let config = controller.speech.configuration()?;
     futures_util::select_biased! {
         read = peer.peer_read().fuse() => return Err(transport::peer_error(read)),
         ready = permit.wait_turn().fuse() => ready?,
@@ -448,7 +425,8 @@ async fn run(
     let operation = controller.speech.begin(controller)?;
     let work = prepare_job(action, &body, &config, controller)?;
     drop(body);
-    let retained = retained_host(controller)?;
+    let retained = controller.retained_host(resources::HostPhase::Request(0))?.total;
+    let previews = controller.speech.extra.clone();
     let id = controller.id("speech");
     let response_id = id.clone();
     let state = operation.0.clone();
@@ -462,7 +440,7 @@ async fn run(
     let shared = controller.shared.clone();
     let worker = clumsy_runtime::spawn(async move {
         let started = Instant::now();
-        phase(&state, "suspending_text");
+        state.phase("suspending_text");
         let suspended = futures_util::select_biased! {
             error = cancel.wait().fuse() => Err(error),
             result = residency::prepare_media(&shared, text.as_ref(), &permit, &cancel).fuse() => result,
@@ -491,13 +469,13 @@ async fn run(
                 };
                 // Drained accepted file I/O precedes the final device fence and
                 // the atomic persistence/response publication phase.
-                phase(&state, "draining");
+                state.phase("draining");
                 let cleanup = crate::drain(device).await.map_err(ApiError::internal);
                 cleanup.and(result)
             }
             Err(error) => Err(error),
         };
-        let result = result.and_then(|prepared| prepared.publish(&id, &config, &state, &cancel));
+        let result = result.and_then(|prepared| prepared.publish(&id, &config, &previews, &state, &cancel));
         if let Some(job) = state.job.borrow_mut().as_mut() {
             job["state"] = match &result {
                 Ok(_) => "succeeded",

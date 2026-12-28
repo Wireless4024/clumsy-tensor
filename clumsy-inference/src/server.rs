@@ -104,6 +104,7 @@ mod fixture;
 mod hub_search;
 mod image_generation;
 mod image_profiles;
+mod lane;
 mod library;
 mod library_exports;
 mod lifecycle;
@@ -138,6 +139,7 @@ use engine::{
     Output,
     Prepared,
 };
+use lane::Managed;
 use lifecycle::{
     Controller,
     ModelState,

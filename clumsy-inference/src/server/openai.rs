@@ -387,25 +387,12 @@ fn image_url<'a>(input: &Input<'a>) -> Option<&'a str> {
 }
 pub(super) fn models(controller: &Controller) -> Response<ResponseBody> {
     let mut data = models::entries(controller);
-    if let Some(model) = controller.embeddings.model() {
-        data.push(json!({"id":model,"object":"model","created":0,"owned_by":"local",
-            "capabilities":controller.embeddings.capabilities()}));
-    }
-    if let Some(model) = controller.images.model() {
-        data.push(json!({"id":model,"object":"model","created":0,"owned_by":"local","capabilities":{"chat":false}}));
-    }
-    if let Some(model) = controller.audio.model() {
-        let mut capabilities = controller.audio.capabilities();
-        capabilities["chat"] = false.into();
-        data.push(json!({"id":model,"object":"model","created":0,"owned_by":"local",
-            "capabilities":capabilities}));
-    }
-    if let Some(model) = controller.speech.model() {
-        let mut capabilities = controller.speech.capabilities().unwrap_or_else(|| json!({}));
-        capabilities["chat"] = false.into();
-        data.push(json!({"id":model,"object":"model","created":0,"owned_by":"local",
-            "capabilities":capabilities}));
-    }
+    data.extend(
+        controller
+            .lanes()
+            .into_iter()
+            .filter_map(|(_, lane)| lane.model_entry()),
+    );
     json_response(StatusCode::OK, json!({"object":"list","data":data}))
 }
 pub(super) fn usage(input_tokens: usize, output_tokens: usize, cached_tokens: u32) -> Value {

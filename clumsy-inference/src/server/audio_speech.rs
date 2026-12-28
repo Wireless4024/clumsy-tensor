@@ -30,7 +30,6 @@ mod enabled {
     use std::num::NonZeroUsize;
     use std::path::Path;
     mod voices;
-    use clumsy_nn::resource::Denied;
     use clumsy_transformer::qwen::qwen3_tts::{
         PreparedSpeaker,
         StreamingOptions,
@@ -46,6 +45,7 @@ mod enabled {
             ModelKind,
         },
     };
+    use lane::State;
     pub(crate) use voices::{
         design,
         list_voices,
@@ -85,14 +85,54 @@ mod enabled {
             .map_err(|e| ApiError::invalid("configuration", format!("{e:#}")))?;
         parse_device(&settings.device).and_then(compiled_device)
     }
-    struct Configured {
+    #[derive(Default)]
+    pub(in crate::server) struct Previews {
+        preview: RefCell<Option<Rc<voices::Preview>>>,
+    }
+    pub(in crate::server) struct Configured {
         settings: Settings,
         selector: DeviceSelector,
         synthesizer: Synthesizer,
         designer: Option<Synthesizer>,
         profile: Profile,
     }
-    impl Configured {
+    pub(in crate::server) type Manager = lane::Manager<Configured>;
+    impl lane::Configuration for Configured {
+        type Extra = Rc<Previews>;
+        fn reset(extra: &Self::Extra) {
+            extra.preview.borrow_mut().take();
+        }
+        const BUSY: &'static str = "speech_busy";
+        const NOT_FOUND: &'static str = "speech_not_found";
+        const NOT_CONFIGURED: (&'static str, &'static str) = (
+            "speech_not_configured",
+            "configure a speech profile through /api/speech/configuration",
+        );
+        fn model(&self) -> &str {
+            &self.settings.model
+        }
+        fn settings(&self) -> &impl Serialize {
+            &self.settings
+        }
+        const CANCEL_LIMIT: usize = BODY_LIMIT;
+        fn references_storage(&self, storage: &Path) -> Result<bool> {
+            if self.settings.references_storage(storage)? {
+                return Ok(true);
+            }
+            for source in std::iter::once(&self.synthesizer).chain(self.designer.as_ref()) {
+                let directory = source.source_directory();
+                let codec = directory.join("speech_tokenizer");
+                if profiles::models::paths_reference_storage(storage, [directory, codec.as_path()])? {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        }
+        fn extend_status(manager: &Manager, status: &mut Value) {
+            let config = manager.configured.borrow();
+            status["profile"] = json!(config.as_ref().map(|c| &c.profile.id));
+            status["profile_directory"] = json!(config.as_ref().and_then(|c| c.profile.directory.as_ref()));
+        }
         fn capabilities(&self) -> Value {
             let config = &self.synthesizer.config().talker_config;
             let mut voices = config.spk_id.keys().cloned().collect::<Vec<_>>();
@@ -123,120 +163,6 @@ mod enabled {
                     "independent_predictor":true,"native_seed_replay":true}})
         }
     }
-    #[derive(Default)]
-    struct State {
-        busy: Cell<bool>,
-        job: RefCell<Option<Value>>,
-        cancel: RefCell<Option<Rc<engine::Cancellation>>>,
-        progress: RefCell<LoadProgress>,
-        changed: Notify,
-        preview: RefCell<Option<Rc<voices::Preview>>>,
-    }
-    struct Operation(Rc<State>);
-    impl Drop for Operation {
-        fn drop(&mut self) {
-            self.0.cancel.borrow_mut().take();
-            self.0.busy.set(false);
-            self.0.changed.notify_waiters();
-        }
-    }
-    #[derive(Default)]
-    pub(crate) struct Manager {
-        configured: RefCell<Option<Rc<Configured>>>,
-        state: Rc<State>,
-        worker: RefCell<Option<clumsy_runtime::JoinHandle<()>>>,
-        closing: Cell<bool>,
-    }
-    impl Drop for Manager {
-        fn drop(&mut self) {
-            if let Some(worker) = self.worker.get_mut() {
-                worker.abort();
-            }
-        }
-    }
-    impl Manager {
-        pub fn references_storage(&self, storage: &Path) -> Result<bool> {
-            let configured = self.configured.borrow();
-            let Some(config) = configured.as_ref() else {
-                return Ok(false);
-            };
-            if config.settings.references_storage(storage)? {
-                return Ok(true);
-            }
-            for source in std::iter::once(&config.synthesizer).chain(config.designer.as_ref()) {
-                let directory = source.source_directory();
-                let codec = directory.join("speech_tokenizer");
-                if profiles::models::paths_reference_storage(storage, [directory, codec.as_path()])? {
-                    return Ok(true);
-                }
-            }
-            Ok(false)
-        }
-
-        pub fn busy(&self) -> bool {
-            self.state.busy.get()
-        }
-        pub fn model(&self) -> Option<String> {
-            self.configured
-                .borrow()
-                .as_ref()
-                .map(|config| config.settings.model.clone())
-        }
-        pub fn capabilities(&self) -> Option<Value> {
-            self.configured.borrow().as_ref().map(|config| config.capabilities())
-        }
-        pub fn status(&self) -> Value {
-            json!({"enabled":true,"busy":self.busy(),
-                "configuration":self.configured.borrow().as_ref().map(|config| &config.settings),
-                "profile":self.configured.borrow().as_ref().map(|config| &config.profile.id),
-                "profile_directory":self.configured.borrow().as_ref().and_then(|config| config.profile.directory.as_ref()),
-                "capabilities":self.capabilities(),"job":*self.state.job.borrow(),
-                "load":self.state.progress.borrow().snapshot()})
-        }
-        fn begin(&self, controller: &Controller) -> Result<Operation, ApiError> {
-            if controller.removing.get() {
-                return Err(ApiError::new(
-                    StatusCode::CONFLICT,
-                    "model_removal_busy",
-                    "wait for owned model removal before starting speech work",
-                ));
-            }
-            if self.closing.get() || matches!(controller.state(), "stopping" | "unloading") {
-                return Err(ApiError::new(
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    "model_transition",
-                    "wait for server cleanup to finish",
-                ));
-            }
-            if self.state.busy.replace(true) {
-                return Err(ApiError::new(
-                    StatusCode::CONFLICT,
-                    "speech_busy",
-                    "wait for speech and cleanup to finish",
-                ));
-            }
-            Ok(Operation(self.state.clone()))
-        }
-        pub async fn shutdown(&self) {
-            self.closing.set(true);
-            if let Some(cancel) = self.state.cancel.borrow().as_ref() {
-                cancel.cancel(ApiError::cancelled());
-            }
-            let worker = self.worker.borrow_mut().take();
-            if let Some(worker) = worker {
-                let _ = worker.await;
-            }
-            loop {
-                let changed = self.state.changed.notified();
-                if !self.busy() {
-                    break;
-                }
-                changed.await;
-            }
-            self.configured.borrow_mut().take();
-            self.state.preview.borrow_mut().take();
-        }
-    }
     pub(crate) async fn configure(
         request: Request<Incoming>,
         controller: &Controller,
@@ -254,19 +180,8 @@ mod enabled {
         profile.requested.settings.resolve_sources(controller).await?;
         let settings = profile.requested.settings.clone();
         let selector = validate_settings(&settings)?;
-        if !controller.fifo.is_idle() {
-            return Err(ApiError::new(
-                StatusCode::CONFLICT,
-                "speech_busy",
-                "wait for queued inference and cleanup before changing speech configuration",
-            ));
-        }
-        let operation = controller.speech.begin(controller)?;
-        let progress = LoadProgress::default();
-        *operation.0.progress.borrow_mut() = progress.clone();
-        *operation.0.job.borrow_mut() = None;
-        let cancel = Rc::new(engine::Cancellation::default());
-        *operation.0.cancel.borrow_mut() = Some(cancel.clone());
+        let operation = controller.speech.begin_change(controller)?;
+        let (cancel, progress) = operation.configuring();
         let owner = residency::CancelOnDrop(cancel.clone());
         let synthesizer = {
             let opening = async {
@@ -353,14 +268,13 @@ mod enabled {
                 .save(false)
                 .map_err(|e| ApiError::invalid("profile", format!("{e:#}")))?;
         }
-        *controller.speech.configured.borrow_mut() = Some(Rc::new(Configured {
+        controller.speech.replace_configuration(Some(Configured {
             settings,
             selector,
             synthesizer,
             designer,
             profile,
         }));
-        controller.speech.state.preview.borrow_mut().take();
         drop(owner);
         drop(operation);
         Ok(json_response(StatusCode::OK, controller.speech.status()))
@@ -392,48 +306,6 @@ mod enabled {
                 .map_err(|e| ApiError::invalid("profile", format!("{e:#}")))?;
         }
         Ok(json_response(StatusCode::OK, profile.snapshot()))
-    }
-
-    pub(crate) fn clear(controller: &Controller) -> Result<Response<ResponseBody>, ApiError> {
-        if !controller.fifo.is_idle() {
-            return Err(ApiError::new(
-                StatusCode::CONFLICT,
-                "speech_busy",
-                "wait for queued inference and cleanup before clearing speech configuration",
-            ));
-        }
-        let operation = controller.speech.begin(controller)?;
-        controller.speech.configured.borrow_mut().take();
-        controller.speech.state.preview.borrow_mut().take();
-        drop(operation);
-        Ok(json_response(StatusCode::OK, controller.speech.status()))
-    }
-    pub(crate) async fn cancel(
-        request: Request<Incoming>,
-        controller: &Controller,
-        id: &str,
-    ) -> Result<Response<ResponseBody>, ApiError> {
-        #[derive(Deserialize)]
-        #[serde(deny_unknown_fields)]
-        struct Empty {}
-        let _: Empty = serde_json::from_slice(&body_limit(request, BODY_LIMIT).await?)
-            .map_err(|e| ApiError::invalid("body", e.to_string()))?;
-        let state = &controller.speech.state;
-        let mut job = state.job.borrow_mut();
-        let Some(job) = job.as_mut().filter(|job| job["id"].as_str() == Some(id)) else {
-            return Err(ApiError::new(
-                StatusCode::NOT_FOUND,
-                "speech_not_found",
-                "speech request not found",
-            ));
-        };
-        if state.busy.get()
-            && let Some(cancel) = state.cancel.borrow().as_ref()
-        {
-            job["state"] = "cancelling".into();
-            cancel.cancel(ApiError::cancelled());
-        }
-        Ok(json_response(StatusCode::OK, job.clone()))
     }
 
     #[derive(Deserialize)]
@@ -579,27 +451,6 @@ mod enabled {
             })
         }
     }
-    fn phase(state: &State, phase: &str) {
-        if let Some(job) = state.job.borrow_mut().as_mut() {
-            job["phase"] = phase.into();
-        }
-    }
-    fn execution_error(error: anyhow::Error, state: &State) -> ApiError {
-        if let Some(error) = error.downcast_ref::<ApiError>() {
-            error.clone()
-        } else if let Some(denied) = error.downcast_ref::<Denied>() {
-            if let Some(job) = state.job.borrow_mut().as_mut() {
-                job["memory_admission"] = json!(denied.report);
-            }
-            ApiError::new(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "memory_admission_failed",
-                format!("{error:#}"),
-            )
-        } else {
-            ApiError::internal(format!("{error:#}"))
-        }
-    }
     enum WorkResult {
         Wav(Synthesis),
         Stream(SynthesisSummary),
@@ -627,13 +478,7 @@ mod enabled {
             ));
         }
         let controls = header.or(request.controls.take()).unwrap_or_default();
-        let config = controller.speech.configured.borrow().clone().ok_or_else(|| {
-            ApiError::new(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "speech_not_configured",
-                "configure a speech profile through /api/speech/configuration",
-            )
-        })?;
+        let config = controller.speech.configuration()?;
         let generation = request.options(&config.settings, &controls)?;
         let streaming = request.streaming(&controls)?;
         let sse = request.sse()?;
@@ -670,18 +515,7 @@ mod enabled {
         let output = controller.output_budget.reserve(output_bytes)?;
         // Current output reservation is already included in managed_bytes.
         // Numerical PCM and codec state remain separately admitted by Synthesizer.
-        let transport = transport::retained_ingress_bytes(controller.capacity)?;
-        let retained = controller
-            .artifacts
-            .borrow()
-            .managed_bytes()
-            .checked_add(controller.output_budget.managed_bytes())
-            .and_then(|bytes| bytes.checked_add(transport))
-            .ok_or_else(|| ApiError::internal("speech retained host extent overflow"))?;
-        #[cfg(any(feature = "image-io", test))]
-        let retained = retained
-            .checked_add(controller.media_budget.managed_bytes())
-            .ok_or_else(|| ApiError::internal("speech retained media extent overflow"))?;
+        let retained = controller.retained_host(resources::HostPhase::Request(0))?.total;
         let operation = controller.speech.begin(controller)?;
         let id = controller.id("speech");
         let response_id = id.clone();
@@ -713,7 +547,7 @@ mod enabled {
         let shared = controller.shared.clone();
         let worker = clumsy_runtime::spawn(async move {
             let started = Instant::now();
-            phase(&state, "suspending_text");
+            state.phase("suspending_text");
             let suspended = futures_util::select_biased! {
                 error = cancel.wait().fuse() => Err(error),
                 result = residency::prepare_media(&shared, text.as_ref(), &permit, &cancel).fuse() => result,
@@ -729,7 +563,7 @@ mod enabled {
                     .map_err(ApiError::internal)
             }) {
                 Ok((retained, device)) => {
-                    phase(&state, "synthesizing");
+                    state.phase("synthesizing");
                     let result =
                         match clumsy_runtime::Runtime::new() {
                             Ok(mut runtime) => {
@@ -779,13 +613,15 @@ mod enabled {
                                                 .await
                                                 .map(WorkResult::Wav)
                                         };
-                                    result.map_err(|error| execution_error(error, &state))
+                                    result.map_err(|error| {
+                                        ApiError::execution(error, &state.job, None, config.settings.phase_memory)
+                                    })
                                 })
                                 .await
                             }
                             Err(error) => Err(ApiError::internal(error)),
                         }; // Nested work has drained accepted loading I/O.
-                    phase(&state, "draining");
+                    state.phase("draining");
                     let cleanup = crate::drain(device).await.map_err(ApiError::internal);
                     cleanup.and(result)
                 }
@@ -1011,82 +847,4 @@ mod enabled {
 }
 
 #[cfg(not(feature = "audio-io"))]
-#[derive(Default)]
-pub(super) struct Manager {}
-#[cfg(not(feature = "audio-io"))]
-impl Manager {
-    pub fn references_storage(&self, _: &std::path::Path) -> Result<bool> {
-        Ok(false)
-    }
-
-    pub fn busy(&self) -> bool {
-        false
-    }
-    pub fn model(&self) -> Option<String> {
-        None
-    }
-    pub fn capabilities(&self) -> Option<Value> {
-        None
-    }
-    pub fn status(&self) -> Value {
-        json!({"enabled":false,"busy":false,"configuration":null,"job":null})
-    }
-    pub async fn shutdown(&self) {}
-}
-#[cfg(not(feature = "audio-io"))]
-fn disabled() -> ApiError {
-    ApiError::new(
-        StatusCode::NOT_IMPLEMENTED,
-        "audio_speech_unavailable",
-        "this executable requires audio-io for speech synthesis",
-    )
-}
-#[cfg(not(feature = "audio-io"))]
-pub(super) async fn configure(_: Request<Incoming>, _: &Controller) -> Result<Response<ResponseBody>, ApiError> {
-    Err(disabled())
-}
-#[cfg(not(feature = "audio-io"))]
-pub(super) fn clear(_: &Controller) -> Result<Response<ResponseBody>, ApiError> {
-    Err(disabled())
-}
-#[cfg(not(feature = "audio-io"))]
-pub(super) async fn cancel(_: Request<Incoming>, _: &Controller, _: &str) -> Result<Response<ResponseBody>, ApiError> {
-    Err(disabled())
-}
-#[cfg(not(feature = "audio-io"))]
-pub(super) async fn synthesize(
-    _: Request<Incoming>,
-    _: &Controller,
-    _: LocalSocket,
-) -> Result<Response<ResponseBody>, ApiError> {
-    Err(disabled())
-}
-
-#[cfg(not(feature = "audio-io"))]
-pub(super) fn list_profiles(_: &Controller) -> Result<Response<ResponseBody>, ApiError> {
-    Err(disabled())
-}
-#[cfg(not(feature = "audio-io"))]
-pub(super) fn list_voices(_: &Controller) -> Result<Response<ResponseBody>, ApiError> {
-    Err(disabled())
-}
-#[cfg(not(feature = "audio-io"))]
-pub(super) async fn profile(_: Request<Incoming>, _: &Controller, _: bool) -> Result<Response<ResponseBody>, ApiError> {
-    Err(disabled())
-}
-#[cfg(not(feature = "audio-io"))]
-pub(super) async fn design(
-    _: Request<Incoming>,
-    _: &Controller,
-    _: LocalSocket,
-) -> Result<Response<ResponseBody>, ApiError> {
-    Err(disabled())
-}
-#[cfg(not(feature = "audio-io"))]
-pub(super) async fn save_voice(
-    _: Request<Incoming>,
-    _: &Controller,
-    _: LocalSocket,
-) -> Result<Response<ResponseBody>, ApiError> {
-    Err(disabled())
-}
+pub(super) type Manager = lane::Disabled;

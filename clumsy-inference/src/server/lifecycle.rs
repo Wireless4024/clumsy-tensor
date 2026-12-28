@@ -135,6 +135,14 @@ impl Controller {
         }
     }
 
+    pub(super) fn lanes(&self) -> [(&'static str, &dyn Managed); 4] {
+        [
+            ("embeddings", &self.embeddings),
+            ("image_generation", &self.images),
+            ("audio_transcription", &self.audio),
+            ("audio_speech", &self.speech),
+        ]
+    }
     pub fn status(&self) -> Value {
         let mut status = if let Some(service) = self.default.borrow().as_ref() {
             service.status()
@@ -159,10 +167,9 @@ impl Controller {
         status["artifacts_revision"] = self.artifacts.borrow().revision.into();
         status["downloads"] = self.downloads.list();
         status["exports"] = self.exports.list();
-        status["image_generation"] = self.images.status();
-        status["audio_transcription"] = self.audio.status();
-        status["audio_speech"] = self.speech.status();
-        status["embeddings"] = self.embeddings.status();
+        for (name, lane) in self.lanes() {
+            status[name] = lane.status();
+        }
         status["speech_output"] = self.output_budget.status();
         status["scheduler"] = self.fifo.status();
         status["host_cache_bytes"] = self
@@ -303,10 +310,12 @@ impl Controller {
         {
             return Ok(true);
         }
-        Ok(self.images.references_storage(storage)?
-            || self.audio.references_storage(storage)?
-            || self.speech.references_storage(storage)?
-            || self.embeddings.references_storage(storage)?)
+        for (_, lane) in self.lanes() {
+            if lane.references_storage(storage)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
     pub fn can_change(&self) -> Result<(), ApiError> {
         if self.closing.get()
@@ -314,10 +323,7 @@ impl Controller {
             || self.preparing.get()
             || self.unloading.get()
             || !self.fifo.is_idle()
-            || self.images.busy()
-            || self.audio.busy()
-            || self.speech.busy()
-            || self.embeddings.busy()
+            || self.lanes().iter().any(|(_, lane)| lane.busy())
             || self
                 .default
                 .borrow()

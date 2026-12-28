@@ -362,18 +362,6 @@ impl ArtifactStore {
     }
 }
 
-pub(super) fn retained_host_bytes(service: &Service) -> Result<u64, ApiError> {
-    let bytes = service
-        .artifacts
-        .borrow()
-        .managed_bytes()
-        .checked_add(service.output_budget.managed_bytes())
-        .and_then(|bytes| bytes.checked_add(image_generation::TOOL_WORKSPACE_BYTES));
-    #[cfg(any(feature = "image-io", test))]
-    let bytes = bytes.and_then(|bytes| bytes.checked_add(service.media_budget.managed_bytes()));
-    bytes.ok_or_else(|| ApiError::internal("image tool retained host extent overflow"))
-}
-
 pub(super) fn complete(
     service: &Service,
     operation: &engine::Operation,
