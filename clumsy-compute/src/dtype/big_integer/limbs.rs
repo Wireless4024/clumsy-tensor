@@ -114,7 +114,7 @@ fn shr_small(value: &mut [u32], bits: u32) {
 #[inline(never)]
 pub(in crate::dtype) fn div_rem(dividend: &mut [u32], divisor: &mut [u32], quotient: &mut [u32]) {
     let n = significant(divisor);
-    assert!(n != 0, "attempt to divide UBigInteger by zero");
+    assert!(n != 0, "attempt to divide a big integer by zero");
     let m = significant(dividend);
     quotient.fill(0);
     if m < n {

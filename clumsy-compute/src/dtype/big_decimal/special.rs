@@ -348,6 +348,60 @@ fn deflated_integral<const A: usize>(
     }
 }
 
+// For s>1 the terms after the first sum to less than
+// 2^-s + integral_2^inf x^-s dx = 2^-s*(s+1)/(s-1), which is below 1/(s-1) and,
+// from s=3, below 2^(1-s). Order zero therefore lies strictly inside
+//     1 < zeta(s) < 1 + 1/(s-1),      1 - 1/(s-1) < zeta(s) - 1/(s-1) < 1.
+// Once 2^-s is below the working precision the series cannot show on which
+// side of 1, or of 1-1/(s-1), its value lies. Directed rounding needs that
+// side, so the enclosure is intersected with these bounds.
+#[inline(never)]
+fn zeta_limits<const A: usize>(
+    value: Bounds<A>,
+    s: Work<A>,
+    order: usize,
+    deflated: bool,
+    d: &Directed,
+) -> Result<Bounds<A>, DecimalError> {
+    if order != 0 || s <= Work::ONE {
+        return Ok(value);
+    }
+    if !deflated {
+        return Ok(Bounds {
+            lo: value.lo.max(Work::ONE),
+            hi: value.hi,
+        });
+    }
+    let pole = Bounds::int(1).div(Bounds::point(s).sub(Bounds::int(1), d)?, d)?;
+    Ok(Bounds {
+        lo: value.lo.max(Work::ONE.sub_with_context(pole.hi, &d.down)?),
+        hi: value.hi.min(Work::ONE),
+    })
+}
+
+// Order zero without the series. Beyond s=4p+1 at working precision p the
+// terms after the first sum to less than 2^(1-s) < 16^-p < 10^-p, and q^-s may
+// no longer fit the exponent range that the series needs.
+#[inline(never)]
+fn zeta_without_series<const A: usize>(
+    s: Work<A>,
+    deflated: bool,
+    d: &Directed,
+) -> Result<Option<Bounds<A>>, DecimalError> {
+    let precision = i64::from(d.down.precision());
+    if s <= integer(4 * precision + 1) {
+        return Ok(None);
+    }
+    let mut value = Bounds {
+        lo: Work::ONE,
+        hi: Work::ONE.add_with_context(Work::from_parts(BigInteger::ONE, precision), &d.up)?,
+    };
+    if deflated {
+        value = value.sub(Bounds::int(1).div(Bounds::point(s).sub(Bounds::int(1), d)?, d)?, d)?;
+    }
+    zeta_limits(value, s, 0, deflated, d).map(Some)
+}
+
 // C_n(s)=zeta^(n)(s)/n!, using polynomial arithmetic only in the short
 // rising factorial. Its fixed scratch is shared by CPU/CUDA/HIP.
 #[inline(never)]
@@ -360,6 +414,11 @@ fn zeta<const A: usize>(
 ) -> Result<Bounds<A>, DecimalError> {
     if order > MAX_SPECIAL_ORDER {
         return Err(DecimalError::InvalidOrder);
+    }
+    if order == 0
+        && let Some(value) = zeta_without_series(s, deflated, d)?
+    {
+        return Ok(value);
     }
     let n = order as usize;
     let q = i64::from(d.down.precision() + order) + 24;
@@ -419,7 +478,7 @@ fn zeta<const A: usize>(
                 // At degree zero the sign-known real remainder permits testing
                 // the first omitted correction; higher degrees use Theorem 1.
                 if n == 0 && acceptable(sum, correction.magnitude()?, d)? {
-                    return sum.widen(correction.magnitude()?, d);
+                    return zeta_limits(sum.widen(correction.magnitude()?, d)?, s, n, deflated, d);
                 }
                 sum = sum.add(correction, d)?;
             }
@@ -441,7 +500,7 @@ fn zeta<const A: usize>(
             .mul_with_context(base.hi, &d.up)?
             .mul_with_context(integer(q), &d.up)?;
         if acceptable(sum, error, d)? {
-            return sum.widen(error, d);
+            return zeta_limits(sum.widen(error, d)?, s, n, deflated, d);
         }
     }
     Err(DecimalError::RoundingUncertain)
@@ -557,15 +616,16 @@ macro_rules! registered {
             pub fn gamma_with_context(self, context: &MathContext) -> Result<Self, DecimalError> {
                 evaluate::<$n, $a>(self, context, Function::Gamma, &mut Cached)
             }
-            /// Correctly rounded real log(Gamma(x)) for x>0.
+            /// Correctly rounded real log(Gamma(x)) for x>0, or an explicit numerical error.
             pub fn log_gamma_with_context(self, context: &MathContext) -> Result<Self, DecimalError> {
                 evaluate::<$n, $a>(self, context, Function::LogGamma(0), &mut Cached)
             }
-            /// Correctly rounded digamma(x), x>0.
+            /// Correctly rounded digamma(x) for x>0, or an explicit numerical error.
             pub fn digamma_with_context(self, context: &MathContext) -> Result<Self, DecimalError> {
                 self.polygamma_with_context(0, context)
             }
-            /// Correctly rounded order-th derivative of digamma(x), x>0.
+            /// Correctly rounded order-th derivative of digamma(x) for x>0, or an
+            /// explicit numerical error.
             pub fn polygamma_with_context(self, order: u32, context: &MathContext) -> Result<Self, DecimalError> {
                 evaluate::<$n, $a>(self, context, Function::Polygamma(order), &mut Cached)
             }
@@ -587,6 +647,10 @@ macro_rules! registered {
             }
             /// Normalized derivative of zeta or its deflated form. Orders 0..=128 have
             /// fixed scratch; greater requests return InvalidOrder before evaluation.
+            /// Order zero has no upper argument limit: past the reach of the series
+            /// it is enclosed from its first term. Positive orders evaluate `q^-x`
+            /// and return ScaleOverflow where that leaves the exponential's range,
+            /// from about x=1.2e9 depending on the precision.
             pub fn zeta_coefficient_with_context(
                 self,
                 order: u32,

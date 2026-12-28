@@ -152,6 +152,47 @@ macro_rules! width {
                     assert_eq!(output, [Decimal::TWO; 2]);
                 }
             }
+            #[test]
+            fn large_arguments_match_the_scalar_coefficients() {
+                let context = MathContext::new(28, RoundingMode::TowardZero).unwrap();
+                let mut scratch = [const { MaybeUninit::<DecimalCoefficientScratch<$a>>::uninit() }; 2];
+                let scratch = scratch.as_mut_ptr().cast::<DecimalCoefficientScratch<$a>>();
+                let mut output = [Decimal::TWO; 2];
+                let far = Decimal::from_parts(BigInteger::ONE, -1000);
+                let near = Decimal::from(BigInteger::from(1000));
+                for deflated in [false, true] {
+                    // Order zero alone needs no q^-s; the first-order coefficient
+                    // is about 2^-s, below every scale.
+                    unsafe {
+                        assert_eq!(
+                            far.zeta_coefficients_into(0, 0, deflated, &context, output.as_mut_ptr(), 1, scratch),
+                            Ok(())
+                        );
+                    }
+                    assert_eq!(Ok(output[0]), far.zeta_coefficient_with_context(0, deflated, &context));
+                    unsafe {
+                        assert_eq!(
+                            far.zeta_coefficients_into(0, 1, deflated, &context, output.as_mut_ptr(), 1, scratch),
+                            Err(DecimalError::ScaleOverflow)
+                        );
+                    }
+                    // Order zero shares the series with order one, where 2^-s is
+                    // below every working precision.
+                    unsafe {
+                        assert_eq!(
+                            near.zeta_coefficients_into(0, 1, deflated, &context, output.as_mut_ptr(), 1, scratch),
+                            Ok(())
+                        );
+                    }
+                    for order in 0..2 {
+                        assert_eq!(
+                            Ok(output[order as usize]),
+                            near.zeta_coefficient_with_context(order, deflated, &context),
+                            "order {order}"
+                        );
+                    }
+                }
+            }
         }
     };
 }

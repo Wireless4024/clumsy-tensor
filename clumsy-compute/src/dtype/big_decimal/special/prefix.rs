@@ -269,6 +269,12 @@ fn zeta_prefix<const A: usize, M: Memory<DecimalCoefficientScratch<A>, Access = 
     coefficients: &mut impl Coefficients<A>,
     w: &Workspace<A, M>,
 ) -> Result<(), DecimalError> {
+    if end == 0
+        && let Some(value) = zeta_without_series(s, deflated, d)?
+    {
+        w.finish(0, value);
+        return Ok(());
+    }
     let q = i64::from(d.down.precision() + end as u32) + 24;
     let divisor = Bounds::int(q);
     let one = Bounds::int(1);
@@ -352,7 +358,10 @@ fn zeta_prefix<const A: usize, M: Memory<DecimalCoefficientScratch<A>, Access = 
                         let correction = bernoulli.mul(term, d)?;
                         let sum = w.get(n, SUM);
                         if n == 0 && acceptable(sum, correction.magnitude()?, d)? {
-                            w.finish(n, sum.widen(correction.magnitude()?, d)?);
+                            w.finish(
+                                n,
+                                zeta_limits(sum.widen(correction.magnitude()?, d)?, s, n, deflated, d)?,
+                            );
                         } else {
                             w.set(n, SUM, sum.add(correction, d)?);
                         }
@@ -383,7 +392,7 @@ fn zeta_prefix<const A: usize, M: Memory<DecimalCoefficientScratch<A>, Access = 
                     .mul_with_context(integer(q), &d.up)?;
                 let sum = w.get(n, SUM);
                 if acceptable(sum, error, d)? {
-                    w.finish(n, sum.widen(error, d)?);
+                    w.finish(n, zeta_limits(sum.widen(error, d)?, s, n, deflated, d)?);
                 } else {
                     complete = false;
                 }

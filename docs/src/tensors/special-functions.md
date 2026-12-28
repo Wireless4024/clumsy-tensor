@@ -153,6 +153,32 @@ Decimal Tensor execution is CPU-only with the repository's kernel catalogues.
 An admitted high-order request does not imply equivalent coverage for every
 center, layout, seed path or backend.
 
+`RoundingUncertain` is a stable answer for some arguments, not a transient one:
+each width has a largest working precision and never tries more digits.
+
+- Directed rounding has to know on which side of a representable decimal the
+  value lies. `gamma` and `digamma` at tiny arguments, zeta and deflated zeta
+  near zero and high-order coefficients at small arguments lie closer to such a
+  decimal than DECIMAL128 can resolve: `gamma(1e-200)` is `1e200` less Euler's
+  constant, and `zeta(1e-1000)` is just below `-1/2`. Half-even rounding returns
+  those values. DECIMAL512 has more working digits and still resolves
+  `gamma(1e-200)`.
+- `log_gamma` of a DECIMAL512 argument within about `1e-140` of its zeros at 1
+  and 2 has a result of the size of that distance, which the working precision
+  cannot certify together with the requested digits.
+- `Unnecessary` proves an inexact result only from an enclosure that excludes
+  the rounded candidate. Where the enclosure ends at a representable decimal,
+  as zeta does at 1 for large arguments, it returns `RoundingUncertain` instead
+  of `Inexact`.
+
+Zeta and deflated zeta of order zero have no upper argument limit. Once `2^-s`
+is below the working precision the value is enclosed from its first term, so
+`zeta(1e1000)` rounds to 1 or to its upper neighbor as the mode directs.
+Coefficients of order one and above, and coefficient ranges that include them,
+evaluate `q^-s` and return `ScaleOverflow` where that leaves the exponential's
+range: from about s=1.2e9 at 144 digits and s=1.5e9 at 28, although the
+coefficient itself stays representable up to about s=7e9.
+
 The reusable fixtures are `big_decimal_special` and `big_decimal_whole_taylor`.
 The [decimal Li accuracy policy](taylor.md#accuracy-policy) defines that
 application's error gates and strict diagnostics; it does not change the scalar

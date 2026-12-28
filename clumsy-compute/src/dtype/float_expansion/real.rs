@@ -129,8 +129,10 @@ impl<T: ExpansionBase, const N: usize> FloatExpansion<T, N> {
             k += 1.0;
         }
         let floor = integer + Self::number(k);
-        let r = x - floor;
-        if r.is_zero() {
+        // `fraction` lies in [k, k + 1) and both ends are single components, so
+        // it is compared with them directly. The remainder `x - floor` can need
+        // one component more than `N` holds and then rounds onto one half.
+        if fraction == Self::number(k) {
             return floor;
         }
         match mode {
@@ -144,10 +146,10 @@ impl<T: ExpansionBase, const N: usize> FloatExpansion<T, N> {
                 }
             }
             RoundMode::NearestEven | RoundMode::NearestAway => {
-                let half = Self::number(0.5);
-                if r < half {
+                let middle = Self::number(k + 0.5);
+                if fraction < middle {
                     floor
-                } else if r > half {
+                } else if fraction > middle {
                     floor + Self::one()
                 } else {
                     let odd = floor.limbs.iter().map(|x| x.native() % 2.0).sum::<f64>() % 2.0 != 0.0;

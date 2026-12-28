@@ -44,8 +44,9 @@ bitwise operations and shifts with `u32`/`u64` counts. `BigInteger<N>` also supp
 wrapping negation and sign-extending right shifts; unsigned shifts zero-fill. Compute operations
 forward these traits except remainder, which has no named compute operation. These operate on
 whole values in one thread. Compute's `big_integer` module separately provides allocation-free
-cooperative unsigned add/sub with carry/borrow and comparison over caller-owned
-memory. This does not make Tensor allocation itself allocation-free.
+cooperative unsigned add/sub with carry/borrow, multiplication by one `u32` word
+and comparison over caller-owned memory. This does not make Tensor allocation
+itself allocation-free.
 
 Signed division truncates toward zero, and a nonzero remainder has the dividend's
 sign. Division by zero panics; the signed minimum divided by `-1` wraps to the
@@ -96,7 +97,11 @@ the caller's precision and rounding mode.
 contain more digits than the default arithmetic precision, so even adding zero
 can round an explicitly constructed value. Arithmetic removes redundant trailing
 coefficient zeros when the scale permits and canonicalizes zero to scale zero; explicit rescaling
-preserves the requested scale. Read plain decimal text directly with
+preserves the requested scale. A result below the smallest scale keeps that
+scale and takes the missing powers of ten into its coefficient as zeros. Those
+zeros count as significant digits: when they exceed the context precision or
+the coefficient capacity the operation returns `ScaleOverflow`.
+Read plain decimal text directly with
 `"0.125".parse::<BigDecimal<3>>()`: like `Display`, this is exact and does not
 use a `MathContext`. Exponents and whitespace are not accepted. To specify
 the stored scale explicitly, construct from [coefficient and scale](custom-operations.md#scientific-workloads-and-decimal-inputs).

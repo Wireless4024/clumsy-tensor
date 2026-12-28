@@ -29,11 +29,14 @@ impl fmt::Display for ParseFloatExpansionError {
 }
 impl core::error::Error for ParseFloatExpansionError {}
 
-// At most 632 decimal digits span F64's 2098 binary exponent positions. Keep
-// another 32 guard digits and a sticky tail. A meaningful decimal denominator
-// then needs fewer than 3400 bits; binary extraction needs at most 53 more.
-const INPUT_DIGITS: usize = 664;
-const WORDS: usize = 128;
+// Every rounding boundary of a component is a multiple of 2^-1075, half of
+// F64's smallest subnormal, and so ends at the 10^-1075 decimal digit. A finite
+// value starts at or below the 10^308 digit. Keeping 309 + 1075 significant
+// digits therefore holds any boundary exactly, and the digits after them can
+// only break a tie. The decimal denominator then stays below 10^1734, under
+// 5760 bits; binary extraction shifts the numerator at most 53 bits past it.
+const INPUT_DIGITS: usize = 1384;
+const WORDS: usize = 192;
 #[derive(Clone, Copy)]
 struct Integer([u32; WORDS]);
 impl Integer {
@@ -125,8 +128,12 @@ impl Integer {
 impl<T: ExpansionBase, const N: usize> FromStr for FloatExpansion<T, N> {
     type Err = ParseFloatExpansionError;
     /// Parse `[+-]?digits[.digits][e[+-]digits]` (also `.digits` or `digits.`).
-    /// Up to 664 significant decimal digits plus a sticky tail cover the full
-    /// F64 exponent span with guard digits. Storage is independent of text length.
+    /// Up to 1384 significant decimal digits decide every component rounding
+    /// exactly; later digits act as a sticky tail. A value whose components
+    /// would normalize beyond the finite range is a [`Range`] error, like one
+    /// whose leading component overflows. Storage is independent of text length.
+    ///
+    /// [`Range`]: ParseFloatExpansionError::Range
     fn from_str(text: &str) -> Result<Self, Self::Err> {
         use ParseFloatExpansionError::{
             Range,
@@ -265,6 +272,15 @@ impl<T: ExpansionBase, const N: usize> FromStr for FloatExpansion<T, N> {
             if up {
                 residual_negative = !residual_negative;
             }
+        }
+        // Each component above is a rounded residual, so normalizing can only
+        // carry a tie upward. The carry overflows exactly when the normalized
+        // lower components reach half of the last place of a leading component
+        // that is already the largest finite one.
+        let mut lower = result;
+        lower.limbs[0] = T::ZERO;
+        if !(result.limbs[0] + lower.normalized().limbs[0]).is_finite() {
+            return Err(Range);
         }
         Ok(result.normalized())
     }

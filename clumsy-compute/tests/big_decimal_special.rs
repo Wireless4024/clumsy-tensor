@@ -79,6 +79,56 @@ macro_rules! width {
                 );
             }
             #[test]
+            fn large_argument_zeta_is_decided_by_its_first_term() {
+                use RoundingMode::*;
+                let context = |rounding| MathContext::new(28, rounding).unwrap();
+                let above = "1.000000000000000000000000001".parse::<Decimal>().unwrap();
+                let below = "0.9999999999999999999999999999".parse::<Decimal>().unwrap();
+                let largest_i32 = Decimal::from(BigInteger::from(i32::MAX));
+                let far = Decimal::from_parts(BigInteger::ONE, -1000);
+                // 2^-s is below every DECIMAL128 working precision from s=476, and
+                // q^-s leaves the exponent range near s=1.5e9.
+                for s in [Decimal::from(BigInteger::from(476)), largest_i32, far] {
+                    for rounding in [HalfEven, HalfUp, HalfDown, TowardZero, TowardNegative] {
+                        assert_eq!(s.zeta_with_context(&context(rounding)), Ok(Decimal::ONE), "{rounding:?}");
+                    }
+                    for rounding in [AwayFromZero, TowardPositive] {
+                        assert_eq!(s.zeta_with_context(&context(rounding)), Ok(above), "{rounding:?}");
+                    }
+                }
+                for (rounding, expected) in [
+                    (HalfEven, Decimal::ONE),
+                    (TowardPositive, Decimal::ONE),
+                    (TowardZero, below),
+                    (TowardNegative, below),
+                ] {
+                    assert_eq!(far.deflated_zeta_with_context(&context(rounding)), Ok(expected), "{rounding:?}");
+                }
+                assert_eq!(
+                    far.deflated_zeta_with_context(&MathContext::new(1, TowardZero).unwrap()),
+                    Ok("0.9".parse().unwrap())
+                );
+                assert_eq!(
+                    largest_i32.deflated_zeta_with_context(&MathContext::new(14, HalfDown).unwrap()),
+                    Ok("0.99999999953434".parse().unwrap())
+                );
+                // 1 - 1/1000 is a finite decimal, and the value lies just above it.
+                let s = Decimal::from(BigInteger::from(1001));
+                assert_eq!(
+                    s.deflated_zeta_with_context(&context(TowardZero)),
+                    Ok("0.999".parse().unwrap())
+                );
+                assert_eq!(
+                    s.deflated_zeta_with_context(&context(TowardPositive)),
+                    Ok("0.9990000000000000000000000001".parse().unwrap())
+                );
+                // The first-order coefficient is about 2^-s, below every scale.
+                assert_eq!(
+                    far.zeta_coefficient_with_context(1, false, &context(HalfEven)),
+                    Err(DecimalError::ScaleOverflow)
+                );
+            }
+            #[test]
             fn generated_coefficient_source() {
                 let fixture: serde_json::Value = serde_json::from_str(include_str!($fixture)).unwrap();
                 let mut lower = vec![BigDecimal::<$guard, i64>::ZERO; 256];
@@ -220,4 +270,32 @@ fn workspace_accepts_equal_result_and_work_width() {
         .unwrap();
     let expected = value::<3>(&case["expected"]["forward"]).round(&context).unwrap();
     assert_eq!(functions.gamma(value::<3>(&case["input"]), &context), Ok(expected));
+}
+
+#[test]
+fn equal_width_workspace_rounds_zeta_toward_its_first_term() {
+    // The work width equals the result width, so there is one working
+    // precision and it cannot resolve 2^-100.
+    let mut lower = [BigDecimal::<3, i64>::ZERO; 64];
+    let mut upper = lower;
+    let mut functions = clumsy_compute::DecimalSpecialFunctions::new(&mut lower, &mut upper).unwrap();
+    let context = |rounding| MathContext::new(8, rounding).unwrap();
+    let s = BigDecimal::<3>::from(BigInteger::from(100));
+    assert_eq!(
+        functions.zeta(s, &context(RoundingMode::TowardZero)),
+        Ok(BigDecimal::ONE)
+    );
+    assert_eq!(
+        functions.zeta(s, &context(RoundingMode::TowardPositive)),
+        Ok("1.0000001".parse().unwrap())
+    );
+    let s = BigDecimal::<3>::from(BigInteger::from(101));
+    assert_eq!(
+        functions.deflated_zeta(s, &context(RoundingMode::TowardZero)),
+        Ok("0.99".parse().unwrap())
+    );
+    assert_eq!(
+        functions.deflated_zeta(s, &context(RoundingMode::TowardPositive)),
+        Ok("0.99000001".parse().unwrap())
+    );
 }
