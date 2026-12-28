@@ -12,6 +12,14 @@ fn resources<B: GpuBackend>() {
     let device = Device::<B>::new(0).unwrap();
     let stream = device.new_stream().unwrap();
     let other = device.new_stream().unwrap();
+    // Observe a transient allocation even after it drops. The view keeps
+    // the original backing live into the next interval, on either policy.
+    let held = stream.clone_htod(&[1u32; 4]).unwrap().slice(1..2).unwrap();
+    drop(other.clone_htod(&[0u8; 37]).unwrap());
+    assert_eq!(device.take_allocation_peak(), 16 + 37);
+    drop(held);
+    assert_eq!(device.take_allocation_peak(), 16);
+    assert_eq!(device.take_allocation_peak(), 0);
     for len in [0, 1, 12, 255, 256, 4097] {
         let input: Vec<u8> = (0..len).map(|i| (i as u8).wrapping_mul(13).wrapping_add(7)).collect();
         let buffer = stream.clone_htod(&input).unwrap();

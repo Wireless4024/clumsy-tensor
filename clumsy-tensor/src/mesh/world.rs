@@ -254,6 +254,15 @@ impl World {
         Ok(told.into_iter().find_map(|entries| entries.get(name)).map(Box::from))
     }
 
+    /// Payload bytes this process has sent and received **within its gang**,
+    /// including host-staged transfers and [`Self::card_bytes`]. Excludes
+    /// framing, control messages, and transfers between gangs. After a
+    /// successful exchange each end counts the payload; sum over members
+    /// and divide by two for the gang total. Zero for a process alone.
+    pub fn payload_bytes(&self) -> u64 {
+        self.carrier.gang().map_or(0, GangExchange::payload_bytes)
+    }
+
     /// How many bytes this process has sent into and taken out of memory that its card and
     /// another member's lend each other: what crossed between the two cards and through no
     /// host memory. A process alone hands its tensors over as they are, and counts none.

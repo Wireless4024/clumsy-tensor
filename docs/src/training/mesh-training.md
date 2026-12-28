@@ -162,6 +162,49 @@ all-row logits. Budget for the boundary activations, live gradient contributions
 decoded weights and workspaces of the current operations, and exchange buffers.
 A small decoder check does not establish that a large checkpoint fits.
 
+### Measure two slices
+
+The [measurement example](https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-transformer/examples/qwen3_5_measure.rs)
+runs one gang on CUDA 0 and HIP 0. Set up the [images for both cards](https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-transformer/manual-tests/qwen/qwen3_5.md#qwen35-on-two-slices)
+and set `MODEL` to a local HF safetensors directory. This trains in memory;
+it does not write the checkpoint.
+
+```sh
+CLUMSY_DEVICE_LOCK=wait CLUMSY_AUTO_TRANSFER=0 \
+  cargo run --locked --no-default-features -p clumsy-transformer \
+  --features built-in,cuda,hip,ggml --example qwen3_5_measure -- \
+  "$MODEL" --layers 1,3,17,31 --length 64
+```
+
+`Weights::for_layers` selects whole zero-based layers under the archive's
+decoder prefix. Use an explicit list, e.g. `--layers 1,3,5,7,9,11,13,15,17,19,21,23,25,27,29,31`
+for alternate layers of a 32-layer decoder. The four cuts must admit equal
+halves and the selected ranges must admit BNB8. AdamW uses BNB8 for every
+selected weight with no master copy. Add `--q8-frozen-rows` only for a
+separate lossy run. `--cpu` runs two CPU members on a small fixture only;
+card peaks are then `null`.
+
+Each update takes one deterministic synthetic sequence (`--length` defaults
+to 64). Read stdout as JSON lines, with slices in slot order:
+
+- Setup gives the weight and moment storage (codes **and** scales) and the
+  allocation peak through load and optimizer creation, in bytes.
+- Update 1 warms up; use updates 2–4 for timing. Slot 0 times the start
+  announcement through both members' synchronized completion, including
+  input creation, loss readback, backward, verdict and update. Throughput
+  counts input tokens once. `payload_bytes` counts both directions once,
+  split between direct card and host routes. It excludes control messages
+  and local transfers such as `host_gradient_bytes`, the prepared gradients
+  held on the host for the verdict.
+- `peak_bytes` is the largest of the forward, backward and update peaks,
+  **not their sum**. Each includes live weights, moments and any overlapping
+  activations, gradients, temporary buffers and cached allocations. These are
+  [owner allocation peaks](../features/clumsy-tensor.md#devices), not total
+  VRAM use or evidence that the next selection fits.
+- Trust the run only on successful exit with `verified_updates: 4`. Outside
+  the timer the members check finite weights and moment scales, optimizer
+  counters and byte preservation of frozen weights, including Q8_0 rows.
+
 ## What the driver settles
 
 - **The samples.** A replica takes as many samples in a window as it holds of

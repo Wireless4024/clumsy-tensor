@@ -68,6 +68,8 @@ pub struct Device<B: GpuBackend> {
     gpu: clumsy_compute::launch::Gpu,
     options: DeviceOptions,
     error: Cell<Option<Error>>,
+    live_bytes: Cell<usize>,
+    peak_bytes: Cell<usize>,
     // Only observed-complete handles; storing Event here would retain this Device.
     idle_events: RefCell<Vec<B::RawEvent>>,
     #[cfg(feature = "fastrace")]
@@ -84,6 +86,19 @@ impl<B: GpuBackend> fmt::Debug for Device<B> {
     }
 }
 impl<B: GpuBackend> Device<B> {
+    /// Largest total byte extent of live device allocations on this execution
+    /// owner since it was opened or this method was last called. The next
+    /// interval starts with the allocations that are still live.
+    ///
+    /// Counts backing once across streams, views and capture replay. Includes
+    /// lent allocations while held here, not mappings borrowed from a peer.
+    /// This is not physical VRAM use: a successful stream-ordered free ends
+    /// the count at submission, and driver overhead and idle native pool
+    /// reserves are not allocations. Does not synchronize the device.
+    pub fn take_allocation_peak(&self) -> usize {
+        self.peak_bytes.replace(self.live_bytes.get())
+    }
+
     /// Enumerate this backend without creating contexts, streams or modules.
     pub fn list() -> Result<Vec<crate::DeviceInfo<usize>>> {
         B::list()
@@ -125,6 +140,8 @@ impl<B: GpuBackend> Device<B> {
             gpu,
             options,
             error: Cell::new(None),
+            live_bytes: Cell::new(0),
+            peak_bytes: Cell::new(0),
             idle_events: RefCell::new(Vec::new()),
             #[cfg(feature = "fastrace")]
             trace_id: crate::profiling::gpu::next_id(),
@@ -394,16 +411,18 @@ impl<B: GpuBackend> Stream<B> {
         } else {
             unsafe { B::malloc(&self.device.native, self.raw, bytes, kind)? }
         };
-        let allocation = Rc::new(Allocation {
+        let allocation = Allocation {
             access: RangeAccess::default(),
             captured: Cell::new(false),
             base,
             bytes,
             kind,
+            borrowed: false,
             #[cfg(target_os = "linux")]
             mapping: None,
             stream: self.clone(),
-        });
+        }
+        .share();
         if bytes != 0 && (base % align_of::<T>() as u64 != 0 || base.checked_add(bytes as u64).is_none()) {
             return Err(Error::Invalid(
                 "native allocation cannot represent the requested aligned extent",
@@ -778,6 +797,7 @@ pub struct Allocation<B: GpuBackend> {
     base: u64,
     bytes: usize,
     kind: AllocationKind,
+    borrowed: bool,
     /// Set for memory the backend releases by unmapping it, with this word, instead of
     /// freeing it: what [another process lent](Stream::borrow), and on CUDA what this one
     /// [lends](Stream::lend).
@@ -788,6 +808,16 @@ pub struct Allocation<B: GpuBackend> {
     captured: Cell<bool>,
 }
 impl<B: GpuBackend> Allocation<B> {
+    fn share(self) -> Rc<Self> {
+        if !self.borrowed {
+            let device = &self.stream.device;
+            let live = device.live_bytes.get() + self.bytes;
+            device.live_bytes.set(live);
+            device.peak_bytes.set(device.peak_bytes.get().max(live));
+        }
+        Rc::new(self)
+    }
+
     pub fn access(&self) -> &RangeAccess {
         &self.access
     }
@@ -840,6 +870,8 @@ impl<B: GpuBackend> Drop for Allocation<B> {
         if let Err(error) = result {
             device.record_err::<()>(Err(error));
             let _ = Rc::into_raw(self.stream.clone());
+        } else if !self.borrowed {
+            device.live_bytes.set(device.live_bytes.get() - self.bytes);
         }
     }
 }

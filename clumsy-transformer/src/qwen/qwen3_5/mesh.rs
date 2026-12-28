@@ -77,6 +77,21 @@ pub struct Weights {
     pub q8_frozen_rows: bool,
 }
 
+impl Weights {
+    /// Select complete zero-based decoder layers in a text or multimodal HF
+    /// archive. `Training::declare` checks each path against the inventory.
+    pub fn for_layers(source: &SourceArchive<'_>, layers: &[usize]) -> Result<Self> {
+        let prefix = decoder_scope(source, None)?;
+        Ok(Self {
+            selection: FullRank {
+                subtrees: layers.iter().map(|i| format!("{prefix}.layers.{i}").into()).collect(),
+                ..Default::default()
+            },
+            ..Default::default()
+        })
+    }
+}
+
 /// An agreed region's logical weights and their placements. No tensors live
 /// here: the same program runs with every seat's current parameters.
 pub struct Training {

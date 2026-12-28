@@ -184,6 +184,11 @@ impl GangExchange {
         self.attempt.finish().err_into()
     }
 
+    /// Total payload sent and received within this gang, over every route.
+    pub fn payload_bytes(&self) -> u64 {
+        self.counted(Route::payload_bytes)
+    }
+
     /// The bytes this member's routes moved in the memory of a card, as [`Route::card_bytes`]
     /// counts them.
     pub fn card_bytes(&self) -> u64 {
