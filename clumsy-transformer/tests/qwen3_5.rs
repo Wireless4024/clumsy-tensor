@@ -10,7 +10,7 @@
 //! The PEFT checks hold a load with a saved adapter to the same gates, against
 //! the logits PEFT gives with that adapter. The MTP checks hold the head's
 //! drafts to them too, against a PyTorch composition of the head.
-#![recursion_limit = "256"]
+
 use anyhow::{
     Context,
     ensure,

@@ -1,6 +1,4 @@
 //! Deterministic host routing, exact combine order, and tiny-cache expert waves.
-// Async routing composes profiled module, loader and kernel futures.
-#![recursion_limit = "256"]
 
 use clumsy_nn::*;
 use clumsy_tensor::bytes::to_le_bytes;
