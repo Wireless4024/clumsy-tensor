@@ -286,6 +286,7 @@ async fn fp8_import_case_typed(
         FileRange {
             file: file.clone(),
             expected,
+            options: IoOptions::default(),
             offset: 0,
             destination: destination + 32..destination + 32 + payload_bytes,
             format: StorageFormat::Dense(DType::F8E4M3FN),
@@ -293,6 +294,7 @@ async fn fp8_import_case_typed(
         FileRange {
             file,
             expected,
+            options: IoOptions::default(),
             offset: payload_bytes as u64,
             destination: destination + layout.scale_offset()?
                 ..destination + layout.scale_offset()? + scales.len() * scale_dtype.size_in_bytes(),
@@ -468,6 +470,7 @@ async fn tensor_fp8_import_case(fixture: &Fixture, label: &str, offset: usize, s
         FileRange {
             file: file.clone(),
             expected,
+            options: IoOptions::default(),
             offset: codes.len() as u64,
             destination: offset..offset + 4,
             format: StorageFormat::Dense(DType::F32),
@@ -475,6 +478,7 @@ async fn tensor_fp8_import_case(fixture: &Fixture, label: &str, offset: usize, s
         FileRange {
             file,
             expected,
+            options: IoOptions::default(),
             offset: 0,
             destination: offset + 16..offset + 16 + codes.len(),
             format: StorageFormat::Dense(DType::F8E4M3FN),
@@ -1614,6 +1618,9 @@ fn unsupported_setup_and_whole_group_budgets_fail_before_payload() -> Result<()>
             [3., 4.]
         );
         assert_eq!(other.stats()?.cache.host_bytes, 24);
+        let reads = other.stats()?.source;
+        assert_eq!(reads.last_requested_policy, Some("staged"));
+        assert_eq!(reads.last_reason, None);
         assert_eq!(retained.stats()?.staging_bytes, [0]);
         Ok(())
     })

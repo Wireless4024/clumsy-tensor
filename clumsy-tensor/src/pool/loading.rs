@@ -54,6 +54,8 @@ pub use HostBufferCapacity as FileLoadCapacity;
 pub struct FileRange {
     pub file: File,
     pub expected: Metadata,
+    /// Requested by the archive, not inferred from the portable staging route.
+    pub options: IoOptions,
     pub offset: u64,
     pub destination: core::ops::Range<usize>,
     pub format: StorageFormat,
@@ -238,11 +240,11 @@ fn parts<'a>(ranges: &'a [FileRange], capacity: usize, encoded: &[Fp8FileRegion]
     }
     Ok(parts)
 }
-fn observe_read<K, B>(
-    read: &clumsy_runtime::fs::IoCompletion<K, B>,
+fn observe_read(
+    read: &clumsy_runtime::fs::IoCompletion<Part<'_>, Slot>,
     observe: &mut impl FnMut(IoReport, bool),
 ) -> IoReport {
-    let report = IoReport::from_read(IoOptions::default(), read);
+    let report = IoReport::from_read(read.key.source.options, read);
     observe(report, read.result.is_err());
     report
 }
@@ -805,6 +807,7 @@ impl FileImport {
         let range = FileRange {
             file: file.clone(),
             expected: file.metadata().await?,
+            options: IoOptions::default(),
             offset,
             destination: 0..self.num_bytes(),
             format: self.format,
@@ -1010,12 +1013,14 @@ pub(super) fn validate_ranges(bytes: usize, backing: StorageFormat, ranges: &[Fi
     let mut end = 0;
     for FileRange {
         expected,
+        options,
         offset,
         destination: range,
         format,
         ..
     } in ranges
     {
+        options.validate()?;
         ensure!(
             range.start >= end && range.start <= range.end && range.end <= bytes,
             "file import ranges overlap or exceed destination"

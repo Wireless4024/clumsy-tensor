@@ -52,6 +52,7 @@ impl SourceArchive<'_> {
         Ok(FileRange {
             file: file.clone(),
             expected: *stat,
+            options: self.io_options,
             offset: range.offset,
             destination: destination
                 ..destination

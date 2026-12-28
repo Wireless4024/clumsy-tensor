@@ -153,7 +153,8 @@ pub struct SourceShard {
 pub struct ArchiveReadStats {
     pub header_bytes: u64,
     pub index_bytes: u64,
-    /// Charged before a read can yield, including a subsequently cancelled read.
+    /// Direct archive reads charge before yielding, even on cancellation. Async
+    /// placement counts only observed completions; cancellation can hide a completion.
     pub requested_bytes: u64,
     /// Actual completed payload, including partial progress on failure.
     pub payload_bytes: u64,
