@@ -608,7 +608,7 @@ mod enabled {
                     phase(&state, "transcribing");
                     let result = match clumsy_runtime::Runtime::new() {
                         Ok(mut runtime) => {
-                            residency::run_request_work(&mut runtime, &cancel, async {
+                            residency::run_request_work(&mut runtime, cancel.wait(), async {
                                 config
                                     .transcriber
                                     .transcribe(
@@ -696,188 +696,48 @@ mod enabled {
     #[cfg(test)]
     mod tests {
         use super::*;
-        use clumsy_runtime::{
-            AsyncReadAt,
-            Backend,
-            IoBuf,
-            IoBufMut,
-            Runtime,
-        };
-        use std::{
-            future::{
-                Future,
-                poll_fn,
-            },
-            task::Poll,
-        };
-
-        struct LoadingBuffer {
-            bytes: Vec<u8>,
-            _owner: Rc<()>,
-        }
-        // SAFETY: the Vec owns a stable, fully initialized allocation. Its bytes
-        // are never aliased or resized, and the Rc owner stays on this thread.
-        unsafe impl IoBuf for LoadingBuffer {
-            fn read_ptr(&self) -> *const u8 {
-                self.bytes.as_ptr()
-            }
-            fn bytes_init(&self) -> usize {
-                self.bytes.len()
-            }
-        }
-        // SAFETY: only this owned buffer can write its allocation. All exposed
-        // capacity is already initialized and set_init never moves or shrinks it.
-        unsafe impl IoBufMut for LoadingBuffer {
-            fn write_ptr(&mut self) -> *mut u8 {
-                self.bytes.as_mut_ptr()
-            }
-            fn bytes_total(&mut self) -> usize {
-                self.bytes.len()
-            }
-            unsafe fn set_init(&mut self, count: usize) {
-                assert!(count <= self.bytes.len());
-            }
-        }
-        struct ReleaseWorker(Option<std::sync::mpsc::Sender<()>>);
-        impl ReleaseWorker {
-            fn release(&mut self) {
-                if let Some(sender) = self.0.take() {
-                    let _ = sender.send(());
-                }
-            }
-        }
-        impl Drop for ReleaseWorker {
-            fn drop(&mut self) {
-                self.release();
-            }
-        }
-        fn loading_runtime() -> std::io::Result<Runtime> {
-            Runtime::builder()
-                .backend(Backend::Poll)
-                .blocking_workers(1)
-                .blocking_capacity(4)
-                .build()
-        }
-
         #[test]
         fn loading_cancellation_retains_accepted_reads_and_fifo() -> Result<()> {
-            let mut observations = Vec::new();
+            use residency::loading_test::{
+                gated_read,
+                runtime,
+            };
             for disconnect in [false, true] {
-                let mut outer = loading_runtime()?;
-                let mut request_runtime = loading_runtime()?;
-                let owner = Rc::new(());
-                let retained = Rc::downgrade(&owner);
-                let accepted = Rc::new(Cell::new(false));
-                let buffer = LoadingBuffer {
-                    bytes: vec![0; 32],
-                    _owner: owner,
-                };
-                let observed = outer.block_on(async {
-                    // Opening precedes the gate; the actual read must select the
-                    // current driver when run_request_work first polls it.
-                    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml");
-                    let file = clumsy_runtime::fs::File::open(&path).await?;
+                runtime()?.block_on(async {
+                    let mut request_runtime = runtime()?;
+                    let (work, gate) = gated_read().await?;
                     let state = Rc::new(State::default());
                     state.busy.set(true);
                     let operation = Operation(state.clone());
                     let cancel = Rc::new(engine::Cancellation::default());
                     *state.cancel.borrow_mut() = Some(cancel.clone());
-                    let mut response_owner = Some(ResponseOwner(cancel.clone()));
+                    let response_owner = ResponseOwner(cancel.clone());
                     let queue = fifo::Queue::new(2, Rc::new(Notify::new()));
                     let first = queue.enqueue()?;
                     first.wait().await;
                     let next = queue.enqueue()?;
-                    let (release, waiting) = std::sync::mpsc::channel();
-                    let (started, worker_started) = oneshot::channel();
-                    let read_accepted = accepted.clone();
-                    let work = async move {
-                        let blocker = clumsy_runtime::run_blocking(move || {
-                            let _ = started.send(());
-                            // Only a failure watchdog: admission and cancellation
-                            // are ordered by channels, never by elapsed time.
-                            waiting.recv_timeout(Duration::from_secs(10)).unwrap();
-                        });
-                        let read = async move {
-                            worker_started.await.map_err(ApiError::internal)?;
-                            let mut read = Box::pin(file.read_at(buffer, 0));
-                            // There are four admission slots and no competing
-                            // reads, so this poll reaches submission immediately.
-                            // The occupied worker keeps its completion pending.
-                            poll_fn(|cx| match read.as_mut().poll(cx) {
-                                Poll::Pending => {
-                                    read_accepted.set(true);
-                                    Poll::Ready(Ok(()))
-                                }
-                                Poll::Ready((result, _buffer)) => Poll::Ready(Err(ApiError::internal(format!(
-                                    "gated file read completed unexpectedly: {result:?}"
-                                )))),
-                            })
-                            .await?;
-                            let (result, buffer) = read.await;
-                            drop(buffer);
-                            result.map(|_| ()).map_err(ApiError::internal)
-                        };
-                        let (blocked, read) = futures_util::future::join(blocker, read).await;
-                        blocked.map_err(ApiError::internal)?;
-                        read
-                    };
-                    let mut cleanup = Box::pin(async {
-                        let result = residency::run_request_work(&mut request_runtime, &cancel, work).await;
+                    let cleanup = async {
+                        let result = residency::run_request_work(&mut request_runtime, cancel.wait(), work).await;
                         let drained = Device::Cpu.synchronize().await.map_err(ApiError::internal);
                         drop(operation);
                         drop(first);
                         drained.and(result)
-                    });
-                    // Declared after cleanup so unwinding releases the worker
-                    // before a nested wrapper's synchronous safety drain.
-                    let mut release = ReleaseWorker(Some(release));
-                    poll_fn(|cx| match cleanup.as_mut().poll(cx) {
-                        Poll::Pending if accepted.get() => Poll::Ready(Ok(())),
-                        Poll::Pending => Poll::Pending,
-                        Poll::Ready(result) => Poll::Ready(Err(anyhow::anyhow!(
-                            "loading fixture completed before read admission: {result:?}"
-                        ))),
-                    })
-                    .await?;
-                    if disconnect {
-                        drop(response_owner.take());
-                    } else {
-                        cancel.cancel(ApiError::cancelled());
-                    }
-                    let completion = poll_fn(|cx| Poll::Ready(cleanup.as_mut().poll(cx))).await;
-                    let during = (
-                        completion.is_pending(),
-                        retained.upgrade().is_some(),
-                        state.busy.get(),
-                        !next.is_head() && queue.status()["active"].as_bool() == Some(true),
-                    );
-                    release.release();
-                    let result = match completion {
-                        Poll::Ready(result) => result,
-                        Poll::Pending => cleanup.await,
                     };
-                    let after = (retained.upgrade().is_none(), !state.busy.get(), next.is_head());
-                    let code = result.err().map(|error| error.code);
-                    drop(next);
-                    Ok::<_, anyhow::Error>((during, after, code))
+                    gate.cancel(
+                        cleanup,
+                        || {
+                            if disconnect {
+                                drop(response_owner);
+                            } else {
+                                cancel.cancel(ApiError::cancelled());
+                            }
+                        },
+                        || state.busy.get() && !next.is_head() && queue.status()["active"] == true,
+                    )
+                    .await?;
+                    assert!(!state.busy.get() && next.is_head());
+                    Ok::<_, anyhow::Error>(())
                 })?;
-                // Finish root-runtime cleanup before checking either route, so
-                // a failed ownership assertion cannot strand the worker.
-                assert!(retained.upgrade().is_none(), "root runtime did not retire the read");
-                observations.push((disconnect, observed));
-            }
-            for (disconnect, (during, after, code)) in observations {
-                assert_eq!(code, Some("request_cancelled"), "disconnect={disconnect}");
-                assert_eq!(
-                    during,
-                    (true, true, true, true),
-                    "disconnect={disconnect}: pending cleanup, retained buffer, busy, FIFO ownership"
-                );
-                assert_eq!(
-                    after,
-                    (true, true, true),
-                    "disconnect={disconnect}: retired buffer, cleared busy, next FIFO head"
-                );
             }
             Ok(())
         }

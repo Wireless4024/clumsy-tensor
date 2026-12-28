@@ -218,6 +218,13 @@ mod enabled {
         profile: Option<String>,
         profile_directory: Option<PathBuf>,
     }
+    impl Configured {
+        fn open_execution(&self) -> Result<(clumsy_runtime::Runtime, Device), ApiError> {
+            let runtime = clumsy_runtime::Runtime::new().map_err(ApiError::internal)?;
+            let device = self.selector.open_with_env_images().map_err(ApiError::internal)?;
+            Ok((runtime, device))
+        }
+    }
     #[derive(Clone)]
     pub(crate) struct ToolBinding {
         config: Rc<Configured>,
@@ -262,8 +269,19 @@ mod enabled {
         progress: RefCell<Option<Progress>>,
         changed: Notify,
     }
-    /// This guard outlives numerical futures and the final device drain.
+    /// This guard outlives accepted file reads and the final device drain.
     struct Operation(Rc<State>);
+    impl Operation {
+        async fn run<T>(
+            &self,
+            runtime: &mut clumsy_runtime::Runtime,
+            cancel: &engine::Cancellation,
+            work: impl Future<Output = Result<T, ApiError>>,
+        ) -> Result<T, ApiError> {
+            let cancelled = cancel.wait().inspect(|_| cancelling(&self.0));
+            residency::run_request_work(runtime, cancelled, work).await
+        }
+    }
     impl Drop for Operation {
         fn drop(&mut self) {
             self.0.cancel.borrow_mut().take();
@@ -408,10 +426,10 @@ mod enabled {
                     cancelling(&state);
                     Err(cancel.wait().await)
                 } else {
-                    match config.selector.open_with_env_images().map_err(ApiError::internal) {
-                        Ok(device) => {
-                            let result = {
-                                let work = async {
+                    match config.open_execution() {
+                        Ok((mut runtime, device)) => {
+                            let result = operation
+                                .run(&mut runtime, &cancel, async {
                                     let pipeline = config.settings.pipeline_from_sources(
                                         sources,
                                         device.clone(),
@@ -435,17 +453,8 @@ mod enabled {
                                         ));
                                     }
                                     Ok(generated)
-                                }
-                                .fuse();
-                                futures_util::pin_mut!(work);
-                                futures_util::select_biased! {
-                                    error = cancel.wait().fuse() => {
-                                        cancelling(&state);
-                                        Err(error)
-                                    },
-                                    result = work => result,
-                                }
-                            }; // Numerical futures and their owners drop before the drain.
+                                })
+                                .await;
                             let cleanup = crate::drain(device).await.map_err(|error| {
                                 ApiError::new(
                                     StatusCode::INTERNAL_SERVER_ERROR,
@@ -1075,24 +1084,12 @@ mod enabled {
             };
             let result = match prepared.and_then(|loading| {
                 config
-                    .selector
-                    .open_with_env_images()
-                    .map(|device| (device, loading))
-                    .map_err(ApiError::internal)
+                    .open_execution()
+                    .map(|(runtime, device)| (runtime, device, loading))
             }) {
-                Ok((device, loading)) => {
-                    let result = {
-                        let work =
-                            execute(&config, &device, &request, &references, &parameters, &state, loading).fuse();
-                        futures_util::pin_mut!(work);
-                        futures_util::select_biased! {
-                            error = cancel.wait().fuse() => {
-                                cancelling(&state);
-                                Err(error)
-                            },
-                            result = work => result,
-                        }
-                    }; // Drop all numerical futures before the final drain.
+                Ok((mut runtime, device, loading)) => {
+                    let work = execute(&config, &device, &request, &references, &parameters, &state, loading);
+                    let result = operation.run(&mut runtime, &cancel, work).await;
                     // Do not retain a separate image execution owner when a text
                     // model can next acquire the device.
                     let cleanup = crate::drain(device).await.map_err(ApiError::internal);
@@ -1277,6 +1274,59 @@ mod enabled {
             let permit = Admission::acquire(&shared.transports, shared.capacity)?;
             permit.enqueue(shared)?;
             Ok(permit)
+        }
+
+        #[test]
+        fn loading_cancellation_retains_accepted_reads_and_fifo() -> Result<()> {
+            use residency::loading_test::{
+                gated_read,
+                runtime,
+            };
+            for disconnect in [false, true] {
+                runtime()?.block_on(async {
+                    let shared = shared();
+                    let first = admit(&shared)?;
+                    first.wait_turn().await?;
+                    let next = admit(&shared)?;
+                    let operation = shared.images.begin_owned()?;
+                    let state = &shared.images.state;
+                    let cancel = Rc::new(engine::Cancellation::default());
+                    *state.cancel.borrow_mut() = Some(cancel.clone());
+                    *state.job.borrow_mut() = Some(json!({"state":"running"}));
+                    let response_owner = ResponseOwner(cancel.clone());
+                    let mut request_runtime = runtime()?;
+                    let (work, gate) = gated_read().await?;
+                    let cleanup = async {
+                        let result = operation.run(&mut request_runtime, &cancel, work).await;
+                        crate::drain(Device::Cpu).await.map_err(ApiError::internal)?;
+                        finished(state, &result);
+                        drop(operation);
+                        drop(first);
+                        result
+                    };
+                    gate.cancel(
+                        cleanup,
+                        || {
+                            if disconnect {
+                                drop(response_owner);
+                            } else {
+                                cancel.cancel(ApiError::cancelled());
+                            }
+                        },
+                        || {
+                            shared.images.busy()
+                                && shared.images.status()["job"]["state"] == "cancelling"
+                                && next.wait_turn().now_or_never().is_none()
+                        },
+                    )
+                    .await?;
+                    assert!(!shared.images.busy());
+                    assert_eq!(shared.images.status()["job"]["state"], "cancelled");
+                    next.wait_turn().now_or_never().expect("next FIFO head")?;
+                    Ok::<_, anyhow::Error>(())
+                })?;
+            }
+            Ok(())
         }
 
         // CPU fixture: exercise the real admission/transition owners without

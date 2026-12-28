@@ -605,8 +605,9 @@ configuration or loading a text model. The image response then returns
 
 Generation and editing share the same FIFO permit, job state and cancellation
 contract. A disconnected image client also cancels its worker. Cancellation races
-the entire execution future, drops numerical owners, drains device work and
-only then releases the exclusive slot. Server shutdown cancels and awaits the
+the entire execution future. Direct requests and image tools keep their FIFO
+turn until accepted weight reads finish, staging buffers are released and
+device work drains. Server shutdown cancels and awaits the
 worker. HTTP pipelining during generation is unsupported and closes the connection.
 
 The playground's Cancel button first reports **Cancellation requested.** It

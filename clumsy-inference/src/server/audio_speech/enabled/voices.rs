@@ -482,7 +482,7 @@ async fn run(
                     Ok(mut runtime) => {
                         residency::run_request_work(
                             &mut runtime,
-                            &cancel,
+                            cancel.wait(),
                             work.execute(&config, device.clone(), retained, progress, &cancel, &state),
                         )
                         .await

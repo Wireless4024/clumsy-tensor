@@ -1,6 +1,9 @@
 //! Device admission and temporary numerical worker replacement.
 use super::*;
 
+#[cfg(all(test, any(feature = "audio-io", feature = "image-io")))]
+pub(super) mod loading_test;
+
 /// Retention changes numerical lifetime, independently of FIFO scheduling.
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -62,7 +65,7 @@ pub(super) async fn prepare_media(
 /// reads and retained staging before its caller releases numerical admission.
 pub(crate) async fn run_request_work<T>(
     runtime: &mut clumsy_runtime::Runtime,
-    cancel: &engine::Cancellation,
+    cancelled: impl std::future::Future<Output = ApiError>,
     work: impl std::future::Future<Output = Result<T, ApiError>>,
 ) -> Result<T, ApiError> {
     runtime
@@ -70,7 +73,7 @@ pub(crate) async fn run_request_work<T>(
             let work = work.fuse();
             futures_util::pin_mut!(work);
             futures_util::select_biased! {
-                error = cancel.wait().fuse() => Err(error),
+                error = cancelled.fuse() => Err(error),
                 result = work => result,
             }
         })

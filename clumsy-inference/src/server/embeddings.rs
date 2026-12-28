@@ -375,7 +375,7 @@ pub(super) async fn configure(
     let _owner = CancelOnDrop(cancellation.clone());
     let mut runtime = clumsy_runtime::Runtime::new().map_err(ApiError::internal)?;
     let embedder = {
-        let opening = residency::run_request_work(&mut runtime, &cancellation, async {
+        let opening = residency::run_request_work(&mut runtime, cancellation.wait(), async {
             let embedder = Embedder::resolve(
                 &settings.source,
                 settings.weights.as_ref(),
@@ -696,7 +696,7 @@ async fn execute(
         };
         phase(state, "embedding");
         let failure = |error| execution_error(error, state, peer.as_ref().map(|p| &p.0), config.settings.phase_memory);
-        result = residency::run_request_work(&mut runtime, cancel, async {
+        result = residency::run_request_work(&mut runtime, cancel.wait(), async {
             if loaded.is_none() {
                 let model = config
                     .embedder

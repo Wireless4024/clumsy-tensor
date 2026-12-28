@@ -749,7 +749,7 @@ mod enabled {
                     let result =
                         match clumsy_runtime::Runtime::new() {
                             Ok(mut runtime) => {
-                                residency::run_request_work(&mut runtime, &cancel, async {
+                                residency::run_request_work(&mut runtime, cancel.wait(), async {
                                     let options = SynthesisOptions {
                                         generation,
                                         load: LoadOptions {
