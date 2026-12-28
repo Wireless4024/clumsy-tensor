@@ -383,7 +383,9 @@ async fn main() -> Result<()> {
     let output = Path::new(output);
     std::fs::create_dir_all(output)?;
     let device = Device::from_env()?;
-    let tokenizer = Tokenizer::from_file(Path::new(model_path).join("tokenizer.json")).map_err(anyhow::Error::msg)?;
+    let tokenizer =
+        Tokenizer::from_bytes(clumsy_nn::Sidecar::Tokenizer.bytes(Path::new(model_path).join("tokenizer.json"))?)
+            .map_err(anyhow::Error::msg)?;
     let mut windows = training_windows(Path::new(train_dir), &tokenizer, window)?;
     let warm = windows.by_ref().take(200.min(steps)).collect::<Result<Vec<_>>>()?;
     ensure!(warm.len() == 200.min(steps), "not enough training data");

@@ -146,6 +146,14 @@ pub struct ChatAssets {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     tokenizer_config_json: Option<String>,
 }
+
+/// Read a local `tokenizer.json` (up to 32 MiB) without requiring chat assets.
+/// As in [`crate::PretrainedSource::load_text_tokenizer`], the caller owns
+/// sequence lengths; saved padding and truncation are disabled.
+pub fn load_text_tokenizer(path: impl AsRef<Path>) -> Result<Tokenizer> {
+    text_tokenizer(&clumsy_nn::Sidecar::Tokenizer.bytes(path)?)
+}
+
 /// Caller-owned sequence lengths, independent of truncation/padding saved by HF.
 pub(crate) fn text_tokenizer(json: &[u8]) -> Result<Tokenizer> {
     let mut tokenizer = Tokenizer::from_bytes(json).map_err(|e| anyhow!("{e}"))?;
@@ -160,14 +168,14 @@ impl ChatAssets {
     /// Read local assets without acquiring model weights or fetching remote files.
     pub fn load(directory: impl AsRef<Path>) -> Result<Self> {
         let directory = directory.as_ref();
-        let tokenizer_config_json = match fs::read_to_string(directory.join("tokenizer_config.json")) {
-            Ok(json) => Some(json),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-            Err(error) => return Err(error).context("loading tokenizer_config.json"),
-        };
+        let tokenizer_config_json = clumsy_nn::Sidecar::TokenizerConfig
+            .optional_bytes(directory.join("tokenizer_config.json"))?
+            .map(String::from_utf8)
+            .transpose()
+            .context("loading tokenizer_config.json")?;
         Ok(Self {
             format_version: 1,
-            tokenizer_json: fs::read_to_string(directory.join("tokenizer.json")).context("loading tokenizer.json")?,
+            tokenizer_json: clumsy_nn::Sidecar::Tokenizer.text(directory.join("tokenizer.json"))?,
             chat_template: fs::read_to_string(directory.join("chat_template.jinja"))
                 .context("loading chat_template.jinja")?,
             tokenizer_config_json,

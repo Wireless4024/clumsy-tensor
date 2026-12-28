@@ -11,7 +11,6 @@ use super::{
 use crate::{
     Logits,
     PretrainedOptions,
-    pretrained::read_bounded_json,
 };
 use anyhow::{
     Context,
@@ -22,6 +21,7 @@ use clumsy_nn::{
     Device,
     Placement,
     Result,
+    Sidecar,
     SourceArchive,
     Tensor,
     U24,
@@ -113,12 +113,9 @@ impl Transcriber {
             );
             Self::hub(identifier, options).await?
         };
-        let config_json = read_bounded_json(&directory.join("config.json"), 1024 * 1024)?;
+        let config_json: serde_json::Value = Sidecar::Config.json(directory.join("config.json"))?;
         let config = Config::from_json(config_json.clone())?;
-        let processor = ProcessorConfig::from_json(read_bounded_json(
-            &directory.join("preprocessor_config.json"),
-            1024 * 1024,
-        )?)?;
+        let processor = ProcessorConfig::from_json(Sidecar::Config.json(directory.join("preprocessor_config.json"))?)?;
         ensure!(
             processor.feature_size == config.num_mel_bins
                 && config.num_mel_bins == 80
@@ -128,9 +125,9 @@ impl Transcriber {
         );
         let generation = assets::Generation::from_json(
             &config_json,
-            read_bounded_json(&directory.join("generation_config.json"), 1024 * 1024)?,
+            Sidecar::Config.json(directory.join("generation_config.json"))?,
         )?;
-        let tokenizer_json = read_bounded_json(&directory.join("tokenizer.json"), 16 * 1024 * 1024)?;
+        let tokenizer_json: serde_json::Value = Sidecar::WhisperTokenizer.json(directory.join("tokenizer.json"))?;
         ensure!(
             tokenizer_json
                 .pointer("/model/type")
@@ -157,7 +154,8 @@ impl Transcriber {
             .context("Whisper tokenizer has no vocabulary")?
             .checked_mul(3)
             .context("Whisper token rendering extent overflow")?;
-        let tokenizer_config = read_bounded_json(&directory.join("tokenizer_config.json"), 4 * 1024 * 1024)?;
+        let tokenizer_config: serde_json::Value =
+            Sidecar::TokenizerConfig.json(directory.join("tokenizer_config.json"))?;
         let cleanup_requested = match tokenizer_config.get("clean_up_tokenization_spaces") {
             None => false,
             Some(value) => value

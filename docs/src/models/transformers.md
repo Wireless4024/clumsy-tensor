@@ -43,6 +43,14 @@ use [auto_decode](#model-neutral-runnable-examples) with a chat checkpoint.
 The directory contains config and ordinary or sharded Safetensors weights.
 The supported HF E4M3FN weight/scale layout loads through the same API; see
 [block-scaled FP8 import](quantized-models.md#load-hf-block-scaled-fp8-weights).
+
+Local and Hub loaders limit each external model, processor, generation,
+scheduler or adapter configuration to 1 MiB. `tokenizer_config.json` may be
+up to 4 MiB; `tokenizer.json`, `vocab.json` and `merges.txt` up to 32 MiB
+each (16 MiB for Whisper's `tokenizer.json`). Oversized files fail before
+parsing, even for optional assets. These limits do not apply to weights,
+shard indexes or embedded records.
+
 Model-only loading does not need chat assets. Inside your async application,
 use the same tiny fixture to compare a full forward with a cached session:
 

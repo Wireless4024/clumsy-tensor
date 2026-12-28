@@ -362,9 +362,7 @@ impl TextEncoder {
         if let Some(progress) = &options.progress {
             progress.clear_memory();
         }
-        let config = Config::from_json(serde_json::from_slice(
-            &std::fs::read(directory.join("config.json")).context("reading Qwen3-VL config")?,
-        )?)?;
+        let config = Config::from_json(clumsy_nn::Sidecar::Config.json(directory.join("config.json"))?)?;
         let source = weight_source(&config, weights.unwrap_or(directory)).await?;
         Self::from_archive_admitted(config, source, device, options, mode, |_| Ok(())).await
     }

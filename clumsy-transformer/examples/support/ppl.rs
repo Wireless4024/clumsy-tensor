@@ -41,12 +41,10 @@ pub struct Corpus {
     pub tokens: Vec<U24>,
 }
 pub fn corpus(directory: &Path, dataset: &str, max_targets: usize) -> Result<Corpus> {
-    let tokenizer = Tokenizer::from_file(directory.join("tokenizer.json")).map_err(|e| anyhow::anyhow!("{e}"))?;
+    let tokenizer = clumsy_transformer::chat::load_text_tokenizer(directory.join("tokenizer.json"))?;
     tokenize_corpus(tokenizer, Path::new(dataset), max_targets)
 }
-pub fn tokenize_corpus(mut tokenizer: Tokenizer, dataset: &Path, max_targets: usize) -> Result<Corpus> {
-    tokenizer.with_truncation(None).map_err(|e| anyhow::anyhow!("{e}"))?;
-    tokenizer.with_padding(None);
+pub fn tokenize_corpus(tokenizer: Tokenizer, dataset: &Path, max_targets: usize) -> Result<Corpus> {
     let mut text = String::new();
     let mut rows = 0;
     for row in clumsy_data_loader::parquet::TextReader::open(dataset)? {

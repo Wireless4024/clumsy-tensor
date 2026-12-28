@@ -7,10 +7,7 @@ use super::{
     generator,
     speaker,
 };
-use crate::{
-    PretrainedOptions,
-    pretrained::read_bounded_json,
-};
+use crate::PretrainedOptions;
 use anyhow::{
     Context,
     ensure,
@@ -20,6 +17,7 @@ use clumsy_nn::{
     Device,
     Placement,
     Result,
+    Sidecar,
     SourceArchive,
     Tensor,
     U24,
@@ -168,9 +166,9 @@ impl Synthesizer {
             );
             Self::hub(identifier, options).await?
         };
-        let config = generator::Config::from_json(read_bounded_json(&directory.join("config.json"), 1024 * 1024)?)?;
+        let config = generator::Config::from_json(Sidecar::Config.json(directory.join("config.json"))?)?;
         let codec_path = directory.join("speech_tokenizer");
-        let codec_config = codec::Config::from_json(read_bounded_json(&codec_path.join("config.json"), 1024 * 1024)?)?;
+        let codec_config = codec::Config::from_json(Sidecar::Config.json(codec_path.join("config.json"))?)?;
         config.supports()?;
         config.check_prompt_controls()?;
         codec_config.supports()?;
@@ -278,9 +276,9 @@ impl Synthesizer {
     #[cfg(feature = "hf-hub")]
     async fn hub(identifier: &str, options: PretrainedOptions) -> Result<(PathBuf, PathBuf, Option<String>)> {
         let (hub, config) = crate::pretrained::HubFiles::resolve(identifier, options, "config.json").await?;
-        generator::Config::from_json(read_bounded_json(&config, 1024 * 1024)?)?.supports()?;
+        generator::Config::from_json(Sidecar::Config.json(&config)?)?.supports()?;
         let codec = hub.file("speech_tokenizer/config.json").await?;
-        codec::Config::from_json(read_bounded_json(&codec, 1024 * 1024)?)?.supports()?;
+        codec::Config::from_json(Sidecar::Config.json(&codec)?)?.supports()?;
         for name in [
             "tokenizer_config.json",
             "vocab.json",

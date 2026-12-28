@@ -428,8 +428,7 @@ impl ModelLoadOptions {
         } else {
             path.with_file_name("config.json")
         };
-        let config = if config.try_exists()? {
-            let bytes = std::fs::read(&config).with_context(|| format!("read {}", config.display()))?;
+        let config = if let Some(bytes) = clumsy_nn::Sidecar::Config.optional_bytes(&config)? {
             let value = serde_json::from_slice::<serde_json::Value>(&bytes)
                 .with_context(|| format!("parse {}", config.display()))?;
             Some((bytes, value))

@@ -44,14 +44,9 @@ impl Embedder {
             );
             hub_metadata(identifier, &options, weights.is_none()).await?
         };
-        let mut tokenizer = tokenizers::Tokenizer::from_file(directory.join("tokenizer.json"))
-            .map_err(|error| anyhow::anyhow!(error.to_string()))?;
         // Reject an overlong request ourselves; never silently change a stored
         // document through a tokenizer's saved truncation/padding settings.
-        tokenizer
-            .with_truncation(None)
-            .map_err(|error| anyhow::anyhow!(error.to_string()))?;
-        tokenizer.with_padding(None);
+        let tokenizer = crate::chat::load_text_tokenizer(directory.join("tokenizer.json"))?;
         let weights = match weights {
             None => default_weights,
             Some(WeightSource::Local(path)) => path.clone(),
@@ -308,9 +303,7 @@ pub(super) fn resident_resources(placement: &Placement, device: &Device) -> Resu
 }
 
 fn read_config(path: &Path) -> Result<Config> {
-    let config = Config::from_json(serde_json::from_slice(
-        &std::fs::read(path).with_context(|| format!("reading {}", path.display()))?,
-    )?)?;
+    let config = Config::from_json(clumsy_nn::Sidecar::Config.json(path)?)?;
     config.supports()?;
     Ok(config)
 }

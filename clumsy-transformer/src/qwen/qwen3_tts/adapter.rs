@@ -4,7 +4,6 @@ use super::generator::{
     Dialect,
     ModelKind,
 };
-use crate::pretrained::read_bounded_json;
 use anyhow::{
     Context,
     ensure,
@@ -50,7 +49,7 @@ impl PresetAdapter {
             config.tts_model_type == ModelKind::Base,
             "preset adapter requires a Qwen3-TTS Base model"
         );
-        let mut json = read_bounded_json(&dir.join(peft::CONFIG), 1024 * 1024)?;
+        let mut json: serde_json::Value = clumsy_nn::Sidecar::Config.json(dir.join(peft::CONFIG))?;
         let fields = json.as_object_mut().context("expected PEFT config object")?;
         let target: Target = serde_json::from_value(
             fields

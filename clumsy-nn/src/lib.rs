@@ -292,6 +292,7 @@ pub use model::{
     Model,
     ModelSpec,
     PlacementInventory,
+    Sidecar,
 };
 pub use module::{
     DynModule,

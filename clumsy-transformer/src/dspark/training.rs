@@ -10,7 +10,6 @@ use super::{
     target_ids,
 };
 use anyhow::{
-    Context,
     Result,
     ensure,
 };
@@ -94,8 +93,7 @@ impl Trainer {
     /// Load the draft model directory `source` with every weight trainable.
     pub async fn load(source: impl AsRef<Path>, device: Device) -> Result<Self> {
         let source = source.as_ref().to_path_buf();
-        let config: Config = serde_json::from_slice(&std::fs::read(source.join("config.json"))?)
-            .context("parse the draft model's config.json")?;
+        let config: Config = clumsy_nn::Sidecar::Config.json(source.join("config.json"))?;
         config.validate()?;
         let target_vocab = config.transformer_layer_config.policy.vocab_size;
         let mut archive = SourceArchive::open(&source).await?;

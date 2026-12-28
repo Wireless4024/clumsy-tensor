@@ -144,7 +144,7 @@ async fn main() -> Result<()> {
     let output_directory = Path::new(&args[1]);
     ensure!(!output_directory.exists(), "output directory already exists");
     std::fs::create_dir_all(output_directory)?;
-    let original_config: Value = serde_json::from_slice(&std::fs::read(Path::new(checkpoint).join("config.json"))?)?;
+    let original_config: Value = clumsy_nn::Sidecar::Config.json(Path::new(checkpoint).join("config.json"))?;
     ensure!(
         original_config["tie_word_embeddings"] == true,
         "selected checkpoint must have tied embedding/head"
@@ -363,7 +363,7 @@ async fn main() -> Result<()> {
             report.tensors == physical_tensors,
             "export omitted physical source tensors"
         );
-        let saved: Value = serde_json::from_slice(&std::fs::read(directory.join("config.json"))?)?;
+        let saved: Value = clumsy_nn::Sidecar::Config.json(directory.join("config.json"))?;
         ensure!(saved == original_config, "export changed complete model config");
         samples.push(sample("after_export", &device, Some(&model)).await?);
         Some(report)

@@ -317,9 +317,7 @@ pub(super) async fn run(args: Args, kv: KvFormat) -> Result<()> {
     let revision = source.resolved_revision().map(str::to_owned);
     let tokenizer = match args.tokenizer {
         Some(path) => {
-            let mut tokenizer = tokenizers::Tokenizer::from_file(&path).map_err(anyhow::Error::msg)?;
-            tokenizer.with_truncation(None).map_err(anyhow::Error::msg)?;
-            tokenizer.with_padding(None);
+            let tokenizer = clumsy_transformer::chat::load_text_tokenizer(&path)?;
             println!("tokenizer={}", path.display());
             tokenizer
         }

@@ -17,10 +17,7 @@ use serde_json::{
     Value,
     json,
 };
-use std::{
-    io::Read,
-    path::Path,
-};
+use std::path::Path;
 
 pub(crate) enum Recognizer {
     Whisper(Box<whisper::Transcriber>, Option<clumsy_nn::peft::AdapterFile>),
@@ -74,7 +71,7 @@ impl Recognizer {
             } else {
                 path.parent().context("recognition weights lack parent")?
             };
-            (read_config(&directory.join("config.json"))?, options)
+            (clumsy_nn::Sidecar::Config.json(directory.join("config.json"))?, options)
         } else {
             ensure!(
                 !path.is_absolute() && !identifier.starts_with('.'),
@@ -245,24 +242,12 @@ fn validate_whisper_controls(language: Option<&str>, prompt: Option<&str>) -> Re
     Ok(())
 }
 
-fn read_config(path: &Path) -> Result<Value> {
-    let mut bytes = Vec::new();
-    std::fs::File::open(path)?
-        .take(1024 * 1024 + 1)
-        .read_to_end(&mut bytes)?;
-    ensure!(
-        bytes.len() <= 1024 * 1024,
-        "recognition configuration exceeds metadata limit"
-    );
-    Ok(serde_json::from_slice(&bytes)?)
-}
-
 #[cfg(feature = "hf-hub")]
 async fn hub_config(identifier: &str, mut options: PretrainedOptions) -> Result<(Value, PretrainedOptions)> {
     let (hub, path) =
         clumsy_transformer::pretrained::HubFiles::resolve(identifier, options.clone(), "config.json").await?;
     options.revision = Some(hub.revision().into());
-    Ok((read_config(&path)?, options))
+    Ok((clumsy_nn::Sidecar::Config.json(path)?, options))
 }
 #[cfg(not(feature = "hf-hub"))]
 async fn hub_config(_: &str, _: PretrainedOptions) -> Result<(Value, PretrainedOptions)> {

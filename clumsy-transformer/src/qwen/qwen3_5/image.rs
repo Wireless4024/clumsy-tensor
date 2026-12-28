@@ -100,9 +100,7 @@ impl PreparedImages {
 }
 impl ImageProcessor {
     pub fn load(directory: impl AsRef<Path>) -> Result<Self> {
-        Self::from_json(serde_json::from_slice(&std::fs::read(
-            directory.as_ref().join("preprocessor_config.json"),
-        )?)?)
+        Self::from_json(clumsy_nn::Sidecar::Config.json(directory.as_ref().join("preprocessor_config.json"))?)
     }
     pub fn from_json(mut json: serde_json::Value) -> Result<Self> {
         validate_asset(&json, &["Qwen2VLImageProcessor", "Qwen2VLImageProcessorFast"])?;

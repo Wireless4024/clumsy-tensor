@@ -19,7 +19,6 @@ use crate::{
     pretrained::{
         EosTokens,
         GreedyControls,
-        read_bounded_json,
     },
 };
 use anyhow::{
@@ -31,6 +30,7 @@ use clumsy_nn::{
     Device,
     Placement,
     Result,
+    Sidecar,
     SourceArchive,
     Tensor,
     U24,
@@ -118,13 +118,10 @@ impl Transcriber {
             );
             Self::hub(identifier, options).await?
         };
-        let config = Config::from_json(read_bounded_json(&directory.join("config.json"), 1024 * 1024)?)?;
+        let config = Config::from_json(Sidecar::Config.json(directory.join("config.json"))?)?;
         config.supports()?;
-        ProcessorConfig::from_json(read_bounded_json(
-            &directory.join("processor_config.json"),
-            1024 * 1024,
-        )?)?;
-        let generation = read_bounded_json(&directory.join("generation_config.json"), 1024 * 1024)?;
+        ProcessorConfig::from_json(Sidecar::Config.json(directory.join("processor_config.json"))?)?;
+        let generation = Sidecar::Config.json(directory.join("generation_config.json"))?;
         validate_generation(&generation, &config.eos_token_id, config.pad_token_id)?;
         let text = TextProcessor::load(&directory, &config)?;
         let source = SourceArchive::open(weights).await?;
@@ -150,7 +147,7 @@ impl Transcriber {
     async fn hub(identifier: &str, options: PretrainedOptions) -> Result<(PathBuf, PathBuf)> {
         let (hub, config) = crate::pretrained::HubFiles::resolve(identifier, options, "config.json").await?;
         // Validate the model contract before acquiring its weight payload.
-        Config::from_json(read_bounded_json(&config, 1024 * 1024)?)?.supports()?;
+        Config::from_json(Sidecar::Config.json(&config)?)?.supports()?;
         for name in [
             "processor_config.json",
             "generation_config.json",

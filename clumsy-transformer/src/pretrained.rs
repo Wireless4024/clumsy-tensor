@@ -81,24 +81,6 @@ pub use split::GgufSplit;
 #[cfg(feature = "ggml")]
 pub use split::PreparedGgufSplit;
 
-/// Read a local JSON asset up to its caller's byte limit, rejecting overflow
-/// before parsing even if the prefix would be valid JSON.
-pub(crate) fn read_bounded_json(path: &Path, max_bytes: u64) -> Result<serde_json::Value> {
-    use std::io::Read;
-    let mut bytes = Vec::new();
-    std::fs::File::open(path)
-        .with_context(|| format!("opening {}", path.display()))?
-        .take(max_bytes.saturating_add(1))
-        .read_to_end(&mut bytes)
-        .with_context(|| format!("reading {}", path.display()))?;
-    ensure!(
-        bytes.len() as u64 <= max_bytes,
-        "{} exceeds {max_bytes} bytes",
-        path.display()
-    );
-    serde_json::from_slice(&bytes).with_context(|| format!("parsing {}", path.display()))
-}
-
 #[cfg(feature = "hf-hub")]
 #[derive(Clone, Copy, Eq, PartialEq)]
 enum AssetScope {
@@ -825,7 +807,7 @@ impl PretrainedSource {
         {
             return assets.text_tokenizer();
         }
-        crate::chat::text_tokenizer(&std::fs::read(self.required_file("tokenizer.json").await?)?)
+        crate::chat::load_text_tokenizer(self.required_file("tokenizer.json").await?)
     }
     /// Load only the text tokenizer/template, independently of model weights.
     #[cfg_attr(feature = "fastrace", fastrace::trace(name = "pretrained.load_tokenizer"))]
@@ -861,10 +843,7 @@ impl PretrainedSource {
             return ImageAssets::from_archive(archive)?
                 .context("native checkpoint has no embedded image processor assets");
         }
-        ImageAssets::new(
-            std::fs::read_to_string(self.required_file(filename).await?)
-                .with_context(|| format!("read image processor asset {filename}"))?,
-        )
+        ImageAssets::new(clumsy_nn::Sidecar::Config.text(self.required_file(filename).await?)?)
     }
     /// Load the decoder and explicitly selected visual component. Chat assets
     /// remain independent, including caller overrides; image-chat callers must
@@ -956,10 +935,7 @@ impl PretrainedSource {
         let Some(path) = self.optional_file("generation_config.json").await? else {
             return Ok(None);
         };
-        let bytes = std::fs::read(&path).with_context(|| format!("read {}", path.display()))?;
-        serde_json::from_slice(&bytes)
-            .map(Some)
-            .with_context(|| format!("parse {}", path.display()))
+        clumsy_nn::Sidecar::Config.json(path).map(Some)
     }
     /// A scalar or list overrides model EOS; absent/null retains the model default.
     /// Validate before acquiring weights. An explicit empty list disables EOS stops.

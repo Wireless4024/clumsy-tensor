@@ -115,13 +115,12 @@ impl AdapterFile {
     /// Open the configuration and factor files already resolved by a transport.
     pub async fn open_peft_files(config: impl AsRef<Path>, weights: impl AsRef<Path>) -> Result<Self> {
         let (config, weights) = (config.as_ref(), weights.as_ref());
-        let json = std::fs::read(config).with_context(|| {
+        let json: Value = crate::Sidecar::Config.json(config).with_context(|| {
             format!(
-                "read {}: a PEFT adapter needs its {CONFIG} beside the factors",
+                "a PEFT adapter needs its {CONFIG} beside the factors: {}",
                 config.display()
             )
         })?;
-        let json: Value = serde_json::from_slice(&json).with_context(|| format!("parse {}", config.display()))?;
         Self::from_peft_config(&json, weights).await
     }
     /// Open plain PEFT factors after the model-specific loader has consumed its

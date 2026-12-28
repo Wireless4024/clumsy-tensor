@@ -32,8 +32,10 @@ use std::{
 };
 pub(crate) mod archive;
 mod inventory;
+mod sidecar;
 use archive::SourceArchive;
 pub use inventory::PlacementInventory;
+pub use sidecar::Sidecar;
 
 pub const MODEL_METADATA_KEY: &str = "clumsy.model.v1";
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

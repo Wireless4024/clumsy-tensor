@@ -260,7 +260,14 @@ async fn resolve_assets(selection: &Selection, progress: LoadProgress) -> Result
                 file.path
             );
             if file.path.ends_with(".json") {
-                let _: Value = serde_json::from_slice(&fs::read(&path)?)
+                use clumsy_nn::Sidecar;
+                let sidecar = match file.path.rsplit('/').next() {
+                    Some("tokenizer.json" | "vocab.json") => Sidecar::Tokenizer,
+                    Some("tokenizer_config.json") => Sidecar::TokenizerConfig,
+                    _ => Sidecar::Config,
+                };
+                let _: Value = sidecar
+                    .json(&path)
                     .with_context(|| format!("invalid JSON asset {}", file.path))?;
             }
             assets.push(ResolvedAsset {

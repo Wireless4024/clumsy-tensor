@@ -62,10 +62,7 @@ impl<'a> LocalInput<'a> {
 }
 
 pub(super) fn sidecar(directory: &Path) -> Result<serde_json::Value> {
-    let path = directory.join("config.json");
-    Ok(serde_json::from_slice(
-        &std::fs::read(&path).with_context(|| format!("read {}", path.display()))?,
-    )?)
+    clumsy_nn::Sidecar::Config.json(directory.join("config.json"))
 }
 
 /// Read the external config for a directory or a caller-selected weight file/index.

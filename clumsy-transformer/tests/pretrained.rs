@@ -215,6 +215,36 @@ async fn an_unimplemented_configuration_is_refused_before_weights() -> Result<()
     Ok(())
 }
 #[clumsy_compute_macros::test]
+async fn sidecar_limits_apply_to_whole_files_before_parsing() -> Result<()> {
+    let directory = Directory::new()?;
+    let identifier = directory.0.to_str().unwrap();
+    let path = directory.0.join("config.json");
+    let mut config = include_bytes!("fixtures/smollm3/config.json").to_vec();
+    config.resize(1024 * 1024, b' ');
+    fs::write(&path, &config)?;
+    PretrainedSource::resolve(identifier, Default::default()).await?;
+    config.push(b' ');
+    fs::write(&path, config)?;
+    let error = PretrainedSource::resolve(identifier, Default::default())
+        .await
+        .err()
+        .unwrap();
+    assert!(
+        format!("{error:#}").contains("config.json exceeds 1048576 bytes"),
+        "{error:#}"
+    );
+
+    // Optional tokenizer metadata is not an invitation to ignore a read error.
+    chat_assets(&directory.0)?;
+    fs::File::create(directory.0.join("tokenizer_config.json"))?.set_len(4 * 1024 * 1024 + 1)?;
+    let error = clumsy_transformer::chat::ChatAssets::load(&directory.0).err().unwrap();
+    assert!(
+        format!("{error:#}").contains("tokenizer_config.json exceeds 4194304 bytes"),
+        "{error:#}"
+    );
+    Ok(())
+}
+#[clumsy_compute_macros::test]
 async fn sampling_hints_are_optional_checkpoint_values_not_request_defaults() -> Result<()> {
     let directory = Directory::new()?;
     fs::write(
