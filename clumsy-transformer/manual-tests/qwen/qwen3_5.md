@@ -12,8 +12,10 @@ one CUDA owner with CUDA slot 0 and HIP slot 1, including the shared norm,
 nonzero attention bias and both decoder block types. A BNB8 run trains the
 gated-delta weights with a 16+16 compute split of `A_log` and `dt_bias`, one
 updater per vector and sharded projections. It compares decoded moments and
-updated weights with CUDA alone. With `ggml` a separate run also checks
-frozen Q8_0 rows. Omit `ggml` to skip only that run.
+updated weights with CUDA alone. The reference retains gradients on CUDA;
+restricted budgets on the pair exercise both resident and host-staged updates
+on each card. With `ggml` a separate run also checks frozen Q8_0 rows. Omit
+`ggml` to skip only that run.
 
 Point `CLUMSY_KERNEL_IMAGES` at the runtime images for both cards. For the
 Q8_0 case build **both** `nn` and `ggml` with `--ggml` on each backend.

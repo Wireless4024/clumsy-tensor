@@ -38,6 +38,7 @@ fn refusing<T>(made: Result<T>) -> Result<T> {
     })
 }
 
+pub use crate::optim::GradientBytes;
 pub use lineage::{
     Checkpoint,
     Lineage,

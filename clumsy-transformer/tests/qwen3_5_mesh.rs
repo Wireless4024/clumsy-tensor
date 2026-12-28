@@ -338,9 +338,7 @@ async fn train(path: &Path, mesh: MeshShape, device: Device, case: Case) -> Resu
     assert_eq!(file.stats().requested_bytes, bytes as u64);
     assert_eq!(file.stats().payload_bytes, bytes as u64);
     assert_eq!(resident_bytes < bytes, q8_frozen_rows);
-    eprintln!(
-        "{coord}: {bytes} payload bytes, {resident_bytes} stored, {gradient_bytes} gradient bytes staged on host"
-    );
+    eprintln!("{coord}: {bytes} payload bytes, {resident_bytes} stored, {gradient_bytes} prepared gradient bytes");
     let state = VarStore::new();
     // With beta1 zero the first moment exposes the applied gradient,
     // up to quantization in the BNB8 case.
@@ -363,6 +361,13 @@ async fn train(path: &Path, mesh: MeshShape, device: Device, case: Case) -> Resu
     )
     .await?;
     let seat = Seat::new(coord, store, state, adam)?;
+    // Compare a resident one-card reference with slices that spill part of
+    // their gradients. The CPU fixtures must never spend a GPU allowance.
+    let budget = if mesh == MeshShape::ONE {
+        u64::MAX
+    } else {
+        gradient_bytes as u64 / 2
+    };
     let mut trainer = Trainer::new(&world, vec![seat], decoder.samples(), 0, Position::default())?;
     world.start().await?;
     let report = RefCell::new(Report::default());
@@ -396,8 +401,19 @@ async fn train(path: &Path, mesh: MeshShape, device: Device, case: Case) -> Resu
             ..Default::default()
         };
         let seed = TensorMut::full(1f32, &[batch.len()], &device).await?.into_tensor();
-        at.backward(run, [None, Some(seed)]).await?;
-        assert_eq!(at.staged_gradient_bytes(), gradient_bytes);
+        at.backward(run, [None, Some(seed)], budget).await?;
+        let bytes = at.gradient_bytes();
+        assert_eq!(bytes.host + bytes.gpu, gradient_bytes);
+        if matches!(device, Device::Cpu) {
+            assert_eq!(bytes.gpu, 0);
+        } else if mesh == MeshShape::ONE {
+            assert_eq!(bytes.host, 0);
+        } else {
+            assert!(
+                bytes.gpu > 0 && bytes.gpu as u64 <= budget && bytes.host > 0,
+                "{bytes:?}"
+            );
+        }
         Ok(())
     };
     let end = Position { version: 1, cursor: 2 };

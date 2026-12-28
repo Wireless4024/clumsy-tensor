@@ -36,6 +36,11 @@ use clumsy_runtime::gang::{
 use clumsy_tensor::{
     DeviceSelector,
     bytes,
+    memory::{
+        AllocationKind,
+        AllocationMemory,
+        DeviceMemoryReport,
+    },
     mesh::{
         MeshShape,
         MeshValue,
@@ -89,6 +94,9 @@ struct Args {
     /// Lossy Q8_0 storage of frozen row projections (requires ggml).
     #[arg(long)]
     q8_frozen_rows: bool,
+    /// Cap GPU bytes for prepared gradients per slice after warm-up; zero forces host staging.
+    #[arg(long)]
+    gpu_gradient_bytes: Option<u64>,
     /// Use two CPU members for a small fixture instead of cards.
     #[arg(long)]
     cpu: bool,
@@ -243,6 +251,34 @@ struct Window {
     update_peak_bytes: Option<usize>,
     peak_bytes: Option<usize>,
     host_gradient_bytes: usize,
+    gpu_gradient_bytes: usize,
+    gpu_gradient_budget: u64,
+}
+
+// One seat per card, same shapes every window. Keep enough space to repeat
+// the entire staged warm-up peak on top of any gradients we retain.
+fn gradient_budget(
+    device: &Device,
+    resident: &Resident,
+    peak: usize,
+    cap: Option<u64>,
+    available: Option<AllocationMemory>,
+) -> Result<u64> {
+    let temporary = peak.saturating_sub(resident.weight_bytes + resident.bnb8_bytes) as u64;
+    let gradients = (4 * resident.trainable_elements) as u64;
+    let wanted = cap.map_or(gradients, |limit| limit.min(gradients));
+    let required = temporary.checked_add(wanted).context("gradient demand overflow")?;
+    let pooled = device.allocation_kind() == Some(AllocationKind::StreamOrdered);
+    let report = DeviceMemoryReport::evaluate(
+        device.memory_domain(),
+        required,
+        if pooled { required } else { 0 },
+        0,
+        available.into(),
+    )?;
+    Ok(report
+        .shortfall_bytes
+        .map_or(0, |missing| wanted.saturating_sub(missing)))
 }
 
 async fn peer(world: &World, pass: u64) -> Result<Box<[u8]>> {
@@ -273,6 +309,7 @@ async fn measure(args: &Args, device: Device) -> Result<()> {
     }
 
     let reading = Cell::new(Window::default());
+    let budget = Cell::new(0);
     let each = async |at: &At<'_, f32>| {
         let first = at.samples().start * args.length as u64;
         let row: Box<[_]> = (first..first + args.length as u64)
@@ -299,15 +336,19 @@ async fn measure(args: &Args, device: Device) -> Result<()> {
         at.loss(f64::from(loss.as_slice::<f32>()?[0]));
         let forward_peak_bytes = device.take_allocation_peak();
         let seed = TensorMut::full(1f32, &[1], &device).await?.into_tensor();
-        at.backward(run, [None, Some(seed)]).await?;
+        at.backward(run, [None, Some(seed)], budget.get()).await?;
+        let gradients = at.gradient_bytes();
         reading.set(Window {
             forward_peak_bytes,
             backward_peak_bytes: device.take_allocation_peak(),
-            host_gradient_bytes: at.staged_gradient_bytes(),
+            host_gradient_bytes: gradients.host,
+            gpu_gradient_bytes: gradients.gpu,
+            gpu_gradient_budget: budget.get(),
             ..Default::default()
         });
         Ok(())
     };
+    let mut warmup_peak = None;
     for version in 1..=UPDATES {
         let end = Position {
             version,
@@ -343,10 +384,26 @@ async fn measure(args: &Args, device: Device) -> Result<()> {
         let (loss, count) = step.loss.context("missing loss")?;
         ensure!(count == 1 && loss.is_finite(), "invalid loss for window {version}");
         ensure!(
-            local.host_gradient_bytes == 4 * resident.trainable_elements,
-            "incomplete gradient staging"
+            local.host_gradient_bytes + local.gpu_gradient_bytes == 4 * resident.trainable_elements
+                && local.gpu_gradient_bytes as u64 <= local.gpu_gradient_budget,
+            "incomplete or over-budget prepared gradients"
         );
         verify(&trainer.seats()[0], version).await?;
+        if version == 1 {
+            warmup_peak = local.peak_bytes;
+        }
+        if version < UPDATES
+            && args.gpu_gradient_bytes != Some(0)
+            && let Some(peak) = warmup_peak
+        {
+            budget.set(gradient_budget(
+                &device,
+                &resident,
+                peak,
+                args.gpu_gradient_bytes,
+                device.allocation_memory()?,
+            )?);
+        }
         // The report also tells slot zero that its peer is ready for the next start.
         if world.opens() {
             let (other, sent, card): (Window, u64, u64) = serde_json::from_slice(&peer(&world, version).await?)?;
@@ -404,5 +461,32 @@ fn main() -> Result<()> {
     let end = launch(&job, &mut command)?;
     ensure!(end == End::Finished, "measurement failed: {end:?}");
     println!("{}", json!({"verified_updates": UPDATES, "frozen_unchanged": true}));
+    Ok(())
+}
+
+#[test]
+fn gradient_budget_preserves_the_warmup_workspace() -> Result<()> {
+    let resident = Resident {
+        device: "cpu".into(),
+        weight_bytes: 600,
+        trainable_elements: 50,
+        bnb8_bytes: 100,
+        setup_peak_bytes: None,
+    };
+    // 700 bytes already live, 300 more needed to repeat the staged peak.
+    let budget = |free_bytes, cap| {
+        let available = AllocationMemory {
+            device: clumsy_tensor::DeviceMemory {
+                free_bytes,
+                total_bytes: 2048,
+            },
+            pool: None,
+        };
+        gradient_budget(&Device::Cpu, &resident, 1000, cap, Some(available))
+    };
+    assert_eq!(budget(250, None)?, 0);
+    assert_eq!(budget(380, None)?, 80);
+    assert_eq!(budget(380, Some(64))?, 64);
+    assert_eq!(budget(600, None)?, 200);
     Ok(())
 }

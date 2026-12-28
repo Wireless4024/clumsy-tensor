@@ -586,9 +586,9 @@ async fn train<T: Real>(world: &World, asked: &Asked, until: Position, replay: V
             let values = bits::<T>(&output).await?;
             outputs.borrow_mut().push((taken.clone(), values));
         }
-        at.backward(run, [Some(output.clone())]).await?;
+        at.backward(run, [Some(output.clone())], 0).await?;
         if observe {
-            assert!(at.staged_gradient_bytes() > 0, "no reduced gradient before the verdict");
+            assert!(at.gradient_bytes().host > 0, "no reduced gradient before the verdict");
         }
         if dies {
             die();
@@ -2156,7 +2156,7 @@ async fn bnb8_checkpoint_on(device: &Device) -> Result<()> {
             let seed = placed::<f32>(&part(&gradient, &held), &held.dims(), device)
                 .await?
                 .into_tensor();
-            at.backward(run, [Some(seed)]).await
+            at.backward(run, [Some(seed)], 0).await
         };
         let version = epoch as u64 + 1;
         let until = Position {

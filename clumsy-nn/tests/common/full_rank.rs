@@ -179,7 +179,7 @@ pub(super) async fn train(world: &World, directory: Option<&std::path::Path>) ->
         let y = run.outputs()[0].clone().unwrap();
         let values = bits::<f64>(&y).await?;
         outputs.borrow_mut().push((range, values));
-        at.backward(run, [Some(y)]).await
+        at.backward(run, [Some(y)], 0).await
     };
     let until = Position {
         version: 2,

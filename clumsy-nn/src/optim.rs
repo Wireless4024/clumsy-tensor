@@ -11,6 +11,8 @@ use crate::{
     Result,
     Tensor,
     TensorMut,
+    TransferLimits,
+    TransferQueue,
     VarBuilder,
 };
 use anyhow::{
@@ -183,12 +185,21 @@ enum Prepared<T: OptimizerElement> {
     Bnb8(Bnb8AdamWUpdate),
 }
 
+/// Logical payload of a seat's prepared gradients, excluding optimizer metadata.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct GradientBytes {
+    /// CPU gradients and gradients staged off their owners.
+    pub host: usize,
+    /// Gradients retained on their CUDA or HIP owner.
+    pub gpu: usize,
+}
+
 /// One read-only preflight. Only commit publishes counts or touches a slot.
-/// A mesh window parks prepared gradients on the host, not on the card.
 pub(crate) struct PreparedStep<T: OptimizerElement> {
     record: Record<T>,
     controls: StepControls<T>,
     updates: Box<[Option<(Tensor, Prepared<T>)>]>,
+    spill: Option<TransferQueue>,
 }
 
 impl<T: OptimizerElement> PreparedStep<T> {
@@ -197,16 +208,56 @@ impl<T: OptimizerElement> PreparedStep<T> {
             record,
             controls,
             updates: (0..slots).map(|_| None).collect(),
+            spill: None,
         }
     }
 
-    pub(crate) fn gradient_bytes(&self) -> usize {
-        self.updates
-            .iter()
-            .flatten()
-            .filter(|(value, _)| matches!(value.device(), clumsy_tensor::DeviceRef::Cpu))
-            .map(|(value, _)| value.numel() * value.dtype().size_in_bytes())
-            .sum()
+    pub(crate) fn gradient_bytes(&self) -> GradientBytes {
+        let mut bytes = GradientBytes::default();
+        for (value, _) in self.updates.iter().flatten() {
+            let size = value.numel() * value.dtype().size_in_bytes();
+            if matches!(value.device(), crate::DeviceRef::Cpu) {
+                bytes.host += size;
+            } else {
+                bytes.gpu += size;
+            }
+        }
+        bytes
+    }
+
+    async fn park(&mut self, owner: &Device, value: Tensor, remaining: &mut u64) -> Result<Tensor> {
+        if matches!(owner, Device::Cpu) {
+            return Ok(value);
+        }
+        if owner.as_ref().native_gpu().is_none() {
+            // Providers do not support native range leases.
+            return value.to_device(&Device::Cpu).await;
+        }
+        // A contiguous view can keep a much larger allocation alive. Charge the
+        // whole backing, even if another gradient happens to share it.
+        if *remaining != 0
+            && let Some(left) = remaining.checked_sub(clumsy_tensor::memory::retained_bytes([&value])?)
+        {
+            *remaining = left;
+            return Ok(value);
+        }
+        // Only the first spill opens a copy stream. The walk awaits each copy;
+        // commit reuses the same registered slot in the opposite direction.
+        let queue = match &self.spill {
+            Some(queue) => queue,
+            None => self.spill.insert(TransferQueue::new(
+                std::slice::from_ref(owner),
+                TransferLimits {
+                    jobs: 1,
+                    retained_bytes: 0,
+                    staging_bytes: 8 << 20,
+                    staging_slots: 1,
+                },
+            )?),
+        };
+        let bytes = value.numel() * value.dtype().size_in_bytes();
+        let lease = value.lease_read_bytes(std::slice::from_ref(&(0..bytes)))?;
+        queue.download_value(&lease).await
     }
 }
 
@@ -755,8 +806,7 @@ impl<T: OptimizerElement + Serialize + DeserializeOwned> AdamW<T> {
         let mut batch = PreparedStep::new(record, controls, self.slots.len());
         for (position, value) in incoming.into_iter().enumerate() {
             if let Some(value) = value {
-                self.prepare(&mut batch, position, &value, self.variables.device())
-                    .await?;
+                batch.updates[position] = Some(self.prepare(&batch, position, &value).await?);
             }
         }
         self.commit(batch).await
@@ -767,13 +817,22 @@ impl<T: OptimizerElement + Serialize + DeserializeOwned> AdamW<T> {
         Ok(PreparedStep::new(self.record()?, controls, self.slots.len()))
     }
 
-    pub(crate) async fn stage(&self, batch: &mut PreparedStep<T>, name: &str, gradient: &Tensor) -> Result<()> {
+    pub(crate) async fn stage(
+        &self,
+        batch: &mut PreparedStep<T>,
+        name: &str,
+        gradient: &Tensor,
+        remaining: &mut u64,
+    ) -> Result<()> {
         let position = self
             .slots
             .binary_search_by(|slot| slot.variable.name().cmp(name))
             .ok()
             .context("no active AdamW slot for mesh parameter")?;
-        self.prepare(batch, position, gradient, &Device::Cpu).await
+        let (value, update) = self.prepare(batch, position, gradient).await?;
+        let gradient = batch.park(self.variables.device(), value, remaining).await?;
+        batch.updates[position] = Some((gradient, update));
+        Ok(())
     }
 
     pub(crate) fn missing(&self, batch: &PreparedStep<T>) -> Option<&str> {
@@ -784,13 +843,7 @@ impl<T: OptimizerElement + Serialize + DeserializeOwned> AdamW<T> {
             .map(|(slot, _)| slot.variable.name())
     }
 
-    async fn prepare(
-        &self,
-        batch: &mut PreparedStep<T>,
-        position: usize,
-        value: &Tensor,
-        destination: &Device,
-    ) -> Result<()> {
+    async fn prepare(&self, batch: &PreparedStep<T>, position: usize, value: &Tensor) -> Result<(Tensor, Prepared<T>)> {
         let slot = &self.slots[position];
         let record = &batch.record;
         let controls = batch.controls;
@@ -856,13 +909,7 @@ impl<T: OptimizerElement + Serialize + DeserializeOwned> AdamW<T> {
                 Prepared::Bnb8(update)
             }
         };
-        let gradient = if value.device() == destination.as_ref() {
-            value
-        } else {
-            value.to_device(destination).await?
-        };
-        batch.updates[position] = Some((gradient, update));
-        Ok(())
+        Ok((value, update))
     }
 
     // Even a seat with no updates advances its clock on a committed window.
@@ -872,6 +919,7 @@ impl<T: OptimizerElement + Serialize + DeserializeOwned> AdamW<T> {
             mut record,
             controls,
             updates,
+            spill,
         } = batch;
         ensure!(self.record()? == record, "AdamW state changed during step preparation");
         let mut count = 0;
@@ -891,6 +939,8 @@ impl<T: OptimizerElement + Serialize + DeserializeOwned> AdamW<T> {
                 let device = self.variables.device();
                 let gradient = &if gradient.device() == device.as_ref() {
                     gradient
+                } else if let Some(queue) = &spill {
+                    queue.upload_value(&gradient, device).await?
                 } else {
                     gradient.to_device(device).await?
                 };
@@ -930,5 +980,48 @@ fn moment(name: &str, suffix: &str) -> String {
 }
 fn reject_capture() -> Result<()> {
     clumsy_tensor::capture::reject("optimizer state mutation")?;
+    Ok(())
+}
+
+#[cfg(all(test, feature = "cuda"))]
+#[clumsy_compute_macros::test]
+#[ignore = "requires CUDA"]
+async fn spilled_view_leaves_room_for_an_exact_fit() -> Result<()> {
+    let device = clumsy_tensor::DeviceSelector::Cuda(0).open_with_env_images()?;
+    let model = crate::VarStore::new();
+    for name in ["view", "small"] {
+        model.insert_parameter(name, TensorMut::full(0f32, &[2], &device).await?)?;
+    }
+    let mut adam = AdamW::new_with_options(
+        model.parameters(),
+        AdamWConfig {
+            beta1: 0f32,
+            ..Default::default()
+        },
+        StepSchedules::default(),
+        AdamWOptions {
+            moments: MomentPolicy::Dense,
+            ..Default::default()
+        },
+        VarBuilder::from_store(crate::VarStore::new(), DType::F32, device.clone()),
+    )
+    .await?;
+    let mut step = adam.prepare_step(adam.next_controls().await?)?;
+    let mut budget = 8;
+    let view = Tensor::from_slice_on(&[1f32, 2., 3.], &[3], &device)
+        .await?
+        .narrow(0, 1, 2)?;
+    adam.stage(&mut step, "view", &view, &mut budget).await?;
+    assert_eq!(step.gradient_bytes(), GradientBytes { host: 8, gpu: 0 });
+    let small = Tensor::from_slice_on(&[4f32, 5.], &[2], &device).await?;
+    adam.stage(&mut step, "small", &small, &mut budget).await?;
+    assert_eq!(step.gradient_bytes(), GradientBytes { host: 8, gpu: 8 });
+    assert_eq!(adam.step_count()?, 0);
+    assert_eq!(adam.commit(step).await?, 2);
+    // With beta1 zero the first moment records the exact gradient applied.
+    for (name, expected) in [("view", [2f32, 3.]), ("small", [4., 5.])] {
+        let first = adam.moments(name)?.0.to_device(&Device::Cpu).await?;
+        assert_eq!(first.as_slice::<f32>()?, expected);
+    }
     Ok(())
 }

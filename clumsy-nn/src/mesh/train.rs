@@ -61,6 +61,7 @@ use super::{
     refusing,
 };
 use crate::optim::{
+    GradientBytes,
     PreparedStep,
     all_finite,
 };
@@ -1516,10 +1517,12 @@ impl<T: OptimizerElement + Serialize + DeserializeOwned> At<'_, T> {
         kept.loss = Some((sum, self.samples.end - self.samples.start));
     }
 
-    /// Logical bytes of prepared gradients on this seat's host awaiting the
-    /// verdict. Available after [`Self::backward`]; excludes optimizer metadata.
-    pub fn staged_gradient_bytes(&self) -> usize {
-        self.step.borrow().as_ref().map_or(0, PreparedStep::gradient_bytes)
+    /// Prepared gradient payload by location after [`Self::backward`], zero before it.
+    pub fn gradient_bytes(&self) -> GradientBytes {
+        self.step
+            .borrow()
+            .as_ref()
+            .map_or_else(GradientBytes::default, PreparedStep::gradient_bytes)
     }
 
     /// Send the seeds of `run` back, and keep what returns for the optimizer of this
@@ -1532,10 +1535,17 @@ impl<T: OptimizerElement + Serialize + DeserializeOwned> At<'_, T> {
     ///
     /// Named inputs in the agreed row identify the parameters. Only the coordinates that
     /// store them keep their cotangents. A window carries one run, so call this once in each.
+    ///
+    /// `gpu_gradient_budget` is the number of bytes this seat may keep on CUDA or HIP
+    /// through the verdict, **in addition** to the memory needed with host staging.
+    /// Divide available space among seats sharing a card. Each completed gradient
+    /// that fits spends its entire backing size; the others go to host RAM. Pass zero
+    /// for host staging only. CPU and other providers always hold gradients on the host.
     pub async fn backward<I: RegionInputs, const O: usize>(
         &self,
         run: Run<I, O>,
         seeds: [Option<Tensor>; O],
+        mut gpu_gradient_budget: u64,
     ) -> Result<()> {
         let (coord, pass) = (self.seat.coord, self.pass);
         if run.coord() != coord || run.pass() != pass {
@@ -1615,7 +1625,9 @@ impl<T: OptimizerElement + Serialize + DeserializeOwned> At<'_, T> {
                 let finite = all_finite(&cotangent).await;
                 veto |= !finite.with_context(|| format!("the cotangent of the parameter {name} at {coord}"))?;
             }
-            optimizer.stage(&mut step, name, &cotangent).await
+            optimizer
+                .stage(&mut step, name, &cotangent, &mut gpu_gradient_budget)
+                .await
         })
         .await?;
         *self.step.borrow_mut() = Some(step);

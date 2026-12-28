@@ -30,7 +30,7 @@ let each = async |at: &At<'_, f32>| {
     let run = follow(&plan, at.coord(), at.pass(), &device, world.exchange(), inputs, block).await?;
     let (sum, seed) = loss_of(&run)?;
     at.loss(sum);
-    at.backward(run, [Some(seed)]).await
+    at.backward(run, [Some(seed)], 0).await // no extra GPU memory for prepared gradients
 };
 while let Some(settled) = trainer.step(until, &each).await? {
     println!("window {} {:?} at {:?}", settled.window, settled.verdict, settled.at);
@@ -184,6 +184,14 @@ selected weight with no master copy. Add `--q8-frozen-rows` only for a
 separate lossy run. `--cpu` runs two CPU members on a small fixture only;
 card peaks are then `null`.
 
+The warm-up stages all gradients on the host. For the same shapes in later
+windows, each member checks its card's available memory, including reusable
+space in its allocation pool. It leaves room for the warm-up peak above the
+weights and moments and spends the rest on prepared gradients, up to their
+total payload. Use `--gpu-gradient-bytes N` to cap this allowance per slice,
+or `--gpu-gradient-bytes 0` to keep staging everything. This estimate is not
+a reservation: other allocations or larger workspaces can still exhaust VRAM.
+
 Each update takes one deterministic synthetic sequence (`--length` defaults
 to 64). Read stdout as JSON lines, with slices in slot order:
 
@@ -194,8 +202,8 @@ to 64). Read stdout as JSON lines, with slices in slot order:
   input creation, loss readback, backward, verdict and update. Throughput
   counts input tokens once. `payload_bytes` counts both directions once,
   split between direct card and host routes. It excludes control messages
-  and local transfers such as `host_gradient_bytes`, the prepared gradients
-  held on the host for the verdict.
+  and local gradient transfers. Compare `gpu_gradient_budget` with the
+  actual `gpu_gradient_bytes` and `host_gradient_bytes` held for the verdict.
 - `peak_bytes` is the largest of the forward, backward and update peaks,
   **not their sum**. Each includes live weights, moments and any overlapping
   activations, gradients, temporary buffers and cached allocations. These are
@@ -227,13 +235,20 @@ to 64). Read stdout as JSON lines, with slices in slot order:
 | `Void` | a gang was lost inside the window | stays | stays: the gangs that stand take the samples again |
 
 `at.backward` [takes each completed input gradient](../tensors/mesh.md#going-backward)
-as it becomes ready. AdamW validates and prepares it on its owner, then holds
-it on the **host**, without changing its prepared precision. Budget host RAM for
-all those gradients until the verdict (four bytes per F32 element), plus the
-optimizer record and per-slot update coefficients. `at.staged_gradient_bytes()`
-reports the logical gradient payload after backward. Only `Commit` brings the
-gradients back to the owner, one slot at a time, and advances weights, moments
-and optimizer clocks. A skipped or void window drops the staged step.
+as it becomes ready. AdamW validates and prepares it on its owner. The last
+argument to `backward` is this seat's budget in bytes for keeping prepared
+gradients on CUDA or HIP until the verdict. Allow for the rest of the step
+first, and split spare memory among seats that share a card. A gradient stays
+on the card if its entire backing fits the remaining budget. Otherwise it
+goes to the host without changing precision, leaving room for smaller ones.
+CPU and other providers keep prepared gradients on the host.
+
+`at.gradient_bytes()` reports logical payloads (`host` and `gpu`) after
+backward. Budget host RAM for all spilled gradients (four bytes per F32
+element), plus one reusable 8 MiB pinned transfer slot per spilling CUDA or
+HIP seat. Only `Commit` brings spilled gradients back, one at a time, and
+advances weights, moments and optimizer clocks. `Skip` and `Void` drop both
+the resident and staged gradients.
 
 A run stands at a `Position`: the version counts the windows that were
 applied, and the cursor the samples the decided windows passed. `step` returns

@@ -237,7 +237,7 @@ async fn placed_block(slices: u32) -> Result<(Vec<Vec<f64>>, Box<[mesh::Seat<f64
         .await?;
         let output = run.outputs()[0].clone().unwrap();
         outputs.borrow_mut().push(read::<f64>(&output)?);
-        at.backward(run, [Some(output)]).await
+        at.backward(run, [Some(output)], 0).await
     };
     let until = mesh::Position {
         version: 2,
@@ -449,7 +449,7 @@ async fn placement_of_whole_inputs_preserves_bnb8_and_optimizer_exclusions() -> 
         )
         .await?;
         let seed = run.outputs()[0].clone();
-        at.backward(run, [seed]).await
+        at.backward(run, [seed], 0).await
     };
     let until = mesh::Position {
         version: 1,
