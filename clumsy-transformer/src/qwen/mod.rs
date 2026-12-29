@@ -13,6 +13,25 @@ use crate::model::Architecture;
 
 pub(crate) const ARCHITECTURES: &[&Architecture] = &[&qwen3_5::ARCHITECTURE];
 
+/// Component configs are already admitted. Only an explicit GGUF needs its
+/// original header checked before conversion to a frozen weight source.
+async fn open_weights(
+    path: &std::path::Path,
+    #[cfg(feature = "ggml")] check: impl FnOnce(&clumsy_nn::GgufArchive<'_>) -> anyhow::Result<()>,
+) -> anyhow::Result<clumsy_nn::SourceArchive<'static>> {
+    if path.extension().is_some_and(|extension| extension == "gguf") {
+        #[cfg(feature = "ggml")]
+        {
+            let archive = clumsy_nn::GgufArchive::open(path).await?;
+            check(&archive)?;
+            return archive.into_inference_weight_source();
+        }
+        #[cfg(not(feature = "ggml"))]
+        anyhow::bail!("GGUF component weights require the ggml feature");
+    }
+    clumsy_nn::SourceArchive::open(path).await
+}
+
 /// Check added tokens as well as the base vocabulary. ASR also needs the
 /// longest stored token to bound decoded output, so get the vocabulary once.
 fn check_speech_tokenizer(

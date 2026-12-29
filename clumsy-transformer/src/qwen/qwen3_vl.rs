@@ -37,10 +37,7 @@ pub(crate) const DISCOVERY: crate::catalog::TaskFamily = crate::catalog::TaskFam
     model_type: Some("qwen3_vl_text"),
 };
 
-use crate::gated_mlp::{
-    Mlp,
-    MlpConfig,
-};
+use super::dense;
 use crate::rotary::{
     self,
     Frequencies,
@@ -48,7 +45,6 @@ use crate::rotary::{
     RopeClass,
     Rotary,
 };
-use crate::weights::Bf16RmsNorm;
 use crate::weights::TokenTable;
 use anyhow::{
     Context,
@@ -57,17 +53,12 @@ use anyhow::{
 use clumsy_nn::{
     DType,
     Device,
-    Linear,
-    Module,
-    ModuleConfiguration,
     Placement,
     PlacementOwner,
     Result,
     SourceArchive,
     Tensor,
     U24,
-    VarBuilder,
-    linear_b,
 };
 use serde::{
     Deserialize,
@@ -115,17 +106,22 @@ pub struct LayerConfig {
     #[serde(default)]
     pub attention_bias: bool,
 }
-impl LayerConfig {
-    fn projection_widths(&self) -> Result<(usize, usize)> {
-        let width = |heads: usize| {
-            heads
-                .checked_mul(self.head_dim)
-                .context("Qwen3-VL attention projection width overflow")
-        };
-        Ok((width(self.num_attention_heads)?, width(self.num_key_value_heads)?))
-    }
-}
 impl Config {
+    fn backbone(&self) -> dense::Config {
+        let c = self.layer;
+        dense::Config {
+            hidden_act: c.hidden_act,
+            hidden_size: self.embedding.hidden_size,
+            intermediate_size: c.intermediate_size,
+            num_hidden_layers: self.decoder.num_hidden_layers,
+            num_attention_heads: c.num_attention_heads,
+            num_key_value_heads: c.num_key_value_heads,
+            head_dim: c.head_dim,
+            max_position_embeddings: self.decoder.max_position_embeddings,
+            rms_norm_eps: c.rms_norm_eps,
+            attention_bias: c.attention_bias,
+        }
+    }
     /// Validate a Hugging Face language-backbone adapter against this conditioner
     /// before replacing an image profile. Visual and output-head factors do not fit.
     pub fn validate_text_adapter(&self, file: &clumsy_nn::peft::AdapterFile) -> Result<()> {
@@ -133,51 +129,19 @@ impl Config {
     }
 
     fn text_projection_shape(&self, target: &str) -> Result<(usize, usize)> {
-        let invalid = || anyhow::anyhow!("unsupported Qwen3-VL text projection: {target}");
-        let (layer, projection) = text_relative_scope(target)
-            .strip_prefix("layers.")
-            .and_then(|name| name.split_once('.'))
-            .ok_or_else(invalid)?;
-        let i: usize = layer.parse().map_err(|_| invalid())?;
-        ensure!(
-            i < self.decoder.num_hidden_layers && layer == i.to_string(),
-            "invalid layer in {target}"
-        );
-        let h = self.embedding.hidden_size;
-        let (q, kv) = self.layer.projection_widths()?;
-        match projection {
-            "self_attn.q_proj" => Ok((h, q)),
-            "self_attn.k_proj" | "self_attn.v_proj" => Ok((h, kv)),
-            "self_attn.o_proj" => Ok((q, h)),
-            "mlp.gate_proj" | "mlp.up_proj" => Ok((h, self.layer.intermediate_size)),
-            "mlp.down_proj" => Ok((self.layer.intermediate_size, h)),
-            _ => Err(invalid()),
-        }
+        self.backbone().projection_shape(text_relative_scope(target), |_| true)
     }
     /// Check a separately supplied HF configuration against a Qwen3-VL GGUF
     /// header before opening its packed payloads. The unused visual tower and
     /// vocabulary projection are not part of text conditioning.
     #[cfg(feature = "ggml")]
     pub fn validate_gguf(&self, archive: &clumsy_nn::GgufArchive<'_>) -> Result<()> {
-        use crate::model::gguf::{
-            HeadGeometry,
-            TextGeometry,
-        };
+        use crate::model::gguf::HeadGeometry;
         use clumsy_nn::{
             MetadataArray,
             MetadataValue,
         };
-        TextGeometry {
-            num_hidden_layers: self.decoder.num_hidden_layers.try_into()?,
-            max_position_embeddings: self.decoder.max_position_embeddings.try_into()?,
-            hidden_size: self.embedding.hidden_size.try_into()?,
-            feed_forward_length: self.layer.intermediate_size.try_into()?,
-            num_attention_heads: self.layer.num_attention_heads.try_into()?,
-            num_key_value_heads: self.layer.num_key_value_heads.try_into()?,
-            rms_norm_eps: self.layer.rms_norm_eps,
-            rope_theta: self.rope.rope_theta,
-        }
-        .check(
+        self.backbone().geometry(&self.rope)?.check(
             archive,
             "qwen3vl",
             &format!("{TEXT_SCOPE}.embed_tokens.weight"),
@@ -234,17 +198,12 @@ pub(super) fn supports(config: &Config) -> Result<()> {
 
 pub(super) async fn weight_source(config: &Config, path: &Path) -> Result<SourceArchive<'static>> {
     supports(config)?;
-    if path.extension().is_some_and(|extension| extension == "gguf") {
+    super::open_weights(
+        path,
         #[cfg(feature = "ggml")]
-        {
-            let archive = clumsy_nn::GgufArchive::open(path).await?;
-            config.validate_gguf(&archive)?;
-            return archive.into_inference_weight_source();
-        }
-        #[cfg(not(feature = "ggml"))]
-        anyhow::bail!("Qwen3-VL GGUF loading requires the ggml feature");
-    }
-    SourceArchive::open(path).await
+        |archive| config.validate_gguf(archive),
+    )
+    .await
 }
 
 /// Single-owner resident loading. Limits cover declared weight/loading backing;
@@ -314,7 +273,7 @@ pub struct TextEncoder {
     device: Device,
     placement: Placement,
     embedding: TokenTable,
-    layers: Vec<PlacedLayer>,
+    layers: Box<[dense::PlacedLayer]>,
     training: Option<clumsy_nn::VarStore>,
     activation_checkpointing: bool,
 }
@@ -421,32 +380,10 @@ impl TextEncoder {
             !(gguf && dense_training),
             "Qwen3-VL full-weight training requires dense BF16 weights, not GGUF"
         );
-        let packed_table = gguf
-            && source
-                .saved_weight(&format!("{TEXT_SCOPE}.embed_tokens.weight"))?
-                .encoding
-                .is_some();
-        let mut norm_dtypes = Vec::new();
-        if gguf {
-            for i in 0..config.decoder.num_hidden_layers {
-                let mut dtypes = [DType::BF16; 4];
-                for (slot, name) in [
-                    "input_layernorm",
-                    "post_attention_layernorm",
-                    "self_attn.q_norm",
-                    "self_attn.k_norm",
-                ]
-                .into_iter()
-                .enumerate()
-                {
-                    let name = format!("{TEXT_SCOPE}.layers.{i}.{name}.weight");
-                    let info = source.saved_weight(&name)?;
-                    ensure!(info.encoding.is_none(), "Qwen3-VL norms must remain dense");
-                    dtypes[slot] = info.dtype;
-                }
-                norm_dtypes.push(dtypes);
-            }
-        }
+        let packed_table = gguf && dense::weight_info(&source, &format!("{TEXT_SCOPE}.embed_tokens.weight"))?.1;
+        let norm_dtypes = gguf
+            .then(|| dense::norm_dtypes(&source, &format!("{TEXT_SCOPE}."), config.decoder.num_hidden_layers))
+            .transpose()?;
         let weight_budget = options.weight_budget;
         let supports_async = source.supports_async_loading();
         let placement = Placement::from_archive(
@@ -506,11 +443,13 @@ impl TextEncoder {
             config.layer.hidden_size == config.embedding.hidden_size,
             "inconsistent Qwen3-VL text width"
         );
-        let mut layers = Vec::new();
-        for index in 0..config.decoder.num_hidden_layers {
-            let dtypes = norm_dtypes.get(index).copied().unwrap_or([DType::BF16; 4]);
-            layers.push(PlacedLayer::load(variables.pp(format!("layers.{index}")), &config.layer, dtypes).await?);
-        }
+        let layers = dense::load_layers(
+            &variables,
+            &config.backbone(),
+            norm_dtypes.as_deref(),
+            dense::Bias::AfterRounding,
+        )
+        .await?;
         let frequencies = Frequencies::from_config(&ROPE, &config.rope, config.layer.head_dim)?;
         if dense_training {
             placement.require_dense_weights(DType::BF16)?;
@@ -735,23 +674,18 @@ impl TextEncoder {
         };
         observe("rotary.cos", &rotary.cos);
         observe("rotary.sin", &rotary.sin);
+        let backbone = self.config.backbone();
         for (index, layer) in self.layers.iter().enumerate() {
-            hidden = if self.activation_checkpointing {
-                layer
-                    .group
-                    .execute(std::slice::from_ref(&hidden), false, async |inputs| {
-                        layer.checkpoint(&inputs[0], &rotary, &self.config.layer).await
-                    })
-                    .await?
-            } else {
-                layer
-                    .body
-                    .forward(&hidden, &rotary, &self.config.layer, &mut |name, value| {
-                        observe(&format!("layers.{index}.{name}"), value)
-                    })
-                    .await?
-            };
-            observe(&format!("layers.{index}"), &hidden);
+            hidden = layer
+                .run(
+                    &hidden,
+                    &rotary,
+                    &backbone,
+                    None,
+                    self.activation_checkpointing,
+                    observe,
+                )
+                .await?;
             let mut injected = false;
             for (range, image) in image_ranges.iter().zip(features) {
                 if let Some(addition) = image.deepstack().get(index) {
@@ -830,122 +764,6 @@ fn visual_positions(count: usize, image_ranges: &[Range<usize>], features: &[Vis
         next = next.checked_add(1).context("Qwen3-VL rotary position overflow")?;
     }
     Ok(positions)
-}
-
-struct Layer {
-    input_norm: Bf16RmsNorm,
-    post_norm: Bf16RmsNorm,
-    query: Linear,
-    key: Linear,
-    value: Linear,
-    output: Linear,
-    query_norm: Bf16RmsNorm,
-    key_norm: Bf16RmsNorm,
-    mlp: Mlp,
-}
-/// A layer with the residency group and builder that block replay rebuilds it from.
-struct PlacedLayer {
-    group: clumsy_nn::ExecutionGroup,
-    variables: VarBuilder,
-    norms: [DType; 4],
-    body: Layer,
-}
-impl PlacedLayer {
-    async fn load(variables: VarBuilder, c: &LayerConfig, norms: [DType; 4]) -> Result<Self> {
-        variables
-            .with_group("decoder_layer", async |v| {
-                Ok(Self {
-                    group: v.execution_group()?.context("missing layer group")?,
-                    variables: variables.clone(),
-                    norms,
-                    body: Layer::build(&v, c, norms).await?,
-                })
-            })
-            .await
-    }
-    /// Run the layer as an activation-checkpoint region whose ports are the hidden
-    /// rows, the rotary tables, and the group's weights and adapter factors.
-    async fn checkpoint(&self, input: &Tensor, rotary: &Rotary, c: &LayerConfig) -> Result<Tensor> {
-        const WEIGHTS: usize = 3;
-        let (weights, bind) = self.group.lora_replay_inputs(&self.variables)?;
-        let mut ports = vec![input.clone(), rotary.cos.clone(), rotary.sin.clone()];
-        ports.extend(weights);
-        let (config, norms) = (*c, self.norms);
-        let [output] = clumsy_nn::activation_checkpoint::inferred_region(&ports, async move |ports| {
-            let body = Layer::build(&bind(&ports[WEIGHTS..])?, &config, norms).await?;
-            let rotary = Rotary::split(ports[1].clone(), ports[2].clone(), false);
-            Ok([body.forward(&ports[0], &rotary, &config, &mut |_, _| {}).await?])
-        })
-        .await?;
-        Ok(output)
-    }
-}
-impl Layer {
-    async fn build(v: &VarBuilder, c: &LayerConfig, norms: [DType; 4]) -> Result<Self> {
-        let h = c.hidden_size;
-        let (q, kv) = c.projection_widths()?;
-        let eps = f64::from(c.rms_norm_eps);
-        Ok(Self {
-            input_norm: Bf16RmsNorm::load(h, eps, v.pp("input_layernorm").with_dtype(norms[0])).await?,
-            post_norm: Bf16RmsNorm::load(h, eps, v.pp("post_attention_layernorm").with_dtype(norms[1])).await?,
-            query: linear_b(h, q, c.attention_bias, v.pp("self_attn.q_proj")).await?,
-            key: linear_b(h, kv, c.attention_bias, v.pp("self_attn.k_proj")).await?,
-            value: linear_b(h, kv, c.attention_bias, v.pp("self_attn.v_proj")).await?,
-            output: linear_b(q, h, c.attention_bias, v.pp("self_attn.o_proj")).await?,
-            query_norm: Bf16RmsNorm::load(c.head_dim, eps, v.pp("self_attn.q_norm").with_dtype(norms[2])).await?,
-            key_norm: Bf16RmsNorm::load(c.head_dim, eps, v.pp("self_attn.k_norm").with_dtype(norms[3])).await?,
-            mlp: MlpConfig::new(h, c.intermediate_size, c.hidden_act)?
-                .load(v.pp("mlp"))
-                .await?,
-        })
-    }
-    async fn forward(
-        &self,
-        input: &Tensor,
-        rotary: &Rotary,
-        c: &LayerConfig,
-        observe: &mut impl FnMut(&str, &Tensor),
-    ) -> Result<Tensor> {
-        let norm = self.input_norm.forward_single(input).await?;
-        observe("input_layernorm", &norm);
-        let n = input.layout().dim(0);
-        let q = self.query.forward_single(&norm).await?;
-        let k = self.key.forward_single(&norm).await?;
-        let v = self.value.forward_single(&norm).await?;
-        observe("self_attn.q_proj", &q);
-        observe("self_attn.k_proj", &k);
-        observe("self_attn.v_proj", &v);
-        let q = self
-            .query_norm
-            .forward_single(&q.reshape(&[n, c.num_attention_heads, c.head_dim])?)
-            .await?;
-        let k = self
-            .key_norm
-            .forward_single(&k.reshape(&[n, c.num_key_value_heads, c.head_dim])?)
-            .await?;
-        observe("self_attn.q_norm", &q);
-        observe("self_attn.k_norm", &k);
-        let q = rotary.apply(&q).await?;
-        let k = rotary.apply(&k).await?;
-        observe("self_attn.rotary_q", &q);
-        observe("self_attn.rotary_k", &k);
-        let v = v.reshape(&[n, c.num_key_value_heads, c.head_dim])?;
-        let attention = clumsy_nn::sdpa(&q, &k, &v, 0, (c.head_dim as f64).powf(-0.5) as f32, None).await?;
-        observe("self_attn.attention", &attention);
-        let attention = self
-            .output
-            .forward_single(&attention.reshape(&[n, c.num_attention_heads * c.head_dim])?)
-            .await?;
-        observe("self_attn.o_proj", &attention);
-        let residual = input.add(&attention).await?;
-        let norm = self.post_norm.forward_single(&residual).await?;
-        observe("post_attention_layernorm", &norm);
-        let mlp = self
-            .mlp
-            .forward_observed(&norm, false, ["mlp.gate_proj", "mlp.up_proj", "mlp.down_proj"], observe)
-            .await?;
-        residual.add(&mlp).await
-    }
 }
 
 #[cfg(test)]

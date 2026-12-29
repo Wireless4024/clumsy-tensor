@@ -768,7 +768,7 @@ pub struct Model {
     ple_projection: Bf16Linear,
     ple_norm: Bf16RmsNorm,
     ple_group: ExecutionGroup,
-    layers: Vec<PlacedLayer>,
+    layers: Box<[PlacedLayer]>,
     activation_checkpointing: bool,
     norm: Bf16RmsNorm,
     replay_weights: bool,
@@ -974,7 +974,7 @@ impl Model {
                 ple_projection,
                 ple_norm,
                 ple_group,
-                layers,
+                layers: layers.into_boxed_slice(),
                 activation_checkpointing: false,
                 norm,
                 replay_weights,
@@ -1531,24 +1531,13 @@ async fn scale(input: &Tensor, scalar: f32) -> Result<Tensor> {
         .to_dtype(input.dtype())
         .await
 }
-struct PlacedLayer {
-    group: ExecutionGroup,
-    variables: VarBuilder,
-    import: Rc<weights::Import>,
-    body: Layer,
-}
+type PlacedLayer = crate::placed::PlacedLayer<Layer, Rc<weights::Import>>;
 impl PlacedLayer {
     async fn load(variables: VarBuilder, c: &Config, index: usize, import: &Rc<weights::Import>) -> Result<Self> {
-        variables
-            .with_group("decoder_layer", async |v| {
-                Ok(Self {
-                    group: v.execution_group()?.context("missing layer group")?,
-                    variables: variables.clone(),
-                    import: import.clone(),
-                    body: Layer::build(v, c, index, import).await?,
-                })
-            })
-            .await
+        Self::new(variables, "decoder_layer", import.clone(), async |v, import| {
+            Layer::build(v, c, index, import).await
+        })
+        .await
     }
 
     /// Uncached suffix layers read a previous producer's K/V. Both sides of
@@ -1562,37 +1551,35 @@ impl PlacedLayer {
         c: &Config,
         index: usize,
     ) -> Result<(Tensor, Option<Kv>)> {
-        let (weights, bind) = self.group.lora_replay_inputs(&self.variables)?;
         let mut ports = vec![input.clone(), ple.clone(), rotary.cos.clone(), rotary.sin.clone()];
         if let Some(kv) = reused {
             ports.extend([kv.key.clone(), kv.value.clone()]);
         }
-        let weights_at = ports.len();
-        ports.extend(weights);
-        let (config, import) = (c.clone(), self.import.clone());
-        let [hidden, key, value] = clumsy_nn::activation_checkpoint::inferred_region(&ports, async move |p| {
-            let layer = Layer::build(bind(&p[weights_at..])?, &config, index, &import).await?;
-            let rotary = Rotary::split(p[2].clone(), p[3].clone(), false);
-            let reused = (index >= config.attention.shared_start()).then(|| Kv {
-                key: p[4].clone(),
-                value: p[5].clone(),
-            });
-            let (output, visible) = layer
-                .forward(
-                    &p[0],
-                    Some(&p[1]),
-                    None,
-                    reused.as_ref(),
-                    &rotary,
-                    &config,
-                    index,
-                    &mut |_, _| {},
-                )
-                .await?;
-            let kv = visible.context("uncached Gemma attention needs visible K/V")?;
-            Ok([output, kv.key, kv.value])
-        })
-        .await?;
+        let (config, import) = (c.clone(), self.policy.clone());
+        let [hidden, key, value] = self
+            .region(ports, async move |v, p| {
+                let layer = Layer::build(v, &config, index, &import).await?;
+                let rotary = Rotary::split(p[2].clone(), p[3].clone(), false);
+                let reused = (index >= config.attention.shared_start()).then(|| Kv {
+                    key: p[4].clone(),
+                    value: p[5].clone(),
+                });
+                let (output, visible) = layer
+                    .forward(
+                        &p[0],
+                        Some(&p[1]),
+                        None,
+                        reused.as_ref(),
+                        &rotary,
+                        &config,
+                        index,
+                        &mut |_, _| {},
+                    )
+                    .await?;
+                let kv = visible.context("uncached Gemma attention needs visible K/V")?;
+                Ok([output, kv.key, kv.value])
+            })
+            .await?;
         Ok((hidden, Some(Kv { key, value })))
     }
 }

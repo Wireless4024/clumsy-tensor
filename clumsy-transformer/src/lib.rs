@@ -25,6 +25,7 @@ pub mod grouped_attention;
 pub mod image;
 pub mod input;
 mod model;
+mod placed;
 pub mod pretrained;
 pub mod progress;
 pub mod qwen;

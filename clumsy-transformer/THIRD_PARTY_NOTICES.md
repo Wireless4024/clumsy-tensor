@@ -653,7 +653,7 @@ Transformers'. No llama.cpp source is copied.
 
 ## Qwen3-VL and Qwen-Image conditioning
 
-`src/qwen/qwen3_vl.rs`, `src/qwen/qwen3_vl/vision.rs` and the shared DeepStack
+`src/qwen/qwen3_vl.rs`, `src/qwen/dense.rs`, `src/qwen/qwen3_vl/vision.rs` and the shared DeepStack
 extensions in `src/qwen/vision.rs` adapt the text/visual topology, Q/K
 normalization, image-row replacement, DeepStack mergers/injection and split-half
 multimodal rotary sequence from the installed Hugging Face Transformers

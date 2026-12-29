@@ -74,16 +74,7 @@ impl PresetAdapter {
                 .context("adapter must target talker layers only")?;
             ensure!(
                 layer.parse::<usize>()? < config.talker_config.stack.backbone.num_hidden_layers
-                    && matches!(
-                        projection,
-                        "self_attn.q_proj"
-                            | "self_attn.k_proj"
-                            | "self_attn.v_proj"
-                            | "self_attn.o_proj"
-                            | "mlp.up_proj"
-                            | "mlp.gate_proj"
-                            | "mlp.down_proj"
-                    ),
+                    && crate::EncodingRole::attention_or_mlp(projection).is_some(),
                 "unsupported talker adapter projection {scope}"
             );
             let weight = source.tensor(&format!("{scope}.weight"))?;

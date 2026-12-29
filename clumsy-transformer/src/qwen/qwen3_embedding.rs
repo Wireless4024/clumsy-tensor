@@ -275,44 +275,13 @@ impl Model {
         config.supports()?;
         options.phase_memory.validate()?;
         ensure!(options.weight_budget > 0, "embedding weight budget must be positive");
-        let info = |name: &str| -> Result<(DType, bool)> {
-            if source.is_gguf() {
-                let info = source.saved_weight(name)?;
-                Ok((info.dtype, info.encoding.is_some()))
-            } else {
-                Ok((source.tensor(name)?.tensor_dtype()?, false))
-            }
-        };
-        let (table_dtype, packed_table) = info("embed_tokens.weight")?;
+        let (table_dtype, packed_table) = dense::weight_info(&source, "embed_tokens.weight")?;
         ensure!(
             packed_table || table_dtype == DType::BF16,
             "embedding table must be BF16 or packed GGML"
         );
-        let norm_dtype = |name: &str| -> Result<DType> {
-            let (dtype, packed) = info(name)?;
-            ensure!(
-                !packed && matches!(dtype, DType::BF16 | DType::F32),
-                "normalization {name} must be dense BF16/F32"
-            );
-            Ok(dtype)
-        };
-        let final_dtype = norm_dtype("norm.weight")?;
-        let mut norms = Vec::new();
-        for index in 0..config.backbone.num_hidden_layers {
-            let mut dtypes = [DType::BF16; 4];
-            for (slot, name) in [
-                "input_layernorm",
-                "post_attention_layernorm",
-                "self_attn.q_norm",
-                "self_attn.k_norm",
-            ]
-            .into_iter()
-            .enumerate()
-            {
-                dtypes[slot] = norm_dtype(&format!("layers.{index}.{name}.weight"))?;
-            }
-            norms.push(dtypes);
-        }
+        let final_dtype = dense::norm_dtype(&source, "norm.weight")?;
+        let norms = dense::norm_dtypes(&source, "", config.backbone.num_hidden_layers)?;
         let policy = crate::ModelLoadOptions {
             weight_block_bytes: options.weight_block_bytes,
             phase_memory: options.phase_memory,
@@ -346,9 +315,14 @@ impl Model {
             "inconsistent Qwen3 embedding width"
         );
         config.dimensions(None)?;
-        let transformer =
-            dense::Transformer::load_with_norm_dtypes(variables, &config.backbone, &config.rope, final_dtype, &norms)
-                .await?;
+        let transformer = dense::Transformer::load_with_norm_dtypes(
+            variables,
+            &config.backbone,
+            &config.rope,
+            final_dtype,
+            Some(&norms),
+        )
+        .await?;
         let training = loading
             .materialize_admitted(&placement, None, || Ok(crate::decoder::StateSpec::default()), admit)
             .await?

@@ -88,7 +88,6 @@ use anyhow::{
 use clumsy_nn::{
     DType,
     Device,
-    ExecutionGroup,
     KvSequence,
     Linear,
     LoadMode,
@@ -1092,7 +1091,10 @@ impl TokenModel for Model {
             && self.config.delta.linear_conv_kernel_dim == 4
             && self.config.delta.linear_key_head_dim == 128
             && self.config.delta.linear_value_head_dim == 128
-            && self.layers.iter().all(|layer| layer.layout == WeightLayout::Ggml)
+            && self
+                .layers
+                .iter()
+                .all(|layer| layer.policy.layout == WeightLayout::Ggml)
             && gated_delta::slots::available(&self.device)?;
         Ok(Cache {
             #[cfg(any(feature = "cuda", feature = "hip"))]
@@ -1746,13 +1748,11 @@ async fn load_norm(config: RmsConfig<f32>, v: VarBuilder, layout: WeightLayout) 
     }
 }
 
-struct PlacedLayer {
-    group: ExecutionGroup,
-    variables: VarBuilder,
+struct LayerWeights {
     delta_dtypes: [DType; 3],
     layout: WeightLayout,
-    body: Layer,
 }
+type PlacedLayer = crate::placed::PlacedLayer<Layer, LayerWeights>;
 struct Layer {
     input_norm: Bf16RmsNorm,
     post_norm: Bf16RmsNorm,
@@ -1773,17 +1773,13 @@ impl PlacedLayer {
         delta_dtypes: [DType; 3],
         layout: WeightLayout,
     ) -> Result<Self> {
-        variables
-            .with_group("decoder_layer", async |v| {
-                Ok(Self {
-                    group: v.execution_group()?.context("missing layer group")?,
-                    variables: variables.clone(),
-                    body: Layer::build(&v, c, index, delta_dtypes, layout).await?,
-                    delta_dtypes,
-                    layout,
-                })
-            })
-            .await
+        Self::new(
+            variables,
+            "decoder_layer",
+            LayerWeights { delta_dtypes, layout },
+            async |v, p| Layer::build(&v, c, index, p.delta_dtypes, p.layout).await,
+        )
+        .await
     }
 
     async fn checkpoint(
@@ -1794,32 +1790,30 @@ impl PlacedLayer {
         index: usize,
         counts: &[usize],
     ) -> Result<Tensor> {
-        use clumsy_nn::activation_checkpoint::inferred_region;
-        let (weights, bind) = self.group.lora_replay_inputs(&self.variables)?;
-        let mut ports = vec![input, rotary.cos.clone(), rotary.sin.clone()];
-        ports.extend(weights);
-        let (dtypes, layout) = (self.delta_dtypes, self.layout);
-        let (c, counts) = (c.clone(), counts.to_vec());
-        let [output] = inferred_region(&ports, async move |ports| {
-            let body = Layer::build(&bind(&ports[3..])?, &c, index, dtypes, layout).await?;
-            let rotary = Rotary::split(ports[1].clone(), ports[2].clone(), false);
-            let past = (0..counts.len()).map(|_| None).collect::<Vec<_>>();
-            let (output, _) = body
-                .forward(
-                    &ports[0],
-                    &counts,
-                    &past,
-                    None,
-                    &rotary,
-                    &c,
-                    index,
-                    &mut |_, _| {},
-                    None,
-                )
-                .await?;
-            Ok([output])
-        })
-        .await?;
+        let ports = vec![input, rotary.cos.clone(), rotary.sin.clone()];
+        let (dtypes, layout) = (self.policy.delta_dtypes, self.policy.layout);
+        let (c, counts) = (c.clone(), Box::<[usize]>::from(counts));
+        let [output] = self
+            .region(ports, async move |v, ports| {
+                let body = Layer::build(&v, &c, index, dtypes, layout).await?;
+                let rotary = Rotary::split(ports[1].clone(), ports[2].clone(), false);
+                let past = (0..counts.len()).map(|_| None).collect::<Vec<_>>();
+                let (output, _) = body
+                    .forward(
+                        &ports[0],
+                        &counts,
+                        &past,
+                        None,
+                        &rotary,
+                        &c,
+                        index,
+                        &mut |_, _| {},
+                        None,
+                    )
+                    .await?;
+                Ok([output])
+            })
+            .await?;
         Ok(output)
     }
 }

@@ -49,7 +49,7 @@ impl Embedder {
                 revision,
             }) => hub_weight(repository, filename, revision, &options).await?,
         };
-        let source = open_weights(&weights, &config).await?;
+        let source = config.open_weights(&weights).await?;
         ensure!(
             source.is_file_backed(),
             "embedding configuration requires captured file-backed weights"
@@ -66,28 +66,13 @@ impl Embedder {
     pub fn with_adapter(mut self, adapter: clumsy_nn::peft::AdapterFile) -> Result<Self> {
         let config = &self.config;
         adapter.validate_linear_shapes(|target| {
-            let projection = target
-                .strip_prefix("layers.")
-                .and_then(|name| name.split_once(".self_attn."));
-            let heads = projection
-                .and_then(|(layer, projection)| {
-                    let index: usize = layer.parse().ok()?;
-                    if index >= config.backbone.num_hidden_layers || layer != index.to_string() {
-                        return None;
-                    }
-                    match projection {
-                        "q_proj" => Some(config.backbone.num_attention_heads),
-                        "v_proj" => Some(config.backbone.num_key_value_heads),
-                        _ => None,
-                    }
-                })
-                .with_context(|| format!("unsupported Qwen3-Embedding adapter target: {target}"))?;
-            Ok((
-                config.embedding.hidden_size,
-                heads
-                    .checked_mul(config.backbone.head_dim)
-                    .context("projection width overflow")?,
-            ))
+            use crate::EncodingRole::{
+                AttentionQuery,
+                AttentionValue,
+            };
+            config
+                .backbone
+                .projection_shape(target, |role| matches!(role, AttentionQuery | AttentionValue))
         })?;
         self.adapter = Some(adapter);
         Ok(self)
@@ -303,45 +288,36 @@ fn admit_config(json: serde_json::Value) -> Result<Config> {
 
 pub(super) async fn open_local(directory: &Path, weights: Option<&Path>) -> Result<(Config, SourceArchive<'static>)> {
     let config = admit_config(clumsy_nn::Sidecar::Config.json(directory.join("config.json"))?)?;
-    let source = open_weights(weights.unwrap_or(directory), &config).await?;
+    let source = config.open_weights(weights.unwrap_or(directory)).await?;
     Ok((config, source))
 }
 
-async fn open_weights(path: &Path, config: &Config) -> Result<SourceArchive<'static>> {
-    if path.extension().is_some_and(|extension| extension == "gguf") {
-        #[cfg(feature = "ggml")]
-        {
-            use crate::model::gguf::{
-                HeadGeometry,
-                TextGeometry,
-            };
-            let archive = clumsy_nn::GgufArchive::open(path).await?;
-            TextGeometry {
-                num_hidden_layers: config.backbone.num_hidden_layers.try_into()?,
-                max_position_embeddings: config.backbone.max_position_embeddings.try_into()?,
-                hidden_size: config.embedding.hidden_size.try_into()?,
-                feed_forward_length: config.backbone.intermediate_size.try_into()?,
-                num_attention_heads: config.backbone.num_attention_heads.try_into()?,
-                num_key_value_heads: config.backbone.num_key_value_heads.try_into()?,
-                rms_norm_eps: config.backbone.rms_norm_eps,
-                rope_theta: config.rope.rope_theta,
-            }
-            .check(&archive, "qwen3", "embed_tokens.weight", config.embedding.vocab_size)?;
-            let head: HeadGeometry<Option<u32>, Option<u32>> = archive.deserialize_metadata("qwen3")?;
-            ensure!(
-                [head.key_length, head.value_length, head.rotary]
-                    .into_iter()
-                    .flatten()
-                    .all(|width| width as usize == config.backbone.head_dim),
-                "GGUF disagrees with embedding head width"
-            );
-            return archive.into_inference_weight_source();
-        }
-        #[cfg(not(feature = "ggml"))]
-        anyhow::bail!("GGUF embedding weights require the ggml feature");
+impl Config {
+    async fn open_weights(&self, path: &Path) -> Result<SourceArchive<'static>> {
+        crate::qwen::open_weights(
+            path,
+            #[cfg(feature = "ggml")]
+            |archive| {
+                use crate::model::gguf::HeadGeometry;
+                self.backbone.geometry(&self.rope)?.check(
+                    archive,
+                    "qwen3",
+                    "embed_tokens.weight",
+                    self.embedding.vocab_size,
+                )?;
+                let head: HeadGeometry<Option<u32>, Option<u32>> = archive.deserialize_metadata("qwen3")?;
+                ensure!(
+                    [head.key_length, head.value_length, head.rotary]
+                        .into_iter()
+                        .flatten()
+                        .all(|width| width as usize == self.backbone.head_dim),
+                    "GGUF disagrees with embedding head width"
+                );
+                Ok(())
+            },
+        )
+        .await
     }
-    let _ = config;
-    SourceArchive::open(path).await
 }
 
 #[cfg(feature = "hf-hub")]
