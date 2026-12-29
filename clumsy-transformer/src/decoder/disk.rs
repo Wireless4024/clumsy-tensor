@@ -490,15 +490,15 @@ impl DiskBackend {
     }
     pub(super) fn optional_leases(&self, mut visit: impl FnMut(&CopyLease)) {
         for entry in self.saved.borrow().iter() {
-            for lease in entry.data.history_objects.iter().flatten().chain(&entry.data.objects) {
+            for lease in entry.data.leases() {
                 visit(lease);
             }
         }
     }
-    pub(super) fn reject(&self, snapshot: &StateCheckpoint) {
+    pub(super) fn reject(&self, checkpoint: &StateCheckpoint) {
         self.saved
             .borrow_mut()
-            .retain(|entry| !Rc::ptr_eq(&entry.data.identity, &snapshot.data.identity));
+            .retain(|entry| !Rc::ptr_eq(&entry.data.identity, &checkpoint.data.identity));
         self.restart_rejected.set(self.restart_rejected.get() + 1);
     }
     pub(super) fn lookup(&self, tokens: &[U24], store: &BackingStore) -> Option<StateCheckpoint> {
@@ -513,7 +513,7 @@ impl DiskBackend {
             host: store.clone(),
         })
     }
-    pub(super) async fn remember(&self, tokens: &[U24], snapshot: &StateCheckpoint) -> Result<()> {
+    pub(super) async fn remember(&self, tokens: &[U24], checkpoint: &StateCheckpoint) -> Result<()> {
         if tokens.is_empty() {
             return Ok(());
         }
@@ -524,7 +524,7 @@ impl DiskBackend {
         if self.saved.borrow().iter().any(|entry| entry.tokens == tokens) {
             return Ok(());
         }
-        let descriptor = SnapshotRecord::capture(&self.namespace, tokens, snapshot)?;
+        let (descriptor, records) = CheckpointRecord::capture(&self.namespace, tokens, checkpoint)?;
         let json = serde_json::to_vec(&descriptor)?;
         ensure!(
             json.len() as u64 <= MAX_INDEX_BYTES,
@@ -551,7 +551,6 @@ impl DiskBackend {
             result
         })
         .await??;
-        let records = snapshot_records(snapshot)?;
         for record in &records {
             record.published_refs.set(record.published_refs.get() + 1);
         }
@@ -561,7 +560,7 @@ impl DiskBackend {
         }
         saved.push(SavedEntry {
             tokens: tokens.to_vec(),
-            data: snapshot.data.clone(),
+            data: checkpoint.data.clone(),
             records,
             path,
             directory: self.directory.clone(),
@@ -706,11 +705,11 @@ struct ParameterRecord {
 #[derive(Serialize, Deserialize)]
 struct TensorRecord {
     dtype: DType,
-    dims: Vec<usize>,
+    dims: Box<[usize]>,
     source: BytesRecord,
 }
 #[derive(Serialize, Deserialize)]
-struct SnapshotRecord {
+struct CheckpointRecord {
     version: u32,
     namespace: String,
     tokens: Vec<u32>,
@@ -720,17 +719,15 @@ struct SnapshotRecord {
     parameters: Vec<ParameterRecord>,
     recurrent: Vec<Option<Vec<TensorRecord>>>,
 }
-fn snapshot_records(snapshot: &StateCheckpoint) -> Result<Vec<Rc<Record>>> {
+fn checkpoint_records(checkpoint: &StateCheckpoint) -> Result<Vec<Rc<Record>>> {
     let mut records = HashMap::new();
-    for bytes in snapshot.stored_bytes() {
-        let file = bytes.file_backing().context("disk snapshot contains host payload")?;
+    for bytes in checkpoint.stored_bytes() {
+        let file = bytes.file_backing().context("disk checkpoint contains host payload")?;
         let record = file
             .owner()
             .downcast_ref::<Record>()
-            .context("disk snapshot has foreign file ownership")?;
-        // The retained FileBacking owns this Record. Recover a strong owner from
-        // the store's own immutable record registry supplied by capture below.
-        records.entry(record.name.clone()).or_insert_with(|| file.clone());
+            .context("disk checkpoint has foreign file ownership")?;
+        records.entry(record.name.as_str()).or_insert(file);
     }
     records
         .into_values()
@@ -790,22 +787,22 @@ impl RangeRecord {
         EncodedRange::new(self.part, self.offset, self.source.restore(files)?)
     }
 }
-impl SnapshotRecord {
-    fn capture(namespace: &str, tokens: &[U24], snapshot: &StateCheckpoint) -> Result<Self> {
-        let mut records = snapshot_records(snapshot)?;
+impl CheckpointRecord {
+    fn capture(namespace: &str, tokens: &[U24], checkpoint: &StateCheckpoint) -> Result<(Self, Vec<Rc<Record>>)> {
+        let mut records = checkpoint_records(checkpoint)?;
         records.sort_by(|a, b| a.name.cmp(&b.name));
         let files = records
             .iter()
             .enumerate()
             .map(|(id, record)| (record.name.as_str(), id))
             .collect();
-        Ok(Self {
+        let descriptor = Self {
             version: RESTART_VERSION,
             namespace: namespace.into(),
             tokens: tokens.iter().map(|token| u32::from(*token)).collect(),
-            manifest: snapshot.manifest().clone(),
+            manifest: checkpoint.manifest().clone(),
             files: records.iter().map(|record| record.metadata()).collect(),
-            histories: snapshot
+            histories: checkpoint
                 .histories
                 .iter()
                 .map(|history| {
@@ -816,7 +813,7 @@ impl SnapshotRecord {
                     })
                 })
                 .collect::<Result<_>>()?,
-            parameters: snapshot
+            parameters: checkpoint
                 .parameters
                 .iter()
                 .map(|parameters| {
@@ -826,7 +823,7 @@ impl SnapshotRecord {
                     })
                 })
                 .collect::<Result<_>>()?,
-            recurrent: snapshot
+            recurrent: checkpoint
                 .recurrent
                 .iter()
                 .map(|group| {
@@ -838,7 +835,7 @@ impl SnapshotRecord {
                                 .map(|value| {
                                     Ok(TensorRecord {
                                         dtype: value.dtype(),
-                                        dims: value.dims().to_vec(),
+                                        dims: value.dims().into(),
                                         source: BytesRecord::capture(value.bytes(), &files)?,
                                     })
                                 })
@@ -847,7 +844,8 @@ impl SnapshotRecord {
                         .transpose()
                 })
                 .collect::<Result<_>>()?,
-        })
+        };
+        Ok((descriptor, records))
     }
     fn restore(
         &self,
@@ -882,7 +880,7 @@ impl SnapshotRecord {
                 && referenced.iter().all(|&id| id < self.files.len()),
             "restart file inventory differs from payload references"
         );
-        // IDs belong to this snapshot, while opened files are shared by name.
+        // IDs belong to this checkpoint, while opened files are shared by name.
         let files = self
             .files
             .iter()
@@ -950,47 +948,28 @@ impl SnapshotRecord {
         let mut history_objects = Vec::new();
         for history in &histories {
             let mut pieces = Vec::new();
-            let tokens = history.tokens();
             let block = history.layout().block_size as usize;
             ensure!(block > 0, "invalid restart page size");
-            for page in tokens.start / block..tokens.end.div_ceil(block) {
-                pieces.push(store.adopt(CopyValue::History(
-                    history.slice_tokens(tokens.start.max(page * block), tokens.end.min((page + 1) * block))?,
-                ))?);
+            for selected in super::state::pages(history.tokens(), block) {
+                pieces.push(store.adopt(CopyValue::History(history.slice_tokens(selected.start, selected.end)?))?);
             }
-            history_objects.push(pieces);
+            history_objects.push(pieces.into_boxed_slice());
         }
         let mut objects = parameters
             .iter()
             .map(|value| store.adopt(CopyValue::Parameters(value.clone())))
             .collect::<Result<Vec<CopyLease>>>()?;
+        let recurrent = recurrent.into_boxed_slice();
         objects.push(store.adopt(CopyValue::Recurrent(recurrent.clone()))?);
-        let bytes = StoredBytes::retained_bytes(
-            histories
-                .iter()
-                .flat_map(|history| history.ranges())
-                .map(|range| range.bytes())
-                .chain(
-                    parameters
-                        .iter()
-                        .flat_map(|value| value.ranges())
-                        .map(|range| range.bytes()),
-                )
-                .chain(recurrent.iter().flatten().flatten().map(StoredTensor::bytes)),
+        let data = StateData::new(
+            self.manifest.clone(),
+            histories,
+            parameters,
+            recurrent,
+            history_objects,
+            objects,
         )?;
-        Ok((
-            tokens,
-            StateData {
-                identity: Rc::new(()),
-                manifest: self.manifest.clone(),
-                histories,
-                parameters,
-                recurrent,
-                bytes,
-                history_objects,
-                objects,
-            },
-        ))
+        Ok((tokens, data))
     }
 }
 fn scan(
@@ -998,7 +977,7 @@ fn scan(
     namespace: &str,
     capacity: u64,
     capacity_files: usize,
-) -> Result<(Vec<(PathBuf, SnapshotRecord)>, u64)> {
+) -> Result<(Vec<(PathBuf, CheckpointRecord)>, u64)> {
     let mut indexes = Vec::new();
     let mut managed = Vec::new();
     for entry in std::fs::read_dir(path)? {
@@ -1022,12 +1001,12 @@ fn scan(
     let mut used = 0u64;
     let mut rejected = 0u64;
     for index in indexes {
-        let result = (|| -> Result<SnapshotRecord> {
+        let result = (|| -> Result<CheckpointRecord> {
             ensure!(
                 accepted.len() < MAX_RESTART_RECORDS && std::fs::metadata(&index)?.len() <= MAX_INDEX_BYTES,
                 "restart metadata capacity exceeded"
             );
-            let record: SnapshotRecord = serde_json::from_slice(&std::fs::read(&index)?)?;
+            let record: CheckpointRecord = serde_json::from_slice(&std::fs::read(&index)?)?;
             ensure!(
                 record.version == RESTART_VERSION && record.namespace == namespace,
                 "incompatible optional disk record"

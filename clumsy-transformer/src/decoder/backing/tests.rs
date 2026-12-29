@@ -23,9 +23,9 @@ impl Wake for Signal {
 }
 fn payload(bytes: Vec<u8>) -> Result<CopyValue> {
     let size = bytes.len();
-    Ok(CopyValue::Recurrent(vec![Some(vec![StoredTensor::host(
+    Ok(CopyValue::Recurrent(Box::new([Some(Box::new([StoredTensor::host(
         Tensor::from_vec(bytes, &[size])?,
-    )?])]))
+    )?]))])))
 }
 
 async fn bytes(lease: &CopyLease) -> Result<Vec<u8>> {
@@ -183,11 +183,11 @@ async fn coalesced_allocation_charge_follows_last_required_consumer() -> Result<
     let values = vec![
         (
             a.unwrap(),
-            CopyValue::Recurrent(vec![Some(vec![StoredTensor::host(root.narrow(0, 0, 4)?)?])]),
+            CopyValue::Recurrent(Box::new([Some(Box::new([StoredTensor::host(root.narrow(0, 0, 4)?)?]))])),
         ),
         (
             b.unwrap(),
-            CopyValue::Recurrent(vec![Some(vec![StoredTensor::host(root.narrow(0, 4, 4)?)?])]),
+            CopyValue::Recurrent(Box::new([Some(Box::new([StoredTensor::host(root.narrow(0, 4, 4)?)?]))])),
         ),
     ];
     CopyWriter::publish_batch(values)?;
@@ -242,7 +242,7 @@ async fn abandoned_and_empty_objects_do_not_accumulate_retained_metadata() -> Re
     let owner = Rc::new(());
     for end in 0..128 {
         let (lease, writer) = store.request(CopyKey::recurrent(&owner, end), 0)?;
-        writer.unwrap().publish(CopyValue::Recurrent(vec![None]))?;
+        writer.unwrap().publish(CopyValue::Recurrent(Box::new([None])))?;
         drop(lease);
     }
     assert_eq!(store.usage().objects, 0);

@@ -368,7 +368,7 @@ async fn transfer_trajectory<M: TokenModel>(model: &M, replay: bool) -> Result<V
     let frozen = decoder
         .cache()
         .storage()
-        .prepare_download(
+        .prepare_checkpoint(
             1,
             decoder.block_table(1)?,
             2,

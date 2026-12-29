@@ -84,7 +84,7 @@ impl Hash for CopyKey {
 pub(super) enum CopyValue {
     History(EncodedHistory),
     Parameters(EncodedParameters),
-    Recurrent(Vec<Option<Vec<StoredTensor>>>),
+    Recurrent(Box<[Option<Box<[StoredTensor]>>]>),
     Prepared(crate::PreparedPrompt),
 }
 impl CopyValue {

@@ -202,7 +202,7 @@ impl<M: TokenModel> ContinuousBatcher<'_, M> {
     fn backed(&self, lane: usize) -> bool {
         let state = &self.decoder.lanes[lane];
         state
-            .snapshot
+            .checkpoint
             .as_ref()
             .is_some_and(|copy| copy.manifest().end() == state.tokens.len())
     }
@@ -313,7 +313,7 @@ impl<M: TokenModel> ContinuousBatcher<'_, M> {
                     }
                 }
                 Completed::Restore(ready) => {
-                    // The original parked snapshot remains in the lane until
+                    // The original parked checkpoint remains in the lane until
                     // publication. Cancelling here leaves a complete retry source.
                     self.decoder.publish_restore(*ready).await?;
                 }
@@ -396,7 +396,7 @@ impl<M: TokenModel> ContinuousBatcher<'_, M> {
     fn revoke_optional_copies(&mut self) {
         for state in &mut self.decoder.lanes {
             if state.resident {
-                state.snapshot = None;
+                state.checkpoint = None;
             }
         }
         for lane in 0..self.lanes.len() {
@@ -404,7 +404,7 @@ impl<M: TokenModel> ContinuousBatcher<'_, M> {
                 self.evict_retained(lane);
             }
         }
-        self.decoder.reclaim_checkpoints();
+        self.decoder.reclaim_anchors();
     }
     async fn start_backup(&mut self, lane: usize, required: bool) -> Result<bool> {
         if required && self.decoder.host.is_disk() && !self.continuation_fits_host(0, None) {
@@ -462,7 +462,7 @@ impl<M: TokenModel> ContinuousBatcher<'_, M> {
         }
         let identity = self.decoder.lanes[lane].identity.clone();
         let end = self.decoder.lanes[lane].tokens.len();
-        let job = match self.decoder.begin_backup(lane as u32, required).await {
+        let job = match self.decoder.begin_checkpoint(lane as u32, required).await {
             Ok(job) => job,
             Err(error) if error.is::<clumsy_nn::TransferCapacity>() => return Ok(false),
             Err(error) if !required && error.is::<CapacityError>() => return Ok(false),
@@ -524,7 +524,7 @@ impl<M: TokenModel> ContinuousBatcher<'_, M> {
                 let state = &self.decoder.lanes[lane];
                 let selected = resume.filter(|&(selected, _)| selected == lane);
                 if selected.is_some_and(|(_, rewind)| rewind) {
-                    copies.extend(state.checkpoint.as_ref()?.history_objects.iter().flatten().cloned());
+                    copies.extend(state.anchor.as_ref()?.history_objects.iter().flatten().cloned());
                     continue;
                 }
                 // Replacing a request promise does not release the selected
@@ -540,8 +540,8 @@ impl<M: TokenModel> ContinuousBatcher<'_, M> {
                         &self.decoder.host,
                         &self.decoder.pool.versions(blocks),
                     ));
-                } else if let Some(snapshot) = &state.snapshot {
-                    copies.extend(snapshot.history_objects.iter().flatten().cloned());
+                } else if let Some(checkpoint) = &state.checkpoint {
+                    copies.extend(checkpoint.history_objects.iter().flatten().cloned());
                 }
             }
             BackingStore::file_overhang(copies)

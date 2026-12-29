@@ -39,6 +39,7 @@ use clumsy_nn::{
 #[cfg(test)]
 pub(super) use transfer::RestorePause;
 pub(super) use transfer::RestoredState;
+pub(super) use transfer::pages;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct HistoryId {
@@ -191,8 +192,8 @@ struct PoolSpec {
 /// Portable numerical layout only: no model, device or allocation owners.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 struct StateSchema {
-    histories: Vec<(KvFormat, usize, usize, Option<usize>)>,
-    recurrent: Vec<Vec<(Vec<usize>, DType)>>,
+    histories: Box<[(KvFormat, usize, usize, Option<usize>)]>,
+    recurrent: Box<[Box<[(Box<[usize]>, DType)]>]>,
 }
 impl StateSchema {
     fn from_spec(spec: &StateSpec) -> Self {
@@ -211,7 +212,7 @@ impl StateSchema {
                 .map(|group| {
                     group
                         .iter()
-                        .map(|component| (component.dims.clone(), component.dtype))
+                        .map(|component| (component.dims.clone().into(), component.dtype))
                         .collect()
                 })
                 .collect(),
@@ -836,7 +837,7 @@ impl LaneStorage {
         self.epoch
     }
     /// Counts the times `lane`'s committed state was replaced other than by a
-    /// committed step: a reset or a restored snapshot. State a model keeps
+    /// committed step: a reset or a restored checkpoint. State a model keeps
     /// beside this storage for the lane is stale once this moves.
     pub(crate) fn lane_revision(&self, lane: usize) -> u64 {
         self.revisions[lane]
@@ -913,18 +914,6 @@ impl LaneStorage {
             )
             .await
     }
-    pub async fn write_history(
-        &mut self,
-        id: HistoryId,
-        blocks: &[u32],
-        start: usize,
-        values: [&Tensor; 2],
-    ) -> Result<()> {
-        self.pools[id.pool]
-            .dense_mut()?
-            .write_history(id.layer, blocks, start, values)
-            .await
-    }
     pub fn recurrent(&self, id: RecurrentId, lane: usize) -> Result<Option<Vec<Tensor>>> {
         let group = self.recurrent.get(id.0).context("unknown recurrent group")?;
         ensure!(lane < self.lanes, "invalid recurrent lane");
@@ -996,15 +985,22 @@ impl LaneStorage {
         Ok(())
     }
     pub fn active_bytes(&self, lane: usize, end: usize) -> Result<u64> {
-        let mut size = 0u64;
+        let mut size = self.recurrent_bytes(Some(lane))?;
         for history in &self.histories {
             let pool = &self.pools[history.id.pool];
             size = size
                 .checked_add(pool.history_bytes(self.history_start(history.id, end), end)?)
                 .context("lane byte overflow")?;
         }
+        Ok(size)
+    }
+    fn recurrent_bytes(&self, lane: Option<usize>) -> Result<u64> {
+        if let Some(lane) = lane {
+            ensure!(lane < self.lanes, "invalid checkpoint lane");
+        }
+        let mut size = 0u64;
         for group in &self.recurrent {
-            if group.valid[lane] {
+            if lane.is_none_or(|lane| group.valid[lane]) {
                 for component in &group.components {
                     size = size
                         .checked_add(bytes(&component.spec.dims, component.spec.dtype)?)
@@ -1027,7 +1023,7 @@ impl LaneStorage {
     /// Admission bound for a complete future continuation, including recurrence
     /// that has not yet been initialized by the first prefill.
     pub(crate) fn checkpoint_capacity_bytes(&self, end: usize) -> Result<u64> {
-        let mut size = 0u64;
+        let mut size = self.recurrent_bytes(None)?;
         for history in &self.histories {
             let retained_bytes = self.history_capacity_bytes(history, end)?;
             size = size
@@ -1038,13 +1034,6 @@ impl LaneStorage {
             size = size
                 .checked_add(pool.encoded_layout().parameter_bytes()?)
                 .context("checkpoint capacity overflow")?;
-        }
-        for group in &self.recurrent {
-            for component in &group.components {
-                size = size
-                    .checked_add(bytes(&component.spec.dims, component.spec.dtype)?)
-                    .context("checkpoint capacity overflow")?;
-            }
         }
         Ok(size)
     }
@@ -1088,21 +1077,21 @@ impl LaneStorage {
         }
         Ok(bound)
     }
-    pub(crate) fn validate_snapshot(&self, snapshot: &StateCheckpoint, end: usize) -> Result<()> {
-        let manifest = &snapshot.manifest;
+    pub(super) fn validate_checkpoint(&self, checkpoint: StateCheckpoint, end: usize) -> Result<ValidatedCheckpoint> {
+        let manifest = &checkpoint.manifest;
         ensure!(
             manifest.version == 1 && manifest.schema == self.schema && manifest.end == end,
             "checkpoint numerical schema or sequence length mismatch"
         );
         ensure!(
-            snapshot.histories.len() == self.histories.len()
-                && snapshot.recurrent.len() == self.recurrent.len()
+            checkpoint.histories.len() == self.histories.len()
+                && checkpoint.recurrent.len() == self.recurrent.len()
                 && manifest.histories.len() == self.histories.len()
                 && manifest.recurrent.len() == self.recurrent.len(),
             "checkpoint state group count mismatch"
         );
         let mut used_parameters = std::collections::HashSet::new();
-        for (index, encoded) in snapshot.histories.iter().enumerate() {
+        for (index, encoded) in checkpoint.histories.iter().enumerate() {
             let id = self.histories[index].id;
             let saved = &manifest.histories[index];
             let layout = self.pools[id.pool].encoded_layout();
@@ -1117,7 +1106,7 @@ impl LaneStorage {
                 "checkpoint representation parameters missing or unexpected"
             );
             if let Some(parameter) = saved.parameters {
-                snapshot
+                checkpoint
                     .parameters
                     .get(parameter)
                     .context("checkpoint parameter reference out of range")?
@@ -1126,10 +1115,10 @@ impl LaneStorage {
             }
         }
         ensure!(
-            used_parameters.len() == snapshot.parameters.len(),
+            used_parameters.len() == checkpoint.parameters.len(),
             "unreferenced checkpoint parameters"
         );
-        for (index, values) in snapshot.recurrent.iter().enumerate() {
+        for (index, values) in checkpoint.recurrent.iter().enumerate() {
             let saved = &manifest.recurrent[index];
             let components = &self.schema.recurrent[index];
             ensure!(
@@ -1143,17 +1132,17 @@ impl LaneStorage {
                 );
                 for (value, (dims, dtype)) in values.iter().zip(components) {
                     ensure!(
-                        value.dtype() == *dtype && value.dims() == dims && value.bytes().validate().is_ok(),
+                        value.dtype() == *dtype && value.dims() == dims.as_ref() && value.bytes().validate().is_ok(),
                         "checkpoint tensor representation mismatch"
                     );
                 }
             }
         }
         ensure!(
-            StoredBytes::retained_bytes(snapshot.stored_bytes())? == snapshot.bytes,
+            StoredBytes::retained_bytes(checkpoint.stored_bytes())? == checkpoint.bytes,
             "checkpoint payload accounting mismatch"
         );
-        Ok(())
+        Ok(ValidatedCheckpoint(checkpoint))
     }
 }
 pub const HOST_COPY_COMPONENT: &str = "host_kv_budget";
@@ -1231,8 +1220,8 @@ pub struct StateManifest {
     version: u32,
     schema: StateSchema,
     end: usize,
-    histories: Vec<HistoryManifest>,
-    recurrent: Vec<RecurrentManifest>,
+    histories: Box<[HistoryManifest]>,
+    recurrent: Box<[RecurrentManifest]>,
 }
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct HistoryManifest {
@@ -1244,7 +1233,7 @@ pub struct HistoryManifest {
 pub struct RecurrentManifest {
     pub boundary: usize,
     pub initialized: bool,
-    pub components: Vec<(Vec<usize>, DType)>,
+    pub components: Box<[(Box<[usize]>, DType)]>,
 }
 impl StateManifest {
     pub fn end(&self) -> usize {
@@ -1255,12 +1244,12 @@ impl StateManifest {
 pub(crate) struct StateData {
     pub(in crate::decoder) identity: std::rc::Rc<()>,
     pub(in crate::decoder) manifest: StateManifest,
-    pub(in crate::decoder) histories: Vec<EncodedHistory>,
-    pub(in crate::decoder) parameters: Vec<EncodedParameters>,
-    pub(in crate::decoder) recurrent: Vec<Option<Vec<StoredTensor>>>,
+    pub(in crate::decoder) histories: Box<[EncodedHistory]>,
+    pub(in crate::decoder) parameters: Box<[EncodedParameters]>,
+    pub(in crate::decoder) recurrent: Box<[Option<Box<[StoredTensor]>>]>,
     pub bytes: u64,
-    pub(in crate::decoder) history_objects: Vec<Vec<super::backing::CopyLease>>,
-    pub(in crate::decoder) objects: Vec<super::backing::CopyLease>,
+    pub(in crate::decoder) history_objects: Box<[Box<[super::backing::CopyLease]>]>,
+    pub(in crate::decoder) objects: Box<[super::backing::CopyLease]>,
 }
 #[derive(Clone)]
 pub(crate) struct StateCheckpoint {
@@ -1273,6 +1262,17 @@ impl core::ops::Deref for StateCheckpoint {
         &self.data
     }
 }
+/// Only schema-checked state can enter parameter validation and restore planning.
+pub(super) struct ValidatedCheckpoint(StateCheckpoint);
+impl ValidatedCheckpoint {
+    pub(super) fn transfer_bytes(&self) -> Result<u64> {
+        self.0.transfer_bytes()
+    }
+    pub(super) fn into_checkpoint(self) -> StateCheckpoint {
+        self.0
+    }
+}
+#[cfg(test)]
 impl core::ops::DerefMut for StateCheckpoint {
     fn deref_mut(&mut self) -> &mut Self::Target {
         &mut self.data
@@ -1292,6 +1292,29 @@ impl StateCheckpoint {
         } else {
             Ok(self.bytes)
         }
+    }
+}
+impl StateData {
+    pub(super) fn new(
+        manifest: StateManifest,
+        histories: Vec<EncodedHistory>,
+        parameters: Vec<EncodedParameters>,
+        recurrent: Box<[Option<Box<[StoredTensor]>>]>,
+        history_objects: Vec<Box<[super::backing::CopyLease]>>,
+        objects: Vec<super::backing::CopyLease>,
+    ) -> Result<Self> {
+        let mut data = Self {
+            identity: std::rc::Rc::new(()),
+            manifest,
+            histories: histories.into(),
+            parameters: parameters.into(),
+            recurrent,
+            bytes: 0,
+            history_objects: history_objects.into(),
+            objects: objects.into(),
+        };
+        data.bytes = StoredBytes::retained_bytes(data.stored_bytes())?;
+        Ok(data)
     }
     pub(in crate::decoder) fn stored_bytes(&self) -> impl Iterator<Item = &StoredBytes> {
         self.histories
@@ -1314,23 +1337,7 @@ impl StateCheckpoint {
         &self.manifest
     }
     pub fn tensors(&self) -> impl Iterator<Item = &Tensor> {
-        self.histories
-            .iter()
-            .flat_map(|h| h.ranges())
-            .filter_map(|range| range.bytes().tensor())
-            .chain(
-                self.parameters
-                    .iter()
-                    .flat_map(|p| p.ranges())
-                    .filter_map(|range| range.bytes().tensor()),
-            )
-            .chain(
-                self.recurrent
-                    .iter()
-                    .flatten()
-                    .flatten()
-                    .filter_map(|value| value.bytes().tensor()),
-            )
+        self.stored_bytes().filter_map(StoredBytes::tensor)
     }
     pub fn initialized_groups(&self) -> usize {
         self.recurrent.iter().filter(|state| state.is_some()).count()
@@ -1377,6 +1384,9 @@ impl CacheState for LaneStorage {
 #[cfg(test)]
 #[path = "state_fp8_tests.rs"]
 mod fp8_tests;
+
+#[cfg(test)]
+mod test_support;
 
 #[cfg(test)]
 mod tests {
@@ -1630,13 +1640,13 @@ mod tests {
         storage.write_history(history, &[1], 0, [&key, &value]).await?;
         storage.stage_recurrent(recurrent, 1, &components).await?;
         storage.commit();
-        let snapshot = storage.download(1, &[1], 1).await?;
-        let histories: Vec<_> = snapshot.histories[0]
+        let checkpoint = storage.download(1, &[1], 1).await?;
+        let histories: Vec<_> = checkpoint.histories[0]
             .ranges()
             .iter()
             .filter_map(|range| range.bytes().tensor())
             .collect();
-        let states = snapshot.recurrent[0]
+        let states = checkpoint.recurrent[0]
             .as_ref()
             .unwrap()
             .iter()
@@ -1657,7 +1667,7 @@ mod tests {
             retained += tensor.storage().num_bytes() as u64;
         }
         assert_eq!(retained, 92);
-        assert_eq!(retained, snapshot.bytes);
+        assert_eq!(retained, checkpoint.bytes);
         assert_eq!(retained, storage.active_bytes(1, 1)?);
         // Reuse both recurrent slots and the history page without changing the checkpoint.
         storage.write_history(history, &[1], 0, [&value, &key]).await?;
@@ -1684,14 +1694,14 @@ mod tests {
         assert_eq!(states[0].as_slice::<BF16>()?, &[BF16::from_f32(3.); 6]);
         assert_eq!(states[1].as_slice::<f32>()?, &[4f32; 4]);
         for mutation in 0..7 {
-            let mut bad = snapshot.clone();
+            let mut bad = checkpoint.clone();
             match mutation {
                 0 => bad.bytes += 1,
-                1 => bad.histories.clear(),
+                1 => bad.histories = Box::new([]),
                 2 => bad.manifest.histories[0].tokens.start = 1,
                 3 => bad.manifest.recurrent[0].boundary = 0,
                 4 => {
-                    bad.recurrent[0].as_mut().unwrap().pop();
+                    bad.recurrent[0] = Some(Box::new([]));
                 }
                 5 => bad.manifest.schema.histories[0].0 = KvFormat::Q8_0,
                 6 => bad.recurrent[0].as_mut().unwrap()[1] = StoredTensor::host(Tensor::from_vec(vec![0f32], &[1])?)?,
@@ -1723,11 +1733,14 @@ mod tests {
         spec.history_with_format(device.clone(), 1, 13, Some(3), KvFormat::Q8_0);
         spec.history_with_format(device.clone(), 1, 13, None, KvFormat::TurboQuant { k: 6, v: 4 });
         spec.history_with_format(device.clone(), 1, 13, Some(2), KvFormat::TurboQuant { k: 6, v: 4 });
-        let recurrent = spec.recurrent(vec![StateTensor {
+        let component = StateTensor {
             dims: vec![2],
             dtype: DType::F32,
             device: device.clone(),
-        }]);
+        };
+        let recurrent = spec.recurrent(vec![component.clone()]);
+        spec.recurrent(vec![component.clone()]); // Deliberately uninitialized between live groups.
+        let last = spec.recurrent(vec![component]);
         let mut storage = LaneStorage::new(
             super::super::DecoderConfig {
                 lane_count: 2,
@@ -1768,6 +1781,9 @@ mod tests {
                 0,
                 &[Tensor::from_slice_on(&[3f32, 4.], &[2], &device).await?],
             )
+            .await?;
+        storage
+            .stage_recurrent(last, 0, &[Tensor::from_slice_on(&[5f32, 6.], &[2], &device).await?])
             .await?;
         storage.commit();
         let checkpoint = storage.download(0, &[0, 1], 3).await?;
@@ -1811,14 +1827,35 @@ mod tests {
         let queue = storage.transfer_queue()?;
         let permit = queue.reserve(checkpoint.bytes)?;
         let versions = [std::rc::Rc::new(()), std::rc::Rc::new(())];
+        let identity = std::rc::Rc::new(());
+        assert_eq!(
+            storage.missing_host_bytes(0, 3, &store, &versions, &identity)?,
+            checkpoint.bytes
+        );
         let plan = storage
-            .prepare_download(0, &[0, 1], 3, &store, &versions, &std::rc::Rc::new(()))
+            .prepare_checkpoint(0, &[0, 1], 3, &store, &versions, &identity)
             .await?;
+        assert_eq!(storage.missing_host_bytes(0, 3, &store, &versions, &identity)?, 0);
+        assert!(
+            storage
+                .missing_host_bytes(0, 3, &store, &versions[..1], &identity)
+                .is_err()
+        );
+        assert!(!storage.history_copies(3, &store, &versions[..1]).is_empty());
         let disk = permit
             .spawn(async move { plan.execute(&queue).await })
             .await?
             .into_result()?;
         assert!(disk.tensors().next().is_none());
+        assert!(disk.recurrent[1].is_none());
+        let file = |group: usize| {
+            disk.recurrent[group].as_ref().unwrap()[0]
+                .bytes()
+                .file_backing()
+                .unwrap()
+                .identity()
+        };
+        assert_eq!(file(0), file(2));
         let tokens = (0..3).map(clumsy_nn::U24::new).collect::<Vec<_>>();
         store.disk_backend().unwrap().remember(&tokens, &disk).await?;
         drop(disk);

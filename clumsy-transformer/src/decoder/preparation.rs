@@ -165,8 +165,8 @@ impl<M: TokenModel> TokenDecoder<'_, M> {
                     && lane.resident
                     && lane.prefix.is_none()
                     && lane.prepared.is_none()
-                    && lane.snapshot.is_none()
                     && lane.checkpoint.is_none()
+                    && lane.anchor.is_none()
             })
             .map(|(index, _)| index as u32)
             .collect::<Vec<_>>();

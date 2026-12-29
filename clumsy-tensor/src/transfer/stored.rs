@@ -3,10 +3,12 @@
 use crate::{
     DType,
     Device,
+    ReadRange,
     Result,
     Tensor,
     TensorMut,
     TransferQueue,
+    WriteRange,
 };
 use anyhow::{
     Context,
@@ -208,7 +210,7 @@ impl StoredBytes {
 pub struct StoredTensor {
     bytes: StoredBytes,
     dtype: DType,
-    dims: Vec<usize>,
+    dims: Box<[usize]>,
 }
 impl StoredTensor {
     pub fn host(value: Tensor) -> Result<Self> {
@@ -228,7 +230,7 @@ impl StoredTensor {
             dims,
         )
     }
-    pub fn new(bytes: StoredBytes, dtype: DType, dims: Vec<usize>) -> Result<Self> {
+    pub fn new(bytes: StoredBytes, dtype: DType, dims: Box<[usize]>) -> Result<Self> {
         bytes.validate()?;
         let size = dims
             .iter()
@@ -246,24 +248,131 @@ impl StoredTensor {
     pub fn dims(&self) -> &[usize] {
         &self.dims
     }
-    pub async fn restore(&self, queue: &TransferQueue, device: &Device) -> Result<Tensor> {
-        if let Some(value) = self.bytes.tensor() {
-            return queue
-                .upload_value(&value.reinterpret_with_shape(self.dtype, &self.dims)?, device)
-                .await;
+}
+
+/// Frozen dense values in transfer order. A file export packs the whole set
+/// into one backing; the caller owns publication of that file.
+pub struct DenseExport {
+    sources: Box<[ReadRange]>,
+}
+impl DenseExport {
+    pub async fn prepare(queue: &TransferQueue, values: impl IntoIterator<Item = Tensor>) -> Result<Self> {
+        let mut sources = Vec::new();
+        for value in values {
+            ensure!(
+                value.quantization().is_none(),
+                "dense export requires unquantized values"
+            );
+            // A lease on the live slab would prevent subsequent steps from reusing it.
+            let frozen = value.copy().await?;
+            let bytes = frozen.byte_span()?.len();
+            queue.record_snapshot_copy(frozen.device(), bytes as u64);
+            sources.push(frozen.lease_read_bytes(core::slice::from_ref(&(0..bytes)))?);
         }
-        let target = TensorMut::full(0u8, &[self.bytes.len()], device).await?;
+        Ok(Self {
+            sources: sources.into(),
+        })
+    }
+
+    pub fn has_payload(&self) -> bool {
+        self.sources.iter().any(|source| !source.is_empty())
+    }
+
+    pub async fn execute(self, queue: &TransferQueue) -> Result<Box<[StoredTensor]>> {
+        let mut values = Vec::with_capacity(self.sources.len());
+        for source in self.sources {
+            values.push(StoredTensor::host(queue.download_value(&source).await?)?);
+        }
+        Ok(values.into())
+    }
+
+    pub async fn execute_file(
+        self,
+        queue: &TransferQueue,
+        file: File,
+        owner: Rc<dyn Any>,
+    ) -> Result<(Box<[StoredTensor]>, Vec<FileChecksum>)> {
+        let layouts = self
+            .sources
+            .iter()
+            .map(|source| (source.owner.dtype(), source.owner.layout().dims().collect()))
+            .collect::<Vec<_>>();
+        let (regions, checksums) = queue.download_packed(self.sources.into_vec(), file, owner).await?;
+        let values = regions
+            .into_iter()
+            .zip(layouts)
+            .map(|(region, (dtype, dims))| StoredTensor::new(region, dtype, dims))
+            .collect::<Result<_>>()?;
+        Ok((values, checksums))
+    }
+}
+
+impl TransferQueue {
+    pub(crate) async fn download_packed(
+        &self,
+        sources: Vec<ReadRange>,
+        file: File,
+        owner: Rc<dyn Any>,
+    ) -> Result<(Vec<StoredBytes>, Vec<FileChecksum>)> {
+        let mut descriptors = Vec::with_capacity(sources.len());
+        let mut offset = 0u64;
+        let ranges = sources
+            .into_iter()
+            .map(|source| {
+                let start = offset;
+                descriptors.push((start, source.len()));
+                offset = start
+                    .checked_add(source.len() as u64)
+                    .context("packed file extent overflow")?;
+                Ok((source, start))
+            })
+            .collect::<Result<_>>()?;
+        let checksums = self.download_file_ranges(ranges, &file).await?;
+        let metadata = file.metadata().await?;
+        let backing = FileBacking::new(file, metadata, owner)?;
+        ensure!(backing.bytes() == offset, "packed file extent mismatch");
+        let regions = descriptors
+            .into_iter()
+            .map(|(start, len)| backing.region(start, len))
+            .collect::<Result<_>>()?;
+        Ok((regions, checksums))
+    }
+}
+
+/// Private destinations and all their write leases are acquired before upload.
+pub struct DenseImport {
+    values: Box<[Tensor]>,
+    pieces: Vec<(Vec<StoredBytes>, WriteRange)>,
+}
+impl DenseImport {
+    pub async fn prepare<'a>(
+        queue: &TransferQueue,
+        sources: impl IntoIterator<Item = (&'a StoredTensor, &'a Device)>,
+    ) -> Result<Self> {
+        let mut values = Vec::new();
         let mut pieces = Vec::new();
-        for start in (0..self.bytes.len()).step_by(queue.chunk_bytes()) {
-            let end = self.bytes.len().min(start + queue.chunk_bytes());
-            // SAFETY: every chunk is disjoint in a private dense allocation, and
-            // all bytes are initialized from the exact saved representation.
-            pieces.push((vec![self.bytes.slice(start..end)?], unsafe {
-                target.lease_write_bytes(start..end)?
-            }));
+        for (source, device) in sources {
+            let bytes = source.bytes.len();
+            let target = TensorMut::full(0u8, &[bytes], device).await?;
+            for start in (0..bytes).step_by(queue.chunk_bytes()) {
+                let end = bytes.min(start + queue.chunk_bytes());
+                // SAFETY: disjoint chunks of a private allocation, published only
+                // after all writes of the original dense representation complete.
+                pieces.push((vec![source.bytes.slice(start..end)?], unsafe {
+                    target.lease_write_bytes(start..end)?
+                }));
+            }
+            values.push(target.to_tensor().reinterpret_with_shape(source.dtype, &source.dims)?);
         }
-        queue.upload_stored_batch(pieces).await?;
-        target.to_tensor().reinterpret_with_shape(self.dtype, &self.dims)
+        Ok(Self {
+            values: values.into(),
+            pieces,
+        })
+    }
+
+    pub async fn execute(self, queue: &TransferQueue) -> Result<Box<[Tensor]>> {
+        queue.upload_stored_batch(self.pieces).await?;
+        Ok(self.values)
     }
 }
 
@@ -274,4 +383,34 @@ pub struct FileChecksum {
     pub offset: u64,
     pub bytes: usize,
     pub sha256: [u8; 32],
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[clumsy_compute_macros::test]
+    async fn dense_import_preserves_shapes_and_values_across_chunk_boundaries() -> Result<()> {
+        let queue = TransferQueue::new(
+            &[Device::Cpu],
+            crate::TransferLimits {
+                jobs: 1,
+                retained_bytes: 64,
+                staging_bytes: 7,
+                staging_slots: 2,
+            },
+        )?;
+        let values = [
+            Tensor::from_vec(vec![1f32, 2., 3., 4.], &[2, 2])?,
+            Tensor::from_vec(vec![9u8; 11], &[11])?,
+        ];
+        let saved = DenseExport::prepare(&queue, values).await?.execute(&queue).await?;
+        let plan = DenseImport::prepare(&queue, saved.iter().map(|value| (value, &Device::Cpu))).await?;
+        drop(saved);
+        let restored = plan.execute(&queue).await?;
+        assert_eq!(restored[0].layout().dims().collect::<Vec<_>>(), [2, 2]);
+        assert_eq!(restored[0].as_slice::<f32>()?, &[1., 2., 3., 4.]);
+        assert_eq!(restored[1].as_slice::<u8>()?, &[9; 11]);
+        Ok(())
+    }
 }

@@ -179,6 +179,8 @@ pub use jobs::{
     TransferStats,
 };
 pub use stored::{
+    DenseExport,
+    DenseImport,
     FileBacking,
     FileChecksum,
     StoredBytes,

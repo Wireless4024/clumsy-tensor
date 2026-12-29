@@ -25,7 +25,7 @@ pub(super) fn verification_work(calls: usize, bytes: usize) {
     });
 }
 
-fn measured_scan(config: &DiskCacheConfig) -> Result<(Vec<(PathBuf, SnapshotRecord)>, u64, (usize, u64))> {
+fn measured_scan(config: &DiskCacheConfig) -> Result<(Vec<(PathBuf, CheckpointRecord)>, u64, (usize, u64))> {
     VERIFICATION_WORK.set((0, 0));
     let (records, rejected) = scan(
         &config.directory,
@@ -151,7 +151,7 @@ async fn checkpoint(
     let permit = queue.reserve(storage.checkpoint_bytes(0, end)?)?;
     let versions = blocks.iter().map(|_| Rc::new(())).collect::<Vec<_>>();
     let plan = storage
-        .prepare_download(0, &blocks, end, store, &versions, &Rc::new(()))
+        .prepare_checkpoint(0, &blocks, end, store, &versions, &Rc::new(()))
         .await?;
     let copy = queue.clone();
     let snapshot = permit
@@ -345,7 +345,7 @@ async fn disk_restart_verifies_shared_payloads_once_per_open() -> Result<()> {
     let index = fixture
         .indexes()?
         .into_iter()
-        .map(|path| Ok(serde_json::from_slice::<SnapshotRecord>(&std::fs::read(path)?)?))
+        .map(|path| Ok(serde_json::from_slice::<CheckpointRecord>(&std::fs::read(path)?)?))
         .collect::<Result<Vec<_>>>()?
         .into_iter()
         .find(|record| record.tokens[0] == u32::from(keys[0][0]))
@@ -409,7 +409,7 @@ async fn disk_restart_verification_rejects_conflicting_shared_metadata() -> Resu
         indexes.sort();
         // The scanner considers the lexically newest index first.
         let index = &indexes[usize::from(conflict_first)];
-        let mut descriptor: SnapshotRecord = serde_json::from_slice(&std::fs::read(index)?)?;
+        let mut descriptor: CheckpointRecord = serde_json::from_slice(&std::fs::read(index)?)?;
         let invalid = descriptor.tokens.iter().copied().map(U24::new).collect::<Vec<_>>();
         let valid = keys.iter().find(|key| **key != invalid).unwrap();
         let file = &mut descriptor.files[0];
@@ -481,7 +481,7 @@ async fn disk_restart_verification_discards_partial_candidates() -> Result<()> {
     let mut indexes = fixture.indexes()?;
     indexes.sort();
     let rejected_index = indexes.last().unwrap();
-    let mut descriptor: SnapshotRecord = serde_json::from_slice(&std::fs::read(rejected_index)?)?;
+    let mut descriptor: CheckpointRecord = serde_json::from_slice(&std::fs::read(rejected_index)?)?;
     let invalid = descriptor.tokens.iter().copied().map(U24::new).collect::<Vec<_>>();
     let valid = keys.iter().find(|key| **key != invalid).unwrap();
     let orphan = unique("kv", "data");
@@ -579,7 +579,7 @@ async fn restart_many_histories(end: usize, fragmented: bool, admitted: bool) ->
         let permit = queue.reserve(storage.checkpoint_bytes(0, end)?)?;
         let versions = blocks.iter().map(|_| Rc::new(())).collect::<Vec<_>>();
         let plan = storage
-            .prepare_download(0, &blocks, end, &store, &versions, &Rc::new(()))
+            .prepare_checkpoint(0, &blocks, end, &store, &versions, &Rc::new(()))
             .await?;
         let mut snapshot = permit
             .spawn(async move { plan.execute(&queue).await })
@@ -590,7 +590,7 @@ async fn restart_many_histories(end: usize, fragmented: bool, admitted: bool) ->
             fragment_history_pages(&mut snapshot)?;
         }
         expected = bytes(&reference)?;
-        let descriptor = SnapshotRecord::capture(&config.namespace, &tokens, &snapshot)?;
+        let (descriptor, _) = CheckpointRecord::capture(&config.namespace, &tokens, &snapshot)?;
         let json = serde_json::to_vec(&descriptor)?;
         let ranges = descriptor
             .histories
@@ -689,7 +689,7 @@ async fn disk_restart_file_ids_are_local_and_conflicts_preserve_shared_payload()
         assert_eq!(fixture.payload_bytes()?, retained);
     }
     let index = fixture.indexes()?.pop().unwrap();
-    let mut descriptor: SnapshotRecord = serde_json::from_slice(&std::fs::read(&index)?)?;
+    let mut descriptor: CheckpointRecord = serde_json::from_slice(&std::fs::read(&index)?)?;
     let count = descriptor.files.len();
     assert_eq!(count, 3);
     // Include the differently sized recurrent file so identical history values
@@ -771,7 +771,7 @@ async fn disk_restart_preserves_physical_gaps_in_one_file() -> Result<()> {
         reference.swap(1, 2);
         reference.swap(4, 5);
         expected = reference;
-        let descriptor = SnapshotRecord::capture(&config.namespace, &tokens, &snapshot)?;
+        let (descriptor, _) = CheckpointRecord::capture(&config.namespace, &tokens, &snapshot)?;
         assert_eq!(descriptor.histories[0].ranges.len(), 6);
         assert_eq!(descriptor.histories[1].ranges.len(), 2);
         store.disk_backend().unwrap().remember(&tokens, &snapshot).await?;
@@ -808,7 +808,7 @@ async fn disk_restart_rejects_invalid_compact_descriptors() -> Result<()> {
             store.disk_backend().unwrap().remember(&tokens, &snapshot).await?;
         }
         let index = fixture.indexes()?.pop().unwrap();
-        let mut descriptor: SnapshotRecord = serde_json::from_slice(&std::fs::read(&index)?)?;
+        let mut descriptor: CheckpointRecord = serde_json::from_slice(&std::fs::read(&index)?)?;
         match case {
             "unknown-file" => descriptor.histories[0].ranges[0].source.file = descriptor.files.len(),
             "duplicate-file" => descriptor.files.push(descriptor.files[0].clone()),
@@ -897,7 +897,7 @@ async fn disk_restart_rejects_corrupt_payload_and_undeclared_reference() -> Resu
             store.disk_backend().unwrap().remember(&tokens, &snapshot).await?;
         }
         let index = fixture.indexes()?.pop().unwrap();
-        let mut descriptor: SnapshotRecord = serde_json::from_slice(&std::fs::read(&index)?)?;
+        let mut descriptor: CheckpointRecord = serde_json::from_slice(&std::fs::read(&index)?)?;
         if corruption {
             use std::io::Write;
             let mut file = std::fs::OpenOptions::new()
@@ -1086,13 +1086,15 @@ async fn disk_cancelled_restore_retains_files_until_submitted_work_retires() -> 
     target.restore_pause = Some(pause.clone());
     let queue = target.transfer_queue()?;
     let permit = queue.reserve(payload)?;
-    let plan = target.prepare_restore(0, &[0], &snapshot).await?;
+    let validated = target.validate_checkpoint(snapshot, 16)?;
+    target.validate_parameters(&validated).await?;
+    let plan = target.prepare_restore(0, &[0], &validated).await?;
     let copy = queue.clone();
     let job = permit.spawn(async move { plan.execute(&copy).await });
     pause.wait_until_entered().await?;
     assert!(pause.entered());
     drop(job);
-    drop(snapshot);
+    drop(validated);
     store.clear_unused();
     assert_eq!(store.usage().retained_bytes, payload);
     assert_eq!(store.disk_status().unwrap()["files"]["used"], 3);

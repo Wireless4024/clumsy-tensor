@@ -1047,8 +1047,8 @@ async fn disk_nested_forks_restore_when_physical_files_exceed_transfer_capacity(
         .storage_mut()
         .download(active, &blocks, before.len())
         .await?;
-    let bytes = |snapshot: &crate::decoder::state::StateCheckpoint| {
-        snapshot
+    let bytes = |checkpoint: &crate::decoder::state::StateCheckpoint| {
+        checkpoint
             .tensors()
             .map(|tensor| Ok(tensor.as_slice::<u8>()?.to_vec()))
             .collect::<Result<Vec<_>>>()
@@ -1250,7 +1250,7 @@ async fn early_backup_retries_unchanged_boundary_after_backing_release() -> Resu
     batcher.decoder.config.host_backup_policy = crate::decoder::HostBackupPolicy::Early;
     assert!(batcher.has_maintenance());
     batcher.maintenance().await?;
-    assert!(batcher.decoder.lanes[0].snapshot.is_none());
+    assert!(batcher.decoder.lanes[0].checkpoint.is_none());
     assert_eq!(batcher.generation_usage().backup_operations, before);
     for _ in 0..16 {
         assert!(!batcher.has_maintenance(), "unchanged pressure must not spin");
@@ -1277,7 +1277,7 @@ async fn early_backup_retries_unchanged_boundary_after_backing_release() -> Resu
     batcher.maintenance().await?;
     assert_eq!(batcher.generation_usage().backup_operations, before + 1);
     assert_eq!(store.usage().retained_bytes, 512);
-    assert!(batcher.decoder.lanes[0].snapshot.is_some());
+    assert!(batcher.decoder.lanes[0].checkpoint.is_some());
     assert!(!batcher.has_maintenance());
     assert_history(&batcher.decoder, 0, &prompt).await?;
     batcher.decoder.offload(0).await?;
@@ -1332,11 +1332,9 @@ async fn early_backup_retry_tracks_capacity_not_publication_or_counters() -> Res
     assert!(!batcher.has_maintenance());
     assert_eq!(store.usage().reserved_bytes, 384);
 
-    writer
-        .unwrap()
-        .publish(CopyValue::Recurrent(vec![Some(vec![clumsy_nn::StoredTensor::host(
-            Tensor::from_vec(vec![7u8; 256], &[256])?,
-        )?])]))?;
+    writer.unwrap().publish(CopyValue::Recurrent(Box::new([Some(Box::new([
+        clumsy_nn::StoredTensor::host(Tensor::from_vec(vec![7u8; 256], &[256])?)?,
+    ]))])))?;
     assert_eq!((store.usage().retained_bytes, store.usage().reserved_bytes), (256, 128));
     assert!(!batcher.has_maintenance(), "publication frees no capacity");
     let (extra, extra_writer) = store.request(CopyKey::recurrent(&owner, 3), 128)?;
@@ -1467,7 +1465,7 @@ async fn early_backup_failure_does_not_retry_its_own_release() -> Result<()> {
     assert_eq!(store.disk_status().unwrap()["files"]["open_failures"], 1);
     assert_eq!(store.disk_status().unwrap()["files"]["used"], 0);
     assert_eq!((store.usage().retained_bytes, store.usage().reserved_bytes), (0, 0));
-    assert!(batcher.decoder.lanes[0].snapshot.is_none());
+    assert!(batcher.decoder.lanes[0].checkpoint.is_none());
     assert_history(&batcher.decoder, 0, &prompt).await?;
     for _ in 0..16 {
         assert!(
