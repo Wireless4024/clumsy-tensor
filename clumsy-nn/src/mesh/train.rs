@@ -1633,7 +1633,10 @@ impl<T: OptimizerElement + Serialize + DeserializeOwned> At<'_, T> {
                 )));
             };
             let variable = parameter.variable();
-            refusing(super::parameter::check_variable(variable, input, name, stored, coord))?;
+            refusing(
+                super::parameter::check_variable(variable, name, stored, coord)
+                    .with_context(|| format!("input {input} at {coord}")),
+            )?;
             if !run.tracks_input(input, variable.tensor()) {
                 return Err(refused(format!("input {input} is not the parameter {name} at {coord}")));
             }

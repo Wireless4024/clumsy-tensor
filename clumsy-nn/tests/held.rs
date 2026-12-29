@@ -438,9 +438,14 @@ async fn placement_of_whole_inputs_preserves_bnb8_and_optimizer_exclusions() -> 
     parameters.exclude_names(&["scale"])?;
     let state = VarStore::new();
     let adam = AdamW::new_typed(parameters, config(), builder::<f32>(&state)).await?;
-    let bad = mesh::inputs::<[_; 5]>(&unknown, MeshCoord::ORIGIN, &model, |_| Ok(None)).unwrap_err();
+    let coord = MeshCoord::ORIGIN;
+    let bad = mesh::inputs::<[_; 5]>(&unknown, coord, &model, |_| Ok(None)).unwrap_err();
     assert_eq!(exit_status(&bad), 78, "{bad:#}");
-    assert!(bad.to_string().contains("missing"), "{bad:#}");
+    assert!(
+        bad.to_string()
+            .contains(&format!("input 1 at {coord}: unknown parameter missing")),
+        "{bad:#}"
+    );
     let seat = mesh::Seat::new(MeshCoord::ORIGIN, model, state, adam)?;
     let mut trainer = mesh::Trainer::new(&world, vec![seat], &labels[0], 0, mesh::Position::default())?;
     world.start().await?;
