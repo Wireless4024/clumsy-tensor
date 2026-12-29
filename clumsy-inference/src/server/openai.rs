@@ -57,7 +57,7 @@ pub(super) struct TextPart<'a> {
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct CreateResponse<'a> {
+struct WireRequest<'a> {
     #[serde(default)]
     tools: Vec<tools::Selection>,
     tool_choice: Option<tools::client::Choice>,
@@ -65,11 +65,11 @@ pub(super) struct CreateResponse<'a> {
     max_tool_calls: Option<u32>,
     #[serde(default)]
     tool_residency: residency::Policy,
-    pub model: &'a str,
+    model: &'a str,
     #[serde(borrow)]
-    pub input: Input<'a>,
+    input: Input<'a>,
     #[serde(borrow)]
-    pub instructions: Option<&'a str>,
+    instructions: Option<&'a str>,
     max_output_tokens: Option<u32>,
     temperature: Option<f64>,
     top_p: Option<f64>,
@@ -83,10 +83,13 @@ pub(super) struct CreateResponse<'a> {
     #[serde(default)]
     stream: bool,
 }
-impl CreateResponse<'_> {
-    pub(super) fn thinking(&self) -> Result<bool, ApiError> {
-        reasoning::enabled(self.reasoning_effort, self.reasoning.as_ref(), self.thinking_budget)
-    }
+pub(super) struct CreateResponse<'a> {
+    pub model: &'a str,
+    pub input: Input<'a>,
+    pub instructions: Option<&'a str>,
+    pub controls: controls::Controls,
+    pub stream: bool,
+    pub store: bool,
 }
 
 #[derive(Deserialize)]
@@ -103,24 +106,30 @@ pub(super) fn parse_request<'a>(
     body: &'a mut [u8],
     buffers: &mut simd_json::Buffers,
 ) -> std::result::Result<CreateResponse<'a>, ApiError> {
-    simd_json::serde::from_slice_with_buffers(body, buffers)
-        .map_err(|error| ApiError::invalid("body", error.to_string()))
-}
-fn validate(spec: &CreateResponse<'_>) -> std::result::Result<(), ApiError> {
-    spec.thinking()?;
-    if spec.store {
-        return Err(ApiError::invalid(
-            "store",
-            "response storage is not supported; use store=false",
-        ));
-    }
-    if spec.max_output_tokens.is_some_and(|v| v < 16) {
-        return Err(ApiError::invalid(
-            "max_output_tokens",
-            "max_output_tokens must be at least 16",
-        ));
-    }
-    Ok(())
+    let wire: WireRequest<'_> = simd_json::serde::from_slice_with_buffers(body, buffers)
+        .map_err(|error| ApiError::invalid("body", error.to_string()))?;
+    Ok(CreateResponse {
+        model: wire.model,
+        input: wire.input,
+        instructions: wire.instructions,
+        stream: wire.stream,
+        store: wire.store,
+        controls: controls::Controls {
+            max_output_tokens: wire.max_output_tokens,
+            temperature: wire.temperature,
+            top_p: wire.top_p,
+            seed: wire.seed,
+            reasoning: wire.reasoning,
+            reasoning_effort: wire.reasoning_effort,
+            thinking_budget: wire.thinking_budget,
+            answer_reserve_tokens: wire.answer_reserve_tokens,
+            tools: wire.tools,
+            tool_choice: wire.tool_choice,
+            parallel_tool_calls: wire.parallel_tool_calls,
+            max_tool_calls: wire.max_tool_calls,
+            tool_residency: wire.tool_residency,
+        },
+    })
 }
 fn validate_model(service: &Service, model: &str) -> std::result::Result<(), ApiError> {
     if model != service.model {
@@ -400,47 +409,35 @@ pub(super) async fn execute(
     let mut bytes = bytes.try_into_mut().unwrap_or_else(|bytes| bytes.as_ref().into());
     let mut spec = parse_request(&mut bytes, &mut service.json_buffers.borrow_mut())?;
     if let Some(options) = options {
-        extensions::merge("seed", &mut spec.seed, options.seed)?;
-        extensions::merge("thinking_budget", &mut spec.thinking_budget, options.thinking_budget)?;
-        extensions::merge(
-            "answer_reserve_tokens",
-            &mut spec.answer_reserve_tokens,
-            options.answer_reserve_tokens,
-        )?;
+        spec.controls.merge(options)?;
     }
     validate_model(service, spec.model)?;
-    validate(&spec)?;
-    let mut reasoning = reasoning::State::resolve(
-        spec.reasoning_effort,
-        spec.reasoning.as_ref(),
-        spec.thinking_budget,
-        spec.answer_reserve_tokens,
-        spec.max_output_tokens.unwrap_or(DEFAULT_MAX_OUTPUT_TOKENS),
-    )?;
-    let policy = tools::Policy::new(
-        &spec.tools,
-        spec.max_tool_calls,
-        spec.tool_residency,
-        spec.tool_choice.clone(),
-        spec.parallel_tool_calls,
-    )?;
-    let tool_history = matches!(&spec.input, Input::Messages(items) if items.iter().any(|item| matches!(item, InputItem::Tool(_) | InputItem::ImageGeneration(_))));
-    if let Some(reasoning) = &mut reasoning {
-        reasoning.tool_boundary = policy.enabled() || tool_history;
+    if spec.store {
+        return Err(ApiError::invalid(
+            "store",
+            "response storage is not supported; use store=false",
+        ));
     }
+    let tool_history = matches!(&spec.input, Input::Messages(items) if items.iter().any(|item| matches!(item, InputItem::Tool(_) | InputItem::ImageGeneration(_))));
+    let controls::Resolved {
+        limit: requested,
+        policy,
+        reasoning,
+        sampling,
+        tool_prompt,
+    } = spec.controls.resolve(controls::Target::Stateless, tool_history)?;
     let image_url = image_url(&spec.input);
-    let plain_text = spec.tools.is_empty() && !tool_history && image_url.is_none();
+    let plain_text = policy.tools.is_empty() && !tool_history && image_url.is_none();
     service.enter_http(&permit, &peer, plain_text).await?;
     let ready = service.ready()?;
-    let sampling = ready.request_sampling(spec.temperature, spec.top_p, spec.seed)?;
-    if policy.enabled() || tool_history {
+    let sampling = sampling.resolve(&ready)?;
+    if tool_prompt {
         let instructions = spec.instructions.map(Rc::from);
         let history = history(&spec.input, instructions.clone())?;
         let stream = spec.stream;
-        let requested = spec.max_output_tokens.unwrap_or(DEFAULT_MAX_OUTPUT_TOKENS);
         // The saved image is client output, not server inference input. Release
         // its transport body before the response, including nonstreaming waits.
-        drop(spec);
+        drop(spec.input);
         drop(bytes);
         let output =
             service.start_tool_response(history, policy, instructions, requested, sampling, permit, reasoning)?;
@@ -454,31 +451,25 @@ pub(super) async fn execute(
     let media = image_url.map(|url| service.decode_image(url)).transpose()?;
     // Reasoning may render twice. Keep the same date across both prompts.
     let date = service.today();
-    let input = reasoning::prepare(
-        service,
-        reasoning.as_ref(),
-        spec.max_output_tokens.unwrap_or(DEFAULT_MAX_OUTPUT_TOKENS),
-        0,
-        |state| {
-            let rendered = reasoning::render(&ready.tokenizer, &messages, date, state)?;
-            if let Some(media) = &media {
-                let (tokens, image) = service.image_prompt(&rendered, None, media.clone(), None, false)?;
-                Ok(reasoning::Prompt {
-                    tokens,
-                    image: Some(image),
-                    context_reserve: 0,
-                })
-            } else {
-                Ok(reasoning::Prompt::text(service.tokenize(&rendered)?))
-            }
-        },
-    )?;
+    let input = reasoning::prepare(service, reasoning.as_ref(), requested, 0, |state| {
+        let rendered = reasoning::render(&ready.tokenizer, &messages, date, state)?;
+        if let Some(media) = &media {
+            let (tokens, image) = service.image_prompt(&rendered, None, media.clone(), None, false)?;
+            Ok(reasoning::Prompt {
+                tokens,
+                image: Some(image),
+                context_reserve: 0,
+            })
+        } else {
+            Ok(reasoning::Prompt::text(service.tokenize(&rendered)?))
+        }
+    })?;
     let prepared = Prepared {
         reasoning,
         sampling,
         input,
         instructions: spec.instructions.map(Rc::from),
-        requested_limit: spec.max_output_tokens.unwrap_or(DEFAULT_MAX_OUTPUT_TOKENS),
+        requested_limit: requested,
     };
     let output = service.start_prepared(prepared, permit.clone())?;
     transport::respond(output, spec.stream, peer, view).await

@@ -95,6 +95,7 @@ mod auth;
 mod catalog;
 mod chat_completions;
 mod configuration;
+mod controls;
 mod embeddings;
 mod engine;
 mod extensions;
@@ -624,21 +625,6 @@ struct Ready {
     vocab_size: usize,
     model_max_seq_len: usize,
     images: Option<Rc<dyn clumsy_transformer::image::ImageInput>>,
-}
-impl Ready {
-    fn request_sampling(
-        &self,
-        temperature: Option<f64>,
-        top_p: Option<f64>,
-        seed: Option<u64>,
-    ) -> Result<Sampling, ApiError> {
-        Sampling::new(
-            temperature.unwrap_or(self.sampling.temperature()),
-            top_p.unwrap_or(self.sampling.top_p()),
-            seed,
-        )
-        .map_err(|e| ApiError::invalid(e.parameter, e.to_string()))
-    }
 }
 #[derive(Default, Serialize)]
 struct RuntimeStatus {

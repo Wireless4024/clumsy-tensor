@@ -78,14 +78,14 @@ impl Default for Policy {
 }
 impl Policy {
     pub fn new(
-        tools: &[Selection],
+        tools: Vec<Selection>,
         max_calls: Option<u32>,
         residency: residency::Policy,
         choice: Option<client::Choice>,
         parallel: Option<bool>,
     ) -> Result<Self, ApiError> {
         let choice = choice.unwrap_or_default();
-        client::validate(tools, &choice)?;
+        client::validate(&tools, &choice)?;
         if tools.is_empty() && residency != residency::Policy::Resident {
             return Err(ApiError::invalid(
                 "tool_residency",
@@ -142,7 +142,7 @@ impl Policy {
             ));
         }
         Ok(Self {
-            tools: tools.to_vec(),
+            tools,
             max_calls,
             residency,
             choice,

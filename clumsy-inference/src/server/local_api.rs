@@ -146,13 +146,10 @@ pub(super) async fn session_response(
         serde_json::from_slice(&bytes).map_err(|e| ApiError::invalid("body", e.to_string()))?
     };
     let streaming = turn.stream && !compact;
-    let cancel = Rc::new(engine::Cancellation::default());
-    let _owner = residency::CancelOnDrop(cancel.clone());
-    futures_util::select_biased! {
-        error = cancel.wait().fuse() => return Err(error),
-        read = peer.peer_read().fuse() => return Err(transport::peer_error(read)),
-        ready = service.enter_session(id, &turn, &permit, &cancel).fuse() => ready?,
-    }
+    let waiting = residency::CancelOnDrop::default();
+    waiting
+        .enter(Some(&peer), service.enter_session(id, &turn, &permit, &waiting.0))
+        .await?;
     let output = service.start_session(id, turn, compact, permit.clone())?;
     transport::respond(output, streaming, peer, transport::View::Local).await
 }

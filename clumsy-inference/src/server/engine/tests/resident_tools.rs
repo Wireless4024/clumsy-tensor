@@ -659,7 +659,7 @@ async fn interrupted_worker_keeps_observed_cache_and_timing() -> Result<()> {
 }
 fn policy(max: u32) -> Policy {
     Policy::new(
-        &[Selection::TextArtifact],
+        vec![Selection::TextArtifact],
         Some(max),
         residency::Policy::Resident,
         None,
@@ -1365,7 +1365,7 @@ fn replay_reserves_the_existing_admission_and_rejects_conflicts() -> Result<()> 
     let (service, _) = tool_service(8192)?;
     let (_controller, _changes) = lifecycle::Controller::with_instance(service.clone());
     service.can_release.set(true);
-    assert!(Policy::new(&[], None, residency::Policy::ReleaseReplay, None, None).is_err());
+    assert!(Policy::new(vec![], None, residency::Policy::ReleaseReplay, None, None).is_err());
     let first = service.admit()?;
     // The capacity-one fixture rejects another body reader at admission.
     assert!(service.admit().is_err());

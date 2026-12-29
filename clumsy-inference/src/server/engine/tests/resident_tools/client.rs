@@ -15,7 +15,7 @@ fn declaration() -> Value {
 
 fn client_policy(choice: Value, parallel: bool) -> Result<Policy> {
     Ok(Policy::new(
-        &[serde_json::from_value(declaration())?],
+        vec![serde_json::from_value(declaration())?],
         None,
         residency::Policy::Resident,
         Some(serde_json::from_value(choice)?),

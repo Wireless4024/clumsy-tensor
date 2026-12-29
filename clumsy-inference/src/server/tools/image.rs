@@ -556,10 +556,10 @@ mod tests {
             arguments[extra] = "cuda(0)".into();
             assert!(Arguments::parse(&arguments.to_string()).is_err());
         }
-        let selection = [Selection::ImageGeneration];
-        assert!(Policy::new(&selection, None, residency::Policy::Resident, None, None).is_err());
-        assert!(Policy::new(&selection, Some(2), residency::Policy::ReleaseReplay, None, None).is_err());
-        let policy = Policy::new(&selection, None, residency::Policy::ReleaseReplay, None, None)?;
+        let selection = || vec![Selection::ImageGeneration];
+        assert!(Policy::new(selection(), None, residency::Policy::Resident, None, None).is_err());
+        assert!(Policy::new(selection(), Some(2), residency::Policy::ReleaseReplay, None, None).is_err());
+        let policy = Policy::new(selection(), None, residency::Policy::ReleaseReplay, None, None)?;
         assert_eq!(policy.max_calls, 1);
         assert!(policy.permits("image_generation"));
         assert!(!policy.permits("text_artifact"));

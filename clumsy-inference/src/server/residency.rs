@@ -406,12 +406,10 @@ impl Service {
         peer: &LocalSocket,
         plain_text: bool,
     ) -> Result<(), ApiError> {
-        let cancel = Rc::new(engine::Cancellation::default());
-        let _owner = CancelOnDrop(cancel.clone());
-        futures_util::select_biased! {
-            read = peer.peer_read().fuse() => Err(transport::peer_error(read)),
-            result = self.enter_request(permit, &cancel, plain_text).fuse() => result,
-        }
+        let waiting = CancelOnDrop::default();
+        waiting
+            .enter(Some(peer), self.enter_request(permit, &waiting.0, plain_text))
+            .await
     }
     /// A pending replacement has no usable plan yet. Wait for its actual
     /// residency before choosing between sharing and suspension.
@@ -590,8 +588,28 @@ fn ensure_head(permit: &Admission) -> Result<(), ApiError> {
         Err(ApiError::internal("model transition requires the FIFO head"))
     }
 }
-/// Cancelling the HTTP future must not abandon the numerical worker.
+/// Dropping a transport future must not abandon the numerical worker.
+#[derive(Default)]
 pub(super) struct CancelOnDrop(pub Rc<engine::Cancellation>);
+impl CancelOnDrop {
+    pub async fn enter(
+        &self,
+        peer: Option<&LocalSocket>,
+        entry: impl Future<Output = Result<(), ApiError>>,
+    ) -> Result<(), ApiError> {
+        let disconnected = async {
+            match peer {
+                Some(peer) => transport::peer_error(peer.peer_read().await),
+                None => std::future::pending().await,
+            }
+        };
+        futures_util::select_biased! {
+            error = self.0.wait().fuse() => Err(error),
+            error = disconnected.fuse() => Err(error),
+            result = entry.fuse() => result,
+        }
+    }
+}
 impl Drop for CancelOnDrop {
     fn drop(&mut self) {
         self.0.cancel(ApiError::cancelled());

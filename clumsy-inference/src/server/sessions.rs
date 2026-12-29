@@ -19,20 +19,11 @@ pub(super) struct CompactionSupport {
     pub reason: Option<String>,
 }
 
-fn default_limit() -> u32 {
-    DEFAULT_MAX_OUTPUT_TOKENS
-}
-fn default_auto() -> bool {
-    true
-}
 #[derive(Clone, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
+#[serde(default, deny_unknown_fields)]
 pub(super) struct SessionSettings {
-    #[serde(default)]
     pub instructions: Rc<str>,
-    #[serde(default = "default_limit")]
     pub max_output_tokens: u32,
-    #[serde(default = "default_auto")]
     pub auto_compact: bool,
 }
 impl Default for SessionSettings {
@@ -312,12 +303,7 @@ impl Service {
 }
 impl Shared {
     pub fn create_session(&self, settings: SessionSettings) -> std::result::Result<String, ApiError> {
-        if settings.max_output_tokens < 16 {
-            return Err(ApiError::invalid(
-                "max_output_tokens",
-                "max_output_tokens must be at least 16",
-            ));
-        }
+        controls::output_limit(settings.max_output_tokens)?;
         if settings.instructions.len() > BODY_LIMIT {
             return Err(ApiError::invalid("instructions", "session instructions are too large"));
         }
@@ -494,41 +480,34 @@ impl Service {
             session.clone()
         };
         turn.input.validate()?;
-        let limit = turn.max_output_tokens.unwrap_or(snapshot.settings.max_output_tokens);
-        if limit < 16 {
-            return Err(ApiError::invalid(
-                "max_output_tokens",
-                "max_output_tokens must be at least 16",
-            ));
-        }
-        let mut reasoning = reasoning::State::resolve(
-            turn.reasoning_effort,
-            turn.reasoning.as_ref(),
-            turn.thinking_budget,
-            turn.answer_reserve_tokens,
+        let controls = controls::Controls {
+            max_output_tokens: turn.max_output_tokens,
+            temperature: turn.temperature,
+            top_p: turn.top_p,
+            seed: turn.seed,
+            reasoning: turn.reasoning,
+            reasoning_effort: turn.reasoning_effort,
+            thinking_budget: turn.thinking_budget,
+            answer_reserve_tokens: turn.answer_reserve_tokens,
+            tools: turn.tools,
+            max_tool_calls: turn.max_tool_calls,
+            tool_residency: turn.tool_residency,
+            ..Default::default()
+        };
+        let controls::Resolved {
             limit,
+            policy,
+            reasoning,
+            sampling,
+            tool_prompt,
+        } = controls.resolve(
+            controls::Target::Session {
+                default_limit: snapshot.settings.max_output_tokens,
+                compact,
+            },
+            snapshot.has_tools(),
         )?;
-        if compact && reasoning.is_some() {
-            return Err(ApiError::invalid(
-                "reasoning",
-                "compaction uses its own nonthinking summarization policy",
-            ));
-        }
-        if turn
-            .tools
-            .iter()
-            .any(|tool| matches!(tool, tools::Selection::Function(_)))
-        {
-            return Err(ApiError::invalid(
-                "tools",
-                "client functions require stateless Responses or Chat Completions with returned function results",
-            ));
-        }
-        let policy = tools::Policy::new(&turn.tools, turn.max_tool_calls, turn.tool_residency, None, None)?;
-        if let Some(reasoning) = &mut reasoning {
-            reasoning.tool_boundary = policy.enabled() || snapshot.has_tools();
-        }
-        let prepared = if policy.enabled() || snapshot.has_tools() {
+        let prepared = if tool_prompt {
             if compact {
                 return Err(ApiError::invalid(
                     "input",
@@ -609,7 +588,7 @@ impl Service {
         let (operation, output, done) = self.operation_with_options(
             (!snapshot.settings.instructions.is_empty()).then(|| snapshot.settings.instructions.clone()),
             limit,
-            ready.request_sampling(turn.temperature, turn.top_p, turn.seed)?,
+            sampling.resolve(&ready)?,
             Some(id.into()),
             permit,
             engine::ResponseOptions {
@@ -630,7 +609,7 @@ impl Service {
         clumsy_runtime::spawn(observability::trace("inference.operation", async move {
             let result = futures_util::select_biased! {
                 error=operation.cancel.wait().fuse()=>Err(error),
-                result=service.session_operation(&operation,snapshot,turn,prompt).fuse()=>result,
+                result=service.session_operation(&operation,snapshot,turn.input,prompt).fuse()=>result,
             };
             service.finish_operation(&operation, &result);
             drop(lease);
@@ -866,7 +845,7 @@ impl Service {
         &self,
         operation: &Operation,
         mut session: Session,
-        turn: Turn,
+        content: media::Content,
         prompt: SessionPrompt,
     ) -> std::result::Result<Completed, ApiError> {
         let context = self.max_seq_len.get();
@@ -876,7 +855,7 @@ impl Service {
                 session.messages.push(
                     Message {
                         role: Role::User,
-                        content: turn.input,
+                        content,
                     }
                     .into(),
                 );
@@ -923,16 +902,18 @@ impl Service {
             SessionPrompt::Plain(rendered) => rendered,
         };
         if session.media.is_some() {
-            return self.image_session_operation(operation, session, turn, rendered).await;
+            return self
+                .image_session_operation(operation, session, content, rendered)
+                .await;
         }
-        let requested = turn.max_output_tokens.unwrap_or(session.settings.max_output_tokens);
+        let requested = operation.meta.max_output_tokens;
         let prompt_for = |session: &Session, state: Option<&reasoning::State>, rendered: Option<String>| {
             let tokens = match rendered {
                 Some(text) => self.tokenize(&text)?,
-                None => self.session_tokens(session, &turn.input, state)?,
+                None => self.session_tokens(session, &content, state)?,
             };
             let context_reserve = if self.auto_compact(session) {
-                self.handover_reserve(session, &turn.input, tokens.len())?
+                self.handover_reserve(session, &content, tokens.len())?
             } else {
                 0
             };
@@ -951,7 +932,7 @@ impl Service {
             && (prompt.tokens.len() + requested as usize + prompt.context_reserve > context
                 || session.turns() >= MAX_TURNS)
         {
-            match self.handover(operation, &session, &turn.input).await {
+            match self.handover(operation, &session, &content).await {
                 Ok(result) => {
                     session = result.0;
                     report = Some(result.1);
@@ -985,7 +966,7 @@ impl Service {
                 .reasoning
                 .as_ref()
                 .filter(|_| input.reasoning.as_ref().is_some_and(|plan| plan.enabled));
-            let messages = session.messages(&turn.input);
+            let messages = session.messages(&content);
             let ready = self.ready()?;
             input.stable_prefix_tokens = ready
                 .tokenizer
@@ -1005,7 +986,7 @@ impl Service {
         session.messages.push(
             Message {
                 role: Role::User,
-                content: turn.input,
+                content,
             }
             .into(),
         );
@@ -1052,13 +1033,13 @@ impl Service {
         &self,
         operation: &Operation,
         mut session: Session,
-        turn: Turn,
+        content: media::Content,
         mut initial: Option<String>,
     ) -> Result<Completed, ApiError> {
         let ready = self.ready()?;
-        let messages = session.messages(&turn.input);
+        let messages = session.messages(&content);
         let borrowed = tools::plain_messages(&messages)?;
-        let requested = turn.max_output_tokens.unwrap_or(session.settings.max_output_tokens);
+        let requested = operation.meta.max_output_tokens;
         let input = reasoning::prepare(self, operation.meta.reasoning.as_ref(), requested, 0, |state| {
             let rendered = match initial.take() {
                 Some(rendered) => rendered,
@@ -1092,7 +1073,7 @@ impl Service {
         session.messages.push(
             Message {
                 role: Role::User,
-                content: turn.input,
+                content,
             }
             .into(),
         );

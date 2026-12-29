@@ -46,55 +46,6 @@ pub(super) struct Request {
     pub budget_tokens: Option<u32>,
 }
 
-fn selected(
-    flat: Option<Effort>,
-    nested: Option<&Request>,
-    thinking_budget: Option<u32>,
-) -> Result<Option<State>, ApiError> {
-    let effort = nested.and_then(|request| request.effort);
-    if let (Some(a), Some(b)) = (flat, effort)
-        && a != b
-    {
-        return Err(ApiError::invalid(
-            "reasoning",
-            "reasoning.effort and reasoning_effort disagree",
-        ));
-    }
-    let nested_budget = nested.and_then(|request| request.budget_tokens);
-    if let (Some(a), Some(b)) = (thinking_budget, nested_budget)
-        && a != b
-    {
-        return Err(ApiError::invalid(
-            "thinking_budget",
-            "thinking_budget and reasoning.budget_tokens disagree",
-        ));
-    }
-    let budget_tokens = thinking_budget.or(nested_budget);
-    let effort = flat.or(effort);
-    if budget_tokens == Some(0) || (budget_tokens.is_some() && effort == Some(Effort::None)) {
-        return Err(ApiError::invalid(
-            "thinking_budget",
-            "thinking_budget must be positive and requires thinking",
-        ));
-    }
-    Ok(
-        (effort != Some(Effort::None) && (effort.is_some() || budget_tokens.is_some())).then_some(State {
-            effort,
-            budget_tokens,
-            answer_reserve_tokens: 0,
-            tool_boundary: false,
-        }),
-    )
-}
-
-pub(super) fn enabled(
-    flat: Option<Effort>,
-    nested: Option<&Request>,
-    thinking_budget: Option<u32>,
-) -> Result<bool, ApiError> {
-    Ok(selected(flat, nested, thinking_budget)?.is_some())
-}
-
 #[derive(Clone, Debug)]
 pub(super) struct State {
     pub effort: Option<Effort>,
@@ -110,17 +61,47 @@ impl State {
         answer_reserve_tokens: Option<u32>,
         output: u32,
     ) -> Result<Option<Self>, ApiError> {
-        let Some(mut state) = selected(flat, nested, thinking_budget)? else {
+        let effort = nested.and_then(|request| request.effort);
+        if let (Some(a), Some(b)) = (flat, effort)
+            && a != b
+        {
+            return Err(ApiError::invalid(
+                "reasoning",
+                "reasoning.effort and reasoning_effort disagree",
+            ));
+        }
+        let nested_budget = nested.and_then(|request| request.budget_tokens);
+        if let (Some(a), Some(b)) = (thinking_budget, nested_budget)
+            && a != b
+        {
+            return Err(ApiError::invalid(
+                "thinking_budget",
+                "thinking_budget and reasoning.budget_tokens disagree",
+            ));
+        }
+        let budget_tokens = thinking_budget.or(nested_budget);
+        let effort = flat.or(effort);
+        if budget_tokens == Some(0) || (budget_tokens.is_some() && effort == Some(Effort::None)) {
+            return Err(ApiError::invalid(
+                "thinking_budget",
+                "thinking_budget must be positive and requires thinking",
+            ));
+        }
+        if effort == Some(Effort::None) || (effort.is_none() && budget_tokens.is_none()) {
             return Ok(None);
-        };
-        if state.budget_tokens.is_some_and(|budget| budget > output) {
+        }
+        if budget_tokens.is_some_and(|budget| budget > output) {
             return Err(ApiError::invalid(
                 "thinking_budget",
                 "thinking_budget must not exceed max_output_tokens",
             ));
         }
-        state.answer_reserve_tokens = answer_reserve_tokens.unwrap_or_else(|| (output / 4).clamp(32, 256));
-        Ok(Some(state))
+        Ok(Some(Self {
+            effort,
+            budget_tokens,
+            answer_reserve_tokens: answer_reserve_tokens.unwrap_or_else(|| (output / 4).clamp(32, 256)),
+            tool_boundary: false,
+        }))
     }
     pub fn value(&self) -> Value {
         json!({"effort":self.effort,"budget_tokens":self.budget_tokens,"answer_reserve_tokens":self.answer_reserve_tokens})
@@ -709,7 +690,14 @@ mod tests {
                 .extend(control.as_object().unwrap().clone());
             let mut bytes = serde_json::to_vec(&body).unwrap();
             let request = openai::parse_request(&mut bytes, &mut simd_json::Buffers::default()).unwrap();
-            assert!(!request.thinking().unwrap());
+            assert!(
+                request
+                    .controls
+                    .resolve(controls::Target::Stateless, false)
+                    .unwrap()
+                    .reasoning
+                    .is_none()
+            );
         }
         for effort in ["minimal", "low", "medium", "high", "xhigh", "extra"] {
             for control in [
@@ -723,7 +711,14 @@ mod tests {
                     .extend(control.as_object().unwrap().clone());
                 let mut bytes = serde_json::to_vec(&body).unwrap();
                 let request = openai::parse_request(&mut bytes, &mut simd_json::Buffers::default()).unwrap();
-                assert!(request.thinking().unwrap());
+                assert!(
+                    request
+                        .controls
+                        .resolve(controls::Target::Stateless, false)
+                        .unwrap()
+                        .reasoning
+                        .is_some()
+                );
             }
         }
         for control in [
@@ -745,7 +740,7 @@ mod tests {
         let mut bytes =
             br#"{"model":"tiny","input":"t1","reasoning_effort":"high","reasoning":{"effort":"none"}}"#.to_vec();
         let request = openai::parse_request(&mut bytes, &mut simd_json::Buffers::default()).unwrap();
-        assert!(request.thinking().is_err());
+        assert!(request.controls.resolve(controls::Target::Stateless, false).is_err());
     }
 
     #[test]
