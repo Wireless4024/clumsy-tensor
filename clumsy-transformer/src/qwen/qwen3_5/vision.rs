@@ -21,6 +21,7 @@ use crate::qwen::vision::{
     Geometry,
     Tower,
 };
+use crate::vision;
 use anyhow::ensure;
 use clumsy_nn::{
     Device,
@@ -33,7 +34,6 @@ use serde::{
     Deserialize,
     Serialize,
 };
-use std::path::Path;
 
 /// Dense Qwen3.5 vision configuration. Read the composite checkpoint JSON with
 /// [`Self::from_json`]; the paired loader matches the projector to its text tower.
@@ -93,16 +93,7 @@ pub struct VisionEncoder {
     tower: Tower,
 }
 impl VisionEncoder {
-    pub async fn load(directory: impl AsRef<Path>, device: Device) -> Result<Self> {
-        let directory = directory.as_ref();
-        let (config, weights) = crate::pretrained::open_sidecar_directory(directory, |json| {
-            let config = VisionConfig::from_json(json)?;
-            config.validate_processor(&ImageProcessor::load(directory)?)?;
-            Ok(config)
-        })
-        .await?;
-        Self::from_archive(config, weights, device, u64::MAX).await
-    }
+    vision::standalone_loader!(VisionConfig, ImageProcessor);
     pub async fn from_archive(
         config: VisionConfig,
         source: SourceArchive<'_>,
@@ -110,18 +101,9 @@ impl VisionEncoder {
         weight_budget: u64,
     ) -> Result<Self> {
         ensure!(!source.is_gguf(), "Qwen vision requires safetensors weights");
-        crate::ResidentOptions {
-            weight_budget,
-            ..Default::default()
-        }
-        .begin(clumsy_nn::LoadMode::Inference)?
-        .component("vision", source, &device)?
-        .load_with(
-            &Default::default(),
-            |_| Ok(()),
-            async |placement| Self::declare(config, placement, device).await,
-            async |model, _| Ok(model),
-        )
+        vision::load_inference(source, device, weight_budget, async |placement, device| {
+            Self::declare(config, placement, device).await
+        })
         .await
     }
     pub(super) async fn declare(config: VisionConfig, placement: Placement, device: Device) -> Result<Self> {

@@ -18,6 +18,7 @@
 // Changes: Rust Tensor composition, resident decoder-only ownership, first-frame
 // residual rearrangements, bounded single-head attention, and CHW RGBA output.
 use super::source::ComponentSource;
+use crate::image::product as extent;
 use anyhow::{
     Context,
     ensure,
@@ -48,17 +49,11 @@ use serde::{
 };
 use std::path::Path;
 
-mod encoder;
 #[cfg(test)]
 mod tests;
 
-pub use encoder::{
-    EncodeOptions,
-    Encoder,
-};
+pub use encoder::Encoder;
 
-/// Shared resident weight admission and loading policy. Activation, output and
-/// attention workspace allocations are separate from these weight limits.
 use crate::ResidentOptions;
 
 /// Original residual RGBA topology. Base widths may be reduced for seeded
@@ -113,6 +108,32 @@ impl Config {
         );
         Ok(())
     }
+
+    /// Convert an RGBA canvas to CHW after validating the checkpoint topology.
+    pub(super) fn latent_shape(&self, size: [usize; 2]) -> Result<[usize; 3]> {
+        let scale = self.scale_factor_spatial;
+        ensure!(
+            size.iter().all(|&n| n > 0 && n.is_multiple_of(scale)),
+            "VAE encoder expects one nonempty [4,H,W] RGBA image with sides divisible by sixteen"
+        );
+        Ok([self.z_dim, size[0] / scale, size[1] / scale])
+    }
+    pub(super) fn decoded_pixels(&self, tokens: usize) -> Result<usize> {
+        let pixels = extent(&[tokens, self.scale_factor_spatial, self.scale_factor_spatial])?;
+        extent(&[pixels, self.decoder_width(), 8, 4])?;
+        Ok(pixels)
+    }
+    async fn statistics(&self, device: &Device) -> Result<(Tensor, Tensor)> {
+        let stats = |values: &[f32]| {
+            Tensor::from_slice(
+                &values.iter().map(|&v| BF16::from_f32(v)).collect::<Vec<_>>(),
+                &[1, self.z_dim, 1, 1],
+            )
+        };
+        let mean = stats(&self.latents_mean)?.to_device(device).await?;
+        let std = stats(&self.latents_std)?.to_device(device).await?;
+        Ok((mean, std))
+    }
     fn check_latent_statistics(&self) -> Result<()> {
         ensure!(
             self.latents_mean.len() == self.z_dim
@@ -134,17 +155,17 @@ impl Config {
 /// still attends to all spatial keys in the one original head. Softmax and
 /// matmul outputs can coexist, so this is not a total execution-memory budget.
 #[derive(Clone, Copy, Debug)]
-pub struct DecodeOptions {
+pub struct AttentionOptions {
     pub max_attention_score_bytes: usize,
 }
-impl Default for DecodeOptions {
+impl Default for AttentionOptions {
     fn default() -> Self {
         Self {
             max_attention_score_bytes: 64 * 1024 * 1024,
         }
     }
 }
-impl DecodeOptions {
+impl AttentionOptions {
     pub(super) fn query_rows(self, tokens: usize) -> Result<usize> {
         let row_bytes = extent(&[tokens, size_of::<f32>()])?;
         ensure!(
@@ -155,13 +176,6 @@ impl DecodeOptions {
     }
 }
 
-fn extent(shape: &[usize]) -> Result<usize> {
-    shape
-        .iter()
-        .try_fold(1usize, |n, &v| n.checked_mul(v))
-        .filter(|&n| n <= isize::MAX as usize)
-        .context("VAE tensor extent overflow")
-}
 const CONFIG_METADATA_KEY: &str = "clumsy.qwen_image21_vae.config.v1";
 const POST_QUANT: &str = "post_quant_conv";
 
@@ -334,7 +348,7 @@ impl Attention {
     async fn forward(
         &self,
         x: &Tensor,
-        options: DecodeOptions,
+        options: AttentionOptions,
         observe: &mut impl FnMut(&str, &Tensor),
     ) -> Result<Tensor> {
         let shape = x.shape();
@@ -487,8 +501,155 @@ pub fn rgba8_from_planar(values: &[f32]) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
+// Keep the inherent file, archive and training entry points identical. Each
+// direction declares its own groups and selects its own source dtype key.
+macro_rules! component {
+    ($name:ident, $kind:literal, $kernel:literal) => {
+        impl $name {
+            /// Export just this first-frame component and its configuration to a new
+            /// BF16 artifact. The source weights must all be dense F32 or all BF16.
+            /// No model is materialized. `buffer_bytes` bounds the read/cast buffer
+            /// (minimum four bytes); metadata is separate. Reopen with [`Self::load`].
+            pub async fn prepare(
+                source: impl AsRef<Path>,
+                destination: impl AsRef<Path>,
+                buffer_bytes: usize,
+            ) -> Result<clumsy_nn::ExportReport> {
+                let (config, source) = component_source(ComponentSource::new(source.as_ref())).await?;
+                ensure!(
+                    !source.is_gguf(),
+                    "VAE requires Diffusers/native safetensors names"
+                );
+                let dtype = match source.tensors().get($kernel) {
+                    Some(tensor) => tensor.tensor_dtype()?,
+                    None => source.saved_state()?.state_info($kernel)?.dtype,
+                };
+                ensure!(
+                    matches!(dtype, DType::F32 | DType::BF16),
+                    "VAE preparation requires dense F32/BF16 source weights"
+                );
+                let metadata = std::collections::BTreeMap::from([(
+                    CONFIG_METADATA_KEY.to_owned(),
+                    std::rc::Rc::from(serde_json::to_string(&config)?),
+                )]);
+                // Resolve validates the declared groups' logical weight footprint even
+                // for deferred residency. Export never acquires/materializes them; its
+                // only payload allocation is the caller-bounded read/cast buffer.
+                let placement =
+                    Placement::from_archive(source, vec![PlacementOwner::new("vae", Device::Cpu, u64::MAX)])?;
+                let model = Self::declare(config, placement, Device::Cpu, dtype, &Default::default()).await?;
+                model.placement.resolve(Some(&clumsy_nn::PlacementProfile {
+                    default_residency: clumsy_nn::Residency::Deferred,
+                    ..Default::default()
+                }))?;
+                model
+                    .placement
+                    .export(
+                        destination,
+                        clumsy_nn::ExportRequest::Bf16 {
+                            buffer_bytes,
+                            metadata: &metadata,
+                        },
+                    )
+                    .await
+            }
+            pub fn load(directory: impl AsRef<Path>, device: Device) -> impl Future<Output = Result<Self>> {
+                Self::load_with_options(directory, device, ResidentOptions::default())
+            }
+            /// Train the dense first-frame component or adapters on its 1×1 convolutions.
+            pub async fn load_for_training(
+                directory: impl AsRef<Path>,
+                device: Device,
+                lora: Option<clumsy_nn::LoraConfig>,
+            ) -> Result<Self> {
+                let (config, source) = component_source(ComponentSource::new(directory.as_ref())).await?;
+                Self::from_archive_admitted(
+                    config,
+                    source,
+                    device,
+                    ResidentOptions::default(),
+                    crate::model::ComponentWeights {
+                        mode: LoadMode::Training,
+                        lora,
+                        ..Default::default()
+                    },
+                    |_| Ok(()),
+                )
+                .await
+            }
+            pub async fn load_with_options(
+                directory: impl AsRef<Path>,
+                device: Device,
+                options: ResidentOptions,
+            ) -> Result<Self> {
+                options.reset();
+                let (config, source) = component_source(ComponentSource::new(directory.as_ref())).await?;
+                Self::from_archive(config, source, device, options).await
+            }
+            pub async fn from_archive(
+                config: Config,
+                source: SourceArchive<'_>,
+                device: Device,
+                options: ResidentOptions,
+            ) -> Result<Self> {
+                Self::from_archive_admitted(config, source, device, options, Default::default(), |_| Ok(())).await
+            }
+            pub(in crate::qwen::image2_1) async fn from_archive_admitted(
+                config: Config,
+                source: SourceArchive<'_>,
+                device: Device,
+                options: ResidentOptions,
+                policy: crate::model::ComponentWeights,
+                admit: impl FnOnce(&Placement) -> Result<()>,
+            ) -> Result<Self> {
+                let load = options.begin(policy.mode)?;
+                ensure!(
+                    !source.is_gguf(),
+                    "VAE requires Diffusers/native safetensors names"
+                );
+                load.component("vae", source, &device)?
+                    .load(
+                        &policy,
+                        admit,
+                        async |placement| {
+                            Self::declare(config, placement, device, DType::BF16, &policy)
+                                .await
+                                .context(concat!(
+                                    "declaring BF16 VAE weights; use ",
+                                    stringify!($name),
+                                    "::prepare for an original F32 checkpoint"
+                                ))
+                        },
+                        |model| &mut model.training,
+                    )
+                    .await
+            }
+            pub fn config(&self) -> &Config {
+                &self.config
+            }
+            pub fn device(&self) -> &Device {
+                &self.device
+            }
+            pub fn placement(&self) -> &Placement {
+                &self.placement
+            }
+            /// Trainable weights or selected factors. Inference loads remain frozen.
+            pub fn parameters(&self) -> Result<clumsy_nn::Parameters> {
+                Ok(self
+                    .training
+                    .as_ref()
+                    .context(concat!("VAE ", $kind, " was not loaded for training"))?
+                    .parameters())
+            }
+        }
+    };
+}
+component!(Decoder, "decoder", "post_quant_conv.weight");
+mod encoder;
+
 /// Resident first-frame decoder. Encoder and unused temporal-convolution weights
-/// in a full upstream archive are not materialized. Encoded weights are rejected.
+/// in a full upstream archive are not materialized. Only unadapted inference
+/// accepts a packed post-quantization projection.
 pub struct Decoder {
     config: Config,
     device: Device,
@@ -504,57 +665,6 @@ pub struct Decoder {
     output: ObservedConv,
 }
 impl Decoder {
-    /// Prepare the original F32 decoder as a standalone BF16 native artifact.
-    /// The same constructors validate/select the first-frame decoder weights;
-    /// no encoder or unused temporal weight is copied and no resident model is
-    /// allocated. Already-BF16 components can also be prepared. Required weights
-    /// must share one source dtype. The explicit output path must not exist.
-    ///
-    /// `buffer_bytes` bounds the shared exporter's read/cast buffer (minimum 4);
-    /// metadata is separate. Configuration travels inside the resulting file,
-    /// which can be passed directly to [`Self::load`]. Source files are unchanged.
-    pub async fn prepare(
-        source: impl AsRef<Path>,
-        destination: impl AsRef<Path>,
-        buffer_bytes: usize,
-    ) -> Result<clumsy_nn::ExportReport> {
-        let (config, source) = component_source(ComponentSource::new(source.as_ref())).await?;
-        ensure!(!source.is_gguf(), "VAE requires Diffusers/native safetensors names");
-        let dtype = match source.tensors().get("post_quant_conv.weight") {
-            Some(tensor) => tensor.tensor_dtype()?,
-            None => source.saved_state()?.state_info("post_quant_conv.weight")?.dtype,
-        };
-        ensure!(
-            matches!(dtype, DType::F32 | DType::BF16),
-            "VAE preparation requires dense F32/BF16 source weights"
-        );
-        let metadata = std::collections::BTreeMap::from([(
-            CONFIG_METADATA_KEY.to_owned(),
-            std::rc::Rc::from(serde_json::to_string(&config)?),
-        )]);
-        // Resolve validates the declared groups' logical weight footprint even
-        // for deferred residency. Export never acquires/materializes them; its
-        // only payload allocation is the caller-bounded read/cast buffer.
-        let placement = Placement::from_archive(source, vec![PlacementOwner::new("vae", Device::Cpu, u64::MAX)])?;
-        let model = Self::declare(config, placement, Device::Cpu, dtype).await?;
-        model.placement.resolve(Some(&clumsy_nn::PlacementProfile {
-            default_residency: clumsy_nn::Residency::Deferred,
-            ..Default::default()
-        }))?;
-        model
-            .placement
-            .export(
-                destination,
-                clumsy_nn::ExportRequest::Bf16 {
-                    buffer_bytes,
-                    metadata: &metadata,
-                },
-            )
-            .await
-    }
-    pub async fn load(directory: impl AsRef<Path>, device: Device) -> Result<Self> {
-        Self::load_with_options(directory, device, ResidentOptions::default()).await
-    }
     /// Decode with frozen, separately saved LoRA factors on the decoder's 1×1
     /// channel projections. A/B are matrices in the layout written by
     /// `clumsy_nn::peft::save`; the convolution weights and bias stay dense.
@@ -573,27 +683,6 @@ impl Decoder {
             crate::model::ComponentWeights {
                 lora: Some(lora),
                 lora_factors: Some(factors),
-                ..Default::default()
-            },
-            |_| Ok(()),
-        )
-        .await
-    }
-    /// Train the dense first-frame decoder or adapters on its 1×1 convolutions on floating-point RGBA.
-    pub async fn load_for_training(
-        directory: impl AsRef<Path>,
-        device: Device,
-        lora: Option<clumsy_nn::LoraConfig>,
-    ) -> Result<Self> {
-        let (config, source) = component_source(ComponentSource::new(directory.as_ref())).await?;
-        Self::from_archive_admitted(
-            config,
-            source,
-            device,
-            ResidentOptions::default(),
-            crate::model::ComponentWeights {
-                mode: LoadMode::Training,
-                lora,
                 ..Default::default()
             },
             |_| Ok(()),
@@ -642,53 +731,13 @@ impl Decoder {
             )
             .await
     }
-    pub async fn load_with_options(
-        directory: impl AsRef<Path>,
-        device: Device,
-        options: ResidentOptions,
-    ) -> Result<Self> {
-        options.reset();
-        let (config, source) = component_source(ComponentSource::new(directory.as_ref())).await?;
-        Self::from_archive(config, source, device, options).await
-    }
-    pub async fn from_archive(
+    async fn declare(
         config: Config,
-        source: SourceArchive<'_>,
+        placement: Placement,
         device: Device,
-        options: ResidentOptions,
+        dtype: DType,
+        policy: &crate::model::ComponentWeights,
     ) -> Result<Self> {
-        Self::from_archive_admitted(config, source, device, options, Default::default(), |_| Ok(())).await
-    }
-    pub(super) async fn from_archive_admitted(
-        config: Config,
-        source: SourceArchive<'_>,
-        device: Device,
-        options: ResidentOptions,
-        policy: crate::model::ComponentWeights,
-        admit: impl FnOnce(&Placement) -> Result<()>,
-    ) -> Result<Self> {
-        let load = options.begin(policy.mode)?;
-        ensure!(!source.is_gguf(), "VAE requires Diffusers/native safetensors names");
-        load.component("vae", source, &device)?
-            .load(
-                &policy,
-                admit,
-                async |placement| {
-                    let model = Self::declare(config, placement, device, DType::BF16)
-                        .await
-                        .context("declaring BF16 VAE weights; use Decoder::prepare for an original F32 checkpoint")?;
-                    ensure!(
-                        model.post_quant.layer.weight().quantization().is_none()
-                            || (policy.mode == LoadMode::Inference && policy.lora.is_none()),
-                        "a packed VAE decoder is for unadapted inference; train from the dense BF16 source"
-                    );
-                    Ok(model)
-                },
-                |model| &mut model.training,
-            )
-            .await
-    }
-    async fn declare(config: Config, placement: Placement, device: Device, dtype: DType) -> Result<Self> {
         config.supports()?;
         let v = placement.builder(dtype)?;
         let width = config.decoder_width();
@@ -696,16 +745,21 @@ impl Decoder {
         ensure!(width > 0, "VAE decoder needs a positive channel width");
         let (post_quant, input, norm, output) = v
             .with_group("input_output", async |v| {
-                let post_quant = ObservedConv::load(v.pp(POST_QUANT), 64, 64, 1).await?;
+                let post_quant = ObservedConv::load(v.pp(POST_QUANT), config.z_dim, config.z_dim, 1).await?;
                 config.check_latent_statistics()?;
                 Ok((
                     post_quant,
-                    ObservedConv::load(v.pp("decoder.conv_in"), 64, widest, 3).await?,
+                    ObservedConv::load(v.pp("decoder.conv_in"), config.z_dim, widest, 3).await?,
                     ChannelNorm::load(v.pp("decoder.norm_out"), width, false).await?,
                     ObservedConv::load(v.pp("decoder.conv_out"), width, 4, 3).await?,
                 ))
             })
             .await?;
+        ensure!(
+            post_quant.layer.weight().quantization().is_none()
+                || (policy.mode == LoadMode::Inference && policy.lora.is_none()),
+            "a packed VAE decoder is for unadapted inference; train from the dense BF16 source"
+        );
         let (mid_before, attention, mid_after) = v
             .pp("decoder.mid_block")
             .with_group("mid", async |v| {
@@ -749,32 +803,13 @@ impl Decoder {
             output,
         })
     }
-    pub fn config(&self) -> &Config {
-        &self.config
-    }
-    pub fn device(&self) -> &Device {
-        &self.device
-    }
-    pub fn placement(&self) -> &Placement {
-        &self.placement
-    }
-    /// First-frame decoder weights for dense training, selected factors for LoRA,
-    /// or the single pointwise master for QAT. Inference loads remain frozen.
-    pub fn parameters(&self) -> Result<clumsy_nn::Parameters> {
-        Ok(self
-            .training
-            .as_ref()
-            .context("VAE decoder was not loaded for training")?
-            .parameters())
-    }
-
     /// Decode a normalized BF16 latent grid `[64,H,W]` into an independently owned
     /// BF16 RGBA tensor `[4,16H,16W]` in `[0,1]`, preserving alpha. No compositing,
     /// tiling, encoding, temporal cache or batch dimension is implicit.
     pub async fn decode(&self, latents: &Tensor) -> Result<Tensor> {
-        self.decode_with_options(latents, DecodeOptions::default()).await
+        self.decode_with_options(latents, AttentionOptions::default()).await
     }
-    pub async fn decode_with_options(&self, latents: &Tensor, options: DecodeOptions) -> Result<Tensor> {
+    pub async fn decode_with_options(&self, latents: &Tensor, options: AttentionOptions) -> Result<Tensor> {
         self.decode_observed(latents, options, |_, _| {}).await
     }
     /// Observe CHW intermediates, including unclamped `decoder.conv_out`,
@@ -783,7 +818,7 @@ impl Decoder {
     pub async fn decode_observed(
         &self,
         latents: &Tensor,
-        options: DecodeOptions,
+        options: AttentionOptions,
         mut observe: impl FnMut(&str, &Tensor),
     ) -> Result<Tensor> {
         ensure!(
@@ -796,42 +831,37 @@ impl Decoder {
         );
         let shape = latents.shape();
         ensure!(
-            shape.len() == 3 && shape[0] == 64 && shape[1] > 0 && shape[2] > 0,
+            shape.len() == 3 && shape[0] == self.config.z_dim && shape[1] > 0 && shape[2] > 0,
             "VAE expects one nonempty [64,H,W] latent grid"
         );
         let tokens = extent(&shape[1..])?;
         options.query_rows(tokens)?;
         for &side in &shape[1..] {
             ensure!(
-                u32::try_from(extent(&[side, 16])?).is_ok(),
+                u32::try_from(extent(&[side, self.config.scale_factor_spatial])?).is_ok(),
                 "VAE output side exceeds u32"
             );
         }
-        extent(&[tokens, 256, self.config.decoder_width(), 8, 4])?;
-        let execution = self.placement.prepare_execution(&self.device).await?;
-        let result = self.forward_inner(latents, options, &mut observe).await;
-        execution.finish().await?;
-        result
+        self.config.decoded_pixels(tokens)?;
+        crate::vision::execute(
+            &self.placement,
+            &self.device,
+            self.forward_inner(latents, options, &mut observe),
+        )
+        .await
     }
     async fn forward_inner(
         &self,
         latents: &Tensor,
-        options: DecodeOptions,
+        options: AttentionOptions,
         observe: &mut impl FnMut(&str, &Tensor),
     ) -> Result<Tensor> {
         let shape = latents.shape();
-        let stats = |values: &[f32]| {
-            Tensor::from_slice(
-                &values.iter().map(|&v| BF16::from_f32(v)).collect::<Vec<_>>(),
-                &[1, 64, 1, 1],
-            )
-        };
-        let mean = stats(&self.config.latents_mean)?.to_device(&self.device).await?;
-        let std = stats(&self.config.latents_std)?.to_device(&self.device).await?;
+        let (mean, std) = self.config.statistics(&self.device).await?;
         let mut x = latents
             .contiguous()
             .await?
-            .reshape(&[1, 64, shape[1], shape[2]])?
+            .reshape(&[1, self.config.z_dim, shape[1], shape[2]])?
             .mul(&std)
             .await?
             .add(&mean)
@@ -858,6 +888,7 @@ impl Decoder {
             .apply(Clamp::new(BF16::ZERO, BF16::ONE)?)
             .await?;
         observe_image("rgba", &rgba, observe)?;
-        rgba.reshape(&[4, shape[1] * 16, shape[2] * 16])
+        let scale = self.config.scale_factor_spatial;
+        rgba.reshape(&[self.config.out_channels, shape[1] * scale, shape[2] * scale])
     }
 }

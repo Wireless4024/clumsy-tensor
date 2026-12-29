@@ -1341,10 +1341,10 @@ fn is_wgpu(device: &Device) -> bool {
     }
 }
 
-// Cancellation and atomic cache admission cannot suspend with a partially
-// released reservation. WGPU polls its own queue and wakes the calling waker;
-// unlike an arbitrary provider it needs no progress from the outer executor.
-fn drain_owner(device: &Device) -> Result<()> {
+/// Block until the owner's queued work completes. Use this for cancellation
+/// or atomic eviction, where a partially released reservation cannot suspend.
+/// WGPU polls its own queue; it needs no progress from the outer executor.
+pub fn drain_owner(device: &Device) -> Result<()> {
     match device {
         Device::Cpu => Ok(()),
         #[cfg(feature = "cuda")]

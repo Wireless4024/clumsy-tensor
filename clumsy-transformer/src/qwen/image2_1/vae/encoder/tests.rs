@@ -38,7 +38,7 @@ async fn encoder_reference(device: Device, backend: &str, strict: bool) -> Resul
             .await?;
         let mut observed = Vec::new();
         let output = model
-            .encode_observed(&rgba, EncodeOptions::default(), |name, x| {
+            .encode_observed(&rgba, AttentionOptions::default(), |name, x| {
                 observed.push((name.to_owned(), x.clone()));
             })
             .await?;
@@ -128,7 +128,7 @@ async fn wide_attention(device: Device, backend: &str, strict: bool, strict_chun
         let input = input.reshape(&[1, 768, shape[1], shape[2]])?;
         let mut observed = Vec::new();
         let output = model
-            .forward(&input, DecodeOptions::default(), &mut |name, x| {
+            .forward(&input, AttentionOptions::default(), &mut |name, x| {
                 observed.push((
                     if name.is_empty() {
                         "output".to_owned()
@@ -150,7 +150,7 @@ async fn wide_attention(device: Device, backend: &str, strict: bool, strict_chun
         let capped = model
             .forward(
                 &input,
-                DecodeOptions {
+                AttentionOptions {
                     max_attention_score_bytes: shape[1] * shape[2] * 4 * 4,
                 },
                 &mut |_, _| {},
@@ -179,7 +179,7 @@ async fn structure(device: Device) -> Result<()> {
     let repeated = model
         .encode_with_options(
             &input,
-            EncodeOptions {
+            AttentionOptions {
                 max_attention_score_bytes: 6 * 4,
             },
         )
@@ -211,7 +211,7 @@ async fn structure(device: Device) -> Result<()> {
         model
             .encode_with_options(
                 &input,
-                EncodeOptions {
+                AttentionOptions {
                     max_attention_score_bytes: 23,
                 },
             )

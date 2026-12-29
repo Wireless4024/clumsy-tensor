@@ -5,6 +5,7 @@
 //! prefix K/V and caller-declared workspace. Availability is a snapshot, not a
 //! reservation or a claim about undeclared activation memory or process RSS.
 use super::{
+    Prompt,
     PromptProcessor,
     dit,
     encode_images_prompt,
@@ -13,6 +14,10 @@ use super::{
     vae,
 };
 use crate::ResidentOptions;
+use crate::image::{
+    ImagePlan,
+    product,
+};
 use crate::qwen::qwen3_vl::{
     self,
     TextEncoder,
@@ -70,7 +75,194 @@ pub struct VisionSource {
     pub checkpoint: Checkpoint<vision::VisionConfig>,
     pub processor: vision::ImageProcessor,
 }
+/// Which request input failed before device execution.
+#[derive(Debug)]
+pub enum PrepareError {
+    Configuration(anyhow::Error),
+    Image(anyhow::Error),
+    Prompt(anyhow::Error),
+}
+impl From<PrepareError> for anyhow::Error {
+    fn from(error: PrepareError) -> Self {
+        match error {
+            PrepareError::Configuration(e) | PrepareError::Image(e) | PrepareError::Prompt(e) => e,
+        }
+    }
+}
+
+struct PromptPlan {
+    prompt: Prompt,
+    images: Option<ImagePlan>,
+}
+enum Input<'a> {
+    Raw(&'a str),
+    Prepared(PromptPlan),
+}
+
+/// One device-independent request. Keep the captured checkpoints, tokenizer
+/// output and ordered pixels together so a plan cannot run on another model.
+pub struct PreparedRequest {
+    sources: Sources,
+    plan: PromptPlan,
+    references: Box<[ReferencePixels]>,
+    options: GenerateOptions,
+}
+impl PreparedRequest {
+    /// BF16 noise shape for an output canvas in height, width order.
+    pub fn latent_shape(&self, size: [usize; 2]) -> Result<[usize; 3]> {
+        self.sources.decoder.config.latent_shape(size)
+    }
+    /// Execute the captured request once, without reopening or tokenizing it.
+    pub async fn run_observed(
+        self,
+        device: Device,
+        loading: ResidentOptions,
+        denoiser_adapter: Option<dit::LoraAdapter>,
+        latents: Tensor,
+        observe: impl FnMut(Event) -> Result<()>,
+    ) -> Result<Tensor> {
+        let mut pipeline = Pipeline {
+            sources: self.sources,
+            device,
+            loading,
+            denoiser_adapter,
+        };
+        let references = (!self.references.is_empty()).then_some(&*self.references);
+        pipeline
+            .run_observed(Input::Prepared(self.plan), references, latents, self.options, observe)
+            .await
+    }
+}
+
+impl PromptProcessor {
+    fn prepare_prompt(
+        &self,
+        prompt: &str,
+        references: &[ReferencePixels],
+        max_tokens: usize,
+        vision: Option<&vision::ImageProcessor>,
+    ) -> std::result::Result<PromptPlan, PrepareError> {
+        if references.is_empty() {
+            let prompt = self.prepare(prompt, max_tokens).map_err(PrepareError::Prompt)?;
+            return Ok(PromptPlan { prompt, images: None });
+        }
+        let vision = vision
+            .context("image edits require visual encoder weights")
+            .map_err(PrepareError::Configuration)?;
+        let sizes: Vec<_> = references.iter().map(ReferencePixels::size).collect();
+        let plan = vision.plan(&sizes).map_err(PrepareError::Image)?;
+        if !plan.images().iter().map(|image| image.resized_size).eq(sizes) {
+            return Err(PrepareError::Image(anyhow::anyhow!(
+                "reference geometry would be resized by the visual processor"
+            )));
+        }
+        let rows: Vec<_> = plan.images().iter().map(|image| image.visual_rows).collect();
+        let prompt = self
+            .prepare_images(prompt, max_tokens, &rows)
+            .map_err(PrepareError::Prompt)?;
+        Ok(PromptPlan {
+            prompt,
+            images: Some(plan),
+        })
+    }
+}
+
 impl Sources {
+    fn validate(&self) -> Result<()> {
+        for (component, archive) in [
+            ("text_encoder", &self.text_encoder.weights),
+            ("transformer", &self.transformer.weights),
+            ("decoder", &self.decoder.weights),
+        ] {
+            ensure!(
+                archive.is_file_backed(),
+                "Image 2.1 pipeline requires file-backed {component} weights"
+            );
+        }
+        qwen3_vl::supports(&self.text_encoder.config)?;
+        self.transformer.config.supports()?;
+        self.decoder.config.supports()?;
+        // Standalone decoder inference can materialize a packed output-channel
+        // row. The serving pipeline admits only dense BF16 VAE operands.
+        let archive = &self.decoder.weights;
+        if archive.has_schema(clumsy_nn::STATE_METADATA_KEY) {
+            let inventory = archive.saved_state()?;
+            let kernel = inventory.state_info("post_quant_conv.weight")?;
+            ensure!(
+                kernel.dtype == DType::BF16 && kernel.encoding.is_none(),
+                "Image 2.1 pipeline requires dense BF16 VAE weights"
+            );
+        }
+        self.scheduler.supports()?;
+        ensure!(
+            self.text_encoder.config.embedding.hidden_size == self.transformer.config.context_in_dim,
+            "Image 2.1 text and transformer feature widths differ"
+        );
+        ensure!(
+            self.transformer.config.in_channels == self.transformer.config.out_channels
+                && self.transformer.config.out_channels == self.decoder.config.z_dim,
+            "Image 2.1 transformer and decoder latent channels differ"
+        );
+        if let Some(vision) = &self.vision {
+            vision.checkpoint.config.supports()?;
+            ensure!(
+                vision.checkpoint.weights.is_file_backed(),
+                "Image 2.1 pipeline requires file-backed vision weights"
+            );
+            vision.checkpoint.config.validate_processor(&vision.processor)?;
+            let tower = &vision.checkpoint.config.tower;
+            ensure!(
+                tower.merger.out_hidden_size == self.text_encoder.config.embedding.hidden_size,
+                "Image 2.1 vision and text feature widths differ"
+            );
+            ensure!(
+                tower.deepstack_visual_indexes.len() <= self.text_encoder.config.decoder.num_hidden_layers,
+                "Qwen3-VL DeepStack outputs exceed text layer count"
+            );
+            ensure!(
+                (vision.checkpoint.config.image_token_id as usize) < self.text_encoder.config.embedding.vocab_size,
+                "Qwen3-VL image token is outside the vocabulary"
+            );
+            ensure!(
+                tower.patch_size == 16 && tower.merger.spatial_merge_size == 2,
+                "Image 2.1 reference conditioning requires 16-pixel patches and 2x2 visual merging"
+            );
+        }
+        Ok(())
+    }
+
+    /// Prepare a single generation (no references) or edit before acquiring a
+    /// device. Reusable, device-bound callers can use [`Pipeline`] directly.
+    pub fn prepare_request(
+        self,
+        prompt: &str,
+        references: Vec<ReferencePixels>,
+        options: GenerateOptions,
+    ) -> std::result::Result<PreparedRequest, PrepareError> {
+        let plan = self.prepare_prompt(prompt, &references, options.max_tokens)?;
+        self.validate().map_err(PrepareError::Configuration)?;
+        Ok(PreparedRequest {
+            sources: self,
+            plan,
+            references: references.into_boxed_slice(),
+            options,
+        })
+    }
+    fn prepare_prompt(
+        &self,
+        prompt: &str,
+        references: &[ReferencePixels],
+        max_tokens: usize,
+    ) -> std::result::Result<PromptPlan, PrepareError> {
+        let max_tokens = max_tokens.min(self.text_encoder.config.decoder.max_position_embeddings);
+        self.processor.prepare_prompt(
+            prompt,
+            references,
+            max_tokens,
+            self.vision.as_ref().map(|source| &source.processor),
+        )
+    }
+
     /// Open independent component locations. `decoder` also accepts an artifact
     /// explicitly produced by [`vae::Decoder::prepare`]. No weights are loaded.
     pub async fn open(
@@ -167,8 +359,8 @@ pub struct GenerateOptions {
     pub steps: usize,
     pub max_prefix_cache_bytes: usize,
     pub workspace: Workspace,
-    pub encode: vae::EncodeOptions,
-    pub decode: vae::DecodeOptions,
+    pub encode: vae::AttentionOptions,
+    pub decode: vae::AttentionOptions,
 }
 impl GenerateOptions {
     /// Original 40-step schedule, with an explicit retained prefix payload cap.
@@ -178,8 +370,8 @@ impl GenerateOptions {
             steps: 40,
             max_prefix_cache_bytes,
             workspace: Workspace::default(),
-            encode: vae::EncodeOptions::default(),
-            decode: vae::DecodeOptions::default(),
+            encode: vae::AttentionOptions::default(),
+            decode: vae::AttentionOptions::default(),
         }
     }
 }
@@ -193,7 +385,7 @@ pub enum Phase {
     Decoding,
 }
 impl Phase {
-    fn name(self) -> &'static str {
+    pub fn name(self) -> &'static str {
         match self {
             Self::Vision => "vision",
             Self::Conditioning => "conditioning",
@@ -239,66 +431,8 @@ pub struct Pipeline {
 }
 impl Pipeline {
     pub fn new(sources: Sources, device: Device, loading: ResidentOptions) -> Result<Self> {
-        for (component, archive) in [
-            ("text_encoder", &sources.text_encoder.weights),
-            ("transformer", &sources.transformer.weights),
-            ("decoder", &sources.decoder.weights),
-        ] {
-            ensure!(
-                archive.is_file_backed(),
-                "Image 2.1 pipeline requires file-backed {component} weights"
-            );
-        }
-        qwen3_vl::supports(&sources.text_encoder.config)?;
-        sources.transformer.config.supports()?;
-        sources.decoder.config.supports()?;
-        // Standalone decoder inference can materialize a packed output-channel
-        // row. The serving pipeline admits only dense BF16 VAE operands.
-        let archive = &sources.decoder.weights;
-        if archive.has_schema(clumsy_nn::STATE_METADATA_KEY) {
-            let inventory = archive.saved_state()?;
-            let kernel = inventory.state_info("post_quant_conv.weight")?;
-            ensure!(
-                kernel.dtype == DType::BF16 && kernel.encoding.is_none(),
-                "Image 2.1 pipeline requires dense BF16 VAE weights"
-            );
-        }
-        sources.scheduler.supports()?;
+        sources.validate()?;
         loading.phase_memory.validate()?;
-        ensure!(
-            sources.text_encoder.config.embedding.hidden_size == sources.transformer.config.context_in_dim,
-            "Image 2.1 text and transformer feature widths differ"
-        );
-        ensure!(
-            sources.transformer.config.in_channels == sources.transformer.config.out_channels
-                && sources.transformer.config.out_channels == sources.decoder.config.z_dim,
-            "Image 2.1 transformer and decoder latent channels differ"
-        );
-        if let Some(vision) = &sources.vision {
-            vision.checkpoint.config.supports()?;
-            ensure!(
-                vision.checkpoint.weights.is_file_backed(),
-                "Image 2.1 pipeline requires file-backed vision weights"
-            );
-            vision.checkpoint.config.validate_processor(&vision.processor)?;
-            let tower = &vision.checkpoint.config.tower;
-            ensure!(
-                tower.merger.out_hidden_size == sources.text_encoder.config.embedding.hidden_size,
-                "Image 2.1 vision and text feature widths differ"
-            );
-            ensure!(
-                tower.deepstack_visual_indexes.len() <= sources.text_encoder.config.decoder.num_hidden_layers,
-                "Qwen3-VL DeepStack outputs exceed text layer count"
-            );
-            ensure!(
-                (vision.checkpoint.config.image_token_id as usize) < sources.text_encoder.config.embedding.vocab_size,
-                "Qwen3-VL image token is outside the vocabulary"
-            );
-            ensure!(
-                tower.patch_size == 16 && tower.merger.spatial_merge_size == 2,
-                "Image 2.1 reference conditioning requires 16-pixel patches and 2x2 visual merging"
-            );
-        }
         Ok(Self {
             sources,
             device,
@@ -333,7 +467,8 @@ impl Pipeline {
         options: GenerateOptions,
         observe: impl FnMut(Event) -> Result<()>,
     ) -> Result<Tensor> {
-        self.run_observed(prompt, None, latents, options, observe).await
+        self.run_observed(Input::Raw(prompt), None, latents, options, observe)
+            .await
     }
     /// Edit a nonempty ordered reference list using the same independent initial
     /// latent grid and schedule as generation. Each image retains its own visual
@@ -359,12 +494,12 @@ impl Pipeline {
         options: GenerateOptions,
         observe: impl FnMut(Event) -> Result<()>,
     ) -> Result<Tensor> {
-        self.run_observed(prompt, Some(references), latents, options, observe)
+        self.run_observed(Input::Raw(prompt), Some(references), latents, options, observe)
             .await
     }
     async fn run_observed(
         &mut self,
-        prompt: &str,
+        input: Input<'_>,
         references: Option<&[ReferencePixels]>,
         latents: Tensor,
         options: GenerateOptions,
@@ -376,7 +511,7 @@ impl Pipeline {
         // A loader may fail its own preflight before the first Admitted event.
         let mut stage = "initializing";
         let result = self
-            .generate_inner(prompt, references, latents, options, &mut observe, &mut stage)
+            .generate_inner(input, references, latents, options, &mut observe, &mut stage)
             .await;
         let drained = self.device.synchronize().await;
         if drained.is_ok() {
@@ -392,7 +527,7 @@ impl Pipeline {
     }
     async fn generate_inner(
         &self,
-        prompt: &str,
+        input: Input<'_>,
         references: Option<&[ReferencePixels]>,
         latents: Tensor,
         options: GenerateOptions,
@@ -425,15 +560,16 @@ impl Pipeline {
             latents.device().same_device(&self.device.as_ref()),
             "Image 2.1 initial latents belong to another device"
         );
+        let vae = &self.sources.decoder.config;
         let shape = latents.shape();
         ensure!(
-            shape.len() == 3 && shape[0] == self.sources.decoder.config.z_dim,
+            shape.len() == 3 && shape[0] == vae.z_dim,
             "Image 2.1 expects [64,H,W] initial latents"
         );
         self.sources.scheduler.schedule(shape[1], shape[2], options.steps)?;
-        let area = bytes(&shape[1..])?;
-        options.decode.query_rows(area as usize)?;
-        bytes(&[area as usize, 256, self.sources.decoder.config.decoder_width(), 8, 4])?;
+        let area = product(&shape[1..])?;
+        options.decode.query_rows(area)?;
+        let pixels = vae.decoded_pixels(area)?;
         for reserve in [
             options.workspace.vision,
             options.workspace.text_encoder,
@@ -446,40 +582,15 @@ impl Pipeline {
                 "Image 2.1 workspace exceeds addressable byte extent"
             );
         }
-        let max_tokens = options
-            .max_tokens
-            .min(self.sources.text_encoder.config.decoder.max_position_embeddings);
-        let reference_plan = if references.is_empty() {
-            None
-        } else {
-            let vision = self
-                .sources
-                .vision
-                .as_ref()
-                .context("Image 2.1 editing requires visual encoder weights")?;
-            let sizes: Vec<_> = references.iter().map(ReferencePixels::size).collect();
-            let plan = vision.processor.plan(&sizes)?;
-            ensure!(plan.images.len() == references.len(), "reference plan count mismatch");
-            for (reference, image) in references.iter().zip(&plan.images) {
-                ensure!(
-                    image.resized_size == reference.size(),
-                    "Image 2.1 reference geometry would be resized by the visual processor"
-                );
-                let [height, width] = reference.size();
-                vae::DecodeOptions {
-                    max_attention_score_bytes: options.encode.max_attention_score_bytes,
-                }
-                .query_rows(height / 16 * (width / 16))?;
+        let PromptPlan {
+            prompt: prepared,
+            images: reference_plan,
+        } = match input {
+            Input::Raw(prompt) => self.sources.prepare_prompt(prompt, references, options.max_tokens)?,
+            Input::Prepared(plan) => {
+                self.loading.phase_memory.validate()?;
+                plan
             }
-            Some(plan)
-        };
-        let prepared = if let Some(plan) = &reference_plan {
-            let visual_rows: Vec<_> = plan.images.iter().map(|image| image.visual_rows).collect();
-            self.sources
-                .processor
-                .prepare_images(prompt, max_tokens, &visual_rows)?
-        } else {
-            self.sources.processor.prepare(prompt, max_tokens)?
         };
         let rows = prepared.conditioning_tokens().len();
         ensure!(
@@ -498,10 +609,11 @@ impl Pipeline {
                     .end
                     .checked_sub(prepared.system_tokens())
                     .context("reference precedes conditioning")?;
-                let [height, width] = reference.size();
+                let [_, height, width] = vae.latent_shape(reference.size())?;
+                options.encode.query_rows(product(&[height, width])?)?;
                 Ok(dit::ReferenceShape {
                     slots: start..end,
-                    geometry: [height / 16, width / 16],
+                    geometry: [height, width],
                 })
             })
             .collect::<Result<_>>()?;
@@ -516,8 +628,8 @@ impl Pipeline {
             options.max_prefix_cache_bytes
         );
         let conditioning_bytes = bytes(&[rows, self.sources.transformer.config.context_in_dim, 2])?;
-        let latent_bytes = bytes(&[64, area as usize, 2])?;
-        let rgba_bytes = bytes(&[4, area as usize, 256, 2])?;
+        let latent_bytes = bytes(&[vae.z_dim, area, 2])?;
+        let rgba_bytes = bytes(&[vae.out_channels, pixels, 2])?;
         let reference_host_bytes = references.iter().try_fold(0u64, |total, reference| {
             total
                 .checked_add(reference.rgba().len() as u64)
@@ -535,7 +647,7 @@ impl Pipeline {
             .context("reference upload extent overflow")?;
         let reference_latent_bytes = reference_shapes.iter().try_fold(0u64, |total, reference| {
             total
-                .checked_add(bytes(&[64, reference.geometry[0], reference.geometry[1], 2])?)
+                .checked_add(bytes(&[vae.z_dim, reference.geometry[0], reference.geometry[1], 2])?)
                 .context("reference latent extent overflow")
         })?;
         let visual_bytes = if let (Some(plan), Some(vision)) = (&reference_plan, &self.sources.vision) {
@@ -553,7 +665,7 @@ impl Pipeline {
         } else {
             0
         };
-        let features = if let Some(plan) = &reference_plan {
+        let features = if let Some(plan) = reference_plan {
             let source = self.sources.vision.as_ref().context("missing visual source")?;
             *stage = Phase::Vision.name();
             let encoder = vision::VisionEncoder::from_archive_admitted(
@@ -584,7 +696,7 @@ impl Pipeline {
                 .iter()
                 .map(ReferencePixels::rgb)
                 .collect::<Result<Vec<_>>>()?;
-            let pixels = source.processor.prepare(&rgb, &self.device, plan.output_bytes).await?;
+            let pixels = source.processor.prepare_planned(&rgb, &self.device, plan).await?;
             let features = encoder.encode_images(&pixels).await?;
             drop(pixels);
             drop(encoder);
@@ -851,12 +963,7 @@ impl Pipeline {
 }
 
 fn bytes(shape: &[usize]) -> Result<u64> {
-    shape
-        .iter()
-        .try_fold(1usize, |n, &v| n.checked_mul(v))
-        .filter(|&n| n <= isize::MAX as usize)
-        .map(|n| n as u64)
-        .context("Image 2.1 request extent overflow")
+    Ok(product(shape)? as u64)
 }
 
 struct Cleanup<'a>(Option<&'a Device>);
@@ -865,17 +972,7 @@ impl Drop for Cleanup<'_> {
         let Some(device) = self.0 else {
             return;
         };
-        let result: Result<()> = match device {
-            Device::Cpu => Ok(()),
-            #[cfg(feature = "cuda")]
-            Device::Cuda(device) => device.stream().synchronize().map_err(Into::into),
-            #[cfg(feature = "hip")]
-            Device::Hip(device) => device.stream().synchronize().map_err(Into::into),
-            other => Err(anyhow::anyhow!(
-                "cannot drain Image 2.1 request on unsupported device {other}"
-            )),
-        };
-        if let Err(error) = result {
+        if let Err(error) = clumsy_nn::drain_owner(device) {
             log::error!("Image 2.1 request cleanup: {error:#}");
         }
     }

@@ -14,8 +14,8 @@
 // still images only, explicit output-byte admission and no Python dependency.
 use crate::image::{
     ImagePlan,
-    Normalize,
     RgbImage,
+    Transform,
     geometry,
     multiple,
     product,
@@ -58,13 +58,8 @@ pub struct ImageProcessor {
     pub patch_size: usize,
     pub temporal_patch_size: usize,
     pub merge_size: usize,
-    pub do_resize: bool,
-    pub resample: u32,
-    pub do_rescale: bool,
-    pub rescale_factor: f64,
-    pub do_normalize: bool,
-    pub image_mean: [f32; 3],
-    pub image_std: [f32; 3],
+    #[serde(flatten)]
+    pub transform: Transform<true>,
 }
 impl Default for ImageProcessor {
     fn default() -> Self {
@@ -76,13 +71,7 @@ impl Default for ImageProcessor {
             patch_size: 14,
             temporal_patch_size: 2,
             merge_size: 2,
-            do_resize: true,
-            resample: 3,
-            do_rescale: true,
-            rescale_factor: 1.0 / 255.0,
-            do_normalize: true,
-            image_mean: [0.48145466, 0.4578275, 0.40821073],
-            image_std: [0.26862954f64, 0.26130258, 0.27577711].map(|value| value as f32),
+            transform: Transform::default(),
         }
     }
 }
@@ -119,21 +108,11 @@ impl ImageProcessor {
         processor.validate()?;
         Ok(processor)
     }
-    fn normalization(&self) -> Normalize {
-        Normalize {
-            rescale: self.do_rescale,
-            scale: self.rescale_factor,
-            normalize: self.do_normalize,
-            mean: self.image_mean,
-            std: self.image_std,
-        }
-    }
     pub(in crate::qwen) fn validate(&self) -> Result<()> {
         ensure!(
             self.patch_size > 0 && self.temporal_patch_size > 0 && self.merge_size > 0,
             "zero Qwen patch/temporal/merge size"
         );
-        crate::image::validate_interpolation(self.do_resize, self.resample)?;
         ensure!(
             self.size.shortest_edge > 0
                 && self.size.shortest_edge <= self.size.longest_edge
@@ -142,10 +121,10 @@ impl ImageProcessor {
         );
         product(&[self.patch_size, self.merge_size])?;
         product(&[3, self.temporal_patch_size, self.patch_size, self.patch_size, 4])?;
-        self.normalization().validate()
+        self.transform.validate()
     }
     fn resized(&self, [height, width]: [usize; 2]) -> Result<[usize; 2]> {
-        if !self.do_resize {
+        if !self.transform.do_resize {
             return Ok([height, width]);
         }
         ensure!(
@@ -205,17 +184,21 @@ impl ImageProcessor {
     ) -> Result<PreparedImages> {
         let plan = self.plan(&images.iter().map(RgbImage::size).collect::<Vec<_>>())?;
         plan.admit(max_output_bytes)?;
+        self.prepare_planned(images, device, plan).await
+    }
+    /// The pipeline already admitted this processor's plan for these images.
+    pub(in crate::qwen) async fn prepare_planned(
+        &self,
+        images: &[RgbImage],
+        device: &Device,
+        plan: ImagePlan,
+    ) -> Result<PreparedImages> {
         let mut patches = Vec::with_capacity(images.len());
         let p = self.patch_size;
         let m = self.merge_size;
         for (image, geometry) in images.iter().zip(&plan.images) {
             let [h, w] = geometry.patch_grid;
-            let pixels = self
-                .normalization()
-                .prepare(image, geometry.resized_size, device)
-                .await?
-                .contiguous()
-                .await?;
+            let pixels = self.transform.prepare(image, geometry.resized_size, device).await?;
             let packed = pixels
                 .reshape(&[3, h / m, m, p, w / m, m, p])?
                 .permute(&[1, 4, 2, 5, 0, 3, 6])?

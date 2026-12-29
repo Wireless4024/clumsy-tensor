@@ -205,6 +205,7 @@ pub use placement::{
     Weight,
     WeightBlocks,
     WeightLease,
+    drain_owner,
 };
 pub use placement::{
     ExecutionCluster,

@@ -50,15 +50,15 @@ mod enabled {
             ComponentSource,
             Event,
             GenerateOptions,
-            Phase,
             Pipeline,
+            PrepareError,
+            PreparedRequest,
             ReferencePixels,
             Sources,
             Workspace,
         },
         vae::{
-            DecodeOptions,
-            EncodeOptions,
+            AttentionOptions,
             rgba8_from_planar,
         },
     };
@@ -69,17 +69,13 @@ mod enabled {
 
     use super::image_profiles::Settings;
 
-    struct OpenedSources {
-        components: Sources,
+    struct OpenedRequest {
+        prepared: PreparedRequest,
         adapter: Option<LoraAdapter>,
     }
 
     impl Settings {
-        async fn sources(
-            &self,
-            prompt: Option<&str>,
-            references: &[ReferencePixels],
-        ) -> Result<OpenedSources, ApiError> {
+        async fn sources(&self) -> Result<Sources, ApiError> {
             let mut sources = Sources::open_components(
                 &self.processor,
                 ComponentSource {
@@ -117,38 +113,9 @@ mod enabled {
                     .await
                     .map_err(|e| ApiError::invalid("configuration", format!("{e:#}")))?;
             }
-            if let Some(prompt) = prompt {
-                let max_tokens = self
-                    .max_tokens
-                    .min(sources.text_encoder.config.decoder.max_position_embeddings);
-                let prepared = if !references.is_empty() {
-                    let vision = sources.vision.as_ref().ok_or_else(|| {
-                        ApiError::invalid("configuration", "image edits require visual encoder weights")
-                    })?;
-                    let sizes: Vec<_> = references.iter().map(ReferencePixels::size).collect();
-                    let plan = vision
-                        .processor
-                        .plan(&sizes)
-                        .map_err(|error| ApiError::invalid("image", format!("{error:#}")))?;
-                    if plan.images().len() != references.len()
-                        || plan
-                            .images()
-                            .iter()
-                            .zip(references)
-                            .any(|(image, reference)| image.resized_size != reference.size())
-                    {
-                        return Err(ApiError::invalid(
-                            "image",
-                            "reference geometry would be resized by the visual processor",
-                        ));
-                    }
-                    let rows: Vec<_> = plan.images().iter().map(|image| image.visual_rows).collect();
-                    sources.processor.prepare_images(prompt, max_tokens, &rows)
-                } else {
-                    sources.processor.prepare(prompt, max_tokens)
-                };
-                prepared.map_err(|error| ApiError::invalid("prompt", format!("{error:#}")))?;
-            }
+            Ok(sources)
+        }
+        async fn adapter(&self) -> Result<Option<LoraAdapter>, ApiError> {
             let adapter = if let Some(setting) = &self.denoiser_adapter {
                 // Absolute paths never resolve on the Hub. Keep the local filename:
                 // a .safetensors symlink may point at an extensionless cache blob.
@@ -167,10 +134,7 @@ mod enabled {
             } else {
                 None
             };
-            Ok(OpenedSources {
-                components: sources,
-                adapter,
-            })
+            Ok(adapter)
         }
         fn loading(&self, retained_host_bytes: u64) -> ResidentOptions {
             ResidentOptions {
@@ -179,28 +143,51 @@ mod enabled {
                 ..Default::default()
             }
         }
-        fn pipeline_from_sources(
+        async fn prepare_request(
             &self,
-            sources: OpenedSources,
-            device: Device,
-            loading: ResidentOptions,
-        ) -> Result<Pipeline, ApiError> {
-            let pipeline = Pipeline::new(sources.components, device, loading)
-                .map_err(|e| ApiError::invalid("configuration", format!("{e:#}")))?;
-            Ok(match sources.adapter {
-                Some(adapter) => pipeline.with_denoiser_adapter(adapter),
-                None => pipeline,
+            prompt: &str,
+            references: Vec<ReferencePixels>,
+            parameters: &Parameters,
+        ) -> Result<OpenedRequest, ApiError> {
+            let attention = AttentionOptions {
+                max_attention_score_bytes: self.max_attention_score_bytes,
+            };
+            let options = GenerateOptions {
+                max_tokens: self.max_tokens,
+                steps: parameters.steps,
+                workspace: Workspace {
+                    vision: self.workspace_bytes,
+                    text_encoder: self.workspace_bytes,
+                    reference_encoding: self.workspace_bytes,
+                    denoising: self.workspace_bytes,
+                    decoding: self.workspace_bytes,
+                },
+                encode: attention,
+                decode: attention,
+                ..GenerateOptions::new(self.max_prefix_cache_bytes)
+            };
+            let prepared = self
+                .sources()
+                .await?
+                .prepare_request(prompt, references, options)
+                .map_err(|error| {
+                    let (field, cause) = match error {
+                        PrepareError::Configuration(e) => ("configuration", e),
+                        PrepareError::Image(e) => ("image", e),
+                        PrepareError::Prompt(e) => ("prompt", e),
+                    };
+                    ApiError::invalid(field, format!("{cause:#}"))
+                })?;
+            Ok(OpenedRequest {
+                prepared,
+                adapter: self.adapter().await?,
             })
         }
-        async fn pipeline(
-            &self,
-            device: Device,
-            loading: ResidentOptions,
-            prompt: Option<&str>,
-            references: &[ReferencePixels],
-        ) -> Result<Pipeline, ApiError> {
-            let sources = self.sources(prompt, references).await?;
-            self.pipeline_from_sources(sources, device, loading)
+        async fn pipeline(&self, device: Device) -> Result<Pipeline, ApiError> {
+            let sources = self.sources().await?;
+            self.adapter().await?;
+            Pipeline::new(sources, device, self.loading(0))
+                .map_err(|e| ApiError::invalid("configuration", format!("{e:#}")))
         }
     }
     pub(in crate::server) struct Configured {
@@ -216,9 +203,8 @@ mod enabled {
     }
     pub(crate) struct PreparedTool {
         config: Rc<Configured>,
-        request: Generate,
+        request: OpenedRequest,
         parameters: Parameters,
-        sources: OpenedSources,
     }
     impl ToolBinding {
         /// Capture file-backed sources while the parent still owns text residency.
@@ -236,12 +222,15 @@ mod enabled {
                 steps: None,
             };
             let parameters = request.validate(&self.config.settings, self.config.fixed_steps)?;
-            let sources = self.config.settings.sources(Some(&request.prompt), &[]).await?;
+            let request = self
+                .config
+                .settings
+                .prepare_request(&request.prompt, Vec::new(), &parameters)
+                .await?;
             Ok(PreparedTool {
                 config: self.config.clone(),
                 request,
                 parameters,
-                sources,
             })
         }
     }
@@ -312,7 +301,6 @@ mod enabled {
                 config,
                 request,
                 parameters,
-                sources,
             } = prepared;
             *operation.0.observer.borrow_mut() = Some(progress);
             let (worker, reply) = self.child(operation, permit, id, cancel);
@@ -321,19 +309,13 @@ mod enabled {
                     return Err(run.cancelled().await);
                 }
                 run.on_device(config.selector, lane::DeviceWork::ImageTool, async |device| {
-                    let pipeline = config.settings.pipeline_from_sources(
-                        sources,
-                        device.clone(),
-                        config.settings.loading(retained_host_bytes),
-                    )?;
-                    let generated = execute_pipeline(
-                        pipeline,
+                    let generated = execute(
                         &config.settings,
                         &device,
-                        &request,
-                        &[],
+                        request,
                         &parameters,
                         run.state(),
+                        config.settings.loading(retained_host_bytes),
                     )
                     .await?;
                     if generated.png.capacity() > TOOL_PNG_LIMIT {
@@ -383,7 +365,7 @@ mod enabled {
         // Metadata validation only. Each request captures its own immutable source
         // generation and charges the then-current retained host backing.
         let fixed_steps = {
-            let opening = settings.pipeline(device, settings.loading(0), None, &[]).fuse();
+            let opening = settings.pipeline(device).fuse();
             futures_util::pin_mut!(opening);
             futures_util::select_biased! {
                 error = cancel.wait().fuse() => return Err(error),
@@ -508,15 +490,6 @@ mod enabled {
             })
         }
     }
-    fn phase_name(phase: Phase) -> &'static str {
-        match phase {
-            Phase::Vision => "vision",
-            Phase::Conditioning => "conditioning",
-            Phase::ReferenceEncoding => "reference_encoding",
-            Phase::Denoising => "denoising",
-            Phase::Decoding => "decoding",
-        }
-    }
     impl Parameters {
         fn status(&self) -> Value {
             json!({"completed_steps":0,"total_steps":self.steps,"seed":self.seed.to_string(),"width":self.width,"height":self.height})
@@ -612,61 +585,25 @@ mod enabled {
         Ok(loading)
     }
     async fn execute(
-        config: &Configured,
+        settings: &Settings,
         device: &Device,
-        request: &Generate,
-        references: &[ReferencePixels],
+        request: OpenedRequest,
         parameters: &Parameters,
         state: &State,
         loading: ResidentOptions,
     ) -> Result<GeneratedImage, ApiError> {
-        let settings = &config.settings;
-        let pipeline = settings
-            .pipeline(device.clone(), loading, Some(&request.prompt), references)
-            .await?;
-        execute_pipeline(pipeline, settings, device, request, references, parameters, state).await
-    }
-    async fn execute_pipeline(
-        mut pipeline: Pipeline,
-        settings: &Settings,
-        device: &Device,
-        request: &Generate,
-        references: &[ReferencePixels],
-        parameters: &Parameters,
-        state: &State,
-    ) -> Result<GeneratedImage, ApiError> {
         let execution_error = |error| ApiError::execution(error, &state.job, None, settings.phase_memory);
         state.phase("initializing");
+        let shape = request
+            .prepared
+            .latent_shape([parameters.height, parameters.width])
+            .map_err(execution_error)?;
         let latents = Rng::new(parameters.seed)
-            .normal(
-                &[64, parameters.height / 16, parameters.width / 16],
-                DType::BF16,
-                device,
-                0.,
-                1.,
-            )
+            .normal(&shape, DType::BF16, device, 0., 1.)
             .await
             .with_context(|| format!("image initialization on {device}"))
             .map_err(execution_error)?
             .into_tensor();
-        let options = GenerateOptions {
-            max_tokens: settings.max_tokens,
-            steps: parameters.steps,
-            workspace: Workspace {
-                vision: settings.workspace_bytes,
-                text_encoder: settings.workspace_bytes,
-                reference_encoding: settings.workspace_bytes,
-                denoising: settings.workspace_bytes,
-                decoding: settings.workspace_bytes,
-            },
-            encode: EncodeOptions {
-                max_attention_score_bytes: settings.max_attention_score_bytes,
-            },
-            decode: DecodeOptions {
-                max_attention_score_bytes: settings.max_attention_score_bytes,
-            },
-            ..GenerateOptions::new(settings.max_prefix_cache_bytes)
-        };
         let observe = |event| {
             match event {
                 Event::Admitted {
@@ -675,7 +612,7 @@ mod enabled {
                     if let Some(job) = state.job.borrow_mut().as_mut() {
                         job["memory_admission"] = serde_json::to_value(report)?;
                     }
-                    state.phase(phase_name(current));
+                    state.phase(current.name());
                 }
                 Event::Loaded {
                     phase: current,
@@ -685,7 +622,7 @@ mod enabled {
                     if let Some(job) = state.job.borrow_mut().as_mut() {
                         job["weight_bytes"] = weight_bytes.into();
                     }
-                    state.phase(phase_name(current));
+                    state.phase(current.name());
                 }
                 Event::Step { completed, total, .. } => {
                     if let Some(job) = state.job.borrow_mut().as_mut() {
@@ -694,21 +631,16 @@ mod enabled {
                     state.report(&format!("denoising {completed}/{total}"));
                 }
                 Event::Released { phase, .. } => {
-                    state.report(&format!("released {}", phase_name(phase)));
+                    state.report(&format!("released {}", phase.name()));
                 }
             }
             Ok(())
         };
-        let rgba = if !references.is_empty() {
-            pipeline
-                .edit_images_observed(&request.prompt, references, latents, options, observe)
-                .await
-        } else {
-            pipeline
-                .generate_observed(&request.prompt, latents, options, observe)
-                .await
-        }
-        .map_err(execution_error)?;
+        let rgba = request
+            .prepared
+            .run_observed(device.clone(), loading, request.adapter, latents, observe)
+            .await
+            .map_err(execution_error)?;
         state.phase("encoding");
         let encoding_error =
             |error: anyhow::Error| execution_error(error.context(format!("image encoding on {device}")));
@@ -826,23 +758,21 @@ mod enabled {
         let (worker, reply) = controller.images.request(controller, operation, queued);
         let shared = controller.shared.clone();
         worker.run(parameters.status(), async move |run| {
-            let prepare = prepare_image(&shared, run.text.as_ref(), &run.permit, &run.cancel, &config, workspace);
-            let loading = run.prepare("preparing", prepare).await?;
+            let prepare = async {
+                let request = config
+                    .settings
+                    .prepare_request(&request.prompt, references, &parameters)
+                    .await?;
+                let loading =
+                    prepare_image(&shared, run.text.as_ref(), &run.permit, &run.cancel, &config, workspace).await?;
+                Ok((request, loading))
+            };
+            let (request, loading) = run.prepare("preparing", prepare).await?;
             let image = run
                 .on_device(config.selector, lane::DeviceWork::Image, async |device| {
-                    execute(
-                        &config,
-                        &device,
-                        &request,
-                        &references,
-                        &parameters,
-                        run.state(),
-                        loading,
-                    )
-                    .await
+                    execute(&config.settings, &device, request, &parameters, run.state(), loading).await
                 })
                 .await?;
-            drop(references);
             Ok(image.into_http_response(&run.id))
         });
         let response = reply.wait(peer).await?;
@@ -1286,6 +1216,11 @@ mod enabled {
                 seed: 2026,
                 steps: 2,
             };
+            prepared.request = prepared
+                .config
+                .settings
+                .prepare_request("A red cube.", Vec::new(), &prepared.parameters)
+                .await?;
             let mut settings = prepared.config.settings.clone();
             settings.processor = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("missing-captured-image-processor");
             prepared.config = Rc::new(Configured {

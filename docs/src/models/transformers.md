@@ -317,7 +317,9 @@ Actual visual rows are separate from padded patch rows.
 RGB8 input fixes channel order and range. The optional `image-io` Cargo feature
 provides `RgbImage::decode(bytes, DecodeOptions::default())` and the blocking
 `RgbImage::open(path, options)` helper for PNG, JPEG and WebP. Decoding applies
-EXIF orientation, expands grayscale and discards alpha without compositing.
+EXIF orientation and expands grayscale. RGB8 drops alpha without compositing;
+`options.decode_rgba8(bytes, expected_format)` retains it for image editing.
+Pass `None` to detect the format or `Some(format)` to require a matching signature.
 Only 8-bit decoded representations are accepted. The encoded-byte, dimension
 and decoded-buffer limits are admission checks, not peak-memory reservations;
 codec scratch and conversion copies can coexist. See
@@ -326,6 +328,9 @@ for the full contract, including initial-image behavior for animated formats.
 No ICC transformation or byte-identical lossy Pillow decode is promised.
 Video remains unsupported. The ordinary [service image path](../inference/images.md)
 uses these same RGB8 processors through its loaded image owner.
+Set resize, rescale and normalization on `processor.transform` in Rust. Checkpoint
+JSON keeps these fields at the processor level. Missing fields use the family's
+defaults: Qwen uses CLIP normalization, while Gemma rescales without normalizing.
 Bicubic uses ATen CPU-style fixed-point rounding on every execution device.
 This matches the selected CPU Torchvision processor recipe, including per-axis
 rounding, and deliberately differs from torchvision's CUDA U8 conversion path.

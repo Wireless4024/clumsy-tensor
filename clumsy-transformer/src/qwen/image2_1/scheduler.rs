@@ -15,6 +15,7 @@
 // request-owned Euler state and optional prefix cache, borrowed DiT/conditioning,
 // and no implicit CFG or VAE.
 use super::dit::{
+    self,
     PrefixCache,
     ReferenceImage,
     ReferenceShape,
@@ -127,13 +128,8 @@ impl Config {
             self.base_image_seq_len > 0 && self.max_image_seq_len > self.base_image_seq_len,
             "invalid Image 2.1 shift anchors"
         );
-        ensure!(
-            [height, width]
-                .iter()
-                .all(|&v| v > 0 && v <= 2048 && v.is_multiple_of(2)),
-            "Image 2.1 latent sides must be positive even values at most 2048"
-        );
-        let tokens = height.checked_mul(width).context("Image 2.1 latent extent overflow")?;
+        let tokens = dit::Config::latent_rows([height, width])
+            .context("Image 2.1 latent sides must be positive even values at most 2048")?;
         let slope = (self.max_shift - self.base_shift) / (self.max_image_seq_len - self.base_image_seq_len) as f64;
         let intercept = self.base_shift - slope * self.base_image_seq_len as f64;
         let mu = tokens as f64 * slope + intercept;
@@ -149,12 +145,7 @@ impl Config {
                 "this checkpoint requires {} steps",
                 samples.len()
             );
-            ensure!(
-                [height, width]
-                    .iter()
-                    .all(|&v| v > 0 && v <= 2048 && v.is_multiple_of(2)),
-                "invalid latent grid"
-            );
+            dit::Config::latent_rows([height, width]).context("invalid latent grid")?;
             return FlowMatchEuler::from_samples(samples.to_vec(), self.num_train_timesteps);
         }
         FlowMatchEuler::new(

@@ -177,10 +177,8 @@ pub(crate) struct Tower {
     patch_bias: Weight,
     position: Weight,
     blocks: Vec<Block>,
-    merger_norm: LayerNorm,
-    merger_fc1: Linear,
-    merger_fc2: Linear,
-    deepstack_mergers: Vec<DeepStackMerger>,
+    merger: Merger,
+    deepstack_mergers: Box<[Merger]>,
 }
 impl Tower {
     pub(crate) async fn declare(config: &Geometry, placement: Placement, device: Device) -> Result<Self> {
@@ -221,36 +219,15 @@ impl Tower {
         for index in 0..config.depth {
             blocks.push(Block::load(variables.pp(format!("blocks.{index}")), &config.block).await?);
         }
-        let merged = config.merger.merged_width(h)?;
         ensure!(
             config.deepstack_visual_indexes.iter().all(|&i| i < blocks.len())
                 && config.deepstack_visual_indexes.windows(2).all(|pair| pair[0] < pair[1]),
             "vision DeepStack indexes must be ordered, unique and within the tower"
         );
-        let (merger_norm, merger_fc1, merger_fc2) = variables
-            .pp("merger")
-            .with_group("merger", async |v| {
-                Ok((
-                    clumsy_nn::layer_norm(h, 1e-6, v.pp("norm")).await?,
-                    linear_b(merged, merged, true, v.pp("linear_fc1"))
-                        .await?
-                        .with_bf16_bias_before_rounding(),
-                    linear_b(merged, config.merger.out_hidden_size, true, v.pp("linear_fc2"))
-                        .await?
-                        .with_bf16_bias_before_rounding(),
-                ))
-            })
-            .await?;
+        let merger = Merger::load(&variables, config, MergerKind::Final).await?;
         let mut deepstack_mergers = Vec::with_capacity(config.deepstack_visual_indexes.len());
         for index in 0..config.deepstack_visual_indexes.len() {
-            deepstack_mergers.push(
-                DeepStackMerger::load(
-                    variables.pp(format!("deepstack_merger_list.{index}")),
-                    &config.merger,
-                    h,
-                )
-                .await?,
-            );
+            deepstack_mergers.push(Merger::load(&variables, config, MergerKind::DeepStack(index)).await?);
         }
         Ok(Self {
             frequencies,
@@ -260,10 +237,8 @@ impl Tower {
             patch_bias,
             position,
             blocks,
-            merger_norm,
-            merger_fc1,
-            merger_fc2,
-            deepstack_mergers,
+            merger,
+            deepstack_mergers: deepstack_mergers.into_boxed_slice(),
         })
     }
     pub fn device(&self) -> &Device {
@@ -279,10 +254,12 @@ impl Tower {
         mut observe: impl FnMut(&str, &Tensor),
     ) -> Result<Vec<VisionOutput>> {
         self.validate_images(c, images)?;
-        let execution = self.placement.prepare_execution(&self.device).await?;
-        let result = self.encode_inner(c, images, &mut observe).await;
-        execution.finish().await?;
-        result
+        vision::execute(
+            &self.placement,
+            &self.device,
+            self.encode_inner(c, images, &mut observe),
+        )
+        .await
     }
     fn validate_images(&self, c: &Geometry, images: &PreparedImages) -> Result<()> {
         let plan = images.plan();
@@ -346,27 +323,13 @@ impl Tower {
                 {
                     deepstack.push(
                         self.deepstack_mergers[index]
-                            .forward(&hidden, image.visual_rows, &mut |name, value| {
-                                trace(&format!("deepstack.{index}.{name}"), value)
-                            })
+                            .forward(hidden.clone(), image.visual_rows, &mut trace)
                             .await?,
                     );
                 }
             }
-            let merged = c.merger.merged_width(c.block.hidden_size)?;
-            hidden = self.merger_norm.forward_single(&hidden).await?;
-            trace("merger.norm", &hidden);
-            hidden = self
-                .merger_fc1
-                .forward_single(&hidden.reshape(&[image.visual_rows, merged])?)
-                .await?;
-            trace("merger.fc1", &hidden);
-            hidden = hidden.gelu_erf().await?;
-            trace("merger.activation", &hidden);
-            hidden = self.merger_fc2.forward_single(&hidden).await?;
-            trace("features", &hidden);
             output.push(VisionOutput {
-                hidden_states: hidden,
+                hidden_states: self.merger.forward(hidden, image.visual_rows, &mut trace).await?,
                 deepstack,
                 grid_thw: [1, image.patch_grid[0], image.patch_grid[1]],
             });
@@ -438,43 +401,110 @@ pub(crate) struct VisionOutput {
     pub grid_thw: [usize; 3],
 }
 
-struct DeepStackMerger {
+enum MergerKind {
+    Final,
+    DeepStack(usize),
+}
+
+struct Merger {
+    kind: MergerKind,
     width: usize,
     norm: LayerNorm,
     fc1: Linear,
     fc2: Linear,
 }
-impl DeepStackMerger {
-    async fn load(variables: VarBuilder, c: &MergerConfig, hidden: usize) -> Result<Self> {
-        let width = c.merged_width(hidden)?;
+impl Merger {
+    async fn load(variables: &VarBuilder, c: &Geometry, kind: MergerKind) -> Result<Self> {
+        let width = c.merger.merged_width(c.block.hidden_size)?;
+        let (variables, group, norm_width) = match kind {
+            MergerKind::Final => (variables.pp("merger"), "merger", c.block.hidden_size),
+            MergerKind::DeepStack(index) => (
+                variables.pp(format!("deepstack_merger_list.{index}")),
+                "deepstack_merger",
+                width,
+            ),
+        };
         variables
-            .with_group("deepstack_merger", async |v| {
+            .with_group(group, async |v| {
                 Ok(Self {
+                    kind,
                     width,
-                    norm: clumsy_nn::layer_norm(width, 1e-6, v.pp("norm")).await?,
+                    norm: clumsy_nn::layer_norm(norm_width, 1e-6, v.pp("norm")).await?,
                     fc1: linear_b(width, width, true, v.pp("linear_fc1"))
                         .await?
                         .with_bf16_bias_before_rounding(),
-                    fc2: linear_b(width, c.out_hidden_size, true, v.pp("linear_fc2"))
+                    fc2: linear_b(width, c.merger.out_hidden_size, true, v.pp("linear_fc2"))
                         .await?
                         .with_bf16_bias_before_rounding(),
                 })
             })
             .await
     }
-    async fn forward(&self, input: &Tensor, rows: usize, observe: &mut impl FnMut(&str, &Tensor)) -> Result<Tensor> {
-        // DeepStack normalizes a merged 2x2 group, unlike the final merger's
-        // per-patch normalization before spatial merging.
-        let hidden = self.norm.forward_single(&input.reshape(&[rows, self.width])?).await?;
-        observe("norm", &hidden);
-        let hidden = self.fc1.forward_single(&hidden).await?;
-        observe("fc1", &hidden);
-        let hidden = hidden.gelu_erf().await?;
-        observe("activation", &hidden);
-        let hidden = self.fc2.forward_single(&hidden).await?;
-        observe("features", &hidden);
+    async fn forward(
+        &self,
+        mut hidden: Tensor,
+        rows: usize,
+        observe: &mut impl FnMut(&str, &Tensor),
+    ) -> Result<Tensor> {
+        // Only the final merger normalizes individual patches. DeepStack normalizes
+        // a whole spatial group. The observer sees the native normalization shape.
+        let shape = [rows, self.width];
+        let mut trace = |final_name: &str, layer: &str, value: &Tensor| match self.kind {
+            MergerKind::Final => observe(final_name, value),
+            MergerKind::DeepStack(index) => observe(&format!("deepstack.{index}.{layer}"), value),
+        };
+        if matches!(self.kind, MergerKind::DeepStack(_)) {
+            hidden = hidden.reshape(&shape)?;
+        }
+        hidden = self.norm.forward_single(&hidden).await?;
+        trace("merger.norm", "norm", &hidden);
+        if matches!(self.kind, MergerKind::Final) {
+            hidden = hidden.reshape(&shape)?;
+        }
+        hidden = self.fc1.forward_single(&hidden).await?;
+        trace("merger.fc1", "fc1", &hidden);
+        hidden = hidden.gelu_erf().await?;
+        trace("merger.activation", "activation", &hidden);
+        hidden = self.fc2.forward_single(&hidden).await?;
+        trace("features", "features", &hidden);
         Ok(hidden)
     }
+}
+
+#[cfg(test)]
+#[clumsy_compute_macros::test]
+async fn merger_normalizes_patches_or_spatial_groups_before_projection() -> Result<()> {
+    let mut config = Geometry::default();
+    config.block.hidden_size = 2;
+    config.merger.out_hidden_size = 3;
+    let variables = VarBuilder::from_store(clumsy_nn::VarStore::new(), DType::BF16, Device::Cpu);
+    let patches = Tensor::from_slice(&[0f32, 0., 0., 0., 2., 2., 2., 2.], &[4, 2])?
+        .to_dtype(DType::BF16)
+        .await?;
+    for (kind, prefix, shape, expected) in [
+        (MergerKind::Final, "merger.norm", [4, 2], [0.; 8]),
+        (
+            MergerKind::DeepStack(1),
+            "deepstack.1.norm",
+            [1, 8],
+            [-1., -1., -1., -1., 1., 1., 1., 1.],
+        ),
+    ] {
+        let merger = Merger::load(&variables, &config, kind).await?;
+        let mut normalized = None;
+        let output = merger
+            .forward(patches.clone(), 1, &mut |name, value| {
+                if name == prefix {
+                    normalized = Some(value.clone());
+                }
+            })
+            .await?;
+        let normalized = normalized.context("missing normalization trace")?;
+        assert_eq!(normalized.shape(), shape);
+        assert_eq!(normalized.to_dtype(DType::F32).await?.as_slice::<f32>()?, expected);
+        assert_eq!(output.shape(), [1, 3]);
+    }
+    Ok(())
 }
 
 struct Block {
