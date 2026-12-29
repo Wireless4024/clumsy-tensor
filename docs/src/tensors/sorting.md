@@ -73,8 +73,9 @@ numerical kernel image.
 
 On CPU, CUDA and HIP, all supported dtypes use a packed comparison network
 for 2 to 128 columns and register-blocked radix tiles for 129 to 4096 columns.
-Wider rows sort 4096-element runs in parallel, then merge
-the runs in ordered passes. This path uses one temporary allocation the same
+For wider rows, the first pass sorts runs of up to 4096 elements. CPU processes
+the runs serially; CUDA and HIP distribute them across workgroups. Subsequent
+passes merge adjacent runs. This path uses one temporary allocation the same
 size as the output: U32 indices for argsort or the original value dtype for
 keys-only sorting. It submits one seed pass plus `ceil(log2(ceil(cols / 4096)))`
 merge passes, at most 21 dispatches in total. Alternating the output and

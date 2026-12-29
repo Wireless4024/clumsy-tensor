@@ -373,7 +373,7 @@ the tiled/radix sorting routes remain excluded from shader exports because
 their write ownership or launch-sized scratch contracts differ. Tensor uses
 [heap argsort and checked gather](../tensors/sorting.md#layouts-and-execution-costs)
 for narrow sorted values on WGPU. CPU, CUDA and HIP use packed comparison
-networks for 2–128 columns, radix tiles for 129–4096 and parallel sorted
+networks for 2–128 columns, radix tiles for 129–4096 and sorted
 runs with ordered merges for wider rows across all eight supported key types.
 
 The F64 ALU and F32 overlap shaders each use 12,544 bytes of workgroup storage.

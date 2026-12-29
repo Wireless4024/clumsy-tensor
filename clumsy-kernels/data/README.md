@@ -139,8 +139,8 @@ On CPU, CUDA and HIP, all eight dtypes use a packed comparison network for
 4096 columns. Both paths in [`compute::sort::row`](../../clumsy-compute/src/sort/row.rs)
 use dynamic shared memory on a GPU. Outside those ranges, and for all supported
 WGPU rows, the ordinary entries use iterative heapsort with the output as
-workspace. Use the separate large-row plan below for parallel sorting
-beyond 4096 columns.
+workspace. Use the separate large-row plan below to sort rows wider than
+4096 columns on CPU, CUDA and HIP.
 
 Float order complements negative encodings and flips the sign bit of positive
 encodings. Signed integers flip their sign bit. Descending complements the key.
@@ -154,8 +154,9 @@ Four more entries per dtype, `clumsy_argsort_runs_*`, `clumsy_argsort_merge_*`,
 large-row pipeline. `row_sort::large::Plan` checks the nonempty shape, U32 column
 limit and byte extents, and binds a bounded sequence of typed dispatches. Its
 56-byte `large::Args<T,U>` packet carries source, previous and output pointers,
-row/column counts, input run width and flags. The seed sorts independent
-4096-element runs; each merge combines adjacent sorted runs in parallel.
+row/column counts, input run width and flags. The seed sorts independent runs
+of up to 4096 elements; each merge combines adjacent sorted runs. CUDA and HIP
+parallelize work within a pass, while CPU executes it serially.
 Argsort compares the ordered source key and original column, retaining stable
 ties in both directions. When both fit in a U32 (up to 2²⁴ columns for U8
 or 2¹⁶ for U16, F16 and BF16), intermediate words carry the ordered key above
