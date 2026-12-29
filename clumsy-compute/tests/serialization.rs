@@ -388,12 +388,13 @@ fn scalar_families_validate_before_visiting_and_preserve_exact_configuration() {
         check_family::<ops::USub<f32>>(value, arithmetic);
         check_family::<ops::UMul<f32>>(value, arithmetic);
         check_family::<ops::UDiv<f32>>(value, arithmetic);
-        let power = if matches!(dtype, DType::F32 | DType::F64) {
+        let wide_float = if matches!(dtype, DType::F32 | DType::F64) {
             Ok(value)
         } else {
             Err(LiteralError::DType)
         };
-        check_family::<ops::UPowf<f32>>(value, power);
+        check_family::<ops::UPowf<f32>>(value, wide_float);
+        check_family::<ops::Elu<f32>>(value, wide_float);
     }
     for value in [Literal::f32(-0.), Literal::f64(-0.)] {
         check_family::<ops::UPowf<f32>>(value, Ok(value));

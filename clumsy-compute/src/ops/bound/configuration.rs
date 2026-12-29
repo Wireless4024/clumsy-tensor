@@ -7,6 +7,7 @@ use super::{
     USub,
 };
 use crate::ops::{
+    Elu,
     OperationConfig,
     OperationConfigVisitor,
     ScalarConfig,
@@ -44,3 +45,4 @@ macro_rules! arithmetic_families {
 }
 arithmetic_families!(UAdd, USub, UMul, UDiv);
 family!(UPowf; f32,f64; _);
+family!(Elu; f32,f64; _);

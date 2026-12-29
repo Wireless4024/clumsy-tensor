@@ -15,6 +15,7 @@ use crate::{
 use anyhow::ensure;
 use clumsy_compute::ops::{
     self,
+    Operation,
     OperationConfig,
     OperationConfigVisitor,
     ScalarConfigFamily,
@@ -172,8 +173,38 @@ macro_rules! math_bindings {
         }
     };
 }
-math_bindings!(Binary:[Add,Sub,Mul,Div], Unary:[Neg,Abs,Sqr,Cube,Relu,Sign,Ceil,Floor,Round,
-    Sqrt,Rsqrt,Recip,Exp,Log,Sigmoid,Silu,Tanh,Gelu,Sin,Cos]);
+math_bindings!(
+    Binary: [Add, Sub, Mul, Div, BitAnd, BitOr, BitXor, Shl, Shr, Maximum, Minimum,
+        Equal, NotEqual, Less, LessEqual, Greater, GreaterEqual, Powf],
+    Unary: [Neg, Not, Abs, Sqr, Cube, Relu, Sign, Ceil, Floor, Round, Sqrt, Rsqrt, Recip,
+        Exp, Log, Sigmoid, Silu, Tanh, Gelu, Sin, Cos, Erf, NormCdf, Asin, Log1p, Log10,
+        Exp2, Expm1, Cbrt, Log2, TanhSlope, Gamma, LogGammaCoefficient, Polygamma, ZetaCoefficient],
+);
+
+// Both Tensor FMA and its CPU scalar adapter serialize the same operation and policy.
+// Only the reference adapter accepts F16/BF16. Input dtypes are unknown until forward.
+struct Fma(ops::Fma);
+impl ModuleImpl for Fma {
+    type Parameters = [Tensor; 3];
+    type Output = Tensor;
+    fn parameter_names() -> &'static [&'static str] {
+        ops::Fma::INPUTS
+    }
+    fn output_names() -> &'static [&'static str] {
+        ops::Fma::OUTPUTS
+    }
+    async fn forward_impl_t(&self, inputs: &Self::Parameters, _train: bool) -> Result<Tensor> {
+        use clumsy_tensor::operation::{
+            invoke,
+            pointwise::Ternary,
+        };
+        match inputs[0].dtype() {
+            crate::DType::F16 => invoke(Ternary::<clumsy_compute::F16, _>::new(self.0), inputs).await,
+            crate::DType::BF16 => invoke(Ternary::<clumsy_compute::BF16, _>::new(self.0), inputs).await,
+            _ => invoke(self.0, inputs).await,
+        }
+    }
+}
 
 /// Execute a Tensor forward recipe, including its shape checks, without redefining it in NN.
 pub struct Recorded<Op, const N: usize>(pub Op);
@@ -259,29 +290,45 @@ where
     unary(ops::Clamp::new(min, max)?)
 }
 
-fn load_clamp(config: serde_json::Value, _: &ModuleRegistry, _: VarBuilder) -> LocalBoxFuture<'_, Result<DynModule>> {
-    async move {
-        let config: ops::ClampConfig = serde_json::from_value(config)?;
-        macro_rules! typed {
-            ($ty:ty) => {
-                DynModule::new(Unary::new(ops::Clamp::<$ty>::from_config(config)?))
-            };
-        }
-        Ok(match config.min.dtype {
-            crate::DType::F32 => typed!(f32),
-            crate::DType::F64 => typed!(f64),
-            crate::DType::F16 => typed!(clumsy_compute::F16),
-            crate::DType::BF16 => typed!(clumsy_compute::BF16),
-            dtype => anyhow::bail!("clamp does not support scalar bounds with dtype {dtype:?}"),
-        })
+// The first literal selects a concrete operation. Its from_config checks both
+// literals (including their common dtype) before any Tensor reaches the module.
+fn register_literal_pairs(registry: &mut ModuleRegistry) -> Result<()> {
+    macro_rules! register {
+        ($op:ident.$first:ident: $($ty:ty),+) => {{
+            type Family = ops::$op<f32>;
+            registry.register_factory(Family::KEY, Family::VERSION, |config, _, _| async move {
+                let config: <Family as OperationConfig>::Config = serde_json::from_value(config)?;
+                Ok(match config.$first.dtype {
+                    $(<$ty as clumsy_compute::Scalar>::DTYPE => DynModule::new(Unary::new(ops::$op::<$ty>::from_config(config)?)),)+
+                    dtype => anyhow::bail!("{} does not support literals with dtype {dtype:?}", Family::KEY),
+                })
+            }.boxed_local())?;
+        }};
     }
-    .boxed_local()
+    use clumsy_compute::{
+        BF16,
+        F16,
+    };
+    register!(Clamp.min: f32, f64, F16, BF16);
+    register!(Affine.mul: f32, f64, F16, BF16, u8, i8, u16, i16, u32, i32, u64, i64);
+    Ok(())
 }
 
 pub(crate) fn register(registry: &mut ModuleRegistry) -> Result<()> {
     builtin::visit(registry)?;
     register_math(registry)?;
     registry.register::<Unary<ops::Identity>>()?;
+    register_literal_pairs(registry)?;
+    registry.register::<Unary<ops::backward::recipe::DerivativeExp>>()?;
+    registry.register::<Unary<ops::backward::recipe::DerivativeSign>>()?;
+    registry.register_factory(ops::Fma::KEY, ops::Fma::VERSION, |config, _, _| {
+        async move {
+            Ok(DynModule::new(Fma(ops::Fma::from_config(serde_json::from_value(
+                config,
+            )?)?)))
+        }
+        .boxed_local()
+    })?;
     registry.register::<crate::Linear>()?;
     registry.register::<crate::RmsNorm>()?;
     registry.register::<crate::LayerNorm>()?;
@@ -293,12 +340,8 @@ pub(crate) fn register(registry: &mut ModuleRegistry) -> Result<()> {
     register_bound::<ops::UMul<f32>>(registry)?;
     register_bound::<ops::UDiv<f32>>(registry)?;
     register_bound::<ops::UPowf<f32>>(registry)?;
+    register_bound::<ops::Elu<f32>>(registry)?;
     registry.register::<Unary<ops::UPowi>>()?;
-    registry.register_factory(
-        <ops::Clamp<f32> as ops::Operation>::KEY,
-        <ops::Clamp<f32> as ops::Operation>::VERSION,
-        load_clamp,
-    )?;
     registry.register::<WithoutGrad>()?;
     Ok(())
 }

@@ -35,7 +35,7 @@ macro_rules! recipes {
         $(
             #[derive(Serialize, Deserialize)]
             #[serde(deny_unknown_fields)]
-            pub struct $name { $($(#[$attr])* pub $field: $ty),* }
+            pub struct $name { $($(#[$attr])* pub(crate) $field: $ty),* }
 
             impl Operation for $name {
                 const KEY: &'static str = $key;

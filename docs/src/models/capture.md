@@ -299,9 +299,12 @@ signature.validate()?;
 
 Compute's `Operation` owns static `INPUTS`/`OUTPUTS`; `INPUTS.len()` gives the
 input count. Generic NN bindings use those lists rather than another port definition.
-UPowf has one `base` input; its exponent remains configuration. Fma describes three
-inputs; its Tensor binding in `clumsy_tensor::operation::fma` runs through `operation::invoke`,
-but `ModuleRegistry::with_builtins` registers no NN module for it.
+`ModuleRegistry::with_builtins()` loads the built-in operations supported by
+forward capture. Custom operations still need an explicit registry binding.
+`UPowf` has one `base` input; its exponent remains configuration. `Fma` has three
+inputs and retains its numerical policy. F16 and BF16 captures through the
+pointwise reference adapter require CPU replay. F32, F64 and supported FP8
+inputs use the Tensor FMA operation.
 
 Loaded graphs own runtime names through shared PortNames. Signature clones share
 those allocations. GraphConfig's output_names supplies public result labels;
