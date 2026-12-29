@@ -356,8 +356,8 @@ pub unsafe fn encode_grid<X: crate::memory::MemoryValue + crate::CastImpl<f32>>(
         encode_geometry::<X, true, 1>(source, header, output, scales, status, groups);
         return;
     }
-    // With one 128-worker block per cell, every subgroup can help write
-    // its payload. A shader workgroup holds only one logical subgroup.
+    // One 128-worker block per cell lets every subgroup share both passes.
+    // A shader workgroup holds only one logical subgroup.
     #[cfg(not(clumsy_spirv))]
     if header.row_group == 128
         && header.rows >= 128
@@ -403,9 +403,9 @@ unsafe fn encode_geometry<
     #[cfg(not(clumsy_spirv))]
     use crate::memory::Memory;
     #[cfg(clumsy_host)]
-    let mut peak_slot = 0f32;
+    let mut peaks = [0f32; TEAM];
     #[cfg(clumsy_host)]
-    let shared_peak = crate::memory::Global::new_mut(&raw mut peak_slot);
+    let shared_peaks = crate::memory::Global::new_mut(peaks.as_mut_ptr());
     crate::row::each_row(groups * TEAM, row_group * column_group, || {
         move |job, row| {
             let (cell, part) = (job / TEAM, job % TEAM);
@@ -416,9 +416,13 @@ unsafe fn encode_geometry<
             } else {
                 column_group
             };
-            let row = row.prefix(live);
+            // Each live Cell128 row contributes 128 slots, divisible by the
+            // team size even when the last cell has just one row.
+            let stripe = live / TEAM;
+            let row = row.prefix(stripe);
             let first_column = cell % grid_columns * column_group;
-            let physical = |position: usize| {
+            let physical = |piece: usize, position: usize| {
+                let position = piece * stripe + position;
                 if FULL_ROWS {
                     // A validated full-row cell is exactly one physical row.
                     Some(cell * columns + position)
@@ -432,12 +436,12 @@ unsafe fn encode_geometry<
                     }
                 }
             };
-            let reduce = || {
+            let reduce = |piece| {
                 row.reduce(
                     crate::row::Value::splat(()),
                     0f32,
                     #[inline(always)]
-                    |position, _| match physical(position) {
+                    |position, _| match physical(piece, position) {
                         Some(index) => {
                             let value = source.get(index).conv::<f32>();
                             if value.is_finite() { value.abs() } else { f32::INFINITY }
@@ -448,23 +452,35 @@ unsafe fn encode_geometry<
                     |a, b| a.max(b),
                 )
             };
-            // Keep the striped fold and butterfly entirely on subgroup zero.
-            // The team owns exactly one cell: no scratch reuse barrier is
-            // needed. On CPU the subgroups visit the same slot in order.
+            // Only nonnegative magnitudes and +infinity reach max, so combining
+            // stripe peaks changes neither rounding nor invalid-value status.
             #[cfg(not(clumsy_spirv))]
             let peak = if TEAM > 1 {
                 #[cfg(any(clumsy_cuda, clumsy_hip))]
-                crate::shared_memory!(shared_peak: [f32; 1]);
+                crate::shared_memory!(shared_peaks: [f32; TEAM]);
+                let publish = |i| reduce(i).write_lane(shared_peaks.offset_elements(i), 0);
+                #[cfg(any(clumsy_cuda, clumsy_hip))]
+                publish(part);
+                // The CPU visits subgroups serially. Finish the whole cell's
+                // first pass before the first subgroup writes its payload.
+                #[cfg(clumsy_host)]
                 if part == 0 {
-                    reduce().write_lane(shared_peak, 0);
+                    for i in 0..TEAM {
+                        publish(i);
+                    }
                 }
+                // One cell per workgroup: the slots are never reused on device.
                 crate::workgroup::shared_barrier();
-                crate::row::Value::splat(shared_peak.get(0))
+                let mut peak = shared_peaks.get(0);
+                for i in 1..TEAM {
+                    peak = peak.max(shared_peaks.get(i));
+                }
+                crate::row::Value::splat(peak)
             } else {
-                reduce()
+                reduce(part)
             };
             #[cfg(clumsy_spirv)]
-            let peak = reduce();
+            let peak = reduce(part);
             let fitted = peak.map(
                 #[inline(always)]
                 |peak| {
@@ -509,14 +525,11 @@ unsafe fn encode_geometry<
                     }
                 },
             );
-            // Each live Cell128 row contributes 128 slots, divisible by the
-            // team size even when the last cell has just one row.
-            let stripe = live / TEAM;
-            row.prefix(stripe).for_each(
+            row.for_each(
                 fitted,
                 #[inline(always)]
                 |position, (scale, multiplier, multiplies, error)| {
-                    if let Some(index) = physical(part * stripe + position) {
+                    if let Some(index) = physical(part, position) {
                         let value = source.get(index).conv::<f32>();
                         let scaled = if multiplies {
                             value * multiplier

@@ -117,6 +117,12 @@ fn fp8_grid_shares_the_last_peak_across_full_and_partial_cell_payloads() {
     codes[128 * 128..].fill(0x40);
     codes[255 * 128 - 1] = 0x7e;
     check_grid_fixture(&source, layout, &codes, &[2., 1.], 0);
+
+    // A nonfinite value in a middle stripe invalidates every stripe of just
+    // that cell, even though the last stripe still has a large finite peak.
+    source[64 * 128] = f32::NAN;
+    codes[..128 * 128].fill(0);
+    check_grid_fixture(&source, layout, &codes, &[f32::INFINITY, 1.], 1);
 }
 
 #[test]
