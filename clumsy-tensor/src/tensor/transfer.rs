@@ -11,6 +11,7 @@ use crate::{
     Storage,
     Tensor,
 };
+use futures_util::FutureExt;
 
 impl Tensor {
     /// Transfer the exact backing and preserve this view's layout and offset.
@@ -32,15 +33,13 @@ impl Tensor {
         } else {
             reinterpret::alignment(self.dtype()).unwrap_or(1)
         };
-        transfer_to(
-            self,
-            device,
+        transfer_to(self, device, || {
             self.0.storage.copy_to(
                 device,
                 #[cfg(feature = "dynamic")]
                 view_alignment,
-            ),
-        )
+            )
+        })
         .await
     }
 }
@@ -57,26 +56,29 @@ impl HostBuffers {
     /// one chunk at a time, bounded by the slot capacity. Extra slots permit
     /// concurrent requests. Allocation and cancellation may block.
     pub async fn transfer(&self, input: &Tensor, target: &Self) -> Result<Tensor> {
-        transfer_to(
-            input,
-            &target.device().to_owned(),
-            input.storage().copy_with_buffers(self, target),
-        )
+        transfer_to(input, &target.device().to_owned(), || {
+            input.storage().copy_with_buffers(self, target)
+        })
         .await
     }
 }
 
-async fn transfer_to(
+// A copy between owners is never cheap, and its future nests the whole staging
+// and completion path. It is erased so that path stays out of the layout of
+// every future that can reach a transfer, such as a cast awaiting its status
+// readback. `copy` is called on the cross-owner arm only, so a same-owner
+// request still allocates nothing.
+async fn transfer_to<F: core::future::Future<Output = Result<Storage>>>(
     input: &Tensor,
     device: &Device,
-    storage: impl core::future::Future<Output = Result<Storage>>,
+    copy: impl FnOnce() -> F,
 ) -> Result<Tensor> {
     if input.device().same_device(&device.as_ref()) {
         return Ok(input.clone());
     }
     crate::capture::reject("cross-device transfer inside captured forward")?;
     let tracked = crate::autograd::recording() && input.requires_grad();
-    let storage = storage.await?;
+    let storage = copy().boxed_local().await?;
     Tensor::validate(&storage, &input.0.layout, input.0.offset, input.dtype())?;
     if input.0.view_dtype.is_some() && input.quantization().is_none() {
         reinterpret::validate_alignment(&storage, input.dtype(), input.0.offset, input.is_empty())?;

@@ -154,16 +154,18 @@ impl Transformer {
         let mut x = self.input.forward_single(input).await?;
         observe("pre_transformer.input_proj", &x);
         for (i, layer) in self.layers.iter().enumerate() {
-            x = layer
-                .forward(
-                    &x,
-                    &rotary,
-                    &mask,
-                    state.as_deref_mut().map(|state| &mut state.layers[i]),
-                    &format!("pre_transformer.layers.{i}"),
-                    observe,
-                )
-                .await?;
+            // A layer is one unit of many dispatches. Its future is boxed so
+            // the attention and MLP stay out of the layout of every future
+            // above the codec.
+            x = Box::pin(layer.forward(
+                &x,
+                &rotary,
+                &mask,
+                state.as_deref_mut().map(|state| &mut state.layers[i]),
+                &format!("pre_transformer.layers.{i}"),
+                observe,
+            ))
+            .await?;
         }
         x = self.norm.forward_single(&x).await?;
         observe("pre_transformer.norm", &x);

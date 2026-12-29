@@ -8,6 +8,10 @@ use crate::{
     TensorElement,
     TensorError,
 };
+use core::future::{
+    Ready,
+    ready,
+};
 use futures_util::FutureExt;
 pub(crate) mod composition;
 pub(crate) mod rows;
@@ -57,10 +61,13 @@ pub(crate) async fn scalar_like(tensor: &Tensor, value: f64) -> Result<Tensor> {
 // a U24 fill is made of, on every owner.
 type Pending<'a, T> = Either<T, LocalBoxFuture<'a, Result<T>>>;
 
-async fn settle<T>(pending: Result<Pending<'_, T>>) -> Result<T> {
-    match pending? {
-        Either::Left(done) => Ok(done),
-        Either::Right(launch) => launch.await,
+// The outcome as a future with no state machine of its own, so a caller's
+// future nests the launch directly.
+fn settle<T>(pending: Result<Pending<'_, T>>) -> Either<Ready<Result<T>>, LocalBoxFuture<'_, Result<T>>> {
+    match pending {
+        Ok(Either::Left(done)) => Either::Left(ready(Ok(done))),
+        Ok(Either::Right(launch)) => Either::Right(launch),
+        Err(error) => Either::Left(ready(Err(error))),
     }
 }
 

@@ -24,6 +24,8 @@ use anyhow::{
     ensure,
 };
 use clumsy_tensor::DynLayout;
+use futures_util::FutureExt;
+use futures_util::future::LocalBoxFuture;
 use serde::Serialize;
 use std::{
     cell::RefCell,
@@ -1166,36 +1168,86 @@ impl ExecutionGroup {
         let slot = value.slots[group.owner].context("group member has no allocation")?;
         runtime.blocks[slot.block].tensor(value, slot.offset)
     }
-    /// Shared typed/erased preparation boundary. Explicitly move inputs to this
-    /// group's concrete owner; standalone Tensor mismatch rules stay unchanged.
-    /// Nested children share the active group and only the outermost call waits.
-    #[cfg_attr(feature = "fastrace", fastrace::trace(name = "placement.execute_group"))]
-    pub async fn execute<T>(
-        &self,
-        inputs: &[Tensor],
+    /// Shared preparation boundary. Explicitly move inputs to this group's
+    /// concrete owner; standalone Tensor mismatch rules stay unchanged. Nested
+    /// children share the active group and only the outermost call waits.
+    ///
+    /// A group runs as one unit: a model layer, a routed expert or a
+    /// loader-run module, each with many dispatches inside. The whole execution
+    /// is erased, so the caller's future holds a pointer instead of the unit's
+    /// interior. That is one allocation per group execution.
+    pub fn execute<'a, T: 'a>(
+        &'a self,
+        inputs: &'a [Tensor],
         train: bool,
-        run: impl AsyncFnOnce(&[Tensor]) -> Result<T>,
-    ) -> Result<T> {
+        run: impl AsyncFnOnce(&[Tensor]) -> Result<T> + 'a,
+    ) -> LocalBoxFuture<'a, Result<T>> {
+        // The span starts on the first poll, as the execution does.
+        async move {
+            execution_span(async {
+                let scope = self.enter(inputs, train).await?;
+                let result = run(scope.inputs()).await;
+                scope.finish(result).await
+            })
+            .await
+        }
+        .boxed_local()
+    }
+    /// The first half of an execution: admission, the group's lease and the
+    /// inputs on its owner. [`GroupScope::finish`] is the second half. The
+    /// typed module wrapper awaits its forward between the two, so a module's
+    /// future holds the forward beside this scope instead of inside it.
+    pub(crate) async fn enter<'a>(&self, inputs: &'a [Tensor], train: bool) -> Result<GroupScope<'a>> {
         log::trace!("group_execute_begin group={}", self.id);
         self.check_execution(inputs, train)?;
         let owner = self.owner()?;
         let lease = self.acquire().await?;
         log::trace!("group_inputs_begin group={} device={owner:?}", self.id);
-        let prepared = clumsy_tensor::transfer::prepare_inputs(inputs, &owner).await?;
-        if prepared.transferred_bytes() != 0 {
+        let inputs = clumsy_tensor::transfer::prepare_inputs(inputs, &owner).await?;
+        if inputs.transferred_bytes() != 0 {
             let mut runtime = self.placement.inner.runtime.borrow_mut();
             runtime.transfer_bytes = runtime
                 .transfer_bytes
-                .checked_add(prepared.transferred_bytes())
+                .checked_add(inputs.transferred_bytes())
                 .context("input transfer byte overflow")?;
         }
         log::trace!("group_compute_begin group={}", self.id);
-        let result = run(prepared.as_ref()).await;
-        log::trace!("group_compute_done group={} ok={}", self.id, result.is_ok());
-        lease.finish().await?;
-        log::trace!("group_execute_done group={}", self.id);
+        Ok(GroupScope { lease, inputs })
+    }
+}
+/// An entered group execution: its lease and the inputs on the group's owner.
+/// Dropping it unfinished leaves the lease to its own cleanup.
+pub(crate) struct GroupScope<'a> {
+    lease: GroupLease,
+    inputs: clumsy_tensor::transfer::PreparedInputs<'a>,
+}
+impl GroupScope<'_> {
+    pub(crate) fn inputs(&self) -> &[Tensor] {
+        self.inputs.as_ref()
+    }
+    /// Complete the group after its unit ran. The lease finishes whether or
+    /// not the unit succeeded, and its own failure is the one reported.
+    pub(crate) async fn finish<T>(self, result: Result<T>) -> Result<T> {
+        let id = self.lease.group.id;
+        log::trace!("group_compute_done group={id} ok={}", result.is_ok());
+        self.lease.finish().await?;
+        log::trace!("group_execute_done group={id}");
         result
     }
+}
+/// The span of one group execution around `scope`, which runs from
+/// [`ExecutionGroup::enter`] to [`GroupScope::finish`]. It starts at this
+/// call, so call it where the scope is awaited.
+#[cfg(feature = "fastrace")]
+pub(crate) fn execution_span<F: Future>(scope: F) -> impl Future<Output = F::Output> {
+    fastrace::future::FutureExt::in_span(
+        scope,
+        fastrace::Span::enter_with_local_parent("placement.execute_group"),
+    )
+}
+#[cfg(not(feature = "fastrace"))]
+pub(crate) fn execution_span<F: Future>(scope: F) -> F {
+    scope
 }
 /// Prepared group lifetimes with one completion boundary on their shared owner.
 /// Dropping an unfinished scope retains ordinary completion-safe lease cleanup.

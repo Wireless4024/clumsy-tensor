@@ -888,37 +888,44 @@ pub(crate) async fn last_resort<const N: usize>(
 
 /// [`last_resort`] for an operation whose number of inputs is known only at
 /// run time.
-pub(crate) async fn last_resort_of(
-    device: &DynamicDevice,
+///
+/// The whole future is erased. It runs only after a refusal, and its retry
+/// re-enters the refused operation: every operation that can decline then
+/// holds one pointer instead of both transfers and its own future again.
+pub(crate) fn last_resort_of<'a>(
+    device: &'a DynamicDevice,
     refusal: anyhow::Error,
-    inputs: impl crate::operation::shape::TensorSlice,
-    run: impl core::ops::AsyncFnOnce(Vec<Tensor>) -> Result<Tensor>,
-) -> Result<Tensor> {
-    let Some(&declined) = refusal.downcast_ref::<UnsupportedOperation>() else {
-        return Err(refusal);
-    };
-    if declined.operation == NO_DECODER
-        || super::NO_CPU_FALLBACK.try_with(|_| ()).is_some()
-        || crate::capture::is_recording_session()
-        || (crate::autograd::recording() && inputs.tensors().any(Tensor::requires_grad))
-    {
-        return Err(refusal);
+    inputs: impl crate::operation::shape::TensorSlice + 'a,
+    run: impl core::ops::AsyncFnOnce(Vec<Tensor>) -> Result<Tensor> + 'a,
+) -> LocalBoxFuture<'a, Result<Tensor>> {
+    async move {
+        let Some(&declined) = refusal.downcast_ref::<UnsupportedOperation>() else {
+            return Err(refusal);
+        };
+        if declined.operation == NO_DECODER
+            || super::NO_CPU_FALLBACK.try_with(|_| ()).is_some()
+            || crate::capture::is_recording_session()
+            || (crate::autograd::recording() && inputs.tensors().any(Tensor::requires_grad))
+        {
+            return Err(refusal);
+        }
+        if !crate::transfer::auto_transfer_enabled() {
+            return Err(
+                refusal.context("transfer::set_auto_transfer(true) lets the CPU compute what the device declines")
+            );
+        }
+        let mut moved = Vec::with_capacity(inputs.len());
+        for input in inputs.tensors() {
+            moved.push(input.to_device(&crate::Device::Cpu).await?);
+        }
+        let computed = match run(moved).await {
+            Ok(computed) => computed,
+            Err(error) => return Err(error.context(format!("{refusal:#}"))),
+        };
+        warn_last_resort(declined);
+        computed.to_device(&crate::Device::Dynamic(device.clone())).await
     }
-    if !crate::transfer::auto_transfer_enabled() {
-        return Err(refusal.context("transfer::set_auto_transfer(true) lets the CPU compute what the device declines"));
-    }
-    let mut moved = Vec::with_capacity(inputs.len());
-    for input in inputs.tensors() {
-        moved.push(input.to_device(&crate::Device::Cpu).await?);
-    }
-    // Erase the CPU retry here, after admission. It can re-enter the same
-    // operation without embedding its future in the ordinary execution path.
-    let computed = match run(moved).boxed_local().await {
-        Ok(computed) => computed,
-        Err(error) => return Err(error.context(format!("{refusal:#}"))),
-    };
-    warn_last_resort(declined);
-    computed.to_device(&crate::Device::Dynamic(device.clone())).await
+    .boxed_local()
 }
 
 /// Warns once for each refusal the CPU takes over.

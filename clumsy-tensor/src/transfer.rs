@@ -8,6 +8,7 @@ use crate::{
     TensorError,
 };
 use anyhow::Context;
+use futures_util::FutureExt;
 use std::{
     borrow::Cow,
     cell::Cell,
@@ -135,11 +136,15 @@ pub async fn prepare_inputs<'a>(inputs: &'a [Tensor], device: &Device) -> Result
 }
 /// Call only after operation-specific metadata/support validation. A compatible
 /// input stays borrowed; moving a value never mutates its source or the target.
+///
+/// Operations await this for an operand that may live on another owner, and
+/// usually nothing moves. The move is erased, so an operation's future holds a
+/// pointer for this arm instead of the transfer path.
 pub(crate) async fn prepare_input<'a>(source: &'a Tensor, device: DeviceRef<'_>) -> Result<Cow<'a, Tensor>> {
     if source.device().same_device(&device) {
         Ok(Cow::Borrowed(source))
     } else {
-        Ok(Cow::Owned(source.to_device(&device.to_owned()).await?))
+        Ok(Cow::Owned(source.to_device(&device.to_owned()).boxed_local().await?))
     }
 }
 /// One permission snapshot for an operation known to need a cross-owner input.

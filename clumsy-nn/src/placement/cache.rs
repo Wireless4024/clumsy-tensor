@@ -17,6 +17,7 @@ use clumsy_tensor::{
     StorageFormat,
     TensorPool,
 };
+use futures_util::FutureExt;
 use serde::Serialize;
 
 #[derive(Clone)]
@@ -395,6 +396,9 @@ impl Runtime {
                 tickets.push((block, self.blocks[block].replica.reserve()?));
             }
             self.cache.stats.reserved_bytes[owner] = missing_bytes;
+            // Loading is the cold arm of every group acquisition. The erased
+            // future keeps the archive and file-system futures out of the
+            // layout of each forward future that can reach this group.
             let loaded = async {
                 let mut loaded = Vec::new();
                 let mut pending = 0u64;
@@ -417,6 +421,7 @@ impl Runtime {
                 }
                 Ok::<_, crate::Error>(loaded)
             }
+            .boxed_local()
             .await;
             self.cache.stats.reserved_bytes[owner] = 0;
             match loaded {

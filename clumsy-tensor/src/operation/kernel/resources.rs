@@ -5,6 +5,7 @@
 //! needs a native driver's device facts.
 use super::*;
 use crate::DynamicDevice;
+use crate::storage::DynamicAllocation;
 use clumsy_compute::Passes;
 use clumsy_kernels::backend::{
     Access,
@@ -16,6 +17,7 @@ use clumsy_kernels::backend::{
     ResourceView,
     UnsupportedOperation,
 };
+use futures_util::future::LocalBoxFuture;
 use std::{
     cell::RefMut,
     rc::Rc,
@@ -234,10 +236,12 @@ fn ranges(
         .collect()
 }
 
-async fn temporaries(owner: &Device, scratch: &[usize], dtype: crate::DType) -> Result<Vec<Allocation>> {
+async fn temporaries(device: &DynamicDevice, scratch: &[usize], dtype: crate::DType) -> Result<Vec<Allocation>> {
     let mut allocations = Vec::with_capacity(scratch.len());
     for bytes in scratch {
-        allocations.push(Allocation::new_format(*bytes, StorageFormat::Dense(dtype), owner.as_ref()).await?);
+        allocations.push(Allocation::Dynamic(
+            DynamicAllocation::new(StorageFormat::Dense(dtype), *bytes, device).await?,
+        ));
     }
     Ok(allocations)
 }
@@ -369,53 +373,61 @@ pub(super) async unsafe fn launch_fresh<A, W>(
 /// the first pass initializes every scratch byte and the second writes all
 /// fresh outputs. All leases remain held until the last submission. The
 /// caller must prove full initialization before publishing any scratch.
-pub(crate) async unsafe fn launch_family<A, W>(
-    owner: &Device,
-    device: &DynamicDevice,
-    module: &Module,
-    inputs: &[&Tensor],
-    reads: &[&Allocation],
-    outputs: &[ValueSpec],
-    (scratch_dtype, scratch): (crate::DType, &[usize]),
-    bind: impl FnOnce(&[Input<'_>], &[Output<'_>], &[Scratch]) -> Result<Passes<(TypedKernel<A, W>, A)>>,
-) -> Result<(Vec<Allocation>, Vec<Allocation>)> {
-    if outputs.iter().all(|v| v.layout.is_empty()) {
-        return Ok((fresh(owner, outputs).await?, Vec::new()));
-    }
-    let destinations = outputs.iter().map(|value| output_bytes(value).map(Extent::fresh));
-    let extents = ranges(reads, destinations, scratch)?;
-    let passes = bind_values(inputs, outputs, &extents, false, bind)?.try_map(|(entry, args)| {
-        let kernel = Kernel::new(owner, module, &entry);
-        offer(&kernel, device, &extents, || Ok(args))
-    })?;
-    let bindings = Bindings {
-        module: device.load_module(module).await?,
-        extents,
-    };
-    let mut allocations = fresh(owner, outputs).await?;
-    let scratch = temporaries(owner, scratch, scratch_dtype).await?;
-    let writes = allocations.iter_mut().collect::<Vec<_>>();
-    let mut initialized = Initialized::Neither;
-    for launch in passes {
-        // SAFETY: leases cover every trial and submission. Only a submitted
-        // producer grants its consumer access to initialized scratch.
-        unsafe {
-            dispatch(
-                device,
-                module,
-                &bindings,
-                &launch,
-                reads,
-                &writes,
-                &scratch,
-                initialized,
-            )
-            .await?
-            .run()?;
+///
+/// The whole launch is one boxed future. Every fresh launch on a dynamic
+/// device passes through here, so each operation that can reach one holds a
+/// pointer in place of the bindings, the provider's allocations and its
+/// prepared command. The buffers inside come straight from the provider.
+pub(crate) unsafe fn launch_family<'a, A: 'a, W: 'a>(
+    owner: &'a Device,
+    device: &'a DynamicDevice,
+    module: &'a Module,
+    inputs: &'a [&'a Tensor],
+    reads: &'a [&'a Allocation],
+    outputs: &'a [ValueSpec],
+    (scratch_dtype, scratch): (crate::DType, &'a [usize]),
+    bind: impl FnOnce(&[Input<'_>], &[Output<'_>], &[Scratch]) -> Result<Passes<(TypedKernel<A, W>, A)>> + 'a,
+) -> LocalBoxFuture<'a, Result<(Vec<Allocation>, Vec<Allocation>)>> {
+    async move {
+        if outputs.iter().all(|v| v.layout.is_empty()) {
+            return Ok((fresh(device, outputs).await?, Vec::new()));
         }
-        initialized = Initialized::Scratch;
+        let destinations = outputs.iter().map(|value| output_bytes(value).map(Extent::fresh));
+        let extents = ranges(reads, destinations, scratch)?;
+        let passes = bind_values(inputs, outputs, &extents, false, bind)?.try_map(|(entry, args)| {
+            let kernel = Kernel::new(owner, module, &entry);
+            offer(&kernel, device, &extents, || Ok(args))
+        })?;
+        let bindings = Bindings {
+            module: device.load_module(module).await?,
+            extents,
+        };
+        let mut allocations = fresh(device, outputs).await?;
+        let scratch = temporaries(device, scratch, scratch_dtype).await?;
+        let writes = allocations.iter_mut().collect::<Vec<_>>();
+        let mut initialized = Initialized::Neither;
+        for launch in passes {
+            // SAFETY: leases cover every trial and submission. Only a submitted
+            // producer grants its consumer access to initialized scratch.
+            unsafe {
+                dispatch(
+                    device,
+                    module,
+                    &bindings,
+                    &launch,
+                    reads,
+                    &writes,
+                    &scratch,
+                    initialized,
+                )
+                .await?
+                .run()?;
+            }
+            initialized = Initialized::Scratch;
+        }
+        Ok((allocations, scratch))
     }
-    Ok((allocations, scratch))
+    .boxed_local()
 }
 
 fn output_bytes(value: &ValueSpec) -> Result<usize> {
@@ -427,10 +439,12 @@ fn output_bytes(value: &ValueSpec) -> Result<usize> {
         .ok_or_else(|| TensorError::StorageBounds.into())
 }
 
-async fn fresh(owner: &Device, outputs: &[ValueSpec]) -> Result<Vec<Allocation>> {
+async fn fresh(device: &DynamicDevice, outputs: &[ValueSpec]) -> Result<Vec<Allocation>> {
     let mut allocations = Vec::with_capacity(outputs.len());
     for value in outputs {
-        allocations.push(Allocation::new_format(output_bytes(value)?, value.format, owner.as_ref()).await?);
+        allocations.push(Allocation::Dynamic(
+            DynamicAllocation::new(value.format, output_bytes(value)?, device).await?,
+        ));
     }
     Ok(allocations)
 }
@@ -596,7 +610,7 @@ pub(super) async unsafe fn prepare_into<'buffers, A, W>(
             bind,
         )
         .await?;
-        let scratch = temporaries(kernel.owner, scratch, crate::DType::U8).await?;
+        let scratch = temporaries(device, scratch, crate::DType::U8).await?;
         // SAFETY: writable_specs checked disjoint destinations. The retained
         // Storage reads/writes grant access through preparation and replay;
         // caller guarantees the packet and entry contract.

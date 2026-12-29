@@ -431,23 +431,31 @@ impl VarBuilder {
     /// wins; sibling builders from the original ungrouped builder stay independent.
     /// Membership publishes only after the callback succeeds. Escaped scoped
     /// builders reject subsequent state requests. This does not acquire memory.
-    pub async fn with_group<T>(
-        &self,
-        kind: impl Into<String>,
-        build: impl AsyncFnOnce(Self) -> Result<T>,
-    ) -> Result<T> {
-        if self.group.is_some() {
-            return self.group_work(build(self.clone())).await;
+    ///
+    /// Builders nest a group inside a group all the way down a model, and each
+    /// runs once, at construction. The whole future is erased, so a model's
+    /// load future holds one pointer per nested module instead of that
+    /// module's builder.
+    pub fn with_group<'a, T: 'a>(
+        &'a self,
+        kind: impl Into<String> + 'a,
+        build: impl AsyncFnOnce(Self) -> Result<T> + 'a,
+    ) -> LocalBoxFuture<'a, Result<T>> {
+        async move {
+            if self.group.is_some() {
+                return self.group_work(build(self.clone())).await;
+            }
+            self.backend.check_group_declaration()?;
+            let declaration = self.groups.begin(&self.prefix, kind.into())?;
+            let variables = Self {
+                group: Some(declaration.scope.clone()),
+                ..self.clone()
+            };
+            let result = build(variables).await?;
+            declaration.complete()?;
+            Ok(result)
         }
-        self.backend.check_group_declaration()?;
-        let declaration = self.groups.begin(&self.prefix, kind.into())?;
-        let variables = Self {
-            group: Some(declaration.scope.clone()),
-            ..self.clone()
-        };
-        let result = build(variables).await?;
-        declaration.complete()?;
-        Ok(result)
+        .boxed_local()
     }
     pub fn residency_groups(&self) -> Result<Vec<crate::ResidencyGroup>> {
         self.groups.snapshot()

@@ -168,6 +168,10 @@ mod native {
         outputs: Option<&[usize]>,
         mut forward: impl AsyncFnMut(&mut C, &Bindings) -> Result<DecodeOutput>,
     ) -> Result<Replayed> {
+        // `forward` is a model's whole decode step. The transfer arm runs it
+        // once per step, recording runs it three times and a steady replay
+        // never does. Each call boxes its future, which keeps the model's
+        // layers out of the layout of the future that awaits this block.
         // A verification step may supply the proposal embeddings directly. The
         // bound input, not the host anchor, has one row per verified token.
         let block_rows = outputs.map(|_| hidden.layout().dim(0));
@@ -234,7 +238,7 @@ mod native {
                 Some(placement) => Some(placement.prepare_execution(&device).await?),
                 None => None,
             };
-            let output = forward(cache, &inputs).await?;
+            let output = Box::pin(forward(cache, &inputs)).await?;
             if let Some(execution) = execution {
                 execution.finish().await?;
             }
@@ -302,15 +306,15 @@ mod native {
                 Some(p) => Some(p.prepare_execution(&device).await?),
                 None => None,
             };
-            drop(forward(cache, &inputs).await?);
+            drop(Box::pin(forward(cache, &inputs)).await?);
             let mut frame = NativeGraphCapture::record(&device)?;
-            drop(forward(cache, &inputs).await?);
+            drop(Box::pin(forward(cache, &inputs)).await?);
             // SAFETY: provisional results were dropped; only this synchronous
             // stream scope reuses the recorded allocations.
             unsafe {
                 frame.begin_capture()?;
             }
-            let output = forward(cache, &inputs).await;
+            let output = Box::pin(forward(cache, &inputs)).await;
             let graph = frame.finish();
             let output = output?;
             let mut graph = graph?;

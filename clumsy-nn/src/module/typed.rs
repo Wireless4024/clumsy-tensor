@@ -148,36 +148,70 @@ fn parameters<'a, M: ModuleImpl>(signature: &Signature, inputs: &'a [Tensor]) ->
     M::Parameters::from_slice(inputs).ok_or_else(|| anyhow::anyhow!("{} rejected parameters", M::module_name()))
 }
 
+fn checked<O: ModuleOutput>(signature: &Signature, output: O) -> Result<O> {
+    signature.check_outputs(output.as_tensors().len())?;
+    Ok(output)
+}
+
+/// How much of its surroundings a typed forward has settled on entry to [`run`].
+#[derive(Clone, Copy)]
+pub(crate) enum Settled {
+    /// Nothing yet: the call comes from `forward_t`.
+    Nothing,
+    /// The module's tuning scope.
+    Tuning,
+    /// The capture scope as well, and whether this module is the capture's root.
+    Capture { root: bool },
+}
+
+// The forward boundary. Each future awaited on the way to forward_impl_t is
+// one more level in the layout of every caller's future, and modules nest, so
+// forward_t returns this function's future and nothing here wraps the forward.
+// The tuning scope and capture erase their own futures and re-enter with what
+// they settled; a group's scope is entered and finished beside the forward
+// instead of around it.
 pub(crate) async fn run<M: ModuleImpl>(
     module: &M,
     inputs: &[Tensor],
     train: bool,
-    capture_root: bool,
+    settled: Settled,
 ) -> Result<M::Output> {
+    if matches!(settled, Settled::Nothing)
+        && let Some(context) = module.tuning_context()
+    {
+        return context.scope(|| run(module, inputs, train, Settled::Tuning)).await;
+    }
+    let capture_root = match settled {
+        Settled::Capture { root } => root,
+        _ if crate::capture::is_active() => {
+            return crate::capture::typed_forward(module, inputs, train).await;
+        }
+        _ => false,
+    };
     let signature = module.signature();
     let params = parameters::<M>(&signature, inputs)?;
-    let forward = async |params: &M::Parameters| {
-        let output = module.forward_impl_t(params, train).await?;
-        signature.check_outputs(output.as_tensors().len())?;
-        Ok(output)
-    };
     if let Some(group) = module.execution_group() {
         module.validate_placement_inputs(params)?;
         // Group admission rejects capture before loading weights or recording a boundary.
-        return group
-            .execute(inputs, train, async |prepared| {
-                let params = M::Parameters::from_slice(prepared)
-                    .ok_or_else(|| anyhow::anyhow!("module rejected prepared parameters"))?;
-                forward(params).await
-            })
-            .await;
+        return crate::placement::execution_span(async {
+            let scope = group.enter(inputs, train).await?;
+            let output = match M::Parameters::from_slice(scope.inputs()) {
+                Some(params) => module
+                    .forward_impl_t(params, train)
+                    .await
+                    .and_then(|output| checked(&signature, output)),
+                None => Err(anyhow::anyhow!("module rejected prepared parameters")),
+            };
+            scope.finish(output).await
+        })
+        .await;
     }
     if capture_root {
         for (name, value) in signature.inputs.iter().zip(inputs) {
             crate::capture::input(name, value)?;
         }
     }
-    let output = forward(params).await?;
+    let output = checked(&signature, module.forward_impl_t(params, train).await?)?;
     if capture_root {
         for (name, tensor) in signature.outputs.iter().zip(output.as_tensors()) {
             crate::capture::output(name, tensor)?;
@@ -204,17 +238,8 @@ impl<M: ModuleImpl> Module for M {
         self.forward_t(std::slice::from_ref(input), train)
     }
     #[inline]
-    async fn forward_t(&self, inputs: &[Tensor], train: bool) -> Result<M::Output> {
-        let forward = async {
-            if crate::capture::is_active() {
-                return crate::capture::typed_forward(self, inputs, train).await;
-            }
-            run(self, inputs, train, false).await
-        };
-        match self.tuning_context() {
-            Some(context) => context.scope(|| forward).await,
-            None => forward.await,
-        }
+    fn forward_t(&self, inputs: &[Tensor], train: bool) -> impl Future<Output = Result<M::Output>> {
+        run(self, inputs, train, Settled::Nothing)
     }
     async fn forward_into(&self, inputs: &[Tensor], outputs: &mut Vec<Tensor>, train: bool) -> Result<()> {
         outputs.clear();

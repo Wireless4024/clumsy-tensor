@@ -26,6 +26,10 @@ use clumsy_kernels::nn::{
         QuantizedMatmulKernel,
     },
 };
+use futures_util::{
+    FutureExt,
+    future::LocalBoxFuture,
+};
 
 #[cfg(feature = "ggml")]
 mod rms;
@@ -544,30 +548,36 @@ pub(super) fn dense_product_offered(device: &crate::DynamicDevice, lhs: &Tensor,
 /// matrix whose transpose is in storage order decodes there, as whole blocks,
 /// and stays a transposed operand. The dense copy of the weight view lives
 /// only for this product.
-pub(super) async fn dense_product(lhs: &Tensor, rhs: &Tensor) -> Result<Tensor> {
-    let weight = rhs.detach();
-    let dense = match storage_order(&weight)? {
-        Some(stored) => decoded(&stored).await?.permute(&[1, 0])?,
-        None => decoded(&weight).await?,
-    };
-    let activation = lhs.detach();
-    if activation.dtype() == dense.dtype() && dense.dtype() != DType::F32 {
-        return super::dense::matmul(&activation, &dense, Default::default()).await;
+///
+/// Decoding a whole weight dwarfs one allocation, so the future is erased: the
+/// decode, both casts and the dense product stay out of every matmul future.
+pub(super) fn dense_product<'a>(lhs: &'a Tensor, rhs: &'a Tensor) -> LocalBoxFuture<'a, Result<Tensor>> {
+    async move {
+        let weight = rhs.detach();
+        let dense = match storage_order(&weight)? {
+            Some(stored) => decoded(&stored).await?.permute(&[1, 0])?,
+            None => decoded(&weight).await?,
+        };
+        let activation = lhs.detach();
+        if activation.dtype() == dense.dtype() && dense.dtype() != DType::F32 {
+            return super::dense::matmul(&activation, &dense, Default::default()).await;
+        }
+        // Operands of two dtypes widen exactly to F32, and the narrow decoded
+        // weight is released before the product.
+        let activation = activation.to_dtype(DType::F32).await?;
+        let dense = {
+            let narrow = dense;
+            narrow.to_dtype(DType::F32).await?
+        };
+        let prepared = super::prepare(&activation, &dense)?;
+        let result = super::wide_matmul(&activation, &dense, prepared, Default::default()).await?;
+        if lhs.dtype() == DType::F32 {
+            Ok(result)
+        } else {
+            result.to_dtype(lhs.dtype()).await
+        }
     }
-    // Operands of two dtypes widen exactly to F32, and the narrow decoded
-    // weight is released before the product.
-    let activation = activation.to_dtype(DType::F32).await?;
-    let dense = {
-        let narrow = dense;
-        narrow.to_dtype(DType::F32).await?
-    };
-    let prepared = super::prepare(&activation, &dense)?;
-    let result = super::wide_matmul(&activation, &dense, prepared, Default::default()).await?;
-    if lhs.dtype() == DType::F32 {
-        Ok(result)
-    } else {
-        result.to_dtype(lhs.dtype()).await
-    }
+    .boxed_local()
 }
 
 async fn product(inputs: [Tensor; 2], prepared: PreparedMatmul, operand: Operand) -> Result<Tensor> {

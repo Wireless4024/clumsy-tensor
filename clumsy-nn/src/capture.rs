@@ -28,6 +28,10 @@ use anyhow::{
 };
 pub use clumsy_tensor::TensorOutputs;
 use clumsy_tensor::capture as recording;
+use futures_util::{
+    FutureExt,
+    future::LocalBoxFuture,
+};
 pub use recording::{
     CapturedState,
     if_capture,
@@ -145,11 +149,13 @@ pub(crate) fn adaptation_scope(plan: Option<&crate::LoraPlan>) -> Result<Adaptat
 }
 // The typed wrapper, not model authors, supplies boundaries and nested scopes.
 // No recorder borrow spans the user's forward, and no state callback runs when off.
-pub(crate) fn typed_forward<M: ModuleImpl>(
-    module: &M,
-    inputs: &[Tensor],
+// Recording is the cold arm of every typed forward. The erased future keeps its
+// context and scope futures out of the layout of each module's forward future.
+pub(crate) fn typed_forward<'a, M: ModuleImpl>(
+    module: &'a M,
+    inputs: &'a [Tensor],
     train: bool,
-) -> impl core::future::Future<Output = Result<M::Output>> {
+) -> LocalBoxFuture<'a, Result<M::Output>> {
     in_context(move || {
         recording::scope(M::module_name(), async move {
             recording::evaluation(train)?;
@@ -164,9 +170,10 @@ pub(crate) fn typed_forward<M: ModuleImpl>(
             }
             CONTEXT.with(|context| context.module_depth.set(next));
             let _depth = Depth(previous);
-            crate::module::typed::run(module, inputs, train, root).await
+            crate::module::typed::run(module, inputs, train, crate::module::typed::Settled::Capture { root }).await
         })
     })
+    .boxed_local()
 }
 
 /// An observed forward recipe and independent snapshots of its anonymous constants.

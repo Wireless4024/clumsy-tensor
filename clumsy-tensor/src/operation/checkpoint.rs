@@ -50,25 +50,26 @@ fn matching_domain(inputs: &[Tensor], outputs: &[OutputSpec]) -> bool {
 /// Boundary values are shared, not snapshotted; do not mutate them before reuse.
 /// Graph derivatives may retain replay-created values. Capture is unsupported.
 /// Metadata checks detect incompatible results, not arbitrary nondeterminism.
-pub fn region<const I: usize, const O: usize>(
-    inputs: &[Tensor; I],
+pub fn region<'a, const I: usize, const O: usize>(
+    inputs: &'a [Tensor; I],
     outputs: [OutputSpec; O],
     replay: impl AsyncFn(&[Tensor; I]) -> Result<[Tensor; O]> + 'static,
-) -> impl Future<Output = Result<[Tensor; O]>> {
+) -> LocalBoxFuture<'a, Result<[Tensor; O]>> {
     run_region(inputs, Some(outputs), async move |ports| {
         replay(ports.try_into().expect("unchanged boundary arity")).await
     })
+    .boxed_local()
 }
 
 /// Checkpoint a module whose installed parameters determine both the input
 /// arity and output cotangent precision. Run its ordinary forward, inspect the
 /// actual output contracts, then drop its interior tape before the next block.
 /// The repeatability and explicit dependency requirements of [`region`] apply.
-pub fn inferred_region<const O: usize>(
-    inputs: &[Tensor],
+pub fn inferred_region<'a, const O: usize>(
+    inputs: &'a [Tensor],
     replay: impl AsyncFn(&[Tensor]) -> Result<[Tensor; O]> + 'static,
-) -> impl Future<Output = Result<[Tensor; O]>> {
-    run_region(inputs, None, replay)
+) -> LocalBoxFuture<'a, Result<[Tensor; O]>> {
+    run_region(inputs, None, replay).boxed_local()
 }
 
 fn validate_inputs<const O: usize>(inputs: &[Tensor]) -> Result<()> {
@@ -100,6 +101,10 @@ fn validate_outputs(owner: crate::DeviceRef<'_>, outputs: &[OutputSpec]) -> Resu
     Ok(())
 }
 
+// A region is a whole block of the model. Both entry points erase this future,
+// so the block's interior stays out of the layout of the future that awaits the
+// region; the eager forward beside it in a caller is then the deeper of the two
+// arms.
 async fn run_region<const O: usize>(
     inputs: &[Tensor],
     declared: Option<[OutputSpec; O]>,
