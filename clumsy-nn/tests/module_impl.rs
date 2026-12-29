@@ -44,8 +44,7 @@ async fn destructured_parameters_derive_names_and_borrow_the_original_elements()
     let mut result = Vec::with_capacity(1);
     dynamic.forward_into(&inputs, &mut result, false).await?;
     assert_eq!(result[0].as_slice::<f32>()?, [5.]);
-    let error = dynamic.forward_single(&inputs[0]).await.unwrap_err().to_string();
-    assert!(error.contains("xs") && error.contains("arg"), "{error}");
+    assert_eq!(dynamic.forward_single(&inputs[0]).await.unwrap_err().to_string(), error);
     assert!(result[0].as_slice::<f32>()?.iter().all(|x| *x == 5.));
     Ok(())
 }

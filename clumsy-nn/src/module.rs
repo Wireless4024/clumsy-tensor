@@ -41,20 +41,10 @@ pub trait Module {
     }
     async fn forward_t(&self, inputs: &[Tensor], train: bool) -> Result<Self::Output> {
         let signature = self.signature();
-        ensure!(
-            inputs.len() == signature.inputs.len(),
-            "module expects inputs {:?}, got {}",
-            signature.inputs,
-            inputs.len()
-        );
+        signature.check_inputs(inputs.len())?;
         let mut outputs = Vec::with_capacity(signature.outputs.len());
         self.forward_into(inputs, &mut outputs, train).await?;
-        ensure!(
-            outputs.len() == signature.outputs.len(),
-            "module expects outputs {:?}, got {}",
-            signature.outputs,
-            outputs.len()
-        );
+        signature.check_outputs(outputs.len())?;
         Self::Output::from_vec(outputs)
     }
     /// Evaluate one borrowed input, preserving this module's output type.
@@ -120,22 +110,12 @@ impl DynModule {
     pub async fn forward_into(&self, inputs: &[Tensor], outputs: &mut Vec<Tensor>, train: bool) -> Result<()> {
         outputs.clear();
         clumsy_tensor::capture::evaluation(train)?;
-        ensure!(
-            inputs.len() == self.signature().inputs.len(),
-            "module expects {} inputs {:?}, got {}",
-            self.signature().inputs.len(),
-            self.signature().inputs,
-            inputs.len()
-        );
-        let result = self.module.invoke(inputs, outputs, train).await.and_then(|()| {
-            ensure!(
-                outputs.len() == self.signature().outputs.len(),
-                "module returned {} outputs, expected {}",
-                outputs.len(),
-                self.signature().outputs.len()
-            );
-            Ok(())
-        });
+        self.signature.check_inputs(inputs.len())?;
+        let result = self
+            .module
+            .invoke(inputs, outputs, train)
+            .await
+            .and_then(|()| self.signature.check_outputs(outputs.len()));
         if result.is_err() {
             outputs.clear();
         }

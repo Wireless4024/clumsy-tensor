@@ -138,39 +138,57 @@ pub trait ModuleImpl {
     async fn forward_impl_t(&self, parameters: &Self::Parameters, train: bool) -> Result<Self::Output>;
 }
 
-pub(crate) fn parameters<M: ModuleImpl>(inputs: &[Tensor]) -> Result<&M::Parameters> {
-    let parameters = M::Parameters::from_slice(inputs).ok_or_else(|| {
-        anyhow::anyhow!(
-            "{} expects {} inputs {:?}, got {}",
-            M::module_name(),
-            M::parameter_count(),
-            M::parameter_names(),
-            inputs.len()
-        )
-    })?;
+fn parameters<'a, M: ModuleImpl>(signature: &Signature, inputs: &'a [Tensor]) -> Result<&'a M::Parameters> {
     ensure!(
-        M::parameter_names().len() == M::parameter_count(),
+        signature.inputs.len() == M::parameter_count(),
         "{} has inconsistent parameter names",
         M::module_name()
     );
-    Ok(parameters)
+    signature.check_inputs(inputs.len())?;
+    M::Parameters::from_slice(inputs).ok_or_else(|| anyhow::anyhow!("{} rejected parameters", M::module_name()))
 }
 
-pub(crate) fn checked_output<M: ModuleImpl>(output: M::Output) -> Result<M::Output> {
-    ensure!(
-        output.as_tensors().len() == M::output_names().len(),
-        "{} expects outputs {:?}, returned {}",
-        M::module_name(),
-        M::output_names(),
-        output.as_tensors().len()
-    );
+pub(crate) async fn run<M: ModuleImpl>(
+    module: &M,
+    inputs: &[Tensor],
+    train: bool,
+    capture_root: bool,
+) -> Result<M::Output> {
+    let signature = module.signature();
+    let params = parameters::<M>(&signature, inputs)?;
+    let forward = async |params: &M::Parameters| {
+        let output = module.forward_impl_t(params, train).await?;
+        signature.check_outputs(output.as_tensors().len())?;
+        Ok(output)
+    };
+    if let Some(group) = module.execution_group() {
+        module.validate_placement_inputs(params)?;
+        // Group admission rejects capture before loading weights or recording a boundary.
+        return group
+            .execute(inputs, train, async |prepared| {
+                let params = M::Parameters::from_slice(prepared)
+                    .ok_or_else(|| anyhow::anyhow!("module rejected prepared parameters"))?;
+                forward(params).await
+            })
+            .await;
+    }
+    if capture_root {
+        for (name, value) in signature.inputs.iter().zip(inputs) {
+            crate::capture::input(name, value)?;
+        }
+    }
+    let output = forward(params).await?;
+    if capture_root {
+        for (name, tensor) in signature.outputs.iter().zip(output.as_tensors()) {
+            crate::capture::output(name, tensor)?;
+        }
+    }
     Ok(output)
 }
 impl<M: ModuleImpl> Module for M {
     type Output = M::Output;
     fn placement_group(&self, inputs: &[Tensor]) -> Result<Option<crate::ExecutionGroup>> {
-        let parameters =
-            M::Parameters::from_slice(inputs).ok_or_else(|| anyhow::anyhow!("module input count mismatch"))?;
+        let parameters = parameters::<M>(&self.signature(), inputs)?;
         self.validate_placement_inputs(parameters)?;
         Ok(self.execution_group().cloned())
     }
@@ -191,19 +209,7 @@ impl<M: ModuleImpl> Module for M {
             if crate::capture::is_active() {
                 return crate::capture::typed_forward(self, inputs, train).await;
             }
-            let params = parameters::<M>(inputs)?;
-            if let Some(group) = self.execution_group() {
-                self.validate_placement_inputs(params)?;
-                group
-                    .execute(inputs, train, async |prepared| {
-                        let params = M::Parameters::from_slice(prepared)
-                            .ok_or_else(|| anyhow::anyhow!("module rejected prepared parameters"))?;
-                        checked_output::<M>(self.forward_impl_t(params, train).await?)
-                    })
-                    .await
-            } else {
-                checked_output::<M>(self.forward_impl_t(params, train).await?)
-            }
+            run(self, inputs, train, false).await
         };
         match self.tuning_context() {
             Some(context) => context.scope(|| forward).await,

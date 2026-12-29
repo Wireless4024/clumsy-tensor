@@ -157,10 +157,6 @@ pub(crate) fn typed_forward<M: ModuleImpl>(
     inputs: &[Tensor],
     train: bool,
 ) -> impl core::future::Future<Output = Result<M::Output>> {
-    use crate::module::typed::{
-        checked_output,
-        parameters,
-    };
     in_context(move || {
         recording::scope(M::module_name(), async move {
             recording::evaluation(train)?;
@@ -175,24 +171,7 @@ pub(crate) fn typed_forward<M: ModuleImpl>(
             }
             CONTEXT.with(|context| context.module_depth.set(next));
             let _depth = Depth(previous);
-            let params = parameters::<M>(inputs)?;
-            // A placed module must fail admission before any weight loads.
-            if let Some(group) = module.execution_group() {
-                module.validate_placement_inputs(params)?;
-                group.check_execution(inputs, train)?;
-            }
-            if root {
-                for (name, value) in M::parameter_names().iter().zip(inputs) {
-                    input(name, value)?;
-                }
-            }
-            let value = checked_output::<M>(module.forward_impl_t(params, train).await?)?;
-            if root {
-                for (name, tensor) in M::output_names().iter().zip(value.as_tensors()) {
-                    output(name, tensor)?;
-                }
-            }
-            Ok(value)
+            crate::module::typed::run(module, inputs, train, root).await
         })
     })
 }
@@ -322,7 +301,7 @@ fn reserve_explicit_state(
     names.extend(module.bindings.values().cloned());
     let variables = variables.pp(&module.scope).with_bindings(&module.bindings)?;
     match (module.kind.as_str(), module.version) {
-        ("clumsy.control.no_grad", 1) => {
+        (crate::builtin::WithoutGrad::KEY, crate::builtin::WithoutGrad::VERSION) => {
             let inner: ModuleSpec = serde_json::from_value(module.config.clone())?;
             reserve_explicit_state(&inner, &variables, names)?;
         }
@@ -511,7 +490,7 @@ fn graph(trace: recording::Trace, frozen: &BTreeSet<std::rc::Rc<str>>) -> Result
             bindings: node.operation.bindings,
         };
         if !node.gradients {
-            module = ModuleSpec::new("clumsy.control.no_grad", 1, module)?;
+            module = ModuleSpec::typed::<crate::builtin::WithoutGrad>(module)?;
         }
         let inputs = node
             .inputs

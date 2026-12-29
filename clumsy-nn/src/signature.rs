@@ -84,6 +84,20 @@ impl Signature {
             outputs: PortNames::owned(outputs),
         }
     }
+    pub(crate) fn check_inputs(&self, actual: usize) -> Result<()> {
+        Self::check_count("inputs", &self.inputs, actual)
+    }
+    pub(crate) fn check_outputs(&self, actual: usize) -> Result<()> {
+        Self::check_count("outputs", &self.outputs, actual)
+    }
+    fn check_count(kind: &str, ports: &PortNames, actual: usize) -> Result<()> {
+        ensure!(
+            actual == ports.len(),
+            "module expects {} {kind} {ports:?}, got {actual}",
+            ports.len()
+        );
+        Ok(())
+    }
     pub fn validate(&self) -> Result<()> {
         for (kind, names) in [("input", &self.inputs), ("output", &self.outputs)] {
             for (i, name) in names.iter().enumerate() {
