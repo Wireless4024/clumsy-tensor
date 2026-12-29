@@ -110,10 +110,12 @@ weight fields. Those folder roles do not imply encoding compatibility; see the
 ## Export to a new alias
 
 Choose **Export** on an available source, then enter a new output alias. The
-result is a native safetensors bundle containing weights, model configuration
-and chat assets. The source files remain unchanged.
+result is a native safetensors bundle containing text model weights, model
+configuration and chat assets. The source files remain unchanged. Library
+exports omit vision components. For supported multimodal models, use the
+[CLI with `export --images`](serving.md#export-a-portable-model) to include them.
 
-Under **Base encoding**, choose **Copy unchanged** to preserve all weight
+Under **Base encoding**, choose **Copy unchanged** to keep the original weight
 encodings. For GGUF this is the only option: use a `ggml` build and a complete
 text model with a supported embedded tokenizer and chat template. The Library
 does not write GGUF or accept a separate chat assets directory.

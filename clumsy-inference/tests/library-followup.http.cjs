@@ -321,6 +321,8 @@ async function browserReview(base, root) {
     await page.screenshot({ path: path.join(root, "compiled-encoding-mobile.png") });
     await page.locator("#export-all-layers").uncheck();
     await page.locator("#export-format").selectOption("copy");
+    assert.match(await dialog.locator(".encoding-summary").innerText(), /without vision components/);
+    assert.equal(await dialog.locator("#export-source-suggestions").getAttribute("aria-label"), "Library sources to export");
     assert.equal(await page.locator("#export-policy").isVisible(), false);
     assert.equal(await page.locator("#export-layers").isDisabled(), true);
     assert.equal(await page.locator("#export-alias").inputValue(), "bf16-copy");

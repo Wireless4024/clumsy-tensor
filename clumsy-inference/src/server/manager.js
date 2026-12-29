@@ -442,7 +442,7 @@ function modelManager(request = api) {
           return { ...result, items: (result.items || []).filter(item => item.value.startsWith("@"))
             .map(item => ({ ...item, disabled: item.cached === false })) };
         }, {
-          label: "Library sources to quantize", minLength: 1,
+          label: "Library sources to export", minLength: 1,
           onInput: value => { this.exportSource = value; this.suggestExportAlias(); },
           onSelect: item => { this.exportSource = item.value; this.suggestExportAlias(); }
         });
@@ -604,7 +604,7 @@ function modelManager(request = api) {
     },
     encodingLabel(format) { return this.encoding?.formats?.find(item => item.id === format)?.label || format || "Unchanged"; },
     get exportRecipeSummary() {
-      if (this.copyUnchanged) return "Copy all weights with their original encodings. GGUF requires a complete model and compatible chat assets.";
+      if (this.copyUnchanged) return "Copy text model weights in their original encodings, without vision components. GGUF requires a complete text model with embedded chat assets.";
       if (this.exportPreset === "uniform") return `${this.encodingLabel(this.exportFormat)} for eligible projections in selected layers.`;
       const tiers = this.exportTierFormats.map(format => this.encodingLabel(format));
       return tiers.length === 3 ? `Early third: ${tiers[0]} · Middle third: ${tiers[1]} · Final third: ${tiers[2]}. Layer positions use the original model depth.` : "Select a base encoding with a balanced policy.";
@@ -697,7 +697,7 @@ function modelManager(request = api) {
     },
     exportJobRecipe(job) {
       const encoding = job?.encoding;
-      if (!encoding) return "Copy unchanged · All weights";
+      if (!encoding) return "Copy unchanged · Text model weights";
       return `${this.encodingLabel(encoding.format)} · ${encoding.preset === "balanced" ? "Balanced depth tiers" : "Uniform"}${encoding.layers ? ` · ${encoding.layers.length} selected layers` : " · All layers"}`;
     },
     updateExportNotice() {
