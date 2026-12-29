@@ -106,7 +106,13 @@ async fn direct_text_loaders_match_stock_and_sidecar_free_native() -> Result<()>
         let model = AutoTransformerModel::load(&stock, Device::from_env()?, lanes()).await?;
         let expected = to_le_bytes(&model.forward(&tokens, Logits::All).await?).await?;
         let dir = Directory::new()?;
-        let native = model.export(&dir.0, Default::default()).await?.index;
+        let native = model
+            .export(
+                &dir.0,
+                clumsy_transformer::TransformerExport::Shards(Default::default()),
+            )
+            .await?
+            .index;
         drop(model);
         for path in [&stock, &native] {
             check_direct_text(family, path, &tokens, &expected).await?;
@@ -279,7 +285,13 @@ async fn native_sampling_hints_survive_export_and_reload_without_sidecars() -> R
         }
         let model = AutoTransformerModel::load(&stock.0, Device::Cpu, lanes()).await?;
         let native = Directory::new()?;
-        let index = model.export(&native.0, Default::default()).await?.index;
+        let index = model
+            .export(
+                &native.0,
+                clumsy_transformer::TransformerExport::Shards(Default::default()),
+            )
+            .await?
+            .index;
         let source = PretrainedSource::resolve(index.to_str().unwrap(), Default::default()).await?;
         let expected = do_sample.map(|value| clumsy_transformer::SamplingHints {
             do_sample: Some(value),
@@ -295,7 +307,13 @@ async fn native_sampling_hints_survive_export_and_reload_without_sidecars() -> R
             .await?;
         let reloaded = plan.load(Device::Cpu).await?;
         let exported = Directory::new()?;
-        let index = reloaded.export(&exported.0, Default::default()).await?.index;
+        let index = reloaded
+            .export(
+                &exported.0,
+                clumsy_transformer::TransformerExport::Shards(Default::default()),
+            )
+            .await?
+            .index;
         fs::write(exported.0.join("generation_config.json"), "not HF")?;
         let source = PretrainedSource::resolve(index.to_str().unwrap(), Default::default()).await?;
         assert_eq!(source.load_sampling_hints().await?, expected);
@@ -632,7 +650,12 @@ async fn stock_sidecar_coexists_with_unrelated_native_metadata() -> Result<()> {
 async fn native_sources_resolve_without_sidecars_and_keep_hf_directory_precedence() -> Result<()> {
     let directory = Directory::new()?;
     let model = AutoTransformerModel::load(fixture("smollm3"), Device::Cpu, lanes()).await?;
-    let report = model.export(&directory.0, clumsy_nn::ExportOptions::default()).await?;
+    let report = model
+        .export(
+            &directory.0,
+            clumsy_transformer::TransformerExport::Shards(clumsy_nn::ExportOptions::default()),
+        )
+        .await?;
     let store = clumsy_nn::VarStore::load(&report.index, Device::Cpu, LoadMode::Inference).await?;
     let single = directory.0.join("native.safetensors");
     model.config().save_with_state(&store, &single).await?;
@@ -740,7 +763,17 @@ async fn portable_bundles_keep_config_chat_and_weights_without_source_assets() -
             )
             .await?;
         let output = directory.0.join("export.safetensors");
-        let report = model.export_bundle(&output, &assets, 17).await?;
+        let report = model
+            .export(
+                &output,
+                clumsy_transformer::TransformerExport::Bundle {
+                    assets: &assets,
+                    buffer_bytes: 17,
+                    encoding: None,
+                    observer: None,
+                },
+            )
+            .await?;
         assert_eq!(report.shards, 1);
         assert_eq!(report.buffer_bytes, 17);
         let archive = clumsy_nn::SourceArchive::open(&output).await?;
@@ -842,7 +875,12 @@ async fn generation_metadata_overrides_model_eos_and_rejects_invalid_ids_before_
         )?;
         let model = AutoTransformerModel::load(&directory.0, Device::Cpu, lanes()).await?;
         let checkpoint = Directory::new()?;
-        let report = model.export(&checkpoint.0, clumsy_nn::ExportOptions::default()).await?;
+        let report = model
+            .export(
+                &checkpoint.0,
+                clumsy_transformer::TransformerExport::Shards(clumsy_nn::ExportOptions::default()),
+            )
+            .await?;
         let reloaded = AutoTransformerModel::from_checkpoint(
             clumsy_nn::SourceArchive::open(&report.index).await?,
             Device::Cpu,
@@ -853,7 +891,17 @@ async fn generation_metadata_overrides_model_eos_and_rejects_invalid_ids_before_
         )
         .await?;
         let bundle = checkpoint.0.join("bundle.safetensors");
-        model.export_bundle(&bundle, &assets, 17).await?;
+        model
+            .export(
+                &bundle,
+                clumsy_transformer::TransformerExport::Bundle {
+                    assets: &assets,
+                    buffer_bytes: 17,
+                    encoding: None,
+                    observer: None,
+                },
+            )
+            .await?;
         let bundled = AutoTransformerModel::load(&bundle, Device::Cpu, lanes()).await?;
         // Explicit native sources use embedded EOS/configuration, not neighboring HF sidecars.
         fs::write(checkpoint.0.join("config.json"), "not json")?;

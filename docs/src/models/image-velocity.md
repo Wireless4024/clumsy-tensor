@@ -57,7 +57,7 @@ With `ggml`, `TrainingWeights::GgufQat(["proj_out".into()].into())` trains the
 output projection of an original GGUF in its source encoding. Use an encodable
 packed Linear that binds a whole tensor; a slice of `gate_up.weight` is not an
 independent GGUF replacement. Only the selected BF16 masters are trainable.
-Export through `transformer.placement().export_weight_qat(path, mode, &Default::default())`.
+Export through `transformer.placement().export(path, ExportRequest::Qat { mode, metadata: &Default::default() }).await?`.
 For `QatExport::Full`, open the exported `SourceArchive` and pass it to
 `Transformer::from_archive` with the component config. For `TrainableOnly`, first
 apply the export to the original GGUF weight source with `with_gguf_replacements`.

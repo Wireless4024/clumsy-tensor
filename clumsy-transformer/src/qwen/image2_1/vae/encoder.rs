@@ -200,7 +200,13 @@ impl Encoder {
         }))?;
         model
             .placement
-            .export_file_as_bf16(destination, buffer_bytes, &metadata)
+            .export(
+                destination,
+                clumsy_nn::ExportRequest::Bf16 {
+                    buffer_bytes,
+                    metadata: &metadata,
+                },
+            )
             .await
     }
     pub async fn load(path: impl AsRef<Path>, device: Device) -> Result<Self> {

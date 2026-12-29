@@ -324,7 +324,12 @@ async fn gemma_exact_embedding_scopes_match_stock_logits() -> Result<()> {
     .await?;
     let file = std::path::Path::new(env!("CARGO_TARGET_TMPDIR"))
         .join(format!("scoped-gemma-{}.safetensors", std::process::id()));
-    model.save_weight_qat(&file, clumsy_nn::QatExport::Full).await?;
+    model
+        .export(
+            &file,
+            clumsy_transformer::TransformerExport::Qat(clumsy_nn::QatExport::Full),
+        )
+        .await?;
     drop(model);
     let loaded =
         AutoTransformerModel::from_checkpoint(SourceArchive::open(&file).await?, device, qat_inference()).await?;
@@ -371,10 +376,18 @@ async fn q8_qat_roundtrip(env: &str, scope: &str, name: &str, invalid: &str) -> 
     let patch = dir.join("selected.safetensors");
     let full = dir.join("full.safetensors");
     assert_eq!(
-        model.save_weight_qat(&patch, QatExport::TrainableOnly).await?.tensors,
+        model
+            .export(
+                &patch,
+                clumsy_transformer::TransformerExport::Qat(QatExport::TrainableOnly)
+            )
+            .await?
+            .tensors,
         1
     );
-    model.save_weight_qat(&full, QatExport::Full).await?;
+    model
+        .export(&full, clumsy_transformer::TransformerExport::Qat(QatExport::Full))
+        .await?;
     drop(model);
     let mut original = GgufArchive::open(&base).await?.into_inference_weight_source()?;
     let mut complete = SourceArchive::open(&full).await?;
@@ -446,9 +459,17 @@ async fn selective_qat_both_exports_reload_decoder_logits() -> Result<()> {
     std::fs::create_dir(&dir)?;
     let full = dir.join("full.safetensors");
     let patch = dir.join("selected.safetensors");
-    model.save_weight_qat(&full, QatExport::Full).await?;
+    model
+        .export(&full, clumsy_transformer::TransformerExport::Qat(QatExport::Full))
+        .await?;
     assert_eq!(
-        model.save_weight_qat(&patch, QatExport::TrainableOnly).await?.tensors,
+        model
+            .export(
+                &patch,
+                clumsy_transformer::TransformerExport::Qat(QatExport::TrainableOnly)
+            )
+            .await?
+            .tensors,
         2
     );
     let config = model.config().clone();

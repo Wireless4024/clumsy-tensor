@@ -145,12 +145,14 @@ pub(crate) async fn export_bundle(options: BundleExportRequest, control: &Export
         images.validate_tokenizer(&tokenizer)?;
     }
     model
-        .export_bundle_with_encoding(
+        .export(
             &options.output,
-            &assets,
-            options.buffer_bytes,
-            options.encoding.as_ref(),
-            Some(control),
+            clumsy_transformer::TransformerExport::Bundle {
+                assets: &assets,
+                buffer_bytes: options.buffer_bytes,
+                encoding: options.encoding.as_ref(),
+                observer: Some(control),
+            },
         )
         .await
 }

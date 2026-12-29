@@ -115,7 +115,7 @@ impl Encoder {
         .await
     }
     /// Train only the BF16 output projection using `format` in each forward. Export
-    /// the speaker weights with `placement().export_weight_qat` in full mode;
+    /// the speaker weights with `clumsy_nn::ExportRequest::Qat` in full mode;
     /// [`Self::load`] reopens the archive beside the original `config.json`.
     #[cfg(feature = "ggml")]
     pub async fn load_for_output_qat(

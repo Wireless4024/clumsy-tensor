@@ -247,7 +247,7 @@ and dense-parameter training are construction-time choices, inherited by derived
 builders and separate from serialized state and layer geometry. Selecting one
 replaces the other; reapply an explicit override after loading. Automatic
 encoded-weight dispatch and imported HF configuration need no caller override.
-Imported HF tensorwide sources support `Placement::export_hf_fp8`, which retains
+Imported HF tensorwide sources support `Placement::export` with `ExportRequest::HfFp8`, which retains
 the configuration and physical tensors. Native Placement export and training
 materialization reject these sources because native state does not preserve the
 full-row activation policy. The training policy prepares FP8 operands

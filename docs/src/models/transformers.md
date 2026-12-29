@@ -618,11 +618,11 @@ For an inference model, reuse bounded immutable export:
 
 ```rust,ignore
 use clumsy_nn::{Device, ExportOptions};
-use clumsy_transformer::{AutoTransformerModel, decoder::DecoderConfig};
+use clumsy_transformer::{AutoTransformerModel, TransformerExport, decoder::DecoderConfig};
 
 let lanes = DecoderConfig { max_seq_len: 1024, ..Default::default() };
 let model = AutoTransformerModel::load("./models/smollm3", Device::Cpu, lanes).await?;
-let saved = model.export("./checkpoints/smollm3", ExportOptions::default()).await?;
+let saved = model.export("./checkpoints/smollm3", TransformerExport::Shards(ExportOptions::default())).await?;
 let reloaded = AutoTransformerModel::load(saved.index, Device::Cpu, lanes).await?;
 ```
 
@@ -636,8 +636,8 @@ A full-parameter training load saves itself as one file. LoRA and QAT loads
 are refused: their state contains the trained factors or projections only, not
 the frozen base needed to reload the model. To keep a trained adapter as a
 standalone checkpoint, use
-[`export_merged`](../training/lora.md#merge-an-adapter-into-its-base-weights);
-QAT projections are saved with `save_weight_qat`.
+[`TransformerExport::Merge`](../training/lora.md#merge-an-adapter-into-its-base-weights);
+QAT projections are saved with `TransformerExport::Qat`.
 
 ```rust,ignore
 training_model.save_training_state("./trained.safetensors").await?;
@@ -653,7 +653,7 @@ host memory; this is not the bounded immutable export path.
 `TransformerConfig::save_with_state(store, path)` writes a caller's own store
 with the text configuration only.
 `model.export` rejects full-parameter training models rather than saving stale
-source weights. On a LoRA load it writes the frozen base without the adapters.
+source weights. On a LoRA load, `Shards` and `Bundle` write the frozen base without the adapters.
 For in-memory data, use
 `AutoTransformerModel::from_checkpoint(SourceArchive::from_bytes(&bytes)?, device, options)`.
 The caller still selects load mode, devices, placement and lanes through the
@@ -665,7 +665,7 @@ Native serialization records interpreted model geometry, not HF import
 `quantization_config` hints; native codec descriptors prevent a second HF
 reinterpretation. Imported tensorwide HF FP8 models cannot use native export:
 the native scalar FP8 format does not preserve their dynamic row activation
-policy. Use `Placement::export_hf_fp8` for those models. Block-scaled FP8 and
+policy. Use `ExportRequest::HfFp8` on the placement instead. Block-scaled FP8 and
 MXFP8 retain their scale geometry through native export.
 
 Inference export preserves a loaded generation EOS override,
@@ -678,32 +678,33 @@ supported through the existing explicit-config and directory APIs.
 
 ### Portable single-file chat bundles
 
-`AutoTransformerModel::export_bundle(path, &assets, buffer_bytes)` adds exact
+`TransformerExport::Bundle` adds exact
 chat assets and writes one new Safetensors file through the same bounded
 immutable exporter. No index, source directory or sidecars are needed to move
 and serve the result:
 
 ```rust,ignore
-use clumsy_transformer::chat::ChatAssets;
+use clumsy_transformer::{TransformerExport, chat::ChatAssets};
 
 let assets = ChatAssets::load("./models/smollm3")?;
-let saved = model.export_bundle("./smollm3.safetensors", &assets, 1 << 20).await?;
+let saved = model.export("./smollm3.safetensors", TransformerExport::Bundle {
+    assets: &assets, buffer_bytes: 1 << 20, encoding: None, observer: None,
+}).await?;
 let source = clumsy_transformer::PretrainedSource::resolve(
     saved.index.to_str().unwrap(), Default::default(),
 ).await?;
 let tokenizer = source.load_chat_tokenizer().await?;
 ```
 
-For newly quantized weights, use `export_bundle_quantized(path, &assets,
-buffer_bytes, clumsy_nn::QuantizedFormat::Q8_0)` with `ggml` enabled.
+For newly quantized weights, pass `Some(&encoding)` with `ggml` enabled.
 The same writer preserves aliases, configuration, EOS and exact assets, encoding
 one selected BF16 projection matrix at a time without mutating source or resident
 weights. Protected consumers remain unchanged; incompatible selected matrices
 and already-encoded selections fail. Per-tensor CPU input/output and encoder
 scratch are additional to `buffer_bytes`. See the
 [selection policy and CLI recipe](../inference/serving.md#export-a-portable-model).
-For model-layer selection, progressive balanced tiers and detached progress, use
-the same writer through `export_bundle_with_encoding`:
+Use `EncodingPreset::Uniform` for a single codec, or `Balanced` for progressive
+tiers. Progress and cancellation work with or without an encoding recipe:
 
 ```rust,ignore
 use clumsy_nn::ExportControl;
@@ -716,9 +717,10 @@ let encoding = EncodingOptions {
     layers: None,
     tier_formats: None,
 };
-let saved = model.export_bundle_with_encoding(
-    "./balanced.safetensors", &assets, 1 << 20, Some(&encoding), Some(&control),
-).await?;
+let saved = model.export("./balanced.safetensors", TransformerExport::Bundle {
+    assets: &assets, buffer_bytes: 1 << 20,
+    encoding: Some(&encoding), observer: Some(&control),
+}).await?;
 let status = control.snapshot();
 ```
 

@@ -344,7 +344,12 @@ async fn an_exported_mtp_head_drafts_by_default() -> Result<()> {
         let model =
             AutoTransformerModel::load_with_options(source, Device::Cpu, stream_options(drafter, draft_model)).await?;
         if export {
-            model.export(&exported, Default::default()).await?;
+            model
+                .export(
+                    &exported,
+                    clumsy_transformer::TransformerExport::Shards(Default::default()),
+                )
+                .await?;
         }
         ensure!(
             drafts(model).await? == expected,

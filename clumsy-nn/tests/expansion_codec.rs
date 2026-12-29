@@ -205,11 +205,13 @@ async fn expansion_checkpoint_and_streamed_export_keep_component_alignment() -> 
         let report = placement
             .export(
                 files.0.join("export"),
-                ExportOptions {
-                    shard_bytes: 1024,
-                    buffer_bytes: 7,
+                ExportRequest::Shards {
+                    options: ExportOptions {
+                        shard_bytes: 1024,
+                        buffer_bytes: 7,
+                    },
+                    metadata: &Default::default(),
                 },
-                None,
             )
             .await?;
         assert_eq!(report.shards, 1);

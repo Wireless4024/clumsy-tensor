@@ -138,7 +138,7 @@ dense BF16 text projection with an explicit GGML encoding (such as `Q8_0`).
 Use the full HF language scope, e.g. `model.language_model.layers.1.self_attn.q_proj`.
 `parameters()` exposes only its BF16 master. Use the normal `encode_visual`
 conditioning loss; the visual encoder and its processor stay separate. Write
-the standalone text weights with `placement().export_weight_qat` in
+the standalone text weights with `Placement::export` and `ExportRequest::Qat` in
 `QatExport::Full` mode, then reopen them with `TextEncoder::from_archive`.
 For saved PEFT factors instead, pass the original base and `AdapterFile` to
 `TextEncoder::from_archive_with_adapter`. A text-only checkpoint can save its

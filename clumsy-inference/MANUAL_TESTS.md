@@ -1062,9 +1062,12 @@ waiting, explicit cancellation, stale cancellation IDs, disconnect, retry,
 shutdown, native Q8 encoder/DiT weight-archive overrides and a DiT GGUF
 with the same packed weights and one-dimensional BF16 norms. Cancellation,
 disconnect and shutdown also run after at least one denoising step completes.
-Native Q8 archives and GGUF inference retain their respective numerical policies;
-each must reproduce its own PNG for a fixed seed, with cross-format equality also
-checked on CPU. Transformer-owned GGUF loader tests check native packed selection.
+Each format must reproduce its own PNG for a fixed seed. The GGUF and its
+native copy must preserve all DiT tensor payloads and produce identical PNGs.
+Plain native Q8 and GGUF can use different arithmetic even on CPU. For this
+CPU fixture, compare decoded 8-bit RGBA values: each channel must have RMSE
+at most 1 and no absolute difference above 4. Transformer-owned GGUF loader
+tests check native packed selection.
 
 For a two-GPU check, use the [chat and image presets](../docs/src/inference/index.md)
 on `cuda(0)` and `hip(0)` in one server. Use separate HTTP connections and the

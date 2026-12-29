@@ -357,7 +357,13 @@ async fn main() -> Result<()> {
         let directory = output_directory.join("hf-export");
         let report = model
             .placement()
-            .export_hf_fp8(&directory, ExportOptions::default(), &original_config)
+            .export(
+                &directory,
+                clumsy_nn::ExportRequest::HfFp8 {
+                    options: ExportOptions::default(),
+                    config: &original_config,
+                },
+            )
             .await?;
         ensure!(
             report.tensors == physical_tensors,

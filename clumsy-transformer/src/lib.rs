@@ -58,6 +58,7 @@ pub use input::{
     PreparedLaneInput,
     PreparedPrompt,
 };
+pub use model::checkpoint::TransformerExport;
 pub use model::{
     ArchiveConfig,
     AutoGenerator,

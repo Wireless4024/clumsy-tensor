@@ -491,11 +491,13 @@ fn archive_loading_preserves_ranges_policy_and_retained_generation() -> Result<(
         placement
             .export(
                 fixture.path.join("exported"),
-                ExportOptions {
-                    shard_bytes: 24,
-                    buffer_bytes: 7,
+                ExportRequest::Shards {
+                    options: ExportOptions {
+                        shard_bytes: 24,
+                        buffer_bytes: 7,
+                    },
+                    metadata: &Default::default(),
                 },
-                None,
             )
             .await?;
         let exported = SourceArchive::open(fixture.path.join("exported")).await?;

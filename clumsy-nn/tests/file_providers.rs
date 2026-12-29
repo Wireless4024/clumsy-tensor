@@ -114,11 +114,13 @@ async fn compare_provider(provider: IoProvider, device: Device, label: &str) -> 
     placement
         .export(
             fixture.0.join("exported"),
-            ExportOptions {
-                shard_bytes: 24,
-                buffer_bytes: 7,
+            ExportRequest::Shards {
+                options: ExportOptions {
+                    shard_bytes: 24,
+                    buffer_bytes: 7,
+                },
+                metadata: &Default::default(),
             },
-            None,
         )
         .await?;
     assert_eq!(placement.stats()?.cache.allocated_bytes, [0]);

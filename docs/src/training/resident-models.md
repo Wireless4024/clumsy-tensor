@@ -12,7 +12,7 @@ Choose which state the optimizer should own:
 | --- | --- |
 | Frozen protected weights | Use ordinary `materialize_resident` or acquire a deferred group. Tracked activations differentiate through the unchanged frozen weights. |
 | Frozen resident base, trainable Linear adapters | Select [exact Linear scopes](lora.md#resident-adapters-through-auto-or-placement) before building. `materialize_training()` returns only their factors. |
-| Trainable projection masters (QAT) | Call `placement.configure_qat_projections(&targets, format)` before declaring weights. `materialize_training()` returns only the selected masters, with F32 gradients; save them with `export_weight_qat` (`ggml`). See [QAT training and export](../models/quantized-models.md#training-and-export). |
+| Trainable projection masters (QAT) | Call `placement.configure_qat_projections(&targets, format)` before declaring weights. `materialize_training()` returns only the selected masters, with F32 gradients; export them with `ExportRequest::Qat` (`ggml`). See [QAT training and export](../models/quantized-models.md#training-and-export). |
 | Trainable protected state | Call `materialize_training()` after `resolve`, before ordinary acquisition or concurrent loader setup. It returns the authoritative `VarStore` used by the logical groups. |
 
 Both `Resident` and `Deferred` policies protect loaded weights from eviction.
@@ -103,8 +103,8 @@ or device memory. No throughput improvement follows merely from correct placemen
 
 ## Saving and concurrent loading
 
-Save updated values through the returned `VarStore`. `Placement::export` copies
-immutable source ranges, so it rejects a training-capable placement rather than
+Save full-parameter updates through the returned `VarStore`. Ordinary copies
+read immutable source ranges and reject a full-parameter training load rather than
 exporting stale original weights. Model recipe and optimizer-resume handling remain
 with the existing model/state APIs; bounded mutable placement export is not
 implemented here.

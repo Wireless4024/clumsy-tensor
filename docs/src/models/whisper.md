@@ -62,7 +62,7 @@ With the `ggml` feature, set `cross_attention_value_qat: Some((layer, format))` 
 training mode to update only `model.decoder.layers.{layer}.encoder_attn.v_proj.weight`.
 The source is dense F32; the optimizer sees one F32 master, while the forward
 pass uses its selected block encoding. Biases and all other weights stay frozen. Export
-with `model.placement().export_weight_qat(&path, clumsy_nn::QatExport::Full, &Default::default()).await?`.
+with `model.placement().export(&path, clumsy_nn::ExportRequest::Qat { mode: clumsy_nn::QatExport::Full, metadata: &Default::default() }).await?`.
 Keep the original `config.json` beside the exported file and reopen it with
 `Model::load`. This is a standalone deployment checkpoint, not a LoRA adapter
 or an optimizer checkpoint.

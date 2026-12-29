@@ -1483,6 +1483,11 @@ assets. Without the override, native embedded assets win over adjacent files.
 No chat format is synthesized. The output must not exist; export does not read
 or save serving profiles.
 
+With `ggml`, the CLI and server can copy a complete GGUF inventory into a
+native bundle without re-encoding. The model must declare every weight and
+have compatible chat assets. Omit `--quantize-weight`; partial GGUF copies
+and re-encoding are rejected, including when progress reporting is enabled.
+
 For a complete Qwen3.5 or causal Gemma4 E2B image bundle, pass `export --images`.
 This loads and includes its declared visual weights, immutable constants and
 exact processor assets through the same model/export owners. Load the result

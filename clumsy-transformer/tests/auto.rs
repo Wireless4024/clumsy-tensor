@@ -720,10 +720,10 @@ async fn qwen_native_aliases_preserve_prefix_and_delta_dtypes() -> Result<()> {
     model
         .export(
             &directory.0,
-            clumsy_nn::ExportOptions {
+            clumsy_transformer::TransformerExport::Shards(clumsy_nn::ExportOptions {
                 shard_bytes: 4096,
                 buffer_bytes: 17,
-            },
+            }),
         )
         .await?;
     assert!(!directory.0.join("config.json").exists());
@@ -937,7 +937,12 @@ async fn native_gemma_assistant_reloads_without_the_donor() -> Result<()> {
     )
     .await?;
     let output = Directory::new()?;
-    let exported = model.export(&output.0, Default::default()).await?;
+    let exported = model
+        .export(
+            &output.0,
+            clumsy_transformer::TransformerExport::Shards(Default::default()),
+        )
+        .await?;
     let auto = AutoTransformerModel::load_with_options(exported.index, Device::Cpu, options).await?;
     assert!(auto.placement().groups()?.iter().any(|g| g.kind == "gemma_assistant"));
     Ok(())
@@ -964,7 +969,12 @@ async fn native_dspark_follows_the_loaded_head() -> Result<()> {
     )
     .await?;
     let directory = Directory::new()?;
-    let exported = model.export(&directory.0, Default::default()).await?;
+    let exported = model
+        .export(
+            &directory.0,
+            clumsy_transformer::TransformerExport::Shards(Default::default()),
+        )
+        .await?;
     let source = SourceArchive::open(&exported.index).await?;
     let key = "clumsy.dspark.config";
     assert!(!source.index_metadata().contains_key(key));
@@ -979,7 +989,12 @@ async fn native_dspark_follows_the_loaded_head() -> Result<()> {
     disabled.drafting.drafter = Drafter::None;
     let plain = AutoTransformerModel::from_checkpoint(source, Device::Cpu, disabled).await?;
     let stripped = Directory::new()?;
-    let exported = plain.export(&stripped.0, Default::default()).await?;
+    let exported = plain
+        .export(
+            &stripped.0,
+            clumsy_transformer::TransformerExport::Shards(Default::default()),
+        )
+        .await?;
     let source = SourceArchive::open(exported.index).await?;
     assert!(source.metadata().document(key).is_none());
     assert!(!source.tensors().keys().any(|name| name.starts_with("dspark.")));

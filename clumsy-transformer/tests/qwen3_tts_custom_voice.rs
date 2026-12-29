@@ -489,7 +489,13 @@ async fn fixed_frame_semantic_head_round_trips() -> Result<()> {
             std::fs::copy(path.join("config.json"), dir.0.join("config.json"))?;
             model
                 .placement()
-                .export_weight_qat(&file, clumsy_nn::QatExport::Full, &Default::default())
+                .export(
+                    &file,
+                    clumsy_nn::ExportRequest::Qat {
+                        mode: clumsy_nn::QatExport::Full,
+                        metadata: &Default::default(),
+                    },
+                )
                 .await?;
             let mut saved = SourceArchive::open(&file).await?;
             let mut original = SourceArchive::open(&path).await?;

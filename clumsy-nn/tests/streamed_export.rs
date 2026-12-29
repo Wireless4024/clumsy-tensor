@@ -53,6 +53,10 @@ async fn bounded_bf16_preparation_preserves_shapes_aliases_and_source() -> Resul
     }
     p.resolve(None)?;
     let metadata = BTreeMap::from([("example.v1".into(), std::rc::Rc::from("dense BF16"))]);
+    let bf16 = |buffer_bytes| ExportRequest::Bf16 {
+        buffer_bytes,
+        metadata: &metadata,
+    };
     let expected = to_le_bytes(
         &Tensor::from_slice(&values, &[1, 1, 1, 9])?
             .to_dtype(DType::BF16)
@@ -61,7 +65,7 @@ async fn bounded_bf16_preparation_preserves_shapes_aliases_and_source() -> Resul
     .await?;
     for bytes in [4, 7, 17] {
         let output = f.0.join(format!("bf16-{bytes}.safetensors"));
-        let report = p.export_file_as_bf16(&output, bytes, &metadata).await?;
+        let report = p.export(&output, bf16(bytes)).await?;
         assert_eq!(report.tensors, 4);
         assert_eq!(report.quantized_tensors, 0);
         assert_eq!(report.payload_bytes, 24);
@@ -80,7 +84,7 @@ async fn bounded_bf16_preparation_preserves_shapes_aliases_and_source() -> Resul
         );
         assert!(loaded.get("empty")?.numel() == 0);
         assert_eq!(loaded.get("scalar")?.as_slice::<BF16>()?, [BF16::ONE]);
-        assert!(p.export_file_as_bf16(&output, bytes, &metadata).await.is_err());
+        assert!(p.export(&output, bf16(bytes)).await.is_err());
     }
     let scalar = Placement::from_archive(
         SourceArchive::open(&path).await?,
@@ -88,17 +92,15 @@ async fn bounded_bf16_preparation_preserves_shapes_aliases_and_source() -> Resul
     )?;
     assert!(scalar.builder(DType::F32)?.contains("scalar")?);
     scalar.resolve(None)?;
-    let report = scalar
-        .export_file_as_bf16(f.0.join("one.safetensors"), 4, &metadata)
-        .await?;
+    let report = scalar.export(f.0.join("one.safetensors"), bf16(4)).await?;
     assert_eq!((report.payload_bytes, report.buffer_bytes), (2, 4));
     assert_eq!(fs::read(&path)?, original);
     let invalid = f.0.join("small-buffer.safetensors");
-    assert!(p.export_file_as_bf16(&invalid, 3, &metadata).await.is_err());
+    assert!(p.export(&invalid, bf16(3)).await.is_err());
     assert!(!invalid.exists());
     fs::OpenOptions::new().write(true).open(&path)?.set_len(8)?;
     let changed = f.0.join("changed.safetensors");
-    assert!(p.export_file_as_bf16(&changed, 7, &metadata).await.is_err());
+    assert!(p.export(&changed, bf16(7)).await.is_err());
     assert!(!changed.exists());
     assert!(!f.0.join("generation-1").exists());
     Ok(())
@@ -144,7 +146,17 @@ async fn bf16_preparation_rejects_non_dense_or_non_float_state_before_publicatio
         assert!(p.builder(DType::F32)?.contains("weight")?);
         p.resolve(None)?;
         let output = f.0.join(format!("rejected-{name}")).join("model.safetensors");
-        assert!(p.export_file_as_bf16(&output, 7, &BTreeMap::new()).await.is_err());
+        assert!(
+            p.export(
+                &output,
+                ExportRequest::Bf16 {
+                    buffer_bytes: 7,
+                    metadata: &BTreeMap::new()
+                }
+            )
+            .await
+            .is_err()
+        );
         assert!(!output.parent().unwrap().exists());
         assert_eq!(p.stats()?.cache.allocated_bytes, [0]);
     }
@@ -241,11 +253,13 @@ async fn regions_and_export(device: Device, label: &str, described: bool) -> Res
     let report = p
         .export(
             &output,
-            ExportOptions {
-                shard_bytes: 80,
-                buffer_bytes: 17,
+            ExportRequest::Model {
+                options: ExportOptions {
+                    shard_bytes: 80,
+                    buffer_bytes: 17,
+                },
+                model: &spec,
             },
-            Some(&spec),
         )
         .await?;
     assert_eq!(report.tensors, 3);
@@ -289,11 +303,13 @@ async fn regions_and_export(device: Device, label: &str, described: bool) -> Res
     let previous = fs::read(&report.index)?;
     p.export(
         &output,
-        ExportOptions {
-            shard_bytes: 10,
-            buffer_bytes: 11,
+        ExportRequest::Model {
+            options: ExportOptions {
+                shard_bytes: 10,
+                buffer_bytes: 11,
+            },
+            model: &spec,
         },
-        Some(&spec),
     )
     .await?;
     assert_ne!(fs::read(&report.index)?, previous);
@@ -307,7 +323,17 @@ async fn regions_and_export(device: Device, label: &str, described: bool) -> Res
     }
     // Source failure cannot replace the published index or previous generations.
     fs::OpenOptions::new().write(true).open(&source)?.set_len(8)?;
-    assert!(p.export(&output, ExportOptions::default(), Some(&spec)).await.is_err());
+    assert!(
+        p.export(
+            &output,
+            ExportRequest::Model {
+                options: ExportOptions::default(),
+                model: &spec
+            }
+        )
+        .await
+        .is_err()
+    );
     assert_eq!(fs::read(&report.index)?, accepted);
     let preserved = Model::load(
         &output,
@@ -390,11 +416,13 @@ async fn mixed_native_block_alignments_survive_streamed_export() -> Result<()> {
     let report = p
         .export(
             &output,
-            ExportOptions {
-                shard_bytes: 128,
-                buffer_bytes: 7,
+            ExportRequest::Shards {
+                options: ExportOptions {
+                    shard_bytes: 128,
+                    buffer_bytes: 7,
+                },
+                metadata: &Default::default(),
             },
-            None,
         )
         .await?;
     assert_eq!(report.shards, 3);
@@ -469,11 +497,13 @@ async fn aliases_and_presence_only_dependencies_survive_export() -> Result<()> {
     let output = f.0.join("export");
     p.export(
         &output,
-        ExportOptions {
-            shard_bytes: 4,
-            buffer_bytes: 1,
+        ExportRequest::Shards {
+            options: ExportOptions {
+                shard_bytes: 4,
+                buffer_bytes: 1,
+            },
+            metadata: &Default::default(),
         },
-        None,
     )
     .await?;
     let loaded = VarStore::load(&output, Device::Cpu, LoadMode::Inference).await?;
@@ -506,11 +536,13 @@ async fn publication_failure_removes_only_its_unpublished_generation() -> Result
     assert!(
         p.export(
             &output,
-            ExportOptions {
-                shard_bytes: 4,
-                buffer_bytes: 1
-            },
-            None
+            ExportRequest::Shards {
+                options: ExportOptions {
+                    shard_bytes: 4,
+                    buffer_bytes: 1
+                },
+                metadata: &Default::default()
+            }
         )
         .await
         .is_err()
@@ -559,14 +591,20 @@ async fn single_file_export_keeps_metadata_aliases_and_odd_encoded_values_withou
     p.resolve(None)?;
     let output = f.0.join("output").join("model.safetensors");
     let metadata = BTreeMap::from([("example.v1".into(), std::rc::Rc::from("{\"asset\":\"exact\\ntext\"}"))]);
-    assert!(p.export_file_with_metadata(&output, 0, &metadata).await.is_err());
+    let copy = |buffer_bytes| ExportRequest::File {
+        buffer_bytes,
+        metadata: &metadata,
+        encoding: EncodingPolicy::Copy,
+        observer: None,
+    };
+    assert!(p.export(&output, copy(0)).await.is_err());
     assert!(!output.exists());
     for suffix in ["json", "gguf"] {
         let invalid = output.with_extension(suffix);
-        assert!(p.export_file_with_metadata(&invalid, 7, &metadata).await.is_err());
+        assert!(p.export(&invalid, copy(7)).await.is_err());
         assert!(!invalid.exists());
     }
-    let report = p.export_file_with_metadata(&output, 7, &metadata).await?;
+    let report = p.export(&output, copy(7)).await?;
     assert_eq!(report.index, output);
     assert_eq!(report.shards, 1);
     assert_eq!(report.tensors, 3);
@@ -591,13 +629,13 @@ async fn single_file_export_keeps_metadata_aliases_and_odd_encoded_values_withou
         );
     }
     let accepted = fs::read(&output)?;
-    assert!(p.export_file_with_metadata(&output, 7, &metadata).await.is_err());
-    assert!(p.export_file_with_metadata(&source, 7, &metadata).await.is_err());
+    assert!(p.export(&output, copy(7)).await.is_err());
+    assert!(p.export(&source, copy(7)).await.is_err());
     assert_eq!(p.stats()?.source.payload_bytes, 66);
     assert_eq!(fs::read(&output)?, accepted);
     fs::OpenOptions::new().write(true).open(&source)?.set_len(8)?;
     let failed = output.with_file_name("failed.safetensors");
-    assert!(p.export_file_with_metadata(&failed, 7, &metadata).await.is_err());
+    assert!(p.export(&failed, copy(7)).await.is_err());
     assert!(!failed.exists());
     assert_eq!(fs::read_dir(output.parent().unwrap())?.count(), 1);
     Ok(())
@@ -650,10 +688,17 @@ async fn check_quantized_export<B: clumsy_tensor::EncodedBlock>(quantization: Qu
     p.resolve(None)?;
     let select: fn(&str) -> bool = |name| name.starts_with("projection");
     let metadata = BTreeMap::from([("example.v1".into(), std::rc::Rc::from("retained"))]);
+    let encode = |select| ExportRequest::File {
+        buffer_bytes: 7,
+        metadata: &metadata,
+        encoding: EncodingPolicy::Selected {
+            format: quantization,
+            select,
+        },
+        observer: None,
+    };
     let output = f.0.join("bundle.safetensors");
-    let report = p
-        .export_file_with_quantization(&output, 7, &metadata, quantization, select)
-        .await?;
+    let report = p.export(&output, encode(select)).await?;
     assert_eq!(
         (report.tensors, report.quantized_tensors, report.payload_bytes),
         (3, 1, (B::FORMAT.bytes_for_shape(&shape)? + 2 * data.len() + 128) as u64)
@@ -719,17 +764,14 @@ async fn check_quantized_export<B: clumsy_tensor::EncodedBlock>(quantization: Qu
         );
     }
     let accepted = fs::read(&output)?;
-    assert!(
-        p.export_file_with_quantization(&output, 7, &metadata, quantization, select)
-            .await
-            .is_err()
-    );
+    assert!(p.export(&output, encode(select)).await.is_err());
     assert_eq!(fs::read(&output)?, accepted);
     let failed = f.0.join("wide-gradient.safetensors");
     let error = p
-        .export_file_with_quantization(&failed, 7, &metadata, quantization, |name| {
-            matches!(name, "projection_shared" | "embedding")
-        })
+        .export(
+            &failed,
+            encode(|name| matches!(name, "projection_shared" | "embedding")),
+        )
         .await
         .expect_err("packed weights cannot retain a declared F64 gradient");
     assert!(
@@ -760,19 +802,11 @@ async fn check_quantized_export<B: clumsy_tensor::EncodedBlock>(quantization: Qu
         assert!(p.builder(DType::BF16)?.contains("projection")?);
         p.resolve(None)?;
         let failed = f.0.join("failed.safetensors");
-        assert!(
-            p.export_file_with_quantization(&failed, 7, &metadata, quantization, select)
-                .await
-                .is_err()
-        );
+        assert!(p.export(&failed, encode(select)).await.is_err());
         assert!(!failed.exists());
     }
     let empty = f.0.join("empty.safetensors");
-    assert!(
-        p.export_file_with_quantization(&empty, 7, &metadata, quantization, |_| false)
-            .await
-            .is_err()
-    );
+    assert!(p.export(&empty, encode(|_| false)).await.is_err());
     assert!(!empty.exists());
     assert_eq!(fs::read(&source)?, original);
     Ok(())
@@ -820,7 +854,15 @@ async fn encoding_policy_mixes_codecs_and_reconciles_canonical_aliases() -> Resu
     let control = ExportControl::new();
     let output = fixture.0.join("mixed.safetensors");
     let report = placement
-        .export_file_with_policy(&output, 7, &BTreeMap::new(), Some(&policy), Some(&control))
+        .export(
+            &output,
+            ExportRequest::File {
+                buffer_bytes: 7,
+                metadata: &BTreeMap::new(),
+                encoding: EncodingPolicy::Custom(&policy),
+                observer: Some(&control),
+            },
+        )
         .await?;
     assert_eq!(report.quantized_tensors, 2);
     let status = control.snapshot();
@@ -861,7 +903,15 @@ async fn encoding_policy_mixes_codecs_and_reconciles_canonical_aliases() -> Resu
     };
     let rejected = fixture.0.join("conflicting.safetensors");
     let error = placement
-        .export_file_with_policy(&rejected, 7, &BTreeMap::new(), Some(&conflicting), None)
+        .export(
+            &rejected,
+            ExportRequest::File {
+                buffer_bytes: 7,
+                metadata: &BTreeMap::new(),
+                encoding: EncodingPolicy::Custom(&conflicting),
+                observer: None,
+            },
+        )
         .await
         .expect_err("one canonical storage cannot receive contradictory encodings");
     assert!(error.to_string().contains("conflicting export encodings"));
@@ -925,7 +975,15 @@ async fn observed_export_cancels_before_publication_and_preserves_a_published_re
         };
         let output = fixture.0.join(format!("cancel-{index}.safetensors"));
         let result = placement
-            .export_file_with_policy(&output, 7, &BTreeMap::new(), None, Some(&observer))
+            .export(
+                &output,
+                ExportRequest::File {
+                    buffer_bytes: 7,
+                    metadata: &BTreeMap::new(),
+                    encoding: EncodingPolicy::Copy,
+                    observer: Some(&observer),
+                },
+            )
             .await;
         assert!(observer.control.is_cancelled());
         if stage == ExportStage::Published {

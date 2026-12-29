@@ -725,36 +725,46 @@ async fn quantized_sources() -> Result<(Directory, Sources, Sources)> {
     let encoder = TextEncoder::load(fixtures::fixture("qwen3_vl").join("text_encoder"), Device::Cpu).await?;
     encoder
         .placement()
-        .export_file_with_quantization(
+        .export(
             &encoder_path,
-            4096,
-            &Default::default(),
-            clumsy_nn::QuantizedFormat::Q8_0,
-            |name| name.ends_with("_proj.weight"),
+            clumsy_nn::ExportRequest::File {
+                buffer_bytes: 4096,
+                metadata: &Default::default(),
+                encoding: clumsy_nn::EncodingPolicy::Selected {
+                    format: clumsy_nn::QuantizedFormat::Q8_0,
+                    select: |name| name.ends_with("_proj.weight"),
+                },
+                observer: None,
+            },
         )
         .await?;
     drop(encoder);
     let transformer = Transformer::load(fixtures::fixture("qwen_image21_dit").join("transformer"), Device::Cpu).await?;
     transformer
         .placement()
-        .export_file_with_quantization(
+        .export(
             &dit_path,
-            4096,
-            &Default::default(),
-            clumsy_nn::QuantizedFormat::Q8_0,
-            |name| {
-                name.starts_with("transformer_blocks.")
-                    && [
-                        "attn.to_q.weight",
-                        "attn.to_k.weight",
-                        "attn.to_v.weight",
-                        "attn.to_out.0.weight",
-                        "img_mlp.proj.weight",
-                        "img_mlp.gate_layer.weight",
-                        "img_mlp.out.weight",
-                    ]
-                    .iter()
-                    .any(|suffix| name.ends_with(suffix))
+            clumsy_nn::ExportRequest::File {
+                buffer_bytes: 4096,
+                metadata: &Default::default(),
+                encoding: clumsy_nn::EncodingPolicy::Selected {
+                    format: clumsy_nn::QuantizedFormat::Q8_0,
+                    select: |name| {
+                        name.starts_with("transformer_blocks.")
+                            && [
+                                "attn.to_q.weight",
+                                "attn.to_k.weight",
+                                "attn.to_v.weight",
+                                "attn.to_out.0.weight",
+                                "img_mlp.proj.weight",
+                                "img_mlp.gate_layer.weight",
+                                "img_mlp.out.weight",
+                            ]
+                            .iter()
+                            .any(|suffix| name.ends_with(suffix))
+                    },
+                },
+                observer: None,
             },
         )
         .await?;

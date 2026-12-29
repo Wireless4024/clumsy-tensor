@@ -71,6 +71,7 @@ pub use export::{
     ExportOptions,
     ExportPlan,
     ExportReport,
+    ExportRequest,
     ExportStage,
     ExportStatus,
     ExportTensorPlan,

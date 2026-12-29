@@ -395,14 +395,15 @@ interoperability; outputs from a BF16 base and a quantized base need not match.
 
 ### Merge an adapter into its base weights
 
-`AutoTransformerModel::export_merged(directory, options)` writes a LoRA training
+`model.export(directory, TransformerExport::Merge(options))` writes a LoRA training
 load as an ordinary inference checkpoint in which each adapted weight is stored
 as `W + scale * (B @ A)`. The layout and reloading are those of the
 [bounded export](../models/transformers.md#self-describing-native-checkpoints);
 the result holds no factors and loads without any LoRA option:
 
 ```rust,ignore
-let report = model.export_merged("./checkpoints/adapted", ExportOptions::default()).await?;
+use clumsy_transformer::TransformerExport;
+let report = model.export("./checkpoints/adapted", TransformerExport::Merge(ExportOptions::default())).await?;
 for weight in &report.merged {
     println!("{}: rounding / update = {:?}", weight.name, weight.rounding_ratio());
 }
@@ -446,7 +447,7 @@ accept a GGUF base, so a Qwen GGUF adapter stays a separate PEFT directory.
 For packed replacements or a standalone native checkpoint from QAT instead,
 see [QAT training and export](../models/quantized-models.md#training-and-export).
 A component that owns its placement, including one with adapted 1×1
-convolutions, uses `Placement::export_merged_with_metadata` directly.
+convolutions, uses `Placement::export` with `ExportRequest::Merge` directly.
 
 ## Dense native Model checkpoints
 

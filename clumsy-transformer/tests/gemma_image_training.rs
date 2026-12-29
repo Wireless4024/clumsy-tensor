@@ -188,7 +188,7 @@ async fn saved_projector_reproduces_image_logits() -> Result<()> {
     let partial = trained
         .save_training_state(directory.0.join("factors.safetensors"))
         .await;
-    assert!(format!("{:#}", partial.unwrap_err()).contains("export_merged"));
+    assert!(format!("{:#}", partial.unwrap_err()).contains("TransformerExport::Merge"));
     let reopened = load(ModelLoadOptions {
         adapter: Some(clumsy_transformer::AdapterSource::resolve(directory.path(), Default::default()).await?),
         ..paired_image::inference_options()

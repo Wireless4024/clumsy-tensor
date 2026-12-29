@@ -25,9 +25,18 @@ async fn main() -> Result<()> {
         let encoder = clumsy_transformer::qwen::qwen3_vl::TextEncoder::load(&args[2], Device::Cpu).await?;
         let report = encoder
             .placement()
-            .export_file_with_quantization(&args[3], 64 * 1024 * 1024, &Default::default(), format, |name| {
-                name.ends_with("_proj.weight")
-            })
+            .export(
+                &args[3],
+                clumsy_nn::ExportRequest::File {
+                    buffer_bytes: 64 * 1024 * 1024,
+                    metadata: &Default::default(),
+                    encoding: clumsy_nn::EncodingPolicy::Selected {
+                        format,
+                        select: |name| name.ends_with("_proj.weight"),
+                    },
+                    observer: None,
+                },
+            )
             .await?;
         println!("{}", serde_json::to_string_pretty(&report)?);
         return Ok(());

@@ -341,7 +341,13 @@ async fn still_image_conditioner_qat() -> Result<()> {
     std::fs::create_dir(&dir.0)?;
     let file = dir.0.join("conditioner.safetensors");
     text.placement()
-        .export_weight_qat(&file, clumsy_nn::QatExport::Full, &Default::default())
+        .export(
+            &file,
+            clumsy_nn::ExportRequest::Qat {
+                mode: clumsy_nn::QatExport::Full,
+                metadata: &Default::default(),
+            },
+        )
         .await?;
     let mut saved = SourceArchive::open(&file).await?;
     let mut base = SourceArchive::open(&local.0).await?;

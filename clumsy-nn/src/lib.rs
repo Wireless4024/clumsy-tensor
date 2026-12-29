@@ -175,6 +175,7 @@ pub use placement::{
     ExportOptions,
     ExportPlan,
     ExportReport,
+    ExportRequest,
     ExportStage,
     ExportStatus,
     ExportTensorPlan,

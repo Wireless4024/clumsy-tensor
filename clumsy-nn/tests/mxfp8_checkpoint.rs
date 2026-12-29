@@ -200,13 +200,15 @@ async fn compressed_mxfp8_pairing_policy_and_roundtrips() -> Result<()> {
 
     let external = fixture.0.join("external");
     placement
-        .export_hf_fp8(
+        .export(
             &external,
-            ExportOptions {
-                shard_bytes: 160,
-                buffer_bytes: 4,
+            ExportRequest::HfFp8 {
+                options: ExportOptions {
+                    shard_bytes: 160,
+                    buffer_bytes: 4,
+                },
+                config: &json,
             },
-            &json,
         )
         .await?;
     assert_eq!(
@@ -239,17 +241,27 @@ async fn compressed_mxfp8_pairing_policy_and_roundtrips() -> Result<()> {
     placement
         .export(
             &native,
-            ExportOptions {
-                shard_bytes: 160,
-                buffer_bytes: 4,
+            ExportRequest::Shards {
+                options: ExportOptions {
+                    shard_bytes: 160,
+                    buffer_bytes: 4,
+                },
+                metadata: &Default::default(),
             },
-            None,
         )
         .await?;
     let source = SourceArchive::open(&native).await?;
     let single = fixture.0.join("native.safetensors");
     placement
-        .export_file_with_metadata(&single, 4, &Default::default())
+        .export(
+            &single,
+            ExportRequest::File {
+                buffer_bytes: 4,
+                metadata: &Default::default(),
+                encoding: EncodingPolicy::Copy,
+                observer: None,
+            },
+        )
         .await?;
     let bundled = VarStore::load(&single, Device::Cpu, LoadMode::Inference).await?;
     let sharded = VarStore::load(&native, Device::Cpu, LoadMode::Inference).await?;
@@ -267,7 +279,13 @@ async fn compressed_mxfp8_pairing_policy_and_roundtrips() -> Result<()> {
     );
     assert!(
         native
-            .export_hf_fp8(fixture.0.join("unsupported-native-hf"), ExportOptions::default(), &json)
+            .export(
+                fixture.0.join("unsupported-native-hf"),
+                ExportRequest::HfFp8 {
+                    options: ExportOptions::default(),
+                    config: &json
+                }
+            )
             .await
             .is_err()
     );

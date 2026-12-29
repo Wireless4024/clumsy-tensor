@@ -888,8 +888,9 @@ archive reads and Tensor transfers. The phase boundaries are:
 | --- | --- |
 | `inference.profile.resolve` | Read optional preferences, parse them and apply environment/CLI precedence |
 | `inference.profile.save` | Initialize missing files or explicitly replace preferences after successful admission |
-| `model.load_path` | Select an HF directory or native checkpoint and load it, including file-open failures |
-| `model.checkpoint.load` | Validate native construction metadata and construct the model |
+| `model.load_path` | Resolve a local path and load the model, including file-open failures and native metadata validation |
+| `model.checkpoint.load` | `from_checkpoint`: validate native metadata and load the model from an already open archive |
+| `model.load` | Construct the model from the resolved configuration and weights |
 | `model.checkpoint.save` | Attach typed construction metadata and save current state |
 | `checkpoint.save` | Snapshot state, serialize it and perform the existing file write |
 | `model.checkpoint.export` | Attach construction metadata and export immutable inference weights |
@@ -898,8 +899,8 @@ archive reads and Tensor transfers. The phase boundaries are:
 
 The inference profile phases are separate bounded roots; they do not keep a
 trace open for the lifetime of the server. Library checkpoint/placement spans
-inherit the caller's context. Early metadata errors remain inside the checkpoint
-load span, before its `model.load` child exists.
+inherit the caller's context. For native checkpoints, metadata errors occur in
+`model.load_path` or `model.checkpoint.load`, before its `model.load` child exists.
 
 These are inclusive host lifetimes, so outer and inner durations overlap. Profile
 persistence and checkpoint writers retain their existing synchronous filesystem

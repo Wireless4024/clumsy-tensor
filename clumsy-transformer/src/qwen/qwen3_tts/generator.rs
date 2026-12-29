@@ -173,7 +173,7 @@ impl Model {
         .await
     }
     /// Train only the BF16 first-code output head using `format` in each forward.
-    /// Export the packed generator with `placement().export_weight_qat` (Full);
+    /// Export the packed generator with `clumsy_nn::ExportRequest::Qat` (Full);
     /// [`Self::load`] reopens it beside the original `config.json`.
     #[cfg(feature = "ggml")]
     pub async fn load_for_codec_head_qat(

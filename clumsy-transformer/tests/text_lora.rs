@@ -131,12 +131,17 @@ async fn packed_fixture(family: &str, packed: fn(&str) -> bool) -> Result<(Trans
     ));
     model
         .placement()
-        .export_file_with_quantization(
+        .export(
             &path,
-            4096,
-            &Default::default(),
-            clumsy_nn::QuantizedFormat::Q8_0,
-            packed,
+            clumsy_nn::ExportRequest::File {
+                buffer_bytes: 4096,
+                metadata: &Default::default(),
+                encoding: clumsy_nn::EncodingPolicy::Selected {
+                    format: clumsy_nn::QuantizedFormat::Q8_0,
+                    select: packed,
+                },
+                observer: None,
+            },
         )
         .await?;
     let bytes = std::fs::read(&path);
@@ -314,10 +319,22 @@ async fn dense_qat_reloads_selected_projection() -> Result<()> {
     let directory = peft::Directory(scratch("dense-qat"));
     std::fs::create_dir(&directory.0)?;
     let full = directory.0.join("deploy.safetensors");
-    assert!(qat.save_weight_qat(&full, QatExport::TrainableOnly).await.is_err());
+    assert!(
+        qat.export(
+            &full,
+            clumsy_transformer::TransformerExport::Qat(QatExport::TrainableOnly)
+        )
+        .await
+        .is_err()
+    );
     let partial = qat.save_training_state(directory.0.join("masters.safetensors")).await;
-    assert!(format!("{:#}", partial.unwrap_err()).contains("save_weight_qat"));
-    assert_eq!(qat.save_weight_qat(&full, QatExport::Full).await?.quantized_tensors, 1);
+    assert!(format!("{:#}", partial.unwrap_err()).contains("TransformerExport::Qat"));
+    assert_eq!(
+        qat.export(&full, clumsy_transformer::TransformerExport::Qat(QatExport::Full))
+            .await?
+            .quantized_tensors,
+        1
+    );
     let mut exported = SourceArchive::open(&full).await?;
     assert!(!exported.uses_gguf_layout()?);
     assert_eq!(exported.inspect_state()?.state_info(&name)?.encoding, Some(Q8_0));
@@ -461,12 +478,12 @@ async fn merged_export(
     let adapted = values(&model.forward(&tokens, Logits::All).await?).await?;
     let directory = scratch(name);
     let report = model
-        .export_merged(
+        .export(
             &directory,
-            clumsy_nn::ExportOptions {
+            clumsy_transformer::TransformerExport::Merge(clumsy_nn::ExportOptions {
                 shard_bytes: 4096,
                 buffer_bytes: 17,
-            },
+            }),
         )
         .await?;
     assert_eq!(report.merged.len(), 1);
@@ -533,7 +550,10 @@ async fn merged_export_names_the_base_it_cannot_merge() -> Result<()> {
                 .await?;
         let directory = scratch(name);
         let error = model
-            .export_merged(&directory, clumsy_nn::ExportOptions::default())
+            .export(
+                &directory,
+                clumsy_transformer::TransformerExport::Merge(clumsy_nn::ExportOptions::default()),
+            )
             .await
             .expect_err("merge must be refused");
         assert!(!directory.exists(), "a refused merge must not publish anything");

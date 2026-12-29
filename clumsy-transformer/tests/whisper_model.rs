@@ -506,7 +506,13 @@ async fn whisper_q8_0_cross_attention_value() -> Result<()> {
     let file = dir.0.join("model.safetensors");
     model
         .placement()
-        .export_weight_qat(&file, clumsy_nn::QatExport::Full, &Default::default())
+        .export(
+            &file,
+            clumsy_nn::ExportRequest::Qat {
+                mode: clumsy_nn::QatExport::Full,
+                metadata: &Default::default(),
+            },
+        )
         .await?;
     let mut saved = SourceArchive::open(&file).await?;
     let mut base = SourceArchive::open(fixture()).await?;

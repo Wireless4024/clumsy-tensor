@@ -197,7 +197,9 @@ async fn main() -> Result<()> {
     };
     let expected = to_le_bytes(&no_grad(model.forward(&held[0], Logits::All)).await?).await?;
     let path = dir.join("trained.safetensors");
-    model.save_weight_qat(&path, mode).await?;
+    model
+        .export(&path, clumsy_transformer::TransformerExport::Qat(mode))
+        .await?;
     drop(model);
     let trained = match mode {
         QatExport::Full => reload(&path, &device, inference.clone()).await?,

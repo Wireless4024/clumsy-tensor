@@ -202,7 +202,18 @@ async fn exercise(a_owner: &Device, b_owner: &Device, input_owner: &Device, labe
         assert_eq!(host(&restored.get("a.weight")?).await?, host(&updated).await?);
         assert_eq!(restored.aliases(), state.aliases());
         let output = f.root.join("stale-export");
-        assert!(placement.export(&output, ExportOptions::default(), None).await.is_err());
+        assert!(
+            placement
+                .export(
+                    &output,
+                    ExportRequest::Shards {
+                        options: ExportOptions::default(),
+                        metadata: &Default::default()
+                    }
+                )
+                .await
+                .is_err()
+        );
         assert!(!output.exists());
         placement.trim_evictable().await?;
         assert_eq!(placement.stats()?.resident_weight_bytes.values().sum::<u64>(), bytes);

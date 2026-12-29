@@ -601,7 +601,13 @@ impl Decoder {
         }))?;
         model
             .placement
-            .export_file_as_bf16(destination, buffer_bytes, &metadata)
+            .export(
+                destination,
+                clumsy_nn::ExportRequest::Bf16 {
+                    buffer_bytes,
+                    metadata: &metadata,
+                },
+            )
             .await
     }
     pub async fn load(directory: impl AsRef<Path>, device: Device) -> Result<Self> {
@@ -685,7 +691,13 @@ impl Decoder {
             serde_json::to_string(&self.config)?.into(),
         )]);
         self.placement
-            .export_weight_qat(path.as_ref(), clumsy_nn::QatExport::Full, &metadata)
+            .export(
+                path.as_ref(),
+                clumsy_nn::ExportRequest::Qat {
+                    mode: clumsy_nn::QatExport::Full,
+                    metadata: &metadata,
+                },
+            )
             .await
     }
     pub async fn load_with_options(directory: impl AsRef<Path>, device: Device, options: LoadOptions) -> Result<Self> {

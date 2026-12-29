@@ -735,10 +735,10 @@ async fn check(family: &str, directory: &str, device: Device, backend: &str, tol
         );
         auto.export(
             &directory.0,
-            clumsy_nn::ExportOptions {
+            clumsy_transformer::TransformerExport::Shards(clumsy_nn::ExportOptions {
                 shard_bytes: 4096,
                 buffer_bytes: 1024,
-            },
+            }),
         )
         .await?;
         let reloaded = AutoTransformerModel::load_with_options(

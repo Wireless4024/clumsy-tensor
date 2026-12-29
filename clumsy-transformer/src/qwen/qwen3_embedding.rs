@@ -417,7 +417,13 @@ impl Model {
             #[cfg(feature = "ggml")]
             Some(Training::Qat(_)) => {
                 self.placement
-                    .export_weight_qat(file.as_ref(), clumsy_nn::QatExport::Full, &Default::default())
+                    .export(
+                        file.as_ref(),
+                        clumsy_nn::ExportRequest::Qat {
+                            mode: clumsy_nn::QatExport::Full,
+                            metadata: &Default::default(),
+                        },
+                    )
                     .await?;
                 Ok(())
             }

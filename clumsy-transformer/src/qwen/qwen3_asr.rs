@@ -162,7 +162,7 @@ impl Model {
     }
     /// Train only the audio-to-text output projection with an explicit deployment
     /// encoding. The transcript forward uses the encoded weight; `parameters()`
-    /// exposes its BF16 master. Save via `placement().export_weight_qat` in full mode.
+    /// exposes its BF16 master. Save via `clumsy_nn::ExportRequest::Qat` in full mode.
     #[cfg(feature = "ggml")]
     pub async fn load_for_projector_qat(
         path: impl AsRef<Path>,

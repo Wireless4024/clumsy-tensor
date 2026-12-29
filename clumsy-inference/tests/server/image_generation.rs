@@ -667,16 +667,32 @@ fn direct_image_fifo_terminal_wait_keeps_status_and_cancellation_live() {
 }
 
 #[cfg(feature = "ggml")]
-async fn write_q8_gguf(source_path: &std::path::Path, destination: &std::path::Path) -> anyhow::Result<()> {
-    let source = clumsy_nn::SourceArchive::open(source_path).await?;
-    let state = source.inspect_state()?.state;
+async fn write_q8_gguf_copies(
+    source_path: &std::path::Path,
+    directory: &std::path::Path,
+    copy: &std::path::Path,
+) -> anyhow::Result<()> {
+    use clumsy_nn::{
+        Device,
+        GgufArchive,
+        SourceArchive,
+    };
+    use clumsy_transformer::qwen::image2_1::dit::Transformer;
+
     let original = fs::read(source_path)?;
+    let source = SourceArchive::from_bytes(&original)?;
+    let state = source.inspect_state()?.state;
+    let bytes = |name: &str| {
+        let tensor = &source.tensors()[name];
+        let offset = usize::try_from(tensor.offset).unwrap();
+        &original[offset..offset + tensor.length]
+    };
     let mut header = b"GGUF".to_vec();
     header.extend_from_slice(&3u32.to_le_bytes());
     header.extend_from_slice(&(state.len() as u64).to_le_bytes());
     header.extend_from_slice(&0u64.to_le_bytes()); // Real Diffusers-named GGUFs may have no metadata.
     let mut payload = Vec::new();
-    for info in state {
+    for info in &state {
         assert_eq!(info.dtype, clumsy_tensor::DType::BF16);
         let kind = match info.encoding {
             None => 30u32,
@@ -691,15 +707,43 @@ async fn write_q8_gguf(source_path: &std::path::Path, destination: &std::path::P
         }
         header.extend_from_slice(&kind.to_le_bytes());
         header.extend_from_slice(&(payload.len() as u64).to_le_bytes());
-        let tensor = &source.tensors()[info.name.as_ref()];
-        assert_eq!(tensor.shard, 0);
-        let offset = usize::try_from(tensor.offset)?;
-        payload.extend_from_slice(&original[offset..offset + tensor.length]);
+        payload.extend_from_slice(bytes(&info.name));
         payload.resize(payload.len().next_multiple_of(32), 0);
     }
     header.resize(header.len().next_multiple_of(32), 0);
     header.extend_from_slice(&payload);
-    fs::write(destination, header)?;
+    let destination = directory.join("diffusion_pytorch_model.gguf");
+    fs::write(&destination, header)?;
+
+    Transformer::load(directory, Device::Cpu)
+        .await?
+        .placement()
+        .export(
+            copy,
+            clumsy_nn::ExportRequest::File {
+                buffer_bytes: 4096,
+                metadata: &Default::default(),
+                encoding: clumsy_nn::EncodingPolicy::Copy,
+                observer: Some(&clumsy_nn::ExportControl::new()),
+            },
+        )
+        .await?;
+    let gguf = GgufArchive::open(destination).await?.into_inference_weight_source()?;
+    for mut archive in [gguf, SourceArchive::open(copy).await?] {
+        assert!(archive.is_gguf());
+        assert_eq!(archive.tensors().len(), state.len());
+        for info in &state {
+            let name = &info.name;
+            let actual = archive.saved_weight(name)?;
+            assert_eq!(actual.shape, info.shape, "{name}");
+            assert_eq!(actual.dtype, info.dtype, "{name}");
+            assert_eq!(actual.encoding, info.encoding, "{name}");
+            let expected = bytes(name);
+            let mut data = vec![0; expected.len()];
+            archive.read_range(&archive.range(name)?, &mut data).await?;
+            assert!(data == expected, "changed payload: {name}");
+        }
+    }
     Ok(())
 }
 
@@ -718,12 +762,17 @@ fn direct_image_native_q8_weight_overrides() {
         let encoder = TextEncoder::load(fixtures::fixture("qwen3_vl/text_encoder"), clumsy_tensor::Device::Cpu).await?;
         encoder
             .placement()
-            .export_file_with_quantization(
+            .export(
                 &encoder_path,
-                4096,
-                &Default::default(),
-                clumsy_nn::QuantizedFormat::Q8_0,
-                |name| name.ends_with("_proj.weight"),
+                clumsy_nn::ExportRequest::File {
+                    buffer_bytes: 4096,
+                    metadata: &Default::default(),
+                    encoding: clumsy_nn::EncodingPolicy::Selected {
+                        format: clumsy_nn::QuantizedFormat::Q8_0,
+                        select: |name| name.ends_with("_proj.weight"),
+                    },
+                    observer: None,
+                },
             )
             .await?;
         drop(encoder);
@@ -734,31 +783,36 @@ fn direct_image_native_q8_weight_overrides() {
         .await?;
         transformer
             .placement()
-            .export_file_with_quantization(
+            .export(
                 &transformer_path,
-                4096,
-                &Default::default(),
-                clumsy_nn::QuantizedFormat::Q8_0,
-                |name| {
-                    matches!(
-                        name,
-                        "modulation.1.weight"
-                            | "norm_out.linear.weight"
-                            | "proj_out.weight"
-                            | "time_text_embed.timestep_embedder.linear_1.weight"
-                            | "time_text_embed.timestep_embedder.linear_2.weight"
-                    ) || name.starts_with("transformer_blocks.")
-                        && [
-                            "attn.to_q.weight",
-                            "attn.to_k.weight",
-                            "attn.to_v.weight",
-                            "attn.to_out.0.weight",
-                            "img_mlp.proj.weight",
-                            "img_mlp.gate_layer.weight",
-                            "img_mlp.out.weight",
-                        ]
-                        .iter()
-                        .any(|suffix| name.ends_with(suffix))
+                clumsy_nn::ExportRequest::File {
+                    buffer_bytes: 4096,
+                    metadata: &Default::default(),
+                    encoding: clumsy_nn::EncodingPolicy::Selected {
+                        format: clumsy_nn::QuantizedFormat::Q8_0,
+                        select: |name| {
+                            matches!(
+                                name,
+                                "modulation.1.weight"
+                                    | "norm_out.linear.weight"
+                                    | "proj_out.weight"
+                                    | "time_text_embed.timestep_embedder.linear_1.weight"
+                                    | "time_text_embed.timestep_embedder.linear_2.weight"
+                            ) || name.starts_with("transformer_blocks.")
+                                && [
+                                    "attn.to_q.weight",
+                                    "attn.to_k.weight",
+                                    "attn.to_v.weight",
+                                    "attn.to_out.0.weight",
+                                    "img_mlp.proj.weight",
+                                    "img_mlp.gate_layer.weight",
+                                    "img_mlp.out.weight",
+                                ]
+                                .iter()
+                                .any(|suffix| name.ends_with(suffix))
+                        },
+                    },
+                    observer: None,
                 },
             )
             .await?;
@@ -768,25 +822,30 @@ fn direct_image_native_q8_weight_overrides() {
     let mut config = configuration();
     config["text_encoder_weights"] = json!(encoder_path);
     config["transformer_weights"] = json!(transformer_path);
-    let (code, result) = server.request("POST", "/api/images/configuration", &config.to_string());
-    assert_eq!(code, 200, "{result}");
-    let (code, result) = server.request("POST", "/v1/images/generations", &request(2).to_string());
-    assert_eq!(code, 200, "{result}");
-    let png = STANDARD
-        .decode(result["data"][0]["b64_json"].as_str().unwrap())
-        .unwrap();
-    let image = image::load_from_memory_with_format(&png, image::ImageFormat::Png).unwrap();
-    assert_eq!((image.width(), image.height()), (64, 32));
+    let configure = |config: &Value| {
+        let (code, result) = server.request("POST", "/api/images/configuration", &config.to_string());
+        assert_eq!(code, 200, "{result}");
+    };
+    let generate = || {
+        let (code, result) = server.request("POST", "/v1/images/generations", &request(2).to_string());
+        assert_eq!(code, 200, "{result}");
+        result["data"].clone()
+    };
+    let pixels = |data: &Value| {
+        let png = STANDARD.decode(data[0]["b64_json"].as_str().unwrap()).unwrap();
+        let image = image::load_from_memory_with_format(&png, image::ImageFormat::Png).unwrap();
+        assert_eq!((image.width(), image.height()), (64, 32));
+        assert_eq!(image.color(), image::ColorType::Rgba8);
+        image.into_rgba8()
+    };
+    configure(&config);
+    let native = generate();
+    let native_pixels = pixels(&native);
     assert_eq!(
         image_status(&server, false)["image_generation"]["job"]["state"],
         "succeeded"
     );
-    let (code, native_retry) = server.request("POST", "/v1/images/generations", &request(2).to_string());
-    assert_eq!(code, 200, "{native_retry}");
-    assert!(
-        native_retry["data"] == result["data"],
-        "native Q8 must reproduce its PNG for the same seed after cleanup"
-    );
+    assert!(generate() == native, "native Q8 must reproduce its PNG after cleanup");
     let transformer_dir = server.root.join("gguf-transformer");
     fs::create_dir(&transformer_dir).unwrap();
     fs::copy(
@@ -794,36 +853,39 @@ fn direct_image_native_q8_weight_overrides() {
         transformer_dir.join("config.json"),
     )
     .unwrap();
-    clumsy_runtime::run(write_q8_gguf(
-        &transformer_path,
-        &transformer_dir.join("diffusion_pytorch_model.gguf"),
-    ))
-    .unwrap();
-    config["transformer"] = json!(transformer_dir);
-    config.as_object_mut().unwrap().remove("transformer_weights");
-    let (code, configured) = server.request("POST", "/api/images/configuration", &config.to_string());
-    assert_eq!(code, 200, "{configured}");
-    let (code, gguf) = server.request("POST", "/v1/images/generations", &request(2).to_string());
-    assert_eq!(code, 200, "{gguf}");
-    let png = STANDARD.decode(gguf["data"][0]["b64_json"].as_str().unwrap()).unwrap();
-    let image = image::load_from_memory_with_format(&png, image::ImageFormat::Png).unwrap();
-    assert_eq!((image.width(), image.height()), (64, 32));
-    // GGUF inference can select packed native arithmetic, while the native
-    // archive preserves logical BF16 reconstruction. CPU uses the latter for
-    // both formats; native packed selection is covered by the DiT loader tests.
+    let copy = server.root.join("gguf-copy.safetensors");
+    clumsy_runtime::run(write_q8_gguf_copies(&transformer_path, &transformer_dir, &copy)).unwrap();
+    let mut gguf_config = config.clone();
+    gguf_config["transformer"] = json!(transformer_dir);
+    gguf_config.as_object_mut().unwrap().remove("transformer_weights");
+    configure(&gguf_config);
+    let gguf = generate();
+    let gguf_pixels = pixels(&gguf);
+    // Even on CPU, GGUF can pack activations to Q8_1 instead of reconstructing
+    // each weight in BF16. Bound typical and worst-case error separately.
     if config["device"] == "cpu" {
-        assert!(
-            gguf["data"] == result["data"],
-            "CPU Q8 format conversion must retain its PNG"
-        );
+        for channel in 0..4 {
+            let mut squared = 0.0;
+            let mut peak = 0;
+            for (a, b) in native_pixels.pixels().zip(gguf_pixels.pixels()) {
+                let delta = a[channel].abs_diff(b[channel]);
+                squared += f64::from(delta).powi(2);
+                peak = peak.max(delta);
+            }
+            let rmse = (squared / f64::from(native_pixels.width() * native_pixels.height())).sqrt();
+            assert!(
+                rmse <= 1.0 && peak <= 4,
+                "RGBA channel {channel}: RMSE {rmse}, peak {peak}"
+            );
+        }
     }
     assert_eq!(image_status(&server, false)["accepted_requests"], 0);
-    let (code, gguf_retry) = server.request("POST", "/v1/images/generations", &request(2).to_string());
-    assert_eq!(code, 200, "{gguf_retry}");
-    assert!(
-        gguf_retry["data"] == gguf["data"],
-        "GGUF must reproduce its PNG for the same seed after cleanup"
-    );
+    assert!(generate() == gguf, "GGUF must reproduce its PNG after cleanup");
+    assert_eq!(image_status(&server, false)["accepted_requests"], 0);
+
+    config["transformer_weights"] = json!(copy);
+    configure(&config);
+    assert!(generate() == gguf, "the native GGUF copy must retain the exact PNG");
     assert_eq!(image_status(&server, false)["accepted_requests"], 0);
 }
 

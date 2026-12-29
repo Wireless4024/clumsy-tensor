@@ -383,7 +383,13 @@ async fn qwen35_delta_names_survive_full_native_export() -> Result<()> {
     let temp = Temp::new();
     let full = temp.0.join("full.safetensors");
     placement
-        .export_weight_qat(&full, clumsy_nn::QatExport::Full, &BTreeMap::new())
+        .export(
+            &full,
+            clumsy_nn::ExportRequest::Qat {
+                mode: clumsy_nn::QatExport::Full,
+                metadata: &BTreeMap::new(),
+            },
+        )
         .await?;
     for archive in [source, SourceArchive::open(full).await?] {
         for prefix in ["model", "model.language_model"] {
@@ -576,7 +582,13 @@ async fn native_recipe_uses_persisted_gguf_weight_bindings() -> Result<()> {
         DType::F32,
     );
     placement
-        .export(&directory, ExportOptions::default(), Some(&spec))
+        .export(
+            &directory,
+            clumsy_nn::ExportRequest::Model {
+                options: ExportOptions::default(),
+                model: &spec,
+            },
+        )
         .await?;
     drop(placement);
     let model = Model::load(
@@ -609,16 +621,23 @@ async fn block_preserves_split_gguf_encoding_bindings_and_typed_metadata() -> Re
     source.attach_metadata("custom", serde_json::json!({"value": 7}))?;
     let header = source.metadata().clone();
     let native = temp.0.join("native.safetensors");
+    let control = clumsy_nn::ExportControl::new();
+    let metadata = BTreeMap::new();
+    let observed = |encoding| clumsy_nn::ExportRequest::File {
+        buffer_bytes: 7,
+        metadata: &metadata,
+        encoding,
+        observer: Some(&control),
+    };
     {
         let partial = Placement::from_archive(source.fork(), vec![PlacementOwner::new("cpu", Device::Cpu, 0)])?;
         assert!(partial.builder(DType::BF16)?.contains("model.embed_tokens.weight")?);
         partial.resolve(None)?;
-        assert!(
-            partial
-                .export_file_with_metadata(&native, 7, &BTreeMap::new())
-                .await
-                .is_err()
-        );
+        let error = partial
+            .export(&native, observed(clumsy_nn::EncodingPolicy::Copy))
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("complete original logical schema"));
         assert!(!native.exists());
     }
     {
@@ -630,23 +649,44 @@ async fn block_preserves_split_gguf_encoding_bindings_and_typed_metadata() -> Re
         let conflict = BTreeMap::from([("custom".to_owned(), std::rc::Rc::from("0"))]);
         assert!(
             placement
-                .export_file_with_metadata(&native, 7, &conflict)
+                .export(
+                    &native,
+                    clumsy_nn::ExportRequest::File {
+                        buffer_bytes: 7,
+                        metadata: &conflict,
+                        encoding: clumsy_nn::EncodingPolicy::Copy,
+                        observer: None
+                    }
+                )
                 .await
                 .is_err()
         );
         assert!(!native.exists());
+        let encode = clumsy_nn::EncodingPolicy::Selected {
+            format: QuantizedFormat::Q8_0,
+            select: |_| true,
+        };
+        let error = placement.export(&native, observed(encode)).await.unwrap_err();
+        assert!(error.to_string().contains("GGUF export requires unchanged weights"));
+        assert!(!native.exists());
         placement
-            .export_file_with_metadata(&native, 7, &BTreeMap::new())
+            .export(&native, observed(clumsy_nn::EncodingPolicy::Copy))
             .await?;
+        let status = control.snapshot();
+        assert_eq!(status.stage, clumsy_nn::ExportStage::Published);
+        assert_eq!(status.completed_tensors, 2);
+        assert_eq!(status.plan.unwrap().quantized_tensors, 0);
         let directory = temp.0.join("sharded");
         placement
             .export(
                 &directory,
-                ExportOptions {
-                    shard_bytes: 34,
-                    buffer_bytes: 7,
+                clumsy_nn::ExportRequest::Shards {
+                    options: ExportOptions {
+                        shard_bytes: 34,
+                        buffer_bytes: 7,
+                    },
+                    metadata: &Default::default(),
                 },
-                None,
             )
             .await?;
         let sharded = SourceArchive::open(&directory).await?;
@@ -1579,7 +1619,13 @@ async fn qat_replacements_account_for_both_sources_and_patch_only_selected_bytes
     placement.resolve(None)?;
     placement.materialize_training().await?;
     placement
-        .export_weight_qat(&patch, clumsy_nn::QatExport::TrainableOnly, &BTreeMap::new())
+        .export(
+            &patch,
+            clumsy_nn::ExportRequest::Qat {
+                mode: clumsy_nn::QatExport::TrainableOnly,
+                metadata: &BTreeMap::new(),
+            },
+        )
         .await?;
     // Make the replacement distinguishable even if QAT reproduced the input exactly.
     let mut replacement = std::fs::read(&patch)?;
@@ -1655,7 +1701,15 @@ async fn imported_ggml_native_state_and_placement_roundtrip() -> Result<()> {
     let _linear = clumsy_nn::linear_b(256, 1, false, placement.builder(DType::F32)?).await?;
     placement.resolve(None)?;
     let directory = temp.0.join("export");
-    placement.export(&directory, ExportOptions::default(), None).await?;
+    placement
+        .export(
+            &directory,
+            clumsy_nn::ExportRequest::Shards {
+                options: ExportOptions::default(),
+                metadata: &Default::default(),
+            },
+        )
+        .await?;
     let restored = VarStore::load(&directory, Device::Cpu, clumsy_nn::LoadMode::Inference).await?;
     assert_eq!(restored.get("weight")?.quantization(), Some(QuantizedFormat::IQ2_S));
     assert_eq!(
