@@ -3,19 +3,16 @@ use super::{
     ARCHITECTURE,
     Config,
     KvFormat,
+    LayerKind,
     Model,
+    TextLoad,
 };
 use clumsy_nn::{
     Device,
     LoadOptions,
-    PlacementProfile,
-    PlacementRule,
-    PlacementSelector,
-    Residency,
     Result,
     SourceArchive,
     StreamingReport,
-    WeightLoader,
 };
 use std::path::Path;
 
@@ -46,6 +43,19 @@ impl RollingOptions {
         }
     }
 }
+// A 3:1 DeltaNet/attention cycle must not become a three-layer window
+// just because three happen to fit. Fall back by halves to a single layer.
+pub(super) fn window_lengths(kinds: &[LayerKind]) -> &'static [usize] {
+    let repeats = |n: usize| kinds.len() >= n && kinds.iter().enumerate().all(|(i, kind)| kind == &kinds[i % n]);
+    if repeats(4) {
+        &[4, 2, 1]
+    } else if repeats(2) {
+        &[2, 1]
+    } else {
+        &[1]
+    }
+}
+
 impl Model {
     /// Keep non-layer weights resident and roll consecutive whole decoder layers.
     /// The caller owns the file runtime; no executor is created by the model.
@@ -69,53 +79,33 @@ impl Model {
         let format = ARCHITECTURE
             .capabilities
             .resolve_kv_format(options.kv_format, clumsy_nn::LoadMode::Inference)?;
-        let load = crate::ModelLoadOptions {
-            drafting: crate::DraftOptions {
-                drafter: crate::Drafter::None,
-                ..Default::default()
+        TextLoad::rolling::<Self>(
+            config,
+            source,
+            device,
+            format,
+            crate::WeightStreaming {
+                budget_bytes: weight_budget,
+                slots: options.slots,
+                source: options.source,
             },
-            ..Default::default()
-        };
-        let mut model = Self::declare(config, source, device, weight_budget, format, false, &load).await?;
-        let loader = WeightLoader::new(model.placement.clone(), options.loading).await?;
-        loader.enable_copy_stream()?;
-        let (host_cache_bytes, pin_host_cache) = match options.source {
-            WeightSource::Pinned { budget } => {
-                anyhow::ensure!(
-                    budget != 0,
-                    "pinned weights need a positive host budget; select Disk explicitly for disk streaming"
-                );
-                (budget, true)
-            }
-            WeightSource::Disk => (0, false),
-        };
-        let profile = PlacementProfile {
-            host_cache_bytes,
-            pin_host_cache,
-            rules: vec![PlacementRule {
-                select: PlacementSelector::Kind("decoder_layer".into()),
-                compute: "model".into(),
-                residency: Residency::Streamed,
-            }],
-            ..Default::default()
-        };
-        let kinds = &model.config.decoder.layer_types;
-        let preferred = [4, 2]
-            .into_iter()
-            .find(|&n| kinds.len() >= n && kinds.iter().enumerate().all(|(i, kind)| kind == &kinds[i % n]))
-            .unwrap_or(1);
-        let lengths = [4, 2, 1].into_iter().filter(|&n| n <= preferred).collect::<Vec<_>>();
-        let groups = model.layers.iter().map(|layer| layer.group.clone()).collect::<Vec<_>>();
-        let plan = model
-            .placement
-            .resolve_rolling(&profile, &groups, options.slots, &lengths)?;
-        loader.materialize_host().await?;
-        loader.materialize_resident().await?;
-        model.streaming = Some(plan);
-        Ok(model)
+            options.loading,
+        )
+        .await
     }
     /// Resolved capacities and resident base, from the same planner as execution.
     pub fn streaming_report(&self) -> Option<&StreamingReport> {
         self.streaming.as_ref().map(|plan| &plan.report)
     }
+}
+
+#[test]
+fn rolling_windows_follow_the_mixer_period() {
+    use LayerKind::{
+        FullAttention as F,
+        LinearAttention as L,
+    };
+    assert_eq!(window_lengths(&[L, L, L, F, L, L, L, F]), [4, 2, 1]);
+    assert_eq!(window_lengths(&[L, F]), [2, 1]);
+    assert_eq!(window_lengths(&[L, L, F, L, L, F]), [1]);
 }

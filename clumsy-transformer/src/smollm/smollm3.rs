@@ -314,18 +314,14 @@ impl TextModel for Model {
         load: &TextLoad<'_>,
     ) -> Result<(Declared<Self>, ())> {
         let options = load.options;
-        ensure!(
-            options.weight_streaming.is_none()
-                || matches!(options.drafting.drafter, crate::Drafter::Auto | crate::Drafter::None),
-            "explicit SmolLM3 drafting requires resident weights"
-        );
         let layout = WeightLayout::from_archive(&source)?;
         // Only the registry selects attached heads and multi-owner routing.
         let head_metadata = load
             .profile
+            .as_ref()
             .map(|_| drafting::Head::metadata(&mut source, options))
             .transpose()?;
-        let placement = match load.profile {
+        let placement = match load.profile.as_deref() {
             Some(profile) => Placement::from_profile_with_budget(
                 source.into_owned(),
                 device,
@@ -375,14 +371,12 @@ impl TextModel for Model {
     async fn select_replay(&mut self, placement: &Placement) -> Result<()> {
         self.enable_default_native_replay(Some(placement.clone())).await
     }
-    async fn stream(&mut self, placement: &Placement, device: &Device, load: &TextLoad<'_>) -> Result<()> {
-        let mut profile = load.profile.expect("streaming placement").clone();
+    async fn stream(&mut self, load: crate::model::StreamingLoad<'_>) -> Result<()> {
         let groups = self
             .layers
             .iter()
             .flat_map(|layer| layer.stages.as_ref().expect("streaming layer stages").iter().cloned())
             .collect::<Vec<_>>();
-        placement.stream_groups(&mut profile, &groups)?;
         let units = self
             .layers
             .iter()
@@ -400,8 +394,12 @@ impl TextModel for Model {
             })
             .collect::<Vec<_>>();
         self.streaming = Some(
-            crate::model::materialize_streaming(placement, device, profile, &units, load.options, || self.state())
-                .await?,
+            load.materialize(
+                &groups,
+                |placement, profile, slots| placement.resolve_budgeted(profile, &units, slots),
+                || self.state(),
+            )
+            .await?,
         );
         Ok(())
     }

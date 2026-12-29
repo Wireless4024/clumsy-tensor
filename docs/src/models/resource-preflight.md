@@ -250,7 +250,7 @@ inspection precede planning; it is not a check before downloading a checkpoint.
 
 Resident materialization covers both ordinary Placement and configured
 WeightLoader entry points. Training and later deferred/group acquisitions retain
-their existing admission. Smol's budgeted loading combines its resident base with
+their existing admission. SmolLM3 and Qwen3.5 budgeted loading combines the resident base with
 configured state before host/resident materialization, but does not check the full
 rolling working set against native capacity. It never charges the entire streamed
 checkpoint as if all weights were resident.

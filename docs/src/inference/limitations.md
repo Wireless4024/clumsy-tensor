@@ -21,8 +21,8 @@ establish different things.
 | First-order training | Supported | Supported text tower | Supported text decoder |
 | CLI, dashboard and Responses serving | Supported | Text and opt-in still-image input on one device | Text and opt-in causal E2B still-image input on one device |
 | [Served PEFT LoRA adapter](serving.md#serve-a-lora-adapter) | Plain LoRA factors, applied unmerged | Plain LoRA factors, applied unmerged | Text decoder only, applied unmerged |
-| Auto budgeted weights with explicit CPU placement | Supported | Not integrated | Not integrated |
-| Other bounded weight path | Shared budgeted planner | Direct rolling loader | Demand-loaded placement groups |
+| [Auto and server weight streaming](serving.md#budgeted-text-weights) | Whole layers or attention/MLP stages | Whole layers, text only | Not supported; placement groups can load on demand |
+| Separate CPU embedding/head placement | Supported | Not supported | Not supported |
 
 The same backend-enabled binary and `serve <MODEL>` command select any of these
 architectures from checkpoint metadata. Switching models changes the path/Hub
@@ -283,9 +283,10 @@ Qwen and Gemma Auto loads default to resident weights on one device. An explicit
 single-device placement profile can load groups on demand. This is not Auto
 budgeted rolling, and nonresident groups rule out native decode replay.
 
-Qwen's direct rolling loader keeps embedding, output head and final norm on its
-model owner. That resident base can exceed a small budget before decoder slots
-are considered. Auto CPU placement and budgeted integration remain open.
+Qwen3.5 rolling through Auto, the server or the typed loader keeps embedding,
+output head and final norm on the same device. The budget must cover that base
+plus a whole decoder layer per slot. Use a resident base profile, without a
+visual tower, adapter or drafter. There is no separate CPU placement.
 Gemma's large per-layer embedding needs explicit placement or valid executable
 subdivision; the same overlapped rolling integration is not available yet.
 

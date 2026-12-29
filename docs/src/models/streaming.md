@@ -87,7 +87,7 @@ loading uses whole-block scratch.
 
 ## Whole-layer rolling and selective residency
 
-The current Qwen direct rolling loader keeps embedding, final normalization,
+Qwen3.5 rolling through Auto or the typed loader keeps embedding, final normalization,
 output head and other non-layer weights resident on its model owner. Its unit is
 a whole decoder layer, including norms, attention/DeltaNet and MLP. Smol's Auto
 budgeted path below additionally declares attention/MLP stages and permits
@@ -99,7 +99,7 @@ than an executable unit; execution still waits for that complete unit.
 model order, not group-name sorting. It subtracts the resident/protected base from
 the weight budget, divides the remainder by the GPU slot count, and selects the
 first whole-layer cluster length that fits. Preferences must decrease to one.
-At least two slots are required for overlapping rolling; four is the Qwen default.
+At least two slots are required; typed Qwen defaults to four and the server to two.
 An insufficient budget fails before payload reads, without spilling the backbone.
 Slot allowance is a ceiling, not an allocation or host-payload size.
 
@@ -131,7 +131,7 @@ on Clumsy's owned local runtime; no file-I/O argument is needed. See the
 [runtime guide](../runtime/index.md) for executor integration.
 `RollingOptions::new(host_budget)` defaults to compact pinned host weights and
 four GPU slots. Set `options.source = WeightSource::Disk` for bounded disk
-streaming. `options.loading` controls transfer slots independently of
+streaming. `options.loading` defaults to two 8 MiB transfer slots independently of
 `options.slots`. Leave `options.kv_format` unset for the same attention-cache
 default as resident Qwen; select `Some(KvFormat::Bf16)` for a dense reference
 comparison. Neither setting changes the recurrent state. Qwen derives four-,
@@ -162,7 +162,7 @@ stays resident; the comparison measures quality, not decode throughput.
 
 ## Budgeted Auto loading and executable subgroups
 
-Smol Auto inference accepts `ModelLoadOptions::weight_streaming`:
+SmolLM3 and Qwen3.5 text inference accept `ModelLoadOptions::weight_streaming`:
 
 ```rust
 use clumsy_transformer::{ModelLoadOptions, WeightSource, WeightStreaming};
@@ -170,7 +170,6 @@ use clumsy_transformer::decoder::DecoderConfig;
 
 let options = ModelLoadOptions {
     lanes: Some(DecoderConfig { max_seq_len: 4096, ..Default::default() }),
-    placement: "model.embed_tokens=cpu".into(),
     weight_streaming: Some(WeightStreaming {
         budget_bytes: 1 << 30,
         slots: 2,
@@ -181,9 +180,11 @@ let options = ModelLoadOptions {
 ```
 
 Pass these options and the GPU owner to `load_with_options` or the pretrained
-options API. The hard weight limit belongs to that default owner; explicitly
-CPU-placed weights have their own account. The tied embedding/head remains one
-canonical CPU weight. This does not constrain total process RAM.
+options API. The hard weight limit belongs to the default owner; it does not
+constrain total process RAM. Qwen uses the whole-layer policy above on one device.
+Start from a resident placement profile. For SmolLM3, you can additionally set
+`placement: "model.embed_tokens=cpu".into()` to keep the tied embedding/head as
+one canonical CPU weight, charged separately.
 
 The shared `StreamingUnit` hierarchy describes ordered executable groups and
 sequences. `resolve_budgeted` subtracts protected weights, divides the remaining
@@ -205,11 +206,11 @@ bounded transfer slots; ordinary reads can still use OS page cache. These source
 modes do not silently fall back. The shared Auto loader configures two 16 MiB
 host slots per used owner; this staging budget is separate from GPU weight slots.
 
-Streaming currently requires one owner for Smol's decoder groups and eager
-inference. Resident packing's `weight_block_bytes` does not size these slots.
-Use [the CLI recipe](../inference/serving.md#budgeted-smollm3-weights) for flags and
-[limitations](../inference/limitations.md#weight-loading-and-placement) for Qwen
-and Gemma's pending Auto/placement integrations.
+Streaming requires eager text inference without adapters, image input or
+drafting. Automatic head selection skips attached heads. Smol's decoder groups
+share one execution owner. Resident packing's `weight_block_bytes` does not size
+these slots. See the [CLI recipe](../inference/serving.md#budgeted-text-weights)
+and [placement limits](../inference/limitations.md#weight-loading-and-placement).
 
 ## Completion and failures
 

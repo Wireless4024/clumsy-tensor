@@ -430,6 +430,7 @@ pub(super) static ARCHITECTURE: Architecture = Architecture {
         generation: true,
         default_kv_format: KvFormat::BUILD_DEFAULT,
         inference_adapters: true,
+        streamed_weights: true,
         ..ModelCapabilities::INFERENCE_ONLY
     },
     parse: |json| Ok(Config::from_json(json)?.into()),
@@ -518,6 +519,12 @@ impl TextModel for Model {
         load: &TextLoad<'_>,
     ) -> Result<(Declared<Self>, Self::Deferred)> {
         let options = load.options;
+        if options.weight_streaming.is_some() {
+            ensure!(
+                load.profile.as_deref().is_some_and(PlacementProfile::fully_resident),
+                "Qwen rolling requires a resident base placement; only decoder layers can roll"
+            );
+        }
         ensure!(
             !source.uses_gguf_layout()?
                 || options.mode == LoadMode::Inference
@@ -583,6 +590,19 @@ impl TextModel for Model {
     }
     async fn select_replay(&mut self, _: &Placement) -> Result<()> {
         self.select_decode_replay()
+    }
+    async fn stream(&mut self, load: crate::model::StreamingLoad<'_>) -> Result<()> {
+        let lengths = streaming::window_lengths(&self.config.decoder.layer_types);
+        let groups = self.layers.iter().map(|layer| layer.group.clone()).collect::<Vec<_>>();
+        self.streaming = Some(
+            load.materialize(
+                &groups,
+                |placement, profile, slots| placement.resolve_rolling(profile, &groups, slots, lengths),
+                || self.state(),
+            )
+            .await?,
+        );
+        Ok(())
     }
 }
 impl TransformerModel for Model {
@@ -673,7 +693,8 @@ impl Model {
                 // A DSpark draft model's ID offsets are decoded on the host.
                 |name| name.strip_prefix(crate::dspark::SCOPE) == Some("d2t"),
             );
-        let drafting = (options.mode == LoadMode::Inference).then_some(options.drafting);
+        let drafting =
+            (options.mode == LoadMode::Inference && options.weight_streaming.is_none()).then_some(options.drafting);
         let head = HeadMetadata::read(&mut source, drafting)?;
         let placement = Placement::from_archive(
             source.into_owned(),

@@ -818,7 +818,7 @@ fn one_serve_binary_selects_each_architecture_and_streams_independent_requests()
         assert_eq!(caps["build"]["ggml"], q8_available);
         assert_eq!(caps["device_validation"], "required");
         assert_eq!(caps["resident_placement"], name == "smollm3");
-        assert_eq!(caps["streamed_weights"], name == "smollm3");
+        assert_eq!(caps["streamed_weights"], matches!(name, "smollm3" | "qwen3_5"));
         for choice in caps["kv_formats"].as_array().unwrap() {
             let allowed = match choice["format"].as_str().unwrap() {
                 "bf16" | "fp8" | "turboquant:K:V" => true,
@@ -856,10 +856,15 @@ fn one_serve_binary_selects_each_architecture_and_streams_independent_requests()
 #[test]
 #[ignore = "generated model fixtures: see clumsy-inference/MANUAL_TESTS.md"]
 fn streamed_configuration_reports_observed_placement() {
+    for family in ["smollm3", "qwen3_5"] {
+        check_streamed_placement(family);
+    }
+}
+fn check_streamed_placement(family: &str) {
     for source in [&["--disk-weights"][..], &["--host-weight-budget-mib", "64"][..]] {
         let mut args = vec!["--weight-budget-mib", "64", "--kv-format", "bf16"];
         args.extend_from_slice(source);
-        let server = Server::start_with(&args, false);
+        let server = Server::start_model(family, &args, false, Some(32));
         let (_, status) = server.request("GET", "/api/status", "");
         assert!(status["load"]["resource_bundle"].is_null());
         assert_eq!(status["configuration"]["capabilities"]["tools"]["supported"], false);

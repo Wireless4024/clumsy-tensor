@@ -274,9 +274,9 @@ requests fail locally with `400 kv_capacity_exceeded`; queue exhaustion uses
 temperature-zero text request. `auto`, the default, uses the checkpoint's own
 MTP head when the load can use it, or the draft model when one is named; `none`
 loads no drafter; `draft-mtp` fails the load without a usable head and
-`draft-dspark` without a DSpark draft model. Drafting requires non-FP8 KV
-without off-device backing. With `--kv-format fp8`, `--cache-mode disk` or
-`host` with a nonzero host budget, `auto` skips the checkpoint's head and
+`draft-dspark` without a DSpark draft model. Drafting requires resident weights
+and non-FP8 KV without off-device backing. With `--weight-budget-mib`, `--kv-format fp8`,
+`--cache-mode disk` or `host` with a nonzero host budget, `auto` skips the checkpoint's head and
 explicit drafters and draft models are rejected. The default Host backing
 therefore loads no drafter. Use `--cache-mode resident` or `--max-host-bytes 0`
 with Host when requesting drafting.
@@ -1088,11 +1088,18 @@ uses bounded blocking workers with `Send` staging buffers. Original buffer
 owners, permits and fallback copies remain on the local thread. Opening and
 metadata use worker jobs too. Explicit StdFile reads can still block when polled.
 
-### Budgeted SmolLM3 weights
+### Budgeted text weights
 
-Use a hard weight budget to keep only a rolling window on the GPU. Explicit
-placement selects where a group computes; source backing is a separate choice.
-For a 1 GiB GPU weight ceiling with the tied embedding/output head on CPU:
+Use a hard weight budget to keep only a rolling window on the GPU. For Qwen3.5
+text, set `--weight-budget-mib` and choose disk or pinned backing as below.
+Keep placement resident on the single `model` owner. The embedding, output head
+and final norm stay there; the remaining budget must fit at least one whole
+layer per slot. Qwen tries [period-aligned windows](../models/streaming.md#whole-layer-rolling-and-selective-residency)
+of four, two or one layers. Images, adapters and explicit drafting require
+resident weights.
+
+SmolLM3 can place the tied embedding/output head on CPU. For a 1 GiB GPU
+weight ceiling:
 
 ```sh
 CLUMSY_PLACEMENT='model.embed_tokens=cpu' \
@@ -1116,7 +1123,7 @@ are initialized on the device; they are outside the readable logical weight
 extent and add no source reads, host retention or upload bytes. The full device
 capacity counts against the budget. Canonically shared backings remain separate.
 
-An oversized layer descends into its declared attention and MLP groups. The
+An oversized SmolLM3 layer descends into its declared attention and MLP groups. The
 shared planner can descend recursively through declared sequences, but never
 invents a tensor slice or execution boundary. Smol's attention and MLP are the
 current indivisible leaves. An oversized leaf fails preflight with its path,
@@ -1131,7 +1138,7 @@ host limit. There is no silent fallback between source modes.
 The weight ceiling excludes KV, activations, workspace, driver allocations and
 host staging. It is not a total GPU or process RAM limit. Streaming uses eager
 execution and currently requires all decoder groups to share one execution
-owner; resident embedding/head and final norm can be placed separately. The
+owner; only SmolLM3 can place the resident embedding/head and final norm separately. The
 streaming planner chooses compact cluster sizes, independently of the resident
 `--weight-block-mib` setting. `weight_streaming` logs the resolved slot allowance,
 cluster count and resident base; `/api/status` retains live weight/cache counters.
@@ -1232,7 +1239,8 @@ Packing, compute routing and placement caps belong only in
 or compact packing.
 Omitting `default_compute` keeps the supplied primary device. Smol's compute
 aliases use device selectors such as `cpu` and `cuda(0)`; Qwen/Gemma retain only
-their existing `model` owner, without multi-device routing or rolling streaming.
+their `model` owner without multi-device routing. Qwen3.5 rolling needs a
+resident base profile; the loader streams its decoder layers.
 
 Unknown fields and unsupported format versions are errors. Missing settings use
 the ordinary defaults below. `max_seq_len: null` retains the automatic
@@ -1640,7 +1648,7 @@ Model preferences in this table show the built-in defaults, before profile mergi
 | `--weight-block-mib` | `256`, or `0` with `unpacked-weights` | Resident packing cap; `0` keeps individual allocations |
 | `--phase-memory` | Saved policy, otherwise uncapped host/pinned and zero headroom | JSON byte limits on declared managed phase backing; resident inference only |
 | `--tuning` | Saved settings, otherwise `{"mode":"off"}` | Workload tuning JSON (`mode`, `effort`, `max_cases`, `max_tokens`, `max_lanes`); see [workload observation and preparation](#workload-observation-and-preparation) |
-| `--weight-budget-mib` | Unset: resident loading | SmolLM3 default-device weight ceiling; enables streaming |
+| `--weight-budget-mib` | Unset: resident loading | SmolLM3 or Qwen3.5 text default-device weight ceiling; enables streaming |
 | `--weight-slots` | `2` | Reusable streaming slots, at least two |
 | `--host-weight-budget-mib` | Unset | Explicit compact pinned-source limit for streaming |
 | `--disk-weights` | Off | Bounded file-backed streaming instead of retained pinned sources |

@@ -298,54 +298,69 @@ impl Component<'_> {
     }
 }
 
-/// Models declare their normal layer/group members first. This policy resolves
-/// those declarations and materializes them; it never supplies tensor-name lists.
 pub(crate) struct ResidentLoading<'a> {
     options: ResidentPolicy<'a>,
     execution: Device,
     asynchronous: bool,
 }
 
-pub(crate) async fn materialize_streaming(
-    placement: &Placement,
-    execution: &Device,
-    mut profile: PlacementProfile,
-    units: &[clumsy_nn::StreamingUnit],
-    options: &ModelLoadOptions,
-    state: impl FnOnce() -> Result<crate::decoder::StateSpec>,
-) -> Result<clumsy_nn::StreamingPlan> {
-    let streaming = options.weight_streaming.expect("streaming policy");
-    profile.weight_blocks = None;
-    (profile.host_cache_bytes, profile.pin_host_cache) = match streaming.source {
-        super::WeightSource::Pinned { budget } => (budget, true),
-        super::WeightSource::Disk => (0, false),
-    };
-    let loader = clumsy_nn::WeightLoader::new(placement.clone(), Default::default()).await?;
-    loader.enable_copy_stream()?;
-    let plan = placement.resolve_budgeted(&profile, units, streaming.slots)?;
-    preflight(placement, execution, &options.resident_policy(), state)?;
-    log::info!(
-        "weight_streaming budget_bytes={} slots={} slot_allowance={:?} clusters={} resident_bytes={:?} host_payload_bytes={} source={:?}",
-        streaming.budget_bytes,
-        streaming.slots,
-        plan.report.slot_allowance,
-        plan.clusters.len(),
-        plan.report.resident_bytes,
-        plan.report.host_payload_bytes,
-        streaming.source
-    );
-    if let Some(progress) = &options.progress {
-        progress.placement(&plan.report.placement);
+/// Models supply their executable groups and window policy. Both schedulers
+/// use the same source retention, staging, admission and progress boundaries.
+pub(crate) struct StreamingLoad<'a> {
+    placement: &'a Placement,
+    execution: &'a Device,
+    profile: PlacementProfile,
+    options: &'a ModelLoadOptions,
+    transfer: clumsy_nn::LoadOptions,
+}
+impl StreamingLoad<'_> {
+    pub(crate) async fn materialize(
+        self,
+        groups: &[clumsy_nn::ExecutionGroup],
+        plan: impl FnOnce(&Placement, &PlacementProfile, usize) -> Result<clumsy_nn::StreamingPlan>,
+        state: impl FnOnce() -> Result<crate::decoder::StateSpec>,
+    ) -> Result<clumsy_nn::StreamingPlan> {
+        let Self {
+            placement,
+            execution,
+            mut profile,
+            options,
+            transfer,
+        } = self;
+        let streaming = options.weight_streaming.expect("streaming policy");
+        profile.weight_blocks = None;
+        (profile.host_cache_bytes, profile.pin_host_cache) = match streaming.source {
+            super::WeightSource::Pinned { budget } => (budget, true),
+            super::WeightSource::Disk => (0, false),
+        };
+        placement.stream_groups(&mut profile, groups)?;
+        let loader = clumsy_nn::WeightLoader::new(placement.clone(), transfer).await?;
+        loader.enable_copy_stream()?;
+        let plan = plan(placement, &profile, streaming.slots)?;
+        preflight(placement, execution, &options.resident_policy(), state)?;
+        log::info!(
+            "weight_streaming budget_bytes={} slots={} slot_allowance={:?} clusters={} resident_bytes={:?} host_payload_bytes={} source={:?}",
+            streaming.budget_bytes,
+            streaming.slots,
+            plan.report.slot_allowance,
+            plan.clusters.len(),
+            plan.report.resident_bytes,
+            plan.report.host_payload_bytes,
+            streaming.source
+        );
+        if let Some(progress) = &options.progress {
+            progress.placement(&plan.report.placement);
+        }
+        loader.materialize_host().await?;
+        loader
+            .materialize_resident_observed(|name, ready, completed, total| {
+                if let Some(progress) = &options.progress {
+                    progress.group(name, ready, completed, total, placement);
+                }
+            })
+            .await?;
+        Ok(plan)
     }
-    loader.materialize_host().await?;
-    loader
-        .materialize_resident_observed(|name, ready, completed, total| {
-            if let Some(progress) = &options.progress {
-                progress.group(name, ready, completed, total, placement);
-            }
-        })
-        .await?;
-    Ok(plan)
 }
 impl<'a> ResidentLoading<'a> {
     pub(crate) fn new(source: &SourceArchive<'_>, device: &Device, options: &'a ModelLoadOptions) -> Self {

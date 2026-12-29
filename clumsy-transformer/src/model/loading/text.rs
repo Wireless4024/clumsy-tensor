@@ -3,6 +3,7 @@
 use super::{
     ModelLoadOptions,
     ResidentLoading,
+    StreamingLoad,
 };
 use crate::decoder::{
     KvFormat,
@@ -24,6 +25,7 @@ use clumsy_nn::{
     SourceArchive,
     VarStore,
 };
+use std::borrow::Cow;
 use std::rc::Rc;
 
 /// GGUF can expose both prefixes for one tensor. Only native state aliases
@@ -51,7 +53,7 @@ pub(crate) fn decoder_prefix<T>(
 
 pub(crate) struct TextLoad<'a> {
     pub options: &'a ModelLoadOptions,
-    pub profile: Option<&'a PlacementProfile>,
+    pub profile: Option<Cow<'a, PlacementProfile>>,
     pub weight_budget: u64,
     pub format: KvFormat,
 }
@@ -77,27 +79,38 @@ pub(crate) trait TextModel: Sized {
         Ok(())
     }
     async fn select_replay(&mut self, placement: &Placement) -> Result<()>;
-    async fn stream(&mut self, _: &Placement, _: &Device, _: &TextLoad<'_>) -> Result<()> {
+    async fn stream(&mut self, _: StreamingLoad<'_>) -> Result<()> {
         anyhow::bail!("this decoder does not support streamed weights")
     }
 }
 
 impl TextLoad<'_> {
     async fn load<M: TextModel>(
-        &self,
+        self,
         config: M::Config,
         source: SourceArchive<'_>,
         device: Device,
+        transfer: clumsy_nn::LoadOptions,
     ) -> Result<(Declared<M>, Option<VarStore>)> {
         let loading = ResidentLoading::new(&source, &device, self.options);
-        let (mut declared, deferred) = M::declare_text(config, source, device.clone(), self).await?;
+        let (mut declared, deferred) = M::declare_text(config, source, device.clone(), &self).await?;
         let model = &mut declared.model;
         let placement = &declared.placement;
         let training = if self.options.weight_streaming.is_some() {
-            model.stream(placement, &device, self).await?;
+            model
+                .stream(StreamingLoad {
+                    placement,
+                    execution: &device,
+                    profile: self.profile.expect("streaming placement").into_owned(),
+                    options: self.options,
+                    transfer,
+                })
+                .await?;
             None
         } else {
-            loading.materialize(placement, self.profile, || model.state()).await?
+            loading
+                .materialize(placement, self.profile.as_deref(), || model.state())
+                .await?
         };
         model.finish(deferred).await?;
         if self.options.mode == LoadMode::Inference && self.options.weight_streaming.is_none() {
@@ -116,11 +129,33 @@ impl TextLoad<'_> {
     ) -> Result<M> {
         let request = TextLoad {
             options: &ModelLoadOptions::default(),
-            profile,
+            profile: profile.map(Cow::Borrowed),
             weight_budget,
             format,
         };
-        let (loaded, _) = request.load::<M>(config, source, device).await?;
+        let (loaded, _) = request.load::<M>(config, source, device, Default::default()).await?;
+        Ok(loaded.model)
+    }
+
+    pub(crate) async fn rolling<M: TextModel>(
+        config: M::Config,
+        source: SourceArchive<'_>,
+        device: Device,
+        format: KvFormat,
+        policy: crate::WeightStreaming,
+        transfer: clumsy_nn::LoadOptions,
+    ) -> Result<M> {
+        policy.source.validate()?;
+        let request = TextLoad {
+            options: &ModelLoadOptions {
+                weight_streaming: Some(policy),
+                ..Default::default()
+            },
+            profile: Some(Cow::Owned(PlacementProfile::default())),
+            weight_budget: policy.budget_bytes,
+            format,
+        };
+        let (loaded, _) = request.load::<M>(config, source, device, transfer).await?;
         Ok(loaded.model)
     }
 
@@ -135,14 +170,13 @@ impl TextLoad<'_> {
         M::Config: 'a,
     {
         Box::pin(async move {
-            let profile = options.resolved_placement()?;
             let request = TextLoad {
                 options: &options,
-                profile: Some(&profile),
+                profile: Some(Cow::Owned(options.resolved_placement()?)),
                 weight_budget: options.weight_streaming.map_or(u64::MAX, |s| s.budget_bytes),
                 format,
             };
-            let (loaded, training) = request.load::<M>(config, source, device).await?;
+            let (loaded, training) = request.load::<M>(config, source, device, Default::default()).await?;
             LoadedModel::new(loaded.model, loaded.placement, training, loaded.image_input, &options).await
         })
     }
