@@ -151,7 +151,7 @@ fn reusable_capacities(blocks: &mut [Block], groups: &[Group], units: &[Vec<usiz
     let mut capacities = BTreeMap::<Vec<usize>, usize>::new();
     for unit in backings {
         let own = unit.iter().copied().filter(|id| uses[id] == 1).collect::<Vec<_>>();
-        // plan_units supplies one private packed block per unit. Canonical
+        // Unit packing supplies one private block per unit. Canonical
         // shared backings stay separate and are never padded or duplicated.
         if let [id] = own.as_slice() {
             let shared = unit.into_iter().filter(|id| uses[id] > 1).collect::<Vec<_>>();

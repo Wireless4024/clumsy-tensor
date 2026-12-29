@@ -1642,8 +1642,9 @@ async fn qat_master_expands_only_a_source_sized_budget() -> Result<()> {
         let placement = Placement::from_profile(source.fork(), Device::Cpu, &Default::default(), limit)?;
         placement.configure_qat_projections(&["q".into()], None)?;
         let builder = placement.builder(DType::BF16)?;
-        let _q = clumsy_nn::linear_b(32, 1, false, builder.pp("q")).await?;
         let _k = clumsy_nn::linear_b(32, 1, false, builder.pp("k")).await?;
+        // Load the master last so no later allocation can reuse its temporary Q8_0 block.
+        let _q = clumsy_nn::linear_b(32, 1, false, builder.pp("q")).await?;
         // One 64-byte BF16 master and one frozen 34-byte Q8_0 block.
         let result = placement.resolve(None);
         if limit.is_none() {
