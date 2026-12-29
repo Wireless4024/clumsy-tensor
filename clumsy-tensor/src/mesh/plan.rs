@@ -45,10 +45,10 @@ use super::{
     ValueLabel,
 };
 
-/// The version of the canonical bytes of a row. It changes with the layout of the bytes: a
-/// tag, the order of fields, the magic or what is derived beside the row. A rulebook or an
-/// operation that changes moves the digest through the content of the row or of what is
-/// derived from it instead.
+/// Bump when the encoding of an existing row changes: reassigning a tag,
+/// reordering fields, changing the magic or what is derived beside the row.
+/// A fresh tag leaves existing rows unchanged. Like a new operation, it
+/// affects the digest through the content of rows that use it.
 const ENCODING: u32 = 4;
 
 /// The identity of an operation: its key and the version of its numerical contract.

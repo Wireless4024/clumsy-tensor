@@ -1600,7 +1600,7 @@ fn zero3_gangs_resume_as_replicas_with_the_same_weights_and_moments() {
 }
 
 #[test]
-fn zero3_loses_a_shard_during_gather_and_cannot_start_the_next_row() {
+fn zero3_losing_an_owner_before_forward_prevents_the_next_row() {
     let settings = [("zero3", String::new()), ("dies", "1:1:1".to_owned())];
     let (end, seen) = job("lost-zero3", &settings, 0);
     let cause = said(&seen, 0, 0);
