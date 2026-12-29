@@ -530,9 +530,8 @@ impl ModelLoadPlan {
         self.options.progress.as_ref()?.snapshot().memory_admission
     }
     /// Instantiate independent numerical owners from the captured source.
-    pub async fn load(&self, device: Device) -> Result<AutoTransformerModel> {
+    pub fn load(&self, device: Device) -> impl Future<Output = Result<AutoTransformerModel>> {
         self.load_with_resources(device, self.options.retained_host_bytes, None)
-            .await
     }
     /// Include live caller backing and an optional resident peer in this
     /// pre-payload admission, without adding either to the model's own bundle.
@@ -542,19 +541,30 @@ impl ModelLoadPlan {
         retained_host_bytes: u64,
         peer: Option<RetainedPeer>,
     ) -> Result<AutoTransformerModel> {
-        let mut options = self.options.clone();
-        options.retained_host_bytes = retained_host_bytes;
-        options.retained_peer = peer;
-        let mut model = AutoTransformerModel::from_archive_in_namespace(
-            self.config.clone(),
-            self.archive.fork(),
+        Self {
+            namespace: self.namespace.clone(),
+            config: self.config.clone(),
+            archive: self.archive.fork(),
+            options: ModelLoadOptions {
+                retained_host_bytes,
+                retained_peer: peer,
+                ..self.options.clone()
+            },
+            generation: self.generation.clone(),
+        }
+        .into_model(device)
+        .await
+    }
+
+    fn into_model(self, device: Device) -> impl Future<Output = Result<AutoTransformerModel>> {
+        AutoTransformerModel::from_archive_in_namespace(
+            self.config,
+            self.archive,
             device,
-            options,
-            self.namespace.clone(),
+            self.options,
+            self.namespace,
+            self.generation,
         )
-        .await?;
-        model.generation = self.generation.clone();
-        Ok(model)
     }
 }
 impl PretrainedSource {
@@ -843,17 +853,7 @@ impl PretrainedSource {
     /// remain independent, including caller overrides; image-chat callers must
     /// validate their selected tokenizer through the returned image owner.
     pub async fn load_model(self, device: Device, options: ModelLoadOptions) -> Result<AutoTransformerModel> {
-        let plan = self.model_load_plan(options).await?;
-        let mut model = AutoTransformerModel::from_archive_in_namespace(
-            plan.config,
-            plan.archive,
-            device,
-            plan.options,
-            plan.namespace,
-        )
-        .await?;
-        model.generation = plan.generation;
-        Ok(model)
+        self.model_load_plan(options).await?.into_model(device).await
     }
     /// Resolve all selected weight files and capture the configuration and load
     /// policy without allocating a model. Keep the plan to reload the same
@@ -934,15 +934,13 @@ impl PretrainedSource {
     /// A scalar or list overrides model EOS; absent/null retains the model default.
     /// Validate before acquiring weights. An explicit empty list disables EOS stops.
     pub async fn load_generation_eos(&self) -> Result<Option<Vec<clumsy_nn::U24>>> {
-        match &self.location {
-            Location::Native { generation, .. } => return Ok(generation.eos.clone()),
+        let eos = match &self.location {
+            Location::Native { generation, .. } => generation.eos.clone(),
             #[cfg(feature = "ggml")]
-            Location::Gguf { archive, .. } => {
-                return Ok(Some(crate::chat::gguf::generation_eos(archive, &self.config)?));
-            }
-            _ => (),
-        }
-        Ok(self.hf_generation().await?.eos)
+            Location::Gguf { archive, .. } => Some(crate::chat::gguf::generation_eos(archive, &self.config)?),
+            _ => self.hf_generation().await?.eos,
+        };
+        Ok(eos.map(Vec::from))
     }
     async fn hf_generation(&self) -> Result<GenerationMetadata> {
         let Some(config) = self.hf_generation_config::<GenerationConfig>().await? else {
@@ -951,17 +949,11 @@ impl PretrainedSource {
         let eos = config
             .eos_token_id
             .map(|tokens| {
-                tokens
-                    .ids()
-                    .iter()
-                    .map(|&token| {
-                        ensure!(
-                            (token as usize) < self.config.vocab_size(),
-                            "generation EOS token is outside the vocabulary"
-                        );
-                        clumsy_nn::U24::checked(token).context("generation EOS token exceeds U24 capacity")
-                    })
-                    .collect()
+                crate::text_config::eos_ids(
+                    tokens.ids().iter().map(|&id| id as usize),
+                    self.config.vocab_size(),
+                    "generation EOS token is outside the vocabulary",
+                )
             })
             .transpose()?;
         Ok(GenerationMetadata {

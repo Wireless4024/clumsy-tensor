@@ -537,11 +537,7 @@ impl<M: Module> Model<M> {
                 ))
             })
             .await?;
-        // The table has pinned the vocabulary, and a wider ID would lose its high bits.
-        ensure!(
-            (config.decoder.eos_token_id as usize) < config.embedding.vocab_size,
-            "EOS token is outside the vocabulary"
-        );
+        config.embedding.check_eos(config.decoder.eos_token_id)?;
         config.decoder.rope_schedule()?;
         // No tensor has pinned the layer count yet, so it sizes nothing.
         let mut layers = Vec::new();

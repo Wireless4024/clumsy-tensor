@@ -1,6 +1,9 @@
 //! HF geometry shared by text decoders and encoders. Checkpoint keys use ordinary
 //! JSON numbers, including the family-specific precision of the RMS epsilon.
-use anyhow::ensure;
+use anyhow::{
+    Context,
+    ensure,
+};
 use clumsy_nn::{
     Linear,
     Result,
@@ -34,7 +37,28 @@ pub(crate) fn checked_vocab_size(vocab_size: usize) -> Result<usize> {
     Ok(vocab_size)
 }
 
+/// Generation overrides are read before weights. The tokenizer's range alone
+/// is insufficient, and the token table hasn't checked U24 capacity yet.
+pub(crate) fn eos_ids(ids: impl IntoIterator<Item = usize>, vocab_size: usize, outside: &str) -> Result<Box<[U24]>> {
+    ids.into_iter()
+        .map(|id| {
+            ensure!(id < vocab_size, "{outside}: {id} ({vocab_size} rows)");
+            U24::checked(u32::try_from(id)?).context("EOS token exceeds U24 capacity")
+        })
+        .collect()
+}
+
 impl TokenConfig {
+    /// Check the architecture's own default after binding the token table,
+    /// even when a generation override will replace it.
+    pub(crate) fn check_eos(&self, id: impl Into<Option<u32>>) -> Result<()> {
+        ensure!(
+            id.into().is_none_or(|id| (id as usize) < self.vocab_size),
+            "EOS token is outside the vocabulary"
+        );
+        Ok(())
+    }
+
     pub(crate) async fn table(&self, packed: bool, v: VarBuilder) -> Result<crate::weights::TokenTable> {
         crate::weights::TokenTable::load(checked_vocab_size(self.vocab_size)?, self.hidden_size, packed, v).await
     }

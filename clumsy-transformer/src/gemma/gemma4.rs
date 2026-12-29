@@ -891,13 +891,7 @@ impl Model {
                 Ok((embedding, head))
             })
             .await?;
-        ensure!(
-            config
-                .decoder
-                .eos_token_id
-                .is_none_or(|id| (id as usize) < config.embedding.vocab_size),
-            "EOS token is outside the vocabulary"
-        );
+        config.embedding.check_eos(config.decoder.eos_token_id)?;
         ensure!(
             config
                 .decoder

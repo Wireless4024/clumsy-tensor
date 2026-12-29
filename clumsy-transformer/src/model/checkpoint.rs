@@ -40,7 +40,7 @@ use std::{
 /// Captured with the weights, independently of request-level sampling policy.
 #[derive(Clone, Default)]
 pub(crate) struct GenerationMetadata {
-    pub eos: Option<Vec<U24>>,
+    pub eos: Option<Box<[U24]>>,
     pub sampling: Option<crate::SamplingHints>,
 }
 
@@ -51,15 +51,11 @@ pub(crate) fn read(source: &SourceArchive<'_>) -> Result<(TransformerConfig, Gen
     let generation_eos = record
         .generation_eos
         .map(|ids| {
-            ids.into_iter()
-                .map(|id| {
-                    ensure!(
-                        (id as usize) < config.vocab_size(),
-                        "checkpoint EOS is outside the vocabulary"
-                    );
-                    U24::checked(id).context("checkpoint EOS exceeds U24 capacity")
-                })
-                .collect::<Result<Vec<_>>>()
+            crate::text_config::eos_ids(
+                ids.into_iter().map(|id| id as usize),
+                config.vocab_size(),
+                "checkpoint EOS is outside the vocabulary",
+            )
         })
         .transpose()?;
     Ok((
@@ -140,9 +136,15 @@ impl AutoTransformerModel {
     #[cfg_attr(feature = "fastrace", fastrace::trace(name = "model.checkpoint.load"))]
     pub async fn from_checkpoint(source: SourceArchive<'_>, device: Device, options: ModelLoadOptions) -> Result<Self> {
         let (config, generation) = read(&source)?;
-        let mut model = Self::from_archive(config, source, device, options).await?;
-        model.generation = generation;
-        Ok(model)
+        Self::from_archive_in_namespace(
+            config,
+            source,
+            device,
+            options,
+            crate::decoder::CacheNamespace::new(),
+            generation,
+        )
+        .await
     }
     /// Export immutable inference weights with their construction configuration
     /// and any EOS override and sampling hints. Uses bounded native sharded export, retaining

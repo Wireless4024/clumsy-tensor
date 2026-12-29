@@ -805,10 +805,7 @@ impl Model {
                 Ok((embedding, head))
             })
             .await?;
-        ensure!(
-            (config.decoder.eos_token_id as usize) < config.embedding.vocab_size,
-            "EOS token is outside the vocabulary"
-        );
+        config.embedding.check_eos(config.decoder.eos_token_id)?;
         let mut layers = Vec::new();
         for (index, dtypes) in delta_dtypes.into_iter().enumerate() {
             layers.push(

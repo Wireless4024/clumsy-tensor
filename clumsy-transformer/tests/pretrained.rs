@@ -843,7 +843,15 @@ async fn generation_metadata_overrides_model_eos_and_rejects_invalid_ids_before_
         let model = AutoTransformerModel::load(&directory.0, Device::Cpu, lanes()).await?;
         let checkpoint = Directory::new()?;
         let report = model.export(&checkpoint.0, clumsy_nn::ExportOptions::default()).await?;
-        let reloaded = AutoTransformerModel::load(&report.index, Device::Cpu, lanes()).await?;
+        let reloaded = AutoTransformerModel::from_checkpoint(
+            clumsy_nn::SourceArchive::open(&report.index).await?,
+            Device::Cpu,
+            ModelLoadOptions {
+                lanes: Some(lanes()),
+                ..Default::default()
+            },
+        )
+        .await?;
         let bundle = checkpoint.0.join("bundle.safetensors");
         model.export_bundle(&bundle, &assets, 17).await?;
         let bundled = AutoTransformerModel::load(&bundle, Device::Cpu, lanes()).await?;
