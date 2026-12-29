@@ -1960,23 +1960,28 @@ impl Layer {
             mlp: GatedMlp::load(v.pp("mlp"), &c.mlp).await?,
         })
     }
-    async fn forward(
-        &self,
-        input: &Tensor,
-        counts: &[usize],
-        past: &[Option<Past>],
-        history: Option<(&mut HistoryPool, usize, &PagedBatch)>,
-        rotary: &Rotary,
-        c: &Config,
+    // Returns one erased future per layer call. A layer future holds every
+    // future it awaits, down to the kernel launch, and each caller up to the
+    // entry point holds the layer future in turn. With tracing and every
+    // backend enabled, that single type nests deeper than rustc's layout
+    // query limit; boxing here splits the nest near its middle.
+    fn forward<'a>(
+        &'a self,
+        input: &'a Tensor,
+        counts: &'a [usize],
+        past: &'a [Option<Past>],
+        history: Option<(&'a mut HistoryPool, usize, &'a PagedBatch)>,
+        rotary: &'a Rotary,
+        c: &'a Config,
         index: usize,
-        observe: &mut impl FnMut(&str, &Tensor),
-        rows: Option<&mut Rows>,
-    ) -> Result<(Tensor, Option<Vec<RecurrentState>>)> {
-        self.block(
+        observe: &'a mut impl FnMut(&str, &Tensor),
+        rows: Option<&'a mut Rows>,
+    ) -> std::pin::Pin<Box<dyn Future<Output = Result<(Tensor, Option<Vec<RecurrentState>>)>> + 'a>> {
+        let layer = self.block(
             input,
             observe,
-            async |norm, x| norm.projection(x, rotary.cached_decode).await,
-            async |mixer, normalized: ProjectionInput, observe| {
+            async move |norm, x| norm.projection(x, rotary.cached_decode).await,
+            async move |mixer, normalized: ProjectionInput, observe| {
                 let (mixed, state) = normalized
                     .project(async |normalized| {
                         observe(&format!("model.layers.{index}.input_layernorm.output"), normalized);
@@ -2002,7 +2007,7 @@ impl Layer {
                 observe(&format!("model.layers.{index}.{mixer}.output"), &mixed);
                 Ok((mixed, state))
             },
-            async |mlp, normalized: ProjectionInput, observe| {
+            async move |mlp, normalized: ProjectionInput, observe| {
                 let mlp = normalized
                     .project(async |normalized| {
                         observe(
@@ -2016,8 +2021,8 @@ impl Layer {
                 Ok(mlp)
             },
             Tensor::add,
-        )
-        .await
+        );
+        Box::pin(layer)
     }
 }
 
