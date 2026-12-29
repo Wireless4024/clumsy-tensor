@@ -116,10 +116,15 @@ mod delta;
 mod dspark;
 pub mod image;
 mod mtp;
+mod observation;
 mod speculator;
 use crate::draft_layer::{
     DraftInputs,
     DraftLayer,
+};
+pub use observation::{
+    ForwardPoint,
+    StatePoint,
 };
 use speculator::{
     HeadMetadata,
@@ -192,12 +197,20 @@ pub struct Config {
     pub rope: Rope,
 }
 
+/// Mixer selected by each entry of the checkpoint's `layer_types` schedule.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LayerKind {
+    LinearAttention,
+    FullAttention,
+}
+
 #[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
 pub struct DecoderConfig {
     pub model_type: Box<str>,
     pub eos_token_id: u32,
     pub num_hidden_layers: usize,
-    pub layer_types: Box<[Box<str>]>,
+    pub layer_types: Box<[LayerKind]>,
     pub max_position_embeddings: usize,
     #[serde(default)]
     pub tie_word_embeddings: bool,
@@ -375,12 +388,6 @@ fn supports(config: &Config) -> Result<()> {
         config.decoder.model_type.as_ref() == "qwen3_5_text",
         "expected model_type=qwen3_5_text"
     );
-    for kind in &config.decoder.layer_types {
-        ensure!(
-            matches!(kind.as_ref(), "linear_attention" | "full_attention"),
-            "unsupported Qwen layer type {kind}"
-        );
-    }
     ROPE.runs(config.rope.rope_type)
 }
 
@@ -757,7 +764,7 @@ impl Model {
         let mut delta_dtypes = Vec::new();
         for (index, kind) in config.decoder.layer_types.iter().enumerate() {
             let mut dtypes = [DType::BF16; 3];
-            if kind.as_ref() == "linear_attention" {
+            if *kind == LayerKind::LinearAttention {
                 for (slot, name) in ["A_log", "dt_bias", "norm.weight"].into_iter().enumerate() {
                     let local = format!("{prefix}.layers.{index}.linear_attn.{name}");
                     let dtype = if state.is_some() {
@@ -1020,7 +1027,7 @@ impl Model {
         let mut spec = StateSpec::default();
         let mut layers = Vec::new();
         for kind in &c.decoder.layer_types {
-            layers.push(if kind.as_ref() == "full_attention" {
+            layers.push(if *kind == LayerKind::FullAttention {
                 LayerState::History(spec.history_with_format(
                     self.device.clone(),
                     c.attention.num_key_value_heads,
@@ -1057,9 +1064,11 @@ impl Model {
         Ok((spec, layers, draft))
     }
 }
+type Observer<'a> = &'a mut dyn FnMut(ForwardPoint, &Tensor);
+
 impl TokenModel for Model {
     type Cache = Cache;
-    type Observation = String;
+    type Observation = ForwardPoint;
     fn vocab_size(&self) -> usize {
         self.config.embedding.vocab_size
     }
@@ -1088,14 +1097,16 @@ impl TokenModel for Model {
         #[cfg(any(feature = "cuda", feature = "hip"))]
         let paired = self.native_replay
             && !self.speculator.active()
-            && self.config.delta.linear_conv_kernel_dim == 4
-            && self.config.delta.linear_key_head_dim == 128
-            && self.config.delta.linear_value_head_dim == 128
             && self
                 .layers
                 .iter()
                 .all(|layer| layer.policy.layout == WeightLayout::Ggml)
-            && gated_delta::slots::available(&self.device)?;
+            && gated_delta::slots::admits(
+                &self.device,
+                self.config.delta.linear_conv_kernel_dim,
+                self.config.delta.linear_key_head_dim,
+                self.config.delta.linear_value_head_dim,
+            )?;
         Ok(Cache {
             #[cfg(any(feature = "cuda", feature = "hip"))]
             replay: replay::DecodeReplay::new(paired),
@@ -1141,20 +1152,14 @@ impl TokenModel for Model {
         cache: &mut Cache,
         step: &DecoderStep<'_>,
         logits: crate::Logits,
-        mut observe: Option<impl FnMut(String, &Tensor)>,
+        mut observe: Option<impl FnMut(ForwardPoint, &Tensor)>,
     ) -> Result<Tensor> {
-        let observed = observe.is_some();
-        let mut observer = |name: &str, tensor: &Tensor| {
-            if let Some(observe) = &mut observe {
-                observe(name.to_owned(), tensor);
-            }
-        };
         self.speculator.settle(self, cache, step).await?;
         self.forward_cached(
             step.lanes,
             cache,
             logits,
-            if observed { Some(&mut observer) } else { None },
+            observe.as_mut().map(|f| f as Observer<'_>),
             None,
             None,
         )
@@ -1270,7 +1275,7 @@ impl Model {
         logits: Logits,
         cached_decode: bool,
         proposals: Option<&DeviceProposals>,
-        observe: &mut Option<&mut dyn FnMut(&str, &Tensor)>,
+        observe: &mut Option<Observer<'_>>,
     ) -> Result<LayerInput> {
         let model = self;
         let c = &model.config;
@@ -1331,10 +1336,10 @@ impl Model {
         };
         let hidden = crate::input::merge_embeddings(hidden, lanes).await?;
         if let Some(observe) = observe {
-            observe("embedding", &hidden);
+            observe(ForwardPoint::Embedding, &hidden);
             if lanes.iter().any(|lane| lane.prepared.is_some()) {
                 observe(
-                    "positions",
+                    ForwardPoint::Positions,
                     &Tensor::from_slice_on(
                         &positions.iter().flatten().copied().collect::<Vec<_>>(),
                         &[positions.len(), 3],
@@ -1367,7 +1372,7 @@ impl Model {
         lanes: &[LaneStep<'_>],
         cache: &mut Cache,
         logits: Logits,
-        mut observe: Option<&mut dyn FnMut(&str, &Tensor)>,
+        mut observe: Option<Observer<'_>>,
         feedback: Option<&DecoderStep<'_>>,
         speculation: Option<&mut Speculation<'_>>,
     ) -> Result<Tensor> {
@@ -1516,7 +1521,7 @@ impl Model {
         rotary: &Rotary,
         batches: &[PagedBatch],
         last: Option<&[u32]>,
-        mut observe: Option<&mut dyn FnMut(&str, &Tensor)>,
+        mut observe: Option<Observer<'_>>,
         bound: Option<&replay::RecurrentInputs>,
         mut speculation: Option<&mut Speculation<'_>>,
     ) -> Result<DecodeOutput> {
@@ -1636,8 +1641,8 @@ impl Model {
                 if let Some(states) = state {
                     for (lane, state) in lanes.iter().zip(states) {
                         if let Some(observe) = &mut observe {
-                            observe(&format!("state.{index}.conv_states.0"), &state.conv);
-                            observe(&format!("state.{index}.recurrent_states.0"), &state.recurrent);
+                            observe(ForwardPoint::State(index, StatePoint::Conv), &state.conv);
+                            observe(ForwardPoint::State(index, StatePoint::Recurrent), &state.recurrent);
                         }
                         if let Some(cache) = &mut cache {
                             if bound.is_some() {
@@ -1661,17 +1666,17 @@ impl Model {
                             .history(id, lane.blocks, 0, lane.position as usize + lane.tokens.len() + extra)
                             .await?;
                         observe(
-                            &format!("state.{index}.keys"),
+                            ForwardPoint::State(index, StatePoint::Keys),
                             &key.permute(&[1, 0, 2])?.contiguous().await?,
                         );
                         observe(
-                            &format!("state.{index}.values"),
+                            ForwardPoint::State(index, StatePoint::Values),
                             &value.permute(&[1, 0, 2])?.contiguous().await?,
                         );
                     }
                 }
                 if let Some(observe) = &mut observe {
-                    observe(&format!("model.layers.{index}.output"), &hidden);
+                    observe(ForwardPoint::LayerOutput(index), &hidden);
                 }
                 if trim {
                     model.placement.trim_evictable().await?;
@@ -1712,7 +1717,7 @@ impl Model {
         let logits = hidden
             .project(async |hidden| {
                 if let Some(observe) = &mut observe {
-                    observe("model.norm.output", hidden);
+                    observe(ForwardPoint::FinalNorm, hidden);
                 }
                 if let Some(speculation) = &mut speculation {
                     for (slot, &layer) in speculation.layers.iter().enumerate() {
@@ -1728,7 +1733,7 @@ impl Model {
             })
             .await?;
         if let Some(observe) = &mut observe {
-            observe("lm_head.output", &logits);
+            observe(ForwardPoint::Logits, &logits);
         }
         if trim {
             model.placement.trim_evictable().await?;
@@ -1828,7 +1833,7 @@ impl Layer {
         Ok(Self {
             input_norm: load_norm(c.norm, v.pp("input_layernorm"), layout).await?,
             post_norm: load_norm(c.norm, v.pp("post_attention_layernorm"), layout).await?,
-            mixer: if c.decoder.layer_types[index].as_ref() == "full_attention" {
+            mixer: if c.decoder.layer_types[index] == LayerKind::FullAttention {
                 Mixer::Attention(Attention::load(v.pp("self_attn"), &c.attention, layout).await?)
             } else {
                 Mixer::Delta(Delta::load(v.pp("linear_attn"), &c.delta, delta_dtypes, layout).await?)
@@ -1836,55 +1841,56 @@ impl Layer {
             mlp: c.mlp.clone().load(v.pp("mlp")).await?,
         })
     }
-    async fn forward(
-        &self,
-        input: &Tensor,
-        counts: &[usize],
-        past: &[Option<Past>],
-        history: Option<(&mut HistoryPool, usize, &PagedBatch)>,
-        rotary: &Rotary,
-        c: &Config,
+    // Erase the layer future here: nesting all its kernel futures inside
+    // decoder and multimodal callers exceeds rustc's layout query depth.
+    fn forward<'a>(
+        &'a self,
+        input: &'a Tensor,
+        counts: &'a [usize],
+        past: &'a [Option<Past>],
+        history: Option<(&'a mut HistoryPool, usize, &'a PagedBatch)>,
+        rotary: &'a Rotary,
+        c: &'a Config,
         index: usize,
-        observe: &mut impl FnMut(&str, &Tensor),
-        rows: Option<&mut Rows>,
-    ) -> Result<(Tensor, Option<Vec<RecurrentState>>)> {
-        let normalized = self.input_norm.projection(input, rotary.cached_decode()).await?;
-        let (mixed, state) = normalized
-            .project(async |normalized| {
-                observe(&format!("model.layers.{index}.input_layernorm.output"), normalized);
-                match &self.mixer {
-                    Mixer::Attention(attention) => Ok((
-                        attention.forward(normalized, history, rotary, &c.attention).await?,
-                        None,
-                    )),
-                    Mixer::Delta(delta) => {
-                        let (output, state) = delta
-                            .forward(normalized, counts, past, &c.delta, index, observe, rows)
-                            .await?;
-                        Ok((output, Some(state)))
+        observe: &'a mut impl FnMut(ForwardPoint, &Tensor),
+        rows: Option<&'a mut Rows>,
+    ) -> std::pin::Pin<Box<dyn Future<Output = Result<(Tensor, Option<Vec<RecurrentState>>)>> + 'a>> {
+        Box::pin(async move {
+            let normalized = self.input_norm.projection(input, rotary.cached_decode()).await?;
+            let (mixed, state) = normalized
+                .project(async |normalized| {
+                    observe(ForwardPoint::InputNorm(index), normalized);
+                    match &self.mixer {
+                        Mixer::Attention(attention) => Ok((
+                            attention.forward(normalized, history, rotary, &c.attention).await?,
+                            None,
+                        )),
+                        Mixer::Delta(delta) => {
+                            let (output, state) = delta
+                                .forward(normalized, counts, past, &c.delta, index, observe, rows)
+                                .await?;
+                            Ok((output, Some(state)))
+                        }
                     }
-                }
-            })
-            .await?;
-        let mixer = if matches!(&self.mixer, Mixer::Attention(_)) {
-            "self_attn.o_proj"
-        } else {
-            "linear_attn.out_proj"
-        };
-        observe(&format!("model.layers.{index}.{mixer}.output"), &mixed);
-        let hidden = input.add(&mixed).await?;
-        let normalized = self.post_norm.projection(&hidden, rotary.cached_decode()).await?;
-        let mlp = normalized
-            .project(async |normalized| {
-                observe(
-                    &format!("model.layers.{index}.post_attention_layernorm.output"),
-                    normalized,
-                );
-                self.mlp.forward_single(normalized).await
-            })
-            .await?;
-        observe(&format!("model.layers.{index}.mlp.down_proj.output"), &mlp);
-        Ok((hidden.add(&mlp).await?, state))
+                })
+                .await?;
+            let mixer = if matches!(&self.mixer, Mixer::Attention(_)) {
+                ForwardPoint::AttentionOutput(index)
+            } else {
+                ForwardPoint::DeltaOutput(index)
+            };
+            observe(mixer, &mixed);
+            let hidden = input.add(&mixed).await?;
+            let normalized = self.post_norm.projection(&hidden, rotary.cached_decode()).await?;
+            let mlp = normalized
+                .project(async |normalized| {
+                    observe(ForwardPoint::PostAttentionNorm(index), normalized);
+                    self.mlp.forward_single(normalized).await
+                })
+                .await?;
+            observe(ForwardPoint::MlpOutput(index), &mlp);
+            Ok((hidden.add(&mlp).await?, state))
+        })
     }
 }
 
@@ -2097,7 +2103,7 @@ impl Delta {
         past: &[Option<Past>],
         c: &DeltaConfig,
         index: usize,
-        observe: &mut impl FnMut(&str, &Tensor),
+        observe: &mut impl FnMut(ForwardPoint, &Tensor),
         mut rows: Option<&mut Rows>,
     ) -> Result<(Tensor, Vec<RecurrentState>)> {
         let n = input.layout().dim(0);
@@ -2106,18 +2112,19 @@ impl Delta {
         let kd = c.linear_key_head_dim;
         let vd = c.linear_value_head_dim;
         let conv_width = kh * kd * 2 + vh * vd;
-        let project = async |layer: &Linear, name: &str| -> Result<Tensor> {
+        let mut project = async |layer: &Linear, point| -> Result<Tensor> {
             let output = layer.forward_single(input).await?;
-            observe(&format!("model.layers.{index}.linear_attn.{name}.output"), &output);
+            observe(point, &output);
             Ok(output)
         };
-        let mut project = project;
         // Pack history and lane outputs in token-major order so concatenation copies
         // whole token ranges, not a short time slice for each convolution channel.
-        let mixed = project(&self.qkv, "in_proj_qkv").await?.reshape(&[1, n, conv_width])?;
-        let z = project(&self.z, "in_proj_z").await?;
-        let b = project(&self.b, "in_proj_b").await?;
-        let a = project(&self.a, "in_proj_a").await?;
+        let mixed = project(&self.qkv, ForwardPoint::DeltaQkv(index))
+            .await?
+            .reshape(&[1, n, conv_width])?;
+        let z = project(&self.z, ForwardPoint::DeltaZ(index)).await?;
+        let b = project(&self.b, ForwardPoint::DeltaB(index)).await?;
+        let a = project(&self.a, ForwardPoint::DeltaA(index)).await?;
         let kernel = c.linear_conv_kernel_dim;
         let weight = self.conv.acquire().await?;
         let mut convolutions = Vec::new();
@@ -2173,24 +2180,14 @@ impl Delta {
             let value = value.narrow(1, offset, count)?;
             let g = g.narrow(1, offset, count)?;
             let beta = beta.narrow(1, offset, count)?;
-            for (name, tensor) in [
-                ("query", &query),
-                ("key", &key),
-                ("value", &value),
-                ("g", &g),
-                ("beta", &beta),
-            ] {
-                observe(&format!("delta.{index}.{name}"), tensor);
-            }
-            let (core, recurrent) = if let (Some(rows), Some(Past::Values(past))) = (rows.as_deref_mut(), past) {
-                let (core, states) = delta::steps(&query, &key, &value, &g, &beta, &past.recurrent).await?;
-                let last = states.last().cloned().context("speculative block has no rows")?;
-                rows.recurrent = states;
-                (core, Some(last))
-            } else {
-                delta::forward(&query, &key, &value, &g, &beta, past.as_ref()).await?
-            };
-            observe(&format!("delta.{index}.output"), &core);
+            observe(ForwardPoint::Query(index), &query);
+            observe(ForwardPoint::Key(index), &key);
+            observe(ForwardPoint::Value(index), &value);
+            observe(ForwardPoint::Decay(index), &g);
+            observe(ForwardPoint::Beta(index), &beta);
+            let (core, recurrent) =
+                delta::forward(&query, &key, &value, &g, &beta, past.as_ref(), rows.as_deref_mut()).await?;
+            observe(ForwardPoint::DeltaCore(index), &core);
             cores.push(core);
             match (conv, recurrent) {
                 (Some(conv), Some(recurrent)) => states.push(RecurrentState { conv, recurrent }),
@@ -2203,7 +2200,7 @@ impl Delta {
         let core = core.reshape(&[n * vh, vd])?;
         let z = z.reshape(&[n * vh, vd])?;
         let output = self.norm.gated(&core, &z).await?;
-        observe(&format!("model.layers.{index}.linear_attn.norm.output"), &output);
+        observe(ForwardPoint::DeltaNorm(index), &output);
         Ok((
             self.output.forward_single(&output.reshape(&[n, vh * vd])?).await?,
             states,

@@ -13,6 +13,8 @@ use clumsy_nn::{
 };
 use clumsy_transformer::decoder::KvFormat;
 use clumsy_transformer::qwen::qwen3_5::{
+    ForwardPoint,
+    LayerKind,
     Model,
     RollingOptions,
     WeightSource,
@@ -95,14 +97,14 @@ async fn check(device: Device) -> Result<()> {
             let mut rolling_state = Vec::new();
             let reference = expected
                 .forward_with_observed(tokens, Logits::All, |name, value| {
-                    if name.starts_with("state.") {
+                    if matches!(name, ForwardPoint::State(..)) {
                         reference_state.push((name, value.clone()));
                     }
                 })
                 .await?;
             let output = actual
                 .forward_with_observed(tokens, Logits::All, |name, value| {
-                    if name.starts_with("state.") {
+                    if matches!(name, ForwardPoint::State(..)) {
                         rolling_state.push((name, value.clone()));
                     }
                 })
@@ -255,7 +257,7 @@ async fn check(device: Device) -> Result<()> {
             .decoder
             .layer_types
             .iter()
-            .filter(|kind| kind.as_ref() == "full_attention")
+            .filter(|&&kind| kind == LayerKind::FullAttention)
             .count()
             * 2
             * c.attention.num_key_value_heads

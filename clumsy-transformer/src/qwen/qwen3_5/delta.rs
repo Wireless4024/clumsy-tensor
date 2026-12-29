@@ -56,36 +56,54 @@ pub(super) async fn forward(
     g: &Tensor,
     beta: &Tensor,
     state: Option<&super::Past>,
+    rows: Option<&mut super::Rows>,
 ) -> Result<(Tensor, Option<Tensor>)> {
     let dtype = query.dtype();
     let n = query.layout().dim(1);
     let h = value.layout().dim(2);
     let k = key.layout().dim(3);
     let v = value.layout().dim(3);
-    let query = normalize(query).await?;
-    let key = normalize(key).await?;
-    let value = transpose_float(value).await?;
-    let beta = transpose_float(beta).await?;
-    let decay = transpose_float(g).await?;
-    // Selection uses the presence of the caller's state, not the padded length.
-    let recurrent = n == 1 && state.is_some();
-    const CHUNK_ROWS: usize = 64;
-    // Keep prefill's reference geometry. A short cached block has no second
-    // chunk and needs no padded rows in its scan or triangular solves.
-    let tile = if state.is_some() {
-        n.clamp(1, CHUNK_ROWS)
-    } else {
-        CHUNK_ROWS
-    };
-    if let Some(past) = state.filter(|_| recurrent) {
+    // Only cached tokens use the recurrence. A speculative block also keeps
+    // each intermediate state, so accepting a prefix never replays its rows.
+    if let Some(past) = state.filter(|_| n == 1 || rows.is_some()) {
+        // A token-major row is already one contiguous single-token input.
+        let float = async |input: &Tensor| input.to_dtype(DType::F32).await?.contiguous().await;
+        // Rows normalize independently, so the block is `n * h` one-head tokens.
+        let normalize_rows = async |input: &Tensor| -> Result<Tensor> {
+            normalize(&input.reshape(&[1, n * h, 1, k])?)
+                .await?
+                .reshape(&[n, h, k, 1])
+        };
         // ATen scalar division forms the reciprocal in F64, then multiplies in F32.
-        let query = query
-            .mul_scalar((1.0 / (k as f64).sqrt()) as f32)
+        let query = normalize_rows(query)
             .await?
-            .reshape(&[1, h, k, 1])?;
-        let key = key.reshape(&[1, h, k, 1])?;
-        let decay = decay.exp().await?.reshape(&[1, h, 1, 1])?;
-        let beta = beta.reshape(&[1, h, 1, 1])?;
+            .mul_scalar((1.0 / (k as f64).sqrt()) as f32)
+            .await?;
+        let key = normalize_rows(key).await?;
+        let value = float(value).await?.reshape(&[n, h, 1, v])?;
+        let beta = float(beta).await?.reshape(&[n, h, 1, 1])?;
+        let decay = float(g).await?.exp().await?.reshape(&[n, h, 1, 1])?;
+        if let (Some(rows), super::Past::Values(past)) = (rows, past) {
+            let mut state = past.recurrent.clone();
+            let mut outputs = Vec::with_capacity(n);
+            rows.recurrent.reserve(n);
+            for row in 0..n {
+                let (output, next) = step(
+                    &state,
+                    &key.narrow(0, row, 1)?,
+                    &query.narrow(0, row, 1)?,
+                    &value.narrow(0, row, 1)?,
+                    &decay.narrow(0, row, 1)?,
+                    &beta.narrow(0, row, 1)?,
+                )
+                .await?;
+                outputs.push(output.reshape(&[1, 1, h, v])?);
+                rows.recurrent.push(next.clone());
+                state = next;
+            }
+            let output = shape::cat(&outputs, 1).await?.to_dtype(dtype).await?;
+            return Ok((output, Some(state)));
+        }
         let (output, state) = match past {
             super::Past::Slots { index, recurrent, .. } => {
                 let output = slots::step(&mut recurrent.clone(), index, &key, &query, &value, &decay, &beta).await?;
@@ -96,16 +114,21 @@ pub(super) async fn forward(
                 (output, Some(next))
             }
         };
-        return Ok((
-            output
-                .permute(&[0, 2, 1, 3])?
-                .contiguous()
-                .await?
-                .to_dtype(dtype)
-                .await?,
-            state,
-        ));
+        return Ok((output.reshape(&[1, 1, h, v])?.to_dtype(dtype).await?, state));
     }
+    let query = normalize(query).await?;
+    let key = normalize(key).await?;
+    let value = transpose_float(value).await?;
+    let beta = transpose_float(beta).await?;
+    let decay = transpose_float(g).await?;
+    const CHUNK_ROWS: usize = 64;
+    // Keep prefill's reference geometry. A short cached block has no second
+    // chunk and needs no padded rows in its scan or triangular solves.
+    let tile = if state.is_some() {
+        n.clamp(1, CHUNK_ROWS)
+    } else {
+        CHUNK_ROWS
+    };
     let mut state = match state {
         Some(super::Past::Values(past)) => past.recurrent.clone(),
         Some(super::Past::Slots { .. }) => anyhow::bail!("paired state requires a single token"),
@@ -113,61 +136,6 @@ pub(super) async fn forward(
     };
     let (output, next) = chunk(&query, &key, &value, &decay, &beta, &mut state, tile, h, k, v, dtype).await?;
     Ok((output, Some(next)))
-}
-
-/// Evaluate a cached block as consecutive decode steps, returning the
-/// `[1,n,h,v]` readout and the state after every row. Each row applies the
-/// single-token recurrence to the state its predecessors left, so a kept prefix
-/// owns exactly the state its own rows produced, whatever followed it.
-pub(super) async fn steps(
-    query: &Tensor,
-    key: &Tensor,
-    value: &Tensor,
-    g: &Tensor,
-    beta: &Tensor,
-    state: &Tensor,
-) -> Result<(Tensor, Vec<Tensor>)> {
-    let dtype = query.dtype();
-    let n = query.layout().dim(1);
-    let h = value.layout().dim(2);
-    let k = key.layout().dim(3);
-    let v = value.layout().dim(3);
-    // A token-major row is already one contiguous single-token input.
-    let float = async |input: &Tensor| input.to_dtype(DType::F32).await?.contiguous().await;
-    // Rows normalize independently, so the block is `n * h` one-head tokens.
-    let normalize_rows = async |input: &Tensor| -> Result<Tensor> {
-        normalize(&input.reshape(&[1, n * h, 1, k])?)
-            .await?
-            .reshape(&[1, n, h, k])
-    };
-    let query = normalize_rows(query)
-        .await?
-        .mul_scalar((1.0 / (k as f64).sqrt()) as f32)
-        .await?;
-    let key = normalize_rows(key).await?;
-    let value = float(value).await?;
-    let beta = float(beta).await?;
-    let decay = float(g).await?.exp().await?;
-    let mut state = state.clone();
-    let mut outputs = Vec::with_capacity(n);
-    let mut states = Vec::with_capacity(n);
-    for row in 0..n {
-        let at = |input: &Tensor, dims: [usize; 4]| input.narrow(1, row, 1)?.reshape(&dims);
-        let (output, next) = step(
-            &state,
-            &at(&key, [1, h, k, 1])?,
-            &at(&query, [1, h, k, 1])?,
-            &at(&value, [1, h, 1, v])?,
-            &at(&decay, [1, h, 1, 1])?,
-            &at(&beta, [1, h, 1, 1])?,
-        )
-        .await?;
-        outputs.push(output.reshape(&[1, 1, h, v])?);
-        states.push(next.clone());
-        state = next;
-    }
-    let output = shape::cat(&outputs, 1).await?.to_dtype(dtype).await?;
-    Ok((output, states))
 }
 
 async fn chunk(

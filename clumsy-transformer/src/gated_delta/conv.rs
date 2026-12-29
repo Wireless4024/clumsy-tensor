@@ -70,7 +70,7 @@ pub(crate) async fn conv(
         operand(input, past, [1, c, k], input.dtype())?;
     }
     if history == History::Last
-        && k == 4
+        && k == super::TAPS
         && let Some(pair) = fused(input, weight, past).await?
     {
         return Ok(pair);
@@ -137,7 +137,7 @@ async fn fused(input: &Tensor, weight: &Tensor, past: Option<&Tensor>) -> Result
                 &inputs,
                 [
                     ValueSpec::dense::<BF16>(&[1, n, c], owner.clone())?,
-                    ValueSpec::dense::<BF16>(&[1, c, 4], owner.clone())?,
+                    ValueSpec::dense::<BF16>(&[1, c, super::TAPS], owner.clone())?,
                 ],
                 &[],
                 &(),
@@ -156,9 +156,5 @@ async fn fused(input: &Tensor, weight: &Tensor, past: Option<&Tensor>) -> Result
             )
             .await
     };
-    match result {
-        Ok([output, next]) => Ok(Some((output, next))),
-        Err(e) if kernel.unavailable(&e) => Ok(None),
-        Err(e) => Err(e),
-    }
+    super::optional(&kernel, result.map(|[output, next]| (output, next)))
 }

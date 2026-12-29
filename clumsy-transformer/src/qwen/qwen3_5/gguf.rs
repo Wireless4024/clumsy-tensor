@@ -1,4 +1,7 @@
-use super::Config;
+use super::{
+    Config,
+    LayerKind,
+};
 use crate::rotary::{
     Rope,
     RopeScaling,
@@ -88,7 +91,11 @@ impl Config {
                     archive.weight_tensor(&format!("model.layers.{i}.{marker}"))?.is_some(),
                     "GGUF layer inventory disagrees with full_attention_interval"
                 );
-                Ok(if full { "full_attention" } else { "linear_attention" })
+                Ok(if full {
+                    LayerKind::FullAttention
+                } else {
+                    LayerKind::LinearAttention
+                })
             })
             .collect::<Result<Vec<_>>>()?;
         let hidden = common.hidden_size as usize;

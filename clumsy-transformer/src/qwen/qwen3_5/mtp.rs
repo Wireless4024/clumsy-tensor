@@ -68,7 +68,7 @@ impl Mtp {
         c.decoder
             .layer_types
             .iter()
-            .position(|kind| kind.as_ref() == "full_attention")
+            .position(|&kind| kind == super::LayerKind::FullAttention)
     }
     /// Whether `name`, a tensor under `mtp.`, belongs to the head this module
     /// loads. A head with a tensor outside it, such as a second layer or its

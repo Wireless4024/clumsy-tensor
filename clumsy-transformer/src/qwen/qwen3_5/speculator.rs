@@ -533,7 +533,7 @@ mod tests {
     #[clumsy_compute_macros::test]
     async fn auto_skips_mtp_when_the_target_has_no_full_attention() -> Result<()> {
         let mut c = target()?;
-        c.decoder.layer_types.fill("linear_attention".into());
+        c.decoder.layer_types.fill(super::super::LayerKind::LinearAttention);
         let weight = Tensor::from_slice_on(&[0f32], &[1], &Device::Cpu).await?;
         let root = VarBuilder::new(
             BTreeMap::from([("mtp.fc.weight".into(), weight)]),

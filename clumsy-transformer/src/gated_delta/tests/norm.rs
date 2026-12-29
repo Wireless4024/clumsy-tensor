@@ -393,7 +393,7 @@ async fn native_delta_norm_distinguishes_missing_and_invalid_images() -> Result<
     assert!(!transformer.is_empty());
     {
         let device = selector.open_with_images(eager_images)?;
-        assert!(!super::super::slots::available(&device)?);
+        assert!(!super::super::slots::admits(&device, 4, 128, 128)?);
         let x = Tensor::from_slice_on(&[BF16::ONE; 16 * 128], &[1, 1, 16, 128], &device).await?;
         for input in [x.clone(), x.with_grad()?] {
             let normalized = normalize(&input).await?;
@@ -406,7 +406,7 @@ async fn native_delta_norm_distinguishes_missing_and_invalid_images() -> Result<
         *bytes = b"not an ELF image".as_slice().into();
     }
     let device = selector.open_with_images(transformer)?;
-    assert!(super::super::slots::available(&device).is_err());
+    assert!(super::super::slots::admits(&device, 4, 128, 128).is_err());
     let x = Tensor::from_slice_on(&[BF16::ONE; 16 * 128], &[1, 1, 16, 128], &device).await?;
     for input in [x.clone(), x.with_grad()?] {
         let error = normalize(&input).await.expect_err("invalid image must propagate");

@@ -14,7 +14,10 @@ use clumsy_tensor::autograd::{
 };
 use clumsy_tensor::bytes::to_le_bytes;
 use clumsy_transformer::ArchiveConfig;
-use clumsy_transformer::qwen::qwen3_5::Config;
+use clumsy_transformer::qwen::qwen3_5::{
+    Config,
+    LayerKind,
+};
 use clumsy_transformer::rotary::{
     RopeScaling,
     RopeType,
@@ -341,7 +344,7 @@ async fn external_gguf_lora_sft_step() -> Result<()> {
         .decoder
         .layer_types
         .iter()
-        .position(|kind| kind.as_ref() == "full_attention")
+        .position(|&kind| kind == LayerKind::FullAttention)
         .context("no full attention projection")?;
     let target = format!("model.layers.{layer}.self_attn.o_proj");
     let (tokens, labels, supervised) = {
@@ -733,13 +736,9 @@ fn layer_inventory_and_inactive_feature_declarations() -> Result<()> {
     let config =
         |layers, mtp| Config::from_gguf_archive(&GgufArchive::from_bytes(&text_header(layers, mtp, UNSCALED, None))?);
     let unscaled = config(2, 0)?;
-    assert!(
-        unscaled
-            .decoder
-            .layer_types
-            .iter()
-            .map(AsRef::as_ref)
-            .eq(["linear_attention", "full_attention"])
+    assert_eq!(
+        &*unscaled.decoder.layer_types,
+        &[LayerKind::LinearAttention, LayerKind::FullAttention]
     );
     assert_eq!(unscaled.rope.rope_type, RopeType::Default);
     assert!(config(1, 0).unwrap_err().to_string().contains("block_count"));

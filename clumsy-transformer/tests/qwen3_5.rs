@@ -42,6 +42,7 @@ use clumsy_transformer::decoder::{
 };
 use clumsy_transformer::qwen::qwen3_5::{
     Config,
+    ForwardPoint,
     Model,
 };
 use clumsy_transformer::{
@@ -244,7 +245,7 @@ async fn check_batched_decoder(device: Device) -> Result<()> {
         let mut packed_rows = Vec::new();
         let actual = decoder
             .append_with_observed(inputs, logits, |name, tensor| {
-                if name == "model.layers.0.input_layernorm.output" {
+                if name == ForwardPoint::InputNorm(0) {
                     packed_rows.push(tensor.layout().dim(0));
                 }
             })
@@ -448,7 +449,9 @@ async fn check(device: Device, backend: &str, tolerance: f32) -> Result<()> {
             let tokens = &reference.tokens[offset..offset + count];
             let mut trace = Vec::new();
             let actual = resident
-                .forward_with_observed(tokens, Logits::All, |name, tensor| trace.push((name, tensor.clone())))
+                .forward_with_observed(tokens, Logits::All, |point, tensor| {
+                    trace.push((point.to_string(), tensor.clone()))
+                })
                 .await?;
             if std::env::var_os("CLUMSY_MODEL_TRACE").is_some() && name == "fresh.0" {
                 inspect_trace(&trace, &path, backend, tolerance).await?;
@@ -608,9 +611,9 @@ async fn cached_block_rejection_replays_only_the_accepted_prefix() -> Result<()>
             max_seq_len: 16,
         };
         let mut tensors = BTreeMap::new();
-        let observe = |name: String, t: &Tensor| {
-            if name.starts_with("state.") {
-                tensors.insert(name, t.clone());
+        let observe = |point: ForwardPoint, t: &Tensor| {
+            if matches!(point, ForwardPoint::State(..)) {
+                tensors.insert(point.to_string(), t.clone());
             }
         };
         let logits = clumsy_nn::no_grad(model.forward_batch(cache, &step, Logits::All, Some(observe))).await?;
@@ -685,7 +688,8 @@ async fn dense_mtp_verifies_proposals_as_device_rows() -> Result<()> {
             block_size: 16,
             max_seq_len: 16,
         };
-        clumsy_nn::no_grad(model.forward_batch(&mut cache, &step, Logits::Last, None::<fn(String, &Tensor)>)).await?;
+        clumsy_nn::no_grad(model.forward_batch(&mut cache, &step, Logits::Last, None::<fn(ForwardPoint, &Tensor)>))
+            .await?;
         cache.storage_mut().commit();
         let lane = LaneStep {
             position: prompt.len() as u32,
@@ -751,9 +755,9 @@ async fn speculative_block_keeps_a_prefix_without_another_forward() -> Result<()
             max_seq_len: 16,
         };
         let mut tensors = BTreeMap::new();
-        let observe = |name: String, t: &Tensor| {
-            if name.starts_with("state.") || name == "model.norm.output" {
-                tensors.insert(name, t.clone());
+        let observe = |point: ForwardPoint, t: &Tensor| {
+            if matches!(point, ForwardPoint::State(..) | ForwardPoint::FinalNorm) {
+                tensors.insert(point.to_string(), t.clone());
             }
         };
         let logits = clumsy_nn::no_grad(model.forward_batch(cache, &step, Logits::All, Some(observe))).await?;
@@ -877,8 +881,8 @@ async fn external_qwen35_resident_cached_decode() -> Result<()> {
             let start = session.len();
             let logits = session
                 .forward_with_observed(&tokens[start..end], Logits::All, |name, tensor| {
-                    if name.starts_with("state.") {
-                        observed.insert(name, tensor.clone());
+                    if matches!(name, ForwardPoint::State(..)) {
+                        observed.insert(name.to_string(), tensor.clone());
                     }
                 })
                 .await?;
@@ -1005,8 +1009,8 @@ async fn external_qwen35_mtp_drafts_from_its_own_history() -> Result<()> {
     let mut next = 0;
     for cache in [&mut whole, &mut single, &mut fresh] {
         let mut normalized = None;
-        let observe = |name: String, tensor: &Tensor| {
-            if name == "model.norm.output" {
+        let observe = |point: ForwardPoint, tensor: &Tensor| {
+            if point == ForwardPoint::FinalNorm {
                 normalized = Some(tensor.clone());
             }
         };
@@ -1176,10 +1180,10 @@ async fn external_full_qwen35_checkpoint() -> Result<()> {
                     Logits::All,
                     |point, tensor| {
                         log::debug!("full_qwen35_forward_stage step={name} stage={point}");
-                        if point.starts_with("state.")
+                        if matches!(point, ForwardPoint::State(..))
                             || (name == "fresh.0" && std::env::var_os("CLUMSY_MODEL_TRACE").is_some())
                         {
-                            trace.push((point, tensor.clone()));
+                            trace.push((point.to_string(), tensor.clone()));
                         }
                     },
                 )
@@ -2054,21 +2058,19 @@ async fn cpu_qwen35_dspark_training_lowers_the_loss() -> Result<()> {
         .with_kv_format(KvFormat::Bf16)?;
     let trainer = Trainer::load(&draft, device.clone()).await?;
     let config = trainer.config().clone();
-    let names = config
-        .taps()
-        .iter()
-        .map(|tap| format!("model.layers.{tap}.output"))
-        .collect::<Vec<_>>();
+    let layers = config.taps();
     // The target's logits, embeddings and tapped layer outputs for `tokens`.
     let observed = async |tokens: &[u32]| -> Result<(Tensor, Tensor, Vec<Tensor>)> {
         let ids = tokens.iter().copied().map(U24::new).collect::<Vec<_>>();
-        let (mut embedding, mut taps) = (None, vec![None; names.len()]);
+        let (mut embedding, mut taps) = (None, vec![None; layers.len()]);
         let logits = model
             .session(ids.len())?
-            .forward_with_observed(&ids, Logits::All, |name, tensor| {
-                if name == "embedding" {
+            .forward_with_observed(&ids, Logits::All, |point, tensor| {
+                if point == ForwardPoint::Embedding {
                     embedding = Some(tensor.clone());
-                } else if let Some(index) = names.iter().position(|tap| *tap == name) {
+                } else if let ForwardPoint::LayerOutput(layer) = point
+                    && let Some(index) = layers.iter().position(|&tap| tap == layer)
+                {
                     taps[index] = Some(tensor.clone());
                 }
             })

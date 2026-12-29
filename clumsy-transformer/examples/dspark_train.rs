@@ -42,7 +42,10 @@ use clumsy_transformer::{
         Sequence,
         Trainer,
     },
-    qwen::qwen3_5::Model,
+    qwen::qwen3_5::{
+        ForwardPoint,
+        Model,
+    },
 };
 use std::{
     collections::BTreeMap,
@@ -93,22 +96,20 @@ async fn target(path: &str, device: Device) -> Result<Model> {
 /// One forward of the target over `tokens`: its tapped layer outputs, token
 /// embeddings and the token it chooses after every position.
 async fn capture(model: &Model, taps: &[usize], tokens: &[u32]) -> Result<Sequence> {
-    let names = taps
-        .iter()
-        .map(|tap| format!("model.layers.{tap}.output"))
-        .collect::<Vec<_>>();
     let ids = tokens
         .iter()
         .map(|&id| U24::checked(id).context("token ID exceeds U24"))
         .collect::<Result<Vec<_>>>()?;
-    let mut outputs = vec![None; names.len()];
+    let mut outputs = vec![None; taps.len()];
     let mut embeddings = None;
     let mut session = model.session(tokens.len())?;
     let logits = session
-        .forward_with_observed(&ids, Logits::All, |name, tensor| {
-            if name == "embedding" {
+        .forward_with_observed(&ids, Logits::All, |point, tensor| {
+            if point == ForwardPoint::Embedding {
                 embeddings = Some(tensor.clone());
-            } else if let Some(index) = names.iter().position(|tap| *tap == name) {
+            } else if let ForwardPoint::LayerOutput(layer) = point
+                && let Some(index) = taps.iter().position(|&tap| tap == layer)
+            {
                 outputs[index] = Some(tensor.clone());
             }
         })
@@ -215,7 +216,7 @@ async fn main() -> Result<()> {
         model
             .session(1)?
             .forward_observed(&[U24::new(config.mask_token_id)], |name, tensor| {
-                if name == "embedding" {
+                if name == ForwardPoint::Embedding {
                     embedding = Some(tensor.clone());
                 }
             })

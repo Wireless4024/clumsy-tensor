@@ -12,6 +12,7 @@ use crate::decoder::{
 };
 use crate::qwen::qwen3_5::{
     Config,
+    ForwardPoint,
     Model,
 };
 use anyhow::{
@@ -29,7 +30,7 @@ use std::time::Instant;
 
 // Use the decoder transaction used by generated feedback, not a private model
 // forward. Alternate physical lanes, cross a page and reuse a reset lane.
-async fn trajectory(model: &impl TokenModel<Observation = String>, replay: bool) -> Result<Vec<Vec<u8>>> {
+async fn trajectory<M: TokenModel>(model: &M, replay: bool) -> Result<Vec<Vec<u8>>> {
     let mut decoder = TokenDecoder::new(
         model,
         DecoderConfig {
@@ -68,7 +69,7 @@ async fn trajectory(model: &impl TokenModel<Observation = String>, replay: bool)
                     tokens: &[U24::new(token)],
                 }],
                 &[],
-                Append::<fn(String, &Tensor)>::Generated,
+                Append::<fn(M::Observation, &Tensor)>::Generated,
                 crate::decoder::workload::Traffic::Preparation(crate::decoder::workload::WorkloadRole::Generated),
             )
             .await?;
@@ -94,7 +95,7 @@ async fn trajectory(model: &impl TokenModel<Observation = String>, replay: bool)
     Ok(results)
 }
 
-async fn generate(model: &impl TokenModel<Observation = String>, replay: bool) -> Result<Vec<U24>> {
+async fn generate(model: &impl TokenModel, replay: bool) -> Result<Vec<U24>> {
     let mut batcher = ContinuousBatcher::new(
         model,
         DecoderConfig {
@@ -225,7 +226,7 @@ async fn speculative(model: &Model, replay: bool) -> Result<Vec<Vec<u8>>> {
         &mut cache,
         &step(&lane(0, &prefix)),
         crate::Logits::Last,
-        None::<fn(String, &Tensor)>,
+        None::<fn(ForwardPoint, &Tensor)>,
     ))
     .await?;
     cache.storage_mut().commit();
@@ -306,14 +307,14 @@ async fn resident_dense_gemma_transfer_replay() -> Result<()> {
         .await
 }
 
-async fn check_transfers(mut model: impl TokenModel<Observation = String>) -> Result<()> {
+async fn check_transfers(mut model: impl TokenModel) -> Result<()> {
     let captured = transfer_trajectory(&model, true).await?;
     model.disable_native_replay();
     assert_eq!(captured, transfer_trajectory(&model, false).await?);
     Ok(())
 }
 
-async fn check(mut model: impl TokenModel<Observation = String>) -> Result<()> {
+async fn check(mut model: impl TokenModel) -> Result<()> {
     let captured = trajectory(&model, true).await?;
     ensure!(
         captured.windows(2).any(|pair| pair[0] != pair[1]),
@@ -328,7 +329,7 @@ async fn check(mut model: impl TokenModel<Observation = String>) -> Result<()> {
     Ok(())
 }
 
-async fn transfer_trajectory(model: &impl TokenModel<Observation = String>, replay: bool) -> Result<Vec<Vec<u8>>> {
+async fn transfer_trajectory<M: TokenModel>(model: &M, replay: bool) -> Result<Vec<Vec<u8>>> {
     let mut decoder = TokenDecoder::new(
         model,
         DecoderConfig {
@@ -356,7 +357,7 @@ async fn transfer_trajectory(model: &impl TokenModel<Observation = String>, repl
                 tokens: &[U24::new(3)],
             }],
             &[],
-            Append::<fn(String, &Tensor)>::Generated,
+            Append::<fn(M::Observation, &Tensor)>::Generated,
             crate::decoder::workload::Traffic::Preparation(crate::decoder::workload::WorkloadRole::Generated),
         )
         .await?;
@@ -384,7 +385,7 @@ async fn transfer_trajectory(model: &impl TokenModel<Observation = String>, repl
                 tokens: &[U24::new(4)],
             }],
             &[],
-            Append::<fn(String, &Tensor)>::Generated,
+            Append::<fn(M::Observation, &Tensor)>::Generated,
             crate::decoder::workload::Traffic::Preparation(crate::decoder::workload::WorkloadRole::Generated),
         )
         .await?;
@@ -403,7 +404,7 @@ async fn transfer_trajectory(model: &impl TokenModel<Observation = String>, repl
                 tokens: &[U24::new(5)],
             }],
             &[],
-            Append::<fn(String, &Tensor)>::Generated,
+            Append::<fn(M::Observation, &Tensor)>::Generated,
             crate::decoder::workload::Traffic::Preparation(crate::decoder::workload::WorkloadRole::Generated),
         )
         .await?;

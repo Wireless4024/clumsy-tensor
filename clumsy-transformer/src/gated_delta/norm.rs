@@ -10,6 +10,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 // Changes: Rust tensor composition with optional specialized kernels.
+use super::HEAD_WIDTH;
 use super::{
     dimensions,
     operand,
@@ -33,7 +34,6 @@ use clumsy_tensor::operation::creation;
 use clumsy_tensor::operation::reduction;
 use clumsy_tensor::{
     DType,
-    DynLayout,
     GradientSpec,
     OutputSpec,
     Result,
@@ -81,10 +81,6 @@ pub(crate) async fn normalize(input: &Tensor) -> Result<Tensor> {
 }
 
 async fn fused_norm(input: &Tensor) -> Result<Option<Tensor>> {
-    let device = input.device();
-    if !super::gpu_fusion(device) {
-        return Ok(None);
-    }
     let (Ok(tokens), Ok(heads)) = (
         u32::try_from(input.layout().dim(1)),
         u32::try_from(input.layout().dim(2)),
@@ -95,24 +91,15 @@ async fn fused_norm(input: &Tensor) -> Result<Option<Tensor>> {
     // Short blocks use a different eager reduction tree.
     if n.saturating_mul(h) < 16
         || input.format() != StorageFormat::Dense(DType::BF16)
-        || !input.layout().is_contiguous()
-        || input.layout().dim(3) != 128
-        || clumsy_tensor::capture::if_capture(|| Ok(()))?.is_some()
+        || input.layout().dim(3) != HEAD_WIDTH
+        || !super::reduction_fusion(&[input], &[n * h, HEAD_WIDTH], &[n * h, 1])?
     {
         return Ok(None);
     }
-    let owner = device.to_owned();
+    let owner = input.device().to_owned();
     let kernel = Kernel::new(&owner, &TRANSFORMER, &clumsy_delta_norm128_bf16_f32::TYPED);
-    let output = if input.requires_grad() {
-        // Dynamic axis sums are indexed, not the consecutive-four column
-        // tree required by this fused forward and adjoint.
-        let Some(gpu) = device.native_gpu() else {
-            return Ok(None);
-        };
-        if input.gradient_spec().is_none_or(|g| g.dtype() != DType::F32)
-            || !delta_norm_reduction(n * h, gpu)?
-            || !kernel.native_available()?
-        {
+    if input.requires_grad() {
+        if !kernel.native_available()? {
             return Ok(None);
         }
         // Resolve the adjoint before publishing a tracked result. An older
@@ -135,14 +122,12 @@ async fn fused_norm(input: &Tensor) -> Result<Option<Tensor>> {
             },
             &(),
         )?;
-        invoke(DeltaNorm128 { tokens, heads }, core::array::from_ref(input)).await?
+        invoke(DeltaNorm128 { tokens, heads }, core::array::from_ref(input))
+            .await
+            .map(Some)
     } else {
-        match delta_norm_forward(input, tokens, heads).await {
-            Err(e) if kernel.unavailable(&e) => return Ok(None),
-            result => result?,
-        }
-    };
-    Ok(Some(output))
+        super::optional(&kernel, delta_norm_forward(input, tokens, heads).await)
+    }
 }
 
 /// RMS-normalize `[rows, width]` in F32, scale with `[width]` weights,
@@ -185,7 +170,7 @@ async fn fused_gated_norm(input: &Tensor, weight: &Tensor, gate: &Tensor, epsilo
         return Ok(None);
     };
     let inputs = [input, weight, gate];
-    if input.layout().dim(1) != 128
+    if input.layout().dim(1) != HEAD_WIDTH
         || input.dtype() != DType::BF16
         || weight.dtype() != DType::F32
         || !super::untracked_fusion(&inputs)?
@@ -201,7 +186,7 @@ async fn fused_gated_norm(input: &Tensor, weight: &Tensor, gate: &Tensor, epsilo
         kernel
             .allocate(
                 &inputs,
-                [ValueSpec::dense::<BF16>(&[rows as usize, 128], owner.clone())?],
+                [ValueSpec::dense::<BF16>(&[rows as usize, HEAD_WIDTH], owner.clone())?],
                 &[],
                 &(),
                 |i, o, _| {
@@ -218,20 +203,7 @@ async fn fused_gated_norm(input: &Tensor, weight: &Tensor, gate: &Tensor, epsilo
             )
             .await
     };
-    match result {
-        Ok([output]) => Ok(Some(output)),
-        Err(e) if kernel.unavailable(&e) => Ok(None),
-        Err(e) => Err(e),
-    }
-}
-
-fn delta_norm_reduction(rows: usize, gpu: &clumsy_compute::launch::Gpu) -> Result<bool> {
-    // The eager squared and gradient products are freshly packed F32 [rows, 128]. Their alignment and
-    // shape, not the BF16 input's physical origin, select the canonical consecutive-four reduction.
-    let layout = DynLayout::contiguous(&[rows, 128])?;
-    Ok(clumsy_kernels::reduce::PreparedReduce::new(&layout, &[rows, 1])?
-        .column_sum_plan::<f32>(gpu)
-        .is_some())
+    super::optional(&kernel, result.map(|[output]| output))
 }
 
 async fn delta_norm_forward(input: &Tensor, tokens: u32, heads: u32) -> Result<Tensor> {
@@ -244,7 +216,7 @@ async fn delta_norm_forward(input: &Tensor, tokens: u32, heads: u32) -> Result<T
             .allocate(
                 &[input],
                 [ValueSpec::dense::<f32>(
-                    &[1, heads as usize, tokens as usize, 128],
+                    &[1, heads as usize, tokens as usize, HEAD_WIDTH],
                     owner.clone(),
                 )?],
                 &[],
@@ -288,14 +260,14 @@ impl TensorOperation<1, 1> for DeltaNorm128 {
                 && input
                     .layout
                     .dims()
-                    .eq([1, self.tokens as usize, self.heads as usize, 128]),
+                    .eq([1, self.tokens as usize, self.heads as usize, HEAD_WIDTH]),
             "delta norm128 requires contiguous dense BF16 input [1,N,H,128]"
         );
         anyhow::ensure!(
             gradient.as_ref().is_none_or(|g| g.dtype() == DType::F32),
             "delta norm128 requires F32 cotangents"
         );
-        let dims = [1, self.heads as usize, self.tokens as usize, 128];
+        let dims = [1, self.heads as usize, self.tokens as usize, HEAD_WIDTH];
         Ok([OutputSpec {
             value: ValueSpec::dense::<f32>(&dims, input.owner.clone())?,
             cotangent: Some(GradientSpec::dense::<f32>(&dims, input.owner.clone())?),
@@ -341,7 +313,7 @@ impl Vjp<1, 1> for DeltaNormBackward {
                 .allocate(
                     &[&input, &gradient],
                     [ValueSpec::dense::<f32>(
-                        &[1, self.tokens as usize, self.heads as usize, 128],
+                        &[1, self.tokens as usize, self.heads as usize, HEAD_WIDTH],
                         owner.clone(),
                     )?],
                     &[],
