@@ -13,14 +13,19 @@ mod timing;
 #[clumsy_tensor::test]
 async fn heterogeneous_uploads_and_joined_setters_preserve_existing_storage() -> Result<()> {
     let device = Device::from_env()?;
-    let mut bytes = TensorMut::from_slice_on(&[0u8; 8_207], &[8_207], &device).await?;
+    // Two full scatter regions and a byte tail. Vary bytes across region
+    // boundaries so repeating the first region cannot pass as a correct copy.
+    const LEN: usize = 2 * 64 * 1024 + 15;
+    let mut bytes = TensorMut::from_slice_on(&vec![0u8; LEN], &[LEN], &device).await?;
     let mut indices = TensorMut::from_slice_on(&[0u32; 67], &[67], &device).await?;
     let mut weights = TensorMut::from_slice_on(&[0f32; 19], &[19], &device)
         .await?
         .with_grad()?;
     let mut empty = TensorMut::from_slice_on::<u8>(&[], &[0], &device).await?;
     let aliases = [bytes.to_tensor(), indices.to_tensor(), weights.to_tensor()];
-    let source = (0..8_207).map(|i| (i as u8).wrapping_mul(29)).collect::<Vec<_>>();
+    let source = (0..LEN)
+        .map(|i| ((i ^ (i >> 16)) as u8).wrapping_mul(29))
+        .collect::<Vec<_>>();
     let integers = core::array::from_fn::<_, 67, _>(|i| (i * 37) as u32);
     let floats = core::array::from_fn::<_, 19, _>(|i| i as f32 * 0.25 - 3.0);
     upload_many(&mut [
