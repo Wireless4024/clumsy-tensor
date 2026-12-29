@@ -311,7 +311,7 @@ fn stored_inputs<P: RegionInputs<Option<Tensor>>>(
             continue;
         }
         let variable = model.named_parameter(name)?;
-        check_variable(&variable, name, stored, coord)?;
+        check_variable(&variable, index, name, stored, coord)?;
         *input = Some(variable.tensor().clone());
     }
     Ok(inputs)
@@ -319,24 +319,28 @@ fn stored_inputs<P: RegionInputs<Option<Tensor>>>(
 
 pub(super) fn check_variable(
     variable: &crate::NamedVar,
+    input: usize,
     name: &str,
     stored: &clumsy_tensor::mesh::PlannedValue,
     coord: MeshCoord,
 ) -> Result<()> {
-    ensure!(variable.name() == name, "{name} is not a canonical name");
+    ensure!(
+        variable.name() == name,
+        "input {input} at {coord}: {name} is not a canonical name"
+    );
     let expected = super::held(&stored.label, coord)?;
     let matches = match variable.held() {
         Some(held) => held == &expected,
         None => !expected.is_cut() && variable.whole_dims() == expected.whole(),
     };
-    ensure!(matches, "{coord} holds the wrong ranges of {name}");
+    ensure!(matches, "input {input}: {coord} holds the wrong ranges of {name}");
     ensure!(
         variable.policy().enabled == stored.tracked,
-        "selection mismatch for {name}"
+        "input {input} at {coord}: selection mismatch for {name}"
     );
     ensure!(
         variable.tensor().format() == stored.label.format,
-        "format mismatch for {name}"
+        "input {input} at {coord}: format mismatch for {name}"
     );
     Ok(())
 }
