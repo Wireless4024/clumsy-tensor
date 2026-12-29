@@ -673,7 +673,7 @@ async fn stateless_compaction_preserves_instructions_pending_input_and_named_ses
                 let mut bytes =
                     serde_json::to_vec(&json!({"model":"tiny","instructions":instructions,"input":replay})).unwrap();
                 let spec = openai::parse_request(&mut bytes, &mut simd_json::Buffers::default()).unwrap();
-                let messages = openai::messages(&spec.input, spec.instructions, true).unwrap();
+                let messages = openai::messages(&spec.input, spec.instructions.as_deref(), true).unwrap();
                 assert_eq!(
                     messages.first().unwrap().role,
                     if instructions.is_some() {
@@ -1594,6 +1594,11 @@ async fn reasoning_items_stream_account_and_replay_without_entering_answer_text(
                         .filter_map(|event| event["choices"][0]["delta"]["content"].as_str())
                         .collect();
                     assert_eq!(answer, answer_text.unwrap_or_default());
+                    let streamed_thought: String = events
+                        .iter()
+                        .filter_map(|event| event["choices"][0]["delta"]["reasoning_content"].as_str())
+                        .collect();
+                    assert_eq!(streamed_thought, thought);
                     if missing_end {
                         assert_eq!(events.last().unwrap()["error"]["code"], "generation_incomplete");
                         assert_eq!(events.last().unwrap()["error"]["type"], "server_error");

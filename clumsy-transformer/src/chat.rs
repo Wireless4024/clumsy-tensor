@@ -84,6 +84,16 @@ impl std::fmt::Display for ContentError {
 }
 impl std::error::Error for ContentError {}
 
+impl ContentPartRef<'_> {
+    /// Validate a part before a wire adapter folds it into a message or tool result.
+    pub fn validate(&self, role: Role) -> Result<(), ContentError> {
+        if matches!(self, Self::Image) && role != Role::User {
+            return Err(ContentError::ImageRole);
+        }
+        Ok(())
+    }
+}
+
 impl ContentRef<'_> {
     /// Check the shape a template can consume before rendering or admitting a turn.
     pub fn validate(&self, role: Role) -> Result<(), ContentError> {
@@ -91,8 +101,8 @@ impl ContentRef<'_> {
             if parts.is_empty() {
                 return Err(ContentError::EmptyParts);
             }
-            if role != Role::User && parts.iter().any(|part| matches!(part, ContentPartRef::Image)) {
-                return Err(ContentError::ImageRole);
+            for part in parts {
+                part.validate(role)?;
             }
         }
         Ok(())

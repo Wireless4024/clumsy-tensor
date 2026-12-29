@@ -260,13 +260,11 @@ fn deserialize_output<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Resu
     }
     match Input::deserialize(deserializer)? {
         Input::Text(text) => Ok(text),
-        Input::Parts(parts) => Ok(parts
-            .into_iter()
-            .map(|Part::InputText { text }| text)
-            .collect::<Vec<_>>()
-            .join("\n")
-            .into()),
+        Input::Parts(parts) => Ok(join_output(parts.iter().map(|Part::InputText { text }| text.as_str()))),
     }
+}
+pub(super) fn join_output<'a>(parts: impl Iterator<Item = &'a str>) -> Rc<str> {
+    parts.collect::<Vec<_>>().join("\n").into()
 }
 impl ToolItem {
     pub fn same_payload(&self, other: &Self) -> bool {

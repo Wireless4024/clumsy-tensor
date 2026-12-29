@@ -1,16 +1,26 @@
 //! A bounded Chat Completions wire view of the Responses execution owner.
 use super::*;
+use clumsy_transformer::chat::ContentPartRef;
+use openai::{
+    Content,
+    CreateResponse,
+    Input,
+    InputItem,
+    InputMessage,
+    TextPart,
+};
 use response::{
     Generation,
     Incomplete,
     Item,
     Usage,
 };
+use std::borrow::Cow;
 use tools::ToolItem;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct ChatRequest {
+pub(super) struct ChatRequest {
     model: String,
     messages: Vec<ChatMessage>,
     max_completion_tokens: Option<u32>,
@@ -40,7 +50,7 @@ struct ChatMessage {
     content: Option<ChatContent>,
     refusal: Option<String>,
     tool_calls: Option<Vec<ChatCall>>,
-    tool_call_id: Option<String>,
+    tool_call_id: Option<Rc<str>>,
     reasoning_content: Option<String>,
 }
 
@@ -53,14 +63,14 @@ enum ChatTool {
 #[derive(Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 enum ChatCall {
-    Function { id: String, function: CallFunction },
+    Function { id: Rc<str>, function: CallFunction },
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct CallFunction {
-    name: String,
-    arguments: String,
+    name: Rc<str>,
+    arguments: Rc<str>,
 }
 
 #[derive(Deserialize)]
@@ -128,12 +138,41 @@ struct TextFormat {
     kind: String,
 }
 
+impl ChatContent {
+    fn input(&self, role: Role) -> Result<Content<'_>, ApiError> {
+        match self {
+            Self::Text(text) => Ok(Content::Text(text)),
+            Self::Parts(parts) => {
+                let mut input = Vec::with_capacity(parts.len());
+                for part in parts {
+                    input.push(match part {
+                        Part::Text { text } => TextPart::text(text),
+                        Part::ImageUrl { image_url } => {
+                            ContentPartRef::Image
+                                .validate(role)
+                                .map_err(|error| ApiError::invalid("messages", error.to_string()))?;
+                            TextPart::image(&image_url.url, image_url.detail.as_deref())
+                        }
+                    });
+                }
+                Ok(Content::Parts(input))
+            }
+        }
+    }
+}
+
 impl ChatRequest {
-    fn into_response(self) -> Result<(Bytes, bool), ApiError> {
+    /// Borrow prompt text and image URLs in place. Move declarations and
+    /// calls into their final owners rather than serializing another request.
+    pub fn take_response(&mut self) -> Result<(CreateResponse<'_>, transport::View), ApiError> {
         if self.store || self.n.is_some_and(|n| n != 1) {
             return Err(ApiError::invalid("body", "Chat supports store=false and n=1"));
         }
-        if self.response_format.is_some_and(|format| format.kind != "text") {
+        if self
+            .response_format
+            .as_ref()
+            .is_some_and(|format| format.kind != "text")
+        {
             return Err(ApiError::invalid(
                 "response_format",
                 "only text responses are supported",
@@ -153,9 +192,9 @@ impl ChatRequest {
                 "max_tokens and max_completion_tokens disagree",
             ));
         }
-        let mut instructions = Vec::new();
+        let mut instructions: Vec<Cow<'_, str>> = Vec::new();
         let mut input = Vec::new();
-        for message in self.messages {
+        for message in &mut self.messages {
             if message.refusal.is_some() {
                 return Err(ApiError::invalid("messages", "refusal history is not supported"));
             }
@@ -167,7 +206,7 @@ impl ChatRequest {
                     "use leading system/developer instructions followed by user, assistant and paired tool messages",
                 ));
             }
-            let calls = message.tool_calls.unwrap_or_default();
+            let calls = message.tool_calls.take().unwrap_or_default();
             if (message.role != Role::Assistant && (!calls.is_empty() || message.reasoning_content.is_some()))
                 || (message.role != Role::Tool && message.tool_call_id.is_some())
                 || (message.content.is_none() && (message.role != Role::Assistant || calls.is_empty()))
@@ -177,97 +216,82 @@ impl ChatRequest {
                     "tool calls and reasoning require an assistant; tool_call_id requires a tool result; only calling assistants may omit content",
                 ));
             }
-            let content = match message.content {
-                None => Value::Null,
-                Some(ChatContent::Text(text)) => Value::String(text),
-                Some(ChatContent::Parts(parts)) => {
-                    let mut content = Vec::new();
-                    for part in parts {
-                        content.push(match part {
-                            Part::Text { text } => json!({"type":"input_text", "text":text}),
-                            Part::ImageUrl { image_url } => {
-                                if message.role != Role::User {
-                                    return Err(ApiError::invalid("messages", "images require a user message"));
-                                }
-                                json!({"type":"input_image", "image_url":image_url.url, "detail":image_url.detail})
-                            }
-                        });
-                    }
-                    Value::Array(content)
-                }
-            };
+            let content = message
+                .content
+                .as_ref()
+                .map(|content| content.input(message.role))
+                .transpose()?;
             if system {
-                instructions.push(match content {
-                    Value::String(text) => text,
-                    Value::Array(parts) => parts
-                        .iter()
-                        .map(|part| part["text"].as_str().unwrap_or_default())
-                        .collect(),
-                    _ => unreachable!("content was converted above"),
+                instructions.push(match content.expect("leading messages require content") {
+                    Content::Text(text) => Cow::Borrowed(text),
+                    Content::Parts(parts) => Cow::Owned(parts.into_iter().filter_map(|part| part.text).collect()),
                 });
             } else if message.role == Role::Tool {
                 let call_id = message
                     .tool_call_id
+                    .take()
                     .ok_or_else(|| ApiError::invalid("messages", "tool results require tool_call_id"))?;
-                input.push(json!({"type":"function_call_output", "call_id":call_id, "output":content}));
+                let output = match content.expect("tool results require content") {
+                    Content::Text(text) => Rc::from(text),
+                    Content::Parts(parts) => tools::join_output(parts.into_iter().filter_map(|part| part.text)),
+                };
+                input.push(InputItem::Tool(ToolItem::FunctionCallOutput {
+                    id: Rc::default(),
+                    call_id,
+                    output,
+                    status: tools::CallStatus::Completed,
+                }));
             } else {
-                if let Some(thought) = message.reasoning_content.filter(|text| !text.is_empty()) {
-                    input.push(json!({"type":"reasoning", "status":"completed", "summary":[],
-                        "content":[{"type":"reasoning_text", "text":thought}]}));
+                if let Some(thought) = message.reasoning_content.as_deref().filter(|text| !text.is_empty()) {
+                    input.push(InputItem::Reasoning(reasoning::InputItem::completed(thought)));
                 }
-                if !content.is_null() && (!content.as_str().is_some_and(str::is_empty) || calls.is_empty()) {
-                    input.push(json!({"role":message.role, "content":content}));
+                if let Some(content) = content
+                    && (calls.is_empty() || !matches!(content, Content::Text("")))
+                {
+                    input.push(InputItem::Message(InputMessage::new(message.role, content)));
                 }
                 for ChatCall::Function { id, function } in calls {
-                    input.push(json!({"type":"function_call", "call_id":id, "name":function.name,
-                        "arguments":function.arguments, "status":"completed"}));
+                    input.push(InputItem::Tool(ToolItem::FunctionCall {
+                        id: Rc::default(),
+                        call_id: id,
+                        name: function.name,
+                        arguments: function.arguments,
+                        status: tools::CallStatus::Completed,
+                    }));
                 }
             }
         }
-        let value = json!({
-            "model":self.model, "input":input,
-            "instructions":(!instructions.is_empty()).then(|| instructions.join("\n\n")),
-            "max_output_tokens":self.max_completion_tokens.or(self.max_tokens),
-            "temperature":self.temperature, "top_p":self.top_p, "seed":self.seed,
-            "reasoning_effort":self.reasoning_effort, "stream":self.stream, "store":false,
-            "tools":self.tools.into_iter().map(|ChatTool::Function { function }| tools::Selection::Function(function)).collect::<Vec<_>>(),
-            "tool_choice":self.tool_choice.map(ChatChoice::into_response),
-            "parallel_tool_calls":self.parallel_tool_calls,
-        });
-        let include_usage = self.stream_options.is_some_and(|options| options.include_usage);
-        Ok((
-            serde_json::to_vec(&value).map_err(ApiError::internal)?.into(),
-            include_usage,
-        ))
+        let instructions = match instructions.len() {
+            0 | 1 => instructions.pop(),
+            _ => Some(instructions.join("\n\n").into()),
+        };
+        let spec = CreateResponse {
+            model: &self.model,
+            input: Input::Messages(input),
+            instructions,
+            stream: self.stream,
+            store: false,
+            controls: controls::Controls {
+                max_output_tokens: self.max_completion_tokens.or(self.max_tokens),
+                temperature: self.temperature,
+                top_p: self.top_p,
+                seed: self.seed,
+                reasoning_effort: self.reasoning_effort,
+                tools: std::mem::take(&mut self.tools)
+                    .into_iter()
+                    .map(|ChatTool::Function { function }| tools::Selection::Function(function))
+                    .collect(),
+                tool_choice: self.tool_choice.take().map(ChatChoice::into_response),
+                parallel_tool_calls: self.parallel_tool_calls,
+                ..Default::default()
+            },
+        };
+        let include_usage = self
+            .stream_options
+            .as_ref()
+            .is_some_and(|options| options.include_usage);
+        Ok((spec, transport::View::Chat { include_usage }))
     }
-}
-
-pub(super) async fn create(
-    request: Request<Incoming>,
-    service: &Rc<Service>,
-    peer: LocalSocket,
-) -> Result<Response<ResponseBody>, ApiError> {
-    let permit = service.admit()?;
-    let options = extensions::read::<extensions::TextOptions>(request.headers())?;
-    let limit = if cfg!(feature = "image-io") {
-        media::IMAGE_BODY_LIMIT
-    } else {
-        service.generation_body_limit()
-    };
-    let bytes = body_limit(request, limit).await?;
-    let spec: ChatRequest =
-        serde_json::from_slice(&bytes).map_err(|error| ApiError::invalid("body", error.to_string()))?;
-    drop(bytes);
-    let (bytes, include_usage) = spec.into_response()?;
-    openai::execute(
-        bytes,
-        service,
-        peer,
-        permit,
-        options,
-        transport::View::Chat { include_usage },
-    )
-    .await
 }
 
 fn finish_reason(incomplete: Option<Incomplete>, has_calls: bool) -> Result<&'static str, ApiError> {
@@ -423,12 +447,32 @@ mod tests {
     #[test]
     fn bounded_conversion_preserves_model_and_rejects_unsupported_semantics() {
         let body = json!({"model":"local","messages":[{"role":"developer","content":"rules"},{"role":"user","content":[{"type":"text","text":"look"},{"type":"image_url","image_url":{"url":"data:image/png;base64,AA=="}}]}],"max_completion_tokens":32});
-        let convert = |body: Value| serde_json::from_value::<ChatRequest>(body).unwrap().into_response();
-        let (bytes, _) = convert(body.clone()).unwrap();
-        let response: Value = serde_json::from_slice(&bytes).unwrap();
-        assert_eq!(response["model"], "local");
-        assert_eq!(response["instructions"], "rules");
-        assert_eq!(response["input"][0]["content"][1]["type"], "input_image");
+        let mut streaming = body.clone();
+        streaming["stream"] = json!(true);
+        streaming["stream_options"] = json!({"include_usage":true});
+        let mut chat: ChatRequest = serde_json::from_value(streaming).unwrap();
+        let (spec, view) = chat.take_response().unwrap();
+        assert!(matches!(view, transport::View::Chat { include_usage: true }));
+        let mut wire = serde_json::to_vec(&json!({"model":"local","instructions":"rules","stream":true,
+            "max_output_tokens":32,"input":[{"role":"user","content":[{"type":"input_text","text":"look"},
+                {"type":"input_image","image_url":"data:image/png;base64,AA=="}]}]}))
+        .unwrap();
+        let responses = openai::parse_request(&mut wire, &mut simd_json::Buffers::default()).unwrap();
+        let plain = |spec: &CreateResponse<'_>| {
+            let messages = openai::messages(&spec.input, spec.instructions.as_deref(), true).unwrap();
+            json!([spec.model, spec.stream, spec.controls.max_output_tokens, messages])
+        };
+        assert_eq!(plain(&spec), plain(&responses));
+        let convert = |body| {
+            serde_json::from_value::<ChatRequest>(body)
+                .unwrap()
+                .take_response()
+                .map(|_| ())
+        };
+        let mut invalid = body.clone();
+        invalid["messages"][1]["role"] = json!("assistant");
+        let error = convert(invalid).unwrap_err();
+        assert_eq!((error.status, error.param), (StatusCode::BAD_REQUEST, Some("messages")));
         for invalid in [json!("other"), json!({"user":null})] {
             let mut malformed = body.clone();
             malformed["messages"][1]["role"] = invalid;
@@ -451,6 +495,38 @@ mod tests {
         let mut invalid = body;
         invalid["messages"].as_array_mut().unwrap().reverse();
         assert!(convert(invalid).is_err());
+    }
+    #[test]
+    fn chat_and_responses_replay_the_same_call_and_validate_pairing() {
+        let mut body = json!({"model":"local","messages":[
+            {"role":"system","content":"rules"},
+            {"role":"developer","content":[{"type":"text","text":"be "},{"type":"text","text":"brief"}]},
+            {"role":"user","content":"check"},
+            {"role":"assistant","content":null,"reasoning_content":"verify","tool_calls":[
+                {"type":"function","id":"call_1","function":{"name":"lookup","arguments":"{}"}}]},
+            {"role":"tool","tool_call_id":"call_1","content":[{"type":"text","text":"a"},{"type":"text","text":"b"}]}
+        ]});
+        let mut wire = serde_json::to_vec(&json!({"model":"local","instructions":"rules\n\nbe brief","input":[
+            {"role":"user","content":"check"},
+            {"type":"reasoning","content":[{"type":"reasoning_text","text":"verify"}]},
+            {"type":"function_call","call_id":"call_1","name":"lookup","arguments":"{}"},
+            {"type":"function_call_output","call_id":"call_1","output":"a\nb"}
+        ]}))
+        .unwrap();
+        let responses = openai::parse_request(&mut wire, &mut simd_json::Buffers::default()).unwrap();
+        let history =
+            |spec: &CreateResponse<'_>| openai::history(&spec.input, spec.instructions.as_deref().map(Rc::from));
+        let replay = |body| {
+            let mut chat: ChatRequest = serde_json::from_value(body).unwrap();
+            history(&chat.take_response().unwrap().0)
+        };
+        assert_eq!(
+            json!(replay(body.clone()).unwrap()),
+            json!(history(&responses).unwrap())
+        );
+        body["messages"][4]["tool_call_id"] = json!("unknown");
+        let error = replay(body).unwrap_err();
+        assert_eq!((error.status, error.param), (StatusCode::BAD_REQUEST, Some("input")));
     }
     #[test]
     fn completion_keeps_thoughts_separate_and_reports_truncation() {

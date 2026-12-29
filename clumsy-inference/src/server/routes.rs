@@ -463,8 +463,8 @@ pub(super) async fn handle(
         ExplicitLoad => models::load(request, &service).await,
         ExplicitUnload => models::unload(request, &service).await,
         RemoveModel => models::remove(request, service).await,
-        Response => openai::create_response(request, &service.pending_instance()?, peer).await,
-        ChatCompletion => chat_completions::create(request, &service.pending_instance()?, peer).await,
+        Response => openai::create_response(request, &service.pending_instance()?, peer, openai::Api::Responses).await,
+        ChatCompletion => openai::create_response(request, &service.pending_instance()?, peer, openai::Api::Chat).await,
         Compact => openai::compact(request, &service.pending_instance()?, peer).await,
     }
 }

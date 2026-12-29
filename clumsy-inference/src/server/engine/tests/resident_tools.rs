@@ -846,7 +846,7 @@ fn api_replay_requires_completed_paired_valid_calls() {
         let mut body = serde_json::to_vec(&json!({"model":"tiny","input":input})).unwrap();
         let mut buffers = simd_json::Buffers::default();
         let accepted = openai::parse_request(&mut body, &mut buffers)
-            .and_then(|request| openai::history(&request.input, request.instructions.map(Rc::from)))
+            .and_then(|request| openai::history(&request.input, request.instructions.as_deref().map(Rc::from)))
             .is_ok();
         assert_eq!(accepted, valid, "{label}");
     }
@@ -1274,7 +1274,7 @@ async fn two_tools_share_one_admission_identity_budget_and_transaction() -> Resu
             replay.push(json!({"role":"user","content":"Continue."}));
             let mut body = serde_json::to_vec(&json!({"model":"tiny","input":replay}))?;
             let parsed = openai::parse_request(&mut body, &mut simd_json::Buffers::default())?;
-            let history = openai::history(&parsed.input, parsed.instructions.map(Rc::from))?;
+            let history = openai::history(&parsed.input, parsed.instructions.as_deref().map(Rc::from))?;
             *service.resources.bundle.borrow_mut() = None;
             let rendered =
                 service.tool_prompt(&history, &Policy::default(), service.today(), None, Segment::Initial)?;

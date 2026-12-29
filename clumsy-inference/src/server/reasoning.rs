@@ -537,7 +537,19 @@ pub(super) struct InputItem<'a> {
     #[serde(borrow)]
     content: Vec<Part<'a>>,
 }
-impl InputItem<'_> {
+impl<'a> InputItem<'a> {
+    pub fn completed(text: &'a str) -> Self {
+        Self {
+            _kind: ItemKind::Reasoning,
+            id: None,
+            status: Some(Status::Completed),
+            summary: Vec::new(),
+            content: vec![Part {
+                _kind: PartKind::ReasoningText,
+                text,
+            }],
+        }
+    }
     pub fn validate(&self) -> Result<(), ApiError> {
         if !self.summary.is_empty() || self.content.is_empty() {
             return Err(ApiError::invalid(

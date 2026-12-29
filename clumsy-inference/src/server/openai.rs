@@ -5,6 +5,7 @@ use clumsy_transformer::chat::{
     ContentRef,
     StructuredMessageRef,
 };
+use std::borrow::Cow;
 
 #[derive(Deserialize)]
 #[serde(untagged)]
@@ -33,13 +34,24 @@ pub(super) struct InputMessage<'a> {
     _id: Option<&'a str>,
     status: Option<&'a str>,
 }
+impl<'a> InputMessage<'a> {
+    pub fn new(role: Role, content: Content<'a>) -> Self {
+        Self {
+            role,
+            content,
+            kind: None,
+            _id: None,
+            status: None,
+        }
+    }
+}
 #[derive(Deserialize)]
 #[serde(untagged)]
 pub(super) enum Content<'a> {
     Text(#[serde(borrow)] &'a str),
     Parts(#[serde(borrow)] Vec<TextPart<'a>>),
 }
-#[derive(Deserialize)]
+#[derive(Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct TextPart<'a> {
     #[serde(rename = "type")]
@@ -54,6 +66,23 @@ pub(super) struct TextPart<'a> {
     annotations: Vec<serde::de::IgnoredAny>,
     #[serde(default)]
     logprobs: Vec<serde::de::IgnoredAny>,
+}
+impl<'a> TextPart<'a> {
+    pub fn text(text: &'a str) -> Self {
+        Self {
+            kind: "input_text",
+            text: Some(text),
+            ..Self::default()
+        }
+    }
+    pub fn image(image_url: &'a str, detail: Option<&'a str>) -> Self {
+        Self {
+            kind: "input_image",
+            image_url: Some(image_url),
+            detail,
+            ..Self::default()
+        }
+    }
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -86,7 +115,7 @@ struct WireRequest<'a> {
 pub(super) struct CreateResponse<'a> {
     pub model: &'a str,
     pub input: Input<'a>,
-    pub instructions: Option<&'a str>,
+    pub instructions: Option<Cow<'a, str>>,
     pub controls: controls::Controls,
     pub stream: bool,
     pub store: bool,
@@ -111,7 +140,7 @@ pub(super) fn parse_request<'a>(
     Ok(CreateResponse {
         model: wire.model,
         input: wire.input,
-        instructions: wire.instructions,
+        instructions: wire.instructions.map(Cow::Borrowed),
         stream: wire.stream,
         store: wire.store,
         controls: controls::Controls {
@@ -379,100 +408,109 @@ pub(super) fn compaction_response(
     json!({"id":meta.id,"object":"response.compaction","created_at":meta.created_at,"output":output,
         "usage":usage.value()})
 }
+pub(super) enum Api {
+    Responses,
+    Chat,
+}
+
 pub(super) async fn create_response(
     request: Request<Incoming>,
     service: &Rc<Service>,
     peer: LocalSocket,
+    api: Api,
 ) -> std::result::Result<Response<ResponseBody>, ApiError> {
     let permit = service.admit()?;
-    // Generated-image output can be replayed even by a text-only parent. Its
-    // bounded base64 stays in the HTTP body, never in the canonical transcript.
-    let limit = if cfg!(feature = "image-io") {
-        media::IMAGE_BODY_LIMIT
-    } else {
-        service.generation_body_limit()
-    };
-    let options = extensions::read::<extensions::TextOptions>(request.headers())?;
-    let bytes = body_limit(request, limit).await?;
-    execute(bytes, service, peer, permit, options, transport::View::Responses).await
-}
-
-/// Both public request schemas share this rendering, admission and generation path.
-pub(super) async fn execute(
-    bytes: Bytes,
-    service: &Rc<Service>,
-    peer: LocalSocket,
-    permit: Rc<Admission>,
-    options: Option<extensions::TextOptions>,
-    view: transport::View,
-) -> Result<Response<ResponseBody>, ApiError> {
-    let mut bytes = bytes.try_into_mut().unwrap_or_else(|bytes| bytes.as_ref().into());
-    let mut spec = parse_request(&mut bytes, &mut service.json_buffers.borrow_mut())?;
-    if let Some(options) = options {
-        spec.controls.merge(options)?;
-    }
-    validate_model(service, spec.model)?;
-    if spec.store {
-        return Err(ApiError::invalid(
-            "store",
-            "response storage is not supported; use store=false",
-        ));
-    }
-    let tool_history = matches!(&spec.input, Input::Messages(items) if items.iter().any(|item| matches!(item, InputItem::Tool(_) | InputItem::ImageGeneration(_))));
-    let controls::Resolved {
-        limit: requested,
-        policy,
-        reasoning,
-        sampling,
-        tool_prompt,
-    } = spec.controls.resolve(controls::Target::Stateless, tool_history)?;
-    let image_url = image_url(&spec.input);
-    let plain_text = policy.tools.is_empty() && !tool_history && image_url.is_none();
-    service.enter_http(&permit, &peer, plain_text).await?;
-    let ready = service.ready()?;
-    let sampling = sampling.resolve(&ready)?;
-    if tool_prompt {
-        let instructions = spec.instructions.map(Rc::from);
-        let history = history(&spec.input, instructions.clone())?;
-        let stream = spec.stream;
-        // The saved image is client output, not server inference input. Release
-        // its transport body before the response, including nonstreaming waits.
-        drop(spec.input);
-        drop(bytes);
-        let output =
-            service.start_tool_response(history, policy, instructions, requested, sampling, permit, reasoning)?;
-        drop(ready);
-        return transport::respond(output, stream, peer, view).await;
-    }
-    let messages = messages(&spec.input, spec.instructions, true)?;
-    if image_url.is_some() {
-        service.require_images()?;
-    }
-    let media = image_url.map(|url| service.decode_image(url)).transpose()?;
-    // Reasoning may render twice. Keep the same date across both prompts.
-    let date = service.today();
-    let input = reasoning::prepare(service, reasoning.as_ref(), requested, 0, |state| {
-        let rendered = reasoning::render(&ready.tokenizer, &messages, date, state)?;
-        if let Some(media) = &media {
-            let (tokens, image) = service.image_prompt(&rendered, None, media.clone(), None, false)?;
-            Ok(reasoning::Prompt {
-                tokens,
-                image: Some(image),
-                context_reserve: 0,
-            })
+    // Keep the request backing only through admission and prompt preparation,
+    // not during a nonstreaming wait for the generated response.
+    let (output, stream, view) = {
+        // Generated-image output can be replayed even by a text-only parent. Its
+        // bounded base64 stays in the HTTP body, never in the canonical transcript.
+        let limit = if cfg!(feature = "image-io") {
+            media::IMAGE_BODY_LIMIT
         } else {
-            Ok(reasoning::Prompt::text(service.tokenize(&rendered)?))
+            service.generation_body_limit()
+        };
+        let options = extensions::read::<extensions::TextOptions>(request.headers())?;
+        let bytes = body_limit(request, limit).await?;
+        let mut responses;
+        let mut chat;
+        let (mut spec, view) = match api {
+            Api::Responses => {
+                responses = bytes.try_into_mut().unwrap_or_else(|bytes| bytes.as_ref().into());
+                (
+                    parse_request(&mut responses, &mut service.json_buffers.borrow_mut())?,
+                    transport::View::Responses,
+                )
+            }
+            Api::Chat => {
+                chat = serde_json::from_slice::<chat_completions::ChatRequest>(&bytes)
+                    .map_err(|error| ApiError::invalid("body", error.to_string()))?;
+                drop(bytes);
+                chat.take_response()?
+            }
+        };
+        if let Some(options) = options {
+            spec.controls.merge(options)?;
         }
-    })?;
-    let prepared = Prepared {
-        reasoning,
-        sampling,
-        input,
-        instructions: spec.instructions.map(Rc::from),
-        requested_limit: requested,
+        validate_model(service, spec.model)?;
+        if spec.store {
+            return Err(ApiError::invalid(
+                "store",
+                "response storage is not supported; use store=false",
+            ));
+        }
+        let tool_history = matches!(&spec.input, Input::Messages(items) if items.iter().any(|item| matches!(item, InputItem::Tool(_) | InputItem::ImageGeneration(_))));
+        let controls::Resolved {
+            limit: requested,
+            policy,
+            reasoning,
+            sampling,
+            tool_prompt,
+        } = spec.controls.resolve(controls::Target::Stateless, tool_history)?;
+        let image_url = image_url(&spec.input);
+        let plain_text = policy.tools.is_empty() && !tool_history && image_url.is_none();
+        service.enter_http(&permit, &peer, plain_text).await?;
+        let ready = service.ready()?;
+        let sampling = sampling.resolve(&ready)?;
+        let stream = spec.stream;
+        let output = if tool_prompt {
+            let instructions = spec.instructions.as_deref().map(Rc::from);
+            let history = history(&spec.input, instructions.clone())?;
+            drop(spec.input);
+            service.start_tool_response(history, policy, instructions, requested, sampling, permit, reasoning)?
+        } else {
+            let messages = messages(&spec.input, spec.instructions.as_deref(), true)?;
+            if image_url.is_some() {
+                service.require_images()?;
+            }
+            let media = image_url.map(|url| service.decode_image(url)).transpose()?;
+            // Reasoning may render twice. Keep the same date across both prompts.
+            let date = service.today();
+            let input = reasoning::prepare(service, reasoning.as_ref(), requested, 0, |state| {
+                let rendered = reasoning::render(&ready.tokenizer, &messages, date, state)?;
+                if let Some(media) = &media {
+                    let (tokens, image) = service.image_prompt(&rendered, None, media.clone(), None, false)?;
+                    Ok(reasoning::Prompt {
+                        tokens,
+                        image: Some(image),
+                        context_reserve: 0,
+                    })
+                } else {
+                    Ok(reasoning::Prompt::text(service.tokenize(&rendered)?))
+                }
+            })?;
+            let prepared = Prepared {
+                reasoning,
+                sampling,
+                input,
+                instructions: spec.instructions.as_deref().map(Rc::from),
+                requested_limit: requested,
+            };
+            service.start_prepared(prepared, permit.clone())?
+        };
+        (output, stream, view)
     };
-    let output = service.start_prepared(prepared, permit.clone())?;
-    transport::respond(output, spec.stream, peer, view).await
+    transport::respond(output, stream, peer, view).await
 }
 pub(super) async fn compact(
     request: Request<Incoming>,

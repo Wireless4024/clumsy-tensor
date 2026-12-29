@@ -163,8 +163,8 @@ fn request_strings_borrow_the_body_after_unescaping_and_scratch_reuse() {
     };
     assert_eq!(spec.model, "tiny");
     assert_eq!(input, "line\n\"quoted\"\\ก😀");
-    assert_eq!(spec.instructions, Some("hi a"));
-    for text in [spec.model, input, spec.instructions.unwrap()] {
+    assert_eq!(spec.instructions.as_deref(), Some("hi a"));
+    for text in [spec.model, input, spec.instructions.as_deref().unwrap()] {
         let pointer = text.as_ptr() as usize;
         assert!(pointer >= base && pointer + text.len() <= end);
     }
@@ -277,7 +277,7 @@ fn response_output_round_trips_with_unicode_and_known_metadata() {
         history.push(json!({"role":"user","content":"Continue."}));
         let mut bytes = serde_json::to_vec(&json!({"model":"tiny","instructions":"","input":history})).unwrap();
         let spec = parse_request(&mut bytes, &mut simd_json::Buffers::default()).unwrap();
-        let messages = openai::messages(&spec.input, spec.instructions, true).unwrap();
+        let messages = openai::messages(&spec.input, spec.instructions.as_deref(), true).unwrap();
         assert_eq!(messages[0].role, Role::System);
         assert_eq!(serde_json::to_value(&messages[0].content).unwrap(), "");
         assert_eq!(
