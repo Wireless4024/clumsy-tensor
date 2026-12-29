@@ -875,13 +875,23 @@ fn check_streamed_placement(family: &str) {
         assert_eq!(requested["host_cache_bytes"], 0);
         assert_eq!(requested["pin_host_cache"], false);
         assert_eq!(observed["format"], "clumsy.resolved-placement.v1");
-        assert!(
-            observed["groups"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|group| group["residency"] == "streamed")
-        );
+        let groups = observed["groups"].as_array().unwrap();
+        assert!(groups.iter().any(|group| group["residency"] == "streamed"));
+        let resident = groups.iter().filter(|group| group["residency"] == "resident").count();
+        let load = &status["load"];
+        assert_eq!(load["completed_groups"], resident);
+        assert_eq!(load["total_groups"], resident);
+        let weights = load["weights"].as_array().unwrap();
+        assert_eq!(weights.len(), groups.len());
+        for group in groups {
+            let weight = weights.iter().find(|weight| weight["name"] == group["id"]).unwrap();
+            let expected = if group["residency"] == "resident" {
+                "ready"
+            } else {
+                "pending"
+            };
+            assert_eq!(weight["state"], expected, "{group}");
+        }
         assert!(observed.get("weight_blocks").is_none());
         assert!(
             observed["weight_budgets"]

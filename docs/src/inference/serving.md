@@ -1452,6 +1452,12 @@ changing the active model. `requested.placement` is the editable placement polic
 group owners, residency, weight budgets and allocation blocks. This reflects
 streaming admission and its applied layout.
 
+`load.weights` records startup work, not live cache contents. With budgeted
+weights, `load.completed_groups` and `load.total_groups` count only the resident
+base. Once the model is ready, a `pending` group marked `streamed` in
+`configuration.effective.placement` is deliberately deferred to execution.
+Use `runtime.weight_memory` for current residency and cache activity.
+
 Capability `allowed` flags describe architecture and
 compiled-codec admission. Device availability, native images and hardware limits
 still apply; for example, an attention tile must fit the device's shared memory.
