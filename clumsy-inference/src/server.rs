@@ -26,7 +26,11 @@ use clumsy_transformer::decoder::{
     Sampling,
 };
 use clumsy_transformer::pretrained;
-use clumsy_transformer::progress::LoadProgress;
+use clumsy_transformer::progress::{
+    LoadProgress,
+    LoadStage,
+    LoadStatus,
+};
 use clumsy_transformer::{
     AutoGenerator,
     HubRuntime,
@@ -89,13 +93,14 @@ use tokio::sync::{
     mpsc,
     oneshot,
 };
+mod attempts;
 mod audio_speech;
 mod audio_transcription;
 mod auth;
-mod catalog;
 mod chat_completions;
 mod configuration;
 mod controls;
+mod downloads;
 mod embeddings;
 mod engine;
 mod extensions;
@@ -143,10 +148,12 @@ use engine::{
     Metrics,
     Output,
     Prepared,
+    RequestPhase,
 };
 use lane::Managed;
 use lifecycle::{
     Controller,
+    ControllerState,
     ModelState,
 };
 use sessions::{
@@ -626,14 +633,40 @@ struct Ready {
     model_max_seq_len: usize,
     images: Option<Rc<dyn clumsy_transformer::image::ImageInput>>,
 }
-#[derive(Default, Serialize)]
+struct CacheStatus {
+    mode: clumsy_transformer::decoder::CacheMode,
+    usage: clumsy_transformer::decoder::CacheUsage,
+    host_store: clumsy_transformer::decoder::BackingUsage,
+    disk_store: Option<Value>,
+    generation: clumsy_transformer::decoder::GenerationUsage,
+}
+impl CacheStatus {
+    fn wire(&self) -> Value {
+        let cache = self.usage;
+        json!({"allocated_bytes":cache.allocated_bytes,"host_bytes":cache.host_bytes,
+            "host_reserved_bytes":cache.host_reserved_bytes,"transfer_bytes":cache.transfer_bytes,
+            "staging_bytes":cache.staging_bytes,"host_store":self.host_store,"disk_store":self.disk_store,
+            "capacity_blocks":cache.capacity_blocks,"live_blocks":cache.live_blocks,"cached_blocks":cache.cached_blocks,
+            "live_references":cache.live_references,"reused_tokens":cache.reused_tokens,
+            "mode":self.mode,"generation":self.generation})
+    }
+}
+#[derive(Default)]
 struct RuntimeStatus {
     active_lanes: usize,
     queued_requests: usize,
-    weight_memory: Value,
-    cache: Value,
-    recent: VecDeque<Metrics>,
-    memory_admission: Option<clumsy_nn::resource::Report>,
+    weight_memory: Option<clumsy_nn::PlacementStats>,
+    cache: Option<CacheStatus>,
+    recent: VecDeque<Rc<RefCell<tools::Accounting>>>,
+    memory_admission: Option<Rc<clumsy_nn::resource::Report>>,
+}
+impl RuntimeStatus {
+    fn wire(&self, loading: Option<&clumsy_nn::resource::Report>) -> Value {
+        json!({"active_lanes":self.active_lanes,"queued_requests":self.queued_requests,
+            "weight_memory":self.weight_memory,"cache":self.cache.as_ref().map(CacheStatus::wire),
+            "recent":self.recent.iter().map(|row|row.borrow().metrics()).collect::<Vec<_>>(),
+            "memory_admission":loading.or(self.memory_admission.as_deref())})
+    }
 }
 /// Process state is independent of the selected model. In particular, request
 /// IDs and conversation text survive changing the default instance.
@@ -762,8 +795,6 @@ impl Service {
         configuration: Value,
     ) -> Rc<Self> {
         let instance_id = shared.serial();
-        let progress = LoadProgress::default();
-        progress.stage("starting");
         Rc::new(Self {
             tuning: tuning::State::new(options.tuning),
             resources: resources::State::new(options.phase_memory),
@@ -789,7 +820,7 @@ impl Service {
             compaction: RefCell::new(None),
             ready: RefCell::new(None),
             device: RefCell::new(None),
-            progress,
+            progress: LoadProgress::default(),
             status: RefCell::new(RuntimeStatus::default()),
             pending_histories: Rc::new(RefCell::new(HashMap::new())),
             json_buffers: RefCell::new(simd_json::Buffers::default()),
@@ -808,14 +839,7 @@ impl Service {
         })
     }
     fn admit(&self) -> std::result::Result<Rc<Admission>, ApiError> {
-        if !matches!(
-            self.phase.get(),
-            ModelState::Loading
-                | ModelState::Ready
-                | ModelState::Releasing
-                | ModelState::Released
-                | ModelState::Reloading
-        ) {
+        if !self.phase.get().admits() {
             return Err(ApiError::unavailable());
         }
         Admission::for_model(&self.shared, &self.accepted)
@@ -824,29 +848,21 @@ impl Service {
         let usage = self.host_cache_usage();
         usage.retained_bytes.saturating_add(usage.reserved_bytes)
     }
-    fn host_cache_usage(&self) -> clumsy_transformer::decoder::BackingUsage {
-        self.host_cache
+    fn checkpoint_store(&self) -> Option<clumsy_transformer::decoder::BackingStore> {
+        self.suspended
             .borrow()
-            .clone()
-            .or_else(|| {
-                self.suspended
-                    .borrow()
-                    .as_ref()
-                    .map(|checkpoint| checkpoint.backing_store())
-            })
+            .as_ref()
+            .map(|checkpoint| checkpoint.backing_store())
+    }
+    fn backing_store(&self) -> Option<clumsy_transformer::decoder::BackingStore> {
+        self.host_cache.borrow().clone().or_else(|| self.checkpoint_store())
+    }
+    fn host_cache_usage(&self) -> clumsy_transformer::decoder::BackingUsage {
+        self.backing_store()
             .map_or_else(Default::default, |store| store.host_usage())
     }
     fn disk_cache_status(&self) -> Option<Value> {
-        self.host_cache
-            .borrow()
-            .clone()
-            .or_else(|| {
-                self.suspended
-                    .borrow()
-                    .as_ref()
-                    .map(|checkpoint| checkpoint.backing_store())
-            })
-            .and_then(|store| store.disk_status())
+        self.backing_store().and_then(|store| store.disk_status())
     }
     async fn drain_transfers(&self) {
         let retirement = self.copy_retirement.borrow().clone();
@@ -867,12 +883,31 @@ impl Service {
             pending: self.pending_admissions.clone(),
         })
     }
-    fn fail(&self, error: impl Into<String>) {
+    fn clear_worker(&self) {
         self.ready.borrow_mut().take();
         self.device.borrow_mut().take();
+        let mut status = self.status.borrow_mut();
+        status.active_lanes = 0;
+        status.queued_requests = 0;
+        status.cache = None;
+        status.weight_memory = None;
+    }
+    fn set_phase(&self, phase: ModelState) {
+        match phase {
+            ModelState::Error | ModelState::Released => self.clear_worker(),
+            // Retirement closes admission first. Only the owner may drop the
+            // device after cancelling the worker and draining transfers.
+            ModelState::Retired => {
+                self.ready.borrow_mut().take();
+            }
+            ModelState::Reloading => self.progress.stage(LoadStage::Pending),
+            ModelState::Loading | ModelState::Ready | ModelState::Releasing => {}
+        }
+        self.phase.set(phase);
+        self.changed.notify_waiters();
+    }
+    fn fail(&self, error: impl Into<String>) {
         self.compaction.borrow_mut().take();
-        self.clear_numerical_status();
-        self.phase.set(ModelState::Error);
         for permit in self
             .pending_admissions
             .borrow_mut()
@@ -882,19 +917,26 @@ impl Service {
             permit.release();
         }
         self.progress.failed(error.into());
-        self.changed.notify_waiters();
+        self.set_phase(ModelState::Error);
     }
     fn ready(&self) -> std::result::Result<Ready, ApiError> {
         self.ready.borrow().clone().ok_or_else(ApiError::unavailable)
     }
     fn status(&self) -> Value {
         let load = self.progress.snapshot();
-        if matches!(self.phase.get(), ModelState::Loading | ModelState::Reloading)
-            && matches!(load.stage.as_str(), "checking_memory" | "loading_weights")
-            && let Some(report) = &load.memory_admission
-        {
-            self.status.borrow_mut().memory_admission = Some(report.clone());
-        }
+        let phase = self.phase.get();
+        // A preflight can be visible before the loader returns (or is dropped).
+        // Observing it must not change the result of the next observation.
+        let loading = load.memory_admission.as_ref().filter(|_| {
+            matches!(phase, ModelState::Loading | ModelState::Reloading)
+                && matches!(
+                    load.stage,
+                    LoadStage::CheckingMemory | LoadStage::LoadingWeights | LoadStage::AllocatingCache
+                )
+        });
+        let runtime = self.status.borrow().wire(loading);
+        let mut progress = json!(load);
+        progress["stage"] = phase.wire_stage(load.stage);
         let memory = self
             .device
             .borrow()
@@ -904,26 +946,24 @@ impl Service {
                 json!({"free_bytes":memory.free_bytes,"total_bytes":memory.total_bytes,
                 "used_bytes":memory.total_bytes.saturating_sub(memory.free_bytes)})
             });
-        json!({"model":self.model,"instance_id":self.instance_id,"state":self.phase.get(),
+        json!({"model":self.model,"instance_id":self.instance_id,
             "tuning": self.tuning.status(),
             "worker_generation":self.worker_generation.get(),
-            "ready":self.phase.get()==ModelState::Ready,"load":load,
+            "ready":phase==ModelState::Ready,"load":progress,
             "device":self.device.borrow().as_ref().map(ToString::to_string),"device_memory":memory,
-            "max_seq_len":self.max_seq_len.get(),"compaction":&*self.compaction.borrow(),"lanes":self.lanes,"accepted_requests":self.accepted.get(),
-            "request_capacity":self.capacity,"uptime_seconds":self.started.elapsed().as_secs_f64(),
-            "runtime":&*self.status.borrow(),"sessions":self.sessions.borrow().list(),"configuration":&*self.configuration.borrow()})
+            "max_seq_len":self.max_seq_len.get(),"compaction":&*self.compaction.borrow(),"lanes":self.lanes,
+            "runtime":runtime,"configuration":&*self.configuration.borrow()})
     }
-    fn record(&self, metrics: Metrics) {
-        let mut status = self.status.borrow_mut();
-        if let Some(old) = status
-            .recent
-            .iter_mut()
-            .find(|old| old.request_id == metrics.request_id)
-        {
-            *old = metrics;
-        } else {
-            status.recent.push_front(metrics);
-            status.recent.truncate(32);
+    /// History retains the accounting handle, never the operation or its permit.
+    /// Late cleanup therefore contributes observations without rewriting outcomes.
+    fn publish(&self, row: &Rc<RefCell<tools::Accounting>>, phase: RequestPhase) {
+        row.borrow_mut().publish(phase);
+        if phase == RequestPhase::Queued || phase.terminal() {
+            let mut status = self.status.borrow_mut();
+            if phase == RequestPhase::Queued || !status.recent.iter().any(|prior| Rc::ptr_eq(prior, row)) {
+                status.recent.push_front(row.clone());
+                status.recent.truncate(32);
+            }
         }
     }
 }
@@ -1049,7 +1089,7 @@ pub(crate) async fn run(options: Serve, matches: &clap::ArgMatches) -> Result<()
                 },
             }
         }
-        if options.no_http && controller.state() == "error" {
+        if options.no_http && controller.state() == ControllerState::Model(ModelState::Error) {
             anyhow::bail!("inference service stopped after an error; see the diagnostics");
         }
         Ok(())

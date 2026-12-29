@@ -1,6 +1,12 @@
 //! Library conversions own a dedicated thread and runtime. The server observes
 //! detached metadata; model, tensor and encoder owners never cross that boundary.
 use super::*;
+use attempts::{
+    Kind,
+    Payload,
+    State,
+    Table,
+};
 use clumsy_nn::{
     ExportCancelled,
     ExportControl,
@@ -12,14 +18,15 @@ use clumsy_transformer::{
     EncodingOptions,
     EncodingPreset,
 };
-use profiles::models::AcquisitionPhase;
+use profiles::models::{
+    AttemptUpdate,
+    JobPhase as Phase,
+};
 use std::panic::{
     AssertUnwindSafe,
     catch_unwind,
 };
 
-const ACTIVE_LIMIT: usize = 1;
-const RETAINED_LIMIT: usize = 32;
 const COPY_BUFFER_BYTES: usize = 1 << 20;
 const MEMORY_NOTE: &str = "Export loads the full source model into CPU RAM and needs additional scratch for the current tensor. The copy buffer is not a RAM limit. Cancellation takes effect between loading stages or tensors.";
 
@@ -31,55 +38,29 @@ struct Start {
     encoding: Option<EncodingOptions>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "snake_case")]
-enum Phase {
-    Running,
-    Cancelling,
-    Succeeded,
-    Failed,
-    Cancelled,
-}
-impl Phase {
-    fn active(self) -> bool {
-        matches!(self, Self::Running | Self::Cancelling)
-    }
-}
-
-struct State {
-    phase: Phase,
-    result: Option<Value>,
-    error: Option<Box<str>>,
-}
-
-struct Job {
-    id: Box<str>,
+pub(super) struct Export {
     source: Box<str>,
     alias: Box<str>,
     encoding: Option<EncodingOptions>,
     control: ExportControl,
-    state: Rc<RefCell<State>>,
-    supervisor: Option<clumsy_runtime::JoinHandle<()>>,
 }
-impl Job {
-    fn snapshot(&self, detailed: bool) -> Value {
-        let state = self.state.borrow();
-        json!({"id":self.id,"source":self.source,"alias":self.alias,"encoding":self.encoding,
+impl Payload for Export {
+    type Output = Value;
+    const KIND: Kind = Kind::Export;
+    fn model(&self) -> Option<&str> {
+        Some(&self.alias)
+    }
+    fn snapshot(&self, id: &str, state: &State<Value>, detailed: bool) -> Value {
+        json!({"id":id,"source":self.source,"alias":self.alias,"encoding":self.encoding,
             "state":state.phase,"progress":progress_value(self.control.snapshot(), detailed),
             "result":state.result,"error":state.error})
     }
-    fn cancel(&self) {
-        if self.state.borrow().phase.active() && self.control.snapshot().stage != ExportStage::Published {
-            self.control.cancel();
-            self.state.borrow_mut().phase = Phase::Cancelling;
+    fn cancel(&self) -> bool {
+        if self.control.snapshot().stage == ExportStage::Published {
+            return false;
         }
-    }
-}
-impl Drop for Job {
-    fn drop(&mut self) {
-        // Dropping a UI history entry cannot abandon a conversion. The supervisor
-        // owns the thread and remains attached to the runtime until it has joined.
-        self.cancel();
+        self.control.cancel();
+        true
     }
 }
 
@@ -140,46 +121,8 @@ impl Failure {
     }
 }
 
-pub(super) struct Exports {
-    jobs: RefCell<VecDeque<Job>>,
-    closing: Cell<bool>,
-    removing: Rc<Cell<bool>>,
-    models: Rc<RefCell<profiles::models::Registry>>,
-    changed: Rc<Notify>,
-}
+pub(super) type Exports = Table<Export>;
 impl Exports {
-    pub fn new(models: Rc<RefCell<profiles::models::Registry>>, removing: Rc<Cell<bool>>, changed: Rc<Notify>) -> Self {
-        Self {
-            jobs: RefCell::default(),
-            closing: Cell::default(),
-            removing,
-            models,
-            changed,
-        }
-    }
-    pub fn active(&self) -> bool {
-        self.jobs.borrow().iter().any(|job| job.state.borrow().phase.active())
-    }
-    pub fn list(&self) -> Value {
-        json!({"jobs":self.jobs.borrow().iter().map(|job| job.snapshot(false)).collect::<Vec<_>>(),
-            "active_limit":ACTIVE_LIMIT,"retained_limit":RETAINED_LIMIT})
-    }
-    pub fn get(&self, id: &str) -> Result<Value, ApiError> {
-        self.jobs
-            .borrow()
-            .iter()
-            .find(|job| job.id.as_ref() == id)
-            .map(|job| job.snapshot(true))
-            .ok_or_else(not_found)
-    }
-    pub fn cancel(&self, id: &str) -> Result<Value, ApiError> {
-        let jobs = self.jobs.borrow();
-        let job = jobs.iter().find(|job| job.id.as_ref() == id).ok_or_else(not_found)?;
-        job.cancel();
-        self.changed.notify_waiters();
-        Ok(job.snapshot(false))
-    }
-
     fn start(&self, id: String, request: Start, model: String) -> Result<Value, ApiError> {
         self.start_with(id, request, model, |request, control| {
             let mut runtime = clumsy_runtime::Runtime::new().context("create export runtime")?;
@@ -196,13 +139,8 @@ impl Exports {
     where
         F: FnOnce(crate::export::BundleExportRequest, ExportControl) -> Result<Value> + Send + 'static,
     {
-        if self.closing.get() || self.removing.get() || self.active() {
-            return Err(ApiError::new(
-                StatusCode::CONFLICT,
-                "export_busy",
-                "wait for the active export or file removal to finish",
-            ));
-        }
+        self.admit()?;
+        let id: Rc<str> = id.into();
         configuration::validate_model_id(&request.alias)
             .map_err(|error| ApiError::invalid("alias", error.to_string()))?;
         let encoding = request.encoding.as_ref();
@@ -244,22 +182,24 @@ impl Exports {
             },
             Err(error) => {
                 let message = format!("start export worker: {error}");
-                let saved = record_terminal(&self.models, &request.alias, &id, Phase::Failed, None, Some(&message));
+                let saved = self.models.borrow_mut().record_attempt(
+                    &request.alias,
+                    &id,
+                    Phase::Failed,
+                    Some(&message),
+                    AttemptUpdate::Export(None),
+                );
                 return Err(ApiError::internal(match saved {
                     Ok(()) => message,
                     Err(save) => format!("{message}; record failure: {save:#}"),
                 }));
             }
         };
-        let state = Rc::new(RefCell::new(State {
-            phase: Phase::Running,
-            result: None,
-            error: None,
-        }));
+        let state = State::running();
         let job_state = state.clone();
         let models = self.models.clone();
         let changed = self.changed.clone();
-        let attempt: Box<str> = id.clone().into();
+        let attempt = id.clone();
         let alias: Box<str> = request.alias.clone().into();
         let observation = control.clone();
         let supervisor = clumsy_runtime::spawn(async move {
@@ -274,48 +214,28 @@ impl Exports {
                 Ok(()) => outcome,
                 Err(error) => Err(Failure::from_error(error)),
             };
-            let (mut phase, result, mut error) = terminal_outcome(outcome, observation.snapshot().stage, &output);
-            if let Err(failure) = record_terminal(&models, &alias, &attempt, phase, result.clone(), error.as_deref()) {
-                phase = Phase::Failed;
-                error = Some(format!("record export result: {failure:#}").into());
-            }
-            *job_state.borrow_mut() = State { phase, result, error };
+            let (phase, result, error) = terminal_outcome(outcome, observation.snapshot().stage, &output);
+            let saved = models.borrow_mut().record_attempt(
+                &alias,
+                &attempt,
+                phase,
+                error.as_deref(),
+                AttemptUpdate::Export(result.as_ref()),
+            );
+            job_state.borrow_mut().finish(phase, result, error, saved, "export");
             changed.notify_waiters();
         });
-        let job = Job {
-            id: id.into(),
-            source: request.source.into(),
-            alias: request.alias.into(),
-            encoding: request.encoding,
-            control,
+        Ok(self.insert(
+            id,
+            Export {
+                source: request.source.into(),
+                alias: request.alias.into(),
+                encoding: request.encoding,
+                control,
+            },
             state,
-            supervisor: Some(supervisor),
-        };
-        let snapshot = job.snapshot(false);
-        let mut jobs = self.jobs.borrow_mut();
-        while jobs.len() >= RETAINED_LIMIT {
-            let index = jobs
-                .iter()
-                .position(|job| !job.state.borrow().phase.active())
-                .expect("one active export");
-            jobs.remove(index);
-        }
-        jobs.push_back(job);
-        self.changed.notify_waiters();
-        Ok(snapshot)
-    }
-
-    pub async fn shutdown(&self) {
-        self.closing.set(true);
-        let mut jobs = std::mem::take(&mut *self.jobs.borrow_mut());
-        for job in &jobs {
-            job.cancel();
-        }
-        for job in &mut jobs {
-            if let Some(supervisor) = job.supervisor.take() {
-                let _ = supervisor.await;
-            }
-        }
+            supervisor,
+        ))
     }
 }
 
@@ -334,43 +254,6 @@ fn terminal_outcome(
         Err(error) if error.cancelled => (Phase::Cancelled, None, None),
         Err(error) => (Phase::Failed, None, Some(error.message)),
     }
-}
-
-fn record_terminal(
-    models: &RefCell<profiles::models::Registry>,
-    alias: &str,
-    attempt: &str,
-    phase: Phase,
-    result: Option<Value>,
-    error: Option<&str>,
-) -> Result<()> {
-    let mut models = models.borrow_mut();
-    let mut record = models.get(alias).context("export alias disappeared")?.clone();
-    let acquisition = record.acquisition.as_mut().context("export reservation disappeared")?;
-    ensure!(
-        acquisition.id == attempt,
-        "export alias was rebound to another operation"
-    );
-    acquisition.phase = match phase {
-        Phase::Succeeded => AcquisitionPhase::Succeeded,
-        Phase::Cancelled => AcquisitionPhase::Cancelled,
-        _ => AcquisitionPhase::Failed,
-    };
-    acquisition.error = error.map(str::to_owned);
-    if let Some(result) = result {
-        let prepared = record.prepared.get_or_insert_with(|| json!({"operation":"export"}));
-        prepared["local_path"] = json!(record.source.model);
-        prepared["report"] = result;
-    }
-    models.upsert(record)
-}
-
-fn not_found() -> ApiError {
-    ApiError::new(
-        StatusCode::NOT_FOUND,
-        "export_not_found",
-        "export job was not found in retained history",
-    )
 }
 
 pub(super) fn encoding(controller: &Controller) -> Response<ResponseBody> {

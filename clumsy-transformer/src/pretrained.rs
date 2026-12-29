@@ -179,7 +179,7 @@ impl HubFiles {
         ensure!(!options.revision().is_empty(), "Hub revision must not be empty");
         let hub = hub::Hub::for_kind(kind, repository, &options).await?;
         if let Some(progress) = &options.progress {
-            progress.stage("resolving");
+            progress.stage(crate::progress::LoadStage::Resolving);
         }
         let mut files = Self {
             hub,
@@ -577,7 +577,7 @@ impl PretrainedSource {
     pub async fn from_source(Source { origin, options }: Source) -> Result<Self> {
         let progress = options.progress.clone();
         if let Some(progress) = &progress {
-            progress.stage("resolving");
+            progress.stage(crate::progress::LoadStage::Resolving);
         }
         log::debug!(
             "resolving_pretrained source={origin:?} revision={} subfolder={} offline={}",

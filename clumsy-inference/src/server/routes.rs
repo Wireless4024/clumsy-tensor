@@ -416,20 +416,20 @@ pub(super) async fn handle(
         ClearSpeech => handler!(speech, service.speech.clear(&service)),
         CancelSpeech => handler!(speech, service.speech.cancel(request, id.as_deref().unwrap()).await),
         SynthesizeSpeech => handler!(speech, audio_speech::synthesize(request, &service, peer).await),
-        Catalog => catalog::catalog(&service),
+        Catalog => downloads::catalog(&service),
         HubSearch => {
             let _permit = service.admit_transport()?;
             hub_search::handle(request.uri().query(), &service.hub_search, peer).await
         }
-        InspectModel => catalog::inspect(request, &service).await,
+        InspectModel => downloads::inspect(request, &service).await,
         ListDownloads => Ok(json_response(StatusCode::OK, service.downloads.list())),
-        StartDownload => catalog::start(request, &service).await,
+        StartDownload => downloads::start(request, &service).await,
         GetDownload => Ok(json_response(
             StatusCode::OK,
             service.downloads.get(id.as_deref().unwrap())?,
         )),
-        CancelDownload => catalog::action(request, &service, id.as_deref().unwrap(), false).await,
-        RetryDownload => catalog::action(request, &service, id.as_deref().unwrap(), true).await,
+        CancelDownload => downloads::action(request, &service, id.as_deref().unwrap(), false).await,
+        RetryDownload => downloads::action(request, &service, id.as_deref().unwrap(), true).await,
         Health => Ok(local_api::health(&service)),
         ListSessions => Ok(local_api::list_sessions(&service)),
         CreateSession => local_api::create_session(request, &service).await,

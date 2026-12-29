@@ -279,7 +279,7 @@ impl Encoder {
         // includes their live backing and construction temporaries.
         let frontend = Frontend::standard(&device).await?;
         if let Some(progress) = &policy.progress {
-            progress.stage("ready");
+            progress.stage(crate::progress::LoadStage::Ready);
         }
         Ok(Self {
             config,

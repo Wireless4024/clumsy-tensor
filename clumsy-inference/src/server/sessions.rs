@@ -658,10 +658,10 @@ impl Service {
             let result = futures_util::select_biased! {
                 error=operation.cancel.wait().fuse()=>Err(error),
                 result=async {
-                    let (candidate,mut report,obsolete,mut metrics)=service.handover(&operation,&snapshot,pending.as_ref().unwrap_or(&"Continue.".into())).await?;
+                    let (candidate,mut report,obsolete)=service.handover(&operation,&snapshot,pending.as_ref().unwrap_or(&"Continue.".into())).await?;
                     report["evicted_cached_blocks"]=service.evict_histories(obsolete,None,Some(&operation.meta.id),Vec::new(),operation.permit.clone()).await?.into();
                     if operation.cancel.is_cancelled() {return Err(ApiError::cancelled());}
-                    metrics.total_ms=operation.started.elapsed().as_secs_f64()*1000.0;metrics.compaction=Some(report);
+                    let metrics=operation.accounting.borrow_mut().completed(Some(report));
                     let summary=format!("Conversation handover from the previous context (a lossy summary):\n{}",candidate.summary.as_deref().unwrap());
                     let response=openai::compaction_response(&operation.meta,&metrics,summary,candidate.summary_truncated,pending.map(|content|content.text().into_owned()));
                     Ok(Completed {response:response::Body::Compaction(response),metrics,retention:operation.retention.clone()})
@@ -677,7 +677,7 @@ impl Service {
         operation: &Operation,
         session: &Session,
         pending: &media::Content,
-    ) -> std::result::Result<(Session, Value, Vec<Vec<U24>>, Metrics), ApiError> {
+    ) -> std::result::Result<(Session, Value, Vec<Vec<U24>>), ApiError> {
         if session.messages.is_empty() {
             return Err(ApiError::new(
                 StatusCode::BAD_REQUEST,
@@ -731,10 +731,8 @@ impl Service {
             "handover_planned response_id={} before_tokens={before} fixed_tokens={empty_tokens} reserve_tokens={reserve} summary_token_budget={limit} context={context}",
             operation.meta.id
         );
-        operation.emit(Event::Phase("compacting".into()))?;
-        let input_tokens = prompt.len();
+        self.request_phase(operation, RequestPhase::Compacting)?;
         let result = self.generate_text(operation, prompt, limit as u32, true).await?;
-        let metrics = self.generation_metrics(operation, input_tokens, &result.generated, None);
         let temporary = result.history.clone();
         let mut candidate = session.clone();
         candidate.summary = Some(
@@ -793,7 +791,7 @@ impl Service {
         let report = json!({"before_tokens":before,"after_tokens":after,"summary_tokens":result.generated.tokens.len(),
             "cached_input_tokens":result.generated.cached_tokens,"summary_truncated":candidate.summary_truncated,"summary_token_budget":limit,
             "terminal_handover":true,"lossy":true,"evicted_cached_blocks":0});
-        Ok((candidate, report, obsolete, metrics))
+        Ok((candidate, report, obsolete))
     }
     fn commit_session(&self, operation: &Operation, mut candidate: Session) -> std::result::Result<(), ApiError> {
         if operation.cancel.is_cancelled() {
@@ -872,8 +870,7 @@ impl Service {
                 return Ok(run.completed);
             }
             SessionPrompt::Compact => {
-                let (candidate, mut report, obsolete, mut metrics) =
-                    self.handover(operation, &session, &"Continue.".into()).await?;
+                let (candidate, mut report, obsolete) = self.handover(operation, &session, &"Continue.".into()).await?;
                 let summary = candidate.summary.clone().unwrap();
                 report["evicted_cached_blocks"] = self
                     .evict_histories(
@@ -888,8 +885,7 @@ impl Service {
                 // No await after publication: cancellation cannot report a discarded
                 // turn after it has already changed the committed conversation.
                 self.commit_session(operation, candidate)?;
-                metrics.total_ms = operation.started.elapsed().as_secs_f64() * 1000.0;
-                metrics.compaction = Some(report.clone());
+                let metrics = operation.accounting.borrow_mut().completed(Some(report.clone()));
                 return Ok(Completed {
                     response: response::Body::Compaction(
                         json!({"object":"clumsy.compaction","id":operation.meta.id,"session_id":operation.meta.session_id,
@@ -934,6 +930,7 @@ impl Service {
         {
             match self.handover(operation, &session, &content).await {
                 Ok(result) => {
+                    operation.accounting.borrow_mut().begin_answer();
                     session = result.0;
                     report = Some(result.1);
                     obsolete = result.2;
@@ -981,7 +978,7 @@ impl Service {
                 .map(|tokens| tokens.len());
         }
         let input_tokens = input.prompt.len();
-        operation.emit(Event::Phase("generating".into()))?;
+        self.request_phase(operation, RequestPhase::Generating)?;
         let result = self.generate_input(operation, input, false).await?;
         session.messages.push(
             Message {
@@ -1027,7 +1024,7 @@ impl Service {
             }
         }
         self.commit_session(operation, session)?;
-        Ok(self.completed(operation, response, &result.generated, report))
+        Ok(self.completed(operation, response, report))
     }
     async fn image_session_operation(
         &self,
@@ -1063,7 +1060,7 @@ impl Service {
             })
         })?;
         let input_tokens = input.prompt.len();
-        operation.emit(Event::Phase("generating".into()))?;
+        self.request_phase(operation, RequestPhase::Generating)?;
         let result = self.generate_input(operation, input, false).await?;
         let image = operation
             .image
@@ -1086,7 +1083,7 @@ impl Service {
         // The committed session now owns the numerical context. No await may
         // separate publication from disarming provisional-result cleanup.
         operation.image.borrow_mut().take();
-        Ok(self.completed(operation, response, &result.generated, None))
+        Ok(self.completed(operation, response, None))
     }
 }
 
@@ -1134,7 +1131,7 @@ mod lifecycle_tests {
             None,
             Value::Null,
         );
-        second.phase.set(ModelState::Ready);
+        second.set_phase(ModelState::Ready);
         let id = first.create_session(SessionSettings::default()).unwrap();
         let path = vec![U24::new(1), U24::new(2)];
         first
@@ -1154,7 +1151,7 @@ mod lifecycle_tests {
         let mut candidate = first.sessions.borrow().get(&id).unwrap().clone();
         let before = candidate.value();
         candidate.kv_histories.insert(second.instance_id, vec![path.clone()]);
-        first.phase.set(ModelState::Retired);
+        first.set_phase(ModelState::Retired);
         first.sessions.borrow_mut().retire_instance(first.instance_id);
         assert_eq!(first.sessions.borrow().get(&id).unwrap().value(), before);
         second.commit_session(&operation, candidate.clone()).unwrap();

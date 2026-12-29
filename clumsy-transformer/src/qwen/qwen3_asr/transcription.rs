@@ -227,7 +227,7 @@ impl Transcriber {
             |placement| self.admit(placement, &device, samples.len(), prefix.len(), capacity, &options),
         )
         .await?;
-        stage(&options, "audio_frontend");
+        stage(&options, crate::progress::LoadStage::AudioFrontend);
         let (features, valid) = {
             let filters = Tensor::from_slice_on(&self.filters, &[128, 201], &device).await?;
             let frontend = Frontend::new(filters).await?;
@@ -235,18 +235,18 @@ impl Transcriber {
             let (features, valid) = frontend.log_mel(&waveform).await?;
             (features.to_dtype(DType::BF16).await?, valid)
         };
-        stage(&options, "audio_encoder");
+        stage(&options, crate::progress::LoadStage::AudioEncoder);
         let encoded = model.encode(&features, valid).await?;
         drop(features);
         let embeddings = model.prepare_embeddings(&prefix, &encoded).await?;
         drop(encoded);
         let mut session = model.session(capacity).await?;
-        stage(&options, "audio_prefill");
+        stage(&options, crate::progress::LoadStage::AudioPrefill);
         let mut logits = session.forward_embeddings(&embeddings, Logits::Last).await?;
         drop(embeddings);
         let mut generated = Vec::with_capacity(options.max_new_tokens);
         let mut finish_reason = "length";
-        stage(&options, "audio_decoder");
+        stage(&options, crate::progress::LoadStage::AudioDecoder);
         for index in 0..options.max_new_tokens {
             let scores = logits
                 .to_dtype(DType::F32)
@@ -268,7 +268,7 @@ impl Transcriber {
             }
         }
         let parsed = self.text.decode(&generated, options.language.as_deref())?;
-        stage(&options, "completed");
+        stage(&options, crate::progress::LoadStage::Completed);
         Ok(Transcription {
             text: parsed.text,
             language: parsed.language,
@@ -436,7 +436,7 @@ fn validate_generation(value: &serde_json::Value, eos: &[u32], pad: u32) -> Resu
     Ok(())
 }
 
-fn stage(options: &TranscribeOptions, name: &str) {
+fn stage(options: &TranscribeOptions, name: crate::progress::LoadStage) {
     if let Some(progress) = &options.load.progress {
         progress.stage(name);
     }

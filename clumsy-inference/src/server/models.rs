@@ -2,9 +2,14 @@
 //! Inference admission never selects another registered model. Automatic FIFO
 //! suspension keeps its logical instance; explicit unload retires that instance.
 use super::*;
+use attempts::Payload;
 use futures_util::{
     Stream,
     StreamExt,
+};
+use profiles::models::{
+    AcquisitionPhase,
+    JobPhase,
 };
 use std::{
     collections::BTreeMap,
@@ -38,14 +43,30 @@ pub(super) fn entries(controller: &Controller) -> Vec<Value> {
         .iter()
         .filter(|record| record.library.is_none())
         .map(|record| {
-            let removing = record.owned_cache.as_ref().is_some_and(|owned| owned.removing);
+            let removing = record.removal().is_some();
             let mut capabilities = record.capabilities.clone().unwrap_or_else(|| json!({}));
             if !capabilities.is_object() {
                 capabilities = json!({});
             }
             capabilities["chat"] = true.into();
-            let phase = record.acquisition.as_ref().map(|attempt| attempt.phase);
-            use profiles::models::AcquisitionPhase;
+            let live = controller.downloads.model_job(record).filter(|_| !removing);
+            let state = live.as_ref().map(|job| job.state.borrow());
+            let phase = state
+                .as_ref()
+                .map(|s| AcquisitionPhase::from(s.phase))
+                .or_else(|| record.acquisition.as_ref().map(|attempt| attempt.phase));
+            let error = match &state {
+                Some(state) => state.error.as_deref(),
+                None => record.acquisition.as_ref().and_then(|attempt| attempt.error.as_deref()),
+            };
+            let download = record.acquisition.as_ref().map(|attempt| {
+                let (phase, progress) = match (&live, &state) {
+                    (Some(job), Some(s)) => (json!(s.phase), job.payload.wire_progress(s)),
+                    _ => (json!(attempt.phase), Value::Null),
+                };
+                json!({"job_id":attempt.id,"state":phase,"resolved_revision":attempt.resolved_revision,
+                    "error":error,"progress":progress})
+            });
             let state = if removing {
                 "removing"
             } else {
@@ -57,19 +78,17 @@ pub(super) fn entries(controller: &Controller) -> Vec<Value> {
                     _ => "unloaded",
                 }
             };
-            let download = record.acquisition.as_ref().map(|attempt| {
-                json!({
-                    "job_id":attempt.id,"state":attempt.phase,"resolved_revision":attempt.resolved_revision,
-                    "error":attempt.error,"progress":null
-                })
-            });
+            let mut status = json!({"value":state});
+            if live.is_none() || phase == Some(AcquisitionPhase::Failed) {
+                status["failed"] = (phase == Some(AcquisitionPhase::Failed)).into();
+                status["error"] = json!(error);
+            }
             (
                 record.id.clone(),
                 json!({"id":record.id,"name":record.id,"object":"model","created":0,
             "owned_by":"clumsy","source":"preset","can_remove":record.owned_cache.is_some(),
             "can_load":!removing,"removal_pending":removing,
-            "status":{"value":state,"failed":phase == Some(AcquisitionPhase::Failed),
-                "error":record.acquisition.as_ref().and_then(|attempt| attempt.error.as_ref())},
+            "status":status,
             "capabilities":capabilities,"source_model":record.source.model,
             "source_adapter":record.source.adapter,"images":record.images,
             "last_prepared":record.prepared,"download":download,
@@ -77,54 +96,30 @@ pub(super) fn entries(controller: &Controller) -> Vec<Value> {
             )
         })
         .collect();
-    for job in controller.downloads.model_jobs() {
-        let Some(model) = job["model"].as_str() else {
-            continue;
-        };
-        let Some(row) = rows.get_mut(model) else {
-            continue;
-        };
-        if row["removal_pending"] == true {
-            continue;
-        }
-        let state = match job["state"].as_str() {
-            Some("running" | "cancelling") => "downloading",
-            Some("cancelled" | "failed") => "incomplete",
-            _ => "unloaded",
-        };
-        row["status"] = json!({"value":state});
-        if job["state"] == "failed" {
-            row["status"]["failed"] = true.into();
-            row["status"]["error"] = job["error"].clone();
-        }
-        let resolved_revision = row["download"]["resolved_revision"].clone();
-        row["download"] = json!({"job_id":job["id"],"state":job["state"],
-            "error":job["error"],"progress":job["progress"],
-            "resolved_revision":resolved_revision});
-    }
-    let selected = controller.status();
-    if let Some(id) = selected["model"].as_str()
-        && (rows.contains_key(id) || selected["state"] != "error")
+    let selected = controller.selected();
+    if let Some(service) = &selected.service
+        && (rows.contains_key(service.model.as_str()) || selected.state != ControllerState::Model(ModelState::Error))
     {
+        let id = &service.model;
         let row = rows.entry(id.to_owned()).or_insert_with(|| {
             json!({"id":id,"name":id,
             "object":"model","created":0,"owned_by":"clumsy","source":"preset","can_remove":false})
         });
         // Released is still the selected logical model. Its next ordinary text
         // request restores the existing plan, rather than loading by catalogue ID.
-        let state = match selected["state"].as_str() {
-            Some("ready") => "loaded",
-            Some("released") => "sleeping",
-            Some("loading" | "reloading" | "releasing") => "loading",
+        let state = match selected.state {
+            ControllerState::Model(ModelState::Ready) => "loaded",
+            ControllerState::Model(ModelState::Released) => "sleeping",
+            ControllerState::Model(ModelState::Loading | ModelState::Reloading | ModelState::Releasing) => "loading",
             _ => "unloaded",
         };
-        row["status"] = json!({"value":state,"phase":selected["state"]});
-        row["instance_id"] = selected["instance_id"].clone();
-        if selected["state"] == "error" {
+        row["status"] = json!({"value":state,"phase":selected.state});
+        row["instance_id"] = service.instance_id.into();
+        if selected.state == ControllerState::Model(ModelState::Error) {
             row["status"]["failed"] = true.into();
-            row["status"]["error"] = selected["load"]["error"].clone();
+            row["status"]["error"] = json!(service.progress.snapshot().error);
         }
-        let mut capabilities = selected["configuration"]["capabilities"].clone();
+        let mut capabilities = service.configuration.borrow()["capabilities"].clone();
         if !capabilities.is_object() {
             capabilities = json!({});
         }
@@ -160,8 +155,7 @@ pub(super) async fn download(
     .map_err(|error| ApiError::invalid("model", format!("{error:#}")))?;
     controller
         .downloads
-        .start_as(controller.id("download"), id, selection)?;
-    controller.changed.notify_waiters();
+        .start(controller.id("download"), downloads::Target::text(Some(id), selection))?;
     // llama.cpp acknowledges acceptance without a provider-specific polling ID.
     // Native /api/downloads retains attempt IDs and terminal/progress snapshots.
     Ok(json_response(StatusCode::OK, json!({"success":true})))
@@ -201,9 +195,8 @@ pub(super) async fn load(
         .ok_or_else(unknown)?;
     if controller
         .downloads
-        .model_jobs()
-        .iter()
-        .any(|job| job["model"] == operation.model && matches!(job["state"].as_str(), Some("running" | "cancelling")))
+        .model_job(&record)
+        .is_some_and(|job| job.phase().active())
     {
         return Err(ApiError::new(
             StatusCode::CONFLICT,
@@ -211,7 +204,7 @@ pub(super) async fn load(
             "wait for model acquisition to finish before loading",
         ));
     }
-    if record.owned_cache.as_ref().is_some_and(|owned| owned.removing) {
+    if record.removal().is_some() {
         return Err(ApiError::invalid("model", "model removal is pending"));
     }
     let source = record.source;
@@ -245,31 +238,22 @@ pub(super) async fn unload(
 ) -> Result<Response<ResponseBody>, ApiError> {
     let _permit = controller.admit_transport()?;
     let operation = operation(request).await?;
-    if controller.models.borrow().get(&operation.model).is_none() {
-        return Err(unknown());
-    }
-    let mut paused = false;
-    for job in controller.downloads.model_jobs() {
-        if job["model"] == operation.model && matches!(job["state"].as_str(), Some("running" | "cancelling")) {
-            controller.downloads.cancel(job["id"].as_str().expect("download ID"))?;
-            paused = true;
-        }
-    }
-    if paused {
-        controller.changed.notify_waiters();
+    let job = controller
+        .downloads
+        .model_job(controller.models.borrow().get(&operation.model).ok_or_else(unknown)?);
+    if let Some(job) = job.filter(|job| job.phase().active()) {
+        controller.downloads.cancel(&job.id)?;
         return Ok(json_response(
             StatusCode::OK,
             json!({"success":true,"model":operation.model}),
         ));
     }
-    let selected = controller.status();
-    if selected["model"] == operation.model {
+    let selected = controller.selected();
+    if let Some(service) = selected.service.filter(|s| s.model == operation.model) {
         if let Some(instance) = &operation.instance_id
-            && instance != &Value::String(operation.model.clone())
-            && instance != &selected["instance_id"]
-            && selected["instance_id"]
-                .as_u64()
-                .is_none_or(|id| instance.as_str() != Some(id.to_string().as_str()))
+            && instance.as_str() != Some(operation.model.as_str())
+            && instance.as_u64() != Some(service.instance_id)
+            && instance.as_str() != Some(service.instance_id.to_string().as_str())
         {
             return Err(ApiError::new(
                 StatusCode::CONFLICT,
@@ -326,7 +310,7 @@ pub(super) async fn remove(
             )
         })?;
     controller.can_change()?;
-    if controller.downloads.active() || controller.exports.active() {
+    if controller.acquiring() {
         return Err(ApiError::new(
             StatusCode::CONFLICT,
             "download_busy",
@@ -358,28 +342,18 @@ pub(super) async fn remove(
             json!({"success":true,"model":operation.model}),
         ));
     };
-    controller.removing.set(true);
-    controller.changed.notify_waiters();
-    let (reply, result) = oneshot::channel();
-    // The accepted operation owns cleanup even when its HTTP observer goes away.
-    // A restart or filesystem failure leaves the persisted tombstone retryable.
-    clumsy_runtime::spawn(async move {
-        let _permit = permit;
-        let removed = clumsy_runtime::run_blocking(move || removal.remove_files())
-            .await
-            .map_err(anyhow::Error::from)
-            .and_then(|result| result)
-            .and_then(|()| controller.models.borrow_mut().finish_remove(&operation.model));
-        controller.removing.set(false);
-        controller.changed.notify_waiters();
-        let response = removed
-            .map(|()| json_response(StatusCode::OK, json!({"success":true,"model":operation.model})))
-            .map_err(|error| ApiError::internal(format!("owned removal is pending; retry DELETE /models: {error:#}")));
-        let _ = reply.send(response);
-    });
-    result
-        .await
-        .map_err(|_| ApiError::internal("server stopped during owned removal; retry after restart"))?
+    library::remove_files(
+        controller,
+        permit,
+        operation.model.clone(),
+        library::Files::Owned(removal),
+        true,
+    )
+    .await?;
+    Ok(json_response(
+        StatusCode::OK,
+        json!({"success":true,"model":operation.model}),
+    ))
 }
 
 fn removal_model(query: Option<&str>) -> Result<String, ApiError> {
@@ -402,7 +376,7 @@ struct Snapshot {
     controller: Rc<Controller>,
     peer: LocalSocket,
     rows: BTreeMap<String, Value>,
-    jobs: BTreeMap<String, Value>,
+    jobs: BTreeMap<Rc<str>, (JobPhase, Value)>,
     pending: VecDeque<Bytes>,
     heartbeat: Instant,
 }
@@ -429,30 +403,34 @@ impl Snapshot {
         self.rows = rows;
         let mut jobs = BTreeMap::new();
         for job in self.controller.downloads.model_jobs() {
-            let Some(model) = job["model"].as_str() else {
-                continue;
-            };
-            let id = job["id"].as_str().expect("download ID");
+            let model = job.payload.model().expect("bound download");
+            let id = job.id.as_ref();
             let old = self.jobs.get(id);
-            if matches!(job["state"].as_str(), Some("running" | "cancelling")) {
-                if initial || old.is_none_or(|old| old["progress"] != job["progress"]) {
-                    let mut progress = serde_json::Map::new();
-                    for asset in job["progress"]["assets"].as_array().into_iter().flatten() {
-                        if let Some(name) = asset["name"].as_str() {
-                            progress.insert(
-                                name.to_owned(),
-                                json!({"done":asset["completed_bytes"],"total":asset["total_bytes"]}),
-                            );
-                        }
-                    }
+            let state = job.state.borrow();
+            let mut progress = Value::Null;
+            if state.phase.active() {
+                let assets = job.payload.progress();
+                progress = Value::Object(
+                    assets
+                        .assets
+                        .iter()
+                        .map(|asset| {
+                            (
+                                asset.name.clone(),
+                                json!({"done":asset.completed_bytes,"total":asset.total_bytes}),
+                            )
+                        })
+                        .collect(),
+                );
+                if initial || old.is_none_or(|(_, prior)| *prior != progress) {
                     self.pending.push_back(frame(
                         model,
                         "download_progress",
                         json!({"job_id":id,"progress":progress}),
                     ));
                 }
-            } else if !initial && old.is_none_or(|old| old["state"] != job["state"]) {
-                let event = if job["state"] == "succeeded" {
+            } else if !initial && old.is_none_or(|(phase, _)| *phase != state.phase) {
+                let event = if state.phase == JobPhase::Succeeded {
                     "download_finished"
                 } else {
                     "download_failed"
@@ -461,10 +439,10 @@ impl Snapshot {
                     model,
                     event,
                     json!({"job_id":id,
-                    "stopped":job["state"] == "cancelled","error":job["error"]}),
+                    "stopped":state.phase == JobPhase::Cancelled,"error":state.error}),
                 ));
             }
-            jobs.insert(id.to_owned(), job.clone());
+            jobs.insert(job.id.clone(), (state.phase, progress));
         }
         self.jobs = jobs;
         if initial || inventory_changed {
@@ -504,7 +482,7 @@ pub(super) fn events(controller: Rc<Controller>, peer: LocalSocket) -> Result<Re
             if let Some(bytes) = state.pending.pop_front() {
                 return Some((bytes, state));
             }
-            if state.controller.state() == "stopping" {
+            if state.controller.state() == ControllerState::Stopping {
                 return None;
             }
             // Progress callbacks run outside the serving thread. Coalesce their

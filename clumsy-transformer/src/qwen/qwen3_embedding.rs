@@ -338,7 +338,7 @@ impl Model {
                 }
             });
         if let Some(progress) = &policy.progress {
-            progress.stage("ready");
+            progress.stage(crate::progress::LoadStage::Ready);
         }
         Ok(Self {
             config,

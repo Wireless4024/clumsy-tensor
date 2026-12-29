@@ -637,7 +637,7 @@ async fn directory_and_index_loading_share_forward_without_tokenizers() -> Resul
         close(&session.forward(chunk).await?, &native.forward(chunk).await?).await?;
     }
     let status = progress.snapshot();
-    assert_eq!(status.stage, "ready");
+    assert_eq!(status.stage, clumsy_transformer::progress::LoadStage::Ready);
     assert_eq!(status.completed_groups, status.total_groups);
     assert_eq!(
         status.allocated_weight_bytes,
@@ -1195,7 +1195,7 @@ async fn resident_layer_groups_pack_through_the_shared_policy() -> Result<()> {
             .await?;
         }
         let status = progress.snapshot();
-        assert_eq!(status.stage, "ready");
+        assert_eq!(status.stage, clumsy_transformer::progress::LoadStage::Ready);
         assert_eq!(status.completed_groups, status.total_groups);
         assert_eq!(
             status.allocated_weight_bytes,

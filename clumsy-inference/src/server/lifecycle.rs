@@ -24,6 +24,54 @@ pub(super) enum ModelState {
     Error,
     Retired,
 }
+impl ModelState {
+    pub(super) fn admits(self) -> bool {
+        matches!(
+            self,
+            Self::Loading | Self::Ready | Self::Releasing | Self::Released | Self::Reloading
+        )
+    }
+    pub(super) fn wire_stage(self, stage: LoadStage) -> Value {
+        match self {
+            Self::Loading if stage == LoadStage::Pending => json!("starting"),
+            Self::Reloading if stage == LoadStage::Pending => json!("reloading_model"),
+            Self::Releasing => json!("unloading_model"),
+            Self::Released => json!(self),
+            Self::Ready => json!(LoadStage::Ready),
+            Self::Error => json!(LoadStage::Failed),
+            _ => json!(stage),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum ControllerState {
+    Idle,
+    Stopping,
+    Unloading,
+    #[serde(untagged)]
+    Model(ModelState),
+}
+
+pub(super) struct Selected {
+    pub state: ControllerState,
+    pub service: Option<Rc<Service>>,
+}
+impl Selected {
+    pub fn model(&self) -> Option<&str> {
+        self.service.as_ref().map(|s| s.model.as_str())
+    }
+    pub fn instance_id(&self) -> Option<u64> {
+        self.service.as_ref().map(|s| s.instance_id)
+    }
+    pub fn wire_stage(&self) -> Value {
+        self.service.as_ref().map_or_else(
+            || json!(self.state),
+            |s| s.phase.get().wire_stage(s.progress.current_stage()),
+        )
+    }
+}
 
 pub(super) enum Change {
     Release(residency::Transition),
@@ -48,7 +96,7 @@ pub(super) struct Controller {
     changes: mpsc::Sender<Change>,
     pub models: Rc<RefCell<profiles::models::Registry>>,
     pub removing: Rc<Cell<bool>>,
-    pub downloads: catalog::Downloads,
+    pub downloads: downloads::Downloads,
     pub exports: library_exports::Exports,
     pub audio: audio_transcription::Manager,
     pub speech: audio_speech::Manager,
@@ -74,6 +122,7 @@ impl Controller {
         )?));
         let removing = Rc::new(Cell::new(false));
         let exports = library_exports::Exports::new(models.clone(), removing.clone(), shared.changed.clone());
+        let downloads = downloads::Downloads::new(models.clone(), removing.clone(), shared.changed.clone());
         Ok((
             Rc::new(Self {
                 shared,
@@ -82,7 +131,7 @@ impl Controller {
                 unloading: Cell::new(false),
                 closing: Cell::new(false),
                 changes,
-                downloads: catalog::Downloads::new(models.clone(), removing.clone()),
+                downloads,
                 exports,
                 models,
                 removing,
@@ -93,21 +142,25 @@ impl Controller {
         ))
     }
 
-    pub fn state(&self) -> &'static str {
+    pub fn acquiring(&self) -> bool {
+        self.downloads.active().is_some() || self.exports.active().is_some()
+    }
+    pub fn selected(&self) -> Selected {
+        Selected {
+            state: self.state(),
+            service: self.default.borrow().clone(),
+        }
+    }
+    pub fn state(&self) -> ControllerState {
         if self.closing.get() {
-            return "stopping";
+            return ControllerState::Stopping;
         }
         if self.unloading.get() {
-            return "unloading";
+            return ControllerState::Unloading;
         }
         match self.default.borrow().as_ref().map(|service| service.phase.get()) {
-            None | Some(ModelState::Retired) => "idle",
-            Some(ModelState::Loading) => "loading",
-            Some(ModelState::Ready) => "ready",
-            Some(ModelState::Releasing) => "releasing",
-            Some(ModelState::Released) => "released",
-            Some(ModelState::Reloading) => "reloading",
-            Some(ModelState::Error) => "error",
+            None | Some(ModelState::Retired) => ControllerState::Idle,
+            Some(phase) => ControllerState::Model(phase),
         }
     }
 
@@ -120,23 +173,20 @@ impl Controller {
         ]
     }
     pub fn status(&self) -> Value {
-        let mut status = if let Some(service) = self.default.borrow().as_ref() {
+        let state = self.state();
+        let selected = self.default.borrow();
+        let mut status = if let Some(service) = selected.as_ref() {
             service.status()
         } else {
-            let load = LoadProgress::default();
-            load.stage(self.state());
-            json!({"model":null,"instance_id":null,"ready":false,"load":load.snapshot(),
+            let mut load = json!(LoadStatus::default());
+            load["stage"] = json!(state);
+            json!({"model":null,"instance_id":null,"ready":false,"load":load,
                 "device":null,"device_memory":null,"max_seq_len":null,"compaction":null,"lanes":0,
-                "runtime":RuntimeStatus::default(),"configuration":null})
+                "runtime":RuntimeStatus::default().wire(None),"configuration":null})
         };
-        status["state"] = self.state().into();
+        status["state"] = json!(state);
         status["accepted_requests"] = self.transports.get().into();
-        status["instance_requests"] = self
-            .default
-            .borrow()
-            .as_ref()
-            .map_or(0, |service| service.accepted.get())
-            .into();
+        status["instance_requests"] = selected.as_ref().map_or(0, |service| service.accepted.get()).into();
         status["request_capacity"] = self.capacity.into();
         status["uptime_seconds"] = self.started.elapsed().as_secs_f64().into();
         status["sessions"] = json!(self.sessions.borrow().list());
@@ -148,21 +198,12 @@ impl Controller {
         }
         status["speech_output"] = self.output_budget.status();
         status["scheduler"] = self.fifo.status();
-        status["host_cache_bytes"] = self
-            .default
-            .borrow()
-            .as_ref()
-            .map_or(0, |service| service.host_cache_bytes())
-            .into();
-        status["disk_cache"] = self
-            .default
-            .borrow()
+        status["host_cache_bytes"] = selected.as_ref().map_or(0, |service| service.host_cache_bytes()).into();
+        status["disk_cache"] = selected
             .as_ref()
             .and_then(|service| service.disk_cache_status())
             .unwrap_or(Value::Null);
-        status["host_cache"] = self
-            .default
-            .borrow()
+        status["host_cache"] = selected
             .as_ref()
             .map_or(Value::Null, |service| json!(service.host_cache_usage()));
         status
@@ -170,20 +211,22 @@ impl Controller {
 
     pub fn unavailable(&self) -> ApiError {
         let (code, message) = match self.state() {
-            "idle" => (
+            ControllerState::Idle => (
                 "model_not_loaded",
                 "load a model through /api/models/load before requesting inference",
             ),
-            "error" => (
+            ControllerState::Model(ModelState::Error) => (
                 "model_failed",
                 "model loading or generation failed; inspect /api/status and submit a new load request",
             ),
-            "loading" => ("model_loading", "the selected model is loading; inspect /api/status"),
-            "released" => (
+            ControllerState::Model(ModelState::Loading) => {
+                ("model_loading", "the selected model is loading; inspect /api/status")
+            }
+            ControllerState::Model(ModelState::Released) => (
                 "model_released",
                 "the worker is suspended; the next text request restores it on demand",
             ),
-            "releasing" | "reloading" => (
+            ControllerState::Model(ModelState::Releasing | ModelState::Reloading) => (
                 "model_transition",
                 "the selected worker is changing residency; inspect /api/status",
             ),
@@ -213,16 +256,7 @@ impl Controller {
         self.default
             .borrow()
             .as_ref()
-            .filter(|service| {
-                matches!(
-                    service.phase.get(),
-                    ModelState::Loading
-                        | ModelState::Ready
-                        | ModelState::Releasing
-                        | ModelState::Released
-                        | ModelState::Reloading
-                )
-            })
+            .filter(|service| service.phase.get().admits())
             .cloned()
             .ok_or_else(|| self.unavailable())
     }
@@ -387,10 +421,10 @@ impl Controller {
             .map_err(|_| ApiError::internal("model controller is unavailable"))?;
         // No await between the activity check and closing old admission.
         if let Some(old) = self.default.replace(Some(service.clone())) {
-            old.phase.set(ModelState::Retired);
-            old.ready.borrow_mut().take();
+            old.set_phase(ModelState::Retired);
+        } else {
+            self.changed.notify_waiters();
         }
-        self.changed.notify_waiters();
         Ok(service.instance_id)
     }
     pub fn preload(&self, request: &configuration::LoadRequest, save: bool) {
@@ -424,10 +458,10 @@ impl Controller {
             .map_err(|_| ApiError::internal("model controller is unavailable"))?;
         self.unloading.set(true);
         if let Some(old) = self.default.borrow_mut().take() {
-            old.phase.set(ModelState::Retired);
-            old.ready.borrow_mut().take();
+            old.set_phase(ModelState::Retired);
+        } else {
+            self.changed.notify_waiters();
         }
-        self.changed.notify_waiters();
         Ok(result)
     }
     pub fn create_session(&self, settings: SessionSettings) -> Result<String, ApiError> {
@@ -532,7 +566,7 @@ impl Controller {
                             } else if let Some(instance) = active.as_mut().filter(|owner| owner.service.instance_id == request.instance_id) {
                                 instance.release(&request.permit, request.tool.is_none()).await.map(|release| {
                                     if let Some(tool) = request.tool {
-                                        instance.service.observe_release(&tool.request_id, &tool.accounting, release);
+                                        instance.service.observe_release(&tool, release);
                                     }
                                 })
                             } else {
@@ -622,9 +656,7 @@ impl OwnedInstance {
         if let Some(worker) = self.worker.take() {
             let _ = worker.await;
         }
-        self.service.phase.set(ModelState::Reloading);
-        self.service.progress.stage("reloading_model");
-        self.service.changed.notify_waiters();
+        self.service.set_phase(ModelState::Reloading);
         self.worker = Some(clumsy_runtime::spawn(residency::restore(
             self.service.clone(),
             recipe,
@@ -654,9 +686,7 @@ impl OwnedInstance {
             .await
             .map_err(|_| ApiError::unavailable())?;
         *service.suspended.borrow_mut() = result.await.map_err(|_| ApiError::unavailable())??.map(Rc::new);
-        service.phase.set(ModelState::Releasing);
-        service.progress.stage("unloading_model");
-        service.changed.notify_waiters();
+        service.set_phase(ModelState::Releasing);
         let result = async {
             let release = {
                 let device = service.device.borrow().clone().context("worker has no device")?;
@@ -665,10 +695,19 @@ impl OwnedInstance {
                     let status = service.status.borrow();
                     residency::Release {
                         worker_generation: service.worker_generation.get(),
-                        resident_weight_bytes: status.weight_memory["resident_weight_bytes"]
-                            .as_object()
-                            .map_or(0, |weights| weights.values().filter_map(Value::as_u64).sum()),
-                        cache_allocated_bytes: status.cache["allocated_bytes"].as_u64().unwrap_or(0),
+                        resident_weight_bytes: status
+                            .weight_memory
+                            .as_ref()
+                            .context("ready worker has no placement snapshot")?
+                            .resident_weight_bytes
+                            .values()
+                            .sum(),
+                        cache_allocated_bytes: status
+                            .cache
+                            .as_ref()
+                            .context("ready worker has no cache snapshot")?
+                            .usage
+                            .allocated_bytes,
                         before: residency::Memory::read(&device)?,
                         after: None,
                     }
@@ -681,14 +720,11 @@ impl OwnedInstance {
                     let _ = worker.cancel().await;
                 }
                 service.drain_transfers().await;
-                if let Some(store) = service.host_cache.borrow().as_ref() {
-                    store.clear_unused_host();
-                }
                 // Complete stream-ordered frees before observing reusable allocator
                 // backing. The temporary Device observer is dropped before the ack.
                 device.synchronize().await?;
                 release.after = residency::Memory::read(&device)?;
-                service.mark_released();
+                service.set_phase(ModelState::Released);
                 release
             };
             service.tuning.save().await;
@@ -710,8 +746,7 @@ impl OwnedInstance {
         })
     }
     async fn retire(mut self) {
-        self.service.phase.set(ModelState::Retired);
-        self.service.ready.borrow_mut().take();
+        self.service.set_phase(ModelState::Retired);
         if let Some(worker) = self.worker.take() {
             let _ = worker.cancel().await;
         }
@@ -727,7 +762,7 @@ impl OwnedInstance {
         }
         // cancel().await is the task-future drop boundary, not an owned file-I/O
         // drain. Never overlap a new model with this worker's numerical owners.
-        self.service.device.borrow_mut().take();
+        self.service.clear_worker();
         self.service.reload.borrow_mut().take();
         self.service.suspended.borrow_mut().take();
         self.service.host_cache.borrow_mut().take();
@@ -747,8 +782,7 @@ impl Drop for OwnedInstance {
         // Normal retirement takes and awaits the handle above; this fallback
         // requests cancellation and leaves the runtime to drain the task.
         if let Some(worker) = &self.worker {
-            self.service.phase.set(ModelState::Retired);
-            self.service.ready.borrow_mut().take();
+            self.service.set_phase(ModelState::Retired);
             worker.abort();
         }
     }

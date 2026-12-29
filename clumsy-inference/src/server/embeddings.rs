@@ -891,8 +891,8 @@ mod tests {
         let permit = service.admit()?;
         permit.wait_turn().await?;
         let cancel = Rc::new(engine::Cancellation::default());
-        service.mark_released();
-        service.phase.set(ModelState::Loading);
+        service.set_phase(ModelState::Released);
+        service.set_phase(ModelState::Loading);
         let mut request = std::pin::pin!(execute(
             &service.embeddings.state,
             state,
@@ -908,7 +908,7 @@ mod tests {
         ));
         assert!(futures_util::poll!(&mut request).is_pending());
         let _worker = recipe.load(&service).await?;
-        service.mark_ready();
+        service.set_phase(ModelState::Ready);
         assert_eq!(request.await?[0].len(), 32);
         assert_eq!(service.phase.get(), ModelState::Ready);
         assert_eq!(state.hits.get(), 1);
@@ -952,7 +952,7 @@ mod tests {
             assert_eq!(state.evictions.get(), 0);
             assert!(state.resident.borrow().is_some());
             service.drain_transfers().await;
-            service.mark_released();
+            service.set_phase(ModelState::Released);
         }
         drop(permit);
         // A replacement has no request permit. Pad B so the queued ingress
@@ -1104,8 +1104,8 @@ mod tests {
             },
         )
         .await?;
-        service.mark_released();
-        service.phase.set(ModelState::Reloading);
+        service.set_phase(ModelState::Released);
+        service.set_phase(ModelState::Reloading);
         let first = service.admit()?;
         first.wait_turn().await?;
         let next = service.admit()?;

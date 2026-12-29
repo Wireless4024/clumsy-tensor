@@ -83,26 +83,12 @@ pub(super) enum Policy {
 
 pub(super) type TextWorker = (AutoGenerator, mpsc::Receiver<Command>);
 
-/// Tool release replays the transcript instead of preserving a peer checkpoint.
-/// Only a tool transition charges observations and reloads to an existing request.
-pub(super) struct ToolObservation {
-    pub request_id: Box<str>,
-    pub accounting: Rc<RefCell<tools::Accounting>>,
-}
-impl From<&engine::Operation> for ToolObservation {
-    fn from(operation: &engine::Operation) -> Self {
-        Self {
-            request_id: operation.meta.id.as_str().into(),
-            accounting: operation.accounting.clone(),
-        }
-    }
-}
-
 pub(super) struct Transition {
     pub instance_id: u64,
     pub permit: Rc<Admission>,
     pub cancel: Rc<engine::Cancellation>,
-    pub tool: Option<ToolObservation>,
+    /// Only tool replay charges release and restore to a running request.
+    pub tool: Option<Rc<RefCell<tools::Accounting>>>,
     pub reply: oneshot::Sender<Result<(), ApiError>>,
 }
 
@@ -129,7 +115,7 @@ impl Recipe {
         &self,
         service: &Rc<Service>,
         permit: Option<&Rc<Admission>>,
-        observation: Option<&ToolObservation>,
+        observation: Option<&RefCell<tools::Accounting>>,
     ) -> Result<TextWorker> {
         anyhow::ensure!(
             self.plan.memory_policy() == service.resources.policy,
@@ -146,11 +132,11 @@ impl Recipe {
         &self,
         service: &Rc<Service>,
         permit: Option<&Rc<Admission>>,
-        observation: Option<&ToolObservation>,
+        observation: Option<&RefCell<tools::Accounting>>,
         peer: Option<clumsy_transformer::pretrained::RetainedPeer>,
     ) -> Result<TextWorker> {
         if let (Some(permit), Some(tool)) = (permit, observation) {
-            service.check_return_resources(permit, &tool.accounting)?;
+            service.check_return_resources(permit, tool)?;
         }
         // HTTP bodies can queue even during an initial load or replacement,
         // when the loader itself doesn't hold a request permit.
@@ -158,7 +144,7 @@ impl Recipe {
         let host = service.retained_host(resources::HostPhase::Request(workspace))?;
         let device = self.device.open().context("open serving device")?;
         *service.device.borrow_mut() = Some(device.clone());
-        let _observation = LoadObservation {
+        let load_observation = LoadObservation {
             service,
             plan: &self.plan,
             request: observation,
@@ -167,6 +153,7 @@ impl Recipe {
             .tuning
             .serving(self.plan.load_with_resources(device.clone(), host.total, peer))
             .await;
+        drop(load_observation);
         let mut model = loaded?;
         *service.resources.bundle.borrow_mut() = self.plan.resource_bundle();
         service
@@ -184,13 +171,7 @@ impl Recipe {
                 .borrow()
                 .clone()
                 .filter(|store| store.is_disk())
-                .or_else(|| {
-                    service
-                        .suspended
-                        .borrow()
-                        .as_ref()
-                        .map(|checkpoint| checkpoint.backing_store())
-                });
+                .or_else(|| service.checkpoint_store());
             let store = match retained {
                 Some(store) => store,
                 None => clumsy_transformer::decoder::BackingStore::disk(config.clone()).await?,
@@ -255,27 +236,14 @@ impl Recipe {
 struct LoadObservation<'a> {
     service: &'a Service,
     plan: &'a clumsy_transformer::ModelLoadPlan,
-    request: Option<&'a ToolObservation>,
+    request: Option<&'a RefCell<tools::Accounting>>,
 }
 impl Drop for LoadObservation<'_> {
     fn drop(&mut self) {
         let Some(report) = self.plan.memory_admission() else {
             return;
         };
-        let mut status = self.service.status.borrow_mut();
-        status.memory_admission = Some(report.clone());
-        if let Some(tool) = self.request {
-            let mut accounting = tool.accounting.borrow_mut();
-            accounting.memory_admissions.push(report);
-            if let Some(metrics) = status
-                .recent
-                .iter_mut()
-                .find(|metrics| metrics.request_id == tool.request_id.as_ref())
-            {
-                metrics.memory_admissions.clone_from(&accounting.memory_admissions);
-            }
-        }
-        self.service.changed.notify_waiters();
+        self.service.observe_admission(report, self.request);
     }
 }
 
@@ -340,7 +308,7 @@ impl Service {
         if let Some(device) = device {
             device.synchronize().await?;
         }
-        self.device.borrow_mut().take();
+        self.clear_worker();
         Ok(())
     }
     /// Complete, live text backing for a peer request. Multi-device placement
@@ -468,7 +436,7 @@ impl Service {
         &self,
         permit: Rc<Admission>,
         cancel: Rc<engine::Cancellation>,
-        tool: Option<ToolObservation>,
+        tool: Option<Rc<RefCell<tools::Accounting>>>,
     ) -> (Transition, oneshot::Receiver<Result<(), ApiError>>) {
         let (reply, result) = oneshot::channel();
         (
@@ -487,32 +455,12 @@ impl Service {
         change: fn(Transition) -> Change,
         permit: &Rc<Admission>,
         cancel: &Rc<engine::Cancellation>,
-        tool: Option<ToolObservation>,
+        tool: Option<Rc<RefCell<tools::Accounting>>>,
     ) -> Result<(), ApiError> {
         let queue = self.lifecycle.borrow().clone().ok_or_else(ApiError::unavailable)?;
         let (request, result) = self.transition(permit.clone(), cancel.clone(), tool);
         queue.send(change(request)).await.map_err(|_| ApiError::unavailable())?;
         result.await.map_err(|_| ApiError::unavailable())?
-    }
-    pub fn clear_numerical_status(&self) {
-        let mut status = self.status.borrow_mut();
-        status.active_lanes = 0;
-        status.queued_requests = 0;
-        status.cache = Value::Null;
-        status.weight_memory = Value::Null;
-    }
-    pub fn mark_ready(&self) {
-        self.phase.set(ModelState::Ready);
-        self.progress.stage("ready");
-        self.changed.notify_waiters();
-    }
-    pub fn mark_released(&self) {
-        self.ready.borrow_mut().take();
-        self.device.borrow_mut().take();
-        self.clear_numerical_status();
-        self.phase.set(ModelState::Released);
-        self.progress.stage("released");
-        self.changed.notify_waiters();
     }
     pub fn claim_residency(&self, policy: Policy, permit: &Rc<Admission>) -> Result<(), ApiError> {
         if policy == Policy::Resident {
@@ -535,47 +483,27 @@ impl Service {
         *permit.exclusive.borrow_mut() = Some(self.exclusive.clone());
         Ok(())
     }
-    pub fn tool_phase(&self, operation: &engine::Operation, phase: &str) -> Result<(), ApiError> {
-        operation.emit(Event::Phase(phase.into()))?;
-        let mut metrics = operation.accounting.borrow().metrics(operation);
-        metrics.phase = phase.into();
-        self.record(metrics);
-        self.changed.notify_waiters();
-        Ok(())
-    }
-    pub fn observe_release(&self, request_id: &str, accounting: &RefCell<tools::Accounting>, release: Release) {
-        let mut accounting = accounting.borrow_mut();
-        accounting.releases.push(release);
-        // Cleanup may finish after cancellation has published terminal metrics.
-        // Reconcile only the late observation, preserving their phase and error.
-        if let Some(metrics) = self
-            .status
-            .borrow_mut()
-            .recent
-            .iter_mut()
-            .find(|metrics| metrics.request_id == request_id)
-        {
-            metrics.releases.clone_from(&accounting.releases);
-        }
+    pub fn observe_release(&self, accounting: &RefCell<tools::Accounting>, release: Release) {
+        accounting.borrow_mut().releases.push(release);
         self.changed.notify_waiters();
     }
     pub async fn release_for_tool(&self, operation: &engine::Operation) -> Result<(), ApiError> {
-        self.tool_phase(operation, "unloading_model")?;
+        self.request_phase(operation, RequestPhase::UnloadingModel)?;
         self.send_transition(
             Change::Release,
             &operation.permit,
             &operation.cancel,
-            Some(operation.into()),
+            Some(operation.accounting.clone()),
         )
         .await
     }
     pub async fn restore_after_tool(&self, operation: &engine::Operation) -> Result<(), ApiError> {
-        self.tool_phase(operation, "reloading_model")?;
+        self.request_phase(operation, RequestPhase::ReloadingModel)?;
         self.send_transition(
             Change::Restore,
             &operation.permit,
             &operation.cancel,
-            Some(operation.into()),
+            Some(operation.accounting.clone()),
         )
         .await
     }
@@ -644,7 +572,7 @@ pub(super) async fn restore(service: Rc<Service>, recipe: Rc<Recipe>, request: T
             if request.tool.is_none() {
                 ensure_head(&request.permit)?;
             }
-            recipe.load_for(&service, Some(&request.permit), request.tool.as_ref()).await
+            recipe.load_for(&service, Some(&request.permit), request.tool.as_deref()).await
                 .map_err(|error| request.restore_error(error))
         }.fuse() => result,
     };
@@ -665,7 +593,7 @@ pub(super) async fn restore(service: Rc<Service>, recipe: Rc<Recipe>, request: T
             // A peer keeps its detached checkpoint for a later FIFO retry. An
             // unsuccessful tool replay poisons this instance unless cancelled.
             if request.tool.is_none() || error.code == "request_cancelled" {
-                service.mark_released();
+                service.set_phase(ModelState::Released);
             } else {
                 service.fail(error.message.clone());
             }
@@ -682,18 +610,18 @@ impl Service {
                 if let Some(request) = restored {
                     self.worker_generation.set(self.worker_generation.get() + 1);
                     if let Some(tool) = request.tool {
-                        tool.accounting.borrow_mut().model_reloads += 1;
+                        tool.borrow_mut().model_reloads += 1;
                         log::info!(
                             "worker_restored instance_id={} worker_generation={}",
                             self.instance_id,
                             self.worker_generation.get()
                         );
                     }
-                    self.mark_ready();
+                    self.set_phase(ModelState::Ready);
                     let _ = request.reply.send(Ok(()));
                     drop(request.permit);
                 } else {
-                    self.mark_ready();
+                    self.set_phase(ModelState::Ready);
                     log::info!(
                         "server_ready model={} lanes={} context={} request_capacity={} startup_ms={}",
                         self.model,

@@ -522,7 +522,7 @@ async fn local_model_loading_is_independent_of_tokenizer_assets() -> Result<()> 
         )
         .await?;
     let status = progress.snapshot();
-    assert_eq!(status.stage, "ready");
+    assert_eq!(status.stage, clumsy_transformer::progress::LoadStage::Ready);
     assert_eq!(status.completed_groups, status.total_groups);
     assert!(status.total_groups > 0);
     assert!(

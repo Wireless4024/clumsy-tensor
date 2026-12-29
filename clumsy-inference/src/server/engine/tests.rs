@@ -238,7 +238,6 @@ fn request(
         stable_prefix_tokens: None,
         image: None,
         image_result: operation.image.clone(),
-        vision_passes: operation.vision_passes.clone(),
         limit: 16,
         span: RequestSpan::new("test"),
         tokens,
@@ -246,7 +245,6 @@ fn request(
         cancel: operation.cancel.clone(),
         _permit: operation.permit.clone(),
         queued: Instant::now(),
-        started: operation.started,
         compacting: false,
     };
     (operation, output, job, result)
@@ -341,15 +339,15 @@ async fn buffered_pipeline_disconnect_cancels_after_stream_headers() -> Result<(
             let wire=format!("POST {path} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n",body.len());
             client.write_all(wire.into_bytes()).await.0?;
             let Command::Generate(mut job)=next(&mut receiver).await else {panic!("expected generation")};
-            job.vision_passes.set(vision_passes);
+            job.accounting.borrow_mut().vision_passes=vision_passes;
             assert_eq!(accepted.get(),1);drop(client);
             clumsy_runtime::time::timeout(Duration::from_secs(3),job.reply.closed()).await?;
             assert_eq!(accepted.get(),1,"only the owner may release the remaining admission permit");
             drop(job);assert_eq!(accepted.get(),0);
             let _=clumsy_runtime::time::timeout(Duration::from_secs(3),connection).await?.expect("connection task panicked");
             let status=observed.status.borrow();
-            let metric=status.recent.front().expect("cancelled operation must be recorded");
-            assert_eq!(metric.phase,"cancelled");
+            let metric=status.recent.front().expect("cancelled operation must be recorded").borrow();
+            assert_eq!(metric.phase,RequestPhase::Cancelled);
             assert_eq!(metric.vision_passes,vision_passes,"completed encoding must survive cancellation");
         }}Ok(())
     }).await
@@ -777,6 +775,9 @@ async fn automatic_handover_then_answer_and_fresh_output_clamping() -> Result<()
         reply.send(2).unwrap();
         let done = finish(&mut second).await.unwrap();
         assert!(done.metrics.compaction.is_some());
+        assert_eq!(done.metrics.model_segments, 1, "handover isn't a replay");
+        assert_eq!(done.metrics.output_tokens, 2);
+        assert_eq!(service.status()["runtime"]["recent"][0], json!(done.metrics));
         let history = service.sessions.borrow().get(&id).unwrap().value();
         assert_eq!(history["summary"], "t5");
         assert_eq!(history["messages"][0]["content"], "t4");
