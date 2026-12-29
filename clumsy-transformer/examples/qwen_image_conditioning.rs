@@ -7,10 +7,8 @@ use clumsy_nn::{
     Device,
     Result,
 };
-use clumsy_transformer::qwen::{
-    image2_1::TextConditioner,
-    qwen3_vl::LoadOptions,
-};
+use clumsy_transformer::ResidentOptions;
+use clumsy_transformer::qwen::image2_1::TextConditioner;
 
 #[clumsy_tensor::main]
 async fn main() -> Result<()> {
@@ -51,7 +49,7 @@ async fn main() -> Result<()> {
         .transpose()
         .context("invalid max-tokens")?
         .unwrap_or(512);
-    let conditioner = TextConditioner::load(&args[0], Device::from_env()?, LoadOptions::default()).await?;
+    let conditioner = TextConditioner::load(&args[0], Device::from_env()?, ResidentOptions::default()).await?;
     let output = conditioner.encode(&args[1], max_tokens).await?;
     println!(
         "{}",

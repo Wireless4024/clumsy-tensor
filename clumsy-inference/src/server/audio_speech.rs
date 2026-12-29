@@ -30,6 +30,7 @@ mod enabled {
     use std::num::NonZeroUsize;
     use std::path::Path;
     mod voices;
+    use clumsy_transformer::ResidentOptions;
     use clumsy_transformer::qwen::qwen3_tts::{
         PreparedSpeaker,
         StreamingOptions,
@@ -38,7 +39,6 @@ mod enabled {
         SynthesisSummary,
         Synthesizer,
         Voice,
-        codec::LoadOptions,
         generator::{
             CodeSelection,
             GenerationOptions,
@@ -544,7 +544,7 @@ mod enabled {
                         state.phase("synthesizing");
                         let options = SynthesisOptions {
                             generation,
-                            load: LoadOptions {
+                            load: ResidentOptions {
                                 weight_budget: config.settings.weight_budget,
                                 phase_memory: config.settings.phase_memory,
                                 retained_host_bytes: retained,

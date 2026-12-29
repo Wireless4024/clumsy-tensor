@@ -1,6 +1,11 @@
 //! Upload policies over model-declared groups, independent of architecture.
 use super::ModelLoadOptions;
+use anyhow::{
+    Context,
+    ensure,
+};
 use clumsy_nn::{
+    DType,
     Device,
     LoadMode,
     Placement,
@@ -10,10 +15,286 @@ use clumsy_nn::{
     VarStore,
 };
 
+/// Single-owner resident loading. The memory policy covers declared backing,
+/// not temporary execution workspace. Training keeps mutable, unpacked weights.
+#[derive(Clone, Debug)]
+pub struct ResidentOptions {
+    pub weight_budget: u64,
+    pub weight_block_bytes: Option<u64>,
+    pub phase_memory: clumsy_nn::resource::MemoryPolicy,
+    /// Caller-owned backing that remains live during this load.
+    pub retained_host_bytes: u64,
+    pub progress: Option<crate::progress::LoadProgress>,
+}
+impl Default for ResidentOptions {
+    fn default() -> Self {
+        Self {
+            weight_budget: u64::MAX,
+            weight_block_bytes: (!cfg!(feature = "unpacked-weights")).then_some(256 << 20),
+            phase_memory: Default::default(),
+            retained_host_bytes: 0,
+            progress: None,
+        }
+    }
+}
+
+pub(super) fn weight_blocks(bytes: Option<u64>) -> Result<Option<clumsy_nn::WeightBlocks>> {
+    bytes
+        .map(clumsy_nn::WeightBlocks::compact)
+        .transpose()
+        .context("invalid weight_block_bytes")
+}
+
+/// A transcriber checks its immutable, dense checkpoint once at resolution.
+/// Only standalone inference can opt into one packed projection.
+pub(crate) struct TranscriptionSource<'a> {
+    source: SourceArchive<'a>,
+    dense: Option<DType>,
+}
+impl<'a> TranscriptionSource<'a> {
+    pub(crate) fn new(source: SourceArchive<'a>) -> Self {
+        Self { source, dense: None }
+    }
+    pub(crate) fn resolve(source: SourceArchive<'a>, model: &str, dtype: DType) -> Result<Self> {
+        ensure!(source.is_file_backed(), "{model} requires file-backed weights");
+        let source = Self::new(source).checked(model, dtype, |_| false)?;
+        Ok(Self {
+            source,
+            dense: Some(dtype),
+        })
+    }
+    pub(crate) fn fork(&self) -> Self {
+        Self {
+            source: self.source.fork(),
+            dense: self.dense,
+        }
+    }
+    pub(crate) fn checked(self, model: &str, dtype: DType, packed: impl Fn(&str) -> bool) -> Result<SourceArchive<'a>> {
+        let source = self.source;
+        if self.dense == Some(dtype) {
+            return Ok(source);
+        }
+        ensure!(
+            !source.is_gguf() && !source.tensors().is_empty(),
+            "{model} requires nonempty native safetensors"
+        );
+        let mut seen_packed = false;
+        for (name, tensor) in source.tensors() {
+            if tensor.tensor_dtype()? == dtype {
+                continue;
+            }
+            ensure!(
+                !seen_packed && name.strip_suffix(".weight").is_some_and(&packed),
+                "{model} tensor {name} must have dense {dtype:?} storage"
+            );
+            let inventory = source.saved_state()?;
+            let info = inventory.state_info(name)?;
+            ensure!(
+                info.dtype == dtype
+                    && info
+                        .encoding
+                        .is_some_and(|f| clumsy_nn::QuantizedType::has_decoder(f, dtype)),
+                "{model} requires a decodable {dtype:?} deployment weight for {name}"
+            );
+            ensure!(
+                !inventory.aliases.values().any(|target| target == name),
+                "packed {model} projection {name} must not be shared with another weight"
+            );
+            seen_packed = true;
+        }
+        Ok(source)
+    }
+}
+
+/// The component, not the caller, knows which projections can be adapted or packed.
+#[derive(Default)]
+pub(crate) struct ComponentWeights {
+    pub mode: LoadMode,
+    pub lora: Option<clumsy_nn::LoraConfig>,
+    pub lora_factors: Option<clumsy_nn::LoraFactors>,
+    pub weight_qat: Box<[Box<str>]>,
+    pub weight_qat_format: Option<clumsy_compute::encoding::QuantizedFormat>,
+}
+impl ComponentWeights {
+    pub(crate) async fn speech(
+        mode: LoadMode,
+        lora: Option<clumsy_nn::LoraConfig>,
+        adapter: Option<&clumsy_nn::peft::AdapterFile>,
+    ) -> Result<Self> {
+        ensure!(
+            lora.is_none() || mode == LoadMode::Training,
+            "LoRA requires training mode"
+        );
+        let mut weights = Self {
+            mode,
+            lora,
+            ..Default::default()
+        };
+        if let Some(adapter) = adapter {
+            ensure!(mode == LoadMode::Inference, "a saved adapter requires inference mode");
+            let (lora, factors) = adapter.read().await?;
+            weights.lora = Some(lora);
+            weights.lora_factors = Some(factors);
+        }
+        Ok(weights)
+    }
+
+    #[cfg(feature = "ggml")]
+    pub(crate) fn qat(
+        mut self,
+        scope: impl Into<Box<str>>,
+        format: clumsy_compute::encoding::QuantizedFormat,
+    ) -> Result<Self> {
+        ensure!(
+            self.mode == LoadMode::Training && self.lora.is_none(),
+            "QAT requires training without LoRA"
+        );
+        self.weight_qat = Box::new([scope.into()]);
+        self.weight_qat_format = Some(format);
+        Ok(self)
+    }
+}
+
+/// Only the upload and admission inputs survive declaration. Auto owns decoder
+/// state and peer accounting; neither is an option on standalone components.
+#[derive(Default)]
+struct ResidentPolicy<'a> {
+    mode: LoadMode,
+    full_rank: Option<&'a clumsy_nn::FullRank>,
+    adapted: bool,
+    lora_factors: Option<&'a clumsy_nn::LoraFactors>,
+    weight_block_bytes: Option<u64>,
+    lanes: Option<super::DecoderConfig>,
+    phase_memory: clumsy_nn::resource::MemoryPolicy,
+    retained_host_bytes: u64,
+    retained_peer: Option<&'a crate::pretrained::RetainedPeer>,
+    progress: Option<&'a crate::progress::LoadProgress>,
+}
+impl ModelLoadOptions {
+    fn resident_policy(&self) -> ResidentPolicy<'_> {
+        ResidentPolicy {
+            mode: self.mode,
+            full_rank: self.full_rank.as_ref(),
+            adapted: self.lora.is_some(),
+            lora_factors: self.lora_factors.as_ref(),
+            weight_block_bytes: self.weight_block_bytes,
+            lanes: self.lanes,
+            phase_memory: self.phase_memory,
+            retained_host_bytes: self.retained_host_bytes,
+            retained_peer: self.retained_peer.as_ref(),
+            progress: self.progress.as_ref(),
+        }
+    }
+}
+
+pub(crate) struct ResidentLoad<'a>(&'a ResidentOptions);
+pub(crate) struct Component<'a> {
+    options: &'a ResidentOptions,
+    execution: Device,
+    supports_async: bool,
+    pub placement: Placement,
+}
+impl ResidentOptions {
+    pub(crate) fn reset(&self) {
+        if let Some(progress) = &self.progress {
+            progress.clear_memory();
+        }
+    }
+    pub(crate) fn begin(&self, mode: LoadMode) -> Result<ResidentLoad<'_>> {
+        self.reset();
+        self.phase_memory.validate()?;
+        ensure!(
+            mode == LoadMode::Inference || self.phase_memory == Default::default(),
+            "phase memory policy requires resident inference loading"
+        );
+        ensure!(
+            self.retained_host_bytes <= isize::MAX as u64,
+            "retained host usage exceeds addressable byte extent"
+        );
+        Ok(ResidentLoad(self))
+    }
+}
+impl<'a> ResidentLoad<'a> {
+    pub(crate) fn component(
+        self,
+        owner: &'static str,
+        source: SourceArchive<'_>,
+        device: &Device,
+    ) -> Result<Component<'a>> {
+        Ok(Component {
+            options: self.0,
+            execution: device.clone(),
+            supports_async: source.supports_async_loading(),
+            placement: Placement::from_archive(
+                source.into_owned(),
+                vec![clumsy_nn::PlacementOwner::new(
+                    owner,
+                    device.clone(),
+                    self.0.weight_budget,
+                )],
+            )?,
+        })
+    }
+}
+impl Component<'_> {
+    pub(crate) fn load<M>(
+        self,
+        weights: &ComponentWeights,
+        admit: impl FnOnce(&Placement) -> Result<()>,
+        declare: impl AsyncFnOnce(Placement) -> Result<M>,
+        training: fn(&mut M) -> &mut Option<VarStore>,
+    ) -> impl Future<Output = Result<M>> {
+        self.load_with(weights, admit, declare, async move |mut model, store| {
+            *training(&mut model) = store;
+            Ok(model)
+        })
+    }
+
+    /// Some adapters need the resolved namespace before any weights are bound.
+    /// After declaration, admit all backing before the first payload read. Ready
+    /// includes post-admission setup such as the speaker frontend.
+    pub(crate) async fn load_with<M, T>(
+        self,
+        weights: &ComponentWeights,
+        admit: impl FnOnce(&Placement) -> Result<()>,
+        declare: impl AsyncFnOnce(Placement) -> Result<M>,
+        finish: impl AsyncFnOnce(M, Option<VarStore>) -> Result<T>,
+    ) -> Result<T> {
+        let options = self.options;
+        let policy = ResidentPolicy {
+            mode: weights.mode,
+            adapted: weights.lora.is_some(),
+            lora_factors: weights.lora_factors.as_ref(),
+            weight_block_bytes: options.weight_block_bytes,
+            phase_memory: options.phase_memory,
+            retained_host_bytes: options.retained_host_bytes,
+            progress: options.progress.as_ref(),
+            ..Default::default()
+        };
+        let loading = ResidentLoading::for_source(self.supports_async, self.execution, policy);
+        let placement = self.placement;
+        if let Some(config) = &weights.lora {
+            placement.configure_lora(config)?;
+        }
+        if !weights.weight_qat.is_empty() {
+            placement.configure_qat_projections(&weights.weight_qat, weights.weight_qat_format)?;
+        }
+        let model = declare(placement.clone()).await?;
+        let training = loading
+            .materialize_admitted(&placement, None, || Ok(Default::default()), admit)
+            .await?;
+        let result = finish(model, training).await?;
+        if let Some(progress) = &options.progress {
+            progress.stage(crate::progress::LoadStage::Ready);
+        }
+        Ok(result)
+    }
+}
+
 /// Models declare their normal layer/group members first. This policy resolves
 /// those declarations and materializes them; it never supplies tensor-name lists.
 pub(crate) struct ResidentLoading<'a> {
-    options: &'a ModelLoadOptions,
+    options: ResidentPolicy<'a>,
     execution: Device,
     asynchronous: bool,
 }
@@ -32,17 +313,10 @@ pub(crate) async fn materialize_streaming(
         super::WeightSource::Pinned { budget } => (budget, true),
         super::WeightSource::Disk => (0, false),
     };
-    let loader = clumsy_nn::WeightLoader::new(
-        placement.clone(),
-        clumsy_nn::LoadOptions {
-            slot_bytes: 16 * 1024 * 1024,
-            slots_per_owner: 2,
-        },
-    )
-    .await?;
+    let loader = clumsy_nn::WeightLoader::new(placement.clone(), Default::default()).await?;
     loader.enable_copy_stream()?;
     let plan = placement.resolve_budgeted(&profile, units, streaming.slots)?;
-    preflight(placement, execution, options, state)?;
+    preflight(placement, execution, &options.resident_policy(), state)?;
     log::info!(
         "weight_streaming budget_bytes={} slots={} slot_allowance={:?} clusters={} resident_bytes={:?} host_payload_bytes={} source={:?}",
         streaming.budget_bytes,
@@ -68,13 +342,14 @@ pub(crate) async fn materialize_streaming(
 }
 impl<'a> ResidentLoading<'a> {
     pub(crate) fn new(source: &SourceArchive<'_>, device: &Device, options: &'a ModelLoadOptions) -> Self {
-        Self::for_source(source.supports_async_loading(), device, options)
+        Self::for_source(
+            source.supports_async_loading(),
+            device.clone(),
+            options.resident_policy(),
+        )
     }
-    /// The source capability can be retained before transferring its archive to placement.
-    pub(crate) fn for_source(supports_async: bool, device: &Device, options: &'a ModelLoadOptions) -> Self {
+    fn for_source(supports_async: bool, device: Device, options: ResidentPolicy<'a>) -> Self {
         Self {
-            options,
-            execution: device.clone(),
             asynchronous: options.mode == LoadMode::Inference
                 && match device {
                     #[cfg(feature = "cuda")]
@@ -84,6 +359,8 @@ impl<'a> ResidentLoading<'a> {
                     _ => false,
                 }
                 && supports_async,
+            execution: device,
+            options,
         }
     }
     /// Preserve explicit owner/routing profiles. Models with one owner can use
@@ -109,29 +386,24 @@ impl<'a> ResidentLoading<'a> {
         state: impl FnOnce() -> Result<crate::decoder::StateSpec>,
         admit: impl FnOnce(&Placement) -> Result<()>,
     ) -> Result<Option<VarStore>> {
-        let options = self.options;
+        let options = &self.options;
         let fallback = PlacementProfile {
-            weight_blocks: options.resident_blocks()?,
+            weight_blocks: if profile.is_none() && options.mode == LoadMode::Inference {
+                weight_blocks(options.weight_block_bytes)?
+            } else {
+                None
+            },
             ..Default::default()
         };
         let profile = profile.unwrap_or(&fallback);
         // Explicit lazy profiles use ordinary group acquisition. Concurrent
         // streaming instead owns preparation through materialize_streaming/rolling.
         let loader = if self.asynchronous && profile.fully_resident() {
-            Some(
-                clumsy_nn::WeightLoader::new(
-                    placement.clone(),
-                    clumsy_nn::LoadOptions {
-                        slot_bytes: 16 * 1024 * 1024,
-                        slots_per_owner: 2,
-                    },
-                )
-                .await?,
-            )
+            Some(clumsy_nn::WeightLoader::new(placement.clone(), Default::default()).await?)
         } else {
             None
         };
-        if let Some(factors) = &options.lora_factors {
+        if let Some(factors) = options.lora_factors {
             placement.set_lora_factors(factors.clone())?;
         }
         let report = placement.resolve(Some(profile))?;
@@ -162,13 +434,13 @@ impl<'a> ResidentLoading<'a> {
                 } else {
                     placement.materialize_resident_observed(observe).await?;
                 }
-                if options.lora.is_some() {
+                if options.adapted {
                     placement.materialize_frozen_lora().await?;
                 }
                 Ok(None)
             }
             LoadMode::Training => {
-                if let Some(selection) = &options.full_rank {
+                if let Some(selection) = options.full_rank {
                     placement.select_full_rank(selection)?;
                 }
                 Ok(Some(placement.materialize_training().await?))
@@ -185,7 +457,7 @@ impl<'a> ResidentLoading<'a> {
 fn preflight(
     placement: &Placement,
     execution: &Device,
-    options: &ModelLoadOptions,
+    options: &ResidentPolicy<'_>,
     state: impl FnOnce() -> Result<crate::decoder::StateSpec>,
 ) -> Result<()> {
     let mut requirements = placement.resident_memory_requirements()?;
@@ -278,32 +550,62 @@ mod tests {
             None,
         )?;
         let source = SourceArchive::from_bytes(&bytes)?;
-        let options = ModelLoadOptions::default();
-        let loading = ResidentLoading::new(&source, &Device::Cpu, &options);
-        let placement = Placement::from_archive(
-            source.into_owned(),
-            vec![clumsy_nn::PlacementOwner::new("cpu", Device::Cpu, 16)],
-        )?;
-        let _layer = clumsy_nn::linear_b(2, 2, false, placement.builder(clumsy_nn::DType::F32)?).await?;
-        let Err(error) = loading
-            .materialize_admitted(
-                &placement,
-                None,
-                || Ok(crate::decoder::StateSpec::default()),
+        let progress = crate::progress::LoadProgress::default();
+        let options = ResidentOptions {
+            weight_budget: 16,
+            progress: Some(progress.clone()),
+            ..Default::default()
+        };
+        let component = options
+            .begin(LoadMode::Inference)?
+            .component("cpu", source, &Device::Cpu)?;
+        let placement = component.placement.clone();
+        let Err(error) = component
+            .load_with(
+                &Default::default(),
                 |placement| {
                     assert_eq!(placement.resource_bundle()?.backings[0].bytes, 16);
                     anyhow::bail!("caller phase denied")
                 },
+                async |placement| clumsy_nn::linear_b(2, 2, false, placement.builder(clumsy_nn::DType::F32)?).await,
+                async |_, _| Ok(()),
             )
             .await
         else {
             panic!("caller admission must reject");
         };
         assert_eq!(error.to_string(), "caller phase denied");
+        assert_ne!(progress.snapshot().stage, crate::progress::LoadStage::Ready);
         let stats = placement.stats()?;
         assert_eq!(stats.source.requested_bytes, 0);
         assert_eq!(stats.source.payload_bytes, 0);
         assert_eq!(stats.cache.allocated_bytes, [0]);
+        for fail_setup in [true, false] {
+            let component = options.begin(LoadMode::Inference)?.component(
+                "cpu",
+                SourceArchive::from_bytes(&bytes)?,
+                &Device::Cpu,
+            )?;
+            let placement = component.placement.clone();
+            let result = component
+                .load_with(
+                    &Default::default(),
+                    |_| Ok(()),
+                    async |placement| clumsy_nn::linear_b(2, 2, false, placement.builder(clumsy_nn::DType::F32)?).await,
+                    async |_, _| {
+                        assert_eq!(placement.stats()?.source.payload_bytes, 16);
+                        assert_ne!(progress.snapshot().stage, crate::progress::LoadStage::Ready);
+                        ensure!(!fail_setup, "frontend failed");
+                        Ok(())
+                    },
+                )
+                .await;
+            assert_eq!(result.is_ok(), !fail_setup);
+            assert_eq!(
+                progress.snapshot().stage == crate::progress::LoadStage::Ready,
+                !fail_setup
+            );
+        }
         Ok(())
     }
     #[cfg(any(feature = "cuda", feature = "hip"))]
@@ -389,7 +691,7 @@ mod tests {
             progress: Some(progress.clone()),
             ..Default::default()
         };
-        let error = preflight(&placement, &execution, &options, || unreachable!()).unwrap_err();
+        let error = preflight(&placement, &execution, &options.resident_policy(), || unreachable!()).unwrap_err();
         assert!(error.downcast_ref::<clumsy_nn::resource::Denied>().is_some());
         let snapshot = progress.snapshot();
         let report = snapshot.memory_admission.unwrap();
@@ -414,7 +716,7 @@ mod tests {
         options.phase_memory.host_bytes = Some(36 + staging);
         if staging != 0 {
             options.phase_memory.pinned_bytes = Some(staging - 1);
-            let error = preflight(&placement, &execution, &options, || unreachable!()).unwrap_err();
+            let error = preflight(&placement, &execution, &options.resident_policy(), || unreachable!()).unwrap_err();
             assert!(error.downcast_ref::<clumsy_nn::resource::Denied>().is_some());
             assert_eq!(placement.stats()?.source.payload_bytes, 0);
             options.phase_memory.pinned_bytes = Some(staging);
@@ -427,13 +729,13 @@ mod tests {
             device: Device::Cpu,
             policy: Default::default(),
         });
-        let error = preflight(&placement, &execution, &options, || unreachable!()).unwrap_err();
+        let error = preflight(&placement, &execution, &options.resident_policy(), || unreachable!()).unwrap_err();
         let denied = error.downcast_ref::<clumsy_nn::resource::Denied>().unwrap();
         assert_eq!(denied.report.peak_host_bytes, 44 + staging);
         assert_eq!(denied.report.phases[0].additional_host_bytes, 32 + staging);
         assert_eq!(placement.stats()?.source.payload_bytes, 0);
         options.retained_peer = None;
-        preflight(&placement, &execution, &options, || unreachable!())?;
+        preflight(&placement, &execution, &options.resident_policy(), || unreachable!())?;
         placement.materialize_resident().await?;
         assert_eq!(placement.stats()?.cache.allocated_bytes, [16]);
         assert_eq!(placement.resident_memory_requirements()?.total_bytes(), 0);

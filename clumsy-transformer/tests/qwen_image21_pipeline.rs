@@ -10,6 +10,7 @@ use clumsy_nn::{
 };
 use clumsy_tensor::bytes::to_le_bytes;
 use clumsy_tensor::operation::creation;
+use clumsy_transformer::ResidentOptions;
 use clumsy_transformer::{
     progress::LoadProgress,
     qwen::{
@@ -26,10 +27,7 @@ use clumsy_transformer::{
             scheduler::DenoisingSession,
             vae::Decoder,
         },
-        qwen3_vl::{
-            LoadOptions,
-            TextEncoder,
-        },
+        qwen3_vl::TextEncoder,
     },
 };
 use std::cell::Cell;
@@ -82,7 +80,7 @@ async fn manual(sources: Sources, device: &Device) -> Result<Tensor> {
         sources.text_encoder.config,
         sources.text_encoder.weights,
         device.clone(),
-        LoadOptions::default(),
+        ResidentOptions::default(),
     )
     .await?;
     let conditioner = TextConditioner::new(encoder, sources.processor);
@@ -95,7 +93,7 @@ async fn manual(sources: Sources, device: &Device) -> Result<Tensor> {
         sources.transformer.config,
         sources.transformer.weights,
         device.clone(),
-        LoadOptions::default(),
+        ResidentOptions::default(),
     )
     .await?;
     let mut session = DenoisingSession::new(
@@ -117,7 +115,7 @@ async fn manual(sources: Sources, device: &Device) -> Result<Tensor> {
         sources.decoder.config,
         sources.decoder.weights,
         device.clone(),
-        LoadOptions::default(),
+        ResidentOptions::default(),
     )
     .await?;
     let rgba = decoder.decode(&latents).await?;
@@ -130,7 +128,7 @@ async fn composition(device: Device, first: Sources, second: Sources, quantized:
     let expected = to_le_bytes(&manual(first, &device).await?).await?;
     device.synchronize().await?;
     let baseline = used(&device)?;
-    let mut pipeline = Pipeline::new(second, device.clone(), LoadOptions::default())?;
+    let mut pipeline = Pipeline::new(second, device.clone(), ResidentOptions::default())?;
     let mut events = Vec::new();
     let actual = pipeline
         .generate_observed(PROMPT, initial(&device).await?, options(), |event| {
@@ -315,7 +313,7 @@ async fn cpu_pipeline_rejection_and_retry() -> Result<()> {
     let mut pipeline = Pipeline::new(
         sources().await?,
         Device::Cpu,
-        LoadOptions {
+        ResidentOptions {
             phase_memory: clumsy_nn::resource::MemoryPolicy {
                 host_bytes: Some(64 * 1024 * 1024),
                 ..Default::default()
@@ -404,10 +402,10 @@ async fn cpu_pipeline_rejection_and_retry() -> Result<()> {
     assert_eq!(error.to_string(), "checked full view backing");
     let mut incompatible = sources().await?;
     incompatible.transformer.config.context_in_dim *= 2;
-    assert!(Pipeline::new(incompatible, Device::Cpu, LoadOptions::default()).is_err());
+    assert!(Pipeline::new(incompatible, Device::Cpu, ResidentOptions::default()).is_err());
     let mut incompatible = sources().await?;
     incompatible.transformer.config.out_channels = 32;
-    assert!(Pipeline::new(incompatible, Device::Cpu, LoadOptions::default()).is_err());
+    assert!(Pipeline::new(incompatible, Device::Cpu, ResidentOptions::default()).is_err());
     invalid = options();
     invalid.workspace.denoising = 64 * 1024 * 1024;
     let mut events = Vec::new();
@@ -455,7 +453,7 @@ async fn cpu_pipeline_rejection_and_retry() -> Result<()> {
     let mut bounded = Pipeline::new(
         sources().await?,
         Device::Cpu,
-        LoadOptions {
+        ResidentOptions {
             phase_memory: clumsy_nn::resource::MemoryPolicy {
                 host_bytes: Some(limit),
                 ..Default::default()
@@ -516,7 +514,7 @@ async fn cpu_pipeline_rejects_in_memory_checkpoints() -> Result<()> {
         let result = Pipeline::new(
             sources,
             Device::Cpu,
-            LoadOptions {
+            ResidentOptions {
                 retained_host_bytes: retained,
                 phase_memory: clumsy_nn::resource::MemoryPolicy {
                     host_bytes: Some(3 * retained),
@@ -537,7 +535,7 @@ async fn cpu_pipeline_rejects_in_memory_checkpoints() -> Result<()> {
 }
 
 async fn failures(device: Device) -> Result<()> {
-    let mut pipeline = Pipeline::new(sources().await?, device.clone(), LoadOptions::default())?;
+    let mut pipeline = Pipeline::new(sources().await?, device.clone(), ResidentOptions::default())?;
     let expected = to_le_bytes(&pipeline.generate(PROMPT, initial(&device).await?, options()).await?).await?;
     device.synchronize().await?;
     let baseline = used(&device)?;
@@ -595,7 +593,7 @@ fn cancellations(device: Device) -> Result<()> {
         Pipeline::new(
             sources().await?,
             device.clone(),
-            LoadOptions {
+            ResidentOptions {
                 progress: Some(progress.clone()),
                 ..Default::default()
             },
@@ -695,7 +693,7 @@ async fn pipeline_rejects_packed_vae_at_construction() -> Result<()> {
     store.save(&path).await?;
     let mut sources = sources().await?;
     sources.decoder.weights = SourceArchive::open(path).await?;
-    let err = Pipeline::new(sources, Device::Cpu, LoadOptions::default())
+    let err = Pipeline::new(sources, Device::Cpu, ResidentOptions::default())
         .err()
         .expect("packed VAE admitted");
     assert!(err.to_string().contains("dense BF16 VAE"), "{err:#}");

@@ -378,8 +378,11 @@ async fn archive_loading_admits_retained_peer_backing() -> Result<()> {
     let bytes = tiny_weights()?;
     let source = SourceArchive::from_bytes(&bytes)?;
     let options = LoadOptions {
-        phase_memory: MemoryPolicy {
-            host_bytes: Some(1024 * 1024),
+        resident: clumsy_transformer::ResidentOptions {
+            phase_memory: MemoryPolicy {
+                host_bytes: Some(1024 * 1024),
+                ..Default::default()
+            },
             ..Default::default()
         },
         ..Default::default()
@@ -394,7 +397,10 @@ async fn archive_loading_admits_retained_peer_backing() -> Result<()> {
     let progress = clumsy_transformer::progress::LoadProgress::default();
     let options = LoadOptions {
         retained_resources: peer,
-        progress: Some(progress.clone()),
+        resident: clumsy_transformer::ResidentOptions {
+            progress: Some(progress.clone()),
+            ..options.resident
+        },
         ..options
     };
     let Err(error) = Model::from_archive(config, source, Device::Cpu, options).await else {
@@ -632,7 +638,10 @@ async fn check(device: Device, quantized: bool) -> Result<()> {
     assert_eq!(batched, results, "batch members must be independent and preserve order");
     let progress = clumsy_transformer::progress::LoadProgress::default();
     let options = LoadOptions {
-        progress: Some(progress.clone()),
+        resident: clumsy_transformer::ResidentOptions {
+            progress: Some(progress.clone()),
+            ..Default::default()
+        },
         ..Default::default()
     };
     let resident = embedder
@@ -662,9 +671,12 @@ async fn check(device: Device, quantized: bool) -> Result<()> {
             .min(inputs[0].len() * 2 + 1)
     ]];
     let limited = LoadOptions {
-        phase_memory: clumsy_nn::resource::MemoryPolicy {
-            host_bytes: Some(short_host),
-            ..Default::default()
+        resident: clumsy_transformer::ResidentOptions {
+            phase_memory: clumsy_nn::resource::MemoryPolicy {
+                host_bytes: Some(short_host),
+                ..Default::default()
+            },
+            ..options.resident.clone()
         },
         ..options.clone()
     };

@@ -43,7 +43,6 @@ use clumsy_nn::{
     Module,
     ModuleImpl,
     Placement,
-    PlacementOwner,
     Result,
     SourceArchive,
     Tensor,
@@ -221,17 +220,19 @@ impl VisionEncoder {
     ) -> Result<Self> {
         ensure!(!source.is_gguf(), "Gemma vision requires safetensors weights");
         let constants = Self::constant_dtypes(&config, &source)?;
-        let options = crate::model::ModelLoadOptions::default();
-        let loading = crate::model::ResidentLoading::new(&source, &device, &options);
-        let placement = Placement::from_archive(
-            source.into_owned(),
-            vec![PlacementOwner::new("vision", device.clone(), weight_budget)],
-        )?;
-        let model = Self::declare(config, placement.clone(), device, &constants).await?;
-        loading
-            .materialize(&placement, None, || Ok(crate::decoder::StateSpec::default()))
-            .await?;
-        Ok(model)
+        crate::ResidentOptions {
+            weight_budget,
+            ..Default::default()
+        }
+        .begin(clumsy_nn::LoadMode::Inference)?
+        .component("vision", source, &device)?
+        .load_with(
+            &Default::default(),
+            |_| Ok(()),
+            async |placement| Self::declare(config, placement, device, &constants).await,
+            async |model, _| Ok(model),
+        )
+        .await
     }
     pub(super) fn constant_dtypes(
         config: &VisionConfig,

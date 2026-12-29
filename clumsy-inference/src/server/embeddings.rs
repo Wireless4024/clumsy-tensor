@@ -577,14 +577,16 @@ async fn execute(
             config.settings.phase_memory
         };
         let options = LoadOptions {
-            weight_budget: config.settings.weight_budget,
-            phase_memory,
-            retained_host_bytes: retained,
+            resident: clumsy_transformer::ResidentOptions {
+                weight_budget: config.settings.weight_budget,
+                phase_memory,
+                retained_host_bytes: retained,
+                progress: Some(state.progress.borrow().clone()),
+                ..Default::default()
+            },
             retained_resources,
             retained_devices,
             workspace_bytes: config.settings.workspace_bytes,
-            progress: Some(state.progress.borrow().clone()),
-            ..Default::default()
         };
         state.phase("embedding");
         let failure = |error| {

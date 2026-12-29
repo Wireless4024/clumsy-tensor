@@ -54,7 +54,6 @@ use clumsy_nn::{
     DType,
     Device,
     Placement,
-    PlacementOwner,
     Result,
     SourceArchive,
     Tensor,
@@ -206,42 +205,9 @@ pub(super) async fn weight_source(config: &Config, path: &Path) -> Result<Source
     .await
 }
 
-/// Single-owner resident loading. Limits cover declared weight/loading backing;
-/// temporary execution activations and returned conditioning are caller-owned.
-#[derive(Clone, Debug)]
-pub struct LoadOptions {
-    pub weight_budget: u64,
-    pub weight_block_bytes: Option<u64>,
-    pub phase_memory: clumsy_nn::resource::MemoryPolicy,
-    pub retained_host_bytes: u64,
-    pub progress: Option<crate::progress::LoadProgress>,
-}
-impl Default for LoadOptions {
-    fn default() -> Self {
-        Self {
-            weight_budget: u64::MAX,
-            weight_block_bytes: crate::ModelLoadOptions::default().weight_block_bytes,
-            phase_memory: Default::default(),
-            retained_host_bytes: 0,
-            progress: None,
-        }
-    }
-}
-
-impl LoadOptions {
-    fn resident_policy(self, policy: crate::ModelLoadOptions) -> crate::ModelLoadOptions {
-        crate::ModelLoadOptions {
-            weight_block_bytes: self.weight_block_bytes,
-            phase_memory: self.phase_memory,
-            retained_host_bytes: self.retained_host_bytes,
-            progress: self.progress,
-            ..policy
-        }
-    }
-}
-
-fn training_policy(lora: Option<clumsy_nn::LoraConfig>) -> crate::ModelLoadOptions {
-    crate::ModelLoadOptions {
+use crate::ResidentOptions;
+fn training_policy(lora: Option<clumsy_nn::LoraConfig>) -> crate::model::ComponentWeights {
+    crate::model::ComponentWeights {
         mode: clumsy_nn::LoadMode::Training,
         lora,
         ..Default::default()
@@ -279,9 +245,13 @@ pub struct TextEncoder {
 }
 impl TextEncoder {
     pub async fn load(directory: impl AsRef<Path>, device: Device) -> Result<Self> {
-        Self::load_with_options(directory, device, LoadOptions::default()).await
+        Self::load_with_options(directory, device, ResidentOptions::default()).await
     }
-    pub async fn load_with_options(directory: impl AsRef<Path>, device: Device, options: LoadOptions) -> Result<Self> {
+    pub async fn load_with_options(
+        directory: impl AsRef<Path>,
+        device: Device,
+        options: ResidentOptions,
+    ) -> Result<Self> {
         Self::load_mode(directory.as_ref(), None, device, options, TextLoad::Inference(None)).await
     }
     /// Train the dense BF16 backbone or, with `lora`, only the selected text Linear
@@ -297,7 +267,7 @@ impl TextEncoder {
             directory.as_ref(),
             weights,
             device,
-            LoadOptions::default(),
+            ResidentOptions::default(),
             TextLoad::Training(lora),
         )
         .await
@@ -316,7 +286,7 @@ impl TextEncoder {
             directory.as_ref(),
             None,
             device,
-            LoadOptions::default(),
+            ResidentOptions::default(),
             TextLoad::Qat(target, format),
         )
         .await
@@ -325,12 +295,10 @@ impl TextEncoder {
         directory: &Path,
         weights: Option<&Path>,
         device: Device,
-        options: LoadOptions,
+        options: ResidentOptions,
         mode: TextLoad<'_>,
     ) -> Result<Self> {
-        if let Some(progress) = &options.progress {
-            progress.clear_memory();
-        }
+        options.reset();
         let config = Config::from_json(clumsy_nn::Sidecar::Config.json(directory.join("config.json"))?)?;
         let source = weight_source(&config, weights.unwrap_or(directory)).await?;
         Self::from_archive_admitted(config, source, device, options, mode, |_| Ok(())).await
@@ -339,7 +307,7 @@ impl TextEncoder {
         config: Config,
         source: SourceArchive<'_>,
         device: Device,
-        options: LoadOptions,
+        options: ResidentOptions,
     ) -> Result<Self> {
         Self::from_archive_admitted(config, source, device, options, TextLoad::Inference(None), |_| Ok(())).await
     }
@@ -348,7 +316,7 @@ impl TextEncoder {
         config: Config,
         source: SourceArchive<'_>,
         device: Device,
-        options: LoadOptions,
+        options: ResidentOptions,
         adapter: &clumsy_nn::peft::AdapterFile,
     ) -> Result<Self> {
         Self::from_archive_admitted(
@@ -365,15 +333,16 @@ impl TextEncoder {
         config: Config,
         source: SourceArchive<'_>,
         device: Device,
-        options: LoadOptions,
+        options: ResidentOptions,
         mode: TextLoad<'_>,
         admit: impl FnOnce(&Placement) -> Result<()>,
     ) -> Result<Self> {
-        if let Some(progress) = &options.progress {
-            progress.clear_memory();
-        }
+        let load = options.begin(if matches!(mode, TextLoad::Inference(_)) {
+            clumsy_nn::LoadMode::Inference
+        } else {
+            clumsy_nn::LoadMode::Training
+        })?;
         supports(&config)?;
-        options.phase_memory.validate()?;
         let gguf = source.is_gguf();
         let dense_training = !matches!(mode, TextLoad::Inference(_) | TextLoad::Training(Some(_)));
         ensure!(
@@ -384,13 +353,8 @@ impl TextEncoder {
         let norm_dtypes = gguf
             .then(|| dense::norm_dtypes(&source, &format!("{TEXT_SCOPE}."), config.decoder.num_hidden_layers))
             .transpose()?;
-        let weight_budget = options.weight_budget;
-        let supports_async = source.supports_async_loading();
-        let placement = Placement::from_archive(
-            source.into_owned(),
-            vec![PlacementOwner::new("text_encoder", device.clone(), weight_budget)],
-        )?;
-        let root = placement.builder(DType::BF16)?;
+        let component = load.component("text_encoder", source, &device)?;
+        let root = component.placement.builder(DType::BF16)?;
         let variables = if gguf {
             root.pp(TEXT_SCOPE)
         } else {
@@ -417,7 +381,7 @@ impl TextEncoder {
             TextLoad::Inference(Some(file)) => {
                 config.validate_text_adapter(file)?;
                 let (lora, factors) = file.read_mapped(scope).await?;
-                crate::ModelLoadOptions {
+                crate::model::ComponentWeights {
                     lora: Some(lora),
                     lora_factors: Some(factors),
                     ..Default::default()
@@ -425,51 +389,46 @@ impl TextEncoder {
             }
             TextLoad::Training(lora) => training_policy(lora),
             #[cfg(feature = "ggml")]
-            TextLoad::Qat(target, format) => {
-                placement.configure_qat_projections(&[scope(target)?.into()], Some(format))?;
-                training_policy(None)
-            }
+            TextLoad::Qat(target, format) => training_policy(None).qat(scope(target)?, format)?,
         };
-        if let Some(config) = &policy.lora {
-            placement.configure_lora(config)?;
-        }
-        let policy = options.resident_policy(policy);
-        let loading = crate::model::ResidentLoading::for_source(supports_async, &device, &policy);
-        let embedding = variables
-            .pp("embed_tokens")
-            .with_group("embedding", async |v| config.embedding.table(packed_table, v).await)
-            .await?;
-        ensure!(
-            config.layer.hidden_size == config.embedding.hidden_size,
-            "inconsistent Qwen3-VL text width"
-        );
-        let layers = dense::load_layers(
-            &variables,
-            &config.backbone(),
-            norm_dtypes.as_deref(),
-            dense::Bias::AfterRounding,
-        )
-        .await?;
-        let frequencies = Frequencies::from_config(&ROPE, &config.rope, config.layer.head_dim)?;
-        if dense_training {
-            placement.require_dense_weights(DType::BF16)?;
-        }
-        let training = loading
-            .materialize_admitted(&placement, None, || Ok(crate::decoder::StateSpec::default()), admit)
-            .await?;
-        if let Some(progress) = &policy.progress {
-            progress.stage(crate::progress::LoadStage::Ready);
-        }
-        Ok(Self {
-            config,
-            frequencies,
-            device,
-            placement,
-            embedding,
-            layers,
-            training,
-            activation_checkpointing: false,
-        })
+        component
+            .load(
+                &policy,
+                admit,
+                async |placement| {
+                    let embedding = variables
+                        .pp("embed_tokens")
+                        .with_group("embedding", async |v| config.embedding.table(packed_table, v).await)
+                        .await?;
+                    ensure!(
+                        config.layer.hidden_size == config.embedding.hidden_size,
+                        "inconsistent Qwen3-VL text width"
+                    );
+                    let layers = dense::load_layers(
+                        &variables,
+                        &config.backbone(),
+                        norm_dtypes.as_deref(),
+                        dense::Bias::AfterRounding,
+                    )
+                    .await?;
+                    let frequencies = Frequencies::from_config(&ROPE, &config.rope, config.layer.head_dim)?;
+                    if dense_training {
+                        placement.require_dense_weights(DType::BF16)?;
+                    }
+                    Ok(Self {
+                        config,
+                        frequencies,
+                        device,
+                        placement,
+                        embedding,
+                        layers,
+                        training: None,
+                        activation_checkpointing: false,
+                    })
+                },
+                |model| &mut model.training,
+            )
+            .await
     }
     /// Recompute each text layer during backward instead of retaining its
     /// activations. Applies to a LoRA training load and changes no value. Image

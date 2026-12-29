@@ -32,7 +32,6 @@ use clumsy_nn::{
     Module,
     Parameters,
     Placement,
-    PlacementOwner,
     Result,
     SourceArchive,
     Tensor,
@@ -252,8 +251,9 @@ impl Config {
 /// Resident file-backed loading with F32 computation. The phase
 /// policy is supported only for inference and covers declared model/loading
 /// backing, not all execution workspace.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct LoadOptions {
+    pub resident: crate::ResidentOptions,
     /// Inference loads immutable weights; training exposes optimizer parameters.
     pub mode: LoadMode,
     /// Train only factors of the selected Linear projections. Requires training mode.
@@ -265,27 +265,6 @@ pub struct LoadOptions {
     /// Captured PEFT adapter for frozen inference. Every target must be a decoder
     /// cross-attention value projection (`model.decoder.layers.N.encoder_attn.v_proj`).
     pub adapter: Option<clumsy_nn::peft::AdapterFile>,
-    pub weight_budget: u64,
-    pub weight_block_bytes: Option<u64>,
-    pub phase_memory: clumsy_nn::resource::MemoryPolicy,
-    pub retained_host_bytes: u64,
-    pub progress: Option<crate::progress::LoadProgress>,
-}
-impl Default for LoadOptions {
-    fn default() -> Self {
-        Self {
-            mode: LoadMode::Inference,
-            lora: None,
-            #[cfg(feature = "ggml")]
-            cross_attention_value_qat: None,
-            adapter: None,
-            weight_budget: u64::MAX,
-            weight_block_bytes: crate::ModelLoadOptions::default().weight_block_bytes,
-            phase_memory: Default::default(),
-            retained_host_bytes: 0,
-            progress: None,
-        }
-    }
 }
 
 /// A batch-one encoder-decoder. The returned encoder tensor
@@ -346,62 +325,27 @@ impl Model {
         device: Device,
         options: LoadOptions,
     ) -> Result<Self> {
-        Self::from_archive_admitted(config, source, device, options, |_| Ok(())).await
+        Self::from_archive_admitted(
+            config,
+            crate::model::TranscriptionSource::new(source),
+            device,
+            options,
+            |_| Ok(()),
+        )
+        .await
     }
-    pub(crate) async fn from_archive_admitted(
+    pub(super) async fn from_archive_admitted(
         config: Config,
-        source: SourceArchive<'_>,
+        source: crate::model::TranscriptionSource<'_>,
         device: Device,
         options: LoadOptions,
         admit: impl FnOnce(&Placement) -> Result<()>,
     ) -> Result<Self> {
         config.validate()?;
-        options.phase_memory.validate()?;
-        ensure!(
-            options.lora.is_none() || options.mode == LoadMode::Training,
-            "Whisper LoRA requires training mode"
-        );
-        ensure!(
-            options.adapter.is_none() || options.mode == LoadMode::Inference,
-            "a saved Whisper adapter requires inference mode"
-        );
-        ensure!(
-            options.mode == LoadMode::Inference || options.phase_memory == Default::default(),
-            "phase memory policy requires resident inference loading"
-        );
-        ensure!(
-            options.retained_host_bytes <= isize::MAX as u64,
-            "retained host usage exceeds addressable byte extent"
-        );
-        ensure!(!source.is_gguf(), "Whisper requires HF/native safetensors names");
-        ensure!(!source.tensors().is_empty(), "Whisper checkpoint has no tensors");
-        let mut packed_value = false;
-        for (name, tensor) in source.tensors() {
-            if tensor.tensor_dtype()? == DType::F32 {
-                continue;
-            }
-            if !packed_value
-                && options.mode == LoadMode::Inference
-                && options.adapter.is_none()
-                && name
-                    .strip_suffix(".weight")
-                    .is_some_and(|scope| config.is_decoder_cross_value(scope))
-            {
-                let inventory = source.saved_state()?;
-                let info = inventory.state_info(name)?;
-                ensure!(
-                    info.dtype == DType::F32
-                        && info
-                            .encoding
-                            .is_some_and(|format| clumsy_nn::QuantizedType::has_decoder(format, info.dtype))
-                        && !inventory.aliases.values().any(|target| target == name),
-                    "Whisper deployment requires an unshared decodable F32 cross-attention value weight"
-                );
-                packed_value = true;
-                continue;
-            }
-            anyhow::bail!("Whisper tensor {name} must have dense F32 storage");
-        }
+        let load = options.resident.begin(options.mode)?;
+        let source = source.checked("Whisper", DType::F32, |scope| {
+            options.mode == LoadMode::Inference && options.adapter.is_none() && config.is_decoder_cross_value(scope)
+        })?;
         #[cfg(feature = "ggml")]
         if let Some((layer, _)) = options.cross_attention_value_qat {
             ensure!(
@@ -409,53 +353,24 @@ impl Model {
                 "Whisper QAT requires training without LoRA and an existing decoder layer"
             );
         }
-        let (lora, lora_factors) = if let Some(adapter) = &options.adapter {
+        if let Some(adapter) = &options.adapter {
             config.validate_decoder_adapter(adapter)?;
-            // HF Whisper projection names already match the placement's exact scopes.
-            let (config, factors) = adapter.read().await?;
-            (Some(config), Some(factors))
-        } else {
-            (options.lora, None)
-        };
-        let policy = crate::ModelLoadOptions {
-            mode: options.mode,
-            lora,
-            lora_factors,
-            weight_block_bytes: options.weight_block_bytes,
-            phase_memory: options.phase_memory,
-            retained_host_bytes: options.retained_host_bytes,
-            progress: options.progress,
-            ..Default::default()
-        };
-        if let Some(progress) = &policy.progress {
-            progress.clear_memory();
         }
-        let loading = crate::model::ResidentLoading::new(&source, &device, &policy);
-        let placement = Placement::from_archive(
-            source.into_owned(),
-            vec![PlacementOwner::new("whisper", device.clone(), options.weight_budget)],
-        )?;
-        if let Some(config) = &policy.lora {
-            placement.configure_lora(config)?;
-        }
+        let policy =
+            crate::model::ComponentWeights::speech(options.mode, options.lora, options.adapter.as_ref()).await?;
         #[cfg(feature = "ggml")]
-        if let Some((layer, format)) = options.cross_attention_value_qat {
-            let scope = format!("model.decoder.layers.{layer}.encoder_attn.v_proj");
-            placement.configure_qat_projections(&[scope.into()], Some(format))?;
-        }
-        let mut model = Self::declare(config, placement, device).await?;
-        model.training = loading
-            .materialize_admitted(
-                &model.placement,
-                None,
-                || Ok(crate::decoder::StateSpec::default()),
+        let policy = match options.cross_attention_value_qat {
+            Some((layer, format)) => policy.qat(format!("model.decoder.layers.{layer}.encoder_attn.v_proj"), format)?,
+            None => policy,
+        };
+        load.component("whisper", source, &device)?
+            .load(
+                &policy,
                 admit,
+                async |placement| Self::declare(config, placement, device).await,
+                |model| &mut model.training,
             )
-            .await?;
-        if let Some(progress) = &policy.progress {
-            progress.stage(crate::progress::LoadStage::Ready);
-        }
-        Ok(model)
+            .await
     }
     async fn declare(config: Config, placement: Placement, device: Device) -> Result<Self> {
         let v = placement.builder(DType::F32)?;

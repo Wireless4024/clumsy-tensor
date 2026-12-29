@@ -14,7 +14,7 @@ async fn cpu_edit_admission_and_retry() -> Result<()> {
     let mut pipeline = Pipeline::new(
         sources().await?,
         Device::Cpu,
-        LoadOptions {
+        ResidentOptions {
             phase_memory: clumsy_nn::resource::MemoryPolicy {
                 host_bytes: Some(LIMIT),
                 ..Default::default()
@@ -139,7 +139,7 @@ fn cancellations_case(device: Device, multiple: bool) -> Result<()> {
         let (reference, mut answers) = reference_case("cpu", multiple).await?;
         let pixels = inputs(&mut answers, &reference).await?;
         Ok::<_, anyhow::Error>((
-            Pipeline::new(sources().await?, device.clone(), LoadOptions::default())?,
+            Pipeline::new(sources().await?, device.clone(), ResidentOptions::default())?,
             pixels,
             answers,
         ))
@@ -246,7 +246,7 @@ async fn admission_probe(
     phase: Phase,
     limits: GenerateOptions,
 ) -> Result<(u64, u64)> {
-    let mut pipeline = Pipeline::new(sources().await?, Device::Cpu, LoadOptions::default())?;
+    let mut pipeline = Pipeline::new(sources().await?, Device::Cpu, ResidentOptions::default())?;
     let (mut requested, mut earlier, mut loaded) = (None, 0, false);
     let error = edit_case_observed(&mut pipeline, pixels, initial.copy().await?, limits, |event| {
         match event {
@@ -305,7 +305,7 @@ async fn cpu_multiple_edit_aggregate_admission_and_retry() -> Result<()> {
     let mut pipeline = Pipeline::new(
         source,
         Device::Cpu,
-        LoadOptions {
+        ResidentOptions {
             progress: Some(progress.clone()),
             ..Default::default()
         },
@@ -346,7 +346,7 @@ async fn cpu_multiple_edit_aggregate_admission_and_retry() -> Result<()> {
         let mut bounded = Pipeline::new(
             sources().await?,
             Device::Cpu,
-            LoadOptions {
+            ResidentOptions {
                 phase_memory: clumsy_nn::resource::MemoryPolicy {
                     host_bytes: Some(limit),
                     ..Default::default()
@@ -419,7 +419,7 @@ async fn cuda_empty_edit_drains_input_and_retries() -> Result<()> {
     let mut pipeline = Pipeline::new(
         sources().await?,
         device.clone(),
-        LoadOptions {
+        ResidentOptions {
             progress: Some(progress.clone()),
             ..Default::default()
         },
@@ -498,7 +498,7 @@ async fn hip_empty_edit_drains_input_and_retries() -> Result<()> {
     let mut pipeline = Pipeline::new(
         sources().await?,
         device.clone(),
-        LoadOptions {
+        ResidentOptions {
             progress: Some(progress.clone()),
             ..Default::default()
         },

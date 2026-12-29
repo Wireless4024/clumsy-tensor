@@ -54,6 +54,14 @@ pub struct LoadOptions {
     pub slot_bytes: usize,
     pub slots_per_owner: usize,
 }
+impl Default for LoadOptions {
+    fn default() -> Self {
+        Self {
+            slot_bytes: 16 << 20,
+            slots_per_owner: 2,
+        }
+    }
+}
 impl LoadOptions {
     fn check(self) -> Result<usize> {
         ensure!(

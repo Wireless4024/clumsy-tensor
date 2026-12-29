@@ -21,9 +21,7 @@ use clumsy_compute::ops::Clamp;
 use clumsy_nn::{
     DType,
     Device,
-    LoadMode,
     Placement,
-    PlacementOwner,
     Result,
     SourceArchive,
     Tensor,
@@ -53,24 +51,15 @@ use transformer::Transformer;
 
 /// Resident file-backed loading. Phase memory covers model/loading backing;
 /// execution tensors and retained observations require additional memory.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct LoadOptions {
-    pub weight_budget: u64,
-    pub weight_block_bytes: Option<u64>,
-    pub phase_memory: clumsy_nn::resource::MemoryPolicy,
-    pub retained_host_bytes: u64,
-    pub progress: Option<crate::progress::LoadProgress>,
-}
-impl Default for LoadOptions {
-    fn default() -> Self {
-        Self {
-            weight_budget: u64::MAX,
-            weight_block_bytes: crate::ModelLoadOptions::default().weight_block_bytes,
-            phase_memory: Default::default(),
-            retained_host_bytes: 0,
-            progress: None,
-        }
-    }
+    pub resident: crate::ResidentOptions,
+    /// Training without a selection optimizes the full dense component.
+    pub mode: clumsy_nn::LoadMode,
+    /// Train only the selected adapter factors.
+    pub lora: Option<clumsy_nn::LoraConfig>,
+    /// Apply captured PEFT factors for frozen inference.
+    pub adapter: Option<clumsy_nn::peft::AdapterFile>,
 }
 
 /// Resident waveform decoder. It loads only executed `decoder.*`
@@ -123,66 +112,10 @@ impl Decoder {
 
     /// Load a tokenizer directory, or a safetensors file/index with adjacent
     /// config.json. For a TTS bundle, pass its `speech_tokenizer` directory.
-    pub async fn load(path: impl AsRef<Path>, device: Device) -> Result<Self> {
-        Self::load_with_options(path, device, LoadOptions::default()).await
-    }
     pub async fn load_with_options(path: impl AsRef<Path>, device: Device, options: LoadOptions) -> Result<Self> {
-        Self::load_mode(path.as_ref(), device, options, Default::default()).await
-    }
-    /// Decode with frozen PEFT factors on top of the original F32 codec checkpoint.
-    /// In a TTS bundle, `path` is the `speech_tokenizer` directory, not the talker root.
-    pub async fn load_with_adapter(
-        path: impl AsRef<Path>,
-        device: Device,
-        adapter: &clumsy_nn::peft::AdapterFile,
-    ) -> Result<Self> {
-        let (config, factors) = adapter.read().await?;
-        Self::load_mode(
-            path.as_ref(),
-            device,
-            LoadOptions::default(),
-            crate::ModelLoadOptions {
-                lora: Some(config),
-                lora_factors: Some(factors),
-                ..Default::default()
-            },
-        )
-        .await
-    }
-    /// Train the dense F32 decoder or only selected Linear and 1×1 convolution adapters on offline waveform losses.
-    pub async fn load_for_training(
-        path: impl AsRef<Path>,
-        device: Device,
-        lora: Option<clumsy_nn::LoraConfig>,
-    ) -> Result<Self> {
-        Self::load_mode(
-            path.as_ref(),
-            device,
-            LoadOptions::default(),
-            crate::ModelLoadOptions {
-                mode: LoadMode::Training,
-                lora,
-                ..Default::default()
-            },
-        )
-        .await
-    }
-    async fn load_mode(
-        path: &Path,
-        device: Device,
-        options: LoadOptions,
-        policy: crate::ModelLoadOptions,
-    ) -> Result<Self> {
+        let path = path.as_ref();
         let config = Config::from_json(crate::pretrained::checkpoint_sidecar(path)?)?;
-        Self::from_archive_admitted(
-            config,
-            SourceArchive::open(path).await?,
-            device,
-            options,
-            policy,
-            |_| Ok(()),
-        )
-        .await
+        Self::from_archive(config, SourceArchive::open(path).await?, device, options).await
     }
     pub async fn from_archive(
         config: Config,
@@ -190,58 +123,29 @@ impl Decoder {
         device: Device,
         options: LoadOptions,
     ) -> Result<Self> {
-        Self::from_archive_admitted(config, source, device, options, Default::default(), |_| Ok(())).await
+        let policy =
+            crate::model::ComponentWeights::speech(options.mode, options.lora, options.adapter.as_ref()).await?;
+        Self::from_archive_admitted(config, source, device, options.resident, policy, |_| Ok(())).await
     }
     pub(crate) async fn from_archive_admitted(
         config: Config,
         source: SourceArchive<'_>,
         device: Device,
-        options: LoadOptions,
-        policy: crate::ModelLoadOptions,
+        options: crate::ResidentOptions,
+        policy: crate::model::ComponentWeights,
         admit: impl FnOnce(&Placement) -> Result<()>,
     ) -> Result<Self> {
         config.supports()?;
-        options.phase_memory.validate()?;
-        ensure!(
-            options.retained_host_bytes <= isize::MAX as u64,
-            "retained host usage exceeds addressable extent"
-        );
+        let load = options.begin(policy.mode)?;
         Self::validate_source(&source)?;
-        let policy = crate::ModelLoadOptions {
-            weight_block_bytes: options.weight_block_bytes,
-            phase_memory: options.phase_memory,
-            retained_host_bytes: options.retained_host_bytes,
-            progress: options.progress,
-            ..policy
-        };
-        if let Some(progress) = &policy.progress {
-            progress.clear_memory();
-        }
-        let loading = crate::model::ResidentLoading::new(&source, &device, &policy);
-        let placement = Placement::from_archive(
-            source.into_owned(),
-            vec![PlacementOwner::new(
-                "qwen3_tts_codec",
-                device.clone(),
-                options.weight_budget,
-            )],
-        )?;
-        if let Some(config) = &policy.lora {
-            placement.configure_lora(config)?;
-        }
-        let mut model = Self::declare(config, placement, device).await?;
-        model.training = loading
-            .materialize_admitted(
-                &model.placement,
-                None,
-                || Ok(crate::decoder::StateSpec::default()),
+        load.component("qwen3_tts_codec", source, &device)?
+            .load(
+                &policy,
                 admit,
+                async |placement| Self::declare(config, placement, device).await,
+                |model| &mut model.training,
             )
-            .await?;
-        if let Some(progress) = &policy.progress {
-            progress.stage(crate::progress::LoadStage::Ready);
-        }
-        Ok(model)
+            .await
     }
     async fn declare(config: Config, placement: Placement, device: Device) -> Result<Self> {
         let v = placement.builder(DType::F32)?.pp("decoder");

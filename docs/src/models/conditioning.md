@@ -15,13 +15,10 @@ A local Image 2.1 pipeline directory supplies `text_encoder/config.json`, its
 safetensors files or shard index, and `processor/` tokenizer/template assets:
 
 ```rust,ignore
-use clumsy_transformer::qwen::{
-    image2_1::TextConditioner,
-    qwen3_vl::LoadOptions,
-};
+use clumsy_transformer::{ResidentOptions, qwen::image2_1::TextConditioner};
 
 let conditioner = TextConditioner::load(
-    pipeline_directory, device, LoadOptions::default(),
+    pipeline_directory, device, ResidentOptions::default(),
 ).await?;
 let conditioning = conditioner.encode("A red cube on a wooden table.", 512).await?;
 drop(conditioner);
@@ -117,7 +114,7 @@ memory.
 
 ## Memory and weight representation
 
-`qwen3_vl::LoadOptions` supplies the single owner's weight budget, compact block
+`clumsy_transformer::ResidentOptions` supplies the single owner's weight budget, compact block
 size, managed host/pinned/headroom policy, caller-retained host bytes and optional
 `LoadProgress`. The loader checks declared backing before materialization and
 publishes the component bundle and admission report. A caller can inspect

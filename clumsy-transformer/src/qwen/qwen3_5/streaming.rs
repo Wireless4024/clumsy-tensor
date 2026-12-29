@@ -41,7 +41,7 @@ impl RollingOptions {
             kv_format: None,
             loading: LoadOptions {
                 slot_bytes: 8 << 20,
-                slots_per_owner: 2,
+                ..Default::default()
             },
         }
     }

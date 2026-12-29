@@ -59,11 +59,14 @@ async fn training_rejects_inference_memory_limits_before_weight_declaration() ->
     let source = SourceArchive::from_bytes(b"\x08\0\0\0\0\0\0\0{}      ")?;
     let options = LoadOptions {
         mode: clumsy_nn::LoadMode::Training,
-        phase_memory: clumsy_nn::resource::MemoryPolicy {
-            host_bytes: Some(1),
+        resident: clumsy_transformer::ResidentOptions {
+            phase_memory: clumsy_nn::resource::MemoryPolicy {
+                host_bytes: Some(1),
+                ..Default::default()
+            },
+            retained_host_bytes: 2,
             ..Default::default()
         },
-        retained_host_bytes: 2,
         ..Default::default()
     };
     let err = Model::from_archive(config, source, Device::Cpu, options)
@@ -666,7 +669,10 @@ async fn check_references(device: Device, backend: &str) -> Result<()> {
         fixture(),
         device.clone(),
         LoadOptions {
-            weight_block_bytes: None,
+            resident: clumsy_transformer::ResidentOptions {
+                weight_block_bytes: None,
+                ..Default::default()
+            },
             ..Default::default()
         },
     )
@@ -806,7 +812,10 @@ async fn archive_errors_leave_retryable_loading() -> Result<()> {
             SourceArchive::from_bytes(&bytes)?,
             Device::Cpu,
             LoadOptions {
-                weight_budget: 1,
+                resident: clumsy_transformer::ResidentOptions {
+                    weight_budget: 1,
+                    ..Default::default()
+                },
                 ..Default::default()
             }
         )

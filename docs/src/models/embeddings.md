@@ -59,7 +59,8 @@ keeping its weights and execution owner. `Embedder::with_adapter` attaches saved
 PEFT factors for `layers.N.self_attn.q_proj` and `v_proj` without changing the
 base weights; every target and width is validated before the source accepts it. `resident_resources()` describes
 persistent weight and staging backing separately from request activations;
-`LoadOptions` can include already-live peer resources and their device owners.
+`LoadOptions::resident` sets weight and loading limits and progress. `LoadOptions`
+can also include already-live peer resources and their device owners.
 A local
 `WeightSource` names an explicit file. A Hub override specifies repository,
 filename and revision independently of the original tokenizer/config source.

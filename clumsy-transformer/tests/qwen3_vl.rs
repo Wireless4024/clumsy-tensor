@@ -10,6 +10,7 @@ use clumsy_nn::{
     SourceArchive,
     Tensor,
 };
+use clumsy_transformer::ResidentOptions;
 use clumsy_transformer::{
     U24,
     progress::LoadProgress,
@@ -20,7 +21,6 @@ use clumsy_transformer::{
         },
         qwen3_vl::{
             Config,
-            LoadOptions,
             TextEncoder,
         },
     },
@@ -141,7 +141,7 @@ async fn text_constructor_refuses_an_unsupported_rotary_kind_before_weights() ->
     json["text_config"]["rope_scaling"]["rope_type"] = "linear".into();
     let config = Config::from_json(json)?;
     let archive = SourceArchive::from_bytes(b"\x08\0\0\0\0\0\0\0{}      ")?;
-    let error = TextEncoder::from_archive(config, archive, Device::Cpu, LoadOptions::default())
+    let error = TextEncoder::from_archive(config, archive, Device::Cpu, ResidentOptions::default())
         .await
         .err()
         .expect("the text encoder does not implement linear RoPE");
@@ -297,7 +297,7 @@ async fn component_ownership_causality_limits_and_admission() -> Result<()> {
     let rejection = TextEncoder::load_with_options(
         fixture().join("text_encoder"),
         Device::Cpu,
-        LoadOptions {
+        ResidentOptions {
             phase_memory: clumsy_nn::resource::MemoryPolicy {
                 host_bytes: Some(0),
                 ..Default::default()
@@ -320,7 +320,7 @@ async fn component_ownership_causality_limits_and_admission() -> Result<()> {
     let model = TextEncoder::load_with_options(
         fixture().join("text_encoder"),
         Device::Cpu,
-        LoadOptions {
+        ResidentOptions {
             progress: Some(progress.clone()),
             ..Default::default()
         },
@@ -468,7 +468,7 @@ async fn check_q8(device: Device) -> Result<()> {
                 && entry.name.as_ref() != "model.language_model.norm.weight"
                 && !entry.name.starts_with("lm_head."))
     );
-    let quantized = TextEncoder::from_archive(config()?, source, device.clone(), LoadOptions::default()).await?;
+    let quantized = TextEncoder::from_archive(config()?, source, device.clone(), ResidentOptions::default()).await?;
     let tokens = [3, 11, 17, 29, 23, 41, 53, 71, 89].map(U24::new);
     let reference = dense.encode(&tokens).await?;
     let actual = quantized.encode(&tokens).await?;

@@ -41,8 +41,9 @@ pub use inventory::PlacementInventory;
 pub use sidecar::Sidecar;
 
 pub const MODEL_METADATA_KEY: &str = "clumsy.model.v1";
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum LoadMode {
+    #[default]
     Inference,
     Training,
 }

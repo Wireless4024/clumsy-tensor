@@ -45,10 +45,10 @@ pub(crate) const DISCOVERY: crate::catalog::TaskFamily = crate::catalog::TaskFam
 };
 
 use super::qwen3_vl::{
-    LoadOptions,
     TextEncoder,
     vision::VisualFeatures,
 };
+use crate::ResidentOptions;
 use crate::chat::ChatTokenizer;
 use anyhow::{
     Context,
@@ -247,10 +247,8 @@ impl TextConditioner {
     pub fn new(encoder: TextEncoder, processor: PromptProcessor) -> Self {
         Self { encoder, processor }
     }
-    pub async fn load(directory: impl AsRef<Path>, device: Device, options: LoadOptions) -> Result<Self> {
-        if let Some(progress) = &options.progress {
-            progress.clear_memory();
-        }
+    pub async fn load(directory: impl AsRef<Path>, device: Device, options: ResidentOptions) -> Result<Self> {
+        options.reset();
         let directory = directory.as_ref();
         let processor = PromptProcessor::load(directory.join("processor"))?;
         let encoder = TextEncoder::load_with_options(directory.join("text_encoder"), device, options).await?;

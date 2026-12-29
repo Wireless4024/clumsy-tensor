@@ -155,6 +155,13 @@ impl Recognizer {
             request.language.as_deref(),
             request.prompt.as_deref(),
         )?;
+        let resident = clumsy_transformer::ResidentOptions {
+            weight_budget: request.weight_budget,
+            phase_memory: request.phase_memory,
+            retained_host_bytes: request.retained_host_bytes,
+            progress: request.progress,
+            ..Default::default()
+        };
         match self {
             Self::Whisper(model, adapter) => {
                 let result = model
@@ -165,10 +172,7 @@ impl Recognizer {
                             max_new_tokens: request.max_new_tokens,
                             load: whisper::LoadOptions {
                                 adapter: adapter.clone(),
-                                weight_budget: request.weight_budget,
-                                phase_memory: request.phase_memory,
-                                retained_host_bytes: request.retained_host_bytes,
-                                progress: request.progress,
+                                resident,
                                 ..Default::default()
                             },
                             workspace_bytes: request.workspace_bytes,
@@ -194,10 +198,7 @@ impl Recognizer {
                             prompt: request.prompt,
                             load: qwen3_asr::LoadOptions {
                                 adapter: adapter.clone(),
-                                weight_budget: request.weight_budget,
-                                phase_memory: request.phase_memory,
-                                retained_host_bytes: request.retained_host_bytes,
-                                progress: request.progress,
+                                resident,
                                 ..Default::default()
                             },
                             workspace_bytes: request.workspace_bytes,

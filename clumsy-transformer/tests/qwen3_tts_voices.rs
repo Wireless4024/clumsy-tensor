@@ -215,7 +215,7 @@ async fn check(root: &Path, kind: ModelKind, device: Device, strict: bool) -> Re
     );
     let checkpoint = root.join(&reference.checkpoint);
     let mut answers = SourceArchive::open(root.join(&reference.tensor_file)).await?;
-    let model = Model::load(&checkpoint, device.clone()).await?;
+    let model = Model::load_with_options(&checkpoint, device.clone(), Default::default()).await?;
     let config = model.config();
     ensure!(config.tts_model_type == kind, "native model kind changed");
     ensure!(

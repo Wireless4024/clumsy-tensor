@@ -146,11 +146,14 @@ async fn bounded_transcription_admission_and_retry() -> Result<()> {
     let denied = TranscribeOptions {
         max_new_tokens: 2,
         load: LoadOptions {
-            phase_memory: MemoryPolicy {
-                host_bytes: Some(1),
+            resident: clumsy_transformer::ResidentOptions {
+                phase_memory: MemoryPolicy {
+                    host_bytes: Some(1),
+                    ..Default::default()
+                },
+                progress: Some(progress.clone()),
                 ..Default::default()
             },
-            progress: Some(progress.clone()),
             ..Default::default()
         },
         ..Default::default()
@@ -163,7 +166,10 @@ async fn bounded_transcription_admission_and_retry() -> Result<()> {
     let request = || TranscribeOptions {
         max_new_tokens: 2,
         load: LoadOptions {
-            progress: Some(progress.clone()),
+            resident: clumsy_transformer::ResidentOptions {
+                progress: Some(progress.clone()),
+                ..Default::default()
+            },
             ..Default::default()
         },
         ..Default::default()
@@ -215,11 +221,14 @@ async fn bounded_transcription_admission_and_retry() -> Result<()> {
             TranscribeOptions {
                 max_new_tokens: 2,
                 load: LoadOptions {
-                    phase_memory: MemoryPolicy {
-                        host_bytes: Some(admitted.peak_host_bytes - 1),
+                    resident: clumsy_transformer::ResidentOptions {
+                        phase_memory: MemoryPolicy {
+                            host_bytes: Some(admitted.peak_host_bytes - 1),
+                            ..Default::default()
+                        },
+                        progress: Some(phase_progress.clone()),
                         ..Default::default()
                     },
-                    progress: Some(phase_progress.clone()),
                     ..Default::default()
                 },
                 ..Default::default()
