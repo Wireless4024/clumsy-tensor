@@ -76,8 +76,13 @@ pub(crate) mod gguf;
 mod loading;
 mod registry;
 mod runtime;
-pub(crate) use loading::ResidentLoading;
-pub(crate) use loading::materialize_streaming;
+pub use loading::ResidentOptions;
+pub(crate) use loading::{
+    ComponentWeights,
+    ResidentLoading,
+    TranscriptionSource,
+    materialize_streaming,
+};
 pub(crate) use registry::{
     AdapterFuture,
     Architecture,
@@ -338,7 +343,7 @@ impl Default for ModelLoadOptions {
             tuning_profile: None,
             lanes: None,
             kv_format: None,
-            weight_block_bytes: (!cfg!(feature = "unpacked-weights")).then_some(256 * 1024 * 1024),
+            weight_block_bytes: ResidentOptions::default().weight_block_bytes,
             weight_streaming: None,
             phase_memory: Default::default(),
             retained_host_bytes: 0,
@@ -391,10 +396,7 @@ impl ModelLoadOptions {
         if let Some(profile) = &self.placement_profile {
             return Ok(profile.weight_blocks);
         }
-        self.weight_block_bytes
-            .map(WeightBlocks::compact)
-            .transpose()
-            .context("invalid weight_block_bytes")
+        loading::weight_blocks(self.weight_block_bytes)
     }
     pub(crate) fn resolved_placement(&self) -> Result<PlacementProfile> {
         Ok(PlacementProfile {
@@ -537,12 +539,12 @@ impl ModelLoadOptions {
         }
         if self.activation_checkpointing {
             ensure!(
-                (config.downcast_ref::<crate::qwen::qwen3_5::Config>().is_some()
-                    || config.downcast_ref::<crate::gemma::gemma4::Config>().is_some())
+                capabilities.activation_checkpointing
                     && self.mode == LoadMode::Training
                     && adapted
                     && self.weight_streaming.is_none(),
-                "activation checkpointing requires resident Qwen3.5 or Gemma 4 LoRA training"
+                "activation checkpointing requires resident LoRA training on a supported architecture (got {})",
+                config.architecture()
             );
         }
         ensure!(

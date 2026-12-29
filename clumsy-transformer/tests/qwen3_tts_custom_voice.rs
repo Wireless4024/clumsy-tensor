@@ -241,7 +241,16 @@ async fn codec_head_qat_checks_aliased_predictor_storage() -> Result<()> {
             }
         }
         store.save(&file).await?;
-        let model = Model::load_for_codec_head_qat(&file, Device::Cpu, clumsy_nn::QuantizedFormat::Q8_0).await;
+        let model = Model::load_with_options(
+            &file,
+            Device::Cpu,
+            LoadOptions {
+                mode: clumsy_nn::LoadMode::Training,
+                codec_head_qat: Some(clumsy_nn::QuantizedFormat::Q8_0),
+                ..Default::default()
+            },
+        )
+        .await;
         if packed {
             let error = model.err().context("accepted a packed predictor through an alias")?;
             ensure!(
@@ -393,7 +402,7 @@ async fn fixed_frame_adapters() -> Result<()> {
     let (path, prompt, frame) = preset_frame()?;
     let ids = prompt.tokens.iter().copied().map(U24::new).collect::<Vec<_>>();
     let device = Device::from_env()?;
-    let base = Model::load(&path, device.clone()).await?;
+    let base = Model::load_with_options(&path, device.clone(), Default::default()).await?;
     for (scope, predictor) in [("talker.codec_head", false), ("talker.code_predictor.lm_head.0", true)] {
         let forward = async |model: &Model| {
             let condition = model
@@ -411,7 +420,16 @@ async fn fixed_frame_adapters() -> Result<()> {
             }
         };
         let baseline = forward(&base).await?;
-        let model = Model::load_for_training(&path, device.clone(), Some(lora::config(scope))).await?;
+        let model = Model::load_with_options(
+            &path,
+            device.clone(),
+            LoadOptions {
+                mode: clumsy_nn::LoadMode::Training,
+                lora: Some(lora::config(scope)),
+                ..Default::default()
+            },
+        )
+        .await?;
         lora::qualify(scope, model.parameters()?, &baseline, async || forward(&model).await).await?;
     }
     Ok(())
@@ -438,7 +456,7 @@ async fn fixed_frame_semantic_head_round_trips() -> Result<()> {
             logits.narrow(0, logits.layout().dim(0) - 1, 1)?,
         ))
     };
-    let base = Model::load(&path, device.clone()).await?;
+    let base = Model::load_with_options(&path, device.clone(), Default::default()).await?;
     let (preset, bare) = forward(&base).await?;
     let bare = to_le_bytes(&bare).await?;
     let config = lora::config("talker.codec_head");
@@ -447,9 +465,27 @@ async fn fixed_frame_semantic_head_round_trips() -> Result<()> {
     std::fs::create_dir(&dir.0)?;
     for qat in [false, true] {
         let model = if qat {
-            Model::load_for_codec_head_qat(&path, device.clone(), clumsy_nn::QuantizedFormat::Q8_0).await?
+            Model::load_with_options(
+                &path,
+                device.clone(),
+                LoadOptions {
+                    mode: clumsy_nn::LoadMode::Training,
+                    codec_head_qat: Some(clumsy_nn::QuantizedFormat::Q8_0),
+                    ..Default::default()
+                },
+            )
+            .await?
         } else {
-            Model::load_for_training(&path, device.clone(), Some(config.clone())).await?
+            Model::load_with_options(
+                &path,
+                device.clone(),
+                LoadOptions {
+                    mode: clumsy_nn::LoadMode::Training,
+                    lora: Some(config.clone()),
+                    ..Default::default()
+                },
+            )
+            .await?
         };
         let params = model.parameters()?;
         assert_eq!(params.len(), if qat { 1 } else { 2 });
@@ -514,13 +550,21 @@ async fn fixed_frame_semantic_head_round_trips() -> Result<()> {
                     info.name
                 );
             }
-            Model::load(&file, device.clone()).await?
+            Model::load_with_options(&file, device.clone(), Default::default()).await?
         } else {
             let adapter = dir.0.join("factors");
             let factors = clumsy_nn::LoraFactors::from_parameters(&config, &params).await?;
             clumsy_nn::peft::save(&adapter, &config, &factors, None, None).await?;
             let file = clumsy_nn::peft::AdapterFile::open(&adapter).await?;
-            Model::load_with_adapter(&path, device.clone(), &file).await?
+            Model::load_with_options(
+                &path,
+                device.clone(),
+                LoadOptions {
+                    adapter: Some(file),
+                    ..Default::default()
+                },
+            )
+            .await?
         };
         assert!(frozen.parameters().is_err());
         assert_eq!(frozen.config(), base.config());
@@ -570,7 +614,16 @@ async fn fixed_frame_talker_block_replay_matches_eager() -> Result<()> {
             rank: 4,
             alpha: 8.,
         };
-        let mut model = Model::load_for_training(root.join("model"), device.clone(), Some(adapters)).await?;
+        let mut model = Model::load_with_options(
+            root.join("model"),
+            device.clone(),
+            LoadOptions {
+                mode: clumsy_nn::LoadMode::Training,
+                lora: Some(adapters),
+                ..Default::default()
+            },
+        )
+        .await?;
         model.set_activation_checkpointing(replayed)?;
         let condition = model
             .condition(&ids, Voice::Preset(&prompt.speaker), &prompt.language)
@@ -593,7 +646,7 @@ async fn fixed_frame_talker_block_replay_matches_eager() -> Result<()> {
     };
     replay::same(&run(false).await?, &run(true).await?)?;
     ensure!(
-        Model::load(root.join("model"), device)
+        Model::load_with_options(root.join("model"), device, Default::default())
             .await?
             .set_activation_checkpointing(true)
             .is_err(),
@@ -611,7 +664,15 @@ async fn fixed_frame_backward() -> Result<()> {
         .map(PathBuf::from)
         .unwrap_or_else(|| fixtures::fixture("qwen3_tts_custom_voice"));
     let device = Device::from_env()?;
-    let model = Model::load_for_training(root.join("model"), device.clone(), None).await?;
+    let model = Model::load_with_options(
+        root.join("model"),
+        device.clone(),
+        LoadOptions {
+            mode: clumsy_nn::LoadMode::Training,
+            ..Default::default()
+        },
+    )
+    .await?;
     let reference: Reference = serde_json::from_slice(&std::fs::read(root.join("reference-bf16-cuda.json"))?)?;
     let prompt = reference
         .prompts
@@ -837,7 +898,15 @@ async fn fixed_frame_overfit() -> Result<()> {
     let frame = CodeFrame::new(codes)?;
     let ids: Vec<_> = prompt.tokens.iter().copied().map(U24::new).collect();
     let device = Device::from_env()?;
-    let model = Model::load_for_training(root.join("model"), device.clone(), None).await?;
+    let model = Model::load_with_options(
+        root.join("model"),
+        device.clone(),
+        LoadOptions {
+            mode: clumsy_nn::LoadMode::Training,
+            ..Default::default()
+        },
+    )
+    .await?;
     let labels = Tensor::from_slice_on(&codes.map(U24::new), &[16], &device).await?;
     let mut optimizer = AdamW::new(
         model.parameters()?,
@@ -938,7 +1007,7 @@ async fn check(root: &Path, checkpoint: &Path, device: Device, strict: bool, see
         "incomplete CustomVoice references"
     );
     let mut answers = SourceArchive::open(root.join(reference.tensor_file)).await?;
-    let model = Model::load(checkpoint, device.clone()).await?;
+    let model = Model::load_with_options(checkpoint, device.clone(), Default::default()).await?;
     let processor = TextProcessor::load(checkpoint, model.config())?;
     let serialized_processor = TextProcessor::load(root.join("processor"), model.config())?;
     assert!(processor.encode(" \n\t ").is_err());
@@ -1172,7 +1241,10 @@ async fn check(root: &Path, checkpoint: &Path, device: Device, strict: bool, see
                 checkpoint,
                 device.clone(),
                 LoadOptions {
-                    weight_budget: 1,
+                    resident: clumsy_transformer::ResidentOptions {
+                        weight_budget: 1,
+                        ..Default::default()
+                    },
                     ..Default::default()
                 }
             )
@@ -1183,7 +1255,10 @@ async fn check(root: &Path, checkpoint: &Path, device: Device, strict: bool, see
             checkpoint,
             device,
             LoadOptions {
-                weight_block_bytes: None,
+                resident: clumsy_transformer::ResidentOptions {
+                    weight_block_bytes: None,
+                    ..Default::default()
+                },
                 ..Default::default()
             },
         )
@@ -1278,7 +1353,7 @@ async fn cuda_stock_custom_voice_reference_strict() -> Result<()> {
 async fn generation(root: &Path, checkpoint: &Path, device: Device) -> Result<()> {
     let reference: Reference = serde_json::from_slice(&std::fs::read(root.join("reference-bf16-cuda.json"))?)?;
     let mut answers = SourceArchive::open(root.join(reference.tensor_file)).await?;
-    let model = Model::load(checkpoint, device).await?;
+    let model = Model::load_with_options(checkpoint, device, Default::default()).await?;
     let processor = TextProcessor::load(checkpoint, model.config())?;
     for prompt in &reference.prompts {
         let ids = processor.encode(&prompt.text)?;
@@ -1459,7 +1534,7 @@ async fn cuda_stock_utterance_first_divergence_diagnostic() -> Result<()> {
     let expected_hidden = answers.load_tensor("speech.talker_hidden", &device).await?;
     let expected_logits = answers.load_tensor("speech.talker_logits", &Device::Cpu).await?;
     let expected_predictor = answers.load_tensor("speech.predictor_logits", &Device::Cpu).await?;
-    let model = Model::load(checkpoint, device.clone()).await?;
+    let model = Model::load_with_options(checkpoint, device.clone(), Default::default()).await?;
     let processor = TextProcessor::load(checkpoint, model.config())?;
     let tokens = processor.encode(case["text"].as_str().context("missing text")?)?;
     let conditioning = model
@@ -1559,7 +1634,7 @@ async fn cuda_stock_predictor_frame13_diagnostic() -> Result<()> {
         .load_tensor("speech.talker_hidden", &device)
         .await?
         .narrow(0, 13, 1)?;
-    let model = Model::load(checkpoint, device.clone()).await?;
+    let model = Model::load_with_options(checkpoint, device.clone(), Default::default()).await?;
     let mut observed = Vec::new();
     model
         .predictor_cached_logits_observed(&previous, &CodeFrame::new(frames[13])?, |name, value| {

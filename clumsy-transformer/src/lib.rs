@@ -76,6 +76,7 @@ pub use model::{
     ModelCapabilities,
     ModelLoadOptions,
     ProjectionEncoding,
+    ResidentOptions,
     TransformerConfig,
     TransformerModel,
     UnsupportedArchiveFormat,

@@ -334,7 +334,7 @@ mod tests {
     #[ignore = "requires generated Qwen3-TTS codec fixture and selected device"]
     async fn stream_state_is_compact_and_bounded() -> Result<()> {
         let fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/generated/qwen3_tts_codec");
-        let model = Decoder::load(fixture, Device::from_env()?).await?;
+        let model = Decoder::load_with_options(fixture, Device::from_env()?, Default::default()).await?;
         let c = &model.config().decoder_config;
         let mut stream = model.stream(2, 32)?;
         let bound = c.stream_state_bytes(2)?;

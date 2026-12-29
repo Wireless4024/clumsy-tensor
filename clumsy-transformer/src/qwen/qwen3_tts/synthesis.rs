@@ -45,7 +45,7 @@ pub struct SynthesisOptions {
     pub generation: generator::GenerationOptions,
     /// The same resident weight budget applies separately to each component.
     /// Streaming admits both components together because they remain resident.
-    pub load: codec::LoadOptions,
+    pub load: crate::ResidentOptions,
     /// Extra device workspace beyond the declared cache, activation and output
     /// tensors. This does not purport to bound driver overhead or process RSS.
     pub workspace_bytes: u64,
@@ -222,10 +222,10 @@ impl Synthesizer {
     async fn load_generator(
         &self,
         device: Device,
-        mut options: codec::LoadOptions,
+        mut options: crate::ResidentOptions,
         admit: impl FnOnce(&Placement) -> Result<()>,
     ) -> Result<generator::Model> {
-        let mut policy = crate::ModelLoadOptions::default();
+        let mut policy = crate::model::ComponentWeights::default();
         if let Some(adapter) = &self.adapter {
             options.retained_host_bytes = add(&[options.retained_host_bytes, adapter.host_bytes])?;
             let mut bundle = Bundle::default();
@@ -1096,7 +1096,7 @@ mod tests {
         let loading = decoder.backing("loading/source", Arena::Host { pinned: false }, 19);
         decoder.component("loading", [loading])?;
         let mut options = SynthesisOptions {
-            load: codec::LoadOptions {
+            load: crate::ResidentOptions {
                 retained_host_bytes: 50,
                 ..Default::default()
             },

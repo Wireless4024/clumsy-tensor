@@ -9,14 +9,12 @@ use clumsy_nn::{
     Result,
     SourceArchive,
 };
-use clumsy_transformer::qwen::{
-    image2_1::pipeline::{
-        Event,
-        GenerateOptions,
-        Pipeline,
-        Sources,
-    },
-    qwen3_vl::LoadOptions,
+use clumsy_transformer::ResidentOptions;
+use clumsy_transformer::qwen::image2_1::pipeline::{
+    Event,
+    GenerateOptions,
+    Pipeline,
+    Sources,
 };
 
 #[clumsy_tensor::main]
@@ -36,7 +34,7 @@ async fn main() -> Result<()> {
     if let Some(steps) = args.get(10) {
         options.steps = steps.parse().context("invalid step count")?;
     }
-    let mut pipeline = Pipeline::new(sources, device, LoadOptions::default())?;
+    let mut pipeline = Pipeline::new(sources, device, ResidentOptions::default())?;
     let rgba = pipeline
         .generate_observed(&args[7], latents, options, |event| {
             match event {

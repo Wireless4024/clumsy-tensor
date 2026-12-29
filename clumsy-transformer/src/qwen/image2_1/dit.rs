@@ -38,7 +38,6 @@ use clumsy_nn::{
     LoadMode,
     Module,
     Placement,
-    PlacementOwner,
     Result,
     SourceArchive,
     Tensor,
@@ -78,7 +77,7 @@ pub use reference::{
 
 /// The same single-owner weight/loading policy as the text-conditioning component.
 /// Execution activations and input/output tensors are outside these loading limits.
-pub use crate::qwen::qwen3_vl::LoadOptions;
+use crate::ResidentOptions;
 
 /// The original Image 2.1 topology. This component supports patch size one and
 /// causal conditioning, with BF16 activations and optional encoded projections.
@@ -229,7 +228,7 @@ pub(super) async fn component_source(source: ComponentSource<'_>) -> Result<(Con
 
 impl Transformer {
     pub async fn load(directory: impl AsRef<Path>, device: Device) -> Result<Self> {
-        Self::load_with_options(directory, device, LoadOptions::default()).await
+        Self::load_with_options(directory, device, ResidentOptions::default()).await
     }
     /// Train the selected weights through uncached velocity prediction.
     pub async fn load_for_training(
@@ -237,7 +236,7 @@ impl Transformer {
         device: Device,
         weights: TrainingWeights,
     ) -> Result<Self> {
-        let mut policy = crate::ModelLoadOptions {
+        let mut policy = crate::model::ComponentWeights {
             mode: LoadMode::Training,
             ..Default::default()
         };
@@ -251,12 +250,14 @@ impl Transformer {
             }
         }
         let (config, source) = component_source(ComponentSource::new(directory.as_ref())).await?;
-        Self::from_archive_admitted(config, source, device, LoadOptions::default(), policy, |_| Ok(())).await
+        Self::from_archive_admitted(config, source, device, ResidentOptions::default(), policy, |_| Ok(())).await
     }
-    pub async fn load_with_options(directory: impl AsRef<Path>, device: Device, options: LoadOptions) -> Result<Self> {
-        if let Some(progress) = &options.progress {
-            progress.clear_memory();
-        }
+    pub async fn load_with_options(
+        directory: impl AsRef<Path>,
+        device: Device,
+        options: ResidentOptions,
+    ) -> Result<Self> {
+        options.reset();
         let (config, source) = component_source(ComponentSource::new(directory.as_ref())).await?;
         Self::from_archive(config, source, device, options).await
     }
@@ -264,7 +265,7 @@ impl Transformer {
     pub async fn load_with_adapter(
         directory: impl AsRef<Path>,
         device: Device,
-        options: LoadOptions,
+        options: ResidentOptions,
         adapter: &LoraAdapter,
     ) -> Result<Self> {
         let (config, source) = component_source(ComponentSource::new(directory.as_ref())).await?;
@@ -274,7 +275,7 @@ impl Transformer {
         config: Config,
         source: SourceArchive<'_>,
         device: Device,
-        options: LoadOptions,
+        options: ResidentOptions,
     ) -> Result<Self> {
         Self::from_archive_admitted(config, source, device, options, Default::default(), |_| Ok(())).await
     }
@@ -282,16 +283,13 @@ impl Transformer {
         config: Config,
         source: SourceArchive<'_>,
         device: Device,
-        options: LoadOptions,
-        policy: crate::ModelLoadOptions,
+        options: ResidentOptions,
+        policy: crate::model::ComponentWeights,
         admit: impl FnOnce(&Placement) -> Result<()>,
     ) -> Result<Self> {
-        if let Some(progress) = &options.progress {
-            progress.clear_memory();
-        }
+        let load = options.begin(policy.mode)?;
         config.supports()?;
         let block = config.block()?;
-        options.phase_memory.validate()?;
         let gguf_layout = source.uses_gguf_layout()?;
         if policy.mode == LoadMode::Training && policy.lora.is_none() && policy.weight_qat.is_empty() {
             ensure!(
@@ -355,63 +353,59 @@ impl Transformer {
                 }
             }
         }
-        let policy = crate::ModelLoadOptions {
-            weight_block_bytes: options.weight_block_bytes,
-            phase_memory: options.phase_memory,
-            retained_host_bytes: options.retained_host_bytes,
-            progress: options.progress,
-            ..policy
-        };
-        let loading = crate::model::ResidentLoading::new(&source, &device, &policy);
-        let placement = Placement::from_archive(
-            source.into_owned(),
-            vec![PlacementOwner::new(
-                "transformer",
-                device.clone(),
-                options.weight_budget,
-            )],
-        )?;
-        if let Some(config) = &policy.lora {
-            placement.configure_lora(config)?;
-        }
-        placement.configure_qat_projections(&policy.weight_qat, None)?;
-        for (module, parent) in fused {
-            let hidden = block.intermediate;
-            let shape = [hidden, block.width];
-            placement.declare_leading_region(&format!("{module}.gate_layer.weight"), &parent, 0..hidden, &shape)?;
-            placement.declare_leading_region(&format!("{module}.proj.weight"), &parent, hidden..2 * hidden, &shape)?;
-        }
-        let v = placement.builder(DType::BF16)?.with_bindings(&bindings)?;
-        let inputs = Inputs::load(v.clone(), &config, final_dtype).await?;
-        let mut blocks = Vec::new();
-        for i in 0..config.num_layers {
-            let dtypes = norm_dtypes.get(i).copied().unwrap_or([DType::BF16; 2]);
-            blocks.push(PlacedBlock::load(v.pp(format!("transformer_blocks.{i}")), block, dtypes).await?);
-        }
-        ensure!(
-            config.axes_dims_rope.iter().all(|&v| v > 0 && v.is_multiple_of(2))
-                && config
-                    .axes_dims_rope
-                    .iter()
-                    .try_fold(0usize, |sum, &v| sum.checked_add(v))
-                    == Some(block.head_dim),
-            "Image 2.1 rotary axes must be positive even widths covering a head"
-        );
-        let training = loading
-            .materialize_admitted(&placement, None, || Ok(crate::decoder::StateSpec::default()), admit)
-            .await?;
-        if let Some(progress) = &policy.progress {
-            progress.stage(crate::progress::LoadStage::Ready);
-        }
-        Ok(Self {
-            config,
-            device,
-            placement,
-            inputs,
-            blocks: blocks.into_boxed_slice(),
-            training,
-            activation_checkpointing: false,
-        })
+        load.component("transformer", source, &device)?
+            .load(
+                &policy,
+                admit,
+                async |placement| {
+                    if policy.weight_qat.is_empty() {
+                        placement.configure_qat_projections(&[], None)?;
+                    }
+                    for (module, parent) in fused {
+                        let hidden = block.intermediate;
+                        let shape = [hidden, block.width];
+                        placement.declare_leading_region(
+                            &format!("{module}.gate_layer.weight"),
+                            &parent,
+                            0..hidden,
+                            &shape,
+                        )?;
+                        placement.declare_leading_region(
+                            &format!("{module}.proj.weight"),
+                            &parent,
+                            hidden..2 * hidden,
+                            &shape,
+                        )?;
+                    }
+                    let v = placement.builder(DType::BF16)?.with_bindings(&bindings)?;
+                    let inputs = Inputs::load(v.clone(), &config, final_dtype).await?;
+                    let mut blocks = Vec::new();
+                    for i in 0..config.num_layers {
+                        let dtypes = norm_dtypes.get(i).copied().unwrap_or([DType::BF16; 2]);
+                        blocks.push(PlacedBlock::load(v.pp(format!("transformer_blocks.{i}")), block, dtypes).await?);
+                    }
+                    ensure!(
+                        config.axes_dims_rope.iter().all(|&v| v > 0 && v.is_multiple_of(2))
+                            && config
+                                .axes_dims_rope
+                                .iter()
+                                .try_fold(0usize, |sum, &v| sum.checked_add(v))
+                                == Some(block.head_dim),
+                        "Image 2.1 rotary axes must be positive even widths covering a head"
+                    );
+                    Ok(Self {
+                        config,
+                        device,
+                        placement,
+                        inputs,
+                        blocks: blocks.into_boxed_slice(),
+                        training: None,
+                        activation_checkpointing: false,
+                    })
+                },
+                |model| &mut model.training,
+            )
+            .await
     }
     /// Recompute each transformer block during backward instead of retaining its
     /// activations. Applies to the unobserved velocity calls of a LoRA training

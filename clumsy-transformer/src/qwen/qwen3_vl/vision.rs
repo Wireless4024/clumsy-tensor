@@ -12,7 +12,7 @@
 // limitations under the License.
 // Changes: shared native Qwen vision tower, independently admitted BF16 visual
 // weights and independently owned per-image projections for text conditioning.
-use super::LoadOptions;
+use crate::ResidentOptions;
 use crate::qwen::vision::{
     Geometry,
     Tower,
@@ -25,7 +25,6 @@ use clumsy_nn::{
     DType,
     Device,
     Placement,
-    PlacementOwner,
     Result,
     SourceArchive,
     Tensor,
@@ -163,7 +162,7 @@ pub struct VisionEncoder {
     training: Option<clumsy_nn::VarStore>,
 }
 impl VisionEncoder {
-    pub async fn load(directory: impl AsRef<Path>, device: Device, options: LoadOptions) -> Result<Self> {
+    pub async fn load(directory: impl AsRef<Path>, device: Device, options: ResidentOptions) -> Result<Self> {
         Self::load_mode(directory.as_ref(), device, options, Default::default()).await
     }
     /// Train the dense BF16 tower (`None`) or only the selected visual Linear
@@ -176,7 +175,7 @@ impl VisionEncoder {
         Self::load_mode(
             directory.as_ref(),
             device,
-            LoadOptions::default(),
+            ResidentOptions::default(),
             super::training_policy(lora),
         )
         .await
@@ -184,8 +183,8 @@ impl VisionEncoder {
     async fn load_mode(
         directory: &Path,
         device: Device,
-        options: LoadOptions,
-        policy: crate::ModelLoadOptions,
+        options: ResidentOptions,
+        policy: crate::model::ComponentWeights,
     ) -> Result<Self> {
         let (config, weights) = crate::pretrained::open_sidecar_directory(directory, VisionConfig::from_json).await?;
         Self::from_archive_admitted(config, weights, device, options, policy, |_| Ok(())).await
@@ -194,7 +193,7 @@ impl VisionEncoder {
         config: VisionConfig,
         source: SourceArchive<'_>,
         device: Device,
-        options: LoadOptions,
+        options: ResidentOptions,
     ) -> Result<Self> {
         Self::from_archive_admitted(config, source, device, options, Default::default(), |_| Ok(())).await
     }
@@ -202,42 +201,32 @@ impl VisionEncoder {
         config: VisionConfig,
         source: SourceArchive<'_>,
         device: Device,
-        options: LoadOptions,
-        policy: crate::ModelLoadOptions,
+        options: ResidentOptions,
+        policy: crate::model::ComponentWeights,
         admit: impl FnOnce(&Placement) -> Result<()>,
     ) -> Result<Self> {
-        if let Some(progress) = &options.progress {
-            progress.clear_memory();
-        }
+        let load = options.begin(policy.mode)?;
         config.supports()?;
-        options.phase_memory.validate()?;
         ensure!(
             !source.is_gguf(),
             "Qwen3-VL vision requires dense BF16 safetensors weights"
         );
-        let weight_budget = options.weight_budget;
-        let policy = options.resident_policy(policy);
-        let loading = crate::model::ResidentLoading::new(&source, &device, &policy);
-        let placement = Placement::from_archive(
-            source.into_owned(),
-            vec![PlacementOwner::new("vision", device.clone(), weight_budget)],
-        )?;
-        if let Some(config) = &policy.lora {
-            placement.configure_lora(config)?;
-        }
-        let inner = Tower::declare(&config.tower, placement.clone(), device).await?;
-        placement.require_dense_weights(DType::BF16)?;
-        let training = loading
-            .materialize_admitted(&placement, None, || Ok(crate::decoder::StateSpec::default()), admit)
-            .await?;
-        if let Some(progress) = &policy.progress {
-            progress.stage(crate::progress::LoadStage::Ready);
-        }
-        Ok(Self {
-            config,
-            inner,
-            training,
-        })
+        load.component("vision", source, &device)?
+            .load(
+                &policy,
+                admit,
+                async |placement| {
+                    let inner = Tower::declare(&config.tower, placement.clone(), device).await?;
+                    placement.require_dense_weights(DType::BF16)?;
+                    Ok(Self {
+                        config,
+                        inner,
+                        training: None,
+                    })
+                },
+                |model| &mut model.training,
+            )
+            .await
     }
     pub fn parameters(&self) -> Result<clumsy_nn::Parameters> {
         Ok(self

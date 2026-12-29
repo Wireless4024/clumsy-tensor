@@ -16,7 +16,7 @@ for reproducible numerical qualification.
 | Owner | Input and result |
 | --- | --- |
 | `whisper::Model::load` | Local HF directory or safetensors/index file with adjacent configuration; ordinary resident loading |
-| `Model::load_with_options` | Set `whisper::LoadOptions::mode` to `clumsy_nn::LoadMode::Training` to train the dense F32 weights. With `lora: Some(config)`, `Model::parameters()` exposes only the selected Linear adapter factors. |
+| `Model::load_with_options` | Set `whisper::LoadOptions::resident` for memory limits and progress. Set `mode` to `clumsy_nn::LoadMode::Training` to train the dense F32 weights. With `lora: Some(config)`, `Model::parameters()` exposes only the selected Linear adapter factors. |
 | `Model::encode` | F32 `[num_mel_bins, 2*max_source_positions]` to `[max_source_positions, d_model]` |
 | `Model::decode` | Explicit encoder tensor and decoder-prefix IDs to all logits or the last vocabulary row |
 | `Model::prepare_decoder` | Prepare the encoder keys and values once for repeated full-prefix inference on the same audio |

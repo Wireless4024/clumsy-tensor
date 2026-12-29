@@ -79,14 +79,9 @@ impl TokenModel for Model {
     }
 }
 async fn page(storage: &LaneStorage, index: u32) -> Result<(Vec<u8>, Vec<BF16>)> {
-    let fp8 = storage.pools[0].storages()[0]
-        .narrow(2, index as usize, 1)?
-        .copy()
-        .await?;
-    let bf16 = storage.pools[1].storages()[0]
-        .narrow(2, index as usize * 4, 4)?
-        .copy()
-        .await?;
+    let mut tensors = storage.history_storages();
+    let fp8 = tensors.next().unwrap().narrow(2, index as usize, 1)?.copy().await?;
+    let bf16 = tensors.next().unwrap().narrow(2, index as usize * 4, 4)?.copy().await?;
     Ok((fp8.as_slice::<u8>()?.to_vec(), bf16.as_slice::<BF16>()?.to_vec()))
 }
 #[clumsy_compute_macros::test]

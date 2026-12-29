@@ -118,7 +118,13 @@ impl EncodingPreset {
             .find(|preset| preset.description().id.eq_ignore_ascii_case(name))
             .ok_or_else(|| anyhow::anyhow!("unknown encoding policy {name}; use uniform or balanced"))
     }
-    pub const fn description(self) -> EncodingPresetDescription {
+    pub fn description(self) -> EncodingPresetDescription {
+        static MODEL_TYPES: std::sync::LazyLock<Box<[&str]>> = std::sync::LazyLock::new(|| {
+            super::registered_architectures()
+                .filter(|arch| arch.capabilities.projection_encoding)
+                .map(|arch| arch.model_type)
+                .collect()
+        });
         let mixed = matches!(self, Self::Balanced);
         EncodingPresetDescription {
             id: if mixed { "balanced" } else { "uniform" },
@@ -139,7 +145,7 @@ impl EncodingPreset {
             } else {
                 "Projection-only native export; not a llama.cpp whole-model recipe. Incompatible selected shapes are rejected."
             },
-            model_types: &["smollm3", "qwen3_5_text", "gemma4_text"],
+            model_types: &MODEL_TYPES,
         }
     }
 }
@@ -256,15 +262,7 @@ pub struct ProjectionEncoding {
 }
 impl TransformerConfig {
     pub fn projection_encoding(&self, options: &EncodingOptions) -> Result<ProjectionEncoding> {
-        let layer_count = if let Some(config) = self.downcast_ref::<crate::smollm::smollm3::Config>() {
-            config.decoder.num_hidden_layers
-        } else if let Some(config) = self.downcast_ref::<crate::qwen::qwen3_5::Config>() {
-            config.decoder.num_hidden_layers
-        } else if let Some(config) = self.downcast_ref::<crate::gemma::gemma4::Config>() {
-            config.attention.num_hidden_layers
-        } else {
-            anyhow::bail!("no export encoding policy for {}", self.model_type());
-        };
+        let layer_count = self.projection_layer_count()?;
         ensure!(layer_count > 0, "export encoding requires at least one model layer");
         let tiers = options.tiers()?;
         let mut options = options.clone();
@@ -333,9 +331,7 @@ impl ProjectionEncoding {
 // embeddings, output heads, normalization, bias, convolution, PLE and MTP names
 // intentionally have no projection role here.
 fn projection_role(name: &str) -> Option<(usize, EncodingRole)> {
-    let rest = name
-        .strip_prefix("model.language_model.layers.")
-        .or_else(|| name.strip_prefix("model.layers."))?;
+    let rest = crate::pretrained::text_layer_path(name)?;
     let (layer, rest) = rest.split_once('.')?;
     let layer = layer.parse::<usize>().ok()?;
     let role = match rest.strip_suffix(".weight")? {
@@ -497,12 +493,14 @@ mod tests {
     #[cfg(feature = "ggml")]
     #[test]
     fn family_geometry_validates_selection_before_loading_weights() -> Result<()> {
+        let models = EncodingPreset::Balanced.description().model_types;
         for text in [
             include_str!("../../tests/fixtures/smollm3/config.json"),
             include_str!("../../tests/fixtures/qwen3_5/config.json"),
             include_str!("../../tests/fixtures/gemma4/config.json"),
         ] {
             let config = TransformerConfig::from_json(serde_json::from_str(text)?)?;
+            assert!(models.contains(&config.model_type()));
             let policy = config.projection_encoding(&EncodingOptions::default())?;
             assert!(policy.layer_count > 0);
             for layers in [vec![], vec![0, 0], vec![policy.layer_count]] {

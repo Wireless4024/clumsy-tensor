@@ -144,7 +144,7 @@ impl Config {
         }
         require_assistant_target(source)?;
         ensure!(
-            !matches!(format, KvFormat::Fp8),
+            format.supports_drafted_prefix(),
             "Gemma assistant requires independent KV row scales"
         );
         let config: Self = source.deserialize_metadata(KEY)?;
@@ -331,7 +331,7 @@ impl Head {
                     .forward(
                         &hidden,
                         None,
-                        Some((&mut cache.state.pools[id.pool], id.layer, &batches[id.pool])),
+                        Some(cache.state.history_mut(id, &batches)),
                         None,
                         &rotary,
                         c,

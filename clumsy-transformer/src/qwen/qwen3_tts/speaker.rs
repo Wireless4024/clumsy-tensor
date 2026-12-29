@@ -22,7 +22,6 @@ use clumsy_nn::{
     Device,
     LoadMode,
     Placement,
-    PlacementOwner,
     Result,
     SourceArchive,
     Tensor,
@@ -34,7 +33,6 @@ mod config;
 mod frontend;
 mod layers;
 
-pub use super::codec::LoadOptions;
 pub use config::Config;
 pub use frontend::{
     Frontend,
@@ -55,6 +53,20 @@ use layers::{
 
 const OUTPUT: &str = "speaker_encoder.fc";
 
+#[derive(Clone, Debug, Default)]
+pub struct LoadOptions {
+    pub resident: crate::ResidentOptions,
+    /// Training without a selection optimizes the full dense component.
+    pub mode: clumsy_nn::LoadMode,
+    /// Train only the selected adapter factors.
+    pub lora: Option<clumsy_nn::LoraConfig>,
+    /// Apply captured PEFT factors for frozen inference.
+    pub adapter: Option<clumsy_nn::peft::AdapterFile>,
+    /// Train only `speaker_encoder.fc` using this deployment encoding in every forward.
+    #[cfg(feature = "ggml")]
+    pub output_qat: Option<clumsy_compute::encoding::QuantizedFormat>,
+}
+
 /// This owner loads only speaker_encoder.*. It does not retain a talker,
 /// speech-tokenizer encoder, decoder, cached request or normalized embedding.
 pub struct Encoder {
@@ -71,87 +83,10 @@ pub struct Encoder {
     training: Option<clumsy_nn::VarStore>,
 }
 impl Encoder {
-    pub async fn load(path: impl AsRef<Path>, device: Device) -> Result<Self> {
-        Self::load_with_options(path, device, LoadOptions::default()).await
-    }
     pub async fn load_with_options(path: impl AsRef<Path>, device: Device, options: LoadOptions) -> Result<Self> {
-        Self::load_mode(path.as_ref(), device, options, Default::default()).await
-    }
-    /// Encode with frozen PEFT factors on the Base speaker's pointwise convolutions.
-    pub async fn load_with_adapter(
-        path: impl AsRef<Path>,
-        device: Device,
-        adapter: &clumsy_nn::peft::AdapterFile,
-    ) -> Result<Self> {
-        let (lora, factors) = adapter.read().await?;
-        Self::load_mode(
-            path.as_ref(),
-            device,
-            LoadOptions::default(),
-            crate::ModelLoadOptions {
-                lora: Some(lora),
-                lora_factors: Some(factors),
-                ..Default::default()
-            },
-        )
-        .await
-    }
-    /// Train the dense ECAPA parameters (`None`) or adapters on the encoder's 1×1 convolutions.
-    pub async fn load_for_training(
-        path: impl AsRef<Path>,
-        device: Device,
-        lora: Option<clumsy_nn::LoraConfig>,
-    ) -> Result<Self> {
-        Self::load_mode(
-            path.as_ref(),
-            device,
-            LoadOptions::default(),
-            crate::ModelLoadOptions {
-                mode: LoadMode::Training,
-                lora,
-                ..Default::default()
-            },
-        )
-        .await
-    }
-    /// Train only the BF16 output projection using `format` in each forward. Export
-    /// the speaker weights with `clumsy_nn::ExportRequest::Qat` in full mode;
-    /// [`Self::load`] reopens the archive beside the original `config.json`.
-    #[cfg(feature = "ggml")]
-    pub async fn load_for_output_qat(
-        path: impl AsRef<Path>,
-        device: Device,
-        format: clumsy_compute::encoding::QuantizedFormat,
-    ) -> Result<Self> {
-        Self::load_mode(
-            path.as_ref(),
-            device,
-            LoadOptions::default(),
-            crate::ModelLoadOptions {
-                mode: LoadMode::Training,
-                weight_qat: Box::new([OUTPUT.into()]),
-                weight_qat_format: Some(format),
-                ..Default::default()
-            },
-        )
-        .await
-    }
-    async fn load_mode(
-        path: &Path,
-        device: Device,
-        options: LoadOptions,
-        policy: crate::ModelLoadOptions,
-    ) -> Result<Self> {
+        let path = path.as_ref();
         let config = Config::from_checkpoint(crate::pretrained::checkpoint_sidecar(path)?)?;
-        Self::from_archive_admitted(
-            config,
-            SourceArchive::open(path).await?,
-            device,
-            options,
-            policy,
-            |_| Ok(()),
-        )
-        .await
+        Self::from_archive(config, SourceArchive::open(path).await?, device, options).await
     }
     /// Header-only preflight for the dense Base synthesis checkpoint.
     pub fn source_dtype(source: &SourceArchive<'_>) -> Result<DType> {
@@ -204,96 +139,77 @@ impl Encoder {
         device: Device,
         options: LoadOptions,
     ) -> Result<Self> {
-        Self::from_archive_admitted(config, source, device, options, Default::default(), |_| Ok(())).await
+        let policy = crate::model::ComponentWeights::speech(options.mode, options.lora, options.adapter)?;
+        #[cfg(feature = "ggml")]
+        let policy = match options.output_qat {
+            Some(format) => policy.qat(OUTPUT, format)?,
+            None => policy,
+        };
+        Self::from_archive_admitted(config, source, device, options.resident, policy, |_| Ok(())).await
     }
     pub(crate) async fn from_archive_admitted(
         config: Config,
         source: SourceArchive<'_>,
         device: Device,
-        options: LoadOptions,
-        policy: crate::ModelLoadOptions,
+        options: crate::ResidentOptions,
+        policy: crate::model::ComponentWeights,
         admit: impl FnOnce(&Placement) -> Result<()>,
     ) -> Result<Self> {
         config.validate()?;
-        options.phase_memory.validate()?;
-        ensure!(
-            options.retained_host_bytes <= isize::MAX as u64,
-            "speaker retained host usage exceeds addressable extent"
-        );
-        let dtype = Self::archive_dtype(&source, policy.mode == LoadMode::Inference && policy.lora.is_none())?;
-        let policy = crate::ModelLoadOptions {
-            weight_block_bytes: options.weight_block_bytes,
-            phase_memory: options.phase_memory,
-            retained_host_bytes: options.retained_host_bytes,
-            progress: options.progress,
-            ..policy
-        };
-        if let Some(progress) = &policy.progress {
-            progress.clear_memory();
-        }
-        let loading = crate::model::ResidentLoading::new(&source, &device, &policy);
-        let placement = Placement::from_archive(
-            source.into_owned(),
-            vec![PlacementOwner::new(
-                "qwen3_tts_speaker",
-                device.clone(),
-                options.weight_budget,
-            )],
-        )?;
-        if let Some(config) = &policy.lora {
-            placement.configure_lora(config)?;
-        }
-        #[cfg(feature = "ggml")]
-        if !policy.weight_qat.is_empty() {
-            placement.configure_qat_projections(&policy.weight_qat, policy.weight_qat_format)?;
-        }
-        let v = placement.builder(dtype)?.pp("speaker_encoder");
-        let first = Tdnn::load(
-            v.pp("blocks.0"),
-            config.mel_dim,
-            config.enc_channels[0],
-            config.enc_kernel_sizes[0],
-            config.enc_dilations[0],
-        )
-        .await?;
-        let last = config.enc_channels.len() - 1;
-        let mut residuals = Vec::with_capacity(last - 1);
-        for index in 1..last {
-            residuals.push(Residual::load(v.pp(format!("blocks.{index}")), &config, index).await?);
-        }
-        let width = config.enc_channels[last];
-        let aggregate = Tdnn::load(
-            v.pp("mfa"),
-            width,
-            width,
-            config.enc_kernel_sizes[last],
-            config.enc_dilations[last],
-        )
-        .await?;
-        let pool = Pool::load(v.pp("asp"), width, config.enc_attention_channels).await?;
-        let output = ReflectConv::load(v.pp("fc"), width * 2, config.enc_dim, 1, 1).await?;
-        let training = loading
-            .materialize_admitted(&placement, None, || Ok(crate::decoder::StateSpec::default()), admit)
-            .await?;
-        // Frontend constants are created after request admission. Config::working_bytes
-        // includes their live backing and construction temporaries.
-        let frontend = Frontend::standard(&device).await?;
-        if let Some(progress) = &policy.progress {
-            progress.stage(crate::progress::LoadStage::Ready);
-        }
-        Ok(Self {
-            config,
-            device,
-            dtype,
-            placement,
-            frontend,
-            first,
-            residuals,
-            aggregate,
-            pool,
-            output,
-            training,
-        })
+        let load = options.begin(policy.mode)?;
+        let dtype = Self::archive_dtype(&source, policy.mode == LoadMode::Inference && policy.lora().is_none())?;
+        load.component("qwen3_tts_speaker", source, &device)?
+            .load_with(
+                &policy,
+                admit,
+                async |placement| {
+                    let v = placement.builder(dtype)?.pp("speaker_encoder");
+                    let first = Tdnn::load(
+                        v.pp("blocks.0"),
+                        config.mel_dim,
+                        config.enc_channels[0],
+                        config.enc_kernel_sizes[0],
+                        config.enc_dilations[0],
+                    )
+                    .await?;
+                    let last = config.enc_channels.len() - 1;
+                    let mut residuals = Vec::with_capacity(last - 1);
+                    for index in 1..last {
+                        residuals.push(Residual::load(v.pp(format!("blocks.{index}")), &config, index).await?);
+                    }
+                    let width = config.enc_channels[last];
+                    let aggregate = Tdnn::load(
+                        v.pp("mfa"),
+                        width,
+                        width,
+                        config.enc_kernel_sizes[last],
+                        config.enc_dilations[last],
+                    )
+                    .await?;
+                    let pool = Pool::load(v.pp("asp"), width, config.enc_attention_channels).await?;
+                    let output = ReflectConv::load(v.pp("fc"), width * 2, config.enc_dim, 1, 1).await?;
+                    Ok((config, placement, first, residuals, aggregate, pool, output))
+                },
+                async |(config, placement, first, residuals, aggregate, pool, output), training| {
+                    // Frontend constants are created after request admission. Config::working_bytes
+                    // includes their live backing and construction temporaries.
+                    let frontend = Frontend::standard(&device).await?;
+                    Ok(Self {
+                        config,
+                        device,
+                        dtype,
+                        placement,
+                        frontend,
+                        first,
+                        residuals,
+                        aggregate,
+                        pool,
+                        output,
+                        training,
+                    })
+                },
+            )
+            .await
     }
     /// Trainable speaker parameters only; synthesis loads remain frozen.
     pub fn parameters(&self) -> Result<clumsy_nn::Parameters> {

@@ -46,7 +46,10 @@ mod generation;
 mod hub_reference;
 mod source;
 pub use adapter::AdapterSource;
-pub(crate) use adapter::text_decoder_target;
+pub(crate) use adapter::{
+    text_decoder_target,
+    text_layer_path,
+};
 pub use archive::open_archive;
 pub(crate) use archive::{
     checkpoint_sidecar,

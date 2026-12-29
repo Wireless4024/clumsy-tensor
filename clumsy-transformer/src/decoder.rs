@@ -4,7 +4,7 @@
 //! whole model, then publishes both. Failure/cancellation leaves committed state
 //! intact. Exact full-block prefix reuse is enabled only for history-only models
 //! without retention windows; a recurrent prefix requires its exact checkpoint.
-//! Host snapshots contain active state, not unused capacity. Offload releases page
+//! Host checkpoints contain active state, not unused capacity. Offload releases page
 //! leases and retains the valid lower copy across restore while its budget permits.
 use crate::{
     PreparedLaneInput,
@@ -48,6 +48,7 @@ pub use capacity::{
     CapacityError,
     HostBackupPolicy,
 };
+mod checkpoints;
 #[cfg(test)]
 mod pool_tests;
 mod preparation;
@@ -55,9 +56,14 @@ pub(crate) mod replay;
 mod sampling;
 mod session;
 mod state;
-mod transfers;
 pub(crate) mod tuning;
 pub mod workload;
+pub use checkpoints::{
+    DownloadedSnapshot,
+    RestoredSnapshot,
+    SnapshotDownload,
+    SnapshotRestore,
+};
 pub(crate) use generation::CheckpointCore;
 pub use generation::{
     Admission,
@@ -101,12 +107,6 @@ pub use state::{
     StateTensor,
     TransferRetirement,
     attention_replay_capacity,
-};
-pub use transfers::{
-    DownloadedSnapshot,
-    RestoredSnapshot,
-    SnapshotDownload,
-    SnapshotRestore,
 };
 pub use tuning::{
     ModelTuning,
@@ -182,13 +182,13 @@ impl Default for DecoderConfig {
         }
     }
 }
+/// Logical request passed to the model. [`StateSpec::plan`] resolves physical
+/// page counts from the actual codecs; [`TokenDecoder::usage`] reports them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CacheLayout {
     pub lane_count: u32,
     pub block_size: u32,
     pub blocks_per_lane: u32,
-    pub block_count: u32,
-    pub token_capacity: u32,
     pub max_bytes: u64,
 }
 impl DecoderConfig {
@@ -213,23 +213,10 @@ impl DecoderConfig {
             "decoder dimensions must be positive"
         );
         let blocks_per_lane = self.max_seq_len.div_ceil(self.block_size);
-        // Finite budgets are resolved from the model's encoded state geometry.
-        let block_count = if self.max_cache_bytes == u64::MAX {
-            self.lane_count
-                .checked_mul(blocks_per_lane)
-                .context("decoder block capacity overflow")?
-        } else {
-            0
-        };
-        let token_capacity = block_count
-            .checked_mul(self.block_size)
-            .context("decoder token capacity overflow")?;
         Ok(CacheLayout {
             lane_count: self.lane_count,
             block_size: self.block_size,
             blocks_per_lane,
-            block_count,
-            token_capacity,
             max_bytes: self.max_cache_bytes,
         })
     }
@@ -415,11 +402,11 @@ struct Lane {
     publish_prefixes: bool,
     enabled: bool,
     resident: bool,
-    snapshot: Option<state::StateCheckpoint>,
-    // Until reset or checkout, appends preserve the committed tokens and the
-    // prepared input's identity. The snapshot end selects that exact prefix;
-    // neither the token history nor the input needs a second owner.
     checkpoint: Option<state::StateCheckpoint>,
+    // Until reset or checkout, appends preserve the committed tokens and the
+    // prepared input's identity. The checkpoint end selects that exact prefix;
+    // neither the token history nor the input needs a second owner.
+    anchor: Option<state::StateCheckpoint>,
     // A CPU model may restore prepared inputs by aliasing their host backing.
     // Keep the store charge for as long as the lane can retain those inputs.
     host_objects: Vec<backing::CopyLease>,
@@ -435,9 +422,9 @@ impl Lane {
     }
     fn host_bytes(&self) -> u64 {
         clumsy_tensor::memory::retained_bytes(
-            self.snapshot
+            self.checkpoint
                 .iter()
-                .chain(&self.checkpoint)
+                .chain(&self.anchor)
                 .flat_map(|copy| copy.tensors()),
         )
         .expect("validated checkpoint allocation extent")
@@ -455,8 +442,8 @@ impl Default for Lane {
             publish_prefixes: true,
             enabled: true,
             resident: true,
-            snapshot: None,
             checkpoint: None,
+            anchor: None,
             host_objects: Vec::new(),
         }
     }
@@ -489,7 +476,7 @@ pub struct TokenDecoder<'a, M: TokenModel> {
     layout: CacheLayout,
     cache: M::Cache,
     lanes: Vec<Lane>,
-    tables: Vec<u32>,
+    tables: Box<[u32]>,
     pool: BlockPool,
     reused_tokens: u64,
     workload: Option<WorkloadObserver>,
@@ -516,18 +503,17 @@ impl<'a, M: TokenModel> TokenDecoder<'a, M> {
             "decoder vocabulary does not fit U24 token IDs (maximum reserved for masking)"
         );
         let mut cache = model.allocate_cache(layout).await?;
-        let layout = Self::allocated_layout(layout, &cache)?;
-        let blocks = cache.storage().block_count() as usize;
+        let (host_capacity, tables, pool) = Self::prepare_cache(config, layout, &mut cache)?;
         log::debug!(
-            "decoder_ready lanes={} context={} block_size={} blocks={blocks} cache_bytes={}",
+            "decoder_ready lanes={} context={} block_size={} blocks={} cache_bytes={}",
             config.lane_count,
             config.max_seq_len,
             config.block_size,
+            pool.capacity(),
             cache.storage().allocated_bytes()
         );
         let namespace = model.cache_namespace();
         let namespace_bound = namespace.is_some();
-        let host_capacity = Self::configure_host(config, &mut cache)?;
         Ok(Self {
             host: BackingStore::new(if config.cache_mode == CacheMode::Host {
                 host_capacity
@@ -542,8 +528,8 @@ impl<'a, M: TokenModel> TokenDecoder<'a, M> {
             layout,
             cache,
             lanes: (0..config.lane_count).map(|_| Lane::default()).collect(),
-            tables: Self::logical_tables(layout)?,
-            pool: BlockPool::new(blocks),
+            tables,
+            pool,
             reused_tokens: 0,
             workload: None,
         })
@@ -553,8 +539,8 @@ impl<'a, M: TokenModel> TokenDecoder<'a, M> {
             !self.namespace_bound
                 && self.lanes.iter().all(|lane| lane.tokens.is_empty()
                     && lane.prepared.is_none()
-                    && lane.snapshot.is_none()
                     && lane.checkpoint.is_none()
+                    && lane.anchor.is_none()
                     && lane.resident)
                 && self.pool.is_pristine(),
             "cache namespace can only be bound once before runtime publication"
@@ -563,48 +549,38 @@ impl<'a, M: TokenModel> TokenDecoder<'a, M> {
         self.namespace_bound = true;
         Ok(())
     }
-    fn configure_host(config: DecoderConfig, cache: &mut M::Cache) -> Result<u64> {
+    fn prepare_cache(
+        config: DecoderConfig,
+        layout: CacheLayout,
+        cache: &mut M::Cache,
+    ) -> Result<(u64, Box<[u32]>, BlockPool)> {
         let capacity = config.host_capacity(cache.storage().allocated_bytes())?;
         cache.storage_mut().configure_transfers(capacity)?;
-        Ok(capacity)
-    }
-    fn allocated_layout(mut layout: CacheLayout, cache: &M::Cache) -> Result<CacheLayout> {
         let blocks = cache.storage().block_count();
-        layout.block_count = blocks;
-        layout.token_capacity = blocks
-            .checked_mul(layout.block_size)
-            .context("KV slot capacity overflow")?;
-        Ok(layout)
-    }
-    fn logical_tables(layout: CacheLayout) -> Result<Vec<u32>> {
-        let count = if layout.block_count == 0 {
+        let count = if blocks == 0 {
             0
         } else {
             (layout.lane_count as usize)
                 .checked_mul(layout.blocks_per_lane as usize)
                 .context("logical page table capacity overflow")?
         };
-        Ok(vec![u32::MAX; count])
+        Ok((capacity, vec![u32::MAX; count].into(), BlockPool::new(blocks as usize)))
     }
     fn protected_backing_bytes(&self) -> u64 {
         self.host.protected_bytes_except(self.lanes.iter().flat_map(|lane| {
-            lane.snapshot
+            lane.checkpoint
                 .iter()
-                .chain(&lane.checkpoint)
+                .chain(&lane.anchor)
                 .flat_map(|copy| copy.leases())
                 .chain(&lane.host_objects)
         }))
     }
     pub(crate) async fn reset_kv_cache(&mut self, format: KvFormat) -> Result<()> {
-        let layout = self.config.cache_layout()?;
         // Stage all fallible work before discarding requests or captured execution.
-        let mut cache = self.model.allocate_cache_with_format(layout, format).await?;
-        let layout = Self::allocated_layout(layout, &cache)?;
-        let blocks = cache.storage().block_count() as usize;
-        let tables = Self::logical_tables(layout)?;
-        let host_capacity = Self::configure_host(self.config, &mut cache)?;
+        let mut cache = self.model.allocate_cache_with_format(self.layout, format).await?;
+        let (host_capacity, tables, pool) = Self::prepare_cache(self.config, self.layout, &mut cache)?;
         let resize = self.config.cache_mode == CacheMode::Host && host_capacity != self.host_capacity;
-        // Discarded snapshots need not fit a smaller store. External leases and
+        // Discarded checkpoints need not fit a smaller store. External leases and
         // pending producers must still fit before any lane can be discarded.
         if resize && host_capacity < self.host_capacity {
             let required_bytes = self.protected_backing_bytes();
@@ -624,9 +600,8 @@ impl<'a, M: TokenModel> TokenDecoder<'a, M> {
         }
         self.host_capacity = host_capacity;
         self.cache = cache;
-        self.layout = layout;
         self.tables = tables;
-        self.pool = BlockPool::new(blocks);
+        self.pool = pool;
         self.reused_tokens = 0;
         Ok(())
     }
@@ -646,6 +621,7 @@ impl<'a, M: TokenModel> TokenDecoder<'a, M> {
         self.workload = observer;
         Ok(())
     }
+    /// The logical cache request. For physical block capacity see [`Self::usage`].
     pub fn layout(&self) -> CacheLayout {
         self.layout
     }
@@ -680,12 +656,12 @@ impl<'a, M: TokenModel> TokenDecoder<'a, M> {
             initialized_recurrent_groups: if state.resident {
                 storage.initialized_groups(lane as usize)
             } else {
-                state.snapshot.as_ref().unwrap().initialized_groups()
+                state.checkpoint.as_ref().unwrap().initialized_groups()
             },
             active_bytes: if state.resident {
                 storage.active_bytes(lane as usize, state.tokens.len())?
             } else {
-                state.snapshot.as_ref().unwrap().bytes
+                state.checkpoint.as_ref().unwrap().bytes
             },
             host_bytes: state.host_bytes(),
         })
@@ -732,7 +708,7 @@ impl<'a, M: TokenModel> TokenDecoder<'a, M> {
         ensure!(
             self.lanes
                 .iter()
-                .all(|lane| lane.tokens.is_empty() && lane.snapshot.is_none())
+                .all(|lane| lane.tokens.is_empty() && lane.checkpoint.is_none())
                 && self.cache.storage().transfer_jobs() == 0,
             "backing owner must be attached before lane use"
         );
@@ -823,9 +799,9 @@ impl<'a, M: TokenModel> TokenDecoder<'a, M> {
         self.require_host()?;
         self.namespace_bound = true;
         self.info(lane)?;
-        if self.lanes[lane as usize].snapshot.is_none() {
-            let snapshot = self.snapshot(lane, true).await?;
-            self.lanes[lane as usize].snapshot = Some(snapshot);
+        if self.lanes[lane as usize].checkpoint.is_none() {
+            let checkpoint = self.make_checkpoint(lane, true).await?;
+            self.lanes[lane as usize].checkpoint = Some(checkpoint);
         }
         Ok(())
     }
@@ -839,7 +815,7 @@ impl<'a, M: TokenModel> TokenDecoder<'a, M> {
                 "request and lane preparation identity differ"
             );
         }
-        let additional = if state.snapshot.is_none() && state.resident && !self.host.is_disk() {
+        let additional = if state.checkpoint.is_none() && state.resident && !self.host.is_disk() {
             self.cache.storage().missing_host_bytes(
                 lane as usize,
                 state.tokens.len(),
@@ -884,10 +860,10 @@ impl<'a, M: TokenModel> TokenDecoder<'a, M> {
             }
             None => None,
         };
-        let anchor = state.checkpoint.clone();
-        let snapshot = state.snapshot.as_ref().unwrap().clone();
+        let anchor = state.anchor.clone();
+        let checkpoint = state.checkpoint.as_ref().unwrap().clone();
         let bytes = clumsy_tensor::memory::retained_bytes(
-            snapshot
+            checkpoint
                 .tensors()
                 .chain(prepared.iter().flat_map(PreparedPrompt::tensors))
                 .chain(anchor.iter().flat_map(|copy| copy.tensors())),
@@ -897,7 +873,7 @@ impl<'a, M: TokenModel> TokenDecoder<'a, M> {
             namespace: self.namespace.clone(),
             model_type: std::any::type_name::<M>(),
             tokens: state.tokens.clone(),
-            snapshot,
+            state: checkpoint,
             prepared,
             prepared_prefix: state.prepared_prefix,
             anchor,
@@ -967,9 +943,10 @@ impl<'a, M: TokenModel> TokenDecoder<'a, M> {
                         .all(|token| (token.get() as usize) < self.model.vocab_size())),
             "checkpoint model namespace, context capacity or vocabulary mismatch"
         );
-        self.cache
+        let validated = self
+            .cache
             .storage()
-            .validate_snapshot(&checkpoint.snapshot, checkpoint.tokens.len())?;
+            .validate_checkpoint(checkpoint.state.clone(), checkpoint.tokens.len())?;
         let prepared = match &checkpoint.prepared {
             Some(prompt) => {
                 let restored = self.restore_prompt(prompt, &checkpoint._host_objects).await?;
@@ -989,7 +966,7 @@ impl<'a, M: TokenModel> TokenDecoder<'a, M> {
                 None
             }
         };
-        if let Some(anchor) = &checkpoint.anchor {
+        let anchor = if let Some(anchor) = &checkpoint.anchor {
             let end = anchor.manifest().end();
             ensure!(
                 end > 0 && end <= checkpoint.tokens.len(),
@@ -998,19 +975,20 @@ impl<'a, M: TokenModel> TokenDecoder<'a, M> {
             if let Some(prompt) = &prepared {
                 prompt.validate_checkpoint_prefix(end)?;
             }
-            self.cache.storage().validate_snapshot(anchor, end)?;
-            self.cache.storage().validate_parameters(anchor).await?;
-        }
-        let metadata = transfers::RestoreMetadata {
+            let validated = self.cache.storage().validate_checkpoint(anchor.clone(), end)?;
+            self.cache.storage().validate_parameters(&validated).await?;
+            Some(validated.into_checkpoint())
+        } else {
+            None
+        };
+        let metadata = checkpoints::RestoreMetadata {
             host_objects: checkpoint._host_objects.clone(),
             tokens: checkpoint.tokens.clone(),
             prepared: prepared.clone(),
             prepared_prefix: checkpoint.prepared_prefix,
-            anchor: checkpoint.anchor.clone(),
+            anchor,
         };
-        let job = self
-            .begin_state_restore(lane, checkpoint.snapshot.clone(), metadata)
-            .await?;
+        let job = self.begin_validated_restore(lane, validated, metadata).await?;
         let ready = job.await?.into_result()?;
         self.publish_restore(ready).await?;
         Ok(prepared)
@@ -1026,9 +1004,9 @@ impl<'a, M: TokenModel> TokenDecoder<'a, M> {
         let state = self.lanes.get(lane as usize).context("invalid decoder lane")?;
         ensure!(
             state
-                .snapshot
+                .checkpoint
                 .as_ref()
-                .is_some_and(|snapshot| snapshot.manifest().end() == state.tokens.len()),
+                .is_some_and(|checkpoint| checkpoint.manifest().end() == state.tokens.len()),
             "parking requires a complete current backing"
         );
         self.release(lane);
@@ -1043,8 +1021,8 @@ impl<'a, M: TokenModel> TokenDecoder<'a, M> {
             state.resident,
             "restore or reset a host-only lane before evicting its state"
         );
-        state.snapshot = None;
         state.checkpoint = None;
+        state.anchor = None;
         self.host.clear_unused();
         Ok(())
     }
@@ -1054,19 +1032,19 @@ impl<'a, M: TokenModel> TokenDecoder<'a, M> {
             Some(CapacityError::BackingBudget { .. } | CapacityError::BackingFiles { .. })
         )
     }
-    fn reclaim_checkpoints(&mut self) {
-        // Even a parked lane only needs its current snapshot. Clear unused
+    fn reclaim_anchors(&mut self) {
+        // Even a parked lane only needs its current checkpoint. Clear unused
         // copies too: reusing a cached page can split one disk run into two
         // files even after the checkpoint lease has been dropped.
         for state in &mut self.lanes {
-            state.checkpoint = None;
+            state.anchor = None;
         }
         self.host.clear_unused();
     }
     /// An optional independent copy at a stable rendered boundary. Replacement
     /// drops the older checkpoint before allocating, so both durable copies and
     /// an in-flight download remain within the configured host payload budget.
-    async fn capture_checkpoint(&mut self, lane: u32) -> Result<bool> {
+    async fn capture_anchor(&mut self, lane: u32) -> Result<bool> {
         if self.config.cache_mode == CacheMode::Resident {
             return Ok(false);
         }
@@ -1080,19 +1058,19 @@ impl<'a, M: TokenModel> TokenDecoder<'a, M> {
             prepared.validate_checkpoint_prefix(state.tokens.len())?;
         }
         if state
-            .checkpoint
+            .anchor
             .as_ref()
             .is_some_and(|checkpoint| checkpoint.manifest().end() == state.tokens.len())
         {
             return Ok(true);
         }
-        self.lanes[lane as usize].checkpoint = None;
-        let snapshot = match self.snapshot(lane, false).await {
-            Ok(snapshot) => snapshot,
+        self.lanes[lane as usize].anchor = None;
+        let checkpoint = match self.make_checkpoint(lane, false).await {
+            Ok(checkpoint) => checkpoint,
             Err(error) if Self::backing_full(&error) || error.is::<clumsy_nn::TransferCapacity>() => return Ok(false),
             Err(error) => return Err(error),
         };
-        self.lanes[lane as usize].checkpoint = Some(snapshot);
+        self.lanes[lane as usize].anchor = Some(checkpoint);
         log::debug!(
             "decoder_checkpoint_ready lane={lane} tokens={} bytes={}",
             info.seq_len,
@@ -1100,11 +1078,11 @@ impl<'a, M: TokenModel> TokenDecoder<'a, M> {
         );
         Ok(true)
     }
-    /// Destructively select an already validated checkpoint. Its host snapshot
+    /// Destructively select an already validated checkpoint. Its host copy
     /// remains the last valid copy until retryable `restore` commits device state.
-    fn checkout_checkpoint(&mut self, lane: u32) {
+    fn checkout_anchor(&mut self, lane: u32) {
         let checkpoint = self.lanes[lane as usize]
-            .checkpoint
+            .anchor
             .take()
             .expect("checked lane checkpoint");
         self.release(lane);
@@ -1114,7 +1092,7 @@ impl<'a, M: TokenModel> TokenDecoder<'a, M> {
         state.tokens.truncate(end);
         state.prepared_prefix = state.prepared_prefix_at(end);
         state.prefix = None;
-        state.snapshot = Some(checkpoint);
+        state.checkpoint = Some(checkpoint);
         state.resident = false;
     }
     #[cfg_attr(feature = "fastrace", fastrace::trace(name = "decoder.restore"))]
@@ -1123,7 +1101,7 @@ impl<'a, M: TokenModel> TokenDecoder<'a, M> {
         if info.residency == LaneResidency::Device {
             return Ok(());
         }
-        self.load_snapshot(lane, lane).await
+        self.load_checkpoint(lane, lane).await
     }
     /// Continue an exact whole-lane checkpoint in an empty destination. History
     /// and every recurrent component resume at the same committed position.
@@ -1134,24 +1112,24 @@ impl<'a, M: TokenModel> TokenDecoder<'a, M> {
             "fork needs a different empty destination lane"
         );
         self.download(source).await?;
-        self.load_snapshot(source, lane).await
+        self.load_checkpoint(source, lane).await
     }
-    async fn load_snapshot(&mut self, source: u32, lane: u32) -> Result<()> {
+    async fn load_checkpoint(&mut self, source: u32, lane: u32) -> Result<()> {
         self.require_host()?;
         let source_state = &self.lanes[source as usize];
-        let snapshot = source_state
-            .snapshot
+        let checkpoint = source_state
+            .checkpoint
             .clone()
-            .context("source lane has no host snapshot")?;
-        let metadata = transfers::RestoreMetadata {
+            .context("source lane has no host checkpoint")?;
+        let metadata = checkpoints::RestoreMetadata {
             host_objects: source_state.host_objects.clone(),
             tokens: source_state.tokens.clone(),
             prepared: source_state.prepared.clone(),
             prepared_prefix: source_state.prepared_prefix,
-            anchor: self.lanes[lane as usize].checkpoint.clone(),
+            anchor: self.lanes[lane as usize].anchor.clone(),
         };
         let ready = self
-            .begin_state_restore(lane, snapshot, metadata)
+            .begin_state_restore(lane, checkpoint, metadata)
             .await?
             .await?
             .into_result()?;
@@ -1194,7 +1172,7 @@ impl<'a, M: TokenModel> TokenDecoder<'a, M> {
             state.prefix = Some(prefix);
             state.tokens.extend_from_slice(tokens);
         }
-        state.snapshot = None;
+        state.checkpoint = None;
         self.reused_tokens += state.tokens.len() as u64;
         log::debug!(
             "decoder_prefix_reused lane={lane} requested_tokens={} cached_tokens={}",
@@ -1446,7 +1424,7 @@ impl<'a, M: TokenModel> TokenDecoder<'a, M> {
             let first = lane.tokens.len() / self.config.block_size as usize;
             lane.tokens.extend_from_slice(input.tokens);
             lane.prepared = prepared;
-            lane.snapshot = None;
+            lane.checkpoint = None;
             if lane.prepared.is_none() && self.cache.storage().supports_prefix() {
                 publish(
                     &reservation.pool,
@@ -1623,7 +1601,7 @@ impl<'a, M: TokenModel> TokenDecoder<'a, M> {
         let entry = &mut self.lanes[lane as usize];
         let first = entry.tokens.len() / block_size;
         entry.tokens.extend_from_slice(&tokens[..kept]);
-        entry.snapshot = None;
+        entry.checkpoint = None;
         if self.cache.storage().supports_prefix() {
             publish(&reservation.pool, entry, &mut blocks, first, block_size);
         }

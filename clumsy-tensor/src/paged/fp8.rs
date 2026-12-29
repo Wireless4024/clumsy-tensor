@@ -163,18 +163,6 @@ impl Fp8PagedKv {
     pub fn storage(&self) -> Tensor {
         self.slab.to_tensor()
     }
-    pub fn history_bytes(&self, start: usize, end: usize) -> Result<u64> {
-        ensure!(start <= end, "invalid FP8 history range");
-        let pages = if start == end {
-            0
-        } else {
-            end.div_ceil(self.block_size as usize) - start / self.block_size as usize
-        };
-        (pages as u64)
-            .checked_mul(self.page_bytes as u64)
-            .and_then(|n| n.checked_mul(2))
-            .context("FP8 history byte overflow")
-    }
     pub async fn prepare(&self, sequences: &[KvSequence<'_>]) -> Result<PagedBatch> {
         let max_len = sequences
             .iter()

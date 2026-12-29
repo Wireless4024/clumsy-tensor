@@ -23,6 +23,7 @@ use clumsy_tensor::bytes::{
     from_le_bytes,
     to_le_bytes,
 };
+use clumsy_transformer::ResidentOptions;
 use clumsy_transformer::qwen::{
     image2_1::{
         dit::{
@@ -39,7 +40,6 @@ use clumsy_transformer::qwen::{
     },
     qwen3_vl::{
         Config,
-        LoadOptions,
         TextEncoder,
     },
 };
@@ -392,7 +392,7 @@ async fn stock_gguf_lora_conditioning() -> Result<()> {
         config,
         GgufArchive::open(&weights).await?.into_inference_weight_source()?,
         device.clone(),
-        LoadOptions::default(),
+        ResidentOptions::default(),
     )
     .await?
     .encode(&tokens)
@@ -627,7 +627,7 @@ async fn check(device: Device) -> Result<()> {
         sources.text_encoder.config.clone(),
         sources.text_encoder.weights.fork(),
         device.clone(),
-        LoadOptions::default(),
+        ResidentOptions::default(),
     )
     .await?;
     let expected = TextEncoder::from_archive(
@@ -636,7 +636,7 @@ async fn check(device: Device) -> Result<()> {
             .await?
             .into_inference_weight_source()?,
         device.clone(),
-        LoadOptions::default(),
+        ResidentOptions::default(),
     )
     .await?;
     for ids in [vec![0], vec![0, 3, 3, prepared.encoder.embedding.vocab_size - 1]] {
@@ -672,7 +672,7 @@ async fn check(device: Device) -> Result<()> {
             .await?
             .into_inference_weight_source()?,
         device.clone(),
-        LoadOptions::default(),
+        ResidentOptions::default(),
     )
     .await?;
     let expected = Transformer::from_archive(
@@ -681,7 +681,7 @@ async fn check(device: Device) -> Result<()> {
             .await?
             .into_inference_weight_source()?,
         device.clone(),
-        LoadOptions::default(),
+        ResidentOptions::default(),
     )
     .await?;
     let mut inputs =
@@ -710,7 +710,7 @@ async fn check(device: Device) -> Result<()> {
     );
     drop(actual);
     drop(expected);
-    let mut pipeline = Pipeline::new(sources, device.clone(), LoadOptions::default())?;
+    let mut pipeline = Pipeline::new(sources, device.clone(), ResidentOptions::default())?;
     let (mut live, mut loaded) = (None, 0);
     let output = pipeline
         .generate_observed(
@@ -777,7 +777,7 @@ async fn inference_loaders(device: Device, require_mmq: bool) -> Result<()> {
         prepared.dit.clone(),
         GgufArchive::open(&weights).await?.into_inference_weight_source()?,
         device.clone(),
-        LoadOptions::default(),
+        ResidentOptions::default(),
     )
     .await?;
     let mut inputs =
@@ -854,7 +854,7 @@ async fn inference_loaders(device: Device, require_mmq: bool) -> Result<()> {
             sources.transformer.config,
             sources.transformer.weights,
             device.clone(),
-            LoadOptions::default(),
+            ResidentOptions::default(),
         )
         .await?;
         let mut trace = BTreeMap::new();

@@ -12,6 +12,7 @@ use clumsy_nn::{
         MemoryPolicy,
     },
 };
+use clumsy_transformer::ResidentOptions;
 use clumsy_transformer::{
     PretrainedOptions,
     qwen::qwen3_tts::{
@@ -21,7 +22,6 @@ use clumsy_transformer::{
         codec::{
             Codes,
             Decoder,
-            LoadOptions,
         },
         generator::{
             CodeSelection,
@@ -221,7 +221,7 @@ async fn check(root: &Path, device: Device, seeded: bool) -> Result<()> {
                 .is_err()
         );
         if !seeded {
-            let model = Model::load(&case.checkpoint, device.clone()).await?;
+            let model = Model::load_with_options(&case.checkpoint, device.clone(), Default::default()).await?;
             let text = TextProcessor::load(&case.checkpoint, model.config())?;
             let codes = model
                 .generate_greedy(
@@ -257,7 +257,7 @@ async fn check(root: &Path, device: Device, seeded: bool) -> Result<()> {
                     device.clone(),
                     SynthesisOptions {
                         generation: generation.clone().into(),
-                        load: LoadOptions {
+                        load: ResidentOptions {
                             phase_memory: MemoryPolicy {
                                 host_bytes: Some(1),
                                 ..Default::default()
@@ -471,7 +471,7 @@ async fn streaming_lifecycle(root: &Path, device: Device) -> Result<()> {
         },
         ..Default::default()
     };
-    let model = Model::load(&checkpoint, device.clone()).await?;
+    let model = Model::load_with_options(&checkpoint, device.clone(), Default::default()).await?;
     let processor = TextProcessor::load(&checkpoint, model.config())?;
     let tokens = processor.encode(input)?;
     let expected = model
@@ -563,7 +563,8 @@ async fn streaming_lifecycle(root: &Path, device: Device) -> Result<()> {
     // An independent invocation of the same native codec chunk boundary proves
     // synthesis forwards its exact F32 bits, rather than applying output DSP or
     // an integer conversion. Full-waveform reference parity is checked above.
-    let decoder = Decoder::load(checkpoint.join("speech_tokenizer"), device.clone()).await?;
+    let decoder =
+        Decoder::load_with_options(checkpoint.join("speech_tokenizer"), device.clone(), Default::default()).await?;
     let mut stream = decoder.stream(1, options.max_frames)?;
     let mut expected_bits = Vec::new();
     for frames in expected.frames.chunks(4) {
@@ -637,7 +638,7 @@ async fn streaming_lifecycle(root: &Path, device: Device) -> Result<()> {
             device.clone(),
             SynthesisOptions {
                 generation: options,
-                load: LoadOptions {
+                load: ResidentOptions {
                     phase_memory: MemoryPolicy {
                         host_bytes: Some(1),
                         ..Default::default()

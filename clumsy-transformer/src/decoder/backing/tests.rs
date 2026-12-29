@@ -23,9 +23,9 @@ impl Wake for Signal {
 }
 fn payload(bytes: Vec<u8>) -> Result<CopyValue> {
     let size = bytes.len();
-    Ok(CopyValue::Recurrent(vec![Some(vec![StoredTensor::host(
+    Ok(CopyValue::Recurrent(Box::new([Some(Box::new([StoredTensor::host(
         Tensor::from_vec(bytes, &[size])?,
-    )?])]))
+    )?]))])))
 }
 
 async fn bytes(lease: &CopyLease) -> Result<Vec<u8>> {
@@ -183,11 +183,11 @@ async fn coalesced_allocation_charge_follows_last_required_consumer() -> Result<
     let values = vec![
         (
             a.unwrap(),
-            CopyValue::Recurrent(vec![Some(vec![StoredTensor::host(root.narrow(0, 0, 4)?)?])]),
+            CopyValue::Recurrent(Box::new([Some(Box::new([StoredTensor::host(root.narrow(0, 0, 4)?)?]))])),
         ),
         (
             b.unwrap(),
-            CopyValue::Recurrent(vec![Some(vec![StoredTensor::host(root.narrow(0, 4, 4)?)?])]),
+            CopyValue::Recurrent(Box::new([Some(Box::new([StoredTensor::host(root.narrow(0, 4, 4)?)?]))])),
         ),
     ];
     CopyWriter::publish_batch(values)?;
@@ -223,16 +223,21 @@ async fn merge_keeps_backing_and_pending_producers_under_one_budget() -> Result<
     second.merge(&first)?;
     assert_eq!((second.usage().retained_bytes, second.usage().reserved_bytes), (8, 8));
     assert!(first.same_owner(&second));
+    let third = BackingStore::new(16);
+    third.merge(&first)?;
+    assert!(third.same_owner(&second));
+    assert_eq!(third.usage().reserved_bytes, 8);
     writer.unwrap().publish(payload(vec![2; 8])?)?;
+    assert_eq!(third.usage().reserved_bytes, 0);
     assert_eq!(first.usage().retained_bytes, 16);
     let (reused, duplicate) = first.request(CopyKey::recurrent(&owner, 1), 8)?;
     assert!(duplicate.is_none());
     drop(reused);
-    second.clear_unused();
+    assert!(first.evict_one());
     assert_eq!(second.usage().retained_bytes, 8);
     drop(pending);
-    second.clear_unused();
-    assert_eq!(second.usage().retained_bytes, 0);
+    first.clear_unused_host();
+    assert_eq!(third.usage().retained_bytes, 0);
     Ok(())
 }
 
@@ -242,7 +247,7 @@ async fn abandoned_and_empty_objects_do_not_accumulate_retained_metadata() -> Re
     let owner = Rc::new(());
     for end in 0..128 {
         let (lease, writer) = store.request(CopyKey::recurrent(&owner, end), 0)?;
-        writer.unwrap().publish(CopyValue::Recurrent(vec![None]))?;
+        writer.unwrap().publish(CopyValue::Recurrent(Box::new([None])))?;
         drop(lease);
     }
     assert_eq!(store.usage().objects, 0);

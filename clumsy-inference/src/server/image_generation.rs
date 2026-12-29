@@ -43,26 +43,24 @@ mod enabled {
         DType,
         Rng,
     };
-    use clumsy_transformer::qwen::{
-        image2_1::{
-            dit::LoraAdapter,
-            pipeline::{
-                ComponentSource,
-                Event,
-                GenerateOptions,
-                Phase,
-                Pipeline,
-                ReferencePixels,
-                Sources,
-                Workspace,
-            },
-            vae::{
-                DecodeOptions,
-                EncodeOptions,
-                rgba8_from_planar,
-            },
+    use clumsy_transformer::ResidentOptions;
+    use clumsy_transformer::qwen::image2_1::{
+        dit::LoraAdapter,
+        pipeline::{
+            ComponentSource,
+            Event,
+            GenerateOptions,
+            Phase,
+            Pipeline,
+            ReferencePixels,
+            Sources,
+            Workspace,
         },
-        qwen3_vl::LoadOptions,
+        vae::{
+            DecodeOptions,
+            EncodeOptions,
+            rgba8_from_planar,
+        },
     };
     use image::ImageEncoder;
     use std::path::Path;
@@ -174,8 +172,8 @@ mod enabled {
                 adapter,
             })
         }
-        fn loading(&self, retained_host_bytes: u64) -> LoadOptions {
-            LoadOptions {
+        fn loading(&self, retained_host_bytes: u64) -> ResidentOptions {
+            ResidentOptions {
                 phase_memory: self.phase_memory,
                 retained_host_bytes,
                 ..Default::default()
@@ -185,7 +183,7 @@ mod enabled {
             &self,
             sources: OpenedSources,
             device: Device,
-            loading: LoadOptions,
+            loading: ResidentOptions,
         ) -> Result<Pipeline, ApiError> {
             let pipeline = Pipeline::new(sources.components, device, loading)
                 .map_err(|e| ApiError::invalid("configuration", format!("{e:#}")))?;
@@ -197,7 +195,7 @@ mod enabled {
         async fn pipeline(
             &self,
             device: Device,
-            loading: LoadOptions,
+            loading: ResidentOptions,
             prompt: Option<&str>,
             references: &[ReferencePixels],
         ) -> Result<Pipeline, ApiError> {
@@ -528,7 +526,7 @@ mod enabled {
     // spend the same RAM and pinned limits as every image phase. Pinned bytes
     // are already part of the total; only reduce the separate pinned allowance.
     fn retain_host(
-        loading: &mut LoadOptions,
+        loading: &mut ResidentOptions,
         bundle: &Bundle,
         policy: MemoryPolicy,
         pinned_bytes: &mut u64,
@@ -565,7 +563,7 @@ mod enabled {
         cancel: &Rc<engine::Cancellation>,
         config: &Configured,
         workspace: u64,
-    ) -> Result<LoadOptions, ApiError> {
+    ) -> Result<ResidentOptions, ApiError> {
         let device = config.selector;
         if device == DeviceSelector::Cpu
             || shared
@@ -620,7 +618,7 @@ mod enabled {
         references: &[ReferencePixels],
         parameters: &Parameters,
         state: &State,
-        loading: LoadOptions,
+        loading: ResidentOptions,
     ) -> Result<GeneratedImage, ApiError> {
         let settings = &config.settings;
         let pipeline = settings

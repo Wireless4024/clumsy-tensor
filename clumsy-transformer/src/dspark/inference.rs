@@ -132,7 +132,7 @@ impl Attached {
             end as usize <= self.max_positions && end <= step.max_seq_len,
             "DSpark drafts exceed the context limit"
         );
-        let device = state.pools[id.pool].device();
+        let device = state.history_device(id);
         let previous = Tensor::from_slice_on(&[anchor.get()], &[1], device).await?;
         let anchor_row = embed(anchor.get(), &previous).await?;
         let masks = if count > 1 {
@@ -159,21 +159,15 @@ impl Attached {
         #[cfg(any(feature = "cuda", feature = "hip"))]
         if let Some(replay) = replay.filter(|_| !state.has_transfers()) {
             let capacity = state.replay_capacity(end, step.max_seq_len)?;
+            let (pool, layer) = state.history_pool_mut(id);
             return replay
-                .propose(
-                    &self.drafter,
-                    &query,
-                    &mut state.pools[id.pool],
-                    id.layer,
-                    &sequences,
-                    capacity,
-                )
+                .propose(&self.drafter, &query, pool, layer, &sequences, capacity)
                 .await;
         }
-        let pool = &mut state.pools[id.pool];
+        let (pool, layer) = state.history_pool_mut(id);
         let batch = pool.prepare_capacity(&sequences, end).await?;
         let markov = self.drafter.markov(pool.device()).await?;
-        let proposals = query.run(&self.drafter, pool, id.layer, &batch, &markov).await;
+        let proposals = query.run(&self.drafter, pool, layer, &batch, &markov).await;
         markov.finish().await?;
         proposals
     }

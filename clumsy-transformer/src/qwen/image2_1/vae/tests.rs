@@ -80,7 +80,7 @@ async fn configuration_and_score_bounds() -> Result<()> {
             config,
             SourceArchive::from_bytes(&bytes)?,
             Device::Cpu,
-            LoadOptions::default(),
+            ResidentOptions::default(),
         )
         .await
         .err()
@@ -378,7 +378,7 @@ async fn loading_admission_and_original_config() -> Result<()> {
         Decoder::load_with_options(
             fixture().join("vae"),
             Device::Cpu,
-            LoadOptions {
+            ResidentOptions {
                 weight_budget: 1,
                 progress: Some(progress.clone()),
                 ..Default::default()
@@ -399,7 +399,7 @@ async fn loading_admission_and_original_config() -> Result<()> {
             Config::from_json(config_json())?,
             SourceArchive::open(fixture().join("wide-attention.safetensors")).await?,
             Device::Cpu,
-            LoadOptions::default()
+            ResidentOptions::default()
         )
         .await
         .is_err()

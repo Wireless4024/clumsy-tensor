@@ -8,9 +8,9 @@ loads, executes and releases one heavy component at a time on the same `Device`.
 ## Open sources and generate
 
 ```rust,ignore
-use clumsy_transformer::qwen::{
-    image2_1::pipeline::{GenerateOptions, Pipeline, Sources},
-    qwen3_vl::LoadOptions,
+use clumsy_transformer::{
+    qwen::image2_1::pipeline::{GenerateOptions, Pipeline, Sources},
+    ResidentOptions,
 };
 
 let sources = Sources::open(
@@ -20,7 +20,7 @@ let sources = Sources::open(
     prepared_vae_path, // explicit Decoder::prepare output, or a dense BF16 directory
     directory.join("scheduler"),
 ).await?;
-let mut pipeline = Pipeline::new(sources, device, LoadOptions::default())?;
+let mut pipeline = Pipeline::new(sources, device, ResidentOptions::default())?;
 let options = GenerateOptions::new(prefix_cache_byte_limit); // 40 steps
 let rgba = pipeline.generate("A red cube.", initial_latents, options).await?;
 ```
@@ -39,7 +39,7 @@ original F32 VAE checkpoints explicitly with
 The pipeline requires file-backed archives and rejects in-memory sources in its
 constructor: forking owned bytes would copy a complete payload before phase
 admission. Standalone component APIs retain their existing in-memory support.
-Other caller-owned host backing belongs in `LoadOptions::retained_host_bytes`.
+Other caller-owned host backing belongs in `ResidentOptions::retained_host_bytes`.
 
 `Pipeline::new` rejects unsupported component modes and checks that the text
 feature widths and latent channels match. For reference images, it also checks
@@ -203,7 +203,7 @@ live tensors, planned outputs, prefix K/V and explicit workspace reserve through
 Live storage is charged once and is excluded from additional device allocation
 demand. Native pool credit is evaluated once for each combined phase. The next
 phase is checked after the previous model has been dropped and stream-ordered
-frees have completed. The supplied `LoadOptions` policy applies to every phase;
+frees have completed. The supplied `ResidentOptions` policy applies to every phase;
 `weight_budget` remains the component's resident weight budget.
 
 `GenerateOptions::workspace` declares extra simultaneous execution backing for

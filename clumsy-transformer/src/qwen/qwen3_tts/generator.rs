@@ -24,7 +24,6 @@ use clumsy_nn::{
     Linear,
     Module,
     Placement,
-    PlacementOwner,
     Result,
     SourceArchive,
     Tensor,
@@ -38,7 +37,6 @@ mod config;
 mod generation;
 mod sampling;
 mod text;
-pub use super::codec::LoadOptions;
 use crate::qwen::dense::{
     Cache,
     Transformer,
@@ -61,6 +59,20 @@ pub use text::TextProcessor;
 
 #[cfg(feature = "ggml")]
 const CODEC_HEAD: &str = "talker.codec_head";
+
+#[derive(Clone, Debug, Default)]
+pub struct LoadOptions {
+    pub resident: crate::ResidentOptions,
+    /// Training without a selection optimizes the full dense component.
+    pub mode: clumsy_nn::LoadMode,
+    /// Train only the selected adapter factors.
+    pub lora: Option<clumsy_nn::LoraConfig>,
+    /// Apply captured PEFT factors for frozen inference.
+    pub adapter: Option<clumsy_nn::peft::AdapterFile>,
+    /// Train only `talker.codec_head` using this deployment encoding in every forward.
+    #[cfg(feature = "ggml")]
+    pub codec_head_qat: Option<clumsy_compute::encoding::QuantizedFormat>,
+}
 
 /// Tokenized conditioning for the native generator. Design IDs use Qwen's
 /// complete user-role instruction wrapper; speech IDs use the assistant wrapper.
@@ -127,89 +139,10 @@ pub struct Model {
     training: Option<clumsy_nn::VarStore>,
 }
 impl Model {
-    pub async fn load(path: impl AsRef<Path>, device: Device) -> Result<Self> {
-        Self::load_with_options(path, device, LoadOptions::default()).await
-    }
     pub async fn load_with_options(path: impl AsRef<Path>, device: Device, options: LoadOptions) -> Result<Self> {
-        Self::load_mode(path.as_ref(), device, options, Default::default()).await
-    }
-    /// Train the dense BF16 generator or only the selected Linear factors on known frames.
-    pub async fn load_for_training(
-        path: impl AsRef<Path>,
-        device: Device,
-        lora: Option<clumsy_nn::LoraConfig>,
-    ) -> Result<Self> {
-        Self::load_mode(
-            path.as_ref(),
-            device,
-            LoadOptions::default(),
-            crate::ModelLoadOptions {
-                mode: clumsy_nn::LoadMode::Training,
-                lora,
-                ..Default::default()
-            },
-        )
-        .await
-    }
-    /// Apply separately saved Linear factors on the original generator. Unlike
-    /// a Base-to-CustomVoice preset package, this does not install speaker rows
-    /// or change the configured voices.
-    pub async fn load_with_adapter(
-        path: impl AsRef<Path>,
-        device: Device,
-        adapter: &clumsy_nn::peft::AdapterFile,
-    ) -> Result<Self> {
-        let (lora, factors) = adapter.read().await?;
-        Self::load_mode(
-            path.as_ref(),
-            device,
-            LoadOptions::default(),
-            crate::ModelLoadOptions {
-                lora: Some(lora),
-                lora_factors: Some(factors),
-                ..Default::default()
-            },
-        )
-        .await
-    }
-    /// Train only the BF16 first-code output head using `format` in each forward.
-    /// Export the packed generator with `clumsy_nn::ExportRequest::Qat` (Full);
-    /// [`Self::load`] reopens it beside the original `config.json`.
-    #[cfg(feature = "ggml")]
-    pub async fn load_for_codec_head_qat(
-        path: impl AsRef<Path>,
-        device: Device,
-        format: clumsy_compute::encoding::QuantizedFormat,
-    ) -> Result<Self> {
-        Self::load_mode(
-            path.as_ref(),
-            device,
-            LoadOptions::default(),
-            crate::ModelLoadOptions {
-                mode: clumsy_nn::LoadMode::Training,
-                weight_qat: Box::new([CODEC_HEAD.into()]),
-                weight_qat_format: Some(format),
-                ..Default::default()
-            },
-        )
-        .await
-    }
-    async fn load_mode(
-        path: &Path,
-        device: Device,
-        options: LoadOptions,
-        policy: crate::ModelLoadOptions,
-    ) -> Result<Self> {
+        let path = path.as_ref();
         let config = Config::from_json(crate::pretrained::checkpoint_sidecar(path)?)?;
-        Self::from_archive_admitted(
-            config,
-            SourceArchive::open(path).await?,
-            device,
-            options,
-            policy,
-            |_| Ok(()),
-        )
-        .await
+        Self::from_archive(config, SourceArchive::open(path).await?, device, options).await
     }
     pub async fn from_archive(
         config: Config,
@@ -217,22 +150,24 @@ impl Model {
         device: Device,
         options: LoadOptions,
     ) -> Result<Self> {
-        Self::from_archive_admitted(config, source, device, options, Default::default(), |_| Ok(())).await
+        let policy = crate::model::ComponentWeights::speech(options.mode, options.lora, options.adapter)?;
+        #[cfg(feature = "ggml")]
+        let policy = match options.codec_head_qat {
+            Some(format) => policy.qat(CODEC_HEAD, format)?,
+            None => policy,
+        };
+        Self::from_archive_admitted(config, source, device, options.resident, policy, |_| Ok(())).await
     }
     pub(crate) async fn from_archive_admitted(
         config: Config,
         source: SourceArchive<'_>,
         device: Device,
-        options: LoadOptions,
-        policy: crate::ModelLoadOptions,
+        options: crate::ResidentOptions,
+        policy: crate::model::ComponentWeights,
         admit: impl FnOnce(&Placement) -> Result<()>,
     ) -> Result<Self> {
         config.supports()?;
-        options.phase_memory.validate()?;
-        ensure!(
-            options.retained_host_bytes <= isize::MAX as u64,
-            "TTS retained host usage exceeds addressable extent"
-        );
+        let load = options.begin(policy.mode)?;
         ensure!(!source.is_gguf(), "Qwen3-TTS requires BF16 safetensors");
         // Native aliases are generator names too, even when the backing tensor
         // is stored outside `talker.`. Check the representation placement will use.
@@ -258,7 +193,7 @@ impl Model {
                     && info.name == *name
                     && !state.aliases.values().any(|target| target == name)
                     && policy.mode == clumsy_nn::LoadMode::Inference
-                    && policy.lora.is_none()
+                    && policy.lora().is_none()
                 {
                     continue;
                 }
@@ -269,32 +204,16 @@ impl Model {
             ensure!(dense, "TTS tensor {name} must retain BF16 storage");
         }
         drop(state);
-        let policy = crate::ModelLoadOptions {
-            weight_block_bytes: options.weight_block_bytes,
-            phase_memory: options.phase_memory,
-            retained_host_bytes: options.retained_host_bytes,
-            progress: options.progress,
-            ..policy
-        };
-        if let Some(progress) = &policy.progress {
-            progress.clear_memory();
-        }
-        let loading = crate::model::ResidentLoading::new(&source, &device, &policy);
-        let placement = Placement::from_archive(
-            source.into_owned(),
-            vec![PlacementOwner::new(
-                "qwen3_tts_generator",
-                device.clone(),
-                options.weight_budget,
-            )],
-        )?;
-        if let Some(config) = &policy.lora {
-            placement.configure_lora(config)?;
-        }
-        #[cfg(feature = "ggml")]
-        if !policy.weight_qat.is_empty() {
-            placement.configure_qat_projections(&policy.weight_qat, policy.weight_qat_format)?;
-        }
+        load.component("qwen3_tts_generator", source, &device)?
+            .load(
+                &policy,
+                admit,
+                async |placement| Self::declare(config, placement, device).await,
+                |model| &mut model.training,
+            )
+            .await
+    }
+    async fn declare(config: Config, placement: Placement, device: Device) -> Result<Self> {
         let v = placement.builder(DType::BF16)?.pp("talker");
         let c = &config.talker_config;
         let h = c.stack.backbone.hidden_size;
@@ -360,12 +279,6 @@ impl Model {
                 .await?,
             );
         }
-        let training = loading
-            .materialize_admitted(&placement, None, || Ok(crate::decoder::StateSpec::default()), admit)
-            .await?;
-        if let Some(progress) = &policy.progress {
-            progress.stage(crate::progress::LoadStage::Ready);
-        }
         Ok(Self {
             config,
             device,
@@ -381,7 +294,7 @@ impl Model {
             predictor_projection,
             predictor_embeddings,
             predictor_heads,
-            training,
+            training: None,
         })
     }
     pub fn config(&self) -> &Config {

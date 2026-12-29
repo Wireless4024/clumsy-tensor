@@ -492,7 +492,7 @@ async fn check_batched_decoder(model: &Model, reference: &Reference) -> Result<(
     .await?;
     let storage = single_storage(decoder.cache());
     assert_eq!(storage.dtype(), DType::BF16);
-    assert_eq!(decoder.layout().token_capacity, 18);
+    assert_eq!(decoder.usage().capacity_blocks, 9);
     let config = model.config();
     assert_eq!(
         storage.numel(),

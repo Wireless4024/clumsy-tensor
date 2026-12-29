@@ -379,11 +379,14 @@ async fn bounded_requests_admission_and_retry() -> Result<()> {
     let denied = TranscribeOptions {
         max_new_tokens: 2,
         load: LoadOptions {
-            phase_memory: MemoryPolicy {
-                host_bytes: Some(1),
+            resident: clumsy_transformer::ResidentOptions {
+                phase_memory: MemoryPolicy {
+                    host_bytes: Some(1),
+                    ..Default::default()
+                },
+                progress: Some(progress.clone()),
                 ..Default::default()
             },
-            progress: Some(progress.clone()),
             ..Default::default()
         },
         ..Default::default()
@@ -417,7 +420,10 @@ async fn bounded_requests_admission_and_retry() -> Result<()> {
                     language: forced.map(str::to_owned),
                     prompt: Some("Clumsy Tensor".into()),
                     load: LoadOptions {
-                        progress: Some(progress.clone()),
+                        resident: clumsy_transformer::ResidentOptions {
+                            progress: Some(progress.clone()),
+                            ..Default::default()
+                        },
                         ..Default::default()
                     },
                     ..Default::default()

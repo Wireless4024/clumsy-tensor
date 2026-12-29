@@ -31,7 +31,9 @@ use clumsy_nn::{
 };
 use clumsy_runtime::fs::{
     File,
+    IoStats,
     OpenOptions,
+    RouteStats,
 };
 use serde::{
     Deserialize,
@@ -81,7 +83,7 @@ pub struct DiskCacheConfig {
     /// owners. Unix admission also leaves headroom below the soft process limit.
     pub capacity_files: usize,
     pub host_bytes: u64,
-    pub namespace: String,
+    pub namespace: Box<str>,
 }
 impl DiskCacheConfig {
     pub const DEFAULT_CAPACITY_FILES: usize = 1024;
@@ -151,6 +153,15 @@ fn descriptor_pressure(error: &anyhow::Error) -> bool {
         false
     }
 }
+fn discard_index(path: PathBuf, error: &anyhow::Error) -> Result<()> {
+    std::fs::remove_file(path)?;
+    if descriptor_pressure(error) {
+        log::debug!("evicted optional KV record under descriptor pressure: {error:#}");
+    } else {
+        log::debug!("ignored optional KV record: {error:#}");
+    }
+    Ok(())
+}
 struct DirectoryLock(std::fs::File);
 impl Drop for DirectoryLock {
     fn drop(&mut self) {
@@ -169,6 +180,31 @@ struct Directory {
     poisoned: Cell<bool>,
     quarantine: RefCell<Vec<Rc<dyn Any>>>,
     files: Rc<FileBudget>,
+}
+impl Directory {
+    fn ensure_writable(&self) -> Result<()> {
+        ensure!(
+            !self.poisoned.get(),
+            "disk backing has unreclaimed files; reopen it before further writes"
+        );
+        Ok(())
+    }
+    fn open_failed(&self) {
+        let failures = &self.files.open_failures;
+        failures.set(failures.get() + 1);
+    }
+    fn record(self: &Rc<Self>, files: FileReservation, path: PathBuf, metadata: RecordMetadata) -> Rc<Record> {
+        Rc::new(Record {
+            directory: self.clone(),
+            _files: files,
+            name: metadata.name,
+            path: RefCell::new(path),
+            bytes: Cell::new(metadata.bytes),
+            checksums: RefCell::new(metadata.checksums),
+            published_refs: Cell::new(0),
+            charge: RefCell::new(None),
+        })
+    }
 }
 pub(super) struct Record {
     directory: Rc<Directory>,
@@ -243,9 +279,9 @@ impl PendingFile {
     }
 }
 struct SavedEntry {
-    tokens: Vec<U24>,
+    tokens: Box<[U24]>,
     data: StateData,
-    records: Vec<Rc<Record>>,
+    records: Box<[Rc<Record>]>,
     path: PathBuf,
     directory: Rc<Directory>,
 }
@@ -265,16 +301,20 @@ impl Drop for SavedEntry {
         }
     }
 }
+struct QueueObservation {
+    owner: Weak<()>,
+    pools: Box<[IoStats]>,
+}
 pub(super) struct DiskBackend {
     directory: Rc<Directory>,
-    namespace: String,
+    namespace: Box<str>,
     saved: RefCell<Vec<SavedEntry>>,
     pub(super) restart_hits: Cell<u64>,
     pub(super) prefix_restores: Cell<u64>,
     pub(super) restart_rejected: Cell<u64>,
     pub(super) publication_failures: Cell<u64>,
-    io: Cell<[u64; 23]>,
-    observed: RefCell<HashMap<usize, (Weak<()>, [u64; 23])>>,
+    io: Cell<IoStats>,
+    observed: RefCell<HashMap<usize, QueueObservation>>,
     registration_errors: RefCell<Vec<String>>,
 }
 impl Drop for DiskBackend {
@@ -309,7 +349,7 @@ fn managed_name(value: &str, prefix: &str, extension: &str) -> bool {
             .all(|(part, length)| part.len() == length && part.bytes().all(|b| b.is_ascii_hexdigit()))
 }
 impl DiskBackend {
-    pub(super) async fn open(config: &DiskCacheConfig) -> Result<Self> {
+    pub(super) async fn open(config: DiskCacheConfig) -> Result<Self> {
         ensure!(
             config.capacity_bytes > 0
                 && config.capacity_files > 0
@@ -318,7 +358,7 @@ impl DiskBackend {
             "disk backing needs positive payload and file budgets and an immutable namespace"
         );
         let capacity = file_capacity(config.capacity_files)?;
-        let path = config.directory.clone();
+        let path = config.directory;
         let selected = path.clone();
         let lock = clumsy_runtime::run_blocking(move || -> std::io::Result<_> {
             std::fs::create_dir_all(&selected)?;
@@ -348,13 +388,13 @@ impl DiskBackend {
                     open_failures: Cell::new(0),
                 }),
             }),
-            namespace: config.namespace.clone(),
+            namespace: config.namespace,
             saved: RefCell::new(Vec::new()),
             restart_hits: Cell::new(0),
             prefix_restores: Cell::new(0),
             restart_rejected: Cell::new(0),
             publication_failures: Cell::new(0),
-            io: Cell::new([0; 23]),
+            io: Cell::new(IoStats::default()),
             observed: RefCell::new(HashMap::new()),
             registration_errors: RefCell::new(Vec::new()),
         })
@@ -390,10 +430,7 @@ impl DiskBackend {
     }
     pub(super) async fn create(&self, files: FileReservation) -> Result<PendingFile> {
         assert!(files.count == 1 && Rc::ptr_eq(&files.budget, &self.directory.files));
-        ensure!(
-            !self.directory.poisoned.get(),
-            "disk backing has unreclaimed files; reopen it before further writes"
-        );
+        self.directory.ensure_writable()?;
         let name = unique("kv", "data");
         let path = self.directory.path.join(format!("{name}.partial"));
         let file = OpenOptions::new()
@@ -402,22 +439,16 @@ impl DiskBackend {
             .create_new(true)
             .open(&path)
             .await
-            .inspect_err(|_| {
-                self.directory
-                    .files
-                    .open_failures
-                    .set(self.directory.files.open_failures.get() + 1)
-            })?;
-        let record = Rc::new(Record {
-            directory: self.directory.clone(),
-            _files: files,
-            name,
-            path: RefCell::new(path),
-            bytes: Cell::new(0),
-            checksums: RefCell::new(Vec::new()),
-            published_refs: Cell::new(0),
-            charge: RefCell::new(None),
-        });
+            .inspect_err(|_| self.directory.open_failed())?;
+        let record = self.directory.record(
+            files,
+            path,
+            RecordMetadata {
+                name,
+                bytes: 0,
+                checksums: Vec::new(),
+            },
+        );
         Ok(PendingFile { file, record })
     }
     pub(super) fn evict_one(&self) -> bool {
@@ -434,71 +465,52 @@ impl DiskBackend {
     }
     pub(super) fn observe_io(&self, queue: &clumsy_nn::TransferQueue) {
         let identity = queue.observation_identity();
-        let mut latest = [0u64; 23];
-        for stats in queue.file_io_stats() {
-            for (index, route) in [stats.fixed, stats.ordinary, stats.worker, stats.standard]
-                .into_iter()
-                .enumerate()
-            {
-                for (column, value) in [
-                    route.reads,
-                    route.writes,
-                    route.completions,
-                    route.completed_bytes,
-                    route.errors,
-                ]
-                .into_iter()
-                .enumerate()
-                {
-                    latest[index * 5 + column] = latest[index * 5 + column].saturating_add(value);
-                }
-            }
-            for (index, value) in [stats.staging_copy_bytes, stats.region_splits, stats.fallback_selections]
-                .into_iter()
-                .enumerate()
-            {
-                latest[20 + index] = latest[20 + index].saturating_add(value);
-            }
-        }
+        let latest = queue.file_io_stats();
         let mut observed = self.observed.borrow_mut();
-        observed.retain(|_, (owner, _)| owner.strong_count() != 0);
-        let previous = observed
-            .insert(identity.as_ptr() as usize, (identity, latest))
-            .map_or([0; 23], |(_, stats)| stats);
+        observed.retain(|_, observation| observation.owner.strong_count() != 0);
+        let observation = observed
+            .entry(identity.as_ptr() as usize)
+            .or_insert_with(|| QueueObservation {
+                owner: identity,
+                pools: Box::default(),
+            });
         let mut total = self.io.get();
-        for i in 0..23 {
-            total[i] = total[i].saturating_add(latest[i].saturating_sub(previous[i]));
+        for (index, stats) in latest.iter().enumerate() {
+            total.merge(stats.since(observation.pools.get(index).copied().unwrap_or_default()));
         }
+        observation.pools = latest;
         self.io.set(total);
         *self.registration_errors.borrow_mut() = queue.file_registration_errors();
     }
     pub(super) fn status(&self, usage: super::BackingUsage) -> serde_json::Value {
         let stats = self.io.get();
         let files = &self.directory.files;
-        let route = |index| {
-            serde_json::json!({"reads":stats[index],"writes":stats[index+1],
-            "completions":stats[index+2],"completed_bytes":stats[index+3],"errors":stats[index+4]})
+        let route = |s: RouteStats| {
+            serde_json::json!({"reads":s.reads,"writes":s.writes,
+                "completions":s.completions,"completed_bytes":s.completed_bytes,"errors":s.errors})
         };
         serde_json::json!({"usage":usage,"optional_checkpoints":self.saved.borrow().len(),
             "prefix_matches":self.restart_hits.get(),"prefix_restores":self.prefix_restores.get(),"rejected_checkpoints":self.restart_rejected.get(),
             "publication_failures":self.publication_failures.get(),"reclamation_blocked":self.directory.poisoned.get(),
             "files":{"configured":files.configured,"capacity":files.capacity,"used":files.used.get(),
                 "peak":files.peak.get(),"admission_failures":files.failures.get(),"open_failures":files.open_failures.get()},
-            "io":{"fixed":route(0),"ordinary":route(5),"worker":route(10),"standard":route(15),
-                "staging_copy_bytes":stats[20],"region_splits":stats[21],"fallback_selections":stats[22],
+            "io":{"dma_buf":route(stats.dma_buf),"fixed":route(stats.fixed),"ordinary":route(stats.ordinary),
+                "worker":route(stats.worker),"standard":route(stats.standard),
+                "staging_copy_bytes":stats.staging_copy_bytes,"region_splits":stats.region_splits,
+                "fallback_selections":stats.fallback_selections,"last_fallback":stats.last_fallback.map(|r| format!("{r:?}")),
                 "registration_errors":*self.registration_errors.borrow()}})
     }
     pub(super) fn optional_leases(&self, mut visit: impl FnMut(&CopyLease)) {
         for entry in self.saved.borrow().iter() {
-            for lease in entry.data.history_objects.iter().flatten().chain(&entry.data.objects) {
+            for lease in entry.data.leases() {
                 visit(lease);
             }
         }
     }
-    pub(super) fn reject(&self, snapshot: &StateCheckpoint) {
+    pub(super) fn reject(&self, checkpoint: &StateCheckpoint) {
         self.saved
             .borrow_mut()
-            .retain(|entry| !Rc::ptr_eq(&entry.data.identity, &snapshot.data.identity));
+            .retain(|entry| !Rc::ptr_eq(&entry.data.identity, &checkpoint.data.identity));
         self.restart_rejected.set(self.restart_rejected.get() + 1);
     }
     pub(super) fn lookup(&self, tokens: &[U24], store: &BackingStore) -> Option<StateCheckpoint> {
@@ -513,18 +525,15 @@ impl DiskBackend {
             host: store.clone(),
         })
     }
-    pub(super) async fn remember(&self, tokens: &[U24], snapshot: &StateCheckpoint) -> Result<()> {
+    pub(super) async fn remember(&self, tokens: &[U24], checkpoint: &StateCheckpoint) -> Result<()> {
         if tokens.is_empty() {
             return Ok(());
         }
-        ensure!(
-            !self.directory.poisoned.get(),
-            "disk backing has unreclaimed files; reopen it before further writes"
-        );
-        if self.saved.borrow().iter().any(|entry| entry.tokens == tokens) {
+        self.directory.ensure_writable()?;
+        if self.saved.borrow().iter().any(|entry| entry.tokens.as_ref() == tokens) {
             return Ok(());
         }
-        let descriptor = SnapshotRecord::capture(&self.namespace, tokens, snapshot)?;
+        let (descriptor, records) = CheckpointRecord::capture(&self.namespace, tokens, checkpoint)?;
         let json = serde_json::to_vec(&descriptor)?;
         ensure!(
             json.len() as u64 <= MAX_INDEX_BYTES,
@@ -551,7 +560,10 @@ impl DiskBackend {
             result
         })
         .await??;
-        let records = snapshot_records(snapshot)?;
+        self.save(path, tokens.into(), checkpoint.data.clone(), records.into_boxed_slice());
+        Ok(())
+    }
+    fn save(&self, path: PathBuf, tokens: Box<[U24]>, data: StateData, records: Box<[Rc<Record>]>) {
         for record in &records {
             record.published_refs.set(record.published_refs.get() + 1);
         }
@@ -560,13 +572,12 @@ impl DiskBackend {
             saved.remove(0);
         }
         saved.push(SavedEntry {
-            tokens: tokens.to_vec(),
-            data: snapshot.data.clone(),
+            tokens,
+            data,
             records,
             path,
             directory: self.directory.clone(),
         });
-        Ok(())
     }
     pub(super) async fn load(&self, store: &BackingStore) -> Result<()> {
         let path = self.directory.path.clone();
@@ -599,12 +610,9 @@ impl DiskBackend {
                         continue;
                     }
                     let location = self.directory.path.join(&metadata.name);
-                    let file = File::open(&location).await.inspect_err(|_| {
-                        self.directory
-                            .files
-                            .open_failures
-                            .set(self.directory.files.open_failures.get() + 1)
-                    })?;
+                    let file = File::open(&location)
+                        .await
+                        .inspect_err(|_| self.directory.open_failed())?;
                     let expected = file.metadata().await?;
                     ensure!(
                         expected.is_file && expected.length == metadata.bytes && expected.length <= i64::MAX as u64,
@@ -615,16 +623,7 @@ impl DiskBackend {
                 // Failed tentative opens only close handles. Unlinking here
                 // could destroy a shared file needed by a later candidate.
                 for (metadata, location, file, expected) in pending {
-                    let owner = Rc::new(Record {
-                        directory: self.directory.clone(),
-                        _files: reservations.take(),
-                        name: metadata.name.clone(),
-                        path: RefCell::new(location),
-                        bytes: Cell::new(metadata.bytes),
-                        checksums: RefCell::new(metadata.checksums.clone()),
-                        published_refs: Cell::new(0),
-                        charge: RefCell::new(None),
-                    });
+                    let owner = self.directory.record(reservations.take(), location, metadata.clone());
                     let backing = FileBacking::new(file, expected, owner.clone())?;
                     store.charge_file(&backing)?;
                     files.insert(metadata.name.clone(), (backing, owner));
@@ -638,26 +637,12 @@ impl DiskBackend {
                         .files
                         .iter()
                         .map(|metadata| files[&metadata.name].1.clone())
-                        .collect::<Vec<_>>();
-                    for owner in &owners {
-                        owner.published_refs.set(owner.published_refs.get() + 1);
-                    }
-                    self.saved.borrow_mut().push(SavedEntry {
-                        tokens,
-                        data,
-                        records: owners,
-                        path,
-                        directory: self.directory.clone(),
-                    });
+                        .collect();
+                    self.save(path, tokens.into_boxed_slice(), data, owners);
                 }
                 Err(error) => {
                     self.restart_rejected.set(self.restart_rejected.get() + 1);
-                    std::fs::remove_file(path)?;
-                    if descriptor_pressure(&error) {
-                        log::debug!("evicted optional KV record under descriptor pressure: {error:#}");
-                    } else {
-                        log::debug!("ignored optional KV record: {error:#}");
-                    }
+                    discard_index(path, &error)?;
                 }
             }
         }
@@ -706,13 +691,13 @@ struct ParameterRecord {
 #[derive(Serialize, Deserialize)]
 struct TensorRecord {
     dtype: DType,
-    dims: Vec<usize>,
+    dims: Box<[usize]>,
     source: BytesRecord,
 }
 #[derive(Serialize, Deserialize)]
-struct SnapshotRecord {
+struct CheckpointRecord {
     version: u32,
-    namespace: String,
+    namespace: Box<str>,
     tokens: Vec<u32>,
     manifest: super::StateManifest,
     files: Vec<RecordMetadata>,
@@ -720,17 +705,15 @@ struct SnapshotRecord {
     parameters: Vec<ParameterRecord>,
     recurrent: Vec<Option<Vec<TensorRecord>>>,
 }
-fn snapshot_records(snapshot: &StateCheckpoint) -> Result<Vec<Rc<Record>>> {
+fn checkpoint_records(checkpoint: &StateCheckpoint) -> Result<Vec<Rc<Record>>> {
     let mut records = HashMap::new();
-    for bytes in snapshot.stored_bytes() {
-        let file = bytes.file_backing().context("disk snapshot contains host payload")?;
+    for bytes in checkpoint.stored_bytes() {
+        let file = bytes.file_backing().context("disk checkpoint contains host payload")?;
         let record = file
             .owner()
             .downcast_ref::<Record>()
-            .context("disk snapshot has foreign file ownership")?;
-        // The retained FileBacking owns this Record. Recover a strong owner from
-        // the store's own immutable record registry supplied by capture below.
-        records.entry(record.name.clone()).or_insert_with(|| file.clone());
+            .context("disk checkpoint has foreign file ownership")?;
+        records.entry(record.name.as_str()).or_insert(file);
     }
     records
         .into_values()
@@ -790,22 +773,22 @@ impl RangeRecord {
         EncodedRange::new(self.part, self.offset, self.source.restore(files)?)
     }
 }
-impl SnapshotRecord {
-    fn capture(namespace: &str, tokens: &[U24], snapshot: &StateCheckpoint) -> Result<Self> {
-        let mut records = snapshot_records(snapshot)?;
+impl CheckpointRecord {
+    fn capture(namespace: &str, tokens: &[U24], checkpoint: &StateCheckpoint) -> Result<(Self, Vec<Rc<Record>>)> {
+        let mut records = checkpoint_records(checkpoint)?;
         records.sort_by(|a, b| a.name.cmp(&b.name));
         let files = records
             .iter()
             .enumerate()
             .map(|(id, record)| (record.name.as_str(), id))
             .collect();
-        Ok(Self {
+        let descriptor = Self {
             version: RESTART_VERSION,
             namespace: namespace.into(),
             tokens: tokens.iter().map(|token| u32::from(*token)).collect(),
-            manifest: snapshot.manifest().clone(),
+            manifest: checkpoint.manifest().clone(),
             files: records.iter().map(|record| record.metadata()).collect(),
-            histories: snapshot
+            histories: checkpoint
                 .histories
                 .iter()
                 .map(|history| {
@@ -816,7 +799,7 @@ impl SnapshotRecord {
                     })
                 })
                 .collect::<Result<_>>()?,
-            parameters: snapshot
+            parameters: checkpoint
                 .parameters
                 .iter()
                 .map(|parameters| {
@@ -826,7 +809,7 @@ impl SnapshotRecord {
                     })
                 })
                 .collect::<Result<_>>()?,
-            recurrent: snapshot
+            recurrent: checkpoint
                 .recurrent
                 .iter()
                 .map(|group| {
@@ -838,7 +821,7 @@ impl SnapshotRecord {
                                 .map(|value| {
                                     Ok(TensorRecord {
                                         dtype: value.dtype(),
-                                        dims: value.dims().to_vec(),
+                                        dims: value.dims().into(),
                                         source: BytesRecord::capture(value.bytes(), &files)?,
                                     })
                                 })
@@ -847,7 +830,8 @@ impl SnapshotRecord {
                         .transpose()
                 })
                 .collect::<Result<_>>()?,
-        })
+        };
+        Ok((descriptor, records))
     }
     fn restore(
         &self,
@@ -882,7 +866,7 @@ impl SnapshotRecord {
                 && referenced.iter().all(|&id| id < self.files.len()),
             "restart file inventory differs from payload references"
         );
-        // IDs belong to this snapshot, while opened files are shared by name.
+        // IDs belong to this checkpoint, while opened files are shared by name.
         let files = self
             .files
             .iter()
@@ -950,47 +934,28 @@ impl SnapshotRecord {
         let mut history_objects = Vec::new();
         for history in &histories {
             let mut pieces = Vec::new();
-            let tokens = history.tokens();
             let block = history.layout().block_size as usize;
             ensure!(block > 0, "invalid restart page size");
-            for page in tokens.start / block..tokens.end.div_ceil(block) {
-                pieces.push(store.adopt(CopyValue::History(
-                    history.slice_tokens(tokens.start.max(page * block), tokens.end.min((page + 1) * block))?,
-                ))?);
+            for selected in super::state::pages(history.tokens(), block) {
+                pieces.push(store.adopt(CopyValue::History(history.slice_tokens(selected.start, selected.end)?))?);
             }
-            history_objects.push(pieces);
+            history_objects.push(pieces.into_boxed_slice());
         }
         let mut objects = parameters
             .iter()
             .map(|value| store.adopt(CopyValue::Parameters(value.clone())))
             .collect::<Result<Vec<CopyLease>>>()?;
+        let recurrent = recurrent.into_boxed_slice();
         objects.push(store.adopt(CopyValue::Recurrent(recurrent.clone()))?);
-        let bytes = StoredBytes::retained_bytes(
-            histories
-                .iter()
-                .flat_map(|history| history.ranges())
-                .map(|range| range.bytes())
-                .chain(
-                    parameters
-                        .iter()
-                        .flat_map(|value| value.ranges())
-                        .map(|range| range.bytes()),
-                )
-                .chain(recurrent.iter().flatten().flatten().map(StoredTensor::bytes)),
+        let data = StateData::new(
+            self.manifest.clone(),
+            histories,
+            parameters,
+            recurrent,
+            history_objects,
+            objects,
         )?;
-        Ok((
-            tokens,
-            StateData {
-                identity: Rc::new(()),
-                manifest: self.manifest.clone(),
-                histories,
-                parameters,
-                recurrent,
-                bytes,
-                history_objects,
-                objects,
-            },
-        ))
+        Ok((tokens, data))
     }
 }
 fn scan(
@@ -998,7 +963,7 @@ fn scan(
     namespace: &str,
     capacity: u64,
     capacity_files: usize,
-) -> Result<(Vec<(PathBuf, SnapshotRecord)>, u64)> {
+) -> Result<(Vec<(PathBuf, CheckpointRecord)>, u64)> {
     let mut indexes = Vec::new();
     let mut managed = Vec::new();
     for entry in std::fs::read_dir(path)? {
@@ -1022,14 +987,14 @@ fn scan(
     let mut used = 0u64;
     let mut rejected = 0u64;
     for index in indexes {
-        let result = (|| -> Result<SnapshotRecord> {
+        let result = (|| -> Result<CheckpointRecord> {
             ensure!(
                 accepted.len() < MAX_RESTART_RECORDS && std::fs::metadata(&index)?.len() <= MAX_INDEX_BYTES,
                 "restart metadata capacity exceeded"
             );
-            let record: SnapshotRecord = serde_json::from_slice(&std::fs::read(&index)?)?;
+            let record: CheckpointRecord = serde_json::from_slice(&std::fs::read(&index)?)?;
             ensure!(
-                record.version == RESTART_VERSION && record.namespace == namespace,
+                record.version == RESTART_VERSION && record.namespace.as_ref() == namespace,
                 "incompatible optional disk record"
             );
             let mut additional = 0u64;
@@ -1085,12 +1050,7 @@ fn scan(
             }
             Err(error) => {
                 rejected += 1;
-                std::fs::remove_file(index)?;
-                if descriptor_pressure(&error) {
-                    log::debug!("evicted optional KV record under descriptor pressure: {error:#}");
-                } else {
-                    log::debug!("ignored optional KV record: {error:#}");
-                }
+                discard_index(index, &error)?;
             }
         }
     }

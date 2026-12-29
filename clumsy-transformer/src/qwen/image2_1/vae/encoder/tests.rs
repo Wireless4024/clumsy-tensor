@@ -329,7 +329,7 @@ async fn encoder_loading_admission_and_original_config() -> Result<()> {
         Encoder::load_with_options(
             fixture().join("encoder"),
             Device::Cpu,
-            LoadOptions {
+            ResidentOptions {
                 weight_budget: 1,
                 progress: Some(progress.clone()),
                 ..Default::default()

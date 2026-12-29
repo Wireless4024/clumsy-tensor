@@ -265,7 +265,7 @@ impl Job {
         };
         let options = SynthesisOptions {
             generation,
-            load: LoadOptions {
+            load: ResidentOptions {
                 weight_budget: config.settings.weight_budget,
                 phase_memory: config.settings.phase_memory,
                 retained_host_bytes: retained,

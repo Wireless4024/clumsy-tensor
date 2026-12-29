@@ -70,7 +70,7 @@ pub struct Transcription {
 /// Checkpoint files must remain immutable while this object is retained.
 pub struct Transcriber {
     config: Config,
-    source: SourceArchive<'static>,
+    source: crate::model::TranscriptionSource<'static>,
     tokenizer: Tokenizer,
     generation: assets::Generation,
     filters: Vec<f32>,
@@ -161,16 +161,7 @@ impl Transcriber {
             };
         let cleanup = cleanup_requested && cleanup_override;
         let source = SourceArchive::open(files.weights().await?).await?;
-        ensure!(
-            source.is_file_backed() && !source.is_gguf() && !source.tensors().is_empty(),
-            "Whisper transcription requires nonempty file-backed safetensors weights"
-        );
-        for (name, tensor) in source.tensors() {
-            ensure!(
-                tensor.tensor_dtype()? == DType::F32,
-                "Whisper tensor {name} must have dense F32 storage"
-            );
-        }
+        let source = crate::model::TranscriptionSource::resolve(source, "Whisper", DType::F32)?;
         let filters = mel_filters(processor.feature_size)?;
         Ok(Self {
             config,
@@ -223,7 +214,7 @@ impl Transcriber {
             options.load.mode == clumsy_nn::LoadMode::Inference,
             "transcription requires inference weights"
         );
-        options.load.phase_memory.validate()?;
+        options.load.resident.phase_memory.validate()?;
         // Supplied PCM, immutable coefficient backing, token IDs and the host
         // output row are retained in addition to caller-declared host owners.
         let host = add(&[
@@ -235,8 +226,9 @@ impl Transcriber {
             // Decoder pieces, UTF-8 output and postprocessing temporaries.
             bytes(&[options.max_new_tokens, self.decoded_token_bytes])?,
         ])?;
-        options.load.retained_host_bytes = options
+        options.load.resident.retained_host_bytes = options
             .load
+            .resident
             .retained_host_bytes
             .checked_add(host)
             .context("Whisper retained host extent overflow")?;
@@ -301,7 +293,7 @@ impl Transcriber {
         let host = bundle.backing(
             "request/retained_host",
             Arena::Host { pinned: false },
-            options.load.retained_host_bytes,
+            options.load.resident.retained_host_bytes,
         );
         common.push(host);
         let staging = placement.transfer_staging_bytes(device)?;
@@ -345,10 +337,10 @@ impl Transcriber {
             components.extend([common, component]);
             phases.push(Phase::new(format!("whisper_{name}"), components));
         }
-        let report = bundle.evaluate(&phases, &[host], options.load.phase_memory, |selector| {
+        let report = bundle.evaluate(&phases, &[host], options.load.resident.phase_memory, |selector| {
             placement.resource_capacity(selector)
         })?;
-        if let Some(progress) = &options.load.progress {
+        if let Some(progress) = &options.load.resident.progress {
             progress.memory(bundle, report.clone());
         }
         report.require()
@@ -356,7 +348,7 @@ impl Transcriber {
 }
 
 fn stage(options: &TranscribeOptions, stage: crate::progress::LoadStage) {
-    if let Some(progress) = &options.load.progress {
+    if let Some(progress) = &options.load.resident.progress {
         progress.stage(stage);
     }
 }

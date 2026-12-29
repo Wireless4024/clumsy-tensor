@@ -59,7 +59,7 @@ pub use encoder::{
 
 /// Shared resident weight admission and loading policy. Activation, output and
 /// attention workspace allocations are separate from these weight limits.
-pub use crate::qwen::qwen3_vl::LoadOptions;
+use crate::ResidentOptions;
 
 /// Original residual RGBA topology. Base widths may be reduced for seeded
 /// qualification; the latent channels, resampling and output contract remain.
@@ -553,7 +553,7 @@ impl Decoder {
             .await
     }
     pub async fn load(directory: impl AsRef<Path>, device: Device) -> Result<Self> {
-        Self::load_with_options(directory, device, LoadOptions::default()).await
+        Self::load_with_options(directory, device, ResidentOptions::default()).await
     }
     /// Decode with frozen, separately saved LoRA factors on the decoder's 1×1
     /// channel projections. A/B are matrices in the layout written by
@@ -569,8 +569,8 @@ impl Decoder {
             config,
             source,
             device,
-            LoadOptions::default(),
-            crate::ModelLoadOptions {
+            ResidentOptions::default(),
+            crate::model::ComponentWeights {
                 lora: Some(lora),
                 lora_factors: Some(factors),
                 ..Default::default()
@@ -590,8 +590,8 @@ impl Decoder {
             config,
             source,
             device,
-            LoadOptions::default(),
-            crate::ModelLoadOptions {
+            ResidentOptions::default(),
+            crate::model::ComponentWeights {
                 mode: LoadMode::Training,
                 lora,
                 ..Default::default()
@@ -613,8 +613,8 @@ impl Decoder {
             config,
             source,
             device,
-            LoadOptions::default(),
-            crate::ModelLoadOptions {
+            ResidentOptions::default(),
+            crate::model::ComponentWeights {
                 mode: LoadMode::Training,
                 weight_qat: Box::new([POST_QUANT.into()]),
                 weight_qat_format: Some(format),
@@ -642,10 +642,12 @@ impl Decoder {
             )
             .await
     }
-    pub async fn load_with_options(directory: impl AsRef<Path>, device: Device, options: LoadOptions) -> Result<Self> {
-        if let Some(progress) = &options.progress {
-            progress.clear_memory();
-        }
+    pub async fn load_with_options(
+        directory: impl AsRef<Path>,
+        device: Device,
+        options: ResidentOptions,
+    ) -> Result<Self> {
+        options.reset();
         let (config, source) = component_source(ComponentSource::new(directory.as_ref())).await?;
         Self::from_archive(config, source, device, options).await
     }
@@ -653,7 +655,7 @@ impl Decoder {
         config: Config,
         source: SourceArchive<'_>,
         device: Device,
-        options: LoadOptions,
+        options: ResidentOptions,
     ) -> Result<Self> {
         Self::from_archive_admitted(config, source, device, options, Default::default(), |_| Ok(())).await
     }
@@ -661,54 +663,30 @@ impl Decoder {
         config: Config,
         source: SourceArchive<'_>,
         device: Device,
-        options: LoadOptions,
-        policy: crate::ModelLoadOptions,
+        options: ResidentOptions,
+        policy: crate::model::ComponentWeights,
         admit: impl FnOnce(&Placement) -> Result<()>,
     ) -> Result<Self> {
-        if let Some(progress) = &options.progress {
-            progress.clear_memory();
-        }
-        options.phase_memory.validate()?;
+        let load = options.begin(policy.mode)?;
         ensure!(!source.is_gguf(), "VAE requires Diffusers/native safetensors names");
-        let policy = crate::ModelLoadOptions {
-            weight_block_bytes: options.weight_block_bytes,
-            phase_memory: options.phase_memory,
-            retained_host_bytes: options.retained_host_bytes,
-            progress: options.progress,
-            ..policy
-        };
-        let loading = crate::model::ResidentLoading::new(&source, &device, &policy);
-        let placement = Placement::from_archive(
-            source.into_owned(),
-            vec![PlacementOwner::new("vae", device.clone(), options.weight_budget)],
-        )?;
-        if let Some(config) = &policy.lora {
-            placement.configure_lora(config)?;
-        }
-        #[cfg(feature = "ggml")]
-        if !policy.weight_qat.is_empty() {
-            placement.configure_qat_projections(&policy.weight_qat, policy.weight_qat_format)?;
-        }
-        let mut model = Self::declare(config, placement, device, DType::BF16)
-            .await
-            .context("declaring BF16 VAE weights; use Decoder::prepare for an original F32 checkpoint")?;
-        ensure!(
-            model.post_quant.layer.weight().quantization().is_none()
-                || (policy.mode == LoadMode::Inference && policy.lora.is_none()),
-            "a packed VAE decoder is for unadapted inference; train from the dense BF16 source"
-        );
-        model.training = loading
-            .materialize_admitted(
-                &model.placement,
-                None,
-                || Ok(crate::decoder::StateSpec::default()),
+        load.component("vae", source, &device)?
+            .load(
+                &policy,
                 admit,
+                async |placement| {
+                    let model = Self::declare(config, placement, device, DType::BF16)
+                        .await
+                        .context("declaring BF16 VAE weights; use Decoder::prepare for an original F32 checkpoint")?;
+                    ensure!(
+                        model.post_quant.layer.weight().quantization().is_none()
+                            || (policy.mode == LoadMode::Inference && policy.lora.is_none()),
+                        "a packed VAE decoder is for unadapted inference; train from the dense BF16 source"
+                    );
+                    Ok(model)
+                },
+                |model| &mut model.training,
             )
-            .await?;
-        if let Some(progress) = &policy.progress {
-            progress.stage(crate::progress::LoadStage::Ready);
-        }
-        Ok(model)
+            .await
     }
     async fn declare(config: Config, placement: Placement, device: Device, dtype: DType) -> Result<Self> {
         config.supports()?;

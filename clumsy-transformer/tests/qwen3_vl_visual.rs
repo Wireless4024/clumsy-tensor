@@ -10,6 +10,7 @@ use clumsy_nn::{
     SourceArchive,
     Tensor,
 };
+use clumsy_transformer::ResidentOptions;
 use clumsy_transformer::{
     U24,
     image::RgbImage,
@@ -21,7 +22,6 @@ use clumsy_transformer::{
         },
         qwen3_5,
         qwen3_vl::{
-            LoadOptions,
             TextEncoder,
             vision::{
                 ImageProcessor,
@@ -225,7 +225,12 @@ async fn reference(device: Device, backend: &str, strict: bool) -> Result<()> {
         directory.join(format!("reference-bf16-{backend}.json")),
     )?)?;
     let mut expected = SourceArchive::open(directory.join(&reference.tensor_file)).await?;
-    let visual = VisionEncoder::load(directory.join("text_encoder"), device.clone(), LoadOptions::default()).await?;
+    let visual = VisionEncoder::load(
+        directory.join("text_encoder"),
+        device.clone(),
+        ResidentOptions::default(),
+    )
+    .await?;
     let members = visual
         .placement()
         .groups()?
@@ -751,7 +756,7 @@ async fn vision_weight_admission_rejects_before_acquiring_payload() -> Result<()
         config,
         SourceArchive::open(fixture().join("text_encoder")).await?,
         Device::Cpu,
-        LoadOptions {
+        ResidentOptions {
             phase_memory: clumsy_nn::resource::MemoryPolicy {
                 host_bytes: Some(0),
                 ..Default::default()

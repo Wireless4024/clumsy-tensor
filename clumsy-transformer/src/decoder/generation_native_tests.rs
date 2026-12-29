@@ -17,8 +17,8 @@ fn fixture(name: &str) -> PathBuf {
         .join(name)
 }
 
-fn checkpoint_bytes(snapshot: &crate::decoder::state::StateCheckpoint) -> Result<Vec<Vec<u8>>> {
-    snapshot
+fn checkpoint_bytes(checkpoint: &crate::decoder::state::StateCheckpoint) -> Result<Vec<Vec<u8>>> {
+    checkpoint
         .tensors()
         .map(|tensor| {
             let bytes = tensor.numel() * tensor.dtype().size_in_bytes();
@@ -84,7 +84,7 @@ async fn live_run<M: TokenModel>(
     let mut states = Vec::new();
     for lane in 0..2 {
         batcher.decoder.download(lane).await?;
-        let saved = batcher.decoder.lanes[lane as usize].snapshot.as_ref().unwrap();
+        let saved = batcher.decoder.lanes[lane as usize].checkpoint.as_ref().unwrap();
         states.push(checkpoint_bytes(saved)?);
     }
     println!(

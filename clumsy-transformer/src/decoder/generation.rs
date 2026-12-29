@@ -59,7 +59,7 @@ pub(crate) struct CheckpointCore {
     pub(super) namespace: super::CacheNamespace,
     pub(super) model_type: &'static str,
     pub(super) tokens: Vec<U24>,
-    pub(super) snapshot: super::state::StateCheckpoint,
+    pub(super) state: super::state::StateCheckpoint,
     pub(super) prepared: Option<crate::PreparedPrompt>,
     pub(super) prepared_prefix: Option<usize>,
     pub(super) anchor: Option<super::state::StateCheckpoint>,
@@ -91,14 +91,14 @@ impl<C> GenerationCheckpoint<C> {
         self.core.bytes
     }
     pub fn backing_store(&self) -> super::BackingStore {
-        self.core.snapshot.host.clone()
+        self.core.state.host.clone()
     }
     /// Committed tokens only. A pending sampled output is preserved separately.
     pub fn tokens(&self) -> &[U24] {
         &self.core.tokens
     }
     pub fn manifest(&self) -> &super::StateManifest {
-        self.core.snapshot.manifest()
+        self.core.state.manifest()
     }
     pub fn continuation(&self) -> &C {
         &self.continuation
@@ -722,10 +722,10 @@ impl<'a, M: TokenModel> ContinuousBatcher<'a, M> {
                     .map_or(Ok(0), crate::PreparedPrompt::checkpoint_bytes)?,
             )
             .context("continuation host extent overflow")?;
-        let source_pinned = if self.decoder.host.same_owner(&checkpoint.snapshot.host) {
+        let source_pinned = if self.decoder.host.same_owner(&checkpoint.state.host) {
             0
         } else {
-            checkpoint.snapshot.host.protected_bytes_except(std::iter::empty())
+            checkpoint.state.host.protected_bytes_except(std::iter::empty())
         };
         let host_admission = host_capacity_bytes
             .checked_add(source_pinned)
@@ -893,7 +893,7 @@ impl<'a, M: TokenModel> ContinuousBatcher<'a, M> {
         let matches = |end| prompt.len() > end && prompt.starts_with(&state.tokens[..end]);
         let (consumed, rewind) = if matches(state.tokens.len()) {
             (state.tokens.len(), false)
-        } else if let Some(saved) = &state.checkpoint
+        } else if let Some(saved) = &state.anchor
             && matches(saved.manifest().end())
         {
             (saved.manifest().end(), true)
@@ -946,7 +946,7 @@ impl<'a, M: TokenModel> ContinuousBatcher<'a, M> {
             .into());
         }
         if rewind {
-            self.decoder.checkout_checkpoint(lane as u32);
+            self.decoder.checkout_anchor(lane as u32);
         }
         self.maintenance.release(lane);
         self.admitted.push(Admission {
@@ -1149,7 +1149,7 @@ impl<'a, M: TokenModel> ContinuousBatcher<'a, M> {
             }
             // Publication follows a complete download. A dropped future leaves
             // the boundary pending and committed device state available to retry.
-            self.decoder.capture_checkpoint(lane as u32).await?;
+            self.decoder.capture_anchor(lane as u32).await?;
             self.lanes[lane].request_mut().unwrap().checkpoint = None;
         }
         Ok(())
@@ -1906,7 +1906,7 @@ mod tests {
             let mut spec = StateSpec::default();
             let history = spec.history(Device::Cpu, 1, 16, Some(2));
             let recurrent = spec.recurrent(vec![StateTensor {
-                dims: vec![2],
+                dims: Box::new([2]),
                 dtype: DType::F32,
                 device: Device::Cpu,
             }]);
@@ -2197,7 +2197,7 @@ mod tests {
         )?;
         finish_checkpoint_turn(&mut resident).await?;
         assert_eq!(resident.decoder.usage().host_bytes, 0);
-        assert!(resident.decoder.lanes[0].checkpoint.is_none());
+        assert!(resident.decoder.lanes[0].anchor.is_none());
         Ok(())
     }
 
@@ -2576,7 +2576,7 @@ mod tests {
             [(last, completed.len() as u32)]
         );
         assert_eq!(
-            batcher.decoder.lanes[0].checkpoint.as_ref().unwrap().manifest().end(),
+            batcher.decoder.lanes[0].anchor.as_ref().unwrap().manifest().end(),
             final_boundary
         );
         assert!(batcher.cancel(last));
@@ -2628,7 +2628,7 @@ mod tests {
             ResumeContext::Incompatible
         );
         assert_eq!(batcher.decoder().info(0)?, before);
-        assert!(batcher.decoder.lanes[0].checkpoint.is_some());
+        assert!(batcher.decoder.lanes[0].anchor.is_some());
         let ResumeContext::Submitted(request) =
             batcher.resume_context_with_checkpoint(context, valid, 4, 1, Sampling::default())?
         else {
@@ -2664,9 +2664,9 @@ mod tests {
         )?;
         finish_checkpoint_turn(&mut batcher).await?;
         assert_eq!(batcher.decoder().usage().host_bytes, 136);
-        assert!(batcher.decoder.lanes[0].checkpoint.is_some());
+        assert!(batcher.decoder.lanes[0].anchor.is_some());
         assert!(
-            batcher.decoder.lanes[1].checkpoint.is_none(),
+            batcher.decoder.lanes[1].anchor.is_none(),
             "a second anchor must not overcommit the shared budget"
         );
         assert_ne!(
@@ -2720,7 +2720,7 @@ mod tests {
         )?;
         finish_checkpoint_turn(&mut no_host).await?;
         assert_eq!(no_host.decoder().usage().host_bytes, 0);
-        assert!(no_host.decoder.lanes[0].checkpoint.is_none());
+        assert!(no_host.decoder.lanes[0].anchor.is_none());
         assert_eq!(
             no_host.resume_context(context, changed, 1, Sampling::default())?,
             ResumeContext::Incompatible

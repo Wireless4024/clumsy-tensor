@@ -423,6 +423,8 @@ pub(super) static ARCHITECTURE: Architecture = Architecture {
     model_type: "qwen3_5_text",
     capabilities: ModelCapabilities {
         training: true,
+        activation_checkpointing: true,
+        projection_encoding: true,
         generation: true,
         default_kv_format: KvFormat::BUILD_DEFAULT,
         inference_adapters: true,
@@ -446,6 +448,9 @@ impl crate::ArchiveConfig for Config {
     }
 }
 impl ModelConfig for Config {
+    fn layer_count(&self) -> usize {
+        self.decoder.num_hidden_layers
+    }
     fn adopt_mtp(
         &self,
         target: &mut SourceArchive<'_>,
@@ -1045,22 +1050,22 @@ impl Model {
             } else {
                 LayerState::Recurrent(spec.recurrent(vec![
                     StateTensor {
-                        dims: vec![
+                        dims: Box::new([
                             1,
                             c.delta.linear_num_key_heads * c.delta.linear_key_head_dim * 2
                                 + c.delta.linear_num_value_heads * c.delta.linear_value_head_dim,
                             c.delta.linear_conv_kernel_dim,
-                        ],
+                        ]),
                         dtype: DType::BF16,
                         device: self.device.clone(),
                     },
                     StateTensor {
-                        dims: vec![
+                        dims: Box::new([
                             1,
                             c.delta.linear_num_value_heads,
                             c.delta.linear_key_head_dim,
                             c.delta.linear_value_head_dim,
-                        ],
+                        ]),
                         dtype: DType::F32,
                         device: self.device.clone(),
                     },
@@ -1202,10 +1207,7 @@ impl Model {
         layers: &[usize],
         proposals: Option<&DeviceProposals>,
     ) -> Result<SpeculativeBlock> {
-        ensure!(
-            cache.state.supports_drafted_prefix(),
-            "speculative verification requires independent row scales"
-        );
+        cache.state.require_drafted_prefix()?;
         let [lane] = step.lanes else {
             anyhow::bail!("speculative evaluation takes one lane");
         };
@@ -1584,7 +1586,7 @@ impl Model {
                     })
                     .collect::<Result<Vec<_>>>()?;
                 let history = cache.as_mut().and_then(|cache| match cache.layers[index] {
-                    LayerState::History(id) => Some((&mut cache.state.pools[id.pool], id.layer, &batches[id.pool])),
+                    LayerState::History(id) => Some(cache.state.history_mut(id, batches)),
                     LayerState::Recurrent(_) => None,
                 });
                 let mut rows = speculation.is_some().then(Rows::default);

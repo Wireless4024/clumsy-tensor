@@ -245,7 +245,7 @@ owns its cache; there is no implicit cross-request lookup or cache offloading.
 
 ## Loading and representation
 
-`dit::LoadOptions` reuses the conditioning component's single-owner policy:
+`clumsy_transformer::ResidentOptions` supplies the same policy as for conditioning:
 weight budget, block size, managed host/pinned admission and load progress.
 `placement().resource_bundle()` describes resident backing. These loading limits
 exclude forward temporaries, caller inputs and returned velocity; they are not

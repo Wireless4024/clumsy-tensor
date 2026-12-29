@@ -24,11 +24,11 @@ use clumsy_tensor::operation::{
     creation,
     shape,
 };
+use clumsy_transformer::ResidentOptions;
 use clumsy_transformer::{
     progress::LoadProgress,
     qwen::image2_1::dit::{
         Config,
-        LoadOptions,
         TrainingWeights,
         Transformer,
     },
@@ -487,7 +487,7 @@ async fn config_roundtrips_but_denoiser_checks_mode_and_epsilon() -> Result<()> 
             config,
             SourceArchive::from_bytes(&bytes)?,
             Device::Cpu,
-            LoadOptions::default(),
+            ResidentOptions::default(),
         )
         .await
         .err()
@@ -759,7 +759,7 @@ async fn dit_loading_admission_and_inventory() -> Result<()> {
     let rejected = Transformer::load_with_options(
         fixture().join("transformer"),
         Device::Cpu,
-        LoadOptions {
+        ResidentOptions {
             phase_memory: clumsy_nn::resource::MemoryPolicy {
                 host_bytes: Some(0),
                 ..Default::default()
@@ -777,7 +777,7 @@ async fn dit_loading_admission_and_inventory() -> Result<()> {
     let model = Transformer::load_with_options(
         fixture().join("transformer"),
         Device::Cpu,
-        LoadOptions {
+        ResidentOptions {
             progress: Some(progress.clone()),
             ..Default::default()
         },
@@ -806,7 +806,7 @@ async fn dit_loading_admission_and_inventory() -> Result<()> {
             invalid,
             archive,
             Device::Cpu,
-            LoadOptions {
+            ResidentOptions {
                 progress: Some(progress.clone()),
                 ..Default::default()
             }
@@ -882,8 +882,13 @@ async fn check_q8(device: Device) -> Result<()> {
             .iter()
             .all(|e| e.encoding == Some(clumsy_compute::encoding::QuantizedFormat::Q8_0))
     );
-    let quantized =
-        Transformer::from_archive(dense.config().clone(), source, device.clone(), LoadOptions::default()).await?;
+    let quantized = Transformer::from_archive(
+        dense.config().clone(),
+        source,
+        device.clone(),
+        ResidentOptions::default(),
+    )
+    .await?;
     let mut inputs = SourceArchive::open(fixture().join("reference-bf16-cpu.safetensors")).await?;
     let latents = inputs.load_tensor("rect2x4.latents", &device).await?;
     let text = inputs.load_tensor("rect2x4.conditioning", &device).await?;

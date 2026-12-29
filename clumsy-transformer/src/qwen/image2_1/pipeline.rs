@@ -12,9 +12,9 @@ use super::{
     scheduler,
     vae,
 };
+use crate::ResidentOptions;
 use crate::qwen::qwen3_vl::{
     self,
-    LoadOptions,
     TextEncoder,
     vision,
 };
@@ -234,11 +234,11 @@ pub enum Event {
 pub struct Pipeline {
     sources: Sources,
     device: Device,
-    loading: LoadOptions,
+    loading: ResidentOptions,
     denoiser_adapter: Option<dit::LoraAdapter>,
 }
 impl Pipeline {
-    pub fn new(sources: Sources, device: Device, loading: LoadOptions) -> Result<Self> {
+    pub fn new(sources: Sources, device: Device, loading: ResidentOptions) -> Result<Self> {
         for (component, archive) in [
             ("text_encoder", &sources.text_encoder.weights),
             ("transformer", &sources.transformer.weights),

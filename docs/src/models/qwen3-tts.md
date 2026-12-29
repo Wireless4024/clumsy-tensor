@@ -94,8 +94,16 @@ through the existing nested runtime and shared FIFO.
 
 ## Training on a known codec frame
 
-Use `generator::Model::load_for_training(path, device, None)` to train resident BF16
-talker and code predictor weights. Pass `Some(LoraConfig)` to train only the
+The generator, speaker encoder and codec each take their module's `LoadOptions`
+in `load_with_options(path, device, options)`. Use `Default::default()` for frozen
+inference. Set `resident` to `clumsy_transformer::ResidentOptions` to control
+weight packing, memory limits and progress. The synthesizer takes that resident
+policy directly. Each component reports ready after its own setup.
+
+To train the resident BF16 talker and code predictor weights, use
+`generator::Model::load_with_options` with
+`generator::LoadOptions { mode: clumsy_nn::LoadMode::Training, ..Default::default() }`.
+Add `lora: Some(config)` to train only the
 selected Linear factors, for example `talker.codec_head` or
 `talker.code_predictor.lm_head.0`. `parameters()` returns the optimizer tensors. For one
 known `CodeFrame`, run `condition` and `forward_talker` on the full prompt.
@@ -111,24 +119,24 @@ codes are sampled. Generation and mutable KV caches are inference-only; this
 objective does not train the waveform decoder or the speaker encoder.
 
 To reopen trained Linear factors, save them with `clumsy_nn::peft::save`, open
-the directory with `peft::AdapterFile::open`, and pass it to
-`generator::Model::load_with_adapter` with the original checkpoint. This uses
+the directory with `peft::AdapterFile::open`, and pass `adapter: Some(file)` in
+the generator's inference options with the original checkpoint. This uses
 the checkpoint's voices as-is: it does not install the speaker rows or change
 the voice metadata as `with_preset_adapter` does.
 
-With `ggml`, `Model::load_for_codec_head_qat(path, device, format)` trains only the
+With `ggml`, setting `codec_head_qat: Some(format)` in training mode without LoRA trains only the
 BF16 `talker.codec_head.weight` master, encoding it in the selected format for each forward.
 Use the known first-code loss above. Export with
 `model.placement().export(path, ExportRequest::Qat { mode: QatExport::Full, metadata: &Default::default() }).await?`
-and reopen the file with `Model::load` beside the original `config.json`.
+and reopen the file with `Model::load_with_options(file, device, Default::default())` beside the original `config.json`.
 This generator-only artifact keeps the conditioning tables and code predictor
 dense; it does not package a tokenizer, speaker encoder, or waveform decoder.
 
 ## Training the Base speaker encoder
 
 For a loss on a speaker embedding, use
-`speaker::Encoder::load_for_training(path, device, None)` to train the resident
-Base speaker weights. To keep them frozen, pass `Some(LoraConfig)` targeting
+`speaker::Encoder::load_with_options` with `mode: clumsy_nn::LoadMode::Training`
+to train the resident Base speaker weights. To keep them frozen, set `lora: Some(config)` targeting
 any of the encoder's 1×1 channel projections:
 
 | Scope under `speaker_encoder` | Projection |
@@ -146,20 +154,20 @@ on a fixed mono 24 kHz waveform, compute the embedding loss in F32, and pass
 its gradients to an optimizer over `encoder.parameters()?`. In adapter mode
 this returns only the two F32 factors of each selected scope.
 To reuse the trained projection, save its factors with `clumsy_nn::peft::save`,
-open the adapter with `AdapterFile::open`, and pass it with the original Base
-checkpoint to `Encoder::load_with_adapter(path, device, &adapter)`. The encoder
+open the adapter with `AdapterFile::open`, and pass `adapter: Some(file)` in the
+inference options for the original Base checkpoint. The encoder
 then produces embeddings without exposing trainable parameters. A speaker adapter
 is not a preset package; it does not change the talker or the synthesizer's
 default speaker preparation.
 
-With `ggml`, `Encoder::load_for_output_qat(path, device, format)` trains
+With `ggml`, setting `output_qat: Some(format)` in training mode without LoRA trains
 only the BF16 `speaker_encoder.fc.weight`. Each output row's input channel count
 must fit whole blocks of the chosen encoder. Forward decodes the packed weight
 to BF16; the optimizer updates its dense master. Use
 `encoder.placement().export(path, ExportRequest::Qat { mode: QatExport::Full, metadata: &Default::default() }).await?` to save
 the speaker encoder, with that projection packed in its native `[out, in, 1]`
 shape and all other weights dense. Put the file beside the original
-`config.json` and reopen it with `Encoder::load`. This is a frozen
+`config.json` and reopen it with `Encoder::load_with_options(file, device, Default::default())`. This is a frozen
 speaker-embedding checkpoint, not a combined synthesizer or a training resume.
 
 On the seeded fixed clip, F32 weight gradients match the PyTorch CUDA reference
@@ -261,9 +269,7 @@ from the text Auto/TokenModel runtime.
 | --- | --- |
 | `Config::from_json` | Reads waveform decoder settings without constructing the model. Sliding-window settings are grouped in Rust under `decoder_config.transformer` but remain flat in the checkpoint's `decoder_config`. |
 | `Codes::new` | Host-owned contiguous `[batch,quantizers,frames]` IDs, nonempty axes and checked storage extent |
-| `Decoder::load` | Local tokenizer directory or safetensors/index with adjacent `config.json` |
-| `Decoder::load_for_training` | Select full F32 weight training or adapter factors on Linear and 1×1 convolution scopes for offline waveform losses. |
-| `Decoder::load_with_adapter` | Apply saved PEFT factors to the original F32 codec for frozen inference. |
+| `Decoder::load_with_options` | Local tokenizer directory or safetensors/index with adjacent `config.json`. Use `codec::LoadOptions` for full F32 training, LoRA or a saved inference adapter. |
 | `Decoder::decode` | F32 `[batch,1,frames*1920]`, clamped to `[-1,1]`, on the model's device |
 | `Decoder::output_sample_rate` | Native 24,000 Hz; no output resampling |
 | `Decoder::decode_observed` | Same calculation with named intermediate tensors for reference checks |
@@ -282,20 +288,22 @@ use clumsy_transformer::qwen::qwen3_tts::codec::{Codes, Decoder};
 
 // Execute inside the application's Clumsy runtime. These arbitrary codes are
 // a shape example, not a text-conditioned speech recording.
-let decoder = Decoder::load("/models/qwen3-tts/speech_tokenizer", Device::Cpu).await?;
+let decoder = Decoder::load_with_options(
+    "/models/qwen3-tts/speech_tokenizer", Device::Cpu, Default::default(),
+).await?;
 let codes = Codes::new(1, 16, 1, vec![0; 16])?;
 let waveform = decoder.decode(&codes).await?;
 assert_eq!(waveform.shape(), [1, 1, 1920]);
 assert_eq!(decoder.output_sample_rate(), 24_000);
 ```
 
-To train all decoder weights, load with `Decoder::load_for_training(path, device, None)`, call `decode`
+To train all decoder weights, set `mode: clumsy_nn::LoadMode::Training`, call `decode`
 on fixed integer codes, and compute a loss against a target waveform with the
 same shape. Pass the gradients from
 `autograd::backward(&loss, None, BackwardMode::Detached).await?` to an optimizer over
 `decoder.parameters()?`. Gradients reach the codebook lookup weights as well
 as the transformer and vocoder; they do not differentiate the discrete IDs
-or train the talker that generated them. With `Some(LoraConfig)` instead, the
+or train the talker that generated them. With `lora: Some(config)` instead, the
 base remains frozen and `parameters()` contains only the selected factors. A
 scope is a Linear layer (for example, `decoder.pre_transformer.input_proj`) or
 an ungrouped 1×1 convolution: the codebook projections
@@ -305,7 +313,7 @@ and the second convolution of each vocoder residual unit,
 and transposed convolutions are not adapter targets.
 
 Save the trained factors with `clumsy_nn::peft::save`. Reopen them with
-`AdapterFile::open` and pass the file to `Decoder::load_with_adapter(codec_path, device, &adapter)`.
+`AdapterFile::open` and set `adapter: Some(file)` in the decoder's inference options.
 Use the same tokenizer checkpoint used for training: in a TTS bundle, `codec_path` is
 `speech_tokenizer/`. The adapter changes how the decoder turns codes into a waveform,
 not how the talker generates those codes.
@@ -322,8 +330,7 @@ state keys. In a bundle, `speech_tokenizer/` is a filesystem asset directory,
 not another tensor-name prefix. Only executed decoder weights become resident;
 the unused audio encoder and quantizer input projections are not declared.
 
-Loading reuses `SourceArchive`, `Placement`, normal weight groups and
-`ResidentLoading`. `LoadOptions` controls resident weight budget, packing and
+`codec::LoadOptions::resident` controls the weight budget, packing and
 loading-phase memory policy. These limits do not include every activation,
 workspace or retained observation. Offline calls own full-sequence attention
 and waveform tensors. A streaming session owns its bounded cache separately;

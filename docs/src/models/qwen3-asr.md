@@ -22,7 +22,7 @@ and [independent reference recipes](https://github.com/Wireless4024/clumsy-tenso
 | `Config::from_json` | Reads the native HF `audio_config` and `text_config` without building either component. Loading checks the supported modes; the audio encoder checks its chunk and head geometry. |
 | `Frontend` | Finite normalized mono 16 kHz F32 waveform to F32 128-bin log-mel features and valid frame count |
 | `Model::load` | Native dense BF16 safetensors with adjacent configuration, ordinary placement and resident loading |
-| `Model::load_for_training` | Uncached transcript training on a dense BF16 base: full parameters or selected Linear adapters |
+| `Model::load_with_options` | Set `LoadOptions::resident` for memory limits and progress, select training or apply a saved adapter. |
 | `Model::encode` | BF16 `[128,padded_frames]` to `[audio_rows,text_hidden_size]` |
 | `Model::prepare_embeddings` | Replace one contiguous audio-placeholder run with projected audio |
 | `Model::forward_embeddings` | Full causal teacher-forced decoder evaluation, all or last-row logits |
@@ -41,15 +41,16 @@ For teacher-forced training, pass fixed BF16 mel frames to `encode`, insert the
 result into the audio-placeholder run with `prepare_embeddings`, then call
 `forward_embeddings` with `Logits::All`. Use only the rows that predict
 transcript tokens (including EOS) for cross-entropy, with targets shifted once.
-With `Model::load_for_training(path, device, None)`, `parameters()` exposes the
-audio encoder, projector and text decoder, counting the tied weight once. Pass
-`Some(clumsy_nn::LoraConfig { targets: vec!["model.multi_modal_projector.linear_2".into()], rank: 4, alpha: 8. })`
+Pass `LoadOptions { mode: clumsy_nn::LoadMode::Training, ..Default::default() }`
+to `Model::load_with_options`. `parameters()` exposes the audio encoder, projector
+and text decoder, counting the tied weight once. Set
+`lora: Some(clumsy_nn::LoraConfig { targets: vec!["model.multi_modal_projector.linear_2".into()], rank: 4, alpha: 8. })`
 to freeze the checkpoint and train only the audio-to-text projector's A and B
 factors. Both modes use the same transcript loss. An adapter run can
 [recompute the text decoder layers during backward](../training/lora.md#recompute-blocks-instead-of-retaining-activations). The frontend is not
 differentiated; mutable KV sessions and the serving `Transcriber` remain inference-only.
 
-With the `ggml` feature, `Model::load_for_projector_qat(path, device, format)`
+With the `ggml` feature, setting `projector_qat: Some(format)` in training mode without LoRA
 starts from dense BF16 weights and trains only `model.multi_modal_projector.linear_2.weight`.
 The forward pass uses the deployment encoding (tested with `Q8_0`); the optimizer
 updates a BF16 master through the same transcript loss. Use

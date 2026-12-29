@@ -43,6 +43,15 @@ impl RouteStats {
         self.completed_bytes = self.completed_bytes.saturating_add(other.completed_bytes);
         self.errors = self.errors.saturating_add(other.errors);
     }
+    fn since(self, previous: Self) -> Self {
+        Self {
+            reads: self.reads.saturating_sub(previous.reads),
+            writes: self.writes.saturating_sub(previous.writes),
+            completions: self.completions.saturating_sub(previous.completions),
+            completed_bytes: self.completed_bytes.saturating_sub(previous.completed_bytes),
+            errors: self.errors.saturating_sub(previous.errors),
+        }
+    }
 }
 
 /// Physical work, independent of logical caller-wait tracing. Completion bytes
@@ -74,6 +83,22 @@ impl IoStats {
         self.region_splits = self.region_splits.saturating_add(other.region_splits);
         self.fallback_selections = self.fallback_selections.saturating_add(other.fallback_selections);
         self.last_fallback = other.last_fallback.or(self.last_fallback);
+    }
+    /// Physical work since a previous observation of the same registration.
+    /// A quiet registration must not overwrite another route's newer fallback.
+    pub fn since(self, previous: Self) -> Self {
+        let fallback_selections = self.fallback_selections.saturating_sub(previous.fallback_selections);
+        Self {
+            dma_buf: self.dma_buf.since(previous.dma_buf),
+            fixed: self.fixed.since(previous.fixed),
+            ordinary: self.ordinary.since(previous.ordinary),
+            worker: self.worker.since(previous.worker),
+            standard: self.standard.since(previous.standard),
+            staging_copy_bytes: self.staging_copy_bytes.saturating_sub(previous.staging_copy_bytes),
+            region_splits: self.region_splits.saturating_sub(previous.region_splits),
+            fallback_selections,
+            last_fallback: self.last_fallback.filter(|_| fallback_selections != 0),
+        }
     }
     pub fn submitted(&self) -> bool {
         [self.dma_buf, self.fixed, self.ordinary, self.worker, self.standard]

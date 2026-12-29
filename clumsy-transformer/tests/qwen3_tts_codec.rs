@@ -192,7 +192,10 @@ async fn fixed_codes_waveform_adapters() -> Result<()> {
     let device = Device::from_env()?;
     let root = fixtures::fixture("qwen3_tts_codec");
     let codes = fixed_codes()?;
-    let baseline = Decoder::load(&root, device.clone()).await?.decode(&codes).await?;
+    let baseline = Decoder::load_with_options(&root, device.clone(), Default::default())
+        .await?
+        .decode(&codes)
+        .await?;
     // A Linear projection, then every unit-kernel convolution role: both
     // codebook output projections and a vocoder residual's second convolution.
     for scope in [
@@ -201,17 +204,34 @@ async fn fixed_codes_waveform_adapters() -> Result<()> {
         "decoder.quantizer.rvq_rest.output_proj",
         "decoder.decoder.1.block.2.conv2.conv",
     ] {
-        let model = Decoder::load_for_training(&root, device.clone(), Some(lora::config(scope))).await?;
+        let model = Decoder::load_with_options(
+            &root,
+            device.clone(),
+            LoadOptions {
+                mode: clumsy_nn::LoadMode::Training,
+                lora: Some(lora::config(scope)),
+                ..Default::default()
+            },
+        )
+        .await?;
         lora::qualify(scope, model.parameters()?, &baseline, async || {
             model.decode(&codes).await
         })
         .await?;
     }
     // A depthwise kernel of seven frames is neither ungrouped nor a channel projection.
-    let refused = Decoder::load_for_training(&root, device, Some(lora::config("decoder.upsample.0.1.dwconv.conv")))
-        .await
-        .err()
-        .context("a depthwise convolution accepted channel-wise factors")?;
+    let refused = Decoder::load_with_options(
+        &root,
+        device,
+        LoadOptions {
+            mode: clumsy_nn::LoadMode::Training,
+            lora: Some(lora::config("decoder.upsample.0.1.dwconv.conv")),
+            ..Default::default()
+        },
+    )
+    .await
+    .err()
+    .context("a depthwise convolution accepted channel-wise factors")?;
     ensure!(
         format!("{refused:#}").contains("adapter-capable"),
         "unexpected refusal: {refused:#}"
@@ -226,12 +246,27 @@ async fn fixed_codes_projection_adapter_reload() -> Result<()> {
     let root = fixtures::fixture("qwen3_tts_codec");
     let codes = fixed_codes()?;
     let config = lora::config("decoder.pre_transformer.input_proj");
-    let base = to_le_bytes(&Decoder::load(&root, device.clone()).await?.decode(&codes).await?).await?;
+    let base = to_le_bytes(
+        &Decoder::load_with_options(&root, device.clone(), Default::default())
+            .await?
+            .decode(&codes)
+            .await?,
+    )
+    .await?;
     let dir =
         peft::Directory(PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("codec-peft-{}", std::process::id())));
 
     let trained = {
-        let model = Decoder::load_for_training(&root, device.clone(), Some(config.clone())).await?;
+        let model = Decoder::load_with_options(
+            &root,
+            device.clone(),
+            LoadOptions {
+                mode: clumsy_nn::LoadMode::Training,
+                lora: Some(config.clone()),
+                ..Default::default()
+            },
+        )
+        .await?;
         let params = model.parameters()?;
         ensure!(params.len() == 2, "only the selected A/B factors should train");
         let wave = model.decode(&codes).await?;
@@ -256,7 +291,15 @@ async fn fixed_codes_projection_adapter_reload() -> Result<()> {
     };
 
     let adapter = clumsy_nn::peft::AdapterFile::open(&dir.0).await?;
-    let frozen = Decoder::load_with_adapter(&root, device, &adapter).await?;
+    let frozen = Decoder::load_with_options(
+        &root,
+        device.clone(),
+        LoadOptions {
+            adapter: Some(adapter.clone()),
+            ..Default::default()
+        },
+    )
+    .await?;
     ensure!(frozen.parameters().is_err());
     let reopened = frozen.decode(&codes).await?;
     ensure!(reopened.dtype() == DType::F32 && !reopened.requires_grad());
@@ -264,6 +307,29 @@ async fn fixed_codes_projection_adapter_reload() -> Result<()> {
         to_le_bytes(&reopened).await? == trained,
         "frozen adapter changed the trained waveform"
     );
+
+    // A stale adapter would fail its generation check if the loader touched it before admission.
+    std::fs::write(dir.0.join(clumsy_nn::peft::WEIGHTS), [])?;
+    let denied = Decoder::load_with_options(
+        &root,
+        device,
+        LoadOptions {
+            adapter: Some(adapter),
+            resident: clumsy_transformer::ResidentOptions {
+                phase_memory: clumsy_nn::resource::MemoryPolicy {
+                    host_bytes: Some(1),
+                    ..Default::default()
+                },
+                retained_host_bytes: 2,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    )
+    .await
+    .err()
+    .context("host budget must reject the load")?;
+    ensure!(format!("{denied:#}").contains("host needs"), "{denied:#}");
     Ok(())
 }
 
@@ -274,10 +340,18 @@ async fn fixed_codes_waveform_backward() -> Result<()> {
     let device = Device::from_env()?;
     let codes = fixed_codes()?;
     {
-        let frozen = Decoder::load(&root, device.clone()).await?;
+        let frozen = Decoder::load_with_options(&root, device.clone(), Default::default()).await?;
         ensure!(frozen.parameters().is_err() && !frozen.decode(&codes).await?.requires_grad());
     }
-    let model = Decoder::load_for_training(&root, device.clone(), None).await?;
+    let model = Decoder::load_with_options(
+        &root,
+        device.clone(),
+        LoadOptions {
+            mode: clumsy_nn::LoadMode::Training,
+            ..Default::default()
+        },
+    )
+    .await?;
     ensure!(model.stream(1, 3).is_err());
     let wave = model.decode(&codes).await?;
     ensure!(wave.requires_grad() && wave.dtype() == DType::F32 && wave.shape() == [1, 1, 5760]);
@@ -373,7 +447,7 @@ async fn check_streaming(root: &Path, device: Device, backend: &str) -> Result<(
     let reference: Reference =
         serde_json::from_slice(&std::fs::read(root.join(format!("reference-f32-{backend}.json")))?)?;
     let mut answers = SourceArchive::open(root.join(reference.tensor_file)).await?;
-    let model = Decoder::load(root, device).await?;
+    let model = Decoder::load_with_options(root, device, Default::default()).await?;
     for name in ["nine", "two_batch"] {
         let case = reference
             .cases
@@ -503,7 +577,7 @@ async fn check_references(root: &Path, checkpoint: &Path, device: Device, backen
         "incomplete codec fixture"
     );
     let mut answers = SourceArchive::open(root.join(reference.tensor_file)).await?;
-    let model = Decoder::load(checkpoint, device.clone()).await?;
+    let model = Decoder::load_with_options(checkpoint, device.clone(), Default::default()).await?;
     let source = SourceArchive::open(checkpoint).await?;
     let executed: BTreeSet<_> = source
         .tensors()
@@ -586,7 +660,10 @@ async fn check_references(root: &Path, checkpoint: &Path, device: Device, backen
                 checkpoint,
                 device.clone(),
                 LoadOptions {
-                    weight_budget: 1,
+                    resident: clumsy_transformer::ResidentOptions {
+                        weight_budget: 1,
+                        ..Default::default()
+                    },
                     ..Default::default()
                 }
             )
@@ -632,7 +709,10 @@ async fn check_references(root: &Path, checkpoint: &Path, device: Device, backen
             checkpoint,
             device,
             LoadOptions {
-                weight_block_bytes: None,
+                resident: clumsy_transformer::ResidentOptions {
+                    weight_block_bytes: None,
+                    ..Default::default()
+                },
                 ..Default::default()
             },
         )

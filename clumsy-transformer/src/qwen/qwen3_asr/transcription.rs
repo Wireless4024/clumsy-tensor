@@ -83,7 +83,7 @@ pub struct Transcription {
 /// model, encoded audio, embeddings and exactly sized paged history.
 pub struct Transcriber {
     config: Config,
-    source: SourceArchive<'static>,
+    source: crate::model::TranscriptionSource<'static>,
     text: TextProcessor,
     filters: Vec<f32>,
 }
@@ -115,16 +115,7 @@ impl Transcriber {
         validate_generation(&generation, &config.eos_token_id, config.pad_token_id)?;
         let text = TextProcessor::load(&directory, &config)?;
         let source = SourceArchive::open(files.weights().await?).await?;
-        ensure!(
-            source.is_file_backed() && !source.is_gguf() && !source.tensors().is_empty(),
-            "ASR requires nonempty file-backed BF16 safetensors"
-        );
-        for (name, tensor) in source.tensors() {
-            ensure!(
-                tensor.tensor_dtype()? == DType::BF16,
-                "ASR tensor {name} must retain BF16 storage"
-            );
-        }
+        let source = crate::model::TranscriptionSource::resolve(source, "ASR", DType::BF16)?;
         Ok(Self {
             config,
             source,
@@ -207,7 +198,11 @@ impl Transcriber {
             options.workspace_bytes <= isize::MAX as u64,
             "ASR workspace extent overflow"
         );
-        options.load.phase_memory.validate()?;
+        ensure!(
+            options.load.mode == clumsy_nn::LoadMode::Inference,
+            "ASR transcription requires inference mode"
+        );
+        options.load.resident.phase_memory.validate()?;
         let host = add(&[
             bytes(&[samples.len()], 4)?,
             bytes(&[self.filters.len()], 4)?,
@@ -217,13 +212,12 @@ impl Transcriber {
             bytes(&[options.max_new_tokens, self.text.decoded_token_bytes(), 3], 1)?,
             bytes(&[options.prompt.as_ref().map_or(0, String::len)], 1)?,
         ])?;
-        options.load.retained_host_bytes = add(&[options.load.retained_host_bytes, host])?;
+        options.load.resident.retained_host_bytes = add(&[options.load.resident.retained_host_bytes, host])?;
         let model = Model::from_archive_admitted(
             self.config.clone(),
             self.source.fork(),
             device.clone(),
             options.load.clone(),
-            crate::ModelLoadOptions::default(),
             |placement| self.admit(placement, &device, samples.len(), prefix.len(), capacity, &options),
         )
         .await?;
@@ -299,7 +293,7 @@ impl Transcriber {
         let host = bundle.backing(
             "request/retained_host",
             Arena::Host { pinned: false },
-            options.load.retained_host_bytes,
+            options.load.resident.retained_host_bytes,
         );
         let staging = bundle.backing(
             "request/weight_staging",
@@ -346,10 +340,10 @@ impl Transcriber {
             components.extend([common, component]);
             phases.push(Phase::new(format!("qwen3_asr_{name}"), components));
         }
-        let report = bundle.evaluate(&phases, &[host], options.load.phase_memory, |selector| {
+        let report = bundle.evaluate(&phases, &[host], options.load.resident.phase_memory, |selector| {
             placement.resource_capacity(selector)
         })?;
-        if let Some(progress) = &options.load.progress {
+        if let Some(progress) = &options.load.resident.progress {
             progress.memory(bundle, report.clone());
         }
         report.require()
@@ -437,7 +431,7 @@ fn validate_generation(value: &serde_json::Value, eos: &[u32], pad: u32) -> Resu
 }
 
 fn stage(options: &TranscribeOptions, name: crate::progress::LoadStage) {
-    if let Some(progress) = &options.load.progress {
+    if let Some(progress) = &options.load.resident.progress {
         progress.stage(name);
     }
 }

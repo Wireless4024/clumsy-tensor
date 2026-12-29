@@ -4,9 +4,9 @@ use super::{
     Device,
     Event,
     GenerateOptions,
-    LoadOptions,
     Phase,
     Pipeline,
+    ResidentOptions,
     Result,
     SourceArchive,
     Sources,
@@ -151,7 +151,7 @@ async fn check(device: Device, backend: &str, first: Sources, second: Sources, q
         first.text_encoder.config,
         first.text_encoder.weights,
         device.clone(),
-        LoadOptions::default(),
+        ResidentOptions::default(),
     )
     .await?;
     let conditioner = TextConditioner::new(encoder, first.processor);
@@ -187,7 +187,7 @@ async fn check(device: Device, backend: &str, first: Sources, second: Sources, q
         first.transformer.config,
         first.transformer.weights,
         device.clone(),
-        LoadOptions::default(),
+        ResidentOptions::default(),
     )
     .await?;
     // Compose the public cache and Euler APIs so velocities can be observed.
@@ -288,7 +288,7 @@ async fn check(device: Device, backend: &str, first: Sources, second: Sources, q
         first.decoder.config,
         first.decoder.weights,
         device.clone(),
-        LoadOptions::default(),
+        ResidentOptions::default(),
     )
     .await?;
     let mut observed = Vec::new();
@@ -339,7 +339,7 @@ async fn check(device: Device, backend: &str, first: Sources, second: Sources, q
     drop(rgba);
     device.synchronize().await?;
 
-    let mut pipeline = Pipeline::new(second, device.clone(), LoadOptions::default())?;
+    let mut pipeline = Pipeline::new(second, device.clone(), ResidentOptions::default())?;
     let options = GenerateOptions {
         steps: STEPS,
         max_tokens: 256,

@@ -12,6 +12,7 @@ use clumsy_nn::{
 };
 use clumsy_tensor::bytes::to_le_bytes;
 use clumsy_tensor::operation::shape;
+use clumsy_transformer::ResidentOptions;
 use clumsy_transformer::{
     U24,
     image::RgbImage,
@@ -39,7 +40,6 @@ use clumsy_transformer::{
             },
         },
         qwen3_vl::{
-            LoadOptions,
             TextEncoder,
             vision::VisionEncoder,
         },
@@ -288,7 +288,7 @@ async fn manual(
         visual.checkpoint.config,
         visual.checkpoint.weights,
         device.clone(),
-        LoadOptions::default(),
+        ResidentOptions::default(),
     )
     .await?;
     let features = encoder.encode_images(&pixels).await?;
@@ -329,7 +329,7 @@ async fn manual(
         sources.text_encoder.config,
         sources.text_encoder.weights,
         device.clone(),
-        LoadOptions::default(),
+        ResidentOptions::default(),
     )
     .await?;
     let conditioner = TextConditioner::new(encoder, sources.processor);
@@ -355,7 +355,7 @@ async fn manual(
         sources.decoder.config.clone(),
         sources.decoder.weights.fork(),
         device.clone(),
-        LoadOptions::default(),
+        ResidentOptions::default(),
     )
     .await?;
     let mut reference_latents = Vec::new();
@@ -384,7 +384,7 @@ async fn manual(
         sources.transformer.config,
         sources.transformer.weights,
         device.clone(),
-        LoadOptions::default(),
+        ResidentOptions::default(),
     )
     .await?;
     let cache_bytes = transformer.references_prefix_cache_bytes(reference.conditioning_rows, &reference.shapes())?;
@@ -434,7 +434,7 @@ async fn manual(
         sources.decoder.config,
         sources.decoder.weights,
         device.clone(),
-        LoadOptions::default(),
+        ResidentOptions::default(),
     )
     .await?;
     let mut observations = Vec::new();
@@ -502,7 +502,7 @@ async fn composition_case(
     device.synchronize().await?;
     let baseline = used(&device)?;
     let pixels = inputs(&mut answers, &reference).await?;
-    let mut pipeline = Pipeline::new(second, device.clone(), LoadOptions::default())?;
+    let mut pipeline = Pipeline::new(second, device.clone(), ResidentOptions::default())?;
     let mut events = Vec::new();
     let actual = edit_case_observed(
         &mut pipeline,

@@ -210,7 +210,7 @@ impl Encoder {
             .await
     }
     pub async fn load(path: impl AsRef<Path>, device: Device) -> Result<Self> {
-        Self::load_with_options(path, device, LoadOptions::default()).await
+        Self::load_with_options(path, device, ResidentOptions::default()).await
     }
     /// Train the dense first-frame encoder or adapters on its 1×1 convolutions on the posterior mode.
     pub async fn load_for_training(
@@ -223,8 +223,8 @@ impl Encoder {
             config,
             source,
             device,
-            LoadOptions::default(),
-            crate::ModelLoadOptions {
+            ResidentOptions::default(),
+            crate::model::ComponentWeights {
                 mode: LoadMode::Training,
                 lora,
                 ..Default::default()
@@ -233,10 +233,8 @@ impl Encoder {
         )
         .await
     }
-    pub async fn load_with_options(path: impl AsRef<Path>, device: Device, options: LoadOptions) -> Result<Self> {
-        if let Some(progress) = &options.progress {
-            progress.clear_memory();
-        }
+    pub async fn load_with_options(path: impl AsRef<Path>, device: Device, options: ResidentOptions) -> Result<Self> {
+        options.reset();
         let (config, source) = component_source(ComponentSource::new(path.as_ref())).await?;
         Self::from_archive(config, source, device, options).await
     }
@@ -244,7 +242,7 @@ impl Encoder {
         config: Config,
         source: SourceArchive<'_>,
         device: Device,
-        options: LoadOptions,
+        options: ResidentOptions,
     ) -> Result<Self> {
         Self::from_archive_admitted(config, source, device, options, Default::default(), |_| Ok(())).await
     }
@@ -252,45 +250,25 @@ impl Encoder {
         config: Config,
         source: SourceArchive<'_>,
         device: Device,
-        options: LoadOptions,
-        policy: crate::ModelLoadOptions,
+        options: ResidentOptions,
+        policy: crate::model::ComponentWeights,
         admit: impl FnOnce(&Placement) -> Result<()>,
     ) -> Result<Self> {
-        if let Some(progress) = &options.progress {
-            progress.clear_memory();
-        }
-        options.phase_memory.validate()?;
+        let load = options.begin(policy.mode)?;
         ensure!(!source.is_gguf(), "VAE requires Diffusers/native safetensors names");
-        let policy = crate::ModelLoadOptions {
-            weight_block_bytes: options.weight_block_bytes,
-            phase_memory: options.phase_memory,
-            retained_host_bytes: options.retained_host_bytes,
-            progress: options.progress,
-            ..policy
-        };
-        let loading = crate::model::ResidentLoading::new(&source, &device, &policy);
-        let placement = Placement::from_archive(
-            source.into_owned(),
-            vec![PlacementOwner::new("vae", device.clone(), options.weight_budget)],
-        )?;
-        if let Some(config) = &policy.lora {
-            placement.configure_lora(config)?;
-        }
-        let mut model = Self::declare(config, placement, device, DType::BF16)
-            .await
-            .context("declaring BF16 VAE weights; use Encoder::prepare for an original F32 checkpoint")?;
-        model.training = loading
-            .materialize_admitted(
-                &model.placement,
-                None,
-                || Ok(crate::decoder::StateSpec::default()),
+        load.component("vae", source, &device)?
+            .load(
+                &policy,
                 admit,
+                async |placement| {
+                    let model = Self::declare(config, placement, device, DType::BF16)
+                        .await
+                        .context("declaring BF16 VAE weights; use Encoder::prepare for an original F32 checkpoint")?;
+                    Ok(model)
+                },
+                |model| &mut model.training,
             )
-            .await?;
-        if let Some(progress) = &policy.progress {
-            progress.stage(crate::progress::LoadStage::Ready);
-        }
-        Ok(model)
+            .await
     }
     async fn declare(config: Config, placement: Placement, device: Device, dtype: DType) -> Result<Self> {
         config.supports()?;

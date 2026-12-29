@@ -509,6 +509,8 @@ pub(super) static ARCHITECTURE: Architecture = Architecture {
     model_type: "gemma4_text",
     capabilities: ModelCapabilities {
         training: true,
+        activation_checkpointing: true,
+        projection_encoding: true,
         generation: true,
         inference_adapters: true,
         ..ModelCapabilities::INFERENCE_ONLY
@@ -531,6 +533,9 @@ impl crate::ArchiveConfig for Config {
     }
 }
 impl ModelConfig for Config {
+    fn layer_count(&self) -> usize {
+        self.attention.num_hidden_layers
+    }
     fn adopt_mtp(
         &self,
         target: &mut SourceArchive<'_>,
@@ -1090,7 +1095,7 @@ impl Model {
         }
         let feedback = self.assistant.as_ref().map(|_| {
             spec.recurrent(vec![StateTensor {
-                dims: vec![1, c.embedding.hidden_size],
+                dims: Box::new([1, c.embedding.hidden_size]),
                 dtype: DType::BF16,
                 device: self.device.clone(),
             }])
@@ -1180,10 +1185,7 @@ impl TokenModel for Model {
             device_ids.is_none() && lane.prepared.is_none(),
             "Gemma verification requires host text tokens"
         );
-        ensure!(
-            cache.state.supports_drafted_prefix(),
-            "Gemma verification requires independent row scales"
-        );
+        cache.state.require_drafted_prefix()?;
         self.forward(
             step.lanes,
             Some(cache),
@@ -1448,10 +1450,9 @@ impl Model {
             } else {
                 None
             };
-            let history = cache.as_mut().map(|cache| {
-                let id = cache.producers[index];
-                (&mut cache.state.pools[id.pool], id.layer, &batches[id.pool])
-            });
+            let history = cache
+                .as_mut()
+                .map(|cache| cache.state.history_mut(cache.producers[index], batches));
             let rotary = &rotaries[self.rotary_slots[index]];
             let (output, visible) = layer
                 .group

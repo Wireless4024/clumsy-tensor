@@ -1144,7 +1144,7 @@ async fn load_text_model(
                     capacity_bytes: options.max_disk_bytes.context("disk cache capacity missing")?,
                     capacity_files: options.max_disk_files,
                     host_bytes: lanes.host_capacity(0)?,
-                    namespace: format!("{}:{}", plan.disk_cache_identity().await?, options.device),
+                    namespace: format!("{}:{}", plan.disk_cache_identity().await?, options.device).into(),
                 })
             } else { None };
             let recipe = Rc::new(residency::Recipe {

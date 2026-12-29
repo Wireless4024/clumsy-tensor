@@ -1,7 +1,7 @@
 use crate::{
     AdapterSource,
-    ModelLoadOptions,
     PretrainedOptions,
+    model::ComponentWeights,
 };
 use anyhow::{
     Result,
@@ -41,11 +41,11 @@ impl LoraAdapter {
         &self.source
     }
 
-    pub(in crate::qwen::image2_1) async fn inference(&self) -> Result<ModelLoadOptions> {
+    pub(in crate::qwen::image2_1) async fn inference(&self) -> Result<ComponentWeights> {
         let (mut lora, factors) = self.source.file().read().await?;
         lora.alpha *= self.strength;
         lora.check()?;
-        Ok(ModelLoadOptions {
+        Ok(ComponentWeights {
             lora: Some(lora),
             lora_factors: Some(factors),
             ..Default::default()

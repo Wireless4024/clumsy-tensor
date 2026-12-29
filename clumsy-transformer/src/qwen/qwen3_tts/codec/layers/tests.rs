@@ -51,7 +51,7 @@ async fn stock_operations_from_reference_inputs() -> Result<()> {
     let backend = if matches!(device, Device::Cpu) { "cpu" } else { "cuda" };
     let root = PathBuf::from(std::env::var("CLUMSY_TTS_CODEC_REFERENCE").context("set CLUMSY_TTS_CODEC_REFERENCE")?);
     let checkpoint = std::env::var("CLUMSY_TTS_CODEC_CHECKPOINT").context("set CLUMSY_TTS_CODEC_CHECKPOINT")?;
-    let model = Decoder::load(checkpoint, device.clone()).await?;
+    let model = Decoder::load_with_options(checkpoint, device.clone(), Default::default()).await?;
     let mut reference = SourceArchive::open(root.join(format!("reference-f32-{backend}.safetensors"))).await?;
     let metadata: serde_json::Value =
         serde_json::from_slice(&std::fs::read(root.join(format!("reference-f32-{backend}.json")))?)?;
