@@ -80,13 +80,16 @@ parameter initialization contracts.
 
 ## Dropout apply and replay
 
-`DropoutArgs<T, Compute>` supplies immutable dense source, disjoint output, length,
-seed, stream, logical offset, integer drop threshold and scale. Four entries cover
-F32/F64/F16/BF16. Apply and backward/recomputation use the same kernel; there is no
-mask buffer. Every dtype uses four raw Philox words per block, and the logical
-offset can partition a request without changing its mask. Narrow multiplication
-uses F32 then one final rounding. A discarded value becomes positive zero without
-reading its source. The native argument record is 64 bytes.
+The 64-byte `DropoutArgs<T, Compute>` supplies an immutable dense source, disjoint
+output, length, seed, stream, logical offset, integer drop threshold and scale.
+The dense entries cover F32/F64/F16/BF16. On CPU, CUDA and HIP, `ProjectedArgs`
+adds [source strides](../../docs/src/features/clumsy-kernels.md#dropout-gradient-destinations)
+for the same four types and supports separate F32/F64 gradient accumulation entries.
+
+All entries use four raw Philox words per block without a mask buffer. The
+logical offset can partition a request without changing its mask. Narrow
+multiplication uses F32 then one final rounding. A discarded value becomes
+positive zero without reading its source.
 
 This mask threshold uses all 32 random bits rather than the uniform fill's 24-bit
 F32 grid. It is not a cuRAND compatibility promise. Tensor's `Rng::dropout` and

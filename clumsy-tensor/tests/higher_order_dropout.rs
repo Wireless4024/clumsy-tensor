@@ -588,7 +588,7 @@ async fn views_and_empty(device: &Device, dtype: DType) -> Result<()> {
         &(0..12).map(|i| c[map(i)]).collect::<Vec<_>>(),
         tolerance(dtype),
     );
-    // Offset and stride-two seed leaf must survive its contiguous preparation.
+    // Projecting a stride-two seed at a nonzero origin must preserve its history.
     let g = make(dtype, &[99., 0.5, 99., -1., 99., 0.75, 99., 1.25, 99.], &[9], device)
         .await?
         .view(DynLayout::strided(&[2, 2], &[4, 2])?, 1)?

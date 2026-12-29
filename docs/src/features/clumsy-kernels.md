@@ -514,13 +514,15 @@ edge tiles and padded source columns are supported.
 
 ## Dropout gradient destinations
 
-On CPU, CUDA and HIP the data family replays the saved Philox mask into a
-disjoint dense F32 or F64 gradient. A contiguous overwrite uses the forward
-entry. The backward entries also accept strided seeds with up to six normalized
-axes when the element count and maximum relative element offset fit `i32`.
-Strides affect only the seed address, not the random word. Overwrite never
-reads the destination. Accumulation adds the rounded product (positive zero
-for discarded lanes) to the initialized destination in the same precision.
+On CPU, CUDA and HIP, dropout and replay read F32, F64, F16 and BF16 views
+directly with up to six normalized axes when the element count and maximum
+relative element offset fit `i32`. Strides select the source, never the Philox
+word. A contiguous overwrite uses the dense entry without that `i32` limit.
+
+Detached backward uses the same overwrite entries for dense F32 or F64
+gradient destinations. Overwrite never reads the destination. Accumulation
+adds the rounded product (positive zero for discarded lanes) to the
+initialized destination in the same precision.
 
 WGPU reuses the forward F32 or F64 entry on the cotangent. Tensor packs
 strided seeds when needed and accumulates the replayed contribution separately.

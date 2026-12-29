@@ -42,7 +42,7 @@ fn hardware() -> (clumsy_compute::launch::Gpu, clumsy_compute::launch::KernelRes
 }
 
 #[test]
-fn fp8_grid_dedicates_blocks_only_for_sparse_grids_with_full_height_cells() {
+fn fp8_grid_dedicates_blocks_when_full_height_cells_fit_the_grid_limit() {
     use clumsy_compute::encoding::{
         Fp8BlockLayout,
         Fp8Grid,
@@ -58,8 +58,8 @@ fn fp8_grid_dedicates_blocks_only_for_sparse_grids_with_full_height_cells() {
         (Fp8Grid::Cell128, 128, 512, 16, 4),
         (Fp8Grid::Cell128, 129, 256, 16, 4),
         (Fp8Grid::Cell128, 127, 512, 16, 1),
-        (Fp8Grid::Cell128, 128, 640, 16, 2),
-        (Fp8Grid::Cell128, 128, 512, 2, 1),
+        (Fp8Grid::Cell128, 128, 640, 5, 5),
+        (Fp8Grid::Cell128, 128, 640, 4, 2),
         (Fp8Grid::FullRow, 3, 127, 16, 1),
         (Fp8Grid::Row128, 4, 128, 16, 1),
     ] {

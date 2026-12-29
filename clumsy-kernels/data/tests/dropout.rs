@@ -162,9 +162,9 @@ fn backward_projects_only_source_addresses_and_adds_discarded_zero() {
         Axes,
         Dividers,
     };
-    use clumsy_kernels_data::dropout::backward::{
-        BackwardArgs,
-        BackwardKernel,
+    use clumsy_kernels_data::dropout::projected::{
+        AccumulateKernel,
+        ProjectedArgs,
     };
 
     let source = [3., f64::NAN, 5., f64::NAN, 7., f64::NAN, 9.];
@@ -188,7 +188,7 @@ fn backward_projects_only_source_addresses_and_adds_discarded_zero() {
         };
         // SAFETY: three broadcast rows address the same four source cells, or
         // none for drop-all. The disjoint destination is initialized throughout.
-        unsafe { f64::BACKWARD.dispatch(BackwardArgs { replay, axes, add: 1 }) };
+        unsafe { f64::ACCUMULATE.dispatch(ProjectedArgs { replay, axes }) };
         for i in 0..12 {
             let logical = offset + i as u64;
             let word = rng::block(73, 11, logical / 4)[(logical % 4) as usize];

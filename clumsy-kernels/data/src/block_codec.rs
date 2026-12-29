@@ -55,19 +55,14 @@ pub fn fp8_block_encode_plan<X>(
     context: &LaunchContext<'_>,
 ) -> clumsy_compute::launch::PlanResult {
     let mut decision = clumsy_compute::row::plan(args.groups, context)?;
-    // Only grids containing full-height Cell128 cells can put the extra
-    // subgroups to work. Dedicate a block per cell while the grid fits.
+    // The peak barrier is local to one cell, so blocks need not be resident
+    // together. The subgroups can share both passes only with a block per cell.
     if layout.grid == clumsy_compute::encoding::Fp8Grid::Cell128
         && layout.rows >= 128
         && let clumsy_compute::launch::LaunchDecision::Run(plan) = &mut decision
+        && args.groups <= u64::from(context.gpu.max_grid(0, plan.config.workgroup_size[0]))
     {
-        let gpu = context.gpu;
-        let limit = gpu
-            .compute_unit_count
-            .min(gpu.max_grid(0, plan.config.workgroup_size[0]));
-        if args.groups <= u64::from(limit) {
-            plan.config.workgroup_count[0] = args.groups as u32;
-        }
+        plan.config.workgroup_count[0] = args.groups as u32;
     }
     Ok(decision)
 }
