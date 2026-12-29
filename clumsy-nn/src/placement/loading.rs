@@ -4,8 +4,8 @@ use super::{
     Entry,
     ExecutionGroup,
     Group,
-    GroupLease,
     Placement,
+    PreparedGroup,
     ResidencyState,
     Weight,
     WeightLease,
@@ -483,10 +483,10 @@ impl WeightLoader {
         let super::weight::WeightValue::Logical { group, .. } = &weight.inner else {
             return weight.acquire().await;
         };
-        let mut prepared = self.prepare(group).await?;
+        let prepared = self.prepare(group).await?;
         Ok(WeightLease {
             tensor: weight.prepared()?.into_owned(),
-            lease: prepared.lease.take(),
+            lease: Some(prepared),
         })
     }
     /// Prepare one declared group, then use ordinary typed or erased execution.
@@ -498,11 +498,7 @@ impl WeightLoader {
         inputs: &[Tensor],
         run: impl AsyncFnOnce(&[Tensor]) -> Result<T>,
     ) -> Result<T> {
-        group.check_execution(inputs, false)?;
-        let prepared = self.prepare(group).await?;
-        let result = group.execute(inputs, false, run).await;
-        prepared.finish().await?;
-        result
+        group.execute_with(inputs, false, self.prepare(group), run).await
     }
     /// Await the declared module group and run its usual forward boundary. An
     /// ungrouped container must schedule its children explicitly, not load them all.
@@ -745,7 +741,7 @@ impl Drop for Ticket {
             } else {
                 Ok(())
             };
-            copied.and_then(|()| super::drain_owner(&self.placement.inner.owners[self.owner].device))
+            copied.and_then(|()| self.placement.inner.owners[self.owner].device.drain())
         } else {
             Ok(())
         };
@@ -818,19 +814,14 @@ impl Request {
             );
             runtime.blocks[block].replica.last_used = runtime.cache.clock;
         }
-        runtime.activate(self.group.id)?;
+        let prepared = runtime.activate(&self.group)?;
         runtime.groups[self.group.id].waiting -= 1;
         self.waiting = false;
         if published {
             runtime.loaded_groups += 1;
         }
         runtime.loading_mut().stats.prepared_groups += 1;
-        Ok(PreparedGroup {
-            lease: Some(GroupLease {
-                group: self.group.clone(),
-                finished: false,
-            }),
-        })
+        Ok(prepared)
     }
 }
 impl Drop for Request {
@@ -838,19 +829,5 @@ impl Drop for Request {
         if self.waiting {
             self.group.placement.inner.runtime.borrow_mut().groups[self.group.id].waiting -= 1;
         }
-    }
-}
-
-/// Complete group protection. Ordinary drop drains through the existing group
-/// lifecycle; finish awaits a recorded GPU point. Forgetting retains group use.
-pub struct PreparedGroup {
-    pub(super) lease: Option<GroupLease>,
-}
-impl PreparedGroup {
-    pub async fn finish(mut self) -> Result<()> {
-        if let Some(lease) = self.lease.take() {
-            lease.finish().await?;
-        }
-        Ok(())
     }
 }

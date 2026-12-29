@@ -53,7 +53,6 @@ mod resource;
 pub use loading::{
     LoadOptions,
     LoadingStats,
-    PreparedGroup,
     WeightLoader,
 };
 pub use resource::{
@@ -610,13 +609,16 @@ impl Placement {
     /// are resident on the same WGPU queue. Other placements keep per-group
     /// completion so a different owner or an eviction can safely follow.
     pub async fn execute_eager<T>(&self, owner: &Device, run: impl Future<Output = Result<T>>) -> Result<T> {
-        if !is_wgpu(owner) || !self.is_resident_on(owner)? {
+        // WGPU is the only provider that can be admitted for blocking cleanup.
+        if owner.provider_owner().is_none() || !self.is_resident_on(owner)? {
             return run.await;
         }
-        let execution = self.prepare_execution(owner).await?;
-        let result = run.await;
-        execution.finish().await?;
-        result
+        self.execute(owner, run).await
+    }
+    /// Run with every placement group leased on one owner, completing submitted
+    /// work on success or error. Use `prepare_execution` to interleave capture.
+    pub async fn execute<T>(&self, owner: &Device, run: impl Future<Output = Result<T>>) -> Result<T> {
+        self.prepare_execution(owner).await?.run(run).await
     }
     /// Prepare and hold this placement's groups on one execution owner. Loading
     /// happens here, before numerical execution or native stream capture. Nested
@@ -789,7 +791,8 @@ impl Runtime {
             .map(|(key, _)| key.clone())
             .or_else(|| self.source.tensors().get_key_value(name).map(|(key, _)| key.clone()))
     }
-    fn activate(&mut self, id: usize) -> Result<()> {
+    fn activate(&mut self, group: &ExecutionGroup) -> Result<PreparedGroup> {
+        let id = group.id;
         let active = self.groups[id]
             .active
             .checked_add(1)
@@ -800,6 +803,20 @@ impl Runtime {
             self.nested_acquisitions += 1;
         }
         self.groups[id].active = active;
+        Ok(PreparedGroup {
+            group: group.clone(),
+            finished: false,
+        })
+    }
+    fn release(&mut self, leases: &[PreparedGroup], completed: Result<()>) -> Result<()> {
+        if let Err(error) = completed {
+            self.failure = Some(format!("group completion: {error:#}"));
+            return Err(error);
+        }
+        for lease in leases {
+            let active = &mut self.groups[lease.group.id].active;
+            *active = active.checked_sub(1).context("group has no active lease")?;
+        }
         Ok(())
     }
 }
@@ -1050,7 +1067,7 @@ impl ExecutionGroup {
             .clone())
     }
     #[allow(clippy::await_holding_refcell_ref)] // Keep admission, loading and activation exclusive; release before executing the user module.
-    async fn acquire(&self) -> Result<GroupLease> {
+    async fn acquire(&self) -> Result<PreparedGroup> {
         clumsy_tensor::capture::reject("placed weight acquisition inside capture")?;
         let mut runtime = self
             .placement
@@ -1063,11 +1080,7 @@ impl ExecutionGroup {
         runtime
             .prepare_group(self.id, &self.placement.inner.owners[owner].device)
             .await?;
-        runtime.activate(self.id)?;
-        Ok(GroupLease {
-            group: self.clone(),
-            finished: false,
-        })
+        runtime.activate(self)
     }
     fn tensor(&self, entry: usize) -> Result<Tensor> {
         let runtime = self
@@ -1101,10 +1114,19 @@ impl ExecutionGroup {
         train: bool,
         run: impl AsyncFnOnce(&[Tensor]) -> Result<T> + 'a,
     ) -> LocalBoxFuture<'a, Result<T>> {
+        self.execute_with(inputs, train, self.acquire(), run)
+    }
+    fn execute_with<'a, T: 'a>(
+        &'a self,
+        inputs: &'a [Tensor],
+        train: bool,
+        acquire: impl Future<Output = Result<PreparedGroup>> + 'a,
+        run: impl AsyncFnOnce(&[Tensor]) -> Result<T> + 'a,
+    ) -> LocalBoxFuture<'a, Result<T>> {
         // The span starts on the first poll, as the execution does.
         async move {
             execution_span(async {
-                let scope = self.enter(inputs, train).await?;
+                let scope = self.enter_with(inputs, train, acquire).await?;
                 let result = run(scope.inputs()).await;
                 scope.finish(result).await
             })
@@ -1116,11 +1138,19 @@ impl ExecutionGroup {
     /// inputs on its owner. [`GroupScope::finish`] is the second half. The
     /// typed module wrapper awaits its forward between the two, so a module's
     /// future holds the forward beside this scope instead of inside it.
-    pub(crate) async fn enter<'a>(&self, inputs: &'a [Tensor], train: bool) -> Result<GroupScope<'a>> {
+    pub(crate) fn enter<'a>(&self, inputs: &'a [Tensor], train: bool) -> impl Future<Output = Result<GroupScope<'a>>> {
+        self.enter_with(inputs, train, self.acquire())
+    }
+    async fn enter_with<'a>(
+        &self,
+        inputs: &'a [Tensor],
+        train: bool,
+        acquire: impl Future<Output = Result<PreparedGroup>>,
+    ) -> Result<GroupScope<'a>> {
         log::trace!("group_execute_begin group={}", self.id);
         self.check_execution(inputs, train)?;
         let owner = self.owner()?;
-        let lease = self.acquire().await?;
+        let lease = acquire.await?;
         log::trace!("group_inputs_begin group={} device={owner:?}", self.id);
         let inputs = clumsy_tensor::transfer::prepare_inputs(inputs, &owner).await?;
         if inputs.transferred_bytes() != 0 {
@@ -1137,7 +1167,7 @@ impl ExecutionGroup {
 /// An entered group execution: its lease and the inputs on the group's owner.
 /// Dropping it unfinished leaves the lease to its own cleanup.
 pub(crate) struct GroupScope<'a> {
-    lease: GroupLease,
+    lease: PreparedGroup,
     inputs: clumsy_tensor::transfer::PreparedInputs<'a>,
 }
 impl GroupScope<'_> {
@@ -1173,104 +1203,100 @@ pub(crate) fn execution_span<F: Future>(scope: F) -> F {
 /// A captured graph's allocation lifetime does not replace this readiness scope
 /// or authorize overwriting its inputs before their last reader completes.
 pub struct PreparedExecution {
-    leases: Vec<GroupLease>,
+    leases: Vec<PreparedGroup>,
 }
 impl PreparedExecution {
+    async fn run<T>(self, run: impl Future<Output = Result<T>>) -> Result<T> {
+        let result = run.await;
+        self.finish().await?;
+        result
+    }
     pub async fn finish(mut self) -> Result<()> {
-        if let Some(first) = self.leases.first() {
-            first.group.owner()?.synchronize().await?;
-        }
-        for lease in &mut self.leases {
-            let mut runtime = lease.group.placement.inner.runtime.borrow_mut();
-            ensure!(
-                runtime.groups[lease.group.id].active != 0,
-                "execution has no active lease"
-            );
-            runtime.groups[lease.group.id].active -= 1;
-            lease.finished = true;
-        }
-        Ok(())
+        PreparedGroup::finish_all(&mut self.leases).await
     }
 }
-struct GroupLease {
+impl Drop for PreparedExecution {
+    fn drop(&mut self) {
+        PreparedGroup::cleanup(&mut self.leases);
+    }
+}
+/// One active group. Finish awaits its last use; unfinished drop drains it.
+/// Forgetting the guard deliberately retains the group's claim.
+pub struct PreparedGroup {
     group: ExecutionGroup,
     finished: bool,
 }
-impl GroupLease {
-    fn complete(&mut self) -> Result<()> {
-        self.finished = true;
-        let mut runtime = self
+impl PreparedGroup {
+    pub(crate) async fn execute<T>(
+        self,
+        inputs: &[Tensor],
+        run: impl AsyncFnOnce(&[Tensor]) -> Result<T>,
+    ) -> Result<T> {
+        self.group
+            .clone()
+            .execute_with(inputs, false, std::future::ready(Ok(self)), run)
+            .await
+    }
+    pub async fn finish(mut self) -> Result<()> {
+        if Self::last_owner(std::slice::from_ref(&self))?.is_none() {
+            return Self::release(std::slice::from_mut(&mut self), Ok(()));
+        }
+        Self::finish_all(std::slice::from_mut(&mut self)).await
+    }
+    // A scope's leases all belong to the same placement and execution owner.
+    // Only the outermost lease needs to prove completion before release.
+    fn last_owner(leases: &[Self]) -> Result<Option<&Device>> {
+        let Some(first) = leases.first() else { return Ok(None) };
+        let inner = &first.group.placement.inner;
+        let runtime = inner
+            .runtime
+            .try_borrow()
+            .context("placement store is borrowed during completion")?;
+        Ok(leases
+            .iter()
+            .any(|lease| runtime.groups[lease.group.id].active == 1)
+            .then(|| &inner.owners[runtime.groups[first.group.id].owner].device))
+    }
+    fn release(leases: &mut [Self], completed: Result<()>) -> Result<()> {
+        // Disarm even on a failed fence: a second drain in Drop must not turn
+        // a failed completion into permission to reuse the backing.
+        for lease in leases.iter_mut() {
+            lease.finished = true;
+        }
+        let Some(first) = leases.first() else { return Ok(()) };
+        first
             .group
             .placement
             .inner
             .runtime
             .try_borrow_mut()
-            .context("placement store is borrowed during completion")?;
-        let group = &runtime.groups[self.group.id];
-        ensure!(group.active > 0, "group has no active lease");
-        if group.active == 1 {
-            let owner = &self.group.placement.inner.owners[group.owner].device;
-            if let Err(error) = drain_owner(owner) {
-                runtime.failure = Some(format!("group completion: {error:#}"));
-                return Err(error);
-            }
-        }
-        runtime.groups[self.group.id].active -= 1;
-        Ok(())
+            .context("placement store is borrowed during completion")?
+            .release(leases, completed)
     }
     #[cfg_attr(feature = "fastrace", fastrace::trace(name = "placement.finish_group"))]
-    async fn finish(mut self) -> Result<()> {
-        if self.group.placement.inner.runtime.borrow().groups[self.group.id].active > 1 {
-            return self.complete();
-        }
-        let device = self.group.owner()?;
-        log::trace!("group_synchronize_begin group={} device={device:?}", self.group.id);
+    async fn finish_all(leases: &mut [Self]) -> Result<()> {
+        // An explicit execution boundary also fences nested scopes (capture
+        // and replay may need the result before their outer lease ends).
+        let Some(first) = leases.first() else { return Ok(()) };
+        let id = first.group.id;
+        let device = first.group.owner()?;
+        log::trace!("group_synchronize_begin group={id} device={device:?}");
         let completed = device.synchronize().await;
-        log::trace!(
-            "group_synchronize_done group={} ok={}",
-            self.group.id,
-            completed.is_ok()
-        );
-        self.finished = true;
-        let mut runtime = self.group.placement.inner.runtime.borrow_mut();
-        if let Err(error) = completed {
-            runtime.failure = Some(format!("group completion: {error:#}"));
-            return Err(error);
-        }
-        ensure!(runtime.groups[self.group.id].active != 0, "group has no active lease");
-        runtime.groups[self.group.id].active -= 1;
-        Ok(())
+        log::trace!("group_synchronize_done group={id} ok={}", completed.is_ok());
+        Self::release(leases, completed)
     }
-}
-impl Drop for GroupLease {
-    fn drop(&mut self) {
-        if !self.finished
-            && let Err(error) = self.complete()
-        {
+    fn cleanup(leases: &mut [Self]) {
+        if leases.first().is_none_or(|lease| lease.finished) {
+            return;
+        }
+        let completed = Self::last_owner(leases).and_then(|owner| owner.map_or(Ok(()), |device| device.drain()));
+        if let Err(error) = Self::release(leases, completed) {
             eprintln!("clumsy group cleanup: {error:#}");
         }
     }
 }
-
-fn is_wgpu(device: &Device) -> bool {
-    match device {
-        #[cfg(feature = "wgpu")]
-        Device::Dynamic(owner) => owner.erased().backend().name() == "wgpu",
-        _ => false,
-    }
-}
-
-// Cancellation and atomic cache admission cannot suspend with a partially
-// released reservation. WGPU polls its own queue and wakes the calling waker;
-// unlike an arbitrary provider it needs no progress from the outer executor.
-fn drain_owner(device: &Device) -> Result<()> {
-    match device {
-        Device::Cpu => Ok(()),
-        #[cfg(feature = "cuda")]
-        Device::Cuda(device) => Ok(device.stream().synchronize()?),
-        #[cfg(feature = "hip")]
-        Device::Hip(device) => Ok(device.stream().synchronize()?),
-        _ if is_wgpu(device) => clumsy_runtime::block_on_bare(device.synchronize()),
-        other => bail!("cannot drain placement on unsupported device {other}"),
+impl Drop for PreparedGroup {
+    fn drop(&mut self) {
+        Self::cleanup(std::slice::from_mut(self));
     }
 }

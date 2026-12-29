@@ -175,6 +175,14 @@ async fn prepared_execution_holds_nested_groups_until_completion_or_drop() -> Re
     let before = placement.stats()?;
     assert_eq!(before.active_leases, 0);
     assert_eq!(before.source.payload_bytes, 48);
+    let failed = placement
+        .execute::<()>(&Device::Cpu, async {
+            assert_eq!(placement.stats()?.active_leases, 2);
+            anyhow::bail!("forward failed")
+        })
+        .await;
+    assert_eq!(failed.unwrap_err().to_string(), "forward failed");
+    assert_eq!(placement.stats()?.active_leases, 0);
     let prepared = placement.prepare_execution(&Device::Cpu).await?;
     drop(prepared);
     let after = placement.stats()?;

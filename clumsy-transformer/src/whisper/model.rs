@@ -474,10 +474,9 @@ impl Model {
     /// allocation lifetimes and is additional to ordinary execution memory.
     pub async fn encode_observed(&self, features: &Tensor, mut observe: impl FnMut(&str, &Tensor)) -> Result<Tensor> {
         self.validate_features(features)?;
-        let execution = self.placement.prepare_execution(&self.device).await?;
-        let result = self.encode_inner(features, &mut observe).await;
-        execution.finish().await?;
-        result
+        self.placement
+            .execute(&self.device, self.encode_inner(features, &mut observe))
+            .await
     }
     /// Teacher-forced F32 decoding with explicit encoder conditioning. Input
     /// tokens are the decoder prefix itself; this does not shift labels or add
@@ -504,17 +503,15 @@ impl Model {
             "Whisper prepared decoding requires inference weights"
         );
         self.validate_encoder(encoder)?;
-        let execution = self.placement.prepare_execution(&self.device).await?;
-        let result = async {
-            let mut cross = Vec::with_capacity(self.decoder_layers.len());
-            for layer in &self.decoder_layers {
-                cross.push(layer.project_encoder(encoder).await?);
-            }
-            Ok(PreparedDecoder { model: self, cross })
-        }
-        .await;
-        execution.finish().await?;
-        result
+        self.placement
+            .execute(&self.device, async {
+                let mut cross = Vec::with_capacity(self.decoder_layers.len());
+                for layer in &self.decoder_layers {
+                    cross.push(layer.project_encoder(encoder).await?);
+                }
+                Ok(PreparedDecoder { model: self, cross })
+            })
+            .await
     }
     async fn decode_with<'a>(
         &self,
@@ -524,10 +521,9 @@ impl Model {
         observe: &mut impl FnMut(&str, &Tensor),
     ) -> Result<Tensor> {
         self.validate_tokens(tokens)?;
-        let execution = self.placement.prepare_execution(&self.device).await?;
-        let result = self.decode_inner(encoder, tokens, logits, observe).await;
-        execution.finish().await?;
-        result
+        self.placement
+            .execute(&self.device, self.decode_inner(encoder, tokens, logits, observe))
+            .await
     }
     pub async fn forward(&self, features: &Tensor, tokens: &[U24], logits: Logits) -> Result<Tensor> {
         self.forward_observed(features, tokens, logits, |_, _| {}).await
@@ -541,15 +537,13 @@ impl Model {
     ) -> Result<Tensor> {
         self.validate_features(features)?;
         self.validate_tokens(tokens)?;
-        let execution = self.placement.prepare_execution(&self.device).await?;
-        let result = async {
-            let encoder = self.encode_inner(features, &mut observe).await?;
-            self.decode_inner(|_| AttentionInput::Hidden(&encoder), tokens, logits, &mut observe)
-                .await
-        }
-        .await;
-        execution.finish().await?;
-        result
+        self.placement
+            .execute(&self.device, async {
+                let encoder = self.encode_inner(features, &mut observe).await?;
+                self.decode_inner(|_| AttentionInput::Hidden(&encoder), tokens, logits, &mut observe)
+                    .await
+            })
+            .await
     }
     fn validate_tensor(&self, tensor: &Tensor) -> Result<()> {
         ensure!(

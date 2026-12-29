@@ -921,6 +921,9 @@ across both axes, slices before replicas. The cross-gang limit still applies.
 | Text selector | `cpu` | `cuda`, `cuda:N`, `cuda(N)`, `hip`, `hip:N`, `hip(N)` | `name(arguments)` |
 | Ordered startup selection | Explicit `cpu` candidate | `Device::from_env()` tries a quoted semicolon-separated list until an owner opens | Provider candidates use the same ordered list |
 | `Device::list()` | Listed; no device-memory capacity | Name, target and total memory without opening an execution owner | Not listed |
+| `Device::synchronize` | Already complete | Await a stream event | Await queue completion |
+| `Device::drain` for [blocking cleanup](../models/streaming.md#completion-and-failures) | Already complete | Synchronize the stream | Native only; browser WebGPU needs the event loop |
+| `Device::retain_until_complete` | Return immediately | Retain the value through a stream event, including cancellation | No |
 | Development device lock | Not taken | Optional, off by default | Optional, off by default |
 | `memory_info()` | Returns `None` | Free and total bytes | Returns `None` |
 | `take_allocation_peak()` | Returns `None` | [Peak live allocation bytes](clumsy-gpu-driver.md#cuda-and-hip) on this owner; starts a new interval at the current live total | Returns `None` |

@@ -356,7 +356,7 @@ impl Runtime {
         }
         // Escaped handles may have submitted work after their original group ended.
         // Prove completion before returning any now-unique backing to TensorPool.
-        super::drain_owner(device)?;
+        device.drain()?;
         for &block in blocks {
             ensure!(
                 evictable(&self.blocks, &self.groups, block, owner),

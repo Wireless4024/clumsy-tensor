@@ -302,13 +302,13 @@ impl Model {
             (1..=3000).contains(&valid_frames) && features.shape() == [128, valid_frames.div_ceil(100) * 100],
             "ASR requires 1..=3000 valid frames and complete 100-frame padding"
         );
-        let execution = self.placement.prepare_execution(&self.device).await?;
-        let result = self
-            .encoder
-            .forward(features, valid_frames, &self.config.audio_config, &mut observe)
-            .await;
-        execution.finish().await?;
-        result
+        self.placement
+            .execute(
+                &self.device,
+                self.encoder
+                    .forward(features, valid_frames, &self.config.audio_config, &mut observe),
+            )
+            .await
     }
     /// Replace exactly one contiguous audio-placeholder run with encoded audio.
     pub async fn prepare_embeddings(&self, tokens: &[U24], audio: &Tensor) -> Result<Tensor> {
@@ -326,22 +326,20 @@ impl Model {
                 && tokens[end..].iter().all(|id| id.get() != token),
             "ASR audio placeholder count/run disagrees with encoded audio"
         );
-        let execution = self.placement.prepare_execution(&self.device).await?;
-        let result = async {
-            let embeddings = self.lookup(tokens).await?;
-            let mut pieces = Vec::with_capacity(3);
-            if start > 0 {
-                pieces.push(embeddings.narrow(0, 0, start)?);
-            }
-            pieces.push(audio.clone());
-            if end < tokens.len() {
-                pieces.push(embeddings.narrow(0, end, tokens.len() - end)?);
-            }
-            shape::cat(&pieces, 0).await
-        }
-        .await;
-        execution.finish().await?;
-        result
+        self.placement
+            .execute(&self.device, async {
+                let embeddings = self.lookup(tokens).await?;
+                let mut pieces = Vec::with_capacity(3);
+                if start > 0 {
+                    pieces.push(embeddings.narrow(0, 0, start)?);
+                }
+                pieces.push(audio.clone());
+                if end < tokens.len() {
+                    pieces.push(embeddings.narrow(0, end, tokens.len() - end)?);
+                }
+                shape::cat(&pieces, 0).await
+            })
+            .await
     }
     async fn lookup(&self, tokens: &[U24]) -> Result<Tensor> {
         self.embedding
@@ -358,10 +356,9 @@ impl Model {
         mut observe: impl FnMut(&str, &Tensor),
     ) -> Result<Tensor> {
         self.validate_embeddings(input)?;
-        let execution = self.placement.prepare_execution(&self.device).await?;
-        let result = self.decode(input, logits, None, &mut observe).await;
-        execution.finish().await?;
-        result
+        self.placement
+            .execute(&self.device, self.decode(input, logits, None, &mut observe))
+            .await
     }
     async fn decode(
         &self,
@@ -416,29 +413,30 @@ impl Session<'_> {
         self.model.validate_embeddings(input)?;
         let count = input.shape()[0];
         self.cache.validate_append(count)?;
-        let execution = self.model.placement.prepare_execution(&self.model.device).await?;
         let result = self
             .model
-            .decode(input, logits, Some(&mut self.cache), &mut observe)
-            .await;
-        execution.finish().await?;
-        let result = result?;
+            .placement
+            .execute(
+                &self.model.device,
+                self.model.decode(input, logits, Some(&mut self.cache), &mut observe),
+            )
+            .await?;
         self.cache.publish(count)?;
         Ok(result)
     }
     pub async fn append(&mut self, tokens: &[U24], logits: Logits) -> Result<Tensor> {
         self.model.validate_tokens(tokens)?;
         self.cache.validate_append(tokens.len())?;
-        let execution = self.model.placement.prepare_execution(&self.model.device).await?;
-        let result = async {
-            let input = self.model.lookup(tokens).await?;
-            self.model
-                .decode(&input, logits, Some(&mut self.cache), &mut |_, _| {})
-                .await
-        }
-        .await;
-        execution.finish().await?;
-        let result = result?;
+        let result = self
+            .model
+            .placement
+            .execute(&self.model.device, async {
+                let input = self.model.lookup(tokens).await?;
+                self.model
+                    .decode(&input, logits, Some(&mut self.cache), &mut |_, _| {})
+                    .await
+            })
+            .await?;
         self.cache.publish(tokens.len())?;
         Ok(result)
     }

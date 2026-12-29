@@ -264,6 +264,11 @@ pub(super) fn validate_owners(owners: &[PlacementOwner]) -> Result<()> {
     let mut ids = BTreeSet::new();
     for (i, owner) in owners.iter().enumerate() {
         ensure!(
+            owner.device.supports_blocking_drain(),
+            "placement requires cancellation-safe cleanup on {}",
+            owner.device
+        );
+        ensure!(
             !owner.id.is_empty() && ids.insert(&owner.id),
             "empty or duplicate placement owner {}",
             owner.id

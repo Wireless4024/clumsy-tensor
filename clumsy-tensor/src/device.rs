@@ -327,6 +327,61 @@ impl Device {
     pub async fn synchronize(&self) -> Result<()> {
         self.as_ref().synchronize().await
     }
+
+    /// Whether this owner can complete work without progress from an outer
+    /// executor. Check before admitting work whose cancellation must block.
+    pub fn supports_blocking_drain(&self) -> bool {
+        match self {
+            Self::Cpu => true,
+            #[cfg(feature = "cuda")]
+            Self::Cuda(_) => true,
+            #[cfg(feature = "hip")]
+            Self::Hip(_) => true,
+            #[cfg(feature = "dynamic")]
+            Self::Dynamic(owner) => {
+                cfg!(all(feature = "wgpu", not(target_arch = "wasm32")))
+                    && owner.erased().backend() == clumsy_kernels::BackendKey::WGPU
+            }
+        }
+    }
+
+    /// Drain submitted work without suspending, for cleanup and atomic reuse.
+    /// Prefer [`Self::synchronize`] at an ordinary asynchronous boundary.
+    pub fn drain(&self) -> Result<()> {
+        match self {
+            Self::Cpu => Ok(()),
+            #[cfg(feature = "cuda")]
+            Self::Cuda(device) => Ok(device.stream().synchronize()?),
+            #[cfg(feature = "hip")]
+            Self::Hip(device) => Ok(device.stream().synchronize()?),
+            #[cfg(feature = "dynamic")]
+            Self::Dynamic(_) => {
+                // WGPU polls its own queue and wakes the calling waker. An
+                // arbitrary provider may depend on the suspended executor.
+                anyhow::ensure!(self.supports_blocking_drain(), "cannot drain unsupported device {self}");
+                clumsy_runtime::block_on_bare(self.synchronize())
+            }
+        }
+    }
+
+    /// Can this owner retain a submitted result independently of its waiter?
+    pub fn supports_retained_completion(&self) -> bool {
+        self.provider_owner().is_none()
+    }
+
+    /// Keep `value` alive through the recorded stream point, even if the
+    /// waiting future is dropped after submission. CPU work is already done.
+    pub async fn retain_until_complete<T: 'static>(&self, value: T) -> Result<T> {
+        match self {
+            Self::Cpu => Ok(value),
+            #[cfg(feature = "cuda")]
+            Self::Cuda(device) => Ok(device.stream().completion()?.retain(value).await?),
+            #[cfg(feature = "hip")]
+            Self::Hip(device) => Ok(device.stream().completion()?.retain(value).await?),
+            #[cfg(feature = "dynamic")]
+            Self::Dynamic(_) => anyhow::bail!("cannot retain a result through completion on {self}"),
+        }
+    }
 }
 impl DeviceRef<'_> {
     /// Borrow native launch facts for matching a custom kernel's plan to

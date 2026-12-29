@@ -63,6 +63,16 @@ fn device() -> Result<Device> {
     "example-dynamic".parse()
 }
 
+#[clumsy_compute_macros::test]
+async fn provider_without_cleanup_support_rejects_blocking_and_retained_completion() -> Result<()> {
+    let owner = device()?;
+    assert!(!owner.supports_blocking_drain());
+    assert!(owner.drain().is_err());
+    assert!(!owner.supports_retained_completion());
+    assert!(owner.retain_until_complete(()).await.is_err());
+    owner.synchronize().await
+}
+
 async fn values(tensor: &Tensor) -> Result<Vec<f32>> {
     Ok(tensor.to_device(&Device::Cpu).await?.as_slice::<f32>()?.to_vec())
 }

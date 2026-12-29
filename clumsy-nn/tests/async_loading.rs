@@ -2329,47 +2329,74 @@ fn cancellation_after_upload_submission_keeps_device_reservations_safe_hip() -> 
     })
 }
 
-#[cfg(all(feature = "cuda", feature = "hip"))]
+#[cfg(any(feature = "cuda", feature = "hip"))]
 #[test]
 #[ignore = "records a driver error only; no native device fault is triggered"]
 fn failed_group_completion_retains_failure_and_prevents_eviction() -> Result<()> {
     run(async {
         for (device, label) in [
+            #[cfg(feature = "cuda")]
             (Device::cuda(0)?, "completion-cuda"),
+            #[cfg(feature = "hip")]
             (Device::hip(0)?, "completion-hip"),
         ] {
             let f = Fixture::new(label)?;
-            let p = f.placement(device.clone(), 24).await?;
-            let layer = linear(2, 2, p.builder(DType::F32)?.pp("other.layer0")).await?;
-            let group = ModuleImpl::execution_group(&layer).unwrap();
-            let loader = (WeightLoader::new(
-                p.clone(),
-                LoadOptions {
-                    slot_bytes: 16,
-                    slots_per_owner: 2,
-                },
-            ))
-            .await?;
-            p.resolve(Some(&profile(32)))?;
-            let result = (loader.execute(group, &[], async |_| {
+            let record_failure = || {
                 let error = clumsy_gpu_driver::Error::Invalid("recorded group completion failure");
                 match &device {
+                    #[cfg(feature = "cuda")]
                     Device::Cuda(d) => {
                         d.context().record_err::<()>(Err(error));
                     }
+                    #[cfg(feature = "hip")]
                     Device::Hip(d) => {
                         d.context().record_err::<()>(Err(error));
                     }
                     _ => unreachable!(),
                 }
-                Ok(())
-            }))
-            .await;
-            assert!(result.is_err());
-            assert!(p.stats()?.failure.is_some());
-            assert!(p.stats()?.active_leases > 0);
-            assert!(p.trim_evictable().await.is_err());
-            assert!((loader.acquire(layer.weight())).await.is_err());
+            };
+            for groups in [1, 2] {
+                let p = f.placement(device.clone(), 48).await?;
+                let layer = linear(2, 2, p.builder(DType::F32)?.pp("other.layer0")).await?;
+                let group = ModuleImpl::execution_group(&layer).unwrap();
+                let second = linear(2, 2, p.builder(DType::F32)?.pp("expert.layer0")).await?;
+                let loader = WeightLoader::new(
+                    p.clone(),
+                    LoadOptions {
+                        slot_bytes: 16,
+                        slots_per_owner: 2,
+                    },
+                )
+                .await?;
+                p.resolve(Some(&profile(32)))?;
+                let result = if groups == 1 {
+                    loader
+                        .execute(group, &[], async |_| {
+                            record_failure();
+                            Ok(())
+                        })
+                        .await
+                } else {
+                    for layer in [&layer, &second] {
+                        loader
+                            .prepare(ModuleImpl::execution_group(layer).unwrap())
+                            .await?
+                            .finish()
+                            .await?;
+                    }
+                    p.execute(&device, async {
+                        assert_eq!(p.stats()?.active_leases, groups);
+                        record_failure();
+                        Ok(())
+                    })
+                    .await
+                };
+                assert!(result.is_err());
+                assert!(p.stats()?.failure.is_some());
+                assert_eq!(p.stats()?.active_leases, groups);
+                assert!(p.trim_evictable().await.is_err());
+                assert!(loader.acquire(layer.weight()).await.is_err());
+            }
         }
         Ok(())
     })

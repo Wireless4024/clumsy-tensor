@@ -473,7 +473,6 @@ impl Placement {
 mod asynchronous {
     use super::super::{
         AdmissionBlocked,
-        GroupLease,
         PreparedExecution,
         WeightLoader,
     };
@@ -490,16 +489,11 @@ mod asynchronous {
     impl WeightLoader {
         /// Prepare one complete cluster for selective execution outside `StreamingPlan::run`.
         pub async fn prepare_cluster(&self, cluster: &ExecutionCluster) -> Result<PreparedExecution> {
-            let mut prepared = self.prepare(&cluster.group).await?;
-            let mut leases = vec![prepared.lease.take().context("prepared cluster lease is absent")?];
+            let mut leases = vec![self.prepare(&cluster.group).await?];
             {
                 let mut runtime = cluster.group.placement.inner.runtime.borrow_mut();
                 for group in &cluster.members {
-                    runtime.activate(group.id)?;
-                    leases.push(GroupLease {
-                        group: group.clone(),
-                        finished: false,
-                    });
+                    leases.push(runtime.activate(group)?);
                 }
             }
             Ok(PreparedExecution { leases })
@@ -526,11 +520,7 @@ mod asynchronous {
                     Some(value) => value,
                     None => loader.prepare_cluster(current).await?,
                 };
-                let execute = async {
-                    let result = run(index, input).await;
-                    prepared.finish().await?;
-                    result
-                };
+                let execute = async { prepared.run(run(index, input)).await };
                 let next = clusters.get(index + 1).or(wrap.then_some(first));
                 input = if let Some(next) = next {
                     let mut loading = pin!(loader.prepare_cluster(next));

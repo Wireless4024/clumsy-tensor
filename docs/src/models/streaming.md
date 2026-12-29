@@ -214,11 +214,17 @@ and [placement limits](../inference/limitations.md#weight-loading-and-placement)
 
 ## Completion and failures
 
-`Placement::prepare_execution(&Device)` prepares and holds all placement groups
-on one execution owner before numerical work or native stream capture. Nested
-group calls reuse those leases. `PreparedExecution::finish` completes the owner
-once before releasing them; dropping an unfinished scope uses the ordinary
-completion-safe lease cleanup. `WeightLoader::prepare_cluster` returns the same
+Placement requires a blocking drain for cancellation and atomic cache reuse:
+CPU, CUDA, HIP or native WGPU. A browser queue needs another event-loop turn
+and cannot provide this guarantee.
+
+Use `Placement::execute(&device, future)` to run with all groups leased on one
+owner. It completes submitted work even when the future returns an error.
+For native stream capture or interleaved work, `Placement::prepare_execution(&device)`
+holds the same leases until `PreparedExecution::finish` completes the owner once.
+Nested group calls reuse those leases. Dropping an unfinished scope drains the
+owner before release. Failed completion leaves the placement failed and the
+backing protected from reuse. `WeightLoader::prepare_cluster` returns the same
 `PreparedExecution` for a cluster.
 Loading and completion must stay outside native capture; this scope does not
 select inference, gradient recording or permanent residency.

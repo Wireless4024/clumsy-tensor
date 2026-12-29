@@ -215,13 +215,33 @@ async fn exercise(device: Device, label: &str) -> Result<()> {
 fn cpu_routed_experts() -> Result<()> {
     run(async { exercise(Device::Cpu, "cpu").await })
 }
-#[cfg(all(feature = "cuda", feature = "hip"))]
+#[cfg(feature = "wgpu")]
+#[test]
+#[ignore = "requires native WGPU, no shaders"]
+fn wgpu_can_drain_uploads_but_rejects_routing_before_expert_work() -> Result<()> {
+    run(async {
+        let device = Device::from_env()?;
+        assert!(matches!(device, Device::Dynamic(_)));
+        let input = Tensor::from_slice_on(&[1f32], &[1, 1], &device).await?;
+        device.drain()?;
+        let routes = ExpertRouting::new(1, vec![0, 1], vec![choice(0, 1.)])?;
+        let Err(error) = routes.execute(&input, 1, 1, async |_, _| unreachable!()).await else {
+            panic!("routed output requires retained completion");
+        };
+        assert!(error.to_string().contains("cannot await routed output"), "{error:#}");
+        Ok(())
+    })
+}
+#[cfg(any(feature = "cuda", feature = "hip"))]
 #[test]
 #[ignore = "requires CUDA/HIP data, arity and NN kernels"]
 fn native_routed_experts() -> Result<()> {
     run(async {
-        exercise(Device::cuda(0)?, "cuda").await?;
-        exercise(Device::hip(0)?, "hip").await
+        #[cfg(feature = "cuda")]
+        exercise(clumsy_tensor::DeviceSelector::Cuda(0).open_with_env_images()?, "cuda").await?;
+        #[cfg(feature = "hip")]
+        exercise(clumsy_tensor::DeviceSelector::Hip(0).open_with_env_images()?, "hip").await?;
+        Ok(())
     })
 }
 

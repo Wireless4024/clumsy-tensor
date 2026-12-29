@@ -392,21 +392,19 @@ impl Model {
                 .all(|t| (t.get() as usize) < self.config.embedding.vocab_size),
             "embedding token outside vocabulary"
         );
-        let execution = self.placement.prepare_execution(&self.device).await?;
-        let result = async {
-            let input = self.embedding.lookup(tokens, &self.device).await?;
-            observe("embed_tokens", &input);
-            let output = self
-                .transformer
-                .forward(&input, &self.config.backbone, None, &mut observe)
-                .await?;
-            output
-                .narrow(0, tokens.len() - 1, 1)?
-                .reshape(&[self.config.embedding.hidden_size])
-        }
-        .await;
-        execution.finish().await?;
-        result
+        self.placement
+            .execute(&self.device, async {
+                let input = self.embedding.lookup(tokens, &self.device).await?;
+                observe("embed_tokens", &input);
+                let output = self
+                    .transformer
+                    .forward(&input, &self.config.backbone, None, &mut observe)
+                    .await?;
+                output
+                    .narrow(0, tokens.len() - 1, 1)?
+                    .reshape(&[self.config.embedding.hidden_size])
+            })
+            .await
     }
     pub async fn embedding(&self, tokens: &[U24], dimensions: Option<usize>) -> Result<Vec<f32>> {
         let dimensions = self.config.dimensions(dimensions)?;

@@ -104,13 +104,24 @@ async fn parity(device: Device, label: &str) -> Result<()> {
 fn cpu_pipeline_and_one_expert_fallback() -> Result<()> {
     run(async { parity(Device::Cpu, "pipeline-cpu").await })
 }
-#[cfg(all(feature = "cuda", feature = "hip"))]
+#[cfg(any(feature = "cuda", feature = "hip"))]
 #[test]
 #[ignore = "requires CUDA/HIP arity, NN and data images"]
 fn native_pipeline_and_one_expert_fallback() -> Result<()> {
     run(async {
-        parity(Device::cuda(0)?, "pipeline-cuda").await?;
-        parity(Device::hip(0)?, "pipeline-hip").await
+        #[cfg(feature = "cuda")]
+        parity(
+            clumsy_tensor::DeviceSelector::Cuda(0).open_with_env_images()?,
+            "pipeline-cuda",
+        )
+        .await?;
+        #[cfg(feature = "hip")]
+        parity(
+            clumsy_tensor::DeviceSelector::Hip(0).open_with_env_images()?,
+            "pipeline-hip",
+        )
+        .await?;
+        Ok(())
     })
 }
 
@@ -561,11 +572,23 @@ async fn manual_boundary(device: Device, label: &str) -> Result<()> {
 #[test]
 #[ignore = "requires CUDA and arity/data images"]
 fn manual_cuda_module_retains_group_input_boundary() -> Result<()> {
-    run(async { manual_boundary(Device::cuda(0)?, "manual-cuda").await })
+    run(async {
+        manual_boundary(
+            clumsy_tensor::DeviceSelector::Cuda(0).open_with_env_images()?,
+            "manual-cuda",
+        )
+        .await
+    })
 }
 #[cfg(feature = "hip")]
 #[test]
 #[ignore = "requires HIP and arity/data images"]
 fn manual_hip_module_retains_group_input_boundary() -> Result<()> {
-    run(async { manual_boundary(Device::hip(0)?, "manual-hip").await })
+    run(async {
+        manual_boundary(
+            clumsy_tensor::DeviceSelector::Hip(0).open_with_env_images()?,
+            "manual-hip",
+        )
+        .await
+    })
 }
