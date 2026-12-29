@@ -106,20 +106,7 @@ impl LaneStorage {
     }
     pub(crate) fn transfer_queue(&self) -> Result<TransferQueue> {
         if self.transfers.get().is_none() {
-            let mut devices = self
-                .pools
-                .iter()
-                .flat_map(HistoryPool::storages)
-                .map(|value| value.device().to_owned())
-                .collect::<Vec<_>>();
-            devices.extend(
-                self.recurrent
-                    .iter()
-                    .flat_map(|group| group.components.iter().map(|component| component.spec.device.clone())),
-            );
-            if devices.is_empty() {
-                devices.push(Device::Cpu);
-            }
+            let devices = transfer_devices(self.history_devices(), self.recurrent_specs());
             let queue = TransferQueue::new(
                 &devices,
                 TransferLimits {
@@ -146,10 +133,7 @@ impl LaneStorage {
     }
     #[cfg(any(feature = "cuda", feature = "hip"))]
     pub(crate) fn has_transfers(&self) -> bool {
-        self.pools
-            .iter()
-            .flat_map(HistoryPool::storages)
-            .any(|value| value.storage().has_range_leases())
+        self.history_storages().any(|value| value.storage().has_range_leases())
     }
     pub(crate) fn transfer_jobs(&self) -> usize {
         self.transfers.get().map_or(0, TransferQueue::jobs)

@@ -252,7 +252,7 @@ impl Mtp {
             blocks,
         }];
         let batches = cache.state.prepare_histories(&sequences, stop).await?;
-        let history = Some((&mut cache.state.pools[id.pool], id.layer, &batches[id.pool]));
+        let history = Some(cache.state.history_mut(id, &batches));
         let past = [None];
         let (output, _) = self
             .layer

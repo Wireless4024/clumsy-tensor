@@ -9,6 +9,7 @@ use crate::decoder::{
     DecoderConfig,
     DecoderStep,
     DeviceProposals,
+    HistoryId,
     HistoryPool,
     KvFormat,
     LaneStorage,
@@ -687,10 +688,7 @@ impl<M: Module> TokenModel for Model<M> {
         step: &DecoderStep<'_>,
         ids: Option<&DeviceProposals>,
     ) -> Result<Tensor> {
-        ensure!(
-            cache.state.supports_drafted_prefix(),
-            "speculative verification requires independent row scales"
-        );
+        cache.state.require_drafted_prefix()?;
         self.forward_with_head(cache, step, crate::Logits::All, None, true, ids)
             .await
     }
@@ -815,20 +813,20 @@ impl<M: Module> Model<M> {
     ) -> Result<Tensor> {
         let batches = cache.state.prepare_histories(&input.sequences, input.max_len()).await?;
         let mut rotary = Vec::with_capacity(batches.len());
-        for pool in &cache.state.pools {
+        for device in cache.state.history_devices() {
             rotary.push(
                 Rotary::text(
                     &self.rotary.inverse,
                     self.rotary.attention,
                     input.positions.iter().map(|&p| p as f32),
-                    pool.device(),
+                    device,
                 )
                 .await?,
             );
         }
         let last = if logits == crate::Logits::Last {
-            let owner = cache.layers.last().context("SmolLM3 has no layers")?.0;
-            Some(Tensor::from_slice_on(&input.last, &[input.last.len()], cache.state.pools[owner].device()).await?)
+            let id = *cache.layers.last().context("SmolLM3 has no layers")?;
+            Some(Tensor::from_slice_on(&input.last, &[input.last.len()], cache.state.history_device(id)).await?)
         } else {
             None
         };
@@ -843,7 +841,7 @@ pub struct Cache {
     #[cfg(any(feature = "cuda", feature = "hip"))]
     replay: replay::DecodeReplay,
     state: LaneStorage,
-    layers: Vec<(usize, usize)>,
+    layers: Box<[HistoryId]>,
     draft: drafting::HeadState,
     staged: Option<drafting::Staged>,
 }
@@ -856,7 +854,7 @@ impl replay::ReplayCache for Cache {
 pub use crate::decoder::ReplayStats;
 impl Cache {
     pub fn storages(&self) -> Vec<Tensor> {
-        self.state.pools.iter().flat_map(HistoryPool::storages).collect()
+        self.state.history_storages().collect()
     }
     pub fn replay_stats(&self) -> ReplayStats {
         #[cfg(any(feature = "cuda", feature = "hip"))]
@@ -963,10 +961,14 @@ impl<M: Module> Model<M> {
                 None,
                 format,
             );
-            layers.push((id.pool, id.layer));
+            layers.push(id);
         }
         let head = drafting::HeadState::declare(self, &mut spec);
-        Ok(drafting::Declaration { spec, layers, head })
+        Ok(drafting::Declaration {
+            spec,
+            layers: layers.into(),
+            head,
+        })
     }
     async fn allocate_state(&self, layout: CacheLayout, format: KvFormat) -> Result<Cache> {
         let drafting::Declaration { spec, layers, head } = self.state_spec(format)?;
@@ -999,18 +1001,19 @@ impl<M: Module> Model<M> {
                     let end = start + plan.clusters[index].groups().len();
                     for stage in start..end {
                         let layer = &self.layers[stage / 2];
-                        let (owner, local) = cache.layers[layer.index];
+                        let id = cache.layers[layer.index];
                         let group = &layer.stages.as_ref().expect("streaming layer stages")[stage % 2];
                         hidden = group
                             .execute(&[hidden], false, async |inputs| {
                                 if stage % 2 == 0 {
+                                    let (pool, local, batch) = cache.state.history_mut(id, batches);
                                     layer
                                         .forward_attention(
                                             &inputs[0],
-                                            &mut cache.state.pools[owner],
+                                            pool,
                                             local,
-                                            &batches[owner],
-                                            &rotary[owner],
+                                            batch,
+                                            &rotary[id.pool],
                                             &mut observe,
                                         )
                                         .await
@@ -1032,16 +1035,10 @@ impl<M: Module> Model<M> {
                 .await?;
         } else {
             for layer in &self.layers {
-                let (owner, local) = cache.layers[layer.index];
+                let id = cache.layers[layer.index];
+                let (pool, local, batch) = cache.state.history_mut(id, batches);
                 hidden = layer
-                    .forward(
-                        &hidden,
-                        &mut cache.state.pools[owner],
-                        local,
-                        &batches[owner],
-                        &rotary[owner],
-                        &mut observe,
-                    )
+                    .forward(&hidden, pool, local, batch, &rotary[id.pool], &mut observe)
                     .await
                     .with_context(|| format!("SmolLM3 layer {}", layer.index))?;
                 if let Some(observe) = &mut observe {

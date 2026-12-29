@@ -31,6 +31,17 @@ pub enum EncodedCodec {
     Fp8,
     TurboQuant { bits: [u8; 2] },
 }
+impl EncodedCodec {
+    /// A partial append can rewrite earlier rows of the same encoded page.
+    pub fn page_based(self) -> bool {
+        matches!(self, Self::Fp8)
+    }
+    /// Verification must be able to discard later rows without changing earlier
+    /// results. FP8 also shares a query scale, even with one-token pages.
+    pub fn supports_drafted_prefix(self) -> bool {
+        !self.page_based()
+    }
+}
 /// Interpretation of a history's exact bytes, independent of physical page IDs,
 /// execution device, layer packing and the allocation's total capacity.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -48,9 +59,11 @@ impl EncodedLayout {
             && self.codec == other.codec
             && self.heads == other.heads
             && self.dim == other.dim
-            && (self.codec != EncodedCodec::Fp8 || self.block_size == other.block_size)
+            && (!self.codec.page_based() || self.block_size == other.block_size)
     }
-    pub(super) fn new(codec: EncodedCodec, block_size: u32, heads: usize, dim: usize) -> Self {
+    /// Describe the current encoding before allocation. The byte queries check
+    /// dimensions and arithmetic; codec availability belongs to the allocator.
+    pub fn new(codec: EncodedCodec, block_size: u32, heads: usize, dim: usize) -> Self {
         Self {
             version: 1,
             codec,
@@ -96,7 +109,7 @@ impl EncodedLayout {
         ensure!(start <= end && self.block_size > 0, "invalid encoded history boundary");
         Ok(if start == end {
             0..0
-        } else if self.codec == EncodedCodec::Fp8 {
+        } else if self.codec.page_based() {
             start / self.block_size as usize..end.div_ceil(self.block_size as usize)
         } else {
             start..end
@@ -145,7 +158,7 @@ impl EncodedLayout {
         let limit = (ORDERED_COPY_BYTES / max_unit).max(1);
         let mut result: Vec<(usize, usize, usize)> = Vec::new();
         let mut position = units.start;
-        let page_units = if self.codec == EncodedCodec::Fp8 {
+        let page_units = if self.codec.page_based() {
             1
         } else {
             self.block_size as usize

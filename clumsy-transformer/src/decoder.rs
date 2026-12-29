@@ -182,13 +182,13 @@ impl Default for DecoderConfig {
         }
     }
 }
+/// Logical request passed to the model. [`StateSpec::plan`] resolves physical
+/// page counts from the actual codecs; [`TokenDecoder::usage`] reports them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CacheLayout {
     pub lane_count: u32,
     pub block_size: u32,
     pub blocks_per_lane: u32,
-    pub block_count: u32,
-    pub token_capacity: u32,
     pub max_bytes: u64,
 }
 impl DecoderConfig {
@@ -213,23 +213,10 @@ impl DecoderConfig {
             "decoder dimensions must be positive"
         );
         let blocks_per_lane = self.max_seq_len.div_ceil(self.block_size);
-        // Finite budgets are resolved from the model's encoded state geometry.
-        let block_count = if self.max_cache_bytes == u64::MAX {
-            self.lane_count
-                .checked_mul(blocks_per_lane)
-                .context("decoder block capacity overflow")?
-        } else {
-            0
-        };
-        let token_capacity = block_count
-            .checked_mul(self.block_size)
-            .context("decoder token capacity overflow")?;
         Ok(CacheLayout {
             lane_count: self.lane_count,
             block_size: self.block_size,
             blocks_per_lane,
-            block_count,
-            token_capacity,
             max_bytes: self.max_cache_bytes,
         })
     }
@@ -489,7 +476,7 @@ pub struct TokenDecoder<'a, M: TokenModel> {
     layout: CacheLayout,
     cache: M::Cache,
     lanes: Vec<Lane>,
-    tables: Vec<u32>,
+    tables: Box<[u32]>,
     pool: BlockPool,
     reused_tokens: u64,
     workload: Option<WorkloadObserver>,
@@ -516,18 +503,17 @@ impl<'a, M: TokenModel> TokenDecoder<'a, M> {
             "decoder vocabulary does not fit U24 token IDs (maximum reserved for masking)"
         );
         let mut cache = model.allocate_cache(layout).await?;
-        let layout = Self::allocated_layout(layout, &cache)?;
-        let blocks = cache.storage().block_count() as usize;
+        let (host_capacity, tables, pool) = Self::prepare_cache(config, layout, &mut cache)?;
         log::debug!(
-            "decoder_ready lanes={} context={} block_size={} blocks={blocks} cache_bytes={}",
+            "decoder_ready lanes={} context={} block_size={} blocks={} cache_bytes={}",
             config.lane_count,
             config.max_seq_len,
             config.block_size,
+            pool.capacity(),
             cache.storage().allocated_bytes()
         );
         let namespace = model.cache_namespace();
         let namespace_bound = namespace.is_some();
-        let host_capacity = Self::configure_host(config, &mut cache)?;
         Ok(Self {
             host: BackingStore::new(if config.cache_mode == CacheMode::Host {
                 host_capacity
@@ -542,8 +528,8 @@ impl<'a, M: TokenModel> TokenDecoder<'a, M> {
             layout,
             cache,
             lanes: (0..config.lane_count).map(|_| Lane::default()).collect(),
-            tables: Self::logical_tables(layout)?,
-            pool: BlockPool::new(blocks),
+            tables,
+            pool,
             reused_tokens: 0,
             workload: None,
         })
@@ -563,28 +549,22 @@ impl<'a, M: TokenModel> TokenDecoder<'a, M> {
         self.namespace_bound = true;
         Ok(())
     }
-    fn configure_host(config: DecoderConfig, cache: &mut M::Cache) -> Result<u64> {
+    fn prepare_cache(
+        config: DecoderConfig,
+        layout: CacheLayout,
+        cache: &mut M::Cache,
+    ) -> Result<(u64, Box<[u32]>, BlockPool)> {
         let capacity = config.host_capacity(cache.storage().allocated_bytes())?;
         cache.storage_mut().configure_transfers(capacity)?;
-        Ok(capacity)
-    }
-    fn allocated_layout(mut layout: CacheLayout, cache: &M::Cache) -> Result<CacheLayout> {
         let blocks = cache.storage().block_count();
-        layout.block_count = blocks;
-        layout.token_capacity = blocks
-            .checked_mul(layout.block_size)
-            .context("KV slot capacity overflow")?;
-        Ok(layout)
-    }
-    fn logical_tables(layout: CacheLayout) -> Result<Vec<u32>> {
-        let count = if layout.block_count == 0 {
+        let count = if blocks == 0 {
             0
         } else {
             (layout.lane_count as usize)
                 .checked_mul(layout.blocks_per_lane as usize)
                 .context("logical page table capacity overflow")?
         };
-        Ok(vec![u32::MAX; count])
+        Ok((capacity, vec![u32::MAX; count].into(), BlockPool::new(blocks as usize)))
     }
     fn protected_backing_bytes(&self) -> u64 {
         self.host.protected_bytes_except(self.lanes.iter().flat_map(|lane| {
@@ -596,13 +576,9 @@ impl<'a, M: TokenModel> TokenDecoder<'a, M> {
         }))
     }
     pub(crate) async fn reset_kv_cache(&mut self, format: KvFormat) -> Result<()> {
-        let layout = self.config.cache_layout()?;
         // Stage all fallible work before discarding requests or captured execution.
-        let mut cache = self.model.allocate_cache_with_format(layout, format).await?;
-        let layout = Self::allocated_layout(layout, &cache)?;
-        let blocks = cache.storage().block_count() as usize;
-        let tables = Self::logical_tables(layout)?;
-        let host_capacity = Self::configure_host(self.config, &mut cache)?;
+        let mut cache = self.model.allocate_cache_with_format(self.layout, format).await?;
+        let (host_capacity, tables, pool) = Self::prepare_cache(self.config, self.layout, &mut cache)?;
         let resize = self.config.cache_mode == CacheMode::Host && host_capacity != self.host_capacity;
         // Discarded checkpoints need not fit a smaller store. External leases and
         // pending producers must still fit before any lane can be discarded.
@@ -624,9 +600,8 @@ impl<'a, M: TokenModel> TokenDecoder<'a, M> {
         }
         self.host_capacity = host_capacity;
         self.cache = cache;
-        self.layout = layout;
         self.tables = tables;
-        self.pool = BlockPool::new(blocks);
+        self.pool = pool;
         self.reused_tokens = 0;
         Ok(())
     }
@@ -646,6 +621,7 @@ impl<'a, M: TokenModel> TokenDecoder<'a, M> {
         self.workload = observer;
         Ok(())
     }
+    /// The logical cache request. For physical block capacity see [`Self::usage`].
     pub fn layout(&self) -> CacheLayout {
         self.layout
     }

@@ -124,7 +124,7 @@ pub(super) enum HeadState {
 }
 pub(super) struct Declaration {
     pub spec: StateSpec,
-    pub layers: Vec<(usize, usize)>,
+    pub layers: Box<[HistoryId]>,
     pub head: HeadState,
 }
 impl HeadState {
@@ -132,7 +132,7 @@ impl HeadState {
         match &model.head {
             None => Self::None,
             Some(Head::Mtp(_)) => Self::Mtp(spec.recurrent(vec![StateTensor {
-                dims: vec![1, model.config.decoder.hidden_size],
+                dims: Box::new([1, model.config.decoder.hidden_size]),
                 dtype: DType::BF16,
                 device: model.device.clone(),
             }])),

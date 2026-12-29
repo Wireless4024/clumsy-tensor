@@ -331,7 +331,7 @@ impl Head {
                     .forward(
                         &hidden,
                         None,
-                        Some((&mut cache.state.pools[id.pool], id.layer, &batches[id.pool])),
+                        Some(cache.state.history_mut(id, &batches)),
                         None,
                         &rotary,
                         c,

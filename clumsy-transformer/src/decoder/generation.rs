@@ -1906,7 +1906,7 @@ mod tests {
             let mut spec = StateSpec::default();
             let history = spec.history(Device::Cpu, 1, 16, Some(2));
             let recurrent = spec.recurrent(vec![StateTensor {
-                dims: vec![2],
+                dims: Box::new([2]),
                 dtype: DType::F32,
                 device: Device::Cpu,
             }]);

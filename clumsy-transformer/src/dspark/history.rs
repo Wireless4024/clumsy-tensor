@@ -44,12 +44,12 @@ impl Attached {
         context: &Tensor,
     ) -> Result<()> {
         let (sequences, end) = history_rows(position, context.layout().dim(0), blocks, block_size)?;
-        let pool = &mut state.pools[id.pool];
+        let (pool, first) = state.history_pool_mut(id);
         let batch = pool.prepare_capacity(&sequences, end).await?;
         let mut history = History {
             kv: pool.dense_mut()?,
             batch: &batch,
-            first: id.layer,
+            first,
             window: None,
         };
         self.drafter.extend(context, position as usize, &mut history).await

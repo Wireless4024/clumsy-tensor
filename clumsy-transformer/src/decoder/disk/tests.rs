@@ -88,7 +88,7 @@ fn spec(device: &Device, width: usize) -> StateSpec {
     spec.history(device.clone(), 2, width, None);
     spec.history(device.clone(), 2, width, None);
     spec.recurrent(vec![StateTensor {
-        dims: vec![2, 3],
+        dims: Box::new([2, 3]),
         dtype: DType::F32,
         device: device.clone(),
     }]);
@@ -134,7 +134,7 @@ async fn checkpoint(
         storage.write_history(history, &blocks, 0, [&key, &value]).await?;
     }
     let recurrent = ids.recurrent(vec![StateTensor {
-        dims: vec![2, 3],
+        dims: Box::new([2, 3]),
         dtype: DType::F32,
         device: device.clone(),
     }]);
