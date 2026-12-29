@@ -21,6 +21,14 @@ async fn selections_share_canonical_names_but_keep_independent_options() -> Resu
         ..Default::default()
     };
     store.declare_parameter_policy("tied", policy.clone())?;
+    let held = Held::new(&[4, 2], [(0, 0..2)])?;
+    store.declare_held("encoder.weight", held.clone())?;
+    assert!(store.declare_held("tied", Held::entire(&[2, 2])).is_err());
+    assert!(
+        store
+            .declare_parameter_policy("encoder.weight", ParameterPolicy::default())
+            .is_err()
+    );
     let info = store.info();
     let again = store.info();
     assert!(Rc::ptr_eq(&info[0].name, &again[0].name));
@@ -61,6 +69,11 @@ async fn selections_share_canonical_names_but_keep_independent_options() -> Resu
     let loaded = VarStore::from_safetensors(&checkpoint, Device::Cpu, LoadMode::Inference).await?;
     assert_eq!(loaded.info(), store.info());
     assert_eq!(loaded.named_parameter("tied")?.policy(), policy);
+    assert_eq!(loaded.named_parameter("tied")?.held(), Some(&held));
+    assert_eq!(
+        loaded.parameters().get("encoder.weight")?.variable().held(),
+        Some(&held)
+    );
     Ok(())
 }
 
