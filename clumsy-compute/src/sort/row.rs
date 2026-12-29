@@ -22,11 +22,6 @@ use crate::{
     },
 };
 
-/// Large-row seed runs require native-width radix keys.
-pub trait Float: SortKey {}
-impl Float for f32 {}
-impl Float for f64 {}
-
 /// A comparison tile packs whole power-of-two padded rows, two slots per worker.
 pub const NETWORK_KEYS: u32 = 128;
 pub const NETWORK_WORKERS: u32 = NETWORK_KEYS / 2;
@@ -322,6 +317,7 @@ unsafe fn sort<T: SortKey, U, const INDICES: bool, const LANES: usize, const N: 
             cols as u32,
             flags & 1 != 0,
             0,
+            0,
         );
         row += step;
     }
@@ -337,6 +333,7 @@ unsafe fn radix_run<T: SortKey, U, const INDICES: bool, const LANES: usize, cons
     cols: u32,
     descending: bool,
     index_base: u32,
+    key_bits: u32,
 ) {
     let counters = exchange.cast::<u32>();
     let lanes = LANES as u32;
@@ -547,7 +544,12 @@ unsafe fn radix_run<T: SortKey, U, const INDICES: bool, const LANES: usize, cons
             for item in 0..N {
                 let at = padded(local_id * N as u32 + item as u32);
                 if INDICES {
-                    exchange.cast::<u32>().set(at, state.indices[item]);
+                    let mut index = state.indices[item];
+                    if key_bits != 0 {
+                        // The original column (including index_base) fits below the key.
+                        index |= (state.keys[item].into() as u32) << (u32::BITS - key_bits);
+                    }
+                    exchange.cast::<u32>().set(at, index);
                 } else {
                     exchange.set(at, state.keys[item]);
                 }
@@ -586,14 +588,27 @@ unsafe fn radix_run<T: SortKey, U, const INDICES: bool, const LANES: usize, cons
     workgroup::shared_barrier();
 }
 
+/// High bits of each U32 argsort intermediate reserved for the ordered key.
+/// Cache the whole key or none: a packed word compares directly, including ties.
+#[inline(always)]
+pub fn run_key_bits<T: SortKey>(columns: u64) -> u32 {
+    let available = u32::BITS.saturating_sub(T::BITS);
+    if available != 0 && columns <= 1u64 << available {
+        T::BITS
+    } else {
+        0
+    }
+}
+
 /// Sort independent runs of at most 4096 keys, retaining original row columns.
+/// The high [`run_key_bits`] bits carry the ordered key, not part of the column.
 /// # Safety
 /// Source and output cover disjoint dense `row_count * columns` extents that
 /// fit `isize`; `columns` is in `1..=u32::MAX`. Native launches use 128 convergent
-/// work items and at least `max(4224 * size_of::<T>(), 4624)` shared bytes. A 1-D
+/// work items and at least `4224 * size_of::<T::Bits>()` shared bytes. A 1-D
 /// grid owns `(row, run)` jobs by workgroup stride. All source bits are initialized.
 #[inline(always)]
-pub unsafe fn argsort_runs<T: Float>(
+pub unsafe fn argsort_runs<T: SortKey>(
     source: impl Memory<T>,
     output: impl Memory<u32, Access: Writable>,
     row_count: u64,
@@ -607,7 +622,7 @@ pub unsafe fn argsort_runs<T: Float>(
 /// The extent, disjointness, shared allocation and participation contract of
 /// [`argsort_runs`] applies, with an output element for each source element.
 #[inline(always)]
-pub unsafe fn keys_runs<T: Float>(
+pub unsafe fn keys_runs<T: SortKey>(
     source: impl Memory<T>,
     output: impl Memory<T, Access: Writable>,
     row_count: u64,
@@ -617,7 +632,7 @@ pub unsafe fn keys_runs<T: Float>(
     runs::<T, T, false>(source, output, row_count, columns, flags);
 }
 #[inline(always)]
-unsafe fn runs<T: Float, U, const INDICES: bool>(
+unsafe fn runs<T: SortKey, U, const INDICES: bool>(
     source: impl Memory<T>,
     output: impl Memory<U, Access: Writable>,
     row_count: u64,
@@ -643,6 +658,7 @@ unsafe fn runs<T: Float, U, const INDICES: bool>(
             (cols - first).min(4096) as u32,
             flags & 1 != 0,
             first as u32,
+            run_key_bits::<T>(columns),
         );
         job += step;
     }

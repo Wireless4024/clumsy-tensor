@@ -29,7 +29,8 @@ pub const RUN_COLS: u64 = 4096;
 
 /// Dense source and disjoint previous/output matrices. Every seed initializes
 /// its full output; each merge reads the preceding dispatch's initialized data.
-/// Argsort intermediate values are original U32 columns, including stable ties.
+/// Argsort intermediates hold original columns with the ordered key in the high
+/// [`row::run_key_bits`] bits. Only the final merge emits plain U32 columns.
 #[repr(C)]
 #[derive(Clone, Copy, clumsy_compute::KernelArg)]
 pub struct Args<T, U> {
@@ -148,7 +149,7 @@ impl<T: Copy, U: Copy> Iterator for Dispatches<T, U> {
 }
 
 #[clumsy_compute::kernel(plan)]
-fn runs_plan<T, U>(args: &Args<T, U>, _: &(), context: &LaunchContext<'_>) -> PlanResult {
+fn runs_plan<T: SortKey, U>(args: &Args<T, U>, _: &(), context: &LaunchContext<'_>) -> PlanResult {
     let count = extent::<T, U>(args.rows, args.cols, args.flags)?;
     if args.run_cols != RUN_COLS {
         return Err(LaunchError::InvalidWork("invalid seed run width"));
@@ -160,7 +161,9 @@ fn runs_plan<T, U>(args: &Args<T, U>, _: &(), context: &LaunchContext<'_>) -> Pl
     let config = LaunchConfig {
         workgroup_count: [work.min(u64::from(context.gpu.max_grid(0, 128))) as u32, 1, 1],
         workgroup_size: [128, 1, 1],
-        dynamic_shared_bytes: (4224 * size_of::<T>()).max(4624),
+        // The padded exchange holds transformed words, even for byte and half
+        // keys. Its minimum size (4224 U32s) also covers the 1156 counters.
+        dynamic_shared_bytes: 4224 * size_of::<T::Bits>(),
         cooperative: false,
     };
     context.validate(&config)?;
@@ -196,6 +199,12 @@ unsafe fn merge<T: SortKey, U: MemoryValue, const INDICES: bool>(args: &impl Arg
     let cols = args.cols();
     let count = args.rows() * cols;
     let width = args.run_cols() as u32;
+    let key_bits = row::run_key_bits::<T>(cols);
+    let index_mask = if args.run_cols() * 2 >= cols {
+        u32::MAX >> key_bits
+    } else {
+        u32::MAX
+    };
     let mut at = execution::global_id_x() as u64;
     let step = execution::global_size_x() as u64;
     while at < count {
@@ -211,7 +220,11 @@ unsafe fn merge<T: SortKey, U: MemoryValue, const INDICES: bool>(args: &impl Arg
             let pos = row + col as usize;
             if INDICES {
                 let index = args.previous().cast::<u32>().get(pos);
-                (ordered(args.source().get(row + index as usize), args.flags()), index)
+                if key_bits != 0 {
+                    (0, index)
+                } else {
+                    (ordered(args.source().get(row + index as usize), args.flags()), index)
+                }
             } else {
                 (ordered(args.previous().cast::<T>().get(pos), args.flags()), 0)
             }
@@ -244,8 +257,15 @@ unsafe fn merge<T: SortKey, U: MemoryValue, const INDICES: bool>(args: &impl Arg
             });
             (column, left + (column - run) + earlier)
         };
-        args.output()
-            .set(row + to as usize, args.previous().get(row + from as usize));
+        let from = row + from as usize;
+        let to = row + to as usize;
+        if INDICES {
+            args.output()
+                .cast::<u32>()
+                .set(to, args.previous().cast::<u32>().get(from) & index_mask);
+        } else {
+            args.output().set(to, args.previous().get(from));
+        }
         at += step;
     }
 }
@@ -255,6 +275,7 @@ macro_rules! entries {($($name:ident=>$ty:ty),+) => {paste::paste! {$(
     /// # Safety
     /// Valid dense disjoint source/output; flags and sizes satisfy runs_plan.
     /// Native participants and shared bytes satisfy row::argsort_runs.
+    /// Output uses the argsort intermediate representation in [`Args`].
     pub unsafe fn [<clumsy_argsort_runs_ $name>](args:Args<$ty,u32>) {
         row::argsort_runs(args.source,args.output,args.rows,args.cols,args.flags);
     }
@@ -267,7 +288,7 @@ macro_rules! entries {($($name:ident=>$ty:ty),+) => {paste::paste! {$(
     #[clumsy_compute::kernel(launch=merge_plan)]
     /// # Safety
     /// Source and previous cover rows*cols initialized values; previous contains
-    /// in-range original columns. For disjoint writes each run_cols run must be
+    /// in-range original columns encoded as in [`Args`]. For disjoint writes each run_cols run must be
     /// sorted by (ordered source key, original column) under the supplied flags.
     /// Output is disjoint and writable for the same count. Sizes/flags satisfy merge_plan.
     pub unsafe fn [<clumsy_argsort_merge_ $name>](args:Args<$ty,u32>) {merge::<$ty,u32,true>(&args);}
@@ -278,7 +299,7 @@ macro_rules! entries {($($name:ident=>$ty:ty),+) => {paste::paste! {$(
     /// for the same count. Sizes/flags satisfy merge_plan.
     pub unsafe fn [<clumsy_sort_keys_merge_ $name>](args:Args<$ty,$ty>) {merge::<$ty,$ty,false>(&args);}
 )+}};}
-entries!(f32=>f32,f64=>f64);
+entries!(u8=>u8,u16=>u16,u32=>u32,i64=>i64,f16=>clumsy_compute::F16,bf16=>clumsy_compute::BF16,f32=>f32,f64=>f64);
 
 #[cfg(all(test, clumsy_host))]
 mod tests {

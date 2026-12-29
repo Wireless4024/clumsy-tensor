@@ -115,6 +115,24 @@ async fn contract(device: &Device) -> Result<()> {
     }
     padding_collision!(f32, 0x7fff_ffff, u32::MAX);
     padding_collision!(f64, 0x7fff_ffff_ffff_ffff, u64::MAX);
+    // A narrow key and its index require different scratch extents. Moving
+    // this axis also forces a packed copy before the two runs can be merged.
+    let bytes = (0..4097 * 2).map(|i| (i * 73) as u8).collect::<Vec<_>>();
+    let input = Tensor::from_slice_on(&bytes, &[4097, 2], device).await?;
+    let indices = sorting::argsort(&input, 0, Sort::default()).await?;
+    let keys = sorting::sort_values(&input, 0, Sort::default()).await?;
+    let indices = indices.contiguous().await?.to_device(&Device::Cpu).await?;
+    let keys = keys.contiguous().await?.to_device(&Device::Cpu).await?;
+    let indices = indices.as_slice::<u32>()?;
+    let keys = keys.as_slice::<u8>()?;
+    for col in 0..2 {
+        let mut expected = (0..4097).collect::<Vec<_>>();
+        expected.sort_by_key(|&row| bytes[2 * row + col]);
+        for (rank, row) in expected.into_iter().enumerate() {
+            assert_eq!(indices[2 * rank + col], row as u32);
+            assert_eq!(keys[2 * rank + col], bytes[2 * row + col]);
+        }
+    }
     // The caller must still materialize a strided source before the pipeline.
     let values: Vec<f32> = (0..8196).map(|i| ((i * 73) % 157) as f32).collect();
     let owner = Tensor::from_slice_on(&values, &[values.len()], device).await?;

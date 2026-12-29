@@ -139,7 +139,7 @@ On CPU, CUDA and HIP, all eight dtypes use a packed comparison network for
 4096 columns. Both paths in [`compute::sort::row`](../../clumsy-compute/src/sort/row.rs)
 use dynamic shared memory on a GPU. Outside those ranges, and for all supported
 WGPU rows, the ordinary entries use iterative heapsort with the output as
-workspace. Use the separate large-row plan below for parallel F32/F64 sorting
+workspace. Use the separate large-row plan below for parallel sorting
 beyond 4096 columns.
 
 Float order complements negative encodings and flips the sign bit of positive
@@ -149,15 +149,18 @@ for descending. Unstable heap sorting compares keys alone; the tile path keeps
 equal keys in column order whenever it carries indices. Equal transformed keys have equal
 bits, so keys-only sorting requires no tie-index storage even when stable.
 
-Eight additional entries, `clumsy_argsort_runs_*`, `clumsy_argsort_merge_*`,
-`clumsy_sort_keys_runs_*` and `clumsy_sort_keys_merge_*` for F32/F64, form the
+Four more entries per dtype, `clumsy_argsort_runs_*`, `clumsy_argsort_merge_*`,
+`clumsy_sort_keys_runs_*` and `clumsy_sort_keys_merge_*`, form the
 large-row pipeline. `row_sort::large::Plan` checks the nonempty shape, U32 column
 limit and byte extents, and binds a bounded sequence of typed dispatches. Its
 56-byte `large::Args<T,U>` packet carries source, previous and output pointers,
 row/column counts, input run width and flags. The seed sorts independent
 4096-element runs; each merge combines adjacent sorted runs in parallel.
 Argsort compares the ordered source key and original column, retaining stable
-ties in both directions. Keys-only merges require no index tensor.
+ties in both directions. When both fit in a U32 (up to 2²⁴ columns for U8
+or 2¹⁶ for U16, F16 and BF16), intermediate words carry the ordered key above
+the column to avoid looking up the source on each comparison. The last merge
+emits plain columns. Keys-only merges require no index tensor.
 
 Callers provide disjoint source, output and output-sized scratch allocations
 and submit the plan's dispatches in order on one owner stream. Each pass reads
@@ -165,8 +168,8 @@ the preceding pass's initialized buffer. The plan alternates output and scratch
 so the final pass needs no copy, with at most 21 dispatches. Use `Plan` to retain
 these width and buffer-parity invariants instead of assembling passes manually.
 
-CPU, CUDA and HIP export all twenty-four entries. Tensor selects the large-row
-plan for F32/F64 rows wider than 4096 columns and supplies checked layout
+CPU, CUDA and HIP export all 48 entries. Tensor selects the large-row
+plan for rows wider than 4096 columns and supplies checked layout
 materialization through the APIs in
 [sorting tensor rows](../../docs/src/tensors/sorting.md).
 

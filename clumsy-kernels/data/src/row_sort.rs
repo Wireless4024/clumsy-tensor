@@ -106,8 +106,8 @@ pub use clumsy_compute::sort::SortKey;
 pub trait RowSortKernel: SortKey {
     const ARGSORT: TypedKernel<RowSortArgs<Self, u32>>;
     const KEYS: TypedKernel<RowSortArgs<Self, Self>>;
-    const LARGE_ARGSORT: Option<large::Entries<Self, u32>> = None;
-    const LARGE_KEYS: Option<large::Entries<Self, Self>> = None;
+    const LARGE_ARGSORT: large::Entries<Self, u32>;
+    const LARGE_KEYS: large::Entries<Self, Self>;
 }
 #[inline(always)]
 fn ordered<T: SortKey>(value: T, flags: u32) -> u64 {
@@ -204,23 +204,7 @@ pub unsafe fn keys<T: SortKey>(args: &impl RowSortArgsView<T, T>) {
         heap(output, cols, |a: T, b: T| ordered(a, flags) > ordered(b, flags));
     });
 }
-#[cfg(not(clumsy_spirv))]
-macro_rules! large_entries {
-    (heap, $symbol:ident) => {};
-    (float, $symbol:ident) => {
-        paste::paste! {
-            const LARGE_ARGSORT:Option<large::Entries<Self,u32>>=Some(large::Entries {
-                runs:large::[<clumsy_argsort_runs_ $symbol>]::TYPED,
-                merge:large::[<clumsy_argsort_merge_ $symbol>]::TYPED,
-            });
-            const LARGE_KEYS:Option<large::Entries<Self,Self>>=Some(large::Entries {
-                runs:large::[<clumsy_sort_keys_runs_ $symbol>]::TYPED,
-                merge:large::[<clumsy_sort_keys_merge_ $symbol>]::TYPED,
-            });
-        }
-    };
-}
-macro_rules! entries {($keys_cfg:meta,$large:ident;$($symbol:ident=>$ty:ty),+) => {paste::paste! {$(
+macro_rules! entries {($keys_cfg:meta;$($symbol:ident=>$ty:ty),+) => {paste::paste! {$(
     #[clumsy_compute::kernel(launch=tile::argsort_plan, admit=admit)]
     /// # Safety
     /// Satisfy `row_sort::argsort`'s extent, flags and alias contract. Use this entry's launch plan.
@@ -244,12 +228,19 @@ macro_rules! entries {($keys_cfg:meta,$large:ident;$($symbol:ident=>$ty:ty),+) =
     impl RowSortKernel for $ty {
         const ARGSORT:TypedKernel<RowSortArgs<Self,u32>>=[<clumsy_argsort_last_ $symbol>]::TYPED;
         const KEYS:TypedKernel<RowSortArgs<Self,Self>>=[<clumsy_sort_keys_last_ $symbol>]::TYPED;
-        large_entries!($large,$symbol);
+        const LARGE_ARGSORT:large::Entries<Self,u32>=large::Entries {
+            runs:large::[<clumsy_argsort_runs_ $symbol>]::TYPED,
+            merge:large::[<clumsy_argsort_merge_ $symbol>]::TYPED,
+        };
+        const LARGE_KEYS:large::Entries<Self,Self>=large::Entries {
+            runs:large::[<clumsy_sort_keys_runs_ $symbol>]::TYPED,
+            merge:large::[<clumsy_sort_keys_merge_ $symbol>]::TYPED,
+        };
     }
 )+}};}
 // Argsort writes only U32 indices, even when its read-only keys are narrow.
 // Keys-only narrow rows can share a physical word with a different row owner.
-entries!(not(clumsy_spirv),heap;u8=>u8,u16=>u16,f16=>clumsy_compute::F16,bf16=>clumsy_compute::BF16);
-entries!(all(),heap;u32=>u32,i64=>i64);
+entries!(not(clumsy_spirv);u8=>u8,u16=>u16,f16=>clumsy_compute::F16,bf16=>clumsy_compute::BF16);
+entries!(all();u32=>u32,i64=>i64);
 #[cfg(not(clumsy_spirv))]
-entries!(all(),float;f32=>f32,f64=>f64);
+entries!(all();f32=>f32,f64=>f64);

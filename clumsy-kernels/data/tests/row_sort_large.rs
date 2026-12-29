@@ -19,8 +19,8 @@ fn contract<T: RowSortKernel + core::fmt::Debug>(source: &[T], rows: usize, cols
     let mut keys = input[..source.len() + 2].to_vec();
     let mut key_scratch = keys.clone();
     let key_guards = [keys[0].sort_key(), keys.last().unwrap().sort_key()];
-    let index_plan = large::Plan::new(T::LARGE_ARGSORT.unwrap(), rows, cols, sort).unwrap();
-    let key_plan = large::Plan::new(T::LARGE_KEYS.unwrap(), rows, cols, sort).unwrap();
+    let index_plan = large::Plan::new(T::LARGE_ARGSORT, rows, cols, sort).unwrap();
+    let key_plan = large::Plan::new(T::LARGE_KEYS, rows, cols, sort).unwrap();
     // SAFETY: disjoint guarded dense allocations cover the checked plan. Each
     // CPU pass completes before the next reads the initialized prior buffer.
     unsafe {
@@ -118,6 +118,47 @@ fn large_float_rows_preserve_bits_stability_and_run_tails() {
 }
 
 #[test]
+fn integer_and_half_runs_keep_original_columns_and_bits() {
+    // A one-key tail follows two full runs. Include extremes that tie padding,
+    // both zeros and signed NaNs, and integers indistinguishable as F64.
+    let cols = 8193;
+    let raw = [0, u16::MAX, 1, 0x8000, 0x7fff, 0x7c01, 0xff81, 0x3c00];
+    let wide = [i64::MIN, 0, 1 << 53, (1 << 53) + 1, -1, i64::MAX];
+    let words = raw.into_iter().cycle().take(2 * cols).collect::<Vec<_>>();
+    let signed = wide.into_iter().cycle().take(2 * cols).collect::<Vec<_>>();
+    let bytes = words.iter().map(|&x| x as u8).collect::<Vec<_>>();
+    let unsigned = signed.iter().map(|&x| x as u32).collect::<Vec<_>>();
+    let half = words
+        .iter()
+        .copied()
+        .map(clumsy_compute::F16::from_bits)
+        .collect::<Vec<_>>();
+    let bf = words
+        .iter()
+        .copied()
+        .map(clumsy_compute::BF16::from_bits)
+        .collect::<Vec<_>>();
+    for descending in [false, true] {
+        contract(&bytes, 2, cols, descending);
+        contract(&words, 2, cols, descending);
+        contract(&unsigned, 2, cols, descending);
+        contract(&signed, 2, cols, descending);
+        contract(&half, 2, cols, descending);
+        contract(&bf, 2, cols, descending);
+    }
+}
+
+#[test]
+fn half_indices_span_the_packed_column_limit() {
+    let source = (0..=65536)
+        .map(|i| clumsy_compute::F16::from_bits((i as u16).wrapping_mul(40503)))
+        .collect::<Vec<_>>();
+    // Column 65535 still fits alongside a key; the next column needs a full word.
+    contract(&source[..65536], 1, 65536, true);
+    contract(&source, 1, 65537, true);
+}
+
+#[test]
 fn real_padding_extremes_stay_before_padding_in_both_directions() {
     for descending in [false, true] {
         let bits32 = if descending { u32::MAX } else { 0x7fffffff };
@@ -133,7 +174,7 @@ fn checked_schedule_ends_in_output_without_a_copy() {
     let mut output = [0u32];
     let mut scratch = [0u32];
     for cols in [4097usize, 8191, 8192, 8193, 16385, 65537] {
-        let plan = large::Plan::new(f32::LARGE_ARGSORT.unwrap(), 1, cols, Sort::default()).unwrap();
+        let plan = large::Plan::new(f32::LARGE_ARGSORT, 1, cols, Sort::default()).unwrap();
         let passes = plan
             .bind(source.as_ptr(), output.as_mut_ptr(), scratch.as_mut_ptr())
             .collect::<Vec<_>>();
@@ -146,12 +187,12 @@ fn checked_schedule_ends_in_output_without_a_copy() {
         }
     }
     for (rows, cols) in [(0, 4097), (1, 4096), (usize::MAX, 4097)] {
-        assert!(large::Plan::new(f32::LARGE_ARGSORT.unwrap(), rows, cols, Sort::default()).is_err());
+        assert!(large::Plan::new(f32::LARGE_ARGSORT, rows, cols, Sort::default()).is_err());
     }
     #[cfg(target_pointer_width = "64")]
     {
-        assert!(large::Plan::new(f32::LARGE_ARGSORT.unwrap(), 1, u32::MAX as usize + 1, Sort::default()).is_err());
-        let plan = large::Plan::new(f32::LARGE_ARGSORT.unwrap(), 1, u32::MAX as usize, Sort::default()).unwrap();
+        assert!(large::Plan::new(f32::LARGE_ARGSORT, 1, u32::MAX as usize + 1, Sort::default()).is_err());
+        let plan = large::Plan::new(f32::LARGE_ARGSORT, 1, u32::MAX as usize, Sort::default()).unwrap();
         let passes = plan
             .bind(source.as_ptr(), output.as_mut_ptr(), scratch.as_mut_ptr())
             .collect::<Vec<_>>();
@@ -202,7 +243,7 @@ fn seed_plan_bounds_hip_grid_and_shared_extent() {
     };
     macro_rules! check {
         ($ty:ty) => {
-            let plan = large::Plan::new(<$ty>::LARGE_ARGSORT.unwrap(), 1 << 40, 4097, Sort::default()).unwrap();
+            let plan = large::Plan::new(<$ty>::LARGE_ARGSORT, 1 << 40, 4097, Sort::default()).unwrap();
             let (entry, args) = plan
                 .bind(std::ptr::null(), std::ptr::null_mut(), std::ptr::null_mut())
                 .next()
@@ -213,9 +254,11 @@ fn seed_plan_bounds_hip_grid_and_shared_extent() {
             assert_eq!(seed.work_items, 2 << 40);
             assert_eq!(seed.config.workgroup_count, [u32::MAX / 128, 1, 1]);
             assert_eq!(seed.config.workgroup_size, [128, 1, 1]);
-            assert_eq!(seed.config.dynamic_shared_bytes, 4224 * size_of::<$ty>());
+            assert_eq!(seed.config.dynamic_shared_bytes, 4224 * size_of::<$ty>().max(4));
         };
     }
+    check!(u8);
+    check!(clumsy_compute::F16);
     check!(f32);
     check!(f64);
 }
