@@ -57,6 +57,10 @@ pub use loading::{
     PreparedGroup,
     WeightLoader,
 };
+pub use resource::{
+    AdmittedResident,
+    ResidentPlan,
+};
 mod export;
 mod regions;
 pub use cache::{
@@ -132,7 +136,7 @@ struct Runtime {
     names: BTreeMap<Rc<str>, usize>,
     entries: Vec<Entry>,
     blocks: Vec<blocks::Block>,
-    group_ids: BTreeMap<String, usize>,
+    group_ids: BTreeMap<Rc<str>, usize>,
     groups: Vec<Group>,
     resolved: Option<ResolvedPlacement>,
     failure: Option<String>,
@@ -148,8 +152,6 @@ struct Runtime {
     full_rank: Option<BTreeSet<Rc<str>>>,
     training: Option<crate::VarStore>,
     loading: Option<Box<loading::Loading>>,
-    /// LoRA factor bytes per owner that the resolved layout still has to allocate.
-    pending_factor_bytes: Vec<u64>,
 }
 struct Entry {
     qat_projection: bool,
@@ -166,6 +168,7 @@ impl Entry {
     }
 }
 struct Group {
+    name: Rc<str>,
     members: Vec<usize>,
     blocks: Vec<usize>,
     owner: usize,
@@ -322,7 +325,6 @@ impl Placement {
                     full_rank: None,
                     training: None,
                     loading: None,
-                    pending_factor_bytes: Vec::new(),
                 }),
             }),
         })
@@ -478,7 +480,7 @@ impl Placement {
         for (group, (owner, residency)) in groups.iter().zip(policies) {
             let slot = *runtime
                 .group_ids
-                .get(&group.id)
+                .get(group.id.as_str())
                 .with_context(|| format!("group {} has no logical execution handle", group.id))?;
             let mut members = Vec::new();
             let mut bytes = factor_bytes.get(&slot).copied().unwrap_or(0);
@@ -532,20 +534,12 @@ impl Placement {
             );
             weight_budgets.insert(self.inner.owners[i].id.clone(), budgets[i]);
         }
-        runtime.pending_factor_bytes = budgets
-            .iter()
-            .zip(&base_budgets)
-            .map(|(all, base)| all - base)
-            .collect();
         for (slot, members, owner, residency) in assignments {
-            runtime.groups[slot] = Group {
-                members,
-                blocks: Vec::new(),
-                owner,
-                residency,
-                active: 0,
-                waiting: 0,
-            };
+            let group = &mut runtime.groups[slot];
+            group.members = members;
+            group.blocks.clear();
+            group.owner = owner;
+            group.residency = residency;
         }
         let Runtime { entries, groups, .. } = &mut *runtime;
         let (blocks, clusters) = if let Some(layout) = layout {
@@ -599,38 +593,11 @@ impl Placement {
         runtime.resolved = Some(report.clone());
         Ok((report, clusters))
     }
-    /// Additional physical backing for resolved resident groups, without payload
-    /// reads or allocation. Canonical blocks are counted once; ready and pending
-    /// backing is already reflected in availability. Exact idle TensorPool reuse
-    /// reduces demand, independently of the native driver's reusable pool backing.
-    /// LoRA factors count until they are created. Deferred weights, streaming working
-    /// sets and other training state are not included.
-    pub fn resident_memory_requirements(&self) -> Result<crate::memory::MemoryRequirements> {
+    /// Check resolved residency without copying the placement report.
+    pub fn fully_resident(&self) -> Result<bool> {
         let runtime = self.inner.runtime.try_borrow().context("placement store is borrowed")?;
         runtime.ready()?;
-        let blocks = runtime
-            .groups
-            .iter()
-            .filter(|group| group.residency == Residency::Resident)
-            .flat_map(|group| group.blocks.iter().copied())
-            .collect::<BTreeSet<_>>();
-        let mut requirements = crate::memory::MemoryRequirements::default();
-        for (index, owner) in self.inner.owners.iter().enumerate() {
-            let sizes = blocks
-                .iter()
-                .filter_map(|&block| {
-                    let block = &runtime.blocks[block];
-                    (block.owner == index && block.replica.state == ResidencyState::Absent).then_some(block.bytes)
-                })
-                .collect::<Vec<_>>();
-            let bytes = runtime.cache.pools[index].additional_allocation_bytes(&sizes, owner.device.as_ref())?;
-            let factors = runtime.pending_factor_bytes.get(index).copied().unwrap_or(0);
-            requirements.add(
-                &owner.device,
-                bytes.checked_add(factors).context("resident backing extent overflow")?,
-            )?;
-        }
-        Ok(requirements)
+        Ok(runtime.fully_resident())
     }
     /// Complete resident groups only after resolve and memory preflight succeed. Deferred groups stay
     /// absent until acquired. An error never publishes a partially ready group.
@@ -640,48 +607,7 @@ impl Placement {
     /// Observe group boundaries outside the placement borrow. The observer stays
     /// on the caller's thread and may inspect completed allocation statistics.
     pub async fn materialize_resident_observed(&self, observe: impl FnMut(&str, bool, usize, usize)) -> Result<()> {
-        self.materialize_resident_checked(observe, |requirements| requirements.preflight().map(|_| ()))
-            .await
-    }
-    async fn materialize_resident_checked(
-        &self,
-        mut observe: impl FnMut(&str, bool, usize, usize),
-        check: impl FnOnce(&crate::memory::MemoryRequirements) -> Result<()>,
-    ) -> Result<()> {
-        check(&self.resident_memory_requirements()?)?;
-        let ids = {
-            let runtime = self.inner.runtime.try_borrow().context("placement store is borrowed")?;
-            runtime.ready()?;
-            runtime
-                .groups
-                .iter()
-                .enumerate()
-                .filter_map(|(i, g)| (g.residency == Residency::Resident).then_some(i))
-                .collect::<Vec<_>>()
-        };
-        let total = ids.len();
-        for (completed, id) in ids.into_iter().enumerate() {
-            let name = self
-                .inner
-                .runtime
-                .borrow()
-                .group_ids
-                .iter()
-                .find_map(|(name, &index)| (index == id).then(|| name.clone()))
-                .expect("declared group name");
-            observe(&name, false, completed, total);
-            ExecutionGroup {
-                placement: self.clone(),
-                id,
-            }
-            .acquire()
-            .await?
-            .finish()
-            .await?;
-            observe(&name, true, completed + 1, total);
-            clumsy_runtime::yield_now().await;
-        }
-        Ok(())
+        self.resident_plan()?.admit_weights()?.materialize(observe).await
     }
     /// Whether all resolved groups are resident on this execution owner, without
     /// acquiring weights or changing readiness.
@@ -817,8 +743,10 @@ impl Placement {
             id
         } else {
             let id = runtime.groups.len();
-            runtime.group_ids.insert(name.into(), id);
+            let name = Rc::<str>::from(name);
+            runtime.group_ids.insert(name.clone(), id);
             runtime.groups.push(Group {
+                name,
                 members: Vec::new(),
                 blocks: Vec::new(),
                 owner: 0,
@@ -844,6 +772,9 @@ impl Placement {
     }
 }
 impl Runtime {
+    fn fully_resident(&self) -> bool {
+        self.groups.iter().all(|group| group.residency == Residency::Resident)
+    }
     fn building(&self) -> Result<()> {
         ensure!(self.failure.is_none(), "placement failed: {:?}", self.failure);
         ensure!(self.resolved.is_none(), "placement declarations are already frozen");

@@ -337,7 +337,7 @@ impl StreamingLoad<'_> {
         let loader = clumsy_nn::WeightLoader::new(placement.clone(), transfer).await?;
         loader.enable_copy_stream()?;
         let plan = plan(placement, &profile, streaming.slots)?;
-        preflight(placement, execution, &options.resident_policy(), state)?;
+        let admitted = preflight(placement, execution, &options.resident_policy(), state)?;
         log::info!(
             "weight_streaming budget_bytes={} slots={} slot_allowance={:?} clusters={} resident_bytes={:?} host_payload_bytes={} source={:?}",
             streaming.budget_bytes,
@@ -352,8 +352,8 @@ impl StreamingLoad<'_> {
             progress.placement(&plan.report.placement);
         }
         loader.materialize_host().await?;
-        loader
-            .materialize_resident_observed(|name, ready, completed, total| {
+        admitted
+            .materialize(|name, ready, completed, total| {
                 if let Some(progress) = &options.progress {
                     progress.group(name, ready, completed, total, placement);
                 }
@@ -429,9 +429,9 @@ impl<'a> ResidentLoading<'a> {
             placement.set_lora_factors(factors.clone())?;
         }
         let report = placement.resolve(Some(profile))?;
-        if options.mode == LoadMode::Inference {
-            preflight(placement, &self.execution, options, state)?;
-        }
+        let admitted = (options.mode == LoadMode::Inference)
+            .then(|| preflight(placement, &self.execution, options, state))
+            .transpose()?;
         admit(placement)?;
         if let Some(adapter) = options.adapter {
             placement.set_lora_factors(adapter.read_factors().await?)?;
@@ -446,8 +446,8 @@ impl<'a> ResidentLoading<'a> {
         if let Some(progress) = &options.progress {
             progress.placement(&report);
         }
-        match options.mode {
-            LoadMode::Inference => {
+        match admitted {
+            Some(admitted) => {
                 let observe = |name: &str, ready: bool, completed: usize, total: usize| {
                     if let Some(progress) = &options.progress {
                         progress.group(name, ready, completed, total, placement);
@@ -455,16 +455,14 @@ impl<'a> ResidentLoading<'a> {
                 };
                 if let Some(loader) = &loader {
                     loader.materialize_host().await?;
-                    loader.materialize_resident_observed(observe).await?;
-                } else {
-                    placement.materialize_resident_observed(observe).await?;
                 }
+                admitted.materialize(observe).await?;
                 if options.adapted {
                     placement.materialize_frozen_lora().await?;
                 }
                 Ok(None)
             }
-            LoadMode::Training => {
+            None => {
                 if let Some(selection) = options.full_rank {
                     placement.select_full_rank(selection)?;
                 }
@@ -479,14 +477,14 @@ impl<'a> ResidentLoading<'a> {
 /// resident weights, configured persistent state, declared loader backing and
 /// ordinary-transfer cache capacity are included. Execution workspace remains
 /// an explicit caller declaration.
-fn preflight(
-    placement: &Placement,
+fn preflight<'a>(
+    placement: &'a Placement,
     execution: &Device,
     options: &ResidentPolicy<'_>,
     state: impl FnOnce() -> Result<crate::decoder::StateSpec>,
-) -> Result<()> {
-    let mut requirements = placement.resident_memory_requirements()?;
-    let mut bundle = placement.resource_bundle()?;
+) -> Result<clumsy_nn::AdmittedResident<'a>> {
+    let mut load = placement.resident_plan()?;
+    let mut bundle = clumsy_nn::resource::Bundle::default();
     let staging = placement.transfer_staging_bytes(execution)?;
     if staging != 0 {
         let backing = bundle.backing(
@@ -495,70 +493,50 @@ fn preflight(
             staging,
         );
         bundle.component("transfer_staging", [backing])?;
+        load.append(&bundle)?;
     }
     if let Some(config) = options.lanes {
         let plan = state()?.plan(config.cache_layout()?)?;
-        requirements.extend(plan.requirements())?;
-        let mut backings = Vec::new();
-        for (index, entry) in plan.requirements().entries().iter().enumerate() {
-            backings.push(bundle.backing(
-                format!("decoder/{index}"),
-                clumsy_nn::resource::Arena::on(&entry.device)?,
-                entry.bytes,
-            ));
-        }
-        bundle.component("decoder_state", backings)?;
-        let (copies, copy_requirements) = plan.host_resources(config)?;
-        requirements.extend(&copy_requirements)?;
-        bundle.append("", &copies)?;
+        load.append(&plan.resources(config)?)?;
     }
-    let resident = placement
-        .report()?
-        .groups
-        .iter()
-        .all(|group| group.residency == clumsy_nn::Residency::Resident);
+    let resident = placement.fully_resident()?;
     anyhow::ensure!(
         resident || (options.phase_memory == Default::default() && options.retained_peer.is_none()),
         "phase memory policy requires fully resident placement"
     );
+    let mut retained = clumsy_nn::resource::Bundle::default();
+    let mut policy = options.phase_memory;
     if resident {
-        let mut combined = bundle.clone();
-        let host = combined.backing(
+        let host = retained.backing(
             "caller_host",
             clumsy_nn::resource::Arena::Host { pinned: false },
             options.retained_host_bytes,
         );
-        combined.component("caller_host", [host])?;
-        let mut policy = options.phase_memory;
+        retained.component("caller_host", [host])?;
         if let Some(peer) = &options.retained_peer {
-            combined.append("peer/", &peer.resources)?;
+            retained.append("peer/", &peer.resources)?;
             policy = policy.combined(peer.policy);
         }
-        // Caller and peer backing follows the model's own declaration. Only
-        // those existing allocations receive live credit, not reservations.
-        let live = (host..combined.backings.len()).collect::<Vec<_>>();
-        let report = combined.evaluate(
-            &[clumsy_nn::resource::Phase::new("load_model", combined.all_components())],
-            &live,
-            policy,
-            |domain| {
-                if domain != execution.memory_domain()
-                    && let Some(peer) = &options.retained_peer
-                    && peer.device.memory_domain() == domain
-                {
-                    return peer.device.allocation_memory();
-                }
-                placement.resource_capacity(domain)
-            },
-        )?;
-        if let Some(progress) = &options.progress {
-            progress.memory(bundle, report.clone());
-        }
-        report.require()?;
     }
-    let report = requirements.preflight()?;
-    log::debug!("persistent_memory_preflight {report:?}");
-    Ok(())
+    load.admit(
+        &retained,
+        policy,
+        |domain| {
+            if domain != execution.memory_domain()
+                && let Some(peer) = &options.retained_peer
+                && peer.device.memory_domain() == domain
+            {
+                return peer.device.allocation_memory();
+            }
+            placement.resource_capacity(domain)
+        },
+        |bundle, report| {
+            if resident && let Some(progress) = &options.progress {
+                progress.memory(bundle, report.clone());
+            }
+            log::debug!("persistent_memory_preflight {report:?}");
+        },
+    )
 }
 
 #[cfg(test)]
@@ -766,10 +744,11 @@ mod tests {
         assert_eq!(denied.report.phases[0].additional_host_bytes, 32 + staging);
         assert_eq!(placement.stats()?.source.payload_bytes, 0);
         options.retained_peer = None;
-        preflight(&placement, &execution, &options.resident_policy(), || unreachable!())?;
-        placement.materialize_resident().await?;
+        preflight(&placement, &execution, &options.resident_policy(), || unreachable!())?
+            .materialize(|_, _, _, _| {})
+            .await?;
         assert_eq!(placement.stats()?.cache.allocated_bytes, [16]);
-        assert_eq!(placement.resident_memory_requirements()?.total_bytes(), 0);
+        assert_eq!(placement.resident_plan()?.additional_bytes()?, 0);
         assert_eq!(placement.resource_bundle()?.backings[0].bytes, 16);
         Ok(())
     }
@@ -810,10 +789,16 @@ mod tests {
         assert_eq!(stats.source.payload_bytes, 0);
         assert_eq!(stats.cache.allocated_bytes, [0]);
         assert!(stats.failure.is_none());
-        let mut combined = placement.resident_memory_requirements()?;
+        let progress = crate::progress::LoadProgress::default();
+        let options = ModelLoadOptions {
+            lanes: Some(Default::default()),
+            progress: Some(progress.clone()),
+            ..Default::default()
+        };
         let state = declare()?.plan(crate::decoder::DecoderConfig::default().cache_layout()?)?;
-        combined.extend(state.requirements())?;
-        assert_eq!(combined.total_bytes(), 16 + state.total_bytes());
+        preflight(&placement, &Device::Cpu, &options.resident_policy(), declare)?;
+        let report = progress.snapshot().memory_admission.unwrap();
+        assert_eq!(report.phases[0].devices[0].additional_bytes, 16 + state.total_bytes());
         Ok(())
     }
 }

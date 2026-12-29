@@ -3,6 +3,7 @@ use super::{
     ExecutionGroup,
     Placement,
     Residency,
+    ResidencyState,
 };
 use crate::{
     DType,
@@ -63,6 +64,9 @@ pub(super) struct Declarations {
     store: Option<VarStore>,
 }
 impl Declarations {
+    pub(super) fn materialized(&self) -> bool {
+        self.store.is_some()
+    }
     /// Name, shape and owning group of every factor the resolved load creates.
     pub(super) fn factors(&self) -> impl Iterator<Item = (String, [usize; 2], usize)> + '_ {
         self.targets.iter().flat_map(|(scope, target)| {
@@ -224,24 +228,34 @@ impl Declarations {
             trainable || self.saved.is_some(),
             "frozen LoRA factors need saved values"
         );
-        let owners = {
+        let (owners, load_base) = {
             let runtime = placement
                 .inner
                 .runtime
                 .try_borrow()
                 .context("placement store is borrowed")?;
             runtime.ready()?;
-            ensure!(
-                runtime.groups.iter().all(|g| g.residency == Residency::Resident),
-                "LoRA requires resident groups"
-            );
-            runtime
+            ensure!(runtime.fully_resident(), "LoRA requires resident groups");
+            let owners = runtime
                 .groups
                 .iter()
                 .map(|g| &placement.inner.owners[g.owner].device)
-                .collect::<Vec<_>>()
+                .collect::<Vec<_>>();
+            (
+                owners,
+                runtime
+                    .blocks
+                    .iter()
+                    .any(|block| block.replica.state != ResidencyState::Ready),
+            )
         };
-        placement.materialize_resident().await?;
+        if load_base {
+            placement
+                .plan_with_adapters(Some(self))?
+                .admit_weights()?
+                .materialize(|_, _, _, _| {})
+                .await?;
+        }
         let store = if trainable {
             VarStore::for_training()?
         } else {
@@ -286,13 +300,6 @@ impl Declarations {
         }
         self.saved = None;
         self.store = Some(store.clone());
-        placement
-            .inner
-            .runtime
-            .try_borrow_mut()
-            .context("placement store is borrowed")?
-            .pending_factor_bytes
-            .fill(0);
         Ok(store)
     }
 }

@@ -170,7 +170,7 @@ async fn compact_resident_blocks_charge_populated_extents_and_preserve_limits() 
     let report = p.resolve(Some(&map))?;
     assert_eq!(report.weight_bytes["cpu"], 72);
     assert_eq!(report.weight_budgets["cpu"], 80);
-    assert_eq!(p.resident_memory_requirements()?.total_bytes(), 80);
+    assert_eq!(p.resident_plan()?.additional_bytes()?, 80);
     assert_eq!(
         report.blocks.iter().map(|block| block.bytes).collect::<Vec<_>>(),
         [56, 24]
@@ -198,7 +198,7 @@ async fn compact_resident_blocks_charge_populated_extents_and_preserve_limits() 
     p.materialize_resident().await?;
     assert_eq!(p.stats()?.source.payload_bytes, 72);
     assert_eq!(p.stats()?.cache.allocated_bytes, [80]);
-    assert_eq!(p.resident_memory_requirements()?.total_bytes(), 0);
+    assert_eq!(p.resident_plan()?.additional_bytes()?, 0);
     for bytes in [0, u64::MAX] {
         assert!(
             Placement::from_spec_with_packing(SourceArchive::open(&f.0).await?, Device::Cpu, "", Some(bytes)).is_err()

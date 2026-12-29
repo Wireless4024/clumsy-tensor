@@ -227,6 +227,13 @@ pub use layout::{
 #[cfg(any(feature = "cuda", feature = "hip"))]
 pub use pool::PinnedTensor;
 pub use pool::{
+    AllocationPlan,
+    PoolCache,
+    PoolStats,
+    PooledAllocation,
+    TensorPool,
+};
+pub use pool::{
     FileImport,
     FileLoadBuffers,
     FileLoadCapacity,
@@ -240,12 +247,6 @@ pub use pool::{
     HostBufferRead,
     HostBufferWriter,
     HostBuffers,
-};
-pub use pool::{
-    PoolCache,
-    PoolStats,
-    PooledAllocation,
-    TensorPool,
 };
 pub use storage::{
     CpuAllocation,

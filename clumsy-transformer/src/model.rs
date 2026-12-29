@@ -818,11 +818,7 @@ impl AutoTransformerModel {
             "native replay is currently qualified only for inference loads"
         );
         ensure!(
-            self.placement
-                .report()?
-                .groups
-                .iter()
-                .all(|group| group.residency == clumsy_nn::Residency::Resident),
+            self.placement.fully_resident()?,
             "Auto native replay currently requires resident weights"
         );
         let device = self.runtime.enable_native_replay(self.placement.clone())?;

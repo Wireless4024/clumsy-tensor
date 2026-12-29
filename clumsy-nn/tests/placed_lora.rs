@@ -152,7 +152,7 @@ async fn saved_factors_install_frozen_beside_resident_weights() -> Result<()> {
     let again = placement.set_lora_factors(saved(&[1, 32], &[2, 1]).await?).unwrap_err();
     assert!(again.to_string().contains("already supplied"), "{again:#}");
     placement.resolve(None)?;
-    let demand = || Ok::<_, anyhow::Error>(placement.resident_memory_requirements()?.total_bytes());
+    let demand = || placement.resident_plan()?.additional_bytes();
     assert_eq!(demand()?, WEIGHT_BYTES + FACTOR_BYTES);
     placement.materialize_resident().await?;
     assert_eq!(demand()?, FACTOR_BYTES);

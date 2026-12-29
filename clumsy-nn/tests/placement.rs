@@ -201,7 +201,7 @@ async fn discovery_resolves_before_payload_and_preserves_logical_views() -> Resu
     let report = placement.resolve(Some(&profile(Residency::Deferred)))?;
     assert_eq!(report.groups[0].compute, "first");
     assert_eq!(report.weight_bytes["first"], 24);
-    assert_eq!(placement.resident_memory_requirements()?.total_bytes(), 0);
+    assert_eq!(placement.resident_plan()?.additional_bytes()?, 0);
     placement.materialize_resident().await?;
     assert_eq!(placement.stats()?.resident_weight_bytes["first"], 0);
     assert_eq!(placement.stats()?.source.payload_bytes, 0);
@@ -494,7 +494,7 @@ async fn canonical_ties_are_budgeted_and_loaded_once_per_owner() -> Result<()> {
     let report = placement.resolve(None)?;
     assert_eq!(report.groups.iter().map(|g| g.weight_bytes).sum::<u64>(), 48);
     assert_eq!(report.weight_bytes["first"], 24);
-    assert_eq!(placement.resident_memory_requirements()?.total_bytes(), 24);
+    assert_eq!(placement.resident_plan()?.additional_bytes()?, 24);
     placement.materialize_resident().await?;
     let a = first.weight().acquire().await?;
     let b = second.weight().acquire().await?;

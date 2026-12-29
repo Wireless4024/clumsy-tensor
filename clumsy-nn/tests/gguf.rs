@@ -1436,7 +1436,7 @@ async fn phase_bundle_uses_ggml_q8_backing_and_shared_packed_blocks() -> Result<
         assert_eq!(a.storage().num_bytes(), 34);
         a.finish().await?;
         b.finish().await?;
-        assert_eq!(placement.resident_memory_requirements()?.total_bytes(), 0);
+        assert_eq!(placement.resident_plan()?.additional_bytes()?, 0);
         assert_eq!(serde_json::to_value(placement.resource_bundle()?)?, snapshot);
     }
     Ok(())

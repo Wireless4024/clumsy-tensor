@@ -511,16 +511,28 @@ impl StateSpec {
     }
 }
 impl StatePlan {
-    pub(crate) fn host_resources(
-        &self,
-        config: super::DecoderConfig,
-    ) -> Result<(clumsy_nn::resource::Bundle, clumsy_nn::memory::MemoryRequirements)> {
-        host_resources(
-            config,
-            self.total_bytes(),
-            self.spec.pools.iter().map(|pool| &pool.device),
-            self.spec.recurrent.iter().flatten(),
-        )
+    /// Detached cache geometry and the configured host-copy reservations for a model load.
+    pub fn resources(&self, config: super::DecoderConfig) -> Result<clumsy_nn::resource::Bundle> {
+        let mut bundle = clumsy_nn::resource::Bundle::default();
+        let mut backings = Vec::new();
+        for (index, entry) in self.requirements.entries().iter().enumerate() {
+            backings.push(bundle.backing(
+                format!("decoder/{index}"),
+                clumsy_nn::resource::Arena::on(&entry.device)?,
+                entry.bytes,
+            ));
+        }
+        bundle.component("decoder_state", backings)?;
+        bundle.append(
+            "",
+            &host_resources(
+                config,
+                self.total_bytes(),
+                self.spec.pools.iter().map(|pool| &pool.device),
+                self.spec.recurrent.iter().flatten(),
+            )?,
+        )?;
+        Ok(bundle)
     }
     pub fn requirements(&self) -> &clumsy_nn::memory::MemoryRequirements {
         &self.requirements
@@ -661,7 +673,7 @@ impl LaneStorage {
         Ok(())
     }
     pub(crate) fn host_resources(&self, config: super::DecoderConfig) -> Result<clumsy_nn::resource::Bundle> {
-        Ok(host_resources(config, self.bytes, self.history_devices(), self.recurrent_specs())?.0)
+        host_resources(config, self.bytes, self.history_devices(), self.recurrent_specs())
     }
     fn recurrent_specs(&self) -> impl Iterator<Item = &StateTensor> + Clone {
         self.recurrent
@@ -1088,7 +1100,7 @@ fn host_resources<'a>(
     state_bytes: u64,
     owners: impl Iterator<Item = &'a Device>,
     recurrent: impl Iterator<Item = &'a StateTensor> + Clone,
-) -> Result<(clumsy_nn::resource::Bundle, clumsy_nn::memory::MemoryRequirements)> {
+) -> Result<clumsy_nn::resource::Bundle> {
     use clumsy_nn::resource::{
         Arena,
         Bundle,
@@ -1097,7 +1109,7 @@ fn host_resources<'a>(
     let mut requirements = clumsy_nn::memory::MemoryRequirements::default();
     let capacity = config.host_capacity(state_bytes)?;
     if capacity == 0 && config.cache_mode != super::CacheMode::Disk {
-        return Ok((bundle, requirements));
+        return Ok(bundle);
     }
     let devices = transfer_devices(owners, recurrent.clone());
     let mut ids = vec![bundle.reserve("kv/retained_host", Arena::Host { pinned: false }, capacity)];
@@ -1126,7 +1138,7 @@ fn host_resources<'a>(
         ));
     }
     bundle.component(HOST_COPY_COMPONENT, ids)?;
-    Ok((bundle, requirements))
+    Ok(bundle)
 }
 /// One complete supported logical boundary. History IDs are registration ordinals;
 /// source pool packing and physical page IDs are deliberately absent.

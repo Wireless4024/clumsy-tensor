@@ -20,8 +20,8 @@ metadata; they do not load numerical payloads. Constructors requiring real weigh
 during discovery fail explicitly rather than receiving placeholder tensors.
 
 Resident materialization performs [allocation preflight](resource-preflight.md)
-before its first payload read. `resident_memory_requirements` also exposes the
-resolved incremental backing so callers can combine it with state or other models.
+before its first payload read. `resident_plan()` lets callers combine the
+resolved backing with their own state and workspace before admission.
 
 ## Owners and defaults
 
