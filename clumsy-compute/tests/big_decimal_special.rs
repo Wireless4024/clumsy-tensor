@@ -343,22 +343,39 @@ fn uncertified_rounding_is_an_error_instead_of_a_guess() {
 }
 
 #[test]
-fn results_beside_a_log_gamma_zero_are_certified() {
+fn gamma_functions_beside_a_zero_are_certified() {
     type Decimal = BigDecimal<15>;
     let context = |precision| MathContext::new(precision, RoundingMode::HalfEven).unwrap();
-    let decimal = |digits: String, scale| Decimal::from_parts(digits.parse::<BigInteger<15>>().unwrap(), scale);
+    let decimal = |digits: &str, scale| Decimal::from_parts(digits.parse::<BigInteger<15>>().unwrap(), scale);
     // log Gamma vanishes at 1 and 2. Beside them its series sum cancels down
     // to about -g*h at 1+h and (1-g)*h at 2+h, with Euler's g = 0.5772156649...,
-    // so no series term is small relative to the result.
-    let x = decimal(format!("1{}1", "0".repeat(142)), 143);
+    // and no series term passes the stop that is relative to that result.
+    let x = decimal(&format!("1{}1", "0".repeat(142)), 143);
     assert_eq!(
         x.log_gamma_with_context(&context(7)),
         Ok(Decimal::from_parts(BigInteger::from(-5772157), 150))
     );
     // Gamma is about 1-g*h and 1+(1-g)*h there. The nearest 144-digit decimals
     // are the one just below 1 for h = 10^-144, and 1 for h = 10^-143.
-    let x = decimal(format!("1{}1", "0".repeat(143)), 144);
-    assert_eq!(x.gamma_with_context(&context(144)), Ok(decimal("9".repeat(144), 144)));
-    let x = decimal(format!("2{}1", "0".repeat(142)), 143);
+    let x = decimal(&format!("1{}1", "0".repeat(143)), 144);
+    assert_eq!(x.gamma_with_context(&context(144)), Ok(decimal(&"9".repeat(144), 144)));
+    let x = decimal(&format!("2{}1", "0".repeat(142)), 143);
     assert_eq!(x.gamma_with_context(&context(144)), Ok(Decimal::ONE));
+    // Digamma vanishes near 1.4616. This argument is that zero cut to 143
+    // decimal places, where digamma is about -8.1e-144.
+    let x = decimal(
+        concat!(
+            "146163214496836234126265954232572132846819620400644635129598840859878644",
+            "035380181024307499273372559275055679336553305334161736577846698582917716",
+        ),
+        143,
+    );
+    let expected = decimal(
+        concat!(
+            "-811068526155040801692701700837059659094702281780422059052677391460222070",
+            "942657641062754036975088324204619458426169019460030406127951965425549139",
+        ),
+        287,
+    );
+    assert_eq!(x.digamma_with_context(&context(144)), Ok(expected));
 }
