@@ -3,23 +3,12 @@
 Procedural macros for Clumsy model configuration and typed module adapters.
 `clumsy-nn` re-exports the macros for model authors.
 
-```rust
-use clumsy_nn_macros::Constructor;
+Use `#[derive(ModelConfiguration)]` to read and write nested module configs
+as one JSON object. The generated code names `clumsy_nn`, `serde` and
+`serde_json`, so the deriving crate depends on all three directly.
 
-#[derive(Constructor)]
-struct Width {
-    channels: usize,
-}
+Use `#[module]` on an `impl ModuleImpl` to derive port names from the typed
+forward method. You write the numerical behavior. Capture discovers builder-named
+weights on use, so the module does not need a store field.
 
-assert_eq!(Width::new(64).channels, 64);
-```
-
-See the [macro definitions](src/lib.rs) for `ModelConfiguration`, `Constructor`
-and the `module` attribute. They derive constructors and metadata only: a
-module's numerical behaviour is the forward method its author writes.
-
-`Constructor` expands to plain Rust. The code `ModelConfiguration` generates
-names `clumsy_nn`, `serde` and `serde_json`, so a crate deriving it depends on
-all three directly. The `module` attribute derives port names from the typed
-forward method. Builder-named weights are discovered on use during capture;
-the module does not need a store field.
+See the [macro definitions](src/lib.rs) for the supported attributes.

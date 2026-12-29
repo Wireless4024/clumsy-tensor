@@ -937,17 +937,14 @@ fn imported_mlp() -> Result<ModuleSpec> {
 }
 
 #[test]
-fn mlp_constructor_and_recipe_require_the_activation() {
+fn mlp_recipe_requires_an_explicit_activation() -> Result<()> {
+    let exported: ModuleSpec = serde_json::from_str(include_str!("fixtures/smollm3/mlp/typed-recipe.json"))?;
     assert_eq!(
-        MlpConfig::new(
-            16.try_into().unwrap(),
-            24.try_into().unwrap(),
-            clumsy_nn::Activation::Silu
-        ),
+        serde_json::from_value::<MlpConfig>(exported.config)?,
         MlpConfig {
             hidden_size: 16.try_into().unwrap(),
             intermediate_size: 24.try_into().unwrap(),
-            hidden_act: clumsy_nn::Activation::Silu,
+            hidden_act: clumsy_nn::Activation::SiluNative,
         }
     );
     assert!(
@@ -956,6 +953,7 @@ fn mlp_constructor_and_recipe_require_the_activation() {
         }))
         .is_err()
     );
+    Ok(())
 }
 
 #[test]

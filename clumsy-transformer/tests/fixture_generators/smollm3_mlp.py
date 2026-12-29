@@ -145,7 +145,7 @@ use serde::{{Deserialize, Serialize}};
 
 /// Bias-free gated MLP geometry and its checkpoint activation, not resident tensors.
 /// `ModuleConfiguration::load` constructs the concrete MLP without a registry.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, clumsy_nn::Constructor)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct MlpConfig {{
 {config_fields}

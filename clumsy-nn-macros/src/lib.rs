@@ -1,4 +1,4 @@
-//! Derive configuration constructors and typed module metadata, not numerical behavior or arbitrary Rust graphs.
+//! Derive JSON configuration and typed module metadata, not numerical behavior or arbitrary Rust graphs.
 //! <https://doc.rust-lang.org/reference/procedural-macros.html>
 use proc_macro::TokenStream;
 use proc_macro2::TokenStream as Tokens;
@@ -27,7 +27,6 @@ use syn::{
     punctuated::Punctuated,
 };
 
-mod constructor;
 mod model_configuration;
 
 /// Compose named module configs into one JSON object. Each field independently
@@ -39,37 +38,6 @@ pub fn derive_model_configuration(input: TokenStream) -> TokenStream {
     model_configuration::expand(parse_macro_input!(input as syn::DeriveInput))
         .unwrap_or_else(syn::Error::into_compile_error)
         .into()
-}
-
-/// Generate `pub fn new(...) -> Self` for a struct with named fields.
-///
-/// Fields become arguments in declaration order, using their declared types.
-/// `#[ctor(default)]` omits a field from the arguments and initializes it with
-/// `Default::default()`. Only defaulted field types need to implement `Default`;
-/// existing generic parameters and where clauses are preserved.
-/// This does not generate loading, validation, or deserialization behavior.
-///
-/// ```
-/// use clumsy_nn_macros::Constructor;
-///
-/// #[derive(Constructor)]
-/// struct Config {
-///     hidden_size: usize,
-///     intermediate_size: usize,
-///     #[ctor(default)]
-///     label: String,
-/// }
-///
-/// let config = Config::new(16, 24);
-/// assert_eq!((config.hidden_size, config.intermediate_size), (16, 24));
-/// assert!(config.label.is_empty());
-/// ```
-#[proc_macro_derive(Constructor, attributes(ctor))]
-pub fn derive_constructor(input: TokenStream) -> TokenStream {
-    match constructor::expand(parse_macro_input!(input as syn::DeriveInput)) {
-        Ok(tokens) => tokens.into(),
-        Err(error) => error.into_compile_error().into(),
-    }
 }
 
 #[derive(Default)]

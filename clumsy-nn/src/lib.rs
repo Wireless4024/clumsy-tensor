@@ -244,7 +244,6 @@ pub use checkpoint::{
     save_plain_safetensors,
 };
 pub use clumsy_nn_macros::{
-    Constructor,
     ModelConfiguration,
     module,
 };
