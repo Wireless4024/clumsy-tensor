@@ -94,12 +94,6 @@ async fn run(device: &Device) -> Result<()> {
             )
             .await?;
             assert!(
-                ordinary
-                    .clone()
-                    .with_fp8_training(format, Fp8Scale::AbsMax, Fp8Scale::AbsMax)
-                    .is_err()
-            );
-            assert!(
                 linear_b(
                     5,
                     3,
@@ -112,15 +106,13 @@ async fn run(device: &Device) -> Result<()> {
                 .is_err()
             );
             for scale in [0., -1., f32::NAN, f32::INFINITY] {
-                assert!(ordinary.clone().with_fp8_compute(Fp8Scale::Value(scale)).is_err());
                 assert!(
                     VarBuilder::from_store(store.clone(), dtype, device.clone())
                         .with_fp8_compute(Fp8Scale::Value(scale))
                         .is_err()
                 );
             }
-            let layer = ordinary.clone().with_fp8_compute(Fp8Scale::Value(0.5))?;
-            let builder_layer = linear_b(
+            let layer = linear_b(
                 5,
                 3,
                 true,
@@ -133,7 +125,6 @@ async fn run(device: &Device) -> Result<()> {
                     .pp("proj"),
             )
             .await?;
-            assert!(layer.weight().quantization().is_some());
             assert_eq!(layer.weight().quantization(), Some(format));
             for shape in [&[5][..], &[2, 2, 5][..]] {
                 let rows = shape.iter().product::<usize>() / 5;
@@ -151,11 +142,6 @@ async fn run(device: &Device) -> Result<()> {
                 *expected_shape.last_mut().unwrap() = 3;
                 assert_eq!(output.layout().dims().collect::<Vec<_>>(), expected_shape);
                 let got = values(&output).await?;
-                assert_eq!(
-                    values(&builder_layer.forward_single(&input).await?).await?,
-                    got,
-                    "derived builders must retain the explicit compute policy"
-                );
                 for row in 0..rows {
                     for column in 0..3 {
                         // These nearest FP8 values and weight bytes are hand specified.
@@ -236,7 +222,6 @@ async fn run(device: &Device) -> Result<()> {
         values(&dense.forward_single(&input).await?).await?,
         values(&dense_policy.forward_single(&input).await?).await?
     );
-    assert!(dense.with_fp8_compute(Fp8Scale::AbsMax).is_err());
     #[cfg(feature = "ggml")]
     {
         let store = VarStore::new();
@@ -273,7 +258,6 @@ async fn run(device: &Device) -> Result<()> {
             values(&q8.forward_single(&input).await?).await?,
             values(&q8_policy.forward_single(&input).await?).await?
         );
-        assert!(q8.with_fp8_compute(Fp8Scale::AbsMax).is_err());
     }
     training_policy(device).await?;
     println!(
@@ -296,10 +280,7 @@ async fn training_policy(device: &Device) -> Result<()> {
             let canonical = store.insert_parameter("proj.weight", TensorMut::copy(&source).await?)?;
             let variables = VarBuilder::from_existing(store.clone(), dtype, device.clone());
             let ordinary = linear_b(5, 3, false, variables.pp("proj")).await?;
-            let selected = ordinary
-                .clone()
-                .with_fp8_training(format, Fp8Scale::AbsMax, Fp8Scale::AbsMax)?;
-            let built = linear_b(
+            let selected = linear_b(
                 5,
                 3,
                 false,
@@ -324,7 +305,6 @@ async fn training_policy(device: &Device) -> Result<()> {
             )
             .await?;
             assert!(selected.weight().as_tensor()?.shares_storage(&canonical));
-            assert!(built.weight().as_tensor()?.shares_storage(&canonical));
             assert_eq!(store.parameters().len(), 1);
             let input = Tensor::from_slice_on(&[0.53f32, -1.07, 2.18, 0.28, -0.41], &[1, 5], device)
                 .await?
@@ -362,7 +342,6 @@ async fn training_policy(device: &Device) -> Result<()> {
                 assert_eq!(actual.dtype(), dtype);
                 let actual = values(&actual).await?;
                 assert_eq!(actual, values(&expected).await?);
-                assert_eq!(actual, values(&built.forward_single(&input).await?).await?);
                 assert_eq!(
                     values(&replaced.forward_single(&input).await?).await?,
                     values(&ordinary.forward_single(&input).await?).await?,
@@ -380,18 +359,6 @@ async fn training_policy(device: &Device) -> Result<()> {
             }
             for scale in [0., -1., f32::NAN, f32::INFINITY] {
                 assert!(
-                    ordinary
-                        .clone()
-                        .with_fp8_training(format, Fp8Scale::Value(scale), Fp8Scale::AbsMax)
-                        .is_err()
-                );
-                assert!(
-                    ordinary
-                        .clone()
-                        .with_fp8_training(format, Fp8Scale::AbsMax, Fp8Scale::Value(scale))
-                        .is_err()
-                );
-                assert!(
                     variables
                         .clone()
                         .with_fp8_training(format, Fp8Scale::Value(scale), Fp8Scale::AbsMax)
@@ -405,12 +372,6 @@ async fn training_policy(device: &Device) -> Result<()> {
                 );
             }
             assert!(
-                ordinary
-                    .clone()
-                    .with_fp8_training(QuantizedFormat::Q8_0, Fp8Scale::AbsMax, Fp8Scale::AbsMax)
-                    .is_err()
-            );
-            assert!(
                 variables
                     .with_fp8_training(QuantizedFormat::Q8_0, Fp8Scale::AbsMax, Fp8Scale::AbsMax)
                     .is_err()
@@ -423,12 +384,6 @@ async fn training_policy(device: &Device) -> Result<()> {
         TensorMut::from_slice_on(&[1f64; 15], &[3, 5], device).await?,
     )?;
     let variables = VarBuilder::from_existing(store, DType::F64, device.clone());
-    let ordinary = linear_b(5, 3, false, variables.pp("proj")).await?;
-    assert!(
-        ordinary
-            .with_fp8_training(QuantizedFormat::ScaledF8E4M3FN, Fp8Scale::AbsMax, Fp8Scale::AbsMax)
-            .is_err()
-    );
     assert!(
         linear_b(
             5,
@@ -471,17 +426,9 @@ async fn block_training_optimizer(device: &Device) -> Result<()> {
             TensorMut::copy(&source).await?.with_grad_dtype(gradient_dtype)?,
         )?;
         store.alias("tied.weight", "proj.weight")?;
-        let variables = VarBuilder::from_existing(store.clone(), dtype, device.clone());
-        let layer = linear_b(K, N, false, variables.pp("proj"))
-            .await?
-            .with_fp8_block_training()?;
-        let tied = linear_b(
-            K,
-            N,
-            false,
-            variables.with_fp8_block_training()?.pp("unused").root().pp("tied"),
-        )
-        .await?;
+        let variables = VarBuilder::from_existing(store.clone(), dtype, device.clone()).with_fp8_block_training()?;
+        let layer = linear_b(K, N, false, variables.pp("proj")).await?;
+        let tied = linear_b(K, N, false, variables.pp("unused").root().pp("tied")).await?;
         let canonical_id = canonical.id();
         assert_eq!(store.get("tied.weight")?.id(), canonical_id);
         assert_eq!(layer.weight().as_tensor()?.id(), canonical_id);

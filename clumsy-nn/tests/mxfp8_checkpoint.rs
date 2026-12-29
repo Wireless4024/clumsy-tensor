@@ -174,13 +174,20 @@ async fn compressed_mxfp8_pairing_policy_and_roundtrips() -> Result<()> {
     let source = SourceArchive::open(&path).await?.with_hf_fp8(&parsed)?;
     assert_eq!(source.stats().payload_bytes, 0);
     let placement = Placement::new(source, vec![PlacementOwner::new("cpu", Device::Cpu, 4096)])?;
-    let layer = linear_b(96, 3, false, placement.builder(DType::F32)?.pp("proj")).await?;
+    let builder = placement.builder(DType::F32)?.pp("proj");
     assert!(
-        layer
-            .clone()
-            .with_fp8_compute(clumsy_tensor::Fp8Scale::DynamicGroups)
-            .is_err()
+        linear_b(
+            96,
+            3,
+            false,
+            builder
+                .clone()
+                .with_fp8_compute(clumsy_tensor::Fp8Scale::DynamicGroups)?
+        )
+        .await
+        .is_err()
     );
+    let layer = linear_b(96, 3, false, builder).await?;
     placement.resolve(None)?;
     placement.materialize_resident().await?;
     let lease = layer.weight().acquire().await?;

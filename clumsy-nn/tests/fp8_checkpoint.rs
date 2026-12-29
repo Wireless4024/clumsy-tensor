@@ -212,7 +212,13 @@ async fn hf_tensorwide_pairing_policy_and_external_roundtrip() -> Result<()> {
         let builder = placement.builder(DType::F32)?.pp("proj");
         let layer = linear_b(130, 3, false, builder.clone()).await?;
         let weight = layer.weight().clone();
-        let legacy = layer.clone().with_fp8_compute(clumsy_tensor::Fp8Scale::AbsMax)?;
+        let legacy = linear_b(
+            130,
+            3,
+            false,
+            builder.with_fp8_compute(clumsy_tensor::Fp8Scale::AbsMax)?,
+        )
+        .await?;
         placement.resolve(None)?;
         // Native export and training guards run before source reads or output creation.
         let native = fixture.0.join(format!("native-{index}"));

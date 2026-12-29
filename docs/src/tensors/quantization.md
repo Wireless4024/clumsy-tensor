@@ -66,7 +66,7 @@ representation, including geometry, padding and appended scale grids where prese
 Scaled-FP8 `Linear` weights automatically select FP8 activation/weight computation
 with dense F32/F16/BF16 output and AbsMax activation scaling on supported execution
 owners; older CUDA devices retain weight-only matmul. Use
-`operation::linalg::scaled_mm` directly or `Linear::with_fp8_compute` to override the scale. See the
+`operation::linalg::scaled_mm` directly or `VarBuilder::with_fp8_compute` to override the scale. See the
 [FP8 computation contract](scaled-fp8.md#fp8-weight-computation); ordinary
 FP8-weight matmul retains the dense activation precision.
 
