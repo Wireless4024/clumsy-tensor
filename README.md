@@ -7,8 +7,9 @@
 [Discord](https://discord.gg/pZw7XxVDar)
 
 **A tensor library in Rust: one kernel source, one process and one driving
-thread across CPU, CUDA and HIP, plus a prototype SPIR-V path. Autodiff,
-quantized weights and inference are built on it.**
+thread across CPU, CUDA and HIP, plus a prototype WGPU provider for Vulkan,
+Metal and the browser. Autodiff, quantized weights and inference are built
+on it.**
 
 ## Yours all the way down.
 
@@ -41,8 +42,14 @@ Help us learn, build, and make that promise real.
   One model can keep its
   [parameters on different devices](docs/src/runtime/transfers.md#complete-mixed-owner-training-example)
   or [spread its weights across their memory budgets](docs/src/models/placement.md).
-- **Explore the math.** Forward, reverse and Taylor-mode autodiff, quantized
-  weights and extended-precision arithmetic share the same tensor stack.
+- **Reach Vulkan, Metal and the browser.** A prototype
+  [WGPU provider](docs/src/backends/wgpu.md) runs a subset of operations from
+  the same kernels on Vulkan, Apple Metal and
+  [browser WebGPU](docs/src/backends/wgpu.md#browser-webgpu). The CPU path runs
+  in a browser too, as [WebAssembly](clumsy-tensor/README.md#run-on-the-browser-cpu).
+- **Explore the math.** Forward, reverse and Taylor-mode autodiff,
+  [fractional calculus](docs/src/tensors/caputo.md), quantized weights and
+  extended-precision arithmetic share the same tensor stack.
 - **Start small, on CPU.** The [first example](#run-a-small-cpu-example) needs no
   model download and no GPU. Build in a
   [local devcontainer](#develop-in-a-local-devcontainer); a small
@@ -65,6 +72,7 @@ with a documented workload and check [what is not supported](STATUS.md#not-suppo
 | Train a control policy with typed actions | [Learn by building](docs/src/learn/index.md), [CartPole](docs/src/learn/reinforcement-learning/cartpole.md) | [Reinforcement-learning examples](clumsy-reinforcement-learning/README.md) |
 | Load text/chat data and pipeline a tiny Transformer training run | [Async datasets and preparation](docs/src/training/datasets.md) | [Tiny WikiText training](clumsy-transformer/examples/wikitext_train.rs) |
 | Compose higher derivatives or fit a scientific model | [Derivative transforms](docs/src/tensors/derivative-transforms.md), [Taylor mode](docs/src/tensors/taylor.md) | [Parameter sensitivities](clumsy-tensor/examples/parameter_sensitivity.rs), [beam PINN](clumsy-tensor/examples/taylor_pinn.rs) |
+| Take a fractional derivative or integral of a sampled history | [Fractional calculus](docs/src/tensors/caputo.md) | [Five physical cases](clumsy-tensor/examples/caputo_l1.rs), [inverse fPINN](clumsy-tensor/examples/inverse_fpinn.rs) |
 | Explore high-precision arithmetic | [Precision contracts](docs/src/tensors/precision-contracts.md), [Taylor/Li calculation](docs/src/tensors/taylor.md#decimal-li-example) | [Decimal Li coefficients](clumsy-tensor/examples/decimal_li.rs) |
 | Load weights and generate with a supported transformer | [Transformer loading and generation](docs/src/models/transformers.md) | [Tiny CPU model, no download](clumsy-transformer/examples/smollm3_decode.rs) |
 | Pack weights and typed metadata into relocatable file regions | [Aligned archive blocks](docs/src/models/loading.md#aligned-archive-blocks) | [SourceArchive block reader and writer](clumsy-nn/src/model/archive/block.rs) |
@@ -73,8 +81,12 @@ with a documented workload and check [what is not supported](STATUS.md#not-suppo
 | Explore paged attention and compressed KV caches | [Paged attention](docs/src/tensors/paged-attention.md), [TurboQuant](docs/src/tensors/turboquant.md) | [Paged-KV example](clumsy-tensor/examples/paged_kv.rs) |
 | Place or stream weights across memory budgets | [Placement](docs/src/models/placement.md), [streaming](docs/src/models/streaming.md) | [Placed MLP](clumsy-nn/examples/placed_mlp.rs), [concurrent loading](clumsy-nn/examples/concurrent_loading.rs) |
 | Split one computation over several owners of a tensor | [Values spread over a mesh](docs/src/tensors/mesh.md) | [Two-slice feed-forward block](clumsy-tensor/examples/mesh_mlp.rs) |
+| Run one program as several processes | [Gangs](docs/src/runtime/gangs.md), [training in windows](docs/src/training/mesh-training.md) | [`clumsy-gang` launcher](clumsy-runtime/src/bin/clumsy-gang.rs) |
+| Run on Vulkan or Apple Metal through WGPU | [WGPU provider](docs/src/backends/wgpu.md), [SPIR-V shaders](docs/src/backends/spirv.md) | [Device example](clumsy-tensor/examples/device.rs), [external consumer](tools/wgpu-backend-example/README.md) |
+| Run tensors in a browser worker | [Browser CPU](clumsy-tensor/README.md#run-on-the-browser-cpu), [browser WebGPU](docs/src/backends/wgpu.md#browser-webgpu) | [WebAssembly CPU example](clumsy-tensor/examples/browser_cpu.rs), [WebGPU operations and gradients](clumsy-tensor/examples/browser_webgpu.rs) |
 | Write a kernel or add a derivative rule | [Kernel architecture](docs/src/kernels/architecture.md), [custom operations](docs/src/tensors/custom-operations.md) | [Downstream kernel and VJP example](tools/downstream-kernel-example/README.md) |
 | Integrate async execution and owned-buffer I/O | [Runtime](clumsy-runtime/README.md), [file I/O](docs/src/runtime/file-io.md) | [File provider](clumsy-nn/examples/file_provider.rs) |
+| Compare speed with PyTorch on your GPUs | [Benchmarks with the Phoronix Test Suite](tools/phoronix/README.md) | [`benchmark.py`](tools/phoronix/benchmark.py), [copyable `clumsy-bench`](clumsy-tensor/examples/clumsy-bench.rs) |
 
 For the rest of the workspace, use the [guide's task index](docs/src/index.md),
 [workspace map](#workspace-layers), or [environment-variable reference](docs/src/getting-started/environment.md).
@@ -209,6 +221,24 @@ CUDA recipe, recorded operator timings and their scope. A separate
 [CPU Newton–CG recipe](docs/src/training/optimizers.md#beam-pinn-application)
 demonstrates how the same objective composes with another optimizer.
 
+### Infer a fractional order from sparse measurements
+
+```sh
+CLUMSY_DEVICE=cpu cargo run --locked -p clumsy-tensor \
+  --no-default-features --example inverse_fpinn
+```
+
+[inverse_fpinn.rs](clumsy-tensor/examples/inverse_fpinn.rs) asks whether eight
+sensor readings can tell ordinary diffusion from subdiffusion. For each candidate
+order it fits a small network and the diffusivity, using the
+[Caputo L1 scheme](docs/src/tensors/caputo.md#differentiate-a-history) for the
+time derivative of the predicted histories, then lets held-out readings select
+the order. In the [recorded run](docs/src/tensors/caputo.md#infer-tracer-transport)
+it selects the true order 0.80 and reaches a 0.30% test error, against 4.61% for
+an ordinary first-order PINN. The measurements are noiseless and the true order
+is on the search grid; a different grid, training budget or sensor noise can
+change the winner.
+
 ### Compose high-precision special functions
 
 ```sh
@@ -226,8 +256,9 @@ a showcase of composing a scientific calculation; a finite positive prefix does
 not prove the Riemann hypothesis.
 
 For other workloads, try [parameter sensitivities](docs/src/tensors/derivative-transforms.md#run-the-parameter-sensitivity-cookbook),
-[Hamiltonian dynamics](docs/src/tensors/autograd.md#shared-example-and-checks), or
-[Neural ODE fitting](docs/src/training/optimizers.md#neural-ode-application).
+[Hamiltonian dynamics](docs/src/tensors/autograd.md#shared-example-and-checks),
+[Neural ODE fitting](docs/src/training/optimizers.md#neural-ode-application), or
+[fractional derivatives of measured histories](docs/src/tensors/caputo.md#try-five-physical-examples).
 The [scientific examples guide](docs/src/getting-started/scientific-examples.md)
 collects setup, commands and verified backend coverage.
 
@@ -288,12 +319,19 @@ flowchart TD
     N -->|"checkpoint I/O"| R["clumsy-runtime"]
     T --> K["clumsy-kernels and families"]
     T --> D["clumsy-gpu-driver"]
+    T -->|"optional WGPU provider"| W["clumsy-wgpu-backend"]
+    W -->|"backend SDK and shader entries"| K
     K --> C["clumsy-compute"]
     D -->|"completion and I/O"| R
     C --> G["clumsy-gpu-intrinsics"]
     M["clumsy-misc and misc kernels"] -->|"Device and launch"| T
     M -->|"shared kernel infrastructure"| K
 ```
+
+[`clumsy-wgpu-backend`](clumsy-wgpu-backend/README.md) is the optional provider
+behind Tensor's `wgpu` feature. It implements the public
+[backend SDK](docs/src/backends/dynamic.md) and runs the SPIR-V or WGSL entries
+built from the same kernels on Vulkan, Apple Metal and browser WebGPU.
 
 [`clumsy-misc`](clumsy-misc/README.md) explores different uses for the same
 infrastructure: Zstandard compression, BPE tokenization, sorting and related
@@ -305,7 +343,9 @@ owned-buffer I/O. Linux uses io_uring when available; bounded workers provide an
 asynchronous file fallback without moving local buffers across threads. The
 inference server uses this runtime and runs optional Hub downloads on the same
 thread as the server; library callers default to a dedicated download thread
-([execution guide](docs/src/inference/execution.md)). [`clumsy-data-loader`](clumsy-data-loader/README.md)
+([execution guide](docs/src/inference/execution.md)). The runtime's `clumsy-gang`
+launcher [runs one program as several processes](docs/src/runtime/gangs.md).
+[`clumsy-data-loader`](clumsy-data-loader/README.md)
 provides independent dataset readers with no tensor or GPU dependency.
 [`clumsy-gymnasium`](clumsy-gymnasium/README.md) owns typed environments, rewards,
 and parallel CPU simulation. [`clumsy-reinforcement-learning`](clumsy-reinforcement-learning/README.md)
