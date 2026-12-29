@@ -421,134 +421,145 @@ unsafe fn encode_geometry<
             let stripe = live / TEAM;
             let row = row.prefix(stripe);
             let first_column = cell % grid_columns * column_group;
-            let physical = |piece: usize, position: usize| {
-                let position = piece * stripe + position;
-                if FULL_ROWS {
-                    // A validated full-row cell is exactly one physical row.
-                    Some(cell * columns + position)
-                } else {
-                    let r = first_row + position / 128;
-                    let c = first_column + position % 128;
-                    if r < header.rows as usize && c < columns {
-                        Some(r * columns + c)
-                    } else {
+            // `live` already clips the bottom. Only the rightmost partial
+            // column group needs a per-element mask in either pass.
+            let remaining = columns - first_column;
+            let base = first_row * columns + first_column;
+            let encode = #[inline(always)]
+            |mask: bool| {
+                let physical = |piece: usize, position: usize| {
+                    if FULL_ROWS {
+                        return Some(base + position);
+                    }
+                    // At most 128 × 128 slots per cell. Only the physical
+                    // offset into the matrix needs the full address width.
+                    let slot = (piece * stripe + position) as u32;
+                    let column = (slot % 128) as usize;
+                    if mask && column >= remaining {
                         None
-                    }
-                }
-            };
-            let reduce = |piece| {
-                row.reduce(
-                    crate::row::Value::splat(()),
-                    0f32,
-                    #[inline(always)]
-                    |position, _| match physical(piece, position) {
-                        Some(index) => {
-                            let value = source.get(index).conv::<f32>();
-                            if value.is_finite() { value.abs() } else { f32::INFINITY }
-                        }
-                        None => 0.,
-                    },
-                    #[inline(always)]
-                    |a, b| a.max(b),
-                )
-            };
-            // Only nonnegative magnitudes and +infinity reach max, so combining
-            // stripe peaks changes neither rounding nor invalid-value status.
-            #[cfg(not(clumsy_spirv))]
-            let peak = if TEAM > 1 {
-                #[cfg(any(clumsy_cuda, clumsy_hip))]
-                crate::shared_memory!(shared_peaks: [f32; TEAM]);
-                let publish = |i| reduce(i).write_lane(shared_peaks.offset_elements(i), 0);
-                #[cfg(any(clumsy_cuda, clumsy_hip))]
-                publish(part);
-                // The CPU visits subgroups serially. Finish the whole cell's
-                // first pass before the first subgroup writes its payload.
-                #[cfg(clumsy_host)]
-                if part == 0 {
-                    for i in 0..TEAM {
-                        publish(i);
-                    }
-                }
-                // One cell per workgroup: the slots are never reused on device.
-                crate::workgroup::shared_barrier();
-                let mut peak = shared_peaks.get(0);
-                for i in 1..TEAM {
-                    peak = peak.max(shared_peaks.get(i));
-                }
-                crate::row::Value::splat(peak)
-            } else {
-                reduce(part)
-            };
-            #[cfg(clumsy_spirv)]
-            let peak = reduce(part);
-            let fitted = peak.map(
-                #[inline(always)]
-                |peak| {
-                    // HF's scalar / Tensor is reciprocal followed by multiply.
-                    // Direct division can select a different E4M3FN tie, so a
-                    // weight cell divides only where that multiplier leaves
-                    // F32: a peak under about 448 / f32::MAX.
-                    let multiplier = if peak == 0. {
-                        1.
                     } else {
-                        super::scale_div(1., peak) * 448.
-                    };
-                    let multiplies = row_group == 128 && multiplier.is_finite();
-                    let scale = if peak == 0. {
-                        if full_rows { 0. } else { 1. }
-                    } else if multiplies {
-                        super::scale_div(1., multiplier)
-                    } else {
-                        super::scale_div(peak, 448.)
-                    };
-                    // Fitted scales are nonnegative. Test the bit range so a shader
-                    // comparison cannot flush a valid subnormal scale to zero.
-                    let bits = scale.to_bits();
-                    let error = if !peak.is_finite() {
-                        1
-                    } else if bits >= f32::INFINITY.to_bits() || (!full_rows && bits == 0) {
-                        2
-                    } else {
-                        0
-                    };
-                    (scale, multiplier, multiplies, error)
-                },
-            );
-            fitted.for_each(
-                #[inline(always)]
-                |lane, (scale, _, _, error)| {
-                    if part == 0 && lane == 0 {
-                        scales.set(cell, scale);
-                        if error != 0 {
-                            KernelStatus::from_raw(error).accumulate(status);
-                        }
+                        Some(base + (slot / 128) as usize * columns + column)
                     }
-                },
-            );
-            row.for_each(
-                fitted,
-                #[inline(always)]
-                |position, (scale, multiplier, multiplies, error)| {
-                    if let Some(index) = physical(part, position) {
-                        let value = source.get(index).conv::<f32>();
-                        let scaled = if multiplies {
-                            value * multiplier
-                        } else {
-                            super::scale_div(value, if full_rows { scale.max(1e-12) } else { scale })
-                        };
-                        let code = if error == 0 {
-                            if full_rows {
-                                full_row_code(scaled)
-                            } else {
-                                crate::F8E4M3FN::from_f32_saturating(scaled)
+                };
+                let reduce = |piece| {
+                    row.reduce(
+                        crate::row::Value::splat(()),
+                        0f32,
+                        #[inline(always)]
+                        |position, _| match physical(piece, position) {
+                            Some(index) => {
+                                let value = source.get(index).conv::<f32>();
+                                if value.is_finite() { value.abs() } else { f32::INFINITY }
                             }
-                        } else {
-                            crate::F8E4M3FN::from_bits(0)
-                        };
-                        output.set(index, BlockScaledF8E4M3FN(code));
+                            None => 0.,
+                        },
+                        #[inline(always)]
+                        |a, b| a.max(b),
+                    )
+                };
+                // Only nonnegative magnitudes and +infinity reach max, so combining
+                // stripe peaks changes neither rounding nor invalid-value status.
+                #[cfg(not(clumsy_spirv))]
+                let peak = if TEAM > 1 {
+                    #[cfg(any(clumsy_cuda, clumsy_hip))]
+                    crate::shared_memory!(shared_peaks: [f32; TEAM]);
+                    let publish = |i| reduce(i).write_lane(shared_peaks.offset_elements(i), 0);
+                    #[cfg(any(clumsy_cuda, clumsy_hip))]
+                    publish(part);
+                    // The CPU visits subgroups serially. Finish the whole cell's
+                    // first pass before the first subgroup writes its payload.
+                    #[cfg(clumsy_host)]
+                    if part == 0 {
+                        for i in 0..TEAM {
+                            publish(i);
+                        }
                     }
-                },
-            );
+                    // One cell per workgroup: the slots are never reused on device.
+                    crate::workgroup::shared_barrier();
+                    let mut peak = shared_peaks.get(0);
+                    for i in 1..TEAM {
+                        peak = peak.max(shared_peaks.get(i));
+                    }
+                    crate::row::Value::splat(peak)
+                } else {
+                    reduce(part)
+                };
+                #[cfg(clumsy_spirv)]
+                let peak = reduce(part);
+                let fitted = peak.map(
+                    #[inline(always)]
+                    |peak| {
+                        // HF's scalar / Tensor is reciprocal followed by multiply.
+                        // Direct division can select a different E4M3FN tie, so a
+                        // weight cell divides only where that multiplier leaves
+                        // F32: a peak under about 448 / f32::MAX.
+                        let multiplier = if peak == 0. {
+                            1.
+                        } else {
+                            super::scale_div(1., peak) * 448.
+                        };
+                        let multiplies = row_group == 128 && multiplier.is_finite();
+                        let scale = if peak == 0. {
+                            if full_rows { 0. } else { 1. }
+                        } else if multiplies {
+                            super::scale_div(1., multiplier)
+                        } else {
+                            super::scale_div(peak, 448.)
+                        };
+                        // Fitted scales are nonnegative. Test the bit range so a shader
+                        // comparison cannot flush a valid subnormal scale to zero.
+                        let bits = scale.to_bits();
+                        let error = if !peak.is_finite() {
+                            1
+                        } else if bits >= f32::INFINITY.to_bits() || (!full_rows && bits == 0) {
+                            2
+                        } else {
+                            0
+                        };
+                        (scale, multiplier, multiplies, error)
+                    },
+                );
+                fitted.for_each(
+                    #[inline(always)]
+                    |lane, (scale, _, _, error)| {
+                        if part == 0 && lane == 0 {
+                            scales.set(cell, scale);
+                            if error != 0 {
+                                KernelStatus::from_raw(error).accumulate(status);
+                            }
+                        }
+                    },
+                );
+                row.for_each(
+                    fitted,
+                    #[inline(always)]
+                    |position, (scale, multiplier, multiplies, error)| {
+                        if let Some(index) = physical(part, position) {
+                            let value = source.get(index).conv::<f32>();
+                            let scaled = if multiplies {
+                                value * multiplier
+                            } else {
+                                super::scale_div(value, if full_rows { scale.max(1e-12) } else { scale })
+                            };
+                            let code = if error == 0 {
+                                if full_rows {
+                                    full_row_code(scaled)
+                                } else {
+                                    crate::F8E4M3FN::from_f32_saturating(scaled)
+                                }
+                            } else {
+                                crate::F8E4M3FN::from_bits(0)
+                            };
+                            output.set(index, BlockScaledF8E4M3FN(code));
+                        }
+                    },
+                );
+            };
+            if !FULL_ROWS && remaining < 128 {
+                encode(true);
+            } else {
+                encode(false);
+            }
         }
     });
 }
