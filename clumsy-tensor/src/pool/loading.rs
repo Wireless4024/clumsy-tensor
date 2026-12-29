@@ -577,6 +577,28 @@ impl HostBuffers {
     pub fn allocated_bytes(&self) -> usize {
         self.allocated_bytes
     }
+    // Pack complete parts, including any expanded scales, without charging the
+    // unused end of a window to a variable-size arena. Each part fits by itself.
+    async fn import_window(&self, sizes: impl Iterator<Item = usize>, pending: &mut Vec<Upload>) -> Result<Slot> {
+        let mut bytes = 0;
+        for size in sizes {
+            if size > self.slot_bytes - bytes {
+                break;
+            }
+            bytes += size;
+        }
+        assert!(bytes > 0, "a nonempty import window must fit at least one part");
+        if let Some(slot) = self.try_acquire_slot(bytes)? {
+            return Ok(slot);
+        }
+        if pending.is_empty() {
+            return Err(FileLoadCapacity.into());
+        }
+        for upload in pending.drain(..) {
+            upload.wait().await?;
+        }
+        self.try_acquire_slot(bytes)?.ok_or_else(|| FileLoadCapacity.into())
+    }
     pub fn peak_checked_out(&self) -> usize {
         match &self.kind {
             Buffers::Cpu(pool) => pool.stats().peak_checked_out,
@@ -854,7 +876,7 @@ impl FileImport {
             encoded.iter().all(|region| region.block().is_none()) || buffers.slot_bytes >= FP8_GRID_HEADER_BYTES,
             "file slot cannot contain a complete FP8 header"
         );
-        let mut parts = parts(ranges, buffers.slot_bytes, encoded)?.into_iter().peekable();
+        let mut parts = parts(ranges, buffers.slot_bytes, encoded)?.into_iter();
         self.prepare_upload(buffers)?;
         // Cancellation must not recycle backing retained by any submitted DMA.
         let recycler = core::mem::take(&mut self.block.recycler);
@@ -869,18 +891,12 @@ impl FileImport {
             super::import::zero_range(&mut self.block, end..bytes)?;
         }
         let mut pending: Vec<Upload> = Vec::new();
-        while parts.peek().is_some() {
-            let host = if let Some(host) = buffers.try_acquire_slot(buffers.slot_bytes)? {
-                host
-            } else {
-                for upload in pending.drain(..) {
-                    upload.wait().await?;
-                }
-                buffers.try_acquire_slot(buffers.slot_bytes)?.ok_or(FileLoadCapacity)?
-            };
-            let mut tail = host;
+        while !parts.as_slice().is_empty() {
+            let mut tail = buffers
+                .import_window(parts.as_slice().iter().map(Part::output_bytes), &mut pending)
+                .await?;
             let mut requests = Vec::new();
-            while parts.peek().is_some_and(|part| part.output_bytes() <= tail.len()) {
+            while tail.len() != 0 {
                 let part = parts.next().unwrap();
                 let (region, rest) = tail.split_at(part.output_bytes())?;
                 tail = rest;
@@ -906,20 +922,12 @@ impl FileImport {
         }
         let mut headers = encoded.iter().filter_map(|region| region.block()).peekable();
         while headers.peek().is_some() {
-            let host = if let Some(host) = buffers.try_acquire_slot(buffers.slot_bytes)? {
-                host
-            } else {
-                for upload in pending.drain(..) {
-                    upload.wait().await?;
-                }
-                buffers.try_acquire_slot(buffers.slot_bytes)?.ok_or(FileLoadCapacity)?
-            };
-            let mut tail = host;
+            let mut tail = buffers
+                .import_window(headers.clone().map(|_| FP8_GRID_HEADER_BYTES), &mut pending)
+                .await?;
             let mut staged = Vec::new();
-            while tail.len() >= FP8_GRID_HEADER_BYTES {
-                let Some((offset, layout)) = headers.next() else {
-                    break;
-                };
+            while tail.len() != 0 {
+                let (offset, layout) = headers.next().unwrap();
                 let (mut header, rest) = tail.split_at(FP8_GRID_HEADER_BYTES)?;
                 tail = rest;
                 header.bytes_mut().copy_from_slice(&layout.header()?);

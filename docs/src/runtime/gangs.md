@@ -1266,8 +1266,9 @@ the ordinary GPU cache. `World::host_staging_bytes()` counts the two lane
 mappings once per peer in this process (32 MiB). When both ends share them,
 count the pair only once for physical host memory. A credit can still authorize
 a peer write even if the local card is idle. Local transfers cannot use these
-regions. Each participating card registers a lane's backing on first use;
-direct card copies do not stage their payload here.
+regions. Each participating GPU backend registers a lane's backing on first
+use, even when multiple execution owners use the lane. Direct card copies do
+not stage their payload here.
 
 Two members whose session joins **one address** are on one host and in one
 network namespace. Each lends the other four slots of memory that both map,

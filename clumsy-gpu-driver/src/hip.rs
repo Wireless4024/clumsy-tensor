@@ -247,8 +247,10 @@ impl GpuBackend for Hip {
             })
         }
     }
-    unsafe fn host_register(d: &Native, pointer: *mut c_void, bytes: usize) -> Result<()> {
-        unsafe { check(d.api.hipHostRegister(pointer, bytes, 0)) }
+    unsafe fn host_register(d: &Native, pointer: *mut c_void, bytes: usize, portable: bool) -> Result<()> {
+        const HIP_HOST_REGISTER_PORTABLE: u32 = 1;
+        let flags = if portable { HIP_HOST_REGISTER_PORTABLE } else { 0 };
+        unsafe { check(d.api.hipHostRegister(pointer, bytes, flags)) }
     }
     unsafe fn host_unregister(d: &Native, pointer: *mut c_void) -> Result<()> {
         unsafe { check(d.api.hipHostUnregister(pointer)) }

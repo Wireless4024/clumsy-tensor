@@ -9,16 +9,21 @@ use crate::sync::{
     OwnedPermit,
 };
 use std::{
+    any::Any,
     cell::RefCell,
     io,
     ops::Range,
-    rc::Rc,
+    rc::{
+        Rc,
+        Weak,
+    },
 };
 
 struct Memory {
     _mapping: memmap2::MmapMut,
     pointer: *mut u8,
     length: usize,
+    registrations: RefCell<Vec<Weak<dyn Any>>>,
 }
 /// Retained mapping identity for registration. This handle grants no byte access
 /// and holds no slot permit; submitted I/O must also own its exclusive region.
@@ -30,6 +35,7 @@ impl BufferAllocation {
             pointer: mapping.as_mut_ptr(),
             length: mapping.len(),
             _mapping: mapping,
+            registrations: RefCell::default(),
         }))
     }
 
@@ -39,6 +45,26 @@ impl BufferAllocation {
 
     pub fn same_allocation(&self, other: &Self) -> bool {
         Rc::ptr_eq(&self.0, &other.0)
+    }
+    /// Share a backend-wide registration of this mapping across its users.
+    /// Use a distinct private guard type per backend. The mapping keeps only a
+    /// weak reference: the last user unregisters even if other backends remain.
+    /// `register` must not reenter registration on this mapping. Ring-specific
+    /// registrations belong to the ring's table instead.
+    pub fn registration<T: 'static, E>(&self, register: impl FnOnce() -> Result<T, E>) -> Result<Rc<T>, E> {
+        let mut live = self.0.registrations.borrow_mut();
+        live.retain(|entry| entry.strong_count() != 0);
+        if let Some(guard) = live
+            .iter()
+            .filter_map(Weak::upgrade)
+            .find_map(|guard| guard.downcast::<T>().ok())
+        {
+            return Ok(guard);
+        }
+        let guard = Rc::new(register()?);
+        let erased: Rc<dyn Any> = guard.clone();
+        live.push(Rc::downgrade(&erased));
+        Ok(guard)
     }
     pub fn address(&self) -> *mut u8 {
         self.0.pointer

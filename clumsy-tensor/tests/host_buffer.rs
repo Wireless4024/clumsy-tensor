@@ -111,8 +111,10 @@ fn model_reads_reuse_registered_regions_alongside_a_producer() -> Result<()> {
             destination,
             format: StorageFormat::Dense(DType::U8),
         });
-        let buffers = HostBuffers::regions(device.clone(), 4 * 8192, 2 * 8192)?;
-        assert_eq!(buffers.allocated_bytes(), 4 * 8192);
+        // A live producer occupies two units. A 320-byte import fits the last
+        // unit, but a request for the configured two-unit maximum would not.
+        let buffers = HostBuffers::regions(device.clone(), 3 * 8192, 2 * 8192)?;
+        assert_eq!(buffers.allocated_bytes(), 3 * 8192);
         let mut other = buffers.acquire::<u32>(2049)?;
         other.writer().try_push(43)?;
         let mut fixed_bytes = 0;
@@ -130,7 +132,18 @@ fn model_reads_reuse_registered_regions_alongside_a_producer() -> Result<()> {
                 assert_eq!(tensor.to_device(&Device::Cpu).await?.as_slice::<u8>()?, bytes);
             }
         }
-        assert_eq!(fixed_bytes, 640);
+        let tensor = clumsy_tensor::TensorPool::new(0)
+            .prepare_file_import(StorageFormat::Dense(DType::U8), &[320], &device, 320)?
+            .read_ranges(&buffers, &ranges, |report, failed| {
+                assert!(!failed);
+                fixed_bytes += report.io.fixed.completed_bytes;
+            })
+            .await?;
+        assert_eq!(
+            tensor.to_device(&Device::Cpu).await?.as_slice::<u8>()?,
+            &include_bytes!("../Cargo.toml")[..320]
+        );
+        assert_eq!(fixed_bytes, 960);
         assert_eq!(&*other.as_slice(), &[43]);
         Ok(())
     })

@@ -53,7 +53,6 @@ const DIRECT_BOUNDARY: usize = 2 << 20;
 const DIRECT_WINDOW: usize = 2;
 struct Registration<B: GpuBackend> {
     memory: BufferAllocation,
-    pointer: *mut u8,
     device: Rc<Device<B>>,
 }
 impl<B: GpuBackend> Drop for Registration<B> {
@@ -61,7 +60,7 @@ impl<B: GpuBackend> Drop for Registration<B> {
         let result = self
             .device
             .bind_raw()
-            .and_then(|()| unsafe { B::host_unregister(&self.device.native, self.pointer.cast()) });
+            .and_then(|()| unsafe { B::host_unregister(&self.device.native, self.memory.address().cast()) });
         if let Err(error) = result {
             self.device.record_err::<()>(Err(error));
             // The caller's original memory cannot be unmapped while registration
@@ -74,7 +73,7 @@ impl<B: GpuBackend> Drop for Registration<B> {
 struct Pool<B: GpuBackend> {
     stream: Rc<Stream<B>>,
     memory: ReadBuffers,
-    _registrations: Box<[Registration<B>]>,
+    _registrations: Box<[Rc<Registration<B>>]>,
     failure: Cell<bool>,
 }
 /// Requested slot bytes, not OS page rounding or native registration overhead.
@@ -158,19 +157,23 @@ impl<B: GpuBackend> TransferPool<B> {
         })
     }
     fn register(stream: Rc<Stream<B>>, memory: ReadBuffers) -> Result<Self> {
+        let device = stream.context();
+        device.bind_to_thread()?;
         let allocations = memory.allocations();
         let mut registered = Vec::with_capacity(allocations.size_hint().0);
         for allocation in allocations {
-            let (pointer, bytes) = (allocation.address(), allocation.len());
-            stream.context().bind_to_thread()?;
-            unsafe {
-                B::host_register(&stream.context().native, pointer.cast(), bytes)?;
-            }
-            registered.push(Registration {
-                memory: allocation,
-                pointer,
-                device: stream.context().clone(),
-            });
+            // Streams and execution owners differ, even on the same card.
+            // Register once per backend and retain the registering context for cleanup.
+            let guard = allocation.registration(|| -> Result<_> {
+                // SAFETY: Registration retains the mapping until the last user
+                // (including any pending DMA) drops it. The device is current.
+                unsafe { B::host_register(&device.native, allocation.address().cast(), allocation.len(), true)? };
+                Ok(Registration {
+                    memory: allocation.clone(),
+                    device: device.clone(),
+                })
+            })?;
+            registered.push(guard);
         }
         Ok(Self {
             inner: Rc::new(Pool {
@@ -181,8 +184,8 @@ impl<B: GpuBackend> TransferPool<B> {
             }),
         })
     }
-    /// Register the same allocations with another backend. The returned handle
-    /// shares slot availability and the byte budget, not the native registrations.
+    /// Share slot availability and the byte budget with another stream. Each
+    /// backend has its own registration, reused across that backend's streams.
     /// Setup can block or fail if the drivers do not support dual registration;
     /// all slots must be idle. No alternate allocation or CPU-copy fallback.
     pub fn share_with<C: GpuBackend>(&self, stream: Rc<Stream<C>>) -> Result<TransferPool<C>> {
@@ -613,7 +616,7 @@ impl<B: GpuBackend> Stream<B> {
         // SAFETY: the caller owns `bytes` writable bytes at `target` through
         // `host`, whose allocation neither moves nor is accessed while it is
         // owned here. The registration ends before the last owner lets go.
-        unsafe { B::host_register(&self.context().native, target.cast(), bytes)? };
+        unsafe { B::host_register(&self.context().native, target.cast(), bytes, false)? };
         let registered = Registered {
             pointer: target,
             device: self.context().clone(),
@@ -873,5 +876,48 @@ impl<B: GpuBackend> PinnedHost<B> {
         #[cfg(feature = "fastrace")]
         let completion = completion.trace_transfer(stream, "h2d", self.len());
         Ok(completion)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn lane<B: GpuBackend>() -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let slots = ReadBuffers::new(4 << 20, 4)?;
+        let first = TransferPool::over(Device::<B>::new(0)?.new_stream()?, slots.unleased())?;
+        let guard = Rc::downgrade(&first.inner._registrations[0]);
+        let transfer = |pool: &TransferPool<B>, slot, byte: u8| -> Result<ReadBuffer> {
+            let source = pool.stream().clone_htod(&[byte; 16])?;
+            let (host, _) = clumsy_runtime::block_on(pool.download(pool.lend(slot)?, source)?)?;
+            assert_eq!(host.as_bytes(), &[byte; 16]);
+            Ok(host.into_buffer())
+        };
+        let slot = transfer(&first, slots.acquire(16)?, 7)?;
+        let second = TransferPool::over(Device::<B>::new(0)?.new_stream()?, slots.unleased())?;
+        assert!(Rc::ptr_eq(
+            &first.inner._registrations[0],
+            &second.inner._registrations[0]
+        ));
+        drop(first);
+        let slot = transfer(&second, slot, 29)?;
+        assert_eq!(slots.number(&slot), Some(0));
+        drop(second);
+        assert!(guard.upgrade().is_none(), "the mapping must not keep a backend alive");
+        Ok(())
+    }
+
+    #[cfg(feature = "cuda")]
+    #[test]
+    #[ignore = "requires CUDA registered host memory"]
+    fn cuda_lane_registration_across_owners() -> std::result::Result<(), Box<dyn std::error::Error>> {
+        lane::<crate::Cuda>()
+    }
+
+    #[cfg(feature = "hip")]
+    #[test]
+    #[ignore = "requires HIP registered host memory"]
+    fn hip_lane_registration_across_owners() -> std::result::Result<(), Box<dyn std::error::Error>> {
+        lane::<crate::Hip>()
     }
 }

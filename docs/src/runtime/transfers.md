@@ -165,8 +165,9 @@ cannot change the snapshot.
 ## Reusable readback and shared CUDA/HIP transit
 
 `HostBuffers::share_with` registers the same allocations with the other native
-backend. Prepare it while all slots are idle. Both handles share one byte budget
-and exclusive slot leases; their reported allocated byte counts are not additive.
+backend. Prepare it while all slots are idle. Streams and execution owners on
+one backend share its registration until the last user releases it. All handles
+share one byte budget and exclusive leases; their byte counts are not additive.
 Dual registration depends on platform support and can fail. There is no fallback
 to a second host allocation plus a CPU memcpy.
 
