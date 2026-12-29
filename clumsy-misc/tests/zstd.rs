@@ -641,6 +641,36 @@ mod frames {
     }
 
     #[cfg(any(feature = "cuda", feature = "hip"))]
+    fn partial_output_slots_match_cpu(selector: clumsy_misc::DeviceSelector) {
+        let device = selector.open_with_env_images().unwrap();
+        let options = CompressOptions {
+            block_log: 10,
+            parse: Parse::Greedy,
+            ..CompressOptions::default()
+        };
+        // A compressed block and a one-byte raw block share one readback. Initcheck
+        // checks the unused slot bytes too, which frame comparison cannot see.
+        let mut input = vec![b'x'; 1 << options.block_log];
+        input.push(b'y');
+        let frame = compress(&device, &input, &options).unwrap();
+        assert_eq!(frame, compress(&Device::Cpu, &input, &options).unwrap());
+    }
+
+    #[cfg(feature = "cuda")]
+    #[test]
+    #[ignore = "requires CUDA; run under compute-sanitizer --tool initcheck --error-exitcode 1"]
+    fn cuda_partial_output_slots() {
+        partial_output_slots_match_cpu(clumsy_misc::DeviceSelector::Cuda(0));
+    }
+
+    #[cfg(feature = "hip")]
+    #[test]
+    #[ignore = "requires a HIP device and a published misc image; run explicitly with --ignored"]
+    fn hip_partial_output_slots() {
+        partial_output_slots_match_cpu(clumsy_misc::DeviceSelector::Hip(0));
+    }
+
+    #[cfg(any(feature = "cuda", feature = "hip"))]
     #[test]
     #[ignore = "focused native resident-sort barrier check; set CLUMSY_DEVICE and CLUMSY_KERNEL_IMAGES"]
     fn resident_sort_crosses_count_chunks_with_one_and_many_workgroups() {

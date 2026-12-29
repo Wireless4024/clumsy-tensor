@@ -27,7 +27,7 @@ use clumsy_compute::{
 use core::ops::Mul;
 
 #[cfg(not(clumsy_spirv))]
-pub mod backward;
+pub mod projected;
 
 #[repr(C)]
 #[derive(Clone, Copy, clumsy_compute::KernelArg, clumsy_compute::ShaderArg)]
@@ -75,7 +75,7 @@ where
     replay(a, |i| i, |_, value| value);
 }
 
-// Only physical seed addressing and publication differ for a direct gradient.
+// Only physical source addressing and publication differ for views and gradients.
 // Counter position, cutoff and the contribution's rounding stay in logical order.
 #[inline(always)]
 unsafe fn replay<T, C>(a: &impl DropoutArgsView<T, C>, offset: impl Fn(usize) -> usize, publish: impl Fn(usize, T) -> T)

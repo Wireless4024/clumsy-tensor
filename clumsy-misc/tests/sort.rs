@@ -15,9 +15,10 @@ fn keys(len: usize, bits: u32, seed: u64) -> Vec<u32> {
         })
         .collect()
 }
-fn expected(keys: &[u32], values: &[u32]) -> (Vec<u32>, Vec<u32>) {
+fn expected(keys: &[u32], values: &[u32], bits: u32) -> (Vec<u32>, Vec<u32>) {
     let mut order: Vec<usize> = (0..keys.len()).collect();
-    order.sort_by_key(|&index| keys[index]);
+    let mask = u32::MAX >> (32 - bits.next_multiple_of(4));
+    order.sort_by_key(|&index| keys[index] & mask);
     (
         order.iter().map(|&index| keys[index]).collect(),
         order.iter().map(|&index| values[index]).collect(),
@@ -29,7 +30,7 @@ fn check_pairs(device: &Device, keys: &[u32], bits: u32, label: &str) {
         .collect();
     assert_eq!(
         sort_pairs(device, keys, &values, bits).unwrap(),
-        expected(keys, &values),
+        expected(keys, &values, bits),
         "{label}"
     );
 }
@@ -54,7 +55,17 @@ fn check(device: &Device, large: usize) {
             &format!("random len {len} bits {bits}"),
         );
     }
-    check_pairs(device, &vec![5; 10_000], 32, "all equal keys keep input order");
+    check_pairs(
+        device,
+        &vec![u32::MAX; 10_000],
+        32,
+        "real keys precede identical padding",
+    );
+    // Unused high bits are payload; low nibble ties cross wave and tile boundaries.
+    let limit = clumsy_compute::sort::pairs::local_limit(device.as_ref().native_gpu().map(|gpu| gpu.backend));
+    for (len, bits) in [(257, 9), (4097, 3), (limit, 19), (limit + 1, 19)] {
+        check_pairs(device, &keys(len, 32, 17), bits, "rounded partial byte");
+    }
     check_pairs(device, &(0..20_000u32).collect::<Vec<_>>(), 32, "sorted input");
     check_pairs(device, &(0..20_000u32).rev().collect::<Vec<_>>(), 32, "reversed input");
     check_pairs(device, &[u32::MAX, 0, u32::MAX, 1], 32, "extremes");
@@ -86,4 +97,46 @@ fn cuda_owner_sorts_stably() {
 #[ignore = "requires a HIP device and a published misc image; run explicitly with --ignored"]
 fn hip_owner_sorts_stably() {
     check(&Device::hip(0).unwrap(), 1 << 22);
+}
+
+#[cfg(any(feature = "cuda", feature = "hip"))]
+fn check_sort_owners(selector: clumsy_misc::DeviceSelector) -> clumsy_misc::Result<()> {
+    use clumsy_misc::buffer::Buffer;
+    use clumsy_misc::sort::{
+        count_words,
+        sort_device,
+    };
+    let device = clumsy_misc::open(selector)?;
+    let other = clumsy_misc::open(selector)?;
+    // Use a size that needs count scratch. Change one owner at a time, including the launch itself.
+    let len = clumsy_compute::sort::pairs::local_limit(device.as_ref().native_gpu().map(|gpu| gpu.backend)) + 1;
+    let input = vec![0; len * size_of::<u32>()].into_boxed_slice();
+    for slot in 0..6 {
+        let mut owners = [&device; 6];
+        owners[slot] = &other;
+        let [launch, keys, values, out_keys, out_values, scratch] = owners;
+        let mut from = (Buffer::upload(keys, &input)?, Buffer::upload(values, &input)?);
+        let mut to = (
+            Buffer::new(out_keys, input.len())?,
+            Buffer::new(out_values, input.len())?,
+        );
+        let mut counts = Buffer::new(scratch, count_words(len) * size_of::<u32>())?;
+        let error = sort_device(launch, &mut from, &mut to, &mut counts, len, 32).unwrap_err();
+        assert!(error.to_string().contains("launch owner"), "slot {slot}: {error}");
+    }
+    Ok(())
+}
+
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "requires a CUDA device; run explicitly with --ignored"]
+fn cuda_sort_rejects_mixed_owners() -> clumsy_misc::Result<()> {
+    check_sort_owners(clumsy_misc::DeviceSelector::Cuda(0))
+}
+
+#[cfg(feature = "hip")]
+#[test]
+#[ignore = "requires a HIP device; run explicitly with --ignored"]
+fn hip_sort_rejects_mixed_owners() -> clumsy_misc::Result<()> {
+    check_sort_owners(clumsy_misc::DeviceSelector::Hip(0))
 }

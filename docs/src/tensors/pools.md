@@ -14,6 +14,7 @@ Only final release makes their backing eligible for reuse.
 | Leaf gradients | `GradStore::reset()` marks contributions absent while retaining buffers | [`GradStore`][grad-store] |
 | Detached intermediate gradients | Final storage release returns eligible backing | [`GradStore::with_pool`][grad-store] and [`TensorPool`][pool] |
 | Ordinary unary and binary pointwise, F32/F64 sum, fill and copy outputs | Final storage release, under an explicit future scope or detached backward's selected pool | [`TensorPool::scope`][pool] |
+| [Wide-row sorting](sorting.md#layouts-and-execution-costs) scratch | After the last merge on the same execution owner, even while the result is live | [`TensorPool::scope`][pool] |
 | Tensor/Storage headers and fixed boxes | Release of the corresponding Rust owner | [`tls_pool!`][owner-caches] |
 
 A training step may use all of these. Pooling intermediate backing does not pool

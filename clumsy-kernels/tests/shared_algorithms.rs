@@ -51,7 +51,7 @@ macro_rules! native_sort {
             macro_rules! check {
                 ($ty:ty,$convert:expr) => {{
                     for cols in [
-                        2usize, 17, 127, 128, 129, 256, 257, 512, 513, 1024, 1025, 2048, 2049, 4096, 4097,
+                        2usize, 17, 33, 127, 128, 129, 256, 257, 512, 513, 1024, 1025, 2048, 2049, 4096, 4097,
                     ] {
                         let input = bits(3 * cols).into_iter().map($convert).collect::<Vec<$ty>>();
                         let source = stream.clone_htod(&input).unwrap();
@@ -101,7 +101,13 @@ macro_rules! native_sort {
                                     let clumsy_kernels::launch::LaunchDecision::Run(plan) = decision else {
                                         panic!("nonempty shared sort")
                                     };
-                                    assert_eq!(plan.config.workgroup_count, [3, 1, 1]);
+                                    // Three rows fit in one, two or three tiles depending on padded width.
+                                    let groups = match cols {
+                                        ..=32 => 1,
+                                        ..=64 => 2,
+                                        _ => 3,
+                                    };
+                                    assert_eq!(plan.config.workgroup_count, [groups, 1, 1]);
                                     assert_eq!(
                                         plan.config.workgroup_size,
                                         [if cols <= 128 { 64 } else { 128 }, 1, 1]

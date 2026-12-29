@@ -41,8 +41,8 @@ pub(crate) fn current_for(device: DeviceRef<'_>) -> Option<TensorPool> {
     }
 }
 
-/// Scalar output backing, whose CPU alignment requirement fits TensorPool.
-/// Raw kernel scratch retains its separate, stronger alignment contract.
+/// Scalar backing, including scalar intermediates such as wide-row sort runs.
+/// Raw kernel scratch with stronger alignment requirements must allocate directly.
 pub(crate) fn allocate(bytes: usize, device: DeviceRef<'_>) -> Result<PooledAllocation> {
     match current_for(device) {
         Some(pool) => pool.acquire(bytes, device),

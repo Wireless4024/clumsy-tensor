@@ -140,7 +140,7 @@ fn direct<'a, F: CodecFamily, X: TensorElement + EncodeKernel<B, F>, B: Quantize
     // SAFETY: bytes_for_shape checked complete blocks and the output extent.
     // The strategy packs the input and initializes any required header.
     unsafe {
-        launch::<F, _, _>(X::ENCODE, inputs, bytes, None, move |inputs, outputs, _| {
+        launch::<F, _, _, _>(X::ENCODE, (), inputs, bytes, None, move |inputs, outputs, _| {
             let source = inputs[0].after_packing::<X>(true)?;
             // Every shader view needs a binding. Headerless Q8_0 never reads
             // parameters, so reuse the read-only source rather than a null view.
@@ -169,8 +169,9 @@ fn grid<'a, X: TensorElement + Fp8BlockEncodeKernel>(
     // SAFETY: the header is generated from this layout. Each cell owns
     // one scale and the in-bounds subset of its row or rectangle.
     unsafe {
-        launch::<Data, _, _>(
+        launch::<Data, _, _, _>(
             X::FP8_BLOCK_ENCODE,
+            layout,
             [source, header],
             source.numel(),
             Some(groups),
@@ -200,8 +201,9 @@ pub(in crate::quantized) async fn transcode(
     // SAFETY: the peak and conversion entries use the same validated
     // E5M2 view and axes. The fitted header supplies the E4 decode scale.
     let conversion = unsafe {
-        launch::<Data, _, _>(
+        launch::<Data, _, _, _>(
             clumsy_fp8_e5m2_to_e4::TYPED,
+            (),
             [source, axes, header],
             source.numel(),
             None,
@@ -223,8 +225,9 @@ pub(in crate::quantized) async fn transcode(
 /// `entry` and `bind` describe an encoder reading the given inputs and
 /// writing exactly `len` payload bytes on success, one status word and (for a
 /// grid) exactly `groups` scales. On success all codes and scales are valid.
-unsafe fn launch<'a, F: CodecFamily, A: 'static, const N: usize>(
-    entry: TypedKernel<A>,
+unsafe fn launch<'a, F: CodecFamily, A: 'static, W: 'a, const N: usize>(
+    entry: TypedKernel<A, W>,
+    work: W,
     inputs: [&'a Tensor; N],
     len: usize,
     groups: Option<usize>,
@@ -258,7 +261,7 @@ unsafe fn launch<'a, F: CodecFamily, A: 'static, const N: usize>(
         // bindings are independent initialized roots on this device.
         unsafe {
             Kernel::new(&owner, &F::REGISTERED, &entry)
-                .write_into(&inputs, &mut outputs, &[], &(), bind)
+                .write_into(&inputs, &mut outputs, &[], &work, bind)
                 .await?;
         }
         let host = status.to_device(&Device::Cpu).await?;

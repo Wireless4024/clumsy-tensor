@@ -1,31 +1,23 @@
-//! Stable least-significant-digit radix sort of `u32` keys carrying `u32` values,
-//! four bits per pass. A pass is three phases on one argument record: per-tile
+//! Stable `u32` pair sorts. The standalone sort lives in `sort::pairs`. The
+//! resident compression grid uses four bits per pass and three phases: per-tile
 //! digit counts, one exclusive scan over all counts (digit-major, so tiles of one
-//! digit follow each other), then the stable scatter. The host alternates the two
-//! key/value buffers between passes.
+//! digit follow each other), then the stable scatter.
 //!
-//! Every entry is written for a tile of `WORKGROUP_SIZE` work items: a GPU launches
-//! that many and each runs once, the CPU's single thread runs them all in order
+//! The frame uses `WORKGROUP_SIZE` virtual workers on a smaller physical
+//! workgroup. The CPU's single thread runs them all in order
 //! within each phase, so per-work-item state lives in shared memory indexed by the
 //! work item, and phases are separated by barriers. A tile's keys are
 //! staged in shared memory with coalesced loads, and the scatter orders the tile
 //! in shared memory first so that its writes to each digit's run are coalesced
 //! too. The CPU reference uses local stack arrays for that storage.
-//! The kernel crates that link this module export the phases as entries.
+mod key;
+pub use key::SortKey;
+#[cfg(not(clumsy_spirv))]
+pub mod pairs;
 #[cfg(not(clumsy_spirv))]
 pub mod row;
 
 use clumsy_compute::execution;
-#[cfg(clumsy_host)]
-use clumsy_compute::launch::{
-    Gpu,
-    LaunchConfig,
-    LaunchContext,
-    LaunchDecision,
-    LaunchError,
-    LaunchPlan,
-    PlanResult,
-};
 use clumsy_compute::memory::{
     Global,
     LaunchShared,
@@ -80,65 +72,6 @@ pub const TILE_COUNTS: LaunchShared<u16> = LaunchShared::after(&TILE_KEYS, DIGIT
 pub const TILE_SCAN: LaunchShared<u16> = LaunchShared::after(&TILE_COUNTS, DIGITS * WORKGROUP_SIZE);
 /// The tile's elements in sorted order: the element at each sorted position.
 pub const TILE_ORDER: LaunchShared<u16> = LaunchShared::after(&TILE_SCAN, TILE);
-
-#[clumsy_compute::kernel(plan)]
-fn tile_plan(args: &SortArgs, gpu: &Gpu, shared: usize) -> PlanResult {
-    if args.shift >= u32::BITS {
-        return Err(LaunchError::InvalidWork("shift beyond the key width"));
-    }
-    if args.len > u64::from(u32::MAX) {
-        return Err(LaunchError::InvalidWork("more pairs than 32-bit counts hold"));
-    }
-    let tiles = args.tiles();
-    if tiles == 0 {
-        return Ok(LaunchDecision::Skip);
-    }
-    if tiles > u64::from(gpu.max_grid(0, WORKGROUP_SIZE as u32)) {
-        return Err(LaunchError::InvalidGeometry("more tiles than the grid allows"));
-    }
-    let config = LaunchConfig {
-        workgroup_count: [tiles as u32, 1, 1],
-        workgroup_size: [WORKGROUP_SIZE as u32, 1, 1],
-        dynamic_shared_bytes: shared,
-        cooperative: false,
-    };
-    Ok(LaunchDecision::Run(LaunchPlan {
-        config,
-        work_items: tiles,
-    }))
-}
-/// One workgroup per tile with the keys and the per-work-item counts in shared memory.
-#[clumsy_compute::kernel(plan)]
-pub fn count_plan(args: &SortArgs, _: &(), context: &LaunchContext<'_>) -> PlanResult {
-    let gpu = context.gpu;
-    tile_plan(args, gpu, TILE_COUNTS.end())
-}
-/// One workgroup scanning every count in order; nothing to scan skips.
-#[clumsy_compute::kernel(plan)]
-pub fn scan_plan(args: &SortArgs, _: &(), _: &LaunchContext<'_>) -> PlanResult {
-    if args.shift >= u32::BITS {
-        return Err(LaunchError::InvalidWork("shift beyond the key width"));
-    }
-    if args.len > u64::from(u32::MAX) {
-        return Err(LaunchError::InvalidWork("more pairs than 32-bit counts hold"));
-    }
-    if args.len == 0 {
-        return Ok(LaunchDecision::Skip);
-    }
-    let config = LaunchConfig {
-        workgroup_count: [1, 1, 1],
-        workgroup_size: [WORKGROUP_SIZE as u32, 1, 1],
-        dynamic_shared_bytes: CARRY.end(),
-        cooperative: false,
-    };
-    Ok(LaunchDecision::Run(LaunchPlan { config, work_items: 1 }))
-}
-/// One workgroup per tile with the keys, the counts, their scan and the order in shared memory.
-#[clumsy_compute::kernel(plan)]
-pub fn scatter_plan(args: &SortArgs, _: &(), context: &LaunchContext<'_>) -> PlanResult {
-    let gpu = context.gpu;
-    tile_plan(args, gpu, TILE_ORDER.end())
-}
 
 const TILE_WORK_ITEMS: crate::workgroup::WorkItemDomain =
     crate::workgroup::WorkItemDomain::Virtual(WORKGROUP_SIZE as u32);
@@ -308,7 +241,8 @@ pub unsafe fn scatter(args: &impl SortArgsView) {
         } else {
             let mut keys_storage = core::mem::MaybeUninit::<[u32; TILE]>::uninit();
             let keys = keys_storage.as_mut_ptr().cast::<u32>();
-            let mut counts_storage = core::mem::MaybeUninit::<[u16; DIGITS * WORKGROUP_SIZE]>::uninit();
+            // Align the backing storage for the word-sized offsets used after the scan.
+            let mut counts_storage = core::mem::MaybeUninit::<[u32; TILE_COUNTS.bytes() / size_of::<u32>()]>::uninit();
             let counts = counts_storage.as_mut_ptr().cast::<u16>();
             let mut scan_storage = core::mem::MaybeUninit::<[u16; DIGITS * WORKGROUP_SIZE]>::uninit();
             let scan = scan_storage.as_mut_ptr().cast::<u16>();
@@ -324,18 +258,20 @@ pub unsafe fn scatter(args: &impl SortArgsView) {
         TILE_WORK_ITEMS.for_each_item(|local_id| count_chunk(shift, valid, local_id, &keys, &counts));
         clumsy_compute::workgroup::shared_barrier();
         scan_columns(&counts, &scan);
-        // Where each digit's run starts within the tile, the inclusive totals of the
-        // digits before it, and where it goes in the output less that start.
-        let mut starts = [0u32; DIGITS];
-        let mut bases = [0u32; DIGITS];
-        let mut run = 0;
-        while run < DIGITS {
-            if run > 0 {
-                starts[run] = starts[run - 1] + u32::from(counts.get((run - 1) * WORKGROUP_SIZE + WORKGROUP_SIZE - 1));
+        // Only the last count of each digit is still live. Reuse the space before
+        // the first total for one pair of offset tables per tile, not per worker.
+        const { assert!(2 * DIGITS * size_of::<u32>() <= (WORKGROUP_SIZE - 1) * size_of::<u16>()) };
+        let starts = counts.cast::<u32>();
+        let bases = starts.offset_elements(DIGITS);
+        if execution::local_id_x() == 0 {
+            let mut start = 0;
+            for run in 0..DIGITS {
+                starts.set(run, start);
+                bases.set(run, args.counts().get(run * tiles + tile).wrapping_sub(start));
+                start += u32::from(counts.get((run + 1) * WORKGROUP_SIZE - 1));
             }
-            bases[run] = args.counts().get(run * tiles + tile).wrapping_sub(starts[run]);
-            run += 1;
         }
+        clumsy_compute::workgroup::shared_barrier();
         // Each work item places its chunk's elements at their sorted positions, in order.
         TILE_WORK_ITEMS.for_each_item(|local_id| {
             let start = local_id * PER_WORK_ITEM;
@@ -345,7 +281,7 @@ pub unsafe fn scatter(args: &impl SortArgsView) {
                 let digit = digit(keys.get(Elements32(at)), shift);
                 let slot = scan.offset_by(Elements32(digit * WORKGROUP_SIZE as u32 + local_id));
                 let rank = slot.load::<u16>();
-                let start = starts[digit as usize];
+                let start = starts.get(Elements32(digit));
                 let position = start + u32::from(rank);
                 #[cfg(debug_assertions)]
                 assert!(
@@ -370,7 +306,7 @@ pub unsafe fn scatter(args: &impl SortArgsView) {
                 );
                 let key = keys.get(Elements32(at));
                 let digit = digit(key, shift);
-                let base = bases[digit as usize];
+                let base = bases.get(Elements32(digit));
                 let destination = base.wrapping_add(position) as usize;
                 #[cfg(debug_assertions)]
                 assert!(

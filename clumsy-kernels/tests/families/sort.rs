@@ -6,17 +6,15 @@ use clumsy_compute::scan::{
     self,
     ScanArgs,
 };
-use clumsy_compute::sort::{
-    self as radix,
-    SortArgs,
+use clumsy_compute::sort::pairs::{
+    PairArgs,
+    count_words,
 };
 use clumsy_kernels_data::sort::{
     clumsy_scan_apply,
     clumsy_scan_sums,
     clumsy_scan_tiles,
-    clumsy_sort_count,
-    clumsy_sort_scan,
-    clumsy_sort_scatter,
+    passes,
 };
 
 fn words(len: usize, bits: u32, seed: u64) -> Vec<u32> {
@@ -40,32 +38,26 @@ fn expected(keys: &[u32], values: &[u32], bits: u32) -> (Vec<u32>, Vec<u32>) {
         order.iter().map(|&index| values[index]).collect(),
     )
 }
-/// One pass per digit: the three entries on one record over the same five
-/// buffers, every dispatch handing its bytes to the next, then the pair swap.
+/// Keep scratch across dispatches; only the last entry of a pass writes pairs.
 fn sort_pairs(runner: &mut Runner, keys: &[u32], values: &[u32], bits: u32, label: &str) -> Result<()> {
     let len = keys.len();
-    let (sorted_keys, sorted_values) = expected(keys, values, bits);
+    let (sorted_keys, sorted_values) = expected(keys, values, bits.next_multiple_of(4));
     let mut buffers = vec![
         (0u32, bytes(keys)),
         (1, bytes(values)),
         (2, vec![0; len * 4]),
         (3, vec![0; len * 4]),
-        (4, vec![0; len.div_ceil(radix::TILE) * radix::DIGITS * 4]),
+        (4, vec![0xff; count_words(len) * 4]),
     ];
-    for pass in 0..bits.div_ceil(radix::DIGIT_BITS) {
-        let shift = pass * radix::DIGIT_BITS;
-        for kernel in [
-            clumsy_sort_count::TYPED,
-            clumsy_sort_scan::TYPED,
-            clumsy_sort_scatter::TYPED,
-        ] {
+    for (shift, kernels) in passes(len, bits, Some(runner.native_backend())) {
+        for &kernel in kernels {
             let output = runner.dispatch(
                 &clumsy_kernels::DATA,
                 kernel,
                 &buffers,
                 &[],
                 &[Step { work: len as u64 }],
-                |_, p, _| SortArgs {
+                |_, p, _| PairArgs {
                     keys: Global::new(p[0] as *const u32),
                     values: Global::new(p[1] as *const u32),
                     out_keys: Global::new_mut(p[2] as *mut u32),
@@ -73,7 +65,7 @@ fn sort_pairs(runner: &mut Runner, keys: &[u32], values: &[u32], bits: u32, labe
                     counts: Global::new_mut(p[4] as *mut u32),
                     len: len as u64,
                     shift,
-                    reserved: [0; _],
+                    key_bits: bits,
                 },
             )?;
             for (slot, bytes) in buffers.iter_mut().zip(output) {
@@ -163,7 +155,7 @@ pub fn run(runner: &mut Runner) -> Result<()> {
         runner,
         &words(20_000, 32, 11),
         &values,
-        12,
+        9,
         "bits above the sorted width are ignored",
     )?;
     for len in [1usize, 255, 4096, 4097, 70_000] {

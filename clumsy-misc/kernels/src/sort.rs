@@ -5,23 +5,37 @@
 pub use clumsy_compute::sort::*;
 
 #[cfg(any(clumsy_cuda, clumsy_hip))]
-#[clumsy_compute::kernel(launch = count_plan)]
+#[clumsy_compute::kernel(launch = pairs::histogram_plan)]
 /// # Safety
-/// `count`'s contract.
-pub unsafe fn clumsy_sort_count(args: SortArgs) {
-    count(&args);
+/// `pairs::histogram`'s contract.
+pub unsafe fn clumsy_sort_histogram(args: pairs::PairArgs) {
+    pairs::histogram(&args);
 }
 #[cfg(any(clumsy_cuda, clumsy_hip))]
-#[clumsy_compute::kernel(launch = scan_plan)]
+#[clumsy_compute::kernel(launch = pairs::offsets_plan)]
 /// # Safety
-/// `scan`'s contract.
-pub unsafe fn clumsy_sort_scan(args: SortArgs) {
-    scan(&args);
+/// `pairs::offsets`'s contract.
+pub unsafe fn clumsy_sort_offsets(args: pairs::PairArgs) {
+    pairs::offsets(&args);
 }
 #[cfg(any(clumsy_cuda, clumsy_hip))]
-#[clumsy_compute::kernel(launch = scatter_plan)]
+#[clumsy_compute::kernel(launch = pairs::sweep_plan)]
 /// # Safety
-/// `scatter`'s contract.
-pub unsafe fn clumsy_sort_scatter(args: SortArgs) {
-    scatter(&args);
+/// `pairs::sweep`'s contract.
+pub unsafe fn clumsy_sort_sweep(args: pairs::PairArgs) {
+    pairs::sweep(&args);
+}
+#[cfg(any(clumsy_cuda, clumsy_hip))]
+#[clumsy_compute::kernel(launch = pairs::runs_plan)]
+/// # Safety
+/// `pairs::runs`'s contract.
+pub unsafe fn clumsy_sort_runs(args: pairs::PairArgs) {
+    pairs::runs(&args);
+}
+#[cfg(any(clumsy_cuda, clumsy_hip))]
+#[clumsy_compute::kernel(launch = pairs::merge_plan)]
+/// # Safety
+/// `pairs::merge`'s contract.
+pub unsafe fn clumsy_sort_merge(args: pairs::PairArgs) {
+    pairs::merge(&args);
 }

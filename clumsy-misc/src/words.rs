@@ -135,7 +135,7 @@ impl Words {
         match self {
             Self::Host(words) => Ok(words.clone()),
             #[cfg(any(feature = "cuda", feature = "hip"))]
-            Self::Device(buffer) => crate::sort::words_of(&unsafe { buffer.download()? }, self.len()),
+            Self::Device(buffer) => unsafe { buffer.download_words(self.len()) },
         }
     }
 }

@@ -51,10 +51,24 @@ fn resources<B: GpuBackend>() {
     assert!(unsafe { bytes.slice(1..9).unwrap().reinterpret::<u32>() }.is_err());
     assert!(unsafe { bytes.slice(0..3).unwrap().reinterpret::<u16>() }.is_err());
     assert!(unsafe { bytes.reinterpret::<[u8; 0]>() }.is_err());
+    assert!(other.clone_dtoh(&tail).is_err());
+    // Only the requested prefix may be read while a writer owns the second value.
+    let writing = tail.lease_write(4..8).unwrap();
+    assert!(stream.clone_dtoh(&tail).is_err());
+    let mut prefix = [0f32];
+    stream.memcpy_dtoh(&tail, &mut prefix).unwrap();
+    assert_eq!(prefix, [2f32]);
+    drop(writing);
     drop(original);
     drop(float);
     drop(bytes);
     assert_eq!(stream.clone_dtoh(&tail).unwrap(), [2f32, 3.]);
+    // Readback needs valid bits from the device, not a host Default initializer.
+    let records = [[7u8; 33], [9; 33]];
+    assert_eq!(
+        stream.clone_dtoh(&stream.clone_htod(&records).unwrap()).unwrap(),
+        records
+    );
     // The alignment of a view is that of the address a kernel is given for it. Telling
     // it is no access: a write lease on the bytes refuses the address and not the answer.
     let bytes = stream.clone_htod(&[0u8; 64]).unwrap();
@@ -98,6 +112,10 @@ fn resources<B: GpuBackend>() {
     }
     let metadata = stream.clone_htod(&[7u64, 9]).unwrap();
     assert!(Rc::ptr_eq(&metadata_weak.upgrade().unwrap(), metadata.allocation()));
+    assert!(stream.clone_dtoh(&external).is_err());
+    let mut untouched = [u32::MAX];
+    assert!(stream.memcpy_dtoh(&external, &mut untouched).is_err());
+    assert_eq!(untouched, [u32::MAX]);
     assert!(!external.allocation().captured());
     drop(external.device_ptr(&stream).unwrap());
     let graph = frame.finish().unwrap();

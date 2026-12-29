@@ -416,7 +416,7 @@ fn encode_fp8_grid_as<X: TensorElement + clumsy_kernels::data::block_codec::Fp8B
             // SAFETY: the checks above fix a contiguous source of `layout.values()` X values and an output of exactly
             // `byte_len` whose header/padding `allocate` enqueued; status is zeroed, `groups` matches the header grid,
             // all addresses are on this device, and guards outlive the enqueue.
-            unsafe {device.modules().borrow_mut().launch(&clumsy_kernels::DATA,stream,&X::FP8_BLOCK_ENCODE,&args,&())?;}
+            unsafe {device.modules().borrow_mut().launch(&clumsy_kernels::DATA,stream,&X::FP8_BLOCK_ENCODE,&args,&layout)?;}
         }
         if !stream.defer_zero_check(&status,"captured block FP8 quantization rejected invalid values")? {
             check_status(stream.clone_dtoh(&status)?[0])?;

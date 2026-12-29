@@ -106,6 +106,26 @@ fn fp8_grid_physical_cells_and_partial_edges_preserve_all_source_types() {
 }
 
 #[test]
+fn fp8_grid_shares_the_last_peak_across_full_and_partial_cell_payloads() {
+    let layout = Fp8BlockLayout::new(255, 128, Fp8Grid::Cell128).unwrap();
+    let mut source = vec![2f32; 255 * 128];
+    let mut codes = vec![0x38; 255 * 128];
+    // The last position sets the scale even for the first subgroup's bytes.
+    source[128 * 128 - 1] = -896.;
+    codes[128 * 128 - 1] = 0xfe;
+    source[255 * 128 - 1] = 448.;
+    codes[128 * 128..].fill(0x40);
+    codes[255 * 128 - 1] = 0x7e;
+    check_grid_fixture(&source, layout, &codes, &[2., 1.], 0);
+
+    // A nonfinite value in a middle stripe invalidates every stripe of just
+    // that cell, even though the last stripe still has a large finite peak.
+    source[64 * 128] = f32::NAN;
+    codes[..128 * 128].fill(0);
+    check_grid_fixture(&source, layout, &codes, &[f32::INFINITY, 1.], 1);
+}
+
+#[test]
 fn fp8_full_rows_keep_half_truncation_ties_and_signed_zeros() {
     let source = [448f32, 1.0624, 1.0625, 1.0626, -1.0624, -1.0625, -1.0626, 0., -0.];
     let expected = [0x7e, 0x38, 0x38, 0x38, 0xb8, 0xb8, 0xb8, 0, 0x80];
@@ -483,6 +503,29 @@ fn grid_policies_preserve_the_archive_descriptor_and_native_header() {
     for (row, col) in [(0, 128), (128, 32), (128, 0), (1, 64)] {
         let invalid = json!({"rows":3, "columns":129, "row_group":row, "column_group":col});
         assert!(serde_json::from_value::<Fp8BlockLayout>(invalid).is_err());
+    }
+}
+
+#[test]
+fn per_tensor_fp8_reports_a_bad_scale_before_a_nonfinite_sample() {
+    for (scale, error) in [(0., 2), (f32::NAN, 2), (1., 1)] {
+        let header = Fp8Header {
+            scale,
+            reserved: [0; 12],
+        };
+        let mut output = [ScaledF8E4M3FN::default()];
+        let mut status = 4u32;
+        // One initialized sample and header, with disjoint payload and status.
+        unsafe {
+            traversal::encode_blocks::<ScaledF8E4M3FN, f32>(
+                &Global::from(&[f32::NAN]),
+                &Global::new(&header),
+                &Global::from(&mut output[..]),
+                1,
+                &Global::new_mut(&raw mut status),
+            );
+        }
+        assert_eq!(status, 4 | error);
     }
 }
 
