@@ -395,13 +395,6 @@ pub(super) fn models(controller: &Controller) -> Response<ResponseBody> {
     );
     json_response(StatusCode::OK, json!({"object":"list","data":data}))
 }
-pub(super) fn usage(input_tokens: usize, output_tokens: usize, cached_tokens: u32) -> Value {
-    // The batcher skips exactly cached_tokens input positions. Every remaining
-    // input position is evaluated into local KV, including the logits replay boundary.
-    json!({"input_tokens":input_tokens,"output_tokens":output_tokens,"total_tokens":input_tokens+output_tokens,
-        "input_tokens_details":{"cached_tokens":cached_tokens,"cache_write_tokens":input_tokens.saturating_sub(cached_tokens as usize)},
-        "output_tokens_details":{"reasoning_tokens":0}})
-}
 pub(super) fn compaction_response(
     meta: &engine::ResponseMeta,
     metrics: &Metrics,
@@ -409,18 +402,25 @@ pub(super) fn compaction_response(
     truncated: bool,
     pending: Option<String>,
 ) -> Value {
-    let mut output = vec![
-        json!({"id":meta.item_id,"type":"message","role":"assistant","status":if truncated {"incomplete"} else {"completed"},
-        "content":[{"type":"output_text","text":summary,"annotations":[],"logprobs":[]}]}),
-    ];
+    let mut output = vec![json!(response::Item::message(
+        meta.item_id.as_str(),
+        summary,
+        response::Status::end(!truncated)
+    ))];
     if let Some(pending) = pending {
         output.push(
             json!({"id":format!("{}_pending",meta.item_id),"type":"message","role":"user","status":"completed",
         "content":[{"type":"input_text","text":pending}]}),
         );
     }
+    let usage = response::Usage {
+        input_tokens: metrics.input_tokens,
+        output_tokens: metrics.output_tokens,
+        cached_tokens: metrics.cached_tokens,
+        ..Default::default()
+    };
     json!({"id":meta.id,"object":"response.compaction","created_at":meta.created_at,"output":output,
-        "usage":usage(metrics.input_tokens,metrics.output_tokens,metrics.cached_tokens)})
+        "usage":usage.value()})
 }
 pub(super) async fn create_response(
     request: Request<Incoming>,
@@ -437,7 +437,7 @@ pub(super) async fn create_response(
     };
     let options = extensions::read::<extensions::TextOptions>(request.headers())?;
     let bytes = body_limit(request, limit).await?;
-    execute(bytes, service, peer, permit, options, None).await
+    execute(bytes, service, peer, permit, options, transport::View::Responses).await
 }
 
 /// Both public request schemas share this rendering, admission and generation path.
@@ -447,7 +447,7 @@ pub(super) async fn execute(
     peer: LocalSocket,
     permit: Rc<Admission>,
     options: Option<extensions::TextOptions>,
-    chat_usage: Option<bool>,
+    view: transport::View,
 ) -> Result<Response<ResponseBody>, ApiError> {
     let mut bytes = bytes.try_into_mut().unwrap_or_else(|bytes| bytes.as_ref().into());
     let mut spec = parse_request(&mut bytes, &mut service.json_buffers.borrow_mut())?;
@@ -497,7 +497,7 @@ pub(super) async fn execute(
         let output =
             service.start_tool_response(history, policy, instructions, requested, sampling, permit, reasoning)?;
         drop(ready);
-        return transport::respond(output, stream, peer, false, chat_usage).await;
+        return transport::respond(output, stream, peer, view).await;
     }
     let messages = messages(&spec.input, spec.instructions, true)?;
     if image_url.is_some() {
@@ -533,7 +533,7 @@ pub(super) async fn execute(
         requested_limit: spec.max_output_tokens.unwrap_or(DEFAULT_MAX_OUTPUT_TOKENS),
     };
     let output = service.start_prepared(prepared, permit.clone())?;
-    transport::respond(output, spec.stream, peer, false, chat_usage).await
+    transport::respond(output, spec.stream, peer, view).await
 }
 pub(super) async fn compact(
     request: Request<Incoming>,
@@ -574,5 +574,5 @@ pub(super) async fn compact(
         })
         .collect();
     let output = service.start_compaction(spec.instructions.map(Rc::from), messages, permit.clone())?;
-    transport::respond(output, false, peer, false, None).await
+    transport::respond(output, false, peer, transport::View::Responses).await
 }

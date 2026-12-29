@@ -1,5 +1,12 @@
 //! A bounded Chat Completions wire view of the Responses execution owner.
 use super::*;
+use response::{
+    Generation,
+    Incomplete,
+    Item,
+    Usage,
+};
+use tools::ToolItem;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -252,20 +259,22 @@ pub(super) async fn create(
         serde_json::from_slice(&bytes).map_err(|error| ApiError::invalid("body", error.to_string()))?;
     drop(bytes);
     let (bytes, include_usage) = spec.into_response()?;
-    openai::execute(bytes, service, peer, permit, options, Some(include_usage)).await
+    openai::execute(
+        bytes,
+        service,
+        peer,
+        permit,
+        options,
+        transport::View::Chat { include_usage },
+    )
+    .await
 }
 
-fn finish_reason(response: &Value) -> Result<&'static str, ApiError> {
-    match response["status"].as_str() {
-        Some("completed")
-            if response["output"]
-                .as_array()
-                .is_some_and(|items| items.iter().any(|item| item["type"] == "function_call")) =>
-        {
-            Ok("tool_calls")
-        }
-        Some("completed") => Ok("stop"),
-        Some("incomplete") if response["incomplete_details"]["reason"] == "max_output_tokens" => Ok("length"),
+fn finish_reason(incomplete: Option<Incomplete>, has_calls: bool) -> Result<&'static str, ApiError> {
+    match incomplete {
+        None if has_calls => Ok("tool_calls"),
+        None => Ok("stop"),
+        Some(Incomplete::MaxOutputTokens) => Ok("length"),
         _ => Err(ApiError::new(
             StatusCode::INTERNAL_SERVER_ERROR,
             "generation_incomplete",
@@ -274,43 +283,35 @@ fn finish_reason(response: &Value) -> Result<&'static str, ApiError> {
     }
 }
 
-fn usage(response: &Value) -> Value {
-    let usage = &response["usage"];
-    json!({"prompt_tokens":usage["input_tokens"], "completion_tokens":usage["output_tokens"],
-        "total_tokens":usage["total_tokens"],
-        "prompt_tokens_details":{"cached_tokens":usage["input_tokens_details"]["cached_tokens"]},
-        "completion_tokens_details":{"reasoning_tokens":usage["output_tokens_details"]["reasoning_tokens"]}})
+fn usage(usage: &Usage) -> Value {
+    json!({"prompt_tokens":usage.input_tokens, "completion_tokens":usage.output_tokens,
+        "total_tokens":usage.input_tokens+usage.output_tokens,
+        "prompt_tokens_details":{"cached_tokens":usage.cached_tokens},
+        "completion_tokens_details":{"reasoning_tokens":usage.reasoning_tokens}})
 }
 
-pub(super) fn completion(response: Value) -> Result<Value, ApiError> {
-    let finish = finish_reason(&response)?;
-    let text: String = response["output"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter(|item| item["type"] == "message" && item["role"] == "assistant")
-        .flat_map(|item| item["content"].as_array().into_iter().flatten())
-        .filter(|part| part["type"] == "output_text")
-        .filter_map(|part| part["text"].as_str())
-        .collect();
-    let calls = response["output"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter(|item| item["type"] == "function_call")
-        .map(|item| {
-            json!({"id":item["call_id"], "type":"function",
-            "function":{"name":item["name"],"arguments":item["arguments"]}})
-        })
-        .collect::<Vec<_>>();
-    let thought: String = response["output"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter(|item| item["type"] == "reasoning")
-        .flat_map(|item| item["content"].as_array().into_iter().flatten())
-        .filter_map(|part| part["text"].as_str())
-        .collect();
+fn call(id: &str, name: &str, arguments: &str) -> Value {
+    json!({"id":id,"type":"function","function":{"name":name,"arguments":arguments}})
+}
+
+pub(super) fn completion(response: &Generation) -> Result<Value, ApiError> {
+    let mut text = String::new();
+    let mut thought = String::new();
+    let mut calls = Vec::new();
+    for item in &response.items {
+        match item {
+            Item::Message { text: part, .. } => text.push_str(part),
+            Item::Reasoning(part) => thought.push_str(&part.text),
+            Item::Tool(ToolItem::FunctionCall {
+                call_id,
+                name,
+                arguments,
+                ..
+            }) => calls.push(call(call_id, name, arguments)),
+            _ => {}
+        }
+    }
+    let finish = finish_reason(response.incomplete, !calls.is_empty())?;
     let mut message = json!({"role":"assistant", "content":text, "refusal":null});
     if !calls.is_empty() {
         if text.is_empty() {
@@ -321,95 +322,98 @@ pub(super) fn completion(response: Value) -> Result<Value, ApiError> {
     if !thought.is_empty() {
         message["reasoning_content"] = thought.into();
     }
-    Ok(
-        json!({"id":chat_id(response["id"].as_str().unwrap_or_default()), "object":"chat.completion",
-        "created":response["created_at"], "model":response["model"],
+    Ok(json!({"id":chat_id(&response.meta.id), "object":"chat.completion",
+        "created":response.meta.created_at, "model":response.meta.model,
         "choices":[{"index":0, "message":message,
-            "finish_reason":finish, "logprobs":null}], "usage":usage(&response)}),
-    )
+            "finish_reason":finish, "logprobs":null}], "usage":usage(&response.usage)}))
 }
 
 fn chat_id(id: &str) -> String {
     format!("chatcmpl-{}", id.strip_prefix("resp_").unwrap_or(id))
 }
 
-/// Map structured events before SSE serialization, sharing cancellation and retention.
-pub(super) fn events(
-    meta: &engine::ResponseMeta,
-    kind: &str,
-    value: &Value,
-    include_usage: bool,
-    calls: &mut std::collections::BTreeMap<u64, usize>,
-) -> (Vec<Value>, bool) {
-    let chunk = |choices: Value, usage: Option<Value>| {
+pub(super) struct Stream {
+    pub include_usage: bool,
+    pub calls: usize,
+}
+impl Stream {
+    fn chunk(&self, meta: &engine::ResponseMeta, choices: Value, usage: Option<Value>) -> Value {
         let mut event = json!({"id":chat_id(&meta.id),"object":"chat.completion.chunk","created":meta.created_at,
             "model":meta.model,"choices":choices});
-        if include_usage {
+        if self.include_usage {
             event["usage"] = usage.unwrap_or(Value::Null);
         }
         event
-    };
-    let choice =
-        |delta: Value, finish: Option<&str>| json!([{"index":0,"delta":delta,"finish_reason":finish,"logprobs":null}]);
-    match kind {
-        "response.created" => (
-            vec![chunk(choice(json!({"role":"assistant","content":""}), None), None)],
-            false,
-        ),
-        "response.output_text.delta" => (
-            vec![chunk(choice(json!({"content":value["delta"]}), None), None)],
-            false,
-        ),
-        "response.reasoning_text.delta" => (
-            vec![chunk(choice(json!({"reasoning_content":value["delta"]}), None), None)],
-            false,
-        ),
-        "response.output_item.added" if value["item"]["type"] == "function_call" => {
-            let index = calls.len();
-            calls.insert(value["output_index"].as_u64().unwrap(), index);
-            (
-                vec![chunk(
-                    choice(
-                        json!({"tool_calls":[{
-                            "index":index, "id":value["item"]["call_id"], "type":"function",
-                            "function":{"name":value["item"]["name"], "arguments":value["item"]["arguments"]}
-                        }]}),
-                        None,
-                    ),
-                    None,
-                )],
-                false,
-            )
-        }
-        "response.function_call_arguments.delta" => {
-            let index = calls[&value["output_index"].as_u64().unwrap()];
-            (
-                vec![chunk(
-                    choice(
-                        json!({"tool_calls":[{
-                            "index":index, "function":{"arguments":value["delta"]}
-                        }]}),
-                        None,
-                    ),
-                    None,
-                )],
-                false,
-            )
-        }
-        "response.completed" | "response.incomplete" => {
-            let response = &value["response"];
-            match finish_reason(response) {
-                Ok(finish) => {
-                    let mut events = vec![chunk(choice(json!({}), Some(finish)), None)];
-                    if include_usage {
-                        events.push(chunk(json!([]), Some(usage(response))));
-                    }
-                    (events, true)
+    }
+    fn choice(&self, meta: &engine::ResponseMeta, delta: Value, finish: Option<&str>) -> Value {
+        self.chunk(
+            meta,
+            json!([{"index":0,"delta":delta,"finish_reason":finish,"logprobs":null}]),
+            None,
+        )
+    }
+    pub fn start(&self, meta: &engine::ResponseMeta) -> Value {
+        self.choice(meta, json!({"role":"assistant","content":""}), None)
+    }
+    // Plain segments deliver every delta; tool segments deliver complete items.
+    // Neither needs a second replay from the terminal response.
+    pub fn events(&mut self, meta: &engine::ResponseMeta, event: &Event) -> Vec<Value> {
+        let mut events = Vec::new();
+        match event {
+            Event::Thought { delta, answer } => {
+                if !delta.is_empty() {
+                    events.push(self.choice(meta, json!({"reasoning_content":delta}), None));
                 }
-                Err(error) => (vec![error.value()], true),
+                if let Some(answer) = answer
+                    && !answer.is_empty()
+                {
+                    events.push(self.choice(meta, json!({"content":answer}), None));
+                }
             }
+            Event::Answer(delta) => events.push(self.choice(meta, json!({"content":delta}), None)),
+            Event::Item(item) => match item {
+                Item::Reasoning(part) if !part.text.is_empty() => {
+                    events.push(self.choice(meta, json!({"reasoning_content":part.text}), None))
+                }
+                Item::Message { text, .. } if !text.is_empty() => {
+                    events.push(self.choice(meta, json!({"content":text}), None))
+                }
+                Item::Tool(ToolItem::FunctionCall {
+                    call_id,
+                    name,
+                    arguments,
+                    ..
+                }) => {
+                    let index = self.calls;
+                    self.calls += 1;
+                    let mut start = call(call_id, name, "");
+                    start["index"] = index.into();
+                    events.push(self.choice(meta, json!({"tool_calls":[start]}), None));
+                    events.push(self.choice(
+                        meta,
+                        json!({"tool_calls":[{"index":index,"function":{"arguments":arguments}}]}),
+                        None,
+                    ));
+                }
+                _ => {}
+            },
+            Event::Finished(done) => {
+                let response::Body::Generation(result) = &done.response else {
+                    unreachable!("Chat does not compact sessions")
+                };
+                match finish_reason(result.incomplete, self.calls > 0) {
+                    Ok(finish) => {
+                        events.push(self.choice(meta, json!({}), Some(finish)));
+                        if self.include_usage {
+                            events.push(self.chunk(meta, json!([]), Some(usage(&result.usage))));
+                        }
+                    }
+                    Err(error) => events.push(error.value()),
+                }
+            }
+            Event::Phase(_) => {}
         }
-        _ => (Vec::new(), false),
+        events
     }
 }
 
@@ -450,24 +454,32 @@ mod tests {
     }
     #[test]
     fn completion_keeps_thoughts_separate_and_reports_truncation() {
-        let mut response = json!({"id":"resp_1","model":"local","created_at":1,"status":"completed",
-            "output":[{"type":"reasoning","content":[{"type":"reasoning_text","text":"private thought"}]},
-                {"type":"message","role":"assistant","content":[{"type":"output_text","text":"answer"}]}],
-            "usage":openai::usage(5,8,0)});
-        let complete = completion(response.clone()).unwrap();
+        let (service, _queue) = crate::server::tests::service(64, 1, "{{ messages[0].content }}").unwrap();
+        let (operation, _, _) = service.operation(None, 16, Sampling::default(), None, service.admit().unwrap());
+        let mut response = Generation {
+            meta: operation.meta.clone(),
+            items: Box::new([
+                Item::thought("rs_1".into(), "private thought", response::Status::Completed),
+                Item::message("msg_1", "answer", response::Status::Completed),
+            ]),
+            usage: Usage {
+                input_tokens: 5,
+                output_tokens: 8,
+                ..Default::default()
+            },
+            incomplete: None,
+            plans: Box::new([]),
+        };
+        let complete = completion(&response).unwrap();
         assert_eq!(complete["choices"][0]["message"]["content"], "answer");
         assert_eq!(complete["choices"][0]["finish_reason"], "stop");
         assert_eq!(
             complete["choices"][0]["message"]["reasoning_content"],
             "private thought"
         );
-        response["status"] = "incomplete".into();
-        response["incomplete_details"] = json!({"reason":"max_output_tokens"});
-        assert_eq!(
-            completion(response.clone()).unwrap()["choices"][0]["finish_reason"],
-            "length"
-        );
-        response["incomplete_details"]["reason"] = "reasoning_end_missing".into();
-        assert!(completion(response).is_err());
+        response.incomplete = Some(Incomplete::MaxOutputTokens);
+        assert_eq!(completion(&response).unwrap()["choices"][0]["finish_reason"], "length");
+        response.incomplete = Some(Incomplete::ReasoningEndMissing);
+        assert!(completion(&response).is_err());
     }
 }

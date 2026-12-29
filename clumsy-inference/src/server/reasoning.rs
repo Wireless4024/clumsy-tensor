@@ -4,6 +4,7 @@ use clumsy_transformer::chat::{
     ChatOptions,
     StructuredMessageRef,
 };
+use response::Status;
 
 const END: &str = "</think>";
 const TOOL: &str = "<tool_call>";
@@ -317,7 +318,7 @@ impl Text {
         }
     }
 }
-pub(super) fn item(id: &str, text: &str, status: &str) -> Value {
+pub(super) fn item(id: &str, text: &str, status: impl Serialize) -> Value {
     json!({"id":id,"type":"reasoning","status":status,"summary":[],
         "content":[{"type":"reasoning_text","text":text}]})
 }
@@ -326,7 +327,7 @@ pub(super) fn item(id: &str, text: &str, status: &str) -> Value {
 pub(super) struct History {
     pub id: Option<Rc<str>>,
     pub text: Rc<str>,
-    pub status: &'static str,
+    pub status: Status,
 }
 impl Serialize for History {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
@@ -339,10 +340,7 @@ impl Serialize for History {
 }
 impl History {
     pub fn bytes(&self) -> usize {
-        self.id.as_deref().map_or(0, str::len) + self.text.len() + self.status.len()
-    }
-    pub fn value(&self) -> Value {
-        serde_json::to_value(self).expect("reasoning strings serialize")
+        self.id.as_deref().map_or(0, str::len) + self.text.len() + self.status.bytes()
     }
 }
 
@@ -539,12 +537,6 @@ enum PartKind {
     ReasoningText,
 }
 #[derive(Deserialize)]
-#[serde(rename_all = "snake_case")]
-enum Status {
-    Completed,
-    Incomplete,
-}
-#[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Part<'a> {
     #[serde(rename = "type")]
@@ -578,11 +570,7 @@ impl InputItem<'_> {
         Ok(History {
             id: self.id.map(Rc::from),
             text: self.content.iter().map(|part| part.text).collect::<String>().into(),
-            status: if matches!(self.status, Some(Status::Incomplete)) {
-                "incomplete"
-            } else {
-                "completed"
-            },
+            status: self.status.unwrap_or(Status::Completed),
         })
     }
 }
@@ -625,28 +613,6 @@ pub(super) fn render(
         validate_render(tokenizer, &rendered, &disabled)?;
     }
     Ok((rendered, state))
-}
-
-pub(super) fn history(meta: &engine::ResponseMeta, result: &engine::GenerationResult) -> Vec<tools::HistoryItem> {
-    let mut history = Vec::new();
-    let answer = result.text.answer();
-    if let Some(thought) = result.text.thought() {
-        history.push(tools::HistoryItem::Reasoning(History {
-            id: Some(meta.reasoning_id().into()),
-            text: thought.into(),
-            status: if answer.is_some() { "completed" } else { "incomplete" },
-        }));
-    }
-    if let Some(text) = answer {
-        history.push(
-            Message {
-                role: Role::Assistant,
-                content: text.into(),
-            }
-            .into(),
-        );
-    }
-    history
 }
 
 #[cfg(test)]

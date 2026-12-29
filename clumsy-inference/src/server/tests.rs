@@ -115,21 +115,26 @@ fn response_status_and_usage_follow_the_actual_finish() {
         session_id: None,
     };
     for finish in [FinishReason::Eos, FinishReason::TokenLimit, FinishReason::ContextLimit] {
-        let result = meta.response(
+        let result = response::Generation::plain(
+            &Rc::new(meta.clone()),
             5,
-            &Generated {
-                tokens: vec![U24::new(3)],
-                cached_tokens: 4,
-                finish,
-                admitted: None,
-                first: None,
-                last: None,
-                queued: Instant::now(),
+            &engine::GenerationResult {
+                generated: Generated {
+                    tokens: vec![U24::new(3)],
+                    cached_tokens: 4,
+                    finish,
+                    admitted: None,
+                    first: None,
+                    last: None,
+                    queued: Instant::now(),
+                },
+                text: reasoning::Text::Plain("answer".into()),
+                reasoning_tokens: 0,
+                reasoning: None,
+                history: Vec::new(),
             },
-            reasoning::Text::Plain("answer".into()),
-            0,
-            None,
-        );
+        )
+        .value();
         assert_eq!(
             result["status"],
             if finish == FinishReason::Eos {
@@ -248,21 +253,26 @@ fn response_output_round_trips_with_unicode_and_known_metadata() {
         session_id: None,
     };
     for finish in [FinishReason::Eos, FinishReason::TokenLimit] {
-        let response = meta.response(
+        let response = response::Generation::plain(
+            &Rc::new(meta.clone()),
             3,
-            &Generated {
-                tokens: vec![U24::new(3)],
-                cached_tokens: 0,
-                finish,
-                admitted: None,
-                first: None,
-                last: None,
-                queued: Instant::now(),
+            &engine::GenerationResult {
+                generated: Generated {
+                    tokens: vec![U24::new(3)],
+                    cached_tokens: 0,
+                    finish,
+                    admitted: None,
+                    first: None,
+                    last: None,
+                    queued: Instant::now(),
+                },
+                text: reasoning::Text::Plain("ก😀\nquoted \"text\"".into()),
+                reasoning_tokens: 0,
+                reasoning: None,
+                history: Vec::new(),
             },
-            reasoning::Text::Plain("ก😀\nquoted \"text\"".into()),
-            0,
-            None,
-        );
+        )
+        .value();
         let mut history = response["output"].as_array().unwrap().clone();
         history.push(json!({"role":"user","content":"Continue."}));
         let mut bytes = serde_json::to_vec(&json!({"model":"tiny","instructions":"","input":history})).unwrap();

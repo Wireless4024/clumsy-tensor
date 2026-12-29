@@ -314,8 +314,10 @@ mod tests {
         Ok(())
     }
 
-    fn image_item() -> Value {
-        json!({"id":"img_retained","type":"image_generation_call","status":"completed","result":"cG5n"})
+    fn image_item() -> response::Item {
+        response::Item::Image(Rc::new(
+            json!({"id":"img_retained","type":"image_generation_call","status":"completed","result":"cG5n"}),
+        ))
     }
 
     #[clumsy_compute_macros::test]
@@ -329,7 +331,13 @@ mod tests {
             operation.emit(engine::Event::Item(image_item()))?;
             assert!(
                 done.send(Ok(engine::Completed {
-                    response: json!({"id":operation.meta.id,"status":"completed","output":[image_item()]}),
+                    response: response::Body::Generation(response::Generation {
+                        meta: operation.meta.clone(),
+                        items: Box::new([image_item()]),
+                        usage: Default::default(),
+                        incomplete: None,
+                        plans: Box::new([])
+                    }),
                     metrics: engine::Metrics::default(),
                     retention: operation.retention.clone(),
                 }))
@@ -340,7 +348,8 @@ mod tests {
             let listener = clumsy_runtime::net::TcpListener::bind("127.0.0.1:0").await?;
             let _client = clumsy_runtime::net::TcpStream::connect(listener.local_addr()?).await?;
             let (peer, _) = listener.accept().await?;
-            let response = transport::respond(output, stream, LocalSocket::new(peer), false, None).await?;
+            let response =
+                transport::respond(output, stream, LocalSocket::new(peer), transport::View::Responses).await?;
             let mut body = response.into_body();
             let mut frames = Vec::new();
             while let Some(frame) = body.frame().await {
@@ -398,7 +407,7 @@ mod tests {
         let listener = clumsy_runtime::net::TcpListener::bind("127.0.0.1:0").await?;
         let _client = clumsy_runtime::net::TcpStream::connect(listener.local_addr()?).await?;
         let (peer, _) = listener.accept().await?;
-        let mut body = transport::respond(output, true, LocalSocket::new(peer), false, None)
+        let mut body = transport::respond(output, true, LocalSocket::new(peer), transport::View::Responses)
             .await?
             .into_body();
         let image = loop {

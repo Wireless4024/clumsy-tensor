@@ -381,14 +381,14 @@ mod linux {
                             if let Some(answer) = answer { writer.delta(output, &answer).await?; }
                         },
                         Some(Ok(Event::Answer(delta)))=>writer.delta(output, &delta).await?,
-                        Some(Ok(Event::Item(item)))=>{
-                            if item["type"] == "reasoning" { writer.reasoning(output, item["content"][0]["text"].as_str().unwrap_or_default()).await?; }
-                            else if let Some(text)=item["content"][0]["text"].as_str() { writer.delta(output,text).await?; }
-                            else { writer.value("output_item",json!({"request_id":output.meta.id,"session_id":output.meta.session_id,"item":item})).await?; }
+                        Some(Ok(Event::Item(item)))=>match &item {
+                            response::Item::Reasoning(thought)=>writer.reasoning(output,&thought.text).await?,
+                            response::Item::Message{text,..}=>writer.delta(output,text).await?,
+                            _=>writer.value("output_item",json!({"request_id":output.meta.id,"session_id":output.meta.session_id,"item":item})).await?,
                         },
                         Some(Ok(Event::Phase(phase)))=>writer.value("phase",json!({"request_id":output.meta.id,"session_id":output.meta.session_id,"phase":phase})).await?,
                         Some(Ok(Event::Finished(result)))=>{
-                            writer.value("response.done",json!({"session_id":output.meta.session_id,"response":result.response,"metrics":result.metrics})).await?;
+                            writer.value("response.done",json!({"session_id":output.meta.session_id,"response":result.response.into_value(),"metrics":result.metrics})).await?;
                             active=None;
                         },
                         Some(Err(error))=>{writer.error(error).await?;active=None;},

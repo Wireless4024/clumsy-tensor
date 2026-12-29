@@ -273,10 +273,23 @@ async fn next(receiver: &mut mpsc::Receiver<Command>) -> Command {
         .expect("owner command timed out")
         .unwrap()
 }
-async fn finish(output: &mut Output) -> std::result::Result<Completed, ApiError> {
+struct WireResult {
+    response: Value,
+    metrics: Metrics,
+}
+impl From<Completed> for WireResult {
+    fn from(done: Completed) -> Self {
+        Self {
+            response: done.response.into_value(),
+            metrics: done.metrics,
+        }
+    }
+}
+async fn finish(output: &mut Output) -> std::result::Result<WireResult, ApiError> {
     clumsy_runtime::time::timeout(Duration::from_secs(3), output.finish())
         .await
         .expect("operation timed out")
+        .map(WireResult::from)
 }
 
 #[clumsy_compute_macros::test]
@@ -1311,7 +1324,13 @@ mod image_context_cleanup {
             context,
         });
         done.send(Ok(Completed {
-            response: json!({"status":"completed"}),
+            response: response::Body::Generation(response::Generation {
+                meta: operation.meta.clone(),
+                items: Box::new([]),
+                usage: Default::default(),
+                incomplete: None,
+                plans: Box::new([]),
+            }),
             metrics: Metrics::default(),
             retention: operation.retention.clone(),
         }))
@@ -1519,22 +1538,27 @@ async fn reasoning_items_stream_account_and_replay_without_entering_answer_text(
             for character in text.chars() {
                 producer.observe(Some(&character.to_string()))?;
             }
-            let expected = operation.meta.response(
+            let response = response::Generation::plain(
+                &operation.meta,
                 1,
-                &generated,
-                producer.finish(text.into())?,
-                if !thinking {
-                    0
-                } else if answer_text.is_some() {
-                    2
-                } else {
-                    1
+                &GenerationResult {
+                    generated,
+                    text: producer.finish(text.into())?,
+                    reasoning_tokens: if !thinking {
+                        0
+                    } else if answer_text.is_some() {
+                        2
+                    } else {
+                        1
+                    },
+                    reasoning: plan,
+                    history: vec![],
                 },
-                plan.as_ref(),
             );
+            let expected = response.value();
             assert!(
                 done.send(Ok(Completed {
-                    response: expected.clone(),
+                    response: response::Body::Generation(response),
                     metrics: Metrics::default(),
                     retention: operation.retention.clone(),
                 }))
@@ -1543,8 +1567,12 @@ async fn reasoning_items_stream_account_and_replay_without_entering_answer_text(
             let listener = clumsy_runtime::net::TcpListener::bind("127.0.0.1:0").await?;
             let _client = clumsy_runtime::net::TcpStream::connect(listener.local_addr()?).await?;
             let (peer, _) = listener.accept().await?;
-            let response =
-                transport::respond(output, stream, LocalSocket::new(peer), false, chat.then_some(true)).await;
+            let view = if chat {
+                transport::View::Chat { include_usage: true }
+            } else {
+                transport::View::Responses
+            };
+            let response = transport::respond(output, stream, LocalSocket::new(peer), view).await;
             let missing_end = thinking && complete && answer_text.is_none();
             if chat && !stream && missing_end {
                 assert_eq!(response.err().unwrap().code, "generation_incomplete");

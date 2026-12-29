@@ -667,7 +667,7 @@ impl Service {
                     metrics.total_ms=operation.started.elapsed().as_secs_f64()*1000.0;metrics.compaction=Some(report);
                     let summary=format!("Conversation handover from the previous context (a lossy summary):\n{}",candidate.summary.as_deref().unwrap());
                     let response=openai::compaction_response(&operation.meta,&metrics,summary,candidate.summary_truncated,pending.map(|content|content.text().into_owned()));
-                    Ok(Completed {response,metrics,retention:operation.retention.clone()})
+                    Ok(Completed {response:response::Body::Compaction(response),metrics,retention:operation.retention.clone()})
                 }.fuse()=>result,
             };
             service.finish_operation(&operation, &result);
@@ -898,8 +898,10 @@ impl Service {
             metrics.total_ms = operation.started.elapsed().as_secs_f64() * 1000.0;
             metrics.compaction = Some(report.clone());
             return Ok(Completed {
-                response: json!({"object":"clumsy.compaction","id":operation.meta.id,"session_id":operation.meta.session_id,
+                response: response::Body::Compaction(
+                    json!({"object":"clumsy.compaction","id":operation.meta.id,"session_id":operation.meta.session_id,
                 "summary":summary,"compaction":report}),
+                ),
                 metrics,
                 retention: operation.retention.clone(),
             });
@@ -993,7 +995,10 @@ impl Service {
             }
             .into(),
         );
-        session.messages.extend(reasoning::history(&operation.meta, &result));
+        let response = response::Generation::plain(&operation.meta, input_tokens, &result);
+        session
+            .messages
+            .extend(response.items.iter().filter_map(response::Item::history));
         session
             .kv_histories
             .entry(self.instance_id)
@@ -1027,7 +1032,7 @@ impl Service {
             }
         }
         self.commit_session(operation, session)?;
-        Ok(self.completed(operation, input_tokens, result, report))
+        Ok(self.completed(operation, response, &result.generated, report))
     }
     async fn image_session_operation(
         &self,
@@ -1073,13 +1078,16 @@ impl Service {
             }
             .into(),
         );
-        session.messages.extend(reasoning::history(&operation.meta, &result));
+        let response = response::Generation::plain(&operation.meta, input_tokens, &result);
+        session
+            .messages
+            .extend(response.items.iter().filter_map(response::Item::history));
         session.image_states.insert(self.instance_id, image);
         self.commit_session(operation, session)?;
         // The committed session now owns the numerical context. No await may
         // separate publication from disarming provisional-result cleanup.
         operation.image.borrow_mut().take();
-        Ok(self.completed(operation, input_tokens, result, None))
+        Ok(self.completed(operation, response, &result.generated, None))
     }
 }
 

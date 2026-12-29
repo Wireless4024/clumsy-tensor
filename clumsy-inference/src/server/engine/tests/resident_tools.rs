@@ -334,7 +334,7 @@ async fn reserve_disabled_session_streams_and_saves_an_ordinary_answer() -> Resu
     let listener = clumsy_runtime::net::TcpListener::bind("127.0.0.1:0").await?;
     let _client = clumsy_runtime::net::TcpStream::connect(listener.local_addr()?).await?;
     let (peer, _) = listener.accept().await?;
-    let response = transport::respond(output, true, LocalSocket::new(peer), false, None).await?;
+    let response = transport::respond(output, true, LocalSocket::new(peer), transport::View::Responses).await?;
     let wire = String::from_utf8(response.into_body().collect().await?.to_bytes().to_vec())?;
     let events = wire
         .lines()
@@ -444,7 +444,7 @@ async fn failed_stream_keeps_recorded_reasoning_plans_including_disabled_mode() 
         let listener = clumsy_runtime::net::TcpListener::bind("127.0.0.1:0").await?;
         let _client = clumsy_runtime::net::TcpStream::connect(listener.local_addr()?).await?;
         let (peer, _) = listener.accept().await?;
-        let response = transport::respond(output, true, LocalSocket::new(peer), true, None).await?;
+        let response = transport::respond(output, true, LocalSocket::new(peer), transport::View::Local).await?;
         let wire = String::from_utf8(response.into_body().collect().await?.to_bytes().to_vec())?;
         let events = wire
             .lines()
@@ -620,7 +620,7 @@ async fn interrupted_worker_keeps_observed_cache_and_timing() -> Result<()> {
         .find(|item| item.request_id == operation.meta.id)
         .unwrap()
         .clone();
-    let usage = output.accounting.borrow().usage();
+    let usage = output.accounting.borrow().usage().value();
     let _ = worker.cancel().await;
     assert!(observed.ttft_ms.is_some());
     assert_eq!(final_metrics.cached_tokens, observed.cached_tokens);
@@ -917,7 +917,7 @@ async fn streaming_items_keep_ids_order_usage_and_one_terminal_envelope() -> Res
         let listener = clumsy_runtime::net::TcpListener::bind("127.0.0.1:0").await?;
         let _client = clumsy_runtime::net::TcpStream::connect(listener.local_addr()?).await?;
         let (peer, _) = listener.accept().await?;
-        let response = transport::respond(output, true, LocalSocket::new(peer), true, None).await?;
+        let response = transport::respond(output, true, LocalSocket::new(peer), transport::View::Local).await?;
         let generated = answer_text(
             generate(next(&mut receiver).await),
             &tokenizer,
@@ -1120,8 +1120,8 @@ async fn two_tools_share_one_admission_identity_budget_and_transaction() -> Resu
             let mut phases = Vec::new();
             let completed = loop {
                 match output.next().await.unwrap()? {
-                    Event::Item(item) => emitted.push(item),
-                    Event::Finished(result) => break result,
+                    Event::Item(item) => emitted.push(json!(item)),
+                    Event::Finished(result) => break WireResult::from(result),
                     Event::Answer(_) | Event::Thought { .. } => panic!("tool segments must not stream raw text"),
                     Event::Phase(phase) => phases.push(phase),
                 }
@@ -1774,7 +1774,7 @@ async fn thinking_session_history_mode_changes_and_cancellation_are_transactiona
         FinishReason::Eos,
     )
     .await;
-    let first = first.finish().await?;
+    let first = WireResult::from(first.finish().await?);
     assert_eq!(first.response["output"][0]["type"], "reasoning");
     assert_eq!(first.response["output"][1]["content"][0]["text"], "visible answer");
     let before = service.sessions.borrow().get(&id)?.value();
@@ -1813,7 +1813,7 @@ async fn thinking_session_history_mode_changes_and_cancellation_are_transactiona
     let job = generate(next(&mut receiver).await);
     assert!(job.meta.reasoning.is_some());
     answer_text(job, &tokenizer, "unfinished thought", FinishReason::TokenLimit).await;
-    let result = retry.finish().await?;
+    let result = WireResult::from(retry.finish().await?);
     assert_eq!(result.response["status"], "incomplete");
     assert_eq!(result.response["output"].as_array().unwrap().len(), 1);
     let session = service.sessions.borrow().get(&id)?.value();

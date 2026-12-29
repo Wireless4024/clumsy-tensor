@@ -90,75 +90,6 @@ impl ResponseMeta {
     pub fn reasoning_id(&self) -> String {
         self.id.replacen("resp_", "rs_", 1)
     }
-    pub fn initial(&self) -> Value {
-        let mut value = self.response(
-            0,
-            &Generated {
-                tokens: Vec::new(),
-                cached_tokens: 0,
-                finish: FinishReason::Eos,
-                admitted: None,
-                first: None,
-                last: None,
-                queued: Instant::now(),
-            },
-            reasoning::Text::Plain("".into()),
-            0,
-            None,
-        );
-        value["status"] = "in_progress".into();
-        value["incomplete_details"] = Value::Null;
-        value["output"] = json!([]);
-        value["usage"] = Value::Null;
-        value
-    }
-    pub fn response(
-        &self,
-        input_tokens: usize,
-        generated: &Generated,
-        text: reasoning::Text,
-        reasoning_tokens: usize,
-        plan: Option<&reasoning::Plan>,
-    ) -> Value {
-        let answer = text.answer();
-        let reasoning_open = answer.is_none();
-        let complete = generated.finish == FinishReason::Eos && !reasoning_open;
-        let output_tokens = generated.tokens.len();
-        let mut usage = openai::usage(input_tokens, output_tokens, generated.cached_tokens);
-        let status = if complete { "completed" } else { "incomplete" };
-        let message = |text: &str| {
-            json!({"id":self.item_id,"type":"message","role":"assistant","status":status,
-            "content":[{"type":"output_text","text":text,"annotations":[],"logprobs":[]}]})
-        };
-        let mut output = Vec::new();
-        if let Some(thought) = text.thought() {
-            usage["output_tokens_details"]["reasoning_tokens"] = reasoning_tokens.into();
-            output.push(reasoning::item(
-                &self.reasoning_id(),
-                thought,
-                if answer.is_some() { "completed" } else { "incomplete" },
-            ));
-        }
-        if let Some(answer) = answer {
-            output.push(message(answer));
-        }
-        let reasoning = self.reasoning.as_ref().map(|state| {
-            let mut value = state.value();
-            value["segments"] = json!(plan.into_iter().collect::<Vec<_>>());
-            value
-        });
-        json!({"id":self.id,"object":"response","created_at":self.created_at,"model":self.model,
-            "status":if complete {"completed"} else {"incomplete"},"error":null,
-            "incomplete_details":if complete {Value::Null} else {json!({"reason":if generated.finish == FinishReason::Eos && reasoning_open {"reasoning_end_missing"} else {"max_output_tokens"}})},
-            "instructions":self.instructions,"max_output_tokens":self.max_output_tokens,
-            "output":output,
-            "usage":usage,"reasoning":reasoning,
-            "store":false,"temperature":self.sampling.temperature(),"top_p":self.sampling.top_p(),"seed":self.sampling.seed(),
-            "tools":self.tools.tools,"tool_choice":if self.tools.tools.is_empty(){json!("none")}else{json!(self.tools.choice)},
-            "max_tool_calls":self.tools.max_calls,"parallel_tool_calls":self.tools.parallel,
-            "tool_residency":self.tools.residency,
-            "metadata":{},"text":{"format":{"type":"text"}},"truncation":"disabled","previous_response_id":null})
-    }
 }
 pub(super) struct Prepared {
     pub reasoning: Option<reasoning::State>,
@@ -175,7 +106,7 @@ pub(super) struct GenerationInput {
     pub reasoning: Option<reasoning::Plan>,
 }
 pub(super) struct Completed {
-    pub response: Value,
+    pub response: response::Body,
     pub metrics: Metrics,
     pub retention: output::Retention,
 }
@@ -186,7 +117,7 @@ pub(super) enum Event {
     // otherwise empty thought without adding a second event to the backlog.
     Thought { delta: Box<str>, answer: Option<Box<str>> },
     Answer(Box<str>),
-    Item(Value),
+    Item(response::Item),
     Phase(String),
     Finished(Completed),
 }
@@ -492,7 +423,8 @@ impl Service {
                 result=async {
                     let input_tokens=prepared.input.prompt.len();
                     let result=service.generate_input(&operation,prepared.input,false).await?;
-                    Ok(service.completed(&operation,input_tokens,result,None))
+                    let response = response::Generation::plain(&operation.meta,input_tokens,&result);
+                    Ok(service.completed(&operation,response,&result.generated,None))
                 }.fuse()=>result,
             };
             service.finish_operation(&operation, &result);
@@ -536,20 +468,13 @@ impl Service {
     pub fn completed(
         &self,
         operation: &Operation,
-        input_tokens: usize,
-        result: GenerationResult,
+        response: response::Generation,
+        generated: &Generated,
         compaction: Option<Value>,
     ) -> Completed {
-        let generated = &result.generated;
-        let metrics = self.generation_metrics(operation, input_tokens, generated, compaction);
+        let metrics = self.generation_metrics(operation, response.usage.input_tokens, generated, compaction);
         Completed {
-            response: operation.meta.response(
-                input_tokens,
-                generated,
-                result.text,
-                result.reasoning_tokens,
-                result.reasoning.as_ref(),
-            ),
+            response: response::Body::Generation(response),
             metrics,
             retention: operation.retention.clone(),
         }

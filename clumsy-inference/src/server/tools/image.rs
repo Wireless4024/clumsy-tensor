@@ -160,7 +160,10 @@ impl Input<'_> {
                 ));
             }
         };
-        canonical(&self.clumsy.call_id, &arguments, result)
+        Ok(canonical(&self.clumsy.call_id, &arguments, result)?
+            .into_iter()
+            .map(HistoryItem::Tool)
+            .collect())
     }
 }
 fn validate_png_result(encoded: &str, expected: usize) -> Result<(), ApiError> {
@@ -201,22 +204,22 @@ fn validate_png_result(encoded: &str, expected: usize) -> Result<(), ApiError> {
         Err(ApiError::invalid("input", "generated-image replay requires image-io"))
     }
 }
-fn canonical(call_id: &str, arguments: &Arguments, result: Value) -> Result<Vec<HistoryItem>, ApiError> {
+fn canonical(call_id: &str, arguments: &Arguments, result: Value) -> Result<[ToolItem; 2], ApiError> {
     let call_id: Rc<str> = call_id.into();
-    Ok(vec![
-        HistoryItem::Tool(ToolItem::FunctionCall {
+    Ok([
+        ToolItem::FunctionCall {
             id: format!("fc_{call_id}").into(),
             call_id: call_id.clone(),
             name: "image_generation".into(),
             arguments: serde_json::to_string(arguments).map_err(ApiError::internal)?.into(),
-            status: "completed".into(),
-        }),
-        HistoryItem::Tool(ToolItem::FunctionCallOutput {
+            status: CallStatus::Completed,
+        },
+        ToolItem::FunctionCallOutput {
             id: format!("fco_{call_id}").into(),
             call_id,
             output: result.to_string().into(),
-            status: "completed".into(),
-        }),
+            status: CallStatus::Completed,
+        },
     ])
 }
 
@@ -322,7 +325,7 @@ pub(super) fn complete(
     call_id: &str,
     arguments: &Arguments,
     generated: Result<image_generation::GeneratedImage, ApiError>,
-) -> Result<(Value, Vec<HistoryItem>), ApiError> {
+) -> Result<[Item; 3], ApiError> {
     #[cfg(feature = "image-io")]
     let completed = generated.and_then(|image| {
         use base64::{
@@ -367,12 +370,12 @@ pub(super) fn complete(
             (json!({"ok":false,"error":error}), None, None, Some(error))
         }
     };
-    let history = canonical(call_id, arguments, result)?;
+    let [call, result] = canonical(call_id, arguments, result)?;
     let item = json!({"type":"image_generation_call","id":format!("artifact_{call_id}"),
         "status":if error.is_some() {"failed"} else {"completed"},
         "output_format":"png","size":SIZE,"revised_prompt":arguments.prompt,"result":encoded,
         "clumsy":Metadata {call_id:call_id.into(),artifact},"error":error});
-    Ok((item, history))
+    Ok([Item::Tool(call), Item::ImageResult(result), Item::Image(Rc::new(item))])
 }
 
 #[cfg(all(test, feature = "image-io"))]
@@ -548,9 +551,17 @@ mod tests {
         let replay: Input<'_> = serde_json::from_str(&wire)?;
         let canonical = replay.history()?;
         let call = serde_json::to_value(&canonical[0])?;
-        let mut result = serde_json::to_value(&canonical[1])?;
-        let text = result["output"].take();
-        result["output"] = json!([{"type":"input_text","text":text}]);
+        let HistoryItem::Tool(record) = &canonical[1] else {
+            panic!("missing canonical image result")
+        };
+        let output = Item::ImageResult(record.clone());
+        let result = json!(output);
+        assert_eq!(
+            result["output"],
+            json!([{"type":"input_text","text":json!(record)["output"]}])
+        );
+        assert_eq!(json!(output.history()), json!(record));
+        assert!(Item::Image(Rc::new(image.clone())).history().is_none());
         let first = json!({"role":"user","content":"Draw a cube."});
         let last = json!({"role":"user","content":"What did you generate?"});
         let direct = history(vec![
@@ -631,7 +642,7 @@ mod tests {
                 serde_json::from_value(json!({"type":"function_call_output","call_id":"call_test","output":output}))?;
             assert!(
                 matches!(item.normalized(), ToolItem::FunctionCallOutput {id,output,status,..}
-                if id.as_ref() == "fco_call_test" && output.as_ref() == result && status.as_ref() == "completed")
+                if id.as_ref() == "fco_call_test" && output.as_ref() == result && status == CallStatus::Completed)
             );
         }
         for output in [

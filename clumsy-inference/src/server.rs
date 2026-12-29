@@ -122,6 +122,7 @@ mod query;
 mod reasoning;
 mod residency;
 mod resources;
+mod response;
 mod routes;
 mod schema;
 mod sessions;

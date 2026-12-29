@@ -154,5 +154,5 @@ pub(super) async fn session_response(
         ready = service.enter_session(id, &turn, &permit, &cancel).fuse() => ready?,
     }
     let output = service.start_session(id, turn, compact, permit.clone())?;
-    transport::respond(output, streaming, peer, true, None).await
+    transport::respond(output, streaming, peer, transport::View::Local).await
 }

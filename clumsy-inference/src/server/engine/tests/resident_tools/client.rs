@@ -294,7 +294,13 @@ async fn streamed_chat_reports_unknown_tool_as_a_request_error() -> Result<()> {
     let listener = clumsy_runtime::net::TcpListener::bind("127.0.0.1:0").await?;
     let _client = clumsy_runtime::net::TcpStream::connect(listener.local_addr()?).await?;
     let (peer, _) = listener.accept().await?;
-    let response = transport::respond(output, true, LocalSocket::new(peer), false, Some(false)).await?;
+    let response = transport::respond(
+        output,
+        true,
+        LocalSocket::new(peer),
+        transport::View::Chat { include_usage: false },
+    )
+    .await?;
     let text = call("007", 7).replace("function=lookup", "function=other");
     answer_text(
         generate(next(&mut receiver).await),
@@ -364,9 +370,12 @@ async fn client_choice_and_partial_calls_never_publish_an_executable_call() -> R
         let result = loop {
             match output.next().await {
                 Some(Ok(Event::Item(item))) => {
-                    calls += usize::from(item["type"] == "function_call");
+                    calls += usize::from(matches!(
+                        item,
+                        response::Item::Tool(tools::ToolItem::FunctionCall { .. })
+                    ));
                 }
-                Some(Ok(Event::Finished(done))) => break Ok(done.response),
+                Some(Ok(Event::Finished(done))) => break Ok(done.response.into_value()),
                 Some(Err(error)) => break Err(error),
                 Some(Ok(_)) => {}
                 None => panic!("missing terminal result"),
