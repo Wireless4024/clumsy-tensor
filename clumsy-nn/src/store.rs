@@ -357,23 +357,32 @@ impl VarStore {
             .map(|(name, _)| name.clone())
             .with_context(|| format!("unknown state {name}"))
     }
+    /// Bind an immutable mesh parameter by canonical name and exact ranges,
+    /// without manufacturing a mutable optimizer owner for it.
+    pub(crate) fn frozen_encoded(&self, name: &str, held: &Held) -> Result<Tensor> {
+        let state = self.state.try_borrow().context("named state is mutably borrowed")?;
+        let Some(Entry::EncodedParameter(value)) = state.entries.get(name) else {
+            bail!("expected an encoded parameter {name}");
+        };
+        ensure!(
+            !value.requires_grad()
+                && state.policies.get(name).is_some_and(|p| !p.enabled)
+                && state.held.get(name) == Some(held),
+            "frozen parameter mismatch for {name}"
+        );
+        Ok(value.clone())
+    }
+
     /// Canonical mutable parameters only; encoded weights are excluded.
     /// Aliases cannot make an optimizer update twice.
+    /// In training stores, frozen leaves are disabled in both collection and
+    /// individual lookups, without changing the declaration saved by the store.
     pub fn parameters(&self) -> Parameters {
         let state = self.state.borrow();
         let values = state
             .entries
             .iter()
-            .filter_map(|(name, value)| match value {
-                Entry::Parameter(value) => Some(NamedVar::new(
-                    name.clone(),
-                    value.clone(),
-                    state.policies.get(name).cloned().unwrap_or_default(),
-                    state.gradients.get(name).copied(),
-                    state.held.get(name).cloned(),
-                )),
-                _ => None,
-            })
+            .filter_map(|(name, entry)| self.parameter(&state, name, entry))
             .collect();
         Parameters::from_store(values, state.aliases.clone())
     }
@@ -384,13 +393,22 @@ impl VarStore {
             .entries
             .get_key_value(canonical)
             .with_context(|| format!("unknown parameter {name}"))?;
+        self.parameter(&state, name, entry)
+            .with_context(|| format!("state {name} is not a mutable parameter"))
+    }
+    fn parameter(&self, state: &State, name: &Rc<str>, entry: &Entry) -> Option<NamedVar> {
         let Entry::Parameter(value) = entry else {
-            bail!("state {name} is not a mutable parameter")
+            return None;
         };
-        Ok(NamedVar::new(
+        let mut policy = state.policies.get(name).cloned().unwrap_or_default();
+        // Ordinary untracked stores accept explicit gradients.
+        if self.track_gradients {
+            policy.enabled &= value.requires_grad();
+        }
+        Some(NamedVar::new(
             name.clone(),
             value.clone(),
-            state.policies.get(name).cloned().unwrap_or_default(),
+            policy,
             state.gradients.get(name).copied(),
             state.held.get(name).cloned(),
         ))
@@ -421,7 +439,8 @@ impl VarStore {
     ///
     /// A described value is saved with its description, and a checkpoint is restored only
     /// into a store that holds the same part of every value. An optimizer keeps the dims of
-    /// the whole value in its record and dense state for it.
+    /// the whole value in its record. For AdamW, the storage cut must respect the
+    /// chosen [moment policy](crate::MomentPolicy).
     pub fn declare_held(&self, name: &str, held: Held) -> Result<()> {
         let mut state = self.state.try_borrow_mut().context("named state is borrowed")?;
         let canonical = state.aliases.get(name).map_or(name, AsRef::as_ref);

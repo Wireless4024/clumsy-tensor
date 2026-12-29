@@ -3,6 +3,9 @@
 //! A row names no coordinate. Every coordinate that runs the region derives it from the same
 //! labels, so two rows can be compared before anything is exchanged.
 
+use std::collections::BinaryHeap;
+use std::sync::Arc;
+
 use clumsy_compute::ops::Operation;
 use sha2::{
     Digest as _,
@@ -23,7 +26,7 @@ use super::refusal::{
 };
 use super::rules::{
     adjoint,
-    cotangent_exchange,
+    cotangent_exchanges,
     declared_cotangent,
 };
 use super::{
@@ -39,7 +42,7 @@ use super::{
 /// tag, the order of fields, the magic or what is derived beside the row. A rulebook or an
 /// operation that changes moves the digest through the content of the row or of what is
 /// derived from it instead.
-const ENCODING: u32 = 1;
+const ENCODING: u32 = 4;
 
 /// The identity of an operation: its key and the version of its numerical contract.
 ///
@@ -72,6 +75,17 @@ impl OpKey {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InputBinding {
+    /// Canonical name of the stored input, unique within the row.
+    pub name: Box<str>,
+    /// Where the complete cotangent is assembled before returning to storage. None for a
+    /// frozen input. The input label itself says where storage lives.
+    pub gradient: Option<MeshLayout>,
+    /// The view passed to the region, not necessarily the view in storage.
+    pub compute: MeshLayout,
+}
+
 /// A value of a region. The inputs come first, then the result of each step in order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct ValueId(pub u32);
@@ -94,7 +108,7 @@ pub struct Step {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Use {
     pub step: u32,
-    pub operand: u8,
+    pub operand: usize,
 }
 
 /// One exchange between coordinates. Its index in the row is the entry of an
@@ -103,13 +117,13 @@ pub struct Use {
 pub enum ExchangeEntry {
     /// The transition this step performs.
     Forward { step: u32 },
-    /// The cotangents these uses send back to `value` are all spread one way, which is not the
-    /// way of the value's own cotangent, and `transition` brings their sum to it. It is derived
-    /// from the cotangents, not by reversing the forward entries.
+    /// One hop of a cotangent exchange. Consecutive entries with the same `uses`
+    /// carry a single sum from the layout those uses contribute through each
+    /// intermediate layout to the one `value` declares.
     Backward {
         value: ValueId,
         transition: Transition,
-        uses: Box<[Use]>,
+        uses: Arc<[Use]>,
     },
 }
 
@@ -117,11 +131,13 @@ pub enum ExchangeEntry {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SemanticPlan {
     mesh: MeshShape,
-    inputs: u32,
+    inputs: Box<[Option<InputBinding>]>,
     values: Box<[PlannedValue]>,
     steps: Box<[Step]>,
     entries: Box<[ExchangeEntry]>,
-    forward: u32,
+    // One incoming layout per backward entry. Mesh extents affect the labels, not the schedule.
+    incoming: Box<[MeshLayout]>,
+    pub(super) backward: Box<[ValueId]>,
     outputs: Box<[ValueId]>,
 }
 
@@ -132,7 +148,12 @@ impl SemanticPlan {
 
     /// How many of the values are inputs of the region.
     pub fn inputs(&self) -> usize {
-        self.inputs as usize
+        self.inputs.len()
+    }
+
+    /// The binding of a named state input. An ordinary operand has none.
+    pub fn binding(&self, input: usize) -> Option<&InputBinding> {
+        self.inputs.get(input)?.as_ref()
     }
 
     pub fn values(&self) -> &[PlannedValue] {
@@ -154,12 +175,16 @@ impl SemanticPlan {
         &self.entries
     }
 
+    fn backward_start(&self) -> usize {
+        self.entries.len() - self.incoming.len()
+    }
+
     pub fn forward_entries(&self) -> &[ExchangeEntry] {
-        &self.entries[..self.forward as usize]
+        &self.entries[..self.backward_start()]
     }
 
     pub fn backward_entries(&self) -> &[ExchangeEntry] {
-        &self.entries[self.forward as usize..]
+        &self.entries[self.backward_start()..]
     }
 
     /// The entry of the exchange step `step` performs, or `None` when it performs none.
@@ -181,8 +206,7 @@ impl SemanticPlan {
         if value.tracked { value.label.cotangent() } else { None }
     }
 
-    /// The backward entry that collects what operand slot `used` sends back, as its index in
-    /// [`Self::entries`].
+    /// The first entry of the exchange that collects what `used` sends back.
     pub fn backward_entry(&self, used: Use) -> Option<u32> {
         let lists =
             |entry: &ExchangeEntry| matches!(entry, ExchangeEntry::Backward { uses, .. } if uses.contains(&used));
@@ -206,46 +230,36 @@ impl SemanticPlan {
             values,
             steps,
             entries,
-            forward,
+            incoming,
+            backward,
             outputs,
         } = self;
         let mut out = Sink::default();
         out.bytes(b"clumsy.mesh.plan");
         out.u32(ENCODING);
         out.put(mesh);
-        out.u32(*inputs);
+        out.put(&inputs[..]);
         out.put(&values[..]);
         out.put(&steps[..]);
         out.put(&entries[..]);
-        out.u32(*forward);
+        out.put(&incoming[..]);
+        out.put(&backward[..]);
         out.put(&outputs[..]);
         // What the rulebook reads out of the row. Two builds that derive another cotangent
         // from the same row then differ here.
         for value in 0..values.len() as u32 {
             out.put(&self.cotangent(ValueId(value)));
         }
-        for entry in *forward..entries.len() as u32 {
-            out.put(&self.contribution(entry));
-        }
         out.into_bytes()
     }
 
-    /// The label of what each coordinate hands to backward entry `entry`: the cotangent its
-    /// uses send back, before the entry's transition brings it to the value's own.
+    /// The incoming label of this hop, including the effects of any earlier hops.
     pub fn contribution(&self, entry: u32) -> Option<ValueLabel> {
-        let ExchangeEntry::Backward { value, uses, .. } = self.entries.get(entry as usize)? else {
+        let ExchangeEntry::Backward { value, .. } = self.entries.get(entry as usize)? else {
             return None;
         };
-        let used = uses.first()?;
-        let step = self.steps.get(used.step as usize)?;
-        let labels: Vec<&ValueLabel> = step
-            .operands
-            .iter()
-            .map(|&operand| &self.values[operand.0 as usize].label)
-            .collect();
-        let layout = adjoint(&step.class, &labels).ok()?.get(used.operand as usize)?.clone();
         Some(ValueLabel {
-            layout,
+            layout: self.incoming[entry as usize - self.backward_start()].clone(),
             ..self.cotangent(*value)?
         })
     }
@@ -254,17 +268,17 @@ impl SemanticPlan {
 /// The row of a region while it is being recorded.
 pub(super) struct PlanBuilder {
     mesh: MeshShape,
-    inputs: u32,
+    inputs: Box<[Option<InputBinding>]>,
     values: Vec<PlannedValue>,
     steps: Vec<Step>,
 }
 
 impl PlanBuilder {
-    pub(super) fn new(mesh: MeshShape, inputs: Vec<PlannedValue>) -> Self {
+    pub(super) fn new(mesh: MeshShape, inputs: Box<[Option<InputBinding>]>, values: Vec<PlannedValue>) -> Self {
         Self {
             mesh,
-            inputs: inputs.len() as u32,
-            values: inputs,
+            inputs,
+            values,
             steps: Vec::new(),
         }
     }
@@ -304,7 +318,7 @@ impl PlanBuilder {
             .filter(|(step, _)| matches!(&step.class, OpClass::Transition(transition) if transition.exchanges()))
             .map(|(_, step)| ExchangeEntry::Forward { step })
             .collect();
-        let forward = entries.len() as u32;
+        let mut incoming = Vec::new();
 
         let mut reached = vec![false; self.values.len()];
         for output in &outputs {
@@ -312,10 +326,7 @@ impl PlanBuilder {
         }
         let mut contributions: Vec<Vec<(Use, MeshLayout)>> = vec![Vec::new(); self.values.len()];
         for value in (0..self.values.len()).rev() {
-            // Every use of a value comes after the step that produces it, so by now each use
-            // has said what it sends back.
-            entries.extend(self.backward(value, core::mem::take(&mut contributions[value]))?);
-            let Some(index) = value.checked_sub(self.inputs as usize) else {
+            let Some(index) = value.checked_sub(self.inputs.len()) else {
                 continue;
             };
             if !(reached[value] && self.values[value].tracked) {
@@ -337,28 +348,69 @@ impl PlanBuilder {
                     reached[source.0 as usize] = true;
                     let used = Use {
                         step: index as u32,
-                        operand: operand as u8,
+                        operand,
                     };
                     contributions[source.0 as usize].push((used, cotangent));
                 }
             }
         }
+        // Seed all outputs first. Each operand is ready as soon as its last
+        // reachable use has run, even when it is an input (or a chain of
+        // placement transitions) numbered before the rest of the model.
+        // Drain those returns before computing another local VJP. Break ties
+        // in reverse row order, independently of local seeds and ownership.
+        let priority = |value: usize| {
+            let local = value
+                .checked_sub(self.inputs.len())
+                .is_some_and(|step| !matches!(self.steps[step].class, OpClass::Transition(_)));
+            (!local, value)
+        };
+        let mut pending: Vec<_> = contributions.iter().map(Vec::len).collect();
+        let mut ready = BinaryHeap::new();
+        for (value, &count) in pending.iter().enumerate() {
+            if count == 0 && self.values[value].tracked && (reached[value] || value < self.inputs.len()) {
+                ready.push(priority(value));
+            }
+        }
+        let mut backward = Vec::new();
+        while let Some((_, value)) = ready.pop() {
+            backward.push(ValueId(value as u32));
+            for (entry, layout) in self.backward(value, core::mem::take(&mut contributions[value]))? {
+                entries.push(entry);
+                incoming.push(layout);
+            }
+            if let Some(step) = value.checked_sub(self.inputs.len()) {
+                for operand in &self.steps[step].operands {
+                    let index = operand.0 as usize;
+                    if self.values[index].tracked {
+                        pending[index] -= 1;
+                        if pending[index] == 0 {
+                            ready.push(priority(index));
+                        }
+                    }
+                }
+            }
+        }
         Ok(SemanticPlan {
             mesh: self.mesh,
-            inputs: self.inputs,
+            inputs: self.inputs.clone(),
             values: self.values.as_slice().into(),
             steps: self.steps.as_slice().into(),
             entries: entries.into(),
-            forward,
+            incoming: incoming.into(),
+            backward: backward.into(),
             outputs,
         })
     }
 
     /// The exchanges one value's cotangent needs. Uses whose contribution is spread like the
     /// value's own cotangent add it where it is. The others are grouped by how theirs is spread,
-    /// so the members of a group can be added where they are, and each group gets the transition
-    /// that brings its sum to the value.
-    fn backward(&self, value: usize, mut uses: Vec<(Use, MeshLayout)>) -> Result<Vec<ExchangeEntry>, Refusal> {
+    /// so the members of a group add locally before crossing any axis.
+    fn backward(
+        &self,
+        value: usize,
+        mut uses: Vec<(Use, MeshLayout)>,
+    ) -> Result<Vec<(ExchangeEntry, MeshLayout)>, Refusal> {
         uses.sort_by_key(|(used, _)| *used);
         let Some(&(first, _)) = uses.first() else {
             return Ok(Vec::new());
@@ -372,37 +424,55 @@ impl PlanBuilder {
         };
         let declared =
             declared_cotangent(&self.values[value].label.layout).map_err(|error| refuse(first, error.into()))?;
-        let mut groups: Vec<(Transition, &MeshLayout, Vec<Use>)> = Vec::new();
-        for (used, contributed) in &uses {
-            let exchange = cotangent_exchange(contributed, &declared).map_err(|axis| {
+        let mut groups: Vec<(MeshLayout, Vec<Use>)> = Vec::new();
+        for (used, contributed) in uses {
+            match groups.iter_mut().find(|(layout, _)| *layout == contributed) {
+                Some((_, members)) => members.push(used),
+                None => groups.push((contributed, vec![used])),
+            }
+        }
+        let mut entries = Vec::new();
+        for (mut layout, members) in groups {
+            let used = members[0];
+            let hops = cotangent_exchanges(&layout, &declared).map_err(|axis| {
                 let cause = Cause::Illegal {
                     rule: Rule::CotangentSpreads,
                     operand: used.operand,
                     axis,
-                    lowering: Lowering::Missing(Algorithm::MultiAxisCotangent),
+                    lowering: Lowering::Missing(Algorithm::Reshard),
                 };
-                refuse(*used, cause)
+                refuse(used, cause)
             })?;
-            let Some(transition) = exchange else {
-                continue;
-            };
-            let same = |(grouped, spread, _): &&mut (Transition, &MeshLayout, Vec<Use>)| {
-                *grouped == transition && *spread == contributed
-            };
-            match groups.iter_mut().find(same) {
-                Some((_, _, members)) => members.push(*used),
-                None => groups.push((transition, contributed, vec![*used])),
+            let uses: Arc<[Use]> = members.into();
+            for transition in hops {
+                let axis = transition.axis();
+                let next = layout
+                    .clone()
+                    .placed_like(axis, &declared)
+                    .map_err(|error| refuse(used, error.into()))?;
+                let entry = ExchangeEntry::Backward {
+                    value: ValueId(value as u32),
+                    transition,
+                    uses: uses.clone(),
+                };
+                entries.push((entry, layout));
+                layout = next;
             }
         }
-        let value = ValueId(value as u32);
-        Ok(groups
-            .into_iter()
-            .map(|(transition, _, uses)| ExchangeEntry::Backward {
-                value,
-                transition,
-                uses: uses.into(),
-            })
-            .collect())
+        Ok(entries)
+    }
+}
+
+impl Canon for InputBinding {
+    fn canon(&self, out: &mut Sink) {
+        let Self {
+            name,
+            gradient,
+            compute,
+        } = self;
+        out.bytes(name.as_bytes());
+        out.put(gradient);
+        out.put(compute);
     }
 }
 
@@ -442,7 +512,7 @@ impl Canon for Use {
     fn canon(&self, out: &mut Sink) {
         let Self { step, operand } = self;
         out.u32(*step);
-        out.u8(*operand);
+        out.size(*operand);
     }
 }
 

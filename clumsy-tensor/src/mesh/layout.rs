@@ -164,6 +164,16 @@ impl MeshLayout {
         })
     }
 
+    /// The executor requires at least one element on each holder of a shard.
+    pub(super) fn empty_shard(&self) -> Option<MeshAxis> {
+        MeshAxis::ALL.into_iter().find(|&axis| match self.spread(axis) {
+            Some(Spread::Shard { pieces, .. }) => {
+                (0..self.mesh.extent(axis)).any(|holder| pieces.held_by(holder).is_empty())
+            }
+            _ => false,
+        })
+    }
+
     /// The pieces `coord` holds of the tensor axis that `axis` shards.
     ///
     /// `None` when the value is not sharded along `axis` or does not exist at `coord`.

@@ -233,7 +233,7 @@ async fn declared(mesh: MeshShape, pieces: &Arc<PieceMap>, dtype: DType, tracked
             dims: DIMS[input].into(),
             format: StorageFormat::Dense(dtype),
         };
-        Declared { label, tracked }
+        Declared::new(label, tracked)
     });
     Ok(Rc::new(dry_run(mesh, inputs, block).await?))
 }
@@ -549,11 +549,8 @@ fn a_member_of_a_gang_of_processes() {
         };
         let at = coord.index(SLICE);
         let device = named.as_ref().unwrap_or(&Device::Cpu);
-        // One gang of several processes has no windows, and no member of it opens them.
-        assert!(!world.opens());
-        if world.setting("window").is_some() {
-            world.open(0, b"").await?;
-        }
+        assert_eq!(world.opens(), bootstrap.slot == 0);
+        assert_eq!(world.coord_of(0, bootstrap.slot), Some(coord));
         // The member a job names is killed in the first incarnation of its gang, while it
         // holds an input on its device and its peers wait to hear from it.
         let dies = world.setting("dies").map(|slot| slot.parse::<u32>().unwrap());
@@ -935,22 +932,6 @@ fn the_processes_of_a_gang_compute_what_the_slices_of_one_thread_do() {
         if members == 3 {
             let settings = Entries::new([("seats", "2")]).unwrap();
             let job = Job { settings, ..job };
-            program.stderr(Stdio::null());
-            let ended = launch(&job, &mut program).unwrap();
-            assert!(matches!(ended, End::Refused { .. }), "{ended:?}");
-        } else {
-            // So is a program that opens a window in one gang: its members have no way to
-            // tell each other what they found, and another attempt would have none either.
-            let settings = Entries::new([("window", "open")]).unwrap();
-            let job = Job {
-                settings,
-                restarts: 1,
-                lineage: None,
-                base: None,
-                holds: Box::default(),
-                trace: None,
-                ..job
-            };
             program.stderr(Stdio::null());
             let ended = launch(&job, &mut program).unwrap();
             assert!(matches!(ended, End::Refused { .. }), "{ended:?}");
@@ -1627,7 +1608,7 @@ async fn replicated_row(rank: usize, dtype: DType) -> Result<Rc<SemanticPlan>> {
     let inputs = core::array::from_fn(|input| {
         if input == 0 {
             let label = samples_of(rank, dtype);
-            return Declared { label, tracked: true };
+            return Declared::new(label, true);
         }
         let along_slice = match CUT[input] {
             Some(tensor_axis) => Spread::Shard {
@@ -1643,7 +1624,7 @@ async fn replicated_row(rank: usize, dtype: DType) -> Result<Rc<SemanticPlan>> {
             dims: dims[input].into(),
             format: StorageFormat::Dense(dtype),
         };
-        Declared { label, tracked: true }
+        Declared::new(label, true)
     });
     Ok(Rc::new(dry_run(mesh, inputs, block).await?))
 }
@@ -1815,7 +1796,7 @@ fn a_member_of_a_job_of_gangs() {
         let plan = match bootstrap.job.get("row") {
             Some("reduced") => {
                 let label = samples_of(2, dtype);
-                Rc::new(dry_run(mesh, [Declared { label, tracked: false }], reduced).await?)
+                Rc::new(dry_run(mesh, [Declared::new(label, false)], reduced).await?)
             }
             // The row of a mesh with one replica more than the job has gangs.
             Some("wide") => {
@@ -1827,7 +1808,7 @@ fn a_member_of_a_job_of_gangs() {
                     dims: sampled(2)[0].into(),
                     format: StorageFormat::Dense(dtype),
                 };
-                Rc::new(dry_run(wide, [Declared { label, tracked: false }], activated).await?)
+                Rc::new(dry_run(wide, [Declared::new(label, false)], activated).await?)
             }
             _ => replicated_row(RANK, dtype).await?,
         };
@@ -1882,8 +1863,8 @@ fn a_member_of_a_job_of_gangs() {
                 // opens one.
                 Some("awaits") if world.opens() => drop(world.opened().await?),
                 Some("intrudes") if !world.opens() => drop(world.open(committed, b"").await?),
-                // Nothing but the sum of an input's cotangent goes to another gang, and a
-                // gang gives that sum the term of its own replica.
+                // Point-to-point traffic stays inside a gang. A gang contributes
+                // only its own replica's term to a window sum.
                 Some("crosses") => {
                     let key = ExchangeKey::new(window.number, 0, coord, abroad);
                     world.exchange().send(key, &term).await?;
@@ -1929,8 +1910,7 @@ fn a_member_of_a_job_of_gangs() {
             }
             match (outcome.verdict, window.sealed.len()) {
                 // The same operations on the same bytes in the same order, with the other
-                // replicas in other gangs: the member of gang 0 adds the terms as each
-                // coordinate would.
+                // replicas in other gangs: the reducer adds the terms as each coordinate would.
                 (Verdict::Commit, 3) => assert_eq!(seen_values(&[seen]).await?, alone),
                 // The sums of a window that is sealed without a gang have no term of its
                 // replica: they are those of an owner whose samples of that replica send
@@ -2043,11 +2023,7 @@ fn the_gangs_of_a_job_compute_what_the_replicas_of_one_thread_do() {
             "intrudes",
             "the member in slot 0 of gang 0 opens the windows of a job",
         ),
-        (
-            "misuse",
-            "crosses",
-            "crosses between gangs, where only the sum of an input's cotangent does",
-        ),
+        ("misuse", "crosses", "crosses between gangs outside a window collective"),
         (
             "misuse",
             "strays",
@@ -2059,7 +2035,7 @@ fn the_gangs_of_a_job_compute_what_the_replicas_of_one_thread_do() {
         (
             "misuse",
             "sums",
-            "adds a cotangent across gangs outside a window of its number",
+            "exchanges data across gangs outside a window of its number",
         ),
     ];
     for (name, value, cause) in refused {

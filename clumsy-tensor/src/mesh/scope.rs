@@ -13,6 +13,11 @@ use std::rc::Rc;
 use anyhow::Context as _;
 
 use super::handoff::Underway;
+use super::local::{
+    LocalLayout,
+    LocalOperation,
+    LocalStep,
+};
 use super::plan::PlanBuilder;
 use super::refusal::{
     Cause,
@@ -22,15 +27,18 @@ use super::refusal::{
     RefusedAt,
 };
 use super::rules::{
+    Slot,
     compose,
-    shards_fit,
+    slot,
 };
 use super::tape::Tape;
 use super::value::Handle;
 use super::{
     Exchange,
+    InputBinding,
     MeshAxis,
     MeshCoord,
+    MeshLayout,
     MeshShape,
     MeshValue,
     OpClass,
@@ -39,7 +47,6 @@ use super::{
     RegionOutput,
     Run,
     SemanticPlan,
-    Spread,
     Step,
     ValueId,
     ValueLabel,
@@ -87,9 +94,126 @@ pub(super) struct Recorded {
 /// An input of a region as its author declares it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Declared {
+    /// The value as supplied to [`follow`] and returned by [`Run::backward`].
     pub label: ValueLabel,
     /// Whether a cotangent flows back to it.
     pub tracked: bool,
+    /// Named state may have different storage, reduction and compute layouts.
+    pub binding: Option<InputBinding>,
+}
+
+impl Declared {
+    /// An ordinary operand, used where it is supplied.
+    pub fn new(label: ValueLabel, tracked: bool) -> Self {
+        Self {
+            label,
+            tracked,
+            binding: None,
+        }
+    }
+
+    /// Validate one declaration independently of the other inputs of the row.
+    pub fn check(&self) -> Result<(), InputFault> {
+        let Self {
+            label,
+            tracked,
+            binding,
+        } = self;
+        let check = |layout: &MeshLayout| {
+            if layout.mesh() != label.layout.mesh() {
+                Err(InputFault::OtherMesh)
+            } else if !layout.shards_fit(&label.dims) {
+                Err(InputFault::Shape)
+            } else if layout.partial_kind().is_some() {
+                Err(InputFault::Partial)
+            } else if binding.is_some()
+                && let Some(axis) = layout.empty_shard()
+            {
+                Err(InputFault::EmptyShard(axis))
+            } else {
+                Ok(())
+            }
+        };
+        check(&label.layout)?;
+        if matches!(label.format, crate::StorageFormat::Encoded(_)) {
+            if !label.local_format() || label.format.bytes_for_shape(&label.dims).is_err() {
+                return Err(InputFault::Shape);
+            }
+            if binding.as_ref().is_some_and(|binding| binding.compute != label.layout) {
+                return Err(InputFault::Placement);
+            }
+        }
+        if *tracked && label.cotangent().is_none() {
+            return Err(InputFault::Cotangent);
+        }
+        if let Some(binding) = binding {
+            if binding.name.is_empty() || binding.gradient.is_some() != *tracked {
+                return Err(InputFault::Binding);
+            }
+            let mut from = &label.layout;
+            for to in binding.gradient.iter().chain([&binding.compute]) {
+                check(to)?;
+                // A broadcast can leave a pin, but no transition moves a value onto one.
+                if MeshAxis::ALL
+                    .into_iter()
+                    .any(|axis| matches!(slot(to, axis), Slot::At(root) if slot(from, axis) != Slot::At(root)))
+                {
+                    return Err(InputFault::Placement);
+                }
+                from = to;
+            }
+        }
+        Ok(())
+    }
+}
+
+impl InputBinding {
+    // Lower both edges to ordinary steps. The adjoints visit the gradient view first and
+    // return only the pieces of the stored input. Equal layouts add no step to the row.
+    async fn present(&self, value: &mut MeshValue, storage: &MeshLayout) -> crate::Result<()> {
+        let mut from = storage;
+        for to in self.gradient.iter().chain([&self.compute]) {
+            let changed = |&axis: &MeshAxis| slot(from, axis) != slot(to, axis);
+            // Free every changing tensor axis before cutting any of them: two mesh axes
+            // can trade the tensor axes they cut.
+            for axis in MeshAxis::ALL.into_iter().filter(changed) {
+                match slot(from, axis) {
+                    Slot::At(root) => *value = value.broadcast_from(axis, root).await?,
+                    Slot::Shard { .. } => *value = value.all_gather(axis).await?,
+                    _ => {}
+                }
+            }
+            for axis in MeshAxis::ALL.into_iter().filter(changed) {
+                if let Slot::Shard { tensor_axis, pieces } = slot(to, axis) {
+                    *value = value.take_shard(axis, tensor_axis, pieces.clone()).await?;
+                }
+            }
+            from = to;
+        }
+        Ok(())
+    }
+}
+
+// Conversion must preserve port order, including at the optimizer boundary.
+mod sealed {
+    pub trait Inputs<T> {}
+    impl<T, const N: usize> Inputs<T> for [T; N] {}
+    impl<T> Inputs<T> for Box<[T]> {}
+}
+
+/// A region can bind a fixed list (`[MeshValue; N]`) or an inventory whose
+/// length comes from the model (`Box<[MeshValue]>`). Declarations, local
+/// payloads and returned cotangents have the same arity as the handles.
+pub trait RegionInputs<T = MeshValue>: sealed::Inputs<T> + TryFrom<Vec<T>> + AsRef<[T]> + AsMut<[T]> {
+    type Ports<U>: RegionInputs<U>;
+}
+
+impl<T, const N: usize> RegionInputs<T> for [T; N] {
+    type Ports<U> = [U; N];
+}
+
+impl<T> RegionInputs<T> for Box<[T]> {
+    type Ports<U> = Box<[U]>;
 }
 
 /// Derive the plan row of `region` from the labels of its inputs. Nothing is computed: each
@@ -104,38 +228,54 @@ pub struct Declared {
 /// A region takes its steps one at a time: it awaits each before it starts the next. The row
 /// lists them in that order, and a run that starts two at once may meet them in another one and
 /// be refused.
-pub async fn dry_run<const I: usize, const O: usize>(
+pub async fn dry_run<I: RegionInputs, const O: usize>(
     mesh: MeshShape,
-    inputs: [Declared; I],
-    region: impl AsyncFnOnce([MeshValue; I]) -> crate::Result<[RegionOutput; O]>,
+    inputs: I::Ports<Declared>,
+    region: impl AsyncFnOnce(I) -> crate::Result<[RegionOutput; O]>,
 ) -> crate::Result<SemanticPlan> {
-    let mut values = Vec::with_capacity(I);
-    for (input, Declared { label, tracked }) in inputs.into_iter().enumerate() {
-        let fault = if label.layout.mesh() != mesh {
+    let inputs = inputs.as_ref();
+    let mut names = std::collections::BTreeSet::new();
+    for (input, declared) in inputs.iter().enumerate() {
+        let fault = if declared.label.layout.mesh() != mesh {
             Some(InputFault::OtherMesh)
-        } else if !shards_fit(&label) {
-            Some(InputFault::Shape)
-        } else if label.layout.partial_kind().is_some() {
-            Some(InputFault::Partial)
-        } else if tracked && label.cotangent().is_none() {
-            Some(InputFault::Cotangent)
+        } else if declared
+            .binding
+            .as_ref()
+            .is_some_and(|binding| !names.insert(&binding.name))
+        {
+            Some(InputFault::Binding)
         } else {
-            None
+            declared.check().err()
         };
         if let Some(fault) = fault {
             let input = input as u32;
             return Err(Refusal::from(Cause::Input { input, fault }).into());
         }
-        values.push(PlannedValue { label, tracked });
     }
+    let bindings = inputs.iter().map(|input| input.binding.clone()).collect();
+    let values = inputs
+        .iter()
+        .map(|input| PlannedValue {
+            label: input.label.clone(),
+            tracked: input.tracked,
+        })
+        .collect();
     let id = NEXT_SCOPE.fetch_add(1, Ordering::Relaxed);
     let scope = Scope {
         id,
-        mode: Mode::Record(RefCell::new(PlanBuilder::new(mesh, values))),
+        mode: Mode::Record(RefCell::new(PlanBuilder::new(mesh, bindings, values))),
     };
-    let handles = core::array::from_fn(|input| MeshValue::input(id, ValueId(input as u32), None));
+    let handles = (0..inputs.len())
+        .map(|input| MeshValue::input(id, ValueId(input as u32), None))
+        .collect::<Vec<_>>();
+    let mut handles = I::try_from(handles).ok().context("wrong region arity")?;
     SCOPE
         .scope(scope, async move {
+            for (value, input) in handles.as_mut().iter_mut().zip(inputs) {
+                if let Some(binding) = &input.binding {
+                    binding.present(value, &input.label.layout).await?;
+                }
+            }
             let outputs = region(handles).await?;
             SCOPE.with(|scope| scope.close(&outputs)?.context("a dry run closes with its row"))
         })
@@ -163,14 +303,14 @@ pub async fn dry_run<const I: usize, const O: usize>(
 /// starts at the first poll of this future. The poison is the exchange's and stays: every
 /// other pass in flight on it ends as well and no later one is carried, so trying again takes
 /// a new exchange.
-pub async fn follow<const I: usize, const O: usize>(
+pub async fn follow<I: RegionInputs, const O: usize>(
     plan: &Rc<SemanticPlan>,
     coord: MeshCoord,
     pass: u64,
     device: &Device,
     exchange: Rc<dyn Exchange>,
-    inputs: [Option<Tensor>; I],
-    region: impl AsyncFnOnce([MeshValue; I]) -> crate::Result<[RegionOutput; O]>,
+    inputs: I::Ports<Option<Tensor>>,
+    region: impl AsyncFnOnce(I) -> crate::Result<[RegionOutput; O]>,
 ) -> crate::Result<Run<I, O>> {
     let underway = Underway::new(exchange.clone());
     let run = seat_and_run(plan, coord, pass, device, exchange, inputs, region);
@@ -179,34 +319,30 @@ pub async fn follow<const I: usize, const O: usize>(
     underway.end(run.await)
 }
 
-async fn seat_and_run<const I: usize, const O: usize>(
+async fn seat_and_run<I: RegionInputs, const O: usize>(
     plan: &Rc<SemanticPlan>,
     coord: MeshCoord,
     pass: u64,
     device: &Device,
     exchange: Rc<dyn Exchange>,
-    inputs: [Option<Tensor>; I],
-    region: impl AsyncFnOnce([MeshValue; I]) -> crate::Result<[RegionOutput; O]>,
+    inputs: I::Ports<Option<Tensor>>,
+    region: impl AsyncFnOnce(I) -> crate::Result<[RegionOutput; O]>,
 ) -> crate::Result<Run<I, O>> {
+    let inputs = inputs.as_ref();
     let mesh = plan.mesh();
     mesh.check(coord)?;
     for (value, planned) in plan.values().iter().enumerate() {
-        for axis in MeshAxis::ALL {
-            let Some(Spread::Shard { pieces, .. }) = planned.label.layout.spread(axis) else {
-                continue;
-            };
-            if (0..mesh.extent(axis)).any(|holder| pieces.held_by(holder).is_empty()) {
-                let value = value as u32;
-                return Err(Refusal::from(Cause::EmptyShard { value, axis }).into());
-            }
+        if let Some(axis) = planned.label.layout.empty_shard() {
+            let value = value as u32;
+            return Err(Refusal::from(Cause::EmptyShard { value, axis }).into());
         }
     }
     let refuse = |input: usize, fault| {
         let input = input as u32;
         Refusal::from(Cause::Input { input, fault })
     };
-    if plan.inputs() != I {
-        return Err(refuse(plan.inputs().min(I), InputFault::Count).into());
+    if plan.inputs() != inputs.len() {
+        return Err(refuse(plan.inputs().min(inputs.len()), InputFault::Count).into());
     }
     for (input, local) in inputs.iter().enumerate() {
         let label = &plan.values()[input].label;
@@ -238,15 +374,15 @@ async fn seat_and_run<const I: usize, const O: usize>(
         exchange,
         tape: Tape::new(plan),
     };
-    let mut locals = Vec::with_capacity(I);
+    let mut handles = Vec::with_capacity(inputs.len());
     for (input, local) in inputs.iter().enumerate() {
-        locals.push(match local {
+        let local = match local {
             Some(local) => Some(seat.cut(ValueId(input as u32), local)?),
             None => None,
-        });
+        };
+        handles.push(MeshValue::input(id, ValueId(input as u32), local));
     }
-    let mut locals = locals.into_iter();
-    let handles = core::array::from_fn(|input| MeshValue::input(id, ValueId(input as u32), locals.next().flatten()));
+    let mut handles = I::try_from(handles).map_err(|_| refuse(0, InputFault::Count))?;
     let scope = Scope {
         id,
         mode: Mode::Follow {
@@ -256,6 +392,11 @@ async fn seat_and_run<const I: usize, const O: usize>(
     };
     let mut outputs = SCOPE
         .scope(scope, async move {
+            for (input, value) in handles.as_mut().iter_mut().enumerate() {
+                if let Some(binding) = plan.binding(input) {
+                    binding.present(value, &plan.values()[input].label.layout).await?;
+                }
+            }
             let outputs = region(handles).await?;
             SCOPE.with(|scope| scope.close(&outputs))?;
             Ok::<_, anyhow::Error>(outputs.map(RegionOutput::into_local))
@@ -266,15 +407,77 @@ async fn seat_and_run<const I: usize, const O: usize>(
             *tensor = seat.hand_out(plan.outputs()[output], tensor)?;
         }
     }
-    Ok(Run { seat, outputs })
+    Ok(Run {
+        seat,
+        outputs,
+        inputs: core::marker::PhantomData,
+    })
 }
 
 /// Check one operation of the current region and record it as the next step. `partial` is the
 /// outcome the caller's return type states.
 pub(super) fn record(op: OpKey, class: OpClass, operands: &[Handle], partial: bool) -> Result<Recorded, Refusal> {
     SCOPE
-        .try_with(|scope| scope.record(op, class, operands, partial))
+        .try_with(|scope| {
+            let at = scope.at(op);
+            let operands = scope.operands(at, operands)?;
+            scope.record(at, class, operands, Outcome::Typed(partial))
+        })
         .unwrap_or_else(|| Err(Cause::NoPlan.into()))
+}
+
+/// Build the same signature in both modes. Nothing from the current coordinate
+/// (not even whether it holds an input) enters the operation's declaration.
+pub(super) fn record_local<Op: LocalOperation>(
+    operation: &Op,
+    operands: &[Handle],
+) -> Result<(Recorded, Op, LocalLayout), Refusal> {
+    let op = OpKey::of::<Op>();
+    SCOPE
+        .try_with(|scope| {
+            let at = scope.at(op);
+            let operands = scope.operands(at, operands)?;
+            let bind = |labels: Vec<&ValueLabel>| {
+                let (step, bound) = LocalStep::bind(operation, &labels)?;
+                let resolved = step.resolve(&labels)?;
+                Ok((step, bound, resolved))
+            };
+            let (step, bound, resolved) = match &scope.mode {
+                Mode::Record(plan) => {
+                    let plan = plan.borrow();
+                    bind(operands.iter().map(|&id| &plan.value(id).label).collect())
+                }
+                Mode::Follow { seat, .. } => bind(
+                    operands
+                        .iter()
+                        .map(|id| &seat.plan.values()[id.0 as usize].label)
+                        .collect(),
+                ),
+            }
+            .map_err(|cause| Refusal { at: Some(at), cause })?;
+            let recorded = scope.record(at, OpClass::Local(step), operands, Outcome::Local(&resolved.label))?;
+            Ok((recorded, bound, resolved))
+        })
+        .unwrap_or_else(|| Err(Cause::NoPlan.into()))
+}
+
+// Built-ins ask for a whole value or a partial by return type. A local operation
+// derives its label together with the unit maps it needs to execute.
+enum Outcome<'a> {
+    Typed(bool),
+    Local(&'a ValueLabel),
+}
+
+impl Outcome<'_> {
+    fn check(&self, label: &ValueLabel) -> Result<(), Cause> {
+        match self {
+            Self::Typed(partial) if label.layout.partial_kind().is_some() != *partial => Err(Cause::WrongOutcome {
+                expected_partial: *partial,
+            }),
+            Self::Local(expected) if *expected != label => Err(Cause::Strayed),
+            _ => Ok(()),
+        }
+    }
 }
 
 impl Scope {
@@ -286,21 +489,31 @@ impl Scope {
         }
     }
 
-    fn record(&self, op: OpKey, class: OpClass, operands: &[Handle], partial: bool) -> Result<Recorded, Refusal> {
+    fn at(&self, op: OpKey) -> RefusedAt {
         let step = match &self.mode {
             Mode::Record(plan) => plan.borrow().next_step(),
             Mode::Follow { next, .. } => next.get(),
         };
-        let at = Some(RefusedAt { step, op });
-        let refuse = |refusal: Refusal| Refusal { at, ..refusal };
-        let operands = operands
+        RefusedAt { step, op }
+    }
+
+    fn operands(&self, at: RefusedAt, operands: &[Handle]) -> Result<Box<[ValueId]>, Refusal> {
+        operands
             .iter()
             .map(|&operand| self.own(operand))
             .collect::<Result<Box<[_]>, _>>()
-            .map_err(refuse)?;
-        let wrong_outcome = Cause::WrongOutcome {
-            expected_partial: partial,
-        };
+            .map_err(|error| Refusal { at: Some(at), ..error })
+    }
+
+    fn record(
+        &self,
+        at: RefusedAt,
+        class: OpClass,
+        operands: Box<[ValueId]>,
+        outcome: Outcome<'_>,
+    ) -> Result<Recorded, Refusal> {
+        let RefusedAt { op, step } = at;
+        let refuse = |error: Refusal| Refusal { at: Some(at), ..error };
         match &self.mode {
             Mode::Record(plan) => {
                 let mut plan = plan.borrow_mut();
@@ -316,11 +529,15 @@ impl Scope {
                         return Err(refuse(Cause::Draw(fault).into()));
                     }
                 }
-                let labels: Vec<&ValueLabel> = operands.iter().map(|&operand| &plan.value(operand).label).collect();
-                let label = compose(&class, &labels).map_err(refuse)?;
-                if label.layout.partial_kind().is_some() != partial {
-                    return Err(refuse(wrong_outcome.into()));
-                }
+                let label = match outcome {
+                    Outcome::Typed(_) => {
+                        let labels: Vec<_> = operands.iter().map(|&operand| &plan.value(operand).label).collect();
+                        let label = compose(&class, &labels).map_err(refuse)?;
+                        outcome.check(&label).map_err(|cause| refuse(cause.into()))?;
+                        label
+                    }
+                    Outcome::Local(label) => label.clone(),
+                };
                 // A step is on the tape when recording is on, its result can have a cotangent
                 // and one can reach an operand.
                 let tracked = crate::recording::enabled()
@@ -338,12 +555,9 @@ impl Scope {
                     return Err(refuse(Cause::Strayed.into()));
                 }
                 let id = ValueId(plan.inputs() as u32 + step);
-                let planned = plan
-                    .value(id)
-                    .is_some_and(|value| value.label.layout.partial_kind().is_some());
-                if planned != partial {
-                    return Err(refuse(wrong_outcome.into()));
-                }
+                outcome
+                    .check(&plan.values()[id.0 as usize].label)
+                    .map_err(|cause| refuse(cause.into()))?;
                 next.set(step + 1);
                 Ok(Recorded {
                     handle: Handle { scope: self.id, id },

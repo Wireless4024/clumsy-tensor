@@ -5,7 +5,7 @@
 //! incarnation began with, so what a member does goes under the incarnation it is a member
 //! of. A member that announces a pass does so in a span, and the announcement carries its
 //! context, so what every member does of the pass in a [span of that pass](pass_span) goes
-//! under that one span. A window of a job of several gangs is opened in a span the same
+//! under that one span. A window of one gang or several is opened in a span the same
 //! way, and carries it to every member of every gang it is sealed with.
 //!
 //! A context that crosses to another process is that of a span that ends at once or soon:
@@ -320,7 +320,7 @@ impl Above {
 }
 
 /// A span `name` of what this process does of the pass `pass`, or of the window of that
-/// number in a job of several gangs.
+/// number in a job.
 ///
 /// It goes under the span the pass was announced under, by this process or to it, or the
 /// span the window was [opened](super::Publisher::open) under. That puts what every member
@@ -400,7 +400,7 @@ impl Drop for Announcing {
     }
 }
 
-/// The opening of a window of a job of several gangs, from when its gangs are sealed until
+/// The opening of a window, from when its gangs are sealed until
 /// the publisher has handed it to the gangs in its own slot and to the other members of its
 /// hub, or has lost the ones it could not reach. Its span says how that ended once it has,
 /// or that it was dropped.

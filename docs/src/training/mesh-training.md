@@ -2,10 +2,10 @@
 
 A [mesh program](../tensors/mesh.md) that trains runs each step in a window:
 every process computes its part, and the step is applied by all of them or by
-none. `clumsy_nn::mesh::Trainer` is the driver of those steps. One program
-uses it the same way in a process alone and in a
-[job of gangs](../runtime/gangs.md#run-several-gangs-as-one-job), where each
-gang runs one replica.
+none. `clumsy_nn::mesh::Trainer` uses the same window protocol on one owner,
+on the slices of one gang and in a [job of several gangs](../runtime/gangs.md#run-several-gangs-as-one-job).
+In the last case each gang runs one replica. [Where the weights can live](#bind-the-weights)
+depends on which exchanges the processes support.
 
 ```rust
 use clumsy_nn::mesh::{At, Decision, Lineage, Position, Seat, Trainer};
@@ -25,37 +25,208 @@ world.start().await?;
 
 let until = Position { version: 1000, cursor: data_len };
 let each = async |at: &At<'_, f32>| {
-    let inputs = inputs_of(at.coord(), at.samples())?;
+    let batch = samples_of(at.coord(), at.samples())?;
+    let inputs = at.inputs(|_| Ok(Some(batch.clone())))?;
     let run = follow(&plan, at.coord(), at.pass(), &device, world.exchange(), inputs, block).await?;
     let (sum, seed) = loss_of(&run)?;
-    at.loss(sum, at.samples().count() as u64);
-    at.backward(run, [Some(seed)], [None, Some("scale"), Some("gate")]).await
+    at.loss(sum);
+    at.backward(run, [Some(seed)], 0).await // no extra GPU memory for prepared gradients
 };
-while let Some(settled) = trainer.step(until, &each).await? {
+while let Some(settled) = trainer.step(until, &plan, &each).await? {
     println!("window {} {:?} at {:?}", settled.window, settled.verdict, settled.at);
     if settled.verdict == Decision::Commit && settled.at.version % 100 == 0 {
-        trainer.checkpoint(Duration::from_secs(120)).await?;
+        let Some(saved) = trainer.checkpoint(Duration::from_secs(120)).await? else { break };
+        if let Err(reason) = saved.kept {
+            anyhow::bail!("checkpoint {} was not marked: {reason}", saved.window);
+        }
     }
 }
 world.finish().await?;
 ```
 
-Each `step` is one window. The driver calls `each` once for every coordinate
+Each `step` is one window. Pass the agreed plan that `each` follows. Before
+calling `each`, the driver checks that the sealed gangs still hold every
+stored range of every named input, even without a lineage. Samples can be
+divided up again. A surviving copy or pin is enough for a weight, but losing
+the only owner of a shard or a pinned weight stops the attempt.
+
+The driver calls `each` once for every coordinate
 the process runs, all of them together, because a coordinate waits for its
 peers inside the row. Inside it the program follows its row under `at.pass()`
 on the samples of `at.samples()`, and hands the run and its seeds to
-`at.backward` with the name of the parameter each input is.
+`at.backward`.
+
+Bind parameters when declaring the inputs, not again on the way back.
+`at.inputs` looks them up in this seat's store and calls the closure only
+for unnamed operands (here just the samples). The row identifies the gradients
+returned to this seat. The optimizer keeps only those for parameters it updates.
 
 A run that keeps nothing is built with
 `Trainer::new(&world, seats, &samples, 0, Position::default())` and enters no
 lineage: it has no log and takes no checkpoint.
+
+## Bind the weights
+
+[Select weights](resident-models.md#select-full-rank-weights) before choosing
+their [placement](optimizers.md#values-held-in-parts). For a shared trainable
+norm, pin storage to one slice of replica 0 and replicate the compute view:
+
+```rust,ignore
+use clumsy_tensor::mesh::{MeshAxis, MeshCoord, MeshLayout, Spread};
+
+let owner = MeshLayout::at(mesh, MeshCoord::ORIGIN)?;
+let compute = owner.clone()
+    .across(MeshAxis::Replica, Spread::Replica)?
+    .across(MeshAxis::Slice, Spread::Replica)?;
+let norm = norm.place(owner.clone(), Some(owner), compute)?;
+```
+
+Only the owner loads the norm, holds its moments and updates it on `Commit`.
+Each forward broadcasts its current value to the corresponding slots of the
+[sealed gangs](../tensors/mesh.md#replicas-in-gangs), then across slices.
+Backward sums distinct contributions, not identical copies of a gradient.
+A matrix can instead have one owner per slice, still on replica 0. Other
+gangs may leave a window, so cannot supply its weights. Use `AdamW::for_seat`
+for the local optimizer: even a seat with no updates follows the schedule
+and advances its step on `Commit`. See the [two-window CPU example](https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-nn/tests/common/full_rank.rs).
+
+Use `Trainer::resume` to [keep a lineage](#keep-a-lineage-and-go-on-from-a-checkpoint),
+even when the seats own different parameters. An explicit data-parallel
+`InputBinding` with replicated
+storage still steps a separate copy per replica; that is not a single updater.
+
+## Qwen3.5 text on slices
+
+Use [`qwen3_5::mesh::Training`](https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-transformer/src/qwen/qwen3_5/mesh.rs)
+for full sequences from dense HF safetensors. Keep one stage. Give `Slices`
+four `PieceMap`s: vocabulary rows, KV heads, delta key heads and MLP neurons.
+Unequal cuts are fine. Each KV head takes its queries and gates with it;
+each delta key takes its value heads, including their sections in the packed
+projection and convolution. The decoder adds an output bias or residual only
+after summing the slices. A tied head uses the embedding's parameter and cut.
+
+```rust,ignore
+let policy = Weights { selection, ..Default::default() };
+let decoder = Training::declare(config, &archive, mesh, samples, length, &cuts, &policy).await?;
+world.agree(decoder.plan()).await?;
+let weights = decoder.load(coord, &mut archive, &device).await?;
+```
+
+The declaration checks the ordinary decoder inventory and resolves `FullRank`
+without reading payloads. Each seat loads only its storage ranges, including
+columns of output projections. Trainable ranges live on replica 0; frozen
+copies load where they compute. Use `AdamW::for_seat` and `Trainer::new` or
+`Trainer::resume` with `decoder.samples()`.
+
+The decoder keeps each selected parameter of at most 256 elements on slice 0
+of replica 0. It fits in one [BNB8 block](optimizers.md#values-held-in-parts),
+so there is no legal split between updaters. This placement also applies with
+dense moments. The **compute** cut is unchanged: for example, two slices can
+each use 16 entries of a 32-entry `A_log` or `dt_bias`. Their gradients return
+to the one owner. For larger sharded weights, choose cuts that keep whole
+blocks together when using BNB8. AdamW rejects a split block rather than
+switching to dense moments.
+
+`Weights` keeps the source precision by default. With `ggml`, set
+`q8_frozen_rows: true` to encode frozen BF16 input projections of the decoder
+blocks as Q8_0 at load. Each seat encodes complete rows (34 bytes per 32
+elements instead of 64); row lengths must be multiples of 32. This is **lossy**.
+Compare placements using the same policy, not against the original BF16 values.
+Selected weights, tables, column cuts, convolutions, norms and biases stay dense.
+Encoded weights have no optimizer slots. Restoring checks that the frozen
+rows you loaded have exactly the saved bytes, not just similar decoded values.
+
+In each window bind U24 tokens and unshifted labels at ports 0 and 1 with
+`at.inputs`. Both have shape `[local sequences, length]`. Run `decoder.forward`
+inside `follow`. It gathers the logits over vocabulary rows and returns them
+with a vector of mean next-token losses, one per sequence. `U24::MAX` masks a
+label, not its context. Report the sum of those means and seed them with ones;
+the driver averages **sequences**, not unmasked tokens across the batch.
+
+Each tracked local operation keeps its ports and replays its ordinary forward
+for backward, including decoding any frozen rows to BF16. It does not retain
+those decoded matrices or interior activations between operations. Exchanges
+and residual joins are outside the replay. Gradients flow through a frozen
+block to selected layers before it.
+
+See the [small training window](https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-transformer/tests/qwen3_5_mesh.rs):
+
+```sh
+cargo test --locked --no-default-features -p clumsy-transformer --lib -- qwen3_5::mesh::tests::declared_operations
+cargo test --locked --no-default-features -p clumsy-transformer --features ggml --test qwen3_5_mesh
+```
+
+The CPU checks compare individual operations and a training window with
+dense F32 moments on one owner, two slices and two gangs of two slices. A
+separate BNB8 check trains the gated-delta weights on one owner and on two
+slices, comparing decoded moments and updated weights. Neither setup uses a
+master weight. The [CUDA + HIP checks](https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-transformer/manual-tests/qwen/qwen3_5.md#qwen35-on-two-slices)
+compare the pair with CUDA alone. Split BF16 sums [round differently](../tensors/mesh.md#limits).
+
+This path does not run cached generation, vision or draft heads. It materializes
+all-row logits. Budget for the boundary activations, live gradient contributions,
+decoded weights and workspaces of the current operations, and exchange buffers.
+A small decoder check does not establish that a large checkpoint fits.
+
+### Measure two slices
+
+The [measurement example](https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-transformer/examples/qwen3_5_measure.rs)
+runs one gang on CUDA 0 and HIP 0. Set up the [images for both cards](https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-transformer/manual-tests/qwen/qwen3_5.md#qwen35-on-two-slices)
+and set `MODEL` to a local HF safetensors directory. This trains in memory;
+it does not write the checkpoint.
+
+```sh
+CLUMSY_DEVICE_LOCK=wait CLUMSY_AUTO_TRANSFER=0 \
+  cargo run --locked --no-default-features -p clumsy-transformer \
+  --features built-in,cuda,hip,ggml --example qwen3_5_measure -- \
+  "$MODEL" --layers 1,3,17,31 --length 64
+```
+
+`Weights::for_layers` selects whole zero-based layers under the archive's
+decoder prefix. Use an explicit list, e.g. `--layers 1,3,5,7,9,11,13,15,17,19,21,23,25,27,29,31`
+for alternate layers of a 32-layer decoder. The four cuts must admit equal
+halves and the selected ranges must admit BNB8. AdamW uses BNB8 for every
+selected weight with no master copy. Add `--q8-frozen-rows` only for a
+separate lossy run. `--cpu` runs two CPU members on a small fixture only;
+card peaks are then `null`.
+
+The warm-up stages all gradients on the host. For the same shapes in later
+windows, each member checks its card's available memory, including reusable
+space in its allocation pool. It leaves room for the warm-up peak above the
+weights and moments and spends the rest on prepared gradients, up to their
+total payload. Use `--gpu-gradient-bytes N` to cap this allowance per slice,
+or `--gpu-gradient-bytes 0` to keep staging everything. This estimate is not
+a reservation: other allocations or larger workspaces can still exhaust VRAM.
+
+Each update takes one deterministic synthetic sequence (`--length` defaults
+to 64). Read stdout as JSON lines, with slices in slot order:
+
+- Setup gives the weight and moment storage (codes **and** scales) and the
+  allocation peak through load and optimizer creation, in bytes.
+- Update 1 warms up; use updates 2–4 for timing. Slot 0 times the start
+  announcement through both members' synchronized completion, including
+  input creation, loss readback, backward, verdict and update. Throughput
+  counts input tokens once. `payload_bytes` counts both directions once,
+  split between direct card and host routes. It excludes control messages
+  and local gradient transfers. Compare `gpu_gradient_budget` with the
+  actual `gpu_gradient_bytes` and `host_gradient_bytes` held for the verdict.
+- `peak_bytes` is the largest of the forward, backward and update peaks,
+  **not their sum**. Each includes live weights, moments and any overlapping
+  activations, gradients, temporary buffers and cached allocations. These are
+  [owner allocation peaks](../features/clumsy-tensor.md#devices), not total
+  VRAM use or evidence that the next selection fits.
+- Trust the run only on successful exit with `verified_updates: 4`. Outside
+  the timer the members check finite weights and moment scales, optimizer
+  counters and byte preservation of frozen weights, including Q8_0 rows.
 
 ## What the driver settles
 
 - **The samples.** A replica takes as many samples in a window as it holds of
   the sample input, so the label the row was derived from also cuts the data.
   The replicas of a window take theirs one after another from the cursor, and
-  `at.samples()` is the range of one coordinate's replica.
+  `at.samples()` gives every slice and stage of a replica the same range.
+  Cutting the sample axis between slices or stages is refused. Slices exchange
+  activations within the gang, not with slices processing other samples.
 - **The weight.** A seed is the cotangent of the summed loss of a coordinate's
   own samples. The driver weighs every seed by the number of samples the
   window takes over all its replicas, so the update is that of the mean loss
@@ -69,6 +240,22 @@ lineage: it has no log and takes no checkpoint.
 | `Skip` | a process vetoed | stays | moves past the window's samples |
 | `Void` | a gang was lost inside the window | stays | stays: the gangs that stand take the samples again |
 
+`at.backward` [takes each completed input gradient](../tensors/mesh.md#going-backward)
+as it becomes ready. AdamW validates and prepares it on its owner. The last
+argument to `backward` is this seat's budget in bytes for keeping prepared
+gradients on CUDA or HIP until the verdict. Allow for the rest of the step
+first, and split spare memory among seats that share a card. A gradient stays
+on the card if its entire backing fits the remaining budget. Otherwise it
+goes to the host without changing precision, leaving room for smaller ones.
+CPU and other providers keep prepared gradients on the host.
+
+`at.gradient_bytes()` reports logical payloads (`host` and `gpu`) after
+backward. Budget host RAM for all spilled gradients (four bytes per F32
+element), plus one reusable 8 MiB pinned transfer slot per spilling CUDA or
+HIP seat. Only `Commit` brings spilled gradients back, one at a time, and
+advances weights, moments and optimizer clocks. `Skip` and `Void` drop both
+the resident and staged gradients.
+
 A run stands at a `Position`: the version counts the windows that were
 applied, and the cursor the samples the decided windows passed. `step` returns
 nothing once the run has reached the version or the cursor of its bound,
@@ -76,9 +263,12 @@ whichever comes first, so a run whose every window is skipped still ends at
 the end of its data. A window that is opened takes all of its samples, so the
 cursor may end past the bound.
 
-`at.loss(sum, count)` says the summed loss of a coordinate's samples. The
-window's loss is the sum over every coordinate that says one, so a loss that
-every slice of a replica holds is said at one of them.
+`at.loss(sum)` reports the summed loss over `at.samples()`. Report the whole
+loss on any or all of the coordinates that have it. The driver adds repeated
+calls at one coordinate, then counts the first reporting coordinate of each
+replica in mesh order, both for the loss and for the sample count. A nonfinite
+report anywhere still vetoes the step. Only `Commit` changes weights, moments
+and the optimizer step count.
 
 ## Keep a lineage and go on from a checkpoint
 
@@ -97,10 +287,17 @@ have the time they are given to meet.
 
 - An epoch with a *base* resumes from that checkpoint. Every value of both
   stores of every seat is restored, whatever part of it the seat holds, with
-  the record of its optimizer, and the run stands at the checkpoint's version
-  and cursor.
+  the local subset of the AdamW record. The run stands at the checkpoint's
+  version and cursor.
 - An epoch without one starts at sample 0, at the version its optimizers have
   counted to.
+
+Each member of a job declares its ranges and aliases in the lineage before
+`World::start`. The first window checks the combined restore against those
+declarations before training. A lost gang can take a copy with it, but if it
+takes the last holder of any range, the remaining seats cannot continue or
+publish a partial checkpoint. A gang coming back within the same epoch must
+hold the same ranges. Change placement by starting another epoch.
 
 The base of an epoch is the newest marked window when the epoch begins, as
 [the ledger counts it](../runtime/gangs.md#keep-a-lineage), or the one that
@@ -118,16 +315,16 @@ leave the call to the process that opens the windows. A process that has
 reached the bound of its last `step` waits for no window: a checkpoint after
 the last step is one every process calls.
 
-1. Each process of replica 0 writes the two stores of its seat, off the
-   thread that serves its routes and within `within`. The other replicas hold
-   copies of the same values and write nothing: each says a hash of what it
-   holds. A process is idle to its launcher while it reads, hashes and writes
+1. The first participating holder of each named range in coordinate order
+   writes it off the thread that serves its routes, within `within`. Every
+   member reports a digest of its values and host metadata, even if it writes
+   nothing. A process is idle to its launcher while it reads, hashes and writes
    its stores, so its launcher does not hold this step to the
    [pass deadline](../runtime/gangs.md#options), unless
    [the build](../kernels/build-configuration.md#how-a-checkpoint-is-read)
    has it judge the read. A replica above 0 has that
-   deadline to say its hash once the process of replica 0 in its slot has
-   written its part, and the publication of the next step is held to it too.
+   deadline to report once the process of replica 0 in its slot has finished
+   its own work. Publication in the next step is held to it too.
 2. The process that decides the window reads the headers of what was
    written, sees that it is one state, lists it in `manifest.json`, and marks
    the window in the ledger of the lineage. The token of the mark is the
@@ -157,11 +354,12 @@ runs/mlp/
   start-1  start-2          the record of each epoch
   done-1-7                  the mark of window 7 of epoch 1
   windows-1.jsonl           the log of epoch 1
+  seat-1-0-0-0.json         one declaration per job member, by epoch and coordinate
   checkpoint-1-7/
-    model-0-0.safetensors   what replica 0 holds at stage 0, slice 0
-    state-0-0.safetensors   what its optimizer keeps there
-    model-0-1.safetensors
-    state-0-1.safetensors
+    model-0-0-0.safetensors   model ranges written by replica 0, stage 0, slice 0
+    state-0-0-0.safetensors   optimizer state written there
+    model-0-0-1.safetensors
+    state-0-0-1.safetensors
     manifest.json
 ```
 
@@ -175,20 +373,25 @@ window is left without one, with its cause, when:
   coordinate that holds it, or an alias names two values;
 - two copies of a value differ, or the parts that are held of a described
   value overlap or do not cover it;
-- another replica holds another state than replica 0 wrote. A replica above 0
-  is compared by the hashes of its values, and not by the aliases it knows
-  them by;
-- the stores of two coordinates hold other host metadata, such as optimizer
-  records that differ;
+- optimizer settings, step or schedules disagree, holders of one parameter
+  disagree on its binding or update count, or other host metadata differs;
 - in a job, the publication took longer than the
   [pass deadline](../runtime/gangs.md#options).
 
 ### What restores, and into what
 
+The version 3 manifest records the resolved selection by canonical name,
+including each binding's policy, whole shape and update count. It lists the
+saved ranges once, even for weights with several copies. Restore projects
+the record onto each seat's model and checks it against the live optimizer.
+Moving a parameter is fine; dropping it from training is not. The files are
+located by the writer's coordinate, not by the new owner's. Earlier mesh
+checkpoint formats are not supported.
+
 A checkpoint restores into seats that hold the same values as it does:
 the same names, element types and roles, each described as held of a whole of
-the same dims. What part of a value a seat holds is free, so the checkpoint of
-one mesh loads on another that cuts the values differently. A mesh of one
+the same dims. Another mesh may cut the values differently, subject to the
+optimizer's [storage boundaries](optimizers.md#values-held-in-parts). A mesh of one
 coordinate holds every value whole, and says so with `Held::entire`. A value
 nobody describes is restored whole into a tensor of its shape. A process
 reads a value only from the parts that hold some of what its seats hold of
@@ -197,11 +400,10 @@ The hash is the XXH128 of the value's bytes, which costs a small part of what
 reading them does. It finds a value that decayed where it was kept and a copy that
 differs from another, and is no guard against bytes that were forged.
 
-Seats that hold other values than the checkpoint are refused, and nothing is
-written: a value under another name or description, a value the checkpoint
-lacks, an optimizer whose options are not those of the saved record, and, in
-a process that runs every coordinate, a value of the checkpoint that no seat
-holds. A manifest that is not the one its mark names, a part that is not what
+Before writing, each process checks its local descriptions, aliases and
+optimizer bindings. A process alone also checks coverage then. A job can
+discover a gap across members after the local restores, at the first window.
+A manifest that is not the one its mark names, a part that is not what
 the manifest lists, a value that is not what its hash says and a part that
 cannot be read end the run the same way: another attempt would be given the
 same base, so the job ends with the cause, and `clumsy-gang --base` names
@@ -211,9 +413,8 @@ written other values by then.
 `Checkpoint::latest(directory)` is the checkpoint an epoch that began now
 would resume from, and `Checkpoint::open(directory, epoch, window)` the one of
 a marked window. They read only: the position, the mesh, the token and the
-digest. The digest is one hash over the parts, so it is the same for two runs
-on the same mesh that hold the same state, and differs between two cuts of
-the same values.
+digest. The digest hashes the values in writer and store order. A different
+cut can change the digest even when all the logical values are identical.
 
 ### Take a lost gang back
 
@@ -278,9 +479,8 @@ What it costs, and where it stops:
   ran is another build, which the hub
   [refuses](../runtime/gangs.md#what-ends-a-gang), and a refusal ends the
   job.
-- Taking a gang back has run in F64, on one machine and one local filesystem,
-  as three gangs of two members: with every gang on the CPU, and with the
-  gang that comes back on a CUDA card or on a HIP card.
+- Taking a gang back has run on the CPU in F64, on one machine and one local
+  filesystem, as three gangs of two members. For GPU evidence see below.
 
 ## Replicas on other devices
 
@@ -289,6 +489,9 @@ opens, and the replicas of one job may be on the CPU, on a CUDA card and on a
 HIP card at once. The program holds the stores of its seats there, builds the
 state of its optimizers there and follows its row there, as it would alone.
 
+The measurements below used replicated storage and gang 0 for all replica
+sums. They do not qualify [single-owner broadcasts](#bind-the-weights) or the
+[rotating reducer](../runtime/gangs.md#run-several-gangs-as-one-job) on cards.
 On the cards below such replicas held one state, bit for bit. The cotangents
 of a window are summed in one order and reach every replica as the same bits,
 and in the default build the AdamW step left the same bits on the three
@@ -332,9 +535,8 @@ first of them window 38. In F64 the loss of every window was the same.
   state than the others. A checkpoint compares the copies, so it then has no
   mark and says which coordinate differs, nobody is taken back on it, and the
   run goes on. A replica that stands is not brought back to the
-  state of the others. One that is lost and taken back restores what replica
-  0 wrote, and so does every replica of a later epoch that starts from a
-  checkpoint.
+  state of the others. One that is lost and taken back restores from the
+  marked parts, just as a later epoch does.
 - The numbers are of dense F32 and F64 values under AdamW, with every member
   one default build. The replicas held one state as well with the replica on
   CUDA in one container and those on HIP and on the CPU in a second, a cable
@@ -355,8 +557,8 @@ so it is refused with exit status 78 before the process says anything of the
 window, and a launcher ends the job without starting a gang again:
 
 - what the driver is built from: a coordinate with no seat or a seat with no
-  coordinate, an optimizer that updates nothing or has taken another number of
-  steps than the start has versions, samples the replicas do not cut;
+  coordinate, an optimizer that has taken another number of steps than the
+  start has versions, samples the replicas do not cut;
 - a mesh of more replicas than leave a process
   [room for what it says of a window](#limits): more than 53;
 - a seat whose optimizer updates a tensor its model store does not hold under
@@ -364,12 +566,14 @@ window, and a launcher ends the job without starting a gang again:
 - a lineage the run cannot enter: a job that was launched without one, an
   epoch the lineage has no record of, a process alone that was given no
   directory;
-- seats that hold other values than the checkpoint they resume from, and a
-  seat of a driver that keeps a lineage with a value that is both encoded and
-  described as held of a value, whole or in part;
-- a coordinate whose closure never calls `at.backward`, or calls it twice;
-- an input named as a parameter the optimizer does not hold, and two inputs
-  named as one parameter;
+- when keeping a lineage, incompatible optimizer bindings, incomplete coverage
+  on restore, or an unsupported cut of an encoded value;
+- a step with a plan for another mesh, or a coordinate that does not call
+  `at.backward` exactly once with a run of that plan;
+- a binding that disagrees with the store's name, ranges, selection or
+  format, a tracked parameter the optimizer does not hold, or two inputs
+  named as one parameter. Errors from the program's operand closure keep
+  their own status;
 - a parameter the optimizer updates that no cotangent comes back for, or one
   of other dims or another element type than its parameter declares, or one
   that is not an F32, an F64 or a BF16 tensor;
@@ -389,7 +593,9 @@ refused the same way where it would mark its next checkpoint: no other
 attempt would be let to mark it either.
 
 A process that comes to differ later has diverged and leaves with an ordinary
-error: controls or a version that are no longer the window's.
+error: controls or a version that are no longer the window's. A seal that
+leaves a stored range without an owner also ends the attempt with an
+ordinary error, so a new attempt can bring the missing gang back.
 
 ## The log of the windows
 
@@ -444,9 +650,9 @@ let second = Log::<f32>::read(&log_path(&directory, 2))?;
 let base = second.header.as_ref().and_then(|header| header.base.clone()).expect("epoch 2 resumed");
 
 let mut trainer = Trainer::replay(&world, seats, &samples, 0, first.below(&base)?)?;
-while trainer.step(until, &each).await?.is_some() {}
+while trainer.step(until, &plan, &each).await?.is_some() {}
 let mut trainer = Trainer::replay(&world, trainer.into_seats().into_vec(), &samples, 0, second)?;
-while trainer.step(until, &each).await?.is_some() {}
+while trainer.step(until, &plan, &each).await?.is_some() {}
 ```
 
 ## Follow the windows in a trace
@@ -462,18 +668,15 @@ lists them.
 ## Limits
 
 - The driver trains with AdamW. `Sgd` and `Muon` train a mesh by hand.
-- A World of one gang has no windows, so a mesh in one gang of several
-  processes trains by hand.
-- A checkpoint holds the two stores of each seat, the version and the cursor.
+- A checkpoint holds the model and state ranges, the version and the cursor.
   What a program keeps elsewhere, such as a random stream or its place in a
   shuffled order, is the program's to restore.
 - Every process of a run sees the directory of its lineage, on a filesystem
-  with hard links. The coordinates of replica 0 hold the same host metadata
-  in their stores, so every one of them trains the same named values.
-- A checkpoint cuts dense values. A value that is both encoded, as a BNB8
-  weight is, and described as held of a value, whole or in part, is refused
-  where the driver that keeps a lineage is built, before a window is run. A
-  driver that keeps none trains with it.
+  with hard links. Inspect `Saved::kept` before relying on a checkpoint.
+- The driver can recut dense tensors, including the U8 codes and F32 scales
+  of [BNB8 moments](optimizers.md#values-held-in-parts), and complete frozen
+  Q8_0 rows. Other encodings with a `Held` description, whole or in part,
+  are refused when the driver enters a lineage.
 - Publishing a checkpoint reads no value: it compares what the parts say
   they hold, range by range. Restoring one has a value at a time in host
   memory: what a part holds of the value it is writing, beside it the value
@@ -488,8 +691,8 @@ lists them.
   [`clumsy.mesh.checkpoint.room=Released`](../kernels/build-configuration.md#where-the-memory-of-a-checkpoint-goes)
   gives the memory back instead. The writing leaves that thread and puts a
   part in its file a value at a time.
-- The largest checkpoint that has been taken and restored holds 1,073,741,824
-  F32 parameters and the moments of their AdamW: 12 GiB over 8 slices, in one
+- The largest dense replica-based checkpoint measured held 1,073,741,824
+  F32 parameters and dense AdamW moments: 12 GiB over 8 slices, in one
   process on a HIP card, by
   [mesh_checkpoint.rs](https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-nn/examples/mesh_checkpoint.rs)
   in a release build, which takes two. The stores were read and hashed in 1.7
@@ -504,15 +707,12 @@ lists them.
   of a container, where zeros are written faster than other bytes. Neither a
   trained model nor parts read from a cold disk have been measured, no larger
   checkpoint has been taken or restored, and none of that size in a job or on
-  a CUDA card.
+  a CUDA card. These timings do not qualify the version 3 writer.
 - What a process says of a window is shorter the more replicas a mesh has: a
   report holds 4078 bytes divided by the replicas, less 20. The loss of a
   step takes up to 56 bytes, so a driver is refused where it is built on a
   mesh of more than 53 replicas, in a job and alone alike. A replay says
-  nothing and is not refused. The report of a checkpoint, in which a member
-  of a job says the hash of what it holds, takes no more bytes than that
-  unless the numbers of its stage and its slice have eight digits or more
-  between them.
+  nothing and is not refused. A checkpoint digest fits in the same budget.
 - A process that stalls while it reads its stores for a checkpoint is idle
   to its launcher, which does not end it. The processes of the gang that
   opens the windows wait within the pass deadline for what another gang says,
@@ -540,7 +740,16 @@ lists them.
   gang again under the next epoch and a new file, from its last checkpoint or
   else from the start.
 - A window carries one run of one row at each coordinate.
-- Checkpoints have been taken in F64 and F32, on the CPU and with
+- Version 3 has been tested on CPU, CUDA and HIP. On each device, one process
+  restored a trained BF16 matrix with a different cut across two slices,
+  moving whole BNB8 blocks including a short final block. The weights, moment
+  codes and scales matched an uninterrupted single owner on that device byte
+  for byte at restore and after the next step. The update counts matched too.
+  Restore also checked the frozen Q8_0 rows. Each card separately restored a
+  small F32 checkpoint with dense moments. The two-gang F64 job that resumed
+  on one owner ran on CPU only.
+- The following results cover dense replica-based checkpoints, not version 3.
+  Checkpoints have been taken in F64 and F32, on the CPU and with
   [replicas on a CUDA card and on a HIP card](#replicas-on-other-devices).
   They have been restored in F64, and in F32 on the CPU and on a HIP card,
   on local filesystems and on meshes of one stage.

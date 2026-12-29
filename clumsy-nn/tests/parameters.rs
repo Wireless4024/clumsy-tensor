@@ -8,6 +8,84 @@ use std::{
     rc::Rc,
 };
 
+#[test]
+fn full_rank_scopes_resolve_before_placement() -> Result<()> {
+    let inventory: Vec<_> = (0..12)
+        .flat_map(|layer| {
+            [("proj.weight", vec![3, 4]), ("norm.weight", vec![4])].map(|(leaf, dims)| mesh::Parameter {
+                name: format!("model.layers.{layer}.{leaf}").into(),
+                dims: dims.into(),
+                dtype: DType::BF16,
+                policy: ParameterPolicy::default(),
+            })
+        })
+        .collect();
+    let aliases = BTreeMap::from([
+        ("head.weight".into(), inventory[2].name.clone()),
+        ("tied.table".into(), inventory[2].name.clone()),
+    ]);
+    let chosen = |selection: FullRank| -> Result<Vec<usize>> {
+        let mut parameters = inventory.clone();
+        selection.select(&mut parameters, &aliases)?;
+        Ok(parameters
+            .iter()
+            .enumerate()
+            .filter_map(|(i, p)| p.policy.enabled.then_some(i))
+            .collect())
+    };
+    assert_eq!(
+        chosen(FullRank {
+            subtrees: ["model.layers".into()].into(),
+            ..Default::default()
+        })?,
+        (0..24).collect::<Vec<_>>()
+    );
+    assert_eq!(
+        chosen(FullRank {
+            subtrees: (0..12)
+                .step_by(2)
+                .map(|i| format!("model.layers.{i}").into_boxed_str())
+                .collect(),
+            kinds: WeightKinds::Matrices,
+            ..Default::default()
+        })?,
+        [0, 4, 8, 12, 16, 20]
+    );
+    assert_eq!(
+        chosen(FullRank {
+            subtrees: ["tied".into()].into(),
+            kinds: WeightKinds::Matrices,
+            ..Default::default()
+        })?,
+        [2]
+    );
+    assert_eq!(
+        chosen(FullRank {
+            subtrees: ["model.layers.1".into()].into(),
+            matrices: ["head".into(), "model.layers.3.proj".into()].into(),
+            ..Default::default()
+        })?,
+        [2, 3, 6]
+    );
+    assert!(chosen(FullRank::default()).is_err());
+    let mut parameters = inventory;
+    parameters[0].policy.enabled = false;
+    for scope in [
+        "model.layers.0.proj",
+        "model.layers.2.norm",
+        "model.layers.2.proj.weight",
+        "typo",
+    ] {
+        let selection = FullRank {
+            matrices: ["head".into(), scope.into()].into(),
+            ..Default::default()
+        };
+        assert!(selection.select(&mut parameters, &aliases).is_err());
+        assert!(parameters[1].policy.enabled);
+    }
+    Ok(())
+}
+
 #[clumsy_compute_macros::test]
 async fn selections_share_canonical_names_but_keep_independent_options() -> Result<()> {
     let store = VarStore::new();

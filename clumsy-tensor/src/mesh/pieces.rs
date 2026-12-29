@@ -94,6 +94,11 @@ impl PieceMap {
         self.bounds[self.bounds.len() - 1]
     }
 
+    /// Whether these pieces cover exactly one tensor axis of the logical value.
+    pub fn fits(&self, dims: &[usize], tensor_axis: usize) -> bool {
+        dims.get(tensor_axis) == Some(&self.extent())
+    }
+
     pub fn granule(&self) -> usize {
         self.granule
     }
@@ -131,6 +136,18 @@ impl PieceMap {
     /// The granule may differ: it limits where a cut may fall, not what a holder has.
     pub fn same_pieces(&self, other: &Self) -> bool {
         self.bounds == other.bounds && self.holders == other.holders && self.holder_extent == other.holder_extent
+    }
+
+    /// Unit carriers must agree on the holder of every index, even when one
+    /// marks a boundary between neighbouring pieces on the same holder.
+    pub(super) fn same_holders(&self, other: &Self) -> bool {
+        fn runs(map: &PieceMap) -> impl Iterator<Item = (usize, u32)> + '_ {
+            map.holders
+                .iter()
+                .enumerate()
+                .filter_map(|(i, &holder)| (i == 0 || map.holders[i - 1] != holder).then_some((map.bounds[i], holder)))
+        }
+        self.extent() == other.extent() && self.holder_extent == other.holder_extent && runs(self).eq(runs(other))
     }
 
     /// What one holder holds. A holder with no piece gets an empty set.

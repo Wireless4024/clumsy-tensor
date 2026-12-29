@@ -57,7 +57,7 @@ fn pinned_at(at: u32, elements: usize) -> Declared {
         dims: [elements].into(),
         format: StorageFormat::Dense(DType::F64),
     };
-    Declared { label, tracked: false }
+    Declared::new(label, false)
 }
 
 /// More elements than two chunks of a route hold, and a few that fill no chunk.
@@ -144,10 +144,7 @@ fn a_value_is_handed_over_whatever_its_storage_is() {
             format: StorageFormat::Dense(value.dtype()),
         };
         let handed = gang::gang_of(two(), async |exchange: Rc<GangExchange>| {
-            let declared = Declared {
-                label: label.clone(),
-                tracked: false,
-            };
+            let declared = Declared::new(label.clone(), false);
             let plan = Rc::new(dry_run(two(), [declared], handed_over).await?);
             exchange.agree(&plan).await?;
             exchange.start().await?;

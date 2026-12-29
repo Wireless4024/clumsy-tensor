@@ -283,6 +283,37 @@ impl Held {
         stretches(&outer, [&steps(&mine), &steps(&theirs)], 0, [0, 0], &mut run);
     }
 
+    /// The flat elements and their block indices, both in the whole value's row-major
+    /// order. A local block is a global block only if every gap falls between blocks.
+    /// Only the last block of the whole value may be short; if present it is last here too.
+    pub(crate) fn block_ranges(&self, width: usize) -> Result<(Self, Self)> {
+        let total = self.elements_of_whole().expect("validated parameter dimensions");
+        let mut runs = Vec::new();
+        self.runs(&Self::entire(self.whole()), |_, start, len| {
+            runs.push((0, start..start + len))
+        });
+        if runs.is_empty() {
+            // No cut would mean that every element is present.
+            runs.push((0, 0..0));
+        }
+        // Coalesce adjacent runs before checking boundaries. Scaling the remaining
+        // gaps preserves their order and cannot close any of them.
+        let elements = Self::new(&[total], runs)?;
+        let mut blocks = elements.clone();
+        blocks.whole[0] = total.div_ceil(width);
+        for cut in &mut blocks.cuts {
+            for [start, end] in &mut cut.ranges {
+                ensure!(
+                    start.is_multiple_of(width) && (*end == total || end.is_multiple_of(width)),
+                    "range {start}..{end} of {total} splits a global block of {width} elements"
+                );
+                *start /= width;
+                *end = end.div_ceil(width);
+            }
+        }
+        Ok((elements, blocks))
+    }
+
     /// Check a description that was read from a file, or built here, against itself. There is
     /// one way to write the ranges that are held, so that equal ranges compare equal. A whole
     /// with more elements than a `usize` counts is no value a tensor here holds a part of.

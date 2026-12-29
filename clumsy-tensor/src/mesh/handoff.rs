@@ -65,6 +65,22 @@ pub trait Exchange {
     /// Wait for the payload `key` names and land it as `landing` says.
     fn receive<'a>(&'a self, key: ExchangeKey, landing: Landing<'a>) -> LocalBoxFuture<'a, Result<Tensor>>;
 
+    /// Distribute the root's value along one axis, when the carrier owns the
+    /// membership of the exchange. Only the root supplies `source`. `None` uses
+    /// ordinary pairwise hand-offs to all peers on the axis.
+    fn broadcast<'a>(
+        &'a self,
+        pass: u64,
+        entry: u32,
+        at: MeshCoord,
+        root: (MeshAxis, u32),
+        source: Option<&'a Tensor>,
+        landing: Landing<'a>,
+    ) -> Option<LocalBoxFuture<'a, Result<Tensor>>> {
+        let _ = (pass, entry, at, root, source, landing);
+        None
+    }
+
     /// The sum of the terms the coordinates along `axis` hold of entry `entry` of pass `pass`,
     /// when this carrier adds such terms in one place and hands every coordinate the result:
     /// `term` is the one of the coordinate `at`, and the sum lands as `landing` says. `None`

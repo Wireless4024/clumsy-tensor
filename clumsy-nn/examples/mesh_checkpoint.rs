@@ -25,6 +25,7 @@ use anyhow::Context;
 use clumsy_nn::mesh::{
     Checkpoint,
     Lineage,
+    Parameter,
     Seat,
     Trainer,
 };
@@ -84,17 +85,37 @@ fn label(mesh: MeshShape, rows: usize) -> Result<ValueLabel> {
 /// A seat for each coordinate of `world`, which holds its part of the matrix `label` on
 /// `device`, drawn as `init` says, with the moments of an AdamW over it.
 async fn seats(world: &World, label: &ValueLabel, device: &Device, init: Init) -> Result<Vec<Seat<f32>>> {
+    let parameter = Parameter {
+        name: "weight".into(),
+        dims: label.dims.clone(),
+        dtype: label.format.value_dtype(),
+        policy: ParameterPolicy::default(),
+    }
+    .place(label.layout.clone(), Some(label.layout.clone()), label.layout.clone())?;
     let mut seats = Vec::new();
     for (at, coord) in world.coords().iter().enumerate() {
-        let held = clumsy_nn::mesh::held(label, *coord)?;
-        let model = VarStore::new();
-        let variables = VarBuilder::from_store(model.clone(), DType::F32, device.clone()).with_rng(Rng::new(at as u64));
-        variables.get_with_hints(&held.dims(), "weight", init).await?;
-        model.declare_held("weight", held)?;
+        let model = VarStore::for_training()?;
+        let rng = Rng::new(at as u64);
+        parameter
+            .load(*coord, &model, async |held| {
+                init.tensor(&held.dims(), parameter.parameter().dtype, device, &rng)
+                    .await
+            })
+            .await?;
         let kept = VarStore::new();
         let state = VarBuilder::from_store(kept.clone(), DType::F32, device.clone()).pp("optimizer");
-        let schedules = StepSchedules::default();
-        let optimizer = AdamW::<f32>::new_scheduled(model.parameters(), AdamWConfig::default(), schedules, state);
+        // Measure the dense three-tensor checkpoint, independent of the automatic moment policy.
+        let options = AdamWOptions {
+            moments: MomentPolicy::Dense,
+            ..Default::default()
+        };
+        let optimizer = AdamW::<f32>::new_with_options(
+            model.parameters(),
+            AdamWConfig::default(),
+            StepSchedules::default(),
+            options,
+            state,
+        );
         seats.push(Seat::new(*coord, model, kept, optimizer.await?)?);
     }
     Ok(seats)
@@ -144,13 +165,19 @@ async fn main() -> Result<()> {
         rows * WIDTH * 12
     );
 
-    // No step is taken here, so what the driver counts as samples is of no matter: the rows
-    // of the matrix stand in for them.
+    // No step is taken, but the slices still share a batch. The matrix's
+    // row cut describes weight ownership, not a partition of the samples.
+    let samples = ValueLabel {
+        layout: MeshLayout::at(mesh, MeshCoord::ORIGIN)?.across(MeshAxis::Slice, Spread::Replica)?,
+        dims: [1].into(),
+        format: label.format,
+    };
     let began = Instant::now();
     let world = World::enter(mesh, &device).await?;
     let init = Init::Normal { mean: 0., std: 0.02 };
     let lineage = Lineage::enter(&world, Some(&directory))?;
-    let mut trainer = Trainer::resume(&world, seats(&world, &label, &device, init).await?, &label, 0, &lineage).await?;
+    let filled = seats(&world, &label, &device, init).await?;
+    let mut trainer = Trainer::resume(&world, filled, &samples, 0, &lineage).await?;
     let held = sums(&trainer).await?;
     say("built", began.elapsed());
 
@@ -198,7 +225,7 @@ async fn main() -> Result<()> {
     peak();
     let began = Instant::now();
     let lineage = Lineage::enter(&world, Some(&directory))?;
-    let trainer = Trainer::resume(&world, empty, &label, 0, &lineage).await?;
+    let trainer = Trainer::resume(&world, empty, &samples, 0, &lineage).await?;
     say("restored", began.elapsed());
     anyhow::ensure!(lineage.base().is_some(), "the epoch resumed from no checkpoint");
     let restored = sums(&trainer).await?;

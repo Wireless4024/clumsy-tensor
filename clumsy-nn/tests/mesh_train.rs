@@ -4,6 +4,7 @@ use std::alloc::{
     Layout,
     System,
 };
+use std::cell::RefCell;
 use std::ops::Range;
 use std::path::PathBuf;
 use std::process::{
@@ -53,7 +54,6 @@ use clumsy_runtime::gang::{
 };
 use clumsy_runtime::time::sleep;
 use clumsy_tensor::mesh::{
-    Declared,
     MeshCoord,
     MeshLayout,
     MeshShape,
@@ -76,6 +76,8 @@ use sha2::{
     Sha256,
 };
 
+#[path = "common/full_rank.rs"]
+mod full_rank;
 #[path = "common/mesh_block.rs"]
 mod mesh_block;
 use mesh_block::*;
@@ -158,8 +160,10 @@ struct Asked {
     poison: Range<u64>,
     /// The window in which the loss that is said is not a number.
     lossless: Option<u64>,
-    /// Whether the last parameter goes unnamed on the way back.
+    /// Whether the last parameter goes unnamed in the row.
     forgets: bool,
+    /// Give each gang its own rows of the scale instead of a copy.
+    shard_scale: bool,
     /// The learning rate of the optimizer at the last coordinate before its first step and
     /// after it. The others take 1e-2 at every step.
     rates: Option<[f64; 2]>,
@@ -167,6 +171,8 @@ struct Asked {
     ahead: bool,
     /// The epoch, the replica and the window of each kill of the last slice of a replica.
     dies: Vec<(u64, u32, u64)>,
+    /// Kill after the last reduction instead of before the forward pass.
+    after_backward: bool,
     /// The epoch, the replica and the slice of the process that is killed where it would take
     /// the checkpoint of a version, or else once it has taken it.
     falls: Option<(u64, u32, u32, u64, bool)>,
@@ -223,6 +229,8 @@ enum Odd {
     Same,
     /// A value nobody describes, held alike everywhere, that one slice knows by another name.
     Known,
+    /// One slice's alias is another slice's canonical name for a different value.
+    Shadow,
     /// A value nobody describes, of which each slice holds another.
     Slices,
     /// A value nobody describes, of which each replica holds another.
@@ -239,6 +247,8 @@ enum Shows {
     Parameters,
     /// Its first moment after the run.
     Moments,
+    /// The first forward pass and both stores after every decision, including failed windows.
+    Windows,
     /// Its cotangent in the first window, followed with no driver: each replica takes the
     /// samples from its first number to its second, or none, and the seeds are the mean over
     /// all that are taken.
@@ -279,6 +289,7 @@ type Value = (String, String, Vec<usize>, Vec<u64>);
 struct Left {
     settled: Vec<(u64, Decision, Position, Option<(u64, u64)>)>,
     parameters: Vec<Vec<u64>>,
+    outputs: Vec<(Range<u64>, Vec<u64>)>,
     /// The window and the position of each checkpoint, with its token or why it has none.
     saved: Vec<(u64, Position, core::result::Result<String, String>)>,
     /// Every value of both stores at each coordinate the process runs: once an epoch has
@@ -310,14 +321,17 @@ async fn holds<T: Real>(trainer: &Trainer<'_, T>) -> Result<Vec<Vec<Value>>> {
     Ok(seats)
 }
 
-/// The hash a checkpoint says of itself, from what the coordinates of replica 0 hold: `parts`
-/// in the order of their stages and slices.
+/// Each range contributes once, in first-holder order.
 fn digest(parts: &[&Vec<Value>]) -> String {
     let hex = |bytes: &[u8]| bytes.iter().map(|byte| format!("{byte:02x}")).collect::<String>();
     let mut all = Sha256::new();
+    let mut written = std::collections::BTreeSet::new();
     for part in parts {
         let mut one = Sha256::new();
-        for (store, name, _, bits) in part.iter() {
+        for (store, name, places, bits) in part.iter() {
+            if !written.insert((store, name, places)) {
+                continue;
+            }
             let bytes: Vec<u8> = bits.iter().flat_map(|bits| bits.to_le_bytes()).collect();
             let hash = twox_hash::XxHash3_128::oneshot(&bytes).to_be_bytes();
             for text in [store, name, &hex(&hash)] {
@@ -351,7 +365,7 @@ async fn train<T: Real>(world: &World, asked: &Asked, until: Position, replay: V
     // An axis of one holder is left whole.
     let cut = |extent: u32, cuts: &'static [usize]| if extent == 1 { &[][..] } else { cuts };
     let pieces = |cuts| PieceMap::new(SAMPLES, 1, cut(replicas, cuts), &holders(replicas), replicas);
-    let samples = Arc::new(pieces(&[1, 3])?);
+    let samples = Arc::new(pieces(if replicas == 2 { &[2] } else { &[1, 3] })?);
     let inner = Arc::new(PieceMap::new(INNER, 1, cut(slices, &[2]), &holders(slices), slices)?);
     // What the driver is told the replicas take, which a program may get wrong.
     let counted = match asked.miscounts {
@@ -360,7 +374,29 @@ async fn train<T: Real>(world: &World, asked: &Asked, until: Position, replay: V
     };
     let labels = labels(mesh, &samples, &inner, T::DTYPE);
     let counted = counted.unwrap_or_else(|| labels[0].clone());
-    let declared = labels.clone().map(|label| Declared { label, tracked: true });
+    let mut declared = replicated(&labels);
+    if asked.shard_scale {
+        // Scale and samples have matching rows. Gathering columns within a
+        // gang requires no exchange that would notice a missing row owner.
+        let compute = labels[0].layout.clone();
+        let storage = compute.clone().across(
+            SLICE,
+            clumsy_tensor::mesh::Spread::Shard {
+                tensor_axis: 1,
+                pieces: Arc::new(PieceMap::new(WIDTH, 1, &[2], &[0, 1], slices)?),
+            },
+        )?;
+        let scale = mesh::Parameter {
+            name: NAMES[1].into(),
+            dims: labels[0].dims.clone(),
+            dtype: T::DTYPE,
+            policy: ParameterPolicy::default(),
+        };
+        declared[1] = scale.place(storage.clone(), Some(storage), compute)?.declared();
+    }
+    if asked.forgets {
+        declared[4].binding = None;
+    }
     let plan: Rc<SemanticPlan> = Rc::new(dry_run(mesh, declared, block).await?);
     world.agree(&plan).await?;
 
@@ -369,8 +405,9 @@ async fn train<T: Real>(world: &World, asked: &Asked, until: Position, replay: V
     for coord in coords.iter() {
         let wholes: Vec<_> = (1..5)
             .map(|input| {
-                let held = clumsy_nn::mesh::held(&labels[input], *coord).unwrap();
-                (NAMES[input], wave(DIMS[input], 0.4 + input as f64), held)
+                let label = &plan.values()[input].label;
+                let held = clumsy_nn::mesh::held(label, *coord).unwrap();
+                (NAMES[input], wave(&label.dims, 0.4 + input as f64), held)
             })
             .collect();
         // A store that holds a part of each whole value, and says so unless it is asked not to.
@@ -384,18 +421,20 @@ async fn train<T: Real>(world: &World, asked: &Asked, until: Position, replay: V
         if let Some(odd) = asked.odd {
             let short = clumsy_nn::mesh::held(&labels[2], MeshCoord::new(coord.index(REPLICA), 0, 0))?;
             let (dims, phase) = match odd {
-                Odd::Same | Odd::Known => (vec![3], 0),
+                Odd::Same | Odd::Known | Odd::Shadow => (vec![3], 0),
                 Odd::Slices => (vec![3], coord.index(SLICE)),
                 Odd::Replicas => (vec![3], coord.index(REPLICA)),
                 Odd::Short => (short.dims(), 0),
             };
             let values = wave(&dims, 0.2 + f64::from(phase));
-            model.insert_buffer("odd", placed::<T>(&values, &dims, &device).await?)?;
+            let first = coord.index(SLICE) == 0;
+            let name = if odd == Odd::Shadow && !first { "other" } else { "odd" };
+            model.insert_buffer(name, placed::<T>(&values, &dims, &device).await?)?;
             if odd == Odd::Short {
-                model.declare_held("odd", short)?;
+                model.declare_held(name, short)?;
             }
-            if odd == Odd::Known && coord.index(SLICE) == 0 {
-                model.alias("other", "odd")?;
+            if matches!(odd, Odd::Known | Odd::Shadow) && first {
+                model.alias("other", name)?;
             }
         }
         if asked.lingers.is_some() {
@@ -414,7 +453,12 @@ async fn train<T: Real>(world: &World, asked: &Asked, until: Position, replay: V
         }
         let kept = VarStore::new();
         let state = VarBuilder::from_store(kept.clone(), T::DTYPE, device.clone()).pp("optimizer");
-        let mut adam = AdamW::<T>::new_scheduled(model.parameters(), config(), schedules, state).await?;
+        // The tiny projections split a single BNB8 block and this fixture inspects dense moments.
+        let options = AdamWOptions {
+            moments: MomentPolicy::Dense,
+            ..Default::default()
+        };
+        let mut adam = AdamW::<T>::new_with_options(model.parameters(), config(), schedules, options, state).await?;
         if asked.ahead && odd {
             let nothing = async |parameter: &NamedVar| {
                 let dims: Vec<usize> = parameter.tensor().layout().dims().collect();
@@ -446,12 +490,13 @@ async fn train<T: Real>(world: &World, asked: &Asked, until: Position, replay: V
                 };
             }
         }
-        let mut inputs = vec![Some(on(&tensor::<T>(&values, &[count, WIDTH])?, &device).await?)];
+        let samples = on(&tensor::<T>(&values, &[count, WIDTH])?, &device).await?;
         let (_, model) = models.iter().find(|(seated, _)| *seated == coord).unwrap();
-        for name in &NAMES[1..] {
-            inputs.push(Some(model.get(name)?));
-        }
-        Ok(<[Option<Tensor>; 5]>::try_from(inputs).expect("five inputs"))
+        clumsy_nn::mesh::inputs(&plan, coord, model, |input| match input {
+            0 => Ok(Some(samples.clone())),
+            4 if asked.forgets => Ok(Some(model.get(NAMES[4])?)),
+            _ => unreachable!("a named parameter"),
+        })
     };
     if let Shows::ByHand(taken) = asked.shows {
         world.start().await?;
@@ -481,6 +526,7 @@ async fn train<T: Real>(world: &World, asked: &Asked, until: Position, replay: V
         let parameters = try_join_all(coords.iter().map(hand)).await?;
         world.finish().await?;
         return Ok(Left {
+            outputs: Vec::new(),
             settled: Vec::new(),
             parameters: parameters.into_iter().flatten().collect(),
             saved: Vec::new(),
@@ -544,34 +590,63 @@ async fn train<T: Real>(world: &World, asked: &Asked, until: Position, replay: V
         }
     }
 
+    let outputs = RefCell::new(Vec::new());
+    let observe = asked.shows == Shows::Windows;
+    let lost_shard = std::cell::Cell::new(false);
     let each = async |at: &At<'_, T>| -> Result<()> {
+        anyhow::ensure!(!lost_shard.get(), "started another row after losing a scale shard");
         let coord = at.coord();
         let (replica, slice, taken) = (coord.index(REPLICA), coord.index(SLICE), at.samples());
-        if asked.dies.contains(&(world.epoch(), replica, at.pass())) && slice + 1 == slices {
+        let dies = asked.dies.contains(&(world.epoch(), replica, at.pass())) && slice + 1 == slices;
+        if dies && !asked.after_backward {
             die();
         }
         let fed = inputs(coord, taken.clone()).await?;
         let run = follow(&plan, coord, at.pass(), &device, world.exchange(), fed, block).await?;
         // The loss is half the square of the output, so its cotangent is the output. Every
-        // slice of a replica holds the output, and one of them says the loss.
+        // slice holds the output and reports the same samples.
         let output = run.outputs()[0].clone().expect("every coordinate has its samples");
+        if observe && at.pass() == 0 {
+            let values = bits::<T>(&output).await?;
+            outputs.borrow_mut().push((taken.clone(), values));
+        }
+        at.backward(run, [Some(output.clone())], 0).await?;
+        if observe {
+            assert!(at.gradient_bytes().host > 0, "no reduced gradient before the verdict");
+        }
+        if dies {
+            die();
+        }
         // Samples that are not numbers leave no loss to say: what vetoes their window is the
         // cotangent that comes back.
         let poisoned = taken.clone().any(|index| asked.poison.contains(&index));
-        if slice == 0 && !poisoned {
+        if !poisoned {
             let half: f64 = (host::<T>(&output).await?.iter()).map(|value| value * value / 2.).sum();
-            let lost = asked.lossless == Some(at.pass());
-            at.loss(if lost { f64::NAN } else { half }, taken.count() as u64);
+            let lost = asked.lossless == Some(at.pass()) && replica == 0 && slice + 1 == slices;
+            at.loss(if lost { f64::NAN } else { half });
         }
-        let named = |input: usize| (!(asked.forgets && input == 4)).then_some(NAMES[input]);
-        let parameters = [None, named(1), named(2), named(3), named(4)];
-        at.backward(run, [Some(output)], parameters).await
+        Ok(())
     };
     let mut settled = Vec::new();
     loop {
-        while let Some(window) = trainer.step(until, &each).await? {
+        while let Some(window) = trainer.step(until, &plan, &each).await? {
+            if asked.shard_scale && window.verdict == Decision::Void {
+                lost_shard.set(true);
+            }
             let loss = window.loss.map(|(sum, count)| (sum.to_bits(), count));
             settled.push((window.window, window.verdict, window.at, loss));
+            if observe {
+                for seat in trainer.seats() {
+                    assert_eq!(seat.optimizer().step_count()?, window.at.version);
+                    for parameter in seat.optimizer().parameters().iter().filter(|p| p.options().enabled) {
+                        assert_eq!(
+                            seat.optimizer().parameter_update_count(parameter.name())?,
+                            window.at.version
+                        );
+                    }
+                }
+                held.push(holds(&trainer).await?);
+            }
             // A gang that was lost takes longer to start again than the windows that are left
             // take, so the process that would take it back waits for it.
             if asked.admits.is_some() && world.opens() && window.verdict == Decision::Void {
@@ -623,7 +698,9 @@ async fn train<T: Real>(world: &World, asked: &Asked, until: Position, replay: V
                 if let Some(taken) = taken {
                     let kept = taken.kept.map(String::from).map_err(String::from);
                     saved.push((taken.window, taken.at, kept));
-                    held.push(holds(&trainer).await?);
+                    if !observe {
+                        held.push(holds(&trainer).await?);
+                    }
                 }
             }
         }
@@ -651,6 +728,7 @@ async fn train<T: Real>(world: &World, asked: &Asked, until: Position, replay: V
         }
     }
     Ok(Left {
+        outputs: outputs.into_inner(),
         settled,
         parameters,
         saved,
@@ -696,12 +774,19 @@ async fn coded(device: &Device) -> Result<Tensor> {
     coded.with_dequant_dtype(DType::BF16)?.reshape(&[4, 64])
 }
 
-/// An empty directory of this test process under `name`.
+/// Parallel tests can launch jobs with the same name. Claim a fresh directory for each call.
 fn scratch(name: &str) -> PathBuf {
-    let directory = std::env::temp_dir().join(format!("clumsy-train-{name}-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&directory);
-    std::fs::create_dir_all(&directory).unwrap();
-    directory
+    let root = std::env::temp_dir();
+    let pid = std::process::id();
+    let mut index = 0;
+    loop {
+        let directory = root.join(format!("clumsy-train-{name}-{pid}-{index}"));
+        match std::fs::create_dir(&directory) {
+            Ok(()) => return directory,
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => index += 1,
+            Err(error) => panic!("create {}: {error}", directory.display()),
+        }
+    }
 }
 
 fn verdicts(left: &Left) -> Vec<Decision> {
@@ -888,7 +973,11 @@ fn a_member_of_a_job_that_trains() {
             named.expect("a device for each gang").parse::<Device>()
         });
         let device = device.transpose()?;
-        let world = World::enter(MeshShape::new(3, 1, 2)?, device.as_ref().unwrap_or(&Device::Cpu)).await?;
+        let mesh = MeshShape::new(bootstrap.gangs, 1, bootstrap.gang.slots)?;
+        let world = World::enter(mesh, device.as_ref().unwrap_or(&Device::Cpu)).await?;
+        if world.setting("full_rank").is_some() {
+            return full_rank::train(&world, None).await;
+        }
         let numbers = |text: &str| -> Vec<u64> { text.split(':').map(|part| part.parse().unwrap()).collect() };
         // Each kill as an epoch, a replica and a window, with a `+` between two.
         let dies = world.setting("dies").map_or_else(Vec::new, |dies| {
@@ -927,7 +1016,15 @@ fn a_member_of_a_job_that_trains() {
         // other strays. What a checkpoint holds cannot differ so, since the gang restores it.
         let strays = world.setting("strays").is_some() && bootstrap.gang.incarnation == 4;
         let asked = Asked {
+            shows: if world.setting("observe").is_some() {
+                Shows::Windows
+            } else {
+                Shows::Parameters
+            },
+            lossless: world.setting("lossless").map(|window| numbers(window)[0]),
+            after_backward: world.setting("after_backward").is_some(),
             forgets: world.setting("forgets").is_some(),
+            shard_scale: world.setting("shard_scale").is_some(),
             log: world.setting("log").map(PathBuf::from),
             checkpoints: world.setting("checkpoint").map_or_else(Vec::new, numbers),
             leads: world.setting("leads").is_some(),
@@ -1083,7 +1180,10 @@ fn job_traced(
         pass_deadline,
         settings: Entries::new(all).unwrap(),
         members: vec![Entries::default(); 2].into(),
-        gangs: 3,
+        gangs: settings
+            .iter()
+            .find(|(key, _)| *key == "gangs")
+            .map_or(3, |(_, n)| n.parse().unwrap()),
         starts: None,
         memory_node_per_run: false,
         fabric: Fabric::LOOPBACK,
@@ -1154,6 +1254,121 @@ fn agree(seen: &std::path::Path, gangs: &[u32], alone: &Left, bits: bool) {
 }
 
 #[test]
+fn slices_cannot_take_different_samples() -> Result<()> {
+    clumsy_runtime::run(async {
+        let shape = MeshShape::new(1, 1, 2)?;
+        let world = World::enter(shape, &Device::Cpu).await?;
+        let split = clumsy_tensor::mesh::Spread::Shard {
+            tensor_axis: 0,
+            pieces: Arc::new(PieceMap::new(SAMPLES, 1, &[2], &[0, 1], 2)?),
+        };
+        let samples = ValueLabel {
+            layout: MeshLayout::at(shape, MeshCoord::ORIGIN)?.across(SLICE, split)?,
+            dims: DIMS[0].into(),
+            format: clumsy_tensor::StorageFormat::Dense(DType::F64),
+        };
+        let refused = Trainer::<f64>::new(&world, Vec::new(), &samples, 0, Position::default())
+            .err()
+            .expect("the samples are split between slices");
+        assert_eq!(exit_status(&refused), 78);
+        assert!(format!("{refused:#}").contains("only replicas take different samples"));
+        world.finish().await
+    })
+}
+
+/// The same six samples on one owner, two slices and two uneven batches of two slices.
+/// Compare by global element, not by the order of the local buffers.
+#[test]
+fn one_window_protocol_counts_each_sample_once() {
+    let asked = Asked {
+        log: Some(scratch("owner")),
+        shows: Shows::Windows,
+        checkpoints: vec![1],
+        lossless: Some(2), // window 1 is the checkpoint
+        ..Default::default()
+    };
+    let until = Position { version: 2, ..UNTIL };
+    let owner = alone_on([1, 1, 1], asked, until, Vec::new()).unwrap();
+    assert_eq!(verdicts(&owner), [Commit, Skip, Commit]);
+    assert_eq!(owner.settled[1].2, Position { version: 1, cursor: 12 });
+    assert_eq!(owner.settled[2].2, Position { version: 2, cursor: 18 });
+    assert_eq!(owner.held[0], owner.held[1]);
+    for gangs in [1, 2] {
+        let logs = scratch("windows");
+        let settings = [
+            ("gangs", gangs.to_string()),
+            ("log", logs.to_str().unwrap().to_owned()),
+            ("observe", String::new()),
+            ("checkpoint", "1".to_owned()),
+            ("lossless", "2".to_owned()),
+            ("until", "2".to_owned()),
+        ];
+        let (end, seen) = job("windows", &settings, 0);
+        assert_eq!(end, End::Finished);
+        let log = Log::<f64>::read(&log_path(&logs, 1)).unwrap();
+        let counts = if gangs == 1 { vec![[0, 6]] } else { vec![[0, 2], [1, 4]] };
+        assert!(log.heard && log.windows.iter().all(|line| *line.cut == counts));
+        let mut worst = [0f64; 4];
+        let mut check = |field: usize, here: u64, there: u64, scale: f64| {
+            let diff = (f64::from_bits(here) - f64::from_bits(there)).abs() / scale;
+            assert!(diff <= 1e-12, "field {field} differs by {diff:e} with {gangs} gangs");
+            worst[field] = worst[field].max(diff);
+        };
+        for gang in 0..gangs {
+            let range = match (gangs, gang) {
+                (1, _) => 0..6,
+                (_, 0) => 0..2,
+                _ => 2..6,
+            };
+            for slot in 0..2 {
+                let left = member(&seen, gang, slot);
+                assert!(left.saved[0].2.is_ok());
+                assert_eq!(left.held[0], left.held[1], "Skip changed gang {gang}, slot {slot}");
+                let (taken, output) = &left.outputs[0];
+                assert_eq!(*taken, range);
+                let whole = &owner.outputs[0].1[range.start as usize * WIDTH..range.end as usize * WIDTH];
+                assert_eq!(output.len(), whole.len());
+                for (&here, &there) in output.iter().zip(whole) {
+                    check(0, here, there, 1.);
+                }
+                assert_eq!(left.settled.len(), owner.settled.len());
+                for kind in ["first_moment", "second_moment"] {
+                    let moments = left.held[0][0]
+                        .iter()
+                        .filter(|(_, name, _, bits)| name.contains(kind) && !bits.is_empty());
+                    assert_eq!(moments.count(), NAMES.len() - 1, "{kind} of every weight");
+                }
+                for (i, (ours, reference)) in left.settled.iter().zip(&owner.settled).enumerate() {
+                    assert_eq!((ours.0, ours.1, ours.2), (reference.0, reference.1, reference.2));
+                    if ours.1 == Commit {
+                        let (sum, count) = ours.3.unwrap();
+                        assert_eq!(count, SAMPLES as u64);
+                        check(1, sum, reference.3.unwrap().0, 1.);
+                    } else {
+                        assert!(ours.3.is_none());
+                    }
+                    let full = &owner.held[i][0];
+                    assert_eq!(left.held[i][0].len(), full.len());
+                    for (store, name, places, bits) in &left.held[i][0] {
+                        let value = full.iter().find(|v| (&v.0, &v.1) == (store, name)).unwrap();
+                        assert_eq!(places.len(), bits.len());
+                        for (&place, &here) in places.iter().zip(bits) {
+                            let there = value.3[place];
+                            check(3, here, there, 1.);
+                            // From zero moments, m1 = (1 - beta1) * the applied gradient.
+                            if i == 0 && name.contains("first_moment") {
+                                check(2, here, there, 1. - config::<f64>().beta1);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        eprintln!("{gangs} × 2 vs one owner: max |Δ| [output, loss, gradient, state] = {worst:?}");
+    }
+}
+
+#[test]
 fn the_gangs_of_a_job_train_what_a_process_alone_trains() {
     let (logs, own) = (scratch("job-log"), scratch("own-log"));
     let (ended, seen) = job("job", &[("log", logs.to_str().unwrap().to_owned())], 0);
@@ -1190,10 +1405,15 @@ fn the_gangs_of_a_job_train_what_a_process_alone_trains() {
 #[test]
 fn the_gangs_that_stand_train_on_without_a_gang_that_is_lost() {
     let logs = scratch("lost-log");
-    // The last member of gang 1 is killed inside window 1. Its gang starts again alone and
+    // The last member of gang 1 is killed after backward in window 1. Its gang starts again alone and
     // waits at the hub, which takes no gang back: the job ends for it once the gangs that
     // stand have finished.
-    let settings = [("log", logs.to_str().unwrap().to_owned()), ("dies", "1:1:1".to_owned())];
+    let settings = [
+        ("observe", String::new()),
+        ("log", logs.to_str().unwrap().to_owned()),
+        ("dies", "1:1:1".to_owned()),
+        ("after_backward", String::new()),
+    ];
     let (ended, seen) = job("lost", &settings, 2);
     let End::Failed(reason) = ended else {
         panic!("a job outlived its gang: {ended:?}");
@@ -1204,6 +1424,13 @@ fn the_gangs_that_stand_train_on_without_a_gang_that_is_lost() {
     let came: Vec<_> = log.windows.iter().map(|window| window.verdict).collect();
     assert_eq!((came, log.heard), (vec![Commit, Void, Commit, Commit, Commit], true));
     assert_eq!((log.windows[1].sealed.len(), log.windows[1].cursor), (3, 6));
+    for gang in [0, 2] {
+        for slot in 0..2 {
+            let left = member(&seen, gang, slot);
+            assert_eq!(left.settled[0].2, left.settled[1].2);
+            assert_eq!(left.held[0], left.held[1], "Void changed gang {gang}, slot {slot}");
+        }
+    }
     for window in &log.windows[2..] {
         assert_eq!((&*window.cut, window.generation), (&[[0, 1], [2, 3]][..], 1));
         let gangs: Vec<u64> = window.sealed.iter().map(|[gang, _]| *gang).collect();
@@ -1215,6 +1442,19 @@ fn the_gangs_that_stand_train_on_without_a_gang_that_is_lost() {
     let replayed = alone(Asked::default(), UNTIL, vec![log]).unwrap();
     assert_eq!(verdicts(&replayed), [Commit, Void, Commit, Commit, Commit]);
     agree(&seen, &[0, 2], &replayed, false);
+}
+
+#[test]
+fn a_lost_scale_shard_stops_training_without_a_lineage() {
+    let settings = [
+        ("gangs", "2".to_owned()),
+        ("shard_scale", String::new()),
+        ("dies", "1:1:1".to_owned()),
+        ("after_backward", String::new()),
+    ];
+    let (end, seen) = job("lost-scale", &settings, 0);
+    let cause = said(&seen, 0, 0);
+    assert!(cause.contains("no remaining owner of scale"), "{end:?}: {cause}");
 }
 
 /// The windows of `log` that took a step, with what each came to, and those that took a
@@ -1792,6 +2032,192 @@ fn the_seeds_of_a_window_are_weighed_by_the_samples_of_its_cut() {
     }
 }
 
+#[clumsy_compute_macros::test]
+async fn bnb8_checkpoint_changes_block_owners_without_requantizing() -> Result<()> {
+    bnb8_checkpoint_on(&Device::Cpu).await
+}
+
+#[cfg(any(feature = "cuda", feature = "hip"))]
+#[clumsy_compute_macros::test]
+#[ignore = "select a CUDA or HIP owner with CLUMSY_DEVICE and matching kernel images"]
+async fn native_bnb8_checkpoint_changes_block_owners_without_requantizing() -> Result<()> {
+    let device = Device::from_env()?;
+    assert!(
+        device.as_ref().native_gpu().is_some(),
+        "expected CUDA or HIP, got {device}"
+    );
+    println!("BNB8 checkpoint on {device}");
+    bnb8_checkpoint_on(&device).await
+}
+
+/// Train through a row cut inside a block, moving only whole blocks between updaters.
+/// Each row is half a block; the last row of the matrix is the short global tail.
+async fn bnb8_checkpoint_on(device: &Device) -> Result<()> {
+    use clumsy_compute::{
+        BF16,
+        Cast,
+    };
+    use clumsy_tensor::bytes::to_le_bytes;
+    use clumsy_tensor::mesh::{
+        MeshValue,
+        RegionOutput,
+        Spread,
+    };
+
+    let dims = [7, 128];
+    let weights = wave(&dims, 0.4);
+    let load = async |held: &Held| {
+        let values: Vec<_> = part(&weights, held)
+            .into_iter()
+            .map(|x| (x as f32).conv::<BF16>())
+            .collect();
+        TensorMut::from_slice_on(&values, &held.dims(), device).await
+    };
+    let builder = |store: &VarStore| VarBuilder::from_store(store.clone(), DType::F32, device.clone()).pp("optimizer");
+    let model = VarStore::for_training()?;
+    model.insert_parameter("weight", load(&Held::entire(&dims)).await?)?;
+    let state = VarStore::new();
+    let mut owner = AdamW::new(model.parameters(), config(), builder(&state)).await?;
+    let directory = scratch("bnb8");
+    let shape = MeshShape::new(1, 1, 2)?;
+    let replica = MeshLayout::at(shape, MeshCoord::ORIGIN)?.across(SLICE, Spread::Replica)?;
+    let rows = |pieces| {
+        replica.clone().across(
+            SLICE,
+            Spread::Shard {
+                tensor_axis: 0,
+                pieces: Arc::new(pieces),
+            },
+        )
+    };
+    let compute = rows(PieceMap::new(7, 1, &[3], &[0, 1], 2)?)?;
+    let samples = ValueLabel {
+        layout: replica.clone(),
+        dims: [1].into(),
+        format: clumsy_tensor::StorageFormat::Dense(DType::F32),
+    };
+    let first: [&[usize]; 2] = [&[0, 2, 3], &[1]];
+    let second: [&[usize]; 2] = [&[0, 1, 2], &[3]];
+    let epochs = [
+        (PieceMap::new(7, 1, &[2, 4], &[0, 1, 0], 2)?, first),
+        (PieceMap::new(7, 1, &[6], &[0, 1], 2)?, second),
+    ];
+    for (epoch, (pieces, blocks)) in epochs.into_iter().enumerate() {
+        let world = World::enter(shape, device).await?;
+        let storage = rows(pieces)?;
+        let weight = mesh::Parameter {
+            name: "weight".into(),
+            dims: dims.into(),
+            dtype: DType::BF16,
+            policy: ParameterPolicy::default(),
+        }
+        .place(storage.clone(), Some(replica.clone()), compute.clone())?;
+        #[cfg(feature = "ggml")]
+        let frozen = {
+            let mut frozen = mesh::Parameter {
+                name: "frozen".into(),
+                dims: dims.into(),
+                dtype: DType::BF16,
+                policy: ParameterPolicy {
+                    enabled: false,
+                    ..Default::default()
+                },
+            }
+            .place(storage.clone(), None, storage)?;
+            frozen.encode_frozen_rows()?;
+            frozen
+        };
+        let region = async |[value]: [MeshValue; 1]| Ok([RegionOutput::from(value)]);
+        let plan = Rc::new(dry_run(shape, [weight.declared()], region).await?);
+        world.agree(&plan).await?;
+        let mut seats = Vec::new();
+        for coord in shape.coords() {
+            let part = VarStore::for_training()?;
+            weight.load(coord, &part, &load).await?;
+            // Immutable encoded bytes must match even when a new row run
+            // crosses the boundary between two parts of the checkpoint.
+            #[cfg(feature = "ggml")]
+            frozen.load(coord, &part, &load).await?;
+            let kept = VarStore::new();
+            let adam = AdamW::new(part.parameters(), config(), builder(&kept)).await?;
+            assert!(adam.master_weight("weight")?.is_none());
+            assert_eq!(
+                adam.encoded_moments("weight")?.first_scale.numel(),
+                blocks[coord.index(SLICE) as usize].len()
+            );
+            seats.push(Seat::new(coord, part, kept, adam)?);
+        }
+        let lineage = Lineage::enter(&world, Some(&directory))?;
+        let mut trainer = Trainer::resume(&world, seats, &samples, 0, &lineage).await?;
+        let check = async |trainer: &Trainer<'_, f32>, version: u64| -> Result<()> {
+            assert_eq!(
+                trainer.position(),
+                Position {
+                    version,
+                    cursor: version
+                }
+            );
+            for seat in trainer.seats() {
+                let mine = blocks[seat.coord().index(SLICE) as usize];
+                assert_eq!(seat.optimizer().parameter_update_count("weight")?, version);
+                assert_eq!(*seat.state().metadata(), *state.metadata());
+                for (local, whole) in [(seat.model(), &model), (seat.state(), &state)] {
+                    for info in whole.info() {
+                        let reference = whole.get(&info.name)?;
+                        let shard = local.get(&info.name)?;
+                        assert!(reference.device().same_device(&device.as_ref()), "{}", info.name);
+                        assert!(shard.device().same_device(&device.as_ref()), "{}", info.name);
+                        let bytes = to_le_bytes(&reference).await?;
+                        let width = match info.dtype {
+                            DType::BF16 => 2 * 256,
+                            DType::U8 => 256,
+                            DType::F32 => 4,
+                            other => panic!("unexpected storage {other:?}"),
+                        };
+                        let parts: Vec<_> = bytes.chunks(width).collect();
+                        let expected: Vec<_> = mine.iter().flat_map(|&block| parts[block]).copied().collect();
+                        assert_eq!(to_le_bytes(&shard).await?, expected, "{}", info.name);
+                    }
+                }
+            }
+            Ok(())
+        };
+        if epoch == 1 {
+            check(&trainer, 1).await?;
+        }
+        world.start().await?;
+        let mut gradient = wave(&dims, 1.3 + epoch as f64);
+        for (index, value) in gradient.iter_mut().enumerate() {
+            *value *= (1 + index / 256) as f64;
+        }
+        let each = async |at: &At<'_, f32>| {
+            let inputs = at.inputs(|_| unreachable!())?;
+            let run = follow(&plan, at.coord(), at.pass(), device, world.exchange(), inputs, region).await?;
+            let held = weight.local(at.coord())?.compute.unwrap();
+            let seed = placed::<f32>(&part(&gradient, &held), &held.dims(), device)
+                .await?
+                .into_tensor();
+            at.backward(run, [Some(seed)], 0).await
+        };
+        let version = epoch as u64 + 1;
+        let until = Position {
+            version,
+            cursor: version,
+        };
+        assert_eq!(trainer.step(until, &plan, each).await?.unwrap().verdict, Commit);
+        let seed = placed::<f32>(&gradient, &dims, device).await?.into_tensor();
+        owner.step_with(async |_| Ok(Some(seed.clone()))).await?;
+        check(&trainer, version).await?;
+        if epoch == 0 {
+            let saved = trainer.checkpoint(Duration::from_secs(30)).await?.unwrap();
+            saved.kept.expect("complete block coverage");
+        }
+        world.finish().await?;
+    }
+    std::fs::remove_dir_all(directory)?;
+    Ok(())
+}
+
 #[test]
 fn a_process_alone_goes_on_from_the_checkpoint_of_its_lineage() {
     let kept = scratch("kept");
@@ -1877,7 +2303,7 @@ fn a_checkpoint_that_was_changed_is_not_loaded() {
     };
     // The last byte of a part is of one of its values, which is read against its hash.
     let kept = saved("changed-part");
-    let part = kept.join("checkpoint-1-2/model-0-1.safetensors");
+    let part = kept.join("checkpoint-1-2/model-0-0-1.safetensors");
     let mut bytes = std::fs::read(&part).unwrap();
     *bytes.last_mut().unwrap() ^= 1;
     std::fs::write(&part, bytes).unwrap();
@@ -1900,9 +2326,9 @@ fn a_checkpoint_that_was_changed_is_not_loaded() {
     assert!(loads(&kept).unwrap_err().contains("is not the manifest the mark"));
     // A part that is gone is found out too.
     let kept = saved("lost-part");
-    std::fs::remove_file(kept.join("checkpoint-1-2/state-0-0.safetensors")).unwrap();
+    std::fs::remove_file(kept.join("checkpoint-1-2/state-0-0-0.safetensors")).unwrap();
     let told = loads(&kept).unwrap_err();
-    assert!(told.contains("state-0-0.safetensors"), "{told}");
+    assert!(told.contains("state-0-0-0.safetensors"), "{told}");
 }
 
 /// What `CLUMSY_CONFIG_SET` chooses for `key` in the environment of this test, which is the
@@ -2520,21 +2946,25 @@ fn a_checkpoint_that_is_not_one_state_has_no_mark_and_the_run_goes_on() {
     };
     let cases = [
         (None, "slot 0: a part was not written"),
-        (Some(Odd::Slices), "the copies of odd of the model stores differ"),
+        (
+            Some(Odd::Slices),
+            "(replica 0, stage 0, slice 1) holds another state than the checkpoint owners wrote",
+        ),
         (
             Some(Odd::Replicas),
-            "(replica 1, stage 0, slice 0) holds another state than replica 0 wrote",
+            "(replica 1, stage 0, slice 0) holds another state than the checkpoint owners wrote",
         ),
         (Some(Odd::Short), "the parts of odd of the model stores do not cover it"),
         (
             Some(Odd::Known),
             "odd of the model stores is not known as other by every holder",
         ),
+        (Some(Odd::Shadow), "other names two values of the model stores"),
     ];
     for (case, (odd, cause)) in cases.into_iter().enumerate() {
         let kept = scratch(&format!("unmarked-{case}"));
         if odd.is_none() {
-            taken(&kept, "state-0-1.safetensors");
+            taken(&kept, "state-0-0-1.safetensors");
         }
         let asked = Asked {
             log: Some(kept.clone()),
@@ -2567,7 +2997,7 @@ fn a_checkpoint_that_is_not_one_state_has_no_mark_and_the_run_goes_on() {
         (
             "apart",
             Some("replicas"),
-            "gang 1, slot 0 holds another state at stage 0, slice 0 than replica 0 wrote",
+            "gang 1, slot 0 holds another state than the checkpoint owners wrote",
         ),
     ];
     for (name, odd, cause) in cases {
@@ -2578,7 +3008,7 @@ fn a_checkpoint_that_is_not_one_state_has_no_mark_and_the_run_goes_on() {
         ];
         match odd {
             Some(odd) => settings.push(("odd", odd.to_owned())),
-            None => taken(&kept, "state-0-1.safetensors"),
+            None => taken(&kept, "state-0-0-1.safetensors"),
         }
         let (ended, seen) = job(name, &settings, 0);
         assert_eq!(ended, End::Finished, "{name}");
@@ -2597,6 +3027,111 @@ fn a_checkpoint_that_is_not_one_state_has_no_mark_and_the_run_goes_on() {
             );
         }
     }
+}
+
+#[clumsy_compute_macros::test]
+async fn adamw_cannot_merge_a_binding_with_another_owners_alias() -> Result<()> {
+    let shape = MeshShape::new(1, 1, 2)?;
+    let world = World::enter(shape, &Device::Cpu).await?;
+    let samples = ValueLabel {
+        layout: MeshLayout::at(shape, MeshCoord::ORIGIN)?,
+        dims: DIMS[0].into(),
+        format: clumsy_tensor::StorageFormat::Dense(DType::F64),
+    };
+    let mut seats = Vec::new();
+    for (coord, name) in shape.coords().zip(["tied", "weight"]) {
+        let model = VarStore::new();
+        model.insert_parameter(name, TensorMut::from_slice(&[1f64], &[1])?)?;
+        if name == "weight" {
+            model.alias("tied", name)?;
+        }
+        let state = VarStore::new();
+        let adam = AdamW::new_typed(model.parameters(), config::<f64>(), builder::<f64>(&state)).await?;
+        seats.push(Seat::new(coord, model, state, adam)?);
+    }
+    let directory = scratch("binding-alias");
+    let lineage = Lineage::enter(&world, Some(&directory))?;
+    let result = Trainer::resume(&world, seats, &samples, 0, &lineage).await;
+    let error = result.err().expect("incompatible AdamW bindings");
+    assert_eq!(exit_status(&error), 78, "{error:#}");
+    assert!(
+        format!("{error:#}").contains("conflicting AdamW alias tied"),
+        "{error:#}"
+    );
+    std::fs::remove_dir_all(directory)?;
+    Ok(())
+}
+
+#[clumsy_compute_macros::test]
+async fn a_parameter_can_move_from_replica_one_to_an_empty_seat_but_not_disappear() -> Result<()> {
+    use clumsy_tensor::mesh::Spread;
+    let shape = MeshShape::new(2, 1, 1)?;
+    let root = MeshLayout::at(shape, MeshCoord::ORIGIN)?;
+    let samples = ValueLabel {
+        layout: root.across(
+            REPLICA,
+            Spread::Shard {
+                tensor_axis: 0,
+                pieces: Arc::new(PieceMap::new(2, 1, &[1], &[0, 1], 2)?),
+            },
+        )?,
+        dims: [2, WIDTH].into(),
+        format: clumsy_tensor::StorageFormat::Dense(DType::F64),
+    };
+    let directory = scratch("pinned");
+    for (epoch, owner, length) in [(1, 1, WIDTH), (2, 0, WIDTH), (3, 0, WIDTH - 1), (4, 0, 0)] {
+        let world = World::enter(shape, &Device::Cpu).await?;
+        let mut seats = Vec::new();
+        for coord in shape.coords() {
+            let model = VarStore::for_training()?;
+            if coord.index(REPLICA) == owner && length != 0 {
+                let value = if epoch == 1 { 1f64 } else { 0. };
+                model.insert_parameter("scale", TensorMut::from_slice(&vec![value; length], &[length])?)?;
+                model.declare_held("scale", Held::new(&[WIDTH], [(0, 0..length)])?)?;
+                model.alias("tied", "scale")?;
+            }
+            let state = VarStore::new();
+            let adam = AdamW::for_seat(
+                model.parameters(),
+                config::<f64>(),
+                Default::default(),
+                Default::default(),
+                builder::<f64>(&state),
+            )
+            .await?;
+            seats.push(Seat::new(coord, model, state, adam)?);
+        }
+        let lineage = Lineage::enter(&world, Some(&directory))?;
+        let result = Trainer::resume(&world, seats, &samples, 0, &lineage).await;
+        if length != WIDTH {
+            let error = result.err().expect("incomplete destination");
+            assert_eq!(exit_status(&error), 78, "{error:#}");
+            assert!(format!("{error:#}").contains("scale"), "{error:#}");
+            assert!(!log_path(&directory, epoch).exists());
+            continue;
+        }
+        let mut trainer = result?;
+        world.start().await?;
+        if epoch == 1 {
+            trainer
+                .checkpoint(Duration::from_secs(30))
+                .await?
+                .unwrap()
+                .kept
+                .expect("one writer");
+            let parts = directory.join("checkpoint-1-0");
+            assert!(parts.join("model-1-0-0.safetensors").is_file());
+            assert!(!parts.join("model-0-0-0.safetensors").exists());
+        } else {
+            let seat = &trainer.seats()[0];
+            assert_eq!(bits::<f64>(&seat.model().get("tied")?).await?, [1f64.to_bits(); WIDTH]);
+            assert!(seat.optimizer().moments("tied").is_ok());
+            assert!(trainer.seats()[1].state().info().is_empty());
+        }
+        world.finish().await?;
+    }
+    std::fs::remove_dir_all(directory)?;
+    Ok(())
 }
 
 #[test]
@@ -2639,7 +3174,7 @@ fn what_a_lineage_cannot_give_a_run_is_refused() {
         encoded: true,
         ..Default::default()
     };
-    let cause = "is encoded and described as held of a value, and a checkpoint cuts dense values only";
+    let cause = "is encoded; a checkpoint cuts only dense values and whole Q8_0 rows";
     refused([1, 1, 1], coded(Some(scratch("coded"))), cause);
     alone_on([1, 1, 1], coded(None), UNTIL, Vec::new()).unwrap();
 
@@ -2663,6 +3198,14 @@ fn what_a_lineage_cannot_give_a_run_is_refused() {
     // A checkpoint holds a value the program lacks, and a program a value its checkpoint lacks.
     let cause = "the checkpoint holds odd in its model stores, and no seat of this process does";
     refused([3, 1, 2], loads(&more, None, false), cause);
+    // Each member can fit its local subset. The union still has to cover the
+    // base before any member may run another step.
+    let (end, seen) = job("missing-owner", &[("log", more.display().to_string())], 0);
+    let End::Refused { gang, slot } = end else {
+        panic!("{end:?}")
+    };
+    let cause = said(&seen, gang, slot);
+    assert!(cause.contains("no seat holds odd"), "{cause}");
     let cause = "holds odd in its model store, and the checkpoint does not";
     refused([3, 1, 2], loads(&kept, Some(Odd::Same), false), cause);
     // A mesh of one coordinate that does not say its tensors are whole values.
@@ -2702,10 +3245,6 @@ fn a_mesh_whose_reports_have_no_room_is_refused_where_its_driver_is_built() {
     };
     // What a driver says of a window fits the reports of 53 replicas, and not those of 54.
     let narrow = "a mesh of 54 replicas leaves what a process says of a window 55 bytes, and this driver says up to 56";
-    // A driver that keeps a lineage also says the hash of what a coordinate holds, with the
-    // numbers of its stage and its slice.
-    let numbered =
-        "a mesh of 53 replicas leaves what a process says of a window 56 bytes, and this driver says up to 57";
     let unseated = "this process was given no seat";
     let uncut = "the samples are not cut along the replica axis, which has 53";
     for keeps in [false, true] {
@@ -2714,9 +3253,6 @@ fn a_mesh_whose_reports_have_no_room_is_refused_where_its_driver_is_built() {
         assert!(status == 78 && told.contains(narrow), "{keeps}: {status}, {told}");
         let (status, told) = built([53, 1, 1], kept("roomy"));
         let handed = if keeps { unseated } else { uncut };
-        assert!(status == 78 && told.contains(handed), "{keeps}: {status}, {told}");
-        let (status, told) = built([53, 10_000_000, 10], kept("numbered"));
-        let handed = if keeps { numbered } else { uncut };
         assert!(status == 78 && told.contains(handed), "{keeps}: {status}, {told}");
     }
 }

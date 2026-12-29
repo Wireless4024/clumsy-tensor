@@ -103,7 +103,7 @@ impl Seating {
 /// Runs that follow one another are kept apart by their keys.
 pub struct GangExchange {
     attempt: Rc<Attempt>,
-    seating: Seating,
+    pub(super) seating: Seating,
 }
 
 impl GangExchange {
@@ -182,6 +182,11 @@ impl GangExchange {
     /// Part from every other member, once every pass is done.
     pub fn finish(&self) -> impl Future<Output = Result<()>> + '_ {
         self.attempt.finish().err_into()
+    }
+
+    /// Total payload sent and received within this gang, over every route.
+    pub fn payload_bytes(&self) -> u64 {
+        self.counted(Route::payload_bytes)
     }
 
     /// The bytes this member's routes moved in the memory of a card, as [`Route::card_bytes`]

@@ -816,6 +816,7 @@ pub struct Route {
     staged: Option<Box<str>>,
     /// Why no chunk crosses in the memory of a card, when none does.
     apart: Option<Box<str>>,
+    payload: Cell<u64>,
     /// The bytes of the chunks this end sent into and took out of the memory of a card.
     in_cards: Cell<u64>,
     /// The bytes of the chunks that were where they land when this end heard of them.
@@ -928,6 +929,7 @@ impl Route {
             free: RefCell::new(free),
             staged,
             apart,
+            payload: Cell::new(0),
             in_cards: Cell::new(0),
             in_blocks: Cell::new(0),
             lending,
@@ -957,6 +959,13 @@ impl Route {
     /// it there. A route may give no reason and still carry no chunk that way.
     pub fn apart(&self) -> Option<&str> {
         self.apart.as_deref()
+    }
+
+    /// Payload bytes this end has sent or landed, including host slots,
+    /// byte streams and card memory. Counts each chunk once here, not the
+    /// underlying copies or protocol messages. Its peer counts it too.
+    pub fn payload_bytes(&self) -> u64 {
+        self.payload.get()
     }
 
     /// How many bytes of its transfers this end has sent into and taken out of the memory of
@@ -1245,6 +1254,7 @@ impl Route {
                         crossing = None;
                         let (number, slot, length) = said?;
                         self.free.borrow_mut()[number] = Some(slot);
+                        self.payload.set(self.payload.get() + length as u64);
                         self.scope.sent(length);
                         #[cfg(feature = "fastrace")]
                         traced.moved(length);
@@ -1412,6 +1422,7 @@ impl Route {
                 if !carded.get() {
                     into = None;
                 }
+                self.payload.set(self.payload.get() + length as u64);
                 self.scope.received(length);
                 landed = true;
                 #[cfg(feature = "fastrace")]
@@ -2206,6 +2217,8 @@ mod tests {
             )
             .await?;
             assert_eq!((source.2.get(), landing.crossed), ((2, 0), (2, 4, 0)));
+            let total = 2 * bytes.len() as u64;
+            assert_eq!((here.payload_bytes(), there.payload_bytes()), (total, total));
             assert_eq!(
                 (here.card_bytes(), there.card_bytes()),
                 (bytes.len() as u64, bytes.len() as u64)
