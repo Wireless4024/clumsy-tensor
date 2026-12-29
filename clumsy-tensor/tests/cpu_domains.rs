@@ -477,7 +477,7 @@ fn an_idle_block_returns_only_to_work_of_its_home_domain() -> Result<()> {
 
     // This thread has entered no runtime: its request has no home, so the
     // idle block is not for it, and its own block returns to another bin.
-    assert_eq!(pool.additional_allocation_bytes(&[4096], cpu.as_ref())?, 4096);
+    assert_eq!(pool.allocation_plan(&[4096], cpu.as_ref())?.additional_bytes, 4096);
     let mut homeless = pool.acquire(4096, cpu.as_ref())?;
     assert_ne!(address(&mut homeless)?, home);
     drop(homeless);
@@ -491,7 +491,7 @@ fn an_idle_block_returns_only_to_work_of_its_home_domain() -> Result<()> {
     if let Some(other) = &other {
         let elsewhere = PoolSelector::Bound(other.domain().expect("a domain").clone());
         let mut away = elsewhere.sync_scope(|| {
-            assert_eq!(pool.additional_allocation_bytes(&[4096], cpu.as_ref())?, 4096);
+            assert_eq!(pool.allocation_plan(&[4096], cpu.as_ref())?.additional_bytes, 4096);
             pool.acquire(4096, cpu.as_ref())
         })?;
         assert_ne!(address(&mut away)?, home);
@@ -505,7 +505,10 @@ fn an_idle_block_returns_only_to_work_of_its_home_domain() -> Result<()> {
     assert_eq!(address(&mut again)?, home);
     drop(again);
     runtime.block_on(async {
-        assert_eq!(pool.additional_allocation_bytes(&[4096, 4096], cpu.as_ref())?, 4096);
+        assert_eq!(
+            pool.allocation_plan(&[4096, 4096], cpu.as_ref())?.additional_bytes,
+            4096
+        );
         let mut inside = pool.acquire(4096, cpu.as_ref())?;
         assert_eq!(address(&mut inside)?, home);
         // Ambient Rayon is no domain, whatever runtime the request is in.

@@ -43,7 +43,7 @@ an expert with twenty weights and a smaller expert, and executes them with a cac
 that cannot hold both. Four host slots are reused across the reads. GPU examples
 require matching ordinary kernel images, as described in the backend guides.
 
-`WeightLoader::new(placement, LoadOptions { slot_bytes, slots_per_owner })`
+`WeightLoader::new(placement.clone(), LoadOptions { slot_bytes, slots_per_owner })`
 reuses the archive's opened `File` and per-file admission. It does not reopen
 paths, adopt descriptor duplicates or maintain another file table. Open the archive
 and execute the loader on the application-owned runtime. Clone the loader to share
@@ -51,7 +51,7 @@ its placement state; a second independent loader for that placement is rejected.
 
 For retained sources, set a positive `host_cache_bytes` and `pin_host_cache: true`
 in the profile, resolve, then call `loader.materialize_host().await?` before
-`loader.materialize_resident().await?` or preparing groups. The complete compact
+`placement.materialize_resident().await?` or preparing groups. The complete compact
 host footprint is preflighted against that limit. Native reads fill final pinned
 backing directly; no persistent pageable model copy or transfer-staging pool is
 allocated. Failure does not silently switch sources. CPU retains ordinary host
@@ -79,8 +79,9 @@ composition; `loader.execute(&group, &inputs, callback).await` prepares one grou
 and awaits a borrowing async numerical callback. Logical weight consumers
 can use `loader.acquire(&weight).await` and `WeightLease::finish().await`.
 
-`loader.materialize_resident().await` loads only resident groups. Deferred and
-streamed groups retain their existing policies. Once a loading runtime is selected,
+`placement.materialize_resident().await` loads only resident groups through the
+configured loader. Deferred and streamed groups retain their existing policies.
+Once a loading runtime is selected,
 ordinary module execution can use ready groups but cannot perform a hidden file read
 for an absent group. Prepare that group through its loader first.
 

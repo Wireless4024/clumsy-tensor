@@ -1,8 +1,10 @@
 //! Placed projection declarations bind their factors, fresh or saved, on their weight owner after resolution.
 use super::{
+    AdmittedResident,
     ExecutionGroup,
     Placement,
     Residency,
+    ResidencyState,
 };
 use crate::{
     DType,
@@ -63,6 +65,9 @@ pub(super) struct Declarations {
     store: Option<VarStore>,
 }
 impl Declarations {
+    pub(super) fn materialized(&self) -> bool {
+        self.store.is_some()
+    }
     /// Name, shape and owning group of every factor the resolved load creates.
     pub(super) fn factors(&self) -> impl Iterator<Item = (String, [usize; 2], usize)> + '_ {
         self.targets.iter().flat_map(|(scope, target)| {
@@ -79,16 +84,10 @@ impl Declarations {
             let projection = self.targets.get(target).with_context(|| {
                 format!("LoRA target {target:?} was not constructed as an adapter-capable projection")
             })?;
-            let extent = projection
-                .input
-                .checked_add(projection.output)
-                .and_then(|v| v.checked_mul(self.config.rank))
-                .and_then(|v| v.checked_mul(4))
-                .context("LoRA factor extent overflow")?;
             let total = groups.entry(projection.group).or_insert(0u64);
-            *total = total
-                .checked_add(u64::try_from(extent)?)
-                .context("LoRA group extent overflow")?;
+            for shape in projection.factor_shapes(self.config.rank) {
+                *total = crate::resource::add(&[*total, crate::resource::bytes(4, &shape)?])?;
+            }
         }
         Ok(groups)
     }
@@ -190,8 +189,12 @@ impl Placement {
     /// decoding included, and nothing is tracked for gradients. Call after
     /// resident materialization; requires `set_lora_factors`. Repeating the call
     /// changes nothing.
-    #[allow(clippy::await_holding_refcell_ref)] // One exclusive materialization owns the adapter state until the factors are published.
     pub async fn materialize_frozen_lora(&self) -> Result<()> {
+        self.frozen_lora(Materialization::Frozen).await
+    }
+
+    #[allow(clippy::await_holding_refcell_ref)] // One exclusive materialization owns the adapter state until the factors are published.
+    async fn frozen_lora(&self, mode: Materialization) -> Result<()> {
         clumsy_tensor::reject_capture("adapter materialization inside capture")?;
         self.inner
             .lora
@@ -199,10 +202,25 @@ impl Placement {
             .context("adapter materialization is busy")?
             .as_mut()
             .context("frozen LoRA factors need a LoRA configuration")?
-            .materialize(self, false)
+            .materialize(self, mode)
             .await
             .map(|_| ())
     }
+}
+
+impl AdmittedResident<'_> {
+    /// Load the base and install saved factors under the same admission.
+    pub async fn materialize_frozen_lora(self, observe: impl FnMut(&str, bool, usize, usize)) -> Result<()> {
+        let placement = self.placement;
+        self.materialize(observe).await?;
+        placement.frozen_lora(Materialization::AdmittedFrozen).await
+    }
+}
+
+pub(super) enum Materialization {
+    Training,
+    Frozen,
+    AdmittedFrozen,
 }
 
 impl Declarations {
@@ -211,7 +229,8 @@ impl Declarations {
     /// materialization registers them as tracked parameters. A frozen one keeps them
     /// out of gradient tracking and requires saved values: fresh factors would leave
     /// every projection unchanged.
-    pub(super) async fn materialize(&mut self, placement: &Placement, trainable: bool) -> Result<VarStore> {
+    pub(super) async fn materialize(&mut self, placement: &Placement, mode: Materialization) -> Result<VarStore> {
+        let trainable = matches!(mode, Materialization::Training);
         if let Some(store) = &self.store {
             ensure!(
                 store.tracks_gradients() == trainable,
@@ -224,24 +243,35 @@ impl Declarations {
             trainable || self.saved.is_some(),
             "frozen LoRA factors need saved values"
         );
-        let owners = {
+        let (owners, load_base) = {
             let runtime = placement
                 .inner
                 .runtime
                 .try_borrow()
                 .context("placement store is borrowed")?;
             runtime.ready()?;
-            ensure!(
-                runtime.groups.iter().all(|g| g.residency == Residency::Resident),
-                "LoRA requires resident groups"
-            );
-            runtime
+            ensure!(runtime.fully_resident(), "LoRA requires resident groups");
+            let owners = runtime
                 .groups
                 .iter()
                 .map(|g| &placement.inner.owners[g.owner].device)
-                .collect::<Vec<_>>()
+                .collect::<Vec<_>>();
+            (
+                owners,
+                runtime
+                    .blocks
+                    .iter()
+                    .any(|block| block.replica.state != ResidencyState::Ready),
+            )
         };
-        placement.materialize_resident().await?;
+        // An ordinary group acquisition can make the base ready without
+        // ever checking capacity for the factors.
+        if !matches!(mode, Materialization::AdmittedFrozen) {
+            let admitted = placement.plan_with_adapters(Some(self))?.admit_weights()?;
+            if load_base {
+                admitted.materialize(|_, _, _, _| {}).await?;
+            }
+        }
         let store = if trainable {
             VarStore::for_training()?
         } else {
@@ -286,13 +316,6 @@ impl Declarations {
         }
         self.saved = None;
         self.store = Some(store.clone());
-        placement
-            .inner
-            .runtime
-            .try_borrow_mut()
-            .context("placement store is borrowed")?
-            .pending_factor_bytes
-            .fill(0);
         Ok(store)
     }
 }

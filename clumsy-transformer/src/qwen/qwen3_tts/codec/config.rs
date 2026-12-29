@@ -101,14 +101,6 @@ impl Config {
     }
 }
 
-pub(super) fn extent(shape: &[usize]) -> Result<usize> {
-    shape
-        .iter()
-        .try_fold(1usize, |n, &d| n.checked_mul(d))
-        .filter(|&n| n <= isize::MAX as usize / size_of::<f32>())
-        .context("codec tensor byte extent overflow")
-}
-
 /// Host-owned integer codes in contiguous `[batch, quantizers, frames]` order.
 /// Shape is checked at construction; vocabulary and frame bounds are checked
 /// against the model before execution or upload. There is no sentinel ID.
@@ -126,7 +118,8 @@ impl Codes {
             "codec codes must have nonempty batch, books and frames"
         );
         ensure!(
-            extent(&[batch, quantizers, frames])? == values.len(),
+            clumsy_nn::resource::bytes(4, &[batch, quantizers, frames])?
+                == std::mem::size_of_val(values.as_slice()) as u64,
             "codec code shape does not match its values"
         );
         Ok(Self {

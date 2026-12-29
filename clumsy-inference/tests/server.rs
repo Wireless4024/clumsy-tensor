@@ -818,7 +818,7 @@ fn one_serve_binary_selects_each_architecture_and_streams_independent_requests()
         assert_eq!(caps["build"]["ggml"], q8_available);
         assert_eq!(caps["device_validation"], "required");
         assert_eq!(caps["resident_placement"], name == "smollm3");
-        assert_eq!(caps["streamed_weights"], name == "smollm3");
+        assert_eq!(caps["streamed_weights"], matches!(name, "smollm3" | "qwen3_5"));
         for choice in caps["kv_formats"].as_array().unwrap() {
             let allowed = match choice["format"].as_str().unwrap() {
                 "bf16" | "fp8" | "turboquant:K:V" => true,
@@ -856,10 +856,15 @@ fn one_serve_binary_selects_each_architecture_and_streams_independent_requests()
 #[test]
 #[ignore = "generated model fixtures: see clumsy-inference/MANUAL_TESTS.md"]
 fn streamed_configuration_reports_observed_placement() {
+    for family in ["smollm3", "qwen3_5"] {
+        check_streamed_placement(family);
+    }
+}
+fn check_streamed_placement(family: &str) {
     for source in [&["--disk-weights"][..], &["--host-weight-budget-mib", "64"][..]] {
         let mut args = vec!["--weight-budget-mib", "64", "--kv-format", "bf16"];
         args.extend_from_slice(source);
-        let server = Server::start_with(&args, false);
+        let server = Server::start_model(family, &args, false, Some(32));
         let (_, status) = server.request("GET", "/api/status", "");
         assert!(status["load"]["resource_bundle"].is_null());
         assert_eq!(status["configuration"]["capabilities"]["tools"]["supported"], false);
@@ -870,13 +875,23 @@ fn streamed_configuration_reports_observed_placement() {
         assert_eq!(requested["host_cache_bytes"], 0);
         assert_eq!(requested["pin_host_cache"], false);
         assert_eq!(observed["format"], "clumsy.resolved-placement.v1");
-        assert!(
-            observed["groups"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|group| group["residency"] == "streamed")
-        );
+        let groups = observed["groups"].as_array().unwrap();
+        assert!(groups.iter().any(|group| group["residency"] == "streamed"));
+        let resident = groups.iter().filter(|group| group["residency"] == "resident").count();
+        let load = &status["load"];
+        assert_eq!(load["completed_groups"], resident);
+        assert_eq!(load["total_groups"], resident);
+        let weights = load["weights"].as_array().unwrap();
+        assert_eq!(weights.len(), groups.len());
+        for group in groups {
+            let weight = weights.iter().find(|weight| weight["name"] == group["id"]).unwrap();
+            let expected = if group["residency"] == "resident" {
+                "ready"
+            } else {
+                "pending"
+            };
+            assert_eq!(weight["state"], expected, "{group}");
+        }
         assert!(observed.get("weight_blocks").is_none());
         assert!(
             observed["weight_budgets"]

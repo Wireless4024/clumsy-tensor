@@ -380,7 +380,7 @@ async fn qwen35_delta_names_survive_full_native_export() -> Result<()> {
         archive.tensor(packed)?
     ));
     let source = archive.into_inference_weight_source()?.into_owned();
-    let placement = Placement::from_profile_with_budget(source.fork(), Device::Cpu, &Default::default(), None)?;
+    let placement = Placement::from_profile(source.fork(), Device::Cpu, &Default::default(), None)?;
     placement.configure_qat_projections(&[projection.into()], None)?;
     let builder = placement.builder(DType::BF16)?;
     clumsy_nn::linear_b(32, 1, false, builder.pp(projection)).await?;
@@ -1436,7 +1436,7 @@ async fn phase_bundle_uses_ggml_q8_backing_and_shared_packed_blocks() -> Result<
         assert_eq!(a.storage().num_bytes(), 34);
         a.finish().await?;
         b.finish().await?;
-        assert_eq!(placement.resident_memory_requirements()?.total_bytes(), 0);
+        assert_eq!(placement.resident_plan()?.additional_bytes()?, 0);
         assert_eq!(serde_json::to_value(placement.resource_bundle()?)?, snapshot);
     }
     Ok(())
@@ -1639,7 +1639,7 @@ async fn qat_master_expands_only_a_source_sized_budget() -> Result<()> {
         .into_inference_weight_source()?
         .into_owned();
     for limit in [None, Some(97)] {
-        let placement = Placement::from_profile_with_budget(source.fork(), Device::Cpu, &Default::default(), limit)?;
+        let placement = Placement::from_profile(source.fork(), Device::Cpu, &Default::default(), limit)?;
         placement.configure_qat_projections(&["q".into()], None)?;
         let builder = placement.builder(DType::BF16)?;
         let _q = clumsy_nn::linear_b(32, 1, false, builder.pp("q")).await?;
@@ -1666,7 +1666,7 @@ async fn qat_replacements_account_for_both_sources_and_patch_only_selected_bytes
     let (bytes, _) = file(&[("q.weight", vec![1, 32], 8, q8()), ("k.weight", vec![1, 32], 8, q8())]);
     std::fs::write(&base, &bytes)?;
     let source = GgufArchive::open(&base).await?.into_inference_weight_source()?;
-    let placement = Placement::from_profile_with_budget(source.fork(), Device::Cpu, &Default::default(), None)?;
+    let placement = Placement::from_profile(source.fork(), Device::Cpu, &Default::default(), None)?;
     placement.configure_qat_projections(&["q".into()], None)?;
     let builder = placement.builder(DType::BF16)?;
     for name in ["q", "k"] {

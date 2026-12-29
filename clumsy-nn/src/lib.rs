@@ -172,6 +172,7 @@ pub use parameters::{
     WeightKinds,
 };
 pub use placement::{
+    AdmittedResident,
     CacheEntry,
     CacheStats,
     EncodingPolicy,
@@ -199,6 +200,7 @@ pub use placement::{
     QatExport,
     Residency,
     ResidencyState,
+    ResidentPlan,
     ResolvedBlock,
     ResolvedGroup,
     ResolvedPlacement,

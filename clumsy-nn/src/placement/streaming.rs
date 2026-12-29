@@ -85,7 +85,7 @@ impl StreamingPlan {
     }
 }
 pub(super) enum Unit {
-    Group(usize, String),
+    Group(usize, std::rc::Rc<str>),
     Sequence(Vec<Unit>),
 }
 impl Unit {
@@ -320,7 +320,7 @@ impl Placement {
         for (group, (owner, _)) in groups.iter().zip(policies.choices) {
             let id = runtime
                 .group_ids
-                .get(&group.id)
+                .get(group.id.as_str())
                 .with_context(|| format!("group {} has no logical execution handle", group.id))?;
             if !ids.contains(id) {
                 continue;
@@ -386,13 +386,7 @@ impl Placement {
                 StreamingUnit::Group(group) => {
                     leaves.push(group.clone());
                     let runtime = group.placement.inner.runtime.borrow();
-                    let name = runtime
-                        .group_ids
-                        .iter()
-                        .find(|(_, id)| **id == group.id)
-                        .map(|(name, _)| name.clone())
-                        .unwrap_or_else(|| group.id.to_string());
-                    Unit::Group(group.id, name)
+                    Unit::Group(group.id, runtime.groups[group.id].name.clone())
                 }
                 StreamingUnit::Sequence(children) => {
                     ensure!(!children.is_empty(), "empty streaming sequence");
@@ -446,11 +440,6 @@ impl Placement {
             }
             Layout::Explicit(_) => (0, None),
         };
-        let names = runtime
-            .group_ids
-            .iter()
-            .map(|(name, &id)| (id, name.clone()))
-            .collect::<BTreeMap<_, _>>();
         let listed = units.iter().flatten().copied().collect::<BTreeSet<_>>();
         runtime.units = (0..runtime.groups.len()).filter(|id| !listed.contains(id)).collect();
         let mut clusters = Vec::new();
@@ -465,7 +454,7 @@ impl Placement {
                 .into_iter()
                 .collect();
             descriptions.push(ResolvedCluster {
-                groups: ids.iter().map(|id| names[id].clone()).collect(),
+                groups: ids.iter().map(|&id| runtime.groups[id].name.to_string()).collect(),
                 capacity_bytes: blocks
                     .iter()
                     .filter(|&&i| !runtime.blocks[i].replica.protected)
@@ -480,6 +469,7 @@ impl Placement {
             let id = runtime.groups.len();
             runtime.units.push(id);
             runtime.groups.push(Group {
+                name: id.to_string().into(),
                 members,
                 blocks,
                 owner,

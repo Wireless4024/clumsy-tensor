@@ -117,17 +117,16 @@ impl Config {
     }
 
     pub fn cache_bytes(&self, positions: usize) -> Result<u64> {
-        [
-            self.num_hidden_layers,
+        clumsy_nn::resource::bytes(
             2,
-            positions,
-            self.num_key_value_heads,
-            self.head_dim,
-        ]
-        .into_iter()
-        .try_fold(2u64, |bytes, n| bytes.checked_mul(n as u64))
-        .filter(|&bytes| bytes <= isize::MAX as u64)
-        .context("Qwen KV byte extent overflow")
+            &[
+                self.num_hidden_layers,
+                2,
+                positions,
+                self.num_key_value_heads,
+                self.head_dim,
+            ],
+        )
     }
 }
 

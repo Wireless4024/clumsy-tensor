@@ -190,21 +190,6 @@ pub fn audio_rows(valid_frames: usize) -> Result<usize> {
         .context("ASR audio row extent overflow")
 }
 
-pub(super) fn bytes(shape: &[usize], width: u64) -> Result<u64> {
-    shape
-        .iter()
-        .try_fold(width, |bytes, &n| bytes.checked_mul(n as u64))
-        .filter(|&bytes| bytes <= isize::MAX as u64)
-        .context("ASR tensor extent overflow")
-}
-pub(super) fn add(parts: &[u64]) -> Result<u64> {
-    parts
-        .iter()
-        .try_fold(0u64, |sum, &v| sum.checked_add(v))
-        .filter(|&bytes| bytes <= isize::MAX as u64)
-        .context("ASR backing extent overflow")
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

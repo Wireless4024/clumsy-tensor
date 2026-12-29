@@ -798,7 +798,7 @@ fn asymmetric_clusters_reuse_maximum_capacity_without_reading_padding() -> Resul
             layers.push(layer);
         }
         let _base = linear(2, 2, vb.pp("other.layer0")).await?;
-        let loader = WeightLoader::new(
+        WeightLoader::new(
             p.clone(),
             LoadOptions {
                 slot_bytes: 16,
@@ -813,7 +813,7 @@ fn asymmetric_clusters_reuse_maximum_capacity_without_reading_padding() -> Resul
         );
         assert!(plan.report.clusters.iter().all(|c| c.capacity_bytes == 56));
         assert_eq!(plan.report.host_payload_bytes, 336);
-        loader.materialize_resident().await?;
+        p.materialize_resident().await?;
         for _ in 0..2 {
             let before = p.stats()?.source.payload_bytes;
             let mut start = 0;
@@ -913,7 +913,7 @@ fn budgeted_groups_fill_three_layers_and_descend_only_at_declared_boundaries() -
             let p = f.placement(Device::Cpu, budget).await?;
             let (layers, groups) = decoder_layers(&p, 12).await?;
             let _base = linear(2, 2, p.builder(DType::F32)?.pp("other.layer0")).await?;
-            let loader = WeightLoader::new(
+            WeightLoader::new(
                 p.clone(),
                 LoadOptions {
                     slot_bytes: 16,
@@ -953,7 +953,7 @@ fn budgeted_groups_fill_three_layers_and_descend_only_at_declared_boundaries() -
             if length == 1 {
                 assert!(plan.clusters.iter().all(|cluster| cluster.groups().len() == 1));
             }
-            loader.materialize_resident().await?;
+            p.materialize_resident().await?;
             for _ in 0..2 {
                 let mut start = 0;
                 plan.run(input()?, true, async |index, mut input| {
@@ -1067,7 +1067,7 @@ fn rolling_shared_backing_does_not_consume_duplicate_slots() -> Result<()> {
                     .iter()
                     .all(|c| c.capacity_bytes == if protected { 0 } else { 16 })
             );
-            (loader.materialize_resident()).await?;
+            p.materialize_resident().await?;
             (loader
                 .groups()
                 .run(&plan.clusters, input()?, true, async |index, input| {
@@ -1227,13 +1227,13 @@ fn selective_pairs_exchange_while_the_eight_resident_layers_stay_loaded() -> Res
                 residency: Residency::Streamed,
             });
         }
-        let loader = (WeightLoader::new(
+        WeightLoader::new(
             p.clone(),
             LoadOptions {
                 slot_bytes: 32,
                 slots_per_owner: 2,
             },
-        ))
+        )
         .await?;
         let ranges = [0..2, 2..5, 5..7, 7..12];
         let plan = p.resolve_clusters(
@@ -1243,7 +1243,7 @@ fn selective_pairs_exchange_while_the_eight_resident_layers_stay_loaded() -> Res
         let resident = plan.report.resident_bytes["compute"];
         assert!(resident + plan.report.clusters[0].capacity_bytes <= 320);
         assert!(resident + plan.report.clusters[0].capacity_bytes + plan.report.clusters[2].capacity_bytes > 320);
-        (loader.materialize_resident()).await?;
+        p.materialize_resident().await?;
         assert_eq!(p.stats()?.source.payload_bytes, 8 * 24);
         let mut previous = 0;
         for pass in 0..3 {

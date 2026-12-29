@@ -6,7 +6,6 @@ use super::{
     Group,
     GroupLease,
     Placement,
-    Residency,
     ResidencyState,
     Weight,
     WeightLease,
@@ -500,58 +499,6 @@ impl WeightLoader {
             tensor: weight.prepared()?.into_owned(),
             lease: prepared.lease.take(),
         })
-    }
-    /// Load resident groups explicitly. Streamed/deferred groups remain absent.
-    pub async fn materialize_resident(&self) -> Result<()> {
-        self.materialize_resident_observed(|_, _, _, _| {}).await
-    }
-    /// Observe local group boundaries after dropping the placement borrow, with
-    /// the same progress contract as ordinary resident materialization.
-    #[cfg_attr(feature = "fastrace", fastrace::trace(name = "placement.materialize_resident"))]
-    pub async fn materialize_resident_observed(&self, observe: impl FnMut(&str, bool, usize, usize)) -> Result<()> {
-        self.materialize_resident_checked(observe, |requirements| requirements.preflight().map(|_| ()))
-            .await
-    }
-    pub(super) async fn materialize_resident_checked(
-        &self,
-        mut observe: impl FnMut(&str, bool, usize, usize),
-        check: impl FnOnce(&crate::memory::MemoryRequirements) -> Result<()>,
-    ) -> Result<()> {
-        check(&self.inner.placement.resident_memory_requirements()?)?;
-        let groups = {
-            let runtime = self.inner.placement.inner.runtime.borrow();
-            runtime.ready()?;
-            runtime
-                .groups
-                .iter()
-                .enumerate()
-                .filter_map(|(id, g)| (g.residency == Residency::Resident).then_some(id))
-                .collect::<Vec<_>>()
-        };
-        let total = groups.len();
-        for (completed, id) in groups.into_iter().enumerate() {
-            let name = self
-                .inner
-                .placement
-                .inner
-                .runtime
-                .borrow()
-                .group_ids
-                .iter()
-                .find_map(|(name, &index)| (index == id).then(|| name.clone()))
-                .expect("declared group name");
-            observe(&name, false, completed, total);
-            self.prepare(&ExecutionGroup {
-                placement: self.inner.placement.clone(),
-                id,
-            })
-            .await?
-            .finish()
-            .await?;
-            observe(&name, true, completed + 1, total);
-            clumsy_runtime::yield_now().await;
-        }
-        Ok(())
     }
     /// Prepare one declared group, then use ordinary typed or erased execution.
     /// Input transfers and CPU numerical work use the same async Tensor APIs;

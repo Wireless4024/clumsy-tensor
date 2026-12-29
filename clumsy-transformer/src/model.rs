@@ -80,8 +80,10 @@ pub use loading::ResidentOptions;
 pub(crate) use loading::{
     ComponentWeights,
     ResidentLoading,
+    StreamingLoad,
     TranscriptionSource,
-    materialize_streaming,
+    text,
+    tower,
 };
 pub(crate) use registry::{
     AdapterFuture,
@@ -107,6 +109,17 @@ pub(crate) use registry::{
 pub enum WeightSource {
     Pinned { budget: u64 },
     Disk,
+}
+impl WeightSource {
+    fn validate(self) -> Result<()> {
+        if let Self::Pinned { budget } = self {
+            ensure!(
+                budget > 0,
+                "pinned weights require a positive host budget; select Disk explicitly for disk streaming"
+            );
+        }
+        Ok(())
+    }
 }
 /// Hard default-device weight limit. KV, activations and host staging are separate.
 /// Two reusable slots overlap the current cluster with the incoming cluster.
@@ -203,8 +216,10 @@ pub async fn causal_lm_loss(logits: &Tensor, labels: &[U24]) -> Result<Tensor> {
 /// policy changes waiting behavior without disabling the loader or streaming APIs.
 /// `weight_streaming` selects a hard default-device weight ceiling and overrides
 /// resident block sizing. Smol's decoder groups share one execution owner;
-/// explicit non-layer placement remains independent. Streaming requires a local
-/// async file runtime, uses eager execution and excludes KV/activation memory.
+/// explicit non-layer placement remains independent. Qwen3.5 rolls whole decoder
+/// layers on one owner, keeping the embedding, head and final norm resident.
+/// Streaming is eager text inference without a drafter. It requires a local
+/// async file runtime and excludes KV/activation memory from the weight budget.
 #[derive(Clone, Debug)]
 pub struct ModelLoadOptions {
     pub mode: LoadMode,
@@ -600,12 +615,11 @@ impl ModelLoadOptions {
                 streaming.budget_bytes > 0 && (2..=1024).contains(&streaming.slots),
                 "streamed weights require a positive budget and 2..1024 GPU slots"
             );
-            if let WeightSource::Pinned { budget } = streaming.source {
-                ensure!(
-                    budget > 0,
-                    "pinned weights require a positive host budget; select Disk explicitly for disk streaming"
-                );
-            }
+            streaming.source.validate()?;
+            ensure!(
+                matches!(self.drafting.drafter, Drafter::Auto | Drafter::None),
+                "explicit drafting requires resident weights"
+            );
         }
         if let Some(blocks) = self.resident_blocks()? {
             ensure!(
@@ -664,6 +678,7 @@ impl LoadedModel {
         model: M,
         placement: Placement,
         training: Option<VarStore>,
+        image_input: Option<Rc<dyn ImageInput>>,
         options: &ModelLoadOptions,
     ) -> Result<Self> {
         if let Some(progress) = &options.progress {
@@ -673,12 +688,8 @@ impl LoadedModel {
             runtime: runtime::runtime(model, options.lanes).await?,
             placement,
             training,
-            image_input: None,
+            image_input,
         })
-    }
-    pub(crate) fn with_image_input(mut self, image_input: Option<Rc<dyn ImageInput>>) -> Self {
-        self.image_input = image_input;
-        self
     }
 }
 impl AutoTransformerModel {
@@ -807,11 +818,7 @@ impl AutoTransformerModel {
             "native replay is currently qualified only for inference loads"
         );
         ensure!(
-            self.placement
-                .report()?
-                .groups
-                .iter()
-                .all(|group| group.residency == clumsy_nn::Residency::Resident),
+            self.placement.fully_resident()?,
             "Auto native replay currently requires resident weights"
         );
         let device = self.runtime.enable_native_replay(self.placement.clone())?;

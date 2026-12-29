@@ -195,7 +195,7 @@ mod comparison {
                             ..Default::default()
                         }))?;
                         if mode == "resident" {
-                            loader.materialize_resident().await?;
+                            p.materialize_resident().await?;
                         }
                         let warm = routing
                             .execute(&input, width, tokens * 2, async |id, rows: &Tensor| {

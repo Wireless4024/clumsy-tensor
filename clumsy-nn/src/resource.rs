@@ -372,17 +372,17 @@ impl Bundle {
                 };
                 let (device, pooled) = match backing.arena {
                     Arena::Host { pinned: is_pinned } => {
-                        add(&mut host, backing.bytes)?;
-                        add(&mut additional_host, additional)?;
+                        host = add(&[host, backing.bytes])?;
+                        additional_host = add(&[additional_host, additional])?;
                         if is_pinned {
-                            add(&mut pinned, backing.bytes)?;
+                            pinned = add(&[pinned, backing.bytes])?;
                         }
                         continue;
                     }
                     Arena::Device { device, pooled } => {
                         if device == DeviceSelector::Cpu {
-                            add(&mut host, backing.bytes)?;
-                            add(&mut additional_host, additional)?;
+                            host = add(&[host, backing.bytes])?;
+                            additional_host = add(&[additional_host, additional])?;
                         }
                         (MemoryDomain::Native(device), pooled)
                     }
@@ -393,10 +393,10 @@ impl Bundle {
                     devices.len() - 1
                 });
                 let (_, total, required, pool_required) = &mut devices[index];
-                add(total, backing.bytes)?;
-                add(required, additional)?;
+                *total = add(&[*total, backing.bytes])?;
+                *required = add(&[*required, additional])?;
                 if pooled {
-                    add(pool_required, additional)?;
+                    *pool_required = add(&[*pool_required, additional])?;
                 }
             }
             let mut checked = PhaseReport {
@@ -411,7 +411,7 @@ impl Bundle {
             for (device, total, mut required, pooled) in devices {
                 let live_bytes = total - required;
                 if device != MemoryDomain::Native(DeviceSelector::Cpu) {
-                    add(&mut required, policy.device_headroom_bytes)?;
+                    required = add(&[required, policy.device_headroom_bytes])?;
                 }
                 let capacity = match snapshots.iter().find(|entry| entry.0 == device) {
                     Some(entry) => entry.1,
@@ -461,9 +461,22 @@ impl Bundle {
         Ok(report)
     }
 }
-fn add(total: &mut u64, bytes: u64) -> Result<()> {
-    *total = total.checked_add(bytes).context("phase memory extent overflow")?;
-    Ok(())
+/// Addressable storage for a tensor with `width` bytes per element.
+pub fn bytes(width: u64, shape: &[usize]) -> Result<u64> {
+    shape
+        .iter()
+        .try_fold(width, |n, &dim| n.checked_mul(dim as u64))
+        .filter(|&n| n <= isize::MAX as u64)
+        .context("tensor byte extent overflow")
+}
+
+/// Combined byte extent of simultaneously needed storage.
+pub fn add(parts: &[u64]) -> Result<u64> {
+    parts
+        .iter()
+        .try_fold(0u64, |sum, &part| sum.checked_add(part))
+        .filter(|&n| n <= isize::MAX as u64)
+        .context("storage byte extent overflow")
 }
 
 #[derive(Clone, Debug, Serialize)]

@@ -196,7 +196,9 @@ command without CUDA features and with `--device cpu` runs on CPU, where full
 [image-build recipe](../../../docs/src/inference/serving.md) with the actual
 `gfx` target/wave before building the `hip,built-in` host application.
 Use the checkout's [GPU admission rule](../../../AGENTS.md#numerical-parity-and-available-hardware)
-for native execution. Keep the SmolLM3 weight-budget recipe separate from Qwen's resident first-chat path.
+for native execution. Keep first chat resident. For [budgeted text weights](../../../docs/src/inference/serving.md#budgeted-text-weights),
+SmolLM3 permits separate CPU embedding/head placement; Qwen3.5 rolls whole layers
+on a single owner. Use neither image input, adapters nor drafting with streaming.
 
 The inference crate enables `hf-hub`, `logforth` and `ggml` by default; transformer Hub
 support is optional. Enable `fastrace` and use `--trace-summary` for bounded

@@ -56,6 +56,11 @@ pub struct StateTensor {
     pub dtype: DType,
     pub device: Device,
 }
+impl StateTensor {
+    fn bytes(&self) -> Result<u64> {
+        clumsy_nn::resource::bytes(self.dtype.size_in_bytes() as u64, &self.dims)
+    }
+}
 struct HistorySpec {
     id: HistoryId,
     retained: Option<usize>,
@@ -399,11 +404,6 @@ pub struct LaneStorage {
     versioned_pages: bool,
     revisions: Box<[u64]>,
 }
-fn bytes(dims: &[usize], dtype: DType) -> Result<u64> {
-    dims.iter().try_fold(dtype.size_in_bytes() as u64, |size, &dim| {
-        size.checked_mul(dim as u64).context("state byte extent overflow")
-    })
-}
 /// Exact persistent state backing before allocation. The adjusted physical page
 /// layout and declarations are retained together so allocation uses the same plan.
 /// This excludes temporary initialization tensors and later execution workspace.
@@ -454,10 +454,7 @@ impl StateSpec {
                     component.dims.iter().all(|&n| n > 0),
                     "recurrent state dimensions must be positive"
                 );
-                let n = bytes(&component.dims, component.dtype)?
-                    .checked_mul(lanes as u64)
-                    .and_then(|n| n.checked_mul(2))
-                    .context("recurrent slab byte overflow")?;
+                let n = clumsy_nn::resource::bytes(component.bytes()?, &[lanes, 2])?;
                 requirements.add(&component.device, n)?;
             }
         }
@@ -511,16 +508,28 @@ impl StateSpec {
     }
 }
 impl StatePlan {
-    pub(crate) fn host_resources(
-        &self,
-        config: super::DecoderConfig,
-    ) -> Result<(clumsy_nn::resource::Bundle, clumsy_nn::memory::MemoryRequirements)> {
-        host_resources(
-            config,
-            self.total_bytes(),
-            self.spec.pools.iter().map(|pool| &pool.device),
-            self.spec.recurrent.iter().flatten(),
-        )
+    /// Detached cache geometry and the configured host-copy reservations for a model load.
+    pub fn resources(&self, config: super::DecoderConfig) -> Result<clumsy_nn::resource::Bundle> {
+        let mut bundle = clumsy_nn::resource::Bundle::default();
+        let mut backings = Vec::new();
+        for (index, entry) in self.requirements.entries().iter().enumerate() {
+            backings.push(bundle.backing(
+                format!("decoder/{index}"),
+                clumsy_nn::resource::Arena::on(&entry.device)?,
+                entry.bytes,
+            ));
+        }
+        bundle.component("decoder_state", backings)?;
+        bundle.append(
+            "",
+            &host_resources(
+                config,
+                self.total_bytes(),
+                self.spec.pools.iter().map(|pool| &pool.device),
+                self.spec.recurrent.iter().flatten(),
+            )?,
+        )?;
+        Ok(bundle)
     }
     pub fn requirements(&self) -> &clumsy_nn::memory::MemoryRequirements {
         &self.requirements
@@ -600,7 +609,7 @@ impl StatePlan {
         for group in spec.recurrent {
             let mut components = Vec::new();
             for spec in group {
-                let count = usize::try_from(bytes(&spec.dims, spec.dtype)? / spec.dtype.size_in_bytes() as u64)?;
+                let count = usize::try_from(spec.bytes()? / spec.dtype.size_in_bytes() as u64)?;
                 let shape = [lanes.checked_mul(2).context("recurrent lane capacity overflow")?, count];
                 let slab = match spec.dtype {
                     DType::BF16 => TensorMut::full(BF16::from_f32(0.), &shape, &spec.device).await?,
@@ -661,7 +670,7 @@ impl LaneStorage {
         Ok(())
     }
     pub(crate) fn host_resources(&self, config: super::DecoderConfig) -> Result<clumsy_nn::resource::Bundle> {
-        Ok(host_resources(config, self.bytes, self.history_devices(), self.recurrent_specs())?.0)
+        host_resources(config, self.bytes, self.history_devices(), self.recurrent_specs())
     }
     fn recurrent_specs(&self) -> impl Iterator<Item = &StateTensor> + Clone {
         self.recurrent
@@ -911,7 +920,7 @@ impl LaneStorage {
             if lane.is_none_or(|lane| group.valid[lane]) {
                 for component in &group.components {
                     size = size
-                        .checked_add(bytes(&component.spec.dims, component.spec.dtype)?)
+                        .checked_add(component.spec.bytes()?)
                         .context("lane byte overflow")?;
                 }
             }
@@ -1088,7 +1097,7 @@ fn host_resources<'a>(
     state_bytes: u64,
     owners: impl Iterator<Item = &'a Device>,
     recurrent: impl Iterator<Item = &'a StateTensor> + Clone,
-) -> Result<(clumsy_nn::resource::Bundle, clumsy_nn::memory::MemoryRequirements)> {
+) -> Result<clumsy_nn::resource::Bundle> {
     use clumsy_nn::resource::{
         Arena,
         Bundle,
@@ -1097,7 +1106,7 @@ fn host_resources<'a>(
     let mut requirements = clumsy_nn::memory::MemoryRequirements::default();
     let capacity = config.host_capacity(state_bytes)?;
     if capacity == 0 && config.cache_mode != super::CacheMode::Disk {
-        return Ok((bundle, requirements));
+        return Ok(bundle);
     }
     let devices = transfer_devices(owners, recurrent.clone());
     let mut ids = vec![bundle.reserve("kv/retained_host", Arena::Host { pinned: false }, capacity)];
@@ -1113,7 +1122,7 @@ fn host_resources<'a>(
     for spec in recurrent {
         requirements.add(
             &spec.device,
-            bytes(&spec.dims, spec.dtype)?
+            spec.bytes()?
                 .checked_mul(HOST_COPY_JOBS as u64)
                 .context("recurrent copy capacity overflow")?,
         )?;
@@ -1126,7 +1135,7 @@ fn host_resources<'a>(
         ));
     }
     bundle.component(HOST_COPY_COMPONENT, ids)?;
-    Ok((bundle, requirements))
+    Ok(bundle)
 }
 /// One complete supported logical boundary. History IDs are registration ordinals;
 /// source pool packing and physical page IDs are deliberately absent.
@@ -1474,6 +1483,25 @@ mod tests {
         Ok(())
     }
     use super::*;
+
+    #[test]
+    fn recurrent_plan_checks_both_slots_as_one_slab() -> Result<()> {
+        let layout = crate::decoder::DecoderConfig {
+            lane_count: 1,
+            max_cache_bytes: u64::MAX,
+            ..Default::default()
+        }
+        .cache_layout()?;
+        let mut spec = StateSpec::default();
+        spec.recurrent(vec![StateTensor {
+            dims: Box::new([isize::MAX as usize / 8 + 1]),
+            dtype: DType::F32,
+            device: Device::Cpu,
+        }]);
+        let error = spec.plan(layout).err().unwrap();
+        assert!(error.to_string().contains("tensor byte extent overflow"));
+        Ok(())
+    }
 
     #[clumsy_compute_macros::test]
     async fn paired_replay_publishes_only_on_commit() -> Result<()> {

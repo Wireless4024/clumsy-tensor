@@ -15,7 +15,7 @@ CLUMSY-prefixed qualification variables.
 | `Device::cuda/hip`, selector `open()`, native parsing | Explicit selector; embedded/default images | None | None |
 | Dynamic `Device` parsing or `Device::dynamic(name, args)` | Explicit linked provider; arguments passed to its initializer | None | None |
 | `clumsy-inference serve` | `--device`, then saved device, then the first listed device in CUDA, HIP, CPU order; no device env lookup. The text owner ignores `CLUMSY_KERNEL_IMAGES`; image, speech, transcription and embedding workers read it through `open_with_env_images()` | `--placement`, then `CLUMSY_PLACEMENT`, then saved policy | `--kv-format`, then saved format; no KV env lookup |
-| `Placement::from_env()` | Explicit supplied owner | `CLUMSY_PLACEMENT` | None |
+| `Placement::from_profile()` | Explicit supplied owner | Explicit profile, no implicit lookup | None |
 | Transformer library loading | Explicit device/options | Explicit `ModelLoadOptions::placement` or `placement_profile` | Explicit `kv_format` or format default |
 | `smollm3_decode` example | `Device::from_env()` | Its own model path | `KvFormat::from_env()` |
 
@@ -129,7 +129,7 @@ job's owner before running. Repeat the check when the mapping changes.
 | `CLUMSY_GPU_COMPLETION` | `cooperative` (default) or `blocking` | Default CUDA/HIP owner construction reads once; explicit completion options bypass it; CPU/dynamic ignore it; invalid values fail |
 | `CLUMSY_GPU_POLL_GAP_NS` | Unsigned nanoseconds; unset or `0` repolls pending GPU events immediately; other values fail runtime construction | `clumsy_runtime::run`, `block_on`, `nested` and `Runtime::new` read it once per runtime; `Runtime::builder()` ignores it. Minimum gap between shared passes over pending CUDA/HIP events; see [GPU completion](../runtime/completion.md#cudahip-event-completion) |
 | `CLUMSY_RUNTIME_DETACHED_PANIC` | Exact `1` enables; otherwise the runtime continues. The spawn site is printed either way | A panic while polling a `spawn_detached` or `spawn_local_detached` task resumes on the thread driving the runtime; see the [runtime guide](../runtime/index.md#start-from-synchronous-code) |
-| `CLUMSY_PLACEMENT` | Default empty; group-prefix placement specification | Explicit `Placement::from_env()` and inference startup; in the CLI, `--placement` wins even when empty |
+| `CLUMSY_PLACEMENT` | Default empty; group-prefix placement specification | Inference startup; `--placement` wins even when empty. Library callers supply a profile explicitly. |
 | `CLUMSY_KV_CACHE_TYPE` | `bf16`, `fp8`, `q8_0`, `turboquant:K:V`; widths 1–8 | Explicit environment-aware examples/helpers; `KvFormat::from_env()` defaults to Q8_0 with `ggml`, BF16 otherwise; checkpoint PPL defaults to BF16 |
 | `CLUMSY_GRAPH_CAPTURE` | `0/false` or `1/true`; absent permits replay | See [native replay eligibility](../models/decoding.md#native-decode-replay). `0` or `false` disables replay even when explicitly requested. |
 | `RUST_LOG` | Log directives | CLI `--log-filter` wins; default `warn,clumsy_inference=info,clumsy_transformer=info,clumsy_kernels::cuda=info` |

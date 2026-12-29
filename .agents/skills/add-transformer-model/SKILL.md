@@ -150,7 +150,10 @@ tensor slices or handwritten weight inventories to satisfy a budget.
 Keep weight packing, quantization and KV policy separate. Weight budgets do not
 include KV, activations, workspaces or all staging allocations.
 
-Route resident construction through the shared `ResidentLoading` owner. Eligible
+Route text declaration through `TextLoad` and resident materialization through
+`ResidentLoading`. For budgeted text inference, pass the execution groups and
+planner to `StreamingLoad`. SmolLM3 can split layers at attention/MLP boundaries;
+Qwen3.5 needs whole layers and period-aligned windows on one owner. Eligible
 native file loads use bounded concurrency by default, independently of default
 Cargo features. Preserve that loader and its transfer/prefetch APIs for both
 `CompletionMode::Cooperative` and `CompletionMode::Blocking`; only waiting behavior

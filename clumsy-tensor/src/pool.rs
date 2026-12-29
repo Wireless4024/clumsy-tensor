@@ -80,6 +80,14 @@ pub struct PoolStats {
     pub cached_blocks: usize,
 }
 
+/// Demand after matching a batch against the pool's current idle inventory.
+#[derive(Debug)]
+pub struct AllocationPlan {
+    pub additional_bytes: u64,
+    /// Request indices backed by distinct idle allocations, in request order.
+    pub reused: Box<[usize]>,
+}
+
 #[derive(Debug)]
 pub(crate) struct State {
     free: Vec<Bucket>,
@@ -261,13 +269,14 @@ impl TensorPool {
     /// most once, on its execution owner and for the home selected where this
     /// is called. This does not reserve or trim blocks; later consumers or
     /// import-quota trimming can change the inventory.
-    pub fn additional_allocation_bytes(&self, sizes: &[usize], device: DeviceRef<'_>) -> Result<u64> {
+    pub fn allocation_plan(&self, sizes: &[usize], device: DeviceRef<'_>) -> Result<AllocationPlan> {
         use anyhow::Context;
         let state = self.0.borrow();
         let mut remaining = state.free.iter().map(|bucket| bucket.free.len()).collect::<Vec<_>>();
         let mut bytes = 0u64;
+        let mut reused = Vec::new();
         let home = home(device);
-        for &size in sizes {
+        for (request, &size) in sizes.iter().enumerate() {
             if size == 0 {
                 continue;
             }
@@ -275,13 +284,17 @@ impl TensorPool {
                 && remaining[index] > 0
             {
                 remaining[index] -= 1;
+                reused.push(request);
             } else {
                 bytes = bytes
                     .checked_add(u64::try_from(size)?)
                     .context("pool requirement overflow")?;
             }
         }
-        Ok(bytes)
+        Ok(AllocationPlan {
+            additional_bytes: bytes,
+            reused: reused.into_boxed_slice(),
+        })
     }
     /// Maximum retained idle payload bytes, excluding checked-out/live backing.
     pub fn limit(&self) -> usize {
@@ -659,18 +672,14 @@ mod tests {
         let live = pool.acquire(32, DeviceRef::Cpu)?;
         drop(cached);
         let stats = pool.stats();
-        assert_eq!(
-            pool.additional_allocation_bytes(&[0, 16, 16, 32, 8], DeviceRef::Cpu)?,
-            56
-        );
+        let plan = pool.allocation_plan(&[0, 16, 16, 32, 8], DeviceRef::Cpu)?;
+        assert_eq!(plan.additional_bytes, 56);
+        assert_eq!(&*plan.reused, &[1]);
         assert_eq!(pool.stats(), stats);
         drop(live);
-        assert_eq!(pool.additional_allocation_bytes(&[16, 32], DeviceRef::Cpu)?, 0);
+        assert_eq!(pool.allocation_plan(&[16, 32], DeviceRef::Cpu)?.additional_bytes, 0);
         if usize::BITS == 64 {
-            assert!(
-                pool.additional_allocation_bytes(&[usize::MAX, usize::MAX], DeviceRef::Cpu)
-                    .is_err()
-            );
+            assert!(pool.allocation_plan(&[usize::MAX, usize::MAX], DeviceRef::Cpu).is_err());
         }
         Ok(())
     }

@@ -466,7 +466,8 @@ async fn obsolete_prefix_eviction_preserves_shared_lanes_and_cached_branches() -
 #[ignore = "requires explicit CLUMSY_DEVICE/CLUMSY_PLACEMENT and current native kernel images"]
 async fn placed_model_preserves_cached_chunks_and_reset() -> Result<()> {
     let (config, source, reference) = fixture()?;
-    let (placement, profile) = clumsy_nn::Placement::from_env(source, Device::from_env()?)?;
+    let profile = clumsy_nn::PlacementProfile::from_spec(&std::env::var("CLUMSY_PLACEMENT")?)?;
+    let placement = clumsy_nn::Placement::from_profile(source, Device::from_env()?, &profile, None)?;
     let model = Model::from_variables(config, placement.builder(DType::BF16)?)
         .await?
         .with_kv_format(KvFormat::Bf16);

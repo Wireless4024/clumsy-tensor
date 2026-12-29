@@ -3,8 +3,8 @@
 Model loading checks known resident weight and configured decoder-state backing
 against observed GPU capacity before reading weight payloads or allocating those
 weights. An insufficient snapshot returns a structured admission error with
-requirements, availability and shortfall bytes. Detached phase checks return
-`resource::Denied`; additional-allocation checks return `MemoryShortfall`. The
+requirements, availability and shortfall bytes. Load and phase checks return
+`resource::Denied`; separate allocation checks return `MemoryShortfall`. The
 inference service reports load failures through its retryable management error
 state.
 
@@ -14,7 +14,7 @@ The check is reusable below the service:
 | --- | --- |
 | Tensor `memory::MemoryRequirements` | Compose additional allocations, aggregate physical devices and evaluate capacity |
 | Native driver `allocation_pool_memory` | Query the current pool used by stream-ordered allocations |
-| NN `Placement::resident_memory_requirements` | Exact missing resident weight backing from the resolved block plan, plus LoRA factors not yet created |
+| NN `Placement::resident_plan` | Charge resident backing once, crediting existing blocks, idle pool matches and installed LoRA factors |
 | NN `resource::Bundle` | Detached component backing, simultaneous phase composition, host/pinned policy and per-device phase peaks |
 | NN `Placement::resource_bundle` | Full resident block geometry and declared loading backing, independent of current replica readiness |
 | Transformer `StateSpec::plan` | Configured KV, codec parameters and recurrent state, using the same plan for allocation |
@@ -29,28 +29,31 @@ weights and its own state requirements:
 use clumsy_nn::{Placement, Result};
 use clumsy_transformer::decoder::{DecoderConfig, StatePlan, StateSpec};
 
-fn preflight_model(
+async fn load_model(
     placement: &Placement,
     state: StateSpec,
     config: DecoderConfig,
 ) -> Result<StatePlan> {
     let plan = state.plan(config.cache_layout()?)?;
-    let mut requirements = placement.resident_memory_requirements()?;
-    requirements.extend(plan.requirements())?;
-    let report = requirements.preflight()?;
-    // CPU entries have no measured capacity; callers may apply a host policy.
-    for device in report.devices {
-        println!("{device:?}");
-    }
+    let mut load = placement.resident_plan()?;
+    load.append(&plan.resources(config)?)?;
+    let admitted = load.admit(
+        &Default::default(), // no retained peer or caller backing
+        Default::default(),  // no host cap or device headroom
+        |domain| placement.resource_capacity(domain),
+        |_, report| println!("{report:?}"),
+    )?;
+    admitted.materialize(|_, _, _, _| {}).await?;
     Ok(plan)
 }
 ```
 
-The caller can then materialize weights and call `plan.allocate().await`.
-Both NN resident entry points perform their own weight check. State allocation
-checks availability again immediately before creating tensors. Auto loading uses
-the combined check after placement resolution and before resident materialization;
-the model's declaration supplies state geometry in both planning and allocation.
+Call `plan.allocate().await` when ready to create the cache. State allocation
+checks current availability then, including when replacing a live cache.
+`Placement::materialize_resident` admits weights on its own. For a combined
+load, consume the admission as above instead. Both paths select the configured
+loader automatically. Auto loads also include transfer staging and apply the
+caller and peer policy before payload reads.
 
 `MemoryRequirements::add` accepts additional backing or explicit caller headroom.
 `extend` combines separately planned models or components with checked arithmetic.
@@ -248,9 +251,9 @@ graph capture, attention workspace, optimizer state or later growth. Pinned host
 staging is a separate account from GPU memory. Source acquisition and metadata
 inspection precede planning; it is not a check before downloading a checkpoint.
 
-Resident materialization covers both ordinary Placement and configured
-WeightLoader entry points. Training and later deferred/group acquisitions retain
-their existing admission. Smol's budgeted loading combines its resident base with
+Resident materialization covers ordinary and configured loading through
+`Placement`. Training and later deferred/group acquisitions retain
+their existing admission. SmolLM3 and Qwen3.5 budgeted loading combines the resident base with
 configured state before host/resident materialization, but does not check the full
 rolling working set against native capacity. It never charges the entire streamed
 checkpoint as if all weights were resident.

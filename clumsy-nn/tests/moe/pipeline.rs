@@ -147,7 +147,7 @@ fn shared_weights_use_union_bytes_and_protected_state_is_not_headroom() -> Resul
                 });
             }
             p.resolve(Some(&profile))?;
-            (loader.materialize_resident()).await?;
+            p.materialize_resident().await?;
             let routes = ExpertRouting::new(2, vec![0, 2], vec![choice(0, 1.), choice(1, 1.)])?;
             let (out, stats) =
                 (routes.execute_pipelined(&Tensor::from_slice(&[1f32, 2.], &[1, 2])?, 2, 2, &loader, &[a, b])).await?;

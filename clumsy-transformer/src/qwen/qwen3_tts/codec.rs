@@ -33,7 +33,7 @@ mod config;
 mod layers;
 mod stream;
 mod transformer;
-use config::extent;
+use clumsy_nn::resource::bytes;
 pub use config::{
     Codes,
     Config,
@@ -242,13 +242,16 @@ impl Decoder {
             codes.values.iter().all(|&id| (id as usize) < c.codebook_size),
             "codec ID is outside its codebook"
         );
-        extent(&[codes.batch, codes.frames, 1920, c.decoder_dim / 16])?;
-        extent(&[
-            codes.batch,
-            c.transformer.num_attention_heads,
-            codes.frames,
-            codes.frames,
-        ])?;
+        bytes(4, &[codes.batch, codes.frames, 1920, c.decoder_dim / 16])?;
+        bytes(
+            4,
+            &[
+                codes.batch,
+                c.transformer.num_attention_heads,
+                codes.frames,
+                codes.frames,
+            ],
+        )?;
         Ok(())
     }
     async fn decode_inner(&self, codes: &Codes, observe: &mut impl FnMut(&str, &Tensor)) -> Result<Tensor> {

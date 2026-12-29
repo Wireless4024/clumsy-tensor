@@ -29,6 +29,8 @@ use clumsy_nn::{
     resource::{
         Arena,
         Phase,
+        add,
+        bytes,
     },
 };
 use serde::Serialize;
@@ -217,21 +219,16 @@ impl Transcriber {
         options.load.resident.phase_memory.validate()?;
         // Supplied PCM, immutable coefficient backing, token IDs and the host
         // output row are retained in addition to caller-declared host owners.
-        let host = add(&[
-            bytes(&[samples.len()])?,
-            bytes(&[self.filters.len()])?,
-            bytes(&[self.config.vocab_size])?,
-            (options.max_new_tokens as u64 + 2) * std::mem::size_of::<U24>() as u64,
-            bytes(&[options.max_new_tokens])?,
+        options.load.resident.retained_host_bytes = add(&[
+            options.load.resident.retained_host_bytes,
+            bytes(4, &[samples.len()])?,
+            bytes(4, &[self.filters.len()])?,
+            bytes(4, &[self.config.vocab_size])?,
+            bytes(std::mem::size_of::<U24>() as u64, &[options.max_new_tokens + 2])?,
+            bytes(4, &[options.max_new_tokens])?,
             // Decoder pieces, UTF-8 output and postprocessing temporaries.
-            bytes(&[options.max_new_tokens, self.decoded_token_bytes])?,
+            bytes(4, &[options.max_new_tokens, self.decoded_token_bytes])?,
         ])?;
-        options.load.resident.retained_host_bytes = options
-            .load
-            .resident
-            .retained_host_bytes
-            .checked_add(host)
-            .context("Whisper retained host extent overflow")?;
         let model = Model::from_archive_admitted(
             self.config.clone(),
             self.source.fork(),
@@ -303,31 +300,31 @@ impl Transcriber {
         // Explicit conservative working backing per serial phase. Additional
         // backend scratch is covered only by caller workspace/headroom.
         let frontend = add(&[
-            bytes(&[samples])?,
-            bytes(&[assets::MAX_SAMPLES])?,
-            bytes(&[400, 5])?,
-            bytes(&[201, 3001, 2])?,
-            bytes(&[201, 3000, 3])?,
-            bytes(&[c.num_mel_bins, 201])?,
-            bytes(&[c.num_mel_bins, 3000, 4])?,
+            bytes(4, &[samples])?,
+            bytes(4, &[assets::MAX_SAMPLES])?,
+            bytes(4, &[400, 5])?,
+            bytes(4, &[201, 3001, 2])?,
+            bytes(4, &[201, 3000, 3])?,
+            bytes(4, &[c.num_mel_bins, 201])?,
+            bytes(4, &[c.num_mel_bins, 3000, 4])?,
         ])?;
         let enc = c.encoder_block();
         let encoder = add(&[
-            bytes(&[c.num_mel_bins, 3000])?,
-            bytes(&[enc.width, 3000, 2])?,
-            bytes(&[source, enc.width, 8])?,
-            bytes(&[source, enc.ffn_dim, 2])?,
-            bytes(&[enc.heads, source, source, 2])?,
+            bytes(4, &[c.num_mel_bins, 3000])?,
+            bytes(4, &[enc.width, 3000, 2])?,
+            bytes(4, &[source, enc.width, 8])?,
+            bytes(4, &[source, enc.ffn_dim, 2])?,
+            bytes(4, &[enc.heads, source, source, 2])?,
         ])?;
         let dec = c.decoder_block();
         let decoder = add(&[
-            bytes(&[c.decoder_layers, 2, source, dec.width])?, // retained cross-attention K/V
-            bytes(&[source, dec.width, 3])?,
-            bytes(&[length, dec.width, 10])?,
-            bytes(&[length, dec.ffn_dim, 2])?,
-            bytes(&[length, length])?,
-            bytes(&[dec.heads, length, source.max(length), 3])?,
-            bytes(&[c.vocab_size])?,
+            bytes(4, &[c.decoder_layers, 2, source, dec.width])?, // retained cross-attention K/V
+            bytes(4, &[source, dec.width, 3])?,
+            bytes(4, &[length, dec.width, 10])?,
+            bytes(4, &[length, dec.ffn_dim, 2])?,
+            bytes(4, &[length, length])?,
+            bytes(4, &[dec.heads, length, source.max(length), 3])?,
+            bytes(4, &[c.vocab_size])?,
         ])?;
         let mut phases = Vec::new();
         for (name, bytes) in [("frontend", frontend), ("encoder", encoder), ("decoder", decoder)] {
@@ -351,18 +348,4 @@ fn stage(options: &TranscribeOptions, stage: crate::progress::LoadStage) {
     if let Some(progress) = &options.load.resident.progress {
         progress.stage(stage);
     }
-}
-fn bytes(shape: &[usize]) -> Result<u64> {
-    shape
-        .iter()
-        .try_fold(4u64, |bytes, &n| bytes.checked_mul(n as u64))
-        .filter(|&bytes| bytes <= isize::MAX as u64)
-        .context("Whisper working tensor extent overflow")
-}
-fn add(sizes: &[u64]) -> Result<u64> {
-    sizes
-        .iter()
-        .try_fold(0u64, |total, &size| total.checked_add(size))
-        .filter(|&bytes| bytes <= isize::MAX as u64)
-        .context("Whisper working storage extent overflow")
 }

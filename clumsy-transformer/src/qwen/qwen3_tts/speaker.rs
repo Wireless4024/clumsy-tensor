@@ -236,9 +236,10 @@ impl Encoder {
         if self.output.layer.pointwise_format().is_some() {
             // The decoded BF16 operand can overlap the CPU's widened convolution weight.
             let channels = self.config.enc_channels.last().expect("validated channels");
-            return dense
-                .checked_add(config::bytes(2, &[self.config.enc_dim, 2 * channels])?)
-                .context("speaker workspace overflow");
+            return clumsy_nn::resource::add(&[
+                dense,
+                clumsy_nn::resource::bytes(2, &[self.config.enc_dim, 2, *channels])?,
+            ]);
         }
         Ok(dense)
     }

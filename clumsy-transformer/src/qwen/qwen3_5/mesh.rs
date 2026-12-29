@@ -80,7 +80,7 @@ impl Weights {
     /// Select complete zero-based decoder layers in a text or multimodal HF
     /// archive. `Training::declare` checks each path against the inventory.
     pub fn for_layers(source: &SourceArchive<'_>, layers: &[usize]) -> Result<Self> {
-        let prefix = decoder_scope(source, None)?;
+        let prefix = decoder_scope(source)?;
         Ok(Self {
             selection: FullRank {
                 subtrees: layers.iter().map(|i| format!("{prefix}.layers.{i}").into()).collect(),
@@ -122,7 +122,7 @@ impl Training {
             WeightLayout::from_archive(source)? == WeightLayout::Hf && crate::vision::stored_state(source)?.is_none(),
             "sliced training requires dense HF weights"
         );
-        let prefix = decoder_scope(source, None)?;
+        let prefix = decoder_scope(source)?;
         // Construction validates names, shapes, dtypes and ties. Resolving the
         // declaration does not acquire a single resident weight.
         let model = Model::declare(

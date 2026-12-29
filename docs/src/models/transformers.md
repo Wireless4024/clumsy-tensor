@@ -1076,8 +1076,9 @@ The library uses the application's file runtime; examples/tests use main/test
 macros that create Clumsy's owned local runtime.
 See the [runtime guide](../runtime/index.md) for executor integration.
 
-Smol Auto additionally supports `WeightStreaming { budget_bytes, slots, source }`
-and explicit placement such as `model.embed_tokens=cpu`. Library callers pass
+SmolLM3 and Qwen3.5 Auto text inference support `WeightStreaming { budget_bytes,
+slots, source }`. Qwen rolls whole decoder layers on one device. Smol also
+supports explicit placement such as `model.embed_tokens=cpu`. Library callers pass
 that string in `ModelLoadOptions::placement`; they do not get implicit
 `CLUMSY_PLACEMENT` lookup. The CLI performs that lookup at startup.
 Read [placement](placement.md), [streaming](streaming.md), and

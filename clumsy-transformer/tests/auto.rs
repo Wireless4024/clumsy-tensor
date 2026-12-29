@@ -117,6 +117,62 @@ fn lanes() -> DecoderConfig {
 }
 
 #[clumsy_compute_macros::test]
+#[ignore = "generated Qwen3.5 MTP fixture: see clumsy-transformer/MANUAL_TESTS.md"]
+async fn qwen_auto_streaming_keeps_the_resident_base_without_drafting() -> Result<()> {
+    use clumsy_transformer::{
+        Drafter,
+        WeightSource,
+        WeightStreaming,
+    };
+    let path = fixture("qwen3_5_mtp");
+    let device = Device::from_env()?;
+    let mut resident = AutoTransformerModel::load(&path, device.clone(), lanes()).await?;
+    let has_mtp = |model: &AutoTransformerModel| -> Result<bool> {
+        Ok(model
+            .placement()
+            .report()?
+            .groups
+            .iter()
+            .flat_map(|g| &g.members)
+            .any(|name| name.starts_with("mtp.")))
+    };
+    assert!(has_mtp(&resident)?);
+    let mut options = ModelLoadOptions {
+        lanes: Some(lanes()),
+        weight_streaming: Some(WeightStreaming {
+            budget_bytes: 1 << 20,
+            slots: 2,
+            source: WeightSource::Disk,
+        }),
+        ..Default::default()
+    };
+    let mut streamed = AutoTransformerModel::load_with_options(&path, device.clone(), options.clone()).await?;
+    assert!(!has_mtp(&streamed)?);
+    let placement = streamed.placement().report()?;
+    assert_eq!(placement.weight_budgets["model"], 1 << 20);
+    for group in &placement.groups {
+        assert_eq!(
+            group.residency == clumsy_nn::Residency::Streamed,
+            group.kind == "decoder_layer"
+        );
+    }
+    let tokens = [1, 3, 7, 2].map(U24::new);
+    let mut actual = streamed.session(0)?;
+    let mut expected = resident.session(0)?;
+    for chunk in [&tokens[..3], &tokens[3..]] {
+        close(&actual.forward(chunk).await?, &expected.forward(chunk).await?).await?;
+    }
+    assert_eq!(streamed.placement().stats()?.cache.staging_bytes, 2 * (16 << 20));
+    options.drafting.drafter = Drafter::Mtp;
+    let error = AutoTransformerModel::load_with_options(&path, device, options)
+        .await
+        .err()
+        .expect("rolling accepted explicit MTP");
+    assert!(error.to_string().contains("explicit drafting"), "{error:#}");
+    Ok(())
+}
+
+#[clumsy_compute_macros::test]
 async fn smollm3_mtp_rejects_overflow_before_projection_lookup() -> Result<()> {
     let mut config = smollm3::Config::from_json(serde_json::from_str(include_str!("fixtures/smollm3/config.json"))?)?;
     config.edit_hf(|doc| doc["hidden_size"] = usize::MAX.into())?;
@@ -660,15 +716,21 @@ async fn directory_and_index_loading_share_forward_without_tokenizers() -> Resul
 
 #[clumsy_compute_macros::test]
 #[ignore = "generated HF fixtures: see clumsy-transformer/MANUAL_TESTS.md"]
-async fn qwen_native_aliases_preserve_prefix_and_delta_dtypes() -> Result<()> {
-    let path = fixture("qwen3_5");
+async fn native_aliases_preserve_decoder_scope_and_delta_dtypes() -> Result<()> {
+    for family in ["qwen3_5", "gemma4"] {
+        check_native_decoder_aliases(family).await?;
+    }
+    Ok(())
+}
+async fn check_native_decoder_aliases(family: &str) -> Result<()> {
+    let path = fixture(family);
     let mut source = SourceArchive::open(&path).await?;
     let store = clumsy_nn::VarStore::new();
     let names = source.tensors().keys().cloned().collect::<Vec<_>>();
     for (index, name) in names.iter().enumerate() {
         let canonical = format!("state.{index}");
         let value = source.load_tensor(name, &Device::Cpu).await?;
-        store.insert_parameter(&canonical, clumsy_nn::TensorMut::copy(&value).await?)?;
+        insert_dense(&store, name, &canonical, value).await?;
         let logical = name.strip_prefix("model.").map_or_else(
             || name.clone(),
             |suffix| format!("model.language_model.{suffix}").into(),
@@ -680,12 +742,14 @@ async fn qwen_native_aliases_preserve_prefix_and_delta_dtypes() -> Result<()> {
     let inventory = archive.inspect_state()?;
     assert_eq!(inventory.reads.payload_bytes, 0);
     assert_eq!(inventory.aliases.len(), names.len());
-    let delta = "model.language_model.layers.0.linear_attn.A_log";
-    assert!(archive.tensor(delta).is_err());
-    assert_eq!(
-        inventory.state_info(delta)?.dtype,
-        source.tensor("model.layers.0.linear_attn.A_log")?.tensor_dtype()?
-    );
+    if family == "qwen3_5" {
+        let delta = "model.language_model.layers.0.linear_attn.A_log";
+        assert!(archive.tensor(delta).is_err());
+        assert_eq!(
+            inventory.state_info(delta)?.dtype,
+            source.tensor("model.layers.0.linear_attn.A_log")?.tensor_dtype()?
+        );
+    }
     let config = TransformerConfig::from_json(serde_json::from_slice(&fs::read(path.join("config.json"))?)?)?;
     let device = Device::from_env()?;
     let bf16 = ModelLoadOptions {
@@ -756,6 +820,15 @@ async fn qwen_native_aliases_preserve_prefix_and_delta_dtypes() -> Result<()> {
     Ok(())
 }
 
+async fn insert_dense(store: &clumsy_nn::VarStore, logical: &str, canonical: &str, value: Tensor) -> Result<()> {
+    if logical.ends_with(".layer_scalar") {
+        store.insert_constant(canonical, value)?;
+    } else {
+        store.insert_parameter(canonical, clumsy_nn::TensorMut::copy(&value).await?)?;
+    }
+    Ok(())
+}
+
 #[clumsy_compute_macros::test]
 #[ignore = "generated HF fixtures: see clumsy-transformer/MANUAL_TESTS.md"]
 async fn pretrained_mixed_weights_select_compute_and_reset() -> Result<()> {
@@ -788,7 +861,7 @@ async fn pretrained_mixed_weights_select_compute_and_reset() -> Result<()> {
                     .await?,
                 )?;
             } else {
-                store.insert_parameter(&name, clumsy_nn::TensorMut::copy(&value).await?)?;
+                insert_dense(&store, &name, &name, value).await?;
             }
         }
         assert!(

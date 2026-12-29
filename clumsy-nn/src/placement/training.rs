@@ -223,7 +223,7 @@ impl Placement {
             .context("adapter materialization is busy")?
             .as_mut()
         {
-            return lora.materialize(self, true).await;
+            return lora.materialize(self, super::lora::Materialization::Training).await;
         }
         let mut runtime = self
             .inner

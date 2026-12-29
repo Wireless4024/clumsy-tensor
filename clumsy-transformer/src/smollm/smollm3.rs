@@ -26,15 +26,18 @@ use crate::grouped_attention::{
     Attention,
     AttentionConfig,
 };
+use crate::model::text::{
+    self,
+    Declared,
+    TextLoad,
+    TextModel,
+};
 use crate::model::{
     AdapterFuture,
     Architecture,
-    LoadedModel,
     ModelCapabilities,
     ModelConfig,
-    ModelLoadFuture,
     ModelLoadOptions,
-    ResidentLoading,
     TransformerConfig,
     graph_capture_enabled,
 };
@@ -285,21 +288,7 @@ impl ModelConfig for Config {
         })?;
         Ok(())
     }
-    fn as_any(&self) -> &dyn std::any::Any {
-        self
-    }
-    fn to_json(&self) -> Result<serde_json::Value> {
-        Ok(serde_json::to_value(self)?)
-    }
-    fn vocab_size(&self) -> usize {
-        self.embedding.vocab_size
-    }
-    fn max_seq_len(&self) -> usize {
-        self.decoder.max_position_embeddings
-    }
-    fn supports(&self) -> Result<()> {
-        supports(self)
-    }
+    text::text_config!(Model);
     fn read_adapter<'a>(
         &'a self,
         source: &'a SourceArchive<'_>,
@@ -313,88 +302,106 @@ impl ModelConfig for Config {
                 .await
         })
     }
-    fn load<'a>(
-        &'a self,
-        mut source: SourceArchive<'a>,
+}
+
+impl TextModel for Model {
+    type Config = Config;
+    type Deferred = ();
+    async fn declare_text(
+        config: Config,
+        mut source: SourceArchive<'_>,
         device: Device,
-        options: ModelLoadOptions,
-        format: KvFormat,
-    ) -> ModelLoadFuture<'a> {
-        Box::pin(async move {
-            let loading = ResidentLoading::new(&source, &device, &options);
-            ensure!(
-                options.weight_streaming.is_none()
-                    || matches!(options.drafting.drafter, crate::Drafter::Auto | crate::Drafter::None),
-                "explicit SmolLM3 drafting requires resident weights"
-            );
-            let layout = WeightLayout::from_archive(&source)?;
-            let head_metadata = drafting::Head::metadata(&mut source, &options)?;
-            let profile = options.resolved_placement()?;
-            let placement = Placement::from_profile_with_budget(
+        load: &TextLoad<'_>,
+    ) -> Result<(Declared<Self>, ())> {
+        let options = load.options;
+        let layout = WeightLayout::from_archive(&source)?;
+        // Only the registry selects attached heads and multi-owner routing.
+        let head_metadata = load
+            .profile
+            .as_ref()
+            .map(|_| drafting::Head::metadata(&mut source, options))
+            .transpose()?;
+        let placement = match load.profile.as_deref() {
+            Some(profile) => Placement::from_profile(
                 source.into_owned(),
-                device.clone(),
-                &profile,
+                device,
+                profile,
                 options.weight_streaming.map(|policy| policy.budget_bytes),
-            )?;
-            let variables = options.decoder_builder(&placement, "model")?;
-            if options.weight_streaming.is_some() {
-                let mut profile = profile;
-                let mut model = Model::from_streaming_variables(self.clone(), variables, layout)
-                    .await?
-                    .with_kv_format(format);
-                let groups = model
-                    .layers
-                    .iter()
-                    .flat_map(|layer| layer.stages.as_ref().expect("streaming layer stages").iter().cloned())
-                    .collect::<Vec<_>>();
-                placement.stream_groups(&mut profile, &groups)?;
-                let units = model
-                    .layers
-                    .iter()
-                    .map(|layer| {
-                        clumsy_nn::StreamingUnit::Sequence(
-                            layer
-                                .stages
-                                .as_ref()
-                                .expect("streaming layer stages")
-                                .iter()
-                                .cloned()
-                                .map(clumsy_nn::StreamingUnit::Group)
-                                .collect(),
-                        )
-                    })
-                    .collect::<Vec<_>>();
-                model.streaming = Some(
-                    crate::model::materialize_streaming(&placement, &device, profile, &units, &options, || {
-                        model.state_spec(format).map(|d| d.spec)
-                    })
-                    .await?,
-                );
-                return LoadedModel::new(model, placement, None, &options).await;
-            }
-            let head = drafting::Head::load(
-                crate::dspark::inference::Target {
-                    width: self.decoder.hidden_size,
-                    layers: self.decoder.num_hidden_layers,
-                    vocab: self.embedding.vocab_size,
-                    max_positions: self.decoder.max_position_embeddings,
-                },
-                &options,
-                head_metadata,
-                variables.clone(),
-            )
-            .await?;
-            let mut model = Model::from_variables_with_head(self.clone(), variables, head, layout)
+            )?,
+            None => Placement::from_archive(
+                source.into_owned(),
+                vec![clumsy_nn::PlacementOwner::new("default", device, load.weight_budget)],
+            )?,
+        };
+        let variables = options.decoder_builder(&placement, "model")?;
+        let model = if options.weight_streaming.is_some() {
+            Self::from_streaming_variables(config, variables, layout).await?
+        } else {
+            let head = if let Some(head_metadata) = head_metadata {
+                drafting::Head::load(
+                    crate::dspark::inference::Target {
+                        width: config.decoder.hidden_size,
+                        layers: config.decoder.num_hidden_layers,
+                        vocab: config.embedding.vocab_size,
+                        max_positions: config.decoder.max_position_embeddings,
+                    },
+                    options,
+                    head_metadata,
+                    variables.clone(),
+                )
                 .await?
-                .with_kv_format(format);
-            let training = loading
-                .materialize(&placement, Some(&profile), || model.state_spec(format).map(|d| d.spec))
-                .await?;
-            if options.mode == LoadMode::Inference {
-                model.enable_default_native_replay(Some(placement.clone())).await?;
-            }
-            LoadedModel::new(model, placement, training, &options).await
-        })
+            } else {
+                None
+            };
+            Self::from_variables_with_head(config, variables, head, layout).await?
+        }
+        .with_kv_format(load.format);
+        Ok((
+            Declared {
+                model,
+                placement,
+                image_input: None,
+            },
+            (),
+        ))
+    }
+    fn state(&self) -> Result<crate::decoder::StateSpec> {
+        self.state_spec(self.kv_format).map(|d| d.spec)
+    }
+    async fn select_replay(&mut self, placement: &Placement) -> Result<()> {
+        self.enable_default_native_replay(Some(placement.clone())).await
+    }
+    async fn stream(&mut self, load: crate::model::StreamingLoad<'_>) -> Result<()> {
+        let groups = self
+            .layers
+            .iter()
+            .flat_map(|layer| layer.stages.as_ref().expect("streaming layer stages").iter().cloned())
+            .collect::<Vec<_>>();
+        let units = self
+            .layers
+            .iter()
+            .map(|layer| {
+                clumsy_nn::StreamingUnit::Sequence(
+                    layer
+                        .stages
+                        .as_ref()
+                        .expect("streaming layer stages")
+                        .iter()
+                        .cloned()
+                        .map(clumsy_nn::StreamingUnit::Group)
+                        .collect(),
+                )
+            })
+            .collect::<Vec<_>>();
+        self.streaming = Some(
+            load.materialize(
+                &groups,
+                |placement, profile, slots| placement.resolve_budgeted(profile, &units, slots),
+                || self.state(),
+            )
+            .await?,
+        );
+        Ok(())
     }
 }
 
@@ -430,20 +437,15 @@ impl Model<Mlp> {
     /// Borrowed in-memory archives are copied once into the builder's ownership;
     /// file-backed archives remain lazy and do not copy the whole checkpoint.
     pub async fn from_archive(config: Config, source: SourceArchive<'_>, device: Device) -> Result<Self> {
-        let options = crate::model::ModelLoadOptions::default();
-        let loading = crate::model::ResidentLoading::new(&source, &device, &options);
-        let layout = WeightLayout::from_archive(&source)?;
-        let placement = clumsy_nn::Placement::from_archive(
-            source.into_owned(),
-            vec![clumsy_nn::PlacementOwner::new("default", device, u64::MAX)],
-        )?;
-        let mut model =
-            Self::from_variables_with_head(config, options.decoder_builder(&placement, "model")?, None, layout).await?;
-        loading
-            .materialize(&placement, None, || model.state_spec(model.kv_format).map(|d| d.spec))
-            .await?;
-        model.enable_default_native_replay(Some(placement)).await?;
-        Ok(model)
+        TextLoad::direct::<Self>(
+            config,
+            source,
+            device,
+            ARCHITECTURE.capabilities.default_kv_format,
+            u64::MAX,
+            None,
+        )
+        .await
     }
     /// Construct the same model from existing, initialized or training-owned
     /// BF16 parameters. The caller retains the store for optimizer/checkpoint use.
@@ -850,43 +852,14 @@ pub struct Cache {
     draft: drafting::HeadState,
     staged: Option<drafting::Staged>,
 }
-#[cfg(any(feature = "cuda", feature = "hip"))]
-impl replay::ReplayCache for Cache {
-    fn replay(&mut self) -> &mut replay::DecodeReplay {
-        &mut self.replay
-    }
-}
+crate::decoder::replay::decoder_cache!(Cache);
 pub use crate::decoder::ReplayStats;
 impl Cache {
     pub fn storages(&self) -> Vec<Tensor> {
         self.state.history_storages().collect()
     }
     pub fn replay_stats(&self) -> ReplayStats {
-        #[cfg(any(feature = "cuda", feature = "hip"))]
-        {
-            self.replay.stats
-        }
-        #[cfg(not(any(feature = "cuda", feature = "hip")))]
-        {
-            ReplayStats::default()
-        }
-    }
-}
-impl CacheState for Cache {
-    fn storage(&self) -> &LaneStorage {
-        &self.state
-    }
-    fn storage_mut(&mut self) -> &mut LaneStorage {
-        &mut self.state
-    }
-    fn replay_stats(&self) -> ReplayStats {
-        self.replay_stats()
-    }
-    fn reset_execution(&mut self) {
-        #[cfg(any(feature = "cuda", feature = "hip"))]
-        {
-            self.replay.invalidate();
-        }
+        CacheState::replay_stats(self)
     }
 }
 struct HostInput<'a> {
