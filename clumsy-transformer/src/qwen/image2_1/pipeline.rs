@@ -99,6 +99,14 @@ enum Input<'a> {
     Prepared(PromptPlan),
 }
 
+// A legal VAE canvas can still give an odd or oversized DiT grid. Both
+// target noise and encoded references must fit the denoiser.
+pub(super) fn latent_grid(vae: &vae::Config, size: [usize; 2]) -> Result<([usize; 3], usize)> {
+    let shape @ [_, height, width] = vae.latent_shape(size)?;
+    let rows = dit::Config::latent_rows([height, width]).context("invalid Image 2.1 latent grid")?;
+    Ok((shape, rows))
+}
+
 /// One device-independent request. Keep the captured checkpoints, tokenizer
 /// output and ordered pixels together so a plan cannot run on another model.
 pub struct PreparedRequest {
@@ -108,9 +116,10 @@ pub struct PreparedRequest {
     options: GenerateOptions,
 }
 impl PreparedRequest {
-    /// BF16 noise shape for an output canvas in height, width order.
+    /// BF16 noise shape for a canvas in height, width order, checked against
+    /// both the VAE scale and the denoiser's target grid before allocation.
     pub fn latent_shape(&self, size: [usize; 2]) -> Result<[usize; 3]> {
-        self.sources.decoder.config.latent_shape(size)
+        Ok(latent_grid(&self.sources.decoder.config, size)?.0)
     }
     /// Execute the captured request once, without reopening or tokenizing it.
     pub async fn run_observed(
@@ -609,8 +618,8 @@ impl Pipeline {
                     .end
                     .checked_sub(prepared.system_tokens())
                     .context("reference precedes conditioning")?;
-                let [_, height, width] = vae.latent_shape(reference.size())?;
-                options.encode.query_rows(product(&[height, width])?)?;
+                let ([_, height, width], rows) = latent_grid(vae, reference.size())?;
+                options.encode.query_rows(rows)?;
                 Ok(dit::ReferenceShape {
                     slots: start..end,
                     geometry: [height, width],

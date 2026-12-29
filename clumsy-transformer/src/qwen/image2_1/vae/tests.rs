@@ -45,9 +45,13 @@ fn rgba8_interleaves_finite_channels_only() -> Result<()> {
 }
 #[clumsy_compute_macros::test]
 async fn configuration_and_score_bounds() -> Result<()> {
+    use super::super::pipeline::latent_grid;
+
     let c = Config::from_json(config_json())?;
     assert_eq!(c.decoder_width(), 8);
     assert_eq!(c.latent_shape([32, 48])?, [64, 2, 3]);
+    assert!(latent_grid(&c, [32, 48]).is_err());
+    assert_eq!(latent_grid(&c, [32, 64])?, ([64, 2, 4], 8));
     assert!(c.latent_shape([32, 47]).is_err());
     assert_eq!(c.decoded_pixels(6)?, 32 * 48);
     assert_eq!(Config::from_json(serde_json::to_value(&c)?)?, c);
