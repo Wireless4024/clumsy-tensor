@@ -461,10 +461,11 @@ impl HostBuffers {
             kind,
         }
     }
-    /// Register these same allocations with the other native backend. Both views
-    /// share one slot budget and exclusive leases; allocated_bytes is not additive.
-    /// CUDA/HIP dual registration is platform-dependent and setup can block/fail;
-    /// release all leases before sharing. Registration happens once for the view.
+    /// Share these allocations with the other native backend. All views share
+    /// one byte budget and exclusive leases; `allocated_bytes` is not additive.
+    /// Each backend registers each mapping once while any of its views remain.
+    /// Release all leases before sharing. CUDA/HIP dual registration depends on
+    /// platform support and setup can block or fail.
     /// Failure never substitutes a second host allocation plus a CPU copy.
     /// The peer uses its device's compute stream, suitable for readback and upload.
     ///
