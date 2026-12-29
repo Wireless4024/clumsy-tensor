@@ -57,6 +57,32 @@ pub struct StateInfo {
     pub held: Option<Held>,
 }
 impl StateInfo {
+    /// Mesh owners can hold different cuts of a declared whole. An ordinary
+    /// tensor must still match an ordinary tensor of exactly the same shape.
+    pub(crate) fn same_value(&self, other: &Self) -> bool {
+        let Self {
+            name,
+            role,
+            dtype,
+            shape,
+            encoding,
+            policy,
+            gradient_dtype,
+            held,
+        } = self;
+        name == &other.name
+            && role == &other.role
+            && dtype == &other.dtype
+            && encoding == &other.encoding
+            && policy == &other.policy
+            && gradient_dtype == &other.gradient_dtype
+            && match (held, &other.held) {
+                (Some(a), Some(b)) => a.whole() == b.whole(),
+                (None, None) => shape == &other.shape,
+                _ => false,
+            }
+    }
+
     /// A whole dense tensor without training policy or gradient declarations.
     pub fn dense(name: Rc<str>, role: Role, dtype: DType, shape: Vec<usize>) -> Self {
         Self {

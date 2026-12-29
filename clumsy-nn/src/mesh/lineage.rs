@@ -24,10 +24,7 @@ use std::fs::{
     File,
     OpenOptions,
 };
-use std::io::{
-    self,
-    Write as _,
-};
+use std::io;
 use std::path::{
     Path,
     PathBuf,
@@ -599,7 +596,7 @@ fn write(directory: &Path, files: &[(String, Staged)]) -> io::Result<()> {
         written?;
         removed?;
     }
-    File::open(directory)?.sync_all()
+    gang::sync_directory(directory)
 }
 
 /// Write the parts `taken` holds, off this thread, within `within`. A process is idle for
@@ -690,9 +687,10 @@ impl Said {
 /// Open a part and read what it says of itself and what it was saved from.
 async fn part(
     directory: &Path,
+    manifest: &Manifest,
     kind: Kind,
     at: Coord,
-) -> Result<(SourceArchive<'static>, Described, Stored, Metadata)> {
+) -> Result<(SourceArchive<'static>, Stored, Metadata)> {
     let path = directory.join(kind.file(at));
     let archive = SourceArchive::open(&path)
         .await
@@ -700,14 +698,20 @@ async fn part(
     let described: Described = archive
         .schema(PART_KEY)
         .with_context(|| format!("{}", path.display()))?;
+    ensure!(
+        (described.epoch, described.window, described.coord, described.at)
+            == (manifest.epoch, manifest.window, at, manifest.at),
+        "{} is not a part of this window",
+        path.display()
+    );
     let saved = archive.saved_state().with_context(|| format!("{}", path.display()))?;
     let stored = Stored {
         state: saved.state.to_vec(),
         aliases: saved.aliases.clone(),
-        hashes: described.hashes.clone(),
+        hashes: described.hashes,
         metadata_hash: hex(&Sha256::digest(serde_json::to_vec(&saved.metadata)?)),
     };
-    Ok((archive, described, stored, saved.metadata.clone()))
+    Ok((archive, stored, saved.metadata.clone()))
 }
 
 /// Publish only once the writers cover the epoch's state and each participant's
@@ -771,10 +775,8 @@ async fn published<T: OptimizerElement + Serialize + DeserializeOwned>(
             .write(true)
             .create_new(true)
             .open(directory.join(MANIFEST))?;
-        file.write_all(&bytes)?;
-        file.sync_all()?;
-        File::open(&directory)?.sync_all()?;
-        File::open(&lineage)?.sync_all()
+        gang::write_record(&mut file, &bytes, &directory)?;
+        gang::sync_directory(&lineage)
     };
     if let Err(error) = clumsy_runtime::run_blocking(write).await? {
         return Ok(Err(format!("the manifest was not written: {error}").into()));
@@ -841,26 +843,10 @@ fn one_state(parts: &[Part]) -> Outcome<(), Box<str>> {
         }
         for (name, holders) in values {
             let (first, _) = holders[0];
-            let whole = |info: &StateInfo| info.held.as_ref().map(|held| held.whole().to_vec());
             let mut covered = Some(0usize);
             let mut seen: Vec<(&StateInfo, &str)> = Vec::new();
             for (info, hash) in &holders {
-                let same = (
-                    info.role,
-                    info.dtype,
-                    &info.encoding,
-                    &info.policy,
-                    info.gradient_dtype,
-                    whole(info),
-                ) == (
-                    first.role,
-                    first.dtype,
-                    &first.encoding,
-                    &first.policy,
-                    first.gradient_dtype,
-                    whole(first),
-                );
-                if !same || (info.held.is_none() && info.shape != first.shape) {
+                if !info.same_value(first) {
                     return Err(format!("{name} of the {store} stores is not described alike by every holder").into());
                 }
                 if let Some((_, other)) = seen.iter().find(|(known, _)| known.held == info.held) {
@@ -934,18 +920,11 @@ async fn assemble<T: OptimizerElement + Serialize + DeserializeOwned>(
         ensure!(reports.contains_key(&coord), "missing checkpoint writer at {coord:?}");
         let mut stores = Vec::new();
         for kind in Kind::ALL {
-            let (_, described, stored, mut metadata) =
-                part(&directory, kind, coord).await.context("a part is not there")?;
-            let ours = Described {
-                epoch: identity.epoch,
-                window: identity.window,
-                coord,
-                at: identity.at,
-                hashes: described.hashes.clone(),
-            };
+            let (_, stored, mut metadata) = part(&directory, &manifest, kind, coord)
+                .await
+                .context("read checkpoint part")?;
             ensure!(
-                described == ours
-                    && same_names(&stored)
+                same_names(&stored)
                     && stored
                         .state
                         .iter()
@@ -1143,14 +1122,7 @@ impl Checkpoint {
                             info.name
                         ))
                     })?;
-                    let mut saved = (*saved).clone();
-                    // The cut aside: a value both describe is the same when its whole is.
-                    let whole = |info: &StateInfo| info.held.as_ref().map(|held| held.whole().to_vec());
-                    if whole(&saved).is_some() && whole(&saved) == whole(&info) {
-                        saved.held.clone_from(&info.held);
-                        saved.shape.clone_from(&info.shape);
-                    }
-                    if saved != info {
+                    if !saved.same_value(&info) {
                         return Err(refused(format!(
                             "{} of the {store} store at {coord} is not the value the checkpoint holds: {info:?} here and \
                              {saved:?} there",
@@ -1283,17 +1255,9 @@ impl Parts<'_> {
             let manifest = &self.checkpoint.manifest;
             let listed = &manifest.parts[index];
             let at = listed.coord;
-            let (archive, described, stored, _) = part(&self.checkpoint.directory, kind, at).await?;
-            let ours = Described {
-                epoch: manifest.epoch,
-                window: manifest.window,
-                coord: at,
-                at: manifest.at,
-                hashes: listed.stored(kind).hashes.clone(),
-            };
-            let same = described == ours && stored == *listed.stored(kind);
+            let (archive, stored, _) = part(&self.checkpoint.directory, manifest, kind, at).await?;
             ensure!(
-                same,
+                stored == *listed.stored(kind),
                 "{} in {} is not the part its manifest lists",
                 kind.file(at),
                 self.checkpoint.directory.display()

@@ -855,7 +855,7 @@ impl Attempt {
         // The announcement is a span that ends here and not with the pass, so the span the
         // members put their parts of the pass under is written while the pass still runs.
         #[cfg(feature = "fastrace")]
-        let announcing = super::tracing::Announcing::begin(pass, note.len());
+        let announcing = super::tracing::Step::announcing(pass, note.len());
         #[cfg(feature = "fastrace")]
         let above = announcing.above();
         #[cfg(not(feature = "fastrace"))]

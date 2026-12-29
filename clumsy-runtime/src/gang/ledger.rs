@@ -48,6 +48,27 @@ const FORMAT: &str = "clumsy.lineage.v1";
 /// Tells the pending files of one process apart.
 static PENDING: AtomicU64 = AtomicU64::new(0);
 
+/// Sync the names of published records. Outside Unix a directory cannot
+/// generally be opened for syncing; the filesystem determines durability.
+pub fn sync_directory(directory: &Path) -> io::Result<()> {
+    if cfg!(unix) {
+        File::open(directory)?.sync_all()?;
+    }
+    Ok(())
+}
+
+fn write_synced(file: &mut File, write: impl FnOnce(&mut File) -> io::Result<()>) -> io::Result<()> {
+    write(file)?;
+    file.sync_all()
+}
+
+/// Write an already exclusively created record and sync its containing
+/// directory. A pending file instead needs its name synced *after* linking.
+pub fn write_record(file: &mut File, bytes: &[u8], directory: &Path) -> io::Result<()> {
+    write_synced(file, |file| file.write_all(bytes))?;
+    sync_directory(directory)
+}
+
 /// A complete window an epoch resumes from.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Base {
@@ -306,7 +327,7 @@ impl Ledger {
                 Err(error) => return Err(self.failed("make a pending file", error)),
             }
         };
-        let written = writeln!(file, "{line}").and_then(|()| file.sync_all());
+        let written = write_synced(&mut file, |file| writeln!(file, "{line}"));
         let written = written.map_err(|error| self.failed("write a pending file", error));
         let target = self.root.join(name);
         let linked = written.and_then(|()| match fs::hard_link(&pending, &target) {
@@ -326,16 +347,8 @@ impl Ledger {
         self.sync()
     }
 
-    /// Make the names in the root durable. Off Unix a directory cannot be opened to be
-    /// synced, and its names are as durable as the filesystem makes them.
     fn sync(&self) -> io::Result<()> {
-        match cfg!(unix) {
-            true => {
-                let synced = File::open(&self.root).and_then(|root| root.sync_all());
-                synced.map_err(|error| self.failed("sync the names", error))
-            }
-            false => Ok(()),
-        }
+        sync_directory(&self.root).map_err(|error| self.failed("sync the names", error))
     }
 
     /// `error`, which stopped `what`, with where it happened.

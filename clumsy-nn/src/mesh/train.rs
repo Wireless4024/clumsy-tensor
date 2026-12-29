@@ -159,6 +159,28 @@ impl<T: OptimizerElement + Serialize + DeserializeOwned> Seat<T> {
             optimizer,
         })
     }
+
+    /// Admission failures are program errors, not transient failures of a
+    /// reduction or transfer. Both need the input and seat in the diagnostic.
+    async fn stage_gradient(
+        &self,
+        step: &mut PreparedStep<T>,
+        input: usize,
+        name: &str,
+        cotangent: &Tensor,
+        contributes: bool,
+        budget: &mut u64,
+    ) -> Result<bool> {
+        let context = || format!("the cotangent of input {input} (parameter {name}) at {}", self.coord);
+        let gradient = refusing(self.optimizer.admit(name, cotangent).with_context(context))?;
+        // A replica with no local term receives only sums checked by the others.
+        let veto = contributes && !all_finite(cotangent).await.with_context(context)?;
+        self.optimizer
+            .stage(step, gradient, budget)
+            .await
+            .with_context(context)?;
+        Ok(veto)
+    }
 }
 
 impl<T> Seat<T> {
@@ -228,6 +250,13 @@ struct Opened {
     /// window knows them, so every other one says them as it was told.
     #[serde(default)]
     joined: Option<Joined>,
+}
+
+enum Handed {
+    Checkpoint(Duration),
+    // An unreadable note is diagnosed at the step, after deciding whether
+    // divergence is a startup error or a failure of an existing process.
+    Step(Option<Opened>),
 }
 
 /// The kind of a window that takes a step.
@@ -722,18 +751,19 @@ impl<'w, T: OptimizerElement + Serialize + DeserializeOwned> Trainer<'w, T> {
 
     /// What `window` says of the gang of this process, when its note says that it takes the
     /// gang back.
-    fn joins(&self, window: &gang::Window) -> Option<Joined> {
-        let opened = serde_json::from_slice::<Opened>(&window.note).ok()?;
+    fn joins(&self, opened: Option<&Opened>) -> Option<(u64, u64)> {
+        let opened = opened?;
         // In a job each gang runs the replica of its number.
         let gang = self.seats.first()?.coord.index(REPLICA);
-        opened.joined.filter(|joined| joined.gangs.contains(&gang))
+        let joined = opened.joined.as_ref()?;
+        joined.gangs.contains(&gang).then_some((joined.base, opened.cursor))
     }
 
     /// Whether `window`, which another process opened for a step, takes the gang of this
     /// process back. The process then restores the checkpoint the window's note names and
     /// stands where the checkpoint does, idle to its launcher while it reads.
-    async fn restored(&mut self, window: &gang::Window) -> Result<bool> {
-        let Some(Joined { base, .. }) = self.joins(window) else {
+    async fn restored(&mut self, window: &gang::Window, note: Option<&Opened>) -> Result<bool> {
+        let Some((base, cursor)) = self.joins(note) else {
             return Ok(false);
         };
         let number = window.number;
@@ -753,12 +783,11 @@ impl<'w, T: OptimizerElement + Serialize + DeserializeOwned> Trainer<'w, T> {
         #[cfg(feature = "fastrace")]
         let read = {
             let span = tracing::of_window("mesh.restore", number).with_property(|| ("base", base.to_string()));
-            tracing::under(span, read, |at: &Position| {
+            gang::under_span(span, read, |at: &Position| {
                 vec![("version", at.version.to_string()), ("cursor", at.cursor.to_string())]
             })
         };
         let at = self.world.idle(read).await??;
-        let cursor = serde_json::from_slice::<Opened>(&window.note).map(|opened| opened.cursor)?;
         ensure!(
             (at.version, at.cursor) == (window.state, cursor),
             "window {number} is opened on version {} at sample {cursor}, and the checkpoint of window {base} it takes \
@@ -872,17 +901,18 @@ impl<'w, T: OptimizerElement + Serialize + DeserializeOwned> Trainer<'w, T> {
                 return Ok(None);
             };
             let number = window.number;
-            let Some(within) = self.handed(&window)? else {
-                // A process whose first window is one its program did not ask for calls
-                // something else than the process that opens the windows, in every attempt.
-                let reason =
-                    format!("window {number} takes a step, and this process waits for one that takes a checkpoint");
-                // A process that is taken back was started by its launcher in the middle of
-                // the run, and another attempt finds another window.
-                let late = matches!(self.source, Source::World { met: true, .. }) || self.joins(&window).is_some();
-                return Err(if late { Error::msg(reason) } else { refused(reason) });
+            let note = match self.handed(&window)? {
+                Handed::Checkpoint(within) => return self.served(window, within).await.map(Some),
+                Handed::Step(note) => note,
             };
-            return self.served(window, within).await.map(Some);
+            // A process whose first window is one its program did not ask for calls
+            // something else than the process that opens the windows, in every attempt.
+            let reason =
+                format!("window {number} takes a step, and this process waits for one that takes a checkpoint");
+            // A process that is taken back was started by its launcher in the middle of
+            // the run, and another attempt finds another window.
+            let late = matches!(self.source, Source::World { met: true, .. }) || self.joins(note.as_ref()).is_some();
+            return Err(if late { Error::msg(reason) } else { refused(reason) });
         }
         // The last window was closed, so every process that stands has heard of it.
         if let Source::World {
@@ -903,22 +933,19 @@ impl<'w, T: OptimizerElement + Serialize + DeserializeOwned> Trainer<'w, T> {
         self.served(window, within).await.map(Some)
     }
 
-    /// How long this process has to write its parts when `window`, which another process
-    /// opened, takes a checkpoint. Nothing for a window that takes a step.
+    /// Decode a peer's note once, whether the window takes a checkpoint or a step.
     ///
     /// A checkpoint is of one position. A process that stands elsewhere than the window was
     /// started for another run when the window is the first it meets, and is
     /// [refused](gang::Refusal). Later it has diverged.
-    fn handed(&mut self, window: &gang::Window) -> Result<Option<Duration>> {
-        let Ok(Opened {
-            kind, cursor, within, ..
-        }) = serde_json::from_slice(&window.note)
-        else {
-            return Ok(None);
+    fn handed(&mut self, window: &gang::Window) -> Result<Handed> {
+        let Ok(opened) = serde_json::from_slice::<Opened>(&window.note) else {
+            return Ok(Handed::Step(None));
         };
-        if &*kind != CHECKPOINT {
-            return Ok(None);
+        if &*opened.kind != CHECKPOINT {
+            return Ok(Handed::Step(Some(opened)));
         }
+        let Opened { cursor, within, .. } = opened;
         let Source::World { met, .. } = &mut self.source else {
             unreachable!("a replay takes no window from its World");
         };
@@ -932,7 +959,7 @@ impl<'w, T: OptimizerElement + Serialize + DeserializeOwned> Trainer<'w, T> {
             return Err(if *met { Error::msg(reason) } else { refused(reason) });
         }
         *met = true;
-        Ok(Some(Duration::from_millis(within.unwrap_or(0))))
+        Ok(Handed::Checkpoint(Duration::from_millis(within.unwrap_or(0))))
     }
 
     /// Serve `window`, which takes a checkpoint: write what this process writes of it, say
@@ -946,7 +973,7 @@ impl<'w, T: OptimizerElement + Serialize + DeserializeOwned> Trainer<'w, T> {
         };
         let serving = self.serving(window, within);
         #[cfg(feature = "fastrace")]
-        let serving = tracing::under(span, serving, |saved: &Saved| tracing::kept(&saved.kept));
+        let serving = gang::under_span(span, serving, |saved: &Saved| tracing::kept(&saved.kept));
         serving.await
     }
 
@@ -1006,7 +1033,7 @@ impl<'w, T: OptimizerElement + Serialize + DeserializeOwned> Trainer<'w, T> {
                         lineage::publish::<T>(world, &identity, &writers, &said, own, world.pass_deadline());
                     #[cfg(feature = "fastrace")]
                     let publishing =
-                        tracing::under(tracing::of_window("mesh.publish", number), publishing, tracing::kept);
+                        gang::under_span(tracing::of_window("mesh.publish", number), publishing, tracing::kept);
                     // The publication is held to the deadline of a pass by itself. Its launcher
                     // counts what follows it, the line of the window in the log, from where the
                     // publication ends.
@@ -1145,13 +1172,13 @@ impl<'w, T: OptimizerElement + Serialize + DeserializeOwned> Trainer<'w, T> {
                 return Ok(None);
             };
             match self.handed(&window)? {
-                Some(within) => drop(self.served(window, within).await?),
-                None => handed = Some(window),
+                Handed::Checkpoint(within) => drop(self.served(window, within).await?),
+                Handed::Step(note) => handed = Some((window, note)),
             }
         }
         // A process of a gang that the window takes back comes by the window's state first.
         let back = match &handed {
-            Some(window) => self.restored(window).await?,
+            Some((window, note)) => self.restored(window, note.as_ref()).await?,
             None => false,
         };
         // What differs at the first step a process meets is how the program was started, and
@@ -1181,7 +1208,7 @@ impl<'w, T: OptimizerElement + Serialize + DeserializeOwned> Trainer<'w, T> {
             };
             world.open(self.at.version, &serde_json::to_vec(&note)?).await?
         } else {
-            let window = handed.take().expect("a process that opens no window was handed one");
+            let (window, note) = handed.expect("a process that opens no window was handed one");
             let (number, version) = (window.number, self.at.version);
             if window.state != version {
                 let state = window.state;
@@ -1192,7 +1219,7 @@ impl<'w, T: OptimizerElement + Serialize + DeserializeOwned> Trainer<'w, T> {
             // The window's samples start where its note says. A process says the same of
             // the window as the one that opened it, or it is not computing the same step.
             let theirs = String::from_utf8_lossy(&window.note);
-            let Ok(Opened { cursor, joined, .. }) = serde_json::from_slice(&window.note) else {
+            let Some(Opened { cursor, joined, .. }) = note else {
                 return Err(differs(format!(
                     "window {number} is opened with {theirs}, which does not read"
                 )));
@@ -1612,46 +1639,26 @@ impl<T: OptimizerElement + Serialize + DeserializeOwned> At<'_, T> {
             }
             // An optimizer exclusion skips the update, not the input's autograd history.
             if parameter.options().enabled {
-                *update = Some(parameter);
+                *update = Some(parameter.name());
             }
         }
         let optimizer = &self.seat.optimizer;
         let mut step = optimizer.prepare_step(self.controls)?;
         let mut veto = false;
         run.backward_with(sent, async |input, cotangent| {
-            let Some(parameter) = updates[input] else { return Ok(()) };
-            let name = parameter.name();
-            let held = parameter.variable().tensor();
-            if !cotangent.layout().dims().eq(held.layout().dims()) {
-                let (came, holds): (Vec<_>, Vec<_>) =
-                    (cotangent.layout().dims().collect(), held.layout().dims().collect());
-                return Err(refused(format!(
-                    "the cotangent of the parameter {name} at {coord} has dims {came:?} and the parameter {holds:?}"
-                )));
-            }
-            let came = cotangent.dtype();
-            let declared = refusing(parameter.resolved_gradient_dtype())?;
-            if declared.is_some_and(|dtype| dtype != came) {
-                return Err(refused(format!(
-                    "the cotangent of the parameter {name} at {coord} is {came:?} and its gradient is declared \
-                     {declared:?}"
-                )));
-            }
-            if !matches!(came, DType::F32 | DType::F64 | DType::BF16) {
-                return Err(refused(format!(
-                    "the cotangent of the parameter {name} at {coord} is {came:?}, and a cotangent is an F32, an \
-                     F64 or a BF16 tensor"
-                )));
-            }
-            // What a replica the window has no term of receives is the sum of the others'
-            // terms, which they check themselves.
-            if self.weight.is_some() {
-                let finite = all_finite(&cotangent).await;
-                veto |= !finite.with_context(|| format!("the cotangent of the parameter {name} at {coord}"))?;
-            }
-            optimizer
-                .stage(&mut step, name, &cotangent, &mut gpu_gradient_budget)
-                .await
+            let Some(name) = updates[input] else { return Ok(()) };
+            veto |= self
+                .seat
+                .stage_gradient(
+                    &mut step,
+                    input,
+                    name,
+                    &cotangent,
+                    self.weight.is_some(),
+                    &mut gpu_gradient_budget,
+                )
+                .await?;
+            Ok(())
         })
         .await?;
         *self.step.borrow_mut() = Some(step);
@@ -1671,6 +1678,54 @@ mod tests {
         Said,
         roomy,
     };
+
+    #[clumsy_compute_macros::test]
+    async fn a_wrong_gradient_owner_is_refused_before_staging() -> crate::Result<()> {
+        use crate::{
+            AdamW,
+            AdamWConfig,
+            DType,
+            Device,
+            Tensor,
+            TensorMut,
+            VarBuilder,
+            VarStore,
+        };
+
+        let model = VarStore::new();
+        model.insert_parameter("p", TensorMut::from_slice(&[2f32], &[1])?)?;
+        let state = VarStore::new();
+        let adam = AdamW::new(
+            model.parameters(),
+            AdamWConfig::default(),
+            VarBuilder::from_store(state.clone(), DType::F32, Device::Cpu),
+        )
+        .await?;
+        let coord = super::MeshCoord::new(1, 0, 2);
+        let seat = super::Seat::new(coord, model, state, adam)?;
+        let mut step = seat.optimizer.prepare_step(seat.optimizer.next_controls().await?)?;
+        let device = Device::from_env()?;
+        let (gradient, cause) = if matches!(device, Device::Cpu) {
+            (seat.model.get("p")?, "aliases writable optimizer state")
+        } else {
+            (
+                Tensor::from_slice_on(&[1f32], &[1], &device).await?,
+                "execution owner mismatch",
+            )
+        };
+        let error = seat
+            .stage_gradient(&mut step, 3, "p", &gradient, true, &mut 0)
+            .await
+            .unwrap_err();
+        assert!(error.is::<super::gang::Refusal>(), "{error:#}");
+        let message = error.to_string();
+        for part in ["input 3", "parameter p", &coord.to_string(), cause] {
+            assert!(message.contains(part), "{message}");
+        }
+        assert_eq!(seat.optimizer.missing(&step), Some("p"));
+        assert_eq!(seat.optimizer.step_count()?, 0);
+        Ok(())
+    }
 
     #[test]
     fn a_mesh_is_refused_when_its_reports_have_no_room_for_what_a_driver_says() {
