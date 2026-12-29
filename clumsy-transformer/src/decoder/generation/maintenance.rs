@@ -504,11 +504,17 @@ impl<M: TokenModel> ContinuousBatcher<'_, M> {
         Ok(())
     }
     pub(super) fn continuation_fits_host(&self, additional: u64, resume: Option<(usize, bool)>) -> bool {
+        self.continuation_headroom(additional, resume).is_some()
+    }
+    pub(super) fn continuation_headroom(&self, additional: u64, resume: Option<(usize, bool)>) -> Option<u64> {
         if !self.host_mode() {
-            return false;
+            return None;
         }
-        self.continuation_backing_bytes(additional, resume)
-            .is_some_and(|bytes| bytes <= self.decoder.host.usage().capacity_bytes)
+        self.decoder
+            .host
+            .usage()
+            .capacity_bytes
+            .checked_sub(self.continuation_backing_bytes(additional, resume)?)
     }
     fn continuation_backing_bytes(&self, additional: u64, resume: Option<(usize, bool)>) -> Option<u64> {
         let external = self.decoder.protected_backing_bytes();

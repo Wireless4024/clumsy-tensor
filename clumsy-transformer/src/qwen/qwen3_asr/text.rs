@@ -18,13 +18,13 @@ use crate::chat::{
     ChatAssets,
     ChatTokenizer,
 };
-use crate::pretrained::read_bounded_json;
 use anyhow::{
     Context,
     ensure,
 };
 use clumsy_nn::{
     Result,
+    Sidecar,
     U24,
 };
 use serde::Serialize;
@@ -128,13 +128,13 @@ impl TextProcessor {
             "invalid ASR control tokens"
         );
         let directory = directory.as_ref();
-        let tokenizer = read_bounded_json(&directory.join("tokenizer.json"), 32 * 1024 * 1024)?;
+        let tokenizer: serde_json::Value = Sidecar::Tokenizer.json(directory.join("tokenizer.json"))?;
         ensure!(
             tokenizer.pointer("/model/type").and_then(serde_json::Value::as_str) == Some("BPE")
                 && tokenizer.pointer("/decoder/type").and_then(serde_json::Value::as_str) == Some("ByteLevel"),
             "ASR requires its BPE tokenizer with a ByteLevel decoder"
         );
-        let metadata = read_bounded_json(&directory.join("tokenizer_config.json"), 4 * 1024 * 1024)?;
+        let metadata: serde_json::Value = Sidecar::TokenizerConfig.json(directory.join("tokenizer_config.json"))?;
         let mut template = String::new();
         std::fs::File::open(directory.join("chat_template.jinja"))?
             .take(1024 * 1024 + 1)
@@ -146,16 +146,12 @@ impl TextProcessor {
         }))?;
         let tokenizer = ChatTokenizer::from_assets(&assets)?;
         let raw = tokenizer.raw_tokenizer();
-        ensure!(
-            raw.get_vocab(true)
-                .values()
-                .all(|&id| (id as usize) < config.text_config.vocab_size),
-            "ASR tokenizer exceeds model vocabulary"
-        );
-        ensure!(
-            raw.token_to_id("<|audio_pad|>") == Some(config.audio_token_id),
-            "ASR audio placeholder disagrees with model config"
-        );
+        let longest = crate::qwen::check_speech_tokenizer(
+            raw,
+            "ASR",
+            config.text_config.vocab_size,
+            &[("<|audio_pad|>", config.audio_token_id)],
+        )?;
         for marker in [
             "<|im_start|>",
             "<|im_end|>",
@@ -174,14 +170,7 @@ impl TextProcessor {
         for &id in &config.eos_token_id {
             ensure!(raw.id_to_token(id).is_some(), "ASR EOS is absent from tokenizer");
         }
-        let decoded_token_bytes = raw
-            .get_vocab(true)
-            .keys()
-            .map(String::len)
-            .max()
-            .context("ASR tokenizer is empty")?
-            .checked_mul(3)
-            .context("ASR text extent overflow")?;
+        let decoded_token_bytes = longest.checked_mul(3).context("ASR text extent overflow")?;
         Ok(Self {
             tokenizer,
             vocabulary: config.text_config.vocab_size,

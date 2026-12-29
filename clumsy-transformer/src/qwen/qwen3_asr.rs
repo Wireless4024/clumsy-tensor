@@ -162,7 +162,7 @@ impl Model {
     }
     /// Train only the audio-to-text output projection with an explicit deployment
     /// encoding. The transcript forward uses the encoded weight; `parameters()`
-    /// exposes its BF16 master. Save via `placement().export_weight_qat` in full mode.
+    /// exposes its BF16 master. Save via `clumsy_nn::ExportRequest::Qat` in full mode.
     #[cfg(feature = "ggml")]
     pub async fn load_for_projector_qat(
         path: impl AsRef<Path>,
@@ -242,7 +242,7 @@ impl Model {
                 && options.adapter.is_none()
             {
                 // Packed bytes acquire a dtype and geometry only from a validated native manifest.
-                let inventory = source.inspect_state()?;
+                let inventory = source.saved_state()?;
                 let info = inventory.state_info(name)?;
                 ensure!(
                     info.dtype == DType::BF16

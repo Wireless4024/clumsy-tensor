@@ -151,6 +151,8 @@ mod linux {
             Ok(())
         }
     }
+    // Stdin accepts text only and no tool controls. Keep this wire subset
+    // strict rather than deserializing an unrestricted HTTP Turn.
     #[derive(Deserialize)]
     #[serde(tag = "type", deny_unknown_fields)]
     enum Input {
@@ -173,7 +175,7 @@ mod linux {
         Cancel { session_id: Option<String> },
         #[serde(rename = "session.create")]
         Create {
-            instructions: Option<String>,
+            instructions: Option<Rc<str>>,
             max_output_tokens: Option<u32>,
             auto_compact: Option<bool>,
         },
@@ -226,22 +228,19 @@ mod linux {
     impl Starting {
         fn new(next: Pending) -> Self {
             let id = next.id.clone();
-            let cancel = Rc::new(engine::Cancellation::default());
-            let cancellation = cancel.clone();
+            let waiting = residency::CancelOnDrop::default();
+            let cancel = waiting.0.clone();
             let future = Box::pin(async move {
                 let permit = next.permit.activate()?;
-                futures_util::select_biased! {
-                    error = cancellation.wait().fuse() => return Err(error),
-                    ready = next.model.enter_session(&next.id, &next.turn, &permit, &cancellation).fuse() => ready?,
-                }
+                waiting
+                    .enter(
+                        None,
+                        next.model.enter_session(&next.id, &next.turn, &permit, &waiting.0),
+                    )
+                    .await?;
                 next.model.start_session(&next.id, next.turn, next.compact, permit)
             });
             Self { id, cancel, future }
-        }
-    }
-    impl Drop for Starting {
-        fn drop(&mut self) {
-            self.cancel.cancel(ApiError::cancelled());
         }
     }
     fn selected(service: &Controller, current: &mut Option<String>) -> std::result::Result<String, ApiError> {
@@ -278,7 +277,6 @@ mod linux {
         let mut current = None;
         let mut pending = VecDeque::<Pending>::new();
         let mut active: Option<Output> = None;
-        let mut reasoning_stream: Option<reasoning::Stream> = None;
         let mut starting: Option<Starting> = None;
         let mut eof = false;
         let mut reported_failure = None;
@@ -310,26 +308,27 @@ mod linux {
                     let Some(line)=line? else {eof=true;continue;};
                     if line.trim().is_empty() {continue;}
                     let input:Input=match serde_json::from_str(&line) {Ok(input)=>input,Err(error)=>{writer.error(ApiError::invalid("stdin", error.to_string())).await?;continue;}};
+                    let mut enqueue = |session_id: Option<String>, turn, compact| -> Result<(), ApiError> {
+                        let id = session_id.map(Ok).unwrap_or_else(|| selected(&service, &mut current))?;
+                        const MAX_PENDING: usize = 16;
+                        if pending.len() >= MAX_PENDING {
+                            return Err(ApiError::new(StatusCode::TOO_MANY_REQUESTS, "stdin_queue_full",
+                                format!("at most {MAX_PENDING} stdin operations may wait")));
+                        }
+                        pending.push_back(Pending::new(&service, id, turn, compact)?);
+                        Ok(())
+                    };
                     match input {
                         Input::Message {input,session_id,max_output_tokens,temperature,top_p,seed,reasoning,reasoning_effort,thinking_budget,answer_reserve_tokens}=>{
-                            let id=session_id.map(Ok).unwrap_or_else(||selected(&service,&mut current));
-                            match id {
-                                Ok(id) if pending.len()<16=>match Pending::new(&service,id,Turn {input:input.into(),max_output_tokens,temperature,top_p,seed,reasoning,reasoning_effort,thinking_budget,answer_reserve_tokens,stream:true,..Default::default()},false) {
-                                    Ok(next)=>pending.push_back(next),Err(error)=>writer.error(error).await?,
-                                },
-                                Ok(_)=>writer.error(ApiError::new(StatusCode::TOO_MANY_REQUESTS,"stdin_queue_full","at most 16 stdin operations may wait")).await?,
-                                Err(error)=>writer.error(error).await?,
-                            }
+                            let turn = Turn {
+                                input: input.into(), max_output_tokens, temperature, top_p, seed, reasoning,
+                                reasoning_effort, thinking_budget, answer_reserve_tokens, stream: true,
+                                ..Default::default()
+                            };
+                            if let Err(error) = enqueue(session_id, turn, false) { writer.error(error).await?; }
                         },
                         Input::Compact {session_id}=>{
-                            let id=session_id.map(Ok).unwrap_or_else(||selected(&service,&mut current));
-                            match id {
-                                Ok(id) if pending.len()<16=>match Pending::new(&service,id,Turn::default(),true) {
-                                    Ok(next)=>pending.push_back(next),Err(error)=>writer.error(error).await?,
-                                },
-                                Ok(_)=>writer.error(ApiError::new(StatusCode::TOO_MANY_REQUESTS,"stdin_queue_full","at most 16 stdin operations may wait")).await?,
-                                Err(error)=>writer.error(error).await?,
-                            }
+                            if let Err(error) = enqueue(session_id, Turn::default(), true) { writer.error(error).await?; }
                         },
                         Input::Cancel {session_id}=>{
                             let id=session_id.or_else(||active.as_ref().and_then(|o|o.meta.session_id.clone())).or_else(||starting.as_ref().map(|s|s.id.clone())).or_else(||current.clone());
@@ -339,7 +338,13 @@ mod linux {
                             }}
                         },
                         Input::Create {instructions,max_output_tokens,auto_compact}=>{
-                            let settings=SessionSettings {instructions:instructions.unwrap_or_default(),max_output_tokens:max_output_tokens.unwrap_or(128),auto_compact:auto_compact.unwrap_or(true)};
+                            // Explicit nulls in the stdin protocol also select defaults.
+                            let defaults = SessionSettings::default();
+                            let settings = SessionSettings {
+                                instructions: instructions.unwrap_or(defaults.instructions),
+                                max_output_tokens: max_output_tokens.unwrap_or(defaults.max_output_tokens),
+                                auto_compact: auto_compact.unwrap_or(defaults.auto_compact),
+                            };
                             match service.create_session(settings) {Ok(id)=>{current=Some(id.clone());writer.value("session.selected",json!({"session_id":id})).await?;},Err(error)=>writer.error(error).await?}
                         },
                         Input::Select {session_id}=>{
@@ -368,7 +373,6 @@ mod linux {
                     starting = None;
                     match result {
                         Ok(output) => {
-                            reasoning_stream = output.meta.reasoning.as_ref().map(|state| reasoning::Stream::new(state.tool_boundary));
                             writer.value("response.created", json!({"request_id":output.meta.id,"session_id":id})).await?;
                             active = Some(output);
                         }
@@ -378,25 +382,19 @@ mod linux {
                 event=async {match &mut active {Some(output)=>output.next().await,None=>std::future::pending().await}}.fuse()=>{
                     let output=active.as_ref().unwrap();
                     match event {
-                        Some(Ok(Event::Reasoning(plan)))=>{
-                            reasoning_stream = plan.filter(|plan| plan.enabled).map(|plan| reasoning::Stream::new(plan.tool_boundary));
+                        Some(Ok(Event::Thought { delta, answer }))=>{
+                            writer.reasoning(output, &delta).await?;
+                            if let Some(answer) = answer { writer.delta(output, &answer).await?; }
                         },
-                        Some(Ok(Event::Delta(delta)))=>{
-                            if let Some(reasoning) = &mut reasoning_stream {
-                                let (thought, answer) = reasoning.push(&delta);
-                                writer.reasoning(output, &thought).await?;
-                                if let Some(answer) = answer { writer.delta(output, &answer).await?; }
-                            } else { writer.delta(output,&delta).await?; }
-                        },
-                        Some(Ok(Event::Item(item)))=>{
-                            if item["type"] == "reasoning" { writer.reasoning(output, item["content"][0]["text"].as_str().unwrap_or_default()).await?; }
-                            else if let Some(text)=item["content"][0]["text"].as_str() { writer.delta(output,text).await?; }
-                            else { writer.value("output_item",json!({"request_id":output.meta.id,"session_id":output.meta.session_id,"item":item})).await?; }
+                        Some(Ok(Event::Answer(delta)))=>writer.delta(output, &delta).await?,
+                        Some(Ok(Event::Item(item)))=>match &item {
+                            response::Item::Reasoning(thought)=>writer.reasoning(output,&thought.text).await?,
+                            response::Item::Message{text,..}=>writer.delta(output,text).await?,
+                            _=>writer.value("output_item",json!({"request_id":output.meta.id,"session_id":output.meta.session_id,"item":item})).await?,
                         },
                         Some(Ok(Event::Phase(phase)))=>writer.value("phase",json!({"request_id":output.meta.id,"session_id":output.meta.session_id,"phase":phase})).await?,
                         Some(Ok(Event::Finished(result)))=>{
-                            if let Some(reasoning) = &mut reasoning_stream { writer.reasoning(output, &reasoning.finish()).await?; }
-                            writer.value("response.done",json!({"session_id":output.meta.session_id,"response":result.response,"metrics":result.metrics})).await?;
+                            writer.value("response.done",json!({"session_id":output.meta.session_id,"response":result.response.into_value(),"metrics":result.metrics})).await?;
                             active=None;
                         },
                         Some(Err(error))=>{writer.error(error).await?;active=None;},
@@ -410,6 +408,37 @@ mod linux {
     #[cfg(test)]
     mod tests {
         use super::*;
+        #[test]
+        fn stdin_preserves_its_text_only_subset_and_can_cancel_before_entry() -> Result<()> {
+            for field in [json!({"tools":[]}), json!({"stream":false}), json!({"input":[]})] {
+                let mut message = json!({"type":"message", "input":"t1"});
+                message
+                    .as_object_mut()
+                    .unwrap()
+                    .extend(field.as_object().unwrap().clone());
+                assert!(serde_json::from_value::<Input>(message).is_err());
+            }
+            let (model, _receiver) = crate::server::tests::service(64, 1, "{{ messages[0].content }}")?;
+            let (controller, _changes) = Controller::with_instance(model.clone());
+            let id = controller.create_session(SessionSettings::default())?;
+            let next = Pending::new(
+                &controller,
+                id.clone(),
+                Turn {
+                    input: "t1".into(),
+                    ..Default::default()
+                },
+                false,
+            )?;
+            let start = Starting::new(next);
+            start.cancel.cancel(ApiError::cancelled());
+            let error = start.future.now_or_never().unwrap().err().unwrap();
+            assert_eq!(error.code, ApiError::cancelled().code);
+            assert_eq!(model.accepted.get(), 0);
+            controller.set_auto_compact(&id, false)?;
+            Ok(())
+        }
+
         #[clumsy_compute_macros::test]
         async fn failed_pending_input_releases_admission_while_stdout_is_blocked() -> Result<()> {
             let (model, _receiver) = crate::server::tests::service(

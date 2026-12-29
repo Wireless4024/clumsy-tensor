@@ -1,7 +1,4 @@
-use anyhow::{
-    Context,
-    Result,
-};
+use anyhow::Result;
 use std::{
     borrow::Cow,
     path::Path,
@@ -25,10 +22,7 @@ impl<'a> ComponentSource<'a> {
         } else {
             self.config.to_owned()
         };
-        serde_json::from_slice(
-            &std::fs::read(&path).with_context(|| format!("reading component config {}", path.display()))?,
-        )
-        .with_context(|| format!("parsing component config {}", path.display()))
+        clumsy_nn::Sidecar::Config.json(path)
     }
     /// An explicit override never probes stock weights. Otherwise Diffusers
     /// safetensors take priority, then standard safetensors, then any additional

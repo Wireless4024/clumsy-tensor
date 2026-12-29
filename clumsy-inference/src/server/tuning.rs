@@ -19,6 +19,7 @@ use clumsy_transformer::{
     AutoTransformerModel,
     U24,
     decoder::workload::{
+        MAX_JSON_BYTES,
         PreparationBudget,
         WorkloadConfig,
         WorkloadIdentity,
@@ -56,7 +57,6 @@ pub(super) use options::{
 };
 
 const SIDECAR: &str = "workload.json";
-const MAX_JSON_BYTES: u64 = 2 * 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, Default, Serialize)]
 struct Counts {
@@ -274,8 +274,7 @@ impl State {
             return;
         }
         let result = async {
-            let json = serde_json::to_string(&snapshot)?;
-            ensure!(json.len() as u64 <= MAX_JSON_BYTES, "workload snapshot exceeds 2 MiB");
+            let json = snapshot.to_json()?;
             clumsy_runtime::run_blocking(move || -> Result<()> {
                 std::fs::create_dir_all(path.parent().context("workload path has no parent")?)?;
                 profiles::write_atomic(&path, &json)
@@ -353,8 +352,7 @@ async fn restore(
             Err(error) => return Err(error.into()),
         };
         let mut json = String::new();
-        file.take(MAX_JSON_BYTES + 1).read_to_string(&mut json)?;
-        ensure!(json.len() as u64 <= MAX_JSON_BYTES, "workload snapshot exceeds 2 MiB");
+        file.take(MAX_JSON_BYTES as u64 + 1).read_to_string(&mut json)?;
         Ok(Some(json))
     })
     .await;

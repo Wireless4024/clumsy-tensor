@@ -434,12 +434,17 @@ async fn check_q8(device: Device) -> Result<()> {
     let path = temporary.0.join("q8.safetensors");
     let report = dense
         .placement()
-        .export_file_with_quantization(
+        .export(
             &path,
-            4096,
-            &BTreeMap::new(),
-            clumsy_nn::QuantizedFormat::Q8_0,
-            |name| name.ends_with("_proj.weight"),
+            clumsy_nn::ExportRequest::File {
+                buffer_bytes: 4096,
+                metadata: &BTreeMap::new(),
+                encoding: clumsy_nn::EncodingPolicy::Selected {
+                    format: clumsy_nn::QuantizedFormat::Q8_0,
+                    select: |name| name.ends_with("_proj.weight"),
+                },
+                observer: None,
+            },
         )
         .await?;
     let source = SourceArchive::open(&path).await?;

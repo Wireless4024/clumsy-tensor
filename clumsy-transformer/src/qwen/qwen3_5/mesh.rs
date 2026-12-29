@@ -303,7 +303,7 @@ struct Program {
     head: usize,
 }
 
-type LayerPorts = Layer<Bound<Normalize>, MixerPorts, Bound<GatedMlpConfig>>;
+type LayerPorts = Layer<Bound<Normalize>, MixerPorts, Bound<MlpConfig>>;
 
 enum MixerPorts {
     Attention(Bound<Heads<false>>),
@@ -326,7 +326,7 @@ impl Program {
         let mut layers = Vec::new();
         for (index, kind) in c.decoder.layer_types.iter().enumerate() {
             let scope = format!("{prefix}.layers.{index}");
-            let mixer = if kind.as_ref() == "full_attention" {
+            let mixer = if *kind == LayerKind::FullAttention {
                 let a = &c.attention;
                 ensure!(
                     a.num_key_value_heads > 0 && a.num_attention_heads.is_multiple_of(a.num_key_value_heads),
@@ -348,7 +348,7 @@ impl Program {
                 input_norm: bind.op(&format!("{scope}.input_layernorm"), Normalize(c.norm), None)?,
                 mixer,
                 post_norm: bind.op(&format!("{scope}.post_attention_layernorm"), Normalize(c.norm), None)?,
-                mlp: bind.op(&format!("{scope}.mlp"), c.mlp, Some(&cuts.mlp))?,
+                mlp: bind.op(&format!("{scope}.mlp"), c.mlp.clone(), Some(&cuts.mlp))?,
             });
         }
         let norm = bind.op(&format!("{prefix}.norm"), Normalize(c.norm), None)?;
@@ -360,35 +360,44 @@ impl Program {
         })
     }
 
-    async fn forward(&self, inputs: &[MeshValue]) -> Result<[RegionOutput; 2]> {
-        let [tokens, labels, weights @ ..] = inputs else {
-            anyhow::bail!("missing tokens and labels")
-        };
-        let hidden = self.embedding.apply(tokens, weights).await?;
-        let hidden = layer_stack(hidden, 0..self.layers.len(), async |index, hidden| {
-            let (output, ()) = self.layers[index]
-                .block(
-                    &hidden,
-                    &mut (),
-                    async |norm, x| norm.apply(x, weights).await,
-                    async |mixer, x, _| {
-                        let mixed = match mixer {
-                            MixerPorts::Delta(op) => op.apply(&x, weights).await?,
-                            MixerPorts::Attention(op) => op.apply(&x, weights).await?,
-                            MixerPorts::Biased(op, bias) => op.apply(&x, weights).await?.add(&weights[*bias]).await?,
-                        };
-                        Ok((mixed, ()))
-                    },
-                    async |mlp, x, _| mlp.apply(&x, weights).await,
-                    MeshValue::add,
-                )
-                .await?;
-            Ok(output)
+    // Erase once per region: nesting the entire decoder inside mesh training
+    // and replay futures exceeds rustc's layout query depth.
+    fn forward<'a>(
+        &'a self,
+        inputs: &'a [MeshValue],
+    ) -> std::pin::Pin<Box<dyn Future<Output = Result<[RegionOutput; 2]>> + 'a>> {
+        Box::pin(async move {
+            let [tokens, labels, weights @ ..] = inputs else {
+                anyhow::bail!("missing tokens and labels")
+            };
+            let hidden = self.embedding.apply(tokens, weights).await?;
+            let hidden = layer_stack(hidden, 0..self.layers.len(), async |index, hidden| {
+                let (output, ()) = self.layers[index]
+                    .block(
+                        &hidden,
+                        &mut (),
+                        async |norm, x| norm.apply(x, weights).await,
+                        async |mixer, x, _| {
+                            let mixed = match mixer {
+                                MixerPorts::Delta(op) => op.apply(&x, weights).await?,
+                                MixerPorts::Attention(op) => op.apply(&x, weights).await?,
+                                MixerPorts::Biased(op, bias) => {
+                                    op.apply(&x, weights).await?.add(&weights[*bias]).await?
+                                }
+                            };
+                            Ok((mixed, ()))
+                        },
+                        async |mlp, x, _| mlp.apply(&x, weights).await,
+                        MeshValue::add,
+                    )
+                    .await?;
+                Ok(output)
+            })
+            .await?;
+            let hidden = self.norm.apply(&hidden, weights).await?;
+            let logits = hidden.linear(&weights[self.head]).await?.all_gather(Slice).await?;
+            let loss = local(&Op(Loss), &[&logits, labels]).await?;
+            Ok([logits.into(), loss.into()])
         })
-        .await?;
-        let hidden = self.norm.apply(&hidden, weights).await?;
-        let logits = hidden.linear(&weights[self.head]).await?.all_gather(Slice).await?;
-        let loss = local(&Op(Loss), &[&logits, labels]).await?;
-        Ok([logits.into(), loss.into()])
     }
 }

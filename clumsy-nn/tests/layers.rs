@@ -5,6 +5,103 @@ use clumsy_tensor::autograd::{
 };
 use clumsy_tensor::bytes::to_le_bytes;
 
+#[clumsy_compute_macros::test]
+async fn convolution_bias_rounding_and_channel_layout() -> Result<()> {
+    let device = Device::from_env()?;
+    let one = BF16::from_f32(1.0 + 1.0 / 128.0);
+    let input = Tensor::from_slice_on(&[one; 2], &[1, 1, 1, 2], &device).await?;
+    for widen_cpu in [false, true] {
+        let store = VarStore::new();
+        store.insert_parameter(
+            "weight",
+            TensorMut::from_slice_on(&[one, BF16::ZERO], &[2, 1, 1, 1], &device).await?,
+        )?;
+        store.insert_parameter(
+            "bias",
+            TensorMut::from_slice_on(&[BF16::from_f32(-1.015625), BF16::ONE], &[2], &device).await?,
+        )?;
+        let layer = Conv::load(
+            1,
+            2,
+            ConvKernel::D2([1; 2], Default::default()),
+            ConvOptions {
+                widen_cpu,
+                ..Default::default()
+            },
+            VarBuilder::from_existing(store, DType::BF16, device.clone()),
+        )
+        .await?;
+        let output = layer.forward_single(&input).await?;
+        assert!(output.device().same_device(&device.as_ref()));
+        // (1 + 2^-7)^2 loses its last term if rounded before the bias.
+        let residual = if widen_cpu && matches!(device, Device::Cpu) {
+            BF16::from_f32(1.0 / 16384.0)
+        } else {
+            BF16::ZERO
+        };
+        assert_eq!(
+            output.to_device(&Device::Cpu).await?.as_slice::<BF16>()?,
+            [residual, residual, BF16::ONE, BF16::ONE]
+        );
+    }
+    Ok(())
+}
+
+#[clumsy_compute_macros::test]
+async fn convolution_grouped_causal_and_transposed_weights() -> Result<()> {
+    let device = Device::from_env()?;
+    let store = VarStore::new();
+    store.insert_parameter(
+        "causal.weight",
+        TensorMut::from_slice_on(&[1f32, 2., 3., 4.], &[2, 1, 2], &device).await?,
+    )?;
+    store.insert_parameter(
+        "up.weight",
+        TensorMut::from_slice_on(&[1f32, 0., 0., 1.], &[2, 1, 2], &device).await?,
+    )?;
+    store.insert_parameter("up.bias", TensorMut::from_slice_on(&[1f32], &[1], &device).await?)?;
+    let v = VarBuilder::from_existing(store, DType::F32, device.clone());
+    let causal = Conv::load(
+        2,
+        2,
+        ConvKernel::D1(
+            2,
+            Conv1dConfig {
+                groups: 2,
+                padding: Conv1dPadding::Causal,
+                ..Default::default()
+            },
+        ),
+        ConvOptions {
+            bias: false,
+            ..Default::default()
+        },
+        v.pp("causal"),
+    )
+    .await?;
+    let up = Conv::load(
+        2,
+        1,
+        ConvKernel::Transpose1d(
+            2,
+            ConvTranspose1dConfig {
+                stride: 2,
+                ..Default::default()
+            },
+        ),
+        Default::default(),
+        v.pp("up"),
+    )
+    .await?;
+    let input = Tensor::from_slice_on(&[1f32, 2., 3., 4.], &[1, 2, 2], &device).await?;
+    let output = up.forward_single(&causal.forward_single(&input).await?).await?;
+    assert_eq!(
+        output.to_device(&Device::Cpu).await?.as_slice::<f32>()?,
+        [3., 13., 6., 26.]
+    );
+    Ok(())
+}
+
 #[cfg(feature = "wgpu")]
 #[clumsy_compute_macros::test]
 #[ignore = "requires a hardware WGPU adapter and CLUMSY_DEVICE=wgpu"]

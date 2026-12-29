@@ -1,10 +1,12 @@
 //! Validated weight sources. Inventory reads metadata only; one scratch buffer
 //! serves resident loading across all shards. No file bytes are executable state.
-use super::{
-    MODEL_METADATA_KEY,
+use super::MODEL_METADATA_KEY;
+use crate::checkpoint::{
+    Header,
     Manifest,
+    SavedState,
+    file_dtype,
 };
-use crate::checkpoint::file_dtype;
 use crate::{
     Result,
     StateInfo,
@@ -31,6 +33,10 @@ use serde::{
 };
 use std::{
     borrow::Cow,
+    cell::{
+        Cell,
+        OnceCell,
+    },
     collections::{
         BTreeMap,
         BTreeSet,
@@ -42,7 +48,6 @@ use std::{
         Path,
     },
     rc::Rc,
-    time::SystemTime,
 };
 
 mod block;
@@ -57,16 +62,13 @@ pub use block::{
     BlockRegion,
 };
 pub use fp8::HfFp8Config;
-pub(crate) use fp8::{
-    ValueSource,
-    expand_ue8m0_scales,
-};
+pub(crate) use fp8::ValueSource;
 #[cfg(feature = "ggml")]
 pub use gguf::{
     GgufArchive,
     GgufTensor,
 };
-pub use io::SourceIoStats;
+pub(crate) use io::resize_scratch;
 pub use metadata::{
     ArchiveMetadata,
     MetadataArray,
@@ -91,16 +93,26 @@ struct ShardIndex {
     weight_map: BTreeMap<String, String>,
 }
 
+/// A checkpoint member denotes exactly one relative path, before any filesystem
+/// normalization. In particular, `Path::components` alone hides `a/./b` and `a//b`.
+pub fn is_asset_path(name: &str) -> bool {
+    !name.contains('\\')
+        && !name.chars().any(char::is_control)
+        && name
+            .split('/')
+            .all(|part| !part.is_empty() && !matches!(part, "." | ".."))
+        && Path::new(name)
+            .components()
+            .all(|part| matches!(part, Component::Normal(_)))
+}
+
 impl ShardIndex {
     fn parse(bytes: &[u8]) -> Result<Self> {
         ensure!(bytes.len() as u64 <= MAX_HEADER, "shard index exceeds metadata bound");
         let index: Self = serde_json::from_slice(bytes).context("parse shard index")?;
         for name in index.weight_map.values() {
-            let relative = Path::new(name);
             ensure!(
-                !name.is_empty()
-                    && !name.contains('\\')
-                    && relative.components().all(|c| matches!(c, Component::Normal(_))),
+                is_asset_path(name),
                 "shard filename must be relative without parent traversal: {name}"
             );
         }
@@ -112,7 +124,7 @@ impl ShardIndex {
 #[serde(deny_unknown_fields)]
 pub struct SourceTensor {
     pub dtype: safetensors::Dtype,
-    pub shape: Vec<usize>,
+    pub shape: Box<[usize]>,
     pub shard: usize,
     pub offset: u64,
     pub length: usize,
@@ -129,18 +141,28 @@ impl SourceTensor {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SourceShard {
-    pub name: String,
+    pub name: Box<str>,
     pub length: u64,
     pub header_bytes: u64,
     pub metadata: BTreeMap<String, String>,
 }
 /// Bytes inspected/read through this owner, not OS page-cache or disk traffic.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize)]
 pub struct ArchiveReadStats {
     pub header_bytes: u64,
     pub index_bytes: u64,
+    /// Direct archive reads charge before yielding, even on cancellation. Async
+    /// placement counts only observed completions; cancellation can hide a completion.
     pub requested_bytes: u64,
+    /// Actual completed payload, including partial progress on failure.
     pub payload_bytes: u64,
+    pub requests: u64,
+    pub errors: u64,
+    pub last_provider: Option<&'static str>,
+    pub last_route: Option<&'static str>,
+    pub last_requested_policy: Option<&'static str>,
+    pub last_direct: Option<bool>,
+    pub last_reason: Option<&'static str>,
 }
 /// A checked physical byte interval tied to one opened source generation.
 /// Private fields prevent forging an interval or using another archive's offsets.
@@ -180,6 +202,22 @@ impl SourceRange {
             length: bytes.end - bytes.start,
         })
     }
+    /// Relative offset and checked interval. Empty tensors need no staging buffer.
+    pub(crate) fn chunks(&self, size: usize) -> impl Iterator<Item = Result<(usize, Self)>> {
+        let size = if self.is_empty() { 1 } else { size };
+        (0..self.length).step_by(size).map(move |start| {
+            let end = start.saturating_add(size).min(self.length);
+            Ok((start, self.subrange(start..end)?))
+        })
+    }
+}
+
+// A streamed export can carry both schemas. Forks share these until their
+// inventories or headers diverge. Plain-weight consumers need neither.
+#[derive(Default)]
+struct NativeSchemas {
+    state: OnceCell<Rc<SavedState>>,
+    model: OnceCell<(Rc<crate::ModelSpec>, Rc<SavedState>)>,
 }
 
 /// Single file, in-memory bytes, explicit shards, a Hugging Face weight_map,
@@ -188,6 +226,7 @@ impl SourceRange {
 /// length/mtime checks detect common changes, but do not certify a snapshot.
 /// Opening reads headers only; headers never select I/O policy or device allocations.
 pub struct SourceArchive<'a> {
+    native: Rc<NativeSchemas>,
     block: Option<Rc<BlockMetadata>>,
     metadata: ArchiveMetadata,
     original_gguf_parts: usize,
@@ -197,10 +236,8 @@ pub struct SourceArchive<'a> {
     shards: Vec<SourceShard>,
     sources: Vec<Source<'a>>,
     scratch: Vec<u8>,
-    owner: Rc<()>,
     stats: ArchiveReadStats,
     io_options: crate::IoOptions,
-    io_stats: SourceIoStats,
     io_prepared: bool,
 }
 /// Archive aliases bind model requests to physical keys. Without an alias the
@@ -208,14 +245,46 @@ pub struct SourceArchive<'a> {
 fn weight_key<'a>(name: &'a str, aliases: &'a crate::StateAliases) -> &'a str {
     aliases.get(name).map_or(name, AsRef::as_ref)
 }
+#[derive(Clone)]
 enum Source<'a> {
-    Bytes(Cow<'a, [u8]>),
+    Bytes {
+        bytes: Cow<'a, [u8]>,
+        owner: Rc<()>,
+    },
     File {
         file: File,
-        length: u64,
-        modified: Option<SystemTime>,
-        failed: bool,
+        stat: clumsy_runtime::fs::Metadata,
+        failed: Cell<bool>,
+        owner: Rc<()>,
     },
+}
+impl<'a> Source<'a> {
+    fn borrowed(bytes: &'a [u8]) -> Self {
+        Self::Bytes {
+            bytes: Cow::Borrowed(bytes),
+            owner: Rc::new(()),
+        }
+    }
+    fn file(file: File, stat: clumsy_runtime::fs::Metadata) -> Self {
+        Self::File {
+            file,
+            stat,
+            failed: Cell::new(false),
+            owner: Rc::new(()),
+        }
+    }
+    fn length(&self) -> u64 {
+        match self {
+            Self::Bytes { bytes, .. } => bytes.len() as u64,
+            Self::File { stat, .. } => stat.length,
+        }
+    }
+    // Forks share existing ranges, but can append unrelated shards at the same index.
+    fn owner(&self) -> &Rc<()> {
+        match self {
+            Self::Bytes { owner, .. } | Self::File { owner, .. } => owner,
+        }
+    }
 }
 impl<'a> SourceArchive<'a> {
     /// Whether every shard retains an opened file. Forking such an archive
@@ -231,6 +300,7 @@ impl<'a> SourceArchive<'a> {
     /// The original length/mtime checks and immutable-source contract still apply.
     pub fn fork(&self) -> Self {
         Self {
+            native: self.native.clone(),
             block: self.block.clone(),
             metadata: self.metadata.clone(),
             original_gguf_parts: self.original_gguf_parts,
@@ -238,29 +308,10 @@ impl<'a> SourceArchive<'a> {
             index_metadata: self.index_metadata.clone(),
             tensors: self.tensors.clone(),
             shards: self.shards.clone(),
-            sources: self
-                .sources
-                .iter()
-                .map(|source| match source {
-                    Source::Bytes(bytes) => Source::Bytes(bytes.clone()),
-                    Source::File {
-                        file,
-                        length,
-                        modified,
-                        failed,
-                    } => Source::File {
-                        file: file.clone(),
-                        length: *length,
-                        modified: *modified,
-                        failed: *failed,
-                    },
-                })
-                .collect(),
+            sources: self.sources.clone(),
             scratch: Vec::new(),
-            owner: self.owner.clone(),
             stats: ArchiveReadStats::default(),
             io_options: self.io_options,
-            io_stats: SourceIoStats::default(),
             io_prepared: false,
         }
     }
@@ -279,6 +330,7 @@ impl<'a> SourceArchive<'a> {
     }
     fn empty() -> Self {
         Self {
+            native: Rc::default(),
             block: None,
             metadata: ArchiveMetadata::default(),
             original_gguf_parts: 0,
@@ -288,10 +340,8 @@ impl<'a> SourceArchive<'a> {
             shards: Vec::new(),
             sources: Vec::new(),
             scratch: Vec::new(),
-            owner: Rc::new(()),
             stats: ArchiveReadStats::default(),
             io_options: crate::IoOptions::default(),
-            io_stats: SourceIoStats::default(),
             io_prepared: false,
         }
     }
@@ -306,22 +356,8 @@ impl<'a> SourceArchive<'a> {
             bytes.len() as u64,
         )?;
         let start = 8 + length;
-        let metadata = parse_header(&bytes[8..start])?;
-        ensure!(
-            (start as u64).checked_add(metadata.data_len() as u64) == Some(bytes.len() as u64),
-            "safetensors payload extent differs from file length"
-        );
         let mut archive = Self::empty();
-        archive.add(
-            metadata,
-            Source::Bytes(Cow::Borrowed(bytes)),
-            SourceShard {
-                name: "<bytes>".into(),
-                length: bytes.len() as u64,
-                header_bytes: start as u64,
-                metadata: BTreeMap::new(),
-            },
-        )?;
+        archive.add(&bytes[8..start], Source::borrowed(bytes), "<bytes>".into())?;
         archive.read_metadata()?;
         Ok(archive)
     }
@@ -333,21 +369,25 @@ impl<'a> SourceArchive<'a> {
             .sources
             .into_iter()
             .map(|source| match source {
-                Source::Bytes(bytes) => Source::Bytes(Cow::Owned(bytes.into_owned())),
+                Source::Bytes { bytes, owner } => Source::Bytes {
+                    bytes: Cow::Owned(bytes.into_owned()),
+                    owner,
+                },
                 Source::File {
                     file,
-                    length,
-                    modified,
+                    stat,
                     failed,
+                    owner,
                 } => Source::File {
                     file,
-                    length,
-                    modified,
+                    stat,
                     failed,
+                    owner,
                 },
             })
             .collect();
         SourceArchive {
+            native: self.native,
             block: self.block,
             metadata: self.metadata,
             original_gguf_parts: self.original_gguf_parts,
@@ -357,10 +397,8 @@ impl<'a> SourceArchive<'a> {
             shards: self.shards,
             sources,
             scratch: self.scratch,
-            owner: self.owner,
             stats: self.stats,
             io_options: self.io_options,
-            io_stats: self.io_stats,
             io_prepared: self.io_prepared,
         }
     }
@@ -395,7 +433,7 @@ impl<'a> SourceArchive<'a> {
         let mut archive = SourceArchive::empty();
         for path in paths {
             archive
-                .add_file(path.as_ref(), path.as_ref().to_string_lossy().into_owned())
+                .add_file(path.as_ref(), path.as_ref().to_string_lossy().into())
                 .await?;
         }
         ensure!(!archive.sources.is_empty(), "empty shard collection");
@@ -465,7 +503,7 @@ impl<'a> SourceArchive<'a> {
                 .await
                 .with_context(|| format!("resolve shard {name}"))?;
             ids.insert(name, archive.sources.len());
-            archive.add_file(&resolved, name.clone()).await?;
+            archive.add_file(&resolved, name.as_str().into()).await?;
         }
         ensure!(
             index.weight_map.len() == archive.tensors.len(),
@@ -493,7 +531,7 @@ impl<'a> SourceArchive<'a> {
         archive.read_metadata()?;
         Ok(archive)
     }
-    async fn add_file(&mut self, path: &Path, name: String) -> Result<()> {
+    async fn add_file(&mut self, path: &Path, name: Box<str>) -> Result<()> {
         let file = io::open(path)
             .await
             .with_context(|| format!("open shard {}", path.display()))?;
@@ -508,61 +546,52 @@ impl<'a> SourceArchive<'a> {
         io::read_exact(&file, 8, &mut header, length, crate::IoOptions::default())
             .await
             .context("read safetensors header")?;
-        let metadata = parse_header(&header)?;
-        let start = 8 + length as u64;
-        ensure!(
-            start.checked_add(metadata.data_len() as u64) == Some(stat.length),
-            "safetensors payload extent differs from file length"
-        );
         ensure!(
             file.metadata().await? == stat,
             "source generation changed while reading header"
         );
-        self.add(
-            metadata,
-            Source::File {
-                file,
-                length: stat.length,
-                modified: stat.modified,
-                failed: false,
-            },
-            SourceShard {
-                name,
-                length: stat.length,
-                header_bytes: start,
-                metadata: BTreeMap::new(),
-            },
-        )
+        self.add(&header, Source::file(file, stat), name)
     }
     // Only an explicitly selected own-format consumer interprets a global schema.
-    // Typed parsing preserves duplicate-field checks and discards legacy grouping.
+    // Parse directly into the selected type so duplicate fields cannot be hidden by a JSON map.
     pub(crate) fn schema<T: DeserializeOwned + Serialize>(&self, key: &str) -> Result<T> {
         let index = self
             .index_metadata
             .get(key)
             .map(|v| v.as_str().context("Clumsy index schema must be a JSON string"))
             .transpose()?;
-        let mut result: Option<T> = None;
-        for json in self
+        let mut schemas = self
             .shards
             .iter()
             .filter_map(|s| s.metadata.get(key).map(String::as_str))
-            .chain(index)
-        {
-            let value: T = serde_json::from_str(json).with_context(|| format!("parse {key} schema"))?;
-            if let Some(old) = &result {
-                ensure!(
-                    serde_json::to_value(old)? == serde_json::to_value(&value)?,
-                    "conflicting shard schema {key}"
-                );
-            } else {
-                result = Some(value);
-            }
+            .chain(index);
+        let first = schemas.next().with_context(|| {
+            format!("missing {key} schema; plain weights require caller-supplied model configuration")
+        })?;
+        let parse = |json: &str| serde_json::from_str::<T>(json).with_context(|| format!("parse {key} schema"));
+        let value = parse(first)?;
+        for json in schemas.filter(|&json| json != first) {
+            ensure!(
+                serde_json::to_value(&value)? == serde_json::to_value(parse(json)?)?,
+                "conflicting shard schema {key}"
+            );
         }
-        result
-            .with_context(|| format!("missing {key} schema; plain weights require caller-supplied model configuration"))
+        Ok(value)
     }
-    fn add(&mut self, metadata: Metadata, source: Source<'a>, mut shard: SourceShard) -> Result<()> {
+    fn add(&mut self, header: &[u8], source: Source<'a>, name: Box<str>) -> Result<()> {
+        let length = source.length();
+        let metadata = parse_header(header)?;
+        let header_bytes = 8 + header.len() as u64;
+        ensure!(
+            header_bytes.checked_add(metadata.data_len() as u64) == Some(length),
+            "safetensors payload extent differs from file length"
+        );
+        let mut shard = SourceShard {
+            name,
+            length,
+            header_bytes,
+            metadata: BTreeMap::new(),
+        };
         if let Some(values) = metadata.metadata() {
             shard.metadata = values.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
         }
@@ -579,13 +608,16 @@ impl<'a> SourceArchive<'a> {
                 name.into(),
                 SourceTensor {
                     dtype: info.dtype,
-                    shape: info.shape.clone(),
+                    shape: info.shape.as_slice().into(),
                     shard: self.sources.len(),
                     offset,
                     length: info.data_offsets.1 - info.data_offsets.0,
                 },
             );
         }
+        self.append_shard(source, shard)
+    }
+    fn append_shard(&mut self, source: Source<'a>, shard: SourceShard) -> Result<()> {
         self.stats.header_bytes = self
             .stats
             .header_bytes
@@ -639,19 +671,14 @@ impl<'a> SourceArchive<'a> {
             }
         }
         let count = taken.len();
+        self.native = Rc::default();
         for (name, tensor) in taken {
             let shard = first + used.range(..tensor.shard).count();
             self.tensors.insert(name, SourceTensor { shard, ..tensor });
         }
         for (index, (source, shard)) in other.sources.into_iter().zip(other.shards).enumerate() {
             if used.contains(&index) {
-                self.stats.header_bytes = self
-                    .stats
-                    .header_bytes
-                    .checked_add(shard.header_bytes)
-                    .context("header byte count overflow")?;
-                self.sources.push(source);
-                self.shards.push(shard);
+                self.append_shard(source, shard)?;
             }
         }
         Ok(count)
@@ -667,9 +694,9 @@ impl<'a> SourceArchive<'a> {
         ensure!(!self.is_gguf(), "GGUF weights require their logical state schema");
         let key = crate::STATE_METADATA_KEY;
         if self.has_schema(key) {
-            let inventory = self.inspect_state()?;
+            let inventory = self.saved_state()?;
             ensure!(
-                self.state_metadata()?.is_empty()
+                inventory.metadata.is_empty()
                     && inventory.aliases.is_empty()
                     && inventory
                         .state
@@ -677,6 +704,7 @@ impl<'a> SourceArchive<'a> {
                         .all(|s| s.role == crate::Role::Parameter && s.encoding.is_none() && s.policy.is_none()),
                 "inference weight view requires plain dense parameters without aliases or additional state"
             );
+            self.native = Rc::default();
             self.index_metadata.remove(key);
             for shard in &mut self.shards {
                 shard.metadata.remove(key);
@@ -686,6 +714,7 @@ impl<'a> SourceArchive<'a> {
     }
     /// Replace the schema `key` in every place this archive stores it.
     pub(crate) fn replace_schema(&mut self, key: &str, schema: String) {
+        self.native = Rc::default();
         if let Some(value) = self.index_metadata.get_mut(key) {
             *value = serde_json::Value::String(schema.clone());
         }
@@ -695,13 +724,9 @@ impl<'a> SourceArchive<'a> {
             }
         }
     }
+    /// Physical index fields, not logical sidecars attached to the weight inventory.
     pub fn index_metadata(&self) -> &BTreeMap<String, serde_json::Value> {
         &self.index_metadata
-    }
-    /// Record `value` under `key` in the index metadata, where a loader finds
-    /// what a component taken from another file needs beside its tensors.
-    pub fn set_index_metadata(&mut self, key: impl Into<String>, value: serde_json::Value) {
-        self.index_metadata.insert(key.into(), value);
     }
     pub fn tensors(&self) -> &BTreeMap<Rc<str>, SourceTensor> {
         &self.tensors
@@ -715,13 +740,10 @@ impl<'a> SourceArchive<'a> {
     pub async fn file_generation_identity(&self) -> Result<serde_json::Value> {
         let mut files = Vec::new();
         for source in &self.sources {
-            let Source::File {
-                file, length, modified, ..
-            } = source
-            else {
+            let Source::File { file, stat, .. } = source else {
                 anyhow::bail!("persistent cache identity requires immutable file-backed weights")
             };
-            io::check_generation(file, *length, *modified).await?;
+            io::check_generation(file, *stat).await?;
             let owned = file.try_clone_std().await?;
             let identity = clumsy_runtime::run_blocking(move || -> std::io::Result<_> {
                 let metadata = owned.metadata()?;
@@ -741,7 +763,7 @@ impl<'a> SourceArchive<'a> {
         }
         Ok(
             serde_json::json!({"files":files, "shards":self.shards, "tensors":self.tensors,
-            "metadata":self.index_metadata, "gguf":self.is_gguf()}),
+            "metadata":self.index_metadata, "documents":self.metadata.documents(), "gguf":self.is_gguf()}),
         )
     }
     pub fn stats(&self) -> ArchiveReadStats {
@@ -750,11 +772,8 @@ impl<'a> SourceArchive<'a> {
     /// Check retained file metadata; callers must still keep source data immutable.
     pub async fn check_generation(&self) -> Result<()> {
         for source in &self.sources {
-            if let Source::File {
-                file, length, modified, ..
-            } = source
-            {
-                io::check_generation(file, *length, *modified).await?;
+            if let Source::File { file, stat, .. } = source {
+                io::check_generation(file, *stat).await?;
             }
         }
         Ok(())
@@ -799,7 +818,7 @@ impl<'a> SourceArchive<'a> {
             .checked_add(bytes.start as u64)
             .context("file offset overflow")?;
         Ok(SourceRange {
-            owner: self.owner.clone(),
+            owner: self.sources[info.shard].owner().clone(),
             shard: info.shard,
             offset,
             length: bytes.end - bytes.start,
@@ -848,23 +867,41 @@ impl<'a> SourceArchive<'a> {
     /// Runtime reads own the reusable scratch buffer until completion. Dropping a
     /// pending read never leaves I/O accessing the caller's borrowed destination.
     pub async fn read_range(&mut self, range: &SourceRange, destination: &mut [u8]) -> Result<()> {
-        ensure!(
-            Rc::ptr_eq(&self.owner, &range.owner),
-            "range belongs to another source generation"
-        );
+        self.check_range(range)?;
         ensure!(
             destination.len() == range.length,
             "source/destination range length mismatch"
         );
-        read_source(
-            &mut self.sources[range.shard],
-            range,
-            io::Destination::Borrowed(destination, &mut self.scratch),
-            &mut self.stats,
-            self.io_options,
-            &mut self.io_stats,
-        )
-        .await
+        self.sources[range.shard]
+            .read(
+                range.offset,
+                io::Destination::Borrowed(destination, &mut self.scratch),
+                self.io_options,
+                Cell::from_mut(&mut self.stats),
+            )
+            .await
+    }
+    fn check_range(&self, range: &SourceRange) -> Result<()> {
+        ensure!(
+            self.sources
+                .get(range.shard)
+                .is_some_and(|src| Rc::ptr_eq(src.owner(), &range.owner)),
+            "range belongs to another source generation"
+        );
+        Ok(())
+    }
+    pub(crate) async fn copy_range(
+        &mut self,
+        range: &SourceRange,
+        file: &mut impl std::io::Write,
+        buffer: &mut Vec<u8>,
+    ) -> Result<()> {
+        for chunk in range.chunks(buffer.len()) {
+            let (_, part) = chunk?;
+            self.read_owned_range(&part, buffer).await?;
+            file.write_all(&buffer[..part.len()])?;
+        }
+        Ok(())
     }
     /// Internal staging owners can lend their Vec slot, avoiding a second payload
     /// buffer. Cancellation empties the slot if the runtime still owns its buffer.
@@ -878,72 +915,76 @@ impl<'a> SourceArchive<'a> {
         destination: &mut Vec<u8>,
         offset: usize,
     ) -> Result<()> {
-        ensure!(
-            Rc::ptr_eq(&self.owner, &range.owner),
-            "range belongs to another source generation"
-        );
+        self.check_range(range)?;
         let end = offset.checked_add(range.length).context("destination range overflow")?;
         ensure!(destination.len() >= end, "source/destination range length mismatch");
-        read_source(
-            &mut self.sources[range.shard],
-            range,
-            io::Destination::Owned(destination, offset..end),
-            &mut self.stats,
-            self.io_options,
-            &mut self.io_stats,
-        )
-        .await
+        self.sources[range.shard]
+            .read(
+                range.offset,
+                io::Destination::Owned(destination, offset..end),
+                self.io_options,
+                Cell::from_mut(&mut self.stats),
+            )
+            .await
     }
     pub(crate) async fn bytes(&mut self, name: &str) -> Result<&[u8]> {
         let range = self.range(name)?;
         self.range_bytes(&range).await
     }
     pub(crate) async fn range_bytes(&mut self, range: &SourceRange) -> Result<&[u8]> {
-        ensure!(
-            Rc::ptr_eq(&self.owner, &range.owner),
-            "range belongs to another source generation"
-        );
-        if let Source::Bytes(bytes) = &self.sources[range.shard] {
-            self.stats.requested_bytes += range.length as u64;
-            self.stats.payload_bytes += range.length as u64;
-            self.io_stats
-                .record(io::borrowed_report(self.io_options, range.length), false);
-            return Ok(&bytes[range.offset as usize..range.offset as usize + range.length]);
+        self.check_range(range)?;
+        self.sources[range.shard]
+            .bytes(
+                range.offset,
+                range.length,
+                &mut self.scratch,
+                self.io_options,
+                Cell::from_mut(&mut self.stats),
+            )
+            .await
+    }
+    /// Read and validate the logical state once, without reading tensor payloads.
+    /// A retained view describes this generation even after the archive is edited.
+    pub fn saved_state(&self) -> Result<Rc<SavedState>> {
+        self.state_manifest().cloned()
+    }
+    /// Inspect a logical weight without reading its payload. Explicit state aliases
+    /// take precedence over inferred archive bindings, just as in placement.
+    pub fn saved_weight(&self, name: &str) -> Result<&StateInfo> {
+        let saved = self.state_manifest()?;
+        let key = saved
+            .aliases
+            .get(name)
+            .map_or_else(|| weight_key(name, &self.metadata.bindings), AsRef::as_ref);
+        saved.state_info(key)
+    }
+    fn state_manifest(&self) -> Result<&Rc<SavedState>> {
+        if let Some(saved) = self.native.state.get() {
+            return Ok(saved);
         }
-        self.resize_scratch(range.length)?;
-        read_source(
-            &mut self.sources[range.shard],
-            range,
-            io::Destination::Owned(&mut self.scratch, 0..range.length),
-            &mut self.stats,
-            self.io_options,
-            &mut self.io_stats,
-        )
-        .await?;
-        Ok(&self.scratch)
+        let Manifest { header, mut saved } = self.schema(crate::STATE_METADATA_KEY)?;
+        let Header::FormatVersion(version) = header else {
+            anyhow::bail!("expected a state schema, not a model")
+        };
+        ensure!(version == 1, "unsupported state format version {version}");
+        validate_state(&mut saved.state, &mut saved.aliases, self)?;
+        Ok(self.native.state.get_or_init(|| Rc::new(saved)))
     }
-    fn resize_scratch(&mut self, length: usize) -> Result<()> {
-        if self.scratch.len() < length {
-            self.scratch.try_reserve_exact(length - self.scratch.len())?;
+    pub(super) fn model_manifest(&self) -> Result<(Rc<crate::ModelSpec>, Rc<SavedState>)> {
+        if let Some(manifest) = self.native.model.get() {
+            return Ok(manifest.clone());
         }
-        self.scratch.resize(length, 0);
-        Ok(())
-    }
-    pub(super) fn model_bytes(bytes: &'a [u8]) -> Result<(Manifest, Self)> {
-        let archive = Self::from_bytes(bytes)?;
-        let manifest = archive.model_manifest()?;
-        Ok((manifest, archive))
-    }
-    pub(super) async fn model_open(path: &Path) -> Result<(Manifest, SourceArchive<'static>)> {
-        let archive = Self::open(path).await?;
-        let manifest = archive.model_manifest()?;
-        Ok((manifest, archive))
-    }
-    pub(super) fn model_manifest(&self) -> Result<Manifest> {
-        let mut manifest: Manifest = self.schema(MODEL_METADATA_KEY)?;
-        manifest.model.check()?;
-        validate_state(&mut manifest.state, &mut manifest.aliases, self)?;
-        Ok(manifest)
+        let Manifest { header, mut saved } = self.schema(MODEL_METADATA_KEY)?;
+        let Header::Model(model) = header else {
+            anyhow::bail!("expected a model schema, not state alone")
+        };
+        model.check()?;
+        validate_state(&mut saved.state, &mut saved.aliases, self)?;
+        Ok(self
+            .native
+            .model
+            .get_or_init(|| (Rc::from(model), Rc::new(saved)))
+            .clone())
     }
 }
 fn header_length(bytes: &[u8], file_len: u64) -> Result<usize> {
@@ -1014,31 +1055,6 @@ pub(crate) fn unique_map<'de, D: Deserializer<'de>, V: DeserializeOwned>(
     }
     parser.deserialize_map(Unique(std::marker::PhantomData))
 }
-#[cfg_attr(feature = "fastrace", fastrace::trace(name = "archive.read"))]
-async fn read_source(
-    source: &mut Source<'_>,
-    range: &SourceRange,
-    destination: io::Destination<'_>,
-    stats: &mut ArchiveReadStats,
-    options: crate::IoOptions,
-    io_stats: &mut SourceIoStats,
-) -> Result<()> {
-    stats.requested_bytes = stats
-        .requested_bytes
-        .checked_add(range.length as u64)
-        .context("requested byte count overflow")?;
-    let result = io::read(source, range, destination, options).await;
-    let report = match &result {
-        Ok(report) => *report,
-        Err(error) => io::failure_report(error, options, range.length),
-    };
-    stats.payload_bytes = stats
-        .payload_bytes
-        .checked_add(report.completed_bytes)
-        .context("payload byte count overflow")?;
-    io_stats.record(report, result.is_err());
-    result.map(|_| ())
-}
 fn validate_info(info: &StateInfo, view: &SourceTensor) -> Result<()> {
     if let Some(format) = info.encoding {
         ensure!(
@@ -1047,14 +1063,14 @@ fn validate_info(info: &StateInfo, view: &SourceTensor) -> Result<()> {
             info.name
         );
         ensure!(
-            view.dtype == safetensors::Dtype::U8 && view.shape == [format.bytes_for_shape(&info.shape)?],
+            view.dtype == safetensors::Dtype::U8 && view.shape.as_ref() == [format.bytes_for_shape(&info.shape)?],
             "encoded physical shape/dtype differs from schema for {}",
             info.name
         );
     } else {
         let (dtype, shape) = crate::checkpoint::file_layout(info.dtype, &info.shape)?;
         ensure!(
-            view.dtype == dtype && view.shape == shape,
+            view.dtype == dtype && view.shape.as_ref() == shape,
             "file dtype/shape differs from schema for {}",
             info.name
         );

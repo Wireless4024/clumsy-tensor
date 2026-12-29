@@ -19,6 +19,19 @@ use anyhow::ensure;
 #[cfg(feature = "dynamic")]
 use futures_util::FutureExt;
 
+/// Expand UE8M0 codes from the first quarter of `bytes` into little-endian F32
+/// scales filling the entire slice. Reverse traversal preserves unread codes
+/// without a second buffer. Discard partial output on error.
+pub fn expand_ue8m0_scales(bytes: &mut [u8]) -> Result<()> {
+    ensure!(bytes.len().is_multiple_of(4), "UE8M0 scale destination extent mismatch");
+    for index in (0..bytes.len() / 4).rev() {
+        let scale = clumsy_compute::F8E8M0FNU::from_bits(bytes[index]);
+        ensure!(scale.is_finite(), "FP8 UE8M0 scale must be finite");
+        bytes[4 * index..4 * index + 4].copy_from_slice(&scale.to_f32().to_le_bytes());
+    }
+    Ok(())
+}
+
 /// Decode exact row-major little-endian scalar bytes into owned storage.
 /// No conversion, padding, graph, or borrowed file owner is implied. FP4 uses
 /// this runtime's one-byte scalar representation, NOT packed checkpoint FP4.

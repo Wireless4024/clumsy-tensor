@@ -65,16 +65,12 @@ impl ImageAssets {
         Ok(())
     }
     pub(crate) fn from_archive(source: &SourceArchive<'_>) -> Result<Option<Self>> {
-        if !source.index_metadata().contains_key(clumsy_nn::STATE_METADATA_KEY)
-            && !source
-                .shards()
-                .iter()
-                .any(|shard| shard.metadata.contains_key(clumsy_nn::STATE_METADATA_KEY))
-        {
+        if !source.has_schema(clumsy_nn::STATE_METADATA_KEY) {
             return Ok(None);
         }
         source
-            .state_metadata()?
+            .saved_state()?
+            .metadata
             .get(IMAGE_METADATA_KEY)
             .map(|json| {
                 let assets: Self = serde_json::from_str(json).context("parse embedded image assets")?;

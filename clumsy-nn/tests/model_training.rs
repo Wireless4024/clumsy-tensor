@@ -36,7 +36,7 @@ impl SerializableModule for Scale {
 
     async fn load(config: Self::Config, _: &ModuleRegistry, variables: VarBuilder) -> Result<Self> {
         let gain = variables
-            .get_with_hints(&[], "gain", Init::Const(config.initial_gain.into()))
+            .get(&[], "gain", Init::Const(config.initial_gain.into()).into())
             .await?;
         Ok(Self { config, gain })
     }

@@ -95,9 +95,10 @@ async fn main() -> Result<()> {
         },
     )
     .await?;
-    let tokenizer = Tokenizer::from_file(checkpoint.join("tokenizer.json")).map_err(|e| anyhow!("{e}"))?;
+    let tokenizer = Tokenizer::from_bytes(clumsy_nn::Sidecar::Tokenizer.bytes(checkpoint.join("tokenizer.json"))?)
+        .map_err(|e| anyhow!("{e}"))?;
     let examples = if kind == "mnist" {
-        let config: serde_json::Value = serde_json::from_slice(&std::fs::read(checkpoint.join("config.json"))?)?;
+        let config: serde_json::Value = clumsy_nn::Sidecar::Config.json(checkpoint.join("config.json"))?;
         let bos: u32 = serde_json::from_value(config["text_config"]["bos_token_id"].clone())?;
         let mut prefix = vec![U24::checked(bos).context("invalid BOS token")?];
         prefix.extend(

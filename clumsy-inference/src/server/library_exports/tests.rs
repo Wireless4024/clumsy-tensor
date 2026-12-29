@@ -94,12 +94,7 @@ fn request(alias: &str) -> Start {
     Start {
         source: "@dense".into(),
         alias: alias.into(),
-        encoding: EncodingOptions {
-            format: EncodingFormat::Q8_0,
-            preset: EncodingPreset::Uniform,
-            layers: None,
-            tier_formats: None,
-        },
+        encoding: Some(EncodingOptions::default()),
     }
 }
 #[cfg(feature = "ggml")]

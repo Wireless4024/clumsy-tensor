@@ -1184,15 +1184,8 @@ impl<'a, M: TokenModel> ContinuousBatcher<'a, M> {
                     } else {
                         0
                     };
-                    if consumed == 0 && request.prepared.is_none() && self.decoder.host.is_disk() {
-                        let reserve = self.host_promises() + 1 + usize::from(request.needs_tail);
-                        consumed = self
-                            .decoder
-                            .reuse_disk_prefix(lane as u32, &request.prompt[..request.prompt.len() - 1], reserve)
-                            .await?;
-                    }
-                    let host_admission = self.continuation_fits_host(request.host_capacity_bytes, None);
-                    if host_admission && self.decoder.pool.available() < self.host_promises() {
+                    let backing_headroom = self.continuation_headroom(request.host_capacity_bytes, None);
+                    if backing_headroom.is_some() && self.decoder.pool.available() < self.host_promises() {
                         self.decoder.reset(lane as u32)?;
                         self.decoder.reused_tokens = reused_before;
                         consumed = 0;
@@ -1200,13 +1193,28 @@ impl<'a, M: TokenModel> ContinuousBatcher<'a, M> {
                     let (future, tail) = self.full_promises();
                     let future = future + request.final_blocks as usize - self.decoder.history_blocks(consumed);
                     let tail = tail.max(usize::from(request.needs_tail));
-                    if !host_admission && !self.reclaim_for(future, tail, lane) {
+                    if backing_headroom.is_none() && !self.reclaim_for(future, tail, lane) {
                         self.decoder.reset(lane as u32)?;
                         self.decoder.reused_tokens = reused_before;
                         self.pressure_waits += 1;
                         // Earlier admitted requests own enough growth capacity to
                         // finish. Keep FIFO order and run them before retrying.
                         break;
+                    }
+                    // Disk restore allocates one private page per block it saves
+                    // in future growth. Unlike shared pages, it cannot help admission.
+                    let request = self.queue.front().unwrap();
+                    if consumed == 0 && request.prepared.is_none() && self.decoder.host.is_disk() {
+                        let reserve = self.host_promises() + 1 + usize::from(request.needs_tail);
+                        consumed = self
+                            .decoder
+                            .reuse_disk_prefix(
+                                lane as u32,
+                                &request.prompt[..request.prompt.len() - 1],
+                                reserve,
+                                backing_headroom,
+                            )
+                            .await?;
                     }
                     let mut request = self.dequeue(0);
                     request.consumed = consumed;
@@ -2447,6 +2455,25 @@ mod tests {
         let before = too_small.decoder().usage();
         assert!(too_small.import_context(&checkpoint).await.is_err());
         assert_eq!(too_small.decoder().usage(), before);
+        // The context length fits, but the destination has just one physical page.
+        let mut short_pool = ContinuousBatcher::new(
+            &model,
+            DecoderConfig {
+                max_cache_bytes: 16 + 128,
+                ..config
+            },
+            NonZeroUsize::new(2).unwrap(),
+        )
+        .await?;
+        let target = short_pool.backing_store();
+        let before = short_pool.decoder().usage();
+        let error = short_pool.import_context(&checkpoint).await.unwrap_err();
+        assert!(matches!(
+            error.downcast_ref::<CapacityError>(),
+            Some(CapacityError::Impossible { capacity: 1, .. })
+        ));
+        assert!(!target.same_owner(&checkpoint.backing_store()));
+        assert_eq!(short_pool.decoder().usage(), before);
         let mut retry = ContinuousBatcher::new(&model, config, NonZeroUsize::new(2).unwrap()).await?;
         retry.import_context(&checkpoint).await?;
         assert_eq!(checkpoint_state(&retry, 0).await?, expected_state);

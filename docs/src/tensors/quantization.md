@@ -66,7 +66,7 @@ representation, including geometry, padding and appended scale grids where prese
 Scaled-FP8 `Linear` weights automatically select FP8 activation/weight computation
 with dense F32/F16/BF16 output and AbsMax activation scaling on supported execution
 owners; older CUDA devices retain weight-only matmul. Use
-`operation::linalg::scaled_mm` directly or `Linear::with_fp8_compute` to override the scale. See the
+`operation::linalg::scaled_mm` directly or `VarBuilder::with_fp8_compute` to override the scale. See the
 [FP8 computation contract](scaled-fp8.md#fp8-weight-computation); ordinary
 FP8-weight matmul retains the dense activation precision.
 
@@ -401,17 +401,20 @@ the physical blocks and packed activations.
 For `qwen35`, `gemma4` and `smollm3`, archive-backed builders accept the HF decoder prefix
 `model.` or `model.language_model.` for the token embedding, final norm, and numbered
 decoder weights: gated MLP projections, attention Q/K/V/O projections, Q/K norms,
-input layer norm and post-attention layer norm. A separate output head is
+input layer norm and post-attention layer norm. For `qwen35` both prefixes also
+cover DeltaNet projections, convolution, `A_log`, `dt_bias` and norm. A separate output head is
 `lm_head.weight`, outside either decoder prefix. Only weights present in the
 archive get a binding. Qwen3-Embedding uses bare text names and Qwen3-VL uses
-`model.language_model.` for its text tower. For example, `vb.pp("model.layers.12.mlp").get_weight(&shape, "up_proj.weight")`
+`model.language_model.` for its text tower. For example, `vb.pp("model.layers.12.mlp").get_weight(&shape, "up_proj.weight", Default::default())`
 requests `blk.12.ffn_up.weight` in GGUF and the exact HF key in safetensors.
 This is a name lookup, not a layout conversion: it does not recreate vocabulary
 padding trimmed by Gemma's converter or reorder projections. Inspect a weight
 with `archive.weight_tensor("model.embed_tokens.weight")?` or resolve its name
 after conversion with `SourceArchive::weight_name`. Both use the archive alias
 when present, otherwise the exact key. A stored key shadowing an alias is an
-error; raw tensor and range lookups stay exact.
+error; raw tensor and range lookups stay exact. Use `SourceArchive::saved_weight`
+for logical dtype, shape and encoding in either the GGUF weight source or its
+full native QAT export. The latter carries the bindings as explicit state aliases.
 
 An opened archive also supplies a lazy construction backend for the ordinary
 `VarBuilder`, retaining loaded tensors in an existing `VarStore`:
@@ -436,6 +439,12 @@ Dense buffer requests remain mutable; encoded buffers are rejected. Prefixes,
 explicit name bindings, parameter policies and residency groups use the usual
 builder/store contracts. GGUF metadata remains typed archive metadata; builder
 metadata reads/writes use the caller's store.
+
+For direct `load_tensor` imports, select `with_io_options` before the first
+payload read. `GgufArchive::stats()` reports requested and completed bytes,
+including partial progress on error. Conversion to a weight source carries the
+I/O policy but starts fresh payload counters. For placed loads, use
+`placement.stats()?.source` for both byte counts and provider diagnostics.
 
 | GGML format | Values per block | Bytes per block |
 |---|---:|---:|

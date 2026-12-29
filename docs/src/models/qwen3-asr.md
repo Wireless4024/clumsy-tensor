@@ -53,7 +53,7 @@ With the `ggml` feature, `Model::load_for_projector_qat(path, device, format)`
 starts from dense BF16 weights and trains only `model.multi_modal_projector.linear_2.weight`.
 The forward pass uses the deployment encoding (tested with `Q8_0`); the optimizer
 updates a BF16 master through the same transcript loss. Use
-`model.placement().export_weight_qat(&file, clumsy_nn::QatExport::Full, &Default::default()).await?`
+`model.placement().export(&file, clumsy_nn::ExportRequest::Qat { mode: clumsy_nn::QatExport::Full, metadata: &Default::default() }).await?`
 to save inference weights, not an adapter or a resumable training checkpoint.
 Put the original `config.json` beside the file and reopen it with `Model::load(file, device)`.
 Only the projector weight is packed; its bias and the acoustic and language weights stay BF16.

@@ -259,8 +259,8 @@ async fn converter_weights_match_safetensors_by_hf_name() -> Result<()> {
             let scope = format!("{prefix}.{role}");
             let key = format!("{scope}.weight");
             assert!(hf.contains(&key)? && gg.contains(&key)?);
-            let reference = hf.pp(&scope).get(&shape, "weight").await?;
-            let loaded = gg.pp(&scope).get(&shape, "weight").await?;
+            let reference = hf.pp(&scope).get(&shape, "weight", Default::default()).await?;
+            let loaded = gg.pp(&scope).get(&shape, "weight", Default::default()).await?;
             assert_eq!(loaded.shape(), reference.shape());
             assert_eq!(loaded.as_slice::<f32>()?, reference.as_slice::<f32>()?);
             for prefix in ["model", "model.language_model"] {
@@ -270,17 +270,21 @@ async fn converter_weights_match_safetensors_by_hf_name() -> Result<()> {
                     archive.weight_name(physical)?
                 ));
                 assert!(archive.range(&name).is_err());
-                assert!(loaded.shares_storage(&gg.get(&shape, &name).await?));
+                assert!(loaded.shares_storage(&gg.get(&shape, &name, Default::default()).await?));
             }
         }
-        assert!(gg.get(&[6, 3], "model.embed_tokens.weight").await.is_err());
+        assert!(
+            gg.get(&[6, 3], "model.embed_tokens.weight", Default::default())
+                .await
+                .is_err()
+        );
         for unknown in [
             "layers.1.mlp.up_proj.weight",
             "model.layers.01.mlp.up_proj.weight",
             "model.layers.1.mlp.up_proj.bias",
         ] {
             assert!(!gg.contains(unknown)?);
-            assert!(gg.get(&[4, 3], unknown).await.is_err());
+            assert!(gg.get(&[4, 3], unknown, Default::default()).await.is_err());
         }
     }
     Ok(())
@@ -329,22 +333,86 @@ async fn archive_bindings_require_unambiguous_architecture_specific_weights() ->
         DType::F32,
         Device::Cpu,
     );
-    let t = vb.get(&[1, 32], logical).await?;
+    let t = vb.get(&[1, 32], logical, Default::default()).await?;
     assert_eq!(clumsy_tensor::quantized::encoded_bytes(&t).await?, q8());
     assert!(t.shares_storage(&store.get(physical)?));
     let explicit = vb.with_bindings(&BTreeMap::from([(logical.into(), other.into())]))?;
-    assert_eq!(explicit.get(&[1], logical).await?.as_slice::<f32>()?, [7.]);
+    assert_eq!(
+        explicit
+            .get(&[1], logical, Default::default())
+            .await?
+            .as_slice::<f32>()?,
+        [7.]
+    );
     let source = GgufArchive::open(&path).await?.into_inference_weight_source()?;
     let placement = Placement::from_archive(source, vec![PlacementOwner::new("cpu", Device::Cpu, 1024)])?;
     let w = placement
         .builder(DType::BF16)?
-        .with_group("mlp", async |v| v.get_weight(&[1, 32], logical).await)
+        .with_group("mlp", async |v| {
+            v.get_weight(&[1, 32], logical, Default::default()).await
+        })
         .await?;
     placement.resolve(None)?;
     placement.materialize_resident().await?;
     let t = w.acquire().await?;
     assert_eq!(clumsy_tensor::quantized::encoded_bytes(&t).await?, q8());
     t.finish().await?;
+    Ok(())
+}
+
+#[clumsy_compute_macros::test]
+async fn qwen35_delta_names_survive_full_native_export() -> Result<()> {
+    let packed = "blk.0.attn_qkv.weight";
+    let scalar = "blk.0.ssm_a";
+    let entries = [
+        (packed, vec![1, 32], 8, q8()),
+        (scalar, vec![1], 0, 2f32.to_le_bytes().into()),
+    ];
+    let (bytes, _) = file_with_arch(&entries, None, "gemma4");
+    let projection = "model.layers.0.linear_attn.in_proj_qkv";
+    let name = format!("{projection}.weight");
+    assert!(GgufArchive::from_bytes(&bytes)?.weight_tensor(&name)?.is_none());
+
+    let (bytes, _) = file_with_arch(&entries, None, "qwen35");
+    let archive = GgufArchive::from_bytes(&bytes)?;
+    assert!(std::ptr::eq(
+        archive.weight_tensor(&name)?.unwrap(),
+        archive.tensor(packed)?
+    ));
+    let source = archive.into_inference_weight_source()?.into_owned();
+    let placement = Placement::from_profile_with_budget(source.fork(), Device::Cpu, &Default::default(), None)?;
+    placement.configure_qat_projections(&[projection.into()], None)?;
+    let builder = placement.builder(DType::BF16)?;
+    clumsy_nn::linear_b(32, 1, false, builder.pp(projection)).await?;
+    builder
+        .with_dtype(DType::F32)
+        .with_group("delta", async |v| {
+            v.get_weight(&[1], "model.layers.0.linear_attn.A_log", Default::default())
+                .await
+        })
+        .await?;
+    placement.resolve(None)?;
+    placement.materialize_training().await?;
+    let temp = Temp::new();
+    let full = temp.0.join("full.safetensors");
+    placement
+        .export(
+            &full,
+            clumsy_nn::ExportRequest::Qat {
+                mode: clumsy_nn::QatExport::Full,
+                metadata: &BTreeMap::new(),
+            },
+        )
+        .await?;
+    for archive in [source, SourceArchive::open(full).await?] {
+        for prefix in ["model", "model.language_model"] {
+            let layer = format!("{prefix}.layers.0.linear_attn");
+            let qkv = format!("{layer}.in_proj_qkv.weight");
+            assert_eq!(archive.saved_weight(&qkv)?.name.as_ref(), packed);
+            assert_eq!(archive.saved_weight(&format!("{layer}.A_log"))?.name.as_ref(), scalar);
+            assert!(archive.range(&qkv).is_err());
+        }
+    }
     Ok(())
 }
 
@@ -391,13 +459,25 @@ async fn specialist_text_aliases_agree_with_loaded_weights() -> Result<()> {
         assert_eq!(source.weight_name(&exact)?.as_ref(), exact);
         assert_eq!(source.weight_name(&norm)?.as_ref(), "blk.0.ffn_norm.weight");
         let builder = VarBuilder::from_archive(source.into_owned(), DType::F32, Device::Cpu);
-        assert_eq!(builder.get(&[1], &norm).await?.as_slice::<f32>()?, [2.]);
-        assert_eq!(builder.get(&[1], &exact).await?.as_slice::<f32>()?, [5.]);
-        let t = builder.get(&[1], &name).await?;
+        assert_eq!(
+            builder.get(&[1], &norm, Default::default()).await?.as_slice::<f32>()?,
+            [2.]
+        );
+        assert_eq!(
+            builder.get(&[1], &exact, Default::default()).await?.as_slice::<f32>()?,
+            [5.]
+        );
+        let t = builder.get(&[1], &name, Default::default()).await?;
         assert_eq!(t.as_slice::<f32>()?, [7.]);
-        assert!(builder.get(&[1], &missing).await.is_err());
+        assert!(builder.get(&[1], &missing, Default::default()).await.is_err());
         if arch == "gemma4" {
-            assert!(t.shares_storage(&builder.get(&[1], &format!("model.language_model.{local}")).await?));
+            assert!(
+                t.shares_storage(
+                    &builder
+                        .get(&[1], &format!("model.language_model.{local}"), Default::default())
+                        .await?
+                )
+            );
         } else {
             assert!(!builder.contains(&format!("model.{local}"))?);
         }
@@ -437,17 +517,23 @@ async fn supplied_weights_and_state_aliases_precede_inferred_archive_names() -> 
     );
     let supplied = store.insert_parameter(logical, TensorMut::from_slice(&[99f32], &[1, 1])?)?;
     store.alias(alternate, logical)?;
-    assert!(supplied.shares_storage(&vb.get(&[1, 1], logical).await?));
+    assert!(supplied.shares_storage(&vb.get(&[1, 1], logical, Default::default()).await?));
     assert!(supplied.shares_storage(&vb.get_existing(alternate).await?));
     assert!(!store.contains(physical)?);
     let explicit = vb.with_bindings(&BTreeMap::from([(logical.into(), physical.into())]))?;
-    assert_eq!(explicit.get(&[1, 1], logical).await?.as_slice::<f32>()?, [1.]);
+    assert_eq!(
+        explicit
+            .get(&[1, 1], logical, Default::default())
+            .await?
+            .as_slice::<f32>()?,
+        [1.]
+    );
 
     let source = GgufArchive::open(&path).await?.into_inference_weight_source()?;
     let (resident, store) = VarBuilder::from_archive_for_training(source.fork(), DType::F32, Device::Cpu)?;
-    let head = resident.get(&[1, 1], output).await?;
+    let head = resident.get(&[1, 1], output, Default::default()).await?;
     store.alias(logical, output)?;
-    assert!(head.shares_storage(&resident.get(&[1, 1], logical).await?));
+    assert!(head.shares_storage(&resident.get(&[1, 1], logical, Default::default()).await?));
     assert!(!store.contains(physical)?);
 
     let state = source.inspect_state()?.state;
@@ -461,8 +547,8 @@ async fn supplied_weights_and_state_aliases_precede_inferred_archive_names() -> 
         .builder(DType::F32)?
         .with_group("embedding", async |v| {
             Ok((
-                v.get_weight(&[1, 1], logical).await?,
-                v.get_weight(&[1, 1], alternate).await?,
+                v.get_weight(&[1, 1], logical, Default::default()).await?,
+                v.get_weight(&[1, 1], alternate, Default::default()).await?,
             ))
         })
         .await?;
@@ -527,7 +613,13 @@ async fn native_recipe_uses_persisted_gguf_weight_bindings() -> Result<()> {
         DType::F32,
     );
     placement
-        .export(&directory, ExportOptions::default(), Some(&spec))
+        .export(
+            &directory,
+            clumsy_nn::ExportRequest::Model {
+                options: ExportOptions::default(),
+                model: &spec,
+            },
+        )
         .await?;
     drop(placement);
     let model = Model::load(
@@ -560,16 +652,23 @@ async fn block_preserves_split_gguf_encoding_bindings_and_typed_metadata() -> Re
     source.attach_metadata("custom", serde_json::json!({"value": 7}))?;
     let header = source.metadata().clone();
     let native = temp.0.join("native.safetensors");
+    let control = clumsy_nn::ExportControl::new();
+    let metadata = BTreeMap::new();
+    let observed = |encoding| clumsy_nn::ExportRequest::File {
+        buffer_bytes: 7,
+        metadata: &metadata,
+        encoding,
+        observer: Some(&control),
+    };
     {
         let partial = Placement::from_archive(source.fork(), vec![PlacementOwner::new("cpu", Device::Cpu, 0)])?;
         assert!(partial.builder(DType::BF16)?.contains("model.embed_tokens.weight")?);
         partial.resolve(None)?;
-        assert!(
-            partial
-                .export_file_with_metadata(&native, 7, &BTreeMap::new())
-                .await
-                .is_err()
-        );
+        let error = partial
+            .export(&native, observed(clumsy_nn::EncodingPolicy::Copy))
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("complete original logical schema"));
         assert!(!native.exists());
     }
     {
@@ -581,23 +680,44 @@ async fn block_preserves_split_gguf_encoding_bindings_and_typed_metadata() -> Re
         let conflict = BTreeMap::from([("custom".to_owned(), std::rc::Rc::from("0"))]);
         assert!(
             placement
-                .export_file_with_metadata(&native, 7, &conflict)
+                .export(
+                    &native,
+                    clumsy_nn::ExportRequest::File {
+                        buffer_bytes: 7,
+                        metadata: &conflict,
+                        encoding: clumsy_nn::EncodingPolicy::Copy,
+                        observer: None
+                    }
+                )
                 .await
                 .is_err()
         );
         assert!(!native.exists());
+        let encode = clumsy_nn::EncodingPolicy::Selected {
+            format: QuantizedFormat::Q8_0,
+            select: |_| true,
+        };
+        let error = placement.export(&native, observed(encode)).await.unwrap_err();
+        assert!(error.to_string().contains("GGUF export requires unchanged weights"));
+        assert!(!native.exists());
         placement
-            .export_file_with_metadata(&native, 7, &BTreeMap::new())
+            .export(&native, observed(clumsy_nn::EncodingPolicy::Copy))
             .await?;
+        let status = control.snapshot();
+        assert_eq!(status.stage, clumsy_nn::ExportStage::Published);
+        assert_eq!(status.completed_tensors, 2);
+        assert_eq!(status.plan.unwrap().quantized_tensors, 0);
         let directory = temp.0.join("sharded");
         placement
             .export(
                 &directory,
-                ExportOptions {
-                    shard_bytes: 34,
-                    buffer_bytes: 7,
+                clumsy_nn::ExportRequest::Shards {
+                    options: ExportOptions {
+                        shard_bytes: 34,
+                        buffer_bytes: 7,
+                    },
+                    metadata: &Default::default(),
                 },
-                None,
             )
             .await?;
         let sharded = SourceArchive::open(&directory).await?;
@@ -802,6 +922,9 @@ async fn dense_and_q8_0_import_preserve_shape_and_source_bytes() -> Result<()> {
     std::fs::write(&path, &bytes)?;
     let opened = GgufArchive::open(&path).await?;
     assert_eq!(opened.tensors(), archive.tensors());
+    assert_eq!(archive.stats().requests, 4);
+    assert_eq!(archive.stats().payload_bytes, (24 + 6 * q8().len()) as u64);
+    assert_eq!(opened.stats().requests, 0);
     assert_eq!(
         clumsy_tensor::quantized::dequantize::<f32>(&opened.load_tensor("q8", &Device::Cpu).await?)
             .await?
@@ -824,6 +947,10 @@ async fn dense_and_q8_0_import_preserve_shape_and_source_bytes() -> Result<()> {
     assert_eq!(payload, pair);
     std::fs::write(path, b"changed")?;
     assert!(opened.load_tensor("dense", &Device::Cpu).await.is_err());
+    assert_eq!((opened.stats().requests, opened.stats().errors), (2, 1));
+    assert_eq!(opened.stats().payload_bytes, pair.len() as u64);
+    assert_eq!(opened.stats().requested_bytes, pair.len() as u64 + 24);
+    assert!(opened.with_io_options(Default::default()).is_err());
     assert!(source.read_range(&range, &mut payload).await.is_err());
     Ok(())
 }
@@ -1349,13 +1476,13 @@ async fn backend_shares_existing_store_and_builds_quantized_linear() -> Result<(
     assert_eq!(weight.storage().num_bytes(), 68);
     assert!(weight.shares_storage(layer.weight().as_tensor()?));
     assert!(bias.shares_storage(layer.bias().unwrap().as_tensor()?));
-    assert!(weight.shares_storage(&vb.get(&[2, 32], "archive.weight").await?));
+    assert!(weight.shares_storage(&vb.get(&[2, 32], "archive.weight", Default::default()).await?));
     assert_eq!(store.len(), 2);
     assert!(!store.contains("unused")?);
     assert!(store.get_mutable("archive.weight").is_err());
     store.alias("tied.weight", "archive.weight")?;
     assert!(vb.contains("tied.weight")?);
-    assert!(weight.shares_storage(&vb.get(&[2, 32], "tied.weight").await?));
+    assert!(weight.shares_storage(&vb.get(&[2, 32], "tied.weight", Default::default()).await?));
     let input = Tensor::from_slice(&[1f32; 32], &[1, 32])?;
     // F32 reconstruction selects packed MMVQ on CPU. Ones pack to code 127
     // with the Q8_1 scale stored as a half, not an exactly representable 1/127.
@@ -1372,7 +1499,7 @@ async fn backend_shares_existing_store_and_builds_quantized_linear() -> Result<(
     assert_eq!(vb.get_metadata::<u32>("step")?, Some(7));
     std::fs::write(&path, b"changed")?;
     assert!(weight.shares_storage(&vb.get_existing("archive.weight").await?));
-    assert!(vb.get(&[1], "unused").await.is_err());
+    assert!(vb.get(&[1], "unused", Default::default()).await.is_err());
     assert!(!store.contains("unused")?);
     Ok(())
 }
@@ -1393,6 +1520,10 @@ async fn backend_preflight_preserves_dense_types_roles_and_compressed_decode_dty
         ),
         ("iq", vec![1, 256], 22, vec![0; 82]),
     ]);
+    let borrowed = GgufArchive::from_bytes(&bytes)?.into_backend(VarStore::new(), Device::Cpu)?;
+    let first = clumsy_nn::Backend::get_existing(&borrowed, "iq").await?;
+    assert_eq!(first.dtype(), DType::F32);
+    assert_eq!(first.quantization(), Some(QuantizedFormat::IQ2_S));
     let temp = Temp::new();
     let path = temp.0.join("weights.gguf");
     std::fs::write(&path, &bytes)?;
@@ -1404,19 +1535,44 @@ async fn backend_preflight_preserves_dense_types_roles_and_compressed_decode_dty
         DType::F32,
         Device::Cpu,
     );
-    assert!(vb.get(&[3], "dense").await.is_err());
-    assert!(vb.with_dtype(DType::F16).get(&[2], "dense").await.is_err());
+    assert!(vb.get(&[3], "dense", Default::default()).await.is_err());
+    assert!(
+        vb.with_dtype(DType::F16)
+            .get(&[2], "dense", Default::default())
+            .await
+            .is_err()
+    );
     assert!(vb.get_buffer(&[1, 256], "iq", Init::Zeros).await.is_err());
-    assert!(vb.with_dtype(DType::F64).get(&[1, 256], "iq").await.is_err());
-    assert!(vb.clone().with_init(Init::Zeros).get(&[1], "missing").await.is_err());
+    assert!(
+        vb.with_dtype(DType::F64)
+            .get(&[1, 256], "iq", Default::default())
+            .await
+            .is_err()
+    );
+    assert!(
+        vb.clone()
+            .with_init(Init::Zeros)
+            .get(&[1], "missing", Default::default())
+            .await
+            .is_err()
+    );
     assert!(store.is_empty());
-    let iq = vb.with_dtype(DType::F16).get(&[1, 256], "iq").await?;
+    let iq = vb
+        .with_dtype(DType::F16)
+        .get(&[1, 256], "iq", Default::default())
+        .await?;
     assert_eq!(iq.dtype(), DType::F16);
     assert_eq!(iq.quantization(), Some(QuantizedFormat::IQ2_S));
     assert_eq!(iq.storage().num_bytes(), 82);
     assert_eq!(clumsy_tensor::quantized::encoded_bytes(&iq).await?, vec![0; 82]);
-    assert!(iq.shares_storage(&vb.with_dtype(DType::F16).get(&[1, 256], "iq").await?));
-    assert!(vb.get(&[1, 256], "iq").await.is_err());
+    assert!(
+        iq.shares_storage(
+            &vb.with_dtype(DType::F16)
+                .get(&[1, 256], "iq", Default::default())
+                .await?
+        )
+    );
+    assert!(vb.get(&[1, 256], "iq", Default::default()).await.is_err());
     assert!(store.get_mutable("iq").is_err());
     let dense = vb.get_existing("dense").await?;
     assert_eq!(dense.as_slice::<f32>()?, [1., 2.]);
@@ -1503,6 +1659,54 @@ async fn qat_master_expands_only_a_source_sized_budget() -> Result<()> {
 }
 
 #[clumsy_compute_macros::test]
+async fn qat_replacements_account_for_both_sources_and_patch_only_selected_bytes() -> Result<()> {
+    let temp = Temp::new();
+    let base = temp.0.join("base.gguf");
+    let patch = temp.0.join("selected.safetensors");
+    let (bytes, _) = file(&[("q.weight", vec![1, 32], 8, q8()), ("k.weight", vec![1, 32], 8, q8())]);
+    std::fs::write(&base, &bytes)?;
+    let source = GgufArchive::open(&base).await?.into_inference_weight_source()?;
+    let placement = Placement::from_profile_with_budget(source.fork(), Device::Cpu, &Default::default(), None)?;
+    placement.configure_qat_projections(&["q".into()], None)?;
+    let builder = placement.builder(DType::BF16)?;
+    for name in ["q", "k"] {
+        clumsy_nn::linear_b(32, 1, false, builder.pp(name)).await?;
+    }
+    placement.resolve(None)?;
+    placement.materialize_training().await?;
+    placement
+        .export(
+            &patch,
+            clumsy_nn::ExportRequest::Qat {
+                mode: clumsy_nn::QatExport::TrainableOnly,
+                metadata: &BTreeMap::new(),
+            },
+        )
+        .await?;
+    // Make the replacement distinguishable even if QAT reproduced the input exactly.
+    let mut replacement = std::fs::read(&patch)?;
+    let payload = SourceArchive::from_bytes(&replacement)?.range("q.weight")?;
+    let offset = payload.offset() as usize;
+    replacement[offset + 2] = 42;
+    std::fs::write(&patch, &replacement)?;
+    let output = temp.0.join("patched.gguf");
+    assert_eq!(GgufArchive::write_patched(&base, &patch, &output).await?, 1);
+    let mut expected = bytes;
+    let start = source.range("q.weight")?.offset() as usize;
+    expected[start..start + payload.len()].copy_from_slice(&replacement[offset..offset + payload.len()]);
+    assert_eq!(std::fs::read(output)?, expected);
+
+    let update = SourceArchive::open(patch).await?;
+    let headers = source.stats().header_bytes + update.stats().header_bytes;
+    let replaced = source.with_gguf_replacements(update).await?;
+    assert_eq!(replaced.stats().header_bytes, headers);
+    assert_eq!(replaced.stats().requested_bytes, 0);
+    assert_eq!(replaced.range("q.weight")?.shard(), 1);
+    assert_eq!(replaced.range("k.weight")?.shard(), 0);
+    Ok(())
+}
+
+#[clumsy_compute_macros::test]
 async fn deferred_gguf_rejects_training_and_remains_usable_for_inference() -> Result<()> {
     let temp = Temp::new();
     let path = temp.0.join("dense.gguf");
@@ -1553,7 +1757,15 @@ async fn imported_ggml_native_state_and_placement_roundtrip() -> Result<()> {
     let _linear = clumsy_nn::linear_b(256, 1, false, placement.builder(DType::F32)?).await?;
     placement.resolve(None)?;
     let directory = temp.0.join("export");
-    placement.export(&directory, ExportOptions::default(), None).await?;
+    placement
+        .export(
+            &directory,
+            clumsy_nn::ExportRequest::Shards {
+                options: ExportOptions::default(),
+                metadata: &Default::default(),
+            },
+        )
+        .await?;
     let restored = VarStore::load(&directory, Device::Cpu, clumsy_nn::LoadMode::Inference).await?;
     assert_eq!(restored.get("weight")?.quantization(), Some(QuantizedFormat::IQ2_S));
     assert_eq!(

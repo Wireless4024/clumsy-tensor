@@ -19,14 +19,19 @@ use super::{
     dense_weight,
     layers::scale,
 };
+use crate::gated_mlp::{
+    Mlp,
+    MlpConfig,
+};
+use crate::rotary::Rotary;
 use anyhow::{
     Context,
     ensure,
 };
 use clumsy_nn::{
-    Device,
     Linear,
     Module,
+    ModuleConfiguration,
     Result,
     RmsNorm,
     Tensor,
@@ -127,7 +132,8 @@ impl Transformer {
             0
         };
         let keys = history + frames;
-        let rotary = Rotary::new(&self.frequencies.inverse, position, frames, &input.device().to_owned()).await?;
+        let rotary =
+            Rotary::head_major(&self.frequencies.inverse, position, frames, &input.device().to_owned()).await?;
         observe("pre_transformer.cos", &rotary.cos);
         observe("pre_transformer.sin", &rotary.sin);
         let values: Vec<_> = (0..frames)
@@ -169,13 +175,10 @@ impl Transformer {
 
 #[derive(Debug)]
 struct Layer {
-    activation: clumsy_nn::Activation,
     norm1: RmsNorm,
     norm2: RmsNorm,
     attention: Attention,
-    gate: Linear,
-    up: Linear,
-    down: Linear,
+    mlp: Mlp,
     attention_scale: Weight,
     mlp_scale: Weight,
 }
@@ -185,10 +188,9 @@ impl Layer {
             norm1: rms_norm(c.hidden_size, c.rms_norm_eps, v.pp("input_layernorm")).await?,
             norm2: rms_norm(c.hidden_size, c.rms_norm_eps, v.pp("post_attention_layernorm")).await?,
             attention: Attention::load(v.pp("self_attn"), c).await?,
-            activation: c.hidden_act,
-            gate: linear_b(c.hidden_size, c.intermediate_size, false, v.pp("mlp.gate_proj")).await?,
-            up: linear_b(c.hidden_size, c.intermediate_size, false, v.pp("mlp.up_proj")).await?,
-            down: linear_b(c.intermediate_size, c.hidden_size, false, v.pp("mlp.down_proj")).await?,
+            mlp: MlpConfig::new(c.hidden_size, c.intermediate_size, c.hidden_act)?
+                .load(v.pp("mlp"))
+                .await?,
             attention_scale: v
                 .pp("self_attn_layer_scale")
                 .with_group("layer_scale", async |v| {
@@ -221,14 +223,7 @@ impl Layer {
         let residual = input.add(&x).await?;
         let x = self.norm2.forward_single(&residual).await?;
         observe(&format!("{name}.post_attention_layernorm"), &x);
-        let gate = self.gate.forward_single(&x).await?;
-        let x = self
-            .activation
-            .forward_single(&gate)
-            .await?
-            .mul(&self.up.forward_single(&x).await?)
-            .await?;
-        let x = self.down.forward_single(&x).await?;
+        let x = self.mlp.forward_single(&x).await?;
         observe(&format!("{name}.mlp"), &x);
         let x = scale(&x, &self.mlp_scale).await?;
         observe(&format!("{name}.mlp_layer_scale"), &x);
@@ -370,36 +365,5 @@ impl Attention {
             .contiguous()
             .await?
             .reshape(&[batch, self.heads, frames, self.dim])
-    }
-}
-
-struct Rotary {
-    cos: Tensor,
-    sin: Tensor,
-}
-impl Rotary {
-    async fn new(frequencies: &[f32], start: usize, frames: usize, device: &Device) -> Result<Self> {
-        let angles: Vec<_> = (start..start + frames)
-            .flat_map(|position| frequencies.iter().map(move |&frequency| position as f32 * frequency))
-            .collect();
-        let angles = Tensor::from_slice_on(&angles, &[1, frames, frequencies.len()], device).await?;
-        let angles = shape::cat(&[&angles, &angles], 2).await?;
-        Ok(Self {
-            cos: angles.cos().await?,
-            sin: angles.sin().await?,
-        })
-    }
-    async fn apply(&self, input: &Tensor) -> Result<Tensor> {
-        let half = input.layout().dim(3) / 2;
-        let rotated = shape::cat(
-            &[&input.narrow(3, half, half)?.neg().await?, &input.narrow(3, 0, half)?],
-            3,
-        )
-        .await?;
-        input
-            .mul(&self.cos.unsqueeze(1)?)
-            .await?
-            .add(&rotated.mul(&self.sin.unsqueeze(1)?).await?)
-            .await
     }
 }

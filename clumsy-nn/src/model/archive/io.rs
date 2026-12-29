@@ -1,12 +1,11 @@
 //! Runtime-only file policy and bounded aggregate diagnostics; never serialized into weights.
 use super::{
+    ArchiveReadStats,
     Source,
     SourceArchive,
-    SourceRange,
 };
 use crate::{
     IoOptions,
-    IoPolicy,
     IoProvider,
     Result,
 };
@@ -25,33 +24,26 @@ use clumsy_tensor::file_io::{
     IoReport,
     IoRoute,
 };
-use serde::Serialize;
+use std::cell::Cell;
 
-#[derive(Clone, Copy, Debug, Default, Serialize)]
-pub struct SourceIoStats {
-    pub requests: u64,
-    pub requested_bytes: u64,
-    pub completed_bytes: u64,
-    pub errors: u64,
-    pub portable_bytes: u64,
-    pub last_provider: Option<&'static str>,
-    pub last_route: Option<&'static str>,
-    pub last_requested_policy: Option<&'static str>,
-    pub last_direct: Option<bool>,
-    pub last_reason: Option<&'static str>,
-}
-impl SourceIoStats {
-    pub(super) fn record(&mut self, report: IoReport, failed: bool) {
+impl ArchiveReadStats {
+    // Charge before yielding: cancellation must not reopen policy selection.
+    fn request(&mut self, bytes: u64) {
         self.requests = self.requests.saturating_add(1);
-        self.requested_bytes = self.requested_bytes.saturating_add(report.requested_bytes);
-        self.completed_bytes = self.completed_bytes.saturating_add(report.completed_bytes);
+        self.requested_bytes = self.requested_bytes.saturating_add(bytes);
+    }
+    fn complete(&mut self, report: IoReport, failed: bool) {
+        self.payload_bytes = self.payload_bytes.saturating_add(report.completed_bytes);
         self.errors = self.errors.saturating_add(u64::from(failed));
-        self.portable_bytes = self.portable_bytes.saturating_add(report.completed_bytes);
         self.last_provider = Some(report.provider.name());
         self.last_route = Some(report.route.name());
         self.last_requested_policy = Some(report.requested.policy.name());
         self.last_direct = report.direct;
         self.last_reason = report.reason;
+    }
+    pub(super) fn record(&mut self, report: IoReport, failed: bool) {
+        self.request(report.requested_bytes);
+        self.complete(report, failed);
     }
 }
 impl SourceArchive<'_> {
@@ -70,9 +62,6 @@ impl SourceArchive<'_> {
     pub fn io_options(&self) -> IoOptions {
         self.io_options
     }
-    pub fn io_stats(&self) -> SourceIoStats {
-        self.io_stats
-    }
     /// Check source generations and route settings without reading payload or
     /// allocating a Tensor. Success is not a throughput guarantee; each actual
     /// read still validates generation/progress.
@@ -81,11 +70,9 @@ impl SourceArchive<'_> {
         let mut reports = Vec::with_capacity(self.sources.len());
         for source in &self.sources {
             reports.push(match source {
-                Source::Bytes(_) => borrowed_report(self.io_options, 0),
-                Source::File {
-                    file, length, modified, ..
-                } => {
-                    check_generation(file, *length, *modified).await?;
+                Source::Bytes { .. } => borrowed_report(self.io_options, 0),
+                Source::File { file, stat, .. } => {
+                    check_generation(file, *stat).await?;
                     IoReport::portable(self.io_options, 0)
                 }
             });
@@ -116,10 +103,9 @@ pub(super) async fn open(path: &std::path::Path) -> Result<File> {
     options.read(true);
     Ok(options.open(path).await?)
 }
-pub(super) async fn check_generation(file: &File, length: u64, modified: Option<std::time::SystemTime>) -> Result<()> {
-    let stat = file.metadata().await?;
+pub(super) async fn check_generation(file: &File, expected: Metadata) -> Result<()> {
     ensure!(
-        stat.length == length && stat.modified == modified,
+        file.metadata().await? == expected,
         "source generation changed after inventory validation"
     );
     Ok(())
@@ -174,10 +160,7 @@ impl Destination<'_> {
         match self {
             Self::Owned(bytes, _) => Ok(bytes),
             Self::Borrowed(bytes, scratch) => {
-                if scratch.len() < bytes.len() {
-                    scratch.try_reserve_exact(bytes.len() - scratch.len())?;
-                }
-                scratch.resize(bytes.len(), 0);
+                resize_scratch(scratch, bytes.len())?;
                 Ok(scratch)
             }
         }
@@ -188,53 +171,87 @@ impl Destination<'_> {
         }
     }
 }
-pub(super) async fn read(
-    source: &mut Source<'_>,
-    range: &SourceRange,
-    mut destination: Destination<'_>,
-    options: IoOptions,
-) -> Result<IoReport> {
-    match source {
-        Source::Bytes(bytes) => {
-            ensure!(
-                options.policy != IoPolicy::DirectRequired,
-                "direct-required policy cannot read borrowed source bytes"
-            );
-            destination
-                .bytes_mut()
-                .copy_from_slice(&bytes[range.offset as usize..range.offset as usize + range.length]);
-            Ok(borrowed_report(options, range.length))
+pub(crate) fn resize_scratch(scratch: &mut Vec<u8>, length: usize) -> Result<()> {
+    if scratch.len() < length {
+        scratch.try_reserve_exact(length - scratch.len())?;
+    }
+    scratch.resize(length, 0);
+    Ok(())
+}
+
+impl Source<'_> {
+    /// Borrow immutable memory directly. File reads stage in caller-owned scratch.
+    pub(super) async fn bytes<'s>(
+        &'s self,
+        offset: u64,
+        length: usize,
+        scratch: &'s mut Vec<u8>,
+        options: IoOptions,
+        stats: &Cell<ArchiveReadStats>,
+    ) -> Result<&'s [u8]> {
+        if let Self::Bytes { bytes, .. } = self {
+            let mut current = stats.get();
+            current.record(borrowed_report(options, length), false);
+            stats.set(current);
+            return Ok(&bytes[offset as usize..offset as usize + length]);
         }
-        Source::File {
-            file,
-            length,
-            modified,
-            failed,
-            ..
-        } => {
-            let report = IoReport::portable(options, range.length);
-            if *failed {
-                return Err(
-                    IoError::new(report, "reader is failed; do not retry a partially completed request").into(),
-                );
+        resize_scratch(scratch, length)?;
+        self.read(offset, Destination::Owned(scratch, 0..length), options, stats)
+            .await?;
+        Ok(scratch)
+    }
+
+    #[cfg_attr(feature = "fastrace", fastrace::trace(name = "archive.read"))]
+    pub(super) async fn read(
+        &self,
+        offset: u64,
+        mut destination: Destination<'_>,
+        options: IoOptions,
+        stats: &Cell<ArchiveReadStats>,
+    ) -> Result<()> {
+        let bytes = destination.range().len();
+        let mut current = stats.get();
+        current.request(bytes as u64);
+        stats.set(current);
+        let result = self.read_into(offset, &mut destination, options).await;
+        let report = match &result {
+            Ok(report) => *report,
+            Err(error) => failure_report(error, options, bytes),
+        };
+        // Independent direct GGUF reads may have finished while this one yielded.
+        let mut current = stats.get();
+        current.complete(report, result.is_err());
+        stats.set(current);
+        if matches!(self, Self::File { .. }) {
+            destination.publish(report.completed_bytes as usize);
+        }
+        result.map(|_| ())
+    }
+
+    async fn read_into(&self, offset: u64, destination: &mut Destination<'_>, options: IoOptions) -> Result<IoReport> {
+        let target = destination.range();
+        let bytes_len = target.len();
+        match self {
+            Source::Bytes { bytes, .. } => {
+                destination
+                    .bytes_mut()
+                    .copy_from_slice(&bytes[offset as usize..offset as usize + bytes_len]);
+                Ok(borrowed_report(options, bytes_len))
             }
-            let target = destination.range();
-            let buffer = destination.owned()?;
-            let expected = Metadata {
-                length: *length,
-                modified: *modified,
-                is_file: true,
-            };
-            let result = read_exact_into(file, range.offset, buffer, target, options, Some(expected)).await;
-            let completed = match &result {
-                Ok(report) => report.completed_bytes,
-                Err(error) => failure_report(error, options, range.length).completed_bytes,
-            };
-            destination.publish(completed as usize);
-            if result.is_err() {
-                *failed = true;
+            Source::File { file, stat, failed, .. } => {
+                let report = IoReport::portable(options, bytes_len);
+                if failed.get() {
+                    return Err(
+                        IoError::new(report, "reader is failed; do not retry a partially completed request").into(),
+                    );
+                }
+                let buffer = destination.owned()?;
+                let result = read_exact_into(file, offset, buffer, target, options, Some(*stat)).await;
+                if result.is_err() {
+                    failed.set(true);
+                }
+                result
             }
-            result
         }
     }
 }

@@ -7,9 +7,10 @@ use super::{
     generator,
     speaker,
 };
-use crate::{
-    PretrainedOptions,
-    pretrained::read_bounded_json,
+use crate::PretrainedOptions;
+use crate::pretrained::{
+    LocalRoot,
+    RootCheckpoint,
 };
 use anyhow::{
     Context,
@@ -20,6 +21,7 @@ use clumsy_nn::{
     Device,
     Placement,
     Result,
+    Sidecar,
     SourceArchive,
     Tensor,
     U24,
@@ -139,46 +141,29 @@ impl Synthesizer {
     /// acquisition pins both components to the same resolved commit.
     pub async fn resolve(identifier: impl AsRef<str>, options: PretrainedOptions) -> Result<Self> {
         let identifier = identifier.as_ref();
-        ensure!(
-            !identifier.is_empty() && options.subfolder.is_empty(),
-            "TTS requires a nonempty root Qwen3-TTS bundle source"
-        );
-        let local = Path::new(identifier).exists();
-        let path = if local {
-            Path::new(identifier).canonicalize()?
-        } else {
-            PathBuf::from(identifier)
-        };
-        let path = path.as_path();
-        let (directory, weights, resolved_revision) = if local {
-            ensure!(
-                path.is_dir() || path.is_file(),
-                "TTS source must be a directory or file"
-            );
-            let directory = if path.is_dir() {
-                path.to_owned()
-            } else {
-                path.parent().context("TTS source has no parent")?.to_owned()
-            };
-            (directory, path.to_owned(), None)
-        } else {
-            ensure!(
-                !path.is_absolute() && !identifier.starts_with('.'),
-                "local TTS source does not exist"
-            );
-            Self::hub(identifier, options).await?
-        };
-        let config = generator::Config::from_json(read_bounded_json(&directory.join("config.json"), 1024 * 1024)?)?;
-        let codec_path = directory.join("speech_tokenizer");
-        let codec_config = codec::Config::from_json(read_bounded_json(&codec_path.join("config.json"), 1024 * 1024)?)?;
+        let RootCheckpoint {
+            config,
+            directory,
+            files,
+        } = RootCheckpoint::open(identifier, options, LocalRoot::Canonical).await?;
+        let config = generator::Config::from_json(config)?;
         config.supports()?;
         config.check_prompt_controls()?;
+        files.fetch(&["speech_tokenizer/config.json"]).await?;
+        let codec_path = directory.join("speech_tokenizer");
+        let codec_config = codec::Config::from_json(Sidecar::Config.json(codec_path.join("config.json"))?)?;
         codec_config.supports()?;
         ensure!(
             codec_config.decoder_config.codebook_size == 2048,
             "Qwen3-TTS requires a paired 2048-entry speech codec"
         );
+        files
+            .fetch(&["tokenizer_config.json", "vocab.json", "merges.txt"])
+            .await?;
         let text = generator::TextProcessor::load(&directory, &config)?;
+        files.fetch(&["speech_tokenizer/model.safetensors"]).await?;
+        let resolved_revision = files.revision().map(str::to_owned);
+        let weights = files.weights().await?;
         let generator = SourceArchive::open(&weights).await?;
         let identity = if let Some(revision) = resolved_revision {
             ModelIdentity {
@@ -189,7 +174,7 @@ impl Synthesizer {
             let mut revision = String::from("local");
             let mut files = vec![directory.join("config.json")];
             files.extend(generator.shards().iter().map(|shard| {
-                let file = PathBuf::from(&shard.name);
+                let file = PathBuf::from(shard.name.as_ref());
                 if file.is_absolute() { file } else { directory.join(file) }
             }));
             for file in files {
@@ -198,7 +183,7 @@ impl Synthesizer {
                 revision.push_str(&format!("/{}:{modified}", metadata.len()));
             }
             ModelIdentity {
-                source: path.to_string_lossy().into_owned(),
+                source: weights.to_string_lossy().into_owned(),
                 revision,
             }
         };
@@ -273,32 +258,6 @@ impl Synthesizer {
         .await?;
         model.preset_rows = self.adapter.as_ref().map(|adapter| adapter.rows.clone());
         Ok(model)
-    }
-
-    #[cfg(feature = "hf-hub")]
-    async fn hub(identifier: &str, options: PretrainedOptions) -> Result<(PathBuf, PathBuf, Option<String>)> {
-        let (hub, config) = crate::pretrained::HubFiles::resolve(identifier, options, "config.json").await?;
-        generator::Config::from_json(read_bounded_json(&config, 1024 * 1024)?)?.supports()?;
-        let codec = hub.file("speech_tokenizer/config.json").await?;
-        codec::Config::from_json(read_bounded_json(&codec, 1024 * 1024)?)?.supports()?;
-        for name in [
-            "tokenizer_config.json",
-            "vocab.json",
-            "merges.txt",
-            "speech_tokenizer/model.safetensors",
-        ] {
-            hub.file(name).await?;
-        }
-        let weights = hub.file("model.safetensors").await?;
-        Ok((
-            config.parent().context("TTS Hub config has no directory")?.to_owned(),
-            weights,
-            Some(hub.revision().to_owned()),
-        ))
-    }
-    #[cfg(not(feature = "hf-hub"))]
-    async fn hub(_: &str, _: PretrainedOptions) -> Result<(PathBuf, PathBuf, Option<String>)> {
-        anyhow::bail!("Hub TTS IDs require hf-hub; local bundles are supported")
     }
 
     pub fn identity(&self) -> &ModelIdentity {
@@ -1034,7 +993,7 @@ fn attention_work(c: &crate::qwen::dense::Config, rows: usize, keys: usize, sms:
     } else {
         c.num_attention_heads
     };
-    // The owner caps split-KV at128 and one split per key block, and uses one
+    // The owner caps split-KV at 128 and one split per key block, and uses one
     // split when query tiles already occupy the device. Sixteen is the smallest
     // exported key tile, so this bounds every successful inference dispatch.
     let splits = if sms == 0

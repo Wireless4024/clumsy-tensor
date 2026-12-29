@@ -17,17 +17,23 @@ Hub suggestions begin after two characters and a 300 ms typing pause. Type
 You can also paste a `https://huggingface.co/org/repo` URL, a `tree` folder URL,
 or a `blob`/`resolve` file URL. The source owner extracts its repository, revision
 and path; download query strings and page fragments do not become filenames.
+Use a URL to select the Hub even when the server has a directory named
+`org/repo`. A bare `org/repo` checks the server path first.
 An untouched Revision field uses the URL's revision, or `main` for a plain
 repository. An explicitly conflicting revision is rejected.
 The browser sends requests to the Clumsy server, which uses its startup Hub
 endpoint and credentials. Server-path suggestions refer to the server's filesystem,
 including its home directory when using `~/`. They do not refer to the browser's
 computer. Alias and local-file completion work independently of Hub rate limits.
+When completing a child name, the picker ignores case in the typed prefix and
+keeps the original spelling in the suggestion. Parent paths still need to match.
 
 **Download now** is checked initially for Hub sources. A successful add starts a
 tracked acquisition and shows a persistent download notification. The Library and
 **Downloads** page report progress and terminal errors. A registered source can be
 downloaded later. An existing server path is registered without copying its files.
+Unlike search, file downloads use the Hub client's bounded retries for transient
+failures such as HTTP 429 or 503. Retrying an incomplete file starts at byte zero.
 
 Generic Library acquisitions use the ordinary shared Hugging Face cache. Distinct
 aliases can share the same snapshot and cached blobs. The Library records exactly
@@ -41,6 +47,11 @@ Repository inspection reads a bounded file listing and small configuration/index
 metadata before acquiring weights. A conventional checkpoint can suggest its
 configuration, sidecars and canonical safetensors file or indexed shards. The
 index is parsed by the same owner that validates safetensors loading.
+Adapter directory discovery looks for `adapter_model.safetensors` alongside
+`adapter_config.json`. You can also select a single `.safetensors` file by
+another name with the configuration beside it.
+An adapter index and its shards can be downloaded as an asset collection, not
+loaded as an adapter.
 
 A repository containing several independent weight groups opens a file chooser.
 Review file sizes, choose the checkpoint or component files you need, and select
@@ -96,14 +107,20 @@ also maps common ComfyUI folder roles to the corresponding Clumsy component and
 weight fields. Those folder roles do not imply encoding compatibility; see the
 [image component guide](image-generation.md).
 
-## Quantize to a new alias
+## Export to a new alias
 
-Choose **Quantize** on an available source, then enter a new output alias. The
-result is a native safetensors bundle containing encoded tensors, model
-configuration and chat assets. Its container stays safetensors regardless of the
-chosen block codecs. The source files remain unchanged.
+Choose **Export** on an available source, then enter a new output alias. The
+result is a native safetensors bundle containing text model weights, model
+configuration and chat assets. The source files remain unchanged. Library
+exports omit vision components. For supported multimodal models, use the
+[CLI with `export --images`](serving.md#export-a-portable-model) to include them.
 
-Choose a **Base encoding** separately from its **policy**:
+Under **Base encoding**, choose **Copy unchanged** to keep the original weight
+encodings. For GGUF this is the only option: use a `ggml` build and a complete
+text model with a supported embedded tokenizer and chat template. The Library
+does not write GGUF or accept a separate chat assets directory.
+
+To quantize instead, choose a base codec and a **Tensor policy**:
 
 - **Uniform** applies the base codec to eligible dense BF16 projections.
 - **Balanced** increases precision across the early, middle and late thirds of
@@ -232,12 +249,20 @@ merely because a physical GPU is installed.
 | `GET /api/sources/complete` | Complete aliases, local server paths or Hub repository paths |
 | `POST /api/sources/normalize` | Normalize a copied Hub location without network access |
 | `GET /api/library/encoding` | Available direct encoders, policies, tiers and export requirements |
-| `GET` / `POST /api/library/exports` | Observe or start a conversion to a new alias |
+| `GET` / `POST /api/library/exports` | Observe or start an export to a new alias. For an unchanged copy, omit `encoding` or set it to `null`, e.g. `{"source":"@model","alias":"model-copy"}` |
 | `GET /api/library/exports/{id}` | Conversion status and detailed tensor plan |
 | `POST /api/library/exports/{id}/cancel` | Request cancellation before publication |
 | `POST /api/library/removal-plan` | Preview selected-file retention and reclaimable bytes |
 | `POST /api/library/remove` | Remove an alias, optionally deleting eligible unused files |
 | `POST /api/library/restore` | Restore a retained managed allocation under an alias |
+
+For Hub locations, use the normalized `source` with its separate `revision`,
+`subfolder` and `file` fields. A pasted URL returns a repository URL, not a
+bare ID. Preserve `subfolder: ""` (explicit root) separately from `null`
+(no folder specified). When registering reviewed files, keep this source and send the
+inspection's pinned `revision` so later branch changes cannot move the selection.
+To narrow the children of a selected Hub tree URL, send that URL as `q` to
+`/api/sources/complete` and the text typed after it as `prefix`.
 
 For example, register existing server files and preview the alias as a text model:
 

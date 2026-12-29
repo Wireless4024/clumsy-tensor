@@ -61,7 +61,7 @@ async fn split_gguf_local_set_from_either_part() -> Result<()> {
             (dir.0.to_str().unwrap(), path.file_name().unwrap().to_str().unwrap()),
         ] {
             let options = PretrainedOptions {
-                subfolder: subfolder.into(),
+                subfolder: Some(subfolder.into()),
                 ..Default::default()
             };
             let Err(error) = PretrainedSource::resolve(identifier, options).await else {

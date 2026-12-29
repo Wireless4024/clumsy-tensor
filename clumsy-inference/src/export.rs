@@ -38,10 +38,12 @@ pub struct Export {
     /// Include the supported paired vision weights, configuration and processor assets.
     #[arg(long)]
     images: bool,
-    #[arg(long, default_value = "main")]
-    revision: String,
-    #[arg(long, default_value = "")]
-    subfolder: String,
+    /// Hub revision, inherited from the URL or main when omitted.
+    #[arg(long)]
+    revision: Option<Box<str>>,
+    /// Repository subfolder, inherited from the URL or root when omitted.
+    #[arg(long)]
+    subfolder: Option<Box<str>>,
     #[arg(long)]
     cache_dir: Option<PathBuf>,
     #[arg(long)]
@@ -74,8 +76,8 @@ pub(crate) struct BundleExportRequest {
     pub output: PathBuf,
     pub chat_assets: Option<PathBuf>,
     pub images: bool,
-    pub revision: String,
-    pub subfolder: String,
+    pub revision: Option<Box<str>>,
+    pub subfolder: Option<Box<str>>,
     pub cache_dir: Option<PathBuf>,
     pub offline: bool,
     pub buffer_bytes: usize,
@@ -143,12 +145,14 @@ pub(crate) async fn export_bundle(options: BundleExportRequest, control: &Export
         images.validate_tokenizer(&tokenizer)?;
     }
     model
-        .export_bundle_with_encoding(
+        .export(
             &options.output,
-            &assets,
-            options.buffer_bytes,
-            options.encoding.as_ref(),
-            Some(control),
+            clumsy_transformer::TransformerExport::Bundle {
+                assets: &assets,
+                buffer_bytes: options.buffer_bytes,
+                encoding: options.encoding.as_ref(),
+                observer: Some(control),
+            },
         )
         .await
 }

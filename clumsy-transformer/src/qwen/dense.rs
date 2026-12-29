@@ -1,5 +1,7 @@
 // Adapted from Qwen3-TTS commit 022e286b98fbec7e1e916cb940cdf532cd9f488e,
 // modeling_qwen3_tts.py. See THIRD_PARTY_NOTICES.md.
+// Also adapted from Transformers 5.20.1 Qwen3-VL (see THIRD_PARTY_NOTICES.md).
+// Copyright 2025 The Qwen Team and The HuggingFace Inc. team. All rights reserved.
 // Copyright 2026 The Qwen team, Alibaba Group and the HuggingFace Inc. team. All rights reserved.
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -12,10 +14,15 @@
 // limitations under the License.
 // Changes: shared BF16 tensor/NN operations, explicit head geometry, request-local
 // paged history and observational outputs for unpadded speech sequences.
+use crate::gated_mlp::{
+    Mlp,
+    MlpConfig,
+};
 use crate::rotary::{
     Frequencies,
     Rope,
     RopeClass,
+    Rotary,
 };
 use crate::weights::Bf16RmsNorm;
 use anyhow::{
@@ -29,13 +36,13 @@ use clumsy_nn::{
     KvSequence,
     Linear,
     Module,
+    ModuleConfiguration,
     PagedBatch,
     Result,
     Tensor,
     VarBuilder,
     linear_b,
 };
-use clumsy_tensor::operation::shape;
 
 /// Full-causal dense Qwen arithmetic; wrappers validate checkpoint-specific
 /// metadata. The norms and the rotary refuse an epsilon, base or head width
@@ -56,6 +63,59 @@ pub struct Config {
 }
 
 impl Config {
+    fn projection_widths(&self) -> Result<(usize, usize)> {
+        let width = |heads: usize| {
+            heads
+                .checked_mul(self.head_dim)
+                .context("Qwen attention projection width overflow")
+        };
+        Ok((width(self.num_attention_heads)?, width(self.num_key_value_heads)?))
+    }
+    pub(super) fn projection_shape(
+        &self,
+        target: &str,
+        allowed: impl FnOnce(crate::EncodingRole) -> bool,
+    ) -> Result<(usize, usize)> {
+        use crate::EncodingRole::*;
+        let invalid = || anyhow::anyhow!("unsupported Qwen adapter projection: {target}");
+        let (layer, name) = target
+            .strip_prefix("layers.")
+            .and_then(|s| s.split_once('.'))
+            .ok_or_else(invalid)?;
+        let index: usize = layer.parse().map_err(|_| invalid())?;
+        ensure!(
+            index < self.num_hidden_layers && layer == index.to_string(),
+            "invalid layer in {target}"
+        );
+        let role = crate::EncodingRole::attention_or_mlp(name).ok_or_else(invalid)?;
+        if !allowed(role) {
+            return Err(invalid());
+        }
+        let h = self.hidden_size;
+        let (q, kv) = self.projection_widths()?;
+        Ok(match role {
+            AttentionQuery => (h, q),
+            AttentionKey | AttentionValue => (h, kv),
+            AttentionOutput => (q, h),
+            FfnGate | FfnUp => (h, self.intermediate_size),
+            FfnDown => (self.intermediate_size, h),
+            _ => return Err(invalid()),
+        })
+    }
+    #[cfg(feature = "ggml")]
+    pub(super) fn geometry(&self, rope: &Rope) -> Result<crate::model::gguf::TextGeometry> {
+        Ok(crate::model::gguf::TextGeometry {
+            num_hidden_layers: self.num_hidden_layers.try_into()?,
+            max_position_embeddings: self.max_position_embeddings.try_into()?,
+            hidden_size: self.hidden_size.try_into()?,
+            feed_forward_length: self.intermediate_size.try_into()?,
+            num_attention_heads: self.num_attention_heads.try_into()?,
+            num_key_value_heads: self.num_key_value_heads.try_into()?,
+            rms_norm_eps: self.rms_norm_eps,
+            rope_theta: rope.rope_theta,
+        })
+    }
+
     pub fn cache_bytes(&self, positions: usize) -> Result<u64> {
         [
             self.num_hidden_layers,
@@ -140,15 +200,55 @@ pub(crate) struct History<'a> {
 
 pub(crate) const ROPE: RopeClass = RopeClass::TEXT;
 
+pub(super) fn weight_info(source: &clumsy_nn::SourceArchive<'_>, name: &str) -> Result<(DType, bool)> {
+    if source.is_gguf() {
+        let info = source.saved_weight(name)?;
+        Ok((info.dtype, info.encoding.is_some()))
+    } else {
+        Ok((source.tensor(name)?.tensor_dtype()?, false))
+    }
+}
+pub(super) fn norm_dtype(source: &clumsy_nn::SourceArchive<'_>, name: &str) -> Result<DType> {
+    let (dtype, packed) = weight_info(source, name)?;
+    ensure!(
+        !packed && matches!(dtype, DType::BF16 | DType::F32),
+        "normalization {name} must be dense BF16/F32"
+    );
+    Ok(dtype)
+}
+pub(super) fn norm_dtypes(
+    source: &clumsy_nn::SourceArchive<'_>,
+    prefix: &str,
+    layers: usize,
+) -> Result<Box<[[DType; 4]]>> {
+    let mut norms = Vec::new();
+    for index in 0..layers {
+        let mut dtypes = [DType::BF16; 4];
+        for (slot, name) in dtypes.iter_mut().zip([
+            "input_layernorm",
+            "post_attention_layernorm",
+            "self_attn.q_norm",
+            "self_attn.k_norm",
+        ]) {
+            *slot = norm_dtype(source, &format!("{prefix}layers.{index}.{name}.weight"))?;
+        }
+        norms.push(dtypes);
+    }
+    Ok(norms.into_boxed_slice())
+}
+
 pub(crate) struct Transformer {
     frequencies: Frequencies,
-    layers: Vec<PlacedLayer>,
+    layers: Box<[PlacedLayer]>,
     norm: Bf16RmsNorm,
     replay: bool,
 }
 impl Transformer {
+    pub(crate) async fn paired_rotary(&self, start: usize, count: usize, device: &Device) -> Result<Rotary> {
+        Rotary::paired(&self.frequencies.inverse, start, count, device).await
+    }
     pub async fn load(v: VarBuilder, c: &Config, rope: &Rope) -> Result<Self> {
-        Self::load_with_norm_dtypes(v, c, rope, DType::BF16, &vec![[DType::BF16; 4]; c.num_hidden_layers]).await
+        Self::load_with_norm_dtypes(v, c, rope, DType::BF16, None).await
     }
     /// Packed archives keep normalization vectors dense in their stored dtype.
     pub async fn load_with_norm_dtypes(
@@ -156,16 +256,9 @@ impl Transformer {
         c: &Config,
         rope: &Rope,
         final_norm: DType,
-        norms: &[[DType; 4]],
+        norms: Option<&[[DType; 4]]>,
     ) -> Result<Self> {
-        ensure!(
-            norms.len() == c.num_hidden_layers,
-            "Qwen norm inventory differs from layer count"
-        );
-        let mut layers = Vec::new();
-        for (i, &dtypes) in norms.iter().enumerate() {
-            layers.push(PlacedLayer::load(v.pp(format!("layers.{i}")), c, dtypes).await?);
-        }
+        let layers = load_layers(&v, c, norms, Bias::BeforeRounding).await?;
         let frequencies = Frequencies::from_config(&ROPE, rope, c.head_dim)?;
         let norm = Bf16RmsNorm::load(
             c.hidden_size,
@@ -219,31 +312,22 @@ impl Transformer {
         } else {
             None
         };
-        let rotary = Rotary::new(&self.frequencies.inverse, start, count, &input.device().to_owned()).await?;
+        let rotary = Rotary::text(
+            &self.frequencies.inverse,
+            1.,
+            (start..start + count).map(|p| p as f32),
+            &input.device().to_owned(),
+        )
+        .await?;
         observe("rotary.cos", &rotary.cos);
         observe("rotary.sin", &rotary.sin);
         let replay = self.replay && cache.is_none();
         let mut hidden = input.clone();
         for (i, layer) in self.layers.iter().enumerate() {
-            hidden = if replay {
-                layer
-                    .group
-                    .execute(std::slice::from_ref(&hidden), false, async |inputs| {
-                        layer.checkpoint(&inputs[0], &rotary, c).await
-                    })
-                    .await?
-            } else {
-                let history = cache
-                    .as_deref_mut()
-                    .map(|cache| (&mut cache.kv, batch.as_ref().unwrap(), i, None));
-                layer
-                    .body
-                    .forward(&hidden, &rotary, c, history, &mut |name, value| {
-                        observe(&format!("layers.{i}.{name}"), value)
-                    })
-                    .await?
-            };
-            observe(&format!("layers.{i}"), &hidden);
+            let history = cache
+                .as_deref_mut()
+                .map(|cache| (&mut cache.kv, batch.as_ref().unwrap(), i, None));
+            hidden = layer.run(&hidden, &rotary, c, history, replay, observe).await?;
         }
         observe("pre_norm", &hidden);
         let output = self.norm.forward_single(&hidden).await?;
@@ -297,7 +381,7 @@ impl Transformer {
     }
 }
 
-struct Layer {
+pub(super) struct Layer {
     input_norm: Bf16RmsNorm,
     post_norm: Bf16RmsNorm,
     query: Linear,
@@ -306,83 +390,115 @@ struct Layer {
     output: Linear,
     query_norm: Bf16RmsNorm,
     key_norm: Bf16RmsNorm,
-    gate: Linear,
-    up: Linear,
-    down: Linear,
+    mlp: Mlp,
 }
-/// A layer with the residency group and builder that block replay rebuilds it from.
-struct PlacedLayer {
-    group: clumsy_nn::ExecutionGroup,
-    variables: VarBuilder,
+/// VL adds a projection bias after rounding; speech and embedding checkpoints
+/// add it before rounding. Keep that choice on replay too.
+#[derive(Clone, Copy)]
+pub(super) enum Bias {
+    BeforeRounding,
+    AfterRounding,
+}
+#[derive(Clone, Copy)]
+pub(super) struct LayerWeights {
     norms: [DType; 4],
-    body: Layer,
+    bias: Bias,
+    index: usize,
+}
+pub(super) type PlacedLayer = crate::placed::PlacedLayer<Layer, LayerWeights>;
+pub(super) async fn load_layers(
+    v: &VarBuilder,
+    c: &Config,
+    norms: Option<&[[DType; 4]]>,
+    bias: Bias,
+) -> Result<Box<[PlacedLayer]>> {
+    ensure!(
+        norms.is_none_or(|n| n.len() == c.num_hidden_layers),
+        "Qwen norm inventory differs from layer count"
+    );
+    let mut layers = Vec::new();
+    for index in 0..c.num_hidden_layers {
+        let policy = LayerWeights {
+            norms: norms.map_or([DType::BF16; 4], |n| n[index]),
+            bias,
+            index,
+        };
+        layers.push(
+            PlacedLayer::new(
+                v.pp(format!("layers.{index}")),
+                "decoder_layer",
+                policy,
+                async |v, p| Layer::build(&v, c, *p).await,
+            )
+            .await?,
+        );
+    }
+    Ok(layers.into_boxed_slice())
 }
 impl PlacedLayer {
-    async fn load(variables: VarBuilder, c: &Config, norms: [DType; 4]) -> Result<Self> {
-        variables
-            .with_group("decoder_layer", async |v| {
-                Ok(Self {
-                    group: v.execution_group()?.context("missing layer group")?,
-                    variables: variables.clone(),
-                    norms,
-                    body: Layer::build(&v, c, norms).await?,
+    pub(super) async fn run(
+        &self,
+        input: &Tensor,
+        rotary: &Rotary,
+        c: &Config,
+        history: Option<(&mut Bf16PagedKv, &PagedBatch, usize, Option<u32>)>,
+        replay: bool,
+        observe: &mut impl FnMut(&str, &Tensor),
+    ) -> Result<Tensor> {
+        let index = self.policy.index;
+        let hidden = if replay {
+            self.group
+                .execute(std::slice::from_ref(input), false, async |inputs| {
+                    self.checkpoint(&inputs[0], rotary, c).await
                 })
-            })
-            .await
+                .await?
+        } else {
+            self.body
+                .forward(input, rotary, c, history, &mut |name, value| {
+                    observe(&format!("layers.{index}.{name}"), value)
+                })
+                .await?
+        };
+        observe(&format!("layers.{index}"), &hidden);
+        Ok(hidden)
     }
-    /// Run the layer as an activation-checkpoint region whose ports are the hidden
-    /// rows, the rotary tables, and the group's weights and adapter factors.
     async fn checkpoint(&self, input: &Tensor, rotary: &Rotary, c: &Config) -> Result<Tensor> {
-        const WEIGHTS: usize = 3;
-        let (weights, bind) = self.group.lora_replay_inputs(&self.variables)?;
-        let mut ports = vec![input.clone(), rotary.cos.clone(), rotary.sin.clone()];
-        ports.extend(weights);
-        let (config, norms) = (*c, self.norms);
-        let [output] = clumsy_nn::activation_checkpoint::inferred_region(&ports, async move |ports| {
-            let body = Layer::build(&bind(&ports[WEIGHTS..])?, &config, norms).await?;
-            let rotary = Rotary {
-                cos: ports[1].clone(),
-                sin: ports[2].clone(),
-                paired: false,
-            };
-            Ok([body.forward(&ports[0], &rotary, &config, None, &mut |_, _| {}).await?])
-        })
-        .await?;
+        let ports = vec![input.clone(), rotary.cos.clone(), rotary.sin.clone()];
+        let (config, policy) = (*c, self.policy);
+        let [output] = self
+            .region(ports, async move |v, ports| {
+                let body = Layer::build(&v, &config, policy).await?;
+                let rotary = Rotary::split(ports[1].clone(), ports[2].clone(), false);
+                Ok([body.forward(&ports[0], &rotary, &config, None, &mut |_, _| {}).await?])
+            })
+            .await?;
         Ok(output)
     }
 }
 impl Layer {
-    async fn build(v: &VarBuilder, c: &Config, norms: [DType; 4]) -> Result<Self> {
+    async fn build(v: &VarBuilder, c: &Config, LayerWeights { norms, bias, .. }: LayerWeights) -> Result<Self> {
         let h = c.hidden_size;
-        let q = c
-            .num_attention_heads
-            .checked_mul(c.head_dim)
-            .context("Qwen query width overflow")?;
-        let kv = c
-            .num_key_value_heads
-            .checked_mul(c.head_dim)
-            .context("Qwen KV width overflow")?;
+        let (q, kv) = c.projection_widths()?;
+        let projection = async |input, output, name: &str| -> Result<Linear> {
+            let layer = linear_b(input, output, c.attention_bias, v.pp(name)).await?;
+            Ok(match bias {
+                Bias::BeforeRounding => layer.with_bf16_bias_before_rounding(),
+                Bias::AfterRounding => layer,
+            })
+        };
         let eps = f64::from(c.rms_norm_eps);
         Ok(Self {
             input_norm: Bf16RmsNorm::load(h, eps, v.pp("input_layernorm").with_dtype(norms[0])).await?,
             post_norm: Bf16RmsNorm::load(h, eps, v.pp("post_attention_layernorm").with_dtype(norms[1])).await?,
-            query: linear_b(h, q, c.attention_bias, v.pp("self_attn.q_proj"))
-                .await?
-                .with_bf16_bias_before_rounding(),
-            key: linear_b(h, kv, c.attention_bias, v.pp("self_attn.k_proj"))
-                .await?
-                .with_bf16_bias_before_rounding(),
-            value: linear_b(h, kv, c.attention_bias, v.pp("self_attn.v_proj"))
-                .await?
-                .with_bf16_bias_before_rounding(),
-            output: linear_b(q, h, c.attention_bias, v.pp("self_attn.o_proj"))
-                .await?
-                .with_bf16_bias_before_rounding(),
+            query: projection(h, q, "self_attn.q_proj").await?,
+            key: projection(h, kv, "self_attn.k_proj").await?,
+            value: projection(h, kv, "self_attn.v_proj").await?,
+            output: projection(q, h, "self_attn.o_proj").await?,
             query_norm: Bf16RmsNorm::load(c.head_dim, eps, v.pp("self_attn.q_norm").with_dtype(norms[2])).await?,
             key_norm: Bf16RmsNorm::load(c.head_dim, eps, v.pp("self_attn.k_norm").with_dtype(norms[3])).await?,
-            gate: linear_b(h, c.intermediate_size, false, v.pp("mlp.gate_proj")).await?,
-            up: linear_b(h, c.intermediate_size, false, v.pp("mlp.up_proj")).await?,
-            down: linear_b(c.intermediate_size, h, false, v.pp("mlp.down_proj")).await?,
+            mlp: MlpConfig::new(h, c.intermediate_size, c.hidden_act)?
+                .load(v.pp("mlp"))
+                .await?,
         })
     }
     async fn forward(
@@ -433,78 +549,11 @@ impl Layer {
         let residual = input.add(&attention).await?;
         let norm = self.post_norm.forward_single(&residual).await?;
         observe("post_attention_layernorm", &norm);
-        let gate = self.gate.forward_single(&norm).await?;
-        let up = self.up.forward_single(&norm).await?;
-        observe("mlp.gate_proj", &gate);
-        observe("mlp.up_proj", &up);
         let mlp = self
-            .down
-            .forward_single(&c.hidden_act.forward_single(&gate).await?.mul(&up).await?)
+            .mlp
+            .forward_observed(&norm, false, ["mlp.gate_proj", "mlp.up_proj", "mlp.down_proj"], observe)
             .await?;
-        observe("mlp.down_proj", &mlp);
         residual.add(&mlp).await
-    }
-}
-
-/// Rotation tables of consecutive positions. Unpaired tables hold one
-/// `[count, 1, head_dim / 2]` cosine and sine per pair of channels. Paired
-/// tables cover the whole head, `[cos, cos]` and `[-sin, sin]`, and rotate a
-/// row with half the operations and the same products and sums.
-pub(crate) struct Rotary {
-    cos: Tensor,
-    sin: Tensor,
-    paired: bool,
-}
-impl Rotary {
-    async fn new(frequencies: &[f32], start: usize, count: usize, device: &Device) -> Result<Self> {
-        let half = frequencies.len();
-        let mut angles = Vec::new();
-        angles.try_reserve_exact(count.checked_mul(half).context("Qwen rotary extent overflow")?)?;
-        angles.extend(
-            (start..start + count)
-                .flat_map(|position| frequencies.iter().map(move |&frequency| position as f32 * frequency)),
-        );
-        let angles = Tensor::from_slice_on(&angles, &[count, 1, half], device).await?;
-        Ok(Self {
-            cos: angles.cos().await?.to_dtype(DType::BF16).await?,
-            sin: angles.sin().await?.to_dtype(DType::BF16).await?,
-            paired: false,
-        })
-    }
-    /// Paired tables of `count` positions from `start` on.
-    pub async fn paired(stack: &Transformer, start: usize, count: usize, device: &Device) -> Result<Self> {
-        let Self { cos, sin, .. } = Self::new(&stack.frequencies.inverse, start, count, device).await?;
-        Ok(Self {
-            cos: shape::cat(&[&cos, &cos], 2).await?,
-            sin: shape::cat(&[&sin.neg().await?, &sin], 2).await?,
-            paired: true,
-        })
-    }
-    /// Paired tables a caller holds, as [`Self::tables`] returned them.
-    #[cfg(any(feature = "cuda", feature = "hip"))]
-    pub fn from_paired(cos: Tensor, sin: Tensor) -> Self {
-        Self { cos, sin, paired: true }
-    }
-    #[cfg(any(feature = "cuda", feature = "hip"))]
-    pub fn tables(&self) -> [&Tensor; 2] {
-        [&self.cos, &self.sin]
-    }
-    async fn apply(&self, input: &Tensor) -> Result<Tensor> {
-        if self.paired {
-            let half = self.cos.layout().dim(2) / 2;
-            let swapped = shape::cat(&[&input.narrow(2, half, half)?, &input.narrow(2, 0, half)?], 2).await?;
-            return input.mul(&self.cos).await?.add(&swapped.mul(&self.sin).await?).await;
-        }
-        let half = self.cos.layout().dim(2);
-        let left = input.narrow(2, 0, half)?;
-        let right = input.narrow(2, half, half)?;
-        let first = left
-            .mul(&self.cos)
-            .await?
-            .add(&right.neg().await?.mul(&self.sin).await?)
-            .await?;
-        let second = right.mul(&self.cos).await?.add(&left.mul(&self.sin).await?).await?;
-        shape::cat(&[&first, &second], 2).await
     }
 }
 
@@ -525,6 +574,26 @@ mod tests {
         crate::rotary::standardize(document.as_object_mut().unwrap(), &ROPE)?;
         let rope = serde_json::from_value(document["rope_parameters"].take())?;
         Ok((serde_json::from_value(document)?, rope))
+    }
+
+    #[test]
+    fn adapter_scopes_respect_grouped_heads_and_projection_policy() -> Result<()> {
+        let (mut c, _) = config("num_hidden_layers", json!(2))?;
+        c.head_dim = 16;
+        let shape = |scope| c.projection_shape(scope, |_| true);
+        assert_eq!(shape("layers.1.self_attn.q_proj")?, (32, 64));
+        assert_eq!(shape("layers.1.self_attn.v_proj")?, (32, 32));
+        assert_eq!(shape("layers.0.self_attn.o_proj")?, (64, 32));
+        assert_eq!(shape("layers.0.mlp.down_proj")?, (48, 32));
+        for scope in [
+            "layers.01.self_attn.q_proj",
+            "layers.2.self_attn.q_proj",
+            "layers.1.linear_attn.in_proj_a",
+        ] {
+            assert!(shape(scope).is_err(), "{scope}");
+        }
+        assert!(c.projection_shape("layers.0.self_attn.o_proj", |_| false).is_err());
+        Ok(())
     }
 
     #[clumsy_compute_macros::test]

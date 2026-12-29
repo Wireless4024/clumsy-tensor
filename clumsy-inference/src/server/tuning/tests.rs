@@ -1,34 +1,10 @@
 use super::*;
+use crate::server::fixture::Directory;
 use clumsy_tensor::{
     TuningPolicy,
     tuning::requested_policy,
 };
 use clumsy_transformer::decoder::DecoderConfig;
-use std::sync::atomic::{
-    AtomicU64,
-    Ordering,
-};
-
-struct Directory(PathBuf);
-impl Directory {
-    fn new() -> Result<Self> {
-        static NEXT: AtomicU64 = AtomicU64::new(0);
-        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../target")
-            .join(format!(
-                "workload-history-{}-{}",
-                std::process::id(),
-                NEXT.fetch_add(1, Ordering::Relaxed)
-            ));
-        std::fs::create_dir(&path)?;
-        Ok(Self(path))
-    }
-}
-impl Drop for Directory {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
 fn expected() -> WorkloadIdentity {
     WorkloadIdentity::new("resolved-source-a", DecoderConfig::default())
 }
@@ -67,7 +43,7 @@ async fn history_restore_is_bounded_and_rejects_incompatible_or_corrupt_input() 
     let config = WorkloadConfig::default();
     let (observer, report) = restore(&expected(), config, Some(path.clone())).await?;
     assert_eq!(report["state"], "missing");
-    std::fs::write(&path, serde_json::to_string(&observer.snapshot())?)?;
+    std::fs::write(&path, observer.snapshot().to_json()?)?;
     let (_, report) = restore(&expected(), config, Some(path.clone())).await?;
     assert_eq!(report["state"], "restored");
     let mut other = expected();
@@ -77,7 +53,7 @@ async fn history_restore_is_bounded_and_rejects_incompatible_or_corrupt_input() 
     assert!(report["error"].as_str().unwrap().contains("identity mismatch"));
     assert_eq!(fresh.snapshot().identity, other);
     assert_eq!(fresh.snapshot().totals.steps, 0);
-    for input in ["{truncated".to_owned(), " ".repeat(MAX_JSON_BYTES as usize + 1)] {
+    for input in ["{truncated".to_owned(), " ".repeat(MAX_JSON_BYTES + 1)] {
         std::fs::write(&path, input)?;
         let (_, report) = restore(&expected(), config, Some(path.clone())).await?;
         assert_eq!(report["state"], "ignored");

@@ -544,7 +544,13 @@ async fn fixed_clip_output_q8_0_reload() -> Result<()> {
     let file = dir.0.join("model.safetensors");
     model
         .placement()
-        .export_weight_qat(&file, clumsy_nn::QatExport::Full, &Default::default())
+        .export(
+            &file,
+            clumsy_nn::ExportRequest::Qat {
+                mode: clumsy_nn::QatExport::Full,
+                metadata: &Default::default(),
+            },
+        )
         .await?;
     let mut archive = SourceArchive::open(&file).await?;
     let state = archive.inspect_state()?;

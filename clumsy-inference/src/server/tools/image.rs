@@ -1,12 +1,8 @@
 //! A generated PNG is output, not a vision attachment or an executable replay.
 use super::*;
-#[cfg(feature = "image-io")]
-use std::sync::Arc;
-use std::sync::atomic::{
-    AtomicU64,
-    Ordering,
-};
 
+pub(in crate::server) const SIZE: &str = "512x512";
+pub(in crate::server) const MAX_CALLS: u32 = 1;
 const MAX_PROMPT_BYTES: usize = 4000;
 const MAX_IMAGE_STORE_BYTES: u64 = 32 * 1024 * 1024;
 
@@ -128,13 +124,43 @@ pub(crate) struct Input<'a> {
     error: Option<Failure>,
 }
 impl Input<'_> {
-    pub fn history(&self) -> Result<Vec<HistoryItem>, ApiError> {
+    /// A client may send the compact pair, the presentation image, or both.
+    /// Consume an adjacent pair only once, without concealing conflicting payloads.
+    pub fn append_history<'a>(
+        &'a self,
+        history: &mut Vec<HistoryItem>,
+        seen: &mut BTreeSet<&'a str>,
+    ) -> Result<(), ApiError> {
+        let replay = self.history()?;
+        if !seen.insert(&self.clumsy.call_id) {
+            return Err(ApiError::invalid("input", "duplicate generated-image item"));
+        }
+        if let [.., HistoryItem::Tool(ToolItem::FunctionCall { call_id, .. }), _] = history.as_slice()
+            && call_id.as_ref() == self.clumsy.call_id
+        {
+            let paired = &history[history.len() - 2..];
+            if !paired
+                .iter()
+                .zip(&replay)
+                .all(|(a, b)| matches!((a,b), (HistoryItem::Tool(a),HistoryItem::Tool(b)) if a.same_payload(b)))
+            {
+                return Err(ApiError::invalid(
+                    "input",
+                    "generated-image item conflicts with its paired tool record",
+                ));
+            }
+        } else {
+            history.extend(replay);
+        }
+        Ok(())
+    }
+    fn history(&self) -> Result<[HistoryItem; 2], ApiError> {
         if self.kind != "image_generation_call"
             || !valid_id(self.id)
             || !valid_id(&self.clumsy.call_id)
             || self.id != format!("artifact_{}", self.clumsy.call_id)
             || self.output_format != "png"
-            || self.size != "512x512"
+            || self.size != SIZE
         {
             return Err(ApiError::invalid("input", "invalid generated-image item"));
         }
@@ -164,7 +190,7 @@ impl Input<'_> {
                 ));
             }
         };
-        canonical(&self.clumsy.call_id, &arguments, result)
+        Ok(canonical(&self.clumsy.call_id, &arguments, result)?.map(HistoryItem::Tool))
     }
 }
 fn validate_png_result(encoded: &str, expected: usize) -> Result<(), ApiError> {
@@ -205,73 +231,25 @@ fn validate_png_result(encoded: &str, expected: usize) -> Result<(), ApiError> {
         Err(ApiError::invalid("input", "generated-image replay requires image-io"))
     }
 }
-fn canonical(call_id: &str, arguments: &Arguments, result: Value) -> Result<Vec<HistoryItem>, ApiError> {
-    Ok(vec![
-        HistoryItem::Tool(ToolItem::FunctionCall {
-            id: format!("fc_{call_id}"),
-            call_id: call_id.into(),
+fn canonical(call_id: &str, arguments: &Arguments, result: Value) -> Result<[ToolItem; 2], ApiError> {
+    let call_id: Rc<str> = call_id.into();
+    Ok([
+        ToolItem::FunctionCall {
+            id: format!("fc_{call_id}").into(),
+            call_id: call_id.clone(),
             name: "image_generation".into(),
-            arguments: serde_json::to_string(arguments).map_err(ApiError::internal)?,
-            status: "completed".into(),
-        }),
-        HistoryItem::Tool(ToolItem::FunctionCallOutput {
-            id: format!("fco_{call_id}"),
-            call_id: call_id.into(),
-            output: result.to_string(),
-            status: "completed".into(),
-        }),
+            arguments: serde_json::to_string(arguments).map_err(ApiError::internal)?.into(),
+            status: CallStatus::Completed,
+        },
+        ToolItem::FunctionCallOutput {
+            id: format!("fco_{call_id}").into(),
+            call_id,
+            output: result.to_string().into(),
+            status: CallStatus::Completed,
+        },
     ])
 }
 
-#[derive(Default)]
-pub(super) struct Budget {
-    bytes: AtomicU64,
-}
-impl Budget {
-    pub fn managed_bytes(&self) -> u64 {
-        self.bytes.load(Ordering::Acquire)
-    }
-    #[cfg(feature = "image-io")]
-    fn reserve(self: &Arc<Self>, bytes: usize) -> Result<Lease, ApiError> {
-        if bytes == 0 || bytes > image_generation::TOOL_PNG_LIMIT {
-            return Err(ApiError::internal(
-                "PNG backing exceeds its bounded artifact allocation",
-            ));
-        }
-        self.bytes
-            .try_update(Ordering::AcqRel, Ordering::Acquire, |used| {
-                used.checked_add(bytes as u64)
-                    .filter(|&total| total <= MAX_IMAGE_STORE_BYTES)
-            })
-            .map_err(|_| capacity_error())?;
-        Ok(Lease {
-            budget: self.clone(),
-            bytes: bytes as u64,
-        })
-    }
-}
-#[cfg(feature = "image-io")]
-struct Lease {
-    budget: Arc<Budget>,
-    bytes: u64,
-}
-#[cfg(feature = "image-io")]
-impl Drop for Lease {
-    fn drop(&mut self) {
-        self.budget.bytes.fetch_sub(self.bytes, Ordering::AcqRel);
-    }
-}
-#[cfg(feature = "image-io")]
-struct Owned {
-    bytes: Vec<u8>,
-    _lease: Lease,
-}
-#[cfg(feature = "image-io")]
-impl AsRef<[u8]> for Owned {
-    fn as_ref(&self) -> &[u8] {
-        &self.bytes
-    }
-}
 fn capacity_error() -> ApiError {
     ApiError::new(
         StatusCode::TOO_MANY_REQUESTS,
@@ -305,6 +283,17 @@ impl Artifact {
     }
 }
 impl ArtifactStore {
+    #[cfg(feature = "image-io")]
+    fn reserve_png(&self, bytes: usize) -> Result<output::Lease, ApiError> {
+        if bytes == 0 || bytes > image_generation::TOOL_PNG_LIMIT {
+            return Err(ApiError::internal(
+                "PNG backing exceeds its bounded artifact allocation",
+            ));
+        }
+        self.image_budget
+            .reserve_bytes(bytes as u64, MAX_IMAGE_STORE_BYTES)
+            .ok_or_else(capacity_error)
+    }
     pub fn check_image_capacity(&self) -> Result<(), ApiError> {
         if self.entries.len() + self.images.len() >= MAX_ARTIFACTS
             || self.image_budget.managed_bytes() + image_generation::TOOL_PNG_LIMIT as u64 > MAX_IMAGE_STORE_BYTES
@@ -325,7 +314,7 @@ impl ArtifactStore {
             return Ok(existing.descriptor.clone());
         }
         self.check_image_capacity()?;
-        let lease = self.image_budget.reserve(image.png.capacity())?;
+        let lease = self.reserve_png(image.png.capacity())?;
         let descriptor = Descriptor {
             id: id.clone(),
             media_type: "image/png".into(),
@@ -343,10 +332,7 @@ impl ArtifactStore {
             session_id: meta.session_id.clone(),
             call_id: call_id.into(),
             created: image.created,
-            png: Bytes::from_owner(Owned {
-                bytes: image.png,
-                _lease: lease,
-            }),
+            png: lease.into_bytes(image.png)?,
         };
         self.images.insert(id, artifact);
         self.revision += 1;
@@ -360,25 +346,13 @@ impl ArtifactStore {
     }
 }
 
-pub(super) fn retained_host_bytes(service: &Service) -> Result<u64, ApiError> {
-    let bytes = service
-        .artifacts
-        .borrow()
-        .managed_bytes()
-        .checked_add(service.output_budget.managed_bytes())
-        .and_then(|bytes| bytes.checked_add(image_generation::TOOL_WORKSPACE_BYTES));
-    #[cfg(any(feature = "image-io", test))]
-    let bytes = bytes.and_then(|bytes| bytes.checked_add(service.media_budget.managed_bytes()));
-    bytes.ok_or_else(|| ApiError::internal("image tool retained host extent overflow"))
-}
-
 pub(super) fn complete(
     service: &Service,
     operation: &engine::Operation,
     call_id: &str,
     arguments: &Arguments,
     generated: Result<image_generation::GeneratedImage, ApiError>,
-) -> Result<(Value, Vec<HistoryItem>), ApiError> {
+) -> Result<[Item; 3], ApiError> {
     #[cfg(feature = "image-io")]
     let completed = generated.and_then(|image| {
         use base64::{
@@ -423,12 +397,12 @@ pub(super) fn complete(
             (json!({"ok":false,"error":error}), None, None, Some(error))
         }
     };
-    let history = canonical(call_id, arguments, result)?;
+    let [call, result] = canonical(call_id, arguments, result)?;
     let item = json!({"type":"image_generation_call","id":format!("artifact_{call_id}"),
         "status":if error.is_some() {"failed"} else {"completed"},
-        "output_format":"png","size":"512x512","revised_prompt":arguments.prompt,"result":encoded,
+        "output_format":"png","size":SIZE,"revised_prompt":arguments.prompt,"result":encoded,
         "clumsy":Metadata {call_id:call_id.into(),artifact},"error":error});
-    Ok((item, history))
+    Ok([Item::Tool(call), Item::ImageResult(result), Item::Image(Rc::new(item))])
 }
 
 #[cfg(all(test, feature = "image-io"))]
@@ -511,7 +485,7 @@ mod tests {
         validate_history(&history)?;
         // Replay is ordinary paired history and grants no tool selection.
         assert!(
-            matches!(&history[1], HistoryItem::Tool(ToolItem::FunctionCall { name, .. }) if name == "image_generation")
+            matches!(&history[1], HistoryItem::Tool(ToolItem::FunctionCall { name, .. }) if name.as_ref() == "image_generation")
         );
         assert!(
             matches!(&history[2], HistoryItem::Tool(ToolItem::FunctionCallOutput { output, .. }) if output.contains("artifact_call_image_test"))
@@ -582,10 +556,10 @@ mod tests {
             arguments[extra] = "cuda(0)".into();
             assert!(Arguments::parse(&arguments.to_string()).is_err());
         }
-        let selection = [Selection::ImageGeneration];
-        assert!(Policy::new(&selection, None, residency::Policy::Resident, None, None).is_err());
-        assert!(Policy::new(&selection, Some(2), residency::Policy::ReleaseReplay, None, None).is_err());
-        let policy = Policy::new(&selection, None, residency::Policy::ReleaseReplay, None, None)?;
+        let selection = || vec![Selection::ImageGeneration];
+        assert!(Policy::new(selection(), None, residency::Policy::Resident, None, None).is_err());
+        assert!(Policy::new(selection(), Some(2), residency::Policy::ReleaseReplay, None, None).is_err());
+        let policy = Policy::new(selection(), None, residency::Policy::ReleaseReplay, None, None)?;
         assert_eq!(policy.max_calls, 1);
         assert!(policy.permits("image_generation"));
         assert!(!policy.permits("text_artifact"));
@@ -604,9 +578,17 @@ mod tests {
         let replay: Input<'_> = serde_json::from_str(&wire)?;
         let canonical = replay.history()?;
         let call = serde_json::to_value(&canonical[0])?;
-        let mut result = serde_json::to_value(&canonical[1])?;
-        let text = result["output"].take();
-        result["output"] = json!([{"type":"input_text","text":text}]);
+        let HistoryItem::Tool(record) = &canonical[1] else {
+            panic!("missing canonical image result")
+        };
+        let output = Item::ImageResult(record.clone());
+        let result = json!(output);
+        assert_eq!(
+            result["output"],
+            json!([{"type":"input_text","text":json!(record)["output"]}])
+        );
+        assert_eq!(json!(output.history()), json!(record));
+        assert!(Item::Image(Rc::new(image.clone())).history().is_none());
         let first = json!({"role":"user","content":"Draw a cube."});
         let last = json!({"role":"user","content":"What did you generate?"});
         let direct = history(vec![
@@ -669,7 +651,7 @@ mod tests {
         let store = ArtifactStore::default();
         let mut leases = Vec::new();
         for _ in 0..MAX_IMAGE_STORE_BYTES as usize / image_generation::TOOL_PNG_LIMIT {
-            leases.push(store.image_budget.reserve(image_generation::TOOL_PNG_LIMIT)?);
+            leases.push(store.reserve_png(image_generation::TOOL_PNG_LIMIT)?);
         }
         assert_eq!(store.image_budget.managed_bytes(), MAX_IMAGE_STORE_BYTES);
         assert_eq!(store.check_image_capacity().unwrap_err().code, "artifact_capacity");
@@ -687,7 +669,7 @@ mod tests {
                 serde_json::from_value(json!({"type":"function_call_output","call_id":"call_test","output":output}))?;
             assert!(
                 matches!(item.normalized(), ToolItem::FunctionCallOutput {id,output,status,..}
-                if id == "fco_call_test" && output == result && status == "completed")
+                if id.as_ref() == "fco_call_test" && output.as_ref() == result && status == CallStatus::Completed)
             );
         }
         for output in [
@@ -711,7 +693,7 @@ mod tests {
         ] {
             let item: ToolItem = serde_json::from_value(json!({
                 "type":"function_call_output","call_id":"call_test","output":parts}))?;
-            assert!(matches!(item, ToolItem::FunctionCallOutput { output, .. } if output == expected));
+            assert!(matches!(item, ToolItem::FunctionCallOutput { output, .. } if output.as_ref() == expected));
         }
         Ok(())
     }

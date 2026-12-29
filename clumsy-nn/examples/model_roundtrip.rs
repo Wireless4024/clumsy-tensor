@@ -13,7 +13,7 @@ async fn main() -> Result<()> {
     let registry = ModuleRegistry::with_builtins()?;
     let store = VarStore::for_training()?;
     let vb = VarBuilder::from_store(store.clone(), DType::F32, Device::from_env()?);
-    vb.get_with_hints(&[], "gain", Init::Const(3f32.into())).await?;
+    vb.get(&[], "gain", Init::Const(3f32.into()).into()).await?;
     let config = GraphConfig {
         output_names: vec![],
         state: vec![],

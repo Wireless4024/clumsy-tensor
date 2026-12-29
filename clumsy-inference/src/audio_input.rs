@@ -5,9 +5,16 @@ mod resample;
 mod webm;
 
 #[cfg(any(feature = "audio-io", test))]
-pub(crate) const MAX_SAMPLES: usize = 480_000;
+pub(crate) use clumsy_transformer::{
+    AUDIO_SAMPLE_RATE as SAMPLE_RATE,
+    MAX_AUDIO_SAMPLES as MAX_SAMPLES,
+};
 #[cfg(any(feature = "audio-io", test))]
-pub(crate) const MAX_AUDIO_BYTES: usize = 48_000 * 30 * 4 + 65_536;
+pub(crate) const MAX_SECONDS: usize = MAX_SAMPLES / SAMPLE_RATE;
+#[cfg(any(feature = "audio-io", test))]
+pub(crate) const MAX_INPUT_RATE: u32 = 48_000;
+#[cfg(any(feature = "audio-io", test))]
+pub(crate) const MAX_AUDIO_BYTES: usize = MAX_INPUT_RATE as usize * MAX_SECONDS * 4 + 65_536;
 
 #[cfg(any(feature = "audio-io", test))]
 pub(crate) struct DecodedAudio {
@@ -81,7 +88,7 @@ pub(crate) fn decode_wav(bytes: &[u8]) -> anyhow::Result<DecodedAudio> {
     let alignment = u16_at(format, 12) as usize;
     let bits = u16_at(format, 14);
     ensure!(
-        channels == 1 && (8_000..=48_000).contains(&rate),
+        channels == 1 && (8_000..=MAX_INPUT_RATE).contains(&rate),
         "WAV must be mono at a sample rate in 8000..=48000 Hz"
     );
     ensure!(
@@ -98,7 +105,10 @@ pub(crate) fn decode_wav(bytes: &[u8]) -> anyhow::Result<DecodedAudio> {
         "WAV audio data is empty or has a partial sample"
     );
     let count = audio.len() / sample_bytes;
-    ensure!(count <= rate as usize * 30, "WAV duration exceeds 30 seconds");
+    ensure!(
+        count <= rate as usize * MAX_SECONDS,
+        "WAV duration exceeds {MAX_SECONDS} seconds"
+    );
     let samples = if encoding == 1 {
         audio
             .as_chunks::<2>()

@@ -98,25 +98,29 @@ impl AdapterFile {
     pub async fn open(path: impl AsRef<Path>) -> Result<Self> {
         let path = path.as_ref();
         if path.is_dir() {
-            return Self::open_peft_files(path.join(CONFIG), path.join(WEIGHTS)).await;
+            return Self::open_directory(path).await;
         }
         ensure!(
             path.extension().is_some_and(|e| e == "safetensors"),
-            "expected PEFT directory or .safetensors file, not {}",
+            "adapter factors are read from safetensors and {} is not a .safetensors file; a pickled adapter_model.bin is not read",
             path.display()
         );
         Self::open_peft_files(path.with_file_name(CONFIG), path).await
     }
+    /// Open only the standard PEFT pair in a directory, not a named factor file.
+    pub async fn open_directory(directory: impl AsRef<Path>) -> Result<Self> {
+        let directory = directory.as_ref();
+        Self::open_peft_files(directory.join(CONFIG), directory.join(WEIGHTS)).await
+    }
     /// Open the configuration and factor files already resolved by a transport.
     pub async fn open_peft_files(config: impl AsRef<Path>, weights: impl AsRef<Path>) -> Result<Self> {
         let (config, weights) = (config.as_ref(), weights.as_ref());
-        let json = std::fs::read(config).with_context(|| {
+        let json: Value = crate::Sidecar::Config.json(config).with_context(|| {
             format!(
-                "read {}: a PEFT adapter needs its {CONFIG} beside the factors",
+                "a PEFT adapter needs its {CONFIG} beside the factors: {}",
                 config.display()
             )
         })?;
-        let json: Value = serde_json::from_slice(&json).with_context(|| format!("parse {}", config.display()))?;
         Self::from_peft_config(&json, weights).await
     }
     /// Open plain PEFT factors after the model-specific loader has consumed its
@@ -293,9 +297,9 @@ impl AdapterFile {
                 .zip([[inner.rank, input], [output, inner.rank]])
             {
                 let name = format!("{}{module}.{factor}.weight", inner.layout.prefix);
-                let shape = &inner.weights.tensors()[name.as_str()].shape;
+                let shape = inner.weights.tensors()[name.as_str()].shape.as_ref();
                 ensure!(
-                    shape == &expected,
+                    shape == expected,
                     "adapter tensor {name} has shape {shape:?}, expected {expected:?}"
                 );
             }
@@ -472,7 +476,7 @@ fn modules(weights: &SourceArchive<'_>, rank: usize, layout: &Layout) -> Result<
             "adapter tensor {name} has shape {:?}; only the matrix factors of Linear modules are read",
             tensor.shape
         );
-        found.entry(module).or_default()[slot] = Some(tensor.shape.as_slice());
+        found.entry(module).or_default()[slot] = Some(&tensor.shape);
     }
     ensure!(!found.is_empty(), "adapter holds no LoRA factors");
     found

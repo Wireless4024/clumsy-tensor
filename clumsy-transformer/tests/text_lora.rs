@@ -175,12 +175,17 @@ async fn packed_fixture(family: &str, packed: fn(&str) -> bool) -> Result<(Trans
     ));
     model
         .placement()
-        .export_file_with_quantization(
+        .export(
             &path,
-            4096,
-            &Default::default(),
-            clumsy_nn::QuantizedFormat::Q8_0,
-            packed,
+            clumsy_nn::ExportRequest::File {
+                buffer_bytes: 4096,
+                metadata: &Default::default(),
+                encoding: clumsy_nn::EncodingPolicy::Selected {
+                    format: clumsy_nn::QuantizedFormat::Q8_0,
+                    select: packed,
+                },
+                observer: None,
+            },
         )
         .await?;
     let bytes = std::fs::read(&path);
@@ -358,10 +363,22 @@ async fn dense_qat_reloads_selected_projection() -> Result<()> {
     let directory = peft::Directory(scratch("dense-qat"));
     std::fs::create_dir(&directory.0)?;
     let full = directory.0.join("deploy.safetensors");
-    assert!(qat.save_weight_qat(&full, QatExport::TrainableOnly).await.is_err());
+    assert!(
+        qat.export(
+            &full,
+            clumsy_transformer::TransformerExport::Qat(QatExport::TrainableOnly)
+        )
+        .await
+        .is_err()
+    );
     let partial = qat.save_training_state(directory.0.join("masters.safetensors")).await;
-    assert!(format!("{:#}", partial.unwrap_err()).contains("save_weight_qat"));
-    assert_eq!(qat.save_weight_qat(&full, QatExport::Full).await?.quantized_tensors, 1);
+    assert!(format!("{:#}", partial.unwrap_err()).contains("TransformerExport::Qat"));
+    assert_eq!(
+        qat.export(&full, clumsy_transformer::TransformerExport::Qat(QatExport::Full))
+            .await?
+            .quantized_tensors,
+        1
+    );
     let mut exported = SourceArchive::open(&full).await?;
     assert!(!exported.uses_gguf_layout()?);
     assert_eq!(exported.inspect_state()?.state_info(&name)?.encoding, Some(Q8_0));
@@ -505,12 +522,12 @@ async fn merged_export(
     let adapted = values(&model.forward(&tokens, Logits::All).await?).await?;
     let directory = scratch(name);
     let report = model
-        .export_merged(
+        .export(
             &directory,
-            clumsy_nn::ExportOptions {
+            clumsy_transformer::TransformerExport::Merge(clumsy_nn::ExportOptions {
                 shard_bytes: 4096,
                 buffer_bytes: 17,
-            },
+            }),
         )
         .await?;
     assert_eq!(report.merged.len(), 1);
@@ -577,7 +594,10 @@ async fn merged_export_names_the_base_it_cannot_merge() -> Result<()> {
                 .await?;
         let directory = scratch(name);
         let error = model
-            .export_merged(&directory, clumsy_nn::ExportOptions::default())
+            .export(
+                &directory,
+                clumsy_transformer::TransformerExport::Merge(clumsy_nn::ExportOptions::default()),
+            )
             .await
             .expect_err("merge must be refused");
         assert!(!directory.exists(), "a refused merge must not publish anything");
@@ -809,6 +829,55 @@ async fn trained_factors(
     Ok((adapted, factors))
 }
 
+// A prefill emits the first token, capture the second and replays the rest.
+async fn generate(model: AutoTransformerModel, prompt: &[U24]) -> Result<(Vec<U24>, ReplayStats)> {
+    let mut generator = model
+        .without_eos_stops()
+        .into_generator(NonZeroUsize::new(16).unwrap())?;
+    generator.submit(prompt.to_vec(), 6)?;
+    let mut generated = Vec::new();
+    while !generator.is_idle() {
+        let step = generator.step().await?;
+        assert!(step.failed.is_empty());
+        generated.extend(step.tokens.into_iter().map(|token| token.token));
+    }
+    assert_eq!(generated.len(), 6);
+    Ok((generated, generator.replay_stats()))
+}
+
+#[cfg(feature = "ggml")]
+#[clumsy_compute_macros::test]
+async fn smollm3_q8_generation_matches_eager() -> Result<()> {
+    let device = Device::from_env()?;
+    let (config, bytes) = fixture(true).await?;
+    let load = async || {
+        AutoTransformerModel::from_archive(
+            config.clone(),
+            SourceArchive::from_bytes(&bytes)?,
+            device.clone(),
+            inference_options(),
+        )
+        .await
+    };
+    let model = load().await?;
+    let bundle = model.placement().resource_bundle()?;
+    assert!(
+        bundle
+            .backings
+            .iter()
+            .flat_map(|b| &b.members)
+            .any(|m| m.encoding.is_some())
+    );
+    let prompt = [1, 7].map(U24::new);
+    let (tokens, stats) = generate(model, &prompt).await?;
+    let (eager, disabled) = generate(load().await?.without_native_replay(), &prompt).await?;
+    assert_eq!(disabled, ReplayStats::default());
+    assert_eq!(stats.replays > 0, !matches!(device, Device::Cpu), "{stats:?}");
+    assert_eq!(tokens, eager);
+    println!("SmolLM3 Q8_0: {tokens:?}, {stats:?}");
+    Ok(())
+}
+
 /// Saved factors on an inference load: the uncached forward reproduces the trained model
 /// bit for bit, cached decoding matches a training load that carries the same factors, and
 /// generation emits the adapter's tokens with and without decode replay. `packed` is the
@@ -897,24 +966,10 @@ async fn frozen_adapter(
     }
     drop((base, frozen, resumed));
 
-    // Generated feedback is the path that replays a captured decode step on a native device:
-    // the prefill emits the first token, the captured step the second, replayed steps the rest.
-    let generate = async |model: AutoTransformerModel| -> Result<(Vec<U24>, ReplayStats)> {
-        let mut generator = model
-            .without_eos_stops()
-            .into_generator(NonZeroUsize::new(16).unwrap())?;
-        generator.submit(tokens[..2].to_vec(), 6)?;
-        let mut generated = Vec::new();
-        while !generator.is_idle() {
-            let step = generator.step().await?;
-            assert!(step.failed.is_empty());
-            generated.extend(step.tokens.into_iter().map(|token| token.token));
-        }
-        Ok((generated, generator.replay_stats()))
-    };
-    let (plain, plain_stats) = generate(load(inference_options()).await?).await?;
-    let (replayed, stats) = generate(load(serving()).await?).await?;
-    let (eager, eager_stats) = generate(load(serving()).await?.without_native_replay()).await?;
+    let prompt = &tokens[..2];
+    let (plain, plain_stats) = generate(load(inference_options()).await?, prompt).await?;
+    let (replayed, stats) = generate(load(serving()).await?, prompt).await?;
+    let (eager, eager_stats) = generate(load(serving()).await?.without_native_replay(), prompt).await?;
     // Replay must reproduce the eager tokens. The base model emits other tokens from the
     // third on, so the compared sequences are ones the adapter decides.
     assert_eq!(replayed, eager);
@@ -1801,7 +1856,7 @@ async fn peft_adapters_are_refused_by_name() -> Result<()> {
     let nested = AdapterSource::resolve(
         scratch_root().to_string_lossy(),
         PretrainedOptions {
-            subfolder: directory.0.file_name().unwrap().to_string_lossy().into_owned(),
+            subfolder: Some(directory.0.file_name().unwrap().to_string_lossy().into()),
             ..Default::default()
         },
     )

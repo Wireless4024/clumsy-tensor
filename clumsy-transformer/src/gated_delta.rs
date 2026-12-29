@@ -9,9 +9,11 @@ use clumsy_compute::ops::NumericalPolicy;
 use clumsy_tensor::{
     DType,
     DeviceRef,
+    DynLayout,
     Result,
     StorageFormat,
     Tensor,
+    operation::kernel::Kernel,
 };
 
 mod conv;
@@ -33,6 +35,10 @@ pub(crate) use norm::{
 pub(crate) use qkv::split_qkv;
 pub(crate) use step::step;
 
+// Fixed geometry of the fused entries, including their paired-slot variants.
+const TAPS: usize = 4;
+const HEAD_WIDTH: usize = 128;
+
 // The shader's fused trees can round differently from the composed reductions.
 // Only Fast opts into that change. Tracked GPU fusions still need a native plan.
 fn gpu_fusion(device: DeviceRef<'_>) -> bool {
@@ -45,8 +51,44 @@ fn gpu_fusion(device: DeviceRef<'_>) -> bool {
 fn untracked_fusion(inputs: &[&Tensor]) -> Result<bool> {
     let device = inputs[0].device();
     Ok((matches!(device, DeviceRef::Cpu) || gpu_fusion(device))
-        && inputs.iter().all(|t| t.layout().is_contiguous() && !t.requires_grad())
-        && clumsy_tensor::capture::if_capture(|| Ok(()))?.is_none())
+        && inputs.iter().all(|t| !t.requires_grad())
+        && fusible_layout(inputs)?)
+}
+
+fn fusible_layout(inputs: &[&Tensor]) -> Result<bool> {
+    Ok(inputs.iter().all(|t| t.layout().is_contiguous()) && clumsy_tensor::capture::if_capture(|| Ok(()))?.is_none())
+}
+
+// Tracked reductions must match the eager tree on the freshly packed F32
+// products, not the physical origin of the inputs. Dynamic sums are indexed.
+fn reduction_fusion(inputs: &[&Tensor], products: &[usize], reduced: &[usize]) -> Result<bool> {
+    let device = inputs[0].device();
+    if !gpu_fusion(device) || !fusible_layout(inputs)? {
+        return Ok(false);
+    }
+    if !inputs.iter().any(|t| t.requires_grad()) {
+        return Ok(true);
+    }
+    let Some(gpu) = device.native_gpu() else {
+        return Ok(false);
+    };
+    if inputs
+        .iter()
+        .any(|t| t.gradient_spec().is_some_and(|g| g.dtype() != DType::F32))
+    {
+        return Ok(false);
+    }
+    let layout = DynLayout::contiguous(products)?;
+    Ok(clumsy_kernels::reduce::PreparedReduce::new(&layout, reduced)?
+        .column_sum_plan::<f32>(gpu)
+        .is_some())
+}
+
+fn optional<A, T>(kernel: &Kernel<'_, A>, result: Result<T>) -> Result<Option<T>> {
+    match result {
+        Err(e) if kernel.unavailable(&e) => Ok(None),
+        result => result.map(Some),
+    }
 }
 
 fn dimensions<const N: usize>(input: &Tensor) -> Result<[usize; N]> {

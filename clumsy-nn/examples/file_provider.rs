@@ -52,7 +52,7 @@ async fn main() -> Result<()> {
     let input = Tensor::from_slice(&vec![1f32; width], &[1, width])?;
     let output = layer.forward_single(&input).await?.to_device(&Device::Cpu).await?;
     println!("Output: {:?}", &*output.as_slice::<f32>()?);
-    println!("{}", serde_json::to_string_pretty(&placement.stats()?.io)?);
+    println!("{}", serde_json::to_string_pretty(&placement.stats()?.source)?);
     placement.trim_evictable().await?;
     Ok(())
 }

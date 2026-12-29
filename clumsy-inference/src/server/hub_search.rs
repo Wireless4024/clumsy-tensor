@@ -12,34 +12,35 @@ struct SearchRequest {
 
 #[cfg(any(feature = "hf-hub", test))]
 impl SearchRequest {
+    fn invalid() -> ApiError {
+        ApiError::invalid("q", "enter 2 to 200 characters of a Hub model name")
+    }
+
     fn parse(raw: Option<&str>) -> Result<Self, ApiError> {
-        let invalid = || ApiError::invalid("q", "enter 2 to 200 characters of a Hub model name");
-        let raw = raw.filter(|raw| raw.len() <= 2432).ok_or_else(invalid)?;
-        let mut query = None;
-        let mut limit = None;
-        for item in raw.split('&') {
-            let (key, value) = item.split_once('=').ok_or_else(invalid)?;
-            match key {
-                "q" if query.is_none() => query = Some(decode_query(value)?),
-                "limit" if limit.is_none() => {
-                    limit = Some(
-                        value
-                            .parse::<usize>()
-                            .ok()
-                            .filter(|limit| (1..=RESULT_LIMIT).contains(limit))
-                            .ok_or_else(|| ApiError::invalid("limit", "choose 1 to 8 search results"))?,
-                    );
-                }
-                _ => return Err(ApiError::invalid("query", "use one q and an optional limit parameter")),
-            }
-        }
-        let query = query.ok_or_else(invalid)?;
+        let raw = raw.filter(|raw| raw.len() <= 2432).ok_or_else(Self::invalid)?;
+        let [query, limit] = query::fields(raw, ["q", "limit"], Self::invalid, || {
+            ApiError::invalid("query", "use one q and an optional limit parameter")
+        })?;
+        let query = query::text(query.ok_or_else(Self::invalid)?)?;
+        let limit = limit
+            .map(|value| {
+                value
+                    .parse::<usize>()
+                    .ok()
+                    .filter(|limit| (1..=RESULT_LIMIT).contains(limit))
+                    .ok_or_else(|| ApiError::invalid("limit", "choose 1 to 8 search results"))
+            })
+            .transpose()?;
+        Self::new(&query, limit.unwrap_or(RESULT_LIMIT))
+    }
+
+    fn new(query: &str, limit: usize) -> Result<Self, ApiError> {
         if query.chars().any(char::is_control) {
-            return Err(invalid());
+            return Err(Self::invalid());
         }
         let query = query.trim();
         if !(2..=200).contains(&query.chars().count()) {
-            return Err(invalid());
+            return Err(Self::invalid());
         }
         if query.starts_with(['/', '.', '~'])
             || query.contains(['\\', ':'])
@@ -52,34 +53,18 @@ impl SearchRequest {
         }
         Ok(Self {
             query: query.into(),
-            limit: limit.unwrap_or(RESULT_LIMIT),
+            limit,
         })
     }
-}
-
-pub(super) fn decode_query(value: &str) -> Result<String, ApiError> {
-    let invalid = || ApiError::invalid("q", "the model search must be valid URL-encoded text");
-    let mut decoded = Vec::with_capacity(value.len());
-    let mut bytes = value.bytes();
-    while let Some(byte) = bytes.next() {
-        decoded.push(match byte {
-            b'+' => b' ',
-            b'%' => {
-                let high = bytes.next().and_then(|byte| (byte as char).to_digit(16));
-                let low = bytes.next().and_then(|byte| (byte as char).to_digit(16));
-                (high.ok_or_else(invalid)? * 16 + low.ok_or_else(invalid)?) as u8
-            }
-            byte => byte,
-        });
-    }
-    String::from_utf8(decoded).map_err(|_| invalid())
 }
 
 pub(super) struct Manager {
     #[cfg(feature = "hf-hub")]
     state: RefCell<State>,
     #[cfg(feature = "hf-hub")]
-    client: Result<hf_hub::HFClient, SearchError>,
+    search_client: Result<hf_hub::HFClient, SearchError>,
+    #[cfg(feature = "hf-hub")]
+    download_client: Result<hf_hub::HFClient, SearchError>,
 }
 
 impl Manager {
@@ -87,20 +72,35 @@ impl Manager {
     // The SDK may read a token file, so snapshot its configuration here rather
     // than performing credential I/O on an already-serving request thread.
     pub(super) fn new() -> Self {
+        #[cfg(not(feature = "hf-hub"))]
+        {
+            Self {}
+        }
+        #[cfg(feature = "hf-hub")]
+        {
+            Self::with_clients(hf_hub::HFClient::builder)
+        }
+    }
+
+    #[cfg(feature = "hf-hub")]
+    fn with_clients(builder: impl Fn() -> hf_hub::HFClientBuilder) -> Self {
+        // Discovery reports rate limits immediately. A selected file transfer
+        // uses the SDK's ordinary transient retries, like model preparation.
         Self {
-            #[cfg(feature = "hf-hub")]
             state: RefCell::new(State::default()),
-            #[cfg(feature = "hf-hub")]
-            client: hf_hub::HFClient::builder()
-                .cache_enabled(true)
+            search_client: builder()
                 .retry_max_attempts(0)
                 .build()
                 .map_err(SearchError::initialization),
+            download_client: builder().build().map_err(SearchError::initialization),
         }
     }
     #[cfg(feature = "hf-hub")]
-    pub(super) fn client(&self) -> Result<hf_hub::HFClient, ApiError> {
-        self.client.as_ref().cloned().map_err(|error| error.error.clone())
+    pub(super) fn download_client(&self) -> Result<hf_hub::HFClient, ApiError> {
+        self.download_client
+            .as_ref()
+            .cloned()
+            .map_err(|error| error.error.clone())
     }
 }
 
@@ -160,10 +160,45 @@ struct Suggestion {
 }
 
 #[cfg(feature = "hf-hub")]
-struct Cached {
-    query: Box<str>,
-    models: Rc<[Suggestion]>,
+struct Cached<T> {
+    key: Box<str>,
+    pinned_key: Option<Box<str>>,
+    value: T,
     expires: Instant,
+}
+
+#[cfg(feature = "hf-hub")]
+struct Cache<T, const LIMIT: usize = CACHE_LIMIT>(VecDeque<Cached<T>>);
+
+#[cfg(feature = "hf-hub")]
+impl<T, const LIMIT: usize> Default for Cache<T, LIMIT> {
+    fn default() -> Self {
+        Self(VecDeque::new())
+    }
+}
+
+#[cfg(feature = "hf-hub")]
+impl<T: Clone, const LIMIT: usize> Cache<T, LIMIT> {
+    fn get(&mut self, key: &str, now: Instant) -> Option<T> {
+        self.0.retain(|entry| entry.expires > now);
+        self.0
+            .iter()
+            .find(|entry| entry.key.as_ref() == key || entry.pinned_key.as_deref() == Some(key))
+            .map(|entry| entry.value.clone())
+    }
+
+    fn remember(&mut self, key: Box<str>, pinned_key: Option<Box<str>>, value: T, now: Instant) {
+        self.0.retain(|entry| entry.expires > now && entry.key != key);
+        if self.0.len() == LIMIT {
+            self.0.pop_front();
+        }
+        self.0.push_back(Cached {
+            key,
+            pinned_key,
+            value,
+            expires: now + CACHE_LIFETIME,
+        });
+    }
 }
 
 #[cfg(feature = "hf-hub")]
@@ -173,28 +208,13 @@ struct TreeEntry {
     directory: bool,
     bytes: Option<u64>,
 }
-#[cfg(feature = "hf-hub")]
-struct CachedTree {
-    key: Box<str>,
-    entries: Rc<[TreeEntry]>,
-    truncated: bool,
-    expires: Instant,
-}
-
-#[cfg(feature = "hf-hub")]
-struct CachedInspection {
-    key: Box<str>,
-    pinned_key: Box<str>,
-    value: Rc<library::inspection::Inspection>,
-    expires: Instant,
-}
 
 #[cfg(feature = "hf-hub")]
 #[derive(Default)]
 struct State {
-    cache: VecDeque<Cached>,
-    trees: VecDeque<CachedTree>,
-    inspections: VecDeque<CachedInspection>,
+    searches: Cache<Rc<[Suggestion]>>,
+    trees: Cache<(Rc<[TreeEntry]>, bool)>,
+    inspections: Cache<Rc<library::inspection::Inspection>, 8>,
     busy: bool,
     next_request: Option<Instant>,
     cooldown: Option<Instant>,
@@ -202,14 +222,6 @@ struct State {
 
 #[cfg(feature = "hf-hub")]
 impl State {
-    fn cached(&mut self, query: &str, now: Instant) -> Option<Rc<[Suggestion]>> {
-        self.cache.retain(|entry| entry.expires > now);
-        self.cache
-            .iter()
-            .find(|entry| entry.query.as_ref() == query)
-            .map(|entry| entry.models.clone())
-    }
-
     fn start(&mut self, now: Instant) -> Result<(), SearchError> {
         if let Some(until) = self.cooldown.filter(|until| *until > now) {
             return Err(SearchError::limited(
@@ -237,22 +249,33 @@ impl State {
         self.next_request = Some(now + REQUEST_SPACING);
         Ok(())
     }
-
-    fn remember(&mut self, query: Box<str>, models: Rc<[Suggestion]>, now: Instant) {
-        self.cache.retain(|entry| entry.expires > now && entry.query != query);
-        while self.cache.len() >= CACHE_LIMIT {
-            self.cache.pop_front();
-        }
-        self.cache.push_back(Cached {
-            query,
-            models,
-            expires: now + CACHE_LIFETIME,
-        });
-    }
 }
 
 #[cfg(feature = "hf-hub")]
 struct Active<'a>(&'a RefCell<State>);
+#[cfg(feature = "hf-hub")]
+impl Active<'_> {
+    async fn run<T>(
+        &self,
+        request: impl Future<Output = Result<T, SearchError>>,
+        timeout: Duration,
+        code: &'static str,
+        message: &'static str,
+    ) -> Result<T, SearchError> {
+        let result = tokio::time::timeout(timeout, request)
+            .await
+            .map_err(|_| SearchError::failed(code, StatusCode::GATEWAY_TIMEOUT, message))?;
+        if let Err(SearchError {
+            retry_after: Some(seconds),
+            ..
+        }) = &result
+        {
+            self.0.borrow_mut().cooldown = Some(Instant::now() + Duration::from_secs(*seconds));
+        }
+        result
+    }
+}
+
 #[cfg(feature = "hf-hub")]
 impl Drop for Active<'_> {
     fn drop(&mut self) {
@@ -344,59 +367,51 @@ impl SearchError {
 
 #[cfg(feature = "hf-hub")]
 impl Manager {
+    fn admit(&self) -> Result<Active<'_>, SearchError> {
+        // The inference entry point drives Tokio around the local Clumsy
+        // executor. Network I/O and the deadline stay on that existing runtime.
+        tokio::runtime::Handle::try_current().map_err(|_| {
+            SearchError::failed(
+                "hub_search_unavailable",
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Hub search requires the server's network runtime. Enter a source directly.",
+            )
+        })?;
+        self.state.borrow_mut().start(Instant::now())?;
+        Ok(Active(&self.state))
+    }
+
     /// Repository inspection shares search admission, cooldown and the startup client.
     pub(super) async fn inspect_library(
         &self,
         source: &library::inspection::Source,
     ) -> Result<Rc<library::inspection::Inspection>, SearchError> {
-        let key = source.key();
-        let client = self.client.as_ref().map_err(Clone::clone)?;
-        let cached = {
-            let mut state = self.state.borrow_mut();
-            state.inspections.retain(|entry| entry.expires > Instant::now());
-            state
-                .inspections
-                .iter()
-                .find(|entry| entry.key.as_ref() == key || entry.pinned_key.as_ref() == key)
-                .map(|entry| entry.value.clone())
-        };
+        let key = source.key(source.revision());
+        let client = self.search_client.as_ref().map_err(Clone::clone)?;
+        let cached = self.state.borrow_mut().inspections.get(&key, Instant::now());
         if let Some(cached) = cached {
-            return self.refresh_inspection_cache((*cached).clone()).await.map(Rc::new);
+            // A branch and its pin share metadata, not the caller's alias replay selector.
+            let mut inspected = (*cached).clone();
+            source.revision().clone_into(&mut inspected.requested_revision);
+            return self.refresh_inspection_cache(inspected).await.map(Rc::new);
         }
-        self.state.borrow_mut().start(Instant::now())?;
-        let _active = Active(&self.state);
-        let inspected = tokio::time::timeout(Duration::from_secs(20), library::inspection::fetch(client, source))
-            .await
-            .unwrap_or_else(|_| {
-                Err(SearchError::failed(
-                    "hub_inspection_timeout",
-                    StatusCode::GATEWAY_TIMEOUT,
-                    "Repository inspection took too long; choose a smaller folder or retry",
-                ))
-            });
-        let inspected = match inspected {
-            Ok(inspected) => inspected,
-            Err(error) => {
-                if let Some(seconds) = error.retry_after {
-                    self.state.borrow_mut().cooldown = Some(Instant::now() + Duration::from_secs(seconds));
-                }
-                return Err(error);
-            }
-        };
+        let active = self.admit()?;
+        let inspected = active
+            .run(
+                library::inspection::fetch(client, source),
+                Duration::from_secs(20),
+                "hub_inspection_timeout",
+                "Repository inspection took too long; choose a smaller folder or retry",
+            )
+            .await?;
         let inspected = self.refresh_inspection_cache(inspected).await?;
-        let mut pinned = source.clone();
-        pinned.revision = inspected.revision.clone();
         let value = Rc::new(inspected);
-        let mut state = self.state.borrow_mut();
-        while state.inspections.len() >= 8 {
-            state.inspections.pop_front();
-        }
-        state.inspections.push_back(CachedInspection {
-            key: key.into_boxed_str(),
-            pinned_key: pinned.key().into_boxed_str(),
-            value: value.clone(),
-            expires: Instant::now() + CACHE_LIFETIME,
-        });
+        self.state.borrow_mut().inspections.remember(
+            key,
+            Some(source.key(&value.revision)),
+            value.clone(),
+            Instant::now(),
+        );
         Ok(value)
     }
 
@@ -436,35 +451,11 @@ impl Manager {
         Ok(inspected)
     }
 
-    pub(super) async fn complete(&self, query: &str, revision: &str) -> Result<(Vec<Value>, bool), SearchError> {
-        let reference =
-            clumsy_transformer::pretrained::HubReference::parse_url(query).map_err(|error| SearchError {
-                error: ApiError::invalid("q", error.to_string()),
-                retry_after: None,
-            })?;
-        let normalized = reference
-            .as_ref()
-            .map(clumsy_transformer::pretrained::HubReference::completion_query);
-        let query = normalized.as_deref().unwrap_or(query);
-        let revision = if let Some(reference) = &reference {
-            // The completion endpoint supplies `main` when its revision field
-            // is untouched. A copied URL carries the more specific selector.
-            reference
-                .resolve_revision((revision != "main").then_some(revision))
-                .map_err(|error| SearchError {
-                    error: ApiError::invalid("revision", error.to_string()),
-                    retry_after: None,
-                })?
-                .unwrap_or("main")
-        } else {
-            revision
-        };
+    pub(super) async fn complete(&self, input: &source_completion::Query) -> Result<(Vec<Value>, bool), SearchError> {
+        let query = input.hub_value();
+        let revision = &*input.revision;
         if query.split('/').count() < 3 {
-            let encoded = query.replace('%', "%25").replace('&', "%26").replace('+', "%2B");
-            let request = SearchRequest::parse(Some(&format!("q={encoded}"))).map_err(|error| SearchError {
-                error,
-                retry_after: None,
-            })?;
+            let request = SearchRequest::new(query, RESULT_LIMIT).map_err(SearchError::from_api)?;
             let (models, _) = self.search(&request).await?;
             let mut items = Vec::new();
             for model in models.iter() {
@@ -481,33 +472,13 @@ impl Manager {
             }
             return Ok((items, false));
         }
-        let (repository, path) = library::hub_parts(query).map_err(|error| SearchError {
-            error,
-            retry_after: None,
-        })?;
+        let (repository, path) = library::hub_parts(query).map_err(SearchError::from_api)?;
         let (parent, prefix) = path.rsplit_once('/').unwrap_or(("", path));
-        if !parent.is_empty() {
-            library::relative(parent).map_err(|error| SearchError {
-                error,
-                retry_after: None,
-            })?;
-        }
-        if !prefix.is_empty() {
-            library::relative(prefix).map_err(|error| SearchError {
-                error,
-                retry_after: None,
-            })?;
-        }
         let (entries, truncated) = self.tree(repository, revision, parent).await?;
+        let matches = source_completion::child_prefix(prefix);
         let mut matching: Vec<_> = entries
             .iter()
-            .filter(|entry| {
-                entry
-                    .path
-                    .rsplit('/')
-                    .next()
-                    .is_some_and(|name| name.to_lowercase().starts_with(&prefix.to_lowercase()))
-            })
+            .filter(|entry| entry.path.rsplit('/').next().is_some_and(&matches))
             .cloned()
             .collect();
         matching.sort_by(|a, b| b.directory.cmp(&a.directory).then_with(|| a.path.cmp(&b.path)));
@@ -521,8 +492,8 @@ impl Manager {
         let cached = self.cached_files(repository, revision, files.clone()).await?;
         let items = matching.into_iter().map(|entry| {
             let cached = files.iter().position(|file| file == entry.path.as_ref()).is_some_and(|index| cached[index].is_some());
-            json!({"value":format!("{repository}/{}{}",entry.path, if entry.directory { "/" } else { "" }),
-                "label":entry.path,"source":repository,"revision":revision,
+            let (source, value) = input.location(repository, &entry.path, entry.directory);
+            json!({"value":value,"label":entry.path,"source":source,"revision":revision,
                 "kind":if entry.directory { "directory" } else { "file" },"bytes":entry.bytes,"cached":cached,
                 "cache_status":if cached { "file" } else { "unknown" },
                 "subfolder":entry.directory.then(|| entry.path.clone()),"file":(!entry.directory).then(|| entry.path.clone()),
@@ -541,7 +512,7 @@ impl Manager {
         if paths.is_empty() {
             return Ok(Vec::new());
         }
-        let client = self.client.as_ref().map_err(Clone::clone)?.clone();
+        let client = self.search_client.as_ref().map_err(Clone::clone)?.clone();
         let (owner, name) = repository.split_once('/').ok_or_else(|| {
             SearchError::failed(
                 "hub_search_failed",
@@ -595,86 +566,45 @@ impl Manager {
         let key = serde_json::to_string(&(repository, revision, parent))
             .expect("string tuple")
             .into_boxed_str();
-        let client = self.client.as_ref().map_err(Clone::clone)?;
-        {
-            let mut state = self.state.borrow_mut();
-            state.trees.retain(|entry| entry.expires > Instant::now());
-            if let Some(entry) = state.trees.iter().find(|entry| entry.key == key) {
-                return Ok((entry.entries.clone(), entry.truncated));
-            }
-            state.start(Instant::now())?;
+        let client = self.search_client.as_ref().map_err(Clone::clone)?;
+        if let Some(cached) = self.state.borrow_mut().trees.get(&key, Instant::now()) {
+            return Ok(cached);
         }
-        let _active = Active(&self.state);
-        let result = tokio::time::timeout(REQUEST_TIMEOUT, fetch_tree(client, repository, revision, parent))
-            .await
-            .unwrap_or_else(|_| {
-                Err(SearchError::failed(
-                    "hub_search_timeout",
-                    StatusCode::GATEWAY_TIMEOUT,
-                    "Repository listing took too long",
-                ))
-            });
-        let mut state = self.state.borrow_mut();
-        match result {
-            Ok((entries, truncated)) => {
-                while state.trees.len() >= CACHE_LIMIT {
-                    state.trees.pop_front();
-                }
-                state.trees.push_back(CachedTree {
-                    key,
-                    entries: entries.clone(),
-                    truncated,
-                    expires: Instant::now() + CACHE_LIFETIME,
-                });
-                Ok((entries, truncated))
-            }
-            Err(error) => {
-                if let Some(seconds) = error.retry_after {
-                    state.cooldown = Some(Instant::now() + Duration::from_secs(seconds));
-                }
-                Err(error)
-            }
-        }
+        let active = self.admit()?;
+        let tree = active
+            .run(
+                fetch_tree(client, repository, revision, parent),
+                REQUEST_TIMEOUT,
+                "hub_search_timeout",
+                "Repository listing took too long",
+            )
+            .await?;
+        self.state
+            .borrow_mut()
+            .trees
+            .remember(key, None, tree.clone(), Instant::now());
+        Ok(tree)
     }
 
     async fn search(&self, request: &SearchRequest) -> Result<(Rc<[Suggestion]>, bool), SearchError> {
-        let client = self.client.as_ref().map_err(Clone::clone)?;
-        if let Some(models) = self.state.borrow_mut().cached(&request.query, Instant::now()) {
+        let client = self.search_client.as_ref().map_err(Clone::clone)?;
+        if let Some(models) = self.state.borrow_mut().searches.get(&request.query, Instant::now()) {
             return Ok((models, true));
         }
-        // The inference entry point drives Tokio around the local Clumsy
-        // executor. Network I/O and the deadline stay on that existing runtime.
-        tokio::runtime::Handle::try_current().map_err(|_| {
-            SearchError::failed(
-                "hub_search_unavailable",
-                StatusCode::SERVICE_UNAVAILABLE,
-                "Hub search requires the server's network runtime. Enter a source directly.",
+        let active = self.admit()?;
+        let models = active
+            .run(
+                fetch(client, &request.query),
+                REQUEST_TIMEOUT,
+                "hub_search_timeout",
+                "Hub search took too long. Retry, or enter a source directly.",
             )
-        })?;
-        self.state.borrow_mut().start(Instant::now())?;
-        let _active = Active(&self.state);
-        let result = tokio::time::timeout(REQUEST_TIMEOUT, fetch(client, &request.query))
-            .await
-            .unwrap_or_else(|_| {
-                Err(SearchError::failed(
-                    "hub_search_timeout",
-                    StatusCode::GATEWAY_TIMEOUT,
-                    "Hub search took too long. Retry, or enter a source directly.",
-                ))
-            });
-        let mut state = self.state.borrow_mut();
-        match result {
-            Ok(models) => {
-                state.remember(request.query.clone(), models.clone(), Instant::now());
-                Ok((models, false))
-            }
-            Err(error) => {
-                if let Some(seconds) = error.retry_after {
-                    state.cooldown = Some(Instant::now() + Duration::from_secs(seconds));
-                }
-                Err(error)
-            }
-        }
+            .await?;
+        self.state
+            .borrow_mut()
+            .searches
+            .remember(request.query.clone(), None, models.clone(), Instant::now());
+        Ok((models, false))
     }
 }
 
@@ -810,19 +740,24 @@ mod tests {
     #[test]
     fn cache_expires_and_retains_only_a_bounded_number_of_queries() {
         let now = Instant::now();
-        let mut state = State::default();
+        let mut cache = Cache::<usize>::default();
         for index in 0..=CACHE_LIMIT {
-            state.remember(index.to_string().into_boxed_str(), Rc::from([]), now);
+            cache.remember(
+                index.to_string().into(),
+                Some(format!("pinned-{index}").into()),
+                index,
+                now,
+            );
         }
-        assert_eq!(state.cache.len(), CACHE_LIMIT);
-        assert!(state.cached("0", now).is_none());
-        assert!(
-            state
-                .cached("1", now + CACHE_LIFETIME - Duration::from_millis(1))
-                .is_some()
+        assert_eq!(cache.0.len(), CACHE_LIMIT);
+        assert!(cache.get("0", now).is_none());
+        assert!(cache.get("pinned-0", now).is_none());
+        assert_eq!(
+            cache.get("pinned-1", now + CACHE_LIFETIME - Duration::from_millis(1)),
+            Some(1)
         );
-        assert!(state.cached("1", now + CACHE_LIFETIME).is_none());
-        assert!(state.cache.is_empty());
+        assert!(cache.get("1", now + CACHE_LIFETIME).is_none());
+        assert!(cache.0.is_empty());
     }
 
     #[cfg(feature = "hf-hub")]
@@ -881,34 +816,24 @@ mod tests {
             ).unwrap();
             String::from_utf8(request).unwrap()
         });
-        let client = hf_hub::HFClient::builder()
-            .endpoint(endpoint)
-            .token("test-token")
-            .cache_enabled(false)
-            .retry_max_attempts(0)
-            .build()
-            .unwrap();
-        (
-            Manager {
-                state: RefCell::new(State::default()),
-                client: Ok(client),
-            },
-            server,
-        )
+        let manager = Manager::with_clients(|| {
+            hf_hub::HFClient::builder()
+                .endpoint(&endpoint)
+                .token("test-token")
+                .cache_enabled(false)
+        });
+        (manager, server)
     }
 
     #[cfg(feature = "hf-hub")]
     #[test]
     fn initialization_failure_is_cached_sanitized_and_never_admits_a_search() {
-        let client = hf_hub::HFClient::builder()
-            .endpoint("not a URL containing private-init-data")
-            .token("test-token")
-            .build();
-        assert!(client.is_err());
-        let manager = Manager {
-            state: RefCell::new(State::default()),
-            client: client.map_err(SearchError::initialization),
-        };
+        let manager = Manager::with_clients(|| {
+            hf_hub::HFClient::builder()
+                .endpoint("not a URL containing private-init-data")
+                .token("test-token")
+        });
+        assert!(manager.download_client().is_err());
         for query in ["q=qwen", "q=other"] {
             let request = SearchRequest::parse(Some(query)).unwrap();
             let error = manager
@@ -924,7 +849,7 @@ mod tests {
         let state = manager.state.borrow();
         assert!(!state.busy);
         assert!(state.next_request.is_none());
-        assert!(state.cache.is_empty());
+        assert!(state.searches.0.is_empty());
     }
 
     #[cfg(feature = "hf-hub")]
@@ -1014,20 +939,19 @@ mod tests {
             ] {
                 let entries = json!([{"type":"directory", "oid":"tree", "path":folder}]);
                 let (manager, server) = mock_hub("200 OK", entries.to_string());
-                let (items, truncated) = manager.complete(url, "main").await.unwrap();
+                let input = source_completion::Query::parse(Some(&format!("q={url}&scope=hub"))).unwrap();
+                let (items, truncated) = manager.complete(&input).await.unwrap();
                 assert!(!truncated);
                 assert_eq!(items.len(), 1);
-                assert_eq!(items[0]["source"], "owner/model");
+                assert_eq!(items[0]["source"], "https://hf.co/models/owner/model");
                 assert_eq!(items[0]["revision"], revision);
                 assert_eq!(items[0]["subfolder"], folder);
-                assert_eq!(items[0]["value"], format!("owner/model/{folder}/"));
+                assert_eq!(
+                    items[0]["value"],
+                    format!("https://hf.co/models/owner/model/tree/{revision}/{folder}/")
+                );
                 let request = server.join().unwrap();
                 assert!(request.lines().next().unwrap().contains(target));
-                if revision != "main" {
-                    let error = manager.complete(url, "conflicting").await.unwrap_err();
-                    assert_eq!(error.error.status, StatusCode::BAD_REQUEST);
-                    assert_eq!(error.error.code, "invalid_parameter");
-                }
             }
         });
     }

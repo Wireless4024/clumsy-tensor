@@ -217,14 +217,14 @@ run software atoms. Imported 1x32
 weights select ordinary matmul with dense activations, including after native
 state reload. Dense and other quantized weights retain their existing paths,
 including a dense tied output head.
-`layer.with_fp8_compute(scale)?` overrides the automatic activation scale for one
-scaled-FP8 layer; `VarBuilder::with_fp8_compute(scale)?` applies the override to
-scaled-FP8 Linear weights throughout a model without changing other weights.
+Use `vb.with_fp8_compute(scale)?` before constructing the selected Linear layers.
+Pass a derived builder such as `vb.pp("proj").with_fp8_compute(scale)?` to
+override just one projection. Dense and non-FP8 weights are unaffected.
 Explicit FP8 policies require an FP8-capable execution owner; they do not fall back.
 
 For training with dense canonical parameters, select
-`with_fp8_training(format, activation_scale, weight_scale)` on the Linear or
-VarBuilder. `format` must be `QuantizedFormat::ScaledF8E4M3FN` or
+`VarBuilder::with_fp8_training(format, activation_scale, weight_scale)`.
+`format` must be `QuantizedFormat::ScaledF8E4M3FN` or
 `QuantizedFormat::ScaledF8E5M2`. Every selected Linear weight must be dense BF16 or
 F32; encoded weights and other dtypes fail construction. Each forward encodes the
 current dense weight into a temporary FP8 operand, then calls `linalg::scaled_mm` with
@@ -233,8 +233,8 @@ rule connects that temporary operand to the canonical dense weight. An optimizer
 step updates the same dense parameter; the next forward prepares fresh FP8 bytes
 and scale from its current value. Tied parameters retain their shared identity.
 
-`Linear::with_fp8_block_training()` and `VarBuilder::with_fp8_block_training()`
-select E4M3FN 128x128 weight cells and DynamicGroups activations. Each selected
+`VarBuilder::with_fp8_block_training()` selects E4M3FN 128x128 weight cells
+and DynamicGroups activations. Each selected
 weight must be a dense BF16/F32 canonical parameter. Every forward prepares a
 temporary block-scaled weight from its current value; the existing identity STE
 and optimizer retain the original parameter and tied aliases. The scalar
@@ -247,7 +247,7 @@ and dense-parameter training are construction-time choices, inherited by derived
 builders and separate from serialized state and layer geometry. Selecting one
 replaces the other; reapply an explicit override after loading. Automatic
 encoded-weight dispatch and imported HF configuration need no caller override.
-Imported HF tensorwide sources support `Placement::export_hf_fp8`, which retains
+Imported HF tensorwide sources support `Placement::export` with `ExportRequest::HfFp8`, which retains
 the configuration and physical tensors. Native Placement export and training
 materialization reject these sources because native state does not preserve the
 full-row activation policy. The training policy prepares FP8 operands

@@ -1,5 +1,9 @@
 //! Device admission and temporary numerical worker replacement.
 use super::*;
+use lifecycle::Change;
+
+#[cfg(all(test, any(feature = "audio-io", feature = "image-io")))]
+pub(super) mod loading_test;
 
 /// Retention changes numerical lifetime, independently of FIFO scheduling.
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
@@ -8,14 +12,6 @@ pub(super) enum Retention {
     #[default]
     Auto,
     Release,
-}
-
-fn memory_pressure(error: &anyhow::Error) -> bool {
-    error.is::<clumsy_nn::resource::Denied>()
-        || clumsy_tensor::memory::is_memory_pressure(error)
-        || error
-            .downcast_ref::<ApiError>()
-            .is_some_and(|e| e.code == "memory_admission_failed")
 }
 
 /// A numerical value stays bound to its execution owner and persistent backing.
@@ -62,7 +58,7 @@ pub(super) async fn prepare_media(
 /// reads and retained staging before its caller releases numerical admission.
 pub(crate) async fn run_request_work<T>(
     runtime: &mut clumsy_runtime::Runtime,
-    cancel: &engine::Cancellation,
+    cancelled: impl std::future::Future<Output = ApiError>,
     work: impl std::future::Future<Output = Result<T, ApiError>>,
 ) -> Result<T, ApiError> {
     runtime
@@ -70,7 +66,7 @@ pub(crate) async fn run_request_work<T>(
             let work = work.fuse();
             futures_util::pin_mut!(work);
             futures_util::select_biased! {
-                error = cancel.wait().fuse() => Err(error),
+                error = cancelled.fuse() => Err(error),
                 result = work => result,
             }
         })
@@ -83,6 +79,31 @@ pub(super) enum Policy {
     #[default]
     Resident,
     ReleaseReplay,
+}
+
+pub(super) type TextWorker = (AutoGenerator, mpsc::Receiver<Command>);
+
+/// Tool release replays the transcript instead of preserving a peer checkpoint.
+/// Only a tool transition charges observations and reloads to an existing request.
+pub(super) struct ToolObservation {
+    pub request_id: Box<str>,
+    pub accounting: Rc<RefCell<tools::Accounting>>,
+}
+impl From<&engine::Operation> for ToolObservation {
+    fn from(operation: &engine::Operation) -> Self {
+        Self {
+            request_id: operation.meta.id.as_str().into(),
+            accounting: operation.accounting.clone(),
+        }
+    }
+}
+
+pub(super) struct Transition {
+    pub instance_id: u64,
+    pub permit: Rc<Admission>,
+    pub cancel: Rc<engine::Cancellation>,
+    pub tool: Option<ToolObservation>,
+    pub reply: oneshot::Sender<Result<(), ApiError>>,
 }
 
 /// Metadata and opened source handles for one immutable model generation. The
@@ -101,15 +122,15 @@ pub(super) struct Recipe {
     pub generation_limits: clumsy_transformer::decoder::GenerationLimits,
 }
 impl Recipe {
-    pub async fn load(&self, service: &Rc<Service>) -> Result<(AutoGenerator, mpsc::Receiver<Command>)> {
+    pub async fn load(&self, service: &Rc<Service>) -> Result<TextWorker> {
         self.load_for(service, None, None).await
     }
     pub(super) async fn load_for(
         &self,
         service: &Rc<Service>,
         permit: Option<&Rc<Admission>>,
-        observation: Option<(&str, &RefCell<tools::Accounting>)>,
-    ) -> Result<(AutoGenerator, mpsc::Receiver<Command>)> {
+        observation: Option<&ToolObservation>,
+    ) -> Result<TextWorker> {
         anyhow::ensure!(
             self.plan.memory_policy() == service.resources.policy,
             "captured memory policy differs from serving policy"
@@ -125,28 +146,16 @@ impl Recipe {
         &self,
         service: &Rc<Service>,
         permit: Option<&Rc<Admission>>,
-        observation: Option<(&str, &RefCell<tools::Accounting>)>,
+        observation: Option<&ToolObservation>,
         peer: Option<clumsy_transformer::pretrained::RetainedPeer>,
-    ) -> Result<(AutoGenerator, mpsc::Receiver<Command>)> {
-        if let (Some(permit), Some((_, accounting))) = (permit, observation) {
-            service.check_return_resources(permit, accounting)?;
+    ) -> Result<TextWorker> {
+        if let (Some(permit), Some(tool)) = (permit, observation) {
+            service.check_return_resources(permit, &tool.accounting)?;
         }
         // HTTP bodies can queue even during an initial load or replacement,
         // when the loader itself doesn't hold a request permit.
-        let workspace_bytes = transport::retained_ingress_bytes(service.capacity)?
-            .checked_add(permit.map_or(0, |permit| permit.phase_workspace.get()))
-            .context("text request workspace overflow")?;
-        let host_bytes = service
-            .artifacts
-            .borrow()
-            .managed_bytes()
-            .checked_add(workspace_bytes)
-            .and_then(|bytes| bytes.checked_add(service.output_budget.managed_bytes()))
-            .context("retained host extent overflow")?;
-        #[cfg(any(feature = "image-io", test))]
-        let host_bytes = host_bytes
-            .checked_add(service.media_budget.managed_bytes())
-            .context("retained source media extent overflow")?;
+        let workspace = permit.map_or(0, |permit| permit.phase_workspace.get());
+        let host = service.retained_host(resources::HostPhase::Request(workspace))?;
         let device = self.device.open().context("open serving device")?;
         *service.device.borrow_mut() = Some(device.clone());
         let _observation = LoadObservation {
@@ -156,7 +165,7 @@ impl Recipe {
         };
         let loaded = service
             .tuning
-            .serving(self.plan.load_with_resources(device.clone(), host_bytes, peer))
+            .serving(self.plan.load_with_resources(device.clone(), host.total, peer))
             .await;
         let mut model = loaded?;
         *service.resources.bundle.borrow_mut() = self.plan.resource_bundle();
@@ -199,7 +208,7 @@ impl Recipe {
             let workspace = inputs.reserve(
                 "text_request",
                 clumsy_nn::resource::Arena::Host { pinned: false },
-                workspace_bytes,
+                host.workspace,
             );
             inputs.component("text_request", [workspace])?;
             service.check_checkpoint_resources(&inputs)?;
@@ -208,10 +217,11 @@ impl Recipe {
             service.text_context.set(Some(context));
             // Keep the last valid checkpoint through all fallible load setup below.
         }
-        let tools = self.tokenizer.supports_qwen3_tools();
-        if tools {
-            generator.add_stop_tokens(&[self.tokenizer.token_id("<|im_end|>").expect("checked tool turn token")])?;
+        let tool_stop = tools::tool_stop(&self.tokenizer);
+        if let Some(stop) = tool_stop {
+            generator.add_stop_tokens(&[stop])?;
         }
+        let tools = tool_stop.is_some();
         let images = generator.image_input();
         if let Some(images) = &images {
             images.validate_tokenizer(&self.tokenizer)?;
@@ -245,7 +255,7 @@ impl Recipe {
 struct LoadObservation<'a> {
     service: &'a Service,
     plan: &'a clumsy_transformer::ModelLoadPlan,
-    request: Option<(&'a str, &'a RefCell<tools::Accounting>)>,
+    request: Option<&'a ToolObservation>,
 }
 impl Drop for LoadObservation<'_> {
     fn drop(&mut self) {
@@ -254,10 +264,14 @@ impl Drop for LoadObservation<'_> {
         };
         let mut status = self.service.status.borrow_mut();
         status.memory_admission = Some(report.clone());
-        if let Some((id, accounting)) = self.request {
-            let mut accounting = accounting.borrow_mut();
+        if let Some(tool) = self.request {
+            let mut accounting = tool.accounting.borrow_mut();
             accounting.memory_admissions.push(report);
-            if let Some(metrics) = status.recent.iter_mut().find(|metrics| metrics.request_id == id) {
+            if let Some(metrics) = status
+                .recent
+                .iter_mut()
+                .find(|metrics| metrics.request_id == tool.request_id.as_ref())
+            {
                 metrics.memory_admissions.clone_from(&accounting.memory_admissions);
             }
         }
@@ -360,31 +374,10 @@ impl Service {
     /// Internal tool segments already own this admission and never re-enqueue.
     pub async fn enter(&self, permit: &Rc<Admission>, cancel: &Rc<engine::Cancellation>) -> Result<(), ApiError> {
         permit.wait_turn().await?;
-        loop {
-            let changed = self.changed.notified();
-            if cancel.is_cancelled() {
-                return Err(ApiError::cancelled());
-            }
-            match self.phase.get() {
-                ModelState::Ready => return Ok(()),
-                ModelState::Released => {
-                    let queue = self.lifecycle.borrow().clone().ok_or_else(ApiError::unavailable)?;
-                    let (reply, result) = oneshot::channel();
-                    queue
-                        .send(lifecycle::Change::Resume {
-                            instance_id: self.instance_id,
-                            reply,
-                            cancel: cancel.clone(),
-                            permit: permit.clone(),
-                        })
-                        .await
-                        .map_err(|_| ApiError::unavailable())?;
-                    return result.await.map_err(|_| ApiError::unavailable())?;
-                }
-                ModelState::Loading | ModelState::Releasing | ModelState::Reloading => changed.await,
-                _ => return Err(ApiError::unavailable()),
-            }
+        if !self.wait_for_residency(permit, cancel).await? {
+            self.send_transition(Change::Restore, permit, cancel, None).await?;
         }
+        Ok(())
     }
     fn resident_gpu(&self) -> Option<DeviceSelector> {
         if self.phase.get() != ModelState::Ready {
@@ -413,12 +406,10 @@ impl Service {
         peer: &LocalSocket,
         plain_text: bool,
     ) -> Result<(), ApiError> {
-        let cancel = Rc::new(engine::Cancellation::default());
-        let _owner = CancelOnDrop(cancel.clone());
-        futures_util::select_biased! {
-            read = peer.peer_read().fuse() => Err(transport::peer_error(read)),
-            result = self.enter_request(permit, &cancel, plain_text).fuse() => result,
-        }
+        let waiting = CancelOnDrop::default();
+        waiting
+            .enter(Some(peer), self.enter_request(permit, &waiting.0, plain_text))
+            .await
     }
     /// A pending replacement has no usable plan yet. Wait for its actual
     /// residency before choosing between sharing and suspension.
@@ -454,7 +445,7 @@ impl Service {
         if image != DeviceSelector::Cpu && self.resident_gpu().is_some_and(|gpu| gpu != image) {
             return Ok(());
         }
-        self.suspend_for_peer(permit, cancel).await
+        self.send_transition(Change::Release, permit, cancel, None).await
     }
     pub(super) async fn prepare_for_peer(
         &self,
@@ -470,25 +461,37 @@ impl Service {
         {
             return Ok(Some(resources));
         }
-        self.suspend_for_peer(permit, cancel).await?;
+        self.send_transition(Change::Release, permit, cancel, None).await?;
         Ok(None)
     }
-    async fn suspend_for_peer(
+    pub fn transition(
         &self,
+        permit: Rc<Admission>,
+        cancel: Rc<engine::Cancellation>,
+        tool: Option<ToolObservation>,
+    ) -> (Transition, oneshot::Receiver<Result<(), ApiError>>) {
+        let (reply, result) = oneshot::channel();
+        (
+            Transition {
+                instance_id: self.instance_id,
+                permit,
+                cancel,
+                tool,
+                reply,
+            },
+            result,
+        )
+    }
+    async fn send_transition(
+        &self,
+        change: fn(Transition) -> Change,
         permit: &Rc<Admission>,
         cancel: &Rc<engine::Cancellation>,
+        tool: Option<ToolObservation>,
     ) -> Result<(), ApiError> {
         let queue = self.lifecycle.borrow().clone().ok_or_else(ApiError::unavailable)?;
-        let (reply, result) = oneshot::channel();
-        queue
-            .send(lifecycle::Change::Suspend {
-                instance_id: self.instance_id,
-                reply,
-                cancel: cancel.clone(),
-                permit: permit.clone(),
-            })
-            .await
-            .map_err(|_| ApiError::unavailable())?;
+        let (request, result) = self.transition(permit.clone(), cancel.clone(), tool);
+        queue.send(change(request)).await.map_err(|_| ApiError::unavailable())?;
         result.await.map_err(|_| ApiError::unavailable())?
     }
     pub fn clear_numerical_status(&self) {
@@ -558,39 +561,23 @@ impl Service {
     }
     pub async fn release_for_tool(&self, operation: &engine::Operation) -> Result<(), ApiError> {
         self.tool_phase(operation, "unloading_model")?;
-        let queue = self.lifecycle.borrow().clone().ok_or_else(ApiError::unavailable)?;
-        let (reply, result) = oneshot::channel();
-        queue
-            .send(lifecycle::Change::Release {
-                instance_id: self.instance_id,
-                request_id: operation.meta.id.clone(),
-                reply,
-                cancel: operation.cancel.clone(),
-                permit: operation.permit.clone(),
-                accounting: operation.accounting.clone(),
-            })
-            .await
-            .map_err(|_| ApiError::unavailable())?;
-        result.await.map_err(|_| ApiError::unavailable())??;
-        Ok(())
+        self.send_transition(
+            Change::Release,
+            &operation.permit,
+            &operation.cancel,
+            Some(operation.into()),
+        )
+        .await
     }
     pub async fn restore_after_tool(&self, operation: &engine::Operation) -> Result<(), ApiError> {
         self.tool_phase(operation, "reloading_model")?;
-        let queue = self.lifecycle.borrow().clone().ok_or_else(ApiError::unavailable)?;
-        let (reply, result) = oneshot::channel();
-        queue
-            .send(lifecycle::Change::Restore {
-                instance_id: self.instance_id,
-                request_id: operation.meta.id.clone(),
-                reply,
-                cancel: operation.cancel.clone(),
-                permit: operation.permit.clone(),
-                accounting: operation.accounting.clone(),
-            })
-            .await
-            .map_err(|_| ApiError::unavailable())?;
-        result.await.map_err(|_| ApiError::unavailable())??;
-        Ok(())
+        self.send_transition(
+            Change::Restore,
+            &operation.permit,
+            &operation.cancel,
+            Some(operation.into()),
+        )
+        .await
     }
 }
 
@@ -601,116 +588,130 @@ fn ensure_head(permit: &Admission) -> Result<(), ApiError> {
         Err(ApiError::internal("model transition requires the FIFO head"))
     }
 }
+/// Dropping a transport future must not abandon the numerical worker.
+#[derive(Default)]
 pub(super) struct CancelOnDrop(pub Rc<engine::Cancellation>);
+impl CancelOnDrop {
+    pub async fn enter(
+        &self,
+        peer: Option<&LocalSocket>,
+        entry: impl Future<Output = Result<(), ApiError>>,
+    ) -> Result<(), ApiError> {
+        let disconnected = async {
+            match peer {
+                Some(peer) => transport::peer_error(peer.peer_read().await),
+                None => std::future::pending().await,
+            }
+        };
+        futures_util::select_biased! {
+            error = self.0.wait().fuse() => Err(error),
+            error = disconnected.fuse() => Err(error),
+            result = entry.fuse() => result,
+        }
+    }
+}
 impl Drop for CancelOnDrop {
     fn drop(&mut self) {
         self.0.cancel(ApiError::cancelled());
     }
 }
 
-/// On-demand reload for the FIFO head. Failure keeps the host checkpoint and
-/// Released state so a later request can retry; no previous model is eagerly restored.
-pub(super) async fn restore_fifo(
-    service: Rc<Service>,
-    recipe: Rc<Recipe>,
-    cancel: Rc<engine::Cancellation>,
-    permit: Rc<Admission>,
-    reply: oneshot::Sender<Result<(), ApiError>>,
-) -> Result<()> {
-    let loaded = futures_util::select_biased! {
-        error = cancel.wait().fuse() => Err(error),
-        result = async {
-            ensure_head(&permit)?;
-            recipe.load_for(&service, Some(&permit), None).await.map_err(|error| ApiError::new(
-                StatusCode::SERVICE_UNAVAILABLE, "model_restore_failed", format!("restore suspended model: {error:#}")))
-        }.fuse() => result,
-    };
-    let (generator, receiver) = match loaded {
-        Ok(value) => value,
-        Err(mut error) => {
-            if let Err(cleanup) = service.discard_load().await {
-                error = ApiError::internal(format!("{}; cleanup failed: {cleanup:#}", error.message));
-            }
-            service.mark_released();
-            let _ = reply.send(Err(error.clone()));
-            drop(permit);
-            return Err(error.into());
+impl Transition {
+    fn restore_error(&self, error: anyhow::Error) -> ApiError {
+        if self.tool.is_none() {
+            return ApiError::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "model_restore_failed",
+                format!("restore suspended model: {error:#}"),
+            );
         }
-    };
-    service.worker_generation.set(service.worker_generation.get() + 1);
-    service.mark_ready();
-    let _ = reply.send(Ok(()));
-    drop(permit);
-    let result = engine::generate(generator, receiver, service.clone()).await;
-    service.ready.borrow_mut().take();
-    service.drain_transfers().await;
-    if let Err(error) = &result {
-        service.fail(format!("{error:#}"));
+        if let Some(error) = error.downcast_ref::<ApiError>() {
+            return error.clone();
+        }
+        let message = format!("restore original model: {error:#}");
+        if resources::memory_pressure(&error) {
+            ApiError::memory_failure(message)
+        } else {
+            ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "model_restore_failed", message)
+        }
     }
-    result
 }
 
-pub(super) async fn restore(
-    service: Rc<Service>,
-    request_id: String,
-    recipe: Rc<Recipe>,
-    cancel: Rc<engine::Cancellation>,
-    permit: Rc<Admission>,
-    accounting: Rc<RefCell<tools::Accounting>>,
-    reply: oneshot::Sender<Result<(), ApiError>>,
-) -> Result<()> {
+pub(super) async fn restore(service: Rc<Service>, recipe: Rc<Recipe>, request: Transition) -> Result<()> {
     let loaded = futures_util::select_biased! {
-        error = cancel.wait().fuse() => Err(error),
+        error = request.cancel.wait().fuse() => Err(error),
         result = async {
-            recipe.load_for(&service, Some(&permit), Some((&request_id, &accounting))).await
-                .map_err(|error| {
-                    if let Some(error) = error.downcast_ref::<ApiError>() {
-                        return error.clone();
-                    }
-                    let (status, code) = if memory_pressure(&error) {
-                        (StatusCode::SERVICE_UNAVAILABLE, "memory_admission_failed")
-                    } else {
-                        (StatusCode::INTERNAL_SERVER_ERROR, "model_restore_failed")
-                    };
-                    ApiError::new(status, code, format!("restore original model: {error:#}"))
-                })
+            if request.tool.is_none() {
+                ensure_head(&request.permit)?;
+            }
+            recipe.load_for(&service, Some(&request.permit), request.tool.as_ref()).await
+                .map_err(|error| request.restore_error(error))
         }.fuse() => result,
     };
-    let (generator, receiver) = match loaded {
-        Ok(loaded) => loaded,
+    match loaded {
+        Ok(worker) => service.serve(Ok(worker), Some(request)).await,
         Err(mut error) => {
             if let Err(cleanup) = service.discard_load().await {
-                error = ApiError::new(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "model_restore_failed",
-                    format!("{}; resource cleanup failed: {cleanup:#}", error.message),
-                );
+                error = if request.tool.is_some() {
+                    ApiError::new(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "model_restore_failed",
+                        format!("{}; resource cleanup failed: {cleanup:#}", error.message),
+                    )
+                } else {
+                    ApiError::internal(format!("{}; cleanup failed: {cleanup:#}", error.message))
+                };
             }
-            if error.code == "request_cancelled" {
+            // A peer keeps its detached checkpoint for a later FIFO retry. An
+            // unsuccessful tool replay poisons this instance unless cancelled.
+            if request.tool.is_none() || error.code == "request_cancelled" {
                 service.mark_released();
             } else {
                 service.fail(error.message.clone());
             }
-            let _ = reply.send(Err(error.clone()));
-            drop(permit);
-            return Err(error.into());
+            let _ = request.reply.send(Err(error.clone()));
+            Err(error.into())
         }
-    };
-    service.worker_generation.set(service.worker_generation.get() + 1);
-    accounting.borrow_mut().model_reloads += 1;
-    service.mark_ready();
-    log::info!(
-        "worker_restored instance_id={} worker_generation={}",
-        service.instance_id,
-        service.worker_generation.get()
-    );
-    let _ = reply.send(Ok(()));
-    drop(permit);
-    let result = engine::generate(generator, receiver, service.clone()).await;
-    service.ready.borrow_mut().take();
-    service.drain_transfers().await;
-    if let Err(error) = &result {
-        service.fail(format!("{error:#}"));
     }
-    result
+}
+
+impl Service {
+    pub(super) async fn serve(self: &Rc<Self>, loaded: Result<TextWorker>, restored: Option<Transition>) -> Result<()> {
+        let result = match loaded {
+            Ok((generator, receiver)) => {
+                if let Some(request) = restored {
+                    self.worker_generation.set(self.worker_generation.get() + 1);
+                    if let Some(tool) = request.tool {
+                        tool.accounting.borrow_mut().model_reloads += 1;
+                        log::info!(
+                            "worker_restored instance_id={} worker_generation={}",
+                            self.instance_id,
+                            self.worker_generation.get()
+                        );
+                    }
+                    self.mark_ready();
+                    let _ = request.reply.send(Ok(()));
+                    drop(request.permit);
+                } else {
+                    self.mark_ready();
+                    log::info!(
+                        "server_ready model={} lanes={} context={} request_capacity={} startup_ms={}",
+                        self.model,
+                        self.lanes,
+                        self.max_seq_len.get(),
+                        self.capacity,
+                        self.started.elapsed().as_millis()
+                    );
+                }
+                engine::generate(generator, receiver, self.clone()).await
+            }
+            Err(error) => Err(error),
+        };
+        self.ready.borrow_mut().take();
+        self.drain_transfers().await;
+        if let Err(error) = &result {
+            self.fail(format!("{error:#}"));
+        }
+        result
+    }
 }

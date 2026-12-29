@@ -23,7 +23,6 @@ async fn cuda_capture_has_no_host_value_reads_and_replays_with_later_weights() -
         let x = Tensor::from_slice_on(&data, &[n], &device).await?;
         let captured = capture::with_capture(async {
             capture::input("x", &x)?;
-            capture::variables(&store)?;
             let y = x
                 .mul(&gain)
                 .await?

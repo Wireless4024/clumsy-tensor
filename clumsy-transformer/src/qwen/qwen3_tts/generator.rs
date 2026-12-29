@@ -173,7 +173,7 @@ impl Model {
         .await
     }
     /// Train only the BF16 first-code output head using `format` in each forward.
-    /// Export the packed generator with `placement().export_weight_qat` (Full);
+    /// Export the packed generator with `clumsy_nn::ExportRequest::Qat` (Full);
     /// [`Self::load`] reopens it beside the original `config.json`.
     #[cfg(feature = "ggml")]
     pub async fn load_for_codec_head_qat(
@@ -238,7 +238,7 @@ impl Model {
         // is stored outside `talker.`. Check the representation placement will use.
         let state = source
             .has_schema(clumsy_nn::STATE_METADATA_KEY)
-            .then(|| source.inspect_state())
+            .then(|| source.saved_state())
             .transpose()?;
         let mut talker_names = source
             .tensors()
@@ -763,14 +763,14 @@ pub(crate) fn prompt_plan(config: &Config, tokens: &[U24], voice: Voice<'_>, lan
         "TTS text must contain nonempty in-vocabulary content"
     );
     ensure!(
-        ids[..3] == [config.im_start_token_id, config.assistant_token_id, 198]
+        ids[..3] == [config.im_start_token_id, config.assistant_token_id, text::NEWLINE]
             && ids[ids.len() - 5..]
                 == [
                     config.im_end_token_id,
-                    198,
+                    text::NEWLINE,
                     config.im_start_token_id,
                     config.assistant_token_id,
-                    198
+                    text::NEWLINE
                 ],
         "TTS text needs the complete assistant wrapper"
     );
@@ -790,7 +790,7 @@ pub(crate) fn prompt_plan(config: &Config, tokens: &[U24], voice: Voice<'_>, lan
                 ids.len() > 5
                     && ids.iter().all(|&id| (id as usize) < c.text_vocab_size)
                     && ids[0] == config.im_start_token_id
-                    && ids[ids.len() - 2..] == [config.im_end_token_id, 198],
+                    && ids[ids.len() - 2..] == [config.im_end_token_id, text::NEWLINE],
                 "VoiceDesign needs a complete nonempty instruction wrapper"
             );
             (None, ids, false)

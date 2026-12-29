@@ -145,7 +145,12 @@ pub async fn qat_round_trip(
     );
     std::fs::create_dir(&dir.0)?;
     let path = dir.0.join("deploy.safetensors");
-    ensure!(qat.save_weight_qat(&path, QatExport::Full).await?.quantized_tensors == 1);
+    ensure!(
+        qat.export(&path, clumsy_transformer::TransformerExport::Qat(QatExport::Full))
+            .await?
+            .quantized_tensors
+            == 1
+    );
     let mut original = SourceArchive::open(checkpoint).await?;
     let mut deployed = SourceArchive::open(&path).await?;
     let inventory = deployed.inspect_state()?;

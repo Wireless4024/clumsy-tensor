@@ -14,10 +14,37 @@ const MODEL_FILE: &str = "models.json";
 const MAX_MODELS: usize = 1024;
 pub(super) const MANAGED_DIRECTORY: &str = "model-cache";
 
+impl SourceRequest {
+    /// A captured request stores absolute local paths and relative Hub IDs.
+    /// Admission and removal must agree even when an ID has a local namesake.
+    pub fn storage_paths(&self) -> Vec<PathBuf> {
+        let mut paths = Vec::new();
+        let local = Path::new(&self.model);
+        let mut hub = !local.is_absolute();
+        if !hub {
+            paths.push(local.to_owned());
+            if let Some(folder) = self.subfolder.as_deref().filter(|folder| !folder.is_empty()) {
+                paths.push(local.join(folder));
+            }
+        }
+        if let Some(adapter) = self.adapter.as_deref().map(Path::new) {
+            if adapter.is_absolute() {
+                paths.push(adapter.to_owned());
+            } else {
+                hub = true;
+            }
+        }
+        paths.extend(cache_for(hub, self.cache_dir.as_deref()));
+        paths.extend(self.chat_assets.iter().cloned());
+        paths
+    }
+}
+
 mod storage;
 pub(crate) use storage::paths_reference_storage;
 pub(crate) use storage::{
     Removal,
+    cache_for,
     effective_cache_dir,
 };
 
@@ -85,15 +112,11 @@ pub(crate) struct LibraryFile {
     pub bytes: u64,
 }
 
+pub(crate) const LIBRARY_FILE_LIMIT: usize = 4096;
+
 /// Persisted library paths and incoming selections share one traversal boundary.
 pub(crate) fn valid_library_path(path: &str) -> bool {
-    !path.is_empty()
-        && path.len() <= 2048
-        && !path.contains(['\\', ':', '*', '?', '[', ']'])
-        && !path.chars().any(char::is_control)
-        && path
-            .split('/')
-            .all(|part| !part.is_empty() && !matches!(part, "." | ".."))
+    path.len() <= 2048 && !path.contains([':', '*', '?', '[', ']']) && clumsy_nn::is_asset_path(path)
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -145,7 +168,10 @@ impl Record {
             );
         }
         if let Some(library) = &self.library {
-            ensure!(library.files.len() <= 4096, "library selection exceeds 4096 files");
+            ensure!(
+                library.files.len() <= LIBRARY_FILE_LIMIT,
+                "library selection exceeds 4096 files"
+            );
             ensure!(
                 !library.requested_revision.is_empty(),
                 "library revision must not be empty"
@@ -265,6 +291,7 @@ impl Registry {
         self.records.iter().find(|record| record.id == id)
     }
 
+    #[cfg(test)]
     pub fn selection(&self, id: &str) -> Result<Selection> {
         let record = self
             .get(id)
@@ -273,20 +300,12 @@ impl Registry {
             !record.owned_cache.as_ref().is_some_and(|owned| owned.removing),
             "model removal is pending"
         );
-        Selection::resolve(self.root.as_deref(), &record.source)
+        Selection::captured(self.root.as_deref(), &record.source)
     }
 
-    pub fn upsert(&mut self, mut record: Record) -> Result<()> {
-        // A captured source can outlive its files (cancelled export, evicted
-        // snapshot). Updating its observation must not reopen that missing source.
-        // New or rebound identities still pass through ordinary resolution.
-        if self
-            .get(&record.id)
-            .is_none_or(|previous| previous.source != record.source)
-        {
-            let selection = Selection::resolve(self.root.as_deref(), &record.source)?;
-            record.source = selection.request()?;
-        }
+    /// Only publish captured records. Updating an acquisition or export must
+    /// not reinterpret its source or require its files to still be present.
+    pub fn upsert(&mut self, record: Record) -> Result<()> {
         record.validate()?;
         self.validate_storage(&record)?;
         if let Some(previous) = self.get(&record.id) {
@@ -318,8 +337,10 @@ impl Registry {
                 "owned cache is not registered; removed acquisitions cannot be resurrected"
             );
         }
-        if let Some(root) = &self.root {
-            let model = Path::new(&record.source.model);
+        let model = Path::new(&record.source.model);
+        if let Some(root) = &self.root
+            && model.is_absolute()
+        {
             ensure_separate_profile(root, model)?;
             if model.is_dir()
                 && let Some(folder) = record.source.subfolder.as_deref().filter(|folder| !folder.is_empty())
@@ -526,34 +547,7 @@ impl Registry {
     fn validate_paths(&self, source: &SourceRequest, permitted: Option<&Path>) -> Result<()> {
         let Some(root) = &self.root else { return Ok(()) };
         let managed = root.join(MANAGED_DIRECTORY);
-        let local = Path::new(&source.model);
-        // The loader selects the subfolder beneath a local checkpoint root.
-        let local_subfolder = source
-            .subfolder
-            .as_deref()
-            .filter(|subfolder| local.is_absolute() && !subfolder.is_empty())
-            .map(|subfolder| local.join(subfolder));
-        let cache = effective_cache_dir(&source.model, source.cache_dir.as_deref());
-        // A Hub adapter is stored in the model's cache, or in the default Hub
-        // cache beside a local model; a local one is a path like the model's.
-        let adapter_cache = source
-            .adapter
-            .as_deref()
-            .and_then(|adapter| effective_cache_dir(adapter, source.cache_dir.as_deref()));
-        let adapter = source
-            .adapter
-            .as_deref()
-            .map(Path::new)
-            .filter(|adapter| adapter.is_absolute());
-        for path in cache
-            .iter()
-            .chain(adapter_cache.iter())
-            .chain(source.chat_assets.iter())
-            .map(PathBuf::as_path)
-            .chain(local.is_absolute().then_some(local))
-            .chain(local_subfolder.as_deref())
-            .chain(adapter)
-        {
+        for path in &source.storage_paths() {
             if storage::within(path, &managed)? {
                 ensure!(
                     permitted
@@ -587,16 +581,17 @@ impl Registry {
     /// An owned alias may inherit its cache, but cannot move to another source.
     /// A new adapted ID that names no cache joins the managed cache of its base,
     /// so the adapter is acquired beside the base's registered allocation.
-    pub fn validate_load(&self, id: &str, source: &SourceRequest) -> Result<SourceRequest> {
+    pub fn validate_load(&self, id: &str, source: &Selection) -> Result<SourceRequest> {
         self.validate(id, source, true, false)
     }
 
     /// `join_base` lets a new adapted ID take its base's cache. A finished load
     /// passes `false`: it read the cache it names, and only an owned record of
     /// its own ID still supplies one.
-    fn validate(&self, id: &str, source: &SourceRequest, join_base: bool, library: bool) -> Result<SourceRequest> {
+    fn validate(&self, id: &str, selection: &Selection, join_base: bool, library: bool) -> Result<SourceRequest> {
         configuration::validate_model_id(id)?;
-        let mut source = Selection::resolve(self.root.as_deref(), source)?.request()?;
+        selection.recheck()?;
+        let mut source = selection.request()?;
         let previous = self.get(id);
         ensure!(
             library || previous.is_none_or(|record| record.library.is_none()),
@@ -671,14 +666,14 @@ impl Registry {
     fn begin(
         &mut self,
         id: &str,
-        selection: Selection,
+        mut selection: Selection,
         attempt_id: &str,
         library: Option<LibrarySource>,
         acquiring: bool,
     ) -> Result<Selection> {
         configuration::validate_model_id(attempt_id)?;
-        let source = self.validate(id, &selection.request()?, true, library.is_some())?;
-        let mut selection = Selection::resolve(self.root.as_deref(), &source)?;
+        let mut source = self.validate(id, &selection, true, library.is_some())?;
+        selection.cache_dir.clone_from(&source.cache_dir);
         let previous = self.get(id).cloned();
         ensure!(
             previous.as_ref().is_none_or(|record| record.library == library),
@@ -705,7 +700,7 @@ impl Registry {
             } else {
                 None
             };
-        let source = selection.request()?;
+        source.cache_dir.clone_from(&selection.cache_dir);
         let owned_cache = allocation
             .as_ref()
             .map(|allocation| OwnedCache {
@@ -762,12 +757,16 @@ impl Registry {
     pub fn record_loaded(
         &mut self,
         id: &str,
-        source: SourceRequest,
+        selection: &Selection,
+        model_commit: Option<String>,
         adapter_commit: Option<String>,
         images: bool,
         capabilities: Value,
     ) -> Result<()> {
-        let mut source = self.validate(id, &source, false, false)?;
+        let mut source = self.validate(id, selection, false, false)?;
+        if let Some(commit) = model_commit {
+            source.revision = Some(commit);
+        }
         if source.adapter.is_some() && adapter_commit.is_some() {
             source.adapter_revision = adapter_commit;
         }

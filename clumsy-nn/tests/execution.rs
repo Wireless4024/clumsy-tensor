@@ -61,7 +61,7 @@ async fn prepared_graph_has_no_per_node_handle_allocation_or_name_lookup_work() 
         .map(|i| {
             Ok(GraphNode {
                 name: format!("n{i}"),
-                module: builtin::Identity.spec()?,
+                module: builtin::IDENTITY.spec()?,
                 inputs: vec![if i == 0 {
                     ValueRef::input(0)
                 } else {

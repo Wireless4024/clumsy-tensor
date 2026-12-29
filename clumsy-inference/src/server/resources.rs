@@ -3,6 +3,7 @@ use super::*;
 use clumsy_nn::resource::{
     Arena,
     Bundle,
+    Denied,
     MemoryPolicy,
     Phase,
 };
@@ -10,16 +11,85 @@ use clumsy_tensor::memory::{
     AllocationMemory,
     MemoryDomain,
 };
+#[cfg(any(feature = "image-io", test))]
+use output::ByteBudget;
 
 impl ApiError {
+    pub(super) fn is_memory_admission(&self) -> bool {
+        self.code == "memory_admission_failed"
+    }
+    pub(super) fn execution(
+        error: anyhow::Error,
+        job: &RefCell<Option<Value>>,
+        peer: Option<&Bundle>,
+        remaining: MemoryPolicy,
+    ) -> Self {
+        if let Some(api) = error.downcast_ref::<Self>() {
+            return api.clone();
+        }
+        if let Some(denied) = error.downcast_ref::<Denied>()
+            && let Some(job) = job.borrow_mut().as_mut()
+        {
+            job["memory_admission"] = json!(denied.report);
+        }
+        if memory_pressure(&error) {
+            Self::memory_admission(error, peer, remaining)
+        } else {
+            Self::internal(format!("{error:#}"))
+        }
+    }
+    pub(super) fn memory_failure(message: impl Into<String>) -> Self {
+        Self::new(StatusCode::SERVICE_UNAVAILABLE, "memory_admission_failed", message)
+    }
     pub(super) fn memory_admission(error: anyhow::Error, peer: Option<&Bundle>, remaining: MemoryPolicy) -> Self {
-        let mut response = Self::new(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "memory_admission_failed",
-            format!("{error:#}"),
-        );
+        let mut response = Self::memory_failure(format!("{error:#}"));
         response.retry_after_eviction = peer.is_some_and(|bundle| bundle.can_relieve(&error, remaining));
         response
+    }
+}
+pub(super) fn memory_pressure(error: &anyhow::Error) -> bool {
+    error.is::<Denied>() || clumsy_tensor::memory::is_memory_pressure(error)
+}
+
+pub(super) enum HostPhase {
+    /// Also covers initial loads: transports can queue before a model is ready.
+    Request(u64),
+    ImageTool,
+    ResidentText,
+    Checkpoint,
+}
+pub(super) struct RetainedHost {
+    pub total: u64,
+    /// Import must reserve the original transport and workspace bound separately
+    /// from the artifacts, media and output rechecked after loading.
+    pub workspace: u64,
+}
+impl Shared {
+    pub(super) fn retained_host(&self, phase: HostPhase) -> Result<RetainedHost, ApiError> {
+        let overflow = || ApiError::internal("retained host extent overflow");
+        let ingress = || transport::retained_ingress_bytes(self.capacity);
+        // check_resources adds output as its own live backing for both text phases.
+        let (output, workspace) = match phase {
+            HostPhase::Request(workspace) => (
+                self.output_budget.managed_bytes(),
+                ingress()?.checked_add(workspace).ok_or_else(overflow)?,
+            ),
+            HostPhase::ImageTool => (
+                self.output_budget.managed_bytes(),
+                image_generation::TOOL_WORKSPACE_BYTES,
+            ),
+            HostPhase::ResidentText => (0, ingress()?),
+            HostPhase::Checkpoint => (0, 0),
+        };
+        let bytes = [
+            self.artifacts.borrow().managed_bytes(),
+            #[cfg(any(feature = "image-io", test))]
+            self.media_budget.managed_bytes(),
+            output,
+            workspace,
+        ];
+        let total = bytes.into_iter().try_fold(0, u64::checked_add).ok_or_else(overflow)?;
+        Ok(RetainedHost { total, workspace })
     }
 }
 
@@ -94,13 +164,7 @@ impl Service {
         }
         let mut bundle = bundle.unwrap();
         let mut live = bundle.all_backings().collect::<Vec<_>>();
-        let retained = transport::retained_ingress_bytes(self.capacity)?
-            .checked_add(self.artifacts.borrow().managed_bytes())
-            .ok_or_else(|| ApiError::internal("retained text backing overflow"))?;
-        #[cfg(any(feature = "image-io", test))]
-        let retained = retained
-            .checked_add(self.media_budget.managed_bytes())
-            .ok_or_else(|| ApiError::internal("retained text media overflow"))?;
+        let retained = self.retained_host(HostPhase::ResidentText)?.total;
         let (backing, _) = host(&mut bundle, "retained_text_transport", retained).map_err(ApiError::internal)?;
         live.push(backing);
         let phases = [Phase::new("resident_text", bundle.all_components())];
@@ -151,11 +215,7 @@ impl Service {
         }
         let live = bundle.all_backings().collect::<Vec<_>>();
         bundle.append("", additional).map_err(ApiError::internal)?;
-        let retained = self.artifacts.borrow().managed_bytes();
-        #[cfg(any(feature = "image-io", test))]
-        let retained = retained
-            .checked_add(self.media_budget.managed_bytes())
-            .ok_or_else(|| ApiError::internal("retained host extent overflow"))?;
+        let retained = self.retained_host(HostPhase::Checkpoint)?.total;
         host(&mut bundle, "retained_host", retained).map_err(ApiError::internal)?;
         let phase = Phase::new("save_text_state", bundle.all_components());
         self.check_resources(&bundle, &[phase], &live, &RefCell::new(tools::Accounting::default()))

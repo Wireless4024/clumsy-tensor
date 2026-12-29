@@ -421,12 +421,11 @@ impl BatchedTensor {
                 // Even a skipped logical reshape contains an unproved literal
                 // target. Its observed identity must not erase that boundary.
                 let value = self.value.capture_fresh_alias();
-                crate::capture::view(
-                    "clumsy.identity",
-                    || serde_json::json!({}),
-                    &self.value,
+                crate::capture::record(
+                    || crate::capture::builtin::Identity {}.describe(crate::capture::ShapeRule::Opaque),
+                    &[&self.value],
+                    &[],
                     &value,
-                    || crate::capture::ShapeRule::Opaque,
                 )?;
                 return self.result(value);
             }

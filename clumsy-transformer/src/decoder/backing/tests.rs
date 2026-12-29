@@ -213,18 +213,25 @@ async fn merge_keeps_backing_and_pending_producers_under_one_budget() -> Result<
     writer.unwrap().publish(payload(vec![1; 8])?)?;
     drop(ready); // still useful lower backing, with no active consumer
     let (pending, writer) = second.request(CopyKey::recurrent(&owner, 2), 8)?;
-    let joined = second.merge(&first, 16)?;
-    assert_eq!((joined.usage().retained_bytes, joined.usage().reserved_bytes), (8, 8));
+    let (held, producer) = first.request(CopyKey::recurrent(&owner, 3), 8)?;
+    second.set_capacity(12)?;
+    assert!(second.merge(&first).unwrap_err().is::<CapacityError>());
+    assert!(!first.same_owner(&second));
+    assert_eq!(first.usage().retained_bytes, 8);
+    drop((held, producer));
+    second.set_capacity(16)?;
+    second.merge(&first)?;
+    assert_eq!((second.usage().retained_bytes, second.usage().reserved_bytes), (8, 8));
     assert!(first.same_owner(&second));
     writer.unwrap().publish(payload(vec![2; 8])?)?;
     assert_eq!(first.usage().retained_bytes, 16);
     let (reused, duplicate) = first.request(CopyKey::recurrent(&owner, 1), 8)?;
     assert!(duplicate.is_none());
     drop(reused);
-    joined.clear_unused();
+    second.clear_unused();
     assert_eq!(second.usage().retained_bytes, 8);
     drop(pending);
-    joined.clear_unused();
+    second.clear_unused();
     assert_eq!(second.usage().retained_bytes, 0);
     Ok(())
 }

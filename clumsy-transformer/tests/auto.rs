@@ -67,7 +67,7 @@ fn qwen_and_gemma_edit_shared_text_settings_in_checkpoint_coordinates() -> Resul
             qwen.attention.hidden_size,
             qwen.delta.hidden_size,
             qwen.norm.hidden_size,
-            qwen.mlp.hidden_size
+            qwen.mlp.hidden_size.get()
         ],
         [48; 5]
     );
@@ -720,10 +720,10 @@ async fn qwen_native_aliases_preserve_prefix_and_delta_dtypes() -> Result<()> {
     model
         .export(
             &directory.0,
-            clumsy_nn::ExportOptions {
+            clumsy_transformer::TransformerExport::Shards(clumsy_nn::ExportOptions {
                 shard_bytes: 4096,
                 buffer_bytes: 17,
-            },
+            }),
         )
         .await?;
     assert!(!directory.0.join("config.json").exists());
@@ -870,6 +870,134 @@ async fn pretrained_mixed_weights_select_compute_and_reset() -> Result<()> {
         close(&fp8.session(0)?.forward(&tokens).await?, &cached).await?;
         assert_eq!(fp8.placement().stats()?.source.payload_bytes, payload_bytes);
     }
+    Ok(())
+}
+
+#[clumsy_compute_macros::test]
+#[ignore = "generated HF fixture: gemma4"]
+async fn native_gemma_assistant_reloads_without_the_donor() -> Result<()> {
+    use safetensors::{
+        Dtype,
+        SafeTensors,
+        tensor::TensorView,
+    };
+    use serde_json::json;
+
+    // Borrow layer zero and the tied table for a one-layer shared-KV assistant.
+    let donor = Directory::new()?;
+    let mut text: serde_json::Value = fixtures::json("gemma4/config.json")?;
+    text["num_hidden_layers"] = 1.into();
+    text["num_kv_shared_layers"] = 1.into();
+    text["layer_types"] = json!(["sliding_attention"]);
+    text["per_layer_config"] = json!({});
+    text["hidden_size_per_layer_input"] = 0.into();
+    text["vocab_size_per_layer_input"] = 0.into();
+    text["use_double_wide_mlp"] = false.into();
+    let config = json!({
+        "architectures": ["Gemma4AssistantForCausalLM"], "model_type": "gemma4_assistant",
+        "backbone_hidden_size": 24, "num_centroids": 32, "centroid_intermediate_top_k": 1,
+        "use_ordered_embeddings": true, "text_config": text
+    });
+    fs::write(donor.0.join("config.json"), config.to_string())?;
+    let bytes = fixtures::read("gemma4/model.safetensors")?;
+    let target = SafeTensors::deserialize(&bytes)?;
+    let mut weights = target.tensors();
+    let order: Vec<_> = (0..32_i64).flat_map(i64::to_le_bytes).collect();
+    weights.extend([
+        (
+            "pre_projection.weight".into(),
+            target.tensor("model.layers.0.mlp.down_proj.weight")?,
+        ),
+        (
+            "post_projection.weight".into(),
+            TensorView::new(Dtype::BF16, vec![24, 24], &[0; 24 * 24 * 2])?,
+        ),
+        (
+            "masked_embedding.centroids.weight".into(),
+            target.tensor("model.embed_tokens.weight")?,
+        ),
+        (
+            "masked_embedding.token_ordering".into(),
+            TensorView::new(Dtype::I64, vec![32], &order)?,
+        ),
+    ]);
+    safetensors::serialize_to_file(weights, None, &donor.0.join("model.safetensors"))?;
+    let options = ModelLoadOptions {
+        lanes: Some(lanes()),
+        kv_format: Some(KvFormat::Bf16),
+        ..Default::default()
+    };
+    let model = AutoTransformerModel::load_with_options(
+        fixture("gemma4"),
+        Device::Cpu,
+        ModelLoadOptions {
+            draft_model: Some(donor.0.clone()),
+            ..options.clone()
+        },
+    )
+    .await?;
+    let output = Directory::new()?;
+    let exported = model
+        .export(
+            &output.0,
+            clumsy_transformer::TransformerExport::Shards(Default::default()),
+        )
+        .await?;
+    let auto = AutoTransformerModel::load_with_options(exported.index, Device::Cpu, options).await?;
+    assert!(auto.placement().groups()?.iter().any(|g| g.kind == "gemma_assistant"));
+    Ok(())
+}
+
+#[clumsy_compute_macros::test]
+#[ignore = "generated HF fixtures: qwen3-5 and qwen3-5-dspark"]
+async fn native_dspark_follows_the_loaded_head() -> Result<()> {
+    use clumsy_transformer::Drafter;
+
+    let options = ModelLoadOptions {
+        lanes: Some(lanes()),
+        kv_format: Some(KvFormat::Bf16),
+        ..Default::default()
+    };
+    let donor = fixture("qwen3_5_dspark");
+    let model = AutoTransformerModel::load_with_options(
+        fixture("qwen3_5"),
+        Device::Cpu,
+        ModelLoadOptions {
+            draft_model: Some(donor.clone()),
+            ..options.clone()
+        },
+    )
+    .await?;
+    let directory = Directory::new()?;
+    let exported = model
+        .export(
+            &directory.0,
+            clumsy_transformer::TransformerExport::Shards(Default::default()),
+        )
+        .await?;
+    let source = SourceArchive::open(&exported.index).await?;
+    let key = "clumsy.dspark.config";
+    assert!(!source.index_metadata().contains_key(key));
+    assert_eq!(
+        source.deserialize_metadata::<serde_json::Value>(key)?,
+        serde_json::from_slice::<serde_json::Value>(&fs::read(donor.join("config.json"))?)?
+    );
+    let auto = AutoTransformerModel::from_checkpoint(source.fork(), Device::Cpu, options.clone()).await?;
+    assert!(auto.placement().groups()?.iter().any(|g| g.kind == "dspark_markov"));
+
+    let mut disabled = options;
+    disabled.drafting.drafter = Drafter::None;
+    let plain = AutoTransformerModel::from_checkpoint(source, Device::Cpu, disabled).await?;
+    let stripped = Directory::new()?;
+    let exported = plain
+        .export(
+            &stripped.0,
+            clumsy_transformer::TransformerExport::Shards(Default::default()),
+        )
+        .await?;
+    let source = SourceArchive::open(exported.index).await?;
+    assert!(source.metadata().document(key).is_none());
+    assert!(!source.tensors().keys().any(|name| name.starts_with("dspark.")));
     Ok(())
 }
 

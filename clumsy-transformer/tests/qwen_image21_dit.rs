@@ -847,24 +847,29 @@ async fn check_q8(device: Device) -> Result<()> {
     let path = temporary.0.join("q8.safetensors");
     let report = dense
         .placement()
-        .export_file_with_quantization(
+        .export(
             &path,
-            4096,
-            &std::collections::BTreeMap::new(),
-            clumsy_nn::QuantizedFormat::Q8_0,
-            |name| {
-                name.starts_with("transformer_blocks.")
-                    && [
-                        "attn.to_q.weight",
-                        "attn.to_k.weight",
-                        "attn.to_v.weight",
-                        "attn.to_out.0.weight",
-                        "img_mlp.proj.weight",
-                        "img_mlp.gate_layer.weight",
-                        "img_mlp.out.weight",
-                    ]
-                    .iter()
-                    .any(|suffix| name.ends_with(suffix))
+            clumsy_nn::ExportRequest::File {
+                buffer_bytes: 4096,
+                metadata: &std::collections::BTreeMap::new(),
+                encoding: clumsy_nn::EncodingPolicy::Selected {
+                    format: clumsy_nn::QuantizedFormat::Q8_0,
+                    select: |name| {
+                        name.starts_with("transformer_blocks.")
+                            && [
+                                "attn.to_q.weight",
+                                "attn.to_k.weight",
+                                "attn.to_v.weight",
+                                "attn.to_out.0.weight",
+                                "img_mlp.proj.weight",
+                                "img_mlp.gate_layer.weight",
+                                "img_mlp.out.weight",
+                            ]
+                            .iter()
+                            .any(|suffix| name.ends_with(suffix))
+                    },
+                },
+                observer: None,
             },
         )
         .await?;

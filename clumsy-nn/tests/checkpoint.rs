@@ -8,7 +8,7 @@ use serde_json::Value;
 
 async fn model(store: VarStore) -> Result<Model> {
     Model::build(
-        ModelSpec::new(builtin::Identity.spec()?, DType::F32),
+        ModelSpec::new(builtin::IDENTITY.spec()?, DType::F32),
         store,
         Device::Cpu,
         &ModuleRegistry::with_builtins()?,
@@ -137,7 +137,7 @@ async fn restore_preflights_constants_and_metadata_before_mutating_live_paramete
     Ok(())
 }
 #[clumsy_compute_macros::test]
-async fn legacy_linear_policies_restore_without_relaxing_explicit_declarations() -> Result<()> {
+async fn restore_requires_the_saved_linear_policy_to_match_the_live_declaration() -> Result<()> {
     let store = VarStore::new();
     let registry = ModuleRegistry::with_builtins()?;
     let spec = ModelSpec::new(
@@ -165,7 +165,9 @@ async fn legacy_linear_policies_restore_without_relaxing_explicit_declarations()
         ParameterDecay::Disabled
     );
     loaded.store().get_mutable("linear.bias")?.fill(9f32).await?;
-    loaded.restore_safetensors(&legacy).await?;
+    assert!(loaded.restore_safetensors(&legacy).await.is_err());
+    assert_eq!(bias.as_slice::<f32>()?, [9.]);
+    loaded.restore_safetensors(&bytes).await?;
     assert_eq!(bias.as_slice::<f32>()?, [3.]);
     assert!(bias.shares_storage(&loaded.store().get("linear.bias")?));
     let conflicting = rewrite(&bytes, |manifest| {

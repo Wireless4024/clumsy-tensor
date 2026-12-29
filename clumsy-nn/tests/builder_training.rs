@@ -20,9 +20,7 @@ struct Scale {
 impl Scale {
     async fn new(cfg: &Config, vb: VarBuilder) -> Result<Self> {
         Ok(Self {
-            gain: vb
-                .get_with_hints(&[], "gain", Init::Const(cfg.initial_gain.into()))
-                .await?,
+            gain: vb.get(&[], "gain", Init::Const(cfg.initial_gain.into()).into()).await?,
         })
     }
 }
@@ -126,14 +124,10 @@ async fn one_constructor_initializes_reuses_loads_and_restores_without_replacing
     // An invalid initialization hint would fail on a miss. A hit must not run it.
     let gain = vb
         .pp("model.scale")
-        .get_with_hints(&[], "gain", Init::Const(0f64.into()))
+        .get(&[], "gain", Init::Const(0f64.into()).into())
         .await?;
     assert!(gain.shares_storage(&model.scale.gain));
-    assert!(
-        vb.get_with_hints(&[], "missing", Init::Const(0f64.into()))
-            .await
-            .is_err()
-    );
+    assert!(vb.get(&[], "missing", Init::Const(0f64.into()).into()).await.is_err());
     let strict = VarBuilder::from_existing(store.clone(), DType::F32, Device::Cpu);
     assert!(
         Network::new(&Config { initial_gain: 99. }, strict)
@@ -194,7 +188,7 @@ async fn builder_names_are_discovered_without_a_store_field_or_store_lifetime() 
     let store = VarStore::new();
     let vb = VarBuilder::from_store(store.clone(), DType::F32, Device::Cpu);
     let model = Network::new(&Config { initial_gain: 3. }, vb.clone()).await?;
-    vb.get_with_hints(&[257], "unused", Init::Zeros).await?;
+    vb.get(&[257], "unused", Init::Zeros.into()).await?;
     store.alias("tied", "model.scale.gain")?;
     assert_eq!(
         clumsy_tensor::capture::state_name(&store.get("tied")?),
@@ -304,13 +298,13 @@ async fn opaque_identity_outputs_do_not_replace_a_named_weights_provenance() -> 
         }
         async fn load(_: Self::Config, _: &ModuleRegistry, vb: VarBuilder) -> Result<Self> {
             Ok(Self {
-                gain: vb.get(&[], "gain").await?,
+                gain: vb.get(&[], "gain", Default::default()).await?,
             })
         }
     }
     let store = VarStore::new();
     let vb = VarBuilder::from_store(store.clone(), DType::F32, Device::Cpu);
-    let gain = vb.get_with_hints(&[], "gain", Init::Const(3f32.into())).await?;
+    let gain = vb.get(&[], "gain", Init::Const(3f32.into()).into()).await?;
     let mut registry = ModuleRegistry::with_builtins()?;
     registry.register::<Weight>()?;
     let spec = ModuleSpec::typed::<Weight>(builtin::Empty {})?;

@@ -33,27 +33,24 @@ pub(crate) async fn linear(input: usize, output: usize, bias: bool, variables: V
     Ok(layer)
 }
 pub(crate) async fn weight(shape: &[usize], name: &str, variables: &VarBuilder) -> Result<Weight> {
-    let weight = variables.get_weight(shape, name).await?;
+    let weight = variables.get_weight(shape, name, Default::default()).await?;
     ensure!(
         weight.quantization().is_none(),
         "vision weight {name} must remain dense"
     );
     Ok(weight)
 }
-pub(crate) fn stored_state(source: &SourceArchive<'_>) -> Result<Option<clumsy_nn::PlacementInventory>> {
-    (source.index_metadata().contains_key(clumsy_nn::STATE_METADATA_KEY)
-        || source
-            .shards()
-            .iter()
-            .any(|shard| shard.metadata.contains_key(clumsy_nn::STATE_METADATA_KEY)))
-    .then(|| source.inspect_state())
-    .transpose()
+pub(crate) fn stored_state(source: &SourceArchive<'_>) -> Result<Option<std::rc::Rc<clumsy_nn::SavedState>>> {
+    source
+        .has_schema(clumsy_nn::STATE_METADATA_KEY)
+        .then(|| source.saved_state())
+        .transpose()
 }
 /// Check the actual paired source, not just the model config: a pre-adapted
 /// HF archive, like a packed native checkpoint, has no dense training master.
 pub(crate) fn require_dense_training_source(
     source: &SourceArchive<'_>,
-    state: Option<&clumsy_nn::PlacementInventory>,
+    state: Option<&clumsy_nn::SavedState>,
 ) -> Result<()> {
     let encoded = match state {
         Some(state) => state
@@ -84,7 +81,10 @@ pub(crate) fn constant_dtype(source: &SourceArchive<'_>, name: &str) -> Result<D
     Ok(dtype)
 }
 pub(crate) async fn constant(shape: &[usize], name: &str, dtype: DType, variables: &VarBuilder) -> Result<Weight> {
-    let weight = variables.with_dtype(dtype).get_constant_weight(shape, name).await?;
+    let weight = variables
+        .with_dtype(dtype)
+        .get_weight(shape, name, clumsy_nn::WeightOptions::Constant)
+        .await?;
     ensure!(
         weight.quantization().is_none(),
         "vision constant {name} must remain dense"

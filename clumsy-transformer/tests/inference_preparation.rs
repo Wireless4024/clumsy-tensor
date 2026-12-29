@@ -779,7 +779,7 @@ async fn observed_joint_plan_reaches_actual_preparation_routes() -> Result<()> {
     while !batcher.is_idle() {
         batcher.step().await?;
     }
-    let json = serde_json::to_string(&observer.snapshot())?;
+    let json = observer.snapshot().to_json()?;
     let restored = WorkloadObserver::from_json(&identity, collection, &json)?;
     let snapshot = restored.snapshot();
     let plan = snapshot.plan_with_seeds(

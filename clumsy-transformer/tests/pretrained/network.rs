@@ -118,7 +118,7 @@ impl MockHub {
         PretrainedOptions {
             endpoint: Some(format!("http://{}", self.address)),
             cache_dir: Some(root.to_owned()),
-            subfolder: "nested/text".into(),
+            subfolder: Some("nested/text".into()),
             ..Default::default()
         }
     }
@@ -138,7 +138,7 @@ async fn split_gguf_download_pins_siblings_then_works_offline() -> Result<()> {
     ]))?;
     let dir = Directory::new()?;
     let mut options = hub.options(&dir.0);
-    options.subfolder.clear();
+    options.subfolder = None;
     hub.mode.store(3, Ordering::SeqCst); // Advance main immediately after resolving the selected part.
     let id = format!("clumsy-test/gguf/nested/{SECOND}");
     let select = || GgufSplit::select(&id).unwrap();
@@ -177,7 +177,7 @@ async fn split_gguf_download_pins_siblings_then_works_offline() -> Result<()> {
 }
 #[cfg(feature = "ggml")]
 #[clumsy_compute_macros::test]
-async fn missing_local_split_selection_never_falls_back_to_hub() -> Result<()> {
+async fn split_selection_keeps_local_paths_local_and_urls_remote() -> Result<()> {
     use super::split_gguf::{
         FIRST,
         SECOND,
@@ -194,11 +194,26 @@ async fn missing_local_split_selection_never_falls_back_to_hub() -> Result<()> {
     let identifier = local.0.to_str().unwrap();
     let selected = format!("{identifier}/nested/{SECOND}");
     let mut options = hub.options(&cache.0);
-    options.subfolder.clear();
+    options.subfolder = None;
+    for missing in [SECOND.to_owned(), format!("weights/{SECOND}")] {
+        let error = PretrainedSource::resolve(&missing, options.clone())
+            .await
+            .err()
+            .unwrap();
+        assert!(error.to_string().contains(&missing), "{error:#}");
+        assert!(
+            GgufSplit::select(&missing)
+                .unwrap()
+                .acquire(options.clone())
+                .await
+                .is_err()
+        );
+    }
+    assert!(hub.requests.lock().unwrap().is_empty());
     // A matching Hub set is available both online and in the offline cache.
     GgufSplit::select(&selected).unwrap().acquire(options.clone()).await?;
     let requests = hub.requests.lock().unwrap().clone();
-    options.subfolder = format!("nested/{SECOND}");
+    options.subfolder = Some(format!("nested/{SECOND}").into());
     for offline in [false, true] {
         options.local_files_only = offline;
         let error = PretrainedSource::resolve(identifier, options.clone())
@@ -212,6 +227,21 @@ async fn missing_local_split_selection_never_falls_back_to_hub() -> Result<()> {
             "local lookup must not contact the Hub"
         );
     }
+    // A normalized URL names an existing but invalid local file. Both forms
+    // of acquisition must still use the pinned Hub set, even offline.
+    fs::write(&selected, b"not a GGUF")?;
+    let url = format!("https://hf.co/{identifier}/resolve/main/nested/{SECOND}");
+    options.subfolder = None;
+    let set = GgufSplit::select(&url).unwrap().acquire(options.clone()).await?;
+    assert_eq!(set.resolved_revision.as_deref(), Some(COMMIT));
+    let copied = clumsy_transformer::pretrained::Source::parse(&format!("{url}?download=true"), options.clone())?;
+    assert_eq!(copied.acquire_split().await?.files, set.files);
+    let error = PretrainedSource::resolve(url, options).await.err().unwrap();
+    assert!(
+        format!("{error:#}").contains("unsupported GGUF architecture: qwen2"),
+        "{error:#}"
+    );
+    assert_eq!(*hub.requests.lock().unwrap(), requests);
     Ok(())
 }
 
@@ -249,13 +279,13 @@ async fn hub_adapter_pins_one_revision_then_works_offline() -> Result<()> {
     // A repository with a subfolder, and the same adapter named by its factor file.
     let progress = clumsy_transformer::progress::LoadProgress::default();
     for (identifier, subfolder) in [
-        ("clumsy-test/adapter", options.subfolder.as_str()),
-        ("clumsy-test/adapter/nested/text/adapter_model.safetensors", ""),
+        ("clumsy-test/adapter", options.subfolder.clone()),
+        ("clumsy-test/adapter/nested/text/adapter_model.safetensors", None),
     ] {
         let adapter = AdapterSource::resolve(
             identifier,
             PretrainedOptions {
-                subfolder: subfolder.to_owned(),
+                subfolder,
                 progress: Some(progress.clone()),
                 ..options.clone()
             },
@@ -298,9 +328,11 @@ async fn hub_adapter_pins_one_revision_then_works_offline() -> Result<()> {
     };
     for (identifier, subfolder) in [
         ("clumsy-test/adapter", offline.subfolder.clone()),
+        ("clumsy-test/adapter/nested/text/adapter_model.safetensors", None),
+        ("https://hf.co/clumsy-test/adapter/tree/main/nested/text", None),
         (
-            "clumsy-test/adapter/nested/text/adapter_model.safetensors",
-            String::new(),
+            "https://hf.co/clumsy-test/adapter/blob/main/nested/text/adapter_model.safetensors",
+            None,
         ),
     ] {
         let adapter = AdapterSource::resolve(
@@ -348,13 +380,42 @@ async fn hub_adapter_pins_one_revision_then_works_offline() -> Result<()> {
     );
     Ok(())
 }
+
+#[clumsy_compute_macros::test]
+async fn component_adapter_pins_the_weights_without_a_peft_config() -> Result<()> {
+    use clumsy_transformer::qwen::image2_1::dit::LoraAdapter;
+    let factor = from_le_bytes(&1f32.to_le_bytes(), DType::F32, &[1, 1], &Device::Cpu).await?;
+    let bytes = peft::weights(&[
+        ("transformer.proj.lora_A.weight".into(), factor.clone()),
+        ("transformer.proj.lora_B.weight".into(), factor),
+    ])
+    .await?;
+    let hub = MockHub::with_files(BTreeMap::from([(LoraAdapter::DIRECTORY_WEIGHTS.to_owned(), bytes)]))?;
+    let dir = Directory::new()?;
+    let mut options = hub.options(&dir.0);
+    let adapter = LoraAdapter::resolve("clumsy-test/image", options.clone()).await?;
+    assert_eq!(adapter.source().resolved_revision(), Some(COMMIT));
+    assert_eq!(adapter.source().file().modules(), ["proj"]);
+    options.local_files_only = true;
+    options.subfolder = None;
+    let file = format!("clumsy-test/image/nested/text/{}", LoraAdapter::DIRECTORY_WEIGHTS);
+    let cached = LoraAdapter::resolve(&file, options.clone()).await?;
+    assert_eq!(cached.source().resolved_revision(), Some(COMMIT));
+    for invalid in [
+        "https://hf.co/clumsy-test/image/tree/main/nested/text",
+        "clumsy-test/image/model.bin",
+    ] {
+        assert!(LoraAdapter::resolve(invalid, options.clone()).await.is_err());
+    }
+    Ok(())
+}
 #[clumsy_compute_macros::test]
 async fn short_hub_body_is_not_published_and_retry_downloads_again() -> Result<()> {
     let bytes = b"complete model asset".to_vec();
     let hub = MockHub::with_files(BTreeMap::from([("asset.bin".to_owned(), bytes.clone())]))?;
     let dir = Directory::new()?;
     let mut options = hub.options(&dir.0);
-    options.subfolder.clear();
+    options.subfolder = None;
     hub.mode.store(5, Ordering::SeqCst);
     let first =
         clumsy_transformer::pretrained::HubFiles::resolve("clumsy-test/short-body", options.clone(), "asset.bin").await;
@@ -394,7 +455,7 @@ async fn unknown_or_redirect_body_size_does_not_reject_a_complete_asset() -> Res
         let hub = MockHub::with_files(BTreeMap::from([("asset.bin".to_owned(), bytes.clone())]))?;
         let dir = Directory::new()?;
         let mut options = hub.options(&dir.0);
-        options.subfolder.clear();
+        options.subfolder = None;
         hub.mode.store(mode, Ordering::SeqCst);
         let (_, path) =
             clumsy_transformer::pretrained::HubFiles::resolve("clumsy-test/unknown-size", options, "asset.bin").await?;
@@ -409,7 +470,7 @@ fn failed_hub_get_is_not_cached_even_when_the_size_matches() -> Result<()> {
     let hub = MockHub::with_files(BTreeMap::from([("asset.bin".to_owned(), b"denied".to_vec())]))?;
     let dir = Directory::new()?;
     let mut options = hub.options(&dir.0);
-    options.subfolder.clear();
+    options.subfolder = None;
     options.hub_runtime = HubRuntime::CurrentTokio;
     hub.mode.store(8, Ordering::SeqCst);
     current_tokio(async {
@@ -420,7 +481,7 @@ fn failed_hub_get_is_not_cached_even_when_the_size_matches() -> Result<()> {
             Some(hf_hub::HFError::AuthRequired { .. })
         ));
         options.local_files_only = true;
-        options.revision = COMMIT.into();
+        options.revision = Some(COMMIT.into());
         assert!(
             HubFiles::resolve("clumsy-test/auth", options, "asset.bin")
                 .await
@@ -459,7 +520,7 @@ async fn forbidden_hub_lookup_does_not_retry_a_cached_branch() -> Result<()> {
     let hub = MockHub::with_files(BTreeMap::from([("asset.bin".into(), b"cached".to_vec())]))?;
     let dir = Directory::new()?;
     let mut options = hub.options(&dir.0);
-    options.subfolder.clear();
+    options.subfolder = None;
     let resolve = || HubFiles::resolve("clumsy-test/forbidden", options.clone(), "asset.bin");
     resolve().await?;
     hub.mode.store(10, Ordering::SeqCst);
@@ -581,6 +642,58 @@ fn serve(
             b"HTTP/1.1 404 Not Found\r\nX-Error-Code: EntryNotFound\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
         )?;
     }
+    Ok(())
+}
+
+#[clumsy_compute_macros::test]
+#[ignore = "generated Whisper serving checkpoint"]
+async fn recognition_dispatch_keeps_the_configuration_and_its_snapshot() -> Result<()> {
+    use clumsy_transformer::{
+        pretrained::RootCheckpoint,
+        whisper::Transcriber,
+    };
+    let directory = Directory::new()?;
+    let source = fixture("whisper-serving");
+    let hub = MockHub::with_files(
+        [
+            "config.json",
+            "preprocessor_config.json",
+            "generation_config.json",
+            "tokenizer.json",
+            "tokenizer_config.json",
+            "model.safetensors",
+        ]
+        .into_iter()
+        .map(|name| Ok((name.to_owned(), fs::read(source.join(name))?)))
+        .collect::<Result<_>>()?,
+    )?;
+    hub.mode.store(3, Ordering::SeqCst); // Move main after the config lookup.
+    let mut options = hub.options(&directory.0);
+    let id = "clumsy-test/recognition";
+    assert!(RootCheckpoint::resolve(id, options.clone()).await.is_err());
+    options.subfolder = None;
+    for invalid in [
+        "https://hf.co/clumsy-test/recognition",
+        "clumsy-test/recognition/model.safetensors",
+    ] {
+        assert!(RootCheckpoint::resolve(invalid, options.clone()).await.is_err());
+    }
+    assert!(hub.requests.lock().unwrap().is_empty());
+    let checkpoint = RootCheckpoint::resolve(id, options).await?;
+    assert_eq!(checkpoint.model_type(), Some("whisper"));
+    let before = hub.requests.lock().unwrap().len();
+    // A second reader would now have to fetch config.json again or fail.
+    let cache = clumsy_transformer::pretrained::HubCache::model(&directory.0, id);
+    fs::remove_file(cache.snapshots.join(COMMIT).join("config.json"))?;
+    Transcriber::from_checkpoint(checkpoint).await?;
+    let requests = hub.requests.lock().unwrap();
+    let rest = &requests[before..];
+    assert!(rest.iter().any(|(_, path)| path.ends_with("/model.safetensors")));
+    assert!(
+        rest.iter()
+            .all(|(_, path)| path.contains(&format!("/resolve/{COMMIT}/")) && !path.ends_with("/config.json")),
+        "{rest:?}"
+    );
     Ok(())
 }
 

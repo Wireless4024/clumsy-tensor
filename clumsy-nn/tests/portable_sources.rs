@@ -33,14 +33,129 @@ fn value(name: &str, metadata: Option<HashMap<String, String>>) -> Result<Vec<u8
         metadata,
     )?)
 }
+
+#[test]
+fn saved_views_follow_the_inventory_not_the_reader() -> Result<()> {
+    use serde_json::json;
+    use std::rc::Rc;
+
+    let entry = json!({"name":"w", "role":"parameter", "dtype":DType::F32, "shape":[1]});
+    let state = json!({"format_version":1, "state":[entry], "aliases":{}, "metadata":{}});
+    let spec = ModelSpec::new(ModuleSpec::new("test", 1, ())?, DType::F32);
+    let model = json!({"model":spec, "state":[entry], "aliases":{"shared":"w"}});
+    let bytes = value(
+        "w",
+        Some(HashMap::from([
+            (STATE_METADATA_KEY.into(), state.to_string()),
+            (MODEL_METADATA_KEY.into(), model.to_string()),
+        ])),
+    )?;
+    let archive = SourceArchive::from_bytes(&bytes)?;
+    let mut fork = archive.fork().into_owned();
+    let saved = archive.saved_state()?;
+    assert!(Rc::ptr_eq(&saved, &fork.saved_state()?));
+    assert!(saved.aliases.is_empty());
+    assert_eq!(&*fork.inspect_model()?.state_info("shared")?.name, "w");
+    let extra = value("b", None)?;
+    fork.adopt(SourceArchive::from_bytes(&extra)?.into_owned(), |name| {
+        Some(name.clone())
+    })?;
+    assert!(fork.saved_state()?.state_info("b").is_ok());
+    assert!(
+        fork.inspect_model().is_err(),
+        "the old model no longer covers all tensors"
+    );
+    assert!(Rc::ptr_eq(&saved, &archive.saved_state()?));
+    assert_eq!(archive.stats().requested_bytes, 0);
+    let dense = archive.into_dense_parameters()?;
+    assert!(dense.saved_state().is_err());
+    assert_eq!(dense.inspect_model()?.model, Some(spec));
+    Ok(())
+}
+
+#[clumsy_compute_macros::test]
+async fn forks_share_only_the_ranges_of_common_shards() -> Result<()> {
+    let base = value("w", None)?;
+    let extra = value("b", None)?;
+    let mut original = SourceArchive::from_bytes(&base)?;
+    let common = original.range("w")?;
+    let mut fork = original.fork();
+    fork.adopt(SourceArchive::from_bytes(&extra)?, |name| Some(name.clone()))?;
+    let appended = fork.range("b")?;
+    let mut bytes = [0; 4];
+    assert!(original.read_range(&appended, &mut bytes).await.is_err());
+    original.adopt(SourceArchive::from_bytes(&extra)?, |name| Some(name.clone()))?;
+    assert!(original.read_range(&appended, &mut bytes).await.is_err());
+    assert_eq!(original.stats().requested_bytes, 0);
+    fork.into_owned().read_range(&common, &mut bytes).await?;
+    assert_eq!(bytes, 1f32.to_le_bytes());
+    Ok(())
+}
+
+#[test]
+fn native_schema_keys_enforce_their_own_wire_contracts() -> Result<()> {
+    use serde_json::json;
+    let entry = json!({"name":"w", "role":"parameter", "dtype":DType::F32, "shape":[1]});
+    let spec = ModelSpec::new(ModuleSpec::new("test", 1, ())?, DType::F32);
+    let state = json!({"format_version":1, "state":[entry], "aliases":{}, "metadata":{}});
+    let model = json!({"model":spec, "state":[entry]});
+    for (state, model) in [
+        (model.to_string(), state.to_string()),
+        (
+            json!({"format_version":1, "state":[entry]}).to_string(),
+            json!({"model":spec, "state":[entry], "metadata":null}).to_string(),
+        ),
+        (
+            format!(r#"{{"format_version":1,{}"#, &state.to_string()[1..]),
+            format!(r#"{{"state":[],{}"#, &model.to_string()[1..]),
+        ),
+    ] {
+        let bytes = value(
+            "w",
+            Some(HashMap::from([
+                (STATE_METADATA_KEY.into(), state),
+                (MODEL_METADATA_KEY.into(), model),
+            ])),
+        )?;
+        let archive = SourceArchive::from_bytes(&bytes)?;
+        assert!(archive.saved_state().is_err());
+        assert!(archive.inspect_model().is_err());
+    }
+    Ok(())
+}
+
 #[clumsy_compute_macros::test]
 async fn raw_inventory_needs_no_model_recipe() -> Result<()> {
     let f = Files::new("raw")?;
     let path = f.0.join("model.safetensors");
-    fs::write(&path, value("weight", None)?)?;
+    let weight = Tensor::from_slice_on(&[1f32, 2., 3., 4.], &[2, 2], &Device::Cpu)
+        .await?
+        .transpose(0, 1)?;
+    save_plain_safetensors(&path, [("weight", weight.clone())]).await?;
     assert!(
-        Model::inspect(&path).await.is_ok(),
-        "plain weights must support header-only inspection"
+        save_plain_safetensors(&path, [("__metadata__", weight.clone())])
+            .await
+            .is_err()
+    );
+    assert!(
+        save_plain_safetensors(&path, [("w", weight.clone()), ("w", weight)])
+            .await
+            .is_err()
+    );
+    let bytes = fs::read(&path)?;
+    let file = SafeTensors::deserialize(&bytes)?;
+    assert_eq!(
+        file.tensor("weight")?.data(),
+        [1f32, 3., 2., 4.].map(f32::to_le_bytes).as_flattened()
+    );
+    assert!(SourceArchive::from_bytes(&bytes)?.shards()[0].metadata.is_empty());
+    let inventory = Model::inspect(&path).await?;
+    assert_eq!(
+        serde_json::to_value(&inventory)?["reads"],
+        serde_json::json!({
+            "header_bytes": inventory.shards[0].header_bytes, "index_bytes": 0,
+            "requested_bytes": 0, "payload_bytes": 0
+        })
     );
     Ok(())
 }
@@ -225,11 +340,16 @@ async fn plain_run(f: &Files, device: Device) -> Result<()> {
     );
     assert!(!vb.allows_initialization());
     assert!(!vb.contains("missing")?);
-    assert!(vb.get_with_hints(&[2], "missing", Init::Zeros).await.is_err());
-    assert!(vb.get(&[3, 2], "shared.weight").await.is_err());
-    assert!(vb.with_dtype(DType::F64).get(&[2, 2], "shared.weight").await.is_err());
+    assert!(vb.get(&[2], "missing", Init::Zeros.into()).await.is_err());
+    assert!(vb.get(&[3, 2], "shared.weight", Default::default()).await.is_err());
+    assert!(
+        vb.with_dtype(DType::F64)
+            .get(&[2, 2], "shared.weight", Default::default())
+            .await
+            .is_err()
+    );
     let store = VarBuilder::from_store(model.store().clone(), DType::F32, device.clone());
-    assert!(store.get(&[2], "missing").await.is_err());
+    assert!(store.get(&[2], "missing", Default::default()).await.is_err());
     println!(
         "PLAIN_WEIGHTS_PASS {device:?}: unchanged shards + caller config, output [55,116], shared identities, unused state absent, no placement lookup"
     );
@@ -284,7 +404,7 @@ async fn plain_tensor_loading_preserves_dtype_until_explicit_conversion() -> Res
         )?,
     )?;
     let strict = VarBuilder::from_archive(SourceArchive::open(&f.0).await?, DType::F32, Device::Cpu);
-    assert!(strict.get(&[2, 2], "shared.weight").await.is_err());
+    assert!(strict.get(&[2, 2], "shared.weight", Default::default()).await.is_err());
     let mut source = SourceArchive::open(&f.0).await?;
     let stored = source.load_tensor("shared.weight", &Device::Cpu).await?;
     assert_eq!(stored.dtype(), DType::BF16);
@@ -306,9 +426,19 @@ async fn plain_tensor_loading_preserves_dtype_until_explicit_conversion() -> Res
     );
     assert!(source.load_tensor("missing", &Device::Cpu).await.is_err());
     let variables = VarBuilder::from_archive_with_cast(source.into_owned(), DType::BF16, DType::F32, Device::Cpu);
-    assert!(variables.get(&[3, 2], "shared.weight").await.is_err());
-    assert!(variables.get(&[2, 2], "unsupported.weight").await.is_err());
-    assert!(variables.get_with_hints(&[2], "missing", Init::Zeros).await.is_err());
+    assert!(
+        variables
+            .get(&[3, 2], "shared.weight", Default::default())
+            .await
+            .is_err()
+    );
+    assert!(
+        variables
+            .get(&[2, 2], "unsupported.weight", Default::default())
+            .await
+            .is_err()
+    );
+    assert!(variables.get(&[2], "missing", Init::Zeros.into()).await.is_err());
     let loaded = variables.get_existing("shared.weight").await?;
     assert_eq!(to_le_bytes(&loaded).await?, to_le_bytes(&weight).await?);
     let bindings = std::collections::BTreeMap::from([("weight".into(), "shared.weight".into())]);
@@ -342,7 +472,7 @@ async fn same_plain_checkpoint_runs_on_all_three_owners() -> Result<()> {
 }
 
 #[clumsy_compute_macros::test]
-async fn state_checkpoints_ignore_old_groups_and_ordinary_buffer_loading_stays_strict() -> Result<()> {
+async fn state_checkpoints_reject_old_groups_and_ordinary_buffer_loading_stays_strict() -> Result<()> {
     let f = plain_fixture("state-legacy")?;
     let vb = VarBuilder::from_archive(SourceArchive::open(&f.0).await?, DType::F32, Device::Cpu);
     vb.with_group("runtime", async |group| {
@@ -367,25 +497,33 @@ async fn state_checkpoints_ignore_old_groups_and_ordinary_buffer_loading_stays_s
     schema["groups"] = serde_json::json!({"compute":"hip(99)","members":["absent"]});
     metadata.insert(STATE_METADATA_KEY.into(), serde_json::to_string(&schema)?);
     let legacy = safetensors::serialize(SafeTensors::deserialize(&bytes)?.tensors(), Some(metadata))?;
-    let archive = SourceArchive::from_bytes(&legacy)?;
+    assert!(SourceArchive::from_bytes(&legacy)?.inspect_state().is_err());
+    assert!(
+        VarStore::from_safetensors(&legacy, Device::Cpu, LoadMode::Inference)
+            .await
+            .is_err()
+    );
+    let archive = SourceArchive::from_bytes(&bytes)?;
     let inventory = archive.inspect_state()?;
     assert_eq!(inventory.state.len(), 1);
     assert_eq!(inventory.state[0].name.as_ref(), "p");
     assert_eq!(inventory.state[0].dtype, DType::F32);
     assert!(inventory.groups.is_none() && inventory.model.is_none());
     assert_eq!(inventory.reads.payload_bytes, 0);
-    let loaded = VarStore::from_safetensors(&legacy, Device::Cpu, LoadMode::Inference).await?;
+    let loaded = VarStore::from_archive(archive, Device::Cpu, LoadMode::Inference).await?;
     assert!(loaded.residency_groups()?.is_empty());
     assert_eq!(loaded.to_safetensors().await?, bytes);
     let grouped = VarBuilder::from_store(loaded.clone(), DType::F32, Device::Cpu);
     grouped
         .with_group("new-runtime-group", async |v| {
-            v.get(&[1], "p").await?;
+            v.get(&[1], "p", Default::default()).await?;
             Ok(())
         })
         .await?;
     loaded.get_mutable("p")?.fill(9f32).await?;
-    loaded.restore_safetensors(&legacy).await?;
+    assert!(loaded.restore_safetensors(&legacy).await.is_err());
+    assert_eq!(loaded.get("p")?.as_slice::<f32>()?, [9.]);
+    loaded.restore_safetensors(&bytes).await?;
     assert_eq!(loaded.get("p")?.as_slice::<f32>()?, [3.]);
     assert_eq!(loaded.residency_groups()?.len(), 1);
     Ok(())

@@ -71,6 +71,7 @@ pub use export::{
     ExportOptions,
     ExportPlan,
     ExportReport,
+    ExportRequest,
     ExportStage,
     ExportStatus,
     ExportTensorPlan,
@@ -123,8 +124,7 @@ struct Runtime {
     // An archive-derived default covers all declared weights, including newly
     // initialized factors. Caller-supplied ceilings are never expanded.
     source_sized_owners: Vec<bool>,
-    schema: Option<BTreeMap<Rc<str>, StateInfo>>,
-    aliases: crate::StateAliases,
+    schema: Option<Rc<crate::SavedState>>,
     regions: BTreeMap<Rc<str>, (StateInfo, SourceRange)>,
     presence: BTreeSet<Rc<str>>,
     names: BTreeMap<Rc<str>, usize>,
@@ -174,7 +174,6 @@ struct Group {
 #[derive(Clone, Debug, Serialize)]
 pub struct PlacementStats {
     pub source: ArchiveReadStats,
-    pub io: crate::SourceIoStats,
     pub resident_weight_bytes: BTreeMap<String, u64>,
     pub cache: CacheStats,
     pub outer_acquisitions: u64,
@@ -301,7 +300,6 @@ impl Placement {
                     source,
                     source_sized_owners: Vec::new(),
                     schema: None,
-                    aliases: BTreeMap::new(),
                     regions: BTreeMap::new(),
                     presence: BTreeSet::new(),
                     names: BTreeMap::new(),
@@ -327,6 +325,16 @@ impl Placement {
             }),
         })
     }
+    /// Load dense safetensors or a native state checkpoint. Native metadata
+    /// selects representation and aliases, never devices or residency.
+    pub fn from_archive(source: SourceArchive<'static>, owners: Vec<PlacementOwner>) -> Result<Self> {
+        if source.has_schema(crate::STATE_METADATA_KEY) {
+            let saved = source.saved_state()?;
+            Self::with_schema(source, saved, owners)
+        } else {
+            Self::new(source, owners)
+        }
+    }
     /// Explicit portable state/representation schema for Q8 and canonical aliases.
     /// It declares numerical meaning, never device policy. Mutable buffers cannot
     /// be requested through the immutable logical-weight path.
@@ -337,12 +345,20 @@ impl Placement {
         owners: Vec<PlacementOwner>,
     ) -> Result<Self> {
         crate::model::archive::validate_state(&mut state, &mut aliases, &source)?;
+        let saved = crate::SavedState {
+            state: state.into_boxed_slice(),
+            aliases,
+            metadata: BTreeMap::new(),
+        };
+        Self::with_schema(source, Rc::new(saved), owners)
+    }
+    fn with_schema(
+        source: SourceArchive<'static>,
+        saved: Rc<crate::SavedState>,
+        owners: Vec<PlacementOwner>,
+    ) -> Result<Self> {
         let placement = Self::new(source, owners)?;
-        {
-            let mut runtime = placement.inner.runtime.borrow_mut();
-            runtime.schema = Some(state.into_iter().map(|s| (s.name.clone(), s)).collect());
-            runtime.aliases = aliases;
-        }
+        placement.inner.runtime.borrow_mut().schema = Some(saved);
         Ok(placement)
     }
     pub fn builder(&self, dtype: DType) -> Result<VarBuilder> {
@@ -365,6 +381,20 @@ impl Placement {
     }
     pub fn groups(&self) -> Result<Vec<ResidencyGroup>> {
         self.inner.groups.snapshot()
+    }
+    /// Require dense source storage of `dtype` for the weights declared so far.
+    /// Other components in the same archive need not use that representation.
+    pub fn require_dense_weights(&self, dtype: DType) -> Result<()> {
+        let runtime = self.inner.runtime.try_borrow().context("placement store is borrowed")?;
+        for entry in &runtime.entries {
+            let info = &entry.info;
+            ensure!(
+                info.dtype == dtype && info.encoding.is_none(),
+                "weight {} must have dense {dtype:?} storage",
+                info.name
+            );
+        }
+        Ok(())
     }
     /// Freeze declarations; reserve protected footprints and check whole streamed groups.
     /// No profile means first supplied owner, resident policy. Validation failure
@@ -728,7 +758,6 @@ impl Placement {
         };
         Ok(PlacementStats {
             source: runtime.source.stats(),
-            io: runtime.source.io_stats(),
             resident_weight_bytes: bytes,
             cache,
             outer_acquisitions: runtime.outer_acquisitions,
@@ -824,7 +853,13 @@ impl Runtime {
         Ok(())
     }
     fn canonical<'a>(&'a self, name: &'a str) -> &'a str {
-        self.aliases.get(name).map_or(name, AsRef::as_ref)
+        self.schema
+            .as_ref()
+            .and_then(|saved| saved.aliases.get(name))
+            .map_or(name, AsRef::as_ref)
+    }
+    fn aliases(&self) -> impl Iterator<Item = (&Rc<str>, &Rc<str>)> {
+        self.schema.iter().flat_map(|saved| &saved.aliases)
     }
     fn stored_name(&self, name: &str) -> Option<Rc<str>> {
         let name = self.canonical(name);
@@ -847,12 +882,12 @@ impl Runtime {
         Ok(())
     }
 }
-impl Backend for Placement {
+impl crate::BackendInfo for Placement {
     fn weight_bindings(&self) -> Rc<crate::StateAliases> {
         let runtime = self.inner.runtime.borrow();
         let mut bindings = runtime.source.weight_bindings();
         // A replay backend holds canonical leaves, not the original state aliases.
-        for (alias, target) in &runtime.aliases {
+        for (alias, target) in runtime.aliases() {
             if bindings.contains_key(alias) {
                 Rc::make_mut(&mut bindings).insert(alias.clone(), target.clone());
             }
@@ -884,12 +919,6 @@ impl Backend for Placement {
     fn execution_group(&self, name: &str) -> Result<Option<ExecutionGroup>> {
         Ok(Some(self.group(name)?))
     }
-    async fn get(&self, _: &Request<'_>, _: Option<Initialization<'_>>) -> Result<Tensor> {
-        self.reject_tensor()
-    }
-    async fn get_existing(&self, _: &str) -> Result<Tensor> {
-        self.reject_tensor()
-    }
     fn contains(&self, name: &str) -> Result<bool> {
         let mut runtime = self
             .inner
@@ -902,6 +931,14 @@ impl Backend for Placement {
             return Ok(true);
         }
         Ok(false)
+    }
+}
+impl Backend for Placement {
+    async fn get(&self, _: &Request<'_>, _: Option<Initialization<'_>>) -> Result<Tensor> {
+        self.reject_tensor()
+    }
+    async fn get_existing(&self, _: &str) -> Result<Tensor> {
+        self.reject_tensor()
     }
     async fn get_weight(
         &self,
@@ -936,20 +973,11 @@ impl Backend for Placement {
         let mut info = if let Some((info, _)) = &region {
             info.clone()
         } else if let Some(schema) = &runtime.schema {
-            schema
-                .get(&name)
-                .with_context(|| format!("missing logical state {name}"))?
-                .clone()
+            schema.state_info(&name)?.clone()
         } else {
             StateInfo {
-                name: name.clone(),
-                role: request.role,
-                dtype: request.dtype,
-                shape: request.shape.to_vec(),
                 encoding: hf_fp8.as_ref().map(|weight| weight.format),
-                policy: None,
-                gradient_dtype: None,
-                held: None,
+                ..StateInfo::dense(name.clone(), request.role, request.dtype, request.shape.to_vec())
             }
         };
         info.validate_gradient()?;
@@ -968,7 +996,7 @@ impl Backend for Placement {
             ValueSource::Contiguous(range.clone())
         } else if let Some(weight) = hf_fp8 {
             ensure!(
-                runtime.source.tensor(&name)?.shape == info.shape,
+                runtime.source.tensor(&name)?.shape.as_ref() == info.shape,
                 "HF FP8 weight shape mismatch for {name}"
             );
             ensure!(
@@ -991,13 +1019,13 @@ impl Backend for Placement {
                 ensure!(
                     encoding.supports_decode(info.dtype)
                         && physical.dtype == safetensors::Dtype::U8
-                        && physical.shape == [encoding.bytes_for_shape(&info.shape)?],
+                        && physical.shape.as_ref() == [encoding.bytes_for_shape(&info.shape)?],
                     "invalid encoded logical descriptor {name}"
                 );
             } else {
                 let (dtype, shape) = crate::checkpoint::file_layout(info.dtype, &info.shape)?;
                 ensure!(
-                    physical.dtype == dtype && physical.shape == shape,
+                    physical.dtype == dtype && physical.shape.as_ref() == shape,
                     "plain-weight dtype/shape mismatch for {name}"
                 );
             }

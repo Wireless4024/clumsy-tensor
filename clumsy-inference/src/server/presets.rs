@@ -1,11 +1,8 @@
 //! Curated acquisition recipes describe Hub identity, never transport URLs.
 use super::*;
+use std::collections::BTreeSet;
 #[cfg(feature = "hf-hub")]
 use std::fs;
-use std::{
-    collections::BTreeSet,
-    path::Path,
-};
 
 #[derive(Clone, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -108,32 +105,20 @@ impl Recipe {
         ensure!(!self.repositories.is_empty(), "preset has no repositories");
         let mut repositories = BTreeSet::new();
         for repo in &self.repositories {
-            let parts: Vec<_> = repo.repository.split('/').collect();
             ensure!(
-                parts.len() == 2
-                    && parts.iter().all(|part| !part.is_empty()
-                        && *part != "."
-                        && *part != ".."
-                        && part.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))),
+                pretrained::is_repository(&repo.repository),
                 "invalid preset repository ID"
             );
             ensure!(repositories.insert(&repo.repository), "duplicate preset repository");
             ensure!(
-                repo.revision.len() == 40 && repo.revision.bytes().all(|b| b.is_ascii_hexdigit()),
+                pretrained::is_commit(&repo.revision),
                 "preset revision must be an immutable Hub commit"
             );
             let mut files = BTreeSet::new();
             ensure!(!repo.files.is_empty(), "preset repository has no files");
             for file in &repo.files {
                 ensure!(
-                    !file.path.is_empty()
-                        && !file.path.contains('\\')
-                        && file.bytes > 0
-                        && file.path.split('/').all(|p| !p.is_empty() && p != "." && p != "..")
-                        && Path::new(&file.path)
-                            .components()
-                            .all(|p| matches!(p, std::path::Component::Normal(_)))
-                        && files.insert(&file.path),
+                    clumsy_nn::is_asset_path(&file.path) && file.bytes > 0 && files.insert(&file.path),
                     "invalid or duplicate preset file"
                 );
             }
@@ -188,13 +173,10 @@ pub(super) fn list() -> Value {
 struct RequestPreset {
     preset: String,
     profile: Option<String>,
-    #[serde(default, deserialize_with = "provided_path")]
+    #[serde(default, deserialize_with = "configuration::provided")]
     cache_dir: Option<Option<PathBuf>>,
     #[serde(default)]
     offline: bool,
-}
-fn provided_path<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Option<Option<PathBuf>>, D::Error> {
-    Option::<PathBuf>::deserialize(d).map(Some)
 }
 #[derive(Clone, Serialize)]
 pub(super) struct Selection {
@@ -257,7 +239,7 @@ async fn resolve_assets(selection: &Selection, progress: LoadProgress) -> Result
         let hub = HubFiles::new(
             &repo.repository,
             PretrainedOptions {
-                revision: repo.revision.clone(),
+                revision: Some(repo.revision.as_str().into()),
                 cache_dir: selection.cache_dir.clone(),
                 local_files_only: selection.offline,
                 progress: Some(progress.clone()),
@@ -278,7 +260,14 @@ async fn resolve_assets(selection: &Selection, progress: LoadProgress) -> Result
                 file.path
             );
             if file.path.ends_with(".json") {
-                let _: Value = serde_json::from_slice(&fs::read(&path)?)
+                use clumsy_nn::Sidecar;
+                let sidecar = match file.path.rsplit('/').next() {
+                    Some("tokenizer.json" | "vocab.json") => Sidecar::Tokenizer,
+                    Some("tokenizer_config.json") => Sidecar::TokenizerConfig,
+                    _ => Sidecar::Config,
+                };
+                let _: Value = sidecar
+                    .json(&path)
                     .with_context(|| format!("invalid JSON asset {}", file.path))?;
             }
             assets.push(ResolvedAsset {
@@ -363,18 +352,10 @@ pub(super) async fn handle(
 #[cfg(all(test, feature = "hf-hub"))]
 mod tests {
     use super::*;
+    use crate::server::fixture::Directory;
     #[test]
     fn cached_recipe_resolves_independent_sources_without_rewriting_intent() -> Result<()> {
-        struct Directory(PathBuf);
-        impl Drop for Directory {
-            fn drop(&mut self) {
-                let _ = fs::remove_dir_all(&self.0);
-            }
-        }
-        let root = Directory(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../target").join(
-            format!("recipe-sources-{}-{}", std::process::id(),
-                std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_nanos()),
-        ));
+        let root = Directory::new()?;
         let cache = root.0.join("cache");
         let revision = "0123456789abcdef0123456789abcdef01234567";
         let snapshot = cache.join(format!("models--test--image/snapshots/{revision}"));
@@ -566,16 +547,7 @@ mod tests {
 
     #[test]
     fn cache_selection_inherits_saved_location_and_supports_null_reset() -> Result<()> {
-        struct Directory(PathBuf);
-        impl Drop for Directory {
-            fn drop(&mut self) {
-                let _ = fs::remove_dir_all(&self.0);
-            }
-        }
-        let root = Directory(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../target").join(
-            format!("recipe-selection-{}-{}", std::process::id(),
-                std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_nanos()),
-        ));
+        let root = Directory::new()?;
         let cache = root.0.join("cache");
         let mut profile = image_profiles::Profile::resolve(
             Some(&root.0),
@@ -614,16 +586,7 @@ mod tests {
     }
     #[test]
     fn complete_pinned_assets_are_required_before_publishing_a_profile() -> Result<()> {
-        struct Directory(PathBuf);
-        impl Drop for Directory {
-            fn drop(&mut self) {
-                let _ = fs::remove_dir_all(&self.0);
-            }
-        }
-        let root = Directory(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../target").join(
-            format!("recipe-cache-{}-{}",
-            std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_nanos()),
-        ));
+        let root = Directory::new()?;
         let commit = "0123456789abcdef0123456789abcdef01234567";
         let mut recipe = find("qwen-image-2.1-q8-gguf")?;
         assert_eq!(

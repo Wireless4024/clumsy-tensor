@@ -197,9 +197,9 @@ impl Kernel for Normalize {
     }
 
     async fn apply(self, inputs: &[Tensor], _: &[PieceSet]) -> Result<Tensor> {
-        Norm::ordinary(self.0, builder::<Self>(inputs), WeightLayout::Hf)
+        load_norm(self.0, builder::<Self>(inputs), WeightLayout::Hf)
             .await?
-            .forward(&inputs[0])
+            .forward_single(&inputs[0])
             .await
     }
 }
@@ -212,28 +212,29 @@ fn sum(count: usize, inputs: impl Into<Box<[Option<UnitAxis>]>>) -> UnitFamily {
     }
 }
 
-impl Kernel for GatedMlpConfig {
+impl Kernel for MlpConfig {
     const KEY: &'static str = "qwen3_5.mlp";
     const INPUTS: &'static [&'static str] = &["hidden", "gate_proj.weight", "up_proj.weight", "down_proj.weight"];
 
     fn partition(&self) -> Option<UnitFamily> {
         Some(sum(
-            self.intermediate_size,
+            self.intermediate_size.get(),
             [None, Some(axis(0, 1)), Some(axis(0, 1)), Some(axis(1, 1))],
         ))
     }
 
     fn declare(&self, inputs: &[LogicalTensor]) -> Result<LocalDeclaration> {
-        let (h, m) = (self.hidden_size, self.intermediate_size);
+        let (h, m) = (self.hidden_size.get(), self.intermediate_size.get());
         hidden(self, inputs, h, &[&[m, h], &[m, h], &[h, m]])
     }
 
     async fn apply(mut self, inputs: &[Tensor], units: &[PieceSet]) -> Result<Tensor> {
-        self.intermediate_size = units[1].len();
-        let mlp = GatedMlp::load(builder::<Self>(inputs), &self).await?;
+        self.intermediate_size = units[1].len().try_into()?;
+        let h = self.hidden_size.get();
+        let mlp = self.load(builder::<Self>(inputs)).await?;
         let x = &inputs[0];
-        let rows = x.reshape(&[x.numel() / self.hidden_size, self.hidden_size])?;
-        mlp.forward(&rows).await?.reshape(&x.shape())
+        let rows = x.reshape(&[x.numel() / h, h])?;
+        mlp.forward_single(&rows).await?.reshape(&x.shape())
     }
 }
 
@@ -321,13 +322,11 @@ impl<const BIAS: bool> Kernel for Heads<BIAS> {
         c.num_key_value_heads = units[1].len();
         let x = &inputs[0];
         let frequencies = Frequencies::from_config(&ROPE, &rope, c.head_dim)?;
-        let positions: Box<[_]> = (0..u32::try_from(x.layout().dim(1))?)
-            .map(|position| [position; 3])
-            .collect();
-        let rotary = Rotary::new(
+        let positions = (0..u32::try_from(x.layout().dim(1))?).map(|position| [position; 3]);
+        let rotary = Rotary::mrope(
             &frequencies,
-            rope.mrope_section,
-            &positions,
+            rope.mrope_section.unwrap_or(DEFAULT_SECTIONS),
+            positions,
             &x.device().to_owned(),
             false,
         )

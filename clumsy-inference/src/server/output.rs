@@ -15,29 +15,60 @@ pub(super) const MAX_IMAGE_BASE64_BYTES: usize = image_generation::TOOL_PNG_LIMI
 // The envelope allowance is separate from the existing bounded text history.
 pub(super) const IMAGE_RESPONSE_BYTES: u64 = 12 * MAX_IMAGE_BASE64_BYTES as u64 + 1024 * 1024;
 
+/// Each reservation owns just its counter. The limit is supplied at admission:
+/// an embedding configuration can change while older responses are still live.
+pub(super) trait ByteBudget: Clone {
+    fn managed_bytes(&self) -> u64;
+    fn try_update(&self, update: impl Fn(u64) -> Option<u64>) -> bool;
+    fn release(&self, bytes: u64);
+
+    fn reserve_bytes(&self, bytes: u64, limit: u64) -> Option<Lease<Self>> {
+        self.try_update(|used| used.checked_add(bytes).filter(|&next| next <= limit))
+            .then(|| Lease {
+                budget: self.clone(),
+                bytes,
+            })
+    }
+}
+
+impl ByteBudget for Arc<AtomicU64> {
+    fn managed_bytes(&self) -> u64 {
+        self.load(Ordering::Acquire)
+    }
+    fn try_update(&self, update: impl Fn(u64) -> Option<u64>) -> bool {
+        self.as_ref()
+            .try_update(Ordering::AcqRel, Ordering::Acquire, update)
+            .is_ok()
+    }
+    fn release(&self, bytes: u64) {
+        self.fetch_sub(bytes, Ordering::AcqRel);
+    }
+}
+
+#[derive(Clone)]
 pub(super) struct Budget {
     capacity: usize,
-    bytes: AtomicU64,
-    image_bytes: AtomicU64,
-    embedding_bytes: AtomicU64,
+    speech: Arc<AtomicU64>,
+    images: Arc<AtomicU64>,
+    embeddings: Arc<AtomicU64>,
 }
 impl Budget {
-    pub fn new(capacity: usize) -> Arc<Self> {
-        Arc::new(Self {
+    pub fn new(capacity: usize) -> Self {
+        Self {
             capacity,
-            bytes: AtomicU64::new(0),
-            image_bytes: AtomicU64::new(0),
-            embedding_bytes: AtomicU64::new(0),
-        })
+            speech: Arc::default(),
+            images: Arc::default(),
+            embeddings: Arc::default(),
+        }
     }
     pub fn managed_bytes(&self) -> u64 {
-        self.bytes
-            .load(Ordering::Acquire)
-            .saturating_add(self.image_bytes.load(Ordering::Acquire))
-            .saturating_add(self.embedding_bytes.load(Ordering::Acquire))
+        self.speech
+            .managed_bytes()
+            .saturating_add(self.images.managed_bytes())
+            .saturating_add(self.embeddings.managed_bytes())
     }
     #[cfg(any(feature = "audio-io", test))]
-    pub fn reserve(self: &Arc<Self>, bytes: u64) -> Result<Lease, ApiError> {
+    pub fn reserve(&self, bytes: u64) -> Result<Lease, ApiError> {
         let limit = u64::try_from(self.capacity)
             .ok()
             .and_then(|slots| slots.checked_mul(crate::synthesize::MAX_WAV_BYTES as u64))
@@ -48,24 +79,15 @@ impl Budget {
                 "speech output exceeds the bounded WAV limit",
             ));
         }
-        self.bytes
-            .try_update(Ordering::AcqRel, Ordering::Acquire, |used| {
-                used.checked_add(bytes).filter(|&next| next <= limit)
-            })
-            .map_err(|_| {
-                ApiError::new(
-                    StatusCode::TOO_MANY_REQUESTS,
-                    "speech_output_busy",
-                    "wait for previous speech responses to finish before requesting more audio",
-                )
-            })?;
-        Ok(Lease {
-            budget: self.clone(),
-            bytes,
-            kind: Kind::Speech,
+        self.speech.reserve_bytes(bytes, limit).ok_or_else(|| {
+            ApiError::new(
+                StatusCode::TOO_MANY_REQUESTS,
+                "speech_output_busy",
+                "wait for previous speech responses to finish before requesting more audio",
+            )
         })
     }
-    pub fn reserve_embedding(self: &Arc<Self>, bytes: u64, maximum: u64) -> Result<Lease, ApiError> {
+    pub fn reserve_embedding(&self, bytes: u64, maximum: u64) -> Result<Lease, ApiError> {
         let limit = (self.capacity as u64)
             .checked_mul(maximum)
             .ok_or_else(|| ApiError::internal("embedding response capacity overflow"))?;
@@ -75,49 +97,32 @@ impl Budget {
                 "embedding response exceeds its configured budget",
             ));
         }
-        self.embedding_bytes
-            .try_update(Ordering::AcqRel, Ordering::Acquire, |used| {
-                used.checked_add(bytes).filter(|&next| next <= limit)
-            })
-            .map_err(|_| {
-                ApiError::new(
-                    StatusCode::TOO_MANY_REQUESTS,
-                    "embedding_output_busy",
-                    "wait for previous embedding responses to finish",
-                )
-            })?;
-        Ok(Lease {
-            budget: self.clone(),
-            bytes,
-            kind: Kind::Embedding,
+        self.embeddings.reserve_bytes(bytes, limit).ok_or_else(|| {
+            ApiError::new(
+                StatusCode::TOO_MANY_REQUESTS,
+                "embedding_output_busy",
+                "wait for previous embedding responses to finish",
+            )
         })
     }
-    fn reserve_image(self: &Arc<Self>) -> Result<ImageLease, ApiError> {
+    fn reserve_image(&self) -> Result<Lease, ApiError> {
         let limit = u64::try_from(self.capacity)
             .ok()
             .and_then(|slots| slots.checked_mul(IMAGE_RESPONSE_BYTES))
             .ok_or_else(|| ApiError::internal("image response capacity overflow"))?;
-        self.image_bytes
-            .try_update(Ordering::AcqRel, Ordering::Acquire, |used| {
-                used.checked_add(IMAGE_RESPONSE_BYTES).filter(|&next| next <= limit)
-            })
-            .map_err(|_| {
-                ApiError::new(
-                    StatusCode::TOO_MANY_REQUESTS,
-                    "image_output_busy",
-                    "wait for previous image responses to finish before requesting another image",
-                )
-            })?;
-        Ok(ImageLease {
-            budget: self.clone(),
-            bytes: IMAGE_RESPONSE_BYTES,
+        self.images.reserve_bytes(IMAGE_RESPONSE_BYTES, limit).ok_or_else(|| {
+            ApiError::new(
+                StatusCode::TOO_MANY_REQUESTS,
+                "image_output_busy",
+                "wait for previous image responses to finish before requesting another image",
+            )
         })
     }
     pub fn status(&self) -> Value {
         json!({"managed_bytes":self.managed_bytes(),"response_slots":self.capacity,
             "max_bytes_per_response":crate::synthesize::MAX_WAV_BYTES,
-            "image_managed_bytes":self.image_bytes.load(Ordering::Acquire),
-            "embedding_managed_bytes":self.embedding_bytes.load(Ordering::Acquire),
+            "image_managed_bytes":self.images.managed_bytes(),
+            "embedding_managed_bytes":self.embeddings.managed_bytes(),
             "max_image_bytes_per_response":IMAGE_RESPONSE_BYTES})
     }
 }
@@ -126,10 +131,10 @@ impl Budget {
 /// after streaming starts remain visible to every logical response owner.
 #[derive(Clone, Default)]
 pub(super) struct Retention {
-    leases: Rc<RefCell<Vec<Arc<ImageLease>>>>,
+    leases: Rc<RefCell<Vec<Arc<Lease>>>>,
 }
 impl Retention {
-    pub fn reserve_image(&self, budget: &Arc<Budget>) -> Result<(), ApiError> {
+    pub fn reserve_image(&self, budget: &Budget) -> Result<(), ApiError> {
         self.leases.borrow_mut().push(Arc::new(budget.reserve_image()?));
         Ok(())
     }
@@ -140,48 +145,18 @@ impl Retention {
         if leases.is_empty() {
             Bytes::from(bytes)
         } else {
-            Bytes::from_owner(RetainedBytes { bytes, _leases: leases })
+            owned(bytes, leases)
         }
     }
 }
-struct ImageLease {
-    budget: Arc<Budget>,
-    bytes: u64,
-}
-impl Drop for ImageLease {
-    fn drop(&mut self) {
-        self.budget.image_bytes.fetch_sub(self.bytes, Ordering::AcqRel);
-    }
-}
-struct RetainedBytes {
-    // Release backing before its charge, including the last Hyper frame/slice.
-    bytes: Vec<u8>,
-    _leases: Vec<Arc<ImageLease>>,
-}
-impl AsRef<[u8]> for RetainedBytes {
-    fn as_ref(&self) -> &[u8] {
-        &self.bytes
-    }
-}
 
-enum Kind {
-    #[cfg(any(feature = "audio-io", test))]
-    Speech,
-    Embedding,
-}
-pub(super) struct Lease {
-    budget: Arc<Budget>,
+pub(super) struct Lease<B: ByteBudget = Arc<AtomicU64>> {
+    budget: B,
     bytes: u64,
-    kind: Kind,
 }
-impl Drop for Lease {
+impl<B: ByteBudget> Drop for Lease<B> {
     fn drop(&mut self) {
-        let counter = match self.kind {
-            #[cfg(any(feature = "audio-io", test))]
-            Kind::Speech => &self.budget.bytes,
-            Kind::Embedding => &self.budget.embedding_bytes,
-        };
-        counter.fetch_sub(self.bytes, Ordering::AcqRel);
+        self.budget.release(self.bytes);
     }
 }
 impl Lease {
@@ -189,16 +164,19 @@ impl Lease {
         if bytes.capacity() as u64 > self.bytes {
             return Err(ApiError::internal("response allocation exceeds its reservation"));
         }
-        Ok(Bytes::from_owner(Owned { bytes, _lease: self }))
+        Ok(owned(bytes, self))
     }
 }
-struct Owned {
+pub(super) fn owned(bytes: Vec<u8>, lease: impl Send + 'static) -> Bytes {
+    Bytes::from_owner(Owned { bytes, _lease: lease })
+}
+struct Owned<L> {
     // Field drop order frees backing before releasing its charge. No local Rc,
     // numerical owner or FIFO lease crosses into the Send byte owner.
     bytes: Vec<u8>,
-    _lease: Lease,
+    _lease: L,
 }
-impl AsRef<[u8]> for Owned {
+impl<L> AsRef<[u8]> for Owned<L> {
     fn as_ref(&self) -> &[u8] {
         &self.bytes
     }
@@ -336,8 +314,10 @@ mod tests {
         Ok(())
     }
 
-    fn image_item() -> Value {
-        json!({"id":"img_retained","type":"image_generation_call","status":"completed","result":"cG5n"})
+    fn image_item() -> response::Item {
+        response::Item::Image(Rc::new(
+            json!({"id":"img_retained","type":"image_generation_call","status":"completed","result":"cG5n"}),
+        ))
     }
 
     #[clumsy_compute_macros::test]
@@ -351,7 +331,13 @@ mod tests {
             operation.emit(engine::Event::Item(image_item()))?;
             assert!(
                 done.send(Ok(engine::Completed {
-                    response: json!({"id":operation.meta.id,"status":"completed","output":[image_item()]}),
+                    response: response::Body::Generation(response::Generation {
+                        meta: operation.meta.clone(),
+                        items: Box::new([image_item()]),
+                        usage: Default::default(),
+                        incomplete: None,
+                        plans: Box::new([])
+                    }),
                     metrics: engine::Metrics::default(),
                     retention: operation.retention.clone(),
                 }))
@@ -362,7 +348,8 @@ mod tests {
             let listener = clumsy_runtime::net::TcpListener::bind("127.0.0.1:0").await?;
             let _client = clumsy_runtime::net::TcpStream::connect(listener.local_addr()?).await?;
             let (peer, _) = listener.accept().await?;
-            let response = transport::respond(output, stream, LocalSocket::new(peer), false, None).await?;
+            let response =
+                transport::respond(output, stream, LocalSocket::new(peer), transport::View::Responses).await?;
             let mut body = response.into_body();
             let mut frames = Vec::new();
             while let Some(frame) = body.frame().await {
@@ -420,7 +407,7 @@ mod tests {
         let listener = clumsy_runtime::net::TcpListener::bind("127.0.0.1:0").await?;
         let _client = clumsy_runtime::net::TcpStream::connect(listener.local_addr()?).await?;
         let (peer, _) = listener.accept().await?;
-        let mut body = transport::respond(output, true, LocalSocket::new(peer), false, None)
+        let mut body = transport::respond(output, true, LocalSocket::new(peer), transport::View::Responses)
             .await?
             .into_body();
         let image = loop {

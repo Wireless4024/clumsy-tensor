@@ -130,11 +130,11 @@ impl LogMelFrontend {
     fn validate_waveform(&self, waveform: &Tensor) -> Result<()> {
         ensure!(
             waveform.dtype() == DType::F32 && waveform.quantization().is_none(),
-            "Audio audio must be dense F32"
+            "Audio must be dense F32"
         );
         ensure!(
             waveform.device().same_device(&self.device()),
-            "Audio audio and frontend must share an owner"
+            "Audio and frontend must share an owner"
         );
         ensure!(!waveform.requires_grad(), "Audio preprocessing is forward-only");
         Ok(())

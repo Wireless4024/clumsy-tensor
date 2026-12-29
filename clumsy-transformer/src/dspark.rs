@@ -27,6 +27,7 @@ pub(crate) mod inference;
 pub mod training;
 
 use crate::qwen::dense;
+use crate::rotary::Rotary;
 use anyhow::{
     Context,
     Result,
@@ -52,8 +53,7 @@ use serde::Deserialize;
 /// The scope a DSpark draft model's tensors take in the archive of the model
 /// it drafts for.
 pub(crate) const SCOPE: &str = "dspark.";
-/// The index-metadata key of that archive which holds the draft model's
-/// `config.json`.
+/// The portable document holding the draft model's `config.json`.
 pub(crate) const CONFIG_KEY: &str = "clumsy.dspark.config";
 
 /// The `config.json` of a DSpark draft model, as the `speculators` library
@@ -180,8 +180,6 @@ impl Config {
 /// The paged attention history one sequence's drafting uses: `layers` cache
 /// layers from `first` on, each `[kv_heads, head_dim]` per position.
 type History<'a> = dense::History<'a>;
-/// Rotation tables of the rows one pass reads or writes.
-type Rotary = dense::Rotary;
 
 /// A loaded DSpark draft model. It keeps no state: the history a call names
 /// holds the context it has read.
@@ -243,13 +241,26 @@ impl Drafter {
                 let markov = variables.pp("markov_head");
                 Ok((
                     markov
-                        .get_weight(&[target_vocab, config.markov_rank], "markov_w1.weight")
+                        .get_weight(
+                            &[target_vocab, config.markov_rank],
+                            "markov_w1.weight",
+                            Default::default(),
+                        )
                         .await?,
                     markov
-                        .get_weight(&[draft_vocab, config.markov_rank], "markov_w2.weight")
+                        .get_weight(
+                            &[draft_vocab, config.markov_rank],
+                            "markov_w2.weight",
+                            Default::default(),
+                        )
                         .await?,
                     if let Some(width) = offset_width {
-                        Some(variables.with_dtype(DType::I64).get_weight(&[width], "d2t").await?)
+                        Some(
+                            variables
+                                .with_dtype(DType::I64)
+                                .get_weight(&[width], "d2t", Default::default())
+                                .await?,
+                        )
                     } else {
                         None
                     },
@@ -322,7 +333,7 @@ impl Drafter {
     }
     /// Rotation tables of `count` rows at positions from `start` on.
     async fn rotary(&self, start: usize, count: usize, device: &Device) -> Result<Rotary> {
-        Rotary::paired(&self.transformer, start, count, device).await
+        self.transformer.paired_rotary(start, count, device).await
     }
     /// Append `context` rows, from [`Self::context`], to `history` at positions
     /// from `start` on. A query attends to them and to nothing else of those

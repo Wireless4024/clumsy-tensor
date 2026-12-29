@@ -49,10 +49,10 @@ pub async fn embedding(num_embeddings: usize, embedding_dim: usize, variables: V
                 "unsupported Embedding value dtype"
             );
             let weight = variables
-                .get_weight_with_hints(
+                .get_weight(
                     &[num_embeddings, embedding_dim],
                     "weight",
-                    Init::Normal { mean: 0., std: 1. },
+                    Init::Normal { mean: 0., std: 1. }.into(),
                 )
                 .await?;
             ensure!(weight.quantization().is_none(), "Embedding weights must remain dense");

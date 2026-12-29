@@ -170,7 +170,7 @@ impl Bias {
     async fn new(vb: VarBuilder) -> Result<Self> {
         vb.with_group("expert", async |vb| {
             Ok(Self {
-                weight: vb.get_weight(&[1], "weight").await?,
+                weight: vb.get_weight(&[1], "weight", Default::default()).await?,
                 group: vb.execution_group()?,
             })
         })
@@ -487,7 +487,7 @@ impl ManualModule {
     async fn new(vb: VarBuilder) -> Result<Self> {
         vb.with_group("expert", async |vb| {
             Ok(Self {
-                weight: vb.get_weight(&[2], "bias").await?,
+                weight: vb.get_weight(&[2], "bias", Default::default()).await?,
                 group: vb.execution_group()?.unwrap(),
             })
         })

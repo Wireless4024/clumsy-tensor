@@ -17,17 +17,13 @@ use serde::{
 /// discovery remains owned by `QuantizedFormat::ALL`.
 #[allow(non_camel_case_types)]
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
 pub enum EncodingFormat {
     #[default]
-    #[serde(rename = "q8_0")]
     Q8_0,
-    #[serde(rename = "iq4_xs")]
     IQ4_XS,
-    #[serde(rename = "q4_k")]
     Q4_K,
-    #[serde(rename = "q5_k")]
     Q5_K,
-    #[serde(rename = "q6_k")]
     Q6_K,
 }
 
@@ -43,13 +39,15 @@ impl EncodingFormat {
     pub const ALL: &[Self] = &[Self::Q8_0, Self::IQ4_XS, Self::Q4_K, Self::Q5_K, Self::Q6_K];
 
     pub fn from_name(name: &str) -> Result<Self> {
-        let format = match name.to_ascii_lowercase().as_str() {
-            "q8_0" | "ggml.q8_0.v1" => Self::Q8_0,
-            "iq4_xs" | "ggml.iq4_xs.v1" => Self::IQ4_XS,
-            "q4_k" | "ggml.q4_k.v1" => Self::Q4_K,
-            "q5_k" | "ggml.q5_k.v1" => Self::Q5_K,
-            "q6_k" | "ggml.q6_k.v1" => Self::Q6_K,
-            _ => anyhow::bail!("unknown export format {name}; use q8_0, iq4_xs, q4_k, q5_k or q6_k"),
+        let Some(format) = Self::ALL.iter().copied().find(|format| {
+            let description = format.description();
+            description.id.eq_ignore_ascii_case(name) || description.codec.name().eq_ignore_ascii_case(name)
+        }) else {
+            let ids = Self::ALL
+                .iter()
+                .map(|format| format.description().id)
+                .collect::<Vec<_>>();
+            anyhow::bail!("unknown export format {name}; use one of {}", ids.join(", "));
         };
         format.validate()?;
         Ok(format)
@@ -61,13 +59,7 @@ impl EncodingFormat {
         clumsy_nn::Direct::validate(self.codec())
     }
     pub const fn codec(self) -> QuantizedFormat {
-        match self {
-            Self::Q8_0 => QuantizedFormat::Q8_0,
-            Self::IQ4_XS => QuantizedFormat::IQ4_XS,
-            Self::Q4_K => QuantizedFormat::Q4_K,
-            Self::Q5_K => QuantizedFormat::Q5_K,
-            Self::Q6_K => QuantizedFormat::Q6_K,
-        }
+        self.description().codec
     }
     pub const fn default_tiers(self) -> Option<[Self; 3]> {
         match self {
@@ -82,17 +74,17 @@ impl EncodingFormat {
         codec.block_bytes() as f64 * 8.0 / codec.block_values() as f64
     }
     pub const fn description(self) -> EncodingFormatDescription {
-        let (id, label) = match self {
-            Self::Q8_0 => ("q8_0", "Q8_0"),
-            Self::IQ4_XS => ("iq4_xs", "IQ4_XS"),
-            Self::Q4_K => ("q4_k", "Q4_K"),
-            Self::Q5_K => ("q5_k", "Q5_K"),
-            Self::Q6_K => ("q6_k", "Q6_K"),
+        let (id, label, codec) = match self {
+            Self::Q8_0 => ("q8_0", "Q8_0", QuantizedFormat::Q8_0),
+            Self::IQ4_XS => ("iq4_xs", "IQ4_XS", QuantizedFormat::IQ4_XS),
+            Self::Q4_K => ("q4_k", "Q4_K", QuantizedFormat::Q4_K),
+            Self::Q5_K => ("q5_k", "Q5_K", QuantizedFormat::Q5_K),
+            Self::Q6_K => ("q6_k", "Q6_K", QuantizedFormat::Q6_K),
         };
         EncodingFormatDescription {
             id,
             label,
-            codec: self.codec(),
+            codec,
             default_tiers: self.default_tiers(),
         }
     }
@@ -120,11 +112,11 @@ pub struct EncodingPresetDescription {
 impl EncodingPreset {
     pub const ALL: &[Self] = &[Self::Uniform, Self::Balanced];
     pub fn from_name(name: &str) -> Result<Self> {
-        match name.to_ascii_lowercase().as_str() {
-            "uniform" => Ok(Self::Uniform),
-            "balanced" => Ok(Self::Balanced),
-            _ => anyhow::bail!("unknown encoding policy {name}; use uniform or balanced"),
-        }
+        Self::ALL
+            .iter()
+            .copied()
+            .find(|preset| preset.description().id.eq_ignore_ascii_case(name))
+            .ok_or_else(|| anyhow::anyhow!("unknown encoding policy {name}; use uniform or balanced"))
     }
     pub const fn description(self) -> EncodingPresetDescription {
         let mixed = matches!(self, Self::Balanced);
@@ -197,10 +189,12 @@ impl EncodingOptions {
         Ok(tiers)
     }
     pub fn label(&self) -> Box<str> {
-        if self.preset == EncodingPreset::Uniform {
-            return format!("{} · Uniform", self.format.description().label).into();
-        }
-        format!("{} · Balanced", self.format.description().label).into()
+        format!(
+            "{} · {}",
+            self.format.description().label,
+            self.preset.description().label
+        )
+        .into()
     }
 }
 
@@ -221,6 +215,19 @@ pub enum EncodingRole {
     LinearAttentionOutput,
 }
 impl EncodingRole {
+    /// Full-attention and MLP modules shared by the encoder and HF adapter writer.
+    pub(crate) fn attention_or_mlp(module: &str) -> Option<Self> {
+        Some(match module {
+            "self_attn.q_proj" => Self::AttentionQuery,
+            "self_attn.k_proj" => Self::AttentionKey,
+            "self_attn.v_proj" => Self::AttentionValue,
+            "self_attn.o_proj" => Self::AttentionOutput,
+            "mlp.gate_proj" => Self::FfnGate,
+            "mlp.up_proj" => Self::FfnUp,
+            "mlp.down_proj" => Self::FfnDown,
+            _ => return None,
+        })
+    }
     pub const fn name(self) -> &'static str {
         match self {
             Self::AttentionQuery => "attention_query",
@@ -331,20 +338,13 @@ fn projection_role(name: &str) -> Option<(usize, EncodingRole)> {
         .or_else(|| name.strip_prefix("model.layers."))?;
     let (layer, rest) = rest.split_once('.')?;
     let layer = layer.parse::<usize>().ok()?;
-    let role = match rest {
-        "self_attn.q_proj.weight" => EncodingRole::AttentionQuery,
-        "self_attn.k_proj.weight" => EncodingRole::AttentionKey,
-        "self_attn.v_proj.weight" => EncodingRole::AttentionValue,
-        "self_attn.o_proj.weight" => EncodingRole::AttentionOutput,
-        "mlp.gate_proj.weight" => EncodingRole::FfnGate,
-        "mlp.up_proj.weight" => EncodingRole::FfnUp,
-        "mlp.down_proj.weight" => EncodingRole::FfnDown,
-        "linear_attn.in_proj_qkv.weight" => EncodingRole::LinearAttentionQkv,
-        "linear_attn.in_proj_z.weight" => EncodingRole::LinearAttentionGate,
-        "linear_attn.in_proj_a.weight" => EncodingRole::LinearAttentionA,
-        "linear_attn.in_proj_b.weight" => EncodingRole::LinearAttentionB,
-        "linear_attn.out_proj.weight" => EncodingRole::LinearAttentionOutput,
-        _ => return None,
+    let role = match rest.strip_suffix(".weight")? {
+        "linear_attn.in_proj_qkv" => EncodingRole::LinearAttentionQkv,
+        "linear_attn.in_proj_z" => EncodingRole::LinearAttentionGate,
+        "linear_attn.in_proj_a" => EncodingRole::LinearAttentionA,
+        "linear_attn.in_proj_b" => EncodingRole::LinearAttentionB,
+        "linear_attn.out_proj" => EncodingRole::LinearAttentionOutput,
+        module => EncodingRole::attention_or_mlp(module)?,
     };
     Some((layer, role))
 }
@@ -358,16 +358,7 @@ mod tests {
     };
 
     fn info(name: &str) -> StateInfo {
-        StateInfo {
-            name: name.into(),
-            role: Role::Parameter,
-            dtype: DType::BF16,
-            shape: vec![2, 256],
-            encoding: None,
-            policy: None,
-            gradient_dtype: None,
-            held: None,
-        }
+        StateInfo::dense(name.into(), Role::Parameter, DType::BF16, vec![2, 256])
     }
     fn fixture_policy(format: EncodingFormat, layers: Option<Box<[usize]>>) -> ProjectionEncoding {
         ProjectionEncoding {
@@ -448,6 +439,11 @@ mod tests {
             let serialized = serde_json::to_value(format).unwrap();
             assert_eq!(serialized, name);
             assert_eq!(format.description().id, name);
+            #[cfg(feature = "ggml")]
+            {
+                assert_eq!(EncodingFormat::from_name(format.description().label).unwrap(), format);
+                assert_eq!(EncodingFormat::from_format(format.codec()).unwrap(), format);
+            }
             assert_eq!(
                 serde_json::from_value::<EncodingFormat>(serde_json::json!(name)).unwrap(),
                 format

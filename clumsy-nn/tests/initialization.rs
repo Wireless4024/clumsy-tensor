@@ -147,35 +147,35 @@ async fn lazy_parameter_creation_shares_rng_and_hits_ignore_initializer_hints() 
     let store = VarStore::new();
     let vb = VarBuilder::from_store(store.clone(), DType::F32, Device::Cpu).with_rng(rng.clone());
     let init = Init::Normal { mean: 0., std: 1. };
-    let a = vb.pp("first").get_with_hints(&[31], "weight", init).await?;
+    let a = vb.pp("first").get(&[31], "weight", init.into()).await?;
     assert_eq!(rng.position(), 1);
     store.alias("tied", "first.weight")?;
     let invalid = Init::Normal {
         mean: f64::NAN,
         std: -1.,
     };
-    assert!(vb.get_with_hints(&[31], "tied", invalid).await?.shares_storage(&a));
+    assert!(vb.get(&[31], "tied", invalid.into()).await?.shares_storage(&a));
     let bindings = BTreeMap::from([("weight".into(), "first.weight".into())]);
     assert!(
         vb.pp("other")
             .with_bindings(&bindings)?
-            .get_with_hints(&[31], "weight", invalid)
+            .get(&[31], "weight", invalid.into())
             .await?
             .shares_storage(&a)
     );
-    vb.get_with_hints(&[7], "constant", Init::Const(2f32.into())).await?;
-    vb.get_with_hints(&[0, 5], "empty", init).await?;
+    vb.get(&[7], "constant", Init::Const(2f32.into()).into()).await?;
+    vb.get(&[0, 5], "empty", init.into()).await?;
     let existing = VarBuilder::from_existing(store.clone(), DType::F32, Device::Cpu).with_rng(rng.clone());
-    existing.get_with_hints(&[31], "tied", invalid).await?;
-    assert!(existing.get_with_hints(&[7], "missing", init).await.is_err());
-    assert!(vb.get_with_hints(&[7], "bad", invalid).await.is_err());
+    existing.get(&[31], "tied", invalid.into()).await?;
+    assert!(existing.get(&[7], "missing", init.into()).await.is_err());
+    assert!(vb.get(&[7], "bad", invalid.into()).await.is_err());
     assert_eq!(rng.position(), 1);
     let b = vb
         .pp("next")
         .root()
         .with_device(Device::Cpu)
         .with_dtype(DType::F64)
-        .get_with_hints(&[31], "weight64", init)
+        .get(&[31], "weight64", init.into())
         .await?;
     let replay = Rng::new(71);
     assert_eq!(

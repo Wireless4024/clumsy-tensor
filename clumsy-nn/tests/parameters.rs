@@ -99,6 +99,14 @@ async fn selections_share_canonical_names_but_keep_independent_options() -> Resu
         ..Default::default()
     };
     store.declare_parameter_policy("tied", policy.clone())?;
+    let held = Held::new(&[4, 2], [(0, 0..2)])?;
+    store.declare_held("encoder.weight", held.clone())?;
+    assert!(store.declare_held("tied", Held::entire(&[2, 2])).is_err());
+    assert!(
+        store
+            .declare_parameter_policy("encoder.weight", ParameterPolicy::default())
+            .is_err()
+    );
     let info = store.info();
     let again = store.info();
     assert!(Rc::ptr_eq(&info[0].name, &again[0].name));
@@ -139,6 +147,11 @@ async fn selections_share_canonical_names_but_keep_independent_options() -> Resu
     let loaded = VarStore::from_safetensors(&checkpoint, Device::Cpu, LoadMode::Inference).await?;
     assert_eq!(loaded.info(), store.info());
     assert_eq!(loaded.named_parameter("tied")?.policy(), policy);
+    assert_eq!(loaded.named_parameter("tied")?.held(), Some(&held));
+    assert_eq!(
+        loaded.parameters().get("encoder.weight")?.variable().held(),
+        Some(&held)
+    );
     Ok(())
 }
 
@@ -196,13 +209,39 @@ async fn duplicate_identity_and_conflicting_layer_policy_are_rejected() -> Resul
         geometry: ParameterGeometry::DenseMatrix,
         ..Default::default()
     };
-    vb.get_with_policy(&[2, 2], "x", matrix.clone()).await?;
+    vb.get(
+        &[2, 2],
+        "x",
+        WeightOptions::Parameter {
+            init: Init::Zeros,
+            policy: Some(matrix.clone()),
+        },
+    )
+    .await?;
     assert!(
-        vb.get_with_policy(&[2, 2], "x", ParameterPolicy::default())
-            .await
-            .is_err()
+        vb.get(
+            &[2, 2],
+            "x",
+            WeightOptions::Parameter {
+                init: Init::Zeros,
+                policy: Some(ParameterPolicy::default())
+            }
+        )
+        .await
+        .is_err()
     );
-    assert!(vb.get_with_policy(&[4], "invalid", matrix).await.is_err());
+    assert!(
+        vb.get(
+            &[4],
+            "invalid",
+            WeightOptions::Parameter {
+                init: Init::Zeros,
+                policy: Some(matrix)
+            }
+        )
+        .await
+        .is_err()
+    );
     assert!(!a.contains("invalid")?);
     assert!(ParameterDecay::exact(f32::NAN).is_err());
     assert!(ParameterDecay::exact(-1f32).is_err());

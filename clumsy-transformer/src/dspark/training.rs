@@ -10,7 +10,6 @@ use super::{
     target_ids,
 };
 use anyhow::{
-    Context,
     Result,
     ensure,
 };
@@ -26,7 +25,6 @@ use clumsy_nn::{
     Tensor,
     VarStore,
 };
-use clumsy_tensor::bytes::to_le_bytes;
 use clumsy_tensor::operation::loss::{
     Reduction,
     cross_entropy,
@@ -94,8 +92,7 @@ impl Trainer {
     /// Load the draft model directory `source` with every weight trainable.
     pub async fn load(source: impl AsRef<Path>, device: Device) -> Result<Self> {
         let source = source.as_ref().to_path_buf();
-        let config: Config = serde_json::from_slice(&std::fs::read(source.join("config.json"))?)
-            .context("parse the draft model's config.json")?;
+        let config: Config = clumsy_nn::Sidecar::Config.json(source.join("config.json"))?;
         config.validate()?;
         let target_vocab = config.transformer_layer_config.policy.vocab_size;
         let mut archive = SourceArchive::open(&source).await?;
@@ -280,26 +277,9 @@ impl Trainer {
             } else {
                 self.store.get(&name)?
             };
-            let tensor = tensor.detach().to_device(&Device::Cpu).await?.contiguous().await?;
-            let dtype = match tensor.dtype() {
-                DType::BF16 => safetensors::Dtype::BF16,
-                DType::F32 => safetensors::Dtype::F32,
-                DType::I64 => safetensors::Dtype::I64,
-                other => anyhow::bail!("{name}: no safetensors encoding for {other:?}"),
-            };
-            let shape = tensor.layout().dims().collect::<Vec<_>>();
-            tensors.push((name, dtype, shape, to_le_bytes(&tensor).await?));
+            tensors.push((name, tensor));
         }
-        let views = tensors
-            .iter()
-            .map(|(name, dtype, shape, bytes)| {
-                Ok((
-                    name.as_ref(),
-                    safetensors::tensor::TensorView::new(*dtype, shape.clone(), bytes)?,
-                ))
-            })
-            .collect::<Result<Vec<_>>>()?;
-        safetensors::serialize_to_file(views, None, &directory.join("model.safetensors"))?;
+        clumsy_nn::save_plain_safetensors(directory.join("model.safetensors"), tensors).await?;
         std::fs::copy(self.source.join("config.json"), directory.join("config.json"))?;
         Ok(())
     }

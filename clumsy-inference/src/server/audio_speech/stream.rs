@@ -9,7 +9,6 @@ use clumsy_transformer::qwen::qwen3_tts::{
 };
 use std::{
     future::Future,
-    io::Write,
     pin::Pin,
     sync::Arc,
     task::{
@@ -17,10 +16,7 @@ use std::{
         Poll,
     },
 };
-use tokio::sync::{
-    OwnedSemaphorePermit,
-    Semaphore,
-};
+use tokio::sync::Semaphore;
 
 const OUTPUT_SLOTS: usize = 2;
 const OUTPUT_STALL_TIMEOUT: Duration = Duration::from_secs(30);
@@ -39,26 +35,6 @@ fn event_bytes(chunk_frames: usize) -> usize {
 /// a credit before serializing, so its in-progress event is one of the two slots.
 pub(super) fn reservation_bytes(chunk_frames: usize) -> u64 {
     (OUTPUT_SLOTS * event_bytes(chunk_frames) + 3 * pcm_bytes(chunk_frames) + 4 * META_BYTES) as u64
-}
-
-struct OwnedBytes {
-    // Backing is released before its quota and flow-control owners. No model,
-    // device, local Rc or FIFO admission crosses into the Send byte backing.
-    bytes: Vec<u8>,
-    _reservation: Arc<output::Lease>,
-    _credit: Option<OwnedSemaphorePermit>,
-}
-impl AsRef<[u8]> for OwnedBytes {
-    fn as_ref(&self) -> &[u8] {
-        &self.bytes
-    }
-}
-fn owned(bytes: Vec<u8>, reservation: &Arc<output::Lease>, credit: Option<OwnedSemaphorePermit>) -> Bytes {
-    Bytes::from_owner(OwnedBytes {
-        bytes,
-        _reservation: reservation.clone(),
-        _credit: credit,
-    })
 }
 
 pub(super) struct Producer {
@@ -127,7 +103,7 @@ impl Producer {
                 drop(chunk);
                 return self
                     .send
-                    .send(owned(raw, &self.reservation, Some(credit)))
+                    .send(output::owned(raw, (self.reservation.clone(), credit)))
                     .await
                     .map_err(|_| ApiError::cancelled());
             }
@@ -152,7 +128,7 @@ impl Producer {
             drop(raw);
             drop(chunk);
             self.send
-                .send(owned(bytes, &self.reservation, Some(credit)))
+                .send(output::owned(bytes, (self.reservation.clone(), credit)))
                 .await
                 .map_err(|_| ApiError::cancelled())
         })
@@ -169,22 +145,19 @@ pub(in crate::server) struct StreamBody {
     chunks: mpsc::Receiver<Bytes>,
     result: oneshot::Receiver<Result<SpeechResult, ApiError>>,
     cancel: Rc<engine::Cancellation>,
-    peer: Option<futures_util::future::LocalBoxFuture<'static, std::io::Result<usize>>>,
+    peer: transport::PeerWatch,
     reservation: Arc<output::Lease>,
     ended: bool,
 }
 
 fn metadata(kind: &str, value: Value, reservation: &Arc<output::Lease>) -> Bytes {
-    let mut bytes = Vec::with_capacity(META_BYTES);
-    write!(bytes, "event: {kind}\ndata: ").expect("writing a Vec cannot fail");
-    serde_json::to_writer(&mut bytes, &value).expect("JSON metadata serializes");
-    bytes.extend_from_slice(b"\n\n");
+    let bytes = transport::sse_frame(Vec::with_capacity(META_BYTES), Some(kind), &value);
     // Terminal metadata contains only a fixed event name and bounded token counts.
     assert!(
         bytes.capacity() <= META_BYTES,
         "speech metadata exceeded its reservation"
     );
-    owned(bytes, reservation, None)
+    output::owned(bytes, reservation.clone())
 }
 
 pub(super) fn channel(
@@ -225,11 +198,8 @@ impl StreamBody {
     }
 
     pub(in crate::server) fn poll(&mut self, cx: &mut Context<'_>) -> Poll<Option<Result<Bytes, ApiError>>> {
-        if let Some(peer) = &mut self.peer
-            && let Poll::Ready(read) = peer.as_mut().poll(cx)
-        {
-            self.cancel.cancel(transport::peer_error(read));
-            self.peer.take();
+        if let Some(error) = transport::poll_peer(&mut self.peer, cx) {
+            self.cancel.cancel(error);
         }
         if self.ended {
             return Poll::Ready(None);

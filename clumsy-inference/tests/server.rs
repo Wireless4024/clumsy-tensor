@@ -1377,6 +1377,8 @@ fn idle_stdin_is_cancellable_and_stdio_only_drains_final_unterminated_line() {
 fn browser_origins_media_types_and_hosts_are_validated_before_admission() {
     let mut server = Server::start();
     for path in [
+        "/no-such-route",
+        "/api/status",
         "/api/sessions",
         "/api/models/resolve",
         "/api/models/defaults",
@@ -1600,7 +1602,12 @@ fn native_checkpoints_serve_with_separate_chat_assets_and_local_profiles() {
             },
         )
         .await?;
-        let report = model.export(&native, clumsy_nn::ExportOptions::default()).await?;
+        let report = model
+            .export(
+                &native,
+                clumsy_transformer::TransformerExport::Shards(Default::default()),
+            )
+            .await?;
         let store =
             clumsy_nn::VarStore::load(&report.index, clumsy_nn::Device::Cpu, clumsy_nn::LoadMode::Inference).await?;
         model.config().save_with_state(&store, &single).await?;
@@ -1782,7 +1789,7 @@ fn quantized_export_bundles_encode_projections_and_serve_without_source_assets()
         clumsy_tensor::block_on(async {
             let mut archive = clumsy_nn::SourceArchive::open(original.join("model.safetensors")).await?;
             let descriptors = archive.tensors().clone();
-            let store = clumsy_nn::VarStore::new();
+            let mut widened = Vec::new();
             for (key, info) in descriptors {
                 let tensor = archive.load_tensor(&key, &clumsy_nn::Device::Cpu).await?;
                 let dtype = tensor.dtype();
@@ -1796,10 +1803,12 @@ fn quantized_export_bundles_encode_projections_and_serve_without_source_assets()
                     .take(shape.iter().product())
                     .collect::<Vec<_>>();
                 let tensor = clumsy_nn::Tensor::from_slice(&data, &shape)?.to_dtype(dtype).await?;
-                store.insert_parameter(&key, clumsy_nn::TensorMut::copy(&tensor).await?)?;
+                widened.push((key, tensor));
             }
             drop(archive);
-            store.save(original.join("model.safetensors")).await
+            // Keep this an HF source. The model declares roles (including Gemma's
+            // constant layer scales), not a synthetic all-parameter manifest.
+            clumsy_nn::save_plain_safetensors(original.join("model.safetensors"), widened).await
         })
         .unwrap();
         let bundle = server.root.join("bundle.safetensors");
@@ -1831,19 +1840,14 @@ fn quantized_export_bundles_encode_projections_and_serve_without_source_assets()
             let metadata = archive.state_metadata()?;
             let model: Value = serde_json::from_str(&metadata["clumsy.transformer.v1"])?;
             assert_eq!(model["generation_eos"], json!([2, 31]));
-            let before = clumsy_nn::VarStore::load(
-                original.join("model.safetensors"),
-                clumsy_nn::Device::Cpu,
-                clumsy_nn::LoadMode::Inference,
-            )
-            .await?;
+            let mut before = clumsy_nn::SourceArchive::open(original.join("model.safetensors")).await?;
             let after =
                 clumsy_nn::VarStore::from_archive(archive, clumsy_nn::Device::Cpu, clumsy_nn::LoadMode::Inference)
                     .await?;
             let mut encoded = 0;
             for info in after.info() {
                 let value = after.get(&info.name)?;
-                let original = before.get(&info.name)?;
+                let original = before.load_tensor(&info.name, &clumsy_nn::Device::Cpu).await?;
                 assert_eq!(value.dtype(), original.dtype());
                 assert_eq!(
                     value.layout().dims().collect::<Vec<_>>(),

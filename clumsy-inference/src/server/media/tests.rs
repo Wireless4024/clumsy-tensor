@@ -6,7 +6,7 @@ const ORDERED_TEMPLATE: &str = "{% for message in messages %}{% if message.conte
 const DATA_URL: &str = "data:image/png;base64,AAAA";
 
 fn image_content(url: &str) -> Content {
-    Content::Parts(vec![Part::Image { image_url: url.into() }])
+    Content::Parts([Part::Image { image_url: url.into() }].into())
 }
 
 #[test]
@@ -37,13 +37,16 @@ fn image_sources_and_encoded_payloads_are_bounded_before_decoding() {
 #[test]
 fn structured_content_preserves_order_without_exposing_image_bytes_to_the_template() -> Result<()> {
     let (service, _) = service(64, 1, ORDERED_TEMPLATE)?;
-    let content = Content::Parts(vec![
-        Part::Text { text: "before".into() },
-        Part::Image {
-            image_url: DATA_URL.into(),
-        },
-        Part::Text { text: "after".into() },
-    ]);
+    let content = Content::Parts(
+        [
+            Part::Text { text: "before".into() },
+            Part::Image {
+                image_url: DATA_URL.into(),
+            },
+            Part::Text { text: "after".into() },
+        ]
+        .into(),
+    );
     content.validate().unwrap();
     assert_eq!(content.text(), "beforeafter");
     assert_eq!(content.text_bytes(), "beforeafter".len());
@@ -65,16 +68,19 @@ fn structured_content_preserves_order_without_exposing_image_bytes_to_the_templa
 
 #[test]
 fn content_rejects_empty_parts_multiple_images_and_oversized_text() {
-    assert!(Content::Parts(Vec::new()).validate().is_err());
-    assert!(Content::Text("x".repeat(BODY_LIMIT + 1)).validate().is_err());
-    let twice = Content::Parts(vec![
-        Part::Image {
-            image_url: DATA_URL.into(),
-        },
-        Part::Image {
-            image_url: DATA_URL.into(),
-        },
-    ]);
+    assert!(Content::Parts(Rc::default()).validate().is_err());
+    assert!(Content::Text("x".repeat(BODY_LIMIT + 1).into()).validate().is_err());
+    let twice = Content::Parts(
+        [
+            Part::Image {
+                image_url: DATA_URL.into(),
+            },
+            Part::Image {
+                image_url: DATA_URL.into(),
+            },
+        ]
+        .into(),
+    );
     assert!(twice.validate().is_err());
     assert!(
         serde_json::from_value::<Content>(json!([
@@ -148,13 +154,45 @@ fn responses_keep_image_part_order_and_reject_images_outside_the_initial_user_me
         ])
     );
     for input in [
+        json!([{"role":"user","content":[]}]),
         json!([{"role":"user", "content":[image.clone(), image.clone()]}]),
         json!([{"role":"assistant", "content":[image.clone()]}, {"role":"user", "content":"continue"}]),
         json!([{"role":"user", "content":"first"}, {"role":"user", "content":[image]}]),
         json!([{"role":"user", "content":[{"type":"input_image", "image_url":"https://example.test/a.png"}]}]),
     ] {
-        assert!(response_messages(input).is_err());
+        let error = response_messages(input).unwrap_err();
+        assert_eq!((error.status, error.param), (StatusCode::BAD_REQUEST, Some("input")));
     }
+}
+
+#[test]
+fn plain_and_retained_parts_share_order_and_text_budget_without_copying_plain_text() -> Result<()> {
+    let mut bytes = serde_json::to_vec(&json!({"model":"tiny","input":[{"role":"user","content":[
+        {"type":"input_text","text":"é"}, {"type":"input_text","text":"x".repeat(BODY_LIMIT-3)}
+    ]}]}))?;
+    let buffer = bytes.as_ptr_range();
+    let request = openai::parse_request(&mut bytes, &mut simd_json::Buffers::default())?;
+    let plain = openai::messages(&request.input, Some("!"), true)?;
+    let ContentRef::Parts(parts) = &plain[1].content else {
+        panic!("expected ordered parts")
+    };
+    for part in parts {
+        let ContentPartRef::Text { text } = part else {
+            panic!("expected text")
+        };
+        assert!(buffer.contains(&text.as_ptr()));
+    }
+    let history = openai::history(&request.input, Some("!".into()))?;
+    assert_eq!(json!(plain), json!(tools::plain_messages(&history)?));
+    assert_eq!(
+        openai::messages(&request.input, Some("!!"), true).unwrap_err().param,
+        Some("input")
+    );
+    assert_eq!(
+        openai::history(&request.input, Some("!!".into())).unwrap_err().param,
+        Some("input")
+    );
+    Ok(())
 }
 
 #[test]

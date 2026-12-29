@@ -10,6 +10,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 // Changes: Rust tensor composition with optional specialized kernels.
+use super::HEAD_WIDTH;
 use super::{
     dimensions,
     operand,
@@ -26,7 +27,6 @@ use clumsy_kernels::{
 use clumsy_tensor::operation::reduction;
 use clumsy_tensor::{
     DType,
-    DynLayout,
     Result,
     Tensor,
     ValueSpec,
@@ -70,8 +70,8 @@ pub(crate) async fn step(
     ] {
         operand(state, tensor, dims, DType::F32)?;
     }
-    if k == 128
-        && v == 128
+    if k == HEAD_WIDTH
+        && v == HEAD_WIDTH
         && let Some(pair) = fused_step([state, key, query, value, decay, beta]).await?
     {
         return Ok(pair);
@@ -87,27 +87,11 @@ pub(crate) async fn step(
 async fn fused_step(inputs: [&Tensor; 6]) -> Result<Option<(Tensor, Tensor)>> {
     let state = inputs[0];
     let device = state.device();
-    if !super::gpu_fusion(device) {
-        return Ok(None);
-    }
     let heads = state.layout().dim(1);
-    let matrix = [1, heads, 128, 128];
-    let readout = [1, heads, 1, 128];
-    if inputs.iter().any(|t| !t.layout().is_contiguous()) || clumsy_tensor::capture::if_capture(|| Ok(()))?.is_some() {
+    let matrix = [1, heads, HEAD_WIDTH, HEAD_WIDTH];
+    let readout = [1, heads, 1, HEAD_WIDTH];
+    if !super::reduction_fusion(&inputs, &matrix, &readout)? {
         return Ok(None);
-    }
-    let tracked = inputs.iter().any(|t| t.requires_grad());
-    if tracked {
-        let Some(gpu) = device.native_gpu() else {
-            return Ok(None);
-        };
-        if inputs
-            .iter()
-            .any(|t| t.gradient_spec().is_some_and(|g| g.dtype() != DType::F32))
-            || !gated_delta_reduction(heads, gpu)?
-        {
-            return Ok(None);
-        }
     }
     let owner = device.to_owned();
     let kernel = Kernel::new(&owner, &TRANSFORMER, &clumsy_gated_delta_step128_f32::TYPED);
@@ -143,24 +127,12 @@ async fn fused_step(inputs: [&Tensor; 6]) -> Result<Option<(Tensor, Tensor)>> {
         }
     })
     .await;
-    let [output, next] = match result {
-        Err(e) if kernel.unavailable(&e) => return Ok(None),
-        result => result?,
+    let Some([output, next]) = super::optional(&kernel, result)? else {
+        return Ok(None);
     };
-    if tracked {
+    if inputs.iter().any(|t| t.requires_grad()) {
         Ok(Some(derivatives::record(output, next, inputs)?))
     } else {
         Ok(Some((output, next)))
     }
-}
-
-fn gated_delta_reduction(heads: usize, gpu: &clumsy_compute::launch::Gpu) -> Result<bool> {
-    // Eager memory/readout products have fresh packed F32 matrix storage. Ask their actual reduction
-    // owner whether it selects the fused forward's column tree, including the device's batch-grid limit.
-    let layout = DynLayout::contiguous(&[1, heads, 128, 128])?;
-    Ok(
-        clumsy_kernels::reduce::PreparedReduce::new(&layout, &[1, heads, 1, 128])?
-            .column_sum_plan::<f32>(gpu)
-            .is_some(),
-    )
 }

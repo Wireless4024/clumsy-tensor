@@ -85,13 +85,6 @@ impl Frontend {
     /// Waveforms shorter than 0.5s are padded before STFT; other right padding
     /// is literal zero in mel space, after normalization.
     pub async fn log_mel(&self, waveform: &Tensor) -> Result<(Tensor, usize)> {
-        self.log_mel_observed(waveform, |_, _| {}).await
-    }
-    pub async fn log_mel_observed(
-        &self,
-        waveform: &Tensor,
-        mut observe: impl FnMut(&str, &Tensor),
-    ) -> Result<(Tensor, usize)> {
         ensure!(
             waveform.shape().len() == 1 && (1..=480000).contains(&waveform.numel()),
             "ASR requires 1..=480000 mono 16-kHz samples"
@@ -100,9 +93,8 @@ impl Frontend {
         let valid = samples / 160;
         let features = self
             .core
-            .extract_padded(waveform, samples, valid.div_ceil(100) * 100, &mut observe)
+            .extract_padded(waveform, samples, valid.div_ceil(100) * 100, &mut |_, _| {})
             .await?;
-        observe("padded_features", &features);
         Ok((features, valid))
     }
 }

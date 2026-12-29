@@ -67,7 +67,6 @@ pub(super) use crate::checkpoint::Room;
 use crate::checkpoint::{
     SavedValues,
     Staged,
-    saved_state,
     value_hash,
     write_values,
 };
@@ -701,14 +700,14 @@ async fn part(
     let described: Described = archive
         .schema(PART_KEY)
         .with_context(|| format!("{}", path.display()))?;
-    let saved = saved_state(&archive).with_context(|| format!("{}", path.display()))?;
+    let saved = archive.saved_state().with_context(|| format!("{}", path.display()))?;
     let stored = Stored {
-        state: saved.state,
-        aliases: saved.aliases,
+        state: saved.state.to_vec(),
+        aliases: saved.aliases.clone(),
         hashes: described.hashes.clone(),
         metadata_hash: hex(&Sha256::digest(serde_json::to_vec(&saved.metadata)?)),
     };
-    Ok((archive, described, stored, saved.metadata))
+    Ok((archive, described, stored, saved.metadata.clone()))
 }
 
 /// Publish only once the writers cover the epoch's state and each participant's

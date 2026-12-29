@@ -273,10 +273,23 @@ async fn next(receiver: &mut mpsc::Receiver<Command>) -> Command {
         .expect("owner command timed out")
         .unwrap()
 }
-async fn finish(output: &mut Output) -> std::result::Result<Completed, ApiError> {
+struct WireResult {
+    response: Value,
+    metrics: Metrics,
+}
+impl From<Completed> for WireResult {
+    fn from(done: Completed) -> Self {
+        Self {
+            response: done.response.into_value(),
+            metrics: done.metrics,
+        }
+    }
+}
+async fn finish(output: &mut Output) -> std::result::Result<WireResult, ApiError> {
     clumsy_runtime::time::timeout(Duration::from_secs(3), output.finish())
         .await
         .expect("operation timed out")
+        .map(WireResult::from)
 }
 
 #[clumsy_compute_macros::test]
@@ -609,7 +622,7 @@ async fn stateless_compaction_preserves_instructions_pending_input_and_named_ses
                     });
                 }
                 let mut output = service
-                    .start_compaction(instructions.map(str::to_owned), input, service.admit().unwrap())
+                    .start_compaction(instructions.map(Rc::from), input, service.admit().unwrap())
                     .unwrap();
                 let Command::Generate(job) = next(&mut receiver).await else {
                     panic!("expected terminal handover")
@@ -660,7 +673,7 @@ async fn stateless_compaction_preserves_instructions_pending_input_and_named_ses
                 let mut bytes =
                     serde_json::to_vec(&json!({"model":"tiny","instructions":instructions,"input":replay})).unwrap();
                 let spec = openai::parse_request(&mut bytes, &mut simd_json::Buffers::default()).unwrap();
-                let messages = openai::messages(&spec.input, spec.instructions, true).unwrap();
+                let messages = openai::messages(&spec.input, spec.instructions.as_deref(), true).unwrap();
                 assert_eq!(
                     messages.first().unwrap().role,
                     if instructions.is_some() {
@@ -795,9 +808,9 @@ async fn slow_consumer_keeps_its_terminal_failure_separate() -> Result<()> {
     assert!(matches!(receiver.try_recv(), Err(mpsc::error::TryRecvError::Empty)));
     assert_eq!(service.accepted.get(), 2);
     for _ in 0..EVENT_BACKLOG {
-        operation.emit(Event::Delta("x".into())).unwrap();
+        operation.emit(Event::Answer("x".into())).unwrap();
     }
-    let error = operation.emit(Event::Delta("overflow".into())).unwrap_err();
+    let error = operation.emit(Event::Answer("overflow".into())).unwrap_err();
     assert_eq!(error.code, "slow_consumer");
     assert!(done.send(Err(error)).is_ok());
     drop(operation);
@@ -805,7 +818,7 @@ async fn slow_consumer_keeps_its_terminal_failure_separate() -> Result<()> {
     let mut terminal_error = false;
     while let Some(event) = output.next().await {
         match event {
-            Ok(Event::Delta(_)) => count += 1,
+            Ok(Event::Answer(_)) => count += 1,
             Err(error) => {
                 assert_eq!(error.code, "slow_consumer");
                 terminal_error = true;
@@ -1038,16 +1051,16 @@ async fn output_keeps_queued_events_when_a_temporary_waiter_is_cancelled() -> Re
         service.operation(None, 16, Sampling::default(), None, service.admit().unwrap());
     let mut waiter = Box::pin(output.next());
     assert!(futures_util::poll!(&mut waiter).is_pending());
-    operation.emit(Event::Delta("assigned".into())).unwrap();
+    operation.emit(Event::Answer("assigned".into())).unwrap();
     drop(waiter);
-    assert!(matches!(output.next().await, Some(Ok(Event::Delta(value))) if value == "assigned"));
+    assert!(matches!(output.next().await, Some(Ok(Event::Answer(value))) if &*value == "assigned"));
     let mut waiter = Box::pin(output.next());
     assert!(futures_util::poll!(&mut waiter).is_pending());
-    operation.emit(Event::Delta("last".into())).unwrap();
+    operation.emit(Event::Answer("last".into())).unwrap();
     assert!(done.send(Err(ApiError::slow())).is_ok());
     drop(operation);
     drop(waiter);
-    assert!(matches!(output.next().await, Some(Ok(Event::Delta(value))) if value == "last"));
+    assert!(matches!(output.next().await, Some(Ok(Event::Answer(value))) if &*value == "last"));
     assert!(matches!(output.next().await, Some(Err(error)) if error.code == "slow_consumer"));
     assert!(output.next().await.is_none());
     assert_eq!(service.accepted.get(), 0);
@@ -1311,7 +1324,13 @@ mod image_context_cleanup {
             context,
         });
         done.send(Ok(Completed {
-            response: json!({"status":"completed"}),
+            response: response::Body::Generation(response::Generation {
+                meta: operation.meta.clone(),
+                items: Box::new([]),
+                usage: Default::default(),
+                incomplete: None,
+                plans: Box::new([]),
+            }),
             metrics: Metrics::default(),
             retention: operation.retention.clone(),
         }))
@@ -1442,9 +1461,12 @@ mod image_context_cleanup {
             .start_session(
                 &id,
                 Turn {
-                    input: media::Content::Parts(vec![media::Part::Image {
-                        image_url: "data:image/png;base64,AAAA".into(),
-                    }]),
+                    input: media::Content::Parts(
+                        [media::Part::Image {
+                            image_url: "data:image/png;base64,AAAA".into(),
+                        }]
+                        .into(),
+                    ),
                     ..Default::default()
                 },
                 false,
@@ -1464,6 +1486,7 @@ mod image_context_cleanup {
 async fn reasoning_items_stream_account_and_replay_without_entering_answer_text() -> Result<()> {
     for (thinking, complete, text, thought, answer_text) in [
         (false, true, "plain", "", Some("plain")),
+        (true, true, "</think>", "", Some("")),
         (true, true, "héllo</think>\nanswer", "héllo", Some("\nanswer")),
         (true, true, "thought only", "thought only", None),
         (true, false, "héllo</thi", "héllo</thi", None),
@@ -1511,26 +1534,31 @@ async fn reasoning_items_stream_account_and_replay_without_entering_answer_text(
                 .as_ref()
                 .map(|state| reasoning::Plan::new(state, &service.ready().unwrap().tokenizer, 0, 16))
                 .transpose()?;
-            let expected = operation.meta.response(
-                1,
-                &generated,
-                text.into(),
-                if !thinking {
-                    0
-                } else if answer_text.is_some() {
-                    2
-                } else {
-                    1
-                },
-                plan.as_ref(),
-            );
-            operation.emit(Event::Reasoning(plan))?;
+            let mut producer = reasoning::Producer::new(plan.as_ref(), Some(&operation));
             for character in text.chars() {
-                operation.emit(Event::Delta(character.to_string()))?;
+                producer.observe(Some(&character.to_string()))?;
             }
+            let response = response::Generation::plain(
+                &operation.meta,
+                1,
+                &GenerationResult {
+                    generated,
+                    text: producer.finish(text.into())?,
+                    reasoning_tokens: if !thinking {
+                        0
+                    } else if answer_text.is_some() {
+                        2
+                    } else {
+                        1
+                    },
+                    reasoning: plan,
+                    history: vec![],
+                },
+            );
+            let expected = response.value();
             assert!(
                 done.send(Ok(Completed {
-                    response: expected.clone(),
+                    response: response::Body::Generation(response),
                     metrics: Metrics::default(),
                     retention: operation.retention.clone(),
                 }))
@@ -1539,8 +1567,12 @@ async fn reasoning_items_stream_account_and_replay_without_entering_answer_text(
             let listener = clumsy_runtime::net::TcpListener::bind("127.0.0.1:0").await?;
             let _client = clumsy_runtime::net::TcpStream::connect(listener.local_addr()?).await?;
             let (peer, _) = listener.accept().await?;
-            let response =
-                transport::respond(output, stream, LocalSocket::new(peer), false, chat.then_some(true)).await;
+            let view = if chat {
+                transport::View::Chat { include_usage: true }
+            } else {
+                transport::View::Responses
+            };
+            let response = transport::respond(output, stream, LocalSocket::new(peer), view).await;
             let missing_end = thinking && complete && answer_text.is_none();
             if chat && !stream && missing_end {
                 assert_eq!(response.err().unwrap().code, "generation_incomplete");
@@ -1562,8 +1594,14 @@ async fn reasoning_items_stream_account_and_replay_without_entering_answer_text(
                         .filter_map(|event| event["choices"][0]["delta"]["content"].as_str())
                         .collect();
                     assert_eq!(answer, answer_text.unwrap_or_default());
+                    let streamed_thought: String = events
+                        .iter()
+                        .filter_map(|event| event["choices"][0]["delta"]["reasoning_content"].as_str())
+                        .collect();
+                    assert_eq!(streamed_thought, thought);
                     if missing_end {
                         assert_eq!(events.last().unwrap()["error"]["code"], "generation_incomplete");
+                        assert_eq!(events.last().unwrap()["error"]["type"], "server_error");
                     } else {
                         let usage = events.last().unwrap();
                         assert_eq!(usage["choices"], json!([]));

@@ -48,7 +48,7 @@ async fn module_macro_captures_cuda_state_without_manual_registration() -> Resul
     impl Scale {
         async fn new(vb: VarBuilder) -> Result<Self> {
             Ok(Self {
-                gain: vb.get_with_hints(&[], "gain", Init::Const(3f32.into())).await?,
+                gain: vb.get(&[], "gain", Init::Const(3f32.into()).into()).await?,
             })
         }
     }

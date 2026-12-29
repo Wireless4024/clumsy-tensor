@@ -26,7 +26,6 @@ use clumsy_nn::{
 };
 use clumsy_tensor::bytes::to_le_bytes;
 use std::path::{
-    Component,
     Path,
     PathBuf,
 };
@@ -41,8 +40,11 @@ use std::{
 
 mod adapter;
 mod archive;
+mod cache;
+mod checkpoint;
 mod generation;
 mod hub_reference;
+mod source;
 pub use adapter::AdapterSource;
 pub(crate) use adapter::text_decoder_target;
 pub use archive::open_archive;
@@ -50,13 +52,33 @@ pub(crate) use archive::{
     checkpoint_sidecar,
     open_sidecar_directory,
 };
+pub use cache::{
+    HubCache,
+    is_commit,
+    snapshot_for_file,
+};
+pub(crate) use checkpoint::LocalRoot;
+pub use checkpoint::RootCheckpoint;
 use generation::GenerationConfig;
 pub(crate) use generation::{
     EosTokens,
     GreedyControls,
     one_or_many,
 };
-pub use hub_reference::HubReference;
+pub use hub_reference::{
+    HubReference,
+    MAX_REVISION_BYTES,
+    MAX_SOURCE_BYTES,
+    is_repo_component,
+    is_repository,
+    is_revision,
+    split_repository,
+};
+pub use source::{
+    Origin,
+    Source,
+    SourceError,
+};
 #[cfg(feature = "hf-hub")]
 mod hub;
 /// Resolve the cache used by Hub requests without an explicit cache directory.
@@ -68,22 +90,15 @@ pub use split::GgufSplit;
 #[cfg(feature = "ggml")]
 pub use split::PreparedGgufSplit;
 
-/// Read a local JSON asset up to its caller's byte limit, rejecting overflow
-/// before parsing even if the prefix would be valid JSON.
-pub(crate) fn read_bounded_json(path: &Path, max_bytes: u64) -> Result<serde_json::Value> {
-    use std::io::Read;
-    let mut bytes = Vec::new();
-    std::fs::File::open(path)
-        .with_context(|| format!("opening {}", path.display()))?
-        .take(max_bytes.saturating_add(1))
-        .read_to_end(&mut bytes)
-        .with_context(|| format!("reading {}", path.display()))?;
-    ensure!(
-        bytes.len() as u64 <= max_bytes,
-        "{} exceeds {max_bytes} bytes",
-        path.display()
-    );
-    serde_json::from_slice(&bytes).with_context(|| format!("parsing {}", path.display()))
+#[cfg(feature = "hf-hub")]
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum AssetScope {
+    /// A standalone load owns the observer's revision.
+    Standalone,
+    /// A recipe or adapter shares the observer with other repositories.
+    Companion,
+    /// A single repository, with revision reporting owned by the caller.
+    Relative,
 }
 
 /// Named assets from one immutable Hub revision, independent of model architecture.
@@ -94,7 +109,8 @@ pub(crate) fn read_bounded_json(path: &Path, max_bytes: u64) -> Result<serde_jso
 #[cfg(feature = "hf-hub")]
 pub struct HubFiles {
     hub: hub::Hub,
-    revision: String,
+    revision: Box<str>,
+    scope: AssetScope,
     offline: bool,
     progress: Option<crate::progress::LoadProgress>,
 }
@@ -104,7 +120,14 @@ impl HubFiles {
     /// asset to the immutable snapshot that supplied it. This does not parse
     /// architecture-specific configuration or open model weights.
     pub async fn resolve(repository: &str, options: PretrainedOptions, anchor: &str) -> Result<(Self, PathBuf)> {
-        Self::resolve_kind(hf_hub::RepoTypeAny::Model, repository, options, anchor, true).await
+        Self::resolve_kind(
+            hf_hub::RepoTypeAny::Model,
+            repository,
+            options,
+            anchor,
+            AssetScope::Standalone,
+        )
+        .await
     }
 
     /// Resolve a file that accompanies a model load, such as an adapter. A
@@ -115,7 +138,14 @@ impl HubFiles {
         options: PretrainedOptions,
         anchor: &str,
     ) -> Result<(Self, PathBuf)> {
-        Self::resolve_kind(hf_hub::RepoTypeAny::Model, repository, options, anchor, false).await
+        Self::resolve_kind(
+            hf_hub::RepoTypeAny::Model,
+            repository,
+            options,
+            anchor,
+            AssetScope::Companion,
+        )
+        .await
     }
 
     /// Resolve a file in the Hub dataset namespace (distinct from model repositories).
@@ -124,7 +154,14 @@ impl HubFiles {
         options: PretrainedOptions,
         anchor: &str,
     ) -> Result<(Self, PathBuf)> {
-        Self::resolve_kind(hf_hub::RepoTypeAny::Dataset, repository, options, anchor, true).await
+        Self::resolve_kind(
+            hf_hub::RepoTypeAny::Dataset,
+            repository,
+            options,
+            anchor,
+            AssetScope::Standalone,
+        )
+        .await
     }
 
     async fn resolve_kind(
@@ -132,106 +169,115 @@ impl HubFiles {
         repository: &str,
         options: PretrainedOptions,
         anchor: &str,
-        reports_revision: bool,
+        scope: AssetScope,
     ) -> Result<(Self, PathBuf)> {
         validate_relative(anchor)?;
         ensure!(
-            !anchor
-                .split('/')
-                .any(|part| part.is_empty() || part == "." || part == ".."),
-            "asset filename must be a relative repository path"
-        );
-        ensure!(
-            options.subfolder.is_empty(),
+            options.subfolder().is_empty(),
             "asset resolution uses explicit repository-relative filenames"
         );
-        ensure!(!options.revision.is_empty(), "Hub revision must not be empty");
+        ensure!(!options.revision().is_empty(), "Hub revision must not be empty");
         let hub = hub::Hub::for_kind(kind, repository, &options).await?;
-        let name = format!("{repository}@{}/{anchor}", options.revision);
         if let Some(progress) = &options.progress {
             progress.stage("resolving");
-            progress.asset(&name, false);
         }
-        let path = hub
-            .download_named(
-                anchor.into(),
-                name.clone(),
-                options.revision,
-                options.local_files_only,
-                options.progress.clone(),
-            )
-            .await?;
-        let revision = snapshot_revision(&path, anchor)?;
-        ensure!(path.is_file(), "required Hub asset is missing: {anchor}");
-        if let Some(progress) = &options.progress {
-            progress.asset(&name, true);
-            if reports_revision {
-                progress.revision(Some(&revision));
-            }
+        let mut files = Self {
+            hub,
+            revision: options.revision.unwrap_or_else(|| "main".into()),
+            offline: options.local_files_only,
+            progress: options.progress,
+            scope,
+        };
+        // Only the anchor may use a moving ref. Never expose it to later downloads.
+        let fetched = files.fetch(anchor).await;
+        let path = if scope == AssetScope::Relative {
+            fetched.with_context(|| format!("resolve {repository} {anchor} at {}", files.revision))?
+        } else {
+            fetched?
+        };
+        files.revision = snapshot_for_file(&path, anchor)?.1.into();
+        if scope == AssetScope::Standalone
+            && let Some(progress) = &files.progress
+        {
+            progress.revision(Some(files.revision()));
         }
-        Ok((
-            Self {
-                hub,
-                revision,
-                offline: options.local_files_only,
-                progress: options.progress,
-            },
-            path,
-        ))
+        Ok((files, path))
     }
 
     pub fn revision(&self) -> &str {
         &self.revision
     }
 
-    pub async fn new(repository: &str, options: PretrainedOptions) -> Result<Self> {
+    pub async fn new(repository: &str, mut options: PretrainedOptions) -> Result<Self> {
+        let revision = options
+            .revision
+            .take()
+            .filter(|revision| is_commit(revision))
+            .context("asset recipes require an immutable 40-digit Hub commit")?;
         ensure!(
-            hub::is_commit(&options.revision),
-            "asset recipes require an immutable 40-digit Hub commit"
-        );
-        ensure!(
-            options.subfolder.is_empty(),
+            options.subfolder().is_empty(),
             "asset recipes use explicit repository-relative filenames"
         );
         Ok(Self {
-            hub: hub::Hub::new(repository, &options).await?,
-            revision: options.revision,
+            hub: hub::Hub::for_kind(hf_hub::RepoTypeAny::Model, repository, &options).await?,
+            revision,
+            scope: AssetScope::Companion,
             offline: options.local_files_only,
             progress: options.progress,
+        })
+    }
+
+    /// Attach a pinned model repository to a preconfigured client on the current
+    /// Tokio runtime. Concurrent calls share the client. The caller owns the
+    /// progress stage and revision; asset names are repository-relative.
+    pub fn from_client(
+        client: &hf_hub::HFClient,
+        repository: &str,
+        commit: &str,
+        progress: crate::progress::LoadProgress,
+    ) -> Result<Self> {
+        ensure!(
+            is_commit(commit),
+            "asset recipes require an immutable 40-digit Hub commit"
+        );
+        Ok(Self {
+            hub: hub::Hub::current(client, hf_hub::RepoTypeAny::Model, repository)?,
+            revision: commit.into(),
+            scope: AssetScope::Relative,
+            offline: false,
+            progress: Some(progress),
         })
     }
 
     /// Acquire exactly this required file. A partial snapshot is not success.
     pub async fn file(&self, filename: &str) -> Result<PathBuf> {
         ensure!(
-            !filename.is_empty()
-                && !filename.contains('\\')
-                && filename
-                    .split('/')
-                    .all(|part| !part.is_empty() && part != "." && part != "..")
-                && Path::new(filename)
-                    .components()
-                    .all(|part| matches!(part, Component::Normal(_))),
+            clumsy_nn::is_asset_path(filename),
             "asset filename must be a relative repository path"
         );
-        let name = format!("{}@{}/{}", self.hub.repository(), self.revision, filename);
+        self.fetch(filename).await
+    }
+
+    async fn fetch(&self, filename: &str) -> Result<PathBuf> {
+        use std::borrow::Cow;
+        let name = if self.scope == AssetScope::Relative {
+            Cow::Borrowed(filename)
+        } else {
+            Cow::Owned(format!("{}@{}/{}", self.hub.repository(), self.revision, filename))
+        };
         if let Some(progress) = &self.progress {
             progress.asset(&name, false);
         }
         let path = self
             .hub
-            .download_named(
-                filename.into(),
-                name.clone(),
-                self.revision.clone(),
-                self.offline,
-                self.progress.clone(),
-            )
+            .download(filename, &name, &self.revision, self.offline, self.progress.clone())
             .await?;
-        ensure!(
-            snapshot_revision(&path, filename)? == self.revision,
-            "Hub returned a different asset revision"
-        );
+        if is_commit(&self.revision) {
+            ensure!(
+                snapshot_for_file(&path, filename)?.1 == self.revision(),
+                "Hub returned a different asset revision"
+            );
+        }
         ensure!(path.is_file(), "required Hub asset is missing: {filename}");
         if let Some(progress) = &self.progress {
             progress.asset(&name, true);
@@ -263,10 +309,14 @@ pub enum HubRuntime {
     CurrentTokio,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct PretrainedOptions {
-    pub revision: String,
-    pub subfolder: String,
+    /// Omit to inherit a Hub URL's revision, otherwise defaulting to `main`.
+    /// An explicit revision (even `main`) must agree with the URL.
+    pub revision: Option<Box<str>>,
+    /// Omit to inherit a Hub URL's folder, otherwise defaulting to the root.
+    /// `Some("".into())` explicitly selects the root.
+    pub subfolder: Option<Box<str>>,
     pub cache_dir: Option<PathBuf>,
     pub local_files_only: bool,
     /// Optional Hub mirror; authentication otherwise follows the Hub client's
@@ -276,17 +326,12 @@ pub struct PretrainedOptions {
     /// Hub execution policy. Defaults to an independently owned runtime.
     pub hub_runtime: HubRuntime,
 }
-impl Default for PretrainedOptions {
-    fn default() -> Self {
-        Self {
-            revision: "main".into(),
-            subfolder: String::new(),
-            cache_dir: None,
-            local_files_only: false,
-            endpoint: None,
-            progress: None,
-            hub_runtime: HubRuntime::default(),
-        }
+impl PretrainedOptions {
+    pub fn revision(&self) -> &str {
+        self.revision.as_deref().unwrap_or("main")
+    }
+    pub fn subfolder(&self) -> &str {
+        self.subfolder.as_deref().unwrap_or_default()
     }
 }
 enum Location {
@@ -303,10 +348,8 @@ enum Location {
     },
     #[cfg(feature = "hf-hub")]
     Hub {
-        hub: hub::Hub,
-        revision: String,
-        subfolder: String,
-        offline: bool,
+        files: HubFiles,
+        subfolder: Box<str>,
     },
 }
 
@@ -429,6 +472,7 @@ impl ModelLoadPlan {
         Ok(serde_json::to_value((
             self.config.source_json(self.options.images.is_some())?,
             self.archive.index_metadata(),
+            self.archive.metadata().documents(),
             self.archive.shards(),
             self.archive.tensors(),
         ))?)
@@ -486,9 +530,8 @@ impl ModelLoadPlan {
         self.options.progress.as_ref()?.snapshot().memory_admission
     }
     /// Instantiate independent numerical owners from the captured source.
-    pub async fn load(&self, device: Device) -> Result<AutoTransformerModel> {
+    pub fn load(&self, device: Device) -> impl Future<Output = Result<AutoTransformerModel>> {
         self.load_with_resources(device, self.options.retained_host_bytes, None)
-            .await
     }
     /// Include live caller backing and an optional resident peer in this
     /// pre-payload admission, without adding either to the model's own bundle.
@@ -498,118 +541,95 @@ impl ModelLoadPlan {
         retained_host_bytes: u64,
         peer: Option<RetainedPeer>,
     ) -> Result<AutoTransformerModel> {
-        let mut options = self.options.clone();
-        options.retained_host_bytes = retained_host_bytes;
-        options.retained_peer = peer;
-        let mut model = AutoTransformerModel::from_archive_in_namespace(
-            self.config.clone(),
-            self.archive.fork(),
+        Self {
+            namespace: self.namespace.clone(),
+            config: self.config.clone(),
+            archive: self.archive.fork(),
+            options: ModelLoadOptions {
+                retained_host_bytes,
+                retained_peer: peer,
+                ..self.options.clone()
+            },
+            generation: self.generation.clone(),
+        }
+        .into_model(device)
+        .await
+    }
+
+    fn into_model(self, device: Device) -> impl Future<Output = Result<AutoTransformerModel>> {
+        AutoTransformerModel::from_archive_in_namespace(
+            self.config,
+            self.archive,
             device,
-            options,
-            self.namespace.clone(),
+            self.options,
+            self.namespace,
+            self.generation,
         )
-        .await?;
-        model.generation = self.generation.clone();
-        Ok(model)
     }
 }
 impl PretrainedSource {
+    pub async fn resolve(identifier: impl AsRef<str>, options: PretrainedOptions) -> Result<Self> {
+        Self::from_source(Source::parse(identifier.as_ref(), options)?).await
+    }
+
+    /// Acquire a previously selected origin without repeating local-first lookup.
     #[cfg_attr(feature = "fastrace", fastrace::trace(name = "pretrained.resolve"))]
-    pub async fn resolve(identifier: impl AsRef<str>, mut options: PretrainedOptions) -> Result<Self> {
-        let identifier = identifier.as_ref();
-        let reference = HubReference::parse_url(identifier)?;
-        let normalized = reference.as_ref().map(HubReference::source);
-        if let Some(reference) = &reference {
-            ensure!(
-                reference.file.as_deref().is_none_or(|file| file.ends_with(".gguf")),
-                "a model file URL must select GGUF; use a repository or tree URL for a configured checkpoint"
-            );
-            reference.apply_options(&mut options)?;
-        }
-        let identifier = normalized.as_deref().unwrap_or(identifier);
+    pub async fn from_source(Source { origin, options }: Source) -> Result<Self> {
         let progress = options.progress.clone();
         if let Some(progress) = &progress {
             progress.stage("resolving");
         }
         log::debug!(
-            "resolving_pretrained source={identifier} revision={} subfolder={} offline={}",
-            options.revision,
-            options.subfolder,
+            "resolving_pretrained source={origin:?} revision={} subfolder={} offline={}",
+            options.revision(),
+            options.subfolder(),
             options.local_files_only
         );
-        ensure!(!identifier.is_empty(), "pretrained source must not be empty");
-        if !options.subfolder.is_empty() {
-            validate_relative(&options.subfolder)?;
-        }
-        let path = Path::new(identifier);
-        if path.is_dir() {
-            return Self::resolve_local(&path.join(&options.subfolder), progress).await;
-        } else if path.is_file() {
-            ensure!(
-                options.subfolder.is_empty(),
-                "a native checkpoint file cannot have a subfolder"
-            );
-            return Self::resolve_local(path, progress).await;
-        }
-        #[cfg(feature = "ggml")]
-        if let Some(split) = GgufSplit::select(identifier) {
-            let set = split.acquire(options).await?;
-            let archive = clumsy_nn::GgufArchive::open_split(&set.files).await?;
-            return Self::from_gguf_archive(&set.files[0], archive, set.resolved_revision, progress);
-        }
-        ensure!(
-            !Path::new(identifier).is_absolute() && !identifier.starts_with('.'),
-            "local model path does not exist: {identifier}"
-        );
-        #[cfg(not(feature = "hf-hub"))]
-        anyhow::bail!("Hub model IDs require the hf-hub feature; a local model path also works");
-        #[cfg(feature = "hf-hub")]
-        {
-            ensure!(!options.revision.is_empty(), "Hub revision must not be empty");
-            if identifier.ends_with(".gguf")
-                && let Some((owner, rest)) = identifier.split_once('/')
-                && let Some((repo, file)) = rest.split_once('/')
-            {
-                validate_relative(owner)?;
-                validate_relative(repo)?;
+        match origin {
+            Origin::Directory(path) => Self::resolve_local(&path.join(options.subfolder()), progress).await,
+            Origin::File(path) => Self::resolve_local(&path, progress).await,
+            #[cfg(not(feature = "hf-hub"))]
+            Origin::Hub { .. } => {
+                anyhow::bail!("Hub model IDs require the hf-hub feature; a local model path also works")
+            }
+            #[cfg(feature = "hf-hub")]
+            Origin::Hub {
+                repository,
+                file: Some(file),
+            } => {
+                ensure!(
+                    file.ends_with(".gguf"),
+                    "a model file URL must select GGUF; use a repository or tree URL for a configured checkpoint"
+                );
                 #[cfg(not(feature = "ggml"))]
-                anyhow::bail!("Hub GGUF file {file} requires the ggml feature");
+                anyhow::bail!("Hub GGUF file {repository}/{file} requires the ggml feature");
                 #[cfg(feature = "ggml")]
                 {
-                    let (hub, path) = HubFiles::resolve(&format!("{owner}/{repo}"), options, file).await?;
-                    return Self::gguf(&path, Some(hub.revision().to_owned()), progress).await;
+                    if let Some(split) = GgufSplit::select(&file) {
+                        let set = split.acquire_at(Some(&repository), options).await?;
+                        let archive = clumsy_nn::GgufArchive::open_split(&set.files).await?;
+                        return Self::from_gguf_archive(&set.files[0], archive, set.resolved_revision, progress);
+                    }
+                    let (hub, path) = HubFiles::resolve(&repository, options, &file).await?;
+                    Self::gguf(&path, Some(hub.revision().to_owned()), progress).await
                 }
             }
-            let hub = hub::Hub::new(identifier, &options).await?;
-            let filename = repo_file(&options.subfolder, "config.json");
-            if let Some(progress) = &progress {
-                progress.asset(&filename, false);
-            }
-            let path = hub
-                .download(
-                    filename.clone(),
-                    options.revision.clone(),
-                    options.local_files_only,
-                    progress.clone(),
+            #[cfg(feature = "hf-hub")]
+            Origin::Hub { repository, file: None } => {
+                let mut options = options;
+                let subfolder = options.subfolder.take().unwrap_or_default();
+                let filename = repo_file(&subfolder, "config.json");
+                let (files, path) = HubFiles::resolve_kind(
+                    hf_hub::RepoTypeAny::Model,
+                    &repository,
+                    options,
+                    &filename,
+                    AssetScope::Relative,
                 )
-                .await
-                .with_context(|| format!("resolve {identifier} config.json at {}", options.revision))?;
-            if let Some(progress) = &progress {
-                progress.asset(&filename, true);
+                .await?;
+                let directory = path.parent().context("Hub config has no parent directory")?.to_owned();
+                Self::from_location(directory, Location::Hub { files, subfolder }, progress)
             }
-            // Keep the snapshot pointer: canonicalizing it would select a blob.
-            let revision = snapshot_revision(&path, &filename)?;
-            let directory = path.parent().context("Hub config has no parent directory")?.to_owned();
-            Self::from_location(
-                directory,
-                Location::Hub {
-                    hub,
-                    revision,
-                    subfolder: options.subfolder,
-                    offline: options.local_files_only,
-                },
-                progress,
-            )
         }
     }
     #[cfg(all(feature = "ggml", feature = "hf-hub"))]
@@ -726,7 +746,7 @@ impl PretrainedSource {
             #[cfg(feature = "ggml")]
             Location::Gguf { revision, .. } => revision.as_deref(),
             #[cfg(feature = "hf-hub")]
-            Location::Hub { revision, .. } => Some(revision),
+            Location::Hub { files, .. } => Some(files.revision()),
         }
     }
     /// Acquire every selected weight file and validate its headers plus inference
@@ -791,7 +811,7 @@ impl PretrainedSource {
         {
             return assets.text_tokenizer();
         }
-        crate::chat::text_tokenizer(&std::fs::read(self.required_file("tokenizer.json").await?)?)
+        crate::chat::load_text_tokenizer(self.required_file("tokenizer.json").await?)
     }
     /// Load only the text tokenizer/template, independently of model weights.
     #[cfg_attr(feature = "fastrace", fastrace::trace(name = "pretrained.load_tokenizer"))]
@@ -827,26 +847,13 @@ impl PretrainedSource {
             return ImageAssets::from_archive(archive)?
                 .context("native checkpoint has no embedded image processor assets");
         }
-        ImageAssets::new(
-            std::fs::read_to_string(self.required_file(filename).await?)
-                .with_context(|| format!("read image processor asset {filename}"))?,
-        )
+        ImageAssets::new(clumsy_nn::Sidecar::Config.text(self.required_file(filename).await?)?)
     }
     /// Load the decoder and explicitly selected visual component. Chat assets
     /// remain independent, including caller overrides; image-chat callers must
     /// validate their selected tokenizer through the returned image owner.
     pub async fn load_model(self, device: Device, options: ModelLoadOptions) -> Result<AutoTransformerModel> {
-        let plan = self.model_load_plan(options).await?;
-        let mut model = AutoTransformerModel::from_archive_in_namespace(
-            plan.config,
-            plan.archive,
-            device,
-            plan.options,
-            plan.namespace,
-        )
-        .await?;
-        model.generation = plan.generation;
-        Ok(model)
+        self.model_load_plan(options).await?.into_model(device).await
     }
     /// Resolve all selected weight files and capture the configuration and load
     /// policy without allocating a model. Keep the plan to reload the same
@@ -922,23 +929,18 @@ impl PretrainedSource {
         let Some(path) = self.optional_file("generation_config.json").await? else {
             return Ok(None);
         };
-        let bytes = std::fs::read(&path).with_context(|| format!("read {}", path.display()))?;
-        serde_json::from_slice(&bytes)
-            .map(Some)
-            .with_context(|| format!("parse {}", path.display()))
+        clumsy_nn::Sidecar::Config.json(path).map(Some)
     }
     /// A scalar or list overrides model EOS; absent/null retains the model default.
     /// Validate before acquiring weights. An explicit empty list disables EOS stops.
     pub async fn load_generation_eos(&self) -> Result<Option<Vec<clumsy_nn::U24>>> {
-        match &self.location {
-            Location::Native { generation, .. } => return Ok(generation.eos.clone()),
+        let eos = match &self.location {
+            Location::Native { generation, .. } => generation.eos.clone(),
             #[cfg(feature = "ggml")]
-            Location::Gguf { archive, .. } => {
-                return Ok(Some(crate::chat::gguf::generation_eos(archive, &self.config)?));
-            }
-            _ => (),
-        }
-        Ok(self.hf_generation().await?.eos)
+            Location::Gguf { archive, .. } => Some(crate::chat::gguf::generation_eos(archive, &self.config)?),
+            _ => self.hf_generation().await?.eos,
+        };
+        Ok(eos.map(Vec::from))
     }
     async fn hf_generation(&self) -> Result<GenerationMetadata> {
         let Some(config) = self.hf_generation_config::<GenerationConfig>().await? else {
@@ -947,17 +949,11 @@ impl PretrainedSource {
         let eos = config
             .eos_token_id
             .map(|tokens| {
-                tokens
-                    .ids()
-                    .iter()
-                    .map(|&token| {
-                        ensure!(
-                            (token as usize) < self.config.vocab_size(),
-                            "generation EOS token is outside the vocabulary"
-                        );
-                        clumsy_nn::U24::checked(token).context("generation EOS token exceeds U24 capacity")
-                    })
-                    .collect()
+                crate::text_config::eos_ids(
+                    tokens.ids().iter().map(|&id| id as usize),
+                    self.config.vocab_size(),
+                    "generation EOS token is outside the vocabulary",
+                )
             })
             .transpose()?;
         Ok(GenerationMetadata {
@@ -1009,37 +1005,30 @@ impl PretrainedSource {
                 Ok(exists.then_some(path))
             }
             #[cfg(feature = "hf-hub")]
-            Location::Hub {
-                hub,
-                revision,
-                subfolder,
-                offline,
-            } => {
+            Location::Hub { files, subfolder } => {
                 let filename = repo_file(subfolder, name);
                 let started = Instant::now();
-                if let Some(progress) = &self.progress {
-                    progress.asset(&filename, false);
-                }
-                log::info!("pretrained_asset_loading file={name} offline={offline}");
-                match hub
-                    .download(filename.clone(), revision.clone(), *offline, self.progress.clone())
-                    .await
-                {
+                let revision = files.revision();
+                log::info!("pretrained_asset_loading file={name} offline={}", files.offline);
+                match files.file(&filename).await {
                     Ok(path) => {
-                        if let Some(progress) = &self.progress {
-                            progress.asset(&filename, true);
-                        }
                         log::info!(
                             "pretrained_asset_ready file={name} elapsed_ms={}",
                             started.elapsed().as_millis()
                         );
                         Ok(Some(path))
                     }
+                    // Cache-only absence permits an available monolithic checkpoint;
+                    // an index that was found still requires every referenced shard.
                     Err(error)
                         if matches!(
                             error.downcast_ref::<hf_hub::HFError>(),
                             Some(hf_hub::HFError::EntryNotFound { .. })
-                        ) =>
+                        ) || (files.offline
+                            && matches!(
+                                error.downcast_ref::<hf_hub::HFError>(),
+                                Some(hf_hub::HFError::LocalEntryNotFound { .. })
+                            )) =>
                     {
                         if let Some(progress) = &self.progress {
                             progress.asset_missing(&filename);
@@ -1047,24 +1036,8 @@ impl PretrainedSource {
                         log::debug!("pretrained_asset file={name} revision={revision} available=false");
                         Ok(None)
                     }
-                    // Cache-only absence permits an available monolithic checkpoint;
-                    // an index that was found still requires every referenced shard.
-                    Err(error)
-                        if *offline
-                            && matches!(
-                                error.downcast_ref::<hf_hub::HFError>(),
-                                Some(hf_hub::HFError::LocalEntryNotFound { .. })
-                            ) =>
-                    {
-                        if let Some(progress) = &self.progress {
-                            progress.asset_missing(&filename);
-                        }
-                        log::debug!("pretrained_asset file={name} revision={revision} available=false offline=true");
-                        Ok(None)
-                    }
-                    Err(error) => {
-                        Err(error).with_context(|| format!("fetch {name} from {} at {revision}", hub.repository()))
-                    }
+                    Err(error) => Err(error)
+                        .with_context(|| format!("fetch {name} from {} at {revision}", files.hub.repository())),
                 }
             }
         }
@@ -1072,11 +1045,7 @@ impl PretrainedSource {
 }
 pub(crate) fn validate_relative(name: &str) -> Result<()> {
     ensure!(
-        !name.is_empty()
-            && !name.contains('\\')
-            && Path::new(name)
-                .components()
-                .all(|part| matches!(part, Component::Normal(_))),
+        clumsy_nn::is_asset_path(name),
         "pretrained filename must be relative without parent traversal: {name}"
     );
     Ok(())
@@ -1088,30 +1057,6 @@ pub(crate) fn repo_file(subfolder: &str, name: &str) -> String {
     } else {
         format!("{subfolder}/{name}")
     }
-}
-#[cfg(feature = "hf-hub")]
-fn snapshot_revision(path: &Path, filename: &str) -> Result<String> {
-    ensure!(
-        path.ends_with(filename),
-        "Hub cache path does not match requested file {filename}"
-    );
-    let mut snapshot = path;
-    for _ in Path::new(filename).components() {
-        snapshot = snapshot.parent().context("invalid Hub snapshot path")?;
-    }
-    ensure!(
-        snapshot
-            .parent()
-            .and_then(Path::file_name)
-            .is_some_and(|name| name == "snapshots"),
-        "expected a Hub cache snapshot"
-    );
-    let revision = snapshot
-        .file_name()
-        .and_then(|name| name.to_str())
-        .context("invalid Hub revision")?;
-    ensure!(hub::is_commit(revision), "invalid resolved Hub commit");
-    Ok(revision.to_owned())
 }
 
 impl AutoTransformerModel {

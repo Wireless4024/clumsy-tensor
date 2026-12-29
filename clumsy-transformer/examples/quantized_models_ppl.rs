@@ -135,7 +135,7 @@ async fn main() -> Result<()> {
         ensure!(format == "bf16", "this weight-only probe retains BF16 KV");
     }
     let directory = Path::new(&directory);
-    let config: serde_json::Value = serde_json::from_slice(&std::fs::read(directory.join("config.json"))?)?;
+    let config: serde_json::Value = clumsy_nn::Sidecar::Config.json(directory.join("config.json"))?;
     let text_config = config.get("text_config").unwrap_or(&config);
     let kind = text_config["model_type"].as_str().context("missing model_type")?;
     ensure!(

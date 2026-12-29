@@ -49,30 +49,31 @@ pub(super) enum Speculator {
 }
 
 pub(super) struct HeadMetadata {
+    options: Option<DraftOptions>,
     draft: Option<dspark::Config>,
     foreign_mtp: bool,
 }
 
 impl HeadMetadata {
-    pub(super) fn read(source: &SourceArchive<'_>) -> Result<Self> {
-        let draft = Attached::metadata(source).context("parse the attached DSpark configuration")?;
+    pub(super) fn read(source: &mut SourceArchive<'_>, options: Option<DraftOptions>) -> Result<Self> {
+        let selected = options.is_some_and(|o| matches!(o.drafter, Drafter::Auto | Drafter::Dspark));
+        let draft = Attached::metadata(source, selected).context("parse the attached DSpark configuration")?;
         let foreign_mtp = source
             .tensors()
             .keys()
             .any(|name| name.starts_with("mtp.") && !Mtp::reads(name));
-        Ok(Self { draft, foreign_mtp })
+        Ok(Self {
+            options,
+            draft,
+            foreign_mtp,
+        })
     }
 
-    pub(super) async fn attach(
-        self,
-        options: Option<DraftOptions>,
-        root: &VarBuilder,
-        c: &Config,
-    ) -> Result<Speculator> {
-        let Some(options) = options.filter(|o| o.drafter != Drafter::None) else {
+    pub(super) async fn attach(self, root: &VarBuilder, c: &Config) -> Result<Speculator> {
+        let Some(options) = self.options.filter(|o| o.drafter != Drafter::None) else {
             return Ok(Speculator::None);
         };
-        if let Some(draft) = self.draft.filter(|_| options.drafter != Drafter::Mtp) {
+        if let Some(draft) = self.draft {
             let head = Attached::load(
                 root,
                 &draft,
@@ -168,14 +169,11 @@ impl Speculator {
             Self::Dspark(head) => head.context_from_layers(captured).await,
         }
     }
-    pub(super) async fn record(
-        &self,
-        cache: &mut Cache,
-        lane: &LaneStep<'_>,
-        captured: Box<[Option<Tensor>]>,
-    ) -> Result<()> {
-        let captured = DraftInputs::collect(captured)?;
-        let rows = self.context(&captured).await?;
+    pub(super) async fn record(&self, cache: &mut Cache, lane: &LaneStep<'_>, captured: &[Tensor]) -> Result<()> {
+        if captured.is_empty() {
+            return Ok(());
+        }
+        let rows = self.context(captured).await?;
         let revision = cache.state.lane_revision(lane.lane as usize);
         if let Some(state) = cache.draft.lane(lane.lane) {
             state
@@ -517,31 +515,17 @@ mod tests {
     #[clumsy_compute_macros::test]
     async fn explicit_mtp_does_not_load_an_embedded_dspark() -> Result<()> {
         let c = target()?;
-        let mut layer = serde_json::to_value(&c)?;
-        layer["model_type"] = "qwen3".into();
-        layer["layer_types"] = json!(["sliding_attention", "sliding_attention"]);
-        layer["sliding_window"] = 8.into();
-        layer["rope_parameters"] = json!({"rope_theta":10000., "partial_rotary_factor":1.});
-        let draft: dspark::Config = serde_json::from_value(json!({
-            "speculators_model_type":"dspark", "aux_hidden_state_layer_ids":[1], "block_size":2,
-            "mask_token_id":1, "markov_rank":1, "markov_head_type":"vanilla", "sample_from_anchor":true,
-            "transformer_layer_config":layer
-        }))?;
-        draft.validate()?;
-        let metadata = HeadMetadata {
-            draft: Some(draft),
-            foreign_mtp: false,
-        };
+        let bytes = clumsy_nn::VarStore::new().to_safetensors().await?;
+        let mut source = SourceArchive::from_bytes(&bytes)?;
+        source.attach_metadata(dspark::CONFIG_KEY, json!(null))?;
         let root = VarBuilder::new(BTreeMap::new(), DType::BF16, Device::Cpu);
         let options = DraftOptions {
             drafter: Drafter::Mtp,
             ..Default::default()
         };
-        let err = metadata
-            .attach(Some(options), &root, &c)
-            .await
-            .err()
-            .expect("MTP weights are absent");
+        let metadata = HeadMetadata::read(&mut source, Some(options))?;
+        assert!(source.metadata().document(dspark::CONFIG_KEY).is_none());
+        let err = metadata.attach(&root, &c).await.err().expect("MTP weights are absent");
         assert!(err.to_string().contains("needs an MTP head"), "{err:#}");
         Ok(())
     }
@@ -549,29 +533,25 @@ mod tests {
     #[clumsy_compute_macros::test]
     async fn auto_skips_mtp_when_the_target_has_no_full_attention() -> Result<()> {
         let mut c = target()?;
-        c.decoder.layer_types.fill("linear_attention".into());
+        c.decoder.layer_types.fill(super::super::LayerKind::LinearAttention);
         let weight = Tensor::from_slice_on(&[0f32], &[1], &Device::Cpu).await?;
         let root = VarBuilder::new(
             BTreeMap::from([("mtp.fc.weight".into(), weight)]),
             DType::BF16,
             Device::Cpu,
         );
-        let metadata = || HeadMetadata {
+        let metadata = |options| HeadMetadata {
+            options: Some(options),
             draft: None,
             foreign_mtp: false,
         };
-        assert!(
-            !metadata()
-                .attach(Some(DraftOptions::default()), &root, &c)
-                .await?
-                .active()
-        );
+        assert!(!metadata(DraftOptions::default()).attach(&root, &c).await?.active());
         let options = DraftOptions {
             drafter: Drafter::Mtp,
             ..Default::default()
         };
-        let error = metadata()
-            .attach(Some(options), &root, &c)
+        let error = metadata(options)
+            .attach(&root, &c)
             .await
             .err()
             .expect("MTP requires a full-attention target layer");

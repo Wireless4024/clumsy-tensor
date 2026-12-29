@@ -92,7 +92,7 @@ async fn main() -> Result<()> {
     );
     ensure!(!Path::new(&report).exists(), "report already exists: {report}");
     let directory = Path::new(&directory);
-    let config = TransformerConfig::from_json(serde_json::from_slice(&std::fs::read(directory.join("config.json"))?)?)?;
+    let config = TransformerConfig::from_json(clumsy_nn::Sidecar::Config.json(directory.join("config.json"))?)?;
     ensure!(context <= config.max_seq_len(), "context exceeds model limit");
     let bos = config.evaluation_bos()?;
     let explicit_kv = !baseline_only && std::env::var_os("CLUMSY_KV_CACHE_TYPE").is_some();
@@ -189,7 +189,7 @@ async fn main() -> Result<()> {
             ..options
         };
         let source = SourceArchive::open(&checkpoint).await?;
-        for info in source.inspect_state()?.state {
+        for info in &source.saved_state()?.state {
             if let Some(format) = info.encoding {
                 ensure!(
                     info.dtype == DType::BF16,

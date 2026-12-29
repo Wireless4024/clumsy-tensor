@@ -69,12 +69,19 @@ pub(crate) struct Attached {
     mask: std::cell::OnceCell<Tensor>,
 }
 impl Attached {
-    pub(crate) fn metadata(source: &SourceArchive<'_>) -> serde_json::Result<Option<Config>> {
+    pub(crate) fn metadata(source: &mut SourceArchive<'_>, selected: bool) -> Result<Option<Config>> {
+        // Placement exports only the weights we declare. Keep the document on
+        // the consumed archive (not the reusable load plan) in step with them.
+        if !selected {
+            source.detach_metadata(super::CONFIG_KEY);
+            return Ok(None);
+        }
         source
-            .index_metadata()
-            .get(super::CONFIG_KEY)
-            .map(|value| serde_json::from_value(value.clone()))
+            .metadata()
+            .document(super::CONFIG_KEY)
+            .map(|_| source.deserialize_metadata(super::CONFIG_KEY))
             .transpose()
+            .map_err(Into::into)
     }
     pub(crate) async fn load(root: &VarBuilder, draft: &Config, target: Target, options: DraftOptions) -> Result<Self> {
         ensure!(

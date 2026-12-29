@@ -81,7 +81,7 @@ pub(super) struct ResponseMeta {
     pub item_id: String,
     pub created_at: i64,
     pub model: String,
-    pub instructions: Option<String>,
+    pub instructions: Option<Rc<str>>,
     pub max_output_tokens: u32,
     pub sampling: Sampling,
     pub session_id: Option<String>,
@@ -90,87 +90,12 @@ impl ResponseMeta {
     pub fn reasoning_id(&self) -> String {
         self.id.replacen("resp_", "rs_", 1)
     }
-    pub fn initial(&self) -> Value {
-        let mut value = self.response(
-            0,
-            &Generated {
-                tokens: Vec::new(),
-                cached_tokens: 0,
-                finish: FinishReason::Eos,
-                admitted: None,
-                first: None,
-                last: None,
-                queued: Instant::now(),
-            },
-            String::new(),
-            0,
-            None,
-        );
-        value["status"] = "in_progress".into();
-        value["incomplete_details"] = Value::Null;
-        value["output"] = json!([]);
-        value["usage"] = Value::Null;
-        value
-    }
-    pub fn response(
-        &self,
-        input_tokens: usize,
-        generated: &Generated,
-        text: String,
-        reasoning_tokens: usize,
-        plan: Option<&reasoning::Plan>,
-    ) -> Value {
-        let active = self
-            .reasoning
-            .as_ref()
-            .filter(|_| plan.is_some_and(|plan| plan.enabled));
-        let reasoning_open = active.is_some_and(|state| reasoning::split_mode(&text, state.tool_boundary).1.is_none());
-        let complete = generated.finish == FinishReason::Eos && !reasoning_open;
-        let output_tokens = generated.tokens.len();
-        let mut usage = openai::usage(input_tokens, output_tokens, generated.cached_tokens);
-        let status = if complete { "completed" } else { "incomplete" };
-        let message = |text: &str| {
-            json!({"id":self.item_id,"type":"message","role":"assistant","status":status,
-            "content":[{"type":"output_text","text":text,"annotations":[],"logprobs":[]}]})
-        };
-        let output = if let Some(reasoning) = active {
-            usage["output_tokens_details"]["reasoning_tokens"] = reasoning_tokens.into();
-            let (thought, answer) = reasoning::split_mode(&text, reasoning.tool_boundary);
-            let mut items = vec![reasoning::item(
-                &self.reasoning_id(),
-                thought,
-                if answer.is_some() { "completed" } else { "incomplete" },
-            )];
-            if let Some(answer) = answer {
-                items.push(message(answer));
-            }
-            items
-        } else {
-            vec![message(&text)]
-        };
-        let reasoning = self.reasoning.as_ref().map(|state| {
-            let mut value = state.value();
-            value["segments"] = json!(plan.into_iter().collect::<Vec<_>>());
-            value
-        });
-        json!({"id":self.id,"object":"response","created_at":self.created_at,"model":self.model,
-            "status":if complete {"completed"} else {"incomplete"},"error":null,
-            "incomplete_details":if complete {Value::Null} else {json!({"reason":if generated.finish == FinishReason::Eos && reasoning_open {"reasoning_end_missing"} else {"max_output_tokens"}})},
-            "instructions":self.instructions,"max_output_tokens":self.max_output_tokens,
-            "output":output,
-            "usage":usage,"reasoning":reasoning,
-            "store":false,"temperature":self.sampling.temperature(),"top_p":self.sampling.top_p(),"seed":self.sampling.seed(),
-            "tools":self.tools.tools,"tool_choice":if self.tools.tools.is_empty(){json!("none")}else{json!(self.tools.choice)},
-            "max_tool_calls":self.tools.max_calls,"parallel_tool_calls":self.tools.parallel,
-            "tool_residency":self.tools.residency,
-            "metadata":{},"text":{"format":{"type":"text"}},"truncation":"disabled","previous_response_id":null})
-    }
 }
 pub(super) struct Prepared {
     pub reasoning: Option<reasoning::State>,
     pub sampling: Sampling,
     pub input: GenerationInput,
-    pub instructions: Option<String>,
+    pub instructions: Option<Rc<str>>,
     pub requested_limit: u32,
 }
 pub(super) struct GenerationInput {
@@ -181,16 +106,18 @@ pub(super) struct GenerationInput {
     pub reasoning: Option<reasoning::Plan>,
 }
 pub(super) struct Completed {
-    pub response: Value,
+    pub response: response::Body,
     pub metrics: Metrics,
     pub retention: output::Retention,
 }
 // Finished is produced once from the result channel, not queued with every delta.
 #[allow(clippy::large_enum_variant)]
 pub(super) enum Event {
-    Reasoning(Option<reasoning::Plan>),
-    Delta(String),
-    Item(Value),
+    // The closing token can also start the answer. Some("") closes an
+    // otherwise empty thought without adding a second event to the backlog.
+    Thought { delta: Box<str>, answer: Option<Box<str>> },
+    Answer(Box<str>),
+    Item(response::Item),
     Phase(String),
     Finished(Completed),
 }
@@ -302,7 +229,7 @@ pub(super) struct GenerationResult {
     pub reasoning: Option<reasoning::Plan>,
     pub reasoning_tokens: usize,
     pub generated: Generated,
-    pub text: String,
+    pub text: reasoning::Text,
     pub history: Vec<U24>,
 }
 // Each generation segment queues one owning job. Admission bounds this queue;
@@ -360,10 +287,7 @@ struct Active {
 impl Active {
     fn observe_progress(&self) {
         if let Some(reasoning) = &self.reasoning {
-            self.job
-                .accounting
-                .borrow_mut()
-                .observe_reasoning(reasoning.counter.tokens());
+            self.job.accounting.borrow_mut().observe_reasoning(reasoning.tokens());
         }
         self.job.accounting.borrow_mut().observe(
             self.job.queued,
@@ -390,7 +314,7 @@ impl Service {
     }
     pub fn operation(
         &self,
-        instructions: Option<String>,
+        instructions: Option<Rc<str>>,
         limit: u32,
         sampling: Sampling,
         session_id: Option<String>,
@@ -411,7 +335,7 @@ impl Service {
     }
     pub fn operation_with_options(
         &self,
-        instructions: Option<String>,
+        instructions: Option<Rc<str>>,
         limit: u32,
         sampling: Sampling,
         session_id: Option<String>,
@@ -499,7 +423,8 @@ impl Service {
                 result=async {
                     let input_tokens=prepared.input.prompt.len();
                     let result=service.generate_input(&operation,prepared.input,false).await?;
-                    Ok(service.completed(&operation,input_tokens,result,None))
+                    let response = response::Generation::plain(&operation.meta,input_tokens,&result);
+                    Ok(service.completed(&operation,response,&result.generated,None))
                 }.fuse()=>result,
             };
             service.finish_operation(&operation, &result);
@@ -543,20 +468,13 @@ impl Service {
     pub fn completed(
         &self,
         operation: &Operation,
-        input_tokens: usize,
-        result: GenerationResult,
+        response: response::Generation,
+        generated: &Generated,
         compaction: Option<Value>,
     ) -> Completed {
-        let generated = &result.generated;
-        let metrics = self.generation_metrics(operation, input_tokens, generated, compaction);
+        let metrics = self.generation_metrics(operation, response.usage.input_tokens, generated, compaction);
         Completed {
-            response: operation.meta.response(
-                input_tokens,
-                generated,
-                result.text,
-                result.reasoning_tokens,
-                result.reasoning.as_ref(),
-            ),
+            response: response::Body::Generation(response),
             metrics,
             retention: operation.retention.clone(),
         }
@@ -644,9 +562,6 @@ impl Service {
             reasoning: plan,
         } = input;
         let plan = plan.filter(|_| !compacting);
-        if stream_text {
-            operation.emit(Event::Reasoning(plan.clone()))?;
-        }
         {
             let mut accounting = operation.accounting.borrow_mut();
             // Internal segments retain the same admission; its wait counts once.
@@ -658,11 +573,12 @@ impl Service {
         }
         let mut history = prompt.clone();
         let mut decoder = ready.tokenizer.stream_decoder();
-        let mut reasoning = plan
+        let mut producer = reasoning::Producer::new(plan.as_ref(), stream_text.then_some(operation));
+        // When forcing is armed, the worker reports even tokens that never
+        // reach this channel. Otherwise only the producer decodes them.
+        let report_progress = plan
             .as_ref()
-            .filter(|plan| plan.enabled)
-            .map(|state| reasoning::Counter::new(state.tool_boundary));
-        let mut text = String::new();
+            .is_some_and(|plan| plan.enabled && plan.effective_budget_tokens.is_none());
         let (tokens, mut receive) = mpsc::channel(TOKEN_BACKLOG);
         let (reply, result) = oneshot::channel();
         let job = Job {
@@ -695,33 +611,24 @@ impl Service {
             let delta = decoder
                 .push(token)
                 .map_err(|_| ApiError::internal("incremental text decoding failed"))?;
-            if let Some(reasoning) = &mut reasoning {
-                reasoning.observe(delta.as_deref());
-                operation.accounting.borrow_mut().observe_reasoning(reasoning.tokens());
+            let emitted = producer.observe(delta.as_deref());
+            if report_progress {
+                operation.accounting.borrow_mut().observe_reasoning(producer.tokens());
             }
-            if let Some(delta) = delta {
-                if stream_text {
-                    operation.emit(Event::Delta(delta.clone()))?;
-                }
-                text.push_str(&delta);
-            }
+            emitted?;
         }
         let generated = result.await.map_err(|_| ApiError::unavailable())??;
-        operation.accounting.borrow_mut().finish(&generated);
+        let reasoning_tokens = producer.tokens();
+        operation.accounting.borrow_mut().finish(&generated, reasoning_tokens);
         let complete = ready.tokenizer.decode(&generated.tokens).map_err(ApiError::internal)?;
-        let suffix = complete
-            .strip_prefix(&text)
-            .ok_or_else(|| ApiError::internal("incremental text differs from final tokenizer decoding"))?;
-        if stream_text && !suffix.is_empty() {
-            operation.emit(Event::Delta(suffix.into()))?;
-        }
+        let text = producer.finish(complete)?;
         // The final sampled token was not fed back into attention.
         history.extend_from_slice(&generated.tokens[..generated.tokens.len().saturating_sub(1)]);
         Ok(GenerationResult {
             reasoning: plan,
-            reasoning_tokens: reasoning.map_or(0, |counter| counter.tokens()),
+            reasoning_tokens,
             generated,
-            text: complete,
+            text,
             history,
         })
     }

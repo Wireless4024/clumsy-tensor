@@ -95,7 +95,7 @@ async fn linear_parent_mlp_and_independent_experts_share_canonical_dependencies(
         ["model.projection.bias", "model.projection.weight"].map(std::rc::Rc::from)
     );
     let model = Model::build(
-        ModelSpec::new(builtin::Identity.spec()?, DType::F32),
+        ModelSpec::new(builtin::IDENTITY.spec()?, DType::F32),
         store,
         Device::Cpu,
         &registry()?,
@@ -153,7 +153,7 @@ async fn prefixes_bindings_and_root_keep_the_outer_group_but_buffers_stay_separa
     ]);
     let vb = VarBuilder::new(readonly, DType::F32, Device::Cpu);
     vb.with_group("readonly", async |group| {
-        group.get(&[1], "weight").await?;
+        group.get(&[1], "weight", Default::default()).await?;
         group.get_buffer(&[1], "cache", Init::Zeros).await?;
         Ok(())
     })
@@ -164,22 +164,25 @@ async fn prefixes_bindings_and_root_keep_the_outer_group_but_buffers_stay_separa
 
 #[clumsy_compute_macros::test]
 async fn failed_or_escaped_declarations_cannot_publish_incomplete_membership() -> Result<()> {
-    for hinted in [false, true] {
+    for weight in [false, true] {
         let store = VarStore::new();
         let vb = VarBuilder::from_store(store.clone(), DType::F32, Device::Cpu);
         let result = vb
             .with_group("policy", async |group| {
-                group.get(&[2], "a").await?;
+                group.get(&[2], "a", Default::default()).await?;
                 let policy = ParameterPolicy {
                     geometry: ParameterGeometry::DenseMatrix,
                     ..Default::default()
                 };
-                let failed = if hinted {
-                    group.get_with_hints_and_policy(&[2], "b", Init::Zeros, policy).await
-                } else {
-                    group.get_with_policy(&[2], "b", policy).await
+                let options = WeightOptions::Parameter {
+                    init: Init::Zeros,
+                    policy: Some(policy),
                 };
-                assert!(failed.is_err());
+                if weight {
+                    assert!(group.get_weight(&[2], "b", options).await.is_err());
+                } else {
+                    assert!(group.get(&[2], "b", options).await.is_err());
+                }
                 Ok(())
             })
             .await;
@@ -192,7 +195,7 @@ async fn failed_or_escaped_declarations_cannot_publish_incomplete_membership() -
     let vb = VarBuilder::from_store(store.clone(), DType::F32, Device::Cpu).pp("retry");
     let failed: Result<()> = vb
         .with_group("custom", async |group| {
-            group.get(&[2], "a").await?;
+            group.get(&[2], "a", Default::default()).await?;
             assert!(store.to_safetensors().await.is_ok());
             anyhow::bail!("expected constructor failure")
         })
@@ -202,8 +205,8 @@ async fn failed_or_escaped_declarations_cannot_publish_incomplete_membership() -
     assert!(store.residency_groups().is_err());
     assert!(store.to_safetensors().await.is_ok());
     vb.with_group("custom", async |group| {
-        group.get(&[2], "a").await?;
-        group.get(&[2], "b").await?;
+        group.get(&[2], "a", Default::default()).await?;
+        group.get(&[2], "b", Default::default()).await?;
         Ok(())
     })
     .await?;
@@ -214,17 +217,17 @@ async fn failed_or_escaped_declarations_cannot_publish_incomplete_membership() -
     let escaped = vb
         .pp("escaped")
         .with_group("custom", async |group| {
-            group.get(&[2], "x").await?;
+            group.get(&[2], "x", Default::default()).await?;
             Ok(group)
         })
         .await?;
     let count = store.len();
-    assert!(escaped.root().get(&[2], "late").await.is_err());
+    assert!(escaped.root().get(&[2], "late", Default::default()).await.is_err());
     assert_eq!(store.len(), count);
     // Ignoring a failed request does not turn a partially declared group valid.
     assert!(
         vb.with_group("custom", async |group| {
-            let _ = group.get(&[3], "a").await;
+            let _ = group.get(&[3], "a", Default::default()).await;
             Ok(())
         })
         .await
@@ -285,20 +288,18 @@ async fn model_and_state_archives_do_not_control_runtime_groups() -> Result<()> 
     let mut duplicate = expected.clone();
     duplicate.push(expected[0].clone());
     assert!(report.with_groups(duplicate).is_err());
-    // Old embedded data, even malformed or machine-specific, has no authority.
-    for legacy in [
-        serde_json::json!([{"id":"wrong","kind":"moe","members":["missing"]}]),
-        serde_json::json!({"compute":"hip(99)","budget":0}),
-    ] {
-        let old = rewrite(&bytes, |m| m["groups"] = legacy)?;
-        assert!(SourceArchive::from_bytes(&old)?.inspect_model()?.groups.is_none());
-        let loaded = Model::from_safetensors(&old, Device::Cpu, LoadMode::Inference, &registry).await?;
-        assert_eq!(loaded.store().residency_groups()?, expected);
-        assert_eq!(loaded.to_safetensors().await?, bytes);
-        model.store().get_mutable("net.in.weight")?.fill(9f32).await?;
-        model.restore_safetensors(&old).await?;
-        assert_eq!(model.to_safetensors().await?, bytes);
-    }
+    let old = rewrite(&bytes, |m| m["groups"] = serde_json::json!([]))?;
+    assert!(SourceArchive::from_bytes(&old)?.inspect_model().is_err());
+    assert!(
+        Model::from_safetensors(&old, Device::Cpu, LoadMode::Inference, &registry)
+            .await
+            .is_err()
+    );
+    model.store().get_mutable("net.in.weight")?.fill(9f32).await?;
+    assert!(model.restore_safetensors(&old).await.is_err());
+    model.restore_safetensors(&bytes).await?;
+    assert_eq!(model.store().residency_groups()?, expected);
+    assert_eq!(model.to_safetensors().await?, bytes);
     Ok(())
 }
 

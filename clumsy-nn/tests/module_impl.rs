@@ -44,8 +44,7 @@ async fn destructured_parameters_derive_names_and_borrow_the_original_elements()
     let mut result = Vec::with_capacity(1);
     dynamic.forward_into(&inputs, &mut result, false).await?;
     assert_eq!(result[0].as_slice::<f32>()?, [5.]);
-    let error = dynamic.forward_single(&inputs[0]).await.unwrap_err().to_string();
-    assert!(error.contains("xs") && error.contains("arg"), "{error}");
+    assert_eq!(dynamic.forward_single(&inputs[0]).await.unwrap_err().to_string(), error);
     assert!(result[0].as_slice::<f32>()?.iter().all(|x| *x == 5.));
     Ok(())
 }
@@ -149,40 +148,5 @@ async fn empty_fixed_ports_are_valid_without_allocating_a_result_vector() -> Res
     assert!(outputs.is_empty());
     assert_eq!(NoInputs::parameter_count(), 0);
     assert!(DynModule::new(NoInputs).forward(&[], false).await?.is_empty());
-    Ok(())
-}
-
-struct LazyState {
-    store: VarStore,
-    visits: Cell<usize>,
-}
-impl LazyState {
-    fn state(&self) -> &VarStore {
-        self.visits.set(self.visits.get() + 1);
-        &self.store
-    }
-}
-#[module(state = self.state())]
-impl ModuleImpl for LazyState {
-    async fn forward_impl(&self, [xs]: &[Tensor; 1]) -> Result<Tensor> {
-        Ok(xs.clone())
-    }
-}
-#[clumsy_compute_macros::test]
-async fn state_expression_is_not_evaluated_during_normal_forward() -> Result<()> {
-    let module = LazyState {
-        store: VarStore::new(),
-        visits: Cell::new(0),
-    };
-    let inputs = [Tensor::from_slice(&[7u32], &[])?];
-    for _ in 0..100 {
-        assert!(module.forward_single(&inputs[0]).await?.shares_storage(&inputs[0]));
-    }
-    assert_eq!(module.visits.get(), 0);
-    {
-        let captured = module.capture(&inputs).await?;
-        assert_eq!(module.visits.get(), 1);
-        assert_eq!(captured.output.as_slice::<u32>()?, [7]);
-    }
     Ok(())
 }

@@ -93,7 +93,7 @@ impl PreparedImages {
 impl ImageProcessor {
     pub fn load(directory: impl AsRef<Path>) -> Result<Self> {
         let json: serde_json::Value =
-            serde_json::from_slice(&std::fs::read(directory.as_ref().join("processor_config.json"))?)?;
+            clumsy_nn::Sidecar::Config.json(directory.as_ref().join("processor_config.json"))?;
         Self::from_json(
             json.get("image_processor")
                 .context("processor_config.json has no image_processor")?

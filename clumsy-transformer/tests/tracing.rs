@@ -156,6 +156,17 @@ fn native_checkpoint_spans_cover_io_and_preconstruction_errors() -> Result<()> {
         child(&spans, "model.checkpoint.save", "test.checkpoint.save");
         child(&spans, "checkpoint.save", "model.checkpoint.save");
 
+        let source = SourceArchive::open(&checkpoint).await?;
+        let (loaded, spans) = capture(
+            &records,
+            "test.checkpoint.from_archive",
+            AutoTransformerModel::from_checkpoint(source, Device::Cpu, options()),
+        )
+        .await;
+        loaded?;
+        child(&spans, "model.checkpoint.load", "test.checkpoint.from_archive");
+        child(&spans, "model.load", "model.checkpoint.load");
+
         let (loaded, spans) = capture(
             &records,
             "test.checkpoint.load",
@@ -166,8 +177,7 @@ fn native_checkpoint_spans_cover_io_and_preconstruction_errors() -> Result<()> {
         assert_eq!(model.architecture(), config.architecture());
         child(&spans, "model.load_path", "test.checkpoint.load");
         child(&spans, "archive.open", "model.load_path");
-        child(&spans, "model.checkpoint.load", "model.load_path");
-        child(&spans, "model.load", "model.checkpoint.load");
+        child(&spans, "model.load", "model.load_path");
         child(&spans, "placement.from_profile", "model.load");
         descendants(&spans, "archive.read", "model.materialize");
 
@@ -177,10 +187,10 @@ fn native_checkpoint_spans_cover_io_and_preconstruction_errors() -> Result<()> {
             "test.checkpoint.export",
             model.export(
                 &exported,
-                ExportOptions {
+                clumsy_transformer::TransformerExport::Shards(ExportOptions {
                     shard_bytes: 4096,
                     buffer_bytes: 257,
-                },
+                }),
             ),
         )
         .await;
@@ -199,8 +209,7 @@ fn native_checkpoint_spans_cover_io_and_preconstruction_errors() -> Result<()> {
         .await;
         let reloaded = reloaded?;
         child(&spans, "model.load_path", "test.checkpoint.reload");
-        child(&spans, "model.checkpoint.load", "model.load_path");
-        child(&spans, "model.load", "model.checkpoint.load");
+        child(&spans, "model.load", "model.load_path");
         descendants(&spans, "archive.open_index", "model.load_path");
         let tokens = [1, 2, 3, 4].map(U24::new);
         let expected = model.forward(&tokens, Logits::All).await?.to_dtype(DType::F32).await?;

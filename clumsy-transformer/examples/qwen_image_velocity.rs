@@ -35,7 +35,7 @@ async fn main() -> Result<()> {
     let transformer = if let Some(id) = args.get(4) {
         let mut options = PretrainedOptions::default();
         if let Some(revision) = args.get(5) {
-            options.revision.clone_from(revision);
+            options.revision = Some(revision.as_str().into());
         }
         let strength = args.get(6).map(|arg| arg.parse()).transpose()?.unwrap_or(1.);
         let adapter = LoraAdapter::resolve(id, options).await?.with_strength(strength)?;

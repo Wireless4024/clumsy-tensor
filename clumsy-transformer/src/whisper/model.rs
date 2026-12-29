@@ -19,6 +19,10 @@ use anyhow::{
     ensure,
 };
 use clumsy_nn::{
+    Conv,
+    Conv1dConfig,
+    Conv1dPadding,
+    ConvKernel,
     DType,
     Device,
     Embedding,
@@ -49,7 +53,6 @@ use std::path::Path;
 mod layers;
 use layers::{
     AttentionInput,
-    Conv,
     DecoderLayer,
     EncoderLayer,
     ProjectedKv,
@@ -162,7 +165,6 @@ impl Config {
         );
         ensure!(
             [
-                self.vocab_size,
                 self.num_mel_bins,
                 self.d_model,
                 self.encoder_layers,
@@ -178,10 +180,7 @@ impl Config {
             .all(|&n| n > 0 && u32::try_from(n).is_ok()),
             "Whisper dimensions must be positive and fit u32"
         );
-        ensure!(
-            self.vocab_size <= U24::MAX as usize,
-            "Whisper vocabulary exceeds U24 capacity"
-        );
+        crate::text_config::checked_vocab_size(self.vocab_size)?;
         ensure!(
             self.d_model >= 4
                 && self.d_model.is_multiple_of(2)
@@ -388,7 +387,7 @@ impl Model {
                     .strip_suffix(".weight")
                     .is_some_and(|scope| config.is_decoder_cross_value(scope))
             {
-                let inventory = source.inspect_state()?;
+                let inventory = source.saved_state()?;
                 let info = inventory.state_info(name)?;
                 ensure!(
                     info.dtype == DType::F32
@@ -464,9 +463,25 @@ impl Model {
         let (conv1, conv2, audio_positions) = v
             .pp("model.encoder")
             .with_group("audio_input", async |v| {
+                let conv = |name, input, stride| {
+                    Conv::load(
+                        input,
+                        c.d_model,
+                        ConvKernel::D1(
+                            3,
+                            Conv1dConfig {
+                                stride,
+                                padding: Conv1dPadding::Explicit([1, 1]),
+                                ..Default::default()
+                            },
+                        ),
+                        Default::default(),
+                        v.pp(name),
+                    )
+                };
                 Ok((
-                    Conv::load(v.pp("conv1"), c.num_mel_bins, c.d_model, 1).await?,
-                    Conv::load(v.pp("conv2"), c.d_model, c.d_model, 2).await?,
+                    conv("conv1", c.num_mel_bins, 1).await?,
+                    conv("conv2", c.d_model, 2).await?,
                     dense_weight(&v, &[c.max_source_positions, c.d_model], "embed_positions.weight").await?,
                 ))
             })
@@ -675,11 +690,11 @@ impl Model {
             .contiguous()
             .await?
             .reshape(&[1, c.num_mel_bins, c.input_frames()?])?;
-        let x = self.conv1.forward(&x).await?;
+        let x = self.conv1.forward_single(&x).await?;
         observe("encoder.conv1", &x.reshape(&[c.d_model, c.input_frames()?])?);
         let x = x.gelu_erf().await?;
         observe("encoder.conv1_gelu", &x.reshape(&[c.d_model, c.input_frames()?])?);
-        let x = self.conv2.forward(&x).await?;
+        let x = self.conv2.forward_single(&x).await?;
         observe("encoder.conv2", &x.reshape(&[c.d_model, c.max_source_positions])?);
         let x = x.gelu_erf().await?;
         observe("encoder.conv2_gelu", &x.reshape(&[c.d_model, c.max_source_positions])?);
@@ -742,7 +757,7 @@ fn extent(shape: &[usize]) -> Result<usize> {
         .context("Whisper tensor extent overflow")
 }
 async fn dense_weight(v: &VarBuilder, shape: &[usize], name: &str) -> Result<Weight> {
-    let weight = v.get_weight(shape, name).await?;
+    let weight = v.get_weight(shape, name, Default::default()).await?;
     ensure!(
         weight.quantization().is_none() && weight.dtype() == DType::F32,
         "Whisper weights must be dense F32"

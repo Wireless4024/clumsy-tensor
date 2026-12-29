@@ -489,7 +489,13 @@ async fn fixed_frame_semantic_head_round_trips() -> Result<()> {
             std::fs::copy(path.join("config.json"), dir.0.join("config.json"))?;
             model
                 .placement()
-                .export_weight_qat(&file, clumsy_nn::QatExport::Full, &Default::default())
+                .export(
+                    &file,
+                    clumsy_nn::ExportRequest::Qat {
+                        mode: clumsy_nn::QatExport::Full,
+                        metadata: &Default::default(),
+                    },
+                )
                 .await?;
             let mut saved = SourceArchive::open(&file).await?;
             let mut original = SourceArchive::open(&path).await?;
@@ -1201,6 +1207,24 @@ async fn check(root: &Path, checkpoint: &Path, device: Device, strict: bool, see
         "CustomVoice reference failures: {}",
         failures.join("; ")
     );
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires the generated CustomVoice tokenizer assets"]
+fn tokenizer_files_and_fallback_agree_on_both_roles() -> Result<()> {
+    let root = fixtures::fixture("qwen3_tts_custom_voice");
+    let config = Config::from_json(clumsy_nn::Sidecar::Config.json(root.join("model/config.json"))?)?;
+    let serialized = TextProcessor::load(root.join("processor"), &config)?;
+    let fallback = TextProcessor::load(root.join("model"), &config)?;
+    let text = "Speak softly.";
+    let spoken = serialized.encode(text)?;
+    let instruction = serialized.encode_instruction(text)?;
+    assert_eq!(fallback.encode(text)?, spoken);
+    assert_eq!(fallback.encode_instruction(text)?, instruction);
+    assert_eq!(spoken.len(), instruction.len() + 3);
+    assert_ne!(spoken[1], instruction[1]);
+    assert!(fallback.encode_instruction("  ").is_err());
     Ok(())
 }
 

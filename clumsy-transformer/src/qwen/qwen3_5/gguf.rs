@@ -1,4 +1,7 @@
-use super::Config;
+use super::{
+    Config,
+    LayerKind,
+};
 use crate::rotary::{
     Rope,
     RopeScaling,
@@ -29,13 +32,13 @@ impl Config {
     pub(super) fn read_gguf_geometry(archive: &GgufArchive<'_>) -> Result<Self> {
         use crate::model::gguf::{
             Eos,
+            HeadGeometry,
             TextGeometry,
         };
         #[derive(serde::Deserialize)]
         struct Qwen {
             nextn_predict_layers: Option<u32>,
             full_attention_interval: u32,
-            feed_forward_length: u32,
             #[serde(rename = "ssm.time_step_rank")]
             value_heads: u32,
             #[serde(rename = "ssm.inner_size")]
@@ -48,6 +51,7 @@ impl Config {
             groups: u32,
         }
         let common: TextGeometry = archive.deserialize_metadata("qwen35")?;
+        let widths: HeadGeometry = archive.deserialize_metadata("qwen35")?;
         let fields: Qwen = archive.deserialize_metadata("qwen35")?;
         ensure!(
             fields.nextn_predict_layers.unwrap_or(0) == 0
@@ -61,21 +65,20 @@ impl Config {
                 .any(|name| name.starts_with("blk.") && name.contains(".attn_") && name.ends_with(".bias")),
             "GGUF Qwen attention projection biases are not supported"
         );
-        let layers = common.num_hidden_layers as usize;
+        let layers = common.layers(archive)?;
         let interval = fields.full_attention_interval as usize;
-        ensure!(
-            interval > 0 && layers <= archive.tensors().len(),
-            "invalid GGUF layer count or interval"
-        );
+        ensure!(interval > 0, "invalid GGUF full_attention_interval");
+        const FULL: &str = "self_attn.q_proj.weight";
+        const LINEAR: &str = "linear_attn.A_log";
         for name in archive.tensors().keys() {
             let Some((index, marker)) = name.strip_prefix("blk.").and_then(|s| s.split_once('.')) else {
                 continue;
             };
-            let full = GgufArchive::text_block_role("qwen35", marker) == Some("self_attn.q_proj.weight");
-            if full || marker == "ssm_a" {
+            let role = GgufArchive::text_block_role("qwen35", marker);
+            if let Some(role @ (FULL | LINEAR)) = role {
                 let index = index.parse::<usize>().context("invalid GGUF block index")?;
                 ensure!(
-                    index < layers && ((index + 1) % interval == 0) == full,
+                    index < layers && ((index + 1) % interval == 0) == (role == FULL),
                     "GGUF layer inventory disagrees with block_count or full_attention_interval: {name}"
                 );
             }
@@ -83,15 +86,16 @@ impl Config {
         let layer_types = (0..layers)
             .map(|i| {
                 let full = (i + 1) % interval == 0;
-                let present = if full {
-                    archive
-                        .weight_tensor(&format!("model.layers.{i}.self_attn.q_proj.weight"))?
-                        .is_some()
+                let marker = if full { FULL } else { LINEAR };
+                ensure!(
+                    archive.weight_tensor(&format!("model.layers.{i}.{marker}"))?.is_some(),
+                    "GGUF layer inventory disagrees with full_attention_interval"
+                );
+                Ok(if full {
+                    LayerKind::FullAttention
                 } else {
-                    archive.tensors().contains_key(format!("blk.{i}.ssm_a").as_str())
-                };
-                ensure!(present, "GGUF layer inventory disagrees with full_attention_interval");
-                Ok(if full { "full_attention" } else { "linear_attention" })
+                    LayerKind::LinearAttention
+                })
             })
             .collect::<Result<Vec<_>>>()?;
         let hidden = common.hidden_size as usize;
@@ -100,12 +104,7 @@ impl Config {
             _ => bail!("expected GGUF tokenizer.ggml.tokens string array"),
         };
         ensure!(
-            archive
-                .weight_tensor("model.embed_tokens.weight")?
-                .context("missing GGUF token embedding")?
-                .shape
-                .as_ref()
-                == [vocab, hidden],
+            common.embedding_rows(archive, "model.embed_tokens.weight")? == vocab,
             "GGUF embedding shape disagrees with vocabulary/hidden size"
         );
         let output = archive.weight_tensor("lm_head.weight")?;
@@ -113,10 +112,10 @@ impl Config {
             output.is_none_or(|w| w.shape.as_ref() == [vocab, hidden]),
             "GGUF output shape disagrees with vocabulary/hidden size"
         );
-        let head = common.key_length as usize;
-        let rotary = common.rotary as usize;
+        let head = widths.key_length as usize;
+        let rotary = widths.rotary as usize;
         ensure!(
-            head > 0 && head == common.value_length as usize,
+            head > 0 && head == widths.value_length as usize,
             "unsupported GGUF attention head widths"
         );
         let context = common.max_position_embeddings as usize;
@@ -141,7 +140,7 @@ impl Config {
             "vocab_size": vocab,
             "eos_token_id": archive.deserialize_metadata::<Eos<u32>>("")?.eos_token_id,
             "hidden_size": hidden,
-            "intermediate_size": fields.feed_forward_length as usize,
+            "intermediate_size": common.feed_forward_length as usize,
             "num_hidden_layers": layers,
             "num_attention_heads": common.num_attention_heads as usize,
             "num_key_value_heads": common.num_key_value_heads as usize,

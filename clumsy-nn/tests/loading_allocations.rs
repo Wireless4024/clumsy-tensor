@@ -90,13 +90,13 @@ async fn cloning_a_scoped_builder_allocates_nothing() {
 async fn existing_weights_do_not_allocate_or_fill_a_discarded_initializer() -> Result<()> {
     const ELEMENTS: usize = (1 << 20) / 4;
     let vb = VarBuilder::from_store(VarStore::new(), DType::F32, Device::Cpu);
-    let original = vb.get_with_hints(&[ELEMENTS], "gain", Init::Const(3f32.into())).await?;
+    let original = vb.get(&[ELEMENTS], "gain", Init::Const(3f32.into()).into()).await?;
     let (_, counts) = measured(async || {
         for _ in 0..100 {
             // The wrong-dtype initializer would fail if evaluated. A compatible
             // existing parameter wins before initialization or full-sized allocation.
             let value = vb
-                .get_with_hints(&[ELEMENTS], "gain", Init::Const(9f64.into()))
+                .get(&[ELEMENTS], "gain", Init::Const(9f64.into()).into())
                 .await
                 .unwrap();
             assert!(value.shares_storage(&original));
@@ -116,7 +116,7 @@ async fn safe_file_load_never_allocates_the_whole_checkpoint() -> Result<()> {
     }
     let registry = ModuleRegistry::with_builtins()?;
     let model = Model::build(
-        ModelSpec::new(builtin::Identity.spec()?, DType::U8),
+        ModelSpec::new(builtin::IDENTITY.spec()?, DType::U8),
         store,
         Device::Cpu,
         &registry,
@@ -201,16 +201,26 @@ async fn plain_weights_allocate_only_requested_payloads_and_reuse_hits() -> Resu
     assert!(counts[1] < BYTES);
     assert_eq!(counts[2], 0, "unused source payload must not materialize");
     let (_, counts) = measured(async || {
-        assert!(vb.get_with_hints(&[BYTES], "missing", Init::Zeros).await.is_err());
-        assert!(vb.get(&[BYTES], "unused").await.is_err()); // U8 source is not F32.
+        assert!(vb.get(&[BYTES], "missing", Init::Zeros.into()).await.is_err());
+        assert!(vb.get(&[BYTES], "unused", Default::default()).await.is_err()); // U8 source is not F32.
     })
     .await;
     assert!(counts[1] < BYTES);
     assert_eq!(counts[2], 0);
-    let raw = vb.with_dtype(DType::U8).get(&[BYTES], "unused").await?;
+    let raw = vb
+        .with_dtype(DType::U8)
+        .get(&[BYTES], "unused", Default::default())
+        .await?;
     let (_, counts) = measured(async || {
         for _ in 0..100 {
-            assert!(raw.shares_storage(&vb.with_dtype(DType::U8).get(&[BYTES], "unused").await.unwrap()));
+            assert!(
+                raw.shares_storage(
+                    &vb.with_dtype(DType::U8)
+                        .get(&[BYTES], "unused", Default::default())
+                        .await
+                        .unwrap()
+                )
+            );
         }
     })
     .await;
@@ -253,7 +263,9 @@ async fn logical_discovery_allocates_no_payload_and_acquisition_reuses_the_repli
         )?;
         let weight = placement
             .builder(DType::U8)?
-            .with_group("bytes", async |vb| vb.get_weight(&[BYTES], "payload").await)
+            .with_group("bytes", async |vb| {
+                vb.get_weight(&[BYTES], "payload", Default::default()).await
+            })
             .await?;
         placement.resolve(Some(&PlacementProfile {
             default_residency: Residency::Deferred,
@@ -303,11 +315,13 @@ async fn retained_pageable_weights_release_oversized_capacity() -> Result<()> {
     let vb = placement.builder(DType::U8)?;
     let large = vb
         .pp("large")
-        .with_group("weight", async |vb| vb.get_weight(&[BYTES], "").await)
+        .with_group("weight", async |vb| {
+            vb.get_weight(&[BYTES], "", Default::default()).await
+        })
         .await?;
     let small = vb
         .pp("small")
-        .with_group("weight", async |vb| vb.get_weight(&[16], "").await)
+        .with_group("weight", async |vb| vb.get_weight(&[16], "", Default::default()).await)
         .await?;
     placement.resolve(Some(&PlacementProfile {
         default_residency: Residency::Streamed,

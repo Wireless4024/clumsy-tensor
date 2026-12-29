@@ -3,6 +3,7 @@
 const sourceKey = source => JSON.stringify([source.id, source.revision || "main", source.subfolder || ""]);
 const matchingSourceHint = (hint, value) => hint && (hint.value === value || hint.kind === "directory" && hint.value.endsWith("/") && value.startsWith(hint.value)) ? hint : null;
 const SchemaTypes = typeof module !== "undefined" ? require("./schema-form.js") : { SchemaDraft, SchemaForm, copyJson };
+const completionUrl = typeof module !== "undefined" ? require("./source-picker.js").sourceCompletionUrl : sourceCompletionUrl;
 const emptyDraft = () => ({ model: "" });
 let sourceDiscovery = null;
 function managementError(message) {
@@ -406,16 +407,16 @@ function modelManager(request = api) {
       });
     },
 
-    complete(query, scope, signal, revision = "") { return request(`/api/sources/complete?q=${encodeURIComponent(query)}&scope=${scope}${revision ? `&revision=${encodeURIComponent(revision)}` : ""}`, { signal }); },
+    complete(query, scope, signal, revision, prefix) { return request(completionUrl(query, scope, revision, prefix), { signal }); },
     mountSourceControls() {
       if (typeof SourcePicker === "undefined" || !this.$refs) return;
-      this.sourcePicker = new SourcePicker(this.$refs.sourceInput, (query, signal) => this.complete(query, this.sourceKind, signal, this.sourceRevision), {
+      this.sourcePicker = new SourcePicker(this.$refs.sourceInput, (query, signal, prefix) => this.complete(query, this.sourceKind, signal, this.sourceRevision, prefix), {
         label: "Model source suggestions", minLength: 2, cooldownKey: () => this.sourceKind,
         onInput: value => { this.sourceInput = value; this.sourceSelection = null; if (!this.sourceRevisionTouched) this.sourceRevision = ""; this.invalidateSourceInspection(); this.suggestAlias(); },
         onSelect: item => this.selectSourceHint(item)
       });
-      this.modelPicker = new SourcePicker(this.$refs.modelInput, async (query, signal) => {
-        const result = await this.complete(query, "all", signal, matchingSourceHint(this.modelHint, query)?.revision);
+      this.modelPicker = new SourcePicker(this.$refs.modelInput, async (query, signal, prefix) => {
+        const result = await this.complete(query, "all", signal, matchingSourceHint(this.modelHint, query)?.revision, prefix);
         const items = [...(result.items || [])], seen = new Set(items.map(item => item.value));
         for (const item of this.options) if (!seen.has(item.source.id) && (!query || item.label.toLowerCase().includes(query.toLowerCase()))) {
           items.push({ value: item.source.id, label: item.label, description: "Saved model source", kind: "model", saved_source: item.source });
@@ -428,7 +429,7 @@ function modelManager(request = api) {
       this.$refs.modelInput.addEventListener("keydown", event => {
         if (event.key === "Enter" && !event.defaultPrevented && !event.isComposing) { event.preventDefault(); this.useTypedModel(); }
       });
-      this.adapterPicker = new SourcePicker(this.$refs.adapterInput, (query, signal) => this.complete(query, "all", signal, this.adapterRevision), {
+      this.adapterPicker = new SourcePicker(this.$refs.adapterInput, (query, signal, prefix) => this.complete(query, "all", signal, this.adapterRevision, prefix), {
         label: "PEFT adapter sources", cooldownKey: query => sourceSearchKey(query), onSelect: item => {
           this.adapterHint = item;
           if (!this.adapterRevisionTouched) this.adapterRevision = item.value.startsWith("@") ? "" : item.revision || "";
@@ -441,7 +442,7 @@ function modelManager(request = api) {
           return { ...result, items: (result.items || []).filter(item => item.value.startsWith("@"))
             .map(item => ({ ...item, disabled: item.cached === false })) };
         }, {
-          label: "Library sources to quantize", minLength: 1,
+          label: "Library sources to export", minLength: 1,
           onInput: value => { this.exportSource = value; this.suggestExportAlias(); },
           onSelect: item => { this.exportSource = item.value; this.suggestExportAlias(); }
         });
@@ -456,8 +457,8 @@ function modelManager(request = api) {
       if (this.sourcePicker) this.sourcePicker.search.options.minLength = kind === "hub" ? 2 : 1;
       this.$refs?.sourceInput?.focus();
     },
-    suggestAlias() {
-      if (!this.aliasTouched) this.aliasInput = this.sourceInput.replace(/[\\/]$/, "").split(/[\\/]/).pop()?.replace(/^@/, "") || "";
+    suggestAlias(value = this.sourceInput) {
+      if (!this.aliasTouched) this.aliasInput = value.replace(/[\\/]$/, "").split(/[\\/]/).pop()?.replace(/^@/, "") || "";
     },
     get selectedSource() { return this.sourceSelection?.value === this.sourceInput.trim() ? this.sourceSelection : null; },
     get sourceInspectionKey() { return JSON.stringify([this.sourceInput.trim(), this.sourceRevision, this.selectedSource]); },
@@ -480,12 +481,13 @@ function modelManager(request = api) {
     },
     resetSourceReview() { this.invalidateSourceInspection(); this.sourcePicker?.reset(); },
     sourceRevisionEdited() { this.sourceRevisionTouched = true; this.resetSourceReview(); },
-    sourceBody() {
+    sourceBody(inspection) {
       const selected = this.selectedSource, body = { source: selected?.source || this.sourceInput.trim() };
-      const revision = this.sourceRevision || selected?.revision;
+      const revision = inspection?.revision || this.sourceRevision || selected?.revision;
       if (revision) body.revision = revision;
-      if (selected?.subfolder) body.subfolder = selected.subfolder;
-      if (selected?.file) body.file = selected.file;
+      if (selected?.subfolder != null) body.subfolder = selected.subfolder;
+      if (inspection) { body.files = this.selectedFiles; body.entrypoint = this.sourceEntrypoint; }
+      else if (selected?.file) body.file = selected.file;
       return body;
     },
     async inspectSource(skipExactFile = false) {
@@ -494,11 +496,11 @@ function modelManager(request = api) {
       this.sourceInspectAbort?.abort(); const controller = new AbortController(); this.sourceInspectAbort = controller;
       this.inspectingSource = true; this.addError = "";
       try {
-        const normalized = await request("/api/sources/normalize", { ...this.post(this.sourceBody()), signal: controller.signal });
+        const input = { source: this.sourceInput.trim(), revision: this.sourceRevision || undefined };
+        const normalized = await request("/api/sources/normalize", { ...this.post(input), signal: controller.signal });
         if (revision !== this.sourceInspectRevision || initialKey !== this.sourceInspectionKey) return false;
-        const value = normalized.source + (normalized.file ? "/" + normalized.file : normalized.subfolder ? "/" + normalized.subfolder + "/" : "");
-        this.sourceInput = value; this.sourceRevision = normalized.revision;
-        this.sourceSelection = { ...normalized, value }; this.suggestAlias(); this.sourcePicker?.reset();
+        this.sourceRevision = normalized.revision; this.sourceSelection = { ...normalized, value: input.source };
+        this.suggestAlias(normalized.file || normalized.subfolder || normalized.source); this.sourcePicker?.reset();
         const key = this.sourceInspectionKey;
         if (skipExactFile && this.exactGguf) return true;
         const result = await request("/api/library/inspect", { ...this.post(this.sourceBody()), signal: controller.signal });
@@ -545,10 +547,7 @@ function modelManager(request = api) {
       if (this.pending || this.inspectingSource || !this.sourceInput.trim() || !this.aliasInput.trim()) return;
       if (this.sourceKind === "hub" && !this.currentInspection && !await this.inspectSource(true)) return;
       if (!this.selectionReady) { this.addError = "Select the files to download and the checkpoint or component this alias should open."; return; }
-      const inspection = this.currentInspection;
-      const selection = inspection ? { source: inspection.source, revision: inspection.revision, files: this.selectedFiles, entrypoint: this.sourceEntrypoint } : this.sourceBody();
-      if (inspection?.subfolder) selection.subfolder = inspection.subfolder;
-      const body = { alias: this.aliasInput.trim(), ...selection, download: this.sourceKind === "hub" && this.downloadNow };
+      const body = { alias: this.aliasInput.trim(), ...this.sourceBody(this.currentInspection), download: this.sourceKind === "hub" && this.downloadNow };
       if (this.sourceBinding !== "auto") body.kind = this.sourceBinding;
       this.pending = "library"; this.addError = "";
       try {
@@ -581,13 +580,21 @@ function modelManager(request = api) {
     libraryJob(item) { return this.libraryConversion(item) || this.jobs.find(job => job.id === item.download?.id) || item.download; },
     libraryReady(item) { return ["downloaded", "local"].includes(item.availability); },
     libraryActive(item) { const job = this.libraryJob(item); return job && this.jobActive(job); },
-    libraryState(item) { const job = this.libraryJob(item); return job && ["running", "cancelling", "failed", "cancelled"].includes(job.state) ? ({ running: this.libraryConversion(item) ? "Quantizing" : "Downloading", cancelling: "Cancelling", failed: this.libraryConversion(item) ? "Export failed" : "Download failed", cancelled: "Cancelled" }[job.state]) : ({ local: "On server", downloaded: "Cached", downloading: "Downloading", converting: "Quantizing", incomplete: "Incomplete", registered: "Not downloaded" }[item.availability] || item.availability); },
+    libraryState(item) {
+      const job = this.libraryJob(item);
+      if (job && ["running", "cancelling", "failed", "cancelled"].includes(job.state)) {
+        if (this.libraryConversion(item)) return this.exportState(job);
+        return { running: "Downloading", cancelling: "Cancelling", failed: "Download failed", cancelled: "Cancelled" }[job.state];
+      }
+      return { local: "On server", downloaded: "Cached", downloading: "Downloading", converting: "Exporting", incomplete: "Incomplete", registered: "Not downloaded" }[item.availability] || item.availability;
+    },
     libraryProgress(item) { const job = this.libraryJob(item); return this.libraryConversion(item) ? this.exportProgress(job) : job ? this.jobProgress(job) : 0; },
     libraryProgressText(item) { const job = this.libraryJob(item); return job?.error || (this.libraryActive(item) ? job.progress?.stage || "Preparing files…" : ""); },
     libraryAssetLabel(item) { return item.kind === "model" || item.kind === "adapter" ? "Checkpoint" : item.kind === "directory" || item.asset_type === "assets" ? "Asset collection" : "Asset"; },
     libraryAliasHint(item) { return this.libraryAssetLabel(item) === "Asset collection" ? `Select one component with @${item.id}/path/to/file.` : ""; },
     get exportBusy() { return this.exportJobs.some(job => this.jobActive(job)); },
     get exportFormats() { return (this.encoding?.formats || []).filter(format => format.available); },
+    get copyUnchanged() { return this.exportFormat === "copy"; },
     get selectedExportFormat() { return this.exportFormats.find(format => format.id === this.exportFormat); },
     get selectedExportPreset() { return this.encoding?.presets?.find(preset => preset.id === this.exportPreset); },
     get exportBalancedAvailable() { return Boolean(this.selectedExportFormat?.default_tiers); },
@@ -597,6 +604,7 @@ function modelManager(request = api) {
     },
     encodingLabel(format) { return this.encoding?.formats?.find(item => item.id === format)?.label || format || "Unchanged"; },
     get exportRecipeSummary() {
+      if (this.copyUnchanged) return "Copy text model weights in their original encodings, without vision components. GGUF requires a complete text model with embedded chat assets.";
       if (this.exportPreset === "uniform") return `${this.encodingLabel(this.exportFormat)} for eligible projections in selected layers.`;
       const tiers = this.exportTierFormats.map(format => this.encodingLabel(format));
       return tiers.length === 3 ? `Early third: ${tiers[0]} · Middle third: ${tiers[1]} · Final third: ${tiers[2]}. Layer positions use the original model depth.` : "Select a base encoding with a balanced policy.";
@@ -606,7 +614,7 @@ function modelManager(request = api) {
       this.encodingLoading = true; this.encodingError = "";
       try {
         this.encoding = await request("/api/library/encoding");
-        if (!this.exportFormats.some(format => format.id === this.exportFormat)) this.exportFormat = this.exportFormats[0]?.id || "";
+        if (!this.copyUnchanged && !this.selectedExportFormat) this.exportFormat = this.exportFormats[0]?.id || "copy";
         this.changeExportFormat();
       } catch (error) { this.encodingError = error.message; }
       finally { this.encodingLoading = false; }
@@ -659,9 +667,12 @@ function modelManager(request = api) {
         if (!source.startsWith("@") || source.length < 2) throw new Error("Choose a ready Library alias or @alias/path to a checkpoint.");
         if (!alias || alias.startsWith("@")) throw new Error("Enter a new alias without the @ prefix.");
         if (this.library.some(item => item.id === alias)) throw new Error("That alias already exists. Choose a new output alias.");
-        if (!this.selectedExportFormat || this.exportPreset === "balanced" && !this.exportBalancedAvailable) throw new Error("Choose an available encoding and tensor policy.");
-        body = { source, alias, encoding: { format: this.exportFormat, preset: this.exportPreset,
-          layers: this.selectedExportLayers(), tier_formats: this.exportPreset === "balanced" && this.exportCustomTiers ? this.exportTierFormats : null } };
+        body = { source, alias };
+        if (!this.copyUnchanged) {
+          if (!this.selectedExportFormat || this.exportPreset === "balanced" && !this.exportBalancedAvailable) throw new Error("Choose an available encoding and tensor policy.");
+          body.encoding = { format: this.exportFormat, preset: this.exportPreset,
+            layers: this.selectedExportLayers(), tier_formats: this.exportPreset === "balanced" && this.exportCustomTiers ? this.exportTierFormats : null };
+        }
       } catch (error) { this.exportError = error.message; return; }
       this.pending = "export";
       try {
@@ -673,7 +684,7 @@ function modelManager(request = api) {
       } catch (error) { this.exportError = error.message; }
       finally { this.pending = ""; }
     },
-    exportState(job) { return ({ running: "Quantizing", cancelling: "Cancelling", succeeded: "Ready", failed: "Export failed", cancelled: "Cancelled" })[job?.state] || job?.state || ""; },
+    exportState(job) { return ({ running: job?.encoding ? "Quantizing" : "Copying", cancelling: "Cancelling", succeeded: "Ready", failed: "Export failed", cancelled: "Cancelled" })[job?.state] || job?.state || ""; },
     exportProgress(job) {
       const progress = job?.progress;
       return job?.state === "succeeded" ? 1 : progress?.total_tensors ? Math.min(1, (progress.completed_tensors || 0) / progress.total_tensors) : 0;
@@ -686,7 +697,7 @@ function modelManager(request = api) {
     },
     exportJobRecipe(job) {
       const encoding = job?.encoding;
-      if (!encoding) return "";
+      if (!encoding) return "Copy unchanged · Text model weights";
       return `${this.encodingLabel(encoding.format)} · ${encoding.preset === "balanced" ? "Balanced depth tiers" : "Uniform"}${encoding.layers ? ` · ${encoding.layers.length} selected layers` : " · All layers"}`;
     },
     updateExportNotice() {

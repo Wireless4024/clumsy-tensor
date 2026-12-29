@@ -23,7 +23,6 @@ use std::{
     cell::RefCell,
     collections::{
         BTreeMap,
-        BTreeSet,
         VecDeque,
     },
     ops::Range,
@@ -53,12 +52,7 @@ impl InputSpec {
             offset: None,
         }
     }
-    pub(crate) fn check(&self, tensor: &Tensor, device: &Device) -> Result<()> {
-        ensure!(
-            tensor.device().same_device(&device.as_ref()),
-            "graph input {} has a different execution owner",
-            self.name
-        );
+    fn check(&self, tensor: &Tensor) -> Result<()> {
         if let Some(dtype) = self.dtype {
             ensure!(tensor.dtype() == dtype, "graph input {} dtype mismatch", self.name);
         }
@@ -157,14 +151,14 @@ pub struct GraphConfig {
 }
 
 struct Node {
-    name: String,
+    config_index: usize,
     module: crate::DynModule,
-    inputs: Vec<usize>,
+    inputs: Box<[usize]>,
     outputs: Range<usize>,
-    release: Vec<usize>,
+    release: Box<[usize]>,
 }
 struct Workspace {
-    values: Vec<Option<Tensor>>,
+    values: Box<[Option<Tensor>]>,
     arguments: Vec<Tensor>,
     outputs: Vec<Tensor>,
 }
@@ -189,12 +183,37 @@ impl Drop for Run<'_> {
 pub struct Graph {
     signature: Signature,
     config: GraphConfig,
-    nodes: Vec<Node>,
-    outputs: Vec<usize>,
-    state: Vec<(usize, Tensor)>,
+    nodes: Box<[Node]>,
+    outputs: Box<[usize]>,
+    state: Box<[(usize, Tensor)]>,
     device: Device,
     placed: bool,
     workspace: RefCell<Workspace>,
+}
+impl Graph {
+    /// Loading checks ownership in `get_existing`. A snapshot has no execution
+    /// device, but must resolve the same scoped names and check the same layouts.
+    pub(crate) async fn check_snapshot(spec: &crate::ModelSpec, store: &crate::VarStore) -> Result<()> {
+        let root = &spec.root;
+        if root.kind == Self::KEY
+            && root.version == Self::VERSION
+            && let Some(state) = root.config.get("state")
+        {
+            let state: Vec<InputSpec> = serde_json::from_value(state.clone())?;
+            let names = VarBuilder::from_existing(store.clone(), spec.dtype, Device::Cpu)
+                .pp(&root.scope)
+                .with_bindings(&root.bindings)?;
+            Self::check_state(&state, async |name| store.get(&names.resolve(name)?)).await?;
+        }
+        Ok(())
+    }
+
+    async fn check_state(state: &[InputSpec], get: impl AsyncFn(&str) -> Result<Tensor>) -> Result<()> {
+        for expected in state {
+            expected.check(&get(&expected.name).await?)?;
+        }
+        Ok(())
+    }
 }
 impl SerializableModule for Graph {
     type Config = GraphConfig;
@@ -203,25 +222,20 @@ impl SerializableModule for Graph {
         &self.config
     }
     async fn load(config: GraphConfig, registry: &ModuleRegistry, variables: VarBuilder) -> Result<Self> {
-        let output_names = if config.output_names.is_empty() {
-            (0..config.outputs.len()).map(|i| format!("output{i}")).collect()
+        let input_names = config.inputs.iter().map(|input| &input.name);
+        let signature = if config.output_names.is_empty() {
+            Signature::owned(input_names, (0..config.outputs.len()).map(|i| format!("output{i}")))
         } else {
-            config.output_names.clone()
+            Signature::owned(input_names, &config.output_names)
         };
-        ensure!(
-            output_names.len() == config.outputs.len(),
-            "graph output name count mismatch"
-        );
-        let signature = Signature::owned(config.inputs.iter().map(|input| &input.name), output_names);
+        signature.check_outputs(config.outputs.len())?;
         signature.validate()?;
-        for expected in &config.state {
-            expected.check(&variables.get_existing(&expected.name).await?, variables.device())?;
-        }
+        Self::check_state(&config.state, async |name| variables.get_existing(name).await).await?;
         let mut names = BTreeMap::new();
         for (index, node) in config.nodes.iter().enumerate() {
             ensure!(!node.name.is_empty(), "empty graph node name");
             ensure!(
-                names.insert(node.name.clone(), index).is_none(),
+                names.insert(node.name.as_str(), index).is_none(),
                 "duplicate graph node {}",
                 node.name
             );
@@ -232,11 +246,6 @@ impl SerializableModule for Graph {
                 node.module.version
             );
         }
-        let input_names: BTreeSet<_> = config.inputs.iter().map(|input| input.name.as_str()).collect();
-        ensure!(
-            input_names.len() == config.inputs.len() && !input_names.contains(""),
-            "graph input names must be nonempty and unique"
-        );
         let reference = |value: &ValueRef| -> Result<Option<usize>> {
             match value {
                 ValueRef::Input { index } => {
@@ -244,7 +253,9 @@ impl SerializableModule for Graph {
                     Ok(None)
                 }
                 ValueRef::Node { name, .. } | ValueRef::NodePort { name, .. } => Ok(Some(
-                    *names.get(name).with_context(|| format!("unknown graph node {name}"))?,
+                    *names
+                        .get(name.as_str())
+                        .with_context(|| format!("unknown graph node {name}"))?,
                 )),
                 ValueRef::State { name } => {
                     crate::store::valid_name(name)?;
@@ -296,13 +307,9 @@ impl SerializableModule for Graph {
                 .await
                 .with_context(|| format!("node {}", spec.name))?;
             let signature = module.signature();
-            ensure!(
-                spec.inputs.len() == signature.inputs.len(),
-                "node {} expects {} inputs, got {}",
-                spec.name,
-                signature.inputs.len(),
-                spec.inputs.len()
-            );
+            signature
+                .check_inputs(spec.inputs.len())
+                .with_context(|| format!("node {}", spec.name))?;
             let mut inputs = Vec::with_capacity(spec.inputs.len());
             for value in &spec.inputs {
                 inputs.push(
@@ -325,11 +332,11 @@ impl SerializableModule for Graph {
             slots = end;
             starts[index] = Some((outputs.clone(), signature.clone()));
             nodes.push(Node {
-                name: spec.name.clone(),
+                config_index: index,
                 module,
-                inputs,
+                inputs: inputs.into_boxed_slice(),
                 outputs,
-                release: Vec::new(),
+                release: Box::default(),
             });
         }
         let mut outputs = Vec::with_capacity(config.outputs.len());
@@ -347,24 +354,20 @@ impl SerializableModule for Graph {
                 .await?,
             );
         }
-        let mut last = vec![None; slots];
-        for (step, node) in nodes.iter().enumerate() {
-            for slot in node.outputs.clone() {
-                last[slot] = Some(step);
-            }
-            for &slot in &node.inputs {
-                last[slot] = Some(step);
-            }
-        }
+        // In reverse execution order the first encounter is the last use.
+        // Include unused node outputs, but keep graph results live until return.
+        let mut seen = vec![false; slots];
         for &slot in &outputs {
-            last[slot] = Some(nodes.len());
+            seen[slot] = true;
         }
-        for (slot, step) in last.into_iter().enumerate() {
-            if let Some(step) = step
-                && step < nodes.len()
-            {
-                nodes[step].release.push(slot);
-            }
+        for node in nodes.iter_mut().rev() {
+            node.release = node
+                .inputs
+                .iter()
+                .copied()
+                .chain(node.outputs.clone())
+                .filter(|&slot| !std::mem::replace(&mut seen[slot], true))
+                .collect();
         }
         let arguments = Vec::with_capacity(nodes.iter().map(|node| node.inputs.len()).max().unwrap_or(0));
         let output_work = Vec::with_capacity(nodes.iter().map(|node| node.outputs.len()).max().unwrap_or(0));
@@ -372,9 +375,9 @@ impl SerializableModule for Graph {
         Ok(Self {
             signature,
             config,
-            nodes,
-            outputs,
-            state,
+            nodes: nodes.into_boxed_slice(),
+            outputs: outputs.into_boxed_slice(),
+            state: state.into_boxed_slice(),
             device: variables.device().clone(),
             placed: variables.is_placement(),
             workspace: RefCell::new(Workspace {
@@ -388,7 +391,7 @@ impl SerializableModule for Graph {
 
 async fn resolve(
     value: &ValueRef,
-    names: &BTreeMap<String, usize>,
+    names: &BTreeMap<&str, usize>,
     starts: &[Option<(Range<usize>, Signature)>],
     variables: &VarBuilder,
     state_names: &mut BTreeMap<String, usize>,
@@ -398,14 +401,14 @@ async fn resolve(
     match value {
         ValueRef::Input { index } => Ok(*index),
         ValueRef::Node { name, output } => {
-            let (range, _) = starts[names[name]]
+            let (range, _) = starts[names[name.as_str()]]
                 .as_ref()
                 .context("node is not topologically available")?;
             ensure!(*output < range.len(), "unknown output {output} of node {name}");
             Ok(range.start + output)
         }
         ValueRef::NodePort { name, port } => {
-            let (range, signature) = starts[names[name]]
+            let (range, signature) = starts[names[name.as_str()]]
                 .as_ref()
                 .context("node is not topologically available")?;
             let output = signature
@@ -439,7 +442,7 @@ impl Module for Graph {
             !train || !self.config.evaluation_only,
             "captured graph specializes evaluation-mode execution"
         );
-        ensure!(inputs.len() == self.config.inputs.len(), "graph input count mismatch");
+        self.signature.check_inputs(inputs.len())?;
         if self.placed {
             ensure!(
                 !train && inputs.iter().all(|t| !t.requires_grad()),
@@ -450,11 +453,12 @@ impl Module for Graph {
         for (spec, input) in self.config.inputs.iter().zip(inputs) {
             // Each placed node explicitly prepares to its resolved group owner.
             // The graph boundary still validates all numerical/layout contracts.
-            if self.placed {
-                spec.check(input, &input.device().to_owned())?;
-            } else {
-                spec.check(input, &self.device)?;
-            }
+            ensure!(
+                self.placed || input.device().same_device(&self.device.as_ref()),
+                "graph input {} has a different execution owner",
+                spec.name
+            );
+            spec.check(input)?;
         }
         let mut workspace = self
             .workspace
@@ -476,7 +480,7 @@ impl Module for Graph {
             node.module
                 .forward_into(&run.0.arguments, &mut run.0.outputs, train)
                 .await
-                .with_context(|| format!("node {}", node.name))?;
+                .with_context(|| format!("node {}", self.config.nodes[node.config_index].name))?;
             run.0.arguments.clear();
             for (slot, tensor) in node.outputs.clone().zip(run.0.outputs.drain(..)) {
                 run.0.values[slot] = Some(tensor);

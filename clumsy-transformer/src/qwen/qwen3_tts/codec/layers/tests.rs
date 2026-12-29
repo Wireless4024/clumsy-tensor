@@ -75,7 +75,7 @@ async fn stock_operations_from_reference_inputs() -> Result<()> {
                 .await?;
             let direct = model.quantizer.first.forward(&input.transpose(1, 2)?).await?;
             compare(&direct, &expected, &format!("{case}.semantic_projection_direct")).await?;
-            let weight = model.quantizer.first.weight.acquire().await?;
+            let weight = model.quantizer.first.layer.weight().acquire().await?;
             let matrix = weight.reshape(&[weight.layout().dim(0), weight.layout().dim(1)])?;
             let gemm = input.matmul(&matrix.transpose(0, 1)?, None).await?.transpose(1, 2)?;
             weight.finish().await?;

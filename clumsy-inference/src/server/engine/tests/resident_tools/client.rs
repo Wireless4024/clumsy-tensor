@@ -15,7 +15,7 @@ fn declaration() -> Value {
 
 fn client_policy(choice: Value, parallel: bool) -> Result<Policy> {
     Ok(Policy::new(
-        &[serde_json::from_value(declaration())?],
+        vec![serde_json::from_value(declaration())?],
         None,
         residency::Policy::Resident,
         Some(serde_json::from_value(choice)?),
@@ -280,6 +280,48 @@ async fn stock_sdk_parallel_function_round_trip_over_both_http_views() -> Result
 }
 
 #[clumsy_compute_macros::test]
+async fn streamed_chat_reports_unknown_tool_as_a_request_error() -> Result<()> {
+    let (service, mut receiver) = tool_service(8192)?;
+    let output = service.start_tool_response(
+        vec![user("look up")],
+        client_policy(json!("required"), true)?,
+        None,
+        1024,
+        Sampling::default(),
+        service.admit()?,
+        None,
+    )?;
+    let listener = clumsy_runtime::net::TcpListener::bind("127.0.0.1:0").await?;
+    let _client = clumsy_runtime::net::TcpStream::connect(listener.local_addr()?).await?;
+    let (peer, _) = listener.accept().await?;
+    let response = transport::respond(
+        output,
+        true,
+        LocalSocket::new(peer),
+        transport::View::Chat { include_usage: false },
+    )
+    .await?;
+    let text = call("007", 7).replace("function=lookup", "function=other");
+    answer_text(
+        generate(next(&mut receiver).await),
+        &service.ready()?.tokenizer,
+        &text,
+        FinishReason::Eos,
+    )
+    .await;
+
+    let bytes = response.into_body().collect().await?.to_bytes();
+    let mut frames = std::str::from_utf8(&bytes)?
+        .lines()
+        .filter_map(|line| line.strip_prefix("data: "));
+    assert_eq!(frames.next_back(), Some("[DONE]"));
+    let event: Value = serde_json::from_str(frames.next_back().unwrap())?;
+    assert_eq!(event["error"]["code"], "unknown_tool");
+    assert_eq!(event["error"]["type"], "invalid_request_error");
+    Ok(())
+}
+
+#[clumsy_compute_macros::test]
 async fn client_choice_and_partial_calls_never_publish_an_executable_call() -> Result<()> {
     for (choice, parallel, text, finish_reason, error) in [
         (
@@ -328,9 +370,12 @@ async fn client_choice_and_partial_calls_never_publish_an_executable_call() -> R
         let result = loop {
             match output.next().await {
                 Some(Ok(Event::Item(item))) => {
-                    calls += usize::from(item["type"] == "function_call");
+                    calls += usize::from(matches!(
+                        item,
+                        response::Item::Tool(tools::ToolItem::FunctionCall { .. })
+                    ));
                 }
-                Some(Ok(Event::Finished(done))) => break Ok(done.response),
+                Some(Ok(Event::Finished(done))) => break Ok(done.response.into_value()),
                 Some(Err(error)) => break Err(error),
                 Some(Ok(_)) => {}
                 None => panic!("missing terminal result"),

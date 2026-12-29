@@ -30,7 +30,6 @@ mod enabled {
     use std::num::NonZeroUsize;
     use std::path::Path;
     mod voices;
-    use clumsy_nn::resource::Denied;
     use clumsy_transformer::qwen::qwen3_tts::{
         PreparedSpeaker,
         StreamingOptions,
@@ -46,6 +45,7 @@ mod enabled {
             ModelKind,
         },
     };
+    use lane::State;
     pub(crate) use voices::{
         design,
         list_voices,
@@ -83,26 +83,57 @@ mod enabled {
         settings
             .validate()
             .map_err(|e| ApiError::invalid("configuration", format!("{e:#}")))?;
-        let selector: DeviceSelector = settings
-            .device
-            .parse()
-            .map_err(|e: anyhow::Error| ApiError::invalid("device", e.to_string()))?;
-        if !selector.is_compiled() {
-            return Err(ApiError::invalid(
-                "device",
-                "the selected backend is not compiled into this executable",
-            ));
-        }
-        Ok(selector)
+        parse_device(&settings.device).and_then(compiled_device)
     }
-    struct Configured {
+    #[derive(Default)]
+    pub(in crate::server) struct Previews {
+        preview: RefCell<Option<Rc<voices::Preview>>>,
+    }
+    pub(in crate::server) struct Configured {
         settings: Settings,
         selector: DeviceSelector,
         synthesizer: Synthesizer,
         designer: Option<Synthesizer>,
         profile: Profile,
     }
-    impl Configured {
+    pub(in crate::server) type Manager = lane::Manager<Configured>;
+    impl lane::Configuration for Configured {
+        type Extra = Rc<Previews>;
+        fn reset(extra: &Self::Extra) {
+            extra.preview.borrow_mut().take();
+        }
+        const PREFIX: &'static str = "speech";
+        const BUSY: &'static str = "speech_busy";
+        const NOT_FOUND: &'static str = "speech_not_found";
+        const NOT_CONFIGURED: (&'static str, &'static str) = (
+            "speech_not_configured",
+            "configure a speech profile through /api/speech/configuration",
+        );
+        fn model(&self) -> &str {
+            &self.settings.model
+        }
+        fn settings(&self) -> &impl Serialize {
+            &self.settings
+        }
+        const CANCEL_LIMIT: usize = BODY_LIMIT;
+        fn references_storage(&self, storage: &Path) -> Result<bool> {
+            if self.settings.references_storage(storage)? {
+                return Ok(true);
+            }
+            for source in std::iter::once(&self.synthesizer).chain(self.designer.as_ref()) {
+                let directory = source.source_directory();
+                let codec = directory.join("speech_tokenizer");
+                if profiles::models::paths_reference_storage(storage, [directory, codec.as_path()])? {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        }
+        fn extend_status(manager: &Manager, status: &mut Value) {
+            let config = manager.configured.borrow();
+            status["profile"] = json!(config.as_ref().map(|c| &c.profile.id));
+            status["profile_directory"] = json!(config.as_ref().and_then(|c| c.profile.directory.as_ref()));
+        }
         fn capabilities(&self) -> Value {
             let config = &self.synthesizer.config().talker_config;
             let mut voices = config.spk_id.keys().cloned().collect::<Vec<_>>();
@@ -133,126 +164,6 @@ mod enabled {
                     "independent_predictor":true,"native_seed_replay":true}})
         }
     }
-    #[derive(Default)]
-    struct State {
-        busy: Cell<bool>,
-        job: RefCell<Option<Value>>,
-        cancel: RefCell<Option<Rc<engine::Cancellation>>>,
-        progress: RefCell<LoadProgress>,
-        changed: Notify,
-        preview: RefCell<Option<Rc<voices::Preview>>>,
-    }
-    struct Operation(Rc<State>);
-    impl Drop for Operation {
-        fn drop(&mut self) {
-            self.0.cancel.borrow_mut().take();
-            self.0.busy.set(false);
-            self.0.changed.notify_waiters();
-        }
-    }
-    struct ResponseOwner(Rc<engine::Cancellation>);
-    impl Drop for ResponseOwner {
-        fn drop(&mut self) {
-            self.0.cancel(ApiError::cancelled());
-        }
-    }
-    #[derive(Default)]
-    pub(crate) struct Manager {
-        configured: RefCell<Option<Rc<Configured>>>,
-        state: Rc<State>,
-        worker: RefCell<Option<clumsy_runtime::JoinHandle<()>>>,
-        closing: Cell<bool>,
-    }
-    impl Drop for Manager {
-        fn drop(&mut self) {
-            if let Some(worker) = self.worker.get_mut() {
-                worker.abort();
-            }
-        }
-    }
-    impl Manager {
-        pub fn references_storage(&self, storage: &Path) -> Result<bool> {
-            let configured = self.configured.borrow();
-            let Some(config) = configured.as_ref() else {
-                return Ok(false);
-            };
-            if config.settings.references_storage(storage)? {
-                return Ok(true);
-            }
-            for source in std::iter::once(&config.synthesizer).chain(config.designer.as_ref()) {
-                let directory = source.source_directory();
-                let codec = directory.join("speech_tokenizer");
-                if profiles::models::paths_reference_storage(storage, [directory, codec.as_path()])? {
-                    return Ok(true);
-                }
-            }
-            Ok(false)
-        }
-
-        pub fn busy(&self) -> bool {
-            self.state.busy.get()
-        }
-        pub fn model(&self) -> Option<String> {
-            self.configured
-                .borrow()
-                .as_ref()
-                .map(|config| config.settings.model.clone())
-        }
-        pub fn capabilities(&self) -> Option<Value> {
-            self.configured.borrow().as_ref().map(|config| config.capabilities())
-        }
-        pub fn status(&self) -> Value {
-            json!({"enabled":true,"busy":self.busy(),
-                "configuration":self.configured.borrow().as_ref().map(|config| &config.settings),
-                "profile":self.configured.borrow().as_ref().map(|config| &config.profile.id),
-                "profile_directory":self.configured.borrow().as_ref().and_then(|config| config.profile.directory.as_ref()),
-                "capabilities":self.capabilities(),"job":*self.state.job.borrow(),
-                "load":self.state.progress.borrow().snapshot()})
-        }
-        fn begin(&self, controller: &Controller) -> Result<Operation, ApiError> {
-            if controller.removing.get() {
-                return Err(ApiError::new(
-                    StatusCode::CONFLICT,
-                    "model_removal_busy",
-                    "wait for owned model removal before starting speech work",
-                ));
-            }
-            if self.closing.get() || matches!(controller.state(), "stopping" | "unloading") {
-                return Err(ApiError::new(
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    "model_transition",
-                    "wait for server cleanup to finish",
-                ));
-            }
-            if self.state.busy.replace(true) {
-                return Err(ApiError::new(
-                    StatusCode::CONFLICT,
-                    "speech_busy",
-                    "wait for speech and cleanup to finish",
-                ));
-            }
-            Ok(Operation(self.state.clone()))
-        }
-        pub async fn shutdown(&self) {
-            self.closing.set(true);
-            if let Some(cancel) = self.state.cancel.borrow().as_ref() {
-                cancel.cancel(ApiError::cancelled());
-            }
-            let worker = self.worker.borrow_mut().take();
-            if let Some(worker) = worker {
-                let _ = worker.await;
-            }
-            loop {
-                let changed = self.state.changed.notified();
-                if !self.busy() {
-                    break;
-                }
-                changed.await;
-            }
-            self.configured.borrow_mut().take();
-            self.state.preview.borrow_mut().take();
-        }
-    }
     pub(crate) async fn configure(
         request: Request<Incoming>,
         controller: &Controller,
@@ -270,26 +181,15 @@ mod enabled {
         profile.requested.settings.resolve_sources(controller).await?;
         let settings = profile.requested.settings.clone();
         let selector = validate_settings(&settings)?;
-        if !controller.fifo.is_idle() {
-            return Err(ApiError::new(
-                StatusCode::CONFLICT,
-                "speech_busy",
-                "wait for queued inference and cleanup before changing speech configuration",
-            ));
-        }
-        let operation = controller.speech.begin(controller)?;
-        let progress = LoadProgress::default();
-        *operation.0.progress.borrow_mut() = progress.clone();
-        *operation.0.job.borrow_mut() = None;
-        let cancel = Rc::new(engine::Cancellation::default());
-        *operation.0.cancel.borrow_mut() = Some(cancel.clone());
-        let owner = ResponseOwner(cancel.clone());
+        let operation = controller.speech.begin_change(controller)?;
+        let (cancel, progress) = operation.configuring();
+        let owner = residency::CancelOnDrop(cancel.clone());
         let synthesizer = {
             let opening = async {
                 let source = Synthesizer::resolve(
                     &settings.source,
                     PretrainedOptions {
-                        revision: settings.revision.clone(),
+                        revision: Some(settings.revision.as_str().into()),
                         cache_dir: settings.cache_dir.clone(),
                         local_files_only: settings.offline,
                         progress: Some(progress.clone()),
@@ -335,7 +235,7 @@ mod enabled {
             let opening = Synthesizer::resolve(
                 source,
                 PretrainedOptions {
-                    revision: settings.designer_revision.clone(),
+                    revision: Some(settings.designer_revision.as_str().into()),
                     cache_dir: settings.cache_dir.clone(),
                     local_files_only: settings.offline,
                     progress: Some(progress),
@@ -369,14 +269,13 @@ mod enabled {
                 .save(false)
                 .map_err(|e| ApiError::invalid("profile", format!("{e:#}")))?;
         }
-        *controller.speech.configured.borrow_mut() = Some(Rc::new(Configured {
+        controller.speech.replace_configuration(Some(Configured {
             settings,
             selector,
             synthesizer,
             designer,
             profile,
         }));
-        controller.speech.state.preview.borrow_mut().take();
         drop(owner);
         drop(operation);
         Ok(json_response(StatusCode::OK, controller.speech.status()))
@@ -408,48 +307,6 @@ mod enabled {
                 .map_err(|e| ApiError::invalid("profile", format!("{e:#}")))?;
         }
         Ok(json_response(StatusCode::OK, profile.snapshot()))
-    }
-
-    pub(crate) fn clear(controller: &Controller) -> Result<Response<ResponseBody>, ApiError> {
-        if !controller.fifo.is_idle() {
-            return Err(ApiError::new(
-                StatusCode::CONFLICT,
-                "speech_busy",
-                "wait for queued inference and cleanup before clearing speech configuration",
-            ));
-        }
-        let operation = controller.speech.begin(controller)?;
-        controller.speech.configured.borrow_mut().take();
-        controller.speech.state.preview.borrow_mut().take();
-        drop(operation);
-        Ok(json_response(StatusCode::OK, controller.speech.status()))
-    }
-    pub(crate) async fn cancel(
-        request: Request<Incoming>,
-        controller: &Controller,
-        id: &str,
-    ) -> Result<Response<ResponseBody>, ApiError> {
-        #[derive(Deserialize)]
-        #[serde(deny_unknown_fields)]
-        struct Empty {}
-        let _: Empty = serde_json::from_slice(&body_limit(request, BODY_LIMIT).await?)
-            .map_err(|e| ApiError::invalid("body", e.to_string()))?;
-        let state = &controller.speech.state;
-        let mut job = state.job.borrow_mut();
-        let Some(job) = job.as_mut().filter(|job| job["id"].as_str() == Some(id)) else {
-            return Err(ApiError::new(
-                StatusCode::NOT_FOUND,
-                "speech_not_found",
-                "speech request not found",
-            ));
-        };
-        if state.busy.get()
-            && let Some(cancel) = state.cancel.borrow().as_ref()
-        {
-            job["state"] = "cancelling".into();
-            cancel.cancel(ApiError::cancelled());
-        }
-        Ok(json_response(StatusCode::OK, job.clone()))
     }
 
     #[derive(Deserialize)]
@@ -595,33 +452,12 @@ mod enabled {
             })
         }
     }
-    fn phase(state: &State, phase: &str) {
-        if let Some(job) = state.job.borrow_mut().as_mut() {
-            job["phase"] = phase.into();
-        }
-    }
-    fn execution_error(error: anyhow::Error, state: &State) -> ApiError {
-        if let Some(error) = error.downcast_ref::<ApiError>() {
-            error.clone()
-        } else if let Some(denied) = error.downcast_ref::<Denied>() {
-            if let Some(job) = state.job.borrow_mut().as_mut() {
-                job["memory_admission"] = json!(denied.report);
-            }
-            ApiError::new(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "memory_admission_failed",
-                format!("{error:#}"),
-            )
-        } else {
-            ApiError::internal(format!("{error:#}"))
-        }
-    }
     enum WorkResult {
         Wav(Synthesis),
         Stream(SynthesisSummary),
     }
     enum Reply {
-        Wav(oneshot::Receiver<Result<SpeechResult, ApiError>>),
+        Wav(lane::Reply<SpeechResult>),
         Stream(StreamBody),
     }
 
@@ -630,9 +466,7 @@ mod enabled {
         controller: &Controller,
         peer: LocalSocket,
     ) -> Result<Response<ResponseBody>, ApiError> {
-        let permit = controller.admit_transport()?;
-        permit.enqueue(controller)?;
-        let text = controller.pending_instance().ok();
+        let queued = lane::Queued::admit(controller)?;
         let header = extensions::read::<Controls>(request.headers())?;
         let mut request: SpeechRequest = serde_json::from_slice(&body_limit(request, BODY_LIMIT).await?)
             .map_err(|e| ApiError::invalid("body", e.to_string()))?;
@@ -643,20 +477,11 @@ mod enabled {
             ));
         }
         let controls = header.or(request.controls.take()).unwrap_or_default();
-        let config = controller.speech.configured.borrow().clone().ok_or_else(|| {
-            ApiError::new(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "speech_not_configured",
-                "configure a speech profile through /api/speech/configuration",
-            )
-        })?;
+        let config = controller.speech.configuration()?;
         let generation = request.options(&config.settings, &controls)?;
         let streaming = request.streaming(&controls)?;
         let sse = request.sse()?;
-        futures_util::select_biased! {
-            read = peer.peer_read().fuse() => return Err(transport::peer_error(read)),
-            ready = permit.wait_turn().fuse() => ready?,
-        }
+        queued.wait(&peer).await?;
         // Reject unsupported voice/text/context before releasing healthy text.
         let prepared = if config.synthesizer.config().tts_model_type == ModelKind::Base {
             let saved = config
@@ -686,131 +511,92 @@ mod enabled {
         let output = controller.output_budget.reserve(output_bytes)?;
         // Current output reservation is already included in managed_bytes.
         // Numerical PCM and codec state remain separately admitted by Synthesizer.
-        let transport = transport::retained_ingress_bytes(controller.capacity)?;
-        let retained = controller
-            .artifacts
-            .borrow()
-            .managed_bytes()
-            .checked_add(controller.output_budget.managed_bytes())
-            .and_then(|bytes| bytes.checked_add(transport))
-            .ok_or_else(|| ApiError::internal("speech retained host extent overflow"))?;
-        #[cfg(any(feature = "image-io", test))]
-        let retained = retained
-            .checked_add(controller.media_budget.managed_bytes())
-            .ok_or_else(|| ApiError::internal("speech retained media extent overflow"))?;
+        let retained = controller.retained_host(resources::HostPhase::Request(0))?.total;
         let operation = controller.speech.begin(controller)?;
-        let id = controller.id("speech");
-        let response_id = id.clone();
-        let state = operation.0.clone();
-        let progress = LoadProgress::default();
-        *state.progress.borrow_mut() = progress.clone();
-        let cancel = Rc::new(engine::Cancellation::default());
-        *state.cancel.borrow_mut() = Some(cancel.clone());
-        *state.job.borrow_mut() = Some(json!({"id":id,"state":"running","phase":"opening",
-            "voice":request.voice,"language":controls.language,"max_frames":generation.max_frames,
+        let (worker, terminal) = controller.speech.request(controller, operation, queued);
+        let response_id = terminal.id.clone();
+        let fields = json!({"voice":request.voice,"language":controls.language,"max_frames":generation.max_frames,
             "response_format":request.response_format.as_deref().unwrap_or("wav"),
             "stream_format":request.stream_format.as_deref().unwrap_or("audio"),
-            "streamed_samples":0,"first_chunk_seconds":null,"error":null}));
-        let (done, result) = oneshot::channel::<Result<SpeechResult, ApiError>>();
+            "streamed_samples":0,"first_chunk_seconds":null});
         let (mut stream_output, reply, output) = if let Some(options) = streaming {
             let (producer, body) = stream::channel(
                 sse,
                 options.chunk_frames,
                 output,
-                cancel.clone(),
+                terminal.cancel,
                 Some(peer.clone()),
-                result,
+                terminal.result,
             );
             (Some(producer), Reply::Stream(body), None)
         } else {
-            (None, Reply::Wav(result), Some(output))
+            (None, Reply::Wav(terminal), Some(output))
         };
-        let response_cancel = cancel.clone();
         let shared = controller.shared.clone();
-        let worker = clumsy_runtime::spawn(async move {
-            let started = Instant::now();
-            phase(&state, "suspending_text");
-            let suspended = futures_util::select_biased! {
-                error = cancel.wait().fuse() => Err(error),
-                result = residency::prepare_media(&shared, text.as_ref(), &permit, &cancel).fuse() => result,
-            };
-            let retained = retained
-                .checked_add(text.as_ref().map_or(0, |text| text.host_cache_bytes()))
-                .ok_or_else(|| ApiError::internal("speech checkpoint extent overflow"));
-            let result = match suspended.and(retained).and_then(|retained| {
-                config
-                    .selector
-                    .open_with_env_images()
-                    .map(|device| (retained, device))
-                    .map_err(ApiError::internal)
-            }) {
-                Ok((retained, device)) => {
-                    phase(&state, "synthesizing");
-                    let result =
-                        match clumsy_runtime::Runtime::new() {
-                            Ok(mut runtime) => {
-                                residency::run_request_work(&mut runtime, &cancel, async {
-                                    let options = SynthesisOptions {
-                                        generation,
-                                        load: LoadOptions {
-                                            weight_budget: config.settings.weight_budget,
-                                            phase_memory: config.settings.phase_memory,
-                                            retained_host_bytes: retained,
-                                            progress: Some(progress),
-                                            ..Default::default()
-                                        },
-                                        workspace_bytes: config.settings.workspace_bytes,
-                                    };
-                                    let voice = prepared.as_ref().map_or(Voice::Preset(&request.voice), Voice::Speaker);
-                                    let result =
-                                        if let Some(producer) = &mut stream_output {
-                                            let streaming = StreamingOptions {
-                                                chunk_frames: producer.chunk_frames(),
-                                            };
-                                            config.synthesizer.synthesize_streaming(
-                                        &request.input, voice, &controls.language,
-                                        device.clone(), options, streaming,
-                                        async |chunk: clumsy_transformer::qwen::qwen3_tts::SynthesisChunk| {
-                                            let samples = chunk.sample_offset.saturating_add(chunk.samples.len());
-                                            producer.send(chunk).await.map_err(anyhow::Error::new)?;
-                                            if let Some(job) = state.job.borrow_mut().as_mut() {
-                                                job["streamed_samples"] = samples.into();
-                                                if job["first_chunk_seconds"].is_null() {
-                                                    job["first_chunk_seconds"] = started.elapsed().as_secs_f64().into();
-                                                }
+        worker.run(fields, async move |run| {
+            let state = run.state();
+            let result = run
+                .audio(
+                    &shared,
+                    config.selector,
+                    retained,
+                    async |device, retained, progress| {
+                        state.phase("synthesizing");
+                        let options = SynthesisOptions {
+                            generation,
+                            load: LoadOptions {
+                                weight_budget: config.settings.weight_budget,
+                                phase_memory: config.settings.phase_memory,
+                                retained_host_bytes: retained,
+                                progress: Some(progress),
+                                ..Default::default()
+                            },
+                            workspace_bytes: config.settings.workspace_bytes,
+                        };
+                        let voice = prepared.as_ref().map_or(Voice::Preset(&request.voice), Voice::Speaker);
+                        let result = if let Some(producer) = &mut stream_output {
+                            let streaming = StreamingOptions {
+                                chunk_frames: producer.chunk_frames(),
+                            };
+                            config
+                                .synthesizer
+                                .synthesize_streaming(
+                                    &request.input,
+                                    voice,
+                                    &controls.language,
+                                    device.clone(),
+                                    options,
+                                    streaming,
+                                    async |chunk: clumsy_transformer::qwen::qwen3_tts::SynthesisChunk| {
+                                        let samples = chunk.sample_offset.saturating_add(chunk.samples.len());
+                                        producer.send(chunk).await.map_err(anyhow::Error::new)?;
+                                        if let Some(job) = state.job.borrow_mut().as_mut() {
+                                            job["streamed_samples"] = samples.into();
+                                            if job["first_chunk_seconds"].is_null() {
+                                                job["first_chunk_seconds"] = run.started.elapsed().as_secs_f64().into();
                                             }
-                                            Ok(())
-                                        },
-                                    ).await.map(WorkResult::Stream)
-                                        } else {
-                                            config
-                                                .synthesizer
-                                                .synthesize(
-                                                    &request.input,
-                                                    voice,
-                                                    &controls.language,
-                                                    device.clone(),
-                                                    options,
-                                                )
-                                                .await
-                                                .map(WorkResult::Wav)
-                                        };
-                                    result.map_err(|error| execution_error(error, &state))
-                                })
+                                        }
+                                        Ok(())
+                                    },
+                                )
                                 .await
-                            }
-                            Err(error) => Err(ApiError::internal(error)),
-                        }; // Nested work has drained accepted loading I/O.
-                    phase(&state, "draining");
-                    let cleanup = crate::drain(device).await.map_err(ApiError::internal);
-                    cleanup.and(result)
-                }
-                Err(error) => Err(error),
-            };
+                                .map(WorkResult::Stream)
+                        } else {
+                            config
+                                .synthesizer
+                                .synthesize(&request.input, voice, &controls.language, device.clone(), options)
+                                .await
+                                .map(WorkResult::Wav)
+                        };
+                        result
+                            .map_err(|error| ApiError::execution(error, &state.job, None, config.settings.phase_memory))
+                    },
+                )
+                .await;
             // Encode offline PCM while admission is held. Streaming chunks have
             // already transferred only bounded Send backing to the transport.
             let result = result.and_then(|speech| {
-                if cancel.is_cancelled() {
+                if run.cancel.is_cancelled() {
                     return Err(ApiError::cancelled());
                 }
                 match speech {
@@ -852,68 +638,41 @@ mod enabled {
                     }
                 }
             });
-            if let Some(job) = state.job.borrow_mut().as_mut() {
-                job["state"] = match &result {
-                    Ok(_) => "succeeded",
-                    Err(e) if e.code == "request_cancelled" => "cancelled",
-                    Err(_) => "failed",
-                }
-                .into();
-                job["phase"] = "finished".into();
-                job["elapsed_seconds"] = started.elapsed().as_secs_f64().into();
-                job["error"] = result.as_ref().err().map(ApiError::value).unwrap_or(Value::Null);
-                if let Ok(speech) = &result {
-                    job["finish_reason"] = speech.finish.into();
-                    job["frames"] = speech.frames.into();
-                    job["samples"] = speech.samples.into();
-                    job["sample_rate"] = 24000.into();
-                    job["seed"] = speech.seed.to_string().into();
-                }
+            if let Ok(speech) = &result
+                && let Some(job) = state.job.borrow_mut().as_mut()
+            {
+                job["finish_reason"] = speech.finish.into();
+                job["frames"] = speech.frames.into();
+                job["samples"] = speech.samples.into();
+                job["sample_rate"] = 24_000.into();
+                job["seed"] = speech.seed.to_string().into();
             }
             // Close the delta queue before publishing the terminal result. A
             // slow terminal reader retains byte leases, never numerical work.
             drop(stream_output);
-            drop(operation);
-            drop(permit);
-            let _ = done.send(result);
+            result
         });
-        controller.speech.worker.borrow_mut().replace(worker);
         let result = match reply {
             Reply::Stream(body) => {
-                return Response::builder()
-                    .status(StatusCode::OK)
-                    .header(
-                        "content-type",
-                        if sse {
-                            "text/event-stream"
-                        } else {
-                            "application/octet-stream"
-                        },
-                    )
-                    .header("cache-control", "no-store")
-                    .header("x-accel-buffering", "no")
-                    .header("connection", "close")
-                    .header("x-request-id", response_id)
+                let content_type = if sse {
+                    "text/event-stream"
+                } else {
+                    "application/octet-stream"
+                };
+                return transport::stream_headers(content_type, "no-store")
+                    .header("x-request-id", response_id.as_ref())
                     .header("x-clumsy-sample-rate", "24000")
                     .header("x-clumsy-audio-format", "pcm_s16le")
                     .body(ResponseBody::speech(body))
                     .map_err(ApiError::internal);
             }
-            Reply::Wav(result) => {
-                let owner = ResponseOwner(response_cancel);
-                let result = futures_util::select_biased! {
-                    result = result.fuse() => result.map_err(|_| ApiError::internal("speech worker stopped"))??,
-                    read = peer.peer_read().fuse() => return Err(transport::peer_error(read)),
-                };
-                drop(owner);
-                result
-            }
+            Reply::Wav(reply) => reply.wait(peer).await?,
         };
         Response::builder()
             .status(StatusCode::OK)
             .header("content-type", "audio/wav")
             .header("cache-control", "no-store")
-            .header("x-request-id", response_id)
+            .header("x-request-id", response_id.as_ref())
             .header("x-clumsy-finish-reason", result.finish)
             .header("x-clumsy-sample-rate", "24000")
             .header("x-clumsy-seed", result.seed.to_string())
@@ -1027,82 +786,4 @@ mod enabled {
 }
 
 #[cfg(not(feature = "audio-io"))]
-#[derive(Default)]
-pub(super) struct Manager {}
-#[cfg(not(feature = "audio-io"))]
-impl Manager {
-    pub fn references_storage(&self, _: &std::path::Path) -> Result<bool> {
-        Ok(false)
-    }
-
-    pub fn busy(&self) -> bool {
-        false
-    }
-    pub fn model(&self) -> Option<String> {
-        None
-    }
-    pub fn capabilities(&self) -> Option<Value> {
-        None
-    }
-    pub fn status(&self) -> Value {
-        json!({"enabled":false,"busy":false,"configuration":null,"job":null})
-    }
-    pub async fn shutdown(&self) {}
-}
-#[cfg(not(feature = "audio-io"))]
-fn disabled() -> ApiError {
-    ApiError::new(
-        StatusCode::NOT_IMPLEMENTED,
-        "audio_speech_unavailable",
-        "this executable requires audio-io for speech synthesis",
-    )
-}
-#[cfg(not(feature = "audio-io"))]
-pub(super) async fn configure(_: Request<Incoming>, _: &Controller) -> Result<Response<ResponseBody>, ApiError> {
-    Err(disabled())
-}
-#[cfg(not(feature = "audio-io"))]
-pub(super) fn clear(_: &Controller) -> Result<Response<ResponseBody>, ApiError> {
-    Err(disabled())
-}
-#[cfg(not(feature = "audio-io"))]
-pub(super) async fn cancel(_: Request<Incoming>, _: &Controller, _: &str) -> Result<Response<ResponseBody>, ApiError> {
-    Err(disabled())
-}
-#[cfg(not(feature = "audio-io"))]
-pub(super) async fn synthesize(
-    _: Request<Incoming>,
-    _: &Controller,
-    _: LocalSocket,
-) -> Result<Response<ResponseBody>, ApiError> {
-    Err(disabled())
-}
-
-#[cfg(not(feature = "audio-io"))]
-pub(super) fn list_profiles(_: &Controller) -> Result<Response<ResponseBody>, ApiError> {
-    Err(disabled())
-}
-#[cfg(not(feature = "audio-io"))]
-pub(super) fn list_voices(_: &Controller) -> Result<Response<ResponseBody>, ApiError> {
-    Err(disabled())
-}
-#[cfg(not(feature = "audio-io"))]
-pub(super) async fn profile(_: Request<Incoming>, _: &Controller, _: bool) -> Result<Response<ResponseBody>, ApiError> {
-    Err(disabled())
-}
-#[cfg(not(feature = "audio-io"))]
-pub(super) async fn design(
-    _: Request<Incoming>,
-    _: &Controller,
-    _: LocalSocket,
-) -> Result<Response<ResponseBody>, ApiError> {
-    Err(disabled())
-}
-#[cfg(not(feature = "audio-io"))]
-pub(super) async fn save_voice(
-    _: Request<Incoming>,
-    _: &Controller,
-    _: LocalSocket,
-) -> Result<Response<ResponseBody>, ApiError> {
-    Err(disabled())
-}
+pub(super) type Manager = lane::Disabled;

@@ -17,9 +17,7 @@ impl Network {
     // A named gain hit bypasses its initialization allocation and fill.
     async fn new(cfg: &Config, vb: VarBuilder) -> Result<Self> {
         Ok(Self {
-            gain: vb
-                .get_with_hints(&[], "gain", Init::Const(cfg.initial_gain.into()))
-                .await?,
+            gain: vb.get(&[], "gain", Init::Const(cfg.initial_gain.into()).into()).await?,
             offset: Tensor::from_slice_on(&[0.5f32], &[], vb.device()).await?,
         })
     }

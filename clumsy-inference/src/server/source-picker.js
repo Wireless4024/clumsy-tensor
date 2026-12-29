@@ -2,6 +2,13 @@
 
 function sourceSearchKey(query, scope = "all") { return scope === "all" && /^(?:@|[./~\\])/.test(query) ? "local" : scope; }
 
+function sourceCompletionUrl(query, scope, revision, prefix) {
+  let url = `/api/sources/complete?q=${encodeURIComponent(query)}&scope=${encodeURIComponent(scope)}`;
+  if (revision) url += `&revision=${encodeURIComponent(revision)}`;
+  if (prefix) url += `&prefix=${encodeURIComponent(prefix)}`;
+  return url;
+}
+
 // One request owner for all described autocomplete controls. A result may fill
 // an input; downloading, saving and loading remain explicit form actions.
 class SourceSuggestions {
@@ -56,22 +63,32 @@ class SourcePicker {
     this.popup.append(this.list, this.status); this.wrapper.append(this.popup);
     input.autocomplete = "off"; input.setAttribute("role", "combobox"); input.setAttribute("aria-autocomplete", "list");
     input.setAttribute("aria-controls", this.list.id); input.setAttribute("aria-expanded", "false");
-    this.search = new SourceSuggestions(request, () => this.render(), options);
+    // The selected URL is an editable range, not a property of a search.
+    // Editing within it (including pasting over it) starts a fresh location;
+    // composing a child name after it may cancel searches without losing it.
+    this.directoryUrl = "";
+    this.onBeforeInput = () => { if (input.selectionStart < this.directoryUrl.length) this.directoryUrl = ""; };
+    this.search = new SourceSuggestions((query, signal) => {
+      if (!query.startsWith(this.directoryUrl)) this.directoryUrl = "";
+      const parent = this.directoryUrl || query;
+      return request(parent, signal, query.slice(parent.length));
+    }, () => this.render(), options);
     this.onInput = () => { if (!this.committing) { this.index = -1; this.open = true; options.onInput?.(input.value); this.search.schedule(input.value); } };
     this.onFocus = () => { this.open = true; this.index = -1; this.search.schedule(options.allOnFocus ? "" : input.value, true); };
     this.onBlur = event => { if (!this.wrapper.contains(event.relatedTarget)) this.close(); };
     this.onKey = event => this.keydown(event);
     this.onCompositionStart = () => { this.search.composing = true; this.search.reset(); };
     this.onCompositionEnd = () => { this.search.composing = false; this.onInput(); };
-    for (const [event, callback] of this.listeners = [["input", this.onInput], ["focus", this.onFocus], ["blur", this.onBlur],
+    for (const [event, callback] of this.listeners = [["beforeinput", this.onBeforeInput], ["input", this.onInput], ["focus", this.onFocus], ["blur", this.onBlur],
       ["keydown", this.onKey], ["compositionstart", this.onCompositionStart], ["compositionend", this.onCompositionEnd]]) input.addEventListener(event, callback);
   }
   close() { this.open = false; this.index = -1; this.search.cancel(); this.render(); }
-  reset() { this.open = false; this.index = -1; this.search.reset(); }
+  reset() { this.open = false; this.index = -1; this.directoryUrl = ""; this.search.reset(); }
   refresh() { if (this.open) this.search.schedule(this.options.allOnFocus ? "" : this.input.value, true); }
   destroy() { this.search.cancel(); for (const [event, callback] of this.listeners) this.input.removeEventListener(event, callback); }
   select(item) {
     if (!item || item.disabled) return;
+    this.directoryUrl = item.kind === "directory" && item.subfolder && item.value.includes("://") ? item.value : "";
     this.committing = true; this.input.value = item.value; this.input.dispatchEvent(new Event("input", { bubbles: true })); this.committing = false;
     this.options.onSelect?.(item); this.close(); this.input.focus();
     if (item.kind === "directory" && item.value.endsWith("/")) { this.open = true; this.search.schedule(item.value); }
@@ -110,4 +127,4 @@ class SourcePicker {
     else this.input.removeAttribute("aria-activedescendant");
   }
 }
-if (typeof module !== "undefined") module.exports = { SourceSuggestions, SourcePicker, sourceSearchKey };
+if (typeof module !== "undefined") module.exports = { SourceSuggestions, SourcePicker, sourceSearchKey, sourceCompletionUrl };

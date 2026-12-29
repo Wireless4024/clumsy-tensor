@@ -395,7 +395,7 @@ async fn malformed_graphs_keys_versions_and_ports_fail_explicitly() -> Result<()
         state: vec![],
         evaluation_only: false,
         inputs: vec![InputSpec::new("x")],
-        nodes: vec![node("a", builtin::Identity.spec()?, vec![ValueRef::input(0)])],
+        nodes: vec![node("a", builtin::IDENTITY.spec()?, vec![ValueRef::input(0)])],
         outputs: vec![ValueRef::node("a")],
     };
     let rejected = async |config: GraphConfig| {

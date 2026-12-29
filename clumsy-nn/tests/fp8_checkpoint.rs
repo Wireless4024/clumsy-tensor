@@ -212,24 +212,55 @@ async fn hf_tensorwide_pairing_policy_and_external_roundtrip() -> Result<()> {
         let builder = placement.builder(DType::F32)?.pp("proj");
         let layer = linear_b(130, 3, false, builder.clone()).await?;
         let weight = layer.weight().clone();
-        let legacy = layer.clone().with_fp8_compute(clumsy_tensor::Fp8Scale::AbsMax)?;
+        let legacy = linear_b(
+            130,
+            3,
+            false,
+            builder.with_fp8_compute(clumsy_tensor::Fp8Scale::AbsMax)?,
+        )
+        .await?;
         placement.resolve(None)?;
         // Native export and training guards run before source reads or output creation.
         let native = fixture.0.join(format!("native-{index}"));
-        assert!(placement.export(&native, ExportOptions::default(), None).await.is_err());
+        assert!(
+            placement
+                .export(
+                    &native,
+                    ExportRequest::Shards {
+                        options: ExportOptions::default(),
+                        metadata: &Default::default()
+                    }
+                )
+                .await
+                .is_err()
+        );
         assert!(!native.exists());
         let metadata =
             std::collections::BTreeMap::from([("test.owner".to_owned(), std::rc::Rc::<str>::from("preserved"))]);
         let with_metadata = fixture.0.join(format!("native-metadata-{index}"));
         let error = placement
-            .export_with_metadata(&with_metadata, ExportOptions::default(), &metadata)
+            .export(
+                &with_metadata,
+                ExportRequest::Shards {
+                    options: ExportOptions::default(),
+                    metadata: &metadata,
+                },
+            )
             .await
             .unwrap_err();
         assert!(format!("{error:#}").contains("cannot preserve the HF tensorwide FP8 activation policy"));
         assert!(!with_metadata.exists());
         assert!(
             placement
-                .export_file_with_metadata(&with_metadata, 17, &metadata)
+                .export(
+                    &with_metadata,
+                    ExportRequest::File {
+                        buffer_bytes: 17,
+                        metadata: &metadata,
+                        encoding: EncodingPolicy::Copy,
+                        observer: None
+                    }
+                )
                 .await
                 .is_err()
         );
@@ -263,13 +294,15 @@ async fn hf_tensorwide_pairing_policy_and_external_roundtrip() -> Result<()> {
         );
         let external = fixture.0.join(format!("hf-{index}"));
         let report = placement
-            .export_hf_fp8(
+            .export(
                 &external,
-                ExportOptions {
-                    shard_bytes: 512,
-                    buffer_bytes: 4,
+                ExportRequest::HfFp8 {
+                    options: ExportOptions {
+                        shard_bytes: 512,
+                        buffer_bytes: 4,
+                    },
+                    config: &json,
                 },
-                &json,
             )
             .await?;
         assert_eq!(report.tensors, 3);
@@ -339,7 +372,13 @@ async fn hf_tensorwide_rejects_malformed_and_invalid_scales() -> Result<()> {
         let output = fixture.0.join(format!("rejected-{index}"));
         assert!(
             placement
-                .export_hf_fp8(&output, ExportOptions::default(), &json)
+                .export(
+                    &output,
+                    ExportRequest::HfFp8 {
+                        options: ExportOptions::default(),
+                        config: &json
+                    }
+                )
                 .await
                 .is_err()
         );
@@ -423,11 +462,13 @@ async fn hf_block_pairing_native_and_external_roundtrip() -> Result<()> {
     let native_report = placement
         .export(
             &native,
-            ExportOptions {
-                shard_bytes: 1 << 16,
-                buffer_bytes: 17,
+            ExportRequest::Shards {
+                options: ExportOptions {
+                    shard_bytes: 1 << 16,
+                    buffer_bytes: 17,
+                },
+                metadata: &Default::default(),
             },
-            None,
         )
         .await?;
     assert_eq!(native_report.tensors, 1);
@@ -442,7 +483,15 @@ async fn hf_block_pairing_native_and_external_roundtrip() -> Result<()> {
     assert_eq!(scales, [0.5]);
     let single = fixture.0.join("native.safetensors");
     placement
-        .export_file_with_metadata(&single, 17, &Default::default())
+        .export(
+            &single,
+            ExportRequest::File {
+                buffer_bytes: 17,
+                metadata: &Default::default(),
+                encoding: EncodingPolicy::Copy,
+                observer: None,
+            },
+        )
         .await?;
     let bundled = VarStore::load(&single, Device::Cpu, LoadMode::Inference).await?;
     assert_eq!(
@@ -464,26 +513,30 @@ async fn hf_block_pairing_native_and_external_roundtrip() -> Result<()> {
     let too_small = fixture.0.join("too-small");
     assert!(
         placement
-            .export_hf_fp8(
+            .export(
                 &too_small,
-                ExportOptions {
-                    shard_bytes: 1 << 16,
-                    buffer_bytes: 3
-                },
-                &json
+                ExportRequest::HfFp8 {
+                    options: ExportOptions {
+                        shard_bytes: 1 << 16,
+                        buffer_bytes: 3
+                    },
+                    config: &json
+                }
             )
             .await
             .is_err()
     );
     assert!(!too_small.exists());
     let report = placement
-        .export_hf_fp8(
+        .export(
             &external,
-            ExportOptions {
-                shard_bytes: 1 << 16,
-                buffer_bytes: 17,
+            ExportRequest::HfFp8 {
+                options: ExportOptions {
+                    shard_bytes: 1 << 16,
+                    buffer_bytes: 17,
+                },
+                config: &json,
             },
-            &json,
         )
         .await?;
     assert_eq!(report.tensors, 3);
@@ -508,7 +561,13 @@ async fn hf_block_pairing_native_and_external_roundtrip() -> Result<()> {
     wrong_config["vision_config"]["retained"] = json!(99);
     assert!(
         placement
-            .export_hf_fp8(&external, ExportOptions::default(), &wrong_config)
+            .export(
+                &external,
+                ExportRequest::HfFp8 {
+                    options: ExportOptions::default(),
+                    config: &wrong_config
+                }
+            )
             .await
             .is_err()
     );
@@ -684,10 +743,11 @@ async fn cold_native_export_rejects_invalid_scales_without_publication() -> Resu
         shard_bytes: 1 << 16,
         buffer_bytes: 5,
     };
-    let report = placement(&source, &config)
-        .await?
-        .export(&output, options, None)
-        .await?;
+    let request = ExportRequest::Shards {
+        options,
+        metadata: &Default::default(),
+    };
+    let report = placement(&source, &config).await?.export(&output, request).await?;
     let index = fs::read(&report.index)?;
     for (number, bad) in [0f32, -1., f32::INFINITY, f32::NAN].into_iter().enumerate() {
         let source = fixture.0.join(format!("invalid-{number}.safetensors"));
@@ -705,7 +765,7 @@ async fn cold_native_export_rejects_invalid_scales_without_publication() -> Resu
         assert!(
             placement(&source, &config)
                 .await?
-                .export(&output, options, None)
+                .export(&output, request)
                 .await
                 .is_err(),
             "invalid final scale {bad}"
@@ -747,7 +807,15 @@ async fn native_hf_export_rejects_unrepresentable_aliases() -> Result<()> {
     placement.resolve(None)?;
     assert_eq!(placement.cache_entries()?.len(), 1);
     let native_output = fixture.0.join("native-export");
-    placement.export(&native_output, ExportOptions::default(), None).await?;
+    placement
+        .export(
+            &native_output,
+            ExportRequest::Shards {
+                options: ExportOptions::default(),
+                metadata: &Default::default(),
+            },
+        )
+        .await?;
     let reloaded = Placement::from_archive(
         SourceArchive::open(&native_output).await?,
         vec![PlacementOwner::new("cpu", Device::Cpu, 1 << 16)],
@@ -759,7 +827,13 @@ async fn native_hf_export_rejects_unrepresentable_aliases() -> Result<()> {
     let output = fixture.0.join("hf");
     assert!(
         placement
-            .export_hf_fp8(&output, ExportOptions::default(), &config())
+            .export(
+                &output,
+                ExportRequest::HfFp8 {
+                    options: ExportOptions::default(),
+                    config: &config()
+                }
+            )
             .await
             .is_err()
     );
@@ -830,7 +904,13 @@ async fn native_encoder_exports_hf_without_requantization() -> Result<()> {
     ue8m0["quantization_config"]["scale_fmt"] = json!("ue8m0");
     let unsupported = fixture.0.join("native-ue8m0");
     let error = placement
-        .export_hf_fp8(&unsupported, ExportOptions::default(), &ue8m0)
+        .export(
+            &unsupported,
+            ExportRequest::HfFp8 {
+                options: ExportOptions::default(),
+                config: &ue8m0,
+            },
+        )
         .await
         .unwrap_err();
     assert!(format!("{error:#}").contains("native HF FP8 export requires"));
@@ -838,30 +918,38 @@ async fn native_encoder_exports_hf_without_requantization() -> Result<()> {
     let unsupported_tensorwide = fixture.0.join("native-tensorwide");
     assert!(
         placement
-            .export_hf_fp8(&unsupported_tensorwide, ExportOptions::default(), &tensorwide_config())
+            .export(
+                &unsupported_tensorwide,
+                ExportRequest::HfFp8 {
+                    options: ExportOptions::default(),
+                    config: &tensorwide_config()
+                }
+            )
             .await
             .is_err()
     );
     assert!(!unsupported_tensorwide.exists());
     let report = placement
-        .export_hf_fp8(
+        .export(
             &output,
-            ExportOptions {
-                shard_bytes: 1 << 16,
-                buffer_bytes: 17,
+            ExportRequest::HfFp8 {
+                options: ExportOptions {
+                    shard_bytes: 1 << 16,
+                    buffer_bytes: 17,
+                },
+                config: &json,
             },
-            &json,
         )
         .await?;
     assert_eq!(report.tensors, 3);
     let mut exported = SourceArchive::open(&output).await?;
     assert_eq!(exported.tensor("proj.weight")?.dtype, Dtype::F8_E4M3);
-    assert_eq!(exported.tensor("proj.weight")?.shape, [128, 256]);
+    assert_eq!(exported.tensor("proj.weight")?.shape.as_ref(), [128, 256]);
     assert_eq!(
         to_le_bytes(&exported.load_tensor("proj.weight", &Device::Cpu).await?).await?,
         codes
     );
-    assert_eq!(exported.tensor("proj.weight_scale_inv")?.shape, [1, 2]);
+    assert_eq!(exported.tensor("proj.weight_scale_inv")?.shape.as_ref(), [1, 2]);
     assert_eq!(
         to_le_bytes(&exported.load_tensor("proj.weight_scale_inv", &Device::Cpu).await?).await?,
         scales.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>()
@@ -877,7 +965,13 @@ async fn native_encoder_exports_hf_without_requantization() -> Result<()> {
     );
     if let Some(path) = std::env::var_os("CLUMSY_FP8_NATIVE_EXPORT") {
         placement
-            .export_hf_fp8(Path::new(&path), ExportOptions::default(), &json)
+            .export(
+                Path::new(&path),
+                ExportRequest::HfFp8 {
+                    options: ExportOptions::default(),
+                    config: &json,
+                },
+            )
             .await?;
     }
     println!(
@@ -887,7 +981,7 @@ async fn native_encoder_exports_hf_without_requantization() -> Result<()> {
 }
 
 #[clumsy_compute_macros::test]
-async fn hf_export_rejects_monolithic_destination() -> Result<()> {
+async fn hf_export_rejects_monolithic_weights_and_oversized_destination_config() -> Result<()> {
     let fixture = Fixture::new("monolithic")?;
     let path = fixture.0.join("source.safetensors");
     checkpoint(
@@ -923,17 +1017,33 @@ async fn hf_export_rejects_monolithic_destination() -> Result<()> {
     let before = fs::read(&old)?;
     let old_config = serde_json::to_vec(&json)?;
     fs::write(output.join("config.json"), &old_config)?;
+    let request = ExportRequest::HfFp8 {
+        options: ExportOptions::default(),
+        config: &json,
+    };
     assert!(
-        placement
-            .export_hf_fp8(&output, ExportOptions::default(), &json)
-            .await
-            .is_err(),
+        placement.export(&output, request).await.is_err(),
         "HF prefers a monolithic file over the new index; export must reject that destination"
     );
     assert_eq!(fs::read(&old)?, before);
     assert_eq!(fs::read(output.join("config.json"))?, old_config);
     assert!(!output.join("model.safetensors.index.json").exists());
     assert_eq!(fs::read_dir(&output)?.count(), 2);
+
+    fs::remove_file(old)?;
+    let mut padded = old_config;
+    padded.resize(1024 * 1024 + 1, b' ');
+    fs::write(output.join("config.json"), &padded)?;
+    let error = placement
+        .export(&output, request)
+        .await
+        .expect_err("matching JSON still has to fit the sidecar limit");
+    assert!(
+        format!("{error:#}").contains("config.json exceeds 1048576 bytes"),
+        "{error:#}"
+    );
+    assert_eq!(fs::read(output.join("config.json"))?, padded);
+    assert_eq!(fs::read_dir(&output)?.count(), 1);
     Ok(())
 }
 
@@ -1060,7 +1170,9 @@ async fn ue8m0_placement(path: &Path, shape: &[usize]) -> Result<(Placement, Wei
     )?;
     let weight = placement
         .builder(DType::BF16)?
-        .with_group("projection", async |vb| vb.get_weight(shape, "proj.weight").await)
+        .with_group("projection", async |vb| {
+            vb.get_weight(shape, "proj.weight", Default::default()).await
+        })
         .await?;
     placement.resolve(None)?;
     Ok((placement, weight))
@@ -1097,7 +1209,15 @@ async fn hf_ue8m0_preserves_codes_and_external_bytes_with_native_f32_scales() ->
         buffer_bytes: 5,
     };
     let native = fixture.0.join("native");
-    placement.export(&native, options, None).await?;
+    placement
+        .export(
+            &native,
+            ExportRequest::Shards {
+                options,
+                metadata: &Default::default(),
+            },
+        )
+        .await?;
     let loaded = VarStore::load(&native, Device::Cpu, LoadMode::Inference).await?;
     let (native_codes, native_scales) = clumsy_tensor::quantized::fp8_block_parts(&loaded.get("proj.weight")?).await?;
     assert_eq!(native_codes, codes);
@@ -1109,7 +1229,15 @@ async fn hf_ue8m0_preserves_codes_and_external_bytes_with_native_f32_scales() ->
     assert_eq!(resident_scales, expected, "UE8M0 zero code is 2^-127, not zero");
     value.finish().await?;
     let external = fixture.0.join("hf");
-    let report = placement.export_hf_fp8(&external, options, &ue8m0_config()).await?;
+    let report = placement
+        .export(
+            &external,
+            ExportRequest::HfFp8 {
+                options,
+                config: &ue8m0_config(),
+            },
+        )
+        .await?;
     assert!(report.shards >= 2, "weight and scale cross shards");
     assert_eq!(
         serde_json::from_slice::<Value>(&fs::read(external.join("config.json"))?)?,
@@ -1178,11 +1306,18 @@ async fn hf_ue8m0_rejects_mismatched_containers_and_nan_before_publication() -> 
             shard_bytes: 1 << 16,
             buffer_bytes: 5,
         };
-        let result = if external {
-            placement.export_hf_fp8(&output, options, &ue8m0_config()).await
+        let request = if external {
+            ExportRequest::HfFp8 {
+                options,
+                config: &ue8m0_config(),
+            }
         } else {
-            placement.export(&output, options, None).await
+            ExportRequest::Shards {
+                options,
+                metadata: &Default::default(),
+            }
         };
+        let result = placement.export(&output, request).await;
         assert!(format!("{:#}", result.unwrap_err()).contains("UE8M0 scale must be finite"));
         assert!(!output.exists(), "invalid source must not publish an export");
     }

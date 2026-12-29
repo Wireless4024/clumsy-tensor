@@ -174,13 +174,20 @@ async fn compressed_mxfp8_pairing_policy_and_roundtrips() -> Result<()> {
     let source = SourceArchive::open(&path).await?.with_hf_fp8(&parsed)?;
     assert_eq!(source.stats().payload_bytes, 0);
     let placement = Placement::new(source, vec![PlacementOwner::new("cpu", Device::Cpu, 4096)])?;
-    let layer = linear_b(96, 3, false, placement.builder(DType::F32)?.pp("proj")).await?;
+    let builder = placement.builder(DType::F32)?.pp("proj");
     assert!(
-        layer
-            .clone()
-            .with_fp8_compute(clumsy_tensor::Fp8Scale::DynamicGroups)
-            .is_err()
+        linear_b(
+            96,
+            3,
+            false,
+            builder
+                .clone()
+                .with_fp8_compute(clumsy_tensor::Fp8Scale::DynamicGroups)?
+        )
+        .await
+        .is_err()
     );
+    let layer = linear_b(96, 3, false, builder).await?;
     placement.resolve(None)?;
     placement.materialize_resident().await?;
     let lease = layer.weight().acquire().await?;
@@ -200,13 +207,15 @@ async fn compressed_mxfp8_pairing_policy_and_roundtrips() -> Result<()> {
 
     let external = fixture.0.join("external");
     placement
-        .export_hf_fp8(
+        .export(
             &external,
-            ExportOptions {
-                shard_bytes: 160,
-                buffer_bytes: 4,
+            ExportRequest::HfFp8 {
+                options: ExportOptions {
+                    shard_bytes: 160,
+                    buffer_bytes: 4,
+                },
+                config: &json,
             },
-            &json,
         )
         .await?;
     assert_eq!(
@@ -217,7 +226,7 @@ async fn compressed_mxfp8_pairing_policy_and_roundtrips() -> Result<()> {
     assert_eq!(exported.tensors().len(), values.len());
     for (name, (dtype, shape, bytes)) in &values {
         assert_eq!(exported.tensor(name)?.dtype, *dtype);
-        assert_eq!(exported.tensor(name)?.shape, *shape);
+        assert_eq!(exported.tensor(name)?.shape.as_ref(), shape.as_slice());
         assert_eq!(
             &to_le_bytes(&exported.load_tensor(name, &Device::Cpu).await?).await?,
             bytes
@@ -239,17 +248,27 @@ async fn compressed_mxfp8_pairing_policy_and_roundtrips() -> Result<()> {
     placement
         .export(
             &native,
-            ExportOptions {
-                shard_bytes: 160,
-                buffer_bytes: 4,
+            ExportRequest::Shards {
+                options: ExportOptions {
+                    shard_bytes: 160,
+                    buffer_bytes: 4,
+                },
+                metadata: &Default::default(),
             },
-            None,
         )
         .await?;
     let source = SourceArchive::open(&native).await?;
     let single = fixture.0.join("native.safetensors");
     placement
-        .export_file_with_metadata(&single, 4, &Default::default())
+        .export(
+            &single,
+            ExportRequest::File {
+                buffer_bytes: 4,
+                metadata: &Default::default(),
+                encoding: EncodingPolicy::Copy,
+                observer: None,
+            },
+        )
         .await?;
     let bundled = VarStore::load(&single, Device::Cpu, LoadMode::Inference).await?;
     let sharded = VarStore::load(&native, Device::Cpu, LoadMode::Inference).await?;
@@ -267,7 +286,13 @@ async fn compressed_mxfp8_pairing_policy_and_roundtrips() -> Result<()> {
     );
     assert!(
         native
-            .export_hf_fp8(fixture.0.join("unsupported-native-hf"), ExportOptions::default(), &json)
+            .export(
+                fixture.0.join("unsupported-native-hf"),
+                ExportRequest::HfFp8 {
+                    options: ExportOptions::default(),
+                    config: &json
+                }
+            )
             .await
             .is_err()
     );

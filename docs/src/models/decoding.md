@@ -626,8 +626,10 @@ permit this operation.
 
 For resident E2B-it safetensors text inference, point `ModelLoadOptions::draft_model`
 (CLI: `--spec-draft-model`) at the local `google/gemma-4-E2B-it-assistant` directory.
-GGUF-layout targets do not support this assistant. With `Auto` and no donor the
-target generates normally; a named incompatible donor is an error. The assistant
+GGUF-layout targets do not support this assistant. Native exports keep a loaded
+assistant with its configuration. `Auto` uses it on reload without a donor;
+`Drafter::None` skips it and leaves it out of a new export. Without an assistant
+`Auto` generates normally; a named incompatible donor is an error. The assistant
 reads the target's token embedding, last kept hidden row and sliding/full KV.
 It proposes tokens without writing target KV; the target still decides which
 tokens the generator emits.
@@ -718,6 +720,9 @@ read. A draft model built for another hidden width, vocabulary or layer count
 is rejected, and one trained with a different checkpoint of the same shape
 can load but propose poorly. When both heads are present, `Auto` selects
 DSpark; explicit `Mtp` ignores the embedded DSpark head.
+Native exports include the loaded DSpark weights and configuration, so `Auto`
+can use them on reload without `draft_model`. Re-exporting a load that skipped
+DSpark leaves both out.
 
 The head is one full-attention layer with its own attention history in every
 cache. `Model::draft_mtp` gives it, for each position the target has kept since
@@ -787,14 +792,15 @@ steps:
 - its caller has not asked for `single_steps`, which a caller needs when it
   decides after each token whether to `force_tokens` (the inference server does
   for a request under reasoning control);
-- the cache is device-resident, not [host-backed](#host-backed-live-scheduling);
+- the cache is device-resident, not [host-backed](#host-backed-live-scheduling),
+  and does not use FP8 KV, whose shared scales let rejected rows affect the prefix;
 - the head has seen the lane's whole prefix. In Qwen3.5, MTP pairs final normalized
   rows with their following tokens; DSpark consumes tapped layer outputs as soon as
   their positions are committed. Both use the same target verification and keep
-  the same accepted prefix. A lane that advanced any other way, by a
-  batched forward, a [replayed](#native-decode-replay) single step or a restored
-  snapshot, stops drafting until it starts over at position zero. A retained
-  context that only ever drafted keeps drafting when it is resumed.
+  the same accepted prefix. Ordinary single steps, including
+  [replayed](#native-decode-replay) steps, keep the head up to date, so a retained
+  lane can draft when it resumes greedy decoding. After a batched forward or a
+  snapshot restore, the lane cannot draft until it starts over at position zero.
 
 Forced tokens take the place of the model's choices inside a round, and stop
 tokens and the output and context limits end it at the same token as single
@@ -875,8 +881,12 @@ draft model. The head is `mtp.fc.weight` and `mtp.norm.weight` alone; weights
 with any other `mtp.*` tensor describe a head SmolLM3 does not draft with, so
 the default drafter without a draft model logs a warning and loads no head, and
 `Drafter::Mtp` (`--spec-type draft-mtp`) or an MTP draft model fails the load.
-A DSpark draft model does not read those tensors and drafts as usual. While a
-SmolLM3 head is loaded, the target runs every forward eagerly, including steps
+A DSpark draft model does not read those tensors. Native exports keep a loaded
+DSpark head. Use `Drafter::Dspark` in the library to reload it without a donor;
+SmolLM3 `Auto` does not select it. The inference CLI still requires a donor path
+for `--spec-type draft-dspark`.
+
+While a SmolLM3 head is loaded, the target runs every forward eagerly, including steps
 that never draft, instead of using
 [native decode replay](#native-decode-replay); only the kept rows advance the
 head's lane state. A verification block can break a BF16 logit tie differently

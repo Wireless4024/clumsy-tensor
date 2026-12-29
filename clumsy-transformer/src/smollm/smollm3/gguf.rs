@@ -1,7 +1,11 @@
 //! SmolLM3 GGUF text geometry; tokenization is separate from token-ID inference.
 use super::Config;
+use crate::model::gguf::{
+    Eos,
+    HeadGeometry,
+    TextGeometry,
+};
 use anyhow::{
-    Context,
     Result,
     ensure,
 };
@@ -15,47 +19,24 @@ pub(super) fn tokenizer(archive: &GgufArchive<'_>, _vocab_size: usize) -> Result
 
 pub(super) fn config(a: &GgufArchive<'_>) -> Result<Config> {
     #[derive(serde::Deserialize)]
-    struct Geometry {
-        block_count: u32,
-        embedding_length: u32,
-        feed_forward_length: u32,
-        context_length: u32,
+    struct Smol {
         vocab_size: u32,
-        #[serde(rename = "attention.head_count")]
-        heads: u32,
-        #[serde(rename = "attention.head_count_kv")]
-        kv_heads: u32,
-        #[serde(rename = "attention.layer_norm_rms_epsilon")]
-        epsilon: f32,
-        #[serde(rename = "attention.key_length")]
-        key_length: Option<u32>,
-        #[serde(rename = "attention.value_length")]
-        value_length: Option<u32>,
         #[serde(rename = "attention.rope_pattern")]
-        rotary_layers: Option<Vec<bool>>,
-        #[serde(rename = "rope.dimension_count")]
-        rotary: u32,
-        #[serde(rename = "rope.freq_base")]
-        theta: f32,
+        rotary_layers: Option<Box<[bool]>>,
         #[serde(rename = "rope.scaling.type")]
         scaling: Option<Box<str>>,
     }
-    let g: Geometry = a.deserialize_metadata("smollm3")?;
-    let eos: crate::model::gguf::Eos<u32> = a.deserialize_metadata("")?;
-    ensure!(
-        g.block_count as usize <= a.tensors().len(),
-        "invalid SmolLM3 GGUF block count"
-    );
+    let common: TextGeometry = a.deserialize_metadata("smollm3")?;
+    let head: HeadGeometry<Option<u32>> = a.deserialize_metadata("smollm3")?;
+    let g: Smol = a.deserialize_metadata("smollm3")?;
+    let eos: Eos<u32> = a.deserialize_metadata("")?;
+    let layers = common.layers(a)?;
     ensure!(
         a.weight_tensor("lm_head.weight")?.is_none(),
         "SmolLM3 requires a tied GGUF output"
     );
     ensure!(
-        a.weight_tensor("model.embed_tokens.weight")?
-            .context("missing GGUF token embedding")?
-            .shape
-            .as_ref()
-            == [g.vocab_size as usize, g.embedding_length as usize],
+        common.embedding_rows(a, "model.embed_tokens.weight")? == g.vocab_size as usize,
         "SmolLM3 GGUF embedding disagrees with geometry"
     );
     ensure!(
@@ -74,24 +55,24 @@ pub(super) fn config(a: &GgufArchive<'_>) -> Result<Config> {
     );
     let c: Config = serde_json::from_value(serde_json::json!({
         "model_type": "smollm3",
-        "hidden_size": g.embedding_length,
-        "intermediate_size": g.feed_forward_length,
+        "hidden_size": common.hidden_size,
+        "intermediate_size": common.feed_forward_length,
         "hidden_act": "silu",
-        "num_hidden_layers": g.block_count,
-        "num_attention_heads": g.heads,
-        "num_key_value_heads": g.kv_heads,
-        "head_dim": g.rotary,
+        "num_hidden_layers": layers,
+        "num_attention_heads": common.num_attention_heads,
+        "num_key_value_heads": common.num_key_value_heads,
+        "head_dim": head.rotary,
         "vocab_size": g.vocab_size,
-        "max_position_embeddings": g.context_length,
-        "rms_norm_eps": f64::from(g.epsilon),
-        "rope_parameters": {"rope_theta": g.theta},
+        "max_position_embeddings": common.max_position_embeddings,
+        "rms_norm_eps": f64::from(common.rms_norm_eps),
+        "rope_parameters": {"rope_theta": common.rope_theta},
         "tie_word_embeddings": true,
         "eos_token_id": eos.eos_token_id,
         "no_rope_layers": g.rotary_layers.map(|flags| flags.into_iter().map(u8::from).collect::<Vec<_>>()),
     }))?;
     ensure!(
-        g.key_length.is_none_or(|d| d as usize == c.attention.head_dim())
-            && g.value_length.is_none_or(|d| d as usize == c.attention.head_dim()),
+        head.key_length.is_none_or(|d| d as usize == c.attention.head_dim())
+            && head.value_length.is_none_or(|d| d as usize == c.attention.head_dim()),
         "unsupported SmolLM3 GGUF head widths"
     );
     Ok(c)

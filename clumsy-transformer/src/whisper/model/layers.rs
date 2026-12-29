@@ -1,4 +1,4 @@
-//! Whisper's pre-normalized F32 blocks and NCL convolution adapters.
+//! Whisper's pre-normalized F32 blocks.
 // Adapted from Hugging Face Transformers 5.20.1, models/whisper/modeling_whisper.py.
 // Copyright 2022 The OpenAI Authors and The HuggingFace Inc. team. All rights reserved.
 // Licensed under the Apache License, Version 2.0 (the "License");
@@ -20,52 +20,9 @@ use super::{
     Result,
     Tensor,
     VarBuilder,
-    Weight,
-    dense_weight,
     f32_linear,
     layer_norm,
 };
-use clumsy_nn::{
-    Conv1dConfig,
-    Conv1dPadding,
-};
-use clumsy_tensor::operation::spatial;
-
-#[derive(Debug)]
-pub(super) struct Conv {
-    weight: Weight,
-    bias: Weight,
-    config: Conv1dConfig,
-    channels: usize,
-}
-impl Conv {
-    pub(super) async fn load(v: VarBuilder, input: usize, output: usize, stride: usize) -> Result<Self> {
-        Ok(Self {
-            weight: dense_weight(&v, &[output, input, 3], "weight").await?,
-            bias: dense_weight(&v, &[output], "bias").await?,
-            config: Conv1dConfig {
-                stride,
-                padding: Conv1dPadding::Explicit([1, 1]),
-                ..Default::default()
-            },
-            channels: output,
-        })
-    }
-    pub(super) async fn forward(&self, input: &Tensor) -> Result<Tensor> {
-        let weight = self.weight.acquire().await?;
-        let bias = self.bias.acquire().await?;
-        let result = async {
-            spatial::conv1d(input, &weight, self.config)
-                .await?
-                .add(&bias.reshape(&[1, self.channels, 1])?)
-                .await
-        }
-        .await;
-        weight.finish().await?;
-        bias.finish().await?;
-        result
-    }
-}
 
 #[derive(Debug)]
 pub(super) struct Attention {

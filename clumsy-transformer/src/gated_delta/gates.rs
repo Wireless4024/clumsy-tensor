@@ -102,9 +102,5 @@ async fn fused(a: &Tensor, b: &Tensor, dt_bias: &Tensor, rate: &Tensor) -> Resul
             )
             .await
     };
-    match result {
-        Ok([g, beta]) => Ok(Some((g, beta))),
-        Err(e) if kernel.unavailable(&e) => Ok(None),
-        Err(e) => Err(e),
-    }
+    super::optional(&kernel, result.map(|[g, beta]| (g, beta)))
 }

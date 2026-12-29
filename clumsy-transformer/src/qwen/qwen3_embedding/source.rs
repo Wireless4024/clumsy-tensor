@@ -1,5 +1,9 @@
 //! Captured checkpoint metadata and independently admitted embedding batches.
 use super::*;
+use crate::pretrained::{
+    LocalRoot,
+    RootCheckpoint,
+};
 use clumsy_nn::resource::{
     Arena,
     Phase,
@@ -26,34 +30,18 @@ pub struct Embedder {
 }
 impl Embedder {
     pub async fn resolve(identifier: &str, weights: Option<&WeightSource>, options: PretrainedOptions) -> Result<Self> {
-        ensure!(
-            !identifier.is_empty() && options.subfolder.is_empty(),
-            "embedding source requires a checkpoint root"
-        );
-        let path = Path::new(identifier);
-        let (config, directory, default_weights) = if path.is_dir() {
-            (
-                read_config(&path.join("config.json"))?,
-                path.to_owned(),
-                path.to_owned(),
-            )
-        } else {
-            ensure!(
-                !path.is_absolute() && !identifier.starts_with('.'),
-                "local embedding checkpoint directory does not exist"
-            );
-            hub_metadata(identifier, &options, weights.is_none()).await?
-        };
-        let mut tokenizer = tokenizers::Tokenizer::from_file(directory.join("tokenizer.json"))
-            .map_err(|error| anyhow::anyhow!(error.to_string()))?;
+        let RootCheckpoint {
+            config,
+            directory,
+            files,
+        } = RootCheckpoint::open(identifier, options.clone(), LocalRoot::Directory).await?;
+        let config = admit_config(config)?;
+        files.fetch(&["tokenizer.json"]).await?;
         // Reject an overlong request ourselves; never silently change a stored
         // document through a tokenizer's saved truncation/padding settings.
-        tokenizer
-            .with_truncation(None)
-            .map_err(|error| anyhow::anyhow!(error.to_string()))?;
-        tokenizer.with_padding(None);
+        let tokenizer = crate::chat::load_text_tokenizer(directory.join("tokenizer.json"))?;
         let weights = match weights {
-            None => default_weights,
+            None => files.weights().await?,
             Some(WeightSource::Local(path)) => path.clone(),
             Some(WeightSource::Hub {
                 repository,
@@ -61,7 +49,7 @@ impl Embedder {
                 revision,
             }) => hub_weight(repository, filename, revision, &options).await?,
         };
-        let source = open_weights(&weights, &config).await?;
+        let source = config.open_weights(&weights).await?;
         ensure!(
             source.is_file_backed(),
             "embedding configuration requires captured file-backed weights"
@@ -78,28 +66,13 @@ impl Embedder {
     pub fn with_adapter(mut self, adapter: clumsy_nn::peft::AdapterFile) -> Result<Self> {
         let config = &self.config;
         adapter.validate_linear_shapes(|target| {
-            let projection = target
-                .strip_prefix("layers.")
-                .and_then(|name| name.split_once(".self_attn."));
-            let heads = projection
-                .and_then(|(layer, projection)| {
-                    let index: usize = layer.parse().ok()?;
-                    if index >= config.backbone.num_hidden_layers || layer != index.to_string() {
-                        return None;
-                    }
-                    match projection {
-                        "q_proj" => Some(config.backbone.num_attention_heads),
-                        "v_proj" => Some(config.backbone.num_key_value_heads),
-                        _ => None,
-                    }
-                })
-                .with_context(|| format!("unsupported Qwen3-Embedding adapter target: {target}"))?;
-            Ok((
-                config.embedding.hidden_size,
-                heads
-                    .checked_mul(config.backbone.head_dim)
-                    .context("projection width overflow")?,
-            ))
+            use crate::EncodingRole::{
+                AttentionQuery,
+                AttentionValue,
+            };
+            config
+                .backbone
+                .projection_shape(target, |role| matches!(role, AttentionQuery | AttentionValue))
         })?;
         self.adapter = Some(adapter);
         Ok(self)
@@ -307,80 +280,50 @@ pub(super) fn resident_resources(placement: &Placement, device: &Device) -> Resu
     Ok(bundle)
 }
 
-fn read_config(path: &Path) -> Result<Config> {
-    let config = Config::from_json(serde_json::from_slice(
-        &std::fs::read(path).with_context(|| format!("reading {}", path.display()))?,
-    )?)?;
+fn admit_config(json: serde_json::Value) -> Result<Config> {
+    let config = Config::from_json(json)?;
     config.supports()?;
     Ok(config)
 }
 
 pub(super) async fn open_local(directory: &Path, weights: Option<&Path>) -> Result<(Config, SourceArchive<'static>)> {
-    let config = read_config(&directory.join("config.json"))?;
-    let source = open_weights(weights.unwrap_or(directory), &config).await?;
+    let config = admit_config(clumsy_nn::Sidecar::Config.json(directory.join("config.json"))?)?;
+    let source = config.open_weights(weights.unwrap_or(directory)).await?;
     Ok((config, source))
 }
 
-async fn open_weights(path: &Path, config: &Config) -> Result<SourceArchive<'static>> {
-    if path.extension().is_some_and(|extension| extension == "gguf") {
-        #[cfg(feature = "ggml")]
-        {
-            use clumsy_nn::MetadataValue;
-            let archive = clumsy_nn::GgufArchive::open(path).await?;
-            crate::qwen::gguf::TextHeader {
-                block_count: config.backbone.num_hidden_layers.try_into()?,
-                context_length: config.backbone.max_position_embeddings.try_into()?,
-                embedding_length: config.embedding.hidden_size.try_into()?,
-                feed_forward_length: config.backbone.intermediate_size.try_into()?,
-                heads: config.backbone.num_attention_heads.try_into()?,
-                kv_heads: config.backbone.num_key_value_heads.try_into()?,
-                rms_epsilon: config.backbone.rms_norm_eps,
-                rope_base: config.rope.rope_theta,
-            }
-            .check(&archive, "qwen3", "embed_tokens.weight", config.embedding.vocab_size)?;
-            let metadata = archive.metadata();
-            for field in ["attention.key_length", "attention.value_length", "rope.dimension_count"] {
-                if let Some(value) = metadata.get(format!("qwen3.{field}").as_str()) {
-                    ensure!(
-                        matches!(value, MetadataValue::U32(value) if *value as usize == config.backbone.head_dim),
-                        "GGUF {field} disagrees with embedding head width"
-                    );
-                }
-            }
-            return archive.into_inference_weight_source();
-        }
-        #[cfg(not(feature = "ggml"))]
-        anyhow::bail!("GGUF embedding weights require the ggml feature");
+impl Config {
+    async fn open_weights(&self, path: &Path) -> Result<SourceArchive<'static>> {
+        crate::qwen::open_weights(
+            path,
+            #[cfg(feature = "ggml")]
+            |archive| {
+                use crate::model::gguf::HeadGeometry;
+                self.backbone.geometry(&self.rope)?.check(
+                    archive,
+                    "qwen3",
+                    "embed_tokens.weight",
+                    self.embedding.vocab_size,
+                )?;
+                let head: HeadGeometry<Option<u32>, Option<u32>> = archive.deserialize_metadata("qwen3")?;
+                ensure!(
+                    [head.key_length, head.value_length, head.rotary]
+                        .into_iter()
+                        .flatten()
+                        .all(|width| width as usize == self.backbone.head_dim),
+                    "GGUF disagrees with embedding head width"
+                );
+                Ok(())
+            },
+        )
+        .await
     }
-    let _ = config;
-    SourceArchive::open(path).await
 }
 
 #[cfg(feature = "hf-hub")]
-async fn hub_metadata(
-    identifier: &str,
-    options: &PretrainedOptions,
-    acquire_weights: bool,
-) -> Result<(Config, PathBuf, PathBuf)> {
-    let (hub, path) = crate::pretrained::HubFiles::resolve(identifier, options.clone(), "config.json").await?;
-    let config = read_config(&path)?;
-    hub.file("tokenizer.json").await?;
-    let directory = path.parent().context("embedding config has no parent")?.to_owned();
-    let weights = if acquire_weights {
-        hub.file("model.safetensors").await?
-    } else {
-        directory.clone()
-    };
-    Ok((config, directory, weights))
-}
-#[cfg(not(feature = "hf-hub"))]
-async fn hub_metadata(_: &str, _: &PretrainedOptions, _: bool) -> Result<(Config, PathBuf, PathBuf)> {
-    anyhow::bail!("Hub embedding sources require hf-hub; local checkpoint directories also work")
-}
-#[cfg(feature = "hf-hub")]
 async fn hub_weight(repository: &str, filename: &str, revision: &str, options: &PretrainedOptions) -> Result<PathBuf> {
     let mut options = options.clone();
-    options.revision = revision.to_owned();
+    options.revision = Some(revision.into());
     let hub = crate::pretrained::HubFiles::new(repository, options).await?;
     hub.file(filename).await
 }

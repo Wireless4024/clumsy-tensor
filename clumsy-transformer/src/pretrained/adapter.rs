@@ -1,21 +1,27 @@
 //! Resolve a model's adapter from a local path or immutable Hub snapshot.
-use super::PretrainedOptions;
-use anyhow::{
-    Context,
-    ensure,
+use super::{
+    Origin,
+    PretrainedOptions,
+    Source,
+    source::Lookup,
+};
+#[cfg(feature = "hf-hub")]
+use anyhow::Context;
+use anyhow::ensure;
+#[cfg(feature = "hf-hub")]
+use clumsy_nn::peft::{
+    CONFIG,
+    WEIGHTS,
 };
 use clumsy_nn::{
     Result,
-    peft::{
-        AdapterFile,
-        CONFIG,
-        WEIGHTS,
-    },
+    peft::AdapterFile,
 };
-use std::path::{
-    Path,
-    PathBuf,
-};
+
+enum Format<'a> {
+    Peft,
+    Component { name: &'a str, weights: &'a str },
+}
 
 /// Map a model-relative PEFT layer path to the loaded decoder, not its physical
 /// GGUF key. The family decides whether a task head's `model.` prefix is required.
@@ -28,12 +34,9 @@ pub(crate) fn text_decoder_target(decoder: &str, relative: &str) -> Option<Strin
 #[derive(Debug, Clone)]
 pub struct AdapterSource {
     file: AdapterFile,
-    revision: Option<String>,
+    revision: Option<Box<str>>,
 }
 impl AdapterSource {
-    pub(crate) fn new(file: AdapterFile, revision: Option<String>) -> Self {
-        Self { file, revision }
-    }
     pub fn file(&self) -> &AdapterFile {
         &self.file
     }
@@ -44,7 +47,8 @@ impl AdapterSource {
     /// model: a local directory (with `options.subfolder`), a local
     /// `.safetensors` file whose directory holds `adapter_config.json`, or with
     /// hf-hub a repository ID, optionally followed by the path of the factor file
-    /// (`owner/repo/checkpoint-500/adapter_model.safetensors`). Hub files come
+    /// (`owner/repo/checkpoint-500/adapter_model.safetensors`), or a copied
+    /// repository, tree or safetensors URL. Hub files come
     /// from one immutable revision and stay in the shared Hub cache.
     /// `options.progress` reports the adapter's files and never its revision,
     /// so a model load can share the handle and report its own commit.
@@ -57,94 +61,127 @@ impl AdapterSource {
     /// base weights or selects a variant, any other option that is set and not
     /// known to leave the forward unchanged, and any tensor that is not such a
     /// factor.
-    pub async fn resolve(identifier: impl AsRef<str>, mut options: PretrainedOptions) -> Result<Self> {
-        let identifier = identifier.as_ref();
-        let reference = super::HubReference::parse_url(identifier)?;
-        let normalized = reference.as_ref().map(super::HubReference::source);
-        if let Some(reference) = &reference {
-            ensure!(
-                reference
-                    .file
-                    .as_deref()
-                    .is_none_or(|file| file.ends_with(".safetensors")),
-                "an adapter file URL must select safetensors factors"
-            );
-            reference.apply_options(&mut options)?;
-        }
-        let identifier = normalized.as_deref().unwrap_or(identifier);
-        ensure!(!identifier.is_empty(), "adapter source must not be empty");
-        if !options.subfolder.is_empty() {
-            super::validate_relative(&options.subfolder)?;
-        }
-        let path = Path::new(identifier);
-        let (config, weights, revision) = if path.is_dir() {
-            let directory = path.join(&options.subfolder);
-            (directory.join(CONFIG), directory.join(WEIGHTS), None)
-        } else if path.is_file() {
-            ensure!(
-                path.extension().is_some_and(|extension| extension == "safetensors"),
-                "adapter factors are read from safetensors and {identifier} is not a .safetensors file; a pickled \
-                 adapter_model.bin is not read"
-            );
-            ensure!(options.subfolder.is_empty(), "an adapter file cannot have a subfolder");
-            let directory = path.parent().context("adapter file has no parent directory")?;
-            (directory.join(CONFIG), path.to_owned(), None)
-        } else {
-            ensure!(
-                !path.is_absolute() && !identifier.starts_with('.'),
-                "local adapter path does not exist: {identifier}"
-            );
-            hub(identifier, options).await?
+    pub async fn resolve(identifier: impl AsRef<str>, options: PretrainedOptions) -> Result<Self> {
+        Self::from_source(Source::adapter(identifier.as_ref(), options)?).await
+    }
+
+    /// Acquire PEFT factors without reconsidering a previously chosen origin.
+    pub async fn from_source(source: Source) -> Result<Self> {
+        Self::acquire(source, Format::Peft).await
+    }
+
+    pub(crate) async fn resolve_component(
+        identifier: &str,
+        options: PretrainedOptions,
+        name: &str,
+        weights: &str,
+    ) -> Result<Self> {
+        let source = Source::parse_as(identifier, options, Lookup::PathOrId("adapter"))?;
+        Self::acquire(source, Format::Component { name, weights }).await
+    }
+
+    async fn acquire(Source { origin, options }: Source, format: Format<'_>) -> Result<Self> {
+        let (file, revision) = match &origin {
+            Origin::Directory(path) => {
+                let directory = path.join(options.subfolder());
+                let file = match format {
+                    Format::Peft => AdapterFile::open_directory(directory).await?,
+                    Format::Component { name, weights } => {
+                        AdapterFile::open_component(directory.join(weights), name).await?
+                    }
+                };
+                (file, None)
+            }
+            Origin::File(path) => {
+                let file = match format {
+                    Format::Peft => AdapterFile::open(path).await?,
+                    Format::Component { name, .. } => {
+                        ensure!(
+                            path.extension().is_some_and(|s| s == "safetensors"),
+                            "expected a safetensors adapter"
+                        );
+                        AdapterFile::open_component(path, name).await?
+                    }
+                };
+                (file, None)
+            }
+            #[cfg(not(feature = "hf-hub"))]
+            Origin::Hub { .. } => {
+                anyhow::bail!("Hub adapter IDs require the hf-hub feature; a local adapter path also works")
+            }
+            #[cfg(feature = "hf-hub")]
+            Origin::Hub { repository, file } => {
+                let (file, revision) = format.hub(repository, file.as_deref(), options).await?;
+                (file, Some(revision))
+            }
         };
-        let file = AdapterFile::open_peft_files(config, weights).await?;
         log::info!(
-            "adapter_resolved source={identifier} revision={} modules={} rank={} alpha={}",
+            "adapter_resolved source={origin:?} revision={} modules={} rank={} alpha={}",
             revision.as_deref().unwrap_or("local"),
             file.modules().len(),
             file.rank(),
             file.alpha()
         );
-        Ok(Self::new(file, revision))
+        Ok(Self { file, revision })
     }
 }
 #[cfg(feature = "hf-hub")]
-async fn hub(identifier: &str, mut options: PretrainedOptions) -> Result<(PathBuf, PathBuf, Option<String>)> {
-    let mut parts = identifier.splitn(3, '/');
-    let (repository, directory, file) = match (parts.next(), parts.next(), parts.next()) {
-        (Some(owner), Some(repo), Some(file)) if file.ends_with(".safetensors") => {
-            ensure!(options.subfolder.is_empty(), "an adapter file cannot have a subfolder");
-            let (directory, name) = file.rsplit_once('/').unwrap_or(("", file));
-            (format!("{owner}/{repo}"), directory.to_owned(), name.to_owned())
-        }
-        _ => (
-            identifier.to_owned(),
-            std::mem::take(&mut options.subfolder),
-            WEIGHTS.to_owned(),
-        ),
-    };
-    // A progress handle shared with a model load reports that model's revision;
-    // the adapter's own is `resolved_revision`.
-    let (hub, config) =
-        super::HubFiles::resolve_beside_model(&repository, options, &super::repo_file(&directory, CONFIG))
+impl Format<'_> {
+    async fn hub(
+        self,
+        repository: &str,
+        file: Option<&str>,
+        mut options: PretrainedOptions,
+    ) -> Result<(AdapterFile, Box<str>)> {
+        let folder = options.subfolder.take().unwrap_or_default();
+        let (directory, filename) = match file {
+            Some(path) => {
+                ensure!(
+                    path.ends_with(".safetensors"),
+                    "an adapter file must select safetensors factors"
+                );
+                path.rsplit_once('/').unwrap_or(("", path))
+            }
+            None => (
+                folder.as_ref(),
+                match self {
+                    Self::Peft => WEIGHTS,
+                    Self::Component { weights, .. } => weights,
+                },
+            ),
+        };
+        let name = super::repo_file(directory, filename);
+        // Only PEFT has a sibling config. Whichever file we need first pins the snapshot.
+        let config = match self {
+            Self::Peft => Some(super::repo_file(directory, CONFIG)),
+            Self::Component { .. } => {
+                ensure!(super::is_repository(repository), "expected owner/repository");
+                None
+            }
+        };
+        let anchor = config.as_deref().unwrap_or(&name);
+        let (hub, path) = super::HubFiles::resolve_beside_model(repository, options, anchor)
             .await
-            .with_context(|| format!("resolve {CONFIG} of adapter {identifier}"))?;
-    let name = super::repo_file(&directory, &file);
-    let weights = hub.file(&name).await.map_err(|error| {
-        // Only a file the Hub reports absent says the repository holds no safetensors factors.
-        if matches!(
-            error.downcast_ref::<hf_hub::HFError>(),
-            Some(hf_hub::HFError::EntryNotFound { .. })
-        ) {
-            error.context(format!(
-                "adapter {identifier} has no {name}: factors are read from safetensors, not adapter_model.bin"
-            ))
-        } else {
-            error.context(format!("fetch {name} of adapter {identifier}"))
-        }
-    })?;
-    Ok((config, weights, Some(hub.revision().to_owned())))
-}
-#[cfg(not(feature = "hf-hub"))]
-async fn hub(_: &str, _: PretrainedOptions) -> Result<(PathBuf, PathBuf, Option<String>)> {
-    anyhow::bail!("Hub adapter IDs require the hf-hub feature; a local adapter path also works")
+            .with_context(|| format!("resolve {anchor} of adapter {repository}"))?;
+        let adapter = match self {
+            Self::Component { name, .. } => AdapterFile::open_component(path, name).await?,
+            Self::Peft => {
+                let weights = hub.file(&name).await.map_err(|error| {
+                    // Only a file the Hub reports absent says the repository holds no safetensors factors.
+                    if matches!(
+                        error.downcast_ref::<hf_hub::HFError>(),
+                        Some(hf_hub::HFError::EntryNotFound { .. })
+                    ) {
+                        error.context(format!(
+                            "adapter {repository} has no {name}: factors are read from safetensors, not adapter_model.bin"
+                        ))
+                    } else {
+                        error.context(format!("fetch {name} of adapter {repository}"))
+                    }
+                })?;
+                AdapterFile::open_peft_files(path, weights).await?
+            }
+        };
+        Ok((adapter, hub.revision().into()))
+    }
 }

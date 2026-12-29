@@ -20,8 +20,8 @@ weights, through the Library. Enable **Attach a PEFT LoRA adapter** in the
 The adapter must match the base and the [supported LoRA contract](serving.md#serve-a-lora-adapter).
 
 A full-rank Clumsy export is a complete checkpoint: use it as the model source.
-For smaller weights, the Library's **Quantize** action creates a new alias;
-see [encoding choices and memory needs](model-library.md#quantize-to-a-new-alias).
+The Library's **Export** action can copy or quantize weights under a new alias;
+see [encoding choices and memory needs](model-library.md#export-to-a-new-alias).
 
 ## Chat about an image
 

@@ -92,8 +92,8 @@ async fn fifo_disk_cancelled_and_failed_reload_preserves_checkpoint_for_retry() 
         }
         let permit = service.admit()?;
         permit.wait_turn().await?;
-        let (reply, mut result) = oneshot::channel();
-        instance.resume(cancel.clone(), permit.clone(), reply).await;
+        let (request, mut result) = service.transition(permit.clone(), cancel.clone(), None);
+        instance.restore(request).await;
         if stage == "partial_load" {
             clumsy_runtime::time::timeout(Duration::from_secs(5), async {
                 loop {
@@ -138,10 +138,8 @@ async fn fifo_disk_cancelled_and_failed_reload_preserves_checkpoint_for_retry() 
     *service.reload.borrow_mut() = Some(recipe);
     let permit = service.admit()?;
     permit.wait_turn().await?;
-    let (reply, result) = oneshot::channel();
-    instance
-        .resume(Rc::new(engine::Cancellation::default()), permit.clone(), reply)
-        .await;
+    let (request, result) = service.transition(permit.clone(), Rc::default(), None);
+    instance.restore(request).await;
     clumsy_runtime::time::timeout(Duration::from_secs(5), result).await???;
     assert_eq!(service.phase.get(), ModelState::Ready);
     assert_eq!(service.worker_generation.get(), 1);

@@ -5,6 +5,10 @@
 use super::*;
 use std::collections::BTreeMap;
 
+pub const QWEN3_TOOL_OPEN: &str = "<tool_call>";
+pub const QWEN3_TOOL_CLOSE: &str = "</tool_call>";
+const TURN_END: &str = "<|im_end|>";
+
 #[derive(Clone, Debug, Serialize)]
 pub struct FunctionRef<'a> {
     pub name: &'a str,
@@ -47,14 +51,7 @@ impl ChatTokenizer {
                 message.reasoning_content.is_none() || message.message.role == Role::Assistant,
                 "only assistants carry reasoning content"
             );
-            if let ContentRef::Parts(parts) = &message.message.content {
-                ensure!(!parts.is_empty(), "message content parts must not be empty");
-                ensure!(
-                    message.message.role == Role::User
-                        || parts.iter().all(|part| matches!(part, ContentPartRef::Text { .. })),
-                    "images are supported only in user messages"
-                );
-            }
+            message.message.content.validate(message.message.role)?;
             ensure!(
                 message.tool_calls.is_empty() || message.message.role == Role::Assistant,
                 "only assistants call tools"
@@ -72,35 +69,29 @@ impl ChatTokenizer {
         self.tokenizer.token_to_id(spelling).and_then(U24::checked)
     }
 
-    /// Check the loaded template's declaration/call/result contract. This is a
-    /// format probe, independent of model names and exact template bytes.
-    pub fn supports_qwen3_tools(&self) -> bool {
-        let Some(end) = self.token_id("<|im_end|>") else {
-            return false;
-        };
-        if self.encode("<|im_end|>").ok().as_deref() != Some(&[end]) {
-            return false;
+    /// Return the turn stop only if the template supports Qwen3 calls and
+    /// the application's function and parameter markers survive decoding.
+    pub fn qwen3_tool_stop(&self, function: &str, parameters: &[&str]) -> Option<U24> {
+        let stop = self.token_id(TURN_END)?;
+        if self.encode(TURN_END).ok()?.as_slice() != [stop] {
+            return None;
         }
         // Inference decoding skips control tokens. The selected wire markers
         // must survive that decoding, including with overridden chat assets.
-        for marker in [
-            "<tool_call>",
-            "</tool_call>",
-            "<function=text_artifact>",
-            "</function>",
-            "<parameter=text>",
-            "<parameter=title>",
-            "</parameter>",
-        ] {
-            if self
-                .encode(marker)
+        let visible = |marker: &str| {
+            self.encode(marker)
                 .and_then(|tokens| self.decode(&tokens))
                 .ok()
                 .as_deref()
-                != Some(marker)
-            {
-                return false;
-            }
+                == Some(marker)
+        };
+        if ![QWEN3_TOOL_OPEN, QWEN3_TOOL_CLOSE, "</function>", "</parameter>"]
+            .into_iter()
+            .all(visible)
+            || !visible(&format!("<function={function}>"))
+            || !parameters.iter().all(|name| visible(&format!("<parameter={name}>")))
+        {
+            return None;
         }
         let arguments = serde_json::json!({"value":"clumsy_argument_probe"});
         let definition = serde_json::json!({"type":"function","function":{
@@ -144,31 +135,21 @@ impl ChatTokenizer {
             },
         ];
         let date = ChatDate::from_ymd(2026, 11, 22).expect("valid probe date");
-        let Ok(rendered) = self.render_with_tools(&messages, &[definition], false, date) else {
-            return false;
-        };
-        let Some(function) = rendered.find("<function=clumsy_tool_probe>") else {
-            return false;
-        };
-        let Some(start) = rendered[..function].rfind("<tool_call>") else {
-            return false;
-        };
-        let Some(end) = rendered[function..].find("</tool_call>") else {
-            return false;
-        };
-        let end = function + end + "</tool_call>".len();
-        let Ok(Some(calls)) = parse_qwen3_tool_calls(&rendered[start..end], 1) else {
-            return false;
-        };
+        let rendered = self.render_with_tools(&messages, &[definition], false, date).ok()?;
+        let function = rendered.find("<function=clumsy_tool_probe>")?;
+        let start = rendered[..function].rfind(QWEN3_TOOL_OPEN)?;
+        let end = function + rendered[function..].find(QWEN3_TOOL_CLOSE)? + QWEN3_TOOL_CLOSE.len();
+        let calls = parse_qwen3_tool_calls(&rendered[start..end], 1).ok()??;
         let call = &calls.calls[0];
-        rendered.contains("clumsy_definition_probe")
+        (rendered.contains("clumsy_definition_probe")
             && call.name == "clumsy_tool_probe"
             && call
                 .arguments
                 .get("value")
                 .is_some_and(|value| value == "clumsy_argument_probe")
-            && rendered[end..].trim_start().starts_with("<|im_end|>")
-            && rendered.contains("<tool_response>\nclumsy_result_probe\n</tool_response>")
+            && rendered[end..].trim_start().starts_with(TURN_END)
+            && rendered.contains("<tool_response>\nclumsy_result_probe\n</tool_response>"))
+        .then_some(stop)
     }
 }
 
@@ -193,8 +174,8 @@ pub fn qwen3_visible_prefix(text: &str) -> &str {
         .filter_map(|tag| text.find(tag))
         .min()
         .unwrap_or(text.len());
-    for length in 5.."<tool_call>".len() {
-        if text.ends_with(&"<tool_call>"[..length]) {
+    for length in 5..QWEN3_TOOL_OPEN.len() {
+        if text.ends_with(&QWEN3_TOOL_OPEN[..length]) {
             end = end.min(text.len() - length);
         }
     }
@@ -205,7 +186,7 @@ pub fn qwen3_visible_prefix(text: &str) -> &str {
 /// Trailing prose, duplicate parameters and missing delimiters are errors.
 /// Ordinary prose (including JSON) returns `None` and grants no tool authority.
 pub fn parse_qwen3_tool_calls(text: &str, max_calls: usize) -> Result<Option<Qwen3ToolCalls>> {
-    let Some((content, mut body)) = text.split_once("<tool_call>") else {
+    let Some((content, mut body)) = text.split_once(QWEN3_TOOL_OPEN) else {
         ensure!(qwen3_visible_prefix(text) == text, "incomplete Qwen tool call");
         return Ok(None);
     };
@@ -220,7 +201,7 @@ pub fn parse_qwen3_tool_calls(text: &str, max_calls: usize) -> Result<Option<Qwe
         }
         body = tail
             .trim_start()
-            .strip_prefix("<tool_call>")
+            .strip_prefix(QWEN3_TOOL_OPEN)
             .context("only adjacent complete calls are supported; trailing prose is not allowed")?;
     }
     Ok(Some(Qwen3ToolCalls {
@@ -245,8 +226,8 @@ fn parse_call(body: &str) -> Result<(Qwen3ToolCall, &str)> {
                 "<parameter=",
                 "<function=",
                 "</function>",
-                "<tool_call>",
-                "</tool_call>"
+                QWEN3_TOOL_OPEN,
+                QWEN3_TOOL_CLOSE
             ]
             .iter()
             .any(|tag| value.contains(tag)),
@@ -264,7 +245,7 @@ fn parse_call(body: &str) -> Result<(Qwen3ToolCall, &str)> {
     }
     let tail = rest
         .trim_start()
-        .strip_prefix("</tool_call>")
+        .strip_prefix(QWEN3_TOOL_CLOSE)
         .context("missing </tool_call>")?;
     Ok((
         Qwen3ToolCall {

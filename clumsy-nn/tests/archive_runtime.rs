@@ -214,7 +214,7 @@ async fn block_streams_state_and_restores_aliases() -> Result<()> {
     assert!(source.attach_metadata("opaque", serde_json::Value::Null).is_err());
     let written = source.write_block(region).await?;
     assert_eq!(source.stats().payload_bytes, data.len() as u64);
-    assert_eq!(source.io_stats().requests, 2);
+    assert_eq!(source.stats().requests, 2);
     let archive = SourceArchive::open_block(region).await?;
     assert_eq!(archive.block_metadata(), Some(&written));
     assert!(archive.range("empty")?.is_empty());
@@ -254,6 +254,42 @@ async fn block_streams_state_and_restores_aliases() -> Result<()> {
     );
     restored.put_metadata("config", "{}")?;
     assert!(restored.to_safetensors().await.is_err());
+    Ok(())
+}
+
+#[clumsy_compute_macros::test]
+async fn attached_documents_distinguish_the_same_file_for_caching() -> Result<()> {
+    let fixture = Fixture::new("metadata-identity")?;
+    let mut source = SourceArchive::open(fixture.path.join("model.safetensors")).await?;
+    let mut other = source.fork();
+    source.attach_metadata("draft", serde_json::json!({"width": 1}))?;
+    other.attach_metadata("draft", serde_json::json!({"width": 2}))?;
+    assert_ne!(
+        source.file_generation_identity().await?,
+        other.file_generation_identity().await?
+    );
+    Ok(())
+}
+
+#[clumsy_compute_macros::test]
+async fn native_envelope_cannot_override_a_second_host_config() -> Result<()> {
+    let store = VarStore::new();
+    let record = TransformerCheckpointRecord::new(serde_json::json!({"width": 1}), None, None);
+    store.put_metadata(TransformerCheckpointRecord::KEY, serde_json::to_string(&record)?)?;
+    store.put_metadata(TransformerCheckpointRecord::MODEL_CONFIG, "{}")?;
+    assert!(store.to_safetensors().await.is_err());
+
+    let state = serde_json::json!({"format_version": 1, "state": [], "aliases": {}, "metadata": *store.metadata()});
+    let bytes = safetensors::serialize(
+        std::iter::empty::<(&str, safetensors::tensor::TensorView<'_>)>(),
+        Some([(STATE_METADATA_KEY.into(), state.to_string())].into()),
+    )?;
+    let source = SourceArchive::from_bytes(&bytes)?;
+    let error = TransformerCheckpointRecord::read_native(&source).err().unwrap();
+    assert!(matches!(
+        error.downcast_ref::<MetadataError>(),
+        Some(MetadataError::Conflict { .. })
+    ));
     Ok(())
 }
 
@@ -382,7 +418,7 @@ fn safetensors_weight_names_are_exact() -> Result<()> {
         let vb = VarBuilder::from_archive(source, DType::F32, Device::Cpu);
         assert_eq!(
             vb.pp("model.layers.1.mlp")
-                .get(&[1], "up_proj.weight")
+                .get(&[1], "up_proj.weight", Default::default())
                 .await?
                 .as_slice::<f32>()?,
             [13.]
@@ -392,7 +428,7 @@ fn safetensors_weight_names_are_exact() -> Result<()> {
             "model.language_model.layers.1.mlp.up_proj.weight",
         ] {
             assert!(!vb.contains(other)?);
-            assert!(vb.get(&[1], other).await.is_err());
+            assert!(vb.get(&[1], other, Default::default()).await.is_err());
         }
         Ok(())
     })
@@ -420,16 +456,13 @@ fn archive_loading_preserves_ranges_policy_and_retained_generation() -> Result<(
         source.read_range(&range.subrange(4..8)?, &mut part).await?;
         assert_eq!(part, 2f32.to_le_bytes());
         source.read_range(&range.subrange(0..0)?, &mut []).await?;
-        assert_eq!(
-            (source.stats().payload_bytes, source.io_stats().completed_bytes),
-            (20, 20)
-        );
-        assert_eq!(source.io_stats().requests, 3);
+        assert_eq!(source.stats().payload_bytes, 20);
+        assert_eq!(source.stats().requests, 3);
         let mut fork = source.fork();
         assert!(fork.is_file_backed());
         assert_eq!(fork.io_options(), options);
         assert_eq!(fork.stats().payload_bytes, 0);
-        assert_eq!(fork.io_stats().requests, 0);
+        assert_eq!(fork.stats().requests, 0);
         fork.prepare_io().await?;
         fork.read_range(&range, &mut bytes).await?;
         assert_eq!(fork.stats().payload_bytes, 16);
@@ -458,11 +491,13 @@ fn archive_loading_preserves_ranges_policy_and_retained_generation() -> Result<(
         placement
             .export(
                 fixture.path.join("exported"),
-                ExportOptions {
-                    shard_bytes: 24,
-                    buffer_bytes: 7,
+                ExportRequest::Shards {
+                    options: ExportOptions {
+                        shard_bytes: 24,
+                        buffer_bytes: 7,
+                    },
+                    metadata: &Default::default(),
                 },
-                None,
             )
             .await?;
         let exported = SourceArchive::open(fixture.path.join("exported")).await?;
@@ -484,7 +519,7 @@ fn archive_loading_preserves_ranges_policy_and_retained_generation() -> Result<(
         assert!(retained.read_range(&range, &mut bytes).await.is_err());
         assert_eq!(bytes, [7; 16]);
         assert_eq!(retained.stats().payload_bytes, before);
-        assert_eq!(retained.io_stats().errors, 1);
+        assert_eq!(retained.stats().errors, 1);
         let mut borrowed = SourceArchive::from_bytes(&fixture.bytes)?;
         assert!(!borrowed.is_file_backed());
         let owned = borrowed.fork().into_owned();

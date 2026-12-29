@@ -244,6 +244,8 @@ the active pipeline. `POST /api/images/load` performs ordinary local component
 configuration, initializes an absent profile after successful validation, and
 preserves existing defaults. Supply the five local paths when first creating a
 local profile. Clearing the active pipeline does not remove saved preferences.
+You can save a device selector for another build. Loading or configuring the
+pipeline requires that backend to be compiled into the running server.
 Status includes the active profile ID and directory so a browser reload retains
 the correct editing identity.
 
@@ -605,8 +607,9 @@ configuration or loading a text model. The image response then returns
 
 Generation and editing share the same FIFO permit, job state and cancellation
 contract. A disconnected image client also cancels its worker. Cancellation races
-the entire execution future, drops numerical owners, drains device work and
-only then releases the exclusive slot. Server shutdown cancels and awaits the
+the entire execution future. Direct requests and image tools keep their FIFO
+turn until accepted weight reads finish, staging buffers are released and
+device work drains. Server shutdown cancels and awaits the
 worker. HTTP pipelining during generation is unsupported and closes the connection.
 
 The playground's Cancel button first reports **Cancellation requested.** It

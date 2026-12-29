@@ -84,7 +84,11 @@ impl Fixture {
                 for value in &info {
                     weights.push(
                         vb.with_dtype(value.dtype)
-                            .get_weight(&value.shape, value.name.strip_prefix("all.").unwrap())
+                            .get_weight(
+                                &value.shape,
+                                value.name.strip_prefix("all.").unwrap(),
+                                Default::default(),
+                            )
                             .await?,
                     );
                 }
@@ -94,7 +98,9 @@ impl Fixture {
         let alias = p
             .builder(DType::BF16)?
             .pp("alias")
-            .with_group("alias", async |vb| vb.get_weight(&[2, 32], "q8").await)
+            .with_group("alias", async |vb| {
+                vb.get_weight(&[2, 32], "q8", Default::default()).await
+            })
             .await?;
         Ok((p, weights, alias))
     }

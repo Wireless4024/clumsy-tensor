@@ -48,12 +48,9 @@ pub(super) struct HeadMetadata {
     foreign: Option<Rc<str>>,
 }
 impl Head {
-    pub(super) fn metadata(source: &SourceArchive<'_>, options: &ModelLoadOptions) -> Result<HeadMetadata> {
-        let dspark = if options.drafting.drafter == Drafter::Dspark {
-            Attached::metadata(source).context("parse SmolLM3 DSpark configuration")?
-        } else {
-            None
-        };
+    pub(super) fn metadata(source: &mut SourceArchive<'_>, options: &ModelLoadOptions) -> Result<HeadMetadata> {
+        let dspark = Attached::metadata(source, options.drafting.drafter == Drafter::Dspark)
+            .context("parse SmolLM3 DSpark configuration")?;
         let foreign = source
             .tensors()
             .keys()

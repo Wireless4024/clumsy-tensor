@@ -136,7 +136,9 @@ async fn load(directory: &Path) -> Result<Value> {
         let placement = Placement::new(source, vec![PlacementOwner::new("cpu", Device::Cpu, bytes as u64)])?;
         let weight = placement
             .builder(DType::BF16)?
-            .with_group("probe", async |builder| builder.get_weight(shape, name).await)
+            .with_group("probe", async |builder| {
+                builder.get_weight(shape, name, Default::default()).await
+            })
             .await?;
         placement.resolve(None)?;
         placement.materialize_resident().await?;

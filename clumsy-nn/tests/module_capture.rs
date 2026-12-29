@@ -19,7 +19,7 @@ struct Scale {
     store: VarStore,
     calls: Cell<usize>,
 }
-#[module(state = self.store)]
+#[module]
 impl ModuleImpl for Scale {
     async fn forward_impl(&self, [xs]: &[Tensor; 1]) -> Result<Tensor> {
         self.calls.set(self.calls.get() + 1);

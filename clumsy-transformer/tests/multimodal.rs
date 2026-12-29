@@ -154,7 +154,7 @@ fn decoder_config() -> DecoderConfig {
     }
 }
 
-async fn check_model<M: TokenModel<Observation = String> + TransformerModel>(
+async fn check_model<M: TokenModel<Observation: std::fmt::Display> + TransformerModel>(
     model: &M,
     family: &str,
     device: &Device,
@@ -205,8 +205,8 @@ async fn check_model<M: TokenModel<Observation = String> + TransformerModel>(
                 assert_eq!(decoder.info(0)?, before);
             }
             let mut observed = BTreeMap::new();
-            let mut observe = |name: String, tensor: &Tensor| {
-                observed.insert(name, tensor.clone());
+            let mut observe = |point: M::Observation, tensor: &Tensor| {
+                observed.insert(point.to_string(), tensor.clone());
             };
             let actual = if offset < reference.tokens.len() {
                 decoder
@@ -735,10 +735,10 @@ async fn check(family: &str, directory: &str, device: Device, backend: &str, tol
         );
         auto.export(
             &directory.0,
-            clumsy_nn::ExportOptions {
+            clumsy_transformer::TransformerExport::Shards(clumsy_nn::ExportOptions {
                 shard_bytes: 4096,
                 buffer_bytes: 1024,
-            },
+            }),
         )
         .await?;
         let reloaded = AutoTransformerModel::load_with_options(

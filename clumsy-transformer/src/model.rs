@@ -291,8 +291,8 @@ pub enum Drafter {
     /// The checkpoint's multi-token prediction head. The load fails when the
     /// checkpoint has none this load can use.
     Mtp,
-    /// A DSpark draft model, attached through
-    /// [`ModelLoadOptions::draft_model`]. The load fails without one.
+    /// A DSpark draft model from the checkpoint or [`ModelLoadOptions::draft_model`].
+    /// The load fails without one.
     Dspark,
 }
 /// Drafting policy of an inference load.
@@ -421,8 +421,7 @@ impl ModelLoadOptions {
     /// Move the drafter's weights from [`Self::draft_model`] into `source`, so
     /// the model's one placement loads them, and require that drafter from
     /// then on. A DSpark draft model's tensors take the scope
-    /// [`crate::dspark::SCOPE`], and its configuration goes into the index
-    /// metadata under [`crate::dspark::CONFIG_KEY`].
+    /// [`crate::dspark::SCOPE`], with a portable [`crate::dspark::CONFIG_KEY`] document.
     async fn attach_draft_model(&mut self, source: &mut SourceArchive<'_>, target: &TransformerConfig) -> Result<()> {
         let Some(path) = self.draft_model.take() else {
             return Ok(());
@@ -432,8 +431,7 @@ impl ModelLoadOptions {
         } else {
             path.with_file_name("config.json")
         };
-        let config = if config.try_exists()? {
-            let bytes = std::fs::read(&config).with_context(|| format!("read {}", config.display()))?;
+        let config = if let Some(bytes) = clumsy_nn::Sidecar::Config.optional_bytes(&config)? {
             let value = serde_json::from_slice::<serde_json::Value>(&bytes)
                 .with_context(|| format!("parse {}", config.display()))?;
             Some((bytes, value))
@@ -461,7 +459,7 @@ impl ModelLoadOptions {
                     })
                     .with_context(|| format!("take the DSpark draft model {}", path.display()))?;
                 ensure!(count != 0, "draft model {} has no tensors", path.display());
-                source.set_index_metadata(crate::dspark::CONFIG_KEY, config);
+                source.attach_metadata(crate::dspark::CONFIG_KEY, config)?;
                 self.drafting.drafter = Drafter::Dspark;
             }
             other => {
@@ -647,7 +645,7 @@ pub struct AutoTransformerModel {
     placement: Placement,
     config: TransformerConfig,
     training: Option<VarStore>,
-    pub(crate) generation: checkpoint::GenerationMetadata,
+    generation: checkpoint::GenerationMetadata,
     image_input: Option<Rc<dyn ImageInput>>,
     tuning: Option<ProfileContext>,
     workload: Option<crate::decoder::workload::WorkloadObserver>,
@@ -706,13 +704,20 @@ impl AutoTransformerModel {
     /// the configuration from native state metadata instead. Image loading needs
     /// supplied or embedded processor assets; tokenizer/template loading remains
     /// separate, and chat callers validate their tokenizer with the image owner.
-    pub async fn from_archive(
+    pub fn from_archive(
         config: TransformerConfig,
         source: SourceArchive<'_>,
         device: Device,
         options: ModelLoadOptions,
-    ) -> Result<Self> {
-        Self::from_archive_in_namespace(config, source, device, options, crate::decoder::CacheNamespace::new()).await
+    ) -> impl Future<Output = Result<Self>> {
+        Self::from_archive_in_namespace(
+            config,
+            source,
+            device,
+            options,
+            crate::decoder::CacheNamespace::new(),
+            Default::default(),
+        )
     }
     #[cfg_attr(feature = "fastrace", fastrace::trace(name = "model.load"))]
     pub(crate) async fn from_archive_in_namespace(
@@ -721,6 +726,7 @@ impl AutoTransformerModel {
         device: Device,
         mut options: ModelLoadOptions,
         namespace: crate::decoder::CacheNamespace,
+        generation: checkpoint::GenerationMetadata,
     ) -> Result<Self> {
         if let Some(progress) = &options.progress {
             progress.clear_memory();
@@ -778,7 +784,7 @@ impl AutoTransformerModel {
             placement,
             config,
             training,
-            generation: Default::default(),
+            generation,
             image_input,
             tuning,
             workload: None,
@@ -819,7 +825,7 @@ impl AutoTransformerModel {
     /// Generate to the request's token limit even if the model emits EOS. This
     /// changes termination only: EOS remains an ordinary candidate for sampling.
     pub fn without_eos_stops(mut self) -> Self {
-        self.generation.eos = Some(Vec::new());
+        self.generation.eos = Some(Box::new([]));
         self
     }
     pub fn model_type(&self) -> &'static str {
@@ -1003,7 +1009,9 @@ impl AutoTransformerModel {
             self.model_type()
         );
         Ok(AutoGenerator {
-            inner: self.runtime.into_generator(prefill_chunk_size, self.generation.eos)?,
+            inner: self
+                .runtime
+                .into_generator(prefill_chunk_size, self.generation.eos.map(Vec::from))?,
             placement: self.placement,
             image_input: self.image_input,
             tuning: self.tuning,

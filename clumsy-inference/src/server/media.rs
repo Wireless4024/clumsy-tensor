@@ -2,6 +2,7 @@
 use super::*;
 use clumsy_transformer::{
     chat::{
+        ContentError,
         ContentPartRef,
         ContentRef,
         StructuredMessageRef,
@@ -14,6 +15,7 @@ use clumsy_transformer::{
         RgbImage,
     },
 };
+use output::ByteBudget;
 use std::borrow::Cow;
 
 pub(super) const IMAGE_BODY_LIMIT: usize = 8 * 1024 * 1024;
@@ -24,42 +26,38 @@ pub(super) const MAX_DECODED_BYTES: usize = 16 * 1024 * 1024;
 #[cfg(feature = "image-io")]
 const MAX_RETAINED_BYTES: usize = 128 * 1024 * 1024;
 
-pub(super) fn validate_image_url(url: &str) -> Result<(), ApiError> {
+pub(super) fn validate_image_url(url: &str) -> Result<(&str, &str), ApiError> {
     let (header, encoded) = url
         .split_once(',')
         .ok_or_else(|| ApiError::invalid("input", "image_url must be a base64 data URL"))?;
-    if !matches!(
-        header,
-        "data:image/png;base64" | "data:image/jpeg;base64" | "data:image/webp;base64"
-    ) {
-        return Err(ApiError::invalid(
-            "input",
-            "image_url accepts only base64 PNG, JPEG or WebP data URLs",
-        ));
-    }
+    let media_type = header
+        .strip_prefix("data:")
+        .and_then(|s| s.strip_suffix(";base64"))
+        .filter(|s| matches!(*s, "image/png" | "image/jpeg" | "image/webp"))
+        .ok_or_else(|| ApiError::invalid("input", "image_url accepts only base64 PNG, JPEG or WebP data URLs"))?;
     if encoded.is_empty() || encoded.len() > MAX_ENCODED_BYTES.div_ceil(3) * 4 {
         return Err(ApiError::invalid(
             "input",
             "image payload is empty or exceeds the 4 MiB limit",
         ));
     }
-    Ok(())
+    Ok((media_type, encoded))
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(untagged)]
 pub(super) enum Content {
-    Text(String),
-    Parts(Vec<Part>),
+    Text(Rc<str>),
+    Parts(Rc<[Part]>),
 }
 impl Default for Content {
     fn default() -> Self {
-        Self::Text(String::new())
+        Self::Text(Rc::default())
     }
 }
 impl From<String> for Content {
     fn from(text: String) -> Self {
-        Self::Text(text)
+        Self::Text(text.into())
     }
 }
 impl From<&str> for Content {
@@ -69,7 +67,7 @@ impl From<&str> for Content {
 }
 impl From<&String> for Content {
     fn from(text: &String) -> Self {
-        Self::Text(text.clone())
+        Self::from(text.as_str())
     }
 }
 impl From<&Content> for Content {
@@ -77,14 +75,40 @@ impl From<&Content> for Content {
         content.clone()
     }
 }
+impl From<ContentError> for ApiError {
+    fn from(error: ContentError) -> Self {
+        Self::invalid("input", error.to_string())
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(tag = "type", deny_unknown_fields)]
 pub(super) enum Part {
     #[serde(rename = "input_text", alias = "output_text")]
-    Text { text: String },
+    Text { text: Rc<str> },
     #[serde(rename = "input_image")]
     Image { image_url: Rc<str> },
 }
+impl Part {
+    fn as_ref(&self) -> ContentPartRef<'_> {
+        match self {
+            Self::Text { text } => ContentPartRef::Text { text },
+            Self::Image { .. } => ContentPartRef::Image,
+        }
+    }
+}
+
+/// Count UTF-8 text, never the image payload or its template marker. Iterate
+/// retained parts directly instead of allocating a template view for accounting.
+pub(super) fn text_bytes<'a>(parts: impl Iterator<Item = ContentPartRef<'a>>) -> usize {
+    parts
+        .map(|part| match part {
+            ContentPartRef::Text { text } => text.len(),
+            ContentPartRef::Image => 0,
+        })
+        .sum()
+}
+
 /// Require a JSON string, not Serde's alternative object form for unit variants.
 pub(super) fn message_role<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Role, D::Error> {
     let name = Box::<str>::deserialize(deserializer)?;
@@ -97,6 +121,29 @@ pub(super) struct Message {
     pub content: Content,
 }
 impl Message {
+    /// Only text is retained from a stateless request for tools or compaction.
+    /// Template image markers do not own the corresponding data URL.
+    pub fn retain_text(message: StructuredMessageRef<'_>) -> Result<Self, ApiError> {
+        let content = match message.content {
+            ContentRef::Text(text) => Content::from(text),
+            ContentRef::Parts(parts) => Content::Parts(
+                parts
+                    .into_iter()
+                    .map(|part| match part {
+                        ContentPartRef::Text { text } => Ok(Part::Text { text: text.into() }),
+                        ContentPartRef::Image => Err(ApiError::invalid(
+                            "input",
+                            "tools with image conversations are not supported",
+                        )),
+                    })
+                    .collect::<Result<_, _>>()?,
+            ),
+        };
+        Ok(Self {
+            role: message.role,
+            content,
+        })
+    }
     pub fn as_ref(&self) -> StructuredMessageRef<'_> {
         StructuredMessageRef {
             role: self.role,
@@ -108,15 +155,7 @@ impl Content {
     pub fn as_ref(&self) -> ContentRef<'_> {
         match self {
             Self::Text(text) => ContentRef::Text(text),
-            Self::Parts(parts) => ContentRef::Parts(
-                parts
-                    .iter()
-                    .map(|part| match part {
-                        Part::Text { text } => ContentPartRef::Text { text },
-                        Part::Image { .. } => ContentPartRef::Image,
-                    })
-                    .collect(),
-            ),
+            Self::Parts(parts) => ContentRef::Parts(parts.iter().map(Part::as_ref).collect()),
         }
     }
     pub fn text(&self) -> Cow<'_, str> {
@@ -126,7 +165,7 @@ impl Content {
                 parts
                     .iter()
                     .filter_map(|part| match part {
-                        Part::Text { text } => Some(text.as_str()),
+                        Part::Text { text } => Some(text.as_ref()),
                         Part::Image { .. } => None,
                     })
                     .collect(),
@@ -136,13 +175,7 @@ impl Content {
     pub fn text_bytes(&self) -> usize {
         match self {
             Self::Text(text) => text.len(),
-            Self::Parts(parts) => parts
-                .iter()
-                .map(|part| match part {
-                    Part::Text { text } => text.len(),
-                    Part::Image { .. } => 0,
-                })
-                .sum(),
+            Self::Parts(parts) => text_bytes(parts.iter().map(Part::as_ref)),
         }
     }
     pub fn images(&self) -> Vec<&Rc<str>> {
@@ -158,9 +191,7 @@ impl Content {
         }
     }
     pub fn validate(&self) -> Result<(), ApiError> {
-        if matches!(self, Self::Parts(parts) if parts.is_empty()) {
-            return Err(ApiError::invalid("input", "content parts must not be empty"));
-        }
+        self.as_ref().validate(Role::User)?;
         if self.text_bytes() > BODY_LIMIT {
             return Err(ApiError::invalid("input", "user text is too large"));
         }
@@ -180,21 +211,24 @@ impl Content {
 pub(super) struct MediaBudget {
     used: Cell<usize>,
 }
-#[cfg(any(feature = "image-io", test))]
-impl MediaBudget {
-    pub fn managed_bytes(&self) -> u64 {
+impl ByteBudget for Rc<MediaBudget> {
+    fn managed_bytes(&self) -> u64 {
         self.used.get() as u64
+    }
+    fn try_update(&self, update: impl Fn(u64) -> Option<u64>) -> bool {
+        let Some(next) = update(self.managed_bytes()).and_then(|bytes| usize::try_from(bytes).ok()) else {
+            return false;
+        };
+        self.used.set(next);
+        true
+    }
+    fn release(&self, bytes: u64) {
+        self.used.set(self.used.get() - bytes as usize);
     }
 }
 pub(super) struct Media {
     pub image: RgbImage,
-    budget: Rc<MediaBudget>,
-    bytes: usize,
-}
-impl Drop for Media {
-    fn drop(&mut self) {
-        self.budget.used.set(self.budget.used.get() - self.bytes);
-    }
+    _lease: output::Lease<Rc<MediaBudget>>,
 }
 
 #[derive(Clone)]
@@ -234,10 +268,9 @@ impl Service {
     }
     pub fn decode_image(&self, url: &str) -> Result<Rc<Media>, ApiError> {
         self.require_images()?;
-        validate_image_url(url)?;
         #[cfg(not(feature = "image-io"))]
         {
-            let _ = url;
+            validate_image_url(url)?;
             Err(ApiError::invalid("input", "this build does not enable image-io"))
         }
         #[cfg(feature = "image-io")]
@@ -247,29 +280,12 @@ impl Service {
                 engine::general_purpose::STANDARD,
             };
             use clumsy_transformer::image::DecodeOptions;
-            let (header, encoded) = url
-                .split_once(',')
-                .ok_or_else(|| ApiError::invalid("input", "image_url must be a base64 data URL"))?;
-            let signature: &[u8] = match header {
-                "data:image/png;base64" => b"\x89PNG\r\n\x1a\n",
-                "data:image/jpeg;base64" => b"\xff\xd8\xff",
-                "data:image/webp;base64" => b"RIFF",
-                _ => {
-                    return Err(ApiError::invalid(
-                        "input",
-                        "image_url accepts only base64 PNG, JPEG or WebP data URLs",
-                    ));
-                }
-            };
-            if encoded.len() > MAX_ENCODED_BYTES.div_ceil(3) * 4 {
-                return Err(ApiError::invalid("input", "encoded image exceeds the 4 MiB limit"));
-            }
+            let (media_type, encoded) = validate_image_url(url)?;
             let bytes = STANDARD
                 .decode(encoded)
                 .map_err(|_| ApiError::invalid("input", "invalid image base64"))?;
             if bytes.len() > MAX_ENCODED_BYTES
-                || !bytes.starts_with(signature)
-                || (header == "data:image/webp;base64" && bytes.get(8..12) != Some(b"WEBP"))
+                || image::guess_format(&bytes).ok().map(|format| format.to_mime_type()) != Some(media_type)
             {
                 return Err(ApiError::invalid(
                     "input",
@@ -295,12 +311,11 @@ impl Service {
             )
             .map_err(|error| ApiError::invalid("input", format!("decode image: {error:#}")))?;
             let retained = url.len() + image.pixels().len();
-            self.media_budget.used.set(self.media_budget.used.get() + retained);
-            Ok(Rc::new(Media {
-                image,
-                budget: self.media_budget.clone(),
-                bytes: retained,
-            }))
+            let lease = self
+                .media_budget
+                .reserve_bytes(retained as u64, MAX_RETAINED_BYTES as u64)
+                .expect("decoder limited to available retained bytes");
+            Ok(Rc::new(Media { image, _lease: lease }))
         }
     }
     pub fn image_prompt(

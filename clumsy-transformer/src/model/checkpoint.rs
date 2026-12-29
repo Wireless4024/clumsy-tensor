@@ -2,9 +2,7 @@
 //! Weights, aliases and codecs stay with NN; devices and lane policy are not saved.
 use super::{
     AutoTransformerModel,
-    EncodingFormat,
     EncodingOptions,
-    EncodingPreset,
     ModelLoadOptions,
     ProjectionEncoding,
     TransformerConfig,
@@ -20,10 +18,11 @@ use anyhow::{
 };
 use clumsy_nn::{
     Device,
+    EncodingPolicy,
     ExportObserver,
     ExportOptions,
     ExportReport,
-    QuantizedFormat,
+    ExportRequest,
     Result,
     SourceArchive,
     TransformerCheckpointRecord,
@@ -40,7 +39,7 @@ use std::{
 /// Captured with the weights, independently of request-level sampling policy.
 #[derive(Clone, Default)]
 pub(crate) struct GenerationMetadata {
-    pub eos: Option<Vec<U24>>,
+    pub eos: Option<Box<[U24]>>,
     pub sampling: Option<crate::SamplingHints>,
 }
 
@@ -51,15 +50,11 @@ pub(crate) fn read(source: &SourceArchive<'_>) -> Result<(TransformerConfig, Gen
     let generation_eos = record
         .generation_eos
         .map(|ids| {
-            ids.into_iter()
-                .map(|id| {
-                    ensure!(
-                        (id as usize) < config.vocab_size(),
-                        "checkpoint EOS is outside the vocabulary"
-                    );
-                    U24::checked(id).context("checkpoint EOS exceeds U24 capacity")
-                })
-                .collect::<Result<Vec<_>>>()
+            crate::text_config::eos_ids(
+                ids.into_iter().map(|id| id as usize),
+                config.vocab_size(),
+                "checkpoint EOS is outside the vocabulary",
+            )
         })
         .transpose()?;
     Ok((
@@ -102,24 +97,45 @@ impl TransformerConfig {
     }
 }
 
-impl AutoTransformerModel {
+/// Export inference weights with model-owned configuration and generation hints.
+/// For full-parameter training use [`AutoTransformerModel::save_training_state`].
+#[derive(Clone, Copy)]
+pub enum TransformerExport<'a> {
+    /// Native shards, including any loaded visual component and processor assets,
+    /// but no tokenizer, template, device placement or lane state.
+    Shards(ExportOptions),
+    /// Fold LoRA factors into the base. See [`ExportRequest::Merge`] for arithmetic
+    /// and limits. The report measures the effect of rounding for each weight.
+    Merge(ExportOptions),
     /// Save updated projection masters in their deployment formats. A full
     /// file includes frozen weights and config; a trainable-only file is loaded
     /// through `ModelLoadOptions::qat_replacements` alongside its original GGUF.
     #[cfg(feature = "ggml")]
-    pub async fn save_weight_qat(&self, path: impl AsRef<Path>, mode: clumsy_nn::QatExport) -> Result<ExportReport> {
-        let metadata = if mode == clumsy_nn::QatExport::Full {
-            self.checkpoint_metadata()?
-        } else {
-            BTreeMap::new()
-        };
-        self.placement.export_weight_qat(path.as_ref(), mode, &metadata).await
-    }
+    Qat(clumsy_nn::QatExport),
+    /// Export one portable chat-model file containing immutable weights, selected
+    /// architecture/configuration, effective EOS and exact chat assets. Loaded
+    /// visual weights and their processor assets use the same file. The path
+    /// must not exist. No graph, runtime profile, lanes or training state is saved.
+    /// Weight copying is bounded; host metadata is subject to the archive header
+    /// limit. The loaded model's residency is unchanged by this operation.
+    /// A projection recipe may encode dense BF16 attention and MLP matrices,
+    /// including Qwen recurrent projections. Protected aliases retain the base.
+    /// Encoder scratch is additional to the bounded copy buffer. Progress and
+    /// cancellation work for both unchanged copies and selected encodings.
+    Bundle {
+        assets: &'a ChatAssets,
+        buffer_bytes: usize,
+        encoding: Option<&'a EncodingOptions>,
+        observer: Option<&'a dyn ExportObserver>,
+    },
+}
+
+impl AutoTransformerModel {
     /// Save a full-parameter training load as a self-describing single-file
     /// native checkpoint: the trained state with the model's configuration, its
     /// effective EOS override and any loaded visual component with its processor
     /// assets. LoRA and QAT loads are refused because their state holds only
-    /// the trained factors or projections; `export_merged` and `save_weight_qat`
+    /// the trained factors or projections; the Merge and Qat export requests
     /// write those as standalone checkpoints.
     #[cfg_attr(feature = "fastrace", fastrace::trace(name = "model.checkpoint.save_training"))]
     pub async fn save_training_state(&self, path: impl AsRef<Path>) -> Result<()> {
@@ -127,7 +143,7 @@ impl AutoTransformerModel {
         ensure!(
             !self.placement.trains_partial_state()?,
             "a LoRA or QAT training state holds only the trained factors or projections; \
-             use export_merged or save_weight_qat"
+             use TransformerExport::Merge or TransformerExport::Qat"
         );
         for (key, value) in self.checkpoint_metadata()? {
             store.put_metadata(key, &*value)?;
@@ -140,107 +156,68 @@ impl AutoTransformerModel {
     #[cfg_attr(feature = "fastrace", fastrace::trace(name = "model.checkpoint.load"))]
     pub async fn from_checkpoint(source: SourceArchive<'_>, device: Device, options: ModelLoadOptions) -> Result<Self> {
         let (config, generation) = read(&source)?;
-        let mut model = Self::from_archive(config, source, device, options).await?;
-        model.generation = generation;
-        Ok(model)
+        Self::from_archive_in_namespace(
+            config,
+            source,
+            device,
+            options,
+            crate::decoder::CacheNamespace::new(),
+            generation,
+        )
+        .await
     }
-    /// Export immutable inference weights with their construction configuration
-    /// and any EOS override and sampling hints. Uses bounded native sharded export, retaining
-    /// aliases/codecs and any loaded visual component's processor assets, but no
-    /// device placement, lane state, tokenizer or template. Text-only exports do
-    /// not advertise a complete visual component or include undeclared towers.
-    /// Reload the returned index, or its directory if it has no HF config.json.
-    /// For ordinary full-model training, use [`Self::save_training_state`].
-    /// For selective GGUF QAT, use `save_weight_qat` to write packed replacements
-    /// for the original base or a standalone checkpoint with the frozen weights.
-    /// Imported tensorwide HF FP8 is rejected because native state cannot retain
-    /// its dynamic-row activation policy; use the placement's HF exporter instead.
+    /// Write a native checkpoint to a directory (Shards or Merge) or new file
+    /// (Bundle or Qat). Reload the returned path. Native checkpoints cannot
+    /// represent imported tensorwide HF FP8; use [`ExportRequest::HfFp8`].
     #[cfg_attr(feature = "fastrace", fastrace::trace(name = "model.checkpoint.export"))]
-    pub async fn export(&self, directory: impl AsRef<Path>, options: ExportOptions) -> Result<ExportReport> {
-        self.placement
-            .export_with_metadata(directory, options, &self.checkpoint_metadata()?)
-            .await
-    }
-    /// Export a LoRA training load as an inference checkpoint with each adapter
-    /// folded into its base weight, stored as the base was. Layout, metadata and reloading match `export`;
-    /// the [placement exporter](clumsy_nn::Placement::export_merged_with_metadata)
-    /// states the arithmetic and which targets it rejects. It succeeds however much of
-    /// an update the stored rounding removes; `ExportReport::merged` measures it per
-    /// weight. LoRA merge does not support a GGUF base; keep its adapter separate.
-    pub async fn export_merged(&self, directory: impl AsRef<Path>, options: ExportOptions) -> Result<ExportReport> {
-        self.placement
-            .export_merged_with_metadata(directory, options, &self.checkpoint_metadata()?)
-            .await
-    }
-    /// Export one portable chat-model file containing immutable weights, selected
-    /// architecture/configuration, effective EOS and exact chat assets. Loaded
-    /// visual weights and their processor assets use the same file. The path
-    /// must not exist. No graph, runtime profile, lanes or training state is saved.
-    /// Weight copying is bounded; host metadata is subject to the archive header
-    /// limit. The loaded model's residency is unchanged by this operation.
-    pub async fn export_bundle(
-        &self,
-        path: impl AsRef<Path>,
-        assets: &ChatAssets,
-        buffer_bytes: usize,
-    ) -> Result<ExportReport> {
-        self.placement
-            .export_file_with_metadata(path, buffer_bytes, &self.bundle_metadata(assets)?)
-            .await
-    }
-    /// Export a portable bundle with newly quantized BF16 projection matrices.
-    /// Attention/MLP linears, including Qwen recurrent projections, are eligible.
-    /// Embeddings, output heads, norms, biases, convolution and PLE stay unchanged;
-    /// a protected alias also keeps its canonical weight unchanged.
-    /// Source/resident weights are not mutated. Quantization uses per-tensor CPU
-    /// input/output and scratch beyond `buffer_bytes`; quality is format-dependent.
-    pub async fn export_bundle_quantized(
-        &self,
-        path: impl AsRef<Path>,
-        assets: &ChatAssets,
-        buffer_bytes: usize,
-        quantization: QuantizedFormat,
-    ) -> Result<ExportReport> {
-        let encoding = EncodingOptions {
-            format: EncodingFormat::from_format(quantization)?,
-            preset: EncodingPreset::Uniform,
-            layers: None,
-            tier_formats: None,
+    pub async fn export(&self, path: impl AsRef<Path>, request: TransformerExport<'_>) -> Result<ExportReport> {
+        let mut metadata = match request {
+            #[cfg(feature = "ggml")]
+            TransformerExport::Qat(clumsy_nn::QatExport::TrainableOnly) => BTreeMap::new(),
+            TransformerExport::Bundle { assets, .. } => self.bundle_metadata(assets)?,
+            _ => self.checkpoint_metadata()?,
         };
-        self.export_bundle_with_encoding(path, assets, buffer_bytes, Some(&encoding), None)
-            .await
-    }
-    /// Export a versioned projection recipe into the ordinary native bundle.
-    /// Family policy owns logical roles/layer selection; NN owns alias safety,
-    /// per-tensor encoders, observations and atomic publication. With no encoding
-    /// policy, all source weights are copied unchanged with the same observations.
-    pub async fn export_bundle_with_encoding(
-        &self,
-        path: impl AsRef<Path>,
-        assets: &ChatAssets,
-        buffer_bytes: usize,
-        encoding: Option<&EncodingOptions>,
-        observer: Option<&dyn ExportObserver>,
-    ) -> Result<ExportReport> {
-        let mut metadata = self.bundle_metadata(assets)?;
-        match encoding {
-            Some(options) => {
-                let policy = self.config.projection_encoding(options)?;
-                metadata.insert(
-                    ProjectionEncoding::METADATA_KEY.into(),
-                    serde_json::to_string(&policy.metadata())?.into(),
-                );
-                let select = |info: &clumsy_nn::StateInfo| policy.decision(info);
-                self.placement
-                    .export_file_with_policy(path, buffer_bytes, &metadata, Some(&select), observer)
-                    .await
+        let select;
+        let request = match request {
+            TransformerExport::Shards(options) => ExportRequest::Shards {
+                options,
+                metadata: &metadata,
+            },
+            TransformerExport::Merge(options) => ExportRequest::Merge {
+                options,
+                metadata: &metadata,
+            },
+            #[cfg(feature = "ggml")]
+            TransformerExport::Qat(mode) => ExportRequest::Qat {
+                mode,
+                metadata: &metadata,
+            },
+            TransformerExport::Bundle {
+                buffer_bytes,
+                encoding,
+                observer,
+                ..
+            } => {
+                let encoding = if let Some(options) = encoding {
+                    let policy = self.config.projection_encoding(options)?;
+                    metadata.insert(
+                        ProjectionEncoding::METADATA_KEY.into(),
+                        serde_json::to_string(&policy.metadata())?.into(),
+                    );
+                    select = move |info: &clumsy_nn::StateInfo| policy.decision(info);
+                    EncodingPolicy::Custom(&select)
+                } else {
+                    EncodingPolicy::Copy
+                };
+                ExportRequest::File {
+                    buffer_bytes,
+                    metadata: &metadata,
+                    encoding,
+                    observer,
+                }
             }
-            None => {
-                self.placement
-                    .export_file_with_policy(path, buffer_bytes, &metadata, None, observer)
-                    .await
-            }
-        }
+        };
+        self.placement.export(path, request).await
     }
     fn bundle_metadata(&self, assets: &ChatAssets) -> Result<BTreeMap<String, Rc<str>>> {
         let tokenizer = ChatTokenizer::from_assets(assets).context("validate bundle chat assets")?;

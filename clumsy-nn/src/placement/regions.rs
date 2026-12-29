@@ -59,7 +59,7 @@ impl Placement {
         ensure!(
             !runtime.source.tensors().contains_key(name)
                 && !runtime.regions.contains_key(name)
-                && !runtime.aliases.contains_key(name),
+                && runtime.canonical(name) == name,
             "region name conflicts with existing state"
         );
         let range = runtime.source.leading_range(source, rows)?;

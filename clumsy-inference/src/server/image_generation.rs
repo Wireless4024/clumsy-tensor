@@ -37,7 +37,6 @@ mod enabled {
     use clumsy_nn::resource::{
         Arena,
         Bundle,
-        Denied,
         MemoryPolicy,
     };
     use clumsy_tensor::{
@@ -102,13 +101,8 @@ mod enabled {
             .await
             .map_err(|e| ApiError::invalid("configuration", format!("{e:#}")))?;
             if let Some(directory) = &self.text_encoder_adapter {
-                use clumsy_nn::peft::{
-                    AdapterFile,
-                    CONFIG,
-                    WEIGHTS,
-                };
                 let invalid = |e| ApiError::invalid("text_encoder_adapter", format!("{e:#}"));
-                let file = AdapterFile::open_peft_files(directory.join(CONFIG), directory.join(WEIGHTS))
+                let file = clumsy_nn::peft::AdapterFile::open_directory(directory)
                     .await
                     .map_err(invalid)?;
                 sources = sources.with_text_encoder_adapter(file).map_err(invalid)?;
@@ -211,7 +205,7 @@ mod enabled {
             self.pipeline_from_sources(sources, device, loading)
         }
     }
-    struct Configured {
+    pub(in crate::server) struct Configured {
         settings: Settings,
         fixed_steps: Option<usize>,
         selector: DeviceSelector,
@@ -235,7 +229,7 @@ mod enabled {
             let request = Generate {
                 model: None,
                 prompt,
-                size: Some("512x512".into()),
+                size: Some(tools::image::SIZE.into()),
                 n: Some(1),
                 response_format: None,
                 output_format: None,
@@ -253,120 +247,46 @@ mod enabled {
             })
         }
     }
-    type Progress = Rc<dyn Fn(&str)>;
-    #[derive(Default)]
-    struct State {
-        busy: Cell<bool>,
-        job: RefCell<Option<Value>>,
-        cancel: RefCell<Option<Rc<engine::Cancellation>>>,
-        progress: RefCell<Option<Progress>>,
-        changed: Notify,
-    }
-    /// This guard outlives numerical futures and the final device drain.
-    struct Operation(Rc<State>);
-    impl Drop for Operation {
-        fn drop(&mut self) {
-            self.0.cancel.borrow_mut().take();
-            self.0.progress.borrow_mut().take();
-            self.0.busy.set(false);
-            self.0.changed.notify_waiters();
+    use lane::{
+        Progress,
+        State,
+    };
+    pub(in crate::server) type Manager = lane::Manager<Configured>;
+    impl lane::Configuration for Configured {
+        type Extra = Cell<u64>;
+        const PREFIX: &'static str = "image";
+        const BUSY: &'static str = "image_busy";
+        const NOT_FOUND: &'static str = "image_not_found";
+        const NOT_CONFIGURED: (&'static str, &'static str) = (
+            "image_not_configured",
+            "configure image components through /api/images/configuration",
+        );
+        fn model(&self) -> &str {
+            &self.settings.model
         }
-    }
-    /// Cancelling the HTTP future must not abandon the numerical worker.
-    struct ResponseOwner(Rc<engine::Cancellation>);
-    impl Drop for ResponseOwner {
-        fn drop(&mut self) {
-            self.0.cancel(ApiError::cancelled());
+        fn settings(&self) -> &impl Serialize {
+            &self.settings
         }
-    }
-    #[derive(Default)]
-    pub(crate) struct Manager {
-        configured: RefCell<Option<Rc<Configured>>>,
-        state: Rc<State>,
-        worker: RefCell<Option<clumsy_runtime::JoinHandle<()>>>,
-        closing: Cell<bool>,
-        next_tool_id: Cell<u64>,
-    }
-    impl Drop for Manager {
-        fn drop(&mut self) {
-            if let Some(worker) = self.worker.get_mut() {
-                worker.abort();
-            }
+        const DETAILED_STATUS: bool = false;
+        fn references_storage(&self, storage: &Path) -> Result<bool> {
+            self.settings.references_storage(storage)
+        }
+        fn extend_status(manager: &Manager, status: &mut Value) {
+            let config = manager.configured.borrow();
+            status["profile"] = json!(config.as_ref().and_then(|c| c.profile.as_ref()));
+            status["profile_directory"] = json!(config.as_ref().and_then(|c| c.profile_directory.as_ref()));
         }
     }
     impl Manager {
-        pub fn references_storage(&self, storage: &Path) -> Result<bool> {
-            self.configured
-                .borrow()
-                .as_ref()
-                .map_or(Ok(false), |config| config.settings.references_storage(storage))
-        }
-
-        pub fn busy(&self) -> bool {
-            self.state.busy.get()
-        }
-        pub fn model(&self) -> Option<String> {
-            self.configured.borrow().as_ref().map(|c| c.settings.model.clone())
-        }
         pub fn bind_tool(&self) -> Result<ToolBinding, ApiError> {
             Ok(ToolBinding {
                 config: self.configuration()?,
-            })
-        }
-        fn configuration(&self) -> Result<Rc<Configured>, ApiError> {
-            self.configured.borrow().clone().ok_or_else(|| {
-                ApiError::new(
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    "image_not_configured",
-                    "configure image components through /api/images/configuration",
-                )
             })
         }
         fn bind_direct(&self, permit: &Admission) -> Result<Rc<Configured>, ApiError> {
             let config = self.configuration()?;
             permit.ticket()?.narrow(config.selector);
             Ok(config)
-        }
-        pub fn status(&self) -> Value {
-            json!({"enabled":true, "busy":self.busy(),
-                "configuration":self.configured.borrow().as_ref().map(|c| &c.settings),
-                "profile":self.configured.borrow().as_ref().and_then(|c| c.profile.as_ref()),
-                "profile_directory":self.configured.borrow().as_ref().and_then(|c| c.profile_directory.as_ref()),
-                "job":*self.state.job.borrow()})
-        }
-        fn begin(&self, controller: &Controller) -> Result<Operation, ApiError> {
-            if controller.removing.get() {
-                return Err(ApiError::new(
-                    StatusCode::CONFLICT,
-                    "model_removal_busy",
-                    "wait for owned model removal before starting image work",
-                ));
-            }
-            if matches!(controller.state(), "stopping" | "unloading") {
-                return Err(ApiError::new(
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    "model_transition",
-                    "wait for server shutdown or model cleanup to finish",
-                ));
-            }
-            self.begin_owned()
-        }
-        fn begin_owned(&self) -> Result<Operation, ApiError> {
-            if self.closing.get() {
-                return Err(ApiError::new(
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    "model_transition",
-                    "wait for server shutdown or model cleanup to finish",
-                ));
-            }
-            if self.state.busy.replace(true) {
-                return Err(ApiError::new(
-                    StatusCode::CONFLICT,
-                    "image_busy",
-                    "wait for image generation and cleanup to finish",
-                ));
-            }
-            Ok(Operation(self.state.clone()))
         }
         /// The parent has already released its text worker and still owns FIFO
         /// admission. The spawned child retains that same permit through cleanup,
@@ -383,8 +303,8 @@ mod enabled {
                 return Err(ApiError::internal("image tool requires active parent admission"));
             }
             let operation = self.begin_owned()?;
-            let serial = self.next_tool_id.get();
-            self.next_tool_id.set(
+            let serial = self.extra.get();
+            self.extra.set(
                 serial
                     .checked_add(1)
                     .ok_or_else(|| ApiError::internal("image tool ID overflow"))?,
@@ -396,99 +316,46 @@ mod enabled {
                 parameters,
                 sources,
             } = prepared;
-            let state = operation.0.clone();
-            *state.cancel.borrow_mut() = Some(cancel.clone());
-            *state.progress.borrow_mut() = Some(progress);
-            *state.job.borrow_mut() = Some(json!({"id":id,"state":"running","phase":"opening","completed_steps":0,
-                "total_steps":parameters.steps,"seed":parameters.seed.to_string(),"width":parameters.width,"height":parameters.height,"error":null}));
-            phase(&state, "opening");
-            let (done, result) = oneshot::channel();
-            let worker = clumsy_runtime::spawn(async move {
-                let result = if cancel.is_cancelled() {
-                    cancelling(&state);
-                    Err(cancel.wait().await)
-                } else {
-                    match config.selector.open_with_env_images().map_err(ApiError::internal) {
-                        Ok(device) => {
-                            let result = {
-                                let work = async {
-                                    let pipeline = config.settings.pipeline_from_sources(
-                                        sources,
-                                        device.clone(),
-                                        config.settings.loading(retained_host_bytes),
-                                    )?;
-                                    let generated = execute_pipeline(
-                                        pipeline,
-                                        &config.settings,
-                                        &device,
-                                        &request,
-                                        &[],
-                                        &parameters,
-                                        &state,
-                                    )
-                                    .await?;
-                                    if generated.png.capacity() > TOOL_PNG_LIMIT {
-                                        return Err(ApiError::new(
-                                            StatusCode::INTERNAL_SERVER_ERROR,
-                                            "image_output_limit",
-                                            "generated PNG exceeds the 2 MiB tool artifact limit",
-                                        ));
-                                    }
-                                    Ok(generated)
-                                }
-                                .fuse();
-                                futures_util::pin_mut!(work);
-                                futures_util::select_biased! {
-                                    error = cancel.wait().fuse() => {
-                                        cancelling(&state);
-                                        Err(error)
-                                    },
-                                    result = work => result,
-                                }
-                            }; // Numerical futures and their owners drop before the drain.
-                            let cleanup = crate::drain(device).await.map_err(|error| {
-                                ApiError::new(
-                                    StatusCode::INTERNAL_SERVER_ERROR,
-                                    "image_cleanup_failed",
-                                    format!("image device cleanup failed: {error:#}"),
-                                )
-                            });
-                            cleanup.and(result)
-                        }
-                        Err(error) => Err(error),
+            *operation.0.observer.borrow_mut() = Some(progress);
+            let (worker, reply) = self.child(operation, permit, id, cancel);
+            worker.run(parameters.status(), async move |run| {
+                if run.cancel.is_cancelled() {
+                    return Err(run.cancelled().await);
+                }
+                run.on_device(config.selector, lane::DeviceWork::ImageTool, async |device| {
+                    let pipeline = config.settings.pipeline_from_sources(
+                        sources,
+                        device.clone(),
+                        config.settings.loading(retained_host_bytes),
+                    )?;
+                    let generated = execute_pipeline(
+                        pipeline,
+                        &config.settings,
+                        &device,
+                        &request,
+                        &[],
+                        &parameters,
+                        run.state(),
+                    )
+                    .await?;
+                    if generated.png.capacity() > TOOL_PNG_LIMIT {
+                        return Err(ApiError::new(
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            "image_output_limit",
+                            "generated PNG exceeds the 2 MiB tool artifact limit",
+                        ));
                     }
-                };
-                finished(&state, &result);
-                drop(operation);
-                drop(permit);
-                let _ = done.send(result);
+                    Ok(generated)
+                })
+                .await
             });
-            self.worker.borrow_mut().replace(worker);
-            result.await.map_err(|_| {
+            reply.result.await.map_err(|_| {
                 ApiError::new(
                     StatusCode::INTERNAL_SERVER_ERROR,
                     "image_cleanup_failed",
                     "image worker stopped before acknowledging cleanup",
                 )
             })?
-        }
-        pub async fn shutdown(&self) {
-            self.closing.set(true);
-            if let Some(cancel) = self.state.cancel.borrow().as_ref() {
-                cancel.cancel(ApiError::cancelled());
-            }
-            let worker = self.worker.borrow_mut().take();
-            if let Some(worker) = worker {
-                let _ = worker.await;
-            }
-            loop {
-                let changed = self.state.changed.notified();
-                if !self.busy() {
-                    break;
-                }
-                changed.await;
-            }
-            self.configured.borrow_mut().take();
         }
     }
 
@@ -509,18 +376,9 @@ mod enabled {
         mut profile: Option<&mut image_profiles::Profile>,
     ) -> Result<(), ApiError> {
         settings.resolve_sources(controller).await?;
-        let selector = settings.validate()?;
-        if !controller.fifo.is_idle() {
-            return Err(ApiError::new(
-                StatusCode::CONFLICT,
-                "image_busy",
-                "wait for queued inference and cleanup before changing image configuration",
-            ));
-        }
-        let operation = controller.images.begin(controller)?;
-        let cancel = Rc::new(engine::Cancellation::default());
-        *operation.0.job.borrow_mut() = None;
-        *operation.0.cancel.borrow_mut() = Some(cancel.clone());
+        let selector = compiled_device(settings.validate()?)?;
+        let operation = controller.images.begin_change(controller)?;
+        let (cancel, _) = operation.configuring();
         let device = selector
             .open_with_env_images()
             .map_err(|e| ApiError::invalid("device", e.to_string()))?;
@@ -549,7 +407,7 @@ mod enabled {
         }
         let profile_directory = profile.as_ref().and_then(|p| p.directory.clone());
         let profile = profile.map(|p| p.id.clone());
-        *controller.images.configured.borrow_mut() = Some(Rc::new(Configured {
+        controller.images.replace_configuration(Some(Configured {
             settings,
             fixed_steps,
             selector,
@@ -559,47 +417,6 @@ mod enabled {
         drop(operation);
         Ok(())
     }
-    pub(crate) fn clear(controller: &Controller) -> Result<Response<ResponseBody>, ApiError> {
-        if !controller.fifo.is_idle() {
-            return Err(ApiError::new(
-                StatusCode::CONFLICT,
-                "image_busy",
-                "wait for queued inference and cleanup before changing image configuration",
-            ));
-        }
-        let operation = controller.images.begin(controller)?;
-        controller.images.configured.borrow_mut().take();
-        drop(operation);
-        Ok(json_response(StatusCode::OK, controller.images.status()))
-    }
-    pub(crate) async fn cancel(
-        request: Request<Incoming>,
-        controller: &Controller,
-        id: &str,
-    ) -> Result<Response<ResponseBody>, ApiError> {
-        #[derive(Deserialize)]
-        #[serde(deny_unknown_fields)]
-        struct Empty {}
-        let _: Empty =
-            serde_json::from_slice(&body(request).await?).map_err(|e| ApiError::invalid("body", e.to_string()))?;
-        let state = &controller.images.state;
-        let mut job = state.job.borrow_mut();
-        let Some(job) = job.as_mut().filter(|job| job["id"].as_str() == Some(id)) else {
-            return Err(ApiError::new(
-                StatusCode::NOT_FOUND,
-                "image_not_found",
-                "image request not found",
-            ));
-        };
-        if state.busy.get()
-            && let Some(cancel) = state.cancel.borrow().as_ref()
-        {
-            job["state"] = "cancelling".into();
-            cancel.cancel(ApiError::cancelled());
-        }
-        Ok(json_response(StatusCode::OK, job.clone()))
-    }
-
     #[derive(Deserialize)]
     #[serde(deny_unknown_fields)]
     pub(super) struct Generate {
@@ -702,35 +519,10 @@ mod enabled {
             Phase::Decoding => "decoding",
         }
     }
-    fn phase(state: &State, name: &str) {
-        if let Some(job) = state.job.borrow_mut().as_mut() {
-            job["phase"] = name.into();
+    impl Parameters {
+        fn status(&self) -> Value {
+            json!({"completed_steps":0,"total_steps":self.steps,"seed":self.seed.to_string(),"width":self.width,"height":self.height})
         }
-        report_progress(state, name);
-    }
-    fn report_progress(state: &State, message: &str) {
-        let progress = state.progress.borrow().clone();
-        if let Some(progress) = progress {
-            progress(message);
-        }
-    }
-    fn cancelling(state: &State) {
-        if let Some(job) = state.job.borrow_mut().as_mut() {
-            job["state"] = "cancelling".into();
-        }
-        report_progress(state, "cancelling");
-    }
-    fn finished<T>(state: &State, result: &Result<T, ApiError>) {
-        if let Some(job) = state.job.borrow_mut().as_mut() {
-            job["state"] = match result {
-                Ok(_) => "succeeded",
-                Err(error) if error.code == "request_cancelled" => "cancelled",
-                Err(_) => "failed",
-            }
-            .into();
-            job["error"] = result.as_ref().err().map(ApiError::value).unwrap_or(Value::Null);
-        }
-        phase(state, "finished");
     }
     // A peer keeps its own device budget. Its host allocations and reservations
     // spend the same RAM and pinned limits as every image phase. Pinned bytes
@@ -789,11 +581,7 @@ mod enabled {
         if let Some(text) = text {
             text.prepare_for_image(permit, cancel, device).await?;
         }
-        let retained = transport::retained_ingress_bytes(shared.capacity)?
-            + shared.artifacts.borrow().managed_bytes()
-            + shared.media_budget.managed_bytes()
-            + shared.output_budget.managed_bytes()
-            + workspace;
+        let retained = shared.retained_host(resources::HostPhase::Request(workspace))?.total;
         let mut loading = config.settings.loading(retained);
         let mut pinned = 0;
         let denied = |error: anyhow::Error| {
@@ -849,19 +637,8 @@ mod enabled {
         parameters: &Parameters,
         state: &State,
     ) -> Result<GeneratedImage, ApiError> {
-        let execution_error = |error: anyhow::Error| {
-            if let Some(denied) = error.downcast_ref::<Denied>()
-                && let Some(job) = state.job.borrow_mut().as_mut()
-            {
-                job["memory_admission"] = json!(denied.report);
-            }
-            if error.is::<Denied>() || clumsy_tensor::memory::is_memory_pressure(&error) {
-                ApiError::memory_admission(error, None, settings.phase_memory)
-            } else {
-                ApiError::internal(format!("{error:#}"))
-            }
-        };
-        phase(state, "initializing");
+        let execution_error = |error| ApiError::execution(error, &state.job, None, settings.phase_memory);
+        state.phase("initializing");
         let latents = Rng::new(parameters.seed)
             .normal(
                 &[64, parameters.height / 16, parameters.width / 16],
@@ -900,7 +677,7 @@ mod enabled {
                     if let Some(job) = state.job.borrow_mut().as_mut() {
                         job["memory_admission"] = serde_json::to_value(report)?;
                     }
-                    phase(state, phase_name(current));
+                    state.phase(phase_name(current));
                 }
                 Event::Loaded {
                     phase: current,
@@ -910,16 +687,16 @@ mod enabled {
                     if let Some(job) = state.job.borrow_mut().as_mut() {
                         job["weight_bytes"] = weight_bytes.into();
                     }
-                    phase(state, phase_name(current));
+                    state.phase(phase_name(current));
                 }
                 Event::Step { completed, total, .. } => {
                     if let Some(job) = state.job.borrow_mut().as_mut() {
                         job["completed_steps"] = completed.into();
                     }
-                    report_progress(state, &format!("denoising {completed}/{total}"));
+                    state.report(&format!("denoising {completed}/{total}"));
                 }
                 Event::Released { phase, .. } => {
-                    report_progress(state, &format!("released {}", phase_name(phase)));
+                    state.report(&format!("released {}", phase_name(phase)));
                 }
             }
             Ok(())
@@ -934,7 +711,7 @@ mod enabled {
                 .await
         }
         .map_err(execution_error)?;
-        phase(state, "encoding");
+        state.phase("encoding");
         let encoding_error =
             |error: anyhow::Error| execution_error(error.context(format!("image encoding on {device}")));
         let host = rgba.to_device(&Device::Cpu).await.map_err(encoding_error)?;
@@ -1004,12 +781,8 @@ mod enabled {
         peer: LocalSocket,
         editing: bool,
     ) -> Result<Response<ResponseBody>, ApiError> {
-        let permit = controller.admit_transport()?;
-        permit.enqueue(controller)?;
-        // Bind the logical text generation before any await. Management rejects
-        // changes while this ticket exists, including while its body is read.
-        let text = controller.pending_instance().ok();
-        let config = controller.images.bind_direct(&permit)?;
+        let queued = lane::Queued::admit(controller)?;
+        let config = controller.images.bind_direct(&queued.permit)?;
         let options = extensions::read::<extensions::ImageOptions>(request.headers())?;
         let (mut request, upload) = if editing {
             let (request, upload) = edit::parse(request).await?;
@@ -1031,10 +804,7 @@ mod enabled {
                 "configure vision_encoder_weights and a complete BF16 VAE archive for image edits",
             ));
         }
-        futures_util::select_biased! {
-            read = peer.peer_read().fuse() => return Err(transport::peer_error(read)),
-            ready = permit.wait_turn().fuse() => ready?,
-        }
+        queued.wait(&peer).await?;
         // Keep decoding and resizing behind the same FIFO as numerical work.
         // Invalid uploads never start an image job or acquire an execution device.
         let references = upload
@@ -1052,67 +822,32 @@ mod enabled {
                 "image configuration changed; retry",
             ));
         }
-        let id = controller.id("image");
-        let state = operation.0.clone();
-        let cancel = Rc::new(engine::Cancellation::default());
-        *state.cancel.borrow_mut() = Some(cancel.clone());
-        *state.job.borrow_mut() = Some(json!({"id":id,"state":"running","phase":"opening","completed_steps":0,
-            "total_steps":parameters.steps,"seed":parameters.seed.to_string(),"width":parameters.width,"height":parameters.height,"error":null}));
         // Known conversion/PNG/base64/JSON backing, separate from the pipeline's
         // own latent/prefix/RGBA charges. This is not an activation estimator.
         let workspace = (parameters.width * parameters.height) as u64 * 64 + 1024 * 1024;
-        let owner = ResponseOwner(cancel.clone());
-        let (done, result) = oneshot::channel();
+        let (worker, reply) = controller.images.request(controller, operation, queued);
         let shared = controller.shared.clone();
-        let worker = clumsy_runtime::spawn(async move {
-            phase(&state, "preparing");
-            let prepared = futures_util::select_biased! {
-                error = cancel.wait().fuse() => {
-                    cancelling(&state);
-                    Err(error)
-                },
-                result = prepare_image(&shared, text.as_ref(), &permit, &cancel, &config, workspace).fuse() => result,
-            };
-            let result = match prepared.and_then(|loading| {
-                config
-                    .selector
-                    .open_with_env_images()
-                    .map(|device| (device, loading))
-                    .map_err(ApiError::internal)
-            }) {
-                Ok((device, loading)) => {
-                    let result = {
-                        let work =
-                            execute(&config, &device, &request, &references, &parameters, &state, loading).fuse();
-                        futures_util::pin_mut!(work);
-                        futures_util::select_biased! {
-                            error = cancel.wait().fuse() => {
-                                cancelling(&state);
-                                Err(error)
-                            },
-                            result = work => result,
-                        }
-                    }; // Drop all numerical futures before the final drain.
-                    // Do not retain a separate image execution owner when a text
-                    // model can next acquire the device.
-                    let cleanup = crate::drain(device).await.map_err(ApiError::internal);
-                    cleanup.and(result)
-                }
-                Err(error) => Err(error),
-            };
+        worker.run(parameters.status(), async move |run| {
+            let prepare = prepare_image(&shared, run.text.as_ref(), &run.permit, &run.cancel, &config, workspace);
+            let loading = run.prepare("preparing", prepare).await?;
+            let image = run
+                .on_device(config.selector, lane::DeviceWork::Image, async |device| {
+                    execute(
+                        &config,
+                        &device,
+                        &request,
+                        &references,
+                        &parameters,
+                        run.state(),
+                        loading,
+                    )
+                    .await
+                })
+                .await?;
             drop(references);
-            let result = result.map(|image| image.into_http_response(&id));
-            finished(&state, &result);
-            drop(operation);
-            drop(permit);
-            let _ = done.send(result);
+            Ok(image.into_http_response(&run.id))
         });
-        controller.images.worker.borrow_mut().replace(worker);
-        let response = futures_util::select_biased! {
-            result = result.fuse() => result.map_err(|_| ApiError::internal("image worker stopped"))??,
-            read = peer.peer_read().fuse() => return Err(transport::peer_error(read)),
-        };
-        drop(owner);
+        let response = reply.wait(peer).await?;
         Ok(json_response(StatusCode::OK, response))
     }
 
@@ -1246,7 +981,7 @@ mod enabled {
         }
 
         fn configure(manager: &Manager, settings: Settings) {
-            *manager.configured.borrow_mut() = Some(Rc::new(Configured {
+            manager.replace_configuration(Some(Configured {
                 selector: settings.device.parse().unwrap(),
                 settings,
                 fixed_steps: None,
@@ -1277,6 +1012,73 @@ mod enabled {
             let permit = Admission::acquire(&shared.transports, shared.capacity)?;
             permit.enqueue(shared)?;
             Ok(permit)
+        }
+
+        #[cfg(not(all(feature = "cuda", feature = "hip")))]
+        #[clumsy_compute_macros::test]
+        async fn uncompiled_device_is_rejected_before_image_admission() -> Result<()> {
+            let (controller, _changes) = Controller::new(shared())?;
+            let _queued = admit(&controller)?;
+            let mut settings = fixture_settings();
+            settings.device = if cfg!(feature = "cuda") { "hip(0)" } else { "cuda(0)" }.into();
+            let error = configure_settings(settings, &controller, None).await.unwrap_err();
+            assert_eq!(error.status, StatusCode::BAD_REQUEST);
+            assert_eq!(error.param, Some("device"));
+            assert!(!controller.images.busy());
+            Ok(())
+        }
+
+        #[test]
+        fn loading_cancellation_retains_accepted_reads_and_fifo() -> Result<()> {
+            use residency::loading_test::{
+                gated_read,
+                runtime,
+            };
+            for disconnect in [false, true] {
+                runtime()?.block_on(async {
+                    let shared = shared();
+                    let first = admit(&shared)?;
+                    first.wait_turn().await?;
+                    let next = admit(&shared)?;
+                    let operation = shared.images.begin_owned()?;
+                    let state = &shared.images.state;
+                    let cancel = Rc::new(engine::Cancellation::default());
+                    *state.cancel.borrow_mut() = Some(cancel.clone());
+                    *state.job.borrow_mut() = Some(json!({"state":"running"}));
+                    let response_owner = residency::CancelOnDrop(cancel.clone());
+                    let mut request_runtime = runtime()?;
+                    let (work, gate) = gated_read().await?;
+                    let cleanup = async {
+                        let result = operation.run(&mut request_runtime, &cancel, work).await;
+                        crate::drain(Device::Cpu).await.map_err(ApiError::internal)?;
+                        state.finish(&result, None);
+                        drop(operation);
+                        drop(first);
+                        result
+                    };
+                    gate.cancel(
+                        cleanup,
+                        || {
+                            if disconnect {
+                                drop(response_owner);
+                            } else {
+                                cancel.cancel(ApiError::cancelled());
+                            }
+                        },
+                        || {
+                            shared.images.busy()
+                                && shared.images.status()["job"]["state"] == "cancelling"
+                                && next.wait_turn().now_or_never().is_none()
+                        },
+                    )
+                    .await?;
+                    assert!(!shared.images.busy());
+                    assert_eq!(shared.images.status()["job"]["state"], "cancelled");
+                    next.wait_turn().now_or_never().expect("next FIFO head")?;
+                    Ok::<_, anyhow::Error>(())
+                })?;
+            }
+            Ok(())
         }
 
         // CPU fixture: exercise the real admission/transition owners without
@@ -1391,7 +1193,8 @@ mod enabled {
             {
                 let mut prepare = Box::pin(prepare_image(&text, Some(&text), &image, &cancel, &config, 0));
                 assert!(futures_util::poll!(&mut prepare).is_pending());
-                let lifecycle::Change::Suspend { reply, .. } = changes.try_recv()? else {
+                let lifecycle::Change::Release(residency::Transition { reply, tool: None, .. }) = changes.try_recv()?
+                else {
                     panic!("expected suspend")
                 };
                 text.mark_released();
@@ -1402,7 +1205,8 @@ mod enabled {
             assert!(changes.is_empty());
             drop(image);
             assert!(futures_util::poll!(&mut resume).is_pending());
-            let lifecycle::Change::Resume { reply, .. } = changes.try_recv()? else {
+            let lifecycle::Change::Restore(residency::Transition { reply, tool: None, .. }) = changes.try_recv()?
+            else {
                 panic!("expected resume")
             };
             *text.ready.borrow_mut() = Some(ready);
@@ -1623,8 +1427,7 @@ mod enabled {
 }
 
 #[cfg(not(feature = "image-io"))]
-#[derive(Default)]
-pub(super) struct Manager {}
+pub(super) type Manager = lane::Disabled;
 #[cfg(not(feature = "image-io"))]
 #[derive(Clone)]
 pub(super) struct ToolBinding;
@@ -1638,16 +1441,6 @@ impl ToolBinding {
 }
 #[cfg(not(feature = "image-io"))]
 impl Manager {
-    pub fn references_storage(&self, _: &std::path::Path) -> Result<bool> {
-        Ok(false)
-    }
-
-    pub fn busy(&self) -> bool {
-        false
-    }
-    pub fn model(&self) -> Option<String> {
-        None
-    }
     pub fn bind_tool(&self) -> Result<ToolBinding, ApiError> {
         Err(disabled())
     }
@@ -1661,47 +1454,10 @@ impl Manager {
     ) -> Result<GeneratedImage, ApiError> {
         Err(disabled())
     }
-    pub fn status(&self) -> Value {
-        json!({"enabled":false,"busy":false,"configuration":null,"job":null})
-    }
-    pub async fn shutdown(&self) {}
 }
 #[cfg(not(feature = "image-io"))]
 fn disabled() -> ApiError {
-    ApiError::new(
-        StatusCode::NOT_IMPLEMENTED,
-        "image_generation_unavailable",
-        "this executable requires the image-io feature for image generation",
-    )
-}
-#[cfg(not(feature = "image-io"))]
-pub(super) async fn configure(_: Request<Incoming>, _: &Controller) -> Result<Response<ResponseBody>, ApiError> {
-    Err(disabled())
-}
-#[cfg(not(feature = "image-io"))]
-pub(super) fn clear(_: &Controller) -> Result<Response<ResponseBody>, ApiError> {
-    Err(disabled())
-}
-#[cfg(not(feature = "image-io"))]
-pub(super) async fn cancel(_: Request<Incoming>, _: &Controller, _: &str) -> Result<Response<ResponseBody>, ApiError> {
-    Err(disabled())
-}
-#[cfg(not(feature = "image-io"))]
-pub(super) async fn generate(
-    _: Request<Incoming>,
-    _: &Controller,
-    _: LocalSocket,
-) -> Result<Response<ResponseBody>, ApiError> {
-    Err(disabled())
-}
-
-#[cfg(not(feature = "image-io"))]
-pub(super) async fn edit_image(
-    _: Request<Incoming>,
-    _: &Controller,
-    _: LocalSocket,
-) -> Result<Response<ResponseBody>, ApiError> {
-    Err(disabled())
+    lane::unavailable("image_generation_unavailable", "image-io")
 }
 
 #[cfg(not(feature = "image-io"))]

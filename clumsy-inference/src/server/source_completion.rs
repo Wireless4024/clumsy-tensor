@@ -5,46 +5,81 @@ use std::fs;
 const LIMIT: usize = 12;
 const SCAN_LIMIT: usize = 1024;
 
-struct Query {
+pub(super) struct Query {
     value: String,
     scope: String,
     #[cfg(feature = "hf-hub")]
-    revision: String,
+    normalized: Option<Box<str>>,
+    #[cfg(feature = "hf-hub")]
+    pub(super) revision: Box<str>,
 }
 impl Query {
-    fn parse(raw: Option<&str>) -> Result<Self, ApiError> {
+    #[cfg(feature = "hf-hub")]
+    pub(super) fn hub_value(&self) -> &str {
+        self.normalized.as_deref().unwrap_or_else(|| self.value.trim())
+    }
+
+    #[cfg(feature = "hf-hub")]
+    pub(super) fn location(&self, repository: &str, path: &str, directory: bool) -> (String, String) {
+        let from_url = self.normalized.is_some();
+        let source = repository_source(repository, from_url);
+        // A directory value becomes the next query. Keep the URL and escape
+        // its delimiters, including slashes inside the revision component.
+        let value = if from_url {
+            let escape = |part: &str| {
+                part.replace('%', "%25")
+                    .replace('#', "%23")
+                    .replace('?', "%3F")
+                    .replace(' ', "%20")
+            };
+            let revision = escape(&self.revision).replace('/', "%2F");
+            let path = escape(path);
+            if directory {
+                format!("{source}/tree/{revision}/{path}/")
+            } else {
+                format!("{source}/blob/{revision}/{path}")
+            }
+        } else {
+            format!("{source}/{path}{}", if directory { "/" } else { "" })
+        };
+        (source, value)
+    }
+
+    pub(super) fn parse(raw: Option<&str>) -> Result<Self, ApiError> {
         let raw = raw
             .filter(|raw| raw.len() <= 16384)
             .ok_or_else(|| ApiError::invalid("query", "provide a source query"))?;
-        let mut value = None;
-        let mut scope = None;
-        let mut revision = None;
-        for part in raw.split('&') {
-            let (key, raw) = part
-                .split_once('=')
-                .ok_or_else(|| ApiError::invalid("query", "use URL-encoded query parameters"))?;
-            let decoded = hub_search::decode_query(raw)?;
-            match key {
-                "q" if value.is_none() => value = Some(decoded),
-                "scope" if scope.is_none() => scope = Some(decoded),
-                "revision" if revision.is_none() => revision = Some(decoded),
-                _ => return Err(ApiError::invalid("query", "use one q, scope and optional revision")),
-            }
+        let [value, scope, revision, prefix] = query::fields(
+            raw,
+            ["q", "scope", "revision", "prefix"],
+            || ApiError::invalid("query", "use URL-encoded query parameters"),
+            || ApiError::invalid("query", "use one q, scope and optional revision and prefix"),
+        )?;
+        let value = query::text(value.ok_or_else(|| ApiError::invalid("q", "provide a source query"))?)?;
+        let scope = scope.map(query::text).transpose()?.unwrap_or_else(|| "all".into());
+        let revision = revision.map(query::text).transpose()?;
+        let reference = pretrained::HubReference::resolve_url(value.trim(), revision.as_deref(), None)
+            .map_err(|error| ApiError::source_field("q", error))?;
+        let prefix = prefix.map(query::text).transpose()?.unwrap_or_default();
+        if !prefix.is_empty()
+            && (!matches!(scope.as_str(), "all" | "hub")
+                || !reference
+                    .as_ref()
+                    .is_some_and(|url| url.subfolder.is_some() && url.file.is_none()))
+        {
+            return Err(ApiError::invalid("prefix", "a child prefix needs a Hub folder URL"));
         }
-        let value = value.ok_or_else(|| ApiError::invalid("q", "provide a source query"))?;
-        let scope = scope.unwrap_or_else(|| "all".into());
-        let reference = clumsy_transformer::pretrained::HubReference::parse_url(value.trim())
-            .map_err(|error| ApiError::invalid("q", error.to_string()))?;
-        let revision = if let Some(reference) = &reference {
-            reference
-                .resolve_revision(revision.as_deref())
-                .map_err(|error| ApiError::invalid("revision", error.to_string()))?
-                .unwrap_or("main")
-                .to_owned()
-        } else {
-            revision.unwrap_or_else(|| "main".into())
-        };
-        if value.len() > 4096 || value.chars().any(char::is_control) {
+        #[cfg(feature = "hf-hub")]
+        let normalized = reference.as_ref().map(|url| {
+            let mut path = url.completion_query().into_string();
+            path.push_str(&prefix);
+            path.into_boxed_str()
+        });
+        let revision = reference
+            .and_then(|url| url.revision)
+            .or_else(|| revision.map(String::into_boxed_str))
+            .unwrap_or_else(|| "main".into());
+        if value.len() + prefix.len() > pretrained::MAX_SOURCE_BYTES || value.chars().any(char::is_control) {
             return Err(ApiError::invalid(
                 "q",
                 "source query must be at most 4096 bytes without control characters",
@@ -56,7 +91,7 @@ impl Query {
                 "choose all, hub, local, library or filesystem",
             ));
         }
-        if revision.is_empty() || revision.len() > 256 || revision.chars().any(char::is_control) {
+        if !pretrained::is_revision(&revision) {
             return Err(ApiError::invalid(
                 "revision",
                 "use a nonempty revision of at most 256 bytes",
@@ -66,8 +101,21 @@ impl Query {
             value,
             scope,
             #[cfg(feature = "hf-hub")]
+            normalized,
+            #[cfg(feature = "hf-hub")]
             revision,
         })
+    }
+}
+
+/// Accept a separate revision (including an inspected pin) without losing
+/// a copied URL's precedence over a same-named server directory.
+pub(super) fn repository_source(repository: &str, from_url: bool) -> String {
+    if from_url {
+        // The explicit model namespace also permits owners like `docs`.
+        format!("https://hf.co/models/{repository}")
+    } else {
+        repository.to_owned()
     }
 }
 
@@ -148,11 +196,7 @@ async fn complete(query: &Query, controller: &Controller) -> Result<Response<Res
     }
     #[cfg(feature = "hf-hub")]
     if (query.scope == "hub" || query.scope == "all" && !path_query) && query.value.chars().count() >= 2 {
-        match controller
-            .hub_search
-            .complete(query.value.trim(), &query.revision)
-            .await
-        {
+        match controller.hub_search.complete(query).await {
             Ok((mut hub, limited)) => {
                 items.append(&mut hub);
                 truncated |= limited;
@@ -177,6 +221,12 @@ async fn complete(query: &Query, controller: &Controller) -> Result<Response<Res
         StatusCode::OK,
         json!({"query":query.value,"items":items,"truncated":truncated}),
     ))
+}
+
+/// Fold only the child being completed. Keep the parent and suggested path exact.
+pub(super) fn child_prefix(prefix: &str) -> impl Fn(&str) -> bool {
+    let prefix = prefix.to_lowercase();
+    move |name| prefix.is_empty() || name.to_lowercase().starts_with(&prefix)
 }
 
 fn local_entries(mut path: PathBuf, typed: &str, alias: bool) -> Result<(Vec<Value>, bool), ApiError> {
@@ -227,6 +277,7 @@ fn local_entries(mut path: PathBuf, typed: &str, alias: bool) -> Result<(Vec<Val
     };
     let mut items = Vec::new();
     let mut truncated = false;
+    let matches = child_prefix(&prefix);
     for (index, entry) in directory.enumerate() {
         if index >= SCAN_LIMIT {
             truncated = true;
@@ -236,7 +287,7 @@ fn local_entries(mut path: PathBuf, typed: &str, alias: bool) -> Result<(Vec<Val
         let Ok(name) = entry.file_name().into_string() else {
             continue;
         };
-        if !name.to_lowercase().starts_with(&prefix.to_lowercase()) {
+        if !matches(&name) {
             continue;
         }
         let Ok(metadata) = fs::metadata(entry.path()) else {
@@ -324,12 +375,7 @@ mod tests {
         for scope in ["all", "local"] {
             for alias in ["encoder", "folder/encoder", "weights", "folder/weights"] {
                 let value = format!("@{alias}");
-                let query = Query {
-                    value: value.clone(),
-                    scope: scope.into(),
-                    #[cfg(feature = "hf-hub")]
-                    revision: "main".into(),
-                };
+                let query = Query::parse(Some(&format!("q={value}&scope={scope}")))?;
                 let response = complete(&query, &controller).await?;
                 let body: Value = serde_json::from_slice(&response.into_body().collect().await?.to_bytes())?;
                 let items = body["items"].as_array().unwrap();
@@ -342,16 +388,8 @@ mod tests {
                     );
                     library::resolve_reference(&controller, selected).await?;
                     if item["kind"] == "directory" {
-                        let next = complete(
-                            &Query {
-                                value: selected.into(),
-                                scope: scope.into(),
-                                #[cfg(feature = "hf-hub")]
-                                revision: "main".into(),
-                            },
-                            &controller,
-                        )
-                        .await?;
+                        let query = Query::parse(Some(&format!("q={selected}&scope={scope}")))?;
+                        let next = complete(&query, &controller).await?;
                         let next: Value = serde_json::from_slice(&next.into_body().collect().await?.to_bytes())?;
                         assert!(
                             next["items"]
@@ -373,6 +411,22 @@ mod tests {
         }
         Ok(())
     }
+    #[cfg(feature = "hf-hub")]
+    #[test]
+    fn selected_url_files_round_trip_with_slash_refs_and_literal_delimiters() {
+        let query = Query::parse(Some("q=https://hf.co/models/docs/repo&scope=hub&revision=refs/pr/7")).unwrap();
+        let file = "weights/3%23 #1.gguf";
+        let (source, value) = query.location("docs/repo", file, false);
+        let selected = pretrained::HubReference::parse_url(&value).unwrap().unwrap();
+        assert_eq!(selected.file.as_deref(), Some(file));
+        assert_eq!(selected.revision.as_deref(), Some("refs/pr/7"));
+        let pinned = pretrained::HubReference::resolve_url(&source, Some("pin"), None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(pinned.repository, selected.repository);
+        assert!(pinned.file.is_none());
+    }
+
     #[test]
     fn completion_query_is_bounded_and_has_explicit_scope() {
         let query = Query::parse(Some("q=org%2Frepo%2F&scope=hub&revision=main")).unwrap();
@@ -383,7 +437,7 @@ mod tests {
         .unwrap();
         assert_eq!(query.scope, "hub");
         #[cfg(feature = "hf-hub")]
-        assert_eq!(query.revision, "release");
+        assert_eq!(&*query.revision, "release");
         assert!(
             Query::parse(Some(
                 "q=https%3A%2F%2Fhuggingface.co%2Forg%2Frepo%2Ftree%2Frelease&scope=hub&revision=main"

@@ -297,13 +297,14 @@ async fn seed_dspark(dir: &Path, width: usize, vocab: usize, mask: u32, train: &
         ("layers.0.mlp.down_proj", width, 256),
     ] {
         b.pp(name)
-            .get_with_hints(
+            .get(
                 &[rows, cols],
                 "weight",
                 clumsy_nn::Init::Normal {
                     mean: 0.,
                     std: 1. / (cols as f64).sqrt(),
-                },
+                }
+                .into(),
             )
             .await?;
     }
@@ -383,7 +384,9 @@ async fn main() -> Result<()> {
     let output = Path::new(output);
     std::fs::create_dir_all(output)?;
     let device = Device::from_env()?;
-    let tokenizer = Tokenizer::from_file(Path::new(model_path).join("tokenizer.json")).map_err(anyhow::Error::msg)?;
+    let tokenizer =
+        Tokenizer::from_bytes(clumsy_nn::Sidecar::Tokenizer.bytes(Path::new(model_path).join("tokenizer.json"))?)
+            .map_err(anyhow::Error::msg)?;
     let mut windows = training_windows(Path::new(train_dir), &tokenizer, window)?;
     let warm = windows.by_ref().take(200.min(steps)).collect::<Result<Vec<_>>>()?;
     ensure!(warm.len() == 200.min(steps), "not enough training data");

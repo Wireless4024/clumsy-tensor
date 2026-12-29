@@ -23,18 +23,8 @@ pub(super) struct Import {
 impl Import {
     pub fn from_gguf_layout(c: &Config, source: &SourceArchive<'_>, prefix: &str) -> Result<Self> {
         let mut import = Self::default();
-        let state = source.inspect_state()?;
-        // GGUF supplies its bindings in the container; native full exports
-        // carry those same logical names as state aliases.
-        let info = |name: &str| {
-            state.state_info(if source.is_gguf() {
-                source.weight_name(name)?
-            } else {
-                name
-            })
-        };
         let mut record_dtype = |name: String| -> Result<()> {
-            let dtype = info(&name)?.dtype;
+            let dtype = source.saved_weight(&name)?.dtype;
             import.dtypes.insert(name, dtype);
             Ok(())
         };
@@ -59,8 +49,12 @@ impl Import {
             }
             record_dtype(format!("{prefix}.layers.{i}.layer_scalar"))?;
         }
-        import.packed_tokens = info(&format!("{prefix}.embed_tokens.weight"))?.encoding.is_some();
-        import.packed_ple = info(&format!("{prefix}.embed_tokens_per_layer.weight"))?
+        import.packed_tokens = source
+            .saved_weight(&format!("{prefix}.embed_tokens.weight"))?
+            .encoding
+            .is_some();
+        import.packed_ple = source
+            .saved_weight(&format!("{prefix}.embed_tokens_per_layer.weight"))?
             .encoding
             .is_some();
         // The converter represents proportional global RoPE with one divisor per
@@ -74,7 +68,7 @@ impl Import {
                 c.rope["full_attention"].rope_type != crate::rotary::RopeType::Yarn,
                 "Gemma global YaRN cannot be combined with a GGUF frequency table"
             );
-            let info = state.state_info("rope_freqs.weight")?;
+            let info = source.saved_weight("rope_freqs.weight")?;
             ensure!(
                 info.dtype == DType::F32
                     && info.encoding.is_none()
@@ -104,9 +98,12 @@ impl Import {
         // GGUF declares its bound weights as parameters even for inference-only
         // scales. The dense HF scale is a buffer, not an optimizer parameter.
         if let Some(&dtype) = self.dtypes.get(&format!("{}.layer_scalar", v.prefix())) {
-            v.with_dtype(dtype).get_weight(&[1], "layer_scalar").await
+            v.with_dtype(dtype)
+                .get_weight(&[1], "layer_scalar", Default::default())
+                .await
         } else {
-            v.get_constant_weight(&[1], "layer_scalar").await
+            v.get_weight(&[1], "layer_scalar", clumsy_nn::WeightOptions::Constant)
+                .await
         }
     }
 }
@@ -172,10 +169,15 @@ mod tests {
         let invalid = serde_json::Value::Null;
         let err = assistant::adopt(&target, &mut source, gguf_source()?, invalid.clone()).unwrap_err();
         assert!(err.to_string().contains("safetensors"), "{err:#}");
-        source.set_index_metadata("gemma4_assistant.config", invalid);
-        let err = assistant::Config::attached(&source, &target, &Default::default(), crate::decoder::KvFormat::Bf16)
-            .err()
-            .expect("must reject a GGUF with an attached assistant");
+        source.attach_metadata("gemma4_assistant.config", invalid)?;
+        let err = assistant::Config::attached(
+            &mut source,
+            &target,
+            &Default::default(),
+            crate::decoder::KvFormat::Bf16,
+        )
+        .err()
+        .expect("must reject a GGUF with an attached assistant");
         assert!(err.to_string().contains("safetensors"), "{err:#}");
         Ok(())
     }

@@ -45,8 +45,8 @@ const server = http.createServer(async (request, response) => {
     if(["/api/images/resolve","/api/speech/resolve"].includes(url.pathname)) return json(response,{requested:{},form_values:{profile:body.profile,overrides:{}}});
     if(url.pathname==="/api/sources/complete") return json(response,{items:[]});
     if(url.pathname==="/api/sources/normalize") return json(response,body.source.includes("/blob/")
-      ?{source:"owner/repo",revision:"release",subfolder:"",file:"model-q4.gguf"}
-      :{source:"owner/assets",revision:"main",subfolder:"",file:null});
+      ?{source:"https://hf.co/models/owner/repo",revision:"release",subfolder:"",file:"model-q4.gguf"}
+      :{source:"owner/assets",revision:"main",subfolder:null,file:null});
     if(url.pathname==="/api/library/inspect") return json(response,{source:"owner/assets",revision:"pinned-assets",subfolder:"",requested_revision:"main",
       files:[{path:"vl.safetensors",bytes:100,kind:"weights",group:"",cached:false},{path:"vae.safetensors",bytes:50,kind:"weights",group:"",cached:true}],
       groups:[],selected_files:[],entrypoint:null,requires_selection:true,reason:"Choose the component files.",truncated:false});
@@ -89,7 +89,7 @@ async function main() {
     await page.locator("#model-source").fill("https://huggingface.co/owner/repo/blob/release/model-q4.gguf?download=true");
     await page.locator("#model-alias").fill("url-model");await page.locator("#add-model-submit").click();await add.waitFor({state:"hidden"});
     assert.deepEqual(posts.find(post=>post.path==="/api/sources/normalize").body,{source:"https://huggingface.co/owner/repo/blob/release/model-q4.gguf?download=true"});
-    assert.deepEqual(posts.find(post=>post.path==="/api/library").body,{alias:"url-model",source:"owner/repo",revision:"release",file:"model-q4.gguf",download:true});
+    assert.deepEqual(posts.find(post=>post.path==="/api/library").body,{alias:"url-model",source:"https://hf.co/models/owner/repo",revision:"release",subfolder:"",file:"model-q4.gguf",download:true});
     assert(!posts.some(post=>post.path==="/api/library/inspect"));
 
     await panel.getByRole("button",{name:"Add model",exact:true}).click();await page.locator("#model-source").fill("owner/assets");await page.locator("#model-alias").fill("image-assets");
@@ -99,7 +99,7 @@ async function main() {
     const collection=posts.filter(post=>post.path==="/api/library")[1].body;assert.equal(collection.kind,"directory");assert.equal(collection.entrypoint,"");assert.equal(collection.revision,"pinned-assets");
 
     const baseCard=panel.locator(".library-card").filter({has:page.getByRole("heading",{name:"base",exact:true})});
-    await baseCard.getByRole("button",{name:"Quantize…",exact:true}).click();const dialog=page.locator("#library-export-dialog");
+    await baseCard.getByRole("button",{name:"Export…",exact:true}).click();const dialog=page.locator("#library-export-dialog");
     await page.locator("#export-format").selectOption("iq4_xs");await page.locator("#export-policy").selectOption("balanced");
     await page.locator("#export-all-layers").uncheck();await page.locator("#export-layers").fill("0-2, 39");
     await dialog.locator(".encoding-advanced summary").click();await page.locator("#export-custom-tiers").check();await page.locator("#export-middle").selectOption("q6_k");await page.locator("#export-late").selectOption("q8_0");
@@ -125,7 +125,7 @@ async function main() {
     await page.locator("#library-restore-dialog").waitFor({state:"hidden"});assert.deepEqual(posts.find(post=>post.path==="/api/library/restore").body,{key:"kept-copy",alias:"restored-copy"});
 
     await page.setViewportSize({width:390,height:844});const restored=panel.locator(".library-card").filter({has:page.getByRole("heading",{name:"restored-copy",exact:true})});
-    await page.waitForFunction(()=>!Alpine.$data(document.body).exportBusy);await restored.getByRole("button",{name:"Quantize…",exact:true}).click();
+    await page.waitForFunction(()=>!Alpine.$data(document.body).exportBusy);await restored.getByRole("button",{name:"Export…",exact:true}).click();
     await dialog.waitFor({state:"visible"});
     assert(await dialog.evaluate(element=>{const width=element.getBoundingClientRect().width;return width>0&&width<=innerWidth;}));
     assert(await page.locator("#library-export-title").evaluate(element=>{const bounds=element.getBoundingClientRect();return bounds.top>=0&&bounds.bottom<innerHeight;}),"reopening the dialog keeps its title in view");

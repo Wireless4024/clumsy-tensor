@@ -40,12 +40,12 @@ async fn state() -> Result<VarStore> {
 #[clumsy_compute_macros::test]
 async fn ambient_forward_captures_untracked_ops_and_packages_later_weights() -> Result<()> {
     let store = state().await?;
+    store.insert_parameter("unused", TensorMut::from_slice(&[1f32], &[])?)?;
     let gain = store.get("gain")?;
     let x = Tensor::from_slice(&[2f32], &[])?;
     let calls = Cell::new(0);
     let captured = capture::with_capture(async {
         capture::input("x", &x)?;
-        capture::variables(&store)?;
         calls.set(calls.get() + 1);
         let y = forward(&x, &gain).await?;
         capture::output("prediction", &y)?;
@@ -58,6 +58,7 @@ async fn ambient_forward_captures_untracked_ops_and_packages_later_weights() -> 
     let graph: GraphConfig = serde_json::from_value(captured.spec.root.config.clone())?;
     assert_eq!(graph.nodes.len(), 4);
     assert_eq!(graph.state.len(), 1);
+    assert_eq!(graph.state[0].name, "gain");
     assert!(graph.nodes.iter().all(|node| node.name.starts_with("block/")));
     assert_eq!(graph.output_names, ["prediction"]);
     // JSON has references, not a snapshot of the gain. Update after exporting it.
@@ -137,6 +138,61 @@ async fn captures_integer_values_views_and_recycled_headers_without_autograd() -
 }
 
 #[clumsy_compute_macros::test]
+async fn direct_recipes_round_trip_axes_casts_and_extrema_on_new_values() -> Result<()> {
+    async fn run(x: &Tensor) -> Result<[Tensor; 7]> {
+        Ok([
+            x.softmax(0).await?,
+            x.to_dtype(DType::BF16).await?.softmax(1).await?,
+            x.to_dtype(DType::F64).await?,
+            x.max(1, true).await?,
+            x.min(0, true).await?,
+            reduction::extreme_index(x, 1, reduction::Extremum::Max, true)?,
+            reduction::extreme_index(x, 0, reduction::Extremum::Min, false)?,
+        ])
+    }
+    let x = Tensor::from_slice(&[0f32; 6], &[2, 3])?;
+    let captured = capture::with_capture(async {
+        capture::input("x", &x)?;
+        run(&x).await
+    })
+    .await?;
+    let graph: GraphConfig = serde_json::from_value(captured.spec.root.config.clone())?;
+    for (kind, config) in [
+        ("clumsy.view.softmax", serde_json::json!({})),
+        ("clumsy.view.cast", serde_json::json!({"dtype": "BF16"})),
+        ("clumsy.view.max_to", serde_json::json!({"dims": [2, 1]})),
+        ("clumsy.view.min_to", serde_json::json!({"dims": [1, 3]})),
+        ("clumsy.view.argmax", serde_json::json!({"axis": 1, "strict": true})),
+        ("clumsy.view.argmin", serde_json::json!({"axis": 0, "strict": false})),
+    ] {
+        let node = graph.nodes.iter().find(|n| n.module.kind == kind).unwrap();
+        assert_eq!(node.module.version, 1);
+        assert_eq!(node.module.config, config, "{kind}");
+    }
+    let model = Model::from_json(
+        &captured.spec.to_json()?,
+        VarStore::new(),
+        Device::Cpu,
+        &ModuleRegistry::with_builtins()?,
+        Rng::new(0),
+    )
+    .await?;
+    let other = Tensor::from_slice(&[2f32, 4., 4., -1., 6., 3.], &[2, 3])?;
+    let actual = model.forward_single(&other).await?;
+    let expected = run(&other).await?;
+    assert_eq!(actual.len(), expected.len());
+    for (value, direct) in actual.iter().zip(expected) {
+        assert_eq!(value.dtype(), direct.dtype());
+        assert_eq!(value.shape(), direct.shape());
+        assert_eq!(
+            to_le_bytes(&value.contiguous().await?).await?,
+            to_le_bytes(&direct.contiguous().await?).await?
+        );
+    }
+    Ok(())
+}
+
+#[clumsy_compute_macros::test]
 async fn captured_broadcast_and_reductions_replay_without_an_autograd_requirement() -> Result<()> {
     let x = Tensor::from_slice(&[1f32, 2., 3., 4., 5., 6.], &[2, 3])?;
     let captured = capture::with_capture(async {
@@ -196,7 +252,6 @@ async fn captured_gradients_match_direct_and_preserve_detach_and_no_grad() -> Re
     let x = Tensor::from_slice(&[2f32], &[])?.with_grad()?;
     let captured = capture::with_capture(async {
         capture::input("x", &x)?;
-        capture::variables(&store)?;
         forward(&x, &gain).await
     })
     .await?;
@@ -653,9 +708,12 @@ impl SerializableModule for Choose {
 async fn explicit_opaque_native_boundary_replays_its_real_value_dependent_control_flow() -> Result<()> {
     let x = Tensor::from_slice(&[2f32], &[])?;
     assert!(
-        capture::module(&Choose, std::slice::from_ref(&x), &VarStore::new())
-            .await
-            .is_err(),
+        capture::with_capture(async {
+            capture::input("input", &x)?;
+            Choose.forward_single(&x).await
+        })
+        .await
+        .is_err(),
         "transparent value-dependent branching is rejected"
     );
     let mut registry = ModuleRegistry::with_builtins()?;
@@ -697,6 +755,29 @@ impl Drop for CaptureFile {
     fn drop(&mut self) {
         let _ = std::fs::remove_file(&self.0);
     }
+}
+
+#[clumsy_compute_macros::test]
+async fn packaging_checks_the_same_bound_state_as_graph_construction() -> Result<()> {
+    let file = CaptureFile::new("bound-state");
+    let store = state().await?;
+    let mut input = InputSpec::new("local");
+    input.dtype = Some(DType::F32);
+    let graph = GraphConfig {
+        state: vec![input],
+        outputs: vec![ValueRef::state("local")],
+        ..Default::default()
+    };
+    let root = ModuleSpec::typed::<Graph>(graph)?.scoped("block").bind("local", "gain");
+    let spec = ModelSpec::new(root, DType::F32);
+    spec.save_with_state(&store, &file.0).await?;
+    let wrong = VarStore::new();
+    wrong.insert_parameter("gain", TensorMut::full(1f64, &[], &Device::Cpu).await?)?;
+    assert!(spec.save_with_state(&wrong, &file.0).await.is_err());
+    let registry = ModuleRegistry::with_builtins()?;
+    let loaded = Model::load(&file.0, Device::Cpu, LoadMode::Inference, &registry).await?;
+    assert_eq!(loaded.forward(&[]).await?[0].as_slice::<f32>()?, [3.]);
+    Ok(())
 }
 
 #[clumsy_compute_macros::test]

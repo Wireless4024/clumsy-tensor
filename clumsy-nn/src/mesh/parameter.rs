@@ -176,7 +176,7 @@ impl PlacedParameter {
         let p = &self.parameter;
         let info = source.tensor(&p.name)?;
         ensure!(
-            info.shape == *p.dims && info.tensor_dtype()? == p.dtype,
+            info.shape == p.dims && info.tensor_dtype()? == p.dtype,
             "dense source does not match {}",
             p.name
         );

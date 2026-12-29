@@ -51,7 +51,7 @@ pub async fn run() -> clumsy_nn::Result<()> {
     let direct = (format != "fp8")
         .then(|| clumsy_nn::Direct::from_name(format))
         .transpose()?;
-    let config: serde_json::Value = serde_json::from_slice(&std::fs::read(source.join("config.json"))?)?;
+    let config: serde_json::Value = clumsy_nn::Sidecar::Config.json(source.join("config.json"))?;
     let text = config.get("text_config").unwrap_or(&config);
     let kind = text["model_type"].as_str().context("missing model_type")?;
     ensure!(

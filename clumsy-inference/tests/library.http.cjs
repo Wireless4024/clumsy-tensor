@@ -1,6 +1,6 @@
 "use strict";
 // Focused HTTP acceptance for the Library owner. The only upstream is this
-// process's loopback mock. --followup-only adds one small generated BF16 model
+// process's loopback mock. --followup-only adds small generated BF16 and GGUF models
 // to exercise native export and cache cleanup through the real HTTP handlers.
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
@@ -8,6 +8,7 @@ const http = require("node:http");
 const path = require("node:path");
 const { spawn } = require("node:child_process");
 const { once } = require("node:events");
+const { modelManager } = require("../src/server/manager.js");
 
 const workspace = path.resolve(__dirname, "../..");
 const root = fs.mkdtempSync(path.join(workspace, "target/library-http-"));
@@ -33,6 +34,12 @@ const standard = repository("standard", {
   "config.json": configuration, "model.safetensors": "fixture weights; acquisition only",
   "tokenizer.json": "{}", "chat_template.jinja": "{{ messages }}", "README.md": "not acquired"
 });
+const adapterShards = {
+  "adapter_config.json": "{}", "adapter_model.safetensors.index.json": jsonBytes({ weight_map: { a: "part.safetensors" } }),
+  "part.safetensors": "adapter shard"
+};
+repository("adapter-shards", adapterShards);
+repository("adapter-both", { ...adapterShards, "adapter_model.safetensors": "plain adapter" });
 repository("sharded", {
   "config.json": configuration,
   "model.safetensors.index.json": jsonBytes({ weight_map: { a: "part-1.safetensors", b: "part-2.safetensors" } }),
@@ -45,6 +52,7 @@ repository("variants", {
   "split-Q8_0-00002-of-00002.gguf": "synthetic second split",
   "README.md": "not acquired"
 });
+repository("nested", { "weights/a.gguf": "synthetic nested file" });
 repository("components", {
   "text_encoder/config.json": "{}", "text_encoder/model.safetensors": "synthetic encoder",
   "vae/config.json": "{}", "vae/diffusion_pytorch_model.safetensors": "synthetic decoder",
@@ -138,6 +146,16 @@ const mock = http.createServer(async (request, response) => {
       if (!file) return sendJson(response, 404, { error: "fixture file missing" });
       assert(["GET", "HEAD"].includes(request.method));
       record.repo = repo.id; record.file = filename; record.revision = pinned;
+      if (request.method === "GET" && file.failOnce) {
+        file.failOnce = false;
+        return sendJson(response, 503, { error: "temporary transfer failure" });
+      }
+      if (request.method === "GET" && file.shortOnce) {
+        file.shortOnce = false;
+        const short = file.bytes.subarray(0, 3);
+        response.writeHead(200, { "Content-Length": short.length, "ETag": `"${file.oid}"`, "X-Repo-Commit": pinned });
+        return response.end(short);
+      }
       response.writeHead(200, { "Content-Type": filename.endsWith(".json") ? "application/json" : "application/octet-stream",
         "Content-Length": file.bytes.length, "ETag": `"${file.oid}"`, "X-Repo-Commit": pinned });
       if (request.method === "GET" && file.delay) {
@@ -228,8 +246,7 @@ async function browserAcceptance(base, adapterPath) {
     await page.setViewportSize({ width: 1440, height: 1000 });
     await page.screenshot({ path: path.join(root, "library-file-chooser.png"), fullPage: true });
     await pause(350); await page.locator("#add-model-submit").click();
-    await page.waitForFunction(() => Alpine.$data(document.body).notification?.title.startsWith("Downloading"));
-    assert.equal(await page.locator(".download-notice").isVisible(), true);
+    await page.getByRole("status").filter({ hasText: "Downloading: gui-q8" }).waitFor({ state: "visible" });
     await page.screenshot({ path: path.join(root, "library-downloading.png"), fullPage: true });
     await cached("gui-q8");
     assert.deepEqual(additions.at(-1).files, ["gui-Q8_0.gguf"]);
@@ -262,6 +279,34 @@ async function browserAcceptance(base, adapterPath) {
       assert(additions.at(-1).files.every(filename => filename.startsWith(folder + "/")));
     }
     await page.screenshot({ path: path.join(root, "library-cached.png"), fullPage: true });
+
+    await openAdd();
+    const input = page.locator("#model-source"), options = page.locator("#model-source-suggestions").getByRole("option");
+    await input.fill(`https://hf.co/fixture/components/tree/${commit}`);
+    await options.filter({ hasText: "text_encoder" }).click();
+    await options.filter({ hasText: "config.json" }).waitFor();
+    const folderUrl = await input.inputValue();
+    await input.pressSequentially("Mo");
+    await options.filter({ hasText: "model.safetensors" }).waitFor();
+    assert.equal(await options.count(), 1);
+    const ime = await page.context().newCDPSession(page);
+    await ime.send("Input.imeSetComposition", { text: "d", selectionStart: 1, selectionEnd: 1 });
+    await ime.send("Input.insertText", { text: "d" });
+    await ime.detach();
+    assert.equal(await input.inputValue(), folderUrl + "Mod");
+    await options.filter({ hasText: "model.safetensors" }).waitFor();
+    await options.click();
+    assert.equal(await input.inputValue(), `https://hf.co/models/fixture/components/blob/${commit}/text_encoder/model.safetensors`);
+    await input.fill(`https://hf.co/fixture/components/tree/${commit}`);
+    await options.filter({ hasText: "text_encoder" }).click();
+    await options.filter({ hasText: "config.json" }).waitFor();
+    const nextQuery = page.waitForResponse(response => response.url().startsWith(`${base}/api/sources/complete?`));
+    await input.fill(folderUrl + "nested");
+    const replaced = new URL((await nextQuery).url()).searchParams;
+    assert.equal(replaced.get("q"), folderUrl + "nested");
+    assert.equal(replaced.has("prefix"), false);
+    await page.locator("#add-model-dialog").getByRole("button", { name: "Cancel" }).click();
+    checks.push("selected URL folders support typed and composed prefixes; replacing the URL browses the new folder");
 
     await openAdd();
     await page.getByRole("button", { name: "Server path", exact: true }).click();
@@ -322,9 +367,9 @@ async function main() {
   const env = { ...process.env, HF_ENDPOINT: `http://127.0.0.1:${mock.address().port}`, HF_TOKEN: "library-fixture-token",
     HF_HOME: path.join(root, "hf-home"), HF_HUB_CACHE: cache, NO_PROXY: "127.0.0.1,localhost", no_proxy: "127.0.0.1,localhost" };
   for (const key of ["CLUMSY_TRACE_FILE", "CLUMSY_PLACEMENT", "CLUMSY_INFERENCE_API_KEY", "HF_HUB_OFFLINE", "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"]) delete env[key];
-  const server = spawn(process.env.CLUMSY_INFERENCE_BIN || path.join(workspace, "target/debug/clumsy-inference"),
+  const server = spawn(path.resolve(process.env.CLUMSY_INFERENCE_BIN || path.join(workspace, "target/debug/clumsy-inference")),
     ["serve", "--listen", "127.0.0.1:0", "--profiles-dir", path.join(root, "profiles")],
-    { cwd: workspace, env, stdio: ["ignore", "ignore", "pipe"] });
+    { cwd: root, env, stdio: ["ignore", "ignore", "pipe"] });
   let log = ""; server.stderr.on("data", chunk => { log += chunk; });
   const exited = once(server, "exit");
   let base;
@@ -354,8 +399,7 @@ async function main() {
     async function add(value, expected = 202) {
       await pause(350); return api("/api/library", value, expected);
     }
-    async function finish(result) {
-      if (!result.job) return result.entry;
+    async function terminalJob(result) {
       const deadline = Date.now() + 12000;
       let job;
       do {
@@ -363,7 +407,14 @@ async function main() {
         if (!["running", "cancelling"].includes(job.state)) break;
         await pause(25);
       } while (Date.now() < deadline);
+      return job;
+    }
+    async function finish(result) {
+      if (!result.job) return result.entry;
+      const job = await terminalJob(result);
       assert.equal(job.state, "succeeded", JSON.stringify(job));
+      assert.equal(job.progress.revision, job.result.resolved_revision);
+      assert.deepEqual(job.progress.assets.map(asset => asset.name).sort(), [...result.entry.files].sort());
       const entry = (await api("/api/library")).items.find(item => item.id === result.entry.id);
       assert(entry, "completed acquisition remains in the Library");
       assert.equal(entry.availability, "downloaded"); assert.equal(entry.can_delete_files, true);
@@ -417,20 +468,27 @@ async function main() {
     assert.deepEqual(payloads(standard.id), []);
     await api("/api/models/resolve", { model: "@chat" }, 400);
     assert.equal((await complete("@chat", "library")).items.find(item => item.value === "@chat").cached, false);
+    standard.versions.get(commit).get("model.safetensors").failOnce = true;
     const chat = await finish(await add({ alias: "chat", source: standard.id, download: true }));
     assert.equal(chat.local_path, knownSnapshot(standard.id));
-    assert.deepEqual(payloads(standard.id), ["model.safetensors"]);
+    assert.deepEqual(payloads(standard.id), ["model.safetensors", "model.safetensors"],
+      "the same Library job retries a transient GET failure");
     assert.equal(fs.existsSync(path.join(chat.local_path, "README.md")), false);
     const noRepeat = requests.length;
     const cached = await add({ alias: "chat", source: standard.id, download: true }, 200);
     assert.equal(cached.job, null); assert.deepEqual(payloads(standard.id, noRepeat), []);
     assert.equal((await complete("@chat", "library")).items.find(item => item.value === "@chat").cached, true);
     const cacheOnlyStart = requests.length;
-    const cacheOnlyAlias = await add({ alias: "chat-cached", source: standard.id, download: false }, 200);
+    const cacheOnlyAlias = await add({ alias: "chat-cached", source: `https://hf.co/${standard.id}/tree/${commit}`, download: false }, 200);
+    assert.equal(cacheOnlyAlias.entry.requested_revision, commit);
+    await add({ alias: "chat-cached", source: standard.id, revision: "main", download: false }, 409);
+    await add({ alias: "chat-cached", source: standard.id, download: true }, 200);
+    assert.equal(requests.length, cacheOnlyStart, "a pinned URL shares the branch inspection and rechecks disk locally");
     assert.equal(cacheOnlyAlias.job, null); assert.equal(cacheOnlyAlias.entry.availability, "downloaded");
     assert.equal(cacheOnlyAlias.entry.local_path, chat.local_path);
     assert.deepEqual(payloads(standard.id, cacheOnlyStart), [], "registering a complete cached selection needs no tensor transfer or job");
     const cachedPlan = await inspect(standard.id);
+    assert.equal(cachedPlan.requested_revision, "main");
     assert(cachedPlan.files.filter(file => file.selected).every(file => file.cached), "reusing inspection metadata must refresh its file cache hints");
     assert.equal(cachedPlan.files.find(file => file.path === "README.md").cached, false);
     checks.push("canonical selection, registration without transfer, tracked download and idempotent cache reuse");
@@ -460,14 +518,42 @@ async function main() {
     assert(q8.local_path.endsWith("/model-Q8_0.gguf"));
     assert.deepEqual(payloads("fixture/variants"), ["model-Q8_0.gguf"]);
     await add({ alias: "q8", source: "fixture/variants", files: ["model-Q4_K_M.gguf"], entrypoint: "model-Q4_K_M.gguf", download: true }, 409);
-    const exact = await finish(await add({ alias: "q4", source: "fixture/variants/model-Q4_K_M.gguf", download: true }));
+    const q4 = { alias: "q4", source: "fixture/variants/model-Q4_K_M.gguf", download: true };
+    const weight = repos.get("fixture/variants").versions.get(commit).get("model-Q4_K_M.gguf");
+    weight.shortOnce = true;
+    const failed = await terminalJob(await add(q4));
+    assert.equal(failed.state, "failed", JSON.stringify(failed));
+    assert.match(failed.error, /download size mismatch/);
+    assert.equal(fs.existsSync(path.join(cache, "models--fixture--variants", "blobs", weight.oid)), false);
+    const exact = await finish(await add(q4));
+    checks.push("short Library GET is rejected before cache publication and a fresh job can retry");
     assert(exact.local_path.endsWith("/model-Q4_K_M.gguf"));
     const split = await finish(await add({ alias: "split", source: "fixture/variants/split-Q8_0-00002-of-00002.gguf", download: true }));
     assert(split.local_path.endsWith("/split-Q8_0-00002-of-00002.gguf"));
-    assert.deepEqual(payloads("fixture/variants"), ["model-Q4_K_M.gguf", "model-Q8_0.gguf", "split-Q8_0-00001-of-00002.gguf", "split-Q8_0-00002-of-00002.gguf"]);
+    assert.deepEqual(payloads("fixture/variants"), ["model-Q4_K_M.gguf", "model-Q4_K_M.gguf", "model-Q8_0.gguf", "split-Q8_0-00001-of-00002.gguf", "split-Q8_0-00002-of-00002.gguf"]);
     await add({ alias: "partial-split", source: "fixture/variants", files: ["split-Q8_0-00001-of-00002.gguf"], entrypoint: "split-Q8_0-00001-of-00002.gguf", download: true }, 400);
     await add({ alias: "ambiguous", source: "fixture/variants", files: ["model-Q8_0.gguf", "model-Q4_K_M.gguf"], entrypoint: "", download: false }, 400);
     checks.push("explicit GGUF selection, exact-file shortcuts, numbered siblings and immutable alias bindings");
+
+    const nested = { alias: "nested", source: "fixture/nested", subfolder: "weights", files: ["weights/a.gguf"], entrypoint: "weights/a.gguf", download: false };
+    await add(nested, 200);
+    for (const location of ["blob/main/weights/a.gguf", "tree/main"]) {
+      const form = modelManager(async (url, options) => {
+        const body = JSON.parse(options.body);
+        if (url !== "/api/library") return api(url, body);
+        const rejected = await api(url, body, 409);
+        throw new Error(rejected.error.code);
+      });
+      form.aliasInput = nested.alias; form.aliasTouched = true; form.downloadNow = false;
+      form.sourceInput = `https://hf.co/${nested.source}/${location}`;
+      await pause(350); await form.addSource();
+      if (form.currentInspection) {
+        form.selectedFiles = nested.files; form.sourceEntrypoint = nested.entrypoint;
+        await form.addSource();
+      }
+      assert.equal(form.addError, "library_alias_exists", location);
+    }
+    checks.push("dashboard exact and reviewed URL roots cannot replay a nested alias");
 
     const components = await inspect("fixture/components");
     assert.equal(components.requires_selection, true); assert.equal(components.groups.length, 2);
@@ -484,11 +570,27 @@ async function main() {
     assert.equal(speech.groups.length, 2);
     checks.push("independent component aliases share one snapshot and nested codecs require selection");
 
+    const shards = await inspect("fixture/adapter-shards");
+    assert(shards.requires_selection); assert.deepEqual(shards.groups, []);
+    const shardedAdapter = { alias: "raw-adapter", source: shards.source, files: Object.keys(adapterShards), entrypoint: "" };
+    await add({ ...shardedAdapter, kind: "adapter", download: true }, 400);
+    const index = "adapter_model.safetensors.index.json";
+    for (const kind of ["model", "adapter"]) {
+      await add({ ...shardedAdapter, kind, entrypoint: index, download: true }, 400);
+    }
+    assert.deepEqual(payloads(shards.source), []);
+    await add({ alias: "adapter-index", source: shards.source, files: [index], kind: "file", download: false }, 200);
+    await finish(await add({ ...shardedAdapter, kind: "directory", download: true }));
+    const both = await inspect("fixture/adapter-both");
+    assert.deepEqual(both.groups.map(group => group.files), [["adapter_config.json", "adapter_model.safetensors"]]);
+    checks.push("only plain adapters are checkpoints; sharded adapters remain available as assets");
+
     const adapterPath = localAdapter();
     const beforeLocal = requests.length;
     const adapter = await api("/api/library", { alias: "adapter", source: adapterPath, download: false }, 200);
     assert.equal(adapter.entry.availability, "local"); assert.equal(adapter.entry.local_path, adapterPath);
-    const text = await api("/api/models/resolve", { model: "@chat", adapter: "@adapter", chat_assets: "@chat", overrides: { spec_type: "auto", spec_draft_model: "@chat" } });
+    const text = await api("/api/models/resolve", { model: "@chat", adapter: "@adapter", chat_assets: "@chat",
+      overrides: { cache_mode: "resident", spec_type: "auto", spec_draft_model: "@chat" } });
     assert.equal(text.form_values.model, chat.local_path); assert.equal(text.form_values.adapter, adapterPath);
     assert.equal(text.form_values.chat_assets, chat.local_path); assert.equal(text.form_values.overrides.spec_draft_model, chat.local_path);
     assert.equal(text.form_values.served_model_name, "@chat+@adapter");
@@ -520,19 +622,31 @@ async function main() {
     assert(hubRepos.items.some(item => item.value === "fixture/standard"));
     checks.push("repository and org/repo/file completion with acquired-file cache hints");
 
-    const pendingPlan = await inspect("fixture/standard");
+    const shadow = path.join(root, standard.id);
+    fs.mkdirSync(shadow, { recursive: true });
+    const bare = await add({ alias: "bare", source: standard.id, download: false }, 200);
+    assert.equal(bare.entry.local_path, shadow);
+    const manager = modelManager((url, options) => api(url, options?.body && JSON.parse(options.body)));
+    manager.$refs = { addDialog: { close() {} } };
+    manager.sourceInput = `https://hf.co/${standard.id}/tree/main`;
+    manager.aliasInput = "pinned"; manager.aliasTouched = true;
+    await manager.addSource();
+    assert.equal(manager.currentInspection?.revision, commit, manager.addError);
     standard.versions.set(laterCommit, new Map([["other.gguf", { bytes: Buffer.from("new revision"), oid: "c".repeat(40) }]]));
     standard.current = laterCommit;
-    const pinned = await finish(await add({ alias: "pinned", source: standard.id, revision: pendingPlan.revision,
-      files: pendingPlan.selected_files, entrypoint: pendingPlan.entrypoint, download: true }, 200));
+    await manager.addSource();
+    assert.equal(manager.addError, "");
+    const pinned = manager.library.find(item => item.id === "pinned");
     assert.equal(pinned.local_path, chat.local_path); assert.equal(pinned.revision, commit);
+    assert.equal(pinned.requested_revision, commit);
+    checks.push("dashboard URL keeps its inspected pin despite a moving branch and a same-named local directory");
     await inspect("fixture/invalid-index", {}, 400);
     assert.deepEqual(payloads("fixture/invalid-index"), []);
     await add({ alias: "bad-path", source: "fixture/variants", files: ["../escape.gguf"], entrypoint: "../escape.gguf", download: false }, 400);
     await add({ alias: "bad-entry", source: "fixture/components", files: encoderFiles, entrypoint: "missing", download: false }, 400);
     await api("/api/models/resolve", { model: "@encoder/../outside" }, 400);
     await api("/api/models/resolve", { model: "@does-not-exist" }, 400);
-    checks.push("pinned revision survives moving branch and invalid indexes/paths/bindings fail before transfer");
+    checks.push("invalid indexes/paths/bindings fail before transfer");
 
     const finalStatus = await api("/api/status");
     assert.equal(finalStatus.instance_id, null); assert.equal(finalStatus.ready, false);

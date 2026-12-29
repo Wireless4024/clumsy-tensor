@@ -129,7 +129,7 @@ async fn load(args: &Args, world: &World, device: &Device) -> Result<(Training, 
         vocabulary: halves(vocab)?,
         attention: halves(config.attention.num_key_value_heads)?,
         delta: halves(config.delta.linear_num_key_heads)?,
-        mlp: halves(config.mlp.intermediate_size)?,
+        mlp: halves(config.mlp.intermediate_size.get())?,
     };
     let mut weights = Weights::for_layers(&file, &args.layers)?;
     weights.q8_frozen_rows = args.q8_frozen_rows;

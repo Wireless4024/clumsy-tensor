@@ -194,7 +194,7 @@ async fn matrix_scope_does_not_override_bias_other_parameters_or_buffers() -> Re
         check(Init::KaimingUniform { fan: Fan::In, gain: 1. }).await?;
         let vb = builder();
         assert_eq!(
-            vb.get_with_hints(&[3], "scale", Init::Const(2f32.into()))
+            vb.get(&[3], "scale", Init::Const(2f32.into()).into())
                 .await?
                 .as_slice::<f32>()?,
             [2.; 3]

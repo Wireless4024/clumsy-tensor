@@ -274,11 +274,12 @@ requests fail locally with `400 kv_capacity_exceeded`; queue exhaustion uses
 temperature-zero text request. `auto`, the default, uses the checkpoint's own
 MTP head when the load can use it, or the draft model when one is named; `none`
 loads no drafter; `draft-mtp` fails the load without a usable head and
-`draft-dspark` without a DSpark draft model. No request drafts while KV is
-backed off the device, which is `--cache-mode disk` always and `host` unless
-`--max-host-bytes` is 0: there `auto` loads no drafter and `draft-mtp` and
-`draft-dspark` are rejected. The default Host backing therefore loads no drafter.
-Use `--cache-mode resident` or `--max-host-bytes 0` when requesting drafting.
+`draft-dspark` without a DSpark draft model. Drafting requires non-FP8 KV
+without off-device backing. With `--kv-format fp8`, `--cache-mode disk` or
+`host` with a nonzero host budget, `auto` skips the checkpoint's head and
+explicit drafters and draft models are rejected. The default Host backing
+therefore loads no drafter. Use `--cache-mode resident` or `--max-host-bytes 0`
+with Host when requesting drafting.
 `--spec-draft-n-max` is the most proposals per
 round, at most 16; left unset, the caps are 4 for DSpark and 2 for a Qwen3.5
 MTP head or a Gemma 4 assistant. A SmolLM3 MTP head proposes one whatever the
@@ -293,9 +294,8 @@ checkpoint (a safetensors file, index or directory) gives its MTP head to a
 model that carries none, such as a GGUF file. For resident SmolLM3, use an
 external [MTP file or DSpark directory](../models/decoding.md#drafted-rounds).
 Either head accepts `--kv-format turboquant:6:4` for the target. An explicit
-donor must load; it is rejected with `--spec-type none` or with offload-enabled
-backing. A resident FP8 target can load the head but generates with ordinary
-steps. Only the head's tensors are read, but a directory or index needs every
+donor must load; `--spec-type none` also rejects it. Only the head's tensors
+are read, but a directory or index needs every
 shard present; naming the one shard that holds `mtp.*` avoids that. The load
 overrides are `spec_type`, `spec_draft_n_max` and `spec_draft_model`, and a
 saved profile keeps all three; `--spec-draft-model ""` or a `null` override
@@ -562,8 +562,9 @@ work can outlive cancellation as described in the [execution guide](execution.md
 With profiles enabled, accepting a download records a source hint in a separate
 `catalog.json` beside that source's preferences. This remembers downloaded-only
 and failed sources across restart without creating or replacing deployment
-settings. A profile can retain up to 64 distinct source/revision/subfolder hints;
-same-basename local paths still intentionally share preferences. These hints omit
+settings. A profile retains up to 64 distinct source/revision/subfolder hints.
+A new hint replaces the oldest at capacity without removing any registered model
+or preferences. Local paths with the same basename share preferences. Hints omit
 chat overrides and cache paths; the separate [model registry](#explicit-provider-model-management)
 captures those acquisition options for registered IDs. Neither record guarantees
 current availability. `--no-profile` keeps registration in memory and disables
@@ -1351,7 +1352,9 @@ temporary sampling. The `overrides` object accepts
 Other scalar overrides reject `null`; explicit zero/empty values are accepted
 only where their setting allows them. A complete placement object uses individual
 allocations if `weight_blocks` is omitted or `null`. An explicit `weight_block_mib`
-overrides the object's packing policy.
+overrides the object's packing policy. The form shows zero for disabled packing
+and the size in MiB for whole-MiB compact blocks. For fixed or fractional-MiB
+blocks, the scalar is unset; see `placement.weight_blocks` for the exact policy.
 
 The preview validates settings, streaming relationships and lane/request capacity.
 Model geometry, source assets, placement owners and device execution still need
@@ -1479,6 +1482,13 @@ an existing native bundle. Use `--revision`, `--subfolder`, `--cache-dir` and
 assets. Without the override, native embedded assets win over adjacent files.
 No chat format is synthesized. The output must not exist; export does not read
 or save serving profiles.
+
+With `ggml`, the CLI and server can copy a complete GGUF inventory into a
+native bundle without re-encoding. The model must declare every weight and
+have compatible chat assets. Omit `--quantize-weight` on the CLI. In the
+[Library](model-library.md#export-to-a-new-alias), choose **Copy unchanged**
+and use a source with embedded chat assets. Partial GGUF copies and
+re-encoding are rejected, including when progress reporting is enabled.
 
 For a complete Qwen3.5 or causal Gemma4 E2B image bundle, pass `export --images`.
 This loads and includes its declared visual weights, immutable constants and

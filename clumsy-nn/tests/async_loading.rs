@@ -286,6 +286,7 @@ async fn fp8_import_case_typed(
         FileRange {
             file: file.clone(),
             expected,
+            options: IoOptions::default(),
             offset: 0,
             destination: destination + 32..destination + 32 + payload_bytes,
             format: StorageFormat::Dense(DType::F8E4M3FN),
@@ -293,6 +294,7 @@ async fn fp8_import_case_typed(
         FileRange {
             file,
             expected,
+            options: IoOptions::default(),
             offset: payload_bytes as u64,
             destination: destination + layout.scale_offset()?
                 ..destination + layout.scale_offset()? + scales.len() * scale_dtype.size_in_bytes(),
@@ -468,6 +470,7 @@ async fn tensor_fp8_import_case(fixture: &Fixture, label: &str, offset: usize, s
         FileRange {
             file: file.clone(),
             expected,
+            options: IoOptions::default(),
             offset: codes.len() as u64,
             destination: offset..offset + 4,
             format: StorageFormat::Dense(DType::F32),
@@ -475,6 +478,7 @@ async fn tensor_fp8_import_case(fixture: &Fixture, label: &str, offset: usize, s
         FileRange {
             file,
             expected,
+            options: IoOptions::default(),
             offset: 0,
             destination: offset + 16..offset + 16 + codes.len(),
             format: StorageFormat::Dense(DType::F8E4M3FN),
@@ -842,7 +846,10 @@ fn rolling_capacity_preserves_aliases_of_unlisted_streamed_groups() -> Result<()
         let a = vb
             .pp("a")
             .with_group("unit", async |v| {
-                v.root().pp("other.layer0").get_weight(&[2, 2], "weight").await?;
+                v.root()
+                    .pp("other.layer0")
+                    .get_weight(&[2, 2], "weight", Default::default())
+                    .await?;
                 Ok(v.execution_group()?.unwrap())
             })
             .await?;
@@ -852,7 +859,7 @@ fn rolling_capacity_preserves_aliases_of_unlisted_streamed_groups() -> Result<()
                 for index in 0..2 {
                     v.root()
                         .pp(format!("expert.layer{index}"))
-                        .get_weight(&[2, 2], "weight")
+                        .get_weight(&[2, 2], "weight", Default::default())
                         .await?;
                 }
                 Ok(v.execution_group()?.unwrap())
@@ -860,11 +867,14 @@ fn rolling_capacity_preserves_aliases_of_unlisted_streamed_groups() -> Result<()
             .await?;
         vb.pp("c")
             .with_group("unit", async |v| {
-                v.root().pp("other.layer0").get_weight(&[2, 2], "weight").await?;
+                v.root()
+                    .pp("other.layer0")
+                    .get_weight(&[2, 2], "weight", Default::default())
+                    .await?;
                 for index in 2..5 {
                     v.root()
                         .pp(format!("expert.layer{index}"))
-                        .get_weight(&[2, 2], "weight")
+                        .get_weight(&[2, 2], "weight", Default::default())
                         .await?;
                 }
                 Ok(())
@@ -1018,7 +1028,10 @@ fn rolling_shared_backing_does_not_consume_duplicate_slots() -> Result<()> {
             if protected {
                 vb.pp("base")
                     .with_group("base", async |v| {
-                        v.root().pp("other.layer0").get_weight(&[2, 2], "weight").await
+                        v.root()
+                            .pp("other.layer0")
+                            .get_weight(&[2, 2], "weight", Default::default())
+                            .await
                     })
                     .await?;
             }
@@ -1028,7 +1041,10 @@ fn rolling_shared_backing_does_not_consume_duplicate_slots() -> Result<()> {
                     .with_group("decoder_layer", async |v| {
                         Ok((
                             v.execution_group()?.unwrap(),
-                            v.root().pp("other.layer0").get_weight(&[2, 2], "weight").await?,
+                            v.root()
+                                .pp("other.layer0")
+                                .get_weight(&[2, 2], "weight", Default::default())
+                                .await?,
                         ))
                     })
                     .await?;
@@ -1086,10 +1102,13 @@ fn shared_unit_admission_regression() -> Result<()> {
                 .with_group("expert", async |v| {
                     Ok((
                         v.execution_group()?.unwrap(),
-                        v.root().pp("other.layer0").get_weight(&[2, 2], "weight").await?,
+                        v.root()
+                            .pp("other.layer0")
+                            .get_weight(&[2, 2], "weight", Default::default())
+                            .await?,
                         v.root()
                             .pp(format!("expert.layer{index}"))
-                            .get_weight(&[2, 2], "weight")
+                            .get_weight(&[2, 2], "weight", Default::default())
                             .await?,
                     ))
                 })
@@ -1412,7 +1431,9 @@ async fn pipelined_staging_contention(device: Device, label: &str) -> Result<()>
     for index in 0..2 {
         weights.push(
             vb.pp(format!("expert.layer{index}"))
-                .with_group("expert", async |v| v.get_weight(&[2, 2], "weight").await)
+                .with_group("expert", async |v| {
+                    v.get_weight(&[2, 2], "weight", Default::default()).await
+                })
                 .await?,
         );
     }
@@ -1614,6 +1635,9 @@ fn unsupported_setup_and_whole_group_budgets_fail_before_payload() -> Result<()>
             [3., 4.]
         );
         assert_eq!(other.stats()?.cache.host_bytes, 24);
+        let reads = other.stats()?.source;
+        assert_eq!(reads.last_requested_policy, Some("staged"));
+        assert_eq!(reads.last_reason, None);
         assert_eq!(retained.stats()?.staging_bytes, [0]);
         Ok(())
     })
@@ -1737,7 +1761,7 @@ async fn encoded_contract(device: Device, label: &str, copy_stream: bool) -> Res
     assert!(weight.quantization().is_some());
     (weight.finish()).await?;
     assert_eq!(p.stats()?.source.payload_bytes, 68);
-    assert_eq!(p.stats()?.io.requests, 2);
+    assert_eq!(p.stats()?.source.requests, 2);
     assert_eq!(loader.stats()?.staging_bytes, [34]);
     assert!(p.stats()?.cache.peak_allocated_bytes[0] <= 68);
     println!("ASYNC_Q8_PASS {label}: two complete 34-byte chunks, one selected 68-byte expert, BF16 decode policy");
@@ -1984,7 +2008,10 @@ fn cuda_rolling_large_sources_overlap_fixture() -> Result<()> {
                 let (group, weight) = vb
                     .pp(format!("layer{i}"))
                     .with_group("decoder_layer", async |v| {
-                        Ok((v.execution_group()?.unwrap(), v.get_weight(&[bytes], "weight").await?))
+                        Ok((
+                            v.execution_group()?.unwrap(),
+                            v.get_weight(&[bytes], "weight", Default::default()).await?,
+                        ))
                     })
                     .await?;
                 groups.push(group);

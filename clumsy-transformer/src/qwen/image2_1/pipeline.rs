@@ -256,7 +256,7 @@ impl Pipeline {
         // row. The serving pipeline admits only dense BF16 VAE operands.
         let archive = &sources.decoder.weights;
         if archive.has_schema(clumsy_nn::STATE_METADATA_KEY) {
-            let inventory = archive.inspect_state()?;
+            let inventory = archive.saved_state()?;
             let kernel = inventory.state_info("post_quant_conv.weight")?;
             ensure!(
                 kernel.dtype == DType::BF16 && kernel.encoding.is_none(),

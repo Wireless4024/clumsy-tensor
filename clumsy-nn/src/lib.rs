@@ -24,6 +24,7 @@ mod batch;
 pub mod builtin;
 pub mod capture;
 mod checkpoint;
+mod conv;
 mod embedding;
 mod graph;
 mod groups;
@@ -145,6 +146,11 @@ pub use clumsy_tensor::{
     capture_scope,
     no_grad,
 };
+pub use conv::{
+    Conv,
+    ConvKernel,
+    ConvOptions,
+};
 pub use groups::{
     ResidencyGroup,
     ResidencyGroups,
@@ -177,6 +183,7 @@ pub use placement::{
     ExportOptions,
     ExportPlan,
     ExportReport,
+    ExportRequest,
     ExportStage,
     ExportStatus,
     ExportTensorPlan,
@@ -226,9 +233,11 @@ pub use value::{
 };
 pub use var_builder::{
     Backend,
+    BackendInfo,
     Initialization,
     Request,
     VarBuilder,
+    WeightOptions,
 };
 
 pub use adaptation::{
@@ -237,9 +246,12 @@ pub use adaptation::{
     LoraPlan,
 };
 pub use batch::BatchBuffer;
-pub use checkpoint::STATE_METADATA_KEY;
+pub use checkpoint::{
+    STATE_METADATA_KEY,
+    SavedState,
+    save_plain_safetensors,
+};
 pub use clumsy_nn_macros::{
-    Constructor,
     ModelConfiguration,
     module,
 };
@@ -281,11 +293,11 @@ pub use model::archive::{
     MetadataValue,
     SamplingHints,
     SourceArchive,
-    SourceIoStats,
     SourceRange,
     SourceShard,
     SourceTensor,
     TransformerCheckpointRecord,
+    is_asset_path,
 };
 pub use model::{
     LoadMode,
@@ -293,6 +305,7 @@ pub use model::{
     Model,
     ModelSpec,
     PlacementInventory,
+    Sidecar,
 };
 pub use module::{
     DynModule,

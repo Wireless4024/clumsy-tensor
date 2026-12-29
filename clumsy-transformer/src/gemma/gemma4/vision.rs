@@ -14,11 +14,15 @@
 // Changes: resident weight groups, immutable clipping state, checked real patch
 // prefixes and native full attention; explicit projected still-image outputs.
 use super::{
-    Norm,
+    Bf16RmsNorm,
     image::{
         ImageProcessor,
         PreparedImages,
     },
+};
+use crate::gated_mlp::{
+    Mlp,
+    MlpConfig,
 };
 use crate::image::product;
 use crate::rotary::{
@@ -37,6 +41,7 @@ use clumsy_nn::{
     Device,
     Linear,
     Module,
+    ModuleImpl,
     Placement,
     PlacementOwner,
     Result,
@@ -436,7 +441,7 @@ impl VisionEncoder {
             }
             hidden = hidden.to_dtype(DType::BF16).await?;
             trace("tower", &hidden);
-            hidden = super::norm(&hidden, None, c.block.rms_norm_eps).await?;
+            hidden = Bf16RmsNorm::unscaled(&hidden, c.block.rms_norm_eps).await?;
             trace("projector.norm", &hidden);
             hidden = self.projection.forward_single(&hidden).await?;
             trace("features", &hidden);
@@ -549,16 +554,24 @@ impl Clipped {
         })
         .await
     }
-    async fn forward(&self, input: &Tensor) -> Result<Tensor> {
+}
+#[clumsy_nn::module]
+impl ModuleImpl for Clipped {
+    async fn forward_impl_t(&self, [input]: &[Tensor; 1], train: bool) -> Result<Tensor> {
         let Some([input_min, input_max, output_min, output_max]) = &self.bounds else {
-            return self.linear.forward_single(input).await;
+            return self.linear.forward_single_t(input, train).await;
         };
         let input = clip(input, input_min, input_max).await?;
-        clip(&self.linear.forward_single(&input).await?, output_min, output_max).await
+        clip(
+            &self.linear.forward_single_t(&input, train).await?,
+            output_min,
+            output_max,
+        )
+        .await
     }
 }
-async fn norm(width: usize, eps: f32, v: VarBuilder) -> Result<Norm> {
-    let norm = Norm::load(
+async fn norm(width: usize, eps: f32, v: VarBuilder) -> Result<Bf16RmsNorm> {
+    let norm = Bf16RmsNorm::load_final(
         super::RmsConfig {
             hidden_size: width,
             rms_norm_eps: eps,
@@ -567,25 +580,23 @@ async fn norm(width: usize, eps: f32, v: VarBuilder) -> Result<Norm> {
     )
     .await?;
     ensure!(
-        norm.weight.quantization().is_none(),
+        norm.weight().quantization().is_none(),
         "Gemma vision norms must remain dense"
     );
     Ok(norm)
 }
 struct Block {
-    input_norm: Norm,
-    post_attention_norm: Norm,
-    pre_mlp_norm: Norm,
-    post_mlp_norm: Norm,
-    query_norm: Norm,
-    key_norm: Norm,
+    input_norm: Bf16RmsNorm,
+    post_attention_norm: Bf16RmsNorm,
+    pre_mlp_norm: Bf16RmsNorm,
+    post_mlp_norm: Bf16RmsNorm,
+    query_norm: Bf16RmsNorm,
+    key_norm: Bf16RmsNorm,
     query: Clipped,
     key: Clipped,
     value: Clipped,
     output: Clipped,
-    gate: Clipped,
-    up: Clipped,
-    down: Clipped,
+    mlp: Mlp<Clipped>,
 }
 impl Block {
     async fn load(v: VarBuilder, c: &BlockConfig, constants: &BTreeMap<String, DType>) -> Result<Self> {
@@ -605,30 +616,11 @@ impl Block {
                 key: Clipped::load(c.hidden_size, kv, c.use_clipped_linears, a.pp("k_proj"), constants).await?,
                 value: Clipped::load(c.hidden_size, kv, c.use_clipped_linears, a.pp("v_proj"), constants).await?,
                 output: Clipped::load(q, c.hidden_size, c.use_clipped_linears, a.pp("o_proj"), constants).await?,
-                gate: Clipped::load(
-                    c.hidden_size,
-                    c.intermediate_size,
-                    c.use_clipped_linears,
-                    m.pp("gate_proj"),
-                    constants,
-                )
-                .await?,
-                up: Clipped::load(
-                    c.hidden_size,
-                    c.intermediate_size,
-                    c.use_clipped_linears,
-                    m.pp("up_proj"),
-                    constants,
-                )
-                .await?,
-                down: Clipped::load(
-                    c.intermediate_size,
-                    c.hidden_size,
-                    c.use_clipped_linears,
-                    m.pp("down_proj"),
-                    constants,
-                )
-                .await?,
+                mlp: MlpConfig::new(c.hidden_size, c.intermediate_size, c.hidden_activation)?
+                    .load_with(m, async |input, output, v| {
+                        Clipped::load(input, output, c.use_clipped_linears, v, constants).await
+                    })
+                    .await?,
             })
         })
         .await
@@ -643,28 +635,23 @@ impl Block {
         observe: &mut impl FnMut(&str, &Tensor),
     ) -> Result<Tensor> {
         let count = input.layout().dim(0);
-        let norm = self.input_norm.forward(input).await?;
+        let norm = self.input_norm.forward_single(input).await?;
         observe("norm1", &norm);
-        let q = self.query.forward(&norm).await?;
-        let k = self.key.forward(&norm).await?;
-        let v = self.value.forward(&norm).await?;
+        let q = self.query.forward_single(&norm).await?;
+        let k = self.key.forward_single(&norm).await?;
+        let v = self.value.forward_single(&norm).await?;
         observe("q_proj", &q);
         observe("k_proj", &k);
         observe("v_proj", &v);
         let q = self
             .query_norm
-            .forward(&q.reshape(&[count, c.num_attention_heads, c.head_dim])?)
+            .forward_single(&q.reshape(&[count, c.num_attention_heads, c.head_dim])?)
             .await?;
         let k = self
             .key_norm
-            .forward(&k.reshape(&[count, c.num_key_value_heads, c.head_dim])?)
+            .forward_single(&k.reshape(&[count, c.num_key_value_heads, c.head_dim])?)
             .await?;
-        let v = super::norm(
-            &v.reshape(&[count, c.num_key_value_heads, c.head_dim])?,
-            None,
-            c.rms_norm_eps,
-        )
-        .await?;
+        let v = Bf16RmsNorm::unscaled(&v.reshape(&[count, c.num_key_value_heads, c.head_dim])?, c.rms_norm_eps).await?;
         observe("q_norm", &q);
         observe("k_norm", &k);
         observe("v_norm", &v);
@@ -679,20 +666,19 @@ impl Block {
         }
         .reshape(&[count, c.num_attention_heads * c.head_dim])?;
         observe("attention_raw", &attention);
-        let attention = self.output.forward(&attention).await?;
+        let attention = self.output.forward_single(&attention).await?;
         observe("attention", &attention);
-        let hidden = input.add(&self.post_attention_norm.forward(&attention).await?).await?;
+        let hidden = input
+            .add(&self.post_attention_norm.forward_single(&attention).await?)
+            .await?;
         observe("residual", &hidden);
-        let norm = self.pre_mlp_norm.forward(&hidden).await?;
+        let norm = self.pre_mlp_norm.forward_single(&hidden).await?;
         observe("norm2", &norm);
-        let gate = self.gate.forward(&norm).await?;
-        let up = self.up.forward(&norm).await?;
-        observe("gate", &gate);
-        observe("up", &up);
-        let gate = c.hidden_activation.forward_single(&gate).await?;
-        let mlp = self.down.forward(&gate.mul(&up).await?).await?;
-        observe("mlp", &mlp);
-        let hidden = hidden.add(&self.post_mlp_norm.forward(&mlp).await?).await?;
+        let mlp = self
+            .mlp
+            .forward_observed(&norm, false, ["gate", "up", "mlp"], observe)
+            .await?;
+        let hidden = hidden.add(&self.post_mlp_norm.forward_single(&mlp).await?).await?;
         observe("output", &hidden);
         Ok(hidden)
     }

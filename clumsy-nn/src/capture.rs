@@ -12,11 +12,11 @@ use crate::{
     Model,
     ModelSpec,
     ModuleImpl,
-    ModuleOutput,
     ModuleRegistry,
     ModuleSpec,
     Result,
     Rng,
+    SerializableModule,
     Tensor,
     ValueRef,
     VarBuilder,
@@ -94,28 +94,22 @@ impl AdaptationScope {
         recording::scope("lora_state", async {
             let output = result?;
             let plan = plan.context("missing adapted capture plan")?;
-            // Register actual handles after forward so automatic root input
-            // discovery is unchanged. Unused frozen names cannot match another
-            // model's different Tensor without a recorder identity error.
-            for info in plan
-                .retained_state()
-                .iter()
-                .filter(|info| info.role == crate::Role::Parameter)
-            {
-                state(&info.name, &store.get(&info.name)?)?;
-            }
             CONTEXT.with(|context| {
                 let mut state = context
                     .frozen_state
                     .try_borrow_mut()
                     .context("frozen capture state is borrowed")?;
                 let state = state.as_mut().context("missing NN capture session")?;
-                state.extend(
-                    plan.retained_state()
-                        .iter()
-                        .filter(|info| info.role == crate::Role::Parameter)
-                        .map(|info| info.name.clone()),
-                );
+                // Freeze only observed boundaries, but guard even unused names
+                // against a different model's trainable handles in this capture.
+                for info in plan
+                    .retained_state()
+                    .iter()
+                    .filter(|info| info.role == crate::Role::Parameter)
+                {
+                    recording::reserve_state(info.name.clone(), &store.get(&info.name)?)?;
+                    state.insert(info.name.clone());
+                }
                 Ok::<_, crate::Error>(())
             })?;
             Ok(output)
@@ -156,10 +150,6 @@ pub(crate) fn typed_forward<M: ModuleImpl>(
     inputs: &[Tensor],
     train: bool,
 ) -> impl core::future::Future<Output = Result<M::Output>> {
-    use crate::module::typed::{
-        checked_output,
-        parameters,
-    };
     in_context(move || {
         recording::scope(M::module_name(), async move {
             recording::evaluation(train)?;
@@ -174,27 +164,7 @@ pub(crate) fn typed_forward<M: ModuleImpl>(
             }
             CONTEXT.with(|context| context.module_depth.set(next));
             let _depth = Depth(previous);
-            let params = parameters::<M>(inputs)?;
-            // A placed module must fail admission before any weight loads.
-            if let Some(group) = module.execution_group() {
-                module.validate_placement_inputs(params)?;
-                group.check_execution(inputs, train)?;
-            }
-            if root {
-                for (name, value) in M::parameter_names().iter().zip(inputs) {
-                    input(name, value)?;
-                }
-            }
-            if let Some(store) = module.var_store() {
-                variables(store)?;
-            }
-            let value = checked_output::<M>(module.forward_impl_t(params, train).await?)?;
-            if root {
-                for (name, tensor) in M::output_names().iter().zip(value.as_tensors()) {
-                    output(name, tensor)?;
-                }
-            }
-            Ok(value)
+            crate::module::typed::run(module, inputs, train, root).await
         })
     })
 }
@@ -244,7 +214,7 @@ impl<T> Captured<T> {
             return Ok((spec, store));
         }
         ensure!(
-            spec.root.kind == "clumsy.graph" && spec.root.version == 1,
+            spec.root.kind == Graph::KEY && spec.root.version == Graph::VERSION,
             "anonymous capture state requires its captured graph recipe"
         );
         let mut graph: GraphConfig = serde_json::from_value(spec.root.config.clone())?;
@@ -324,11 +294,11 @@ fn reserve_explicit_state(
     names.extend(module.bindings.values().cloned());
     let variables = variables.pp(&module.scope).with_bindings(&module.bindings)?;
     match (module.kind.as_str(), module.version) {
-        ("clumsy.control.no_grad", 1) => {
+        (crate::builtin::WithoutGrad::KEY, crate::builtin::WithoutGrad::VERSION) => {
             let inner: ModuleSpec = serde_json::from_value(module.config.clone())?;
             reserve_explicit_state(&inner, &variables, names)?;
         }
-        ("clumsy.graph", 1) => {
+        (Graph::KEY, Graph::VERSION) => {
             let graph: GraphConfig = serde_json::from_value(module.config.clone())?;
             for state in &graph.state {
                 names.insert(variables.resolve(&state.name)?);
@@ -409,47 +379,6 @@ pub async fn with_capture<T: TensorOutputs>(
         })
         .await
 }
-/// Register canonical store handles once. Explicit aliases already share their
-/// provenance, so they must not be registered again as independent parameters.
-pub fn variables(store: &VarStore) -> Result<()> {
-    if !is_active() {
-        return Ok(());
-    }
-    for (name, entry) in store.entries() {
-        state(&name, entry.tensor())?;
-    }
-    Ok(())
-}
-/// Capture a native module with boundary names from its signature. Its ordinary
-/// forward implementation is traced through; no SerializableModule impl is needed.
-pub async fn module<M: crate::Module + ?Sized>(
-    module: &M,
-    inputs: &[Tensor],
-    store: &VarStore,
-) -> Result<Captured<M::Output>>
-where
-    M::Output: TensorOutputs,
-{
-    let signature = module.signature();
-    signature.validate()?;
-    ensure!(inputs.len() == signature.inputs.len(), "capture input count mismatch");
-    with_capture(async {
-        for (name, value) in signature.inputs.iter().zip(inputs) {
-            input(name, value)?;
-        }
-        variables(store)?;
-        let values = module.forward(inputs).await?;
-        ensure!(
-            values.as_tensors().len() == signature.outputs.len(),
-            "capture output count mismatch"
-        );
-        for (name, value) in signature.outputs.iter().zip(values.as_tensors()) {
-            output(name, value)?;
-        }
-        Ok(values)
-    })
-    .await
-}
 /// Opt-in pure native boundary: one module event, not its internal Tensor events.
 /// The supplied spec must reconstruct this actual module; factories are trusted code.
 pub async fn opaque(spec: &ModuleSpec, module: &DynModule, inputs: &[Tensor], train: bool) -> Result<Vec<Tensor>> {
@@ -499,7 +428,7 @@ fn graph(trace: recording::Trace, frozen: &BTreeSet<std::rc::Rc<str>>) -> Result
         }
         nodes.push(GraphNode {
             name: name.clone(),
-            module: ModuleSpec::typed::<crate::builtin::Detach>(crate::builtin::Empty {})?,
+            module: crate::builtin::Recorded(recording::builtin::Detach {}).spec()?,
             inputs: vec![ValueRef::state(&boundary.name)],
         });
         references[boundary.value] = Some(ValueRef::node(name));
@@ -513,7 +442,7 @@ fn graph(trace: recording::Trace, frozen: &BTreeSet<std::rc::Rc<str>>) -> Result
             bindings: node.operation.bindings,
         };
         if !node.gradients {
-            module = ModuleSpec::new("clumsy.control.no_grad", 1, module)?;
+            module = ModuleSpec::typed::<crate::builtin::WithoutGrad>(module)?;
         }
         let inputs = node
             .inputs

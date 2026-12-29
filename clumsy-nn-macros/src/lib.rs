@@ -1,4 +1,4 @@
-//! Derive configuration constructors and typed module metadata, not numerical behavior or arbitrary Rust graphs.
+//! Derive JSON configuration and typed module metadata, not numerical behavior or arbitrary Rust graphs.
 //! <https://doc.rust-lang.org/reference/procedural-macros.html>
 use proc_macro::TokenStream;
 use proc_macro2::TokenStream as Tokens;
@@ -12,7 +12,6 @@ use syn::{
     Lit,
     LitStr,
     Pat,
-    Path,
     PathArguments,
     ReturnType,
     Safety,
@@ -28,7 +27,6 @@ use syn::{
     punctuated::Punctuated,
 };
 
-mod constructor;
 mod model_configuration;
 
 /// Compose named module configs into one JSON object. Each field independently
@@ -42,42 +40,9 @@ pub fn derive_model_configuration(input: TokenStream) -> TokenStream {
         .into()
 }
 
-/// Generate `pub fn new(...) -> Self` for a struct with named fields.
-///
-/// Fields become arguments in declaration order, using their declared types.
-/// `#[ctor(default)]` omits a field from the arguments and initializes it with
-/// `Default::default()`. Only defaulted field types need to implement `Default`;
-/// existing generic parameters and where clauses are preserved.
-/// This does not generate loading, validation, or deserialization behavior.
-///
-/// ```
-/// use clumsy_nn_macros::Constructor;
-///
-/// #[derive(Constructor)]
-/// struct Config {
-///     hidden_size: usize,
-///     intermediate_size: usize,
-///     #[ctor(default)]
-///     label: String,
-/// }
-///
-/// let config = Config::new(16, 24);
-/// assert_eq!((config.hidden_size, config.intermediate_size), (16, 24));
-/// assert!(config.label.is_empty());
-/// ```
-#[proc_macro_derive(Constructor, attributes(ctor))]
-pub fn derive_constructor(input: TokenStream) -> TokenStream {
-    match constructor::expand(parse_macro_input!(input as syn::DeriveInput)) {
-        Ok(tokens) => tokens.into(),
-        Err(error) => error.into_compile_error().into(),
-    }
-}
-
 #[derive(Default)]
 struct Options {
-    state: Option<Expr>,
     outputs: Option<Vec<LitStr>>,
-    crate_path: Option<Path>,
 }
 impl Parse for Options {
     fn parse(input: ParseStream<'_>) -> syn::Result<Self> {
@@ -93,23 +58,7 @@ impl Parse for Options {
                 let names = Punctuated::<LitStr, Token![,]>::parse_terminated(&content)?;
                 options.outputs = Some(names.into_iter().collect());
             } else {
-                input.parse::<Token![=]>()?;
-                if key == "state" {
-                    if options.state.is_some() {
-                        return Err(syn::Error::new_spanned(key, "duplicate state expression"));
-                    }
-                    options.state = Some(input.parse()?);
-                } else if key == "crate_path" {
-                    if options.crate_path.is_some() {
-                        return Err(syn::Error::new_spanned(key, "duplicate crate path"));
-                    }
-                    options.crate_path = Some(input.parse()?);
-                } else {
-                    return Err(syn::Error::new_spanned(
-                        key,
-                        "expected state, outputs(...), or crate_path",
-                    ));
-                }
+                return Err(syn::Error::new_spanned(key, "expected outputs(...)"));
             }
             if !input.is_empty() {
                 input.parse::<Token![,]>()?;
@@ -124,8 +73,7 @@ impl Parse for Options {
 /// The primary method takes a third bool parameter and forwards it to child modules.
 /// A mode-independent forward_impl shorthand is lowered to forward_impl_t.
 /// `outputs("name", ...)` overrides result labels. Builder-created weights supply
-/// capture names without retaining a store. `state = self.store` is an optional
-/// legacy fallback; `crate_path` supports a renamed NN crate.
+/// capture names without retaining a store.
 #[proc_macro_attribute]
 pub fn module(attributes: TokenStream, item: TokenStream) -> TokenStream {
     let options = parse_macro_input!(attributes as Options);
@@ -183,7 +131,7 @@ fn expand(mut item: ItemImpl, options: Options) -> syn::Result<Tokens> {
                 matches!(
                     value.sig.ident.to_string().as_str(),
                     "parameter_names" | "output_names" | "module_name"
-                ) || (options.state.is_some() && value.sig.ident == "var_store")
+                )
             }
             _ => false,
         };
@@ -357,7 +305,6 @@ fn expand(mut item: ItemImpl, options: Options) -> syn::Result<Tokens> {
         ));
     }
     unique(&outputs)?;
-    let runtime = options.crate_path.unwrap_or_else(|| parse_quote!(::clumsy_nn));
     if sig.inputs.len() == 3 {
         let FnArg::Typed(train) = &sig.inputs[2] else {
             unreachable!()
@@ -382,11 +329,6 @@ fn expand(mut item: ItemImpl, options: Options) -> syn::Result<Tokens> {
     };
     let parsed: ItemImpl = syn::parse2(quote! { impl #trait_path for #self_ty { #metadata } })?;
     item.items.extend(parsed.items);
-    if let Some(state) = options.state {
-        item.items.push(parse_quote! {
-            fn var_store(&self) -> ::core::option::Option<&#runtime::VarStore> { ::core::option::Option::Some(&(#state)) }
-        });
-    }
     Ok(quote!(#item))
 }
 
@@ -407,8 +349,8 @@ mod tests {
         assert!(!text.contains("unsafe"));
     }
     #[test]
-    fn training_arrays_and_state_have_one_body() {
-        let options = syn::parse_str("state = self.store, outputs(\"same\", \"scaled\")").unwrap();
+    fn training_arrays_have_one_body() {
+        let options = syn::parse_str("outputs(\"same\", \"scaled\")").unwrap();
         let text = expand(parse_quote! {
             impl<T: Clone> ModuleImpl for Network<T> {
                 async fn forward_impl_t(&self, [xs]: &[Tensor; 1], train: bool) -> Result<[Tensor; 2]> { body(xs, train).await }
@@ -416,7 +358,6 @@ mod tests {
         }, options).unwrap().to_string();
         assert_eq!(text.matches("body (xs , train) . await").count(), 1);
         assert!(text.contains("fn forward_impl_t"));
-        assert!(text.contains("fn var_store"));
         assert!(text.contains("type Output = [Tensor ; 2]"));
         assert!(
             !text.contains("fn forward_impl ("),
@@ -425,6 +366,7 @@ mod tests {
     }
     #[test]
     fn invalid_authoring_contracts_are_rejected() {
+        assert!(syn::parse_str::<Options>("state = self.store").is_err());
         for method in [
             "async fn forward_impl_t(&self, [xs]: &[Tensor; 1]) -> Result<Tensor> { todo!() }",
             "async fn forward_impl(&self, xs: &[Tensor; 1]) -> Result<Tensor> { todo!() }",

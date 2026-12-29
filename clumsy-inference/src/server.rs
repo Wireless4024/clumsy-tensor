@@ -25,9 +25,9 @@ use clumsy_transformer::decoder::{
     RequestId,
     Sampling,
 };
+use clumsy_transformer::pretrained;
 use clumsy_transformer::progress::LoadProgress;
 use clumsy_transformer::{
-    AdapterSource,
     AutoGenerator,
     HubRuntime,
     ModelLoadOptions,
@@ -95,13 +95,17 @@ mod auth;
 mod catalog;
 mod chat_completions;
 mod configuration;
+mod controls;
 mod embeddings;
 mod engine;
 mod extensions;
 mod fifo;
+#[cfg(test)]
+mod fixture;
 mod hub_search;
 mod image_generation;
 mod image_profiles;
+mod lane;
 mod library;
 mod library_exports;
 mod lifecycle;
@@ -109,13 +113,17 @@ mod local_api;
 mod management_discovery;
 mod media;
 mod models;
+#[cfg(any(feature = "audio-io", feature = "image-io"))]
+mod multipart;
 mod openai;
 mod output;
 mod presets;
 mod profiles;
+mod query;
 mod reasoning;
 mod residency;
 mod resources;
+mod response;
 mod routes;
 mod schema;
 mod sessions;
@@ -127,6 +135,8 @@ mod tools;
 mod transport;
 mod tuning;
 
+const DEFAULT_MAX_OUTPUT_TOKENS: u32 = 128;
+
 use engine::{
     Command,
     Event,
@@ -134,6 +144,7 @@ use engine::{
     Output,
     Prepared,
 };
+use lane::Managed;
 use lifecycle::{
     Controller,
     ModelState,
@@ -251,7 +262,8 @@ pub(crate) struct Serve {
     #[arg(long, default_value_t = configuration::LoadOptions::default().prefill_chunk_size)]
     prefill_chunk_size: std::num::NonZeroUsize,
     /// Drafter for a lone greedy request: auto uses the draft model when one is named, else the
-    /// checkpoint's MTP head when it has one.
+    /// checkpoint's MTP head when available. FP8 KV or off-device KV backing disables automatic
+    /// drafting and rejects explicit drafters and draft models.
     #[arg(long, value_enum, default_value_t = configuration::SpecType::Auto)]
     spec_type: configuration::SpecType,
     /// Most tokens the drafter proposes per round, 1 to 16 [default: 4 for a DSpark draft model, 2
@@ -268,9 +280,9 @@ pub(crate) struct Serve {
     /// Includes body readers, preprocessing, compaction, queued and running work.
     #[arg(long, default_value_t = 16)]
     max_pending_requests: usize,
-    #[arg(long, default_value_t = configuration::LoadOptions::default().revision)]
+    #[arg(long, default_value = "main")]
     revision: String,
-    #[arg(long, default_value_t = configuration::LoadOptions::default().subfolder)]
+    #[arg(long, default_value = "")]
     subfolder: String,
     #[arg(long)]
     cache_dir: Option<PathBuf>,
@@ -306,6 +318,7 @@ impl Serve {
                 .map(|budget_mib| StreamingSource::Pinned { budget_mib })
         };
         Some(LoadRequest {
+            registered: false,
             model: self.model.clone()?,
             chat_assets: self.chat_assets.clone(),
             adapter: self.adapter.clone(),
@@ -358,6 +371,23 @@ impl Serve {
     }
 }
 
+fn parse_device(device: &str) -> Result<DeviceSelector, ApiError> {
+    device
+        .parse()
+        .map_err(|e: anyhow::Error| ApiError::invalid("device", e.to_string()))
+}
+
+/// Saved intent is portable. Check the executable before claiming numerical work.
+fn compiled_device(selector: DeviceSelector) -> Result<DeviceSelector, ApiError> {
+    if !selector.is_compiled() {
+        return Err(ApiError::invalid(
+            "device",
+            "the selected backend is not compiled into this executable",
+        ));
+    }
+    Ok(selector)
+}
+
 #[derive(Clone, Debug)]
 struct ApiError {
     status: StatusCode,
@@ -401,6 +431,15 @@ impl ApiError {
             retry_after_eviction: false,
         }
     }
+    fn source_field(field: &'static str, error: pretrained::SourceError) -> Self {
+        let param = match error {
+            pretrained::SourceError::Identifier(_) => field,
+            pretrained::SourceError::Revision(_) => "revision",
+            pretrained::SourceError::Subfolder(_) => "subfolder",
+        };
+        Self::invalid(param, error.to_string())
+    }
+
     fn invalid(param: &'static str, message: impl Into<String>) -> Self {
         Self {
             status: StatusCode::BAD_REQUEST,
@@ -587,21 +626,6 @@ struct Ready {
     model_max_seq_len: usize,
     images: Option<Rc<dyn clumsy_transformer::image::ImageInput>>,
 }
-impl Ready {
-    fn request_sampling(
-        &self,
-        temperature: Option<f64>,
-        top_p: Option<f64>,
-        seed: Option<u64>,
-    ) -> Result<Sampling, ApiError> {
-        Sampling::new(
-            temperature.unwrap_or(self.sampling.temperature()),
-            top_p.unwrap_or(self.sampling.top_p()),
-            seed,
-        )
-        .map_err(|e| ApiError::invalid(e.parameter, e.to_string()))
-    }
-}
 #[derive(Default, Serialize)]
 struct RuntimeStatus {
     active_lanes: usize,
@@ -619,7 +643,7 @@ struct Shared {
     pub(super) images: image_generation::Manager,
     pub(super) embeddings: embeddings::Manager,
     artifacts: RefCell<tools::ArtifactStore>,
-    output_budget: std::sync::Arc<output::Budget>,
+    output_budget: output::Budget,
     routes: routes::Routes,
     hub_search: hub_search::Manager,
     discovery: management_discovery::Snapshot,
@@ -731,7 +755,12 @@ impl std::ops::Deref for Service {
     }
 }
 impl Service {
-    fn new(shared: Rc<Shared>, options: &configuration::LoadOptions, configuration: Value) -> Rc<Self> {
+    fn new(
+        shared: Rc<Shared>,
+        options: &configuration::LoadOptions,
+        source: Option<&profiles::catalog::SourceRequest>,
+        configuration: Value,
+    ) -> Rc<Self> {
         let instance_id = shared.serial();
         let progress = LoadProgress::default();
         progress.stage("starting");
@@ -743,8 +772,10 @@ impl Service {
             phase: Cell::new(ModelState::Loading),
             configuration: RefCell::new(configuration),
             model: options.served_id(),
-            cache_dir: options.cache_dir.clone(),
-            source_paths: lifecycle::source_paths(options),
+            cache_dir: source.and_then(|source| source.cache_dir.clone()),
+            source_paths: source
+                .map(|source| lifecycle::source_paths(source, options))
+                .unwrap_or_default(),
             accepts_images: options.images,
             cache_mode: options.cache_mode,
             max_seq_len: Cell::new(
@@ -962,7 +993,7 @@ pub(crate) async fn run(options: Serve, matches: &clap::ArgMatches) -> Result<()
         .stdin_json
         .then(|| clumsy_runtime::spawn(terminal::run(controller.clone(), options.no_http)));
     let mut shutdown = Box::pin(shutdown_signal().fuse());
-    let mut stop = Box::pin(shutdown_requested.fuse());
+    let mut stop = shutdown_requested.fuse();
     let accept = || async {
         match &listener {
             Some(listener) => listener.accept().await,
@@ -1046,86 +1077,23 @@ async fn shutdown_signal() -> std::io::Result<()> {
     }
 }
 
-async fn resolve_source(profile: &profiles::Profile, service: &Service) -> Result<PretrainedSource> {
-    let options = &profile.options;
-    PretrainedSource::resolve(
-        &options.model,
-        PretrainedOptions {
-            revision: options.revision.clone(),
-            subfolder: options.subfolder.clone(),
-            cache_dir: options.cache_dir.clone(),
-            local_files_only: options.offline,
-            progress: Some(service.progress.clone()),
-            hub_runtime: HubRuntime::CurrentTokio,
-            ..Default::default()
-        },
-    )
-    .await
-}
-
-/// Resolve a named adapter beside its model: the same cache, offline setting and
-/// progress handle, at its own revision.
-async fn resolve_adapter(
-    adapter: &str,
-    revision: Option<&str>,
-    cache_dir: Option<&Path>,
-    offline: bool,
-    progress: LoadProgress,
-) -> Result<AdapterSource> {
-    progress.stage("resolving_adapter");
-    AdapterSource::resolve(
-        adapter,
-        PretrainedOptions {
-            revision: revision.unwrap_or("main").to_owned(),
-            cache_dir: cache_dir.map(Path::to_path_buf),
-            local_files_only: offline,
-            progress: Some(progress),
-            hub_runtime: HubRuntime::CurrentTokio,
-            ..Default::default()
-        },
-    )
-    .await
-    .with_context(|| format!("resolve adapter {adapter}"))
-}
-
-/// A local source keeps its meaning from another working directory.
-fn source_identity(source: &str) -> Result<String> {
-    let path = Path::new(source);
-    Ok(if path.is_file() || path.is_dir() {
-        std::env::current_dir()?.join(path).to_string_lossy().into_owned()
-    } else {
-        source.to_owned()
-    })
-}
-
-async fn load_and_generate(
+async fn load_text_model(
     profile: &profiles::Profile,
     prepared_source: Option<Box<PretrainedSource>>,
     save_profile: bool,
-    service: Rc<Service>,
+    service: &Rc<Service>,
     models: Rc<RefCell<profiles::models::Registry>>,
-) -> Result<()> {
+) -> Result<residency::TextWorker> {
     let options = &profile.options;
-    let (generator, receiver, recipe, generation_defaults, effective, adapter_commit) =
+    let selection = &profile.selection;
+    let (generator, receiver, recipe, generation_defaults, effective, resolved_revision, adapter_commit) =
         observability::trace("inference.load", async {
             // The adapter is checked before this load resolves its model, so a refusal
             // costs no base acquisition. A split GGUF set arrives already opened.
-            let adapter = match &options.adapter {
-                Some(adapter) => Some(
-                    resolve_adapter(
-                        adapter,
-                        options.adapter_revision.as_deref(),
-                        options.cache_dir.as_deref(),
-                        options.offline,
-                        service.progress.clone(),
-                    )
-                    .await?,
-                ),
-                None => None,
-            };
+            let adapter = selection.acquire_adapter(service.progress.clone()).await?;
             let source = match prepared_source {
                 Some(source) => *source,
-                None => resolve_source(profile, &service).await?,
+                None => PretrainedSource::from_source(selection.checkpoint(service.progress.clone())).await?,
             };
             let config = source.config();
             service.configuration.borrow_mut()["capabilities"] = configuration::capabilities(config);
@@ -1150,7 +1118,7 @@ async fn load_and_generate(
             service.max_seq_len.set(context);
             let vocab_size = config.vocab_size();
             let model_max_seq_len = config.max_seq_len();
-            let tokenizer = Rc::new(match &options.chat_assets {
+            let tokenizer = Rc::new(match &selection.chat_assets {
                 Some(directory) => ChatTokenizer::load(directory)
                     .with_context(|| format!("load chat assets from {}", directory.display()))?,
                 None => source.load_chat_tokenizer().await.context(
@@ -1186,9 +1154,10 @@ async fn load_and_generate(
                 )
                 .await?;
             if service.tuning.active() {
+                let identity = selection.request()?;
                 let mut workload = json!({
-                    "source": source_identity(&options.model)?, "revision": resolved_revision,
-                    "subfolder": options.subfolder,
+                    "source": identity.model, "revision": resolved_revision,
+                    "subfolder": selection.subfolder(),
                     "metadata": plan.source_metadata()?,
                     "kv_format": kv_format.to_string(), "images": options.images,
                     "weight_budget_mib": options.weight_budget_mib,
@@ -1200,9 +1169,9 @@ async fn load_and_generate(
                 // belongs to the identity. Without one the key is absent and the identity
                 // is that of the model alone. A profile holds one history: the same base
                 // under another adapter, or under none, replaces it.
-                if let (Some(named), Some(adapter)) = (&options.adapter, &adapter) {
+                if let (Some(named), Some(adapter)) = (&identity.adapter, &adapter) {
                     workload["adapter"] = json!({
-                        "source": source_identity(named)?, "revision": adapter.resolved_revision(),
+                        "source": named, "revision": adapter.resolved_revision(),
                         "rank": adapter.file().rank(), "modules": adapter.file().modules(),
                     });
                 }
@@ -1223,24 +1192,24 @@ async fn load_and_generate(
                 generation_limits: clumsy_transformer::decoder::GenerationLimits {
                     max_batch_tokens: options.max_batch_tokens,
                     max_queued_tokens: options.max_queued_tokens,
-                    max_queued_requests: service.capacity,
+                    ..Default::default()
                 },
             });
-            let (generator, receiver) = recipe.load(&service).await?;
+            let (generator, receiver) = recipe.load(service).await?;
             let tools_protocol = service.ready()?.tools;
             let tools_error = service.require_tools().err();
             let tools_supported = tools_error.is_none();
             let mut available_tools = vec![json!({"type":"text_artifact","max_title_bytes":tools::MAX_TITLE_BYTES,"max_text_bytes":tools::MAX_TEXT_BYTES})];
             if cfg!(feature="image-io") && service.can_release.get() {
-                available_tools.push(json!({"type":"image_generation","size":"512x512","max_tool_calls":1,
+                available_tools.push(json!({"type":"image_generation","size":tools::image::SIZE,"max_tool_calls":tools::image::MAX_CALLS,
                     "tool_residency":"release_replay","requires_configured_image_pipeline":true}));
             }
             service.configuration.borrow_mut()["capabilities"]["tools"] = json!({
                 "supported":tools_supported,"protocol":if tools_protocol {Some("qwen3_xml")} else {None},
                 "available":available_tools,
-                "default_max_tool_calls":2,"max_tool_calls":tools::MAX_CALLS,"images":false,
+                "default_max_tool_calls":tools::DEFAULT_CALLS,"max_tool_calls":tools::MAX_CALLS,"images":false,
                 "client_functions":{"supported":tools_protocol,"strict":false,"parallel":true,
-                    "max_definitions":128,"default_max_tool_calls":tools::MAX_CALLS,
+                    "max_definitions":tools::client::MAX_FUNCTIONS,"default_max_tool_calls":tools::MAX_CALLS,
                     "endpoints":["responses","chat/completions"],"result_content":["text"]},
                 "residency":{"default":"resident","release_replay":service.can_release.get(),"continuation":"transcript_replay",
                     "reason":if service.can_release.get(){Value::Null}else{json!("Requires one lane, text-only loading and resident weights on one execution owner")}},
@@ -1259,7 +1228,7 @@ async fn load_and_generate(
                 generator.backing_store().host_usage().capacity_bytes,
                 kv_format,
                 sampling,
-                resolved_revision,
+                resolved_revision.clone(),
                 generator.placement().report()?,
                 adapter.as_ref(),
             );
@@ -1273,6 +1242,7 @@ async fn load_and_generate(
                 recipe,
                 generation_defaults,
                 effective,
+                resolved_revision,
                 adapter_commit,
             ))
         })
@@ -1289,43 +1259,18 @@ async fn load_and_generate(
     }
     // Registration follows successful numerical admission and profile saving,
     // just like existing launch defaults. Failed first loads leave no new record.
-    let source = profiles::catalog::SourceRequest {
-        model: options.model.clone(),
-        revision: Some(
-            service
-                .progress
-                .snapshot()
-                .revision
-                .unwrap_or_else(|| options.revision.clone()),
-        ),
-        subfolder: Some(options.subfolder.clone()),
-        chat_assets: options.chat_assets.clone(),
-        cache_dir: options.cache_dir.clone(),
-        offline: options.offline,
-        adapter: options.adapter.clone(),
-        adapter_revision: options.adapter_revision.clone(),
-    };
-    let source = profiles::catalog::Selection::resolve(service.profiles_root.as_deref(), &source)?.request()?;
     models
         .borrow_mut()
         .record_loaded(
             &service.model,
-            source,
+            selection,
+            resolved_revision,
             adapter_commit,
             options.images,
             service.configuration.borrow()["capabilities"].clone(),
         )
         .context("register loaded model")?;
-    service.mark_ready();
-    log::info!(
-        "server_ready model={} lanes={} context={} request_capacity={} startup_ms={}",
-        service.model,
-        service.lanes,
-        service.max_seq_len.get(),
-        service.capacity,
-        service.started.elapsed().as_millis()
-    );
-    engine::generate(generator, receiver, service).await
+    Ok((generator, receiver))
 }
 
 async fn body(request: Request<Incoming>) -> std::result::Result<hyper::body::Bytes, ApiError> {
@@ -1351,7 +1296,7 @@ async fn body_limit(request: Request<Incoming>, limit: usize) -> std::result::Re
     })
     .map(|body| body.to_bytes())
 }
-fn validate_browser_request(request: &Request<Incoming>) -> std::result::Result<(), ApiError> {
+fn validate_browser_request(request: &Request<Incoming>, expected: &str) -> Result<(), ApiError> {
     let host = request
         .headers()
         .get(hyper::header::HOST)
@@ -1393,19 +1338,6 @@ fn validate_browser_request(request: &Request<Incoming>) -> std::result::Result<
             .next()
             .unwrap_or("")
             .trim();
-        let expected = if matches!(
-            request.uri().path(),
-            "/v1/images/edits"
-                | "/api/openai/images/edits"
-                | "/api/openai/v1/images/edits"
-                | "/v1/audio/transcriptions"
-                | "/api/openai/audio/transcriptions"
-                | "/api/openai/v1/audio/transcriptions"
-        ) {
-            "multipart/form-data"
-        } else {
-            "application/json"
-        };
         if !content_type.eq_ignore_ascii_case(expected) {
             return Err(ApiError::new(
                 StatusCode::UNSUPPORTED_MEDIA_TYPE,

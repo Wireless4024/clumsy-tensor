@@ -5,7 +5,7 @@ use super::{
     ResidencyState,
 };
 use crate::{
-    Backend,
+    BackendInfo,
     DType,
     Result,
     Role,
@@ -31,7 +31,7 @@ impl crate::Weight {
         runtime.building()?;
         let name = runtime.entries[*entry].info.name.clone();
         ensure!(
-            !runtime.aliases.contains_key(alias) && !runtime.selection_aliases.contains_key(alias),
+            runtime.canonical(alias) == alias && !runtime.selection_aliases.contains_key(alias),
             "duplicate selection alias {alias}"
         );
         runtime.selection_aliases.insert(alias.into(), name);
@@ -102,7 +102,7 @@ impl Placement {
                 && info.policy.as_ref().is_none_or(|p| p.enabled);
             (&info.name, info.shape.as_slice(), enabled)
         });
-        let aliases = runtime.aliases.iter().chain(&runtime.selection_aliases);
+        let aliases = runtime.aliases().chain(&runtime.selection_aliases);
         let selected = selection.resolve(inventory, aliases)?;
         runtime.full_rank = Some(selected);
         Ok(())
@@ -158,8 +158,9 @@ impl Placement {
                 let info = runtime
                     .schema
                     .as_ref()
-                    .and_then(|s| s.get(name))
-                    .with_context(|| format!("missing GGUF projection {name}"))?;
+                    .context("missing GGUF schema")?
+                    .state_info(name)?;
+                ensure!(info.name == *name, "GGUF projection must be canonical: {name}");
                 ensure!(
                     info.encoding.is_some_and(|f| f.is_ggml()) && info.dtype == DType::BF16 && info.shape.len() == 2,
                     "expected a packed BF16 GGUF projection: {name}"
@@ -314,8 +315,7 @@ impl Placement {
                 let mut bytes = std::mem::take(&mut runtime.cache.source_buffer);
                 let read = async {
                     if bytes.len() < count {
-                        bytes.try_reserve_exact(count - bytes.len())?;
-                        bytes.resize(count, 0);
+                        crate::model::archive::resize_scratch(&mut bytes, count)?;
                     }
                     runtime.source.read_value_at(&source, &mut bytes, 0).await
                 }
@@ -389,7 +389,7 @@ impl Placement {
                 runtime.cache.stats.peak_allocated_bytes[owner] =
                     runtime.cache.stats.peak_allocated_bytes[owner].max(allocated[owner]);
             }
-            for (alias, target) in &runtime.aliases {
+            for (alias, target) in runtime.aliases() {
                 if store.contains(target)? {
                     store.alias(alias.clone(), target)?;
                 }

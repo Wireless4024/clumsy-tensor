@@ -54,7 +54,7 @@ async fn main() -> Result<()> {
 
     // Serialize outside serving. Persist this string beside runtime preferences
     // if desired; collection itself has no filesystem dependency.
-    let json = serde_json::to_string(&observer.snapshot())?;
+    let json = observer.snapshot().to_json()?;
     let restored = WorkloadObserver::from_json(&identity, config, &json)?;
     let snapshot = restored.snapshot();
     // A caller-selected coverage experiment, separate from observed frequency.

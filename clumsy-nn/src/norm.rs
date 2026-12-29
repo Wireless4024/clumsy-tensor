@@ -112,13 +112,15 @@ pub async fn layer_norm(hidden_size: usize, eps: f64, variables: VarBuilder) -> 
             );
             let weight = norm_weight(hidden_size, &variables).await?;
             let bias = variables
-                .get_weight_with_hints_and_policy(
+                .get_weight(
                     &[hidden_size],
                     "bias",
-                    Init::Zeros,
-                    crate::ParameterPolicy {
-                        decay: crate::ParameterDecay::Disabled,
-                        ..Default::default()
+                    crate::WeightOptions::Parameter {
+                        init: Init::Zeros,
+                        policy: Some(crate::ParameterPolicy {
+                            decay: crate::ParameterDecay::Disabled,
+                            ..Default::default()
+                        }),
                     },
                 )
                 .await?;
@@ -168,7 +170,7 @@ async fn norm_weight(hidden_size: usize, variables: &VarBuilder) -> Result<Weigh
         _ => anyhow::bail!("normalization initialization requires BF16, F32 or F64 weights"),
     };
     let weight = variables
-        .get_weight_with_hints(&[hidden_size], "weight", Init::Const(one))
+        .get_weight(&[hidden_size], "weight", Init::Const(one).into())
         .await?;
     ensure!(
         weight.quantization().is_none(),

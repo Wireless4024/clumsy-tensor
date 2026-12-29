@@ -215,7 +215,6 @@ impl VisionEncoder {
             !source.is_gguf(),
             "Qwen3-VL vision requires dense BF16 safetensors weights"
         );
-        let inventory = super::dense_inventory(&source)?;
         let weight_budget = options.weight_budget;
         let policy = options.resident_policy(policy);
         let loading = crate::model::ResidentLoading::new(&source, &device, &policy);
@@ -227,7 +226,7 @@ impl VisionEncoder {
             placement.configure_lora(config)?;
         }
         let inner = Tower::declare(&config.tower, placement.clone(), device).await?;
-        super::require_dense_weights(&placement, &inventory)?;
+        placement.require_dense_weights(DType::BF16)?;
         let training = loading
             .materialize_admitted(&placement, None, || Ok(crate::decoder::StateSpec::default()), admit)
             .await?;

@@ -289,7 +289,7 @@ struct Config { initial_gain: f32 }
 struct Network { gain: Tensor }
 impl Network {
     async fn new(cfg: &Config, vb: VarBuilder) -> Result<Self> {
-        Ok(Self { gain: vb.get_with_hints(&[], "gain", Init::Const(cfg.initial_gain.into())).await? })
+        Ok(Self { gain: vb.get(&[], "gain", Init::Const(cfg.initial_gain.into()).into()).await? })
     }
 }
 #[module(outputs("prediction"))]
@@ -319,7 +319,7 @@ assert_eq!(restored.forward(&inputs).await?.as_slice::<f32>()?, [74.25]);
 # }).unwrap();
 ```
 
-`get_with_hints` is lazy: it fills the final storage only for a missing entry in
+`VarBuilder::get` is lazy: it fills the final storage only for a missing entry in
 an initializing builder. Do not construct a fallback `TensorMut::full` before
 lookup; argument evaluation would allocate even when the weight already exists.
 Checkpoint-loaded stores are already lookup-only with `from_store`, without a
@@ -346,8 +346,8 @@ the resulting checkpoint does not require capture.
 Named-state metadata retains a canonical name, without a VarStore or the other
 weights. Aliases keep that name; new computed values and views do not inherit it.
 Distinct values with a conflicting canonical name fail capture instead of silently
-becoming tied weights. `state = self.store`
-remains an optional legacy fallback, not the model-construction pattern.
+becoming tied weights. Remove `state = self.store` from `#[module]`; capture
+uses the names on the tensors themselves.
 
 Use `forward`/`forward_t`, not direct `forward_impl_t`, as the normal public entry.
 Calling the implementation directly intentionally bypasses slice validation and
@@ -438,7 +438,8 @@ Its evaluation export does not establish training or whole-model export support.
 for the supported array/Tensor forms, so do not repeat their associated types or
 name methods in the annotated impl. Generic impls are preserved. Module-level
 conditional compilation is supported; conditionally removing only forward_impl
-is rejected. A renamed dependency can use `crate_path = your_nn_alias`.
+is rejected. A renamed dependency needs no `crate_path` option: the generated
+implementation uses the trait path you wrote.
 
 The attribute intentionally accepts named, fixed shared Tensor arrays and literal
 lengths, not dynamic slices, mutable inputs, synchronous methods, or arbitrary result

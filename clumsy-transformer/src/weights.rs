@@ -31,7 +31,7 @@ pub(crate) enum TokenTable {
 impl TokenTable {
     pub(crate) async fn load(vocab: usize, width: usize, packed: bool, v: VarBuilder) -> Result<Self> {
         Ok(if packed {
-            Self::Packed(v.get_weight(&[vocab, width], "weight").await?)
+            Self::Packed(v.get_weight(&[vocab, width], "weight", Default::default()).await?)
         } else {
             Self::Dense(embedding(vocab, width, v).await?)
         })

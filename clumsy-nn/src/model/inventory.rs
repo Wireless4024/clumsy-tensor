@@ -40,7 +40,21 @@ pub struct PlacementInventory {
     pub ungrouped: Box<[Rc<str>]>,
     pub shards: Vec<SourceShard>,
     pub tensors: BTreeMap<Rc<str>, SourceTensor>,
+    #[serde(serialize_with = "inventory_reads")]
     pub reads: ArchiveReadStats,
+}
+// The versioned inventory records byte counts, not runtime provider diagnostics.
+fn inventory_reads<S: serde::Serializer>(
+    reads: &ArchiveReadStats,
+    serializer: S,
+) -> std::result::Result<S::Ok, S::Error> {
+    use serde::ser::SerializeStruct;
+    let mut counts = serializer.serialize_struct("ArchiveReadStats", 4)?;
+    counts.serialize_field("header_bytes", &reads.header_bytes)?;
+    counts.serialize_field("index_bytes", &reads.index_bytes)?;
+    counts.serialize_field("requested_bytes", &reads.requested_bytes)?;
+    counts.serialize_field("payload_bytes", &reads.payload_bytes)?;
+    counts.end()
 }
 impl PlacementInventory {
     pub fn to_json(&self) -> Result<String> {
@@ -108,15 +122,10 @@ impl PlacementInventory {
         self.group_bytes = group_bytes;
         Ok(self)
     }
-    /// Own-format logical descriptor, available only after explicit inspect_model.
+    /// Logical descriptor, available after explicit state or model inspection.
     /// A raw U8 payload never implicitly acquires Q8 interpretation or alias rules.
     pub fn state_info(&self, name: &str) -> Result<&StateInfo> {
-        let canonical = self.aliases.get(name).map_or(name, AsRef::as_ref);
-        self.state
-            .binary_search_by(|s| s.name.as_ref().cmp(canonical))
-            .ok()
-            .map(|i| &self.state[i])
-            .with_context(|| format!("missing model state {name}"))
+        crate::checkpoint::lookup(&self.state, &self.aliases, name)
     }
 }
 impl SourceArchive<'_> {
@@ -143,14 +152,23 @@ impl SourceArchive<'_> {
             reads: self.stats(),
         })
     }
-    /// Opt into the portable Clumsy recipe/representation schema. Old embedded
-    /// groups are discarded. Numerical payload validation still requires loading.
+    /// Opt into the portable Clumsy recipe/representation schema. Numerical
+    /// payload validation still requires loading.
     pub fn inspect_model(&self) -> Result<PlacementInventory> {
-        let manifest = self.model_manifest()?;
+        let (model, saved) = self.model_manifest()?;
+        let mut report = self.report(&saved)?;
+        report.model = Some((*model).clone());
+        Ok(report)
+    }
+    /// Include the validated state schema in a physical inventory report.
+    /// Use [`Self::saved_state`] for logical lookups alone.
+    pub fn inspect_state(&self) -> Result<PlacementInventory> {
+        self.report(self.saved_state()?.as_ref())
+    }
+    fn report(&self, saved: &crate::SavedState) -> Result<PlacementInventory> {
         let mut report = self.inspect()?;
-        report.model = Some(manifest.model);
-        report.state = manifest.state;
-        report.aliases = manifest.aliases;
+        report.state = saved.state.to_vec();
+        report.aliases = saved.aliases.clone();
         Ok(report)
     }
 }

@@ -54,6 +54,18 @@ const MAX_PROFILE_DEPTH: usize = 32;
 pub(super) mod catalog;
 pub(super) mod models;
 
+/// Do not follow a symlink in place of a profile or cache directory.
+pub(super) fn real_directory(path: &Path, allow_missing: bool) -> Result<bool> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) => {
+            ensure!(metadata.is_dir(), "expected a real directory: {}", path.display());
+            Ok(true)
+        }
+        Err(error) if allow_missing && error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error).with_context(|| format!("inspect directory {}", path.display())),
+    }
+}
+
 /// A complete deployment policy; omitted request fields come from this snapshot,
 /// never from the installed binary's first-boot template.
 #[derive(Clone, Copy, Serialize, Deserialize)]
@@ -136,7 +148,7 @@ impl SavedProfile {
 /// Existing files are untouched unless save was explicitly requested. Each file
 /// is published atomically; the profile as a whole is not a transaction.
 pub(super) struct Profile {
-    pub(super) directory: Option<PathBuf>,
+    pub(super) selection: catalog::Selection,
     pub(super) options: LoadOptions,
     settings: Settings,
     saved: SavedProfile,
@@ -145,7 +157,7 @@ pub(super) struct Profile {
 }
 impl Profile {
     pub(super) fn directory(&self) -> Option<&Path> {
-        self.directory.as_deref()
+        self.selection.profile_directory.as_deref()
     }
 
     pub(super) fn resolve(root: Option<&Path>, request: &LoadRequest, default_device: DeviceSelector) -> Result<Self> {
@@ -169,44 +181,24 @@ impl Profile {
         environment: Option<&str>,
         default_device: DeviceSelector,
     ) -> Result<Self> {
-        let reference = clumsy_transformer::pretrained::HubReference::parse_url(&request.model)?;
-        let normalized = reference
-            .as_ref()
-            .map(clumsy_transformer::pretrained::HubReference::source);
-        let identifier = normalized.as_deref().unwrap_or(&request.model);
-        let directory = root
-            .map(|root| Ok::<_, anyhow::Error>(root.join(profile_key(identifier)?)))
-            .transpose()?;
-        let mut options = LoadOptions::for_request(request);
-        options.model = identifier.to_owned();
-        (options.adapter, options.adapter_revision) =
-            catalog::normalize_adapter(request.adapter.as_deref(), request.adapter_revision.as_deref())?;
-        options.device = default_device;
-        let mut saved = SavedProfile::default();
-        if let Some(directory) = &directory {
-            ensure_separate_profile(directory, Path::new(identifier))?;
-            saved.settings = Settings::read(&directory.join("settings.json"))?;
-            if let Some(settings) = &saved.settings {
-                settings.apply(&mut options);
-            }
+        let (selection, settings) = catalog::Selection::for_load(root, request)?;
+        let mut saved = SavedProfile {
+            settings,
+            ..Default::default()
+        };
+        let mut options = LoadOptions {
+            default_id: selection.default_id(),
+            served_model_name: request.served_model_name.clone(),
+            images: request.images,
+            device: default_device,
+            ..Default::default()
+        };
+        if let Some(settings) = &saved.settings {
+            settings.apply(&mut options);
         }
         request.overrides.apply(&mut options);
-        if let Some(reference) = &reference {
-            if let Some(revision) = reference.resolve_revision(request.overrides.revision.as_deref())? {
-                options.revision = revision.to_owned();
-            }
-            if let Some(folder) = reference.resolve_subfolder(request.overrides.subfolder.as_deref())? {
-                options.subfolder = folder.to_owned();
-            }
-        }
         options.validate(&request.overrides)?;
-        if let Some(directory) = &directory {
-            // The effective subfolder may be a symlink outside the source root.
-            // Check it after both saved and explicit source preferences apply.
-            let model = Path::new(identifier);
-            if !options.subfolder.is_empty() && model.is_dir() {
-                ensure_separate_profile(directory, &model.join(&options.subfolder))?;
-            }
+        if let Some(directory) = &selection.profile_directory {
             saved.placement = read_placement(directory)?;
             saved.generation = read_generation(directory)?;
         }
@@ -235,7 +227,7 @@ impl Profile {
         if request.overrides.weight_block_mib.is_some() {
             placement.weight_blocks = weight_blocks;
         }
-        let settings = Settings::from_options(&options)?;
+        let settings = Settings::from_options(&options, selection.hint())?;
         let generation = request.generation.map(|value| GenerationDefaults {
             temperature: value.temperature,
             top_p: value.top_p,
@@ -246,7 +238,7 @@ impl Profile {
                 .context("invalid requested generation defaults")?;
         }
         Ok(Self {
-            directory,
+            selection,
             options,
             settings,
             saved,
@@ -256,13 +248,21 @@ impl Profile {
     }
 
     pub(super) fn snapshot(&self) -> Value {
+        // The scalar override always selects compact packing. Only show it
+        // when it represents the resolved placement without changing policy.
+        const MIB: u64 = 1024 * 1024;
+        let weight_block_mib = match self.placement.weight_blocks {
+            None => Some(0),
+            Some(WeightBlocks::Compact(bytes)) if bytes.get().is_multiple_of(MIB) => Some(bytes.get() / MIB),
+            Some(_) => None,
+        };
         json!({
-            "profile_directory": self.directory,
+            "profile_directory": self.directory(),
             "form_values": {
-                "model": self.options.model, "images": self.options.images,
-                "chat_assets": self.options.chat_assets, "cache_dir": self.options.cache_dir,
-                "adapter": self.options.adapter, "adapter_revision": self.options.adapter_revision,
-                "offline": self.options.offline, "served_model_name": self.options.served_model_name,
+                "model": self.selection.model.identifier(), "images": self.options.images,
+                "chat_assets": self.selection.chat_assets, "cache_dir": self.selection.cache_dir,
+                "adapter": self.selection.adapter_id(), "adapter_revision": self.selection.adapter_revision(),
+                "offline": self.selection.offline, "served_model_name": self.options.served_model_name,
                 "generation": self.generation.or(self.saved.generation),
                 "overrides": {
                     "tuning": self.settings.tuning,
@@ -277,7 +277,8 @@ impl Profile {
                     "cache_mode": self.settings.cache_mode, "host_backup_policy":self.settings.host_backup_policy, "max_batch_tokens": self.settings.max_batch_tokens,
                     "max_queued_tokens": self.settings.max_queued_tokens,
                     "compaction_max_tokens": self.settings.compaction_max_tokens,
-                    "revision": self.options.revision, "subfolder": self.options.subfolder,
+                    "revision": self.selection.revision(), "subfolder": self.selection.subfolder(),
+                    "weight_block_mib": weight_block_mib,
                     "placement": self.placement, "weight_streaming": self.settings.weight_streaming,
                     "phase_memory": self.settings.phase_memory
                 }
@@ -286,12 +287,12 @@ impl Profile {
             "requested": {
                 "settings": self.settings,
                 "placement": self.placement,
-                "chat_assets": self.options.chat_assets,
-                "adapter": self.options.adapter,
-                "adapter_revision": self.options.adapter_revision,
+                "chat_assets": self.selection.chat_assets,
+                "adapter": self.selection.adapter_id(),
+                "adapter_revision": self.selection.adapter_revision(),
                 "images": self.options.images,
-                "cache_dir": self.options.cache_dir,
-                "offline": self.options.offline,
+                "cache_dir": self.selection.cache_dir,
+                "offline": self.selection.offline,
                 "served_model_name": self.options.served_model_name,
                 "generation": self.generation
             },
@@ -321,7 +322,7 @@ impl Profile {
             "generation": {"temperature": generation.temperature(), "top_p": generation.top_p()},
             "resolved_revision": revision,
             "adapter": adapter.map(|adapter| json!({
-                "source": self.options.adapter, "resolved_revision": adapter.resolved_revision(),
+                "source": self.selection.adapter_id(), "resolved_revision": adapter.resolved_revision(),
                 "rank": adapter.file().rank(), "alpha": adapter.file().alpha(), "modules": adapter.file().modules().len()
             }))
         })
@@ -357,15 +358,8 @@ impl Profile {
             .generation
             .context("supply generation.temperature and generation.top_p to save defaults")?;
         generation.validated()?;
-        let directory = self
-            .directory
-            .as_ref()
-            .context("profile saving is disabled by --no-profile")?;
-        let model = Path::new(&self.options.model);
-        ensure_separate_profile(directory, model)?;
-        if model.is_dir() && !self.options.subfolder.is_empty() {
-            ensure_separate_profile(directory, &model.join(&self.options.subfolder))?;
-        }
+        let directory = self.directory().context("profile saving is disabled by --no-profile")?;
+        self.selection.recheck()?;
         let files = [
             ("settings.json", serde_json::to_string_pretty(&self.settings)? + "\n"),
             ("placement.json", self.placement.to_json()? + "\n"),
@@ -380,9 +374,10 @@ impl Profile {
     }
 
     pub(super) fn save(&self, generation: Sampling, replace: bool) -> Result<SavedProfile> {
-        let Some(directory) = &self.directory else {
+        let Some(directory) = self.directory() else {
             return Ok(SavedProfile::default());
         };
+        self.selection.recheck()?;
         let settings = serde_json::to_string_pretty(&self.settings)? + "\n";
         let placement = self.placement.to_json()? + "\n";
         fs::create_dir_all(directory).with_context(|| format!("create profile {}", directory.display()))?;
@@ -408,36 +403,31 @@ impl Profile {
     }
 }
 
+fn read_settings<T: serde::de::DeserializeOwned>(path: &Path, format: fn(&T) -> &str) -> Result<Option<T>> {
+    let Some(json) = read_optional(path)? else {
+        return Ok(None);
+    };
+    let settings = serde_json::from_str(&json).with_context(|| format!("parse {}", path.display()))?;
+    ensure!(
+        format(&settings) == FORMAT,
+        "unsupported settings format {:?} in {}",
+        format(&settings),
+        path.display()
+    );
+    Ok(Some(settings))
+}
+
 impl Settings {
     fn read(path: &Path) -> Result<Option<Self>> {
-        let Some(json) = read_optional(path)? else {
-            return Ok(None);
-        };
-        let settings: Self = serde_json::from_str(&json).with_context(|| format!("parse {}", path.display()))?;
-        ensure!(
-            settings.format == FORMAT,
-            "unsupported settings format {:?} in {}",
-            settings.format,
-            path.display()
-        );
-        Ok(Some(settings))
+        read_settings(path, |settings| &settings.format)
     }
 
-    fn from_options(options: &LoadOptions) -> Result<Self> {
+    fn from_options(options: &LoadOptions, source: Source) -> Result<Self> {
         Ok(Self {
             tuning: options.tuning,
             phase_memory: options.phase_memory,
             format: FORMAT.into(),
-            source: Some(Source {
-                kind: if Path::new(&options.model).is_dir() || Path::new(&options.model).is_file() {
-                    SourceKind::Local
-                } else {
-                    SourceKind::Hub
-                },
-                id: options.model.clone(),
-                revision: Some(options.revision.clone()),
-                subfolder: Some(options.subfolder.clone()),
-            }),
+            source: Some(source),
             device: Some(options.device),
             max_seq_len: options.max_seq_len,
             kv_format: options.kv_format,
@@ -513,14 +503,6 @@ impl Settings {
         if let Some(value) = self.compaction_max_tokens {
             options.compaction_max_tokens = value;
         }
-        if let Some(source) = &self.source {
-            if let Some(value) = &source.revision {
-                options.revision.clone_from(value);
-            }
-            if let Some(value) = &source.subfolder {
-                options.subfolder.clone_from(value);
-            }
-        }
         if let Some(streaming) = &self.weight_streaming {
             streaming.apply(options);
         }
@@ -584,9 +566,9 @@ pub(super) fn config_root() -> Result<PathBuf> {
     };
     Ok(base.join("clumsy-inference/profiles"))
 }
-fn profile_key(source: &str) -> Result<PathBuf> {
-    let path = Path::new(source);
-    if path.is_dir() || path.is_file() {
+fn profile_key(location: &clumsy_transformer::pretrained::Source) -> Result<PathBuf> {
+    use clumsy_transformer::pretrained::Origin;
+    if let Origin::Directory(path) | Origin::File(path) = location.origin() {
         // Resolve lexical dot components without canonicalizing symlinks or using
         // the absolute path as identity. A moved model retains its basename.
         let mut absolute = PathBuf::new();
@@ -606,10 +588,7 @@ fn profile_key(source: &str) -> Result<PathBuf> {
         );
         return Ok(PathBuf::from(basename));
     }
-    ensure!(
-        !path.is_absolute() && !source.starts_with('.'),
-        "local model path does not exist: {source}"
-    );
+    let source = location.identifier();
     let parts: Vec<_> = source.split('/').collect();
     ensure!(
         parts.first().copied() != Some(models::MANAGED_DIRECTORY),
@@ -617,12 +596,9 @@ fn profile_key(source: &str) -> Result<PathBuf> {
     );
     ensure!(
         (parts.len() == 2 || ((3..=MAX_PROFILE_DEPTH).contains(&parts.len()) && source.ends_with(".gguf")))
-            && parts.iter().all(|part| !part.is_empty()
-                && *part != "."
-                && *part != ".."
-                && part
-                    .bytes()
-                    .all(|byte| byte.is_ascii_alphanumeric() || b"-_.".contains(&byte))),
+            && parts
+                .iter()
+                .all(|part| clumsy_transformer::pretrained::is_repo_component(part)),
         "expected a local model path, Hub owner/repository ID or owner/repository/file.gguf selector, got {source:?}"
     );
     Ok(parts.iter().collect())
@@ -667,23 +643,9 @@ mod tests {
 
     #[test]
     fn hub_namespace_and_streaming_overrides_use_the_merged_settings() -> Result<()> {
-        struct Directory(PathBuf);
-        impl Drop for Directory {
-            fn drop(&mut self) {
-                let _ = fs::remove_dir_all(&self.0);
-            }
-        }
-        let directory = Directory(
-            PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-                .join("../target")
-                .join(format!(
-                    "inference-profiles-{}-{}",
-                    std::process::id(),
-                    std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)?
-                        .as_nanos()
-                )),
-        );
+        let directory = crate::server::fixture::Directory::new()?;
+        let profile_key =
+            |id| super::profile_key(&clumsy_transformer::pretrained::Source::parse(id, Default::default())?);
         let key = profile_key("Qwen/Qwen3.5-0.8B")?;
         assert_eq!(key, Path::new("Qwen/Qwen3.5-0.8B"));
         for source in ["org/../model", "org/..", "org/", "org//model", "../missing-model"] {
@@ -722,12 +684,12 @@ mod tests {
         };
         let profile = resolve(&[])?;
         let saved = &profile.options;
-        assert_eq!(profile.directory, Some(directory.0.join(&key)));
-        assert_eq!(saved.model, "Qwen/Qwen3.5-0.8B");
+        assert_eq!(profile.selection.profile_directory, Some(directory.0.join(&key)));
+        assert_eq!(profile.selection.model.identifier(), "Qwen/Qwen3.5-0.8B");
         assert_eq!(saved.device, DeviceSelector::Cuda(1));
         assert_eq!(saved.kv_format, Some(KvFormat::TurboQuant { k: 6, v: 4 }));
-        assert_eq!(saved.revision, "saved");
-        assert_eq!(saved.subfolder, "text");
+        assert_eq!(profile.selection.revision(), "saved");
+        assert_eq!(profile.selection.subfolder(), "text");
         assert_eq!(saved.lanes, 3);
         let overridden = resolve(&[
             "--device",
@@ -739,13 +701,13 @@ mod tests {
             "--revision",
             "main",
         ])?;
+        assert_eq!(overridden.selection.revision(), "main");
         let overridden = &overridden.options;
         assert_eq!(overridden.device, DeviceSelector::Cpu);
         assert_eq!(overridden.weight_budget_mib, Some(64));
         assert_eq!(overridden.weight_slots, 4);
         assert_eq!(overridden.host_weight_budget_mib, Some(128));
         assert!(!overridden.disk_weights);
-        assert_eq!(overridden.revision, "main");
         let mut settings: serde_json::Value = serde_json::from_str(&fs::read_to_string(&path)?)?;
         settings["weight_streaming"] =
             serde_json::json!({"source":"pinned","budget_mib":32,"slots":2,"host_budget_mib":64});
@@ -827,6 +789,31 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.root);
         }
+    }
+
+    #[test]
+    fn form_weight_block_size_reflects_resolved_packing() -> Result<()> {
+        let fixture = ConfigurationFixture::new()?;
+        let defaults = fixture.resolve(json!({"placement":null}), None)?;
+        assert_eq!(
+            defaults.snapshot()["form_values"]["overrides"]["weight_block_mib"],
+            defaults.options.weight_block_mib
+        );
+        for (blocks, mib) in [
+            (json!(null), json!(0)),
+            (json!({"compact": 16 * 1024 * 1024}), json!(16)),
+            (json!({"compact": 65536}), json!(null)),
+            (json!({"fixed": 16 * 1024 * 1024}), json!(null)),
+        ] {
+            let profile = fixture.resolve(
+                json!({"placement":{"format":"clumsy.placement.v1", "weight_blocks":blocks}}),
+                None,
+            )?;
+            let form = &profile.snapshot()["form_values"]["overrides"];
+            assert_eq!(form["weight_block_mib"], mib);
+            assert_eq!(form["placement"]["weight_blocks"], blocks);
+        }
+        Ok(())
     }
 
     #[test]
@@ -1113,7 +1100,7 @@ mod tests {
             "tuned"
         );
         // Preferences stay those of the base model and never hold the adapter.
-        assert_eq!(adapted.directory, base.directory);
+        assert_eq!(adapted.directory(), base.directory());
         assert_eq!(
             serde_json::to_value(&adapted.settings)?,
             serde_json::to_value(&base.settings)?
@@ -1523,7 +1510,7 @@ mod tests {
         let request: LoadRequest = serde_json::from_value(json!({"model":"unvalidated-source"}))?;
         assert!(
             Profile::resolve_with_environment(None, &request, None, DeviceSelector::Cpu)?
-                .directory
+                .directory()
                 .is_none()
         );
         fixture.assert_unchanged()

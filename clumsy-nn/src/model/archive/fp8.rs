@@ -117,13 +117,7 @@ impl<'a> SourceArchive<'a> {
             return Ok(self);
         }
         ensure!(
-            !self.index_metadata.contains_key(crate::STATE_METADATA_KEY)
-                && !self.index_metadata.contains_key(super::MODEL_METADATA_KEY)
-                && !self
-                    .shards
-                    .iter()
-                    .any(|shard| shard.metadata.contains_key(crate::STATE_METADATA_KEY)
-                        || shard.metadata.contains_key(super::MODEL_METADATA_KEY)),
+            !self.has_schema(crate::STATE_METADATA_KEY) && !self.has_schema(super::MODEL_METADATA_KEY),
             "HF FP8 interpretation conflicts with native checkpoint metadata"
         );
         let mut weights = BTreeMap::new();
@@ -153,7 +147,7 @@ impl<'a> SourceArchive<'a> {
             let scales = self.tensor(&scale_name)?;
             let weight = if config.is_tensorwide() {
                 ensure!(
-                    scales.dtype == Dtype::F32 && matches!(scales.shape.as_slice(), [] | [1] | [1, 1]),
+                    scales.dtype == Dtype::F32 && matches!(scales.shape.as_ref(), [] | [1] | [1, 1]),
                     "HF tensorwide FP8 scale dtype/shape mismatch for {scale_name}"
                 );
                 HfFp8Weight {
@@ -171,7 +165,7 @@ impl<'a> SourceArchive<'a> {
                         "MXFP8 weight columns must be multiples of 32: {name}"
                     );
                     ensure!(
-                        scales.dtype == config.scale_file_dtype()? && scales.shape == [rows, columns / 32],
+                        scales.dtype == config.scale_file_dtype()? && scales.shape.as_ref() == [rows, columns / 32],
                         "MXFP8 scale dtype/shape mismatch for {scale_name}"
                     );
                     Fp8BlockLayout::new(rows, columns, Fp8Grid::Row32)?
@@ -181,7 +175,8 @@ impl<'a> SourceArchive<'a> {
                         "HF block FP8 weight dimensions must be multiples of 128: {name}"
                     );
                     ensure!(
-                        scales.dtype == config.scale_file_dtype()? && scales.shape == [rows / 128, columns / 128],
+                        scales.dtype == config.scale_file_dtype()?
+                            && scales.shape.as_ref() == [rows / 128, columns / 128],
                         "HF FP8 scale dtype/shape mismatch for {scale_name}"
                     );
                     Fp8BlockLayout::new(rows, columns, Fp8Grid::Cell128)?
@@ -259,22 +254,10 @@ impl<'a> SourceArchive<'a> {
                 self.read_owned_range_at(scales, destination, offset + scales_offset)
                     .await?;
                 if *scale_dtype == crate::DType::F8E8M0FNU {
-                    expand_ue8m0_scales(&mut destination[offset + scales_offset..end])?;
+                    clumsy_tensor::bytes::expand_ue8m0_scales(&mut destination[offset + scales_offset..end])?;
                 }
                 Ok(())
             }
         }
     }
-}
-
-/// The first quarter contains stored UE8M0 bytes; the whole slice is their F32
-/// destination. Reverse traversal preserves unread codes without a second buffer.
-pub(crate) fn expand_ue8m0_scales(bytes: &mut [u8]) -> Result<()> {
-    ensure!(bytes.len().is_multiple_of(4), "UE8M0 scale destination extent mismatch");
-    for index in (0..bytes.len() / 4).rev() {
-        let scale = clumsy_compute::F8E8M0FNU::from_bits(bytes[index]);
-        ensure!(scale.is_finite(), "FP8 UE8M0 scale must be finite");
-        bytes[4 * index..4 * index + 4].copy_from_slice(&scale.to_f32().to_le_bytes());
-    }
-    Ok(())
 }

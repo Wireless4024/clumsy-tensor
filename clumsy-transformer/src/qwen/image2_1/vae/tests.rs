@@ -185,7 +185,7 @@ async fn primitives(device: Device, backend: &str) -> Result<()> {
         DType::BF16,
         device.clone(),
     );
-    let conv = Conv::load(v.pp("conv_probe"), 2, 1, 3).await?;
+    let conv = ObservedConv::load(v.pp("conv_probe"), 2, 1, 3).await?;
     let input = answers.load_tensor("conv_probe.input", &device).await?;
     let output = conv
         .forward(&input.reshape(&[1, 2, 2, 3])?, &mut |_, _| {})

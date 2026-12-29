@@ -1,6 +1,5 @@
 //! Concrete recognition backends selected from checkpoint metadata.
 use anyhow::{
-    Context,
     Result,
     ensure,
 };
@@ -8,6 +7,7 @@ use clumsy_nn::resource::MemoryPolicy;
 use clumsy_tensor::Device;
 use clumsy_transformer::{
     PretrainedOptions,
+    pretrained::RootCheckpoint,
     progress::LoadProgress,
     qwen::qwen3_asr,
     whisper,
@@ -17,10 +17,7 @@ use serde_json::{
     Value,
     json,
 };
-use std::{
-    io::Read,
-    path::Path,
-};
+use std::path::Path;
 
 pub(crate) enum Recognizer {
     Whisper(Box<whisper::Transcriber>, Option<clumsy_nn::peft::AdapterFile>),
@@ -63,29 +60,18 @@ pub(crate) struct Transcription {
 }
 
 impl Recognizer {
+    /// Reject impossible requests before resolving a model. Each loaded backend
+    /// can impose a smaller limit based on its decoder context.
+    pub const MAX_NEW_TOKENS: usize = qwen3_asr::Transcriber::MAX_NEW_TOKENS;
     pub async fn resolve(identifier: &str, options: PretrainedOptions) -> Result<Self> {
-        let path = Path::new(identifier);
-        let (config, options) = if path.exists() {
-            let directory = if path.is_dir() {
-                path
-            } else {
-                path.parent().context("recognition weights lack parent")?
-            };
-            (read_config(&directory.join("config.json"))?, options)
-        } else {
-            ensure!(
-                !path.is_absolute() && !identifier.starts_with('.'),
-                "local recognition source does not exist"
-            );
-            hub_config(identifier, options).await?
-        };
-        match config.get("model_type").and_then(Value::as_str) {
+        let checkpoint = RootCheckpoint::resolve(identifier, options).await?;
+        match checkpoint.model_type() {
             Some("whisper") => Ok(Self::Whisper(
-                Box::new(whisper::Transcriber::resolve(identifier, options).await?),
+                Box::new(whisper::Transcriber::from_checkpoint(checkpoint).await?),
                 None,
             )),
             Some("qwen3_asr") => Ok(Self::Qwen3Asr(
-                Box::new(qwen3_asr::Transcriber::resolve(identifier, options).await?),
+                Box::new(qwen3_asr::Transcriber::from_checkpoint(checkpoint).await?),
                 None,
             )),
             _ => anyhow::bail!("recognition requires Whisper or native HF Qwen3-ASR metadata"),
@@ -97,7 +83,7 @@ impl Recognizer {
             anyhow::bail!("projector_adapter requires a Qwen3-ASR source");
         };
         ensure!(directory.is_dir(), "projector_adapter must be a local PEFT directory");
-        let file = clumsy_nn::peft::AdapterFile::open(directory).await?;
+        let file = clumsy_nn::peft::AdapterFile::open_directory(directory).await?;
         model.config().validate_projector_adapter(&file)?;
         *adapter = Some(file);
         Ok(())
@@ -108,7 +94,7 @@ impl Recognizer {
             anyhow::bail!("decoder_adapter requires a Whisper source");
         };
         ensure!(directory.is_dir(), "decoder_adapter must be a local PEFT directory");
-        let file = clumsy_nn::peft::AdapterFile::open(directory).await?;
+        let file = clumsy_nn::peft::AdapterFile::open_directory(directory).await?;
         model.config().validate_decoder_adapter(&file)?;
         *adapter = Some(file);
         Ok(())
@@ -117,7 +103,7 @@ impl Recognizer {
     pub fn max_new_tokens(&self) -> usize {
         match self {
             Self::Whisper(model, _) => model.config().max_target_positions.saturating_sub(2).min(446),
-            Self::Qwen3Asr(model, _) => model.max_new_tokens(),
+            Self::Qwen3Asr(..) => qwen3_asr::Transcriber::MAX_NEW_TOKENS,
         }
     }
 
@@ -135,9 +121,9 @@ impl Recognizer {
         };
         json!({"task":"audio_transcription", "architecture":architecture, "languages":languages,
             "language_detection":detection, "prompt":prompt, "timestamps":false,
-            "formats":["audio/wav","audio/webm"], "sample_rate":16000,
-            "input_sample_rate":{"min":8000,"max":48000}, "channels":1,
-            "max_duration_seconds":30, "max_new_tokens":self.max_new_tokens(),
+            "formats":["audio/wav","audio/webm"], "sample_rate":crate::audio_input::SAMPLE_RATE,
+            "input_sample_rate":{"min":8000,"max":crate::audio_input::MAX_INPUT_RATE}, "channels":1,
+            "max_duration_seconds":crate::audio_input::MAX_SECONDS, "max_new_tokens":self.max_new_tokens(),
             "dtype":dtype, "cached_decoding":cached})
     }
 
@@ -240,30 +226,6 @@ fn validate_whisper_controls(language: Option<&str>, prompt: Option<&str>) -> Re
         "the selected Whisper backend does not support a context prompt"
     );
     Ok(())
-}
-
-fn read_config(path: &Path) -> Result<Value> {
-    let mut bytes = Vec::new();
-    std::fs::File::open(path)?
-        .take(1024 * 1024 + 1)
-        .read_to_end(&mut bytes)?;
-    ensure!(
-        bytes.len() <= 1024 * 1024,
-        "recognition configuration exceeds metadata limit"
-    );
-    Ok(serde_json::from_slice(&bytes)?)
-}
-
-#[cfg(feature = "hf-hub")]
-async fn hub_config(identifier: &str, mut options: PretrainedOptions) -> Result<(Value, PretrainedOptions)> {
-    let (hub, path) =
-        clumsy_transformer::pretrained::HubFiles::resolve(identifier, options.clone(), "config.json").await?;
-    options.revision = hub.revision().to_owned();
-    Ok((read_config(&path)?, options))
-}
-#[cfg(not(feature = "hf-hub"))]
-async fn hub_config(_: &str, _: PretrainedOptions) -> Result<(Value, PretrainedOptions)> {
-    anyhow::bail!("Hub recognition IDs require hf-hub; supply a local checkpoint")
 }
 
 #[cfg(test)]

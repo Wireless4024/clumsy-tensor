@@ -5,6 +5,7 @@ use hyper::body::{
     Frame,
     SizeHint,
 };
+use response::Item;
 use std::{
     future::Future,
     io::{
@@ -269,87 +270,114 @@ impl Body for ResponseBody {
         hint
     }
 }
+pub(super) type PeerWatch = Option<futures_util::future::LocalBoxFuture<'static, io::Result<usize>>>;
+
+// Retain the pending peek across polls. Hyper's half-close setting leaves
+// response-time EOF/pipeline detection to this monitor.
+pub(super) fn poll_peer(peer: &mut PeerWatch, cx: &mut TaskContext<'_>) -> Option<ApiError> {
+    let Poll::Ready(read) = peer.as_mut()?.as_mut().poll(cx) else {
+        return None;
+    };
+    peer.take();
+    Some(peer_error(read))
+}
+
+pub(super) fn stream_headers(content_type: &'static str, cache: &'static str) -> hyper::http::response::Builder {
+    Response::builder()
+        .header("content-type", content_type)
+        .header("cache-control", cache)
+        .header("x-accel-buffering", "no")
+        .header("connection", "close")
+}
+
+pub(super) fn sse_frame(mut bytes: Vec<u8>, kind: Option<&str>, value: &Value) -> Vec<u8> {
+    if let Some(kind) = kind {
+        bytes.extend_from_slice(b"event: ");
+        bytes.extend_from_slice(kind.as_bytes());
+        bytes.push(b'\n');
+    }
+    bytes.extend_from_slice(b"data: ");
+    serde_json::to_writer(&mut bytes, value).expect("JSON events serialize");
+    bytes.extend_from_slice(b"\n\n");
+    bytes
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum View {
+    Responses,
+    Local,
+    Chat { include_usage: bool },
+}
+
 struct Sse {
-    chat_usage: Option<bool>,
-    chat_finished: bool,
-    chat_calls: std::collections::BTreeMap<u64, usize>,
-    items: Vec<Value>,
+    chat: Option<chat_completions::Stream>,
+    items: Vec<Item>,
     text_open: bool,
     reasoning_open: bool,
     reasoning_text: String,
-    reasoning: Option<reasoning::Stream>,
     output: Output,
-    peer: Option<futures_util::future::LocalBoxFuture<'static, std::io::Result<usize>>>,
+    peer: PeerWatch,
     pending: VecDeque<Bytes>,
     sequence: u64,
     local: bool,
     ended: bool,
 }
 impl Sse {
-    fn event(&mut self, kind: &str, mut value: Value) {
-        if let Some(include_usage) = self.chat_usage {
-            if self.chat_finished {
-                return;
-            }
-            let (events, terminal) =
-                chat_completions::events(&self.output.meta, kind, &value, include_usage, &mut self.chat_calls);
-            for event in events {
-                self.pending
-                    .push_back(self.output.retention.bytes(format!("data: {event}\n\n").into_bytes()));
-            }
-            if terminal {
-                self.pending.push_back(Bytes::from_static(b"data: [DONE]\n\n"));
-                self.chat_finished = true;
-            }
-            return;
+    fn chat_events(&mut self, events: impl IntoIterator<Item = Value>, terminal: bool) {
+        for event in events {
+            self.pending
+                .push_back(self.output.retention.bytes(sse_frame(Vec::new(), None, &event)));
         }
+        if terminal {
+            self.pending.push_back(Bytes::from_static(b"data: [DONE]\n\n"));
+        }
+    }
+    fn event(&mut self, kind: &str, mut value: Value) {
         value["type"] = kind.into();
         value["sequence_number"] = self.sequence.into();
         self.sequence += 1;
-        self.pending.push_back(
-            self.output
-                .retention
-                .bytes(format!("event: {kind}\ndata: {value}\n\n").into_bytes()),
-        );
+        self.pending
+            .push_back(self.output.retention.bytes(sse_frame(Vec::new(), Some(kind), &value)));
     }
-    fn new(output: Output, peer: LocalSocket, local: bool, chat_usage: Option<bool>) -> Self {
-        let reasoning = output
-            .meta
-            .reasoning
-            .as_ref()
-            .map(|state| reasoning::Stream::new(state.tool_boundary));
+    fn new(output: Output, peer: LocalSocket, view: View) -> Self {
         let mut stream = Self {
-            chat_usage,
-            chat_finished: false,
-            chat_calls: Default::default(),
+            chat: match view {
+                View::Chat { include_usage } => Some(chat_completions::Stream {
+                    include_usage,
+                    calls: 0,
+                }),
+                _ => None,
+            },
             items: Vec::new(),
             text_open: false,
             reasoning_open: false,
             reasoning_text: String::new(),
-            reasoning,
             output,
             peer: Some(peer.peer_read()),
             pending: VecDeque::new(),
             sequence: 0,
-            local,
+            local: matches!(view, View::Local),
             ended: false,
         };
-        let response = stream.output.meta.initial();
-        stream.event("response.created", json!({"response":response}));
-        stream.event("response.in_progress", json!({"response":stream.output.meta.initial()}));
+        if let Some(chat) = &stream.chat {
+            stream.chat_events([chat.start(&stream.output.meta)], false);
+        } else {
+            let response = stream.output.meta.response(response::State::InProgress, &[], None, &[]);
+            stream.event("response.created", json!({"response":response}));
+            stream.event("response.in_progress", json!({"response":response}));
+        }
         stream
     }
     fn start_message(&mut self, id: &str) {
         self.text_open = true;
         self.event(
             "response.output_item.added",
-            json!({"output_index":self.items.len(),"item":{"id":id,
-            "type":"message","role":"assistant","status":"in_progress","content":[]}}),
+            json!({"output_index":self.items.len(),"item":Item::start_message(id)}),
         );
         self.event(
             "response.content_part.added",
             json!({"item_id":id,"output_index":self.items.len(),"content_index":0,
-            "part":{"type":"output_text","text":"","annotations":[],"logprobs":[]}}),
+            "part":response::output_text("")}),
         );
     }
     fn start_reasoning(&mut self, id: &str) {
@@ -383,31 +411,11 @@ impl Sse {
             "output_index":self.items.len(),"content_index":0,"delta":delta,"logprobs":[]}),
         );
     }
-    fn delta(&mut self, delta: &str) {
-        if let Some(reasoning) = &mut self.reasoning {
-            let (thought, answer) = reasoning.push(delta);
-            self.reasoning_delta(&thought);
-            if let Some(answer) = answer {
-                if self.items.is_empty() {
-                    self.complete_item(reasoning::item(
-                        &self.output.meta.reasoning_id(),
-                        &self.reasoning_text,
-                        "completed",
-                    ));
-                }
-                if !answer.is_empty() {
-                    self.message_delta(&answer);
-                }
-            }
-        } else {
-            self.message_delta(delta);
-        }
-    }
-    fn complete_item(&mut self, item: Value) {
+    fn complete_item(&mut self, item: Item) {
         let index = self.items.len();
-        if item["type"] == "reasoning" {
-            let id = item["id"].as_str().unwrap_or_default();
-            let text = item["content"][0]["text"].as_str().unwrap_or_default();
+        if let Item::Reasoning(thought) = &item {
+            let id = thought.id.as_deref().expect("generated reasoning has an item id");
+            let text = &thought.text;
             if !self.reasoning_open {
                 self.start_reasoning(id);
                 if !text.is_empty() {
@@ -423,47 +431,45 @@ impl Sse {
             );
             self.reasoning_open = false;
             self.reasoning_text.clear();
-        } else if item["type"] == "message" {
-            let id = item["id"].as_str().unwrap_or_default();
-            let part = item["content"][0].clone();
+        } else if let Item::Message { id, text, .. } = &item {
             if !self.text_open {
                 self.start_message(id);
-                if part["text"].as_str().is_some_and(|text| !text.is_empty()) {
+                if !text.is_empty() {
                     self.event(
                         "response.output_text.delta",
-                        json!({"item_id":id,"output_index":index,"content_index":0,"delta":part["text"],"logprobs":[]}),
+                        json!({"item_id":id,"output_index":index,"content_index":0,"delta":text,"logprobs":[]}),
                     );
                 }
             }
             self.event(
                 "response.output_text.done",
-                json!({"item_id":id,"output_index":index,"content_index":0,"text":part["text"],"logprobs":[]}),
+                json!({"item_id":id,"output_index":index,"content_index":0,"text":text,"logprobs":[]}),
             );
             self.event(
                 "response.content_part.done",
-                json!({"item_id":id,"output_index":index,"content_index":0,"part":part}),
+                json!({"item_id":id,"output_index":index,"content_index":0,"part":response::output_text(text)}),
             );
             self.text_open = false;
         } else {
-            let mut initial = item.clone();
+            let mut initial = json!(item);
             initial["status"] = "in_progress".into();
-            if item["type"] == "function_call" {
+            if matches!(item, Item::Tool(tools::ToolItem::FunctionCall { .. })) {
                 initial["arguments"] = "".into();
-            } else if item["type"] == "image_generation_call" {
+            } else if matches!(item, Item::Image(_)) {
                 initial["result"] = Value::Null;
             }
             self.event(
                 "response.output_item.added",
                 json!({"output_index":index,"item":initial}),
             );
-            if item["type"] == "function_call" {
+            if let Item::Tool(tools::ToolItem::FunctionCall { id, arguments, .. }) = &item {
                 self.event(
                     "response.function_call_arguments.delta",
-                    json!({"item_id":item["id"],"output_index":index,"delta":item["arguments"]}),
+                    json!({"item_id":id,"output_index":index,"delta":arguments}),
                 );
                 self.event(
                     "response.function_call_arguments.done",
-                    json!({"item_id":item["id"],"output_index":index,"arguments":item["arguments"]}),
+                    json!({"item_id":id,"output_index":index,"arguments":arguments}),
                 );
             }
         }
@@ -474,27 +480,28 @@ impl Sse {
         self.output.cancel.cancel(error.clone());
         self.ended = true;
         self.peer.take();
+        if self.chat.is_some() {
+            self.chat_events([error.value()], true);
+            return;
+        }
         self.event(
             "error",
             json!({"code":error.code,"message":error.message,"param":error.param}),
         );
-        let mut response = self.output.meta.initial();
-        response["status"] = "failed".into();
-        response["error"] = json!({"code":error.code,"message":error.message});
-        response["output"] = self.items.clone().into();
-        response["usage"] = self.output.accounting.borrow().usage();
-        if self.output.meta.reasoning.is_some() {
-            response["reasoning"]["segments"] = json!(self.output.accounting.borrow().reasoning_plans);
-        }
+        let response = {
+            let accounting = self.output.accounting.borrow();
+            self.output.meta.response(
+                response::State::Failed(&error),
+                &self.items,
+                Some(&accounting.usage()),
+                &accounting.reasoning_plans,
+            )
+        };
         self.event("response.failed", json!({"response":response}));
     }
     fn poll(&mut self, cx: &mut TaskContext<'_>) -> Poll<Option<Bytes>> {
-        // Retain the pending peek across polls. Hyper's half-close
-        // setting leaves response-time EOF/pipeline detection to this monitor.
-        if let Some(peer) = &mut self.peer
-            && let Poll::Ready(read) = peer.as_mut().poll(cx)
-        {
-            self.failed(peer_error(read));
+        if let Some(error) = poll_peer(&mut self.peer, cx) {
+            self.failed(error);
         }
         loop {
             if let Some(bytes) = self.pending.pop_front() {
@@ -509,10 +516,28 @@ impl Sse {
                     self.failed(ApiError::unavailable());
                 }
                 Poll::Ready(Some(Err(error))) => self.failed(error),
-                Poll::Ready(Some(Ok(Event::Reasoning(plan)))) => {
-                    self.reasoning = plan
-                        .filter(|plan| plan.enabled)
-                        .map(|plan| reasoning::Stream::new(plan.tool_boundary));
+                Poll::Ready(Some(Ok(event))) if self.chat.is_some() => {
+                    let events = self.chat.as_mut().unwrap().events(&self.output.meta, &event);
+                    let terminal = matches!(event, Event::Finished(_));
+                    if terminal {
+                        self.ended = true;
+                        self.peer.take();
+                    }
+                    self.chat_events(events, terminal);
+                }
+                Poll::Ready(Some(Ok(Event::Thought { delta, answer }))) => {
+                    self.reasoning_delta(&delta);
+                    if let Some(answer) = answer {
+                        let thought = std::mem::take(&mut self.reasoning_text);
+                        self.complete_item(Item::thought(
+                            self.output.meta.reasoning_id(),
+                            thought,
+                            response::Status::Completed,
+                        ));
+                        if !answer.is_empty() {
+                            self.message_delta(&answer);
+                        }
+                    }
                 }
                 Poll::Ready(Some(Ok(Event::Phase(phase)))) => {
                     if self.local {
@@ -522,17 +547,13 @@ impl Sse {
                         );
                     }
                 }
-                Poll::Ready(Some(Ok(Event::Delta(delta)))) => self.delta(&delta),
+                Poll::Ready(Some(Ok(Event::Answer(delta)))) => self.message_delta(&delta),
                 Poll::Ready(Some(Ok(Event::Item(item)))) => self.complete_item(item),
                 Poll::Ready(Some(Ok(Event::Finished(result)))) => {
                     self.ended = true;
                     self.peer.take();
-                    if let Some(reasoning) = &mut self.reasoning {
-                        let tail = reasoning.finish();
-                        self.reasoning_delta(&tail);
-                    }
-                    if let Some(items) = result.response["output"].as_array() {
-                        for item in items.iter().skip(self.items.len()) {
+                    if let response::Body::Generation(response) = &result.response {
+                        for item in response.items.iter().skip(self.items.len()) {
                             self.complete_item(item.clone());
                         }
                     }
@@ -543,12 +564,12 @@ impl Sse {
                         );
                     }
                     self.event(
-                        if result.response["status"] == "completed" {
+                        if matches!(&result.response,response::Body::Generation(response) if response.incomplete.is_none()) {
                             "response.completed"
                         } else {
                             "response.incomplete"
                         },
-                        json!({"response":result.response}),
+                        json!({"response":result.response.into_value()}),
                     );
                 }
             }
@@ -559,18 +580,13 @@ pub(super) async fn respond(
     mut output: Output,
     stream: bool,
     peer: LocalSocket,
-    local: bool,
-    chat_usage: Option<bool>,
+    view: View,
 ) -> std::result::Result<Response<ResponseBody>, ApiError> {
     if stream {
-        return Ok(Response::builder()
-            .header("content-type", "text/event-stream")
-            .header("cache-control", "no-cache")
-            .header("x-accel-buffering", "no")
-            .header("connection", "close")
+        return Ok(stream_headers("text/event-stream", "no-cache")
             .body(ResponseBody {
                 full: None,
-                stream: Some(Sse::new(output, peer, local, chat_usage)),
+                stream: Some(Sse::new(output, peer, view)),
                 models: None,
                 #[cfg(feature = "audio-io")]
                 speech: None,
@@ -581,12 +597,12 @@ pub(super) async fn respond(
         result=output.finish().fuse()=>result?,
         read=peer.peer_read().fuse()=>return Err(peer_error(read)),
     };
-    let mut response = if chat_usage.is_some() {
-        chat_completions::completion(result.response)?
-    } else {
-        result.response
+    let mut response = match (view, result.response) {
+        (View::Chat { .. }, response::Body::Generation(result)) => chat_completions::completion(&result)?,
+        (View::Chat { .. }, _) => unreachable!("Chat does not compact sessions"),
+        (_, body) => body.into_value(),
     };
-    if local {
+    if matches!(view, View::Local) {
         response["clumsy"] = json!({"metrics":result.metrics,"session_id":output.meta.session_id});
     }
     Ok(Response::builder()

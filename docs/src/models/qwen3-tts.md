@@ -119,7 +119,7 @@ the voice metadata as `with_preset_adapter` does.
 With `ggml`, `Model::load_for_codec_head_qat(path, device, format)` trains only the
 BF16 `talker.codec_head.weight` master, encoding it in the selected format for each forward.
 Use the known first-code loss above. Export with
-`model.placement().export_weight_qat(path, QatExport::Full, &Default::default())`
+`model.placement().export(path, ExportRequest::Qat { mode: QatExport::Full, metadata: &Default::default() }).await?`
 and reopen the file with `Model::load` beside the original `config.json`.
 This generator-only artifact keeps the conditioning tables and code predictor
 dense; it does not package a tokenizer, speaker encoder, or waveform decoder.
@@ -156,7 +156,7 @@ With `ggml`, `Encoder::load_for_output_qat(path, device, format)` trains
 only the BF16 `speaker_encoder.fc.weight`. Each output row's input channel count
 must fit whole blocks of the chosen encoder. Forward decodes the packed weight
 to BF16; the optimizer updates its dense master. Use
-`encoder.placement().export_weight_qat(..., QatExport::Full, ...)` to save
+`encoder.placement().export(path, ExportRequest::Qat { mode: QatExport::Full, metadata: &Default::default() }).await?` to save
 the speaker encoder, with that projection packed in its native `[out, in, 1]`
 shape and all other weights dense. Put the file beside the original
 `config.json` and reopen it with `Encoder::load`. This is a frozen

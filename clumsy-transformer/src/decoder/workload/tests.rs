@@ -188,7 +188,7 @@ fn bounded_reload_validates_identity_policy_and_geometry() -> Result<()> {
     let observer = WorkloadObserver::new(identity.clone(), config)?;
     record(&observer, &[lane(WorkloadRole::Generated, 10, 1)]);
     let snapshot = observer.snapshot();
-    let json = serde_json::to_string(&snapshot)?;
+    let json = snapshot.to_json()?;
     let restored = WorkloadObserver::from_json(&identity, config, &json)?;
     assert_eq!(restored.snapshot(), snapshot);
     record(&observer, &[lane(WorkloadRole::Generated, 11, 1)]);
@@ -220,6 +220,7 @@ fn bounded_reload_validates_identity_policy_and_geometry() -> Result<()> {
             6 => bad.entries[0].shape.lanes = vec![lane(WorkloadRole::Generated, 1, 1); 65],
             _ => unreachable!(),
         }
+        assert!(bad.to_json().is_err(), "saved invalid snapshot {mutation}");
         assert!(
             WorkloadObserver::from_json(&identity, config, &serde_json::to_string(&bad)?).is_err(),
             "mutation {mutation}"

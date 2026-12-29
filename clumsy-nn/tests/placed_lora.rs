@@ -264,7 +264,7 @@ async fn pointwise(device: &Device, kernel: &[usize]) -> Result<(Placement, Poin
         .builder(DType::F32)?
         .pp("proj")
         .with_group("pointwise", async |v| {
-            let weight = v.get_weight(kernel, "weight").await?;
+            let weight = v.get_weight(kernel, "weight", Default::default()).await?;
             PointwiseLora::declare(v.prefix(), &weight)
         })
         .await?
@@ -319,7 +319,13 @@ async fn merged_export_folds_factors_into_the_stored_kernel() -> Result<()> {
             std::process::id()
         ));
         let report = placement
-            .export_merged_with_metadata(&directory, ExportOptions::default(), &Default::default())
+            .export(
+                &directory,
+                ExportRequest::Merge {
+                    options: ExportOptions::default(),
+                    metadata: &Default::default(),
+                },
+            )
             .await?;
         assert_eq!((report.tensors, report.merged.len()), (1, 1));
         assert_eq!(
@@ -396,7 +402,13 @@ async fn merged_export_adds_the_update_to_a_dense_base() -> Result<()> {
             .join(format!("dense-merged-{dtype:?}-{}", std::process::id()));
         // The base of a LoRA load stays immutable, so the plain exporter copies it without the adapter.
         let plain = placement
-            .export_with_metadata(directory.join("base"), ExportOptions::default(), &Default::default())
+            .export(
+                directory.join("base"),
+                ExportRequest::Shards {
+                    options: ExportOptions::default(),
+                    metadata: &Default::default(),
+                },
+            )
             .await?;
         assert_eq!((plain.tensors, plain.merged.len()), (1, 0), "{dtype:?}");
         let stored = VarStore::load(&plain.index, Device::Cpu, LoadMode::Inference).await?;
@@ -406,7 +418,13 @@ async fn merged_export_adds_the_update_to_a_dense_base() -> Result<()> {
             "{dtype:?}"
         );
         let report = placement
-            .export_merged_with_metadata(directory.join("merged"), ExportOptions::default(), &Default::default())
+            .export(
+                directory.join("merged"),
+                ExportRequest::Merge {
+                    options: ExportOptions::default(),
+                    metadata: &Default::default(),
+                },
+            )
             .await?;
         assert_eq!((report.tensors, report.merged.len()), (1, 1), "{dtype:?}");
         let merged = VarStore::load(&report.index, Device::Cpu, LoadMode::Inference).await?;
@@ -473,7 +491,13 @@ async fn merged_export_reports_each_weight_with_its_own_update() -> Result<()> {
     let directory =
         std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("two-merged-{}", std::process::id()));
     let report = placement
-        .export_merged_with_metadata(&directory, ExportOptions::default(), &Default::default())
+        .export(
+            &directory,
+            ExportRequest::Merge {
+                options: ExportOptions::default(),
+                metadata: &Default::default(),
+            },
+        )
         .await?;
     let merged = VarStore::load(&report.index, Device::Cpu, LoadMode::Inference).await?;
     assert_eq!(report.merged.len(), 2);
@@ -505,7 +529,13 @@ async fn repacked<B: clumsy_compute::encoding::QuantizedBlock>() -> Result<()> {
     let directory =
         std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("repacked-{name}-{}", std::process::id()));
     let report = placement
-        .export_merged_with_metadata(&directory, ExportOptions::default(), &Default::default())
+        .export(
+            &directory,
+            ExportRequest::Merge {
+                options: ExportOptions::default(),
+                metadata: &Default::default(),
+            },
+        )
         .await?;
     assert_eq!((report.tensors, report.merged.len()), (1, 1), "{name}");
     let merged = VarStore::load(&report.index, Device::Cpu, LoadMode::Inference).await?;
@@ -569,7 +599,13 @@ async fn merged_export_reports_an_update_that_packing_rounds_away() -> Result<()
     let directory =
         std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("rounded-away-{}", std::process::id()));
     let report = placement
-        .export_merged_with_metadata(&directory, ExportOptions::default(), &Default::default())
+        .export(
+            &directory,
+            ExportRequest::Merge {
+                options: ExportOptions::default(),
+                metadata: &Default::default(),
+            },
+        )
         .await?;
     std::fs::remove_dir_all(directory)?;
     let measured = &report.merged[0];
@@ -587,7 +623,13 @@ async fn refused(base: &Tensor, reason: &str) -> Result<()> {
     let directory =
         std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("refused-{format}-{}", std::process::id()));
     let error = placement
-        .export_merged_with_metadata(&directory, ExportOptions::default(), &Default::default())
+        .export(
+            &directory,
+            ExportRequest::Merge {
+                options: ExportOptions::default(),
+                metadata: &Default::default(),
+            },
+        )
         .await
         .expect_err("a base that cannot be packed again");
     let error = format!("{error:#}");

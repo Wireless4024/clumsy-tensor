@@ -226,9 +226,18 @@ async fn prepare_encoder(root: &Path, extra: Option<Entry>) -> Result<Config> {
     let native = root.join("encoder-native.safetensors");
     dense
         .placement()
-        .export_file_with_quantization(&native, 4096, &BTreeMap::new(), QuantizedFormat::Q8_0, |name| {
-            name.ends_with("_proj.weight")
-        })
+        .export(
+            &native,
+            clumsy_nn::ExportRequest::File {
+                buffer_bytes: 4096,
+                metadata: &BTreeMap::new(),
+                encoding: clumsy_nn::EncodingPolicy::Selected {
+                    format: QuantizedFormat::Q8_0,
+                    select: |name| name.ends_with("_proj.weight"),
+                },
+                observer: None,
+            },
+        )
         .await?;
     drop(dense);
     let mut expected = native_entries(&native).await?;
@@ -259,13 +268,24 @@ async fn prepare_dit(root: &Path) -> Result<clumsy_transformer::qwen::image2_1::
     let native = root.join("dit-native.safetensors");
     dense
         .placement()
-        .export_file_with_quantization(&native, 4096, &BTreeMap::new(), QuantizedFormat::Q8_0, |name| {
-            !name.starts_with("txt_in.")
-                && name != "img_in.weight"
-                && name != "norm_out.linear.weight"
-                && !name.contains(".norm_q.")
-                && !name.contains(".norm_k.")
-        })
+        .export(
+            &native,
+            clumsy_nn::ExportRequest::File {
+                buffer_bytes: 4096,
+                metadata: &BTreeMap::new(),
+                encoding: clumsy_nn::EncodingPolicy::Selected {
+                    format: QuantizedFormat::Q8_0,
+                    select: |name| {
+                        !name.starts_with("txt_in.")
+                            && name != "img_in.weight"
+                            && name != "norm_out.linear.weight"
+                            && !name.contains(".norm_q.")
+                            && !name.contains(".norm_k.")
+                    },
+                },
+                observer: None,
+            },
+        )
         .await?;
     drop(dense);
     let original = native_entries(&native).await?;
@@ -462,14 +482,26 @@ async fn stock_gguf_qat_velocity() -> Result<()> {
     ensure!(
         model
             .placement()
-            .export_weight_qat(&patch, QatExport::TrainableOnly, &BTreeMap::new())
+            .export(
+                &patch,
+                clumsy_nn::ExportRequest::Qat {
+                    mode: QatExport::TrainableOnly,
+                    metadata: &BTreeMap::new()
+                }
+            )
             .await?
             .tensors
             == 1
     );
     model
         .placement()
-        .export_weight_qat(&full, QatExport::Full, &BTreeMap::new())
+        .export(
+            &full,
+            clumsy_nn::ExportRequest::Qat {
+                mode: QatExport::Full,
+                metadata: &BTreeMap::new(),
+            },
+        )
         .await?;
     drop(model);
     let update = SourceArchive::open(patch).await?;

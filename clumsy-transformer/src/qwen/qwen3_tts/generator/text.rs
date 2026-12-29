@@ -20,12 +20,15 @@ use anyhow::{
 };
 use clumsy_nn::{
     Result,
+    Sidecar,
     U24,
 };
 use serde::Deserialize;
 use serde_json::json;
 use std::path::Path;
 use tokenizers::Tokenizer;
+
+pub(super) const NEWLINE: u32 = 198;
 
 fn add_prefix_space(metadata: &serde_json::Value) -> Result<bool> {
     Ok(Option::<bool>::deserialize(&metadata["add_prefix_space"])
@@ -45,8 +48,7 @@ impl TextProcessor {
     /// Transformers 4.57.3's unrelated local-path Mistral regex substitution.
     pub fn load(directory: impl AsRef<Path>, config: &Config) -> Result<Self> {
         let directory = directory.as_ref();
-        let metadata: serde_json::Value =
-            serde_json::from_slice(&std::fs::read(directory.join("tokenizer_config.json"))?)?;
+        let metadata: serde_json::Value = Sidecar::TokenizerConfig.json(directory.join("tokenizer_config.json"))?;
         ensure!(
             matches!(
                 metadata["tokenizer_class"].as_str(),
@@ -54,11 +56,11 @@ impl TextProcessor {
             ),
             "Qwen3-TTS requires Qwen2 tokenizer metadata"
         );
-        let bytes = match std::fs::read(directory.join("tokenizer.json")) {
-            Ok(bytes) => bytes,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                let vocab: serde_json::Value = serde_json::from_slice(&std::fs::read(directory.join("vocab.json"))?)?;
-                let merges = std::fs::read_to_string(directory.join("merges.txt"))?;
+        let bytes = match Sidecar::Tokenizer.optional_bytes(directory.join("tokenizer.json"))? {
+            Some(bytes) => bytes,
+            None => {
+                let vocab: serde_json::Value = Sidecar::Tokenizer.json(directory.join("vocab.json"))?;
+                let merges = Sidecar::Tokenizer.text(directory.join("merges.txt"))?;
                 let mut pairs = Vec::new();
                 for line in merges
                     .lines()
@@ -95,35 +97,26 @@ impl TextProcessor {
                         "vocab":vocab,"merges":pairs}
                 }))?
             }
-            Err(error) => return Err(error).context("reading Qwen3-TTS tokenizer.json"),
         };
-        let mut tokenizer = Tokenizer::from_bytes(bytes).map_err(|error| anyhow!("Qwen2 tokenizer: {error}"))?;
-        tokenizer
-            .with_truncation(None)
-            .map_err(|error| anyhow!("Qwen2 truncation: {error}"))?;
-        tokenizer.with_padding(None);
+        let tokenizer = crate::chat::text_tokenizer(&bytes).context("Qwen2 tokenizer")?;
         let vocabulary = config.talker_config.text_vocab_size;
-        ensure!(
-            tokenizer.get_vocab(true).values().all(|&id| (id as usize) < vocabulary),
-            "tokenizer exceeds Qwen3-TTS text vocabulary"
-        );
-        for (text, id) in [
-            ("<|im_start|>", config.im_start_token_id),
-            ("<|im_end|>", config.im_end_token_id),
-            ("<tts_pad>", config.tts_pad_token_id),
-            ("<tts_text_bos>", config.tts_bos_token_id),
-            ("<tts_text_eod>", config.tts_eos_token_id),
-        ] {
-            ensure!(
-                tokenizer.token_to_id(text) == Some(id),
-                "Qwen3-TTS tokenizer control {text} disagrees with config"
-            );
-        }
+        crate::qwen::check_speech_tokenizer(
+            &tokenizer,
+            "Qwen3-TTS",
+            vocabulary,
+            &[
+                ("<|im_start|>", config.im_start_token_id),
+                ("<|im_end|>", config.im_end_token_id),
+                ("<tts_pad>", config.tts_pad_token_id),
+                ("<tts_text_bos>", config.tts_bos_token_id),
+                ("<tts_text_eod>", config.tts_eos_token_id),
+            ],
+        )?;
         let role = tokenizer
             .encode("assistant\n", false)
             .map_err(|error| anyhow!("Qwen2 role: {error}"))?;
         ensure!(
-            role.get_ids() == [config.assistant_token_id, 198],
+            role.get_ids() == [config.assistant_token_id, NEWLINE],
             "unsupported Qwen3-TTS assistant role encoding"
         );
         Ok(Self {
@@ -136,40 +129,29 @@ impl TextProcessor {
     pub fn encode(&self, text: &str) -> Result<Vec<U24>> {
         ensure!(!text.trim().is_empty(), "TTS text must not be empty");
         let wrapped = format!("<|im_start|>assistant\n{text}<|im_end|>\n<|im_start|>assistant\n");
+        self.encode_wrapped(wrapped, 8, "TTS text")
+    }
+    /// The model's user-role description prefix, separate from spoken text.
+    pub fn encode_instruction(&self, text: &str) -> Result<Vec<U24>> {
+        ensure!(!text.trim().is_empty(), "voice description must not be empty");
+        self.encode_wrapped(format!("<|im_start|>user\n{text}<|im_end|>\n"), 5, "voice description")
+    }
+
+    fn encode_wrapped(&self, wrapped: String, wrapper_tokens: usize, label: &str) -> Result<Vec<U24>> {
         let encoded = self
             .tokenizer
             .encode(wrapped, false)
             .map_err(|error| anyhow!("Qwen2 encoding: {error}"))?;
         ensure!(
-            encoded.len() > 8 && encoded.len() <= self.positions,
-            "TTS text exceeds token capacity"
+            encoded.len() > wrapper_tokens && encoded.len() <= self.positions,
+            "{label} exceeds token capacity"
         );
         ensure!(
             encoded
                 .get_ids()
                 .iter()
                 .all(|&id| (id as usize) < self.vocabulary && id <= U24::MAX),
-            "TTS text token outside vocabulary"
-        );
-        Ok(encoded.get_ids().iter().map(|&id| U24::new(id)).collect())
-    }
-    /// The model's user-role description prefix, separate from spoken text.
-    pub fn encode_instruction(&self, text: &str) -> Result<Vec<U24>> {
-        ensure!(!text.trim().is_empty(), "voice description must not be empty");
-        let encoded = self
-            .tokenizer
-            .encode(format!("<|im_start|>user\n{text}<|im_end|>\n"), false)
-            .map_err(|error| anyhow!("Qwen2 instruction encoding: {error}"))?;
-        ensure!(
-            encoded.len() > 5 && encoded.len() <= self.positions,
-            "voice description exceeds token capacity"
-        );
-        ensure!(
-            encoded
-                .get_ids()
-                .iter()
-                .all(|&id| (id as usize) < self.vocabulary && id <= U24::MAX),
-            "voice description token outside vocabulary"
+            "{label} token outside vocabulary"
         );
         Ok(encoded.get_ids().iter().map(|&id| U24::new(id)).collect())
     }

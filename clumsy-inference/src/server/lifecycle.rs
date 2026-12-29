@@ -4,7 +4,9 @@
 //! generation, activity accounting or the retirement boundary.
 use super::*;
 
+#[cfg(feature = "ggml")]
 struct Preparing<'a>(&'a Cell<bool>);
+#[cfg(feature = "ggml")]
 impl Drop for Preparing<'_> {
     fn drop(&mut self) {
         self.0.set(false);
@@ -24,18 +26,8 @@ pub(super) enum ModelState {
 }
 
 pub(super) enum Change {
-    Suspend {
-        instance_id: u64,
-        reply: oneshot::Sender<Result<(), ApiError>>,
-        cancel: Rc<engine::Cancellation>,
-        permit: Rc<Admission>,
-    },
-    Resume {
-        instance_id: u64,
-        reply: oneshot::Sender<Result<(), ApiError>>,
-        cancel: Rc<engine::Cancellation>,
-        permit: Rc<Admission>,
-    },
+    Release(residency::Transition),
+    Restore(residency::Transition),
     Load {
         service: Rc<Service>,
         profile: Box<profiles::Profile>,
@@ -44,22 +36,6 @@ pub(super) enum Change {
     },
     Unload {
         done: oneshot::Sender<Value>,
-    },
-    Release {
-        instance_id: u64,
-        request_id: String,
-        reply: oneshot::Sender<Result<(), ApiError>>,
-        cancel: Rc<engine::Cancellation>,
-        permit: Rc<Admission>,
-        accounting: Rc<RefCell<tools::Accounting>>,
-    },
-    Restore {
-        instance_id: u64,
-        request_id: String,
-        reply: oneshot::Sender<Result<(), ApiError>>,
-        cancel: Rc<engine::Cancellation>,
-        permit: Rc<Admission>,
-        accounting: Rc<RefCell<tools::Accounting>>,
     },
 }
 
@@ -135,6 +111,14 @@ impl Controller {
         }
     }
 
+    pub(super) fn lanes(&self) -> [(&'static str, &dyn Managed); 4] {
+        [
+            ("embeddings", &self.embeddings),
+            ("image_generation", &self.images),
+            ("audio_transcription", &self.audio),
+            ("audio_speech", &self.speech),
+        ]
+    }
     pub fn status(&self) -> Value {
         let mut status = if let Some(service) = self.default.borrow().as_ref() {
             service.status()
@@ -159,10 +143,9 @@ impl Controller {
         status["artifacts_revision"] = self.artifacts.borrow().revision.into();
         status["downloads"] = self.downloads.list();
         status["exports"] = self.exports.list();
-        status["image_generation"] = self.images.status();
-        status["audio_transcription"] = self.audio.status();
-        status["audio_speech"] = self.speech.status();
-        status["embeddings"] = self.embeddings.status();
+        for (name, lane) in self.lanes() {
+            status[name] = lane.status();
+        }
         status["speech_output"] = self.output_budget.status();
         status["scheduler"] = self.fifo.status();
         status["host_cache_bytes"] = self
@@ -247,36 +230,27 @@ impl Controller {
         Admission::acquire(&self.transports, self.capacity)
     }
     pub fn resolve(&self, request: &configuration::LoadRequest) -> Result<profiles::Profile, ApiError> {
+        self.resolve_intent(request).map(|(profile, _)| profile)
+    }
+    fn resolve_intent(
+        &self,
+        request: &configuration::LoadRequest,
+    ) -> Result<(profiles::Profile, profiles::catalog::SourceRequest), ApiError> {
         let mut profile =
             profiles::Profile::resolve(self.profiles_root.as_deref(), request, self.discovery.default_device())
                 .map_err(|error| ApiError::invalid("configuration", format!("{error:#}")))?;
-        let source = self.validated_source(&profile.options)?;
-        profile.options.cache_dir = source.cache_dir;
+        let source = self.validated_source(&profile)?;
+        profile.selection.cache_dir.clone_from(&source.cache_dir);
         profile
             .options
             .validate_capacity(self.capacity)
             .map_err(|error| ApiError::invalid("configuration", error.to_string()))?;
-        Ok(profile)
+        Ok((profile, source))
     }
-    fn validated_source(
-        &self,
-        options: &configuration::LoadOptions,
-    ) -> Result<profiles::catalog::SourceRequest, ApiError> {
+    fn validated_source(&self, profile: &profiles::Profile) -> Result<profiles::catalog::SourceRequest, ApiError> {
         self.models
             .borrow()
-            .validate_load(
-                &options.served_id(),
-                &profiles::catalog::SourceRequest {
-                    model: options.model.clone(),
-                    revision: Some(options.revision.clone()),
-                    subfolder: Some(options.subfolder.clone()),
-                    chat_assets: options.chat_assets.clone(),
-                    cache_dir: options.cache_dir.clone(),
-                    offline: options.offline,
-                    adapter: options.adapter.clone(),
-                    adapter_revision: options.adapter_revision.clone(),
-                },
-            )
+            .validate_load(&profile.options.served_id(), &profile.selection)
             .map_err(|error| ApiError::invalid("configuration", format!("{error:#}")))
     }
     pub fn cache_in_use(&self, id: &str, cache: &std::path::Path) -> Result<bool> {
@@ -303,10 +277,12 @@ impl Controller {
         {
             return Ok(true);
         }
-        Ok(self.images.references_storage(storage)?
-            || self.audio.references_storage(storage)?
-            || self.speech.references_storage(storage)?
-            || self.embeddings.references_storage(storage)?)
+        for (_, lane) in self.lanes() {
+            if lane.references_storage(storage)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
     pub fn can_change(&self) -> Result<(), ApiError> {
         if self.closing.get()
@@ -314,10 +290,7 @@ impl Controller {
             || self.preparing.get()
             || self.unloading.get()
             || !self.fifo.is_idle()
-            || self.images.busy()
-            || self.audio.busy()
-            || self.speech.busy()
-            || self.embeddings.busy()
+            || self.lanes().iter().any(|(_, lane)| lane.busy())
             || self
                 .default
                 .borrow()
@@ -332,32 +305,37 @@ impl Controller {
         }
         Ok(())
     }
-    fn load_profile(&self, request: &configuration::LoadRequest) -> Result<profiles::Profile, ApiError> {
+    fn load_profile(&self, request: &configuration::LoadRequest) -> Result<(profiles::Profile, Rc<Service>), ApiError> {
         self.can_change()?;
         // Pure profile/configuration rejection must preserve a healthy model.
-        let profile = observability::trace_sync("inference.profile.resolve", || self.resolve(request))?;
-        self.check_load_source(&profile.options)?;
-        if let Some(directory) = &profile.directory {
+        let (profile, source) =
+            observability::trace_sync("inference.profile.resolve", || self.resolve_intent(request))?;
+        self.check_load_source(&profile, &source)?;
+        if let Some(directory) = profile.directory() {
             eprintln!(
                 "Profile: {} (source: {}; request overrides: {:?}; environment placement: {})",
                 directory.display(),
-                profile.options.model,
+                profile.selection.model.identifier(),
                 request.overrides,
                 request.overrides.placement.is_none() && std::env::var_os("CLUMSY_PLACEMENT").is_some()
             );
         }
-        Ok(profile)
+        let service = Service::new(self.shared.clone(), &profile.options, Some(&source), profile.snapshot());
+        Ok((profile, service))
     }
-    fn check_load_source(&self, options: &configuration::LoadOptions) -> Result<(), ApiError> {
-        let source = self.validated_source(options)?;
-        if source.cache_dir != options.cache_dir {
+    fn check_load_source(
+        &self,
+        profile: &profiles::Profile,
+        source: &profiles::catalog::SourceRequest,
+    ) -> Result<(), ApiError> {
+        if source.cache_dir != profile.selection.cache_dir {
             return Err(ApiError::new(
                 StatusCode::CONFLICT,
                 "model_source_changed",
                 "model cache changed while preparing the source; retry the load request",
             ));
         }
-        if self.downloads.blocks_load(&source) {
+        if self.downloads.blocks_load(source) {
             return Err(ApiError::new(
                 StatusCode::CONFLICT,
                 "download_busy",
@@ -367,14 +345,14 @@ impl Controller {
         Ok(())
     }
     pub async fn load(&self, request: &configuration::LoadRequest, save: bool) -> Result<u64, ApiError> {
-        let profile = self.load_profile(request)?;
-        let service = Service::new(self.shared.clone(), &profile.options, profile.snapshot());
-        let source = if configuration::split_source(&profile.options.model, &profile.options.subfolder).is_some() {
+        let (profile, service) = self.load_profile(request)?;
+        #[cfg(feature = "ggml")]
+        let source = if profile.selection.model.is_split() {
             // Keep the selected worker live while opening the complete split set.
             // A dropped load future releases this management reservation.
             self.preparing.set(true);
             let preparing = Preparing(&self.preparing);
-            let source = resolve_source(&profile, &service)
+            let source = PretrainedSource::from_source(profile.selection.checkpoint(service.progress.clone()))
                 .await
                 .map_err(|error| ApiError::invalid("model", format!("{error:#}")))?;
             drop(preparing);
@@ -382,6 +360,8 @@ impl Controller {
         } else {
             None
         };
+        #[cfg(not(feature = "ggml"))]
+        let source = None;
         self.commit_load(profile, service, source, save)
     }
     fn commit_load(
@@ -392,8 +372,10 @@ impl Controller {
         save: bool,
     ) -> Result<u64, ApiError> {
         // Resolution may await I/O while the current worker admits new requests.
-        self.can_change()?;
-        self.check_load_source(&profile.options)?;
+        if source.is_some() {
+            self.can_change()?;
+            self.check_load_source(&profile, &self.validated_source(&profile)?)?;
+        }
         *service.lifecycle.borrow_mut() = Some(self.changes.clone());
         self.changes
             .try_send(Change::Load {
@@ -412,22 +394,21 @@ impl Controller {
         Ok(service.instance_id)
     }
     pub fn preload(&self, request: &configuration::LoadRequest, save: bool) {
-        let result = self.load_profile(request).and_then(|profile| {
-            let service = Service::new(self.shared.clone(), &profile.options, profile.snapshot());
-            self.commit_load(profile, service, None, save)
-        });
+        let result = self
+            .load_profile(request)
+            .and_then(|(profile, service)| self.commit_load(profile, service, None, save));
         if let Err(error) = result {
             // Startup configuration errors are observable/retryable over HTTP,
             // while ordinary rejected API loads preserve the current attempt.
             let options = configuration::LoadOptions {
-                model: request.model.clone(),
-                adapter: request.adapter.clone(),
+                default_id: configuration::default_model_id(&request.model, request.adapter.as_deref()),
                 served_model_name: request.served_model_name.clone(),
                 ..Default::default()
             };
             let service = Service::new(
                 self.shared.clone(),
                 &options,
+                None,
                 json!({"saved":null,"requested":null,"effective":null,"capabilities":null}),
             );
             service.fail(error.message.clone());
@@ -515,7 +496,7 @@ impl Controller {
     /// cannot cancel a transition between retiring the old model and publishing
     /// the new attempt. The single slot is policy; retirement is per instance.
     pub async fn run(self: Rc<Self>, mut changes: mpsc::Receiver<Change>, stop: oneshot::Receiver<()>) {
-        let mut stop = Box::pin(stop.fuse());
+        let mut stop = stop.fuse();
         let mut active: Option<OwnedInstance> = None;
         loop {
             futures_util::select_biased! {
@@ -528,11 +509,9 @@ impl Controller {
                             let owner = service.clone();
                             let models = self.models.clone();
                             let worker = clumsy_runtime::spawn(async move {
-                                let result = load_and_generate(&profile, source, save, owner.clone(), models).await;
-                                owner.ready.borrow_mut().take();
-                                owner.drain_transfers().await;
+                                let loaded = load_text_model(&profile, source, save, &owner, models).await;
+                                let result = owner.serve(loaded, None).await;
                                 if let Err(error) = &result {
-                                    owner.fail(format!("{error:#}"));
                                     log::error!("model_failed instance_id={} error={error:#}", owner.instance_id);
                                     #[cfg(not(feature = "logforth"))]
                                     eprintln!("Error loading model: {error:#}");
@@ -547,45 +526,27 @@ impl Controller {
                             self.changed.notify_waiters();
                             let _ = done.send(self.status());
                         },
-                        Change::Release { instance_id, request_id, reply, cancel, permit, accounting } => {
-                            let result = if cancel.is_cancelled() {
+                        Change::Release(request) => {
+                            let result = if request.cancel.is_cancelled() {
                                 Err(ApiError::cancelled())
-                            } else if let Some(instance) = active.as_mut().filter(|owner| owner.service.instance_id == instance_id) {
-                                instance.release(&permit, false).await.map(|release| instance.service.observe_release(&request_id, &accounting, release))
+                            } else if let Some(instance) = active.as_mut().filter(|owner| owner.service.instance_id == request.instance_id) {
+                                instance.release(&request.permit, request.tool.is_none()).await.map(|release| {
+                                    if let Some(tool) = request.tool {
+                                        instance.service.observe_release(&tool.request_id, &tool.accounting, release);
+                                    }
+                                })
                             } else {
                                 Err(ApiError::unavailable())
                             };
                             // The driver owns the permit through destruction even
                             // when the response stopped waiting for its reply.
-                            let _ = reply.send(result);
-                            drop(permit);
+                            let _ = request.reply.send(result);
                         },
-                        Change::Suspend { instance_id, reply, cancel, permit } => {
-                            let result = if cancel.is_cancelled() { Err(ApiError::cancelled()) }
-                            else if let Some(instance) = active.as_mut().filter(|owner| owner.service.instance_id == instance_id) {
-                                instance.release(&permit, true).await.map(|_| ())
-                            } else { Err(ApiError::unavailable()) };
-                            let _ = reply.send(result);
-                            drop(permit);
-                        },
-                        Change::Resume { instance_id, reply, cancel, permit } => {
-                            if let Some(instance) = active.as_mut().filter(|owner| owner.service.instance_id == instance_id) {
-                                instance.resume(cancel, permit, reply).await;
-                            } else { let _ = reply.send(Err(ApiError::unavailable())); }
-                        },
-                        Change::Restore { instance_id, request_id, reply, cancel, permit, accounting } => {
-                            if let Some(instance) = active.as_mut().filter(|owner| owner.service.instance_id == instance_id
-                                && owner.worker.is_none() && owner.service.phase.get() == ModelState::Released)
-                                && let Some(recipe) = instance.service.reload.borrow().clone()
-                            {
-                                instance.service.phase.set(ModelState::Reloading);
-                                instance.service.progress.stage("reloading_model");
-                                self.changed.notify_waiters();
-                                instance.worker = Some(clumsy_runtime::spawn(residency::restore(
-                                    instance.service.clone(), request_id, recipe, cancel, permit, accounting, reply,
-                                )));
+                        Change::Restore(request) => {
+                            if let Some(instance) = active.as_mut().filter(|owner| owner.service.instance_id == request.instance_id) {
+                                instance.restore(request).await;
                             } else {
-                                let _ = reply.send(Err(ApiError::unavailable()));
+                                let _ = request.reply.send(Err(ApiError::unavailable()));
                             }
                         },
                     }
@@ -598,12 +559,14 @@ impl Controller {
                 }.fuse() => {
                     let instance = active.as_mut().unwrap();
                     instance.worker.take(); // Never poll an already-completed handle again.
-                    instance.service.ready.borrow_mut().take();
-                    instance.service.drain_transfers().await;
                     match result {
                         Ok(Err(_)) => {}, // The worker already published its error.
                         Ok(Ok(())) => instance.service.fail("generation owner stopped"),
-                        Err(error) => instance.service.fail(format!("inference owner stopped: {error}")),
+                        Err(error) => {
+                            instance.service.ready.borrow_mut().take();
+                            instance.service.drain_transfers().await;
+                            instance.service.fail(format!("inference owner stopped: {error}"));
+                        }
                     }
                 },
             }
@@ -625,41 +588,14 @@ impl Controller {
 /// Preserve every local lookup path needed by a load. A resolved @alias can have
 /// a different served name and no cache override, so identity alone is not a
 /// storage-use test. Keep link paths for the storage owner's symlink checks.
-pub(super) fn source_paths(options: &configuration::LoadOptions) -> Box<[PathBuf]> {
-    let mut paths = Vec::new();
-    let model = Path::new(&options.model);
-    if model.is_absolute() {
-        paths.push(model.to_path_buf());
-        if !options.subfolder.is_empty() {
-            paths.push(model.join(&options.subfolder));
-        }
-    }
-    paths.extend(
-        options
-            .adapter
-            .as_deref()
-            .map(Path::new)
-            .filter(|path| path.is_absolute())
-            .map(Path::to_path_buf),
-    );
-    paths.extend(profiles::models::effective_cache_dir(
-        &options.model,
-        options.cache_dir.as_deref(),
-    ));
-    if let Some(adapter) = &options.adapter {
-        paths.extend(profiles::models::effective_cache_dir(
-            adapter,
-            options.cache_dir.as_deref(),
-        ));
-    }
-    for path in [
-        &options.chat_assets,
-        &options.cache_dir,
-        &options.spec_draft_model,
-        &options.disk_cache_dir,
-    ]
-    .into_iter()
-    .flatten()
+pub(super) fn source_paths(
+    source: &profiles::catalog::SourceRequest,
+    options: &configuration::LoadOptions,
+) -> Box<[PathBuf]> {
+    let mut paths = source.storage_paths();
+    for path in [&options.spec_draft_model, &options.disk_cache_dir]
+        .into_iter()
+        .flatten()
     {
         if path.is_absolute() {
             paths.push(path.clone());
@@ -673,15 +609,12 @@ struct OwnedInstance {
     worker: Option<clumsy_runtime::JoinHandle<Result<()>>>,
 }
 impl OwnedInstance {
-    async fn resume(
-        &mut self,
-        cancel: Rc<engine::Cancellation>,
-        permit: Rc<Admission>,
-        reply: oneshot::Sender<Result<(), ApiError>>,
-    ) {
+    async fn restore(&mut self, request: residency::Transition) {
         let recipe = self.service.reload.borrow().clone();
-        let Some(recipe) = recipe.filter(|_| self.service.phase.get() == ModelState::Released) else {
-            let _ = reply.send(Err(ApiError::unavailable()));
+        let Some(recipe) = recipe.filter(|_| {
+            self.service.phase.get() == ModelState::Released && (request.tool.is_none() || self.worker.is_none())
+        }) else {
+            let _ = request.reply.send(Err(ApiError::unavailable()));
             return;
         };
         // A failed restore publishes Released before its final return. A queued
@@ -692,12 +625,10 @@ impl OwnedInstance {
         self.service.phase.set(ModelState::Reloading);
         self.service.progress.stage("reloading_model");
         self.service.changed.notify_waiters();
-        self.worker = Some(clumsy_runtime::spawn(residency::restore_fifo(
+        self.worker = Some(clumsy_runtime::spawn(residency::restore(
             self.service.clone(),
             recipe,
-            cancel,
-            permit,
-            reply,
+            request,
         )));
     }
     async fn release(&mut self, permit: &Rc<Admission>, fifo_suspend: bool) -> Result<residency::Release, ApiError> {

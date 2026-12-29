@@ -110,12 +110,11 @@ async fn cast_on_owner(input: Tensor, dtype: DType) -> Result<Tensor> {
     } else {
         result
     };
-    crate::capture::view(
-        "clumsy.view.cast",
-        || serde_json::json!({"dtype": format!("{dtype:?}")}),
-        input,
+    crate::capture::record(
+        || crate::capture::builtin::Cast { dtype }.describe(),
+        &[input],
+        &[],
         &result,
-        || crate::capture::ShapeRule::Preserve { input: 0 },
     )?;
     Ok(result)
 }

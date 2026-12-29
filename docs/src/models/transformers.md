@@ -43,6 +43,14 @@ use [auto_decode](#model-neutral-runnable-examples) with a chat checkpoint.
 The directory contains config and ordinary or sharded Safetensors weights.
 The supported HF E4M3FN weight/scale layout loads through the same API; see
 [block-scaled FP8 import](quantized-models.md#load-hf-block-scaled-fp8-weights).
+
+Local and Hub loaders limit each external model, processor, generation,
+scheduler or adapter configuration to 1 MiB. `tokenizer_config.json` may be
+up to 4 MiB; `tokenizer.json`, `vocab.json` and `merges.txt` up to 32 MiB
+each (16 MiB for Whisper's `tokenizer.json`). Oversized files fail before
+parsing, even for optional assets. These limits do not apply to weights,
+shard indexes or embedded records.
+
 Model-only loading does not need chat assets. Inside your async application,
 use the same tiny fixture to compare a full forward with a cached session:
 
@@ -524,6 +532,9 @@ JSON record with `format_version: 1`, normalized model configuration and an
 optional generation EOS override. The selected architecture name, including a
 supported text-tower alias, survives the round trip. Tensor shape/dtype/codec
 descriptors and tied aliases remain in the native state schema.
+Inference exports keep a loaded [Gemma assistant](decoding.md#gemma-4-assisted-decoding)
+or [DSpark head](decoding.md#dspark-draft-scoring) with its named configuration
+document. `Drafter::Auto` can activate it on reload for Gemma 4 and Qwen3.5.
 
 To get a config and its weights without constructing a model, open a local
 HF directory, native checkpoint file/index, or (with `ggml`) a supported GGUF:
@@ -611,11 +622,11 @@ For an inference model, reuse bounded immutable export:
 
 ```rust,ignore
 use clumsy_nn::{Device, ExportOptions};
-use clumsy_transformer::{AutoTransformerModel, decoder::DecoderConfig};
+use clumsy_transformer::{AutoTransformerModel, TransformerExport, decoder::DecoderConfig};
 
 let lanes = DecoderConfig { max_seq_len: 1024, ..Default::default() };
 let model = AutoTransformerModel::load("./models/smollm3", Device::Cpu, lanes).await?;
-let saved = model.export("./checkpoints/smollm3", ExportOptions::default()).await?;
+let saved = model.export("./checkpoints/smollm3", TransformerExport::Shards(ExportOptions::default())).await?;
 let reloaded = AutoTransformerModel::load(saved.index, Device::Cpu, lanes).await?;
 ```
 
@@ -629,8 +640,8 @@ A full-parameter training load saves itself as one file. LoRA and QAT loads
 are refused: their state contains the trained factors or projections only, not
 the frozen base needed to reload the model. To keep a trained adapter as a
 standalone checkpoint, use
-[`export_merged`](../training/lora.md#merge-an-adapter-into-its-base-weights);
-QAT projections are saved with `save_weight_qat`.
+[`TransformerExport::Merge`](../training/lora.md#merge-an-adapter-into-its-base-weights);
+QAT projections are saved with `TransformerExport::Qat`.
 
 ```rust,ignore
 training_model.save_training_state("./trained.safetensors").await?;
@@ -646,7 +657,7 @@ host memory; this is not the bounded immutable export path.
 `TransformerConfig::save_with_state(store, path)` writes a caller's own store
 with the text configuration only.
 `model.export` rejects full-parameter training models rather than saving stale
-source weights. On a LoRA load it writes the frozen base without the adapters.
+source weights. On a LoRA load, `Shards` and `Bundle` write the frozen base without the adapters.
 For in-memory data, use
 `AutoTransformerModel::from_checkpoint(SourceArchive::from_bytes(&bytes)?, device, options)`.
 The caller still selects load mode, devices, placement and lanes through the
@@ -658,7 +669,7 @@ Native serialization records interpreted model geometry, not HF import
 `quantization_config` hints; native codec descriptors prevent a second HF
 reinterpretation. Imported tensorwide HF FP8 models cannot use native export:
 the native scalar FP8 format does not preserve their dynamic row activation
-policy. Use `Placement::export_hf_fp8` for those models. Block-scaled FP8 and
+policy. Use `ExportRequest::HfFp8` on the placement instead. Block-scaled FP8 and
 MXFP8 retain their scale geometry through native export.
 
 Inference export preserves a loaded generation EOS override,
@@ -671,32 +682,33 @@ supported through the existing explicit-config and directory APIs.
 
 ### Portable single-file chat bundles
 
-`AutoTransformerModel::export_bundle(path, &assets, buffer_bytes)` adds exact
+`TransformerExport::Bundle` adds exact
 chat assets and writes one new Safetensors file through the same bounded
 immutable exporter. No index, source directory or sidecars are needed to move
 and serve the result:
 
 ```rust,ignore
-use clumsy_transformer::chat::ChatAssets;
+use clumsy_transformer::{TransformerExport, chat::ChatAssets};
 
 let assets = ChatAssets::load("./models/smollm3")?;
-let saved = model.export_bundle("./smollm3.safetensors", &assets, 1 << 20).await?;
+let saved = model.export("./smollm3.safetensors", TransformerExport::Bundle {
+    assets: &assets, buffer_bytes: 1 << 20, encoding: None, observer: None,
+}).await?;
 let source = clumsy_transformer::PretrainedSource::resolve(
     saved.index.to_str().unwrap(), Default::default(),
 ).await?;
 let tokenizer = source.load_chat_tokenizer().await?;
 ```
 
-For newly quantized weights, use `export_bundle_quantized(path, &assets,
-buffer_bytes, clumsy_nn::QuantizedFormat::Q8_0)` with `ggml` enabled.
+For newly quantized weights, pass `Some(&encoding)` with `ggml` enabled.
 The same writer preserves aliases, configuration, EOS and exact assets, encoding
 one selected BF16 projection matrix at a time without mutating source or resident
 weights. Protected consumers remain unchanged; incompatible selected matrices
 and already-encoded selections fail. Per-tensor CPU input/output and encoder
 scratch are additional to `buffer_bytes`. See the
 [selection policy and CLI recipe](../inference/serving.md#export-a-portable-model).
-For model-layer selection, progressive balanced tiers and detached progress, use
-the same writer through `export_bundle_with_encoding`:
+Use `EncodingPreset::Uniform` for a single codec, or `Balanced` for progressive
+tiers. Progress and cancellation work with or without an encoding recipe:
 
 ```rust,ignore
 use clumsy_nn::ExportControl;
@@ -709,9 +721,10 @@ let encoding = EncodingOptions {
     layers: None,
     tier_formats: None,
 };
-let saved = model.export_bundle_with_encoding(
-    "./balanced.safetensors", &assets, 1 << 20, Some(&encoding), Some(&control),
-).await?;
+let saved = model.export("./balanced.safetensors", TransformerExport::Bundle {
+    assets: &assets, buffer_bytes: 1 << 20,
+    encoding: Some(&encoding), observer: Some(&control),
+}).await?;
 let status = control.snapshot();
 ```
 
@@ -812,7 +825,9 @@ with Q4_K and Q2_K weights, not full-size native GPU inference.
 self-describing native file/index/configless directory, local supported GGUF,
 or Hub ID. With `hf-hub` and `ggml`, `organization/repository/path/to/file.gguf`
 selects one supported GGUF from a Hub repository instead of resolving `config.json`.
-Existing local paths take precedence. A numbered member of a standard GGUF split
+Existing local paths take precedence over bare IDs. A copied Hugging Face URL
+always selects the Hub, even if a local path matches the repository or file.
+A numbered member of a standard GGUF split
 selects the complete set for supported architectures and weight formats. When opening
 files directly, pass the ordered paths to `GgufArchive::open_split`; `GgufArchive::open`
 refuses a single member even if it was renamed. The loader combines the inventory and
@@ -820,10 +835,17 @@ first-part metadata while retaining each file's tensor offsets and opened source
 `clumsy_transformer::pretrained::GgufSplit::select(part)` recognizes a numbered
 part; `acquire(options).await?` returns the ordered local or cached paths, validating
 known on-disk layouts independently of model architecture or decoder support.
+For copied file URLs, including `?download=true`, use
+`pretrained::Source::parse(url, options)?.acquire_split().await?` so the URL
+is decoded before matching the numbered filename.
 See [server file preparation](../inference/serving.md#split-gguf-files) for an example.
 For sharded HF safetensors, pass
 the model directory or Hub ID: the loader resolves all files referenced by
 `model.safetensors.index.json` at the same revision.
+Use `/` between repository path components. Shard names and repository paths
+cannot contain empty, `.` or `..` components, backslashes or control characters.
+Hub revisions may include slashes (such as `refs/pr/42`) but must also obey
+these component rules and fit in 256 bytes.
 Repository IDs require the optional `hf-hub` feature, not a workspace patch.
 For ordinary HTTP downloads with Hub metadata, Clumsy requests the resolved
 commit and checks the advertised nonzero size before sharing new cache entries.
@@ -854,8 +876,15 @@ same continuous generation adapter and `serve <MODEL>` command.
 Qwen3.5 and causal Gemma4 E2B can explicitly load the paired visual component
 through `ModelLoadOptions::images`; default loading remains text-only.
 `from_pretrained_with_options` accepts explicit model options and
-`PretrainedOptions`: revision, subfolder, cache directory, offline mode and
-optional endpoint and Hub runtime policy. `PretrainedSource::resolve` reads HF
+`PretrainedOptions`: optional revision and subfolder, cache directory, offline
+mode, endpoint and Hub runtime policy. Leave `revision` and `subfolder` as
+`None` to inherit a copied Hub URL's selectors, falling back to `main` and the
+repository root. Explicit values must agree with the URL, even
+`revision: Some("main".into())` or `subfolder: Some("".into())`.
+To reuse a selection, pass the result of `pretrained::Source::parse` to
+`PretrainedSource::from_source` instead of reparsing a normalized repository name.
+For a known remote ID, `pretrained::Source::hub` skips local lookup.
+`PretrainedSource::resolve` reads HF
 configuration or native checkpoint headers without reading tensor payloads;
 `load_chat_tokenizer` and `load_model` acquire their assets independently.
 The requested load mode and capabilities are checked before weight acquisition,

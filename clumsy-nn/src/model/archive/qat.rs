@@ -21,7 +21,8 @@ impl<'a> SourceArchive<'a> {
         if !self.has_schema(crate::STATE_METADATA_KEY) {
             return Ok(None);
         }
-        self.state_metadata()?
+        self.saved_state()?
+            .metadata
             .get(KEY)
             .map(|record| serde_json::from_str(record).context("invalid GGUF QAT layout"))
             .transpose()
@@ -42,9 +43,9 @@ impl<'a> SourceArchive<'a> {
             let length = shard.length;
             digest.update(length.to_le_bytes());
             match source {
-                Source::Bytes(bytes) => digest.update(bytes.as_ref()),
+                Source::Bytes { bytes, .. } => digest.update(bytes.as_ref()),
                 Source::File { file, failed, .. } => {
-                    ensure!(!failed, "cannot verify a failed source reader");
+                    ensure!(!failed.get(), "cannot verify a failed source reader");
                     let mut offset = 0;
                     while offset < length {
                         let count = (length - offset).min(buffer.len() as u64) as usize;
@@ -62,31 +63,30 @@ impl<'a> SourceArchive<'a> {
     /// tensor descriptors switch backing files. Frozen data stays on the base.
     pub async fn with_gguf_replacements(mut self, other: SourceArchive<'a>) -> Result<Self> {
         let (layout, original) = self.validate_replacements(&other).await?;
-        let mut metadata = self.state_metadata()?;
+        let mut metadata = original.metadata.clone();
         metadata.insert(KEY.into(), serde_json::to_string(&layout)?.into());
         let schema = crate::checkpoint::immutable_schema(&original.state, &original.aliases, &metadata)?;
         self.replace_schema(crate::STATE_METADATA_KEY, schema);
         let first = self.sources.len();
-        self.sources.extend(other.sources);
-        self.shards.extend(other.shards.into_iter().map(|mut s| {
-            s.metadata.clear();
-            s
-        }));
+        for (source, mut shard) in other.sources.into_iter().zip(other.shards) {
+            shard.metadata.clear();
+            self.append_shard(source, shard)?;
+        }
         for (name, mut tensor) in other.tensors {
             tensor.shard += first;
             self.tensors.insert(name, tensor);
         }
         Ok(self)
     }
-    pub(super) async fn validate_replacements(&self, other: &Self) -> Result<(Layout, crate::PlacementInventory)> {
+    pub(super) async fn validate_replacements(&self, other: &Self) -> Result<(Layout, Rc<SavedState>)> {
         ensure!(self.is_original_gguf(), "replacements need an original GGUF");
         let mut layout = other.qat_layout()?.context("missing GGUF replacements record")?;
         let digest = layout
             .base_sha256
             .take()
             .context("expected trainable-only export, not full weights")?;
-        let original = self.inspect_state()?;
-        let replacements = other.inspect_state()?;
+        let original = self.saved_state()?;
+        let replacements = other.saved_state()?;
         ensure!(
             !layout.selected.is_empty()
                 && other.tensors.keys().eq(layout.selected.iter())

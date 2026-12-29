@@ -190,9 +190,9 @@ impl BlockIndex {
                 {
                     // Compare typed schemas, not their JSON whitespace.
                     if key == crate::STATE_METADATA_KEY {
-                        source.inspect_state()?;
+                        source.saved_state()?;
                     } else {
-                        source.inspect_model()?;
+                        source.model_manifest()?;
                     }
                 }
             }
@@ -379,11 +379,11 @@ impl SourceArchive<'_> {
         let mut buffer = Vec::new();
         for (name, tensor) in &inventory.tensors {
             let range = self.range(name)?;
-            for start in (0..tensor.length).step_by(CHUNK) {
-                let n = CHUNK.min(tensor.length - start);
+            for chunk in range.chunks(CHUNK) {
+                let (start, part) = chunk?;
+                let n = part.len();
                 buffer.resize(padded(n as u64, page)? as usize, 0);
-                self.read_owned_range(&range.subrange(start..start + n)?, &mut buffer)
-                    .await?;
+                self.read_owned_range(&part, &mut buffer).await?;
                 id.update(&buffer[..n]);
                 buffer[n..].fill(0);
                 buffer = parts[tensor.shard].write(tensor.offset + start as u64, buffer).await?;
@@ -544,7 +544,6 @@ impl SourceArchive<'static> {
         }
         let mut archive = Self::empty();
         archive.stats.index_bytes = index.len() as u64;
-        archive.stats.header_bytes = (HEADER * regions.len()) as u64;
         archive.index_metadata = metadata.index_metadata.clone();
         archive.tensors = metadata.tensors.clone();
         for t in archive.tensors.values_mut() {
@@ -552,22 +551,19 @@ impl SourceArchive<'static> {
             t.offset += parts[&t.shard].base;
         }
         for (i, part) in parts {
-            archive.shards.push(SourceShard {
-                name: format!("<block:{i}>"),
-                length: part.stat.length,
-                header_bytes: HEADER as u64,
-                metadata: if i == 0 {
-                    metadata.shard_metadata[0].clone()
-                } else {
-                    BTreeMap::new()
+            archive.append_shard(
+                Source::file(part.file, part.stat),
+                SourceShard {
+                    name: format!("<block:{i}>").into(),
+                    length: part.stat.length,
+                    header_bytes: HEADER as u64,
+                    metadata: if i == 0 {
+                        metadata.shard_metadata[0].clone()
+                    } else {
+                        BTreeMap::new()
+                    },
                 },
-            });
-            archive.sources.push(Source::File {
-                file: part.file,
-                length: part.stat.length,
-                modified: part.stat.modified,
-                failed: false,
-            });
+            )?;
         }
         archive.check_generation().await?;
         archive.metadata = archive.resolve_metadata(metadata.metadata.clone())?;

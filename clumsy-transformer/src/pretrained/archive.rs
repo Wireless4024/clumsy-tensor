@@ -38,10 +38,13 @@ impl<'a> LocalInput<'a> {
                 let absolute = std::path::absolute(path)?;
                 let (anchor, archive) = if let Some(split) = super::GgufSplit::from_path(&absolute) {
                     let set = split
-                        .acquire(super::PretrainedOptions {
-                            progress: _progress.cloned(),
-                            ..Default::default()
-                        })
+                        .acquire_at(
+                            None,
+                            super::PretrainedOptions {
+                                progress: _progress.cloned(),
+                                ..Default::default()
+                            },
+                        )
                         .await?;
                     let archive = clumsy_nn::GgufArchive::open_split(&set.files).await?;
                     (set.files.into_iter().next().context("empty GGUF set")?, archive)
@@ -62,10 +65,7 @@ impl<'a> LocalInput<'a> {
 }
 
 pub(super) fn sidecar(directory: &Path) -> Result<serde_json::Value> {
-    let path = directory.join("config.json");
-    Ok(serde_json::from_slice(
-        &std::fs::read(&path).with_context(|| format!("read {}", path.display()))?,
-    )?)
+    clumsy_nn::Sidecar::Config.json(directory.join("config.json"))
 }
 
 /// Read the external config for a directory or a caller-selected weight file/index.

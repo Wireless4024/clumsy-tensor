@@ -21,11 +21,7 @@ pub(crate) fn hf_weights(
     host_only: impl Fn(&str) -> bool,
 ) -> bool {
     !source.is_gguf()
-        && !source.index_metadata().contains_key(clumsy_nn::STATE_METADATA_KEY)
-        && !source
-            .shards()
-            .iter()
-            .any(|s| s.metadata.contains_key(clumsy_nn::STATE_METADATA_KEY))
+        && !source.has_schema(clumsy_nn::STATE_METADATA_KEY)
         && source.tensors().iter().all(|(name, t)| {
             host_only(name)
                 || matches!(t.tensor_dtype(), Ok(clumsy_nn::DType::BF16 | clumsy_nn::DType::F32))
@@ -41,8 +37,7 @@ pub(crate) struct DecodeOutput {
     /// Single-lane results for copied inputs. A paired-slot recording instead
     /// writes inactive rows directly. Neither path publishes decoder state.
     pub next: Vec<(RecurrentId, Vec<Tensor>)>,
-    /// Requested layer outputs of a speculative block, in request order.
-    #[cfg(any(feature = "cuda", feature = "hip"))]
+    /// Draft features of an ordinary step or requested outputs of a speculative block.
     pub hidden: Vec<Tensor>,
     /// For each recurrent group of a speculative block: its convolution
     /// history and the recurrent state after every row.
@@ -55,7 +50,6 @@ impl DecodeOutput {
         DecodeOutput {
             logits,
             next,
-            #[cfg(any(feature = "cuda", feature = "hip"))]
             hidden: Vec::new(),
             #[cfg(any(feature = "cuda", feature = "hip"))]
             rows: Vec::new(),

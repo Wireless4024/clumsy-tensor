@@ -11,7 +11,7 @@ use super::{
 use crate::{
     Logits,
     PretrainedOptions,
-    pretrained::read_bounded_json,
+    pretrained::RootCheckpoint,
 };
 use anyhow::{
     Context,
@@ -22,6 +22,7 @@ use clumsy_nn::{
     Device,
     Placement,
     Result,
+    Sidecar,
     SourceArchive,
     Tensor,
     U24,
@@ -31,10 +32,6 @@ use clumsy_nn::{
     },
 };
 use serde::Serialize;
-use std::path::{
-    Path,
-    PathBuf,
-};
 use tokenizers::Tokenizer;
 
 /// One request's token and declared memory limits. Known frontend, attention,
@@ -86,39 +83,26 @@ impl Transcriber {
     /// cache. A Hub source requires `model.safetensors`; local sources also
     /// support the normal safetensors index. No GGUF/quantized route is implied.
     pub async fn resolve(identifier: impl AsRef<str>, options: PretrainedOptions) -> Result<Self> {
-        let identifier = identifier.as_ref();
-        ensure!(!identifier.is_empty(), "Whisper source must not be empty");
-        ensure!(
-            options.subfolder.is_empty(),
-            "Whisper currently resolves a checkpoint at the repository root"
-        );
-        let path = Path::new(identifier);
-        let (directory, weights) = if path.exists() {
-            ensure!(
-                path.is_dir() || path.is_file(),
-                "Whisper source must be a directory or a regular file"
-            );
-            let directory = if path.is_dir() {
-                path.to_owned()
-            } else {
-                path.parent()
-                    .context("Whisper weight source has no parent directory")?
-                    .to_owned()
-            };
-            (directory, path.to_owned())
-        } else {
-            ensure!(
-                !path.is_absolute() && !identifier.starts_with('.'),
-                "local Whisper path does not exist: {identifier}"
-            );
-            Self::hub(identifier, options).await?
-        };
-        let config_json = read_bounded_json(&directory.join("config.json"), 1024 * 1024)?;
+        Self::from_checkpoint(RootCheckpoint::resolve(identifier.as_ref(), options).await?).await
+    }
+
+    /// Continue from the configuration used for recognition dispatch.
+    pub async fn from_checkpoint(checkpoint: RootCheckpoint) -> Result<Self> {
+        let RootCheckpoint {
+            config: config_json,
+            directory,
+            files,
+        } = checkpoint;
         let config = Config::from_json(config_json.clone())?;
-        let processor = ProcessorConfig::from_json(read_bounded_json(
-            &directory.join("preprocessor_config.json"),
-            1024 * 1024,
-        )?)?;
+        files
+            .fetch(&[
+                "preprocessor_config.json",
+                "generation_config.json",
+                "tokenizer.json",
+                "tokenizer_config.json",
+            ])
+            .await?;
+        let processor = ProcessorConfig::from_json(Sidecar::Config.json(directory.join("preprocessor_config.json"))?)?;
         ensure!(
             processor.feature_size == config.num_mel_bins
                 && config.num_mel_bins == 80
@@ -128,9 +112,9 @@ impl Transcriber {
         );
         let generation = assets::Generation::from_json(
             &config_json,
-            read_bounded_json(&directory.join("generation_config.json"), 1024 * 1024)?,
+            Sidecar::Config.json(directory.join("generation_config.json"))?,
         )?;
-        let tokenizer_json = read_bounded_json(&directory.join("tokenizer.json"), 16 * 1024 * 1024)?;
+        let tokenizer_json: serde_json::Value = Sidecar::WhisperTokenizer.json(directory.join("tokenizer.json"))?;
         ensure!(
             tokenizer_json
                 .pointer("/model/type")
@@ -157,7 +141,8 @@ impl Transcriber {
             .context("Whisper tokenizer has no vocabulary")?
             .checked_mul(3)
             .context("Whisper token rendering extent overflow")?;
-        let tokenizer_config = read_bounded_json(&directory.join("tokenizer_config.json"), 4 * 1024 * 1024)?;
+        let tokenizer_config: serde_json::Value =
+            Sidecar::TokenizerConfig.json(directory.join("tokenizer_config.json"))?;
         let cleanup_requested = match tokenizer_config.get("clean_up_tokenization_spaces") {
             None => false,
             Some(value) => value
@@ -175,7 +160,7 @@ impl Transcriber {
                     .context("Whisper BPE cleanup override must be a boolean")?,
             };
         let cleanup = cleanup_requested && cleanup_override;
-        let source = SourceArchive::open(weights).await?;
+        let source = SourceArchive::open(files.weights().await?).await?;
         ensure!(
             source.is_file_backed() && !source.is_gguf() && !source.tensors().is_empty(),
             "Whisper transcription requires nonempty file-backed safetensors weights"
@@ -196,33 +181,6 @@ impl Transcriber {
             cleanup,
             decoded_token_bytes,
         })
-    }
-
-    #[cfg(feature = "hf-hub")]
-    async fn hub(identifier: &str, options: PretrainedOptions) -> Result<(PathBuf, PathBuf)> {
-        let (hub, config) = crate::pretrained::HubFiles::resolve(identifier, options, "config.json").await?;
-        // Resolve required processor/tokenizer assets in the same immutable
-        // snapshot. Never fetch unused PyTorch/TF/Flax duplicate weights.
-        for name in [
-            "preprocessor_config.json",
-            "generation_config.json",
-            "tokenizer.json",
-            "tokenizer_config.json",
-        ] {
-            hub.file(name).await?;
-        }
-        let weights = hub.file("model.safetensors").await?;
-        Ok((
-            config
-                .parent()
-                .context("Whisper Hub config has no directory")?
-                .to_owned(),
-            weights,
-        ))
-    }
-    #[cfg(not(feature = "hf-hub"))]
-    async fn hub(_: &str, _: PretrainedOptions) -> Result<(PathBuf, PathBuf)> {
-        anyhow::bail!("Hub Whisper IDs require the hf-hub feature; a local checkpoint also works")
     }
 
     pub fn config(&self) -> &Config {

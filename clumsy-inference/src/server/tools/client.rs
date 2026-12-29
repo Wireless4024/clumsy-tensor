@@ -1,7 +1,7 @@
 //! Caller-owned function declarations and their model-facing argument types.
 use super::*;
 
-const MAX_FUNCTIONS: usize = 128;
+pub(in crate::server) const MAX_FUNCTIONS: usize = 128;
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]

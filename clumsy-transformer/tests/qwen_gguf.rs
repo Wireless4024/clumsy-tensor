@@ -14,7 +14,10 @@ use clumsy_tensor::autograd::{
 };
 use clumsy_tensor::bytes::to_le_bytes;
 use clumsy_transformer::ArchiveConfig;
-use clumsy_transformer::qwen::qwen3_5::Config;
+use clumsy_transformer::qwen::qwen3_5::{
+    Config,
+    LayerKind,
+};
 use clumsy_transformer::rotary::{
     RopeScaling,
     RopeType,
@@ -341,7 +344,7 @@ async fn external_gguf_lora_sft_step() -> Result<()> {
         .decoder
         .layer_types
         .iter()
-        .position(|kind| kind.as_ref() == "full_attention")
+        .position(|&kind| kind == LayerKind::FullAttention)
         .context("no full attention projection")?;
     let target = format!("model.layers.{layer}.self_attn.o_proj");
     let (tokens, labels, supervised) = {
@@ -707,17 +710,35 @@ fn text_fixture(
 }
 
 #[test]
+fn gguf_head_width_requirements_follow_the_importer() -> Result<()> {
+    for family in ["qwen35", "gemma4", "smollm3"] {
+        let mut bytes = text_fixture(family, 2, 0, UNSCALED, None, None);
+        // Hide the key without shifting the payload or changing the other fields.
+        let key = format!("{family}.attention.key_length");
+        let at = bytes
+            .windows(key.len())
+            .position(|s| s == key.as_bytes())
+            .context("fixture head width")?;
+        bytes[at] = b'_';
+        let config = clumsy_transformer::TransformerConfig::from_gguf_archive(&GgufArchive::from_bytes(&bytes)?);
+        if family == "smollm3" {
+            config?;
+        } else {
+            let error = config.unwrap_err().to_string();
+            assert!(error.contains("missing") && error.contains(&key), "{error}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn layer_inventory_and_inactive_feature_declarations() -> Result<()> {
     let config =
         |layers, mtp| Config::from_gguf_archive(&GgufArchive::from_bytes(&text_header(layers, mtp, UNSCALED, None))?);
     let unscaled = config(2, 0)?;
-    assert!(
-        unscaled
-            .decoder
-            .layer_types
-            .iter()
-            .map(AsRef::as_ref)
-            .eq(["linear_attention", "full_attention"])
+    assert_eq!(
+        &*unscaled.decoder.layer_types,
+        &[LayerKind::LinearAttention, LayerKind::FullAttention]
     );
     assert_eq!(unscaled.rope.rope_type, RopeType::Default);
     assert!(config(1, 0).unwrap_err().to_string().contains("block_count"));
@@ -993,7 +1014,7 @@ async fn preparation_reports_gguf_inventory_without_model_or_chat_construction()
         let source = clumsy_transformer::PretrainedSource::resolve(
             path.to_str().unwrap(),
             clumsy_transformer::PretrainedOptions {
-                subfolder: subfolder.into(),
+                subfolder: Some(subfolder.into()),
                 ..Default::default()
             },
         )

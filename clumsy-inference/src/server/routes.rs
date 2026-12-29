@@ -232,6 +232,29 @@ impl Routes {
     }
 }
 
+// Keep routes registered even when the numerical handler isn't compiled.
+macro_rules! handler {
+    (speech, $call:expr) => {
+        handler!("audio-io", audio_speech, $call)
+    };
+    (audio, $call:expr) => {
+        handler!("audio-io", audio_transcription, $call)
+    };
+    (images, $call:expr) => {
+        handler!("image-io", image_generation, $call)
+    };
+    ($feature:literal, $task:ident, $call:expr) => {{
+        #[cfg(feature = $feature)]
+        {
+            $call
+        }
+        #[cfg(not(feature = $feature))]
+        {
+            Err(lane::unavailable(concat!(stringify!($task), "_unavailable"), $feature))
+        }
+    }};
+}
+
 pub(super) async fn handle(
     request: Request<Incoming>,
     service: Rc<Controller>,
@@ -241,13 +264,22 @@ pub(super) async fn handle(
     if let Some(key) = api_key {
         key.authorize(request.headers())?;
     }
-    super::validate_browser_request(&request)?;
-    let matched = service
-        .routes
-        .paths
-        .at(request.uri().path())
-        .map_err(|_| ApiError::new(StatusCode::NOT_FOUND, "not_found", "route not found"))?;
-    let Some((_, endpoint)) = matched.value.iter().find(|(method, _)| method == request.method()) else {
+    let matched = service.routes.paths.at(request.uri().path());
+    let endpoint = matched.as_ref().ok().and_then(|path| {
+        path.value
+            .iter()
+            .find(|(method, _)| method == request.method())
+            .map(|(_, endpoint)| *endpoint)
+    });
+    // Unknown POSTs still require JSON: host, origin and media-type errors
+    // must take precedence over both 404 and 405, even with handlers disabled.
+    let expected = match endpoint {
+        Some(Endpoint::EditImage | Endpoint::TranscribeAudio) => "multipart/form-data",
+        _ => "application/json",
+    };
+    super::validate_browser_request(&request, expected)?;
+    let matched = matched.map_err(|_| ApiError::new(StatusCode::NOT_FOUND, "not_found", "route not found"))?;
+    let Some(endpoint) = endpoint else {
         let allow = matched
             .value
             .iter()
@@ -265,7 +297,6 @@ pub(super) async fn handle(
             .insert(hyper::header::ALLOW, allow.parse().expect("registered HTTP methods"));
         return Ok(response);
     };
-    let endpoint = *endpoint;
     let id = matched.params.get("id").map(str::to_owned);
     use Endpoint::*;
     match endpoint {
@@ -356,35 +387,35 @@ pub(super) async fn handle(
         SaveDefaults => local_api::save_defaults(request, &service).await,
         LoadModel => local_api::load_model(request, &service).await,
         UnloadModel => local_api::unload_model(request, &service).await,
-        ConfigureImages => image_generation::configure(request, &service).await,
+        ConfigureImages => handler!(images, image_generation::configure(request, &service).await),
         ResolveImages => image_profiles::handle(request, &service, "resolve").await,
         SaveImageDefaults => image_profiles::handle(request, &service, "save").await,
         LoadImages => image_profiles::handle(request, &service, "load").await,
         DownloadPreset => presets::handle(request, &service, false).await,
         InspectPreset => presets::handle(request, &service, true).await,
-        ClearImages => image_generation::clear(&service),
-        CancelImage => image_generation::cancel(request, &service, id.as_deref().unwrap()).await,
-        GenerateImage => image_generation::generate(request, &service, peer).await,
-        EditImage => image_generation::edit_image(request, &service, peer).await,
-        ConfigureAudio => audio_transcription::configure(request, &service).await,
+        ClearImages => handler!(images, service.images.clear(&service)),
+        CancelImage => handler!(images, service.images.cancel(request, id.as_deref().unwrap()).await),
+        GenerateImage => handler!(images, image_generation::generate(request, &service, peer).await),
+        EditImage => handler!(images, image_generation::edit_image(request, &service, peer).await),
+        ConfigureAudio => handler!(audio, audio_transcription::configure(request, &service).await),
         ConfigureEmbeddings => embeddings::configure(request, &service, peer).await,
         EmbeddingPresets => Ok(embeddings::presets()),
         ClearEmbeddings => embeddings::clear(&service).await,
-        CancelEmbedding => embeddings::cancel(request, &service, id.as_deref().unwrap()).await,
+        CancelEmbedding => service.embeddings.cancel(request, id.as_deref().unwrap()).await,
         Embeddings => embeddings::create(request, &service, peer).await,
-        ClearAudio => audio_transcription::clear(&service),
-        CancelAudio => audio_transcription::cancel(request, &service, id.as_deref().unwrap()).await,
-        TranscribeAudio => audio_transcription::transcribe(request, &service, peer).await,
-        ConfigureSpeech => audio_speech::configure(request, &service).await,
-        ResolveSpeech => audio_speech::profile(request, &service, false).await,
-        SaveSpeechDefaults => audio_speech::profile(request, &service, true).await,
-        SpeechProfiles => audio_speech::list_profiles(&service),
-        SpeechVoices => audio_speech::list_voices(&service),
-        DesignVoice => audio_speech::design(request, &service, peer).await,
-        SaveVoice => audio_speech::save_voice(request, &service, peer).await,
-        ClearSpeech => audio_speech::clear(&service),
-        CancelSpeech => audio_speech::cancel(request, &service, id.as_deref().unwrap()).await,
-        SynthesizeSpeech => audio_speech::synthesize(request, &service, peer).await,
+        ClearAudio => handler!(audio, service.audio.clear(&service)),
+        CancelAudio => handler!(audio, service.audio.cancel(request, id.as_deref().unwrap()).await),
+        TranscribeAudio => handler!(audio, audio_transcription::transcribe(request, &service, peer).await),
+        ConfigureSpeech => handler!(speech, audio_speech::configure(request, &service).await),
+        ResolveSpeech => handler!(speech, audio_speech::profile(request, &service, false).await),
+        SaveSpeechDefaults => handler!(speech, audio_speech::profile(request, &service, true).await),
+        SpeechProfiles => handler!(speech, audio_speech::list_profiles(&service)),
+        SpeechVoices => handler!(speech, audio_speech::list_voices(&service)),
+        DesignVoice => handler!(speech, audio_speech::design(request, &service, peer).await),
+        SaveVoice => handler!(speech, audio_speech::save_voice(request, &service, peer).await),
+        ClearSpeech => handler!(speech, service.speech.clear(&service)),
+        CancelSpeech => handler!(speech, service.speech.cancel(request, id.as_deref().unwrap()).await),
+        SynthesizeSpeech => handler!(speech, audio_speech::synthesize(request, &service, peer).await),
         Catalog => catalog::catalog(&service),
         HubSearch => {
             let _permit = service.admit_transport()?;
@@ -432,8 +463,8 @@ pub(super) async fn handle(
         ExplicitLoad => models::load(request, &service).await,
         ExplicitUnload => models::unload(request, &service).await,
         RemoveModel => models::remove(request, service).await,
-        Response => openai::create_response(request, &service.pending_instance()?, peer).await,
-        ChatCompletion => chat_completions::create(request, &service.pending_instance()?, peer).await,
+        Response => openai::create_response(request, &service.pending_instance()?, peer, openai::Api::Responses).await,
+        ChatCompletion => openai::create_response(request, &service.pending_instance()?, peer, openai::Api::Chat).await,
         Compact => openai::compact(request, &service.pending_instance()?, peer).await,
     }
 }

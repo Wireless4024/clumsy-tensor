@@ -25,6 +25,11 @@ the equality precondition is enforced on replay even if input boundary shapes
 are later relaxed. These checked nodes reuse the existing arithmetic and
 autograd implementations; they add no second numerical kernel.
 
+`ModuleRegistry::with_builtins()` also replays captured casts, min/max reductions,
+argmin/argmax and softmax. Index reductions retain their recorded axis and strict
+selection policy. Softmax records axis moves separately from row normalization.
+Replay requires a backend that supports the recorded operations and dtypes.
+
 ## Capture an existing forward
 
 Use the [typed module interface](modules.md): name the inputs by destructuring the
@@ -37,7 +42,7 @@ use clumsy_compute::ops::{UAdd, UPowi};
 struct Network { gain: Tensor }
 impl Network {
     async fn new(vb: VarBuilder) -> Result<Self> {
-        Ok(Self { gain: vb.get_with_hints(&[], "gain", Init::Const(3f32.into())).await? })
+        Ok(Self { gain: vb.get(&[], "gain", Init::Const(3f32.into()).into()).await? })
     }
 }
 #[module(outputs("prediction"))]
@@ -72,9 +77,11 @@ instead become an automatically named constant, as described below. Unknown
 tracked values still require a named state or input boundary. A Tensor constructed
 inside the current capture still needs a recorded producer or an explicit boundary.
 
-`capture::module(&network, &inputs, &store)` also supports explicit external state, with input
-and output names from a native Module's signature. It traces the existing forward
-body; the native type needs no SerializableModule implementation. See the runnable
+The recipe references only named weights used by the forward, not every entry
+in the store. For external state without a builder label, call
+`capture::state("gain", &gain)?` before use inside `with_capture`. Explicit
+registration always declares a boundary. Transparent capture needs no
+`SerializableModule` implementation. See the runnable
 [capture_forward.rs example](https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-nn/examples/capture_forward.rs):
 
 ```sh
@@ -292,9 +299,12 @@ signature.validate()?;
 
 Compute's `Operation` owns static `INPUTS`/`OUTPUTS`; `INPUTS.len()` gives the
 input count. Generic NN bindings use those lists rather than another port definition.
-UPowf has one `base` input; its exponent remains configuration. Fma describes three
-inputs; its Tensor binding in `clumsy_tensor::operation::fma` runs through `operation::invoke`,
-but `ModuleRegistry::with_builtins` registers no NN module for it.
+`ModuleRegistry::with_builtins()` loads the built-in operations supported by
+forward capture. Custom operations still need an explicit registry binding.
+`UPowf` has one `base` input; its exponent remains configuration. `Fma` has three
+inputs and retains its numerical policy. F16 and BF16 captures through the
+pointwise reference adapter require CPU replay. F32, F64 and supported FP8
+inputs use the Tensor FMA operation.
 
 Loaded graphs own runtime names through shared PortNames. Signature clones share
 those allocations. GraphConfig's output_names supplies public result labels;

@@ -106,7 +106,7 @@ async fn diagnose(device: Device, backend: &str) -> Result<()> {
         .await?;
     let mut frontend = WhisperFrontend::new(bank).await?;
     let production_window = frontend.core.window.clone();
-    let output = Path::new(env!("CARGO_MANIFEST_DIR")).join("../.agents/scratchpad/whisper-a1/frontend-diagnostics");
+    let output = Path::new(env!("CARGO_MANIFEST_DIR")).join("../.agents/scratchpad/whisper-frontend-diagnostics");
     std::fs::create_dir_all(&output)?;
     let mut runs = Vec::new();
     for variant in ["production_window", "reference_window"] {

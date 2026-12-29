@@ -95,10 +95,15 @@ corresponding standard deviation. Zero fan or zero gain produces zeros.
 
 Layers request their own initialization hints. The source decides whether a
 missing value may be created; there is no caller-managed initialization mode.
+Pass `WeightOptions` to `vb.get(shape, name, options)` for a resident tensor or
+`vb.get_weight(shape, name, options)` for a weight that may be placed later.
+`Default::default()` requests a parameter without declaring an optimizer policy;
+`init.into()` supplies a recipe. Use `WeightOptions::Constant` for immutable
+checkpoint state. A missing constant is always an error.
 
 | Source | Parameter creation | Buffer creation |
 |---|---|---|
-| Fresh `VarStore::new()` or `for_training()` | Use the layer hint, or zeros for plain `get` | Use the exact buffer hint |
+| Fresh `VarStore::new()` or `for_training()` | Use the layer hint, or zeros by default | Use the exact buffer hint |
 | Checkpoint-loaded store | Missing value is an error | Missing value is an error |
 | `VarBuilder::from_existing` for a complete in-memory store | Missing value is an error | Missing value is an error |
 
@@ -121,9 +126,9 @@ neither factory requires a configuration object.
 Fresh Linear weights use Kaiming normal, fan-in, ReLU gain `sqrt(2)`; bias uses
 uniform with bound `1 / sqrt(in_features)`. A zero input fan uses zeros. This
 matches Candle's weight/bias recipes, not its random sequence. Bias still disables
-weight decay by default. Existing checkpoint values are unchanged. The combined
-`get_with_hints_and_policy` request supplies initialization and optimizer policy
-without two lookups.
+weight decay by default. Existing checkpoint values are unchanged.
+`WeightOptions::Parameter { init, policy: Some(policy) }` supplies both the
+initializer and the optimizer policy in one lookup.
 
 ### Scoped Linear weight initialization
 

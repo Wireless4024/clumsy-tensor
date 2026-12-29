@@ -89,7 +89,7 @@ pub async fn run(args: Args) -> Result<()> {
     let source = PretrainedSource::resolve(&args.checkpoint, Default::default()).await?;
     let revision = source.resolved_revision().map(str::to_owned);
     let tokenizer = match &args.tokenizer {
-        Some(file) => tokenizers::Tokenizer::from_file(file).map_err(|e| anyhow::anyhow!("{e}"))?,
+        Some(file) => clumsy_transformer::chat::load_text_tokenizer(file)?,
         None => source
             .load_text_tokenizer()
             .await

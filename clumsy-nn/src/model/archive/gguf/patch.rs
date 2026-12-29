@@ -24,7 +24,6 @@ use std::{
         self,
         Seek,
         SeekFrom,
-        Write,
     },
     path::{
         Path,
@@ -78,12 +77,8 @@ async fn patch(opened: ArchiveFile, replacements: &Path) -> Result<usize> {
     for name in &layout.selected {
         let target = base.tensor(name)?;
         file.seek(SeekFrom::Start(target.offset))?;
-        for start in (0..target.length).step_by(buffer.len()) {
-            let count = buffer.len().min(target.length - start);
-            let range = updates.byte_range(name, start..start + count)?;
-            updates.read_range(&range, &mut buffer[..count]).await?;
-            file.write_all(&buffer[..count])?;
-        }
+        let range = updates.range(name)?;
+        updates.copy_range(&range, &mut file, &mut buffer).await?;
     }
     updates.check_generation().await?;
     file.sync_all()?;

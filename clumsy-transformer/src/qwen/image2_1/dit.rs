@@ -19,6 +19,7 @@
 // reference images, adjacent-pair real RoPE, owned target-only velocity, and
 // request-local bounded prefix caching using existing SDPA operators.
 use super::source::ComponentSource;
+use crate::rotary::Rotary;
 use crate::weights::Bf16Linear;
 use crate::weights::Bf16RmsNorm;
 use anyhow::{
@@ -165,7 +166,7 @@ impl Inputs {
             let d = c.hidden_size()?;
             let text_norm = v
                 .pp("txt_in.text_norm")
-                .get_weight(&[c.context_in_dim], "weight")
+                .get_weight(&[c.context_in_dim], "weight", Default::default())
                 .await?;
             ensure!(
                 text_norm.quantization().is_none(),
@@ -205,7 +206,7 @@ pub struct Transformer {
     device: Device,
     placement: Placement,
     inputs: Inputs,
-    blocks: Vec<PlacedBlock>,
+    blocks: Box<[PlacedBlock]>,
     training: Option<clumsy_nn::VarStore>,
     activation_checkpointing: bool,
 }
@@ -217,18 +218,12 @@ pub(super) async fn component_source(source: ComponentSource<'_>) -> Result<(Con
     let config = Config::from_json(source.read_config()?)?;
     config.supports()?;
     let path = source.weight_path(&["diffusion_pytorch_model.gguf", "model.gguf"])?;
-    let weights = if path.extension().is_some_and(|ext| ext == "gguf") {
+    let weights = crate::qwen::open_weights(
+        path.as_ref(),
         #[cfg(feature = "ggml")]
-        {
-            clumsy_nn::GgufArchive::open(path.as_ref())
-                .await?
-                .into_inference_weight_source()?
-        }
-        #[cfg(not(feature = "ggml"))]
-        anyhow::bail!("Image 2.1 GGUF loading requires the ggml feature");
-    } else {
-        SourceArchive::open(path.as_ref()).await?
-    };
+        |_| Ok(()),
+    )
+    .await?;
     Ok((config, weights))
 }
 
@@ -323,7 +318,7 @@ impl Transformer {
                 .collect();
             ensure!(prefixes.len() == 1, "expected exactly one Image 2.1 GGUF prefix");
             let prefix = prefixes[0];
-            let state = source.inspect_state()?;
+            let state = source.saved_state()?;
             for name in source.tensors().keys() {
                 if let Some(local) = name.strip_prefix(prefix) {
                     bindings.insert(local.to_owned(), name.clone());
@@ -413,7 +408,7 @@ impl Transformer {
             device,
             placement,
             inputs,
-            blocks,
+            blocks: blocks.into_boxed_slice(),
             training,
             activation_checkpointing: false,
         })
@@ -697,7 +692,7 @@ impl Transformer {
             image
         };
         observe("joint_input", &hidden);
-        let rotary = Rotary::new(c, layout, active_prefix, height, width, &self.device).await?;
+        let rotary = image_rotary(c, layout, active_prefix, height, width, &self.device).await?;
         observe("rotary.cos", &rotary.cos);
         observe("rotary.sin", &rotary.sin);
         let sinusoid = time_embedding(timestep, &self.device).await?;
@@ -844,34 +839,20 @@ struct Block {
     up: Linear,
     down: Linear,
 }
-/// A block with the residency group and builder that block replay rebuilds it from.
-struct PlacedBlock {
-    group: clumsy_nn::ExecutionGroup,
-    variables: VarBuilder,
-    norms: [DType; 2],
-    body: Block,
-}
+type PlacedBlock = crate::placed::PlacedLayer<Block, [DType; 2]>;
 impl PlacedBlock {
     async fn load(variables: VarBuilder, c: BlockConfig, norms: [DType; 2]) -> Result<Self> {
-        variables
-            .with_group("transformer_block", async |v| {
-                Ok(Self {
-                    group: v.execution_group()?.context("missing block group")?,
-                    variables: variables.clone(),
-                    norms,
-                    body: Block::build(&v, c, norms).await?,
-                })
-            })
-            .await
+        Self::new(variables, "transformer_block", norms, async |v, norms| {
+            Block::build(&v, c, *norms).await
+        })
+        .await
     }
     /// Run the block as an activation-checkpoint region. Everything it reads is a
     /// port: the hidden rows, the modulation rows, the norm constants, the rotary
     /// tables, and the group's weights and adapter factors.
     async fn checkpoint(&self, input: &Tensor, context: &BlockContext<'_>) -> Result<Tensor> {
-        const WEIGHTS: usize = 9;
-        let (weights, bind) = self.group.lora_replay_inputs(&self.variables)?;
         let modulation = context.modulation;
-        let mut ports = vec![
+        let ports = vec![
             input.clone(),
             modulation.scale1.clone(),
             modulation.gate1.clone(),
@@ -882,38 +863,35 @@ impl PlacedBlock {
             context.rotary.cos.clone(),
             context.rotary.sin.clone(),
         ];
-        ports.extend(weights);
-        let (config, norms, prefix) = (context.config, self.norms, context.prefix);
-        let (segments, epsilon) = (context.segments.to_vec(), context.norm.epsilon);
-        let [output] = clumsy_nn::activation_checkpoint::inferred_region(&ports, async move |ports| {
-            let body = Block::build(&bind(&ports[WEIGHTS..])?, config, norms).await?;
-            let modulation = Modulation {
-                scale1: ports[1].clone(),
-                gate1: ports[2].clone(),
-                scale2: ports[3].clone(),
-                gate2: ports[4].clone(),
-            };
-            let norm = NonAffineNorm {
-                one: ports[5].clone(),
-                zero: ports[6].clone(),
-                epsilon,
-            };
-            let rotary = Rotary {
-                cos: ports[7].clone(),
-                sin: ports[8].clone(),
-            };
-            let context = BlockContext {
-                prefix,
-                segments: &segments,
-                modulation: &modulation,
-                norm: &norm,
-                rotary: &rotary,
-                config,
-            };
-            let (output, _) = body.forward(&ports[0], &context, None, false, &mut |_, _| {}).await?;
-            Ok([output])
-        })
-        .await?;
+        let (config, norms, prefix) = (context.config, self.policy, context.prefix);
+        let (segments, epsilon) = (Box::<[Segment]>::from(context.segments), context.norm.epsilon);
+        let [output] = self
+            .region(ports, async move |v, ports| {
+                let body = Block::build(&v, config, norms).await?;
+                let modulation = Modulation {
+                    scale1: ports[1].clone(),
+                    gate1: ports[2].clone(),
+                    scale2: ports[3].clone(),
+                    gate2: ports[4].clone(),
+                };
+                let norm = NonAffineNorm {
+                    one: ports[5].clone(),
+                    zero: ports[6].clone(),
+                    epsilon,
+                };
+                let rotary = Rotary::from_adjacent(ports[7].clone(), ports[8].clone());
+                let context = BlockContext {
+                    prefix,
+                    segments: &segments,
+                    modulation: &modulation,
+                    norm: &norm,
+                    rotary: &rotary,
+                    config,
+                };
+                let (output, _) = body.forward(&ports[0], &context, None, false, &mut |_, _| {}).await?;
+                Ok([output])
+            })
+            .await?;
         Ok(output)
     }
 }
@@ -1054,56 +1032,31 @@ async fn time_embedding(timestep: f32, device: &Device) -> Result<Tensor> {
         .await?;
     shape::cat(&[&angles.cos().await?, &angles.sin().await?], 1).await
 }
-struct Rotary {
-    cos: Tensor,
-    sin: Tensor,
-}
-impl Rotary {
-    async fn new(
-        c: &Config,
-        layout: &PrefixLayout,
-        active_prefix: usize,
-        height: usize,
-        width: usize,
-        device: &Device,
-    ) -> Result<Self> {
-        let rows = active_prefix + height * width;
-        let mut angles = Vec::with_capacity(extent(&[rows, c.attention_head_dim / 2])?);
-        for index in 0..rows {
-            let coordinates = if index < active_prefix {
-                layout.coordinates(index)
-            } else {
-                let image = index - active_prefix;
-                [
-                    layout.target_frame as f32,
-                    (image / width) as f32 - (height / 2) as f32,
-                    (image % width) as f32 - (width / 2) as f32,
-                ]
-            };
-            for (position, dim) in coordinates.into_iter().zip(c.axes_dims_rope) {
-                angles.extend((0..dim / 2).map(|i| position * (1. / 10000f32.powf((2 * i) as f32 / dim as f32))));
-            }
+async fn image_rotary(
+    c: &Config,
+    layout: &PrefixLayout,
+    active_prefix: usize,
+    height: usize,
+    width: usize,
+    device: &Device,
+) -> Result<Rotary> {
+    let rows = active_prefix + height * width;
+    let mut angles = Vec::with_capacity(extent(&[rows, c.attention_head_dim / 2])?);
+    for index in 0..rows {
+        let coordinates = if index < active_prefix {
+            layout.coordinates(index)
+        } else {
+            let image = index - active_prefix;
+            [
+                layout.target_frame as f32,
+                (image / width) as f32 - (height / 2) as f32,
+                (image % width) as f32 - (width / 2) as f32,
+            ]
+        };
+        for (position, dim) in coordinates.into_iter().zip(c.axes_dims_rope) {
+            angles.extend((0..dim / 2).map(|i| position * (1. / 10000f32.powf((2 * i) as f32 / dim as f32))));
         }
-        let angles = Tensor::from_slice_on(&angles, &[rows, 1, c.attention_head_dim / 2], device).await?;
-        Ok(Self {
-            cos: angles.cos().await?,
-            sin: angles.sin().await?,
-        })
     }
-    async fn apply(&self, input: &Tensor) -> Result<Tensor> {
-        let shape = input.shape();
-        let pairs = input
-            .to_dtype(DType::F32)
-            .await?
-            .reshape(&[shape[0], shape[1], shape[2] / 2, 2])?;
-        let real = pairs.narrow(3, 0, 1)?.squeeze(3)?;
-        let imaginary = pairs.narrow(3, 1, 1)?.squeeze(3)?;
-        let re = real.mul(&self.cos).await?.sub(&imaginary.mul(&self.sin).await?).await?;
-        let im = real.mul(&self.sin).await?.add(&imaginary.mul(&self.cos).await?).await?;
-        shape::stack(&[&re, &im], 3)
-            .await?
-            .reshape(&shape)?
-            .to_dtype(DType::BF16)
-            .await
-    }
+    let angles = Tensor::from_slice_on(&angles, &[rows, 1, c.attention_head_dim / 2], device).await?;
+    Rotary::adjacent(angles).await
 }

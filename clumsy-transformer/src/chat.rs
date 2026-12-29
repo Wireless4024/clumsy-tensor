@@ -51,13 +51,6 @@ pub struct Message {
     pub content: String,
 }
 
-/// A message view for callers that already own their request text.
-#[derive(Clone, Copy, Debug, Serialize)]
-pub struct MessageRef<'a> {
-    pub role: Role,
-    pub content: &'a str,
-}
-
 /// Template-facing content. Image bytes stay with the caller; templates receive
 /// only an image marker in its original position among the text parts.
 #[derive(Clone, Debug, Serialize)]
@@ -72,6 +65,48 @@ pub enum ContentRef<'a> {
 pub enum ContentPartRef<'a> {
     Text { text: &'a str },
     Image,
+}
+
+/// Template constraints shared by ordinary and tool-aware messages. Limits on
+/// image count, size and placement within a conversation belong to the caller.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ContentError {
+    EmptyParts,
+    ImageRole,
+}
+impl std::fmt::Display for ContentError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::EmptyParts => "message content parts must not be empty",
+            Self::ImageRole => "images are supported only in user messages",
+        })
+    }
+}
+impl std::error::Error for ContentError {}
+
+impl ContentPartRef<'_> {
+    /// Validate a part before a wire adapter folds it into a message or tool result.
+    pub fn validate(&self, role: Role) -> Result<(), ContentError> {
+        if matches!(self, Self::Image) && role != Role::User {
+            return Err(ContentError::ImageRole);
+        }
+        Ok(())
+    }
+}
+
+impl ContentRef<'_> {
+    /// Check the shape a template can consume before rendering or admitting a turn.
+    pub fn validate(&self, role: Role) -> Result<(), ContentError> {
+        if let Self::Parts(parts) = self {
+            if parts.is_empty() {
+                return Err(ContentError::EmptyParts);
+            }
+            for part in parts {
+                part.validate(role)?;
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Borrowed ordered content for the checkpoint's ordinary chat template.
@@ -102,11 +137,6 @@ trait ChatMessage: Serialize {
     fn role(&self) -> Role;
 }
 impl ChatMessage for Message {
-    fn role(&self) -> Role {
-        self.role
-    }
-}
-impl ChatMessage for MessageRef<'_> {
     fn role(&self) -> Role {
         self.role
     }
@@ -158,6 +188,14 @@ pub struct ChatAssets {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     tokenizer_config_json: Option<String>,
 }
+
+/// Read a local `tokenizer.json` (up to 32 MiB) without requiring chat assets.
+/// As in [`crate::PretrainedSource::load_text_tokenizer`], the caller owns
+/// sequence lengths; saved padding and truncation are disabled.
+pub fn load_text_tokenizer(path: impl AsRef<Path>) -> Result<Tokenizer> {
+    text_tokenizer(&clumsy_nn::Sidecar::Tokenizer.bytes(path)?)
+}
+
 /// Caller-owned sequence lengths, independent of truncation/padding saved by HF.
 pub(crate) fn text_tokenizer(json: &[u8]) -> Result<Tokenizer> {
     let mut tokenizer = Tokenizer::from_bytes(json).map_err(|e| anyhow!("{e}"))?;
@@ -172,14 +210,14 @@ impl ChatAssets {
     /// Read local assets without acquiring model weights or fetching remote files.
     pub fn load(directory: impl AsRef<Path>) -> Result<Self> {
         let directory = directory.as_ref();
-        let tokenizer_config_json = match fs::read_to_string(directory.join("tokenizer_config.json")) {
-            Ok(json) => Some(json),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-            Err(error) => return Err(error).context("loading tokenizer_config.json"),
-        };
+        let tokenizer_config_json = clumsy_nn::Sidecar::TokenizerConfig
+            .optional_bytes(directory.join("tokenizer_config.json"))?
+            .map(String::from_utf8)
+            .transpose()
+            .context("loading tokenizer_config.json")?;
         Ok(Self {
             format_version: 1,
-            tokenizer_json: fs::read_to_string(directory.join("tokenizer.json")).context("loading tokenizer.json")?,
+            tokenizer_json: clumsy_nn::Sidecar::Tokenizer.text(directory.join("tokenizer.json"))?,
             chat_template: fs::read_to_string(directory.join("chat_template.jinja"))
                 .context("loading chat_template.jinja")?,
             tokenizer_config_json,
@@ -187,7 +225,8 @@ impl ChatAssets {
     }
     pub(crate) fn from_archive(source: &clumsy_nn::SourceArchive<'_>) -> Result<Option<Self>> {
         source
-            .state_metadata()?
+            .saved_state()?
+            .metadata
             .get(CHAT_METADATA_KEY)
             .map(|json| {
                 let assets: Self = serde_json::from_str(json).context("parse embedded chat assets")?;
@@ -206,12 +245,15 @@ impl ChatAssets {
     }
 }
 
+pub const THINK_END: &str = "</think>";
+
 /// Builds from local or embedded assets and compiles the template once; does not
 /// fetch tokenizers or synthesize a chat format.
 #[derive(Clone)]
 pub struct ChatTokenizer {
     tokenizer: Arc<Tokenizer>,
     environment: Environment<'static>,
+    think_end: std::sync::OnceLock<Result<Arc<[U24]>, Box<str>>>,
 }
 impl ChatTokenizer {
     pub fn load(directory: impl AsRef<Path>) -> Result<Self> {
@@ -321,21 +363,26 @@ impl ChatTokenizer {
         Ok(Self {
             tokenizer: tokenizer.into(),
             environment,
+            think_end: Default::default(),
         })
+    }
+    /// Resolve the forced reasoning suffix once, without requiring ordinary
+    /// chat tokenizers to support thinking when loaded.
+    pub fn think_end_tokens(&self) -> Result<Arc<[U24]>> {
+        self.think_end
+            .get_or_init(|| {
+                self.encode(THINK_END)
+                    .map(Arc::from)
+                    .map_err(|error| error.to_string().into())
+            })
+            .as_ref()
+            .cloned()
+            .map_err(|error| anyhow!("{error}"))
     }
     /// Render the checkpoint template, including its assistant generation prefix.
     pub fn render<'a>(
         &self,
         messages: &[Message],
-        options: impl Into<ChatOptions<'a>>,
-        today: ChatDate,
-    ) -> Result<String> {
-        self.render_messages(messages, options.into(), today, true)
-    }
-    /// Render borrowed message text without first allocating owned Message strings.
-    pub fn render_borrowed<'a>(
-        &self,
-        messages: &[MessageRef<'_>],
         options: impl Into<ChatOptions<'a>>,
         today: ChatDate,
     ) -> Result<String> {
@@ -371,13 +418,7 @@ impl ChatTokenizer {
         add_generation_prompt: bool,
     ) -> Result<String> {
         for message in messages {
-            if let ContentRef::Parts(parts) = &message.content {
-                ensure!(!parts.is_empty(), "message content parts must not be empty");
-                ensure!(
-                    message.role == Role::User || parts.iter().all(|part| matches!(part, ContentPartRef::Text { .. })),
-                    "images are supported only in user messages"
-                );
-            }
+            message.content.validate(message.role)?;
         }
         self.render_messages(messages, options, today, add_generation_prompt)
     }
@@ -546,6 +587,7 @@ mod tests {
         let tokenizer = ChatTokenizer {
             tokenizer: raw.into(),
             environment: Environment::new(),
+            think_end: Default::default(),
         };
         for (ids, expected) in [
             (vec![1, 2, 3, 4, 5, 6, 7], "😀 hi"),
@@ -608,22 +650,23 @@ mod tests {
                 content: "line\nnext".into(),
             },
         ];
-        let borrowed = owned.each_ref().map(|message| MessageRef {
+        let mut borrowed = owned.each_ref().map(|message| StructuredMessageRef {
             role: message.role,
-            content: &message.content,
+            content: ContentRef::Text(&message.content),
         });
         assert_eq!(
             tokenizer.render(&owned, false, "14 November 2026".parse()?)?,
-            tokenizer.render_borrowed(&borrowed, false, "14 November 2026".parse()?)?
+            tokenizer.render_structured(&borrowed, false, "14 November 2026".parse()?)?
         );
+        borrowed.reverse();
         assert!(
             tokenizer
-                .render_borrowed(&[borrowed[1], borrowed[0]], false, "14 November 2026".parse()?)
+                .render_structured(&borrowed, false, "14 November 2026".parse()?)
                 .is_err()
         );
         assert!(
             tokenizer
-                .render_borrowed(&[], false, "14 November 2026".parse()?)
+                .render_structured(&[], false, "14 November 2026".parse()?)
                 .is_err()
         );
         Ok(())
@@ -638,12 +681,12 @@ mod tests {
             "{% set literal = '%} {% generation %}' %}{{ literal }}",
             "{# {% generation %} #}"
         ))?;
-        let message = MessageRef {
+        let message = StructuredMessageRef {
             role: Role::User,
-            content: "hello",
+            content: ContentRef::Text("hello"),
         };
         assert_eq!(
-            tokenizer.render_borrowed(&[message], false, "14 November 2026".parse()?)?,
+            tokenizer.render_structured(&[message], false, "14 November 2026".parse()?)?,
             "A{% generation %}{% endgeneration %}%} {% generation %}"
         );
         Ok(())
@@ -695,6 +738,41 @@ mod tests {
     }
 
     #[test]
+    fn structured_renderers_report_the_same_typed_content_errors() -> Result<()> {
+        let tokenizer = templated("{{ messages|length }}")?;
+        let date = "25 November 2026".parse()?;
+        for (parts, error) in [
+            (vec![], ContentError::EmptyParts),
+            (vec![ContentPartRef::Image], ContentError::ImageRole),
+        ] {
+            let message = StructuredMessageRef {
+                role: Role::Assistant,
+                content: ContentRef::Parts(parts),
+            };
+            let plain = tokenizer
+                .render_structured(std::slice::from_ref(&message), false, date)
+                .unwrap_err();
+            let tools = tokenizer
+                .render_with_tools(
+                    &[tools::ToolMessageRef {
+                        message,
+                        reasoning_content: None,
+                        tool_calls: vec![],
+                        tool_call_id: None,
+                    }],
+                    &[],
+                    false,
+                    date,
+                )
+                .unwrap_err();
+            for failure in [plain, tools] {
+                assert_eq!(failure.downcast_ref::<ContentError>(), Some(&error));
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn native_effort_is_shared_by_all_inference_renderers_and_absence_stays_undefined() -> Result<()> {
         let tokenizer = templated(concat!(
             "{{ enable_thinking }}:",
@@ -704,10 +782,6 @@ mod tests {
         let messages = [Message {
             role: Role::User,
             content: "question".into(),
-        }];
-        let borrowed = [MessageRef {
-            role: Role::User,
-            content: "question",
         }];
         let structured = [StructuredMessageRef {
             role: Role::User,
@@ -729,7 +803,6 @@ mod tests {
             };
             let expected = format!("true:{level}:generate");
             assert_eq!(tokenizer.render(&messages, options, date)?, expected);
-            assert_eq!(tokenizer.render_borrowed(&borrowed, options, date)?, expected);
             assert_eq!(tokenizer.render_structured(&structured, options, date)?, expected);
             assert_eq!(tokenizer.render_with_tools(&tools, &[], options, date)?, expected);
             assert_eq!(
@@ -801,6 +874,7 @@ mod tests {
         let tokenizer = ChatTokenizer {
             tokenizer: Tokenizer::new(model).into(),
             environment: Environment::new(),
+            think_end: Default::default(),
         };
         let tokens = tokenizer.encode("word")?;
         assert_eq!(tokens, [U24::new(65536)]);

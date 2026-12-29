@@ -1,4 +1,8 @@
 //! Single-token writes to paired recurrent slots. The decoder owns publication.
+use super::{
+    HEAD_WIDTH,
+    TAPS,
+};
 use anyhow::ensure;
 use clumsy_compute::{
     BF16,
@@ -28,11 +32,12 @@ use clumsy_tensor::{
 
 /// Choose fixed bindings only if both entries are present before capture.
 #[cfg(any(test, feature = "cuda", feature = "hip"))]
-pub(crate) fn available(device: &clumsy_tensor::Device) -> Result<bool> {
-    Ok(
-        Kernel::new(device, &TRANSFORMER, &clumsy_delta_conv4_slots_bf16::TYPED).native_available()?
-            && Kernel::new(device, &TRANSFORMER, &clumsy_gated_delta_slots128_f32::TYPED).native_available()?,
-    )
+pub(crate) fn admits(device: &clumsy_tensor::Device, taps: usize, key: usize, value: usize) -> Result<bool> {
+    Ok(taps == TAPS
+        && key == HEAD_WIDTH
+        && value == HEAD_WIDTH
+        && Kernel::new(device, &TRANSFORMER, &clumsy_delta_conv4_slots_bf16::TYPED).native_available()?
+        && Kernel::new(device, &TRANSFORMER, &clumsy_gated_delta_slots128_f32::TYPED).native_available()?)
 }
 
 fn dense(t: &Tensor, dtype: DType, dims: &[usize]) -> bool {
@@ -62,7 +67,7 @@ fn slot_count(slab: &Tensor, index: &Tensor, dtype: DType, width: usize) -> Resu
 pub(crate) async fn conv(slab: &mut TensorMut, index: &Tensor, input: &Tensor, weight: &Tensor) -> Result<Tensor> {
     let width = input.numel();
     ensure!(
-        width > 0 && dense(input, DType::BF16, &[1, 1, width]) && dense(weight, DType::F32, &[width, 1, 4]),
+        width > 0 && dense(input, DType::BF16, &[1, 1, width]) && dense(weight, DType::F32, &[width, 1, TAPS]),
         "invalid one-token convolution"
     );
     let channels = u32::try_from(width)?;
@@ -71,7 +76,7 @@ pub(crate) async fn conv(slab: &mut TensorMut, index: &Tensor, input: &Tensor, w
         index,
         DType::BF16,
         width
-            .checked_mul(4)
+            .checked_mul(TAPS)
             .ok_or_else(|| anyhow::anyhow!("history overflow"))?,
     )?;
     let owner = slab.device().to_owned();
@@ -117,8 +122,8 @@ pub(crate) async fn step(
 ) -> Result<Tensor> {
     ensure!(key.layout().rank() == 4, "expected a gated-delta key");
     let h = key.layout().dim(1);
-    let k = [1, h, 128, 1];
-    let v = [1, h, 1, 128];
+    let k = [1, h, HEAD_WIDTH, 1];
+    let v = [1, h, 1, HEAD_WIDTH];
     let f = [1, h, 1, 1];
     ensure!(
         h > 0
@@ -133,7 +138,7 @@ pub(crate) async fn step(
         slab,
         index,
         DType::F32,
-        h.checked_mul(128 * 128)
+        h.checked_mul(HEAD_WIDTH * HEAD_WIDTH)
             .ok_or_else(|| anyhow::anyhow!("state overflow"))?,
     )?;
     let owner = slab.device().to_owned();

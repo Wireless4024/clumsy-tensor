@@ -317,7 +317,7 @@ impl ExecutionGroup {
             names.insert(runtime.entries[entry].info.name.clone(), ports.len());
             ports.push(self.tensor(entry)?);
         }
-        for (alias, canonical) in &runtime.aliases {
+        for (alias, canonical) in runtime.aliases() {
             if let Some(&slot) = names.get(canonical) {
                 names.insert(alias.clone(), slot);
             }

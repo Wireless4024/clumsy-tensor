@@ -1,26 +1,32 @@
 use super::*;
 
-struct Directory(PathBuf);
-impl Directory {
-    fn new() -> Result<Self> {
-        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../target")
-            .join(format!(
-                "model-registry-{}-{}",
-                std::process::id(),
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)?
-                    .as_nanos()
-            ));
-        fs::create_dir_all(&path)?;
-        Ok(Self(path))
+use crate::server::fixture::Directory;
+
+impl Registry {
+    fn register(&mut self, mut record: Record) -> Result<()> {
+        if record.source.revision.is_none() || record.source.subfolder.is_none() {
+            record.source = Selection::resolve(self.root.as_deref(), &record.source)?.request()?;
+        }
+        self.upsert(record)
+    }
+
+    fn validate_request(&self, id: &str, request: &SourceRequest) -> Result<SourceRequest> {
+        self.validate_load(id, &Selection::resolve(self.root.as_deref(), request)?)
+    }
+
+    fn finish_load(
+        &mut self,
+        id: &str,
+        source: SourceRequest,
+        commit: Option<String>,
+        images: bool,
+        capabilities: Value,
+    ) -> Result<()> {
+        let selection = selected(self.root.as_deref(), source)?;
+        self.record_loaded(id, &selection, None, commit, images, capabilities)
     }
 }
-impl Drop for Directory {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
+
 fn record(id: &str, model: &str) -> Record {
     Record {
         id: id.into(),
@@ -68,7 +74,7 @@ fn forgetting_a_managed_alias_retains_discoverable_files_and_can_restore_them() 
     fs::write(&output, b"synthetic completed output")?;
     let mut finished = registry.get("encoded").unwrap().clone();
     finished.acquisition.as_mut().unwrap().phase = AcquisitionPhase::Succeeded;
-    registry.upsert(finished)?;
+    registry.register(finished)?;
     registry.forget_library("encoded")?;
     assert!(registry.get("encoded").is_none());
     assert_eq!(registry.retained().len(), 1);
@@ -104,7 +110,7 @@ fn forgetting_an_alias_preserves_other_aliases_and_external_files() -> Result<()
         entrypoint: String::new(),
         requested_revision: "main".into(),
     });
-    registry.upsert(registered)?;
+    registry.register(registered)?;
     registry.forget_library("external")?;
     assert_eq!(fs::read(&external)?, b"externally owned");
     assert!(registry.retained().is_empty());
@@ -116,9 +122,9 @@ fn forgetting_an_alias_preserves_other_aliases_and_external_files() -> Result<()
     fs::write(&output, b"shared output")?;
     let mut first = registry.get("first").unwrap().clone();
     first.acquisition.as_mut().unwrap().phase = AcquisitionPhase::Succeeded;
-    registry.upsert(first.clone())?;
+    registry.register(first.clone())?;
     first.id = "second".into();
-    registry.upsert(first)?;
+    registry.register(first)?;
     registry.forget_library("first")?;
     assert!(registry.retained().is_empty());
     assert_eq!(fs::read(output)?, b"shared output");
@@ -134,7 +140,7 @@ fn failed_alias_retention_publish_keeps_both_previous_views() -> Result<()> {
     let output = registry.begin_export("encoded", "attempt_1", json!({}))?;
     let mut record = registry.get("encoded").unwrap().clone();
     record.acquisition.as_mut().unwrap().phase = AcquisitionPhase::Failed;
-    registry.upsert(record)?;
+    registry.register(record)?;
     let before = fs::read(root.join(MODEL_FILE))?;
     fs::write(
         root.join(MODEL_FILE).with_extension("json.tmp"),
@@ -163,11 +169,11 @@ fn pending_shared_cache_removal_cannot_be_forgotten_or_replaced() -> Result<()> 
         requested_revision: "main".into(),
     });
     source.prepared = Some(json!({"cache_removal":{"selected":"fixture"}}));
-    registry.upsert(source)?;
+    registry.register(source)?;
     assert!(registry.forget_library("cached").is_err());
     let mut overwritten = registry.get("cached").unwrap().clone();
     overwritten.prepared = None;
-    assert!(registry.upsert(overwritten).is_err());
+    assert!(registry.register(overwritten).is_err());
     let mut reopened = Registry::open(Some(&root))?;
     assert!(
         reopened
@@ -233,7 +239,7 @@ fn registry_reopens_captured_source_without_inheriting_changed_preferences() -> 
     model.images = true;
     model.prepared = Some(json!({"resolved_revision":"immutable-commit","weight_files":2}));
     model.capabilities = Some(json!({"text":true}));
-    registry.upsert(model)?;
+    registry.register(model)?;
     let captured = registry.selection("friendly-alias")?.request()?;
     assert_eq!(captured.model, "owner/repository");
     assert_eq!(captured.revision.as_deref(), Some("first-revision"));
@@ -260,18 +266,18 @@ fn registry_write_failure_keeps_the_previous_disk_and_memory_views() -> Result<(
     let directory = Directory::new()?;
     let root = directory.0.join("profiles");
     let mut registry = Registry::open(Some(&root))?;
-    registry.upsert(record("selected", "owner/repository"))?;
+    registry.register(record("selected", "owner/repository"))?;
     let before = registry.list().to_vec();
     let json = fs::read(root.join(MODEL_FILE))?;
     let temporary = root.join(MODEL_FILE).with_extension("json.tmp");
     fs::write(&temporary, "incomplete earlier write")?;
     let mut updated = before[0].clone();
     updated.capabilities = Some(json!({"text":true}));
-    assert!(registry.upsert(updated.clone()).is_err());
+    assert!(registry.register(updated.clone()).is_err());
     assert_eq!(registry.list(), before.as_slice());
     assert_eq!(fs::read(root.join(MODEL_FILE))?, json);
     fs::remove_file(temporary)?;
-    registry.upsert(updated.clone())?;
+    registry.register(updated.clone())?;
     assert_eq!(registry.list(), &[updated]);
     assert_eq!(Registry::open(Some(&root))?.list(), registry.list());
     Ok(())
@@ -301,7 +307,7 @@ fn registry_captures_relative_paths_without_changing_ids_or_symlinks() -> Result
     let mut local = record("unchanged-public-id", relative.to_str().unwrap());
     local.source.chat_assets = Some(chat.clone());
     local.source.cache_dir = Some(cache.clone());
-    registry.upsert(local)?;
+    registry.register(local)?;
     let stored = registry.get("unchanged-public-id").unwrap();
     assert_eq!(stored.id, "unchanged-public-id");
     assert_eq!(Path::new(&stored.source.model), cwd.join(relative));
@@ -313,7 +319,7 @@ fn registry_captures_relative_paths_without_changing_ids_or_symlinks() -> Result
     let mut remote = record("remote-id", "owner/repository/part-00001-of-00002.gguf");
     remote.source.chat_assets = Some(chat.clone());
     remote.source.cache_dir = Some(cache.clone());
-    registry.upsert(remote)?;
+    registry.register(remote)?;
     let stored = registry.get("remote-id").unwrap();
     assert_eq!(stored.source.model, "owner/repository/part-00001-of-00002.gguf");
     assert_eq!(stored.source.chat_assets, Some(cwd.join(chat)));
@@ -328,7 +334,7 @@ fn registry_lists_missing_local_sources_and_keeps_disposable_models_ephemeral() 
     let root = directory.0.join("profiles");
     fs::create_dir_all(&model)?;
     let mut registry = Registry::open(Some(&root))?;
-    registry.upsert(record("local-model", model.to_str().unwrap()))?;
+    registry.register(record("local-model", model.to_str().unwrap()))?;
     fs::remove_dir(&model)?;
     let reopened = Registry::open(Some(&root))?;
     assert_eq!(reopened.list().len(), 1);
@@ -339,7 +345,7 @@ fn registry_lists_missing_local_sources_and_keeps_disposable_models_ephemeral() 
     assert!(reopened.selection("local-model").is_err());
 
     let mut disposable = Registry::open(None)?;
-    disposable.upsert(record("owner/repo/sub/model.gguf", "owner/repo/sub/model.gguf"))?;
+    disposable.register(record("owner/repo/sub/model.gguf", "owner/repo/sub/model.gguf"))?;
     assert_eq!(disposable.list().len(), 1);
     assert!(
         disposable
@@ -365,17 +371,17 @@ fn registry_rejects_invalid_ids_duplicate_records_and_checkpoint_writes() -> Res
         "x".repeat(configuration::MAX_MODEL_ID_BYTES + 1),
         "é".repeat(configuration::MAX_MODEL_ID_BYTES / 2 + 1),
     ] {
-        assert!(registry.upsert(record(&id, "owner/repo")).is_err());
+        assert!(registry.register(record(&id, "owner/repo")).is_err());
     }
     assert!(registry.list().is_empty());
     assert!(!root.exists());
     let source = directory.0.join("checkpoint");
     fs::create_dir_all(&source)?;
     let mut inside = Registry::open(Some(&source.join("profiles")))?;
-    assert!(inside.upsert(record("local", source.to_str().unwrap())).is_err());
+    assert!(inside.register(record("local", source.to_str().unwrap())).is_err());
     assert!(!source.join("profiles").exists());
 
-    registry.upsert(record("duplicate", "owner/repo"))?;
+    registry.register(record("duplicate", "owner/repo"))?;
     let model = registry.list()[0].clone();
     let duplicated = Stored {
         format: MODEL_FORMAT.into(),
@@ -427,10 +433,10 @@ fn shared_library_keeps_exact_file_binding_without_owning_cached_files() -> Resu
     };
     registry.begin_library("small", selection, "download", library.clone(), true)?;
     assert!(registry.get("small").unwrap().owned_cache.is_none());
-    assert!(!root.join(profile_key("owner/repo")?).join("settings.json").exists());
+    assert!(!root.join("owner/repo").join("settings.json").exists());
     assert!(
         registry
-            .validate_load("small", &registry.get("small").unwrap().source)
+            .validate_request("small", &registry.get("small").unwrap().source)
             .is_err()
     );
     let reopened = Registry::open(Some(&root))?;
@@ -555,11 +561,11 @@ fn managed_acquisition_reuses_ownership_and_reopens_running_as_interrupted() -> 
     complete.source.revision = Some("immutable-commit".into());
     complete.prepared = Some(json!({"files":["first","second"],"tensors":2}));
     complete.acquisition.as_mut().unwrap().phase = AcquisitionPhase::Succeeded;
-    registry.upsert(complete)?;
+    registry.register(complete)?;
     let retry = registry.selection("alias")?;
     let retry = registry.begin_acquisition("alias", retry, "second")?;
     assert_eq!(retry.cache_dir.as_ref(), Some(cache));
-    assert_eq!(retry.revision, "immutable-commit");
+    assert_eq!(retry.revision(), "immutable-commit");
     let retried = registry.get("alias").unwrap();
     assert_eq!(retried.owned_cache, first.owned_cache);
     assert!(retried.prepared.is_none());
@@ -578,7 +584,7 @@ fn managed_storage_never_adopts_external_local_or_explicit_caches() -> Result<()
     fs::create_dir_all(&shared)?;
     fs::write(shared.join("keep"), b"external")?;
     let mut registry = Registry::open(Some(&root))?;
-    registry.upsert(record("existing", "owner/existing"))?;
+    registry.register(record("existing", "owner/existing"))?;
     acquire(&mut registry, "existing", "owner/existing", "existing")?;
     acquire(&mut registry, "local", local.to_str().unwrap(), "local")?;
     let mut source = record("explicit", "owner/explicit").source;
@@ -618,8 +624,8 @@ fn successful_native_load_clears_obsolete_acquisition_failures() -> Result<()> {
             resolved_revision: None,
             error: None,
         });
-        registry.upsert(record)?;
-        registry.record_loaded("alias", source.clone(), None, false, json!({"chat":true}))?;
+        registry.register(record)?;
+        registry.finish_load("alias", source.clone(), None, false, json!({"chat":true}))?;
         assert_eq!(
             registry.get("alias").unwrap().acquisition.is_some(),
             phase == AcquisitionPhase::Succeeded
@@ -648,7 +654,7 @@ fn local_subfolders_cannot_reference_managed_storage() -> Result<()> {
     for subfolder in ["nested", "nested/missing"] {
         let mut local = record("local-view", external.to_str().unwrap());
         local.source.subfolder = Some(subfolder.into());
-        let error = registry.validate_load(&local.id, &local.source).unwrap_err();
+        let error = registry.validate_request(&local.id, &local.source).unwrap_err();
         assert!(error.to_string().contains("unregistered managed storage"));
         let selection = Selection::resolve(Some(&root), &local.source)?;
         assert!(
@@ -656,7 +662,7 @@ fn local_subfolders_cannot_reference_managed_storage() -> Result<()> {
                 .begin_acquisition(&local.id, selection, "local-attempt")
                 .is_err()
         );
-        assert!(registry.upsert(local).is_err());
+        assert!(registry.register(local).is_err());
         assert_eq!(registry.list().len(), 1);
         assert!(!profile.exists(), "rejected sources must not publish hints");
         assert_eq!(fs::read(snapshot.join("weights"))?, b"keep");
@@ -672,12 +678,12 @@ fn local_subfolders_cannot_reference_managed_storage() -> Result<()> {
     )?;
     let mut source = record("local-view", external.to_str().unwrap()).source;
     assert!(
-        registry.validate_load("local-view", &source).is_err(),
+        registry.validate_request("local-view", &source).is_err(),
         "inherited subfolders use the same storage boundary"
     );
     for subfolder in ["", "ordinary", "ordinary-link"] {
         source.subfolder = Some(subfolder.into());
-        let captured = registry.validate_load("local-view", &source)?;
+        let captured = registry.validate_request("local-view", &source)?;
         assert_eq!(captured.model, source.model);
         assert_eq!(captured.subfolder, source.subfolder);
     }
@@ -696,13 +702,16 @@ fn owned_binding_checks_precede_hints_and_shared_aliases_protect_files() -> Resu
     fs::write(cache.join("second.gguf"), b"second")?;
     fs::write(cache.join("partial.incomplete"), b"partial")?;
     let source = record("first", "owner/repo").source;
-    assert_eq!(registry.validate_load("first", &source)?.cache_dir, Some(cache.clone()));
+    assert_eq!(
+        registry.validate_request("first", &source)?.cache_dir,
+        Some(cache.clone())
+    );
     assert!(acquire(&mut registry, "first", "owner/rebound", "rebound").is_err());
     assert!(!root.join("owner/rebound/catalog.json").exists());
     let mut changed = source.clone();
     changed.cache_dir = Some(directory.0.join("another-cache"));
-    assert!(registry.validate_load("first", &changed).is_err());
-    registry.record_loaded("second", selection.request()?, None, false, json!({"chat":true}))?;
+    assert!(registry.validate_request("first", &changed).is_err());
+    registry.record_loaded("second", &selection, None, None, false, json!({"chat":true}))?;
     assert_eq!(
         registry.get("first").unwrap().owned_cache,
         registry.get("second").unwrap().owned_cache
@@ -715,7 +724,7 @@ fn owned_binding_checks_precede_hints_and_shared_aliases_protect_files() -> Resu
     };
     assert!(registry.get("second").unwrap().owned_cache.as_ref().unwrap().removing);
     assert!(registry.selection("second").is_err());
-    assert!(registry.validate_load("second", &source).is_err());
+    assert!(registry.validate_request("second", &source).is_err());
     assert!(registry.finish_remove("second").is_err());
     removal.remove_files()?;
     registry.finish_remove("second")?;
@@ -824,28 +833,28 @@ fn ownership_cannot_be_forged_lost_or_restored_after_removal() -> Result<()> {
     let owned = registry.get("owned").unwrap().clone();
     let mut lost = owned.clone();
     lost.owned_cache = None;
-    assert!(registry.upsert(lost).is_err());
-    registry.upsert(record("external", "owner/external"))?;
+    assert!(registry.register(lost).is_err());
+    registry.register(record("external", "owner/external"))?;
     let mut adoption = owned.clone();
     adoption.id = "external".into();
-    assert!(registry.upsert(adoption).is_err());
+    assert!(registry.register(adoption).is_err());
     let mut forged = owned.clone();
     forged.id = "forged".into();
     forged.source.model = "owner/another".into();
-    assert!(registry.upsert(forged).is_err());
+    assert!(registry.register(forged).is_err());
     let mut caller = record("caller", "owner/repo");
     caller.source.cache_dir = owned.source.cache_dir.clone();
-    assert!(registry.upsert(caller).is_err());
+    assert!(registry.register(caller).is_err());
     let RemovePlan::Cache(removal) = registry.begin_remove("owned")? else {
         panic!("cache")
     };
     assert!(
-        registry.upsert(owned.clone()).is_err(),
+        registry.register(owned.clone()).is_err(),
         "removal cannot be reversed by late publication"
     );
     removal.remove_files()?;
     registry.finish_remove("owned")?;
-    assert!(registry.upsert(owned).is_err());
+    assert!(registry.register(owned).is_err());
     Ok(())
 }
 
@@ -893,8 +902,8 @@ fn an_adapted_model_registers_beside_its_base_and_reopens_with_its_adapter() -> 
     adapted.adapter = Some("someone/adapter".into());
     let id = selected(Some(&root), adapted.clone())?.default_id();
     assert_eq!(id, "owner/repo+someone/adapter");
-    registry.record_loaded("owner/repo", base, None, false, json!({"chat":true}))?;
-    registry.record_loaded(&id, adapted, None, false, json!({"chat":true}))?;
+    registry.finish_load("owner/repo", base, None, false, json!({"chat":true}))?;
+    registry.finish_load(&id, adapted, None, false, json!({"chat":true}))?;
 
     let reopened = Registry::open(Some(&root))?;
     assert_eq!(reopened.list(), registry.list());
@@ -935,10 +944,10 @@ fn a_loaded_hub_adapter_is_registered_at_the_commit_it_resolved() -> Result<()> 
             resolved_revision: None,
             error: None,
         });
-        registry.upsert(record)
+        registry.register(record)
     };
     let loaded = |registry: &mut Registry, source: SourceRequest, commit: Option<&str>| {
-        registry.record_loaded(id, source, commit.map(str::to_owned), false, json!({"chat":true}))
+        registry.finish_load(id, source, commit.map(str::to_owned), false, json!({"chat":true}))
     };
     let pinned = |registry: &Registry| registry.get(id).unwrap().source.adapter_revision.clone();
 
@@ -980,7 +989,7 @@ fn a_loaded_hub_adapter_is_registered_at_the_commit_it_resolved() -> Result<()> 
     // commit means nothing for a source without an adapter.
     loaded(&mut registry, branch, None)?;
     assert_eq!(pinned(&registry).as_deref(), Some("main"));
-    registry.record_loaded(
+    registry.finish_load(
         "owner/repo",
         record("unused", "owner/repo").source,
         Some("0123abcd".into()),
@@ -1006,9 +1015,9 @@ fn an_adapted_model_joins_the_managed_cache_of_its_base() -> Result<()> {
     };
 
     // A load and a download of the adapted source both find the base's files.
-    let loaded = registry.validate_load("owner/repo+someone/first", &adapted("someone/first"))?;
+    let loaded = registry.validate_request("owner/repo+someone/first", &adapted("someone/first"))?;
     assert_eq!(loaded.cache_dir.as_ref(), Some(&cache));
-    registry.record_loaded("owner/repo+someone/first", loaded, None, false, json!({"chat":true}))?;
+    registry.finish_load("owner/repo+someone/first", loaded, None, false, json!({"chat":true}))?;
     let selection = selected(Some(&root), adapted("someone/second"))?;
     let downloaded = registry.begin_acquisition("owner/repo+someone/second", selection, "second")?;
     assert_eq!(downloaded.cache_dir.as_ref(), Some(&cache));
@@ -1024,13 +1033,17 @@ fn an_adapted_model_joins_the_managed_cache_of_its_base() -> Result<()> {
     let mut explicit = adapted("someone/third");
     explicit.cache_dir = Some(external.clone());
     assert_eq!(
-        registry.validate_load("owner/repo+someone/third", &explicit)?.cache_dir,
+        registry
+            .validate_request("owner/repo+someone/third", &explicit)?
+            .cache_dir,
         Some(external)
     );
     let mut other = record("unused", "owner/other").source;
     other.adapter = Some("someone/first".into());
     assert_eq!(
-        registry.validate_load("owner/other+someone/first", &other)?.cache_dir,
+        registry
+            .validate_request("owner/other+someone/first", &other)?
+            .cache_dir,
         None
     );
 
@@ -1044,7 +1057,7 @@ fn an_adapted_model_joins_the_managed_cache_of_its_base() -> Result<()> {
     // With the base's own record gone, a later adapter still finds the files.
     assert_eq!(
         registry
-            .validate_load("owner/repo+someone/fourth", &adapted("someone/fourth"))?
+            .validate_request("owner/repo+someone/fourth", &adapted("someone/fourth"))?
             .cache_dir
             .as_ref(),
         Some(&cache)
@@ -1055,7 +1068,7 @@ fn an_adapted_model_joins_the_managed_cache_of_its_base() -> Result<()> {
     // A cache that is being removed is not joined.
     assert_eq!(
         registry
-            .validate_load("owner/repo+someone/fourth", &adapted("someone/fourth"))?
+            .validate_request("owner/repo+someone/fourth", &adapted("someone/fourth"))?
             .cache_dir,
         None
     );
@@ -1075,9 +1088,10 @@ fn a_finished_adapted_load_registers_the_cache_it_read() -> Result<()> {
     let id = "owner/repo+someone/adapter";
     // The load is validated while the base has no allocation, and the base is
     // acquired before the load finishes.
+    let adapted = selected(Some(&root), adapted)?;
     assert_eq!(registry.validate_load(id, &adapted)?.cache_dir, None);
     acquire(&mut registry, "owner/repo", "owner/repo", "base")?;
-    registry.record_loaded(id, adapted, None, false, json!({"chat":true}))?;
+    registry.record_loaded(id, &adapted, None, None, false, json!({"chat":true}))?;
     let loaded = registry.get(id).unwrap();
     assert_eq!((&loaded.source.cache_dir, &loaded.owned_cache), (&None, &None));
     // The base's files are its own: this record is no reference to them.
@@ -1097,10 +1111,10 @@ fn local_adapters_cannot_reference_managed_storage() -> Result<()> {
     fs::create_dir(&outside)?;
     let mut external = record("external", "other/repo").source;
     external.adapter = Some(inside.to_str().unwrap().into());
-    let error = registry.validate_load("external", &external).unwrap_err();
+    let error = registry.validate_request("external", &external).unwrap_err();
     assert!(error.to_string().contains("unregistered managed storage"), "{error:#}");
     external.adapter = Some(outside.to_str().unwrap().into());
-    let accepted = registry.validate_load("external", &external)?;
+    let accepted = registry.validate_request("external", &external)?;
     assert_eq!(accepted.adapter.as_deref().map(Path::new), Some(&*outside));
     Ok(())
 }

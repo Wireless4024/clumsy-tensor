@@ -75,17 +75,14 @@ impl Config {
     /// Load scheduler_config.json from the supplied scheduler directory.
     pub fn load(directory: impl AsRef<Path>) -> Result<Self> {
         let directory = directory.as_ref();
-        let mut config = Self::from_json(serde_json::from_slice(
-            &std::fs::read(directory.join("scheduler_config.json")).context("reading Image 2.1 scheduler config")?,
-        )?)?;
+        let mut config = Self::from_json(clumsy_nn::Sidecar::Config.json(directory.join("scheduler_config.json"))?)?;
         if !config.use_dynamic_shifting {
             #[derive(Deserialize)]
             struct Index {
                 sample_sigmas: Box<[f32]>,
             }
             let index = directory.join("../model_index.json");
-            let index: Index =
-                serde_json::from_slice(&std::fs::read(index).context("reading fixed-schedule pipeline index")?)?;
+            let index: Index = clumsy_nn::Sidecar::Config.json(index)?;
             config.sample_sigmas = Some(index.sample_sigmas);
         }
         Ok(config)

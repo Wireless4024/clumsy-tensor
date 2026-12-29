@@ -138,12 +138,7 @@ async fn main() -> Result<()> {
         "train and validation must be separate files"
     );
     let directory = Path::new(&directory);
-    let mut tokenizer =
-        Tokenizer::from_file(directory.join("tokenizer.json")).map_err(|error| anyhow::anyhow!("{error}"))?;
-    tokenizer
-        .with_truncation(None)
-        .map_err(|error| anyhow::anyhow!("{error}"))?;
-    tokenizer.with_padding(None);
+    let tokenizer = clumsy_transformer::chat::load_text_tokenizer(directory.join("tokenizer.json"))?;
     let train = tokens(&tokenizer, &train_path, STEPS)?;
     let validation = tokens(&tokenizer, &validation_path, EVAL_BATCHES)?;
     drop(tokenizer);

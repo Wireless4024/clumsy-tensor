@@ -39,7 +39,7 @@ impl Files {
         store.insert_constant("empty", Tensor::from_slice::<f32>(&[], &[0, 2])?)?;
         let state = store.info();
         let model = Model::build(
-            ModelSpec::new(builtin::Identity.spec()?, DType::F32),
+            ModelSpec::new(builtin::IDENTITY.spec()?, DType::F32),
             store,
             Device::Cpu,
             &ModuleRegistry::with_builtins()?,
@@ -143,6 +143,10 @@ fn index_metadata_lists_unique_shards_without_file_access() -> Result<()> {
         br#"{"weight_map":{"a":"../outside.safetensors"}}"#,
         br#"{"weight_map":{"a":"/absolute.safetensors"}}"#,
         br#"{"weight_map":{"a":"part\\shard.safetensors"}}"#,
+        br#"{"weight_map":{"a":"part/./shard.safetensors"}}"#,
+        br#"{"weight_map":{"a":"part//shard.safetensors"}}"#,
+        br#"{"weight_map":{"a":"part/shard.safetensors/"}}"#,
+        br#"{"weight_map":{"a":"part/\nshard.safetensors"}}"#,
         br#"{"weight_map":{"a":""}}"#,
         br#"{"weight_map":{},"unexpected":1}"#,
     ] {

@@ -131,9 +131,5 @@ async fn fused(
             })
             .await
     };
-    match result {
-        Ok([q, k, v]) => Ok(Some((q, k, v))),
-        Err(e) if kernel.unavailable(&e) => Ok(None),
-        Err(e) => Err(e),
-    }
+    super::optional(&kernel, result.map(|[q, k, v]| (q, k, v)))
 }

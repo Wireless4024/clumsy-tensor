@@ -151,7 +151,7 @@ Training still needs memory for dense parameters, gradients and temporary encodi
 
 Set `ModelLoadOptions::weight_qat` to the **same exact module scopes as LoRA**, without `.weight`. For example, `model.layers.0.self_attn.o_proj` selects Gemma 4's first attention output (`blk.0.attn_output.weight` in GGUF); a scope the layer does not construct is rejected. Only selected projections get BF16 masters and F32 gradients. The embedding, output head and unselected layers retain their original storage.
 
-For a **dense BF16 projection**, set `weight_qat_format: Some(QuantizedFormat::Q8_0)` (or another compatible direct GGML encoder). The master starts from the dense checkpoint, but every forward and the full deployment export encode it in that format. Reopen `save_weight_qat(path, QatExport::Full)` with `from_checkpoint`; no original GGUF or replacement file is involved.
+For a **dense BF16 projection**, set `weight_qat_format: Some(QuantizedFormat::Q8_0)` (or another compatible direct GGML encoder). The master starts from the dense checkpoint, but every forward and the full deployment export encode it in that format. Save with `model.export(path, TransformerExport::Qat(QatExport::Full)).await?` and reopen with `from_checkpoint`; no original GGUF or replacement file is involved.
 
 For paired image training and reload, set `images: Some(Default::default())`.
 Select a Qwen3.5 visual Linear such as `model.visual.merger.linear_fc2`, or
@@ -179,6 +179,7 @@ After the projection list and output mode, supply AdamW steps, tokens per window
 
 - `trainable-only`: complete packed replacements for the selected weights, not deltas. Set `ModelLoadOptions::qat_replacements` to the file when loading the original GGUF. Reload verifies the content of the base, including split parts.
 - `full`: a standalone Clumsy-native inference checkpoint. `AutoTransformerModel::from_checkpoint` needs no original GGUF. Unselected weights are copied without decoding. The tokenizer is separate in both modes; neither file contains optimizer state.
+  Qwen3.5 checkpoints with GGUF layout must include the [DeltaNet aliases](../tensors/quantization.md#ggml-blocks-and-gguf-imports). Older full exports without them cannot be loaded by name.
 - `gguf`: writes `trained.safetensors` (trainable-only), then applies it to a **new copy** of the local single-file GGUF and scores `trained.gguf`. The input stays untouched; both outputs are kept. In-place patching remains a separate, explicit operation below.
 
 #### Apply packed replacements to a GGUF
@@ -323,8 +324,13 @@ scalar weight encoding would select whole-tensor `AbsMax` after reload.
 
 ### Export HF FP8 weights
 
-`Placement::export_hf_fp8` exports the supported HF inventory with the supplied
-original model JSON, including dense tensors unused by the declared text model.
+`placement.export(directory, ExportRequest::HfFp8 { options, config }).await?`
+writes the supplied original model JSON and the supported HF inventory,
+including dense tensors unused by the declared text model.
+It does not add native documents to the HF configuration. If an attached
+drafter's tensors are present, those tensors alone do not enable automatic
+drafter discovery on HF reload. Where the weights support native export,
+use it to keep the attached config.
 It uses bounded source copies and preserves payload and scale bytes. As with
 native placement export, it exports immutable source weights rather than
 resident training updates. This also preserves the original configuration and

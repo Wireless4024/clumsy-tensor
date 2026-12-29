@@ -17,7 +17,7 @@ async fn main() -> Result<()> {
         .transpose()?
         .unwrap_or_default();
     ensure!(args.next().is_none(), "unexpected argument");
-    let config: LinearConfig = serde_json::from_slice(&std::fs::read(config)?)?;
+    let config: LinearConfig = Sidecar::Config.json(config)?;
     let width = config.in_features;
     let device = Device::from_env()?;
     let spec = ModelSpec::new(ModuleSpec::typed::<Linear>(config)?.scoped(prefix), DType::F32);

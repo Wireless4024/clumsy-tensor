@@ -39,29 +39,6 @@ use std::path::PathBuf;
 
 pub(super) const MAX_MODEL_ID_BYTES: usize = 4096;
 
-pub(super) fn split_source(model: &str, subfolder: &str) -> Option<PathBuf> {
-    #[cfg(feature = "ggml")]
-    {
-        let path = std::path::Path::new(model);
-        let selected = if path.is_dir() {
-            path.join(subfolder)
-        } else {
-            path.to_path_buf()
-        };
-        (!selected.is_dir()
-            && selected
-                .to_str()
-                .and_then(clumsy_transformer::pretrained::GgufSplit::select)
-                .is_some())
-        .then_some(selected)
-    }
-    #[cfg(not(feature = "ggml"))]
-    {
-        let _ = (model, subfolder);
-        None
-    }
-}
-
 /// Validate public identity before model replacement and when reading records.
 pub(super) fn validate_model_id(id: &str) -> Result<()> {
     ensure!(
@@ -85,6 +62,9 @@ pub(super) fn default_model_id(model: &str, adapter: Option<&str>) -> String {
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(super) struct LoadRequest {
+    /// Only registry replay uses canonical, already classified source names.
+    #[serde(skip)]
+    pub registered: bool,
     #[schemars(length(min = 1), title = "Model source", extend("x-hidden" = true))]
     pub model: String,
     /// Enable image attachments for a supported vision model. This uses additional
@@ -232,6 +212,8 @@ pub(super) struct Overrides {
     #[serde(deserialize_with = "provided")]
     #[schemars(with = "String")]
     pub subfolder: Option<String>,
+    /// Compact weight blocks in whole MiB, or zero to disable packing.
+    /// For fixed or fractional-MiB blocks, see placement.weight_blocks instead.
     #[serde(deserialize_with = "provided")]
     #[schemars(with = "u64", range(max = isize::MAX as u64 / (1024 * 1024)), extend("x-unit" = "MiB"))]
     pub weight_block_mib: Option<u64>,
@@ -392,12 +374,6 @@ impl Overrides {
         if let Some(value) = self.compaction_max_tokens {
             options.compaction_max_tokens = value;
         }
-        if let Some(value) = &self.revision {
-            options.revision.clone_from(value);
-        }
-        if let Some(value) = &self.subfolder {
-            options.subfolder.clone_from(value);
-        }
         if let Some(value) = self.weight_block_mib {
             options.weight_block_mib = value;
         }
@@ -427,13 +403,8 @@ impl Overrides {
 pub(super) struct LoadOptions {
     pub tuning: TuningOptions,
     pub phase_memory: clumsy_nn::resource::MemoryPolicy,
-    pub model: String,
+    pub default_id: String,
     pub images: bool,
-    pub chat_assets: Option<PathBuf>,
-    pub adapter: Option<String>,
-    pub adapter_revision: Option<String>,
-    pub cache_dir: Option<PathBuf>,
-    pub offline: bool,
     pub served_model_name: Option<String>,
     pub device: DeviceSelector,
     pub max_seq_len: Option<u32>,
@@ -455,8 +426,6 @@ pub(super) struct LoadOptions {
     pub spec_draft_n_max: Option<usize>,
     pub spec_draft_model: Option<PathBuf>,
     pub compaction_max_tokens: u32,
-    pub revision: String,
-    pub subfolder: String,
     pub weight_block_mib: u64,
     pub weight_budget_mib: Option<u64>,
     pub weight_slots: u32,
@@ -469,13 +438,8 @@ impl Default for LoadOptions {
         Self {
             tuning: Default::default(),
             phase_memory: Default::default(),
-            model: String::new(),
+            default_id: String::new(),
             images: false,
-            chat_assets: None,
-            adapter: None,
-            adapter_revision: None,
-            cache_dir: None,
-            offline: false,
             served_model_name: None,
             device: DeviceSelector::Cpu,
             max_seq_len: None,
@@ -497,8 +461,6 @@ impl Default for LoadOptions {
             // Leave room for template overhead and normal turns at the automatic
             // 4096-token context. The tokenizer still decides compaction support.
             compaction_max_tokens: 1024,
-            revision: "main".into(),
-            subfolder: String::new(),
             weight_block_mib: ModelLoadOptions::default().weight_block_bytes.unwrap_or(0) / (1024 * 1024),
             weight_budget_mib: None,
             weight_slots: 2,
@@ -519,6 +481,9 @@ impl LoadOptions {
     /// while its KV store has capacity off the device: a Disk store always has
     /// its file budget, and a Host store has the host budget, which may be zero.
     fn drafts(&self) -> bool {
+        if !self.kv_format.is_none_or(KvFormat::supports_drafted_prefix) {
+            return false;
+        }
         match self.cache_mode {
             CacheMode::Resident => true,
             CacheMode::Host => self.host_cache_budget() == CacheBudget::Bytes(0),
@@ -548,26 +513,10 @@ impl LoadOptions {
             (_, None) => CacheBudget::Automatic,
         }
     }
-    pub(super) fn for_request(request: &LoadRequest) -> Self {
-        Self {
-            model: request.model.clone(),
-            images: request.images,
-            chat_assets: request.chat_assets.clone(),
-            adapter: request.adapter.clone(),
-            adapter_revision: request.adapter_revision.clone(),
-            cache_dir: request.cache_dir.clone(),
-            offline: request.offline,
-            served_model_name: request.served_model_name.clone(),
-            ..Self::default()
-        }
-    }
 
     /// The ID clients address this load by.
     pub(super) fn served_id(&self) -> String {
-        match &self.served_model_name {
-            Some(name) => name.clone(),
-            None => default_model_id(&self.model, self.adapter.as_deref()),
-        }
+        self.served_model_name.as_ref().unwrap_or(&self.default_id).clone()
     }
 
     fn set_weight_source(&mut self, source: StreamingSource) {
@@ -600,7 +549,6 @@ impl LoadOptions {
             self.phase_memory == Default::default() || self.weight_budget_mib.is_none(),
             "phase memory policy requires resident inference loading"
         );
-        ensure!(!self.model.is_empty(), "model source must not be empty");
         validate_model_id(&self.served_id())?;
         ensure!(
             !self.images || cfg!(feature = "image-io"),
@@ -618,7 +566,7 @@ impl LoadOptions {
         );
         ensure!(
             !matches!(self.spec_type, SpecType::DraftMtp | SpecType::DraftDspark) || self.drafts(),
-            "spec_type draft-mtp and draft-dspark require KV without host or disk backing, where no request drafts"
+            "spec_type draft-mtp and draft-dspark require non-FP8 KV without host or disk backing"
         );
         ensure!(
             self.spec_type != SpecType::DraftDspark || self.spec_draft_model.is_some(),
@@ -628,7 +576,7 @@ impl LoadOptions {
             self.spec_draft_model.as_ref().is_none_or(|path| {
                 !path.as_os_str().is_empty() && self.spec_type != SpecType::None && self.drafts()
             }),
-            "spec_draft_model requires a drafter and KV without host or disk backing, where no request drafts"
+            "spec_draft_model requires a drafter and non-FP8 KV without host or disk backing"
         );
         ensure!(self.lanes > 0, "lanes must be positive");
         ensure!(
@@ -758,7 +706,7 @@ pub(super) fn capabilities(config: &TransformerConfig) -> Value {
 
 /// Serde invokes this only for a present field; container/field defaults cover
 /// omission. In particular, Some(None) retains an explicit JSON null.
-fn provided<'de, T: Deserialize<'de>, D: Deserializer<'de>>(
+pub(super) fn provided<'de, T: Deserialize<'de>, D: Deserializer<'de>>(
     deserializer: D,
 ) -> std::result::Result<Option<T>, D::Error> {
     T::deserialize(deserializer).map(Some)
@@ -833,7 +781,7 @@ mod tests {
     fn a_head_loads_only_where_the_generator_can_draft() {
         use clumsy_transformer::Drafter;
         let options = |spec_type, cache_mode, max_host_bytes| LoadOptions {
-            model: "owner/repository".into(),
+            default_id: "owner/repository".into(),
             spec_type,
             cache_mode,
             max_host_bytes,
@@ -865,6 +813,22 @@ mod tests {
         strict(CacheMode::Host, Some(0)).unwrap();
         let error = strict(CacheMode::Host, None).unwrap_err().to_string();
         assert!(error.contains("draft-mtp"), "{error}");
+        let fp8 = |spec_type, donor: bool| LoadOptions {
+            kv_format: Some(KvFormat::Fp8),
+            spec_draft_model: donor.then(|| "head".into()),
+            ..options(spec_type, CacheMode::Resident, None)
+        };
+        let automatic = fp8(SpecType::Auto, false);
+        automatic.validate(&Overrides::default()).unwrap();
+        assert_eq!(automatic.drafting().drafter, Drafter::None);
+        for load in [
+            fp8(SpecType::DraftMtp, false),
+            fp8(SpecType::DraftDspark, true),
+            fp8(SpecType::Auto, true),
+        ] {
+            let error = load.validate(&Overrides::default()).unwrap_err().to_string();
+            assert!(error.contains("FP8"), "{error}");
+        }
         let disk = LoadOptions {
             disk_cache_dir: Some("kv-files".into()),
             max_disk_bytes: Some(1 << 20),
@@ -954,13 +918,13 @@ mod tests {
             "é".repeat(MAX_MODEL_ID_BYTES / 2 + 1),
         ] {
             let aliased = LoadOptions {
-                model: "owner/repository".into(),
+                default_id: "owner/repository".into(),
                 served_model_name: Some(id.clone()),
                 ..Default::default()
             };
             assert!(aliased.validate(&Overrides::default()).is_err(), "alias {id:?}");
             let implicit = LoadOptions {
-                model: id.clone(),
+                default_id: id.clone(),
                 ..Default::default()
             };
             assert!(implicit.validate(&Overrides::default()).is_err(), "source ID {id:?}");
@@ -971,14 +935,14 @@ mod tests {
             "é".repeat(MAX_MODEL_ID_BYTES / 2),
         ] {
             LoadOptions {
-                model: id,
+                default_id: id,
                 ..Default::default()
             }
             .validate(&Overrides::default())?;
         }
         // The alias supplies public identity; the source remains a loader input.
         LoadOptions {
-            model: "x".repeat(MAX_MODEL_ID_BYTES + 1),
+            default_id: "x".repeat(MAX_MODEL_ID_BYTES + 1),
             served_model_name: Some("valid-alias".into()),
             ..Default::default()
         }

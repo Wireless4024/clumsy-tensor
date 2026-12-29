@@ -78,7 +78,15 @@ async fn main() -> Result<()> {
     println!("{}", serde_json::to_string_pretty(&placement.stats()?)?);
     placement.trim_evictable().await?;
     if let Some(directory) = export {
-        let report = placement.export(directory, ExportOptions::default(), None).await?;
+        let report = placement
+            .export(
+                directory,
+                ExportRequest::Shards {
+                    options: ExportOptions::default(),
+                    metadata: &Default::default(),
+                },
+            )
+            .await?;
         println!("Exported {} tensors into {} shards", report.tensors, report.shards);
     }
     Ok(())

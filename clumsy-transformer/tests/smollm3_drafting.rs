@@ -220,7 +220,7 @@ async fn only_dspark_requires_valid_dspark_metadata() -> Result<()> {
     let (config, target) = tiny_target().await?;
     for drafter in [Drafter::None, Drafter::Dspark] {
         let mut source = SourceArchive::from_bytes(&target)?;
-        source.set_index_metadata("clumsy.dspark.config", serde_json::Value::Null);
+        source.attach_metadata("clumsy.dspark.config", serde_json::Value::Null)?;
         let result = AutoTransformerModel::from_archive(
             config.clone(),
             source,
@@ -344,7 +344,12 @@ async fn an_exported_mtp_head_drafts_by_default() -> Result<()> {
         let model =
             AutoTransformerModel::load_with_options(source, Device::Cpu, stream_options(drafter, draft_model)).await?;
         if export {
-            model.export(&exported, Default::default()).await?;
+            model
+                .export(
+                    &exported,
+                    clumsy_transformer::TransformerExport::Shards(Default::default()),
+                )
+                .await?;
         }
         ensure!(
             drafts(model).await? == expected,

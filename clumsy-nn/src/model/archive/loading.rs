@@ -13,7 +13,6 @@ use anyhow::{
     Context,
     ensure,
 };
-use clumsy_runtime::fs::Metadata;
 use clumsy_tensor::{
     FileRange,
     Fp8FileRegion,
@@ -45,23 +44,15 @@ impl SourceArchive<'_> {
         destination: usize,
         format: StorageFormat,
     ) -> Result<FileRange> {
-        ensure!(
-            std::rc::Rc::ptr_eq(&self.owner, &range.owner),
-            "range belongs to another source generation"
-        );
-        let Source::File {
-            file, length, modified, ..
-        } = &self.sources[range.shard]
-        else {
+        self.check_range(range)?;
+        let Source::File { file, stat, failed, .. } = &self.sources[range.shard] else {
             anyhow::bail!("loading requires a file-backed shard");
         };
+        ensure!(!failed.get(), "cannot load from a failed source reader");
         Ok(FileRange {
             file: file.clone(),
-            expected: Metadata {
-                length: *length,
-                modified: *modified,
-                is_file: true,
-            },
+            expected: *stat,
+            options: self.io_options,
             offset: range.offset,
             destination: destination
                 ..destination
@@ -71,9 +62,7 @@ impl SourceArchive<'_> {
         })
     }
     pub(crate) fn record_loading_read(&mut self, report: IoReport, failed: bool) {
-        self.stats.requested_bytes = self.stats.requested_bytes.saturating_add(report.requested_bytes);
-        self.stats.payload_bytes = self.stats.payload_bytes.saturating_add(report.completed_bytes);
-        self.io_stats.record(report, failed);
+        self.stats.record(report, failed);
     }
     pub(crate) fn loading_value(
         &self,

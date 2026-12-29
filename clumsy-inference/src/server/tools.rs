@@ -11,6 +11,12 @@ use clumsy_transformer::chat::{
         qwen3_visible_prefix,
     },
 };
+use output::ByteBudget;
+use response::{
+    Incomplete,
+    Item,
+    Status,
+};
 use std::collections::{
     BTreeMap,
     BTreeSet,
@@ -19,6 +25,7 @@ use std::collections::{
 pub(super) mod client;
 pub(super) mod image;
 
+pub(super) const DEFAULT_CALLS: u32 = 2;
 pub(super) const MAX_CALLS: u32 = 8;
 pub(super) const MAX_TITLE_BYTES: usize = 120;
 pub(super) const MAX_TEXT_BYTES: usize = 16 * 1024;
@@ -46,6 +53,10 @@ impl Selection {
     }
 }
 
+pub(super) fn tool_stop(tokenizer: &ChatTokenizer) -> Option<U24> {
+    tokenizer.qwen3_tool_stop(Selection::TextArtifact.name(), &["text", "title"])
+}
+
 #[derive(Clone, Debug)]
 pub(super) struct Policy {
     pub tools: Vec<Selection>,
@@ -58,7 +69,7 @@ impl Default for Policy {
     fn default() -> Self {
         Self {
             tools: Vec::new(),
-            max_calls: 2,
+            max_calls: DEFAULT_CALLS,
             residency: residency::Policy::Resident,
             choice: client::Choice::default(),
             parallel: true,
@@ -67,14 +78,14 @@ impl Default for Policy {
 }
 impl Policy {
     pub fn new(
-        tools: &[Selection],
+        tools: Vec<Selection>,
         max_calls: Option<u32>,
         residency: residency::Policy,
         choice: Option<client::Choice>,
         parallel: Option<bool>,
     ) -> Result<Self, ApiError> {
         let choice = choice.unwrap_or_default();
-        client::validate(tools, &choice)?;
+        client::validate(&tools, &choice)?;
         if tools.is_empty() && residency != residency::Policy::Resident {
             return Err(ApiError::invalid(
                 "tool_residency",
@@ -112,11 +123,11 @@ impl Policy {
             ));
         }
         let max_calls = max_calls.unwrap_or(if image {
-            1
+            image::MAX_CALLS
         } else if tools.iter().any(|tool| matches!(tool, Selection::Function(_))) {
             MAX_CALLS
         } else {
-            2
+            DEFAULT_CALLS
         });
         if !(1..=MAX_CALLS).contains(&max_calls) {
             return Err(ApiError::invalid(
@@ -124,14 +135,14 @@ impl Policy {
                 "max_tool_calls must be between 1 and 8",
             ));
         }
-        if image && max_calls != 1 {
+        if image && max_calls != image::MAX_CALLS {
             return Err(ApiError::invalid(
                 "max_tool_calls",
                 "image_generation supports one image per response",
             ));
         }
         Ok(Self {
-            tools: tools.to_vec(),
+            tools,
             max_calls,
             residency,
             choice,
@@ -182,32 +193,60 @@ fn definition() -> Value {
     }})
 }
 
+// Keep invalid input strings through byte accounting and paired-call validation
+// so a bad status is still reported against `input`, not the entire body.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
+#[serde(from = "Rc<str>")]
+pub(super) enum CallStatus {
+    #[default]
+    Completed,
+    Unsupported(Rc<str>),
+}
+impl From<Rc<str>> for CallStatus {
+    fn from(value: Rc<str>) -> Self {
+        if &*value == "completed" {
+            Self::Completed
+        } else {
+            Self::Unsupported(value)
+        }
+    }
+}
+impl CallStatus {
+    fn text(&self) -> &str {
+        match self {
+            Self::Completed => "completed",
+            Self::Unsupported(text) => text,
+        }
+    }
+}
+impl Serialize for CallStatus {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.text())
+    }
+}
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub(super) enum ToolItem {
     FunctionCall {
         #[serde(default)]
-        id: String,
-        call_id: String,
-        name: String,
-        arguments: String,
-        #[serde(default = "completed_status")]
-        status: String,
+        id: Rc<str>,
+        call_id: Rc<str>,
+        name: Rc<str>,
+        arguments: Rc<str>,
+        #[serde(default)]
+        status: CallStatus,
     },
     FunctionCallOutput {
         #[serde(default)]
-        id: String,
-        call_id: String,
+        id: Rc<str>,
+        call_id: Rc<str>,
         #[serde(deserialize_with = "deserialize_output")]
-        output: String,
-        #[serde(default = "completed_status")]
-        status: String,
+        output: Rc<str>,
+        #[serde(default)]
+        status: CallStatus,
     },
 }
-fn completed_status() -> String {
-    "completed".into()
-}
-fn deserialize_output<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<String, D::Error> {
+fn deserialize_output<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Rc<str>, D::Error> {
     #[derive(Deserialize)]
     #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
     enum Part {
@@ -216,17 +255,16 @@ fn deserialize_output<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Resu
     #[derive(Deserialize)]
     #[serde(untagged)]
     enum Input {
-        Text(String),
+        Text(Rc<str>),
         Parts(Vec<Part>),
     }
     match Input::deserialize(deserializer)? {
         Input::Text(text) => Ok(text),
-        Input::Parts(parts) => Ok(parts
-            .into_iter()
-            .map(|Part::InputText { text }| text)
-            .collect::<Vec<_>>()
-            .join("\n")),
+        Input::Parts(parts) => Ok(join_output(parts.iter().map(|Part::InputText { text }| text.as_str()))),
     }
+}
+pub(super) fn join_output<'a>(parts: impl Iterator<Item = &'a str>) -> Rc<str> {
+    parts.collect::<Vec<_>>().join("\n").into()
 }
 impl ToolItem {
     pub fn same_payload(&self, other: &Self) -> bool {
@@ -282,8 +320,8 @@ impl ToolItem {
     pub fn normalized(&self) -> Self {
         let mut item = self.clone();
         match &mut item {
-            Self::FunctionCall { id, call_id, .. } if id.is_empty() => *id = format!("fc_{call_id}"),
-            Self::FunctionCallOutput { id, call_id, .. } if id.is_empty() => *id = format!("fco_{call_id}"),
+            Self::FunctionCall { id, call_id, .. } if id.is_empty() => *id = format!("fc_{call_id}").into(),
+            Self::FunctionCallOutput { id, call_id, .. } if id.is_empty() => *id = format!("fco_{call_id}").into(),
             _ => {}
         }
         item
@@ -322,13 +360,13 @@ impl HistoryItem {
                 name,
                 arguments,
                 status,
-            }) => id.len() + call_id.len() + name.len() + arguments.len() + status.len(),
+            }) => id.len() + call_id.len() + name.len() + arguments.len() + status.text().len(),
             Self::Tool(ToolItem::FunctionCallOutput {
                 id,
                 call_id,
                 output,
                 status,
-            }) => id.len() + call_id.len() + output.len() + status.len(),
+            }) => id.len() + call_id.len() + output.len() + status.text().len(),
         }
     }
 }
@@ -385,8 +423,8 @@ pub(super) fn validate_history(history: &[HistoryItem]) -> Result<(), ApiError> 
                     || pending.len() >= MAX_CALLS as usize
                     || !valid_id(id)
                     || !valid_id(call_id)
-                    || !ids.insert(call_id.as_str())
-                    || status != "completed"
+                    || !ids.insert(call_id.as_ref())
+                    || !matches!(status, CallStatus::Completed)
                     || !client::valid_name(name)
                     || arguments.len() > MAX_TOOL_JSON_BYTES
                 {
@@ -395,14 +433,14 @@ pub(super) fn validate_history(history: &[HistoryItem]) -> Result<(), ApiError> 
                         "invalid, duplicate or unpaired function call",
                     ));
                 }
-                if name == "image_generation" {
+                if name.as_ref() == "image_generation" {
                     image::Arguments::parse(arguments)?;
-                } else if name == "text_artifact" {
+                } else if name.as_ref() == "text_artifact" {
                     parse_arguments(arguments)?;
                 } else if !serde_json::from_str::<Value>(arguments).is_ok_and(|value| value.is_object()) {
                     return Err(ApiError::invalid("input", "function arguments must be a JSON object"));
                 }
-                pending.insert(call_id.as_str(), name.as_str());
+                pending.insert(call_id.as_ref(), name.as_ref());
                 returning_results = false;
             }
             HistoryItem::Tool(ToolItem::FunctionCallOutput {
@@ -412,13 +450,13 @@ pub(super) fn validate_history(history: &[HistoryItem]) -> Result<(), ApiError> 
                 status,
             }) => {
                 if !valid_id(id)
-                    || status != "completed"
-                    || !pending.contains_key(call_id.as_str())
+                    || !matches!(status, CallStatus::Completed)
+                    || !pending.contains_key(call_id.as_ref())
                     || output.len() > MAX_TOOL_JSON_BYTES
                 {
                     return Err(ApiError::invalid("input", "invalid or unpaired function result"));
                 }
-                let name = pending.remove(call_id.as_str()).unwrap();
+                let name = pending.remove(call_id.as_ref()).unwrap();
                 if matches!(name, "text_artifact" | "image_generation") {
                     let value: Value = serde_json::from_str(output)
                         .map_err(|_| ApiError::invalid("input", "built-in output must be a JSON tool result"))?;
@@ -506,7 +544,7 @@ pub(super) struct Artifact {
 pub(super) struct ArtifactStore {
     entries: BTreeMap<String, Artifact>,
     images: BTreeMap<String, image::Artifact>,
-    image_budget: std::sync::Arc<image::Budget>,
+    image_budget: std::sync::Arc<std::sync::atomic::AtomicU64>,
     pub revision: u64,
 }
 impl ArtifactStore {
@@ -635,8 +673,7 @@ struct SegmentAccounting {
 }
 impl Accounting {
     pub fn observe_reasoning(&mut self, tokens: usize) {
-        let tokens = tokens.max(self.segment.reasoning_tokens);
-        self.reasoning_tokens += tokens - self.segment.reasoning_tokens;
+        self.reasoning_tokens = self.reasoning_tokens - self.segment.reasoning_tokens + tokens;
         self.segment.reasoning_tokens = tokens;
     }
     pub fn begin(&mut self, input_tokens: usize) {
@@ -647,7 +684,8 @@ impl Accounting {
         self.input_tokens += input_tokens;
         self.model_segments += 1;
     }
-    pub fn finish(&mut self, generated: &engine::Generated) {
+    pub fn finish(&mut self, generated: &engine::Generated, reasoning_tokens: usize) {
+        self.observe_reasoning(reasoning_tokens);
         self.observe(
             generated.queued,
             generated.admitted,
@@ -692,14 +730,19 @@ impl Accounting {
     pub fn metrics(&self, operation: &engine::Operation) -> engine::Metrics {
         self.status(&operation.meta, operation.started, operation.vision_passes.get())
     }
-    pub fn usage(&self) -> Value {
-        let mut value = openai::usage(self.input_tokens, self.output_tokens, self.cached_tokens);
-        value["output_tokens_details"]["reasoning_tokens"] = self.reasoning_tokens.into();
-        value["input_tokens_details"]["replayed_tokens"] = self.replayed_input_tokens.into();
-        value["tool_calls"] = self.tool_calls.into();
-        value["model_segments"] = self.model_segments.into();
-        value["model_reloads"] = self.model_reloads.into();
-        value
+    pub fn usage(&self) -> response::Usage {
+        response::Usage {
+            input_tokens: self.input_tokens,
+            output_tokens: self.output_tokens,
+            cached_tokens: self.cached_tokens,
+            reasoning_tokens: self.reasoning_tokens,
+            tools: Some(response::ToolUsage {
+                replayed_input_tokens: self.replayed_input_tokens,
+                tool_calls: self.tool_calls,
+                model_segments: self.model_segments,
+                model_reloads: self.model_reloads,
+            }),
+        }
     }
     pub fn status(&self, meta: &engine::ResponseMeta, started: Instant, vision_passes: u32) -> engine::Metrics {
         engine::Metrics {
@@ -726,6 +769,17 @@ impl Accounting {
             ..Default::default()
         }
     }
+}
+
+pub(super) struct Prepared {
+    history: Vec<HistoryItem>,
+    date: ChatDate,
+    input: engine::GenerationInput,
+}
+
+pub(super) enum Segment {
+    Initial,
+    Continuation,
 }
 
 pub(super) struct Run {
@@ -761,6 +815,7 @@ impl Service {
         policy: &Policy,
         date: ChatDate,
         reasoning: Option<&reasoning::State>,
+        segment: Segment,
     ) -> Result<Vec<U24>, ApiError> {
         if policy
             .tools
@@ -800,7 +855,7 @@ impl Service {
         while index < history.len() {
             if let HistoryItem::Reasoning(item) = &history[index] {
                 if index > last_user {
-                    thought = Some(item.text.as_str());
+                    thought = Some(item.text.as_ref());
                 }
                 index += 1;
                 continue;
@@ -889,17 +944,13 @@ impl Service {
             }
         }
         let tokenizer = self.ready()?.tokenizer;
-        let options = reasoning::options(reasoning);
-        let rendered = tokenizer
-            .render_with_tools(&messages, &definitions, options, date)
-            .map_err(|error| reasoning::render_error(error, reasoning))?;
-        if reasoning.is_some() {
-            let mut disabled_options = options;
-            disabled_options.enable_thinking = false;
-            let disabled = tokenizer
-                .render_with_tools(&messages, &definitions, disabled_options, date)
-                .map_err(|error| reasoning::render_error(error, reasoning))?;
-            reasoning::validate_render(&tokenizer, &rendered, &disabled)?;
+        let rendered = reasoning::render_checked(&tokenizer, reasoning, |options| {
+            tokenizer.render_with_tools(&messages, &definitions, options, date)
+        })?;
+        // The probe depends on the template, date and request controls, not
+        // the evolving transcript. Check the requested mode before fallback.
+        if reasoning.is_some() && matches!(segment, Segment::Initial) {
+            let options = reasoning::options(reasoning);
             const PROBE: &str = "clumsy_same_turn_reasoning_probe";
             let mut probe = [
                 ToolMessageRef {
@@ -937,22 +988,36 @@ impl Service {
         }
         self.tokenize(&rendered)
     }
+    pub fn prepare_tools(
+        &self,
+        history: Vec<HistoryItem>,
+        policy: &Policy,
+        date: ChatDate,
+        reasoning: Option<&reasoning::State>,
+        requested: u32,
+    ) -> Result<Prepared, ApiError> {
+        let input = reasoning::prepare(self, reasoning, requested, 0, |state| {
+            Ok(reasoning::Prompt::text(self.tool_prompt(
+                &history,
+                policy,
+                date,
+                state,
+                Segment::Initial,
+            )?))
+        })?;
+        Ok(Prepared { history, date, input })
+    }
     pub fn start_tool_response(
         self: &Rc<Self>,
         history: Vec<HistoryItem>,
         policy: Policy,
-        instructions: Option<String>,
+        instructions: Option<Rc<str>>,
         requested: u32,
         sampling: Sampling,
         permit: Rc<Admission>,
         reasoning: Option<reasoning::State>,
     ) -> Result<Output, ApiError> {
-        let date = self.today();
-        reasoning::prepare(self, reasoning.as_ref(), requested, 0, |state| {
-            Ok(reasoning::Prompt::text(
-                self.tool_prompt(&history, &policy, date, state)?,
-            ))
-        })?;
+        let prepared = self.prepare_tools(history, &policy, self.today(), reasoning.as_ref(), requested)?;
         self.claim_residency(policy.residency, &permit)?;
         let (operation, output, done) = self.operation_with_options(
             instructions,
@@ -969,7 +1034,7 @@ impl Service {
         clumsy_runtime::spawn(observability::trace("inference.tool_operation", async move {
             let result = futures_util::select_biased! {
                 error=operation.cancel.wait().fuse()=>Err(error),
-                result=service.tool_loop(&operation, history, date).fuse()=>result.map(|run|run.completed),
+                result=service.tool_loop(&operation, prepared).fuse()=>result.map(|run|run.completed),
             };
             service.finish_operation(&operation, &result);
             let _ = done.send(result);
@@ -977,12 +1042,13 @@ impl Service {
         .detach();
         Ok(output)
     }
-    pub async fn tool_loop(
-        &self,
-        operation: &engine::Operation,
-        mut history: Vec<HistoryItem>,
-        date: ChatDate,
-    ) -> Result<Run, ApiError> {
+    pub async fn tool_loop(&self, operation: &engine::Operation, prepared: Prepared) -> Result<Run, ApiError> {
+        let Prepared {
+            mut history,
+            date,
+            input,
+        } = prepared;
+        let mut initial = Some(input);
         // Configuration cannot change while this parent owns the FIFO. Bind it
         // once before the first text segment, never from a model-generated call.
         let image_tool = operation
@@ -991,78 +1057,55 @@ impl Service {
             .image_enabled()
             .then(|| self.images.bind_tool())
             .transpose()?;
-        let mut appended = Vec::new();
+        let initial_len = history.len();
         let mut histories = Vec::new();
         let mut items = Vec::new();
-        let mut results = BTreeMap::<String, String>::new();
+        let mut results = BTreeMap::<Rc<str>, Rc<str>>::new();
         let incomplete = loop {
             let remaining = operation
                 .meta
                 .max_output_tokens
                 .saturating_sub(operation.accounting.borrow().output_tokens as u32);
             if remaining == 0 {
-                break Some("max_output_tokens");
+                break Some(Incomplete::MaxOutputTokens);
             }
-            let spent = operation.accounting.borrow().reasoning_tokens;
-            let input = reasoning::prepare(self, operation.meta.reasoning.as_ref(), remaining, spent, |state| {
-                Ok(reasoning::Prompt::text(self.tool_prompt(
-                    &history,
-                    &operation.meta.tools,
-                    date,
-                    state,
-                )?))
-            })?;
-            self.tool_phase(
-                operation,
-                if operation.accounting.borrow().model_segments == 0 {
-                    "generating"
-                } else {
-                    "continuing"
-                },
-            )?;
+            let input = if let Some(input) = initial.take() {
+                self.tool_phase(operation, "generating")?;
+                input
+            } else {
+                let spent = operation.accounting.borrow().reasoning_tokens;
+                let input = reasoning::prepare(self, operation.meta.reasoning.as_ref(), remaining, spent, |state| {
+                    Ok(reasoning::Prompt::text(self.tool_prompt(
+                        &history,
+                        &operation.meta.tools,
+                        date,
+                        state,
+                        Segment::Continuation,
+                    )?))
+                })?;
+                self.tool_phase(operation, "continuing")?;
+                input
+            };
             // Tool segments are buffered to their normal EOS. A partial call is
             // never executed or streamed as ordinary assistant text.
             let result = self.generate_input_mode(operation, input, false, false).await?;
+            if let Some(thought) = result.thought(|| format!("rs_{}_{}", operation.meta.id, items.len())) {
+                append(operation, thought, &mut history, &mut items)?;
+            }
+            let incomplete = result.incomplete();
             histories.push(result.history);
-            let answer = if let Some(state) = operation
-                .meta
-                .reasoning
-                .as_ref()
-                .filter(|_| result.reasoning.as_ref().is_some_and(|plan| plan.enabled))
-            {
-                let (thought, answer) = reasoning::split_mode(&result.text, state.tool_boundary);
-                let thought = reasoning::History {
-                    id: Some(format!("rs_{}_{}", operation.meta.id, items.len())),
-                    text: thought.into(),
-                    status: if answer.is_some() { "completed" } else { "incomplete" },
-                };
-                let value = thought.value();
-                operation.emit(Event::Item(value.clone()))?;
-                items.push(value);
-                let thought = HistoryItem::Reasoning(thought);
-                history.push(thought.clone());
-                appended.push(thought);
-                if answer.is_none() {
-                    break Some(if result.generated.finish == FinishReason::Eos {
-                        "reasoning_end_missing"
-                    } else {
-                        "max_output_tokens"
-                    });
-                }
-                reasoning::tool_answer(&result.text)
-            } else {
-                &result.text
+            let Some(answer) = result.text.answer() else {
+                break incomplete;
             };
-            if result.generated.finish != FinishReason::Eos {
+            if incomplete.is_some() {
                 append_text(
                     operation,
                     qwen3_visible_prefix(answer),
                     &mut history,
-                    &mut appended,
                     &mut items,
-                    "incomplete",
+                    Status::Incomplete,
                 )?;
-                break Some("max_output_tokens");
+                break incomplete;
             }
             let parsed = parse_qwen3_tool_calls(answer, MAX_CALLS as usize)
                 .map_err(|error| ApiError::new(StatusCode::BAD_REQUEST, "invalid_tool_call", error.to_string()))?;
@@ -1074,17 +1117,10 @@ impl Service {
                         "the model did not produce the required function call",
                     ));
                 }
-                append_text(operation, answer, &mut history, &mut appended, &mut items, "completed")?;
+                append_text(operation, answer, &mut history, &mut items, Status::Completed)?;
                 break None;
             };
-            append_text(
-                operation,
-                &calls.content,
-                &mut history,
-                &mut appended,
-                &mut items,
-                "completed",
-            )?;
+            append_text(operation, &calls.content, &mut history, &mut items, Status::Completed)?;
             if !operation.meta.tools.enabled() {
                 return Err(ApiError::new(
                     StatusCode::BAD_REQUEST,
@@ -1093,7 +1129,7 @@ impl Service {
                 ));
             }
             if operation.accounting.borrow().tool_calls + calls.calls.len() as u32 > operation.meta.tools.max_calls {
-                break Some("max_tool_calls");
+                break Some(Incomplete::MaxToolCalls);
             }
             if calls.calls.iter().any(|call| !operation.meta.tools.permits(&call.name)) {
                 return Err(ApiError::new(
@@ -1129,13 +1165,13 @@ impl Service {
                     let ordinal = operation.accounting.borrow().tool_calls;
                     let call_id = format!("call_{}_{}", operation.meta.id, ordinal);
                     let call = ToolItem::FunctionCall {
-                        id: format!("fc_{call_id}"),
-                        call_id,
-                        name: name.clone(),
-                        arguments,
-                        status: "completed".into(),
+                        id: format!("fc_{call_id}").into(),
+                        call_id: call_id.into(),
+                        name: name.as_str().into(),
+                        arguments: arguments.into(),
+                        status: CallStatus::Completed,
                     };
-                    append_tool(operation, call, &mut history, &mut appended, &mut items)?;
+                    append(operation, Item::Tool(call), &mut history, &mut items)?;
                     operation.accounting.borrow_mut().tool_calls += 1;
                 }
                 // The caller owns execution. Release this request's admission;
@@ -1152,7 +1188,7 @@ impl Service {
             let call = calls.calls.into_iter().next().unwrap();
             let arguments = serde_json::to_string(&call.arguments).map_err(ApiError::internal)?;
             let ordinal = operation.accounting.borrow().tool_calls;
-            let call_id = format!("call_{}_{}", operation.meta.id, ordinal);
+            let call_id: Rc<str> = format!("call_{}_{}", operation.meta.id, ordinal).into();
             if call.name == "image_generation" {
                 let arguments = image::Arguments::parse(&arguments)?;
                 let binding = image_tool
@@ -1187,7 +1223,7 @@ impl Service {
                         cancel.cancel(ApiError::slow());
                     }
                 });
-                let retained = image::retained_host_bytes(self)?;
+                let retained = self.retained_host(resources::HostPhase::ImageTool)?.total;
                 let generated = self
                     .images
                     .run_tool(
@@ -1208,22 +1244,9 @@ impl Service {
                 }
                 // A committed image survives restoration/continuation failure.
                 // Only compact call/result records enter canonical history.
-                let (item, canonical) = image::complete(self, operation, &call_id, &arguments, generated)?;
-                // Clients retain these compact paired records for replay even
-                // when their adapters omit the image-only presentation item.
-                for record in &canonical {
-                    let mut value = serde_json::to_value(record).map_err(ApiError::internal)?;
-                    if value["type"] == "function_call_output" {
-                        let text = value["output"].take();
-                        value["output"] = json!([{"type":"input_text","text":text}]);
-                    }
-                    operation.emit(Event::Item(value.clone()))?;
-                    items.push(value);
+                for item in image::complete(self, operation, &call_id, &arguments, generated)? {
+                    append(operation, item, &mut history, &mut items)?;
                 }
-                operation.emit(Event::Item(item.clone()))?;
-                items.push(item);
-                history.extend(canonical.iter().cloned());
-                appended.extend(canonical);
                 self.changed.notify_waiters();
                 self.restore_after_tool(operation).await?;
                 continue;
@@ -1249,20 +1272,19 @@ impl Service {
                 if operation.meta.tools.residency == residency::Policy::ReleaseReplay
                     && let Err(rollback) = self.restore_after_tool(operation).await
                 {
-                    return Err(ApiError::new(
-                        StatusCode::SERVICE_UNAVAILABLE,
-                        "memory_admission_failed",
-                        format!("{}; rollback failed: {}", error.message, rollback.message),
-                    ));
+                    return Err(ApiError::memory_failure(format!(
+                        "{}; rollback failed: {}",
+                        error.message, rollback.message
+                    )));
                 }
                 return Err(error);
             }
             let call = ToolItem::FunctionCall {
-                id: format!("fc_{}_{}", operation.meta.id, ordinal),
+                id: format!("fc_{}_{}", operation.meta.id, ordinal).into(),
                 call_id: call_id.clone(),
-                name: call.name,
-                arguments,
-                status: "completed".into(),
+                name: call.name.into(),
+                arguments: arguments.into(),
+                status: CallStatus::Completed,
             };
             // One accepted ID is completed synchronously, before any continuation.
             // A repeated delivery reuses the result, even when it is a failure.
@@ -1274,88 +1296,67 @@ impl Service {
                         .borrow_mut()
                         .publish(&operation.meta, &call_id, parsed_arguments)
                         .to_string()
+                        .into()
                 })
                 .clone();
             self.changed.notify_waiters();
-            append_tool(operation, call, &mut history, &mut appended, &mut items)?;
+            append(operation, Item::Tool(call), &mut history, &mut items)?;
             self.tool_phase(operation, "running_tool")?;
-            append_tool(
+            append(
                 operation,
-                ToolItem::FunctionCallOutput {
-                    id: format!("fco_{}_{}", operation.meta.id, ordinal),
+                Item::Tool(ToolItem::FunctionCallOutput {
+                    id: format!("fco_{}_{}", operation.meta.id, ordinal).into(),
                     call_id,
                     output,
-                    status: "completed".into(),
-                },
+                    status: CallStatus::Completed,
+                }),
                 &mut history,
-                &mut appended,
                 &mut items,
             )?;
             if operation.meta.tools.residency == residency::Policy::ReleaseReplay {
                 self.restore_after_tool(operation).await?;
             }
         };
-        let metrics = operation.accounting.borrow().metrics(operation);
-        let mut response = operation.meta.initial();
-        response["status"] = if incomplete.is_some() {
-            "incomplete"
-        } else {
-            "completed"
-        }
-        .into();
-        response["incomplete_details"] = incomplete.map_or(Value::Null, |reason| json!({"reason":reason}));
-        response["output"] = items.into();
-        response["usage"] = operation.accounting.borrow().usage();
-        if operation.meta.reasoning.is_some() {
-            response["reasoning"]["segments"] = json!(operation.accounting.borrow().reasoning_plans);
-        }
+        let accounting = operation.accounting.borrow();
         Ok(Run {
             completed: engine::Completed {
-                response,
-                metrics,
+                response: response::Body::Generation(response::Generation {
+                    meta: operation.meta.clone(),
+                    items: items.into_boxed_slice(),
+                    usage: accounting.usage(),
+                    incomplete,
+                    plans: accounting.reasoning_plans.as_slice().into(),
+                }),
+                metrics: accounting.metrics(operation),
                 retention: operation.retention.clone(),
             },
-            appended,
+            appended: history.split_off(initial_len),
             histories,
         })
     }
 }
 
-fn append_tool(
+fn append(
     operation: &engine::Operation,
-    item: ToolItem,
+    item: Item,
     history: &mut Vec<HistoryItem>,
-    appended: &mut Vec<HistoryItem>,
-    items: &mut Vec<Value>,
+    items: &mut Vec<Item>,
 ) -> Result<(), ApiError> {
-    let value = json!(item);
-    operation.emit(Event::Item(value.clone()))?;
-    items.push(value);
-    let item = HistoryItem::Tool(item);
-    history.push(item.clone());
-    appended.push(item);
+    operation.emit(Event::Item(item.clone()))?;
+    history.extend(item.history());
+    items.push(item);
     Ok(())
 }
 fn append_text(
     operation: &engine::Operation,
     text: &str,
     history: &mut Vec<HistoryItem>,
-    appended: &mut Vec<HistoryItem>,
-    items: &mut Vec<Value>,
-    status: &str,
+    items: &mut Vec<Item>,
+    status: Status,
 ) -> Result<(), ApiError> {
     if text.is_empty() {
         return Ok(());
     }
-    let item = json!({"id":format!("msg_{}_{}",operation.meta.id,items.len()),"type":"message","role":"assistant","status":status,
-        "content":[{"type":"output_text","text":text,"annotations":[],"logprobs":[]}]});
-    operation.emit(Event::Item(item.clone()))?;
-    items.push(item);
-    let message = HistoryItem::from(media::Message {
-        role: Role::Assistant,
-        content: text.into(),
-    });
-    history.push(message.clone());
-    appended.push(message);
-    Ok(())
+    let item = Item::message(format!("msg_{}_{}", operation.meta.id, items.len()), text, status);
+    append(operation, item, history, items)
 }

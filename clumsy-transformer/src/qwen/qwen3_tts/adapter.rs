@@ -4,7 +4,6 @@ use super::generator::{
     Dialect,
     ModelKind,
 };
-use crate::pretrained::read_bounded_json;
 use anyhow::{
     Context,
     ensure,
@@ -50,7 +49,7 @@ impl PresetAdapter {
             config.tts_model_type == ModelKind::Base,
             "preset adapter requires a Qwen3-TTS Base model"
         );
-        let mut json = read_bounded_json(&dir.join(peft::CONFIG), 1024 * 1024)?;
+        let mut json: serde_json::Value = clumsy_nn::Sidecar::Config.json(dir.join(peft::CONFIG))?;
         let fields = json.as_object_mut().context("expected PEFT config object")?;
         let target: Target = serde_json::from_value(
             fields
@@ -75,16 +74,7 @@ impl PresetAdapter {
                 .context("adapter must target talker layers only")?;
             ensure!(
                 layer.parse::<usize>()? < config.talker_config.stack.backbone.num_hidden_layers
-                    && matches!(
-                        projection,
-                        "self_attn.q_proj"
-                            | "self_attn.k_proj"
-                            | "self_attn.v_proj"
-                            | "self_attn.o_proj"
-                            | "mlp.up_proj"
-                            | "mlp.gate_proj"
-                            | "mlp.down_proj"
-                    ),
+                    && crate::EncodingRole::attention_or_mlp(projection).is_some(),
                 "unsupported talker adapter projection {scope}"
             );
             let weight = source.tensor(&format!("{scope}.weight"))?;
@@ -135,9 +125,9 @@ impl PresetAdapter {
         ensure!(
             extra.tensors().len() == 2
                 && ids.tensor_dtype()? == DType::I32
-                && ids.shape == [expected.len()]
+                && ids.shape.as_ref() == [expected.len()]
                 && values.tensor_dtype()? == DType::F32
-                && values.shape == [expected.len(), width],
+                && values.shape.as_ref() == [expected.len(), width],
             "invalid preset row tensors"
         );
         let ids = extra.load_tensor(IDS, &Device::Cpu).await?;

@@ -190,7 +190,7 @@ macro_rules! binary_methods {
 }
 
 macro_rules! same_shape_binary_methods {
-    ($($method:ident => $inner:ident),+ $(,)?) => { $(
+    ($($method:ident => $inner:ident, $recipe:ident);+ $(;)?) => { $(
         #[doc = concat!("Like [`Self::", stringify!($inner), "`], but require identical ranks and dimensions before arithmetic.")]
         /// Strides may differ. Dtype, device, numerical and autograd policies
         /// are unchanged. Capture preserves the shape check on replay.
@@ -202,9 +202,7 @@ macro_rules! same_shape_binary_methods {
                 self.$inner(rhs).await
             };
             if crate::capture::is_active() {
-                return crate::capture::opaque(|| Ok(crate::capture::Description::new(
-                    concat!("clumsy.math.", stringify!($method)), 1, serde_json::json!({}),
-                    &["lhs", "rhs"], &["output"]).with_shape_rule(crate::capture::ShapeRule::SameShape)),
+                return crate::capture::opaque(|| crate::capture::builtin::$recipe {}.describe(),
                     &[self.clone(), rhs.clone()], work).await;
             }
             let capture = crate::capture::Attempt::new();
@@ -229,13 +227,7 @@ impl Tensor {
                 self.0.offset,
                 self.0.view_dtype,
             );
-            let _ = crate::capture::view(
-                "clumsy.view.detach",
-                || serde_json::json!({}),
-                self,
-                &output,
-                || crate::capture::ShapeRule::Alias,
-            );
+            let _ = crate::capture::record(|| crate::capture::builtin::Detach {}.describe(), &[self], &[], &output);
             return output;
         }
         if self.0.backprop.is_some() {
@@ -251,8 +243,12 @@ impl Tensor {
     binary_methods!(add => Add, sub => Sub, mul => Mul, div => Div,
         bitand => BitAnd, bitor => BitOr, bitxor => BitXor, shl => Shl, shr => Shr);
     binary_methods!(maximum => Maximum, minimum => Minimum, eq => Equal, ne => NotEqual, lt => Less, le => LessEqual, gt => Greater, ge => GreaterEqual);
-    same_shape_binary_methods!(add_same_shape => add, sub_same_shape => sub,
-        mul_same_shape => mul, div_same_shape => div);
+    same_shape_binary_methods!(
+        add_same_shape => add, AddSameShape;
+        sub_same_shape => sub, SubSameShape;
+        mul_same_shape => mul, MulSameShape;
+        div_same_shape => div, DivSameShape;
+    );
 
     /// Division selecting a compute [Policy](clumsy_compute::ops::Policy) per
     /// launch; [`Self::div`] follows the configured `Div::default()` (Full in
@@ -682,13 +678,16 @@ impl Tensor {
         } else {
             output
         };
-        crate::capture::view_with_shape_inputs(
-            "clumsy.view.reshape",
-            || serde_json::json!({"dims": output.layout().dims().collect::<Vec<_>>()}),
-            self,
+        crate::capture::record(
+            || {
+                crate::capture::builtin::Reshape {
+                    dims: output.layout().dims().collect(),
+                }
+                .describe(shape())
+            },
+            &[self],
             shape_inputs,
             &output,
-            shape,
         )?;
         Ok(output)
     }
@@ -728,13 +727,11 @@ impl Tensor {
         } else {
             output
         };
-        crate::capture::view_with_shape_inputs(
-            "clumsy.view.broadcast",
-            || serde_json::json!({"dims": dims}),
-            self,
+        crate::capture::record(
+            || crate::capture::builtin::Broadcast { dims: dims.into() }.describe(shape()),
+            &[self],
             shape_inputs,
             &output,
-            shape,
         )?;
         Ok(output)
     }
@@ -748,12 +745,11 @@ impl Tensor {
         } else {
             output
         };
-        crate::capture::view(
-            "clumsy.view.permute",
-            || serde_json::json!({"dims": axes}),
-            self,
+        crate::capture::record(
+            || crate::capture::builtin::Permute { dims: axes.into() }.describe(),
+            &[self],
+            &[],
             &output,
-            || crate::capture::ShapeRule::Permute { axes: axes.to_vec() },
         )?;
         Ok(output)
     }

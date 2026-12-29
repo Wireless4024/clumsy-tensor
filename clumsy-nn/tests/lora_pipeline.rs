@@ -1230,7 +1230,7 @@ impl SerializableModule for UnusedStateNetwork {
         &()
     }
     async fn load(_: (), _: &ModuleRegistry, variables: VarBuilder) -> Result<Self> {
-        variables.get(&[1], "unused").await?;
+        variables.get(&[1], "unused", Default::default()).await?;
         Ok(Self(Network::new(variables).await?))
     }
 }
@@ -1258,6 +1258,19 @@ async fn capture_frozen_names_are_bound_to_actual_handles_even_when_unused() -> 
     .await?;
     let other = VarStore::for_training()?.insert_parameter("model.unused", TensorMut::from_slice(&[3f32], &[1])?)?;
     let input = Tensor::from_slice(&[1f32, 2., 3., 4.], &[4])?;
+    let captured = capture::with_capture(model.forward_single(&input)).await?;
+    assert!(captured.trace.state.iter().all(|entry| entry.name != "model.unused"));
+    let graph: GraphConfig = serde_json::from_value(captured.spec.root.config)?;
+    assert!(graph.state.iter().all(|entry| entry.name != "model.unused"));
+    // A later use of the reserved handle still creates its frozen boundary.
+    let unused = model.store().get("model.unused")?;
+    let later = capture::with_capture(async {
+        capture::input("input", &input)?;
+        model.forward_single(&input).await?.remove(0).mul(&unused).await
+    })
+    .await?;
+    let graph: GraphConfig = serde_json::from_value(later.spec.root.config)?;
+    assert!(graph.state.iter().any(|entry| entry.name == "model.unused"));
     assert!(
         backward(
             &model

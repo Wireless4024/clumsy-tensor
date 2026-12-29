@@ -187,7 +187,16 @@ async fn ordinary_images_reuse_features_and_round_trip_complete_native_state() -
                     || name.starts_with("model.embed_vision."))
         );
         let text_path = directory.0.join("text.safetensors");
-        text.export_bundle(&text_path, &chat, 4096).await?;
+        text.export(
+            &text_path,
+            clumsy_transformer::TransformerExport::Bundle {
+                assets: &chat,
+                buffer_bytes: 4096,
+                encoding: None,
+                observer: None,
+            },
+        )
+        .await?;
         let text_source = PretrainedSource::resolve(text_path.to_str().unwrap(), PretrainedOptions::default()).await?;
         assert!(text_source.config().image_asset_filename().is_none());
         assert!(text_source.load_image_assets().await.is_err());
@@ -278,7 +287,17 @@ async fn ordinary_images_reuse_features_and_round_trip_complete_native_state() -
         .await?;
 
         let portable = directory.0.join("visual.safetensors");
-        model.export_bundle(&portable, &chat, 4096).await?;
+        model
+            .export(
+                &portable,
+                clumsy_transformer::TransformerExport::Bundle {
+                    assets: &chat,
+                    buffer_bytes: 4096,
+                    encoding: None,
+                    observer: None,
+                },
+            )
+            .await?;
         let archive = SourceArchive::open(&portable).await?;
         assert!(archive.tensors().keys().any(|name| name.starts_with(if qwen {
             "model.visual."

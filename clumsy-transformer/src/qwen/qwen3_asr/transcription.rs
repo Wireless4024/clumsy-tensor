@@ -19,7 +19,7 @@ use crate::{
     pretrained::{
         EosTokens,
         GreedyControls,
-        read_bounded_json,
+        RootCheckpoint,
     },
 };
 use anyhow::{
@@ -31,6 +31,7 @@ use clumsy_nn::{
     Device,
     Placement,
     Result,
+    Sidecar,
     SourceArchive,
     Tensor,
     U24,
@@ -43,10 +44,6 @@ use serde::{
     Deserialize,
     Serialize,
     de::IgnoredAny,
-};
-use std::path::{
-    Path,
-    PathBuf,
 };
 
 #[derive(Clone, Debug)]
@@ -92,42 +89,32 @@ pub struct Transcriber {
 }
 impl Transcriber {
     pub async fn resolve(identifier: impl AsRef<str>, options: PretrainedOptions) -> Result<Self> {
-        let identifier = identifier.as_ref();
-        ensure!(
-            !identifier.is_empty() && options.subfolder.is_empty(),
-            "ASR needs a nonempty source at the checkpoint root"
-        );
-        let path = Path::new(identifier);
-        let (directory, weights) = if path.exists() {
-            ensure!(
-                path.is_dir() || path.is_file(),
-                "ASR source must be a directory or regular file"
-            );
-            (
-                if path.is_dir() {
-                    path.to_owned()
-                } else {
-                    path.parent().context("ASR weight path has no parent")?.to_owned()
-                },
-                path.to_owned(),
-            )
-        } else {
-            ensure!(
-                !path.is_absolute() && !identifier.starts_with('.'),
-                "local ASR source does not exist"
-            );
-            Self::hub(identifier, options).await?
-        };
-        let config = Config::from_json(read_bounded_json(&directory.join("config.json"), 1024 * 1024)?)?;
+        Self::from_checkpoint(RootCheckpoint::resolve(identifier.as_ref(), options).await?).await
+    }
+
+    /// Continue from the configuration used for recognition dispatch.
+    pub async fn from_checkpoint(checkpoint: RootCheckpoint) -> Result<Self> {
+        let RootCheckpoint {
+            config,
+            directory,
+            files,
+        } = checkpoint;
+        let config = Config::from_json(config)?;
         config.supports()?;
-        ProcessorConfig::from_json(read_bounded_json(
-            &directory.join("processor_config.json"),
-            1024 * 1024,
-        )?)?;
-        let generation = read_bounded_json(&directory.join("generation_config.json"), 1024 * 1024)?;
+        files
+            .fetch(&[
+                "processor_config.json",
+                "generation_config.json",
+                "tokenizer.json",
+                "tokenizer_config.json",
+                "chat_template.jinja",
+            ])
+            .await?;
+        ProcessorConfig::from_json(Sidecar::Config.json(directory.join("processor_config.json"))?)?;
+        let generation = Sidecar::Config.json(directory.join("generation_config.json"))?;
         validate_generation(&generation, &config.eos_token_id, config.pad_token_id)?;
         let text = TextProcessor::load(&directory, &config)?;
-        let source = SourceArchive::open(weights).await?;
+        let source = SourceArchive::open(files.weights().await?).await?;
         ensure!(
             source.is_file_backed() && !source.is_gguf() && !source.tensors().is_empty(),
             "ASR requires nonempty file-backed BF16 safetensors"
@@ -146,31 +133,6 @@ impl Transcriber {
         })
     }
 
-    #[cfg(feature = "hf-hub")]
-    async fn hub(identifier: &str, options: PretrainedOptions) -> Result<(PathBuf, PathBuf)> {
-        let (hub, config) = crate::pretrained::HubFiles::resolve(identifier, options, "config.json").await?;
-        // Validate the model contract before acquiring its weight payload.
-        Config::from_json(read_bounded_json(&config, 1024 * 1024)?)?.supports()?;
-        for name in [
-            "processor_config.json",
-            "generation_config.json",
-            "tokenizer.json",
-            "tokenizer_config.json",
-            "chat_template.jinja",
-        ] {
-            hub.file(name).await?;
-        }
-        let weights = hub.file("model.safetensors").await?;
-        Ok((
-            config.parent().context("ASR Hub config lacks directory")?.to_owned(),
-            weights,
-        ))
-    }
-    #[cfg(not(feature = "hf-hub"))]
-    async fn hub(_: &str, _: PretrainedOptions) -> Result<(PathBuf, PathBuf)> {
-        anyhow::bail!("Hub ASR IDs require hf-hub; a local checkpoint also works")
-    }
-
     pub fn config(&self) -> &Config {
         &self.config
     }
@@ -179,9 +141,7 @@ impl Transcriber {
     }
 
     /// The short-form adapter bounds output independently of the model context.
-    pub fn max_new_tokens(&self) -> usize {
-        512
-    }
+    pub const MAX_NEW_TOKENS: usize = 512;
 
     pub fn validate_request(
         &self,
@@ -206,8 +166,9 @@ impl Transcriber {
             "ASR requires 1..=480000 mono 16-kHz samples"
         );
         ensure!(
-            (1..=self.max_new_tokens()).contains(&max_new_tokens),
-            "ASR max_new_tokens must be in 1..=512"
+            (1..=Self::MAX_NEW_TOKENS).contains(&max_new_tokens),
+            "ASR max_new_tokens must be in 1..={}",
+            Self::MAX_NEW_TOKENS
         );
         let prefix = self
             .text

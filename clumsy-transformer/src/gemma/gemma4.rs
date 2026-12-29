@@ -41,9 +41,9 @@ use crate::decoder::{
     TokenModel,
     replay,
 };
-use crate::mlp::{
-    GatedMlp,
-    GatedMlpConfig,
+use crate::gated_mlp::{
+    self,
+    Mlp,
 };
 use crate::model::{
     AdapterFuture,
@@ -64,6 +64,7 @@ use crate::text_config::{
 };
 use crate::weights::{
     Bf16Linear,
+    Bf16RmsNorm,
     TokenTable,
 };
 use crate::{
@@ -82,6 +83,7 @@ use clumsy_nn::{
     KvSequence,
     Linear,
     Module,
+    ModuleConfiguration,
     PagedBatch,
     Placement,
     PlacementOwner,
@@ -94,7 +96,6 @@ use clumsy_nn::{
     Weight,
     linear_b,
 };
-use clumsy_tensor::operation::shape;
 use serde::{
     Deserialize,
     Serialize,
@@ -131,6 +132,7 @@ use crate::rotary::{
     Rope,
     RopeClass,
     RopeType,
+    Rotary,
 };
 
 const ROPE: RopeClass = RopeClass {
@@ -303,18 +305,15 @@ pub struct MlpConfig {
     pub use_double_wide_mlp: bool,
 }
 impl MlpConfig {
-    fn for_layer(&self, shared: bool) -> Result<GatedMlpConfig> {
-        Ok(GatedMlpConfig {
-            hidden_size: self.hidden_size,
-            intermediate_size: if shared && self.use_double_wide_mlp {
-                self.intermediate_size
-                    .checked_mul(2)
-                    .context("double-wide Gemma MLP extent overflow")?
-            } else {
-                self.intermediate_size
-            },
-            hidden_act: self.hidden_activation,
-        })
+    fn for_layer(&self, shared: bool) -> Result<gated_mlp::MlpConfig> {
+        let width = if shared && self.use_double_wide_mlp {
+            self.intermediate_size
+                .checked_mul(2)
+                .context("double-wide Gemma MLP extent overflow")?
+        } else {
+            self.intermediate_size
+        };
+        gated_mlp::MlpConfig::new(self.hidden_size, width, self.hidden_activation)
     }
 }
 
@@ -767,11 +766,11 @@ pub struct Model {
     lm_head: Linear,
     ple_embedding: TokenTable,
     ple_projection: Bf16Linear,
-    ple_norm: Norm,
+    ple_norm: Bf16RmsNorm,
     ple_group: ExecutionGroup,
-    layers: Vec<PlacedLayer>,
+    layers: Box<[PlacedLayer]>,
     activation_checkpointing: bool,
-    norm: Norm,
+    norm: Bf16RmsNorm,
     replay_weights: bool,
     native_replay: bool,
     rotary_tables: Box<[(usize, Frequencies)]>,
@@ -823,7 +822,7 @@ impl Model {
     }
     async fn declare(
         config: Config,
-        source: SourceArchive<'_>,
+        mut source: SourceArchive<'_>,
         device: Device,
         weight_budget: u64,
         kv_format: KvFormat,
@@ -845,7 +844,7 @@ impl Model {
                 "sliding attention requires a positive window"
             );
         }
-        let assistant = assistant::Config::attached(&source, &config, options, kv_format)?;
+        let assistant = assistant::Config::attached(&mut source, &config, options, kv_format)?;
         let gguf_layout = source.uses_gguf_layout()?;
         let prefix = decoder_scope(source.tensors());
         let import = Rc::new(if gguf_layout {
@@ -855,7 +854,7 @@ impl Model {
         });
         let paired_training = options.images.is_some() && options.mode == clumsy_nn::LoadMode::Training;
         if paired_training {
-            crate::vision::require_dense_training_source(&source, crate::vision::stored_state(&source)?.as_ref())?;
+            crate::vision::require_dense_training_source(&source, crate::vision::stored_state(&source)?.as_deref())?;
         }
         let replay_weights = replay::hf_weights(&source, |_| false, |_| false);
         let placement = Placement::from_archive(
@@ -872,7 +871,9 @@ impl Model {
             Some(
                 root.pp("rope_freqs")
                     .with_dtype(DType::F32)
-                    .with_group("rotary", async |v| v.get_weight(&[n], "weight").await)
+                    .with_group("rotary", async |v| {
+                        v.get_weight(&[n], "weight", Default::default()).await
+                    })
                     .await?,
             )
         } else {
@@ -891,13 +892,7 @@ impl Model {
                 Ok((embedding, head))
             })
             .await?;
-        ensure!(
-            config
-                .decoder
-                .eos_token_id
-                .is_none_or(|id| (id as usize) < config.embedding.vocab_size),
-            "EOS token is outside the vocabulary"
-        );
+        config.embedding.check_eos(config.decoder.eos_token_id)?;
         ensure!(
             config
                 .decoder
@@ -930,7 +925,7 @@ impl Model {
                         import.weight(v.pp("per_layer_model_projection")),
                     )
                     .await?,
-                    Norm::load(
+                    Bf16RmsNorm::load_final(
                         RmsConfig {
                             hidden_size: config.ple.hidden_size_per_layer_input,
                             ..config.norm
@@ -946,7 +941,7 @@ impl Model {
         for index in 0..config.attention.num_hidden_layers {
             layers.push(PlacedLayer::load(variables.pp(format!("layers.{index}")), &config, index, &import).await?);
         }
-        let norm = Norm::load(config.norm, import.weight(variables.pp("norm"))).await?;
+        let norm = Bf16RmsNorm::load_final(config.norm, import.weight(variables.pp("norm"))).await?;
         // The rotary parameters are keyed by layer kind; layer-specific head
         // width also changes the frequencies and shape of the graph input.
         let mut rotary_tables = Vec::new();
@@ -979,7 +974,7 @@ impl Model {
                 ple_projection,
                 ple_norm,
                 ple_group,
-                layers,
+                layers: layers.into_boxed_slice(),
                 activation_checkpointing: false,
                 norm,
                 replay_weights,
@@ -1318,7 +1313,7 @@ impl Model {
                         c.attention.num_hidden_layers,
                         c.ple.hidden_size_per_layer_input,
                     ])?;
-                let projection = model.ple_norm.forward(&projection).await?;
+                let projection = model.ple_norm.forward_single(&projection).await?;
                 let identity = model
                     .ple_embedding
                     .lookup_ids(&tokens, &inputs[1], c.decoder.pad_token_id)
@@ -1342,7 +1337,7 @@ impl Model {
             } else {
                 self.global_factors.as_deref()
             };
-            rotaries.push(Rotary::new(table, &positions, factors, &model.device).await?);
+            rotaries.push(text_rotary(table, &positions, factors, &model.device).await?);
         }
         #[cfg(any(feature = "cuda", feature = "hip"))]
         if self.native_replay
@@ -1362,10 +1357,7 @@ impl Model {
                         .as_chunks::<2>()
                         .0
                         .iter()
-                        .map(|[cos, sin]| Rotary {
-                            cos: cos.to_tensor(),
-                            sin: sin.to_tensor(),
-                        })
+                        .map(|[cos, sin]| Rotary::split(cos.to_tensor(), sin.to_tensor(), false))
                         .collect::<Vec<_>>();
                     let (logits, _) = self
                         .forward_layers(
@@ -1498,7 +1490,7 @@ impl Model {
         } else {
             hidden
         };
-        let hidden = model.norm.forward(&hidden).await?;
+        let hidden = model.norm.forward_single(&hidden).await?;
         observe("norm", &hidden);
         if trim {
             model.placement.trim_evictable().await?;
@@ -1539,63 +1531,13 @@ async fn scale(input: &Tensor, scalar: f32) -> Result<Tensor> {
         .to_dtype(input.dtype())
         .await
 }
-struct Norm {
-    weight: Weight,
-    epsilon: f32,
-}
-impl Norm {
-    async fn load(config: RmsConfig<f32>, variables: VarBuilder) -> Result<Self> {
-        variables
-            .with_group("rms_norm", async |v| {
-                Ok(Self {
-                    weight: v.get_weight(&[config.hidden_size], "weight").await?,
-                    epsilon: crate::weights::rms_epsilon(f64::from(config.rms_norm_eps))? as f32,
-                })
-            })
-            .await
-    }
-    async fn forward(&self, input: &Tensor) -> Result<Tensor> {
-        let weight = self.weight.acquire().await?;
-        let output = norm(input, Some(&weight), self.epsilon).await;
-        weight.finish().await?;
-        output
-    }
-}
-async fn norm(input: &Tensor, weight: Option<&Tensor>, epsilon: f32) -> Result<Tensor> {
-    let x = input.to_dtype(DType::F32).await?;
-    let width = x.layout().dims().last().context("RMSNorm requires a dimension")?;
-    let weight = match weight {
-        Some(weight) => weight.to_dtype(DType::F32).await?,
-        None => clumsy_nn::TensorMut::full(1f32, &[width], &input.device().to_owned())
-            .await?
-            .into_tensor(),
-    };
-    // F32 inputs retain Gemma's affine-before-BF16 rounding while reusing the
-    // shared ATen mean tree, reciprocal scaling and ordinary rsqrt primitive.
-    clumsy_nn::normalization::rms_norm(&x, &weight, f64::from(epsilon))
-        .await?
-        .to_dtype(input.dtype())
-        .await
-}
-
-struct PlacedLayer {
-    group: ExecutionGroup,
-    variables: VarBuilder,
-    import: Rc<weights::Import>,
-    body: Layer,
-}
+type PlacedLayer = crate::placed::PlacedLayer<Layer, Rc<weights::Import>>;
 impl PlacedLayer {
     async fn load(variables: VarBuilder, c: &Config, index: usize, import: &Rc<weights::Import>) -> Result<Self> {
-        variables
-            .with_group("decoder_layer", async |v| {
-                Ok(Self {
-                    group: v.execution_group()?.context("missing layer group")?,
-                    variables: variables.clone(),
-                    import: import.clone(),
-                    body: Layer::build(v, c, index, import).await?,
-                })
-            })
-            .await
+        Self::new(variables, "decoder_layer", import.clone(), async |v, import| {
+            Layer::build(v, c, index, import).await
+        })
+        .await
     }
 
     /// Uncached suffix layers read a previous producer's K/V. Both sides of
@@ -1609,40 +1551,35 @@ impl PlacedLayer {
         c: &Config,
         index: usize,
     ) -> Result<(Tensor, Option<Kv>)> {
-        let (weights, bind) = self.group.lora_replay_inputs(&self.variables)?;
         let mut ports = vec![input.clone(), ple.clone(), rotary.cos.clone(), rotary.sin.clone()];
         if let Some(kv) = reused {
             ports.extend([kv.key.clone(), kv.value.clone()]);
         }
-        let weights_at = ports.len();
-        ports.extend(weights);
-        let (config, import) = (c.clone(), self.import.clone());
-        let [hidden, key, value] = clumsy_nn::activation_checkpoint::inferred_region(&ports, async move |p| {
-            let layer = Layer::build(bind(&p[weights_at..])?, &config, index, &import).await?;
-            let rotary = Rotary {
-                cos: p[2].clone(),
-                sin: p[3].clone(),
-            };
-            let reused = (index >= config.attention.shared_start()).then(|| Kv {
-                key: p[4].clone(),
-                value: p[5].clone(),
-            });
-            let (output, visible) = layer
-                .forward(
-                    &p[0],
-                    Some(&p[1]),
-                    None,
-                    reused.as_ref(),
-                    &rotary,
-                    &config,
-                    index,
-                    &mut |_, _| {},
-                )
-                .await?;
-            let kv = visible.context("uncached Gemma attention needs visible K/V")?;
-            Ok([output, kv.key, kv.value])
-        })
-        .await?;
+        let (config, import) = (c.clone(), self.policy.clone());
+        let [hidden, key, value] = self
+            .region(ports, async move |v, p| {
+                let layer = Layer::build(v, &config, index, &import).await?;
+                let rotary = Rotary::split(p[2].clone(), p[3].clone(), false);
+                let reused = (index >= config.attention.shared_start()).then(|| Kv {
+                    key: p[4].clone(),
+                    value: p[5].clone(),
+                });
+                let (output, visible) = layer
+                    .forward(
+                        &p[0],
+                        Some(&p[1]),
+                        None,
+                        reused.as_ref(),
+                        &rotary,
+                        &config,
+                        index,
+                        &mut |_, _| {},
+                    )
+                    .await?;
+                let kv = visible.context("uncached Gemma attention needs visible K/V")?;
+                Ok([output, kv.key, kv.value])
+            })
+            .await?;
         Ok((hidden, Some(Kv { key, value })))
     }
 }
@@ -1651,8 +1588,8 @@ struct Attention {
     key: Option<Linear>,
     value: Option<Linear>,
     output: Linear,
-    query_norm: Norm,
-    key_norm: Option<Norm>,
+    query_norm: Bf16RmsNorm,
+    key_norm: Option<Bf16RmsNorm>,
     value_norm_eps: f32,
 }
 impl Attention {
@@ -1685,11 +1622,11 @@ impl Attention {
                 Some(linear_b(h, kv, false, v.pp("v_proj")).await?)
             },
             output: linear_b(q, h, false, v.pp("o_proj")).await?,
-            query_norm: Norm::load(RmsConfig { hidden_size: d, ..norm }, weight("q_norm")).await?,
+            query_norm: Bf16RmsNorm::load_final(RmsConfig { hidden_size: d, ..norm }, weight("q_norm")).await?,
             key_norm: if shared {
                 None
             } else {
-                Some(Norm::load(RmsConfig { hidden_size: d, ..norm }, weight("k_norm")).await?)
+                Some(Bf16RmsNorm::load_final(RmsConfig { hidden_size: d, ..norm }, weight("k_norm")).await?)
             },
             value_norm_eps: norm.rms_norm_eps,
         })
@@ -1708,7 +1645,7 @@ impl Attention {
         let heads = c.num_attention_heads;
         let kv = c.kv_heads(index);
         let query = self.query.forward_single(normalized).await?.reshape(&[n, heads, d])?;
-        let query = rotary.apply(&self.query_norm.forward(&query).await?).await?;
+        let query = rotary.apply(&self.query_norm.forward_single(&query).await?).await?;
         let projected = if let Some(projection) = &self.key {
             let key = projection.forward_single(normalized).await?.reshape(&[n, kv, d])?;
             let value = if let Some(projection) = &self.value {
@@ -1722,11 +1659,11 @@ impl Attention {
                         .key_norm
                         .as_ref()
                         .context("missing key norm")?
-                        .forward(&key)
+                        .forward_single(&key)
                         .await?,
                 )
                 .await?;
-            let value = norm(&value, None, self.value_norm_eps).await?;
+            let value = Bf16RmsNorm::unscaled(&value, self.value_norm_eps).await?;
             Some(Kv { key, value })
         } else {
             None
@@ -1759,13 +1696,13 @@ impl Attention {
 }
 
 struct Layer {
-    input_norm: Norm,
-    post_attention_norm: Norm,
-    pre_mlp_norm: Norm,
-    post_mlp_norm: Norm,
+    input_norm: Bf16RmsNorm,
+    post_attention_norm: Bf16RmsNorm,
+    pre_mlp_norm: Bf16RmsNorm,
+    post_mlp_norm: Bf16RmsNorm,
     attention: Attention,
-    mlp: GatedMlp,
-    ple: Option<(Bf16Linear, Bf16Linear, Norm)>,
+    mlp: Mlp,
+    ple: Option<(Bf16Linear, Bf16Linear, Bf16RmsNorm)>,
     scalar: Weight,
 }
 impl Layer {
@@ -1774,19 +1711,19 @@ impl Layer {
         let shared = index >= c.attention.shared_start();
         let weight = |name: &str| import.weight(v.pp(name));
         Ok(Self {
-            input_norm: Norm::load(c.norm, weight("input_layernorm")).await?,
-            post_attention_norm: Norm::load(c.norm, weight("post_attention_layernorm")).await?,
-            pre_mlp_norm: Norm::load(c.norm, weight("pre_feedforward_layernorm")).await?,
-            post_mlp_norm: Norm::load(c.norm, weight("post_feedforward_layernorm")).await?,
+            input_norm: Bf16RmsNorm::load_final(c.norm, weight("input_layernorm")).await?,
+            post_attention_norm: Bf16RmsNorm::load_final(c.norm, weight("post_attention_layernorm")).await?,
+            pre_mlp_norm: Bf16RmsNorm::load_final(c.norm, weight("pre_feedforward_layernorm")).await?,
+            post_mlp_norm: Bf16RmsNorm::load_final(c.norm, weight("post_feedforward_layernorm")).await?,
             attention: Attention::load(v.pp("self_attn"), &c.attention, c.norm, index, import).await?,
-            mlp: GatedMlp::load(v.pp("mlp"), &c.mlp.for_layer(shared)?).await?,
+            mlp: c.mlp.for_layer(shared)?.load(v.pp("mlp")).await?,
             ple: if c.ple.hidden_size_per_layer_input == 0 {
                 None
             } else {
                 Some((
                     Bf16Linear::load(h, c.ple.hidden_size_per_layer_input, weight("per_layer_input_gate")).await?,
                     Bf16Linear::load(c.ple.hidden_size_per_layer_input, h, weight("per_layer_projection")).await?,
-                    Norm::load(c.norm, weight("post_per_layer_input_norm")).await?,
+                    Bf16RmsNorm::load_final(c.norm, weight("post_per_layer_input_norm")).await?,
                 ))
             },
             scalar: import.layer_scalar(v.clone()).await?,
@@ -1803,20 +1740,22 @@ impl Layer {
         index: usize,
         observe: &mut impl FnMut(&str, &Tensor),
     ) -> Result<(Tensor, Option<Kv>)> {
-        let normalized = self.input_norm.forward(input).await?;
+        let normalized = self.input_norm.forward_single(input).await?;
         observe(&format!("layer.{index}.input_norm"), &normalized);
         let (attention, visible) = self
             .attention
             .forward(&normalized, history, reused, rotary, &c.attention, index)
             .await?;
         observe(&format!("layer.{index}.attention"), &attention);
-        let hidden = input.add(&self.post_attention_norm.forward(&attention).await?).await?;
+        let hidden = input
+            .add(&self.post_attention_norm.forward_single(&attention).await?)
+            .await?;
         observe(&format!("layer.{index}.pre_mlp_input"), &hidden);
-        let normalized = self.pre_mlp_norm.forward(&hidden).await?;
+        let normalized = self.pre_mlp_norm.forward_single(&hidden).await?;
         observe(&format!("layer.{index}.pre_mlp_norm"), &normalized);
-        let mlp = self.mlp.forward(&normalized).await?;
+        let mlp = self.mlp.forward_single(&normalized).await?;
         observe(&format!("layer.{index}.mlp"), &mlp);
-        let hidden = hidden.add(&self.post_mlp_norm.forward(&mlp).await?).await?;
+        let hidden = hidden.add(&self.post_mlp_norm.forward_single(&mlp).await?).await?;
         let output = if let Some((gate, projection, norm)) = &self.ple {
             let gate = gate.forward_single(&hidden).await?;
             let gated = c
@@ -1827,7 +1766,7 @@ impl Layer {
                 .mul(ple.context("missing per-layer embedding")?)
                 .await?;
             let contribution = projection.forward_single(&gated).await?;
-            hidden.add(&norm.forward(&contribution).await?).await?
+            hidden.add(&norm.forward_single(&contribution).await?).await?
         } else {
             hidden
         };
@@ -1838,53 +1777,36 @@ impl Layer {
     }
 }
 
-struct Rotary {
-    cos: Tensor,
-    sin: Tensor,
-}
-
-impl Rotary {
-    async fn new(table: &Frequencies, positions: &[u32], factors: Option<&[f32]>, device: &Device) -> Result<Self> {
-        let half = table.inverse.len();
-        let scaled;
-        let frequencies = if let Some(factors) = factors {
-            ensure!(
-                factors.len() == half,
-                "Gemma global RoPE factor count differs from head width"
-            );
-            scaled = table
-                .inverse
-                .iter()
-                .zip(factors)
-                .map(|(f, divisor)| f / divisor)
-                .collect::<Vec<_>>();
-            &scaled[..]
-        } else {
-            &table.inverse
-        };
-        let angles: Vec<_> = positions
+async fn text_rotary(
+    table: &Frequencies,
+    positions: &[u32],
+    factors: Option<&[f32]>,
+    device: &Device,
+) -> Result<Rotary> {
+    let half = table.inverse.len();
+    let scaled;
+    let frequencies = if let Some(factors) = factors {
+        ensure!(
+            factors.len() == half,
+            "Gemma global RoPE factor count differs from head width"
+        );
+        scaled = table
+            .inverse
             .iter()
-            .flat_map(|&p| frequencies.iter().map(move |&f| p as f32 * f))
-            .collect();
-        let angles = Tensor::from_slice_on(&angles, &[positions.len(), 1, half], device).await?;
-        let (mut cos, mut sin) = (angles.cos().await?, angles.sin().await?);
-        if table.attention != 1. {
-            cos = cos.mul_scalar(table.attention).await?;
-            sin = sin.mul_scalar(table.attention).await?;
-        }
-        Ok(Self {
-            cos: cos.to_dtype(DType::BF16).await?,
-            sin: sin.to_dtype(DType::BF16).await?,
-        })
-    }
-    async fn apply(&self, input: &Tensor) -> Result<Tensor> {
-        let half = input.layout().dim(2) / 2;
-        let left = input.narrow(2, 0, half)?;
-        let right = input.narrow(2, half, half)?;
-        let first = left.mul(&self.cos).await?.sub(&right.mul(&self.sin).await?).await?;
-        let second = right.mul(&self.cos).await?.add(&left.mul(&self.sin).await?).await?;
-        shape::cat(&[&first, &second], 2).await
-    }
+            .zip(factors)
+            .map(|(f, divisor)| f / divisor)
+            .collect::<Vec<_>>();
+        &scaled[..]
+    } else {
+        &table.inverse
+    };
+    Rotary::text(
+        frequencies,
+        table.attention,
+        positions.iter().map(|&p| p as f32),
+        device,
+    )
+    .await
 }
 
 #[cfg(test)]

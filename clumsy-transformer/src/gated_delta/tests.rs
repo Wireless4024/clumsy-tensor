@@ -30,7 +30,10 @@ use clumsy_tensor::{
 const W: usize = 128;
 
 async fn paired_slots(device: &Device) -> Result<()> {
-    assert!(delta::slots::available(device)?);
+    assert!(delta::slots::admits(device, 4, 128, 128)?);
+    assert!(!delta::slots::admits(device, 3, 128, 128)?);
+    assert!(!delta::slots::admits(device, 4, 64, 128)?);
+    assert!(!delta::slots::admits(device, 4, 128, 64)?);
     let c = 13;
     let input = Tensor::from_slice_on(&vec![BF16::from_f32(2.); c], &[1, 1, c], device).await?;
     let weights = Tensor::from_slice_on(&samples(4 * c, 2), &[c, 1, 4], device).await?;
@@ -503,7 +506,7 @@ fn shader_device() -> Result<Device> {
     let device = Device::from_env()?;
     clumsy_tensor::transfer::set_auto_transfer(false);
     assert!(device.as_ref().native_gpu().is_none() && super::gpu_fusion(device.as_ref()));
-    assert!(!delta::slots::available(&device)?);
+    assert!(!delta::slots::admits(&device, 4, 128, 128)?);
     if let Some(shaders) = catalogue::with_variant(&TRANSFORMER, BackendKey::WGPU, |_, v| v.and_then(Variant::shaders))
     {
         for (format, bytes) in shaders.archives() {

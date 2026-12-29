@@ -236,8 +236,7 @@ impl ChatAssets {
 
 /// Token-ID callers need stop metadata, not a working tokenizer or template.
 /// A tokenizer can list more entries than the model can generate.
-pub(crate) fn generation_eos(archive: &GgufArchive<'_>, config: &crate::TransformerConfig) -> Result<Vec<U24>> {
-    let vocab_size = config.vocab_size();
+pub(crate) fn generation_eos(archive: &GgufArchive<'_>, config: &crate::TransformerConfig) -> Result<Box<[U24]>> {
     let tokens = strings(archive, "tokenizer.ggml.tokens")?;
     let mut ids = BTreeSet::new();
     for name in ["eos", "eot", "eom", "fim_pad", "fim_rep", "fim_sep"] {
@@ -255,10 +254,5 @@ pub(crate) fn generation_eos(archive: &GgufArchive<'_>, config: &crate::Transfor
             }
         }
     }
-    ids.into_iter()
-        .map(|id| {
-            ensure!(id < vocab_size, "GGUF stop ID {id} is outside the model vocabulary");
-            U24::checked(u32::try_from(id)?).context("GGUF stop ID exceeds U24")
-        })
-        .collect()
+    crate::text_config::eos_ids(ids, config.vocab_size(), "GGUF stop ID is outside the model vocabulary")
 }

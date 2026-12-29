@@ -14,6 +14,43 @@ use std::path::{
     PathBuf,
 };
 
+#[cfg(feature = "ggml")]
+impl super::Source {
+    /// Whether admission needs to open a complete numbered set before replacing
+    /// the current worker. A local directory can select a part by subfolder.
+    pub fn is_split(&self) -> bool {
+        use super::Origin;
+        match &self.origin {
+            Origin::Directory(path) => {
+                let selected = path.join(self.options.subfolder());
+                !selected.is_dir() && GgufSplit::from_path(&selected).is_some()
+            }
+            Origin::File(path) => GgufSplit::from_path(path).is_some(),
+            Origin::Hub { file, .. } => file.as_deref().and_then(GgufSplit::select).is_some(),
+        }
+    }
+
+    /// Acquire a selected numbered set without reclassifying the normalized
+    /// Hub filename or a local directory's relative selection.
+    pub async fn acquire_split(self) -> Result<PreparedGgufSplit> {
+        use super::Origin;
+        let mut options = self.options;
+        let (path, repository) = match self.origin {
+            Origin::Directory(path) => (path.join(options.subfolder.take().unwrap_or_default().as_ref()), None),
+            Origin::File(path) => (path, None),
+            Origin::Hub {
+                repository,
+                file: Some(file),
+            } => (PathBuf::from(file.as_ref()), Some(repository)),
+            Origin::Hub { .. } => anyhow::bail!("select a GGUF part by its full path"),
+        };
+        GgufSplit::from_path(&path)
+            .context("invalid GGUF split selector")?
+            .acquire_at(repository.as_deref(), options)
+            .await
+    }
+}
+
 pub struct GgufSplit<'a> {
     selected: &'a Path,
     stem: &'a str,
@@ -81,31 +118,29 @@ impl<'a> GgufSplit<'a> {
     /// alongside the selected local path (without resolving snapshot symlinks).
     #[cfg(feature = "ggml")]
     pub async fn acquire(self, options: PretrainedOptions) -> Result<PreparedGgufSplit> {
+        ensure!(options.subfolder().is_empty(), "select a GGUF part by its full path");
+        super::Source::parse(self.selected.to_str().context("invalid GGUF identifier")?, options)?
+            .acquire_split()
+            .await
+    }
+
+    #[cfg(feature = "ggml")]
+    pub(super) async fn acquire_at(
+        self,
+        repository: Option<&str>,
+        options: PretrainedOptions,
+    ) -> Result<PreparedGgufSplit> {
         let (part, count) = self.parts()?;
-        ensure!(options.subfolder.is_empty(), "select a GGUF part by its full path");
         let selected = self.selected;
-        let hub_id = if selected.is_absolute() || selected.try_exists()? {
-            None
-        } else {
-            selected
-                .to_str()
-                .filter(|id| !id.starts_with('.') && id.split('/').count() >= 3)
-        };
         #[cfg(feature = "hf-hub")]
-        let remote = if let Some(id) = hub_id {
-            let (owner, rest) = id.split_once('/').context("missing GGUF repository")?;
-            let (repo, file) = rest.split_once('/').context("missing GGUF filename")?;
-            super::validate_relative(owner)?;
-            super::validate_relative(repo)?;
-            Some((
-                super::HubFiles::resolve(&format!("{owner}/{repo}"), options.clone(), file).await?,
-                Path::new(file),
-            ))
+        let remote = if let Some(repository) = repository {
+            let file = selected.to_str().context("invalid Hub filename")?;
+            Some(super::HubFiles::resolve(repository, options.clone(), file).await?)
         } else {
             None
         };
         #[cfg(not(feature = "hf-hub"))]
-        ensure!(hub_id.is_none(), "Hub split GGUF requires the hf-hub feature");
+        ensure!(repository.is_none(), "Hub split GGUF requires the hf-hub feature");
 
         let mut paths = Vec::with_capacity(usize::from(count));
         let mut names = BTreeSet::new();
@@ -115,12 +150,11 @@ impl<'a> GgufSplit<'a> {
             let filename = self.filename(i);
             let path = selected.with_file_name(&filename);
             #[cfg(feature = "hf-hub")]
-            let path = if let Some(((hub, anchor), file)) = &remote {
+            let path = if let Some((hub, anchor)) = &remote {
                 if i == part {
                     anchor.clone()
                 } else {
-                    let sibling = file.with_file_name(&filename);
-                    hub.file(sibling.to_str().context("invalid Hub filename")?)
+                    hub.file(path.to_str().context("invalid Hub filename")?)
                         .await
                         .with_context(|| format!("fetch GGUF part {filename}"))?
                 }
@@ -138,7 +172,7 @@ impl<'a> GgufSplit<'a> {
                 ensure!(names.insert(name.clone()), "duplicate GGUF tensor {name} in {filename}");
             }
             ensure!(names.len() <= total, "GGUF set exceeds declared tensor count");
-            if hub_id.is_none()
+            if repository.is_none()
                 && let Some(progress) = &options.progress
             {
                 progress.asset(&path.to_string_lossy(), true);
@@ -151,7 +185,7 @@ impl<'a> GgufSplit<'a> {
             files: paths.into_iter().map(|(_, path)| path).collect(),
             tensors: names.len(),
             #[cfg(feature = "hf-hub")]
-            resolved_revision: remote.map(|((hub, _), _)| hub.revision().to_owned()),
+            resolved_revision: remote.map(|(hub, _)| hub.revision().to_owned()),
             #[cfg(not(feature = "hf-hub"))]
             resolved_revision: None,
         })
