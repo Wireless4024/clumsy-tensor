@@ -454,11 +454,7 @@ impl StateSpec {
                     component.dims.iter().all(|&n| n > 0),
                     "recurrent state dimensions must be positive"
                 );
-                let n = component
-                    .bytes()?
-                    .checked_mul(lanes as u64)
-                    .and_then(|n| n.checked_mul(2))
-                    .context("recurrent slab byte overflow")?;
+                let n = clumsy_nn::resource::bytes(component.bytes()?, &[lanes, 2])?;
                 requirements.add(&component.device, n)?;
             }
         }
@@ -1487,6 +1483,25 @@ mod tests {
         Ok(())
     }
     use super::*;
+
+    #[test]
+    fn recurrent_plan_checks_both_slots_as_one_slab() -> Result<()> {
+        let layout = crate::decoder::DecoderConfig {
+            lane_count: 1,
+            max_cache_bytes: u64::MAX,
+            ..Default::default()
+        }
+        .cache_layout()?;
+        let mut spec = StateSpec::default();
+        spec.recurrent(vec![StateTensor {
+            dims: Box::new([isize::MAX as usize / 8 + 1]),
+            dtype: DType::F32,
+            device: Device::Cpu,
+        }]);
+        let error = spec.plan(layout).err().unwrap();
+        assert!(error.to_string().contains("tensor byte extent overflow"));
+        Ok(())
+    }
 
     #[clumsy_compute_macros::test]
     async fn paired_replay_publishes_only_on_commit() -> Result<()> {
