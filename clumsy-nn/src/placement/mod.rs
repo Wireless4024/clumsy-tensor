@@ -115,6 +115,7 @@ struct Inner {
     owners: Vec<PlacementOwner>,
     groups: ResidencyGroups,
     runtime: RefCell<Runtime>,
+    releases: RefCell<Vec<Release>>,
     lora: RefCell<Option<lora::Declarations>>,
 }
 struct Runtime {
@@ -282,6 +283,7 @@ impl Placement {
                 owners,
                 groups: ResidencyGroups::new(),
                 lora: RefCell::new(None),
+                releases: RefCell::default(),
                 runtime: RefCell::new(Runtime {
                     qat: None,
                     dense_qat_format: None,
@@ -805,19 +807,38 @@ impl Runtime {
         self.groups[id].active = active;
         Ok(PreparedGroup {
             group: group.clone(),
+            owner: self.groups[id].owner,
             finished: false,
         })
     }
-    fn release(&mut self, leases: &[PreparedGroup], completed: Result<()>) -> Result<()> {
-        if let Err(error) = completed {
-            self.failure = Some(format!("group completion: {error:#}"));
-            return Err(error);
+    fn release(&mut self, release: Release) {
+        match release {
+            Release::Completed(id) => {
+                let active = &mut self.groups[id].active;
+                *active = active.checked_sub(1).expect("group has no active lease");
+            }
+            Release::Failed(error) => {
+                self.failure.get_or_insert(error);
+            }
         }
-        for lease in leases {
-            let active = &mut self.groups[lease.group.id].active;
-            *active = active.checked_sub(1).context("group has no active lease")?;
+    }
+}
+enum Release {
+    Completed(usize),
+    Failed(String),
+}
+// Direct loading alone can suspend with exclusive access to a store that
+// already has active leases. A lease still fences its owner immediately;
+// only the accounting waits for the borrow, including on load cancellation.
+struct DirectLoad<'a> {
+    runtime: &'a mut Runtime,
+    releases: &'a RefCell<Vec<Release>>,
+}
+impl Drop for DirectLoad<'_> {
+    fn drop(&mut self) {
+        for release in self.releases.borrow_mut().drain(..) {
+            self.runtime.release(release);
         }
-        Ok(())
     }
 }
 impl crate::BackendInfo for Placement {
@@ -1069,17 +1090,9 @@ impl ExecutionGroup {
     #[allow(clippy::await_holding_refcell_ref)] // Keep admission, loading and activation exclusive; release before executing the user module.
     async fn acquire(&self) -> Result<PreparedGroup> {
         clumsy_tensor::capture::reject("placed weight acquisition inside capture")?;
-        let mut runtime = self
-            .placement
-            .inner
-            .runtime
-            .try_borrow_mut()
-            .context("placement store is borrowed")?;
-        runtime.ready()?;
-        let owner = runtime.groups[self.id].owner;
-        runtime
-            .prepare_group(self.id, &self.placement.inner.owners[owner].device)
-            .await?;
+        let inner = &self.placement.inner;
+        let mut runtime = inner.runtime.try_borrow_mut().context("placement store is borrowed")?;
+        runtime.prepare_group(self.id, inner).await?;
         runtime.activate(self)
     }
     fn tensor(&self, entry: usize) -> Result<Tensor> {
@@ -1224,6 +1237,7 @@ impl Drop for PreparedExecution {
 /// Forgetting the guard deliberately retains the group's claim.
 pub struct PreparedGroup {
     group: ExecutionGroup,
+    owner: usize,
     finished: bool,
 }
 impl PreparedGroup {
@@ -1238,24 +1252,24 @@ impl PreparedGroup {
             .await
     }
     pub async fn finish(mut self) -> Result<()> {
-        if Self::last_owner(std::slice::from_ref(&self))?.is_none() {
+        if Self::last_owner(std::slice::from_ref(&self)).is_none() {
             return Self::release(std::slice::from_mut(&mut self), Ok(()));
         }
         Self::finish_all(std::slice::from_mut(&mut self)).await
     }
     // A scope's leases all belong to the same placement and execution owner.
     // Only the outermost lease needs to prove completion before release.
-    fn last_owner(leases: &[Self]) -> Result<Option<&Device>> {
-        let Some(first) = leases.first() else { return Ok(None) };
+    fn last_owner(leases: &[Self]) -> Option<&Device> {
+        let first = leases.first()?;
         let inner = &first.group.placement.inner;
-        let runtime = inner
-            .runtime
-            .try_borrow()
-            .context("placement store is borrowed during completion")?;
-        Ok(leases
-            .iter()
-            .any(|lease| runtime.groups[lease.group.id].active == 1)
-            .then(|| &inner.owners[runtime.groups[first.group.id].owner].device))
+        // While a direct load holds the counts, we cannot prove another
+        // lease will remain. Drain rather than defer the device wait.
+        if let Ok(runtime) = inner.runtime.try_borrow()
+            && leases.iter().all(|lease| runtime.groups[lease.group.id].active > 1)
+        {
+            return None;
+        }
+        Some(&inner.owners[first.owner].device)
     }
     fn release(leases: &mut [Self], completed: Result<()>) -> Result<()> {
         // Disarm even on a failed fence: a second drain in Drop must not turn
@@ -1264,14 +1278,20 @@ impl PreparedGroup {
             lease.finished = true;
         }
         let Some(first) = leases.first() else { return Ok(()) };
-        first
-            .group
-            .placement
-            .inner
-            .runtime
-            .try_borrow_mut()
-            .context("placement store is borrowed during completion")?
-            .release(leases, completed)
+        let inner = &first.group.placement.inner;
+        let mut runtime = inner.runtime.try_borrow_mut();
+        let mut release = |outcome| match &mut runtime {
+            Ok(store) => store.release(outcome),
+            Err(_) => inner.releases.borrow_mut().push(outcome),
+        };
+        if let Err(error) = completed {
+            release(Release::Failed(format!("group completion: {error:#}")));
+            return Err(error);
+        }
+        for lease in leases.iter() {
+            release(Release::Completed(lease.group.id));
+        }
+        Ok(())
     }
     #[cfg_attr(feature = "fastrace", fastrace::trace(name = "placement.finish_group"))]
     async fn finish_all(leases: &mut [Self]) -> Result<()> {
@@ -1279,7 +1299,11 @@ impl PreparedGroup {
         // and replay may need the result before their outer lease ends).
         let Some(first) = leases.first() else { return Ok(()) };
         let id = first.group.id;
-        let device = first.group.owner()?;
+        let inner = &first.group.placement.inner;
+        if let Ok(runtime) = inner.runtime.try_borrow() {
+            runtime.ready()?;
+        }
+        let device = &inner.owners[first.owner].device;
         log::trace!("group_synchronize_begin group={id} device={device:?}");
         let completed = device.synchronize().await;
         log::trace!("group_synchronize_done group={id} ok={}", completed.is_ok());
@@ -1289,7 +1313,7 @@ impl PreparedGroup {
         if leases.first().is_none_or(|lease| lease.finished) {
             return;
         }
-        let completed = Self::last_owner(leases).and_then(|owner| owner.map_or(Ok(()), |device| device.drain()));
+        let completed = Self::last_owner(leases).map_or(Ok(()), Device::drain);
         if let Err(error) = Self::release(leases, completed) {
             eprintln!("clumsy group cleanup: {error:#}");
         }

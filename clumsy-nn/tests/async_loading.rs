@@ -1521,6 +1521,36 @@ fn cancelling_exclusive_load_leaves_the_entire_group_retryable() -> Result<()> {
 
 #[test]
 #[ignore = "requires io_uring host"]
+fn direct_load_returns_interleaved_leases_on_success_or_cancellation() -> Result<()> {
+    run_native(async {
+        let f = Fixture::new("interleaved-release")?;
+        let p = f.placement(Device::Cpu, 48).await?;
+        let vb = p.builder(DType::F32)?;
+        let first = linear(2, 2, vb.pp("other.layer0")).await?;
+        let second = linear(2, 2, vb.pp("expert.layer0")).await?;
+        p.resolve(Some(&profile(64)))?;
+        for cancel in [true, false] {
+            let held = first.weight().acquire().await?;
+            let nested = first.weight().acquire().await?;
+            let mut request = Box::pin(second.weight().acquire());
+            poll_pending(request.as_mut());
+            drop(held);
+            nested.finish().await?;
+            if cancel {
+                drop(request);
+            } else {
+                request.await?.finish().await?;
+            }
+            assert_eq!(p.stats()?.active_leases, 0);
+            p.trim_evictable().await?;
+            assert_eq!(p.stats()?.cache.allocated_bytes, [0]);
+        }
+        Ok(())
+    })
+}
+
+#[test]
+#[ignore = "requires io_uring host"]
 fn truncated_sources_fail_all_waiters_without_publication() -> Result<()> {
     run_native(async {
         let f = Fixture::new("truncated-waiters")?;
@@ -2397,6 +2427,26 @@ fn failed_group_completion_retains_failure_and_prevents_eviction() -> Result<()>
                 assert!(p.trim_evictable().await.is_err());
                 assert!(loader.acquire(layer.weight()).await.is_err());
             }
+            // Drop a failed lease while another direct load holds the store.
+            let p = f.placement(device.clone(), 48).await?;
+            let vb = p.builder(DType::F32)?;
+            let first = linear(2, 2, vb.pp("other.layer0")).await?;
+            let second = linear(2, 2, vb.pp("expert.layer0")).await?;
+            p.resolve(Some(&profile(64)))?;
+            let held = first.weight().acquire().await?;
+            let mut request = Box::pin(second.weight().acquire());
+            poll_pending(request.as_mut());
+            record_failure();
+            drop(held);
+            assert!(request.await.is_err());
+            assert_eq!(p.stats()?.active_leases, 1);
+            assert_eq!(p.stats()?.loaded_groups, 1);
+            assert!(
+                p.stats()?
+                    .failure
+                    .unwrap()
+                    .contains("recorded group completion failure")
+            );
         }
         Ok(())
     })

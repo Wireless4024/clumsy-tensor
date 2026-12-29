@@ -383,9 +383,10 @@ impl Runtime {
         Ok(())
     }
     #[cfg_attr(feature = "fastrace", fastrace::trace(name = "placement.prepare_group"))]
-    pub(super) async fn prepare_group(&mut self, id: usize, device: &Device) -> Result<()> {
+    pub(super) async fn prepare_group(&mut self, id: usize, inner: &super::Inner) -> Result<()> {
         self.ready()?;
         let owner = self.groups[id].owner;
+        let device = &inner.owners[owner].device;
         let required = self.groups[id].blocks.clone();
         log::trace!(
             "group_prepare_begin group={id} owner={owner} device={device:?} blocks={}",
@@ -415,18 +416,23 @@ impl Runtime {
             // future keeps the archive and file-system futures out of the
             // layout of each forward future that can reach this group.
             let loaded = async {
+                let load = super::DirectLoad {
+                    runtime: self,
+                    releases: &inner.releases,
+                };
+                let runtime = &mut *load.runtime;
                 let mut loaded = Vec::with_capacity(missing.len());
-                let mut allocated = live_bytes(&self.blocks, owner);
+                let mut allocated = live_bytes(&runtime.blocks, owner);
                 for &block in &missing {
-                    let generation = self.blocks[block]
+                    let generation = runtime.blocks[block]
                         .replica
                         .generation
                         .checked_add(1)
                         .context("replica generation overflow")?;
-                    let available = self.cache.budgets[owner] - allocated;
-                    let value = self.load_cached(block, device, available).await?;
-                    allocated += self.blocks[block].bytes as u64;
-                    self.cache.charge(owner, allocated)?;
+                    let available = runtime.cache.budgets[owner] - allocated;
+                    let value = runtime.load_cached(block, device, available).await?;
+                    allocated += runtime.blocks[block].bytes as u64;
+                    runtime.cache.charge(owner, allocated)?;
                     loaded.push((block, generation, value));
                 }
                 // Uploads precede consumers on this owner stream. The outer
@@ -435,6 +441,8 @@ impl Runtime {
             }
             .boxed_local()
             .await;
+            // An earlier lease may have failed its fence during the load.
+            self.ready()?;
             match loaded {
                 Ok(loaded) => {
                     for (block, generation, tensor) in loaded {
