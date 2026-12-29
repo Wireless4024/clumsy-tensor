@@ -189,27 +189,27 @@ fn definition() -> Value {
 pub(super) enum ToolItem {
     FunctionCall {
         #[serde(default)]
-        id: String,
-        call_id: String,
-        name: String,
-        arguments: String,
+        id: Rc<str>,
+        call_id: Rc<str>,
+        name: Rc<str>,
+        arguments: Rc<str>,
         #[serde(default = "completed_status")]
-        status: String,
+        status: Rc<str>,
     },
     FunctionCallOutput {
         #[serde(default)]
-        id: String,
-        call_id: String,
+        id: Rc<str>,
+        call_id: Rc<str>,
         #[serde(deserialize_with = "deserialize_output")]
-        output: String,
+        output: Rc<str>,
         #[serde(default = "completed_status")]
-        status: String,
+        status: Rc<str>,
     },
 }
-fn completed_status() -> String {
+fn completed_status() -> Rc<str> {
     "completed".into()
 }
-fn deserialize_output<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<String, D::Error> {
+fn deserialize_output<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Rc<str>, D::Error> {
     #[derive(Deserialize)]
     #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
     enum Part {
@@ -218,7 +218,7 @@ fn deserialize_output<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Resu
     #[derive(Deserialize)]
     #[serde(untagged)]
     enum Input {
-        Text(String),
+        Text(Rc<str>),
         Parts(Vec<Part>),
     }
     match Input::deserialize(deserializer)? {
@@ -227,7 +227,8 @@ fn deserialize_output<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Resu
             .into_iter()
             .map(|Part::InputText { text }| text)
             .collect::<Vec<_>>()
-            .join("\n")),
+            .join("\n")
+            .into()),
     }
 }
 impl ToolItem {
@@ -284,8 +285,8 @@ impl ToolItem {
     pub fn normalized(&self) -> Self {
         let mut item = self.clone();
         match &mut item {
-            Self::FunctionCall { id, call_id, .. } if id.is_empty() => *id = format!("fc_{call_id}"),
-            Self::FunctionCallOutput { id, call_id, .. } if id.is_empty() => *id = format!("fco_{call_id}"),
+            Self::FunctionCall { id, call_id, .. } if id.is_empty() => *id = format!("fc_{call_id}").into(),
+            Self::FunctionCallOutput { id, call_id, .. } if id.is_empty() => *id = format!("fco_{call_id}").into(),
             _ => {}
         }
         item
@@ -387,8 +388,8 @@ pub(super) fn validate_history(history: &[HistoryItem]) -> Result<(), ApiError> 
                     || pending.len() >= MAX_CALLS as usize
                     || !valid_id(id)
                     || !valid_id(call_id)
-                    || !ids.insert(call_id.as_str())
-                    || status != "completed"
+                    || !ids.insert(call_id.as_ref())
+                    || status.as_ref() != "completed"
                     || !client::valid_name(name)
                     || arguments.len() > MAX_TOOL_JSON_BYTES
                 {
@@ -397,14 +398,14 @@ pub(super) fn validate_history(history: &[HistoryItem]) -> Result<(), ApiError> 
                         "invalid, duplicate or unpaired function call",
                     ));
                 }
-                if name == "image_generation" {
+                if name.as_ref() == "image_generation" {
                     image::Arguments::parse(arguments)?;
-                } else if name == "text_artifact" {
+                } else if name.as_ref() == "text_artifact" {
                     parse_arguments(arguments)?;
                 } else if !serde_json::from_str::<Value>(arguments).is_ok_and(|value| value.is_object()) {
                     return Err(ApiError::invalid("input", "function arguments must be a JSON object"));
                 }
-                pending.insert(call_id.as_str(), name.as_str());
+                pending.insert(call_id.as_ref(), name.as_ref());
                 returning_results = false;
             }
             HistoryItem::Tool(ToolItem::FunctionCallOutput {
@@ -414,13 +415,13 @@ pub(super) fn validate_history(history: &[HistoryItem]) -> Result<(), ApiError> 
                 status,
             }) => {
                 if !valid_id(id)
-                    || status != "completed"
-                    || !pending.contains_key(call_id.as_str())
+                    || status.as_ref() != "completed"
+                    || !pending.contains_key(call_id.as_ref())
                     || output.len() > MAX_TOOL_JSON_BYTES
                 {
                     return Err(ApiError::invalid("input", "invalid or unpaired function result"));
                 }
-                let name = pending.remove(call_id.as_str()).unwrap();
+                let name = pending.remove(call_id.as_ref()).unwrap();
                 if matches!(name, "text_artifact" | "image_generation") {
                     let value: Value = serde_json::from_str(output)
                         .map_err(|_| ApiError::invalid("input", "built-in output must be a JSON tool result"))?;
@@ -802,7 +803,7 @@ impl Service {
         while index < history.len() {
             if let HistoryItem::Reasoning(item) = &history[index] {
                 if index > last_user {
-                    thought = Some(item.text.as_str());
+                    thought = Some(item.text.as_ref());
                 }
                 index += 1;
                 continue;
@@ -943,7 +944,7 @@ impl Service {
         self: &Rc<Self>,
         history: Vec<HistoryItem>,
         policy: Policy,
-        instructions: Option<String>,
+        instructions: Option<Rc<str>>,
         requested: u32,
         sampling: Sampling,
         permit: Rc<Admission>,
@@ -993,10 +994,10 @@ impl Service {
             .image_enabled()
             .then(|| self.images.bind_tool())
             .transpose()?;
-        let mut appended = Vec::new();
+        let initial_len = history.len();
         let mut histories = Vec::new();
         let mut items = Vec::new();
-        let mut results = BTreeMap::<String, String>::new();
+        let mut results = BTreeMap::<Rc<str>, Rc<str>>::new();
         let incomplete = loop {
             let remaining = operation
                 .meta
@@ -1029,16 +1030,14 @@ impl Service {
             let answer = result.text.answer();
             if let Some(thought) = result.text.thought() {
                 let thought = reasoning::History {
-                    id: Some(format!("rs_{}_{}", operation.meta.id, items.len())),
+                    id: Some(format!("rs_{}_{}", operation.meta.id, items.len()).into()),
                     text: thought.into(),
                     status: if answer.is_some() { "completed" } else { "incomplete" },
                 };
                 let value = thought.value();
                 operation.emit(Event::Item(value.clone()))?;
                 items.push(value);
-                let thought = HistoryItem::Reasoning(thought);
-                history.push(thought.clone());
-                appended.push(thought);
+                history.push(HistoryItem::Reasoning(thought));
             }
             let Some(answer) = answer else {
                 break Some(if result.generated.finish == FinishReason::Eos {
@@ -1052,7 +1051,6 @@ impl Service {
                     operation,
                     qwen3_visible_prefix(answer),
                     &mut history,
-                    &mut appended,
                     &mut items,
                     "incomplete",
                 )?;
@@ -1068,17 +1066,10 @@ impl Service {
                         "the model did not produce the required function call",
                     ));
                 }
-                append_text(operation, answer, &mut history, &mut appended, &mut items, "completed")?;
+                append_text(operation, answer, &mut history, &mut items, "completed")?;
                 break None;
             };
-            append_text(
-                operation,
-                &calls.content,
-                &mut history,
-                &mut appended,
-                &mut items,
-                "completed",
-            )?;
+            append_text(operation, &calls.content, &mut history, &mut items, "completed")?;
             if !operation.meta.tools.enabled() {
                 return Err(ApiError::new(
                     StatusCode::BAD_REQUEST,
@@ -1123,13 +1114,13 @@ impl Service {
                     let ordinal = operation.accounting.borrow().tool_calls;
                     let call_id = format!("call_{}_{}", operation.meta.id, ordinal);
                     let call = ToolItem::FunctionCall {
-                        id: format!("fc_{call_id}"),
-                        call_id,
-                        name: name.clone(),
-                        arguments,
+                        id: format!("fc_{call_id}").into(),
+                        call_id: call_id.into(),
+                        name: name.as_str().into(),
+                        arguments: arguments.into(),
                         status: "completed".into(),
                     };
-                    append_tool(operation, call, &mut history, &mut appended, &mut items)?;
+                    append_tool(operation, call, &mut history, &mut items)?;
                     operation.accounting.borrow_mut().tool_calls += 1;
                 }
                 // The caller owns execution. Release this request's admission;
@@ -1146,7 +1137,7 @@ impl Service {
             let call = calls.calls.into_iter().next().unwrap();
             let arguments = serde_json::to_string(&call.arguments).map_err(ApiError::internal)?;
             let ordinal = operation.accounting.borrow().tool_calls;
-            let call_id = format!("call_{}_{}", operation.meta.id, ordinal);
+            let call_id: Rc<str> = format!("call_{}_{}", operation.meta.id, ordinal).into();
             if call.name == "image_generation" {
                 let arguments = image::Arguments::parse(&arguments)?;
                 let binding = image_tool
@@ -1216,8 +1207,7 @@ impl Service {
                 }
                 operation.emit(Event::Item(item.clone()))?;
                 items.push(item);
-                history.extend(canonical.iter().cloned());
-                appended.extend(canonical);
+                history.extend(canonical);
                 self.changed.notify_waiters();
                 self.restore_after_tool(operation).await?;
                 continue;
@@ -1251,10 +1241,10 @@ impl Service {
                 return Err(error);
             }
             let call = ToolItem::FunctionCall {
-                id: format!("fc_{}_{}", operation.meta.id, ordinal),
+                id: format!("fc_{}_{}", operation.meta.id, ordinal).into(),
                 call_id: call_id.clone(),
-                name: call.name,
-                arguments,
+                name: call.name.into(),
+                arguments: arguments.into(),
                 status: "completed".into(),
             };
             // One accepted ID is completed synchronously, before any continuation.
@@ -1267,21 +1257,21 @@ impl Service {
                         .borrow_mut()
                         .publish(&operation.meta, &call_id, parsed_arguments)
                         .to_string()
+                        .into()
                 })
                 .clone();
             self.changed.notify_waiters();
-            append_tool(operation, call, &mut history, &mut appended, &mut items)?;
+            append_tool(operation, call, &mut history, &mut items)?;
             self.tool_phase(operation, "running_tool")?;
             append_tool(
                 operation,
                 ToolItem::FunctionCallOutput {
-                    id: format!("fco_{}_{}", operation.meta.id, ordinal),
+                    id: format!("fco_{}_{}", operation.meta.id, ordinal).into(),
                     call_id,
                     output,
                     status: "completed".into(),
                 },
                 &mut history,
-                &mut appended,
                 &mut items,
             )?;
             if operation.meta.tools.residency == residency::Policy::ReleaseReplay {
@@ -1308,7 +1298,7 @@ impl Service {
                 metrics,
                 retention: operation.retention.clone(),
             },
-            appended,
+            appended: history.split_off(initial_len),
             histories,
         })
     }
@@ -1318,22 +1308,18 @@ fn append_tool(
     operation: &engine::Operation,
     item: ToolItem,
     history: &mut Vec<HistoryItem>,
-    appended: &mut Vec<HistoryItem>,
     items: &mut Vec<Value>,
 ) -> Result<(), ApiError> {
     let value = json!(item);
     operation.emit(Event::Item(value.clone()))?;
     items.push(value);
-    let item = HistoryItem::Tool(item);
-    history.push(item.clone());
-    appended.push(item);
+    history.push(HistoryItem::Tool(item));
     Ok(())
 }
 fn append_text(
     operation: &engine::Operation,
     text: &str,
     history: &mut Vec<HistoryItem>,
-    appended: &mut Vec<HistoryItem>,
     items: &mut Vec<Value>,
     status: &str,
 ) -> Result<(), ApiError> {
@@ -1348,7 +1334,6 @@ fn append_text(
         role: Role::Assistant,
         content: text.into(),
     });
-    history.push(message.clone());
-    appended.push(message);
+    history.push(message);
     Ok(())
 }

@@ -17,7 +17,7 @@ pub(super) enum Input<'a> {
 pub(super) enum InputItem<'a> {
     Message(#[serde(borrow)] InputMessage<'a>),
     Reasoning(#[serde(borrow)] reasoning::InputItem<'a>),
-    ImageGeneration(#[serde(borrow)] tools::image::Input<'a>),
+    ImageGeneration(#[serde(borrow)] Box<tools::image::Input<'a>>),
     Tool(tools::ToolItem),
 }
 #[derive(Deserialize)]
@@ -274,13 +274,13 @@ fn input_message<'a>(
     })
 }
 
-pub(super) fn history(input: &Input<'_>, instructions: Option<&str>) -> Result<Vec<tools::HistoryItem>, ApiError> {
+pub(super) fn history(input: &Input<'_>, instructions: Option<Rc<str>>) -> Result<Vec<tools::HistoryItem>, ApiError> {
     let mut history = Vec::new();
     if let Some(instructions) = instructions {
         history.push(
             Message {
                 role: Role::System,
-                content: instructions.into(),
+                content: media::Content::Text(instructions),
             }
             .into(),
         );
@@ -345,7 +345,7 @@ pub(super) fn history(input: &Input<'_>, instructions: Option<&str>) -> Result<V
                                             "tools with image conversations are not supported",
                                         )),
                                     })
-                                    .collect::<Result<Vec<_>, _>>()?,
+                                    .collect::<Result<Rc<[_]>, _>>()?,
                             ),
                         };
                         Message {
@@ -486,10 +486,10 @@ pub(super) async fn execute(
     let ready = service.ready()?;
     let sampling = ready.request_sampling(spec.temperature, spec.top_p, spec.seed)?;
     if policy.enabled() || tool_history {
-        let history = history(&spec.input, spec.instructions)?;
+        let instructions = spec.instructions.map(Rc::from);
+        let history = history(&spec.input, instructions.clone())?;
         let stream = spec.stream;
         let requested = spec.max_output_tokens.unwrap_or(DEFAULT_MAX_OUTPUT_TOKENS);
-        let instructions = spec.instructions.map(str::to_owned);
         // The saved image is client output, not server inference input. Release
         // its transport body before the response, including nonstreaming waits.
         drop(spec);
@@ -529,7 +529,7 @@ pub(super) async fn execute(
         reasoning,
         sampling,
         input,
-        instructions: spec.instructions.map(str::to_owned),
+        instructions: spec.instructions.map(Rc::from),
         requested_limit: spec.max_output_tokens.unwrap_or(DEFAULT_MAX_OUTPUT_TOKENS),
     };
     let output = service.start_prepared(prepared, permit.clone())?;
@@ -573,6 +573,6 @@ pub(super) async fn compact(
             },
         })
         .collect();
-    let output = service.start_compaction(spec.instructions.map(str::to_owned), messages, permit.clone())?;
+    let output = service.start_compaction(spec.instructions.map(Rc::from), messages, permit.clone())?;
     transport::respond(output, false, peer, false, None).await
 }

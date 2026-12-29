@@ -29,7 +29,7 @@ fn default_auto() -> bool {
 #[serde(deny_unknown_fields)]
 pub(super) struct SessionSettings {
     #[serde(default)]
-    pub instructions: String,
+    pub instructions: Rc<str>,
     #[serde(default = "default_limit")]
     pub max_output_tokens: u32,
     #[serde(default = "default_auto")]
@@ -38,7 +38,7 @@ pub(super) struct SessionSettings {
 impl Default for SessionSettings {
     fn default() -> Self {
         Self {
-            instructions: String::new(),
+            instructions: Rc::default(),
             max_output_tokens: DEFAULT_MAX_OUTPUT_TOKENS,
             auto_compact: true,
         }
@@ -76,7 +76,7 @@ pub(super) struct Session {
     settings: SessionSettings,
     date: ChatDate,
     messages: Vec<tools::HistoryItem>,
-    summary: Option<String>,
+    summary: Option<Rc<str>>,
     summary_truncated: bool,
     // OpenAI input distinguishes absent instructions from an explicit empty system message.
     explicit_instructions: bool,
@@ -99,7 +99,7 @@ impl Session {
             messages.push(
                 Message {
                     role: Role::System,
-                    content: self.settings.instructions.clone().into(),
+                    content: media::Content::Text(self.settings.instructions.clone()),
                 }
                 .into(),
             );
@@ -126,7 +126,7 @@ impl Session {
     }
     fn bytes(&self) -> usize {
         self.settings.instructions.len()
-            + self.summary.as_ref().map_or(0, String::len)
+            + self.summary.as_deref().map_or(0, str::len)
             + self.messages.iter().map(tools::HistoryItem::bytes).sum::<usize>()
     }
     fn has_tools(&self) -> bool {
@@ -624,7 +624,7 @@ impl Service {
     /// Stateless compaction uses an unregistered context and the same generation owner.
     pub fn start_compaction(
         self: &Rc<Self>,
-        instructions: Option<String>,
+        instructions: Option<Rc<str>>,
         mut messages: Vec<Message>,
         permit: Rc<Admission>,
     ) -> std::result::Result<Output, ApiError> {
@@ -693,7 +693,7 @@ impl Service {
         let before = self.session_tokens(session, pending, None)?.len();
         let mut scaffold = session.clone();
         scaffold.messages.clear();
-        scaffold.summary = Some(String::new());
+        scaffold.summary = Some(Rc::default());
         let empty_tokens = self.session_tokens(&scaffold, pending, None)?.len();
         let reserve = 16
             + if self.auto_compact(session) {
@@ -746,7 +746,7 @@ impl Service {
                 .answer()
                 .expect("compaction never enables thinking")
                 .trim()
-                .to_owned(),
+                .into(),
         );
         candidate.messages.clear();
         candidate.kv_histories.remove(&self.instance_id);
@@ -1088,6 +1088,32 @@ mod lifecycle_tests {
     use super::*;
     use crate::server::tests::service;
     const TEMPLATE: &str = "{% for message in messages %}{{ message.content }} {% endfor %}";
+
+    #[test]
+    fn snapshot_and_replay_share_transcript_text_but_not_turn_edits() -> Result<()> {
+        let (service, _) = service(64, 1, TEMPLATE)?;
+        let id = service.create_session(SessionSettings::default())?;
+        let mut sessions = service.sessions.borrow_mut();
+        let session = sessions.entries.get_mut(&id).unwrap();
+        let text: Rc<str> = "previous turn".into();
+        session.messages.push(
+            Message {
+                role: Role::User,
+                content: media::Content::Text(text.clone()),
+            }
+            .into(),
+        );
+        let mut snapshot = session.clone();
+        let replay = snapshot.messages("next turn");
+        snapshot.messages.clear();
+        assert_eq!(session.messages.len(), 1);
+        assert_eq!(session.bytes(), text.len());
+        let media::Content::Text(previous) = &replay[0].message().unwrap().content else {
+            panic!("plain text changed representation");
+        };
+        assert!(Rc::ptr_eq(previous, &text));
+        Ok(())
+    }
 
     #[test]
     fn retirement_preserves_text_and_cannot_be_undone_by_another_instances_commit() -> Result<()> {

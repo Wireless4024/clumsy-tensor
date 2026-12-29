@@ -609,7 +609,7 @@ async fn stateless_compaction_preserves_instructions_pending_input_and_named_ses
                     });
                 }
                 let mut output = service
-                    .start_compaction(instructions.map(str::to_owned), input, service.admit().unwrap())
+                    .start_compaction(instructions.map(Rc::from), input, service.admit().unwrap())
                     .unwrap();
                 let Command::Generate(job) = next(&mut receiver).await else {
                     panic!("expected terminal handover")
@@ -1442,9 +1442,12 @@ mod image_context_cleanup {
             .start_session(
                 &id,
                 Turn {
-                    input: media::Content::Parts(vec![media::Part::Image {
-                        image_url: "data:image/png;base64,AAAA".into(),
-                    }]),
+                    input: media::Content::Parts(
+                        [media::Part::Image {
+                            image_url: "data:image/png;base64,AAAA".into(),
+                        }]
+                        .into(),
+                    ),
                     ..Default::default()
                 },
                 false,

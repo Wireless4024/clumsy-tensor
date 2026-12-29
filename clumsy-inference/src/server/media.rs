@@ -46,17 +46,17 @@ pub(super) fn validate_image_url(url: &str) -> Result<(&str, &str), ApiError> {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(untagged)]
 pub(super) enum Content {
-    Text(String),
-    Parts(Vec<Part>),
+    Text(Rc<str>),
+    Parts(Rc<[Part]>),
 }
 impl Default for Content {
     fn default() -> Self {
-        Self::Text(String::new())
+        Self::Text(Rc::default())
     }
 }
 impl From<String> for Content {
     fn from(text: String) -> Self {
-        Self::Text(text)
+        Self::Text(text.into())
     }
 }
 impl From<&str> for Content {
@@ -66,7 +66,7 @@ impl From<&str> for Content {
 }
 impl From<&String> for Content {
     fn from(text: &String) -> Self {
-        Self::Text(text.clone())
+        Self::from(text.as_str())
     }
 }
 impl From<&Content> for Content {
@@ -78,7 +78,7 @@ impl From<&Content> for Content {
 #[serde(tag = "type", deny_unknown_fields)]
 pub(super) enum Part {
     #[serde(rename = "input_text", alias = "output_text")]
-    Text { text: String },
+    Text { text: Rc<str> },
     #[serde(rename = "input_image")]
     Image { image_url: Rc<str> },
 }
@@ -123,7 +123,7 @@ impl Content {
                 parts
                     .iter()
                     .filter_map(|part| match part {
-                        Part::Text { text } => Some(text.as_str()),
+                        Part::Text { text } => Some(text.as_ref()),
                         Part::Image { .. } => None,
                     })
                     .collect(),

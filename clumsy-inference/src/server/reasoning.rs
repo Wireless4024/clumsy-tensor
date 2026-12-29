@@ -324,8 +324,8 @@ pub(super) fn item(id: &str, text: &str, status: &str) -> Value {
 
 #[derive(Clone, Debug)]
 pub(super) struct History {
-    pub id: Option<String>,
-    pub text: String,
+    pub id: Option<Rc<str>>,
+    pub text: Rc<str>,
     pub status: &'static str,
 }
 impl Serialize for History {
@@ -339,7 +339,7 @@ impl Serialize for History {
 }
 impl History {
     pub fn bytes(&self) -> usize {
-        self.id.as_ref().map_or(0, String::len) + self.text.len() + self.status.len()
+        self.id.as_deref().map_or(0, str::len) + self.text.len() + self.status.len()
     }
     pub fn value(&self) -> Value {
         serde_json::to_value(self).expect("reasoning strings serialize")
@@ -576,8 +576,8 @@ impl InputItem<'_> {
     pub fn owned(&self) -> Result<History, ApiError> {
         self.validate()?;
         Ok(History {
-            id: self.id.map(str::to_owned),
-            text: self.content.iter().map(|part| part.text).collect(),
+            id: self.id.map(Rc::from),
+            text: self.content.iter().map(|part| part.text).collect::<String>().into(),
             status: if matches!(self.status, Some(Status::Incomplete)) {
                 "incomplete"
             } else {
@@ -632,7 +632,7 @@ pub(super) fn history(meta: &engine::ResponseMeta, result: &engine::GenerationRe
     let answer = result.text.answer();
     if let Some(thought) = result.text.thought() {
         history.push(tools::HistoryItem::Reasoning(History {
-            id: Some(meta.reasoning_id()),
+            id: Some(meta.reasoning_id().into()),
             text: thought.into(),
             status: if answer.is_some() { "completed" } else { "incomplete" },
         }));

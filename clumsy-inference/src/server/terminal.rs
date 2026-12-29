@@ -173,7 +173,7 @@ mod linux {
         Cancel { session_id: Option<String> },
         #[serde(rename = "session.create")]
         Create {
-            instructions: Option<String>,
+            instructions: Option<Rc<str>>,
             max_output_tokens: Option<u32>,
             auto_compact: Option<bool>,
         },

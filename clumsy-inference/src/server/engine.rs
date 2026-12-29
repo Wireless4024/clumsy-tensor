@@ -81,7 +81,7 @@ pub(super) struct ResponseMeta {
     pub item_id: String,
     pub created_at: i64,
     pub model: String,
-    pub instructions: Option<String>,
+    pub instructions: Option<Rc<str>>,
     pub max_output_tokens: u32,
     pub sampling: Sampling,
     pub session_id: Option<String>,
@@ -164,7 +164,7 @@ pub(super) struct Prepared {
     pub reasoning: Option<reasoning::State>,
     pub sampling: Sampling,
     pub input: GenerationInput,
-    pub instructions: Option<String>,
+    pub instructions: Option<Rc<str>>,
     pub requested_limit: u32,
 }
 pub(super) struct GenerationInput {
@@ -383,7 +383,7 @@ impl Service {
     }
     pub fn operation(
         &self,
-        instructions: Option<String>,
+        instructions: Option<Rc<str>>,
         limit: u32,
         sampling: Sampling,
         session_id: Option<String>,
@@ -404,7 +404,7 @@ impl Service {
     }
     pub fn operation_with_options(
         &self,
-        instructions: Option<String>,
+        instructions: Option<Rc<str>>,
         limit: u32,
         sampling: Sampling,
         session_id: Option<String>,

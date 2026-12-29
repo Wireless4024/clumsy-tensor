@@ -202,18 +202,19 @@ fn validate_png_result(encoded: &str, expected: usize) -> Result<(), ApiError> {
     }
 }
 fn canonical(call_id: &str, arguments: &Arguments, result: Value) -> Result<Vec<HistoryItem>, ApiError> {
+    let call_id: Rc<str> = call_id.into();
     Ok(vec![
         HistoryItem::Tool(ToolItem::FunctionCall {
-            id: format!("fc_{call_id}"),
-            call_id: call_id.into(),
+            id: format!("fc_{call_id}").into(),
+            call_id: call_id.clone(),
             name: "image_generation".into(),
-            arguments: serde_json::to_string(arguments).map_err(ApiError::internal)?,
+            arguments: serde_json::to_string(arguments).map_err(ApiError::internal)?.into(),
             status: "completed".into(),
         }),
         HistoryItem::Tool(ToolItem::FunctionCallOutput {
-            id: format!("fco_{call_id}"),
-            call_id: call_id.into(),
-            output: result.to_string(),
+            id: format!("fco_{call_id}").into(),
+            call_id,
+            output: result.to_string().into(),
             status: "completed".into(),
         }),
     ])
@@ -454,7 +455,7 @@ mod tests {
         validate_history(&history)?;
         // Replay is ordinary paired history and grants no tool selection.
         assert!(
-            matches!(&history[1], HistoryItem::Tool(ToolItem::FunctionCall { name, .. }) if name == "image_generation")
+            matches!(&history[1], HistoryItem::Tool(ToolItem::FunctionCall { name, .. }) if name.as_ref() == "image_generation")
         );
         assert!(
             matches!(&history[2], HistoryItem::Tool(ToolItem::FunctionCallOutput { output, .. }) if output.contains("artifact_call_image_test"))
@@ -630,7 +631,7 @@ mod tests {
                 serde_json::from_value(json!({"type":"function_call_output","call_id":"call_test","output":output}))?;
             assert!(
                 matches!(item.normalized(), ToolItem::FunctionCallOutput {id,output,status,..}
-                if id == "fco_call_test" && output == result && status == "completed")
+                if id.as_ref() == "fco_call_test" && output.as_ref() == result && status.as_ref() == "completed")
             );
         }
         for output in [
@@ -654,7 +655,7 @@ mod tests {
         ] {
             let item: ToolItem = serde_json::from_value(json!({
                 "type":"function_call_output","call_id":"call_test","output":parts}))?;
-            assert!(matches!(item, ToolItem::FunctionCallOutput { output, .. } if output == expected));
+            assert!(matches!(item, ToolItem::FunctionCallOutput { output, .. } if output.as_ref() == expected));
         }
         Ok(())
     }
