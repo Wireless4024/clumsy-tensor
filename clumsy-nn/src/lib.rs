@@ -210,7 +210,6 @@ pub use placement::{
 };
 pub use placement::{
     ExecutionCluster,
-    GroupLoader,
     PreparedExecution,
     ResolvedCluster,
     StreamingPlan,

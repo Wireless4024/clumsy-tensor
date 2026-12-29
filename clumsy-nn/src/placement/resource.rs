@@ -102,7 +102,7 @@ impl AdmittedResident<'_> {
             // A loader can be installed once, even after resolution. Never
             // switch from the admitted synchronous staging to its slot pool.
             ensure!(
-                runtime.loading.is_some() == self.concurrent,
+                runtime.loading().is_some() == self.concurrent,
                 "loading configuration changed after planning"
             );
             runtime
@@ -181,7 +181,7 @@ impl Placement {
     pub(super) fn plan_with_adapters(&self, adapters: Option<&lora::Declarations>) -> Result<ResidentPlan<'_>> {
         let mut live = Vec::new();
         let bundle = self.resources(adapters, Some(&mut live))?;
-        let concurrent = self.inner.runtime.borrow().loading.is_some();
+        let concurrent = self.inner.runtime.borrow().loading().is_some();
         Ok(ResidentPlan {
             placement: self,
             concurrent,
@@ -287,7 +287,7 @@ impl Placement {
             bundle.component("adapters", backings)?;
         }
         let mut host = Vec::new();
-        if let Some(loading) = &runtime.loading {
+        if let Some(loading) = runtime.loading() {
             for (owner, bytes) in
                 loading.staging_per_owner(&runtime.groups, &runtime.entries, runtime.cache.host_limit != 0)?
             {

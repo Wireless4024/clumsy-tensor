@@ -118,7 +118,7 @@ Admission evicts eligible whole units using the same byte-accounted LRU owner.
 Only explicitly selected next work is prefetched; no routing prediction is added.
 
 `plan.run(input, wrap, forward)` uses the placement's configured `WeightLoader`
-and existing `GroupLoader` scheduler. It retains complete cluster leases around
+to schedule complete clusters. It retains their leases around
 the existing layer operations, with one completion boundary per cluster.
 It primes one next preparation before current compute, then polls both.
 Advancement waits for current completion and next readiness. `wrap` warms the first
@@ -218,7 +218,7 @@ and [placement limits](../inference/limitations.md#weight-loading-and-placement)
 on one execution owner before numerical work or native stream capture. Nested
 group calls reuse those leases. `PreparedExecution::finish` completes the owner
 once before releasing them; dropping an unfinished scope uses the ordinary
-completion-safe lease cleanup. `GroupLoader::prepare` returns the same
+completion-safe lease cleanup. `WeightLoader::prepare_cluster` returns the same
 `PreparedExecution` for a cluster.
 Loading and completion must stay outside native capture; this scope does not
 select inference, gradient recording or permanent residency.

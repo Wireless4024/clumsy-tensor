@@ -46,7 +46,7 @@ impl ExportRequest<'_> {
                 "trainable-only QAT export requires an original GGUF; use Full for a dense base"
             );
             ensure!(
-                runtime.pending_qat_scopes.is_some() && runtime.training.is_some(),
+                runtime.pending_qat_scopes.is_some() && runtime.training().is_some(),
                 "QAT export requires materialized projection masters"
             );
         }
@@ -79,7 +79,7 @@ impl ExportRequest<'_> {
             "native export cannot preserve the HF tensorwide FP8 activation policy; use ExportRequest::HfFp8"
         );
         ensure!(
-            runtime.training.is_none() || qat.is_some(),
+            runtime.training().is_none() || qat.is_some(),
             "immutable source export cannot save resident training updates; export the authoritative VarStore instead"
         );
         ensure!(
@@ -401,7 +401,7 @@ async fn retain_layout(
 
 #[cfg(feature = "ggml")]
 fn plan_qat(runtime: &Runtime, values: &mut [ExportValue]) -> Result<()> {
-    let training = runtime.training.as_ref().context("missing QAT masters")?;
+    let training = runtime.training().context("missing QAT masters")?;
     let layout = runtime.qat.as_ref().context("missing projection layout")?;
     for value in values.iter_mut().filter(|v| layout.selected.contains(&v.info.name)) {
         if let Some(format) = runtime.dense_qat_format {

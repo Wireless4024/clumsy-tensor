@@ -91,7 +91,8 @@ fn class(value: Residency) -> usize {
     }
 }
 fn packable(entry: &Entry, capacity: usize) -> bool {
-    !entry.source.is_empty() && entry.source.len() <= capacity
+    let bytes = entry.resident_bytes();
+    bytes != 0 && bytes <= capacity
 }
 /// Plain archive construction can bound compact allocation overhead before
 /// declarations. Each leading row may become a separate logical region, needing
@@ -128,6 +129,11 @@ pub(super) fn source_budget(source: &crate::SourceArchive<'_>, packed: bool) -> 
             .context("source weight extent overflow")
     })
 }
+pub(super) enum Packing<'a> {
+    Blocks(Option<WeightBlocks>),
+    Units(&'a [Vec<usize>]),
+}
+
 /// Declaration order supplies locality; file names do not define execution order.
 /// Protected and streamed weights never share a block. Canonical aliases retain
 /// one slot per owner. A group fitting one normal block is not split merely to
@@ -136,10 +142,13 @@ pub(super) fn plan(
     entries: &mut [Entry],
     groups: &mut [Group],
     owners: usize,
-    packing: Option<WeightBlocks>,
+    packing: Packing<'_>,
 ) -> Result<Vec<Block>> {
-    let capacity = packing.map(WeightBlocks::capacity).transpose()?;
-    if capacity.is_some() {
+    let capacity = match packing {
+        Packing::Blocks(blocks) => blocks.map(WeightBlocks::capacity).transpose()?,
+        Packing::Units(_) => None,
+    };
+    if !matches!(packing, Packing::Blocks(None)) {
         ensure!(
             cfg!(target_endian = "little"),
             "packed source weights require native little-endian representation"
@@ -148,19 +157,18 @@ pub(super) fn plan(
     for entry in entries.iter_mut() {
         entry.slots = vec![None; owners];
     }
-    for group in groups.iter_mut() {
-        group.blocks.clear();
-    }
-    let mut classes = vec![vec![None; entries.len()]; owners];
-    for group in groups.iter() {
-        for &entry in &group.members {
-            let value = class(group.residency);
-            let old = &mut classes[group.owner][entry];
-            *old = Some(old.map_or(value, |previous: usize| previous.min(value)));
-        }
-    }
     let mut blocks: Vec<Block> = Vec::new();
     for owner in 0..owners {
+        let mut classes = vec![3; entries.len()];
+        for group in groups.iter().filter(|group| group.owner == owner) {
+            for &entry in &group.members {
+                classes[entry] = classes[entry].min(class(group.residency));
+            }
+        }
+        if let Packing::Units(units) = packing {
+            pack_units(entries, groups, owner, units, &classes, &mut blocks)?;
+            continue;
+        }
         for kind in 0..3 {
             let mut current: Option<usize> = None;
             for group in groups.iter().filter(|group| group.owner == owner) {
@@ -168,7 +176,7 @@ pub(super) fn plan(
                     .members
                     .iter()
                     .copied()
-                    .filter(|&entry| classes[owner][entry] == Some(kind) && entries[entry].slots[owner].is_none())
+                    .filter(|&entry| classes[entry] == kind && entries[entry].slots[owner].is_none())
                     .collect::<Vec<_>>();
                 if capacity.is_some() {
                     members.sort_unstable();
@@ -180,7 +188,7 @@ pub(super) fn plan(
                             .filter(|&&entry| packable(&entries[entry], capacity))
                             .try_fold(start, |n, &entry| {
                                 aligned(n, alignment(&entries[entry]))?
-                                    .checked_add(entries[entry].source.len())
+                                    .checked_add(entries[entry].resident_bytes())
                                     .context("packed group extent overflow")
                             })
                     };
@@ -243,7 +251,7 @@ pub(super) fn plan(
             }
         }
     }
-    if matches!(packing, Some(WeightBlocks::Compact(_))) {
+    if matches!(packing, Packing::Blocks(Some(WeightBlocks::Compact(_)))) {
         for block in &mut blocks {
             block.bytes = block.used;
         }
@@ -262,90 +270,71 @@ pub(super) fn plan(
 
 /// One compact backing per independent whole-layer/expert unit. Cross-unit
 /// aliases keep a dedicated canonical backing instead of coupling private tails.
-pub(super) fn plan_units(
+fn pack_units(
     entries: &mut [Entry],
-    groups: &mut [Group],
-    owners: usize,
+    groups: &[Group],
+    owner: usize,
     units: &[Vec<usize>],
-) -> Result<Vec<Block>> {
+    classes: &[usize],
+    blocks: &mut Vec<Block>,
+) -> Result<()> {
     use std::collections::{
         BTreeMap,
         BTreeSet,
     };
-    ensure!(
-        cfg!(target_endian = "little"),
-        "packed source weights require native little-endian representation"
-    );
     let mut group_unit = (0..groups.len()).map(|i| units.len() + i).collect::<Vec<_>>();
     for (unit, members) in units.iter().enumerate() {
         for &group in members {
             group_unit[group] = unit;
         }
     }
-    for entry in entries.iter_mut() {
-        entry.slots = vec![None; owners];
-    }
-    let mut blocks = Vec::new();
-    for owner in 0..owners {
-        let mut memberships = vec![BTreeSet::new(); entries.len()];
-        let mut classes = vec![3; entries.len()];
-        for (id, group) in groups.iter().enumerate().filter(|(_, g)| g.owner == owner) {
-            for &entry in &group.members {
-                memberships[entry].insert(group_unit[id]);
-                classes[entry] = classes[entry].min(class(group.residency));
-            }
-        }
-        let mut packed: BTreeMap<(usize, usize), Vec<usize>> = BTreeMap::new();
-        for (entry, membership) in memberships.iter().enumerate().filter(|(_, m)| !m.is_empty()) {
-            // Protected weights share compact base storage; streamed units keep
-            // independent eviction. Shared streamed values are never duplicated.
-            let unit = if classes[entry] != 2 {
-                0
-            } else if membership.len() == 1 {
-                *membership.first().unwrap() + 1
-            } else {
-                units.len() + groups.len() + entry + 1
-            };
-            packed.entry((classes[entry], unit)).or_default().push(entry);
-        }
-        for ((kind, _), members) in packed {
-            let id = blocks.len();
-            let mut used = 0usize;
-            for &entry in &members {
-                let offset = aligned(used, alignment(&entries[entry]))?;
-                used = offset
-                    .checked_add(entries[entry].source.len())
-                    .context("packed unit extent overflow")?;
-                entries[entry].slots[owner] = Some(Slot { block: id, offset });
-            }
-            ensure!(
-                used <= isize::MAX as usize,
-                "whole streaming unit exceeds addressable capacity"
-            );
-            let replica = Replica {
-                protected: kind != 2,
-                ..Replica::default()
-            };
-            blocks.push(Block {
-                owner,
-                members,
-                bytes: used,
-                used,
-                packed: true,
-                replica,
-                host: None,
-                host_age: 0,
-            });
+    let mut memberships = vec![BTreeSet::new(); entries.len()];
+    for (id, group) in groups.iter().enumerate().filter(|(_, g)| g.owner == owner) {
+        for &entry in &group.members {
+            memberships[entry].insert(group_unit[id]);
         }
     }
-    for group in groups {
-        group.blocks = group
-            .members
-            .iter()
-            .map(|&entry| entries[entry].slots[group.owner].unwrap().block)
-            .collect();
-        group.blocks.sort_unstable();
-        group.blocks.dedup();
+    let mut packed: BTreeMap<(usize, usize), Vec<usize>> = BTreeMap::new();
+    for (entry, membership) in memberships.iter().enumerate().filter(|(_, m)| !m.is_empty()) {
+        // Protected weights share compact base storage; streamed units keep
+        // independent eviction. Shared streamed values are never duplicated.
+        let unit = if classes[entry] != 2 {
+            0
+        } else if membership.len() == 1 {
+            *membership.first().unwrap() + 1
+        } else {
+            units.len() + groups.len() + entry + 1
+        };
+        packed.entry((classes[entry], unit)).or_default().push(entry);
     }
-    Ok(blocks)
+    for ((kind, _), members) in packed {
+        let id = blocks.len();
+        let mut used = 0usize;
+        for &entry in &members {
+            let offset = aligned(used, alignment(&entries[entry]))?;
+            used = offset
+                .checked_add(entries[entry].resident_bytes())
+                .context("packed unit extent overflow")?;
+            entries[entry].slots[owner] = Some(Slot { block: id, offset });
+        }
+        ensure!(
+            used <= isize::MAX as usize,
+            "whole streaming unit exceeds addressable capacity"
+        );
+        let replica = Replica {
+            protected: kind != 2,
+            ..Replica::default()
+        };
+        blocks.push(Block {
+            owner,
+            members,
+            bytes: used,
+            used,
+            packed: true,
+            replica,
+            host: None,
+            host_age: 0,
+        });
+    }
+    Ok(())
 }

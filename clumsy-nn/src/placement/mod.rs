@@ -42,7 +42,6 @@ mod streaming;
 pub(crate) use cache::AdmissionBlocked;
 pub use streaming::{
     ExecutionCluster,
-    GroupLoader,
     ResolvedCluster,
     StreamingPlan,
     StreamingReport,
@@ -145,13 +144,43 @@ struct Runtime {
     loaded_groups: u64,
     transfer_bytes: u64,
     cache: cache::Cache,
-    units: Vec<usize>,
-    rolling_slots: Option<(usize, usize)>,
+    eviction: Eviction,
     // Model ties affect selection, not the alias schema of the archive or its exports.
     selection_aliases: crate::StateAliases,
     full_rank: Option<BTreeSet<Rc<str>>>,
-    training: Option<crate::VarStore>,
-    loading: Option<Box<loading::Loading>>,
+    mode: Mode,
+}
+enum Eviction {
+    PerBlock,
+    Units {
+        groups: Box<[usize]>,
+        rolling_slots: Option<(usize, usize)>,
+    },
+}
+enum Mode {
+    Synchronous,
+    Concurrent(Box<loading::Loading>),
+    Training(crate::VarStore),
+}
+impl Runtime {
+    fn training(&self) -> Option<&crate::VarStore> {
+        match &self.mode {
+            Mode::Training(store) => Some(store),
+            _ => None,
+        }
+    }
+    fn loading(&self) -> Option<&loading::Loading> {
+        match &self.mode {
+            Mode::Concurrent(loader) => Some(loader),
+            _ => None,
+        }
+    }
+    fn loading_mut(&mut self) -> &mut loading::Loading {
+        let Mode::Concurrent(loader) = &mut self.mode else {
+            unreachable!("WeightLoader configures concurrent mode")
+        };
+        loader
+    }
 }
 struct Entry {
     qat_projection: bool,
@@ -275,12 +304,10 @@ impl Placement {
                     loaded_groups: 0,
                     transfer_bytes: 0,
                     cache,
-                    units: Vec::new(),
-                    rolling_slots: None,
+                    eviction: Eviction::PerBlock,
                     selection_aliases: BTreeMap::new(),
                     full_rank: None,
-                    training: None,
-                    loading: None,
+                    mode: Mode::Synchronous,
                 }),
             }),
         })
@@ -506,7 +533,12 @@ impl Placement {
             streaming::plan(entries, groups, self.inner.owners.len(), &budgets, layout)?
         } else {
             (
-                blocks::plan(entries, groups, self.inner.owners.len(), profile.weight_blocks)?,
+                blocks::plan(
+                    entries,
+                    groups,
+                    self.inner.owners.len(),
+                    blocks::Packing::Blocks(profile.weight_blocks),
+                )?,
                 Vec::new(),
             )
         };
@@ -635,7 +667,7 @@ impl Placement {
         let cache = runtime.cache.snapshot(&runtime.blocks);
         let cache = {
             let mut cache = cache;
-            if let Some(loading) = &runtime.loading {
+            if let Some(loading) = runtime.loading() {
                 cache.staging_bytes += loading.allocated_staging() as u64;
             }
             cache

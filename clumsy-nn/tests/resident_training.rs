@@ -255,7 +255,7 @@ async fn cuda_resident_training() -> Result<()> {
 #[clumsy_compute_macros::test]
 #[ignore = "requires HIP numerical images"]
 async fn hip_resident_training() -> Result<()> {
-    let d = Device::hip(0)?;
+    let d = clumsy_tensor::DeviceSelector::Hip(0).open_with_env_images()?;
     exercise(&d, &d, &Device::Cpu, "hip").await
 }
 #[cfg(all(feature = "cuda", feature = "hip"))]
@@ -434,5 +434,5 @@ async fn cuda_frozen_resident_fp8() -> Result<()> {
 #[clumsy_compute_macros::test]
 #[ignore = "requires HIP FP8 images"]
 async fn hip_frozen_resident_fp8() -> Result<()> {
-    frozen_fp8(Device::hip(0)?, "fp8-hip").await
+    frozen_fp8(clumsy_tensor::DeviceSelector::Hip(0).open_with_env_images()?, "fp8-hip").await
 }

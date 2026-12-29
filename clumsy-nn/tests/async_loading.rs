@@ -223,7 +223,8 @@ fn cuda_resident_loader_backward() -> Result<()> {
 #[test]
 #[ignore = "requires HIP numerical images"]
 fn hip_resident_loader_backward() -> Result<()> {
-    run(async { resident_backward(Device::hip(0)?, "resident-backward-hip").await })
+    let device = clumsy_tensor::DeviceSelector::Hip(0).open_with_env_images()?;
+    run(resident_backward(device, "resident-backward-hip"))
 }
 
 async fn loader(p: &Placement, bytes: usize, slots: usize) -> Result<WeightLoader> {
@@ -1051,14 +1052,7 @@ fn rolling_shared_backing_does_not_consume_duplicate_slots() -> Result<()> {
                 groups.push(group);
                 weights.push(weight);
             }
-            let loader = (WeightLoader::new(
-                p.clone(),
-                LoadOptions {
-                    slot_bytes: 16,
-                    slots_per_owner: 2,
-                },
-            ))
-            .await?;
+            loader(&p, 16, 2).await?;
             let plan = p.resolve_rolling(&rolling_profile(), &groups, 2, &[1])?;
             assert_eq!(plan.report.resident_bytes["compute"], if protected { 16 } else { 0 });
             assert!(
@@ -1068,18 +1062,16 @@ fn rolling_shared_backing_does_not_consume_duplicate_slots() -> Result<()> {
                     .all(|c| c.capacity_bytes == if protected { 0 } else { 16 })
             );
             p.materialize_resident().await?;
-            (loader
-                .groups()
-                .run(&plan.clusters, input()?, true, async |index, input| {
-                    groups[index]
-                        .execute(&[input], false, async |inputs| {
-                            let weight = weights[index].acquire().await?;
-                            assert_eq!(weight.as_slice::<f32>()?, [1., 0., 0., 1.]);
-                            weight.finish().await?;
-                            Ok(inputs[0].clone())
-                        })
-                        .await
-                }))
+            (plan.run(input()?, true, async |index, input| {
+                groups[index]
+                    .execute(&[input], false, async |inputs| {
+                        let weight = weights[index].acquire().await?;
+                        assert_eq!(weight.as_slice::<f32>()?, [1., 0., 0., 1.]);
+                        weight.finish().await?;
+                        Ok(inputs[0].clone())
+                    })
+                    .await
+            }))
             .await?;
             assert_eq!(p.stats()?.source.payload_bytes, 16);
             assert_eq!(p.stats()?.cache.peak_allocated_bytes, [16]);
@@ -1126,9 +1118,9 @@ fn shared_unit_admission_regression() -> Result<()> {
         .await?;
         let plan = p.resolve_clusters(&profile(32), &groups)?;
         for index in [0, 1, 0] {
-            let prepared = (loader.groups().prepare(&plan.clusters[index])).await?;
+            let prepared = (loader.prepare_cluster(&plan.clusters[index])).await?;
             assert!(
-                (loader.groups().prepare(&plan.clusters[1 - index])).await.is_err(),
+                (loader.prepare_cluster(&plan.clusters[1 - index])).await.is_err(),
                 "a live unit must retain its private backing"
             );
             let shared = weights[index].0.acquire().await?;
@@ -1171,7 +1163,7 @@ fn whole_expert_lru_hits_and_one_slot_demand_make_progress() -> Result<()> {
         let plan = p.resolve_clusters(&profile(32), &groups.into_iter().map(|g| vec![g]).collect::<Vec<_>>())?;
         assert_eq!(plan.report.placement.blocks.len(), 3);
         for i in [0, 1, 0, 2] {
-            let prepared = (loader.groups().prepare(&plan.clusters[i])).await?;
+            let prepared = (loader.prepare_cluster(&plan.clusters[i])).await?;
             assert_eq!(
                 layers[i].forward_single(&input()?).await?.as_slice::<f32>()?,
                 &[3. * (i + 1) as f32, 4. * (i + 1) as f32]
@@ -1285,8 +1277,7 @@ fn rolling_lookahead_does_not_wait_for_next_io_before_current_execution() -> Res
         let (_layers, groups) = decoder_layers(&p, 4).await?;
         let loader = loader(&p, 16, 2).await?;
         let plan = p.resolve_rolling(&profile(32), &groups, 2, &[2, 1])?;
-        let owner = loader.groups();
-        owner.prepare(&plan.clusters[0]).await?.finish().await?;
+        loader.prepare_cluster(&plan.clusters[0]).await?.finish().await?;
         let executed = Cell::new(0);
         // Observe scheduling at the execution boundary. Real CPU tensor work
         // can yield at cooperative checkpoints before a layer finishes.
@@ -1419,7 +1410,8 @@ fn cuda_twenty_member_group_shares_pending_loads() -> Result<()> {
 #[test]
 #[ignore = "requires io_uring host and HIP and the existing NN/data/arity images"]
 fn hip_twenty_member_group_shares_pending_loads() -> Result<()> {
-    run_native(async { model_contract(Device::hip(0)?, "hip", false).await })
+    let device = clumsy_tensor::DeviceSelector::Hip(0).open_with_env_images()?;
+    run_native(model_contract(device, "hip", false))
 }
 
 #[cfg(any(feature = "cuda", feature = "hip"))]
@@ -1509,6 +1501,26 @@ fn cancellation_releases_reservations_but_forgetting_keeps_them() -> Result<()> 
 
 #[test]
 #[ignore = "requires io_uring host"]
+fn cancelling_exclusive_load_leaves_the_entire_group_retryable() -> Result<()> {
+    run_native(async {
+        let f = Fixture::new("cancel-exclusive")?;
+        let p = f.placement(Device::Cpu, 240).await?;
+        let expert = Expert::new(p.builder(DType::F32)?.pp("expert"), 10).await?;
+        p.resolve(None)?;
+        let weight = expert.layers[0].weight();
+        let mut request = Box::pin(weight.acquire());
+        poll_pending(request.as_mut());
+        drop(request);
+        assert_eq!(p.stats()?.cache.reserved_bytes, [0]);
+        assert!(p.cache_entries()?.iter().all(|e| e.state == ResidencyState::Absent));
+        weight.acquire().await?.finish().await?;
+        assert_eq!(p.stats()?.cache.allocated_bytes, [240]);
+        Ok(())
+    })
+}
+
+#[test]
+#[ignore = "requires io_uring host"]
 fn truncated_sources_fail_all_waiters_without_publication() -> Result<()> {
     run_native(async {
         let f = Fixture::new("truncated-waiters")?;
@@ -1572,6 +1584,22 @@ fn different_groups_share_one_canonical_weight_and_private_members() -> Result<(
 fn unsupported_setup_and_whole_group_budgets_fail_before_payload() -> Result<()> {
     run(async {
         let f = Fixture::new("preflight")?;
+        let mut partial = profile(64);
+        partial.host_cache_bytes = 1;
+        for loader_first in [false, true] {
+            let p = f.placement(Device::Cpu, 32).await?;
+            let _ = linear(2, 2, p.builder(DType::F32)?.pp("other.layer0")).await?;
+            if loader_first {
+                loader(&p, 16, 2).await?;
+                assert!(p.resolve(Some(&partial)).is_err());
+            } else {
+                // One byte is a valid LRU ceiling, not a complete retained source.
+                p.resolve(Some(&partial))?;
+                assert!(loader(&p, 16, 2).await.is_err());
+                assert!(p.loading_stats()?.is_none());
+            }
+            assert_eq!(p.stats()?.source.payload_bytes, 0);
+        }
         let p = f.placement(Device::Cpu, 240).await?;
         let _ = Expert::new(p.builder(DType::F32)?.pp("expert"), 10).await?;
         assert!(
@@ -2031,14 +2059,12 @@ fn cuda_rolling_large_sources_overlap_fixture() -> Result<()> {
             profile.pin_host_cache = retained;
             let plan = p.resolve_rolling(&profile, &groups, 2, &[1])?;
             (loader.materialize_host()).await?;
-            (loader
-                .groups()
-                .run(&plan.clusters, input()?, false, async |index, input| {
-                    let weight = weights[index].acquire().await?;
-                    cuda_busy(&stream, &module, &mut work)?;
-                    weight.finish().await?;
-                    Ok(input)
-                }))
+            (plan.run(input()?, false, async |index, input| {
+                let weight = weights[index].acquire().await?;
+                cuda_busy(&stream, &module, &mut work)?;
+                weight.finish().await?;
+                Ok(input)
+            }))
             .await?;
             let weight = (weights[2].acquire()).await?;
             assert!(to_le_bytes(&weight).await?.iter().all(|&v| v == 13));

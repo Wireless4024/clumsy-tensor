@@ -110,9 +110,30 @@ impl Loading {
             stats: LoadingStats::default(),
         }
     }
-    pub(super) fn validate(&self, groups: &[Group], entries: &[Entry], retained: bool) -> Result<usize> {
-        if retained {
+    pub(super) fn validate(&self, runtime: &super::Runtime, host_limit: u64) -> Result<usize> {
+        // Concurrent loads read the complete retained source, not a synchronous LRU.
+        if host_limit != 0 {
+            let payload = cache::host_payload(&runtime.blocks)?;
+            ensure!(
+                payload <= host_limit,
+                "retained loader source needs {payload} bytes, host limit is {host_limit}; select disk mode explicitly for bounded staging"
+            );
             return Ok(0);
+        }
+        self.staging_per_owner(&runtime.groups, &runtime.entries, false)?
+            .into_iter()
+            .try_fold(0usize, |n, (_, bytes)| n.checked_add(bytes as usize))
+            .filter(|&n| n <= isize::MAX as usize)
+            .context("combined staging extent overflow")
+    }
+    pub(super) fn staging_per_owner(
+        &self,
+        groups: &[Group],
+        entries: &[Entry],
+        retained: bool,
+    ) -> Result<Vec<(usize, u64)>> {
+        if retained {
+            return Ok(Vec::new());
         }
         let mut owners = BTreeSet::new();
         for group in groups {
@@ -136,32 +157,11 @@ impl Loading {
                 owners.insert(group.owner);
             }
         }
-        self.options
-            .check()?
-            .checked_mul(owners.len())
-            .filter(|&n| n <= isize::MAX as usize)
-            .context("combined staging extent overflow")
+        let bytes = self.options.check()? as u64;
+        Ok(owners.into_iter().map(|owner| (owner, bytes)).collect())
     }
     pub(super) fn allocated_staging(&self) -> usize {
         self.buffers.iter().flatten().map(|b| b.allocated_bytes()).sum()
-    }
-    pub(super) fn staging_per_owner(
-        &self,
-        groups: &[Group],
-        entries: &[Entry],
-        retained: bool,
-    ) -> Result<Vec<(usize, u64)>> {
-        self.validate(groups, entries, retained)?;
-        if retained {
-            return Ok(Vec::new());
-        }
-        let owners: BTreeSet<_> = groups
-            .iter()
-            .filter(|group| group.members.iter().any(|&entry| !entries[entry].source.is_empty()))
-            .map(|group| group.owner)
-            .collect();
-        let bytes = self.options.check()? as u64;
-        Ok(owners.into_iter().map(|owner| (owner, bytes)).collect())
     }
     fn upload(&mut self, owner: usize, device: &Device) -> Result<Rc<UploadStream>> {
         if self.uploads[owner].is_none() {
@@ -194,7 +194,7 @@ impl Placement {
     /// Concurrent loader state, including retained reusable staging, if configured.
     pub fn loading_stats(&self) -> Result<Option<LoadingStats>> {
         let runtime = self.inner.runtime.try_borrow().context("placement store is borrowed")?;
-        let Some(loading) = runtime.loading.as_ref() else {
+        let Some(loading) = runtime.loading() else {
             return Ok(None);
         };
         let mut stats = loading.stats.clone();
@@ -246,8 +246,7 @@ impl WeightLoader {
             .try_borrow()
             .context("placement store is borrowed")?;
         let identity = runtime
-            .loading
-            .as_ref()
+            .loading()
             .context("streaming plan needs a configured weight loader")?
             .identity
             .clone();
@@ -273,7 +272,7 @@ impl WeightLoader {
                 .context("placement store is borrowed")?;
             ensure!(runtime.failure.is_none(), "placement has failed");
             ensure!(
-                runtime.loading.is_none(),
+                matches!(runtime.mode, super::Mode::Synchronous),
                 "placement already selected a loading runtime"
             );
             ensure!(
@@ -282,12 +281,12 @@ impl WeightLoader {
             );
             runtime.source.validate_loading()?;
             let loading = Loading::new(options, placement.inner.owners.len());
-            let stage = loading.validate(&runtime.groups, &runtime.entries, runtime.cache.host_limit != 0)?;
+            let stage = loading.validate(&runtime, runtime.cache.host_limit)?;
             if let Some(limit) = runtime.cache.staging_limit {
                 ensure!(stage as u64 <= limit, "concurrent staging exceeds the profile limit");
             }
             let identity = loading.identity.clone();
-            runtime.loading = Some(Box::new(loading));
+            runtime.mode = super::Mode::Concurrent(Box::new(loading));
             identity
         };
         Ok(Self {
@@ -317,7 +316,7 @@ impl WeightLoader {
             runtime.failure.is_none() && runtime.source.stats().requested_bytes == 0,
             "select upload streams before reading payloads"
         );
-        let loading = runtime.loading.as_mut().context("loading runtime is absent")?;
+        let loading = runtime.loading_mut();
         ensure!(
             Rc::ptr_eq(&loading.identity, &self.inner.identity),
             "loading runtime is not initialized for this placement"
@@ -341,17 +340,7 @@ impl WeightLoader {
             if runtime.cache.host_limit == 0 {
                 return Ok(());
             }
-            let bytes = runtime
-                .blocks
-                .iter()
-                .try_fold(0u64, |n, b| n.checked_add(b.used as u64))
-                .context("host payload extent overflow")?;
-            ensure!(
-                bytes <= runtime.cache.host_limit,
-                "full host source needs {bytes} bytes, limit is {}",
-                runtime.cache.host_limit
-            );
-            let loading = runtime.loading.as_mut().context("loading runtime is absent")?;
+            let loading = runtime.loading_mut();
             ensure!(!loading.retaining, "host source initialization is already in progress");
             loading.retaining = true;
         }
@@ -362,7 +351,7 @@ impl WeightLoader {
         impl Drop for Initializing {
             fn drop(&mut self) {
                 let mut runtime = self.placement.inner.runtime.borrow_mut();
-                runtime.loading.as_mut().unwrap().retaining = false;
+                runtime.loading_mut().retaining = false;
                 if !self.done {
                     runtime.failure = Some("host source initialization failed or was cancelled".into());
                 }
@@ -399,7 +388,7 @@ impl WeightLoader {
                 let device = &placement.inner.owners[owner].device;
                 let pin = runtime.cache.pin_host_cache && !matches!(device, Device::Cpu);
                 (
-                    runtime.loading.as_mut().unwrap().upload(owner, device)?,
+                    runtime.loading_mut().upload(owner, device)?,
                     format,
                     shape,
                     bytes,
@@ -546,7 +535,7 @@ impl WeightLoader {
             .try_borrow_mut()
             .context("placement store is borrowed")?;
         runtime.ready()?;
-        let loading = runtime.loading.as_ref().context("loading runtime is absent")?;
+        let loading = runtime.loading().context("loading runtime is absent")?;
         ensure!(
             Rc::ptr_eq(&loading.identity, &self.inner.identity),
             "loading runtime is not initialized for this placement"
@@ -589,7 +578,7 @@ impl WeightLoader {
                 published: Cell::new(false),
             }));
         }
-        let stats = &mut runtime.loading.as_mut().unwrap().stats;
+        let stats = &mut runtime.loading_mut().stats;
         stats.pending_replicas += tickets.len();
         stats.peak_pending_replicas = stats.peak_pending_replicas.max(stats.pending_replicas);
         stats.shared_loads += pending.len() as u64;
@@ -614,11 +603,11 @@ impl WeightLoader {
                 runtime.cache.host_limit == 0 || host.is_some(),
                 "initialize retained sources with materialize_host before preparing groups"
             );
-            let upload = runtime.loading.as_mut().unwrap().upload(ticket.owner, device)?;
+            let upload = runtime.loading_mut().upload(ticket.owner, device)?;
             let staging = if ticket.bytes == 0 || host.is_some() {
                 None
             } else {
-                Some(runtime.loading.as_mut().unwrap().slot(ticket.owner, device)?)
+                Some(runtime.loading_mut().slot(ticket.owner, device)?)
             };
             let block = &runtime.blocks[ticket.block];
             let first = &runtime.entries[block.members[0]];
@@ -635,9 +624,9 @@ impl WeightLoader {
                 ranges.extend(files);
                 encoded.extend(regions);
             }
-            let available = runtime.cache.budgets[ticket.owner]
-                - cache::live_bytes(&runtime.blocks, ticket.owner)
-                - runtime.cache.loading_bytes[ticket.owner];
+            let allocated =
+                cache::live_bytes(&runtime.blocks, ticket.owner) + runtime.cache.loading_bytes[ticket.owner];
+            let available = runtime.cache.budgets[ticket.owner] - allocated;
             let mut prepared = runtime.cache.pools[ticket.owner].prepare_file_import_capacity(
                 block.format(&runtime.entries),
                 &block.shape(&runtime.entries),
@@ -651,15 +640,7 @@ impl WeightLoader {
             }
             runtime.cache.loading_bytes[ticket.owner] += ticket.bytes;
             ticket.allocated.set(true);
-            let allocated = cache::live_bytes(&runtime.blocks, ticket.owner)
-                + runtime.cache.loading_bytes[ticket.owner]
-                + runtime.cache.pools[ticket.owner].stats().cached_bytes as u64;
-            ensure!(
-                allocated <= runtime.cache.budgets[ticket.owner],
-                "concurrent physical cache budget exceeded"
-            );
-            runtime.cache.stats.peak_allocated_bytes[ticket.owner] =
-                runtime.cache.stats.peak_allocated_bytes[ticket.owner].max(allocated);
+            runtime.cache.charge(ticket.owner, allocated + ticket.bytes)?;
             (prepared, staging, ranges, encoded, decode, host)
         };
         let placement = ticket.placement.clone();
@@ -757,8 +738,7 @@ impl Drop for Ticket {
                 .inner
                 .runtime
                 .borrow()
-                .loading
-                .as_ref()
+                .loading()
                 .and_then(|l| l.uploads[self.owner].clone());
             let copied = if let Some(upload) = upload.filter(|s| s.uses_copy_stream()) {
                 upload.synchronize()
@@ -789,7 +769,7 @@ impl Drop for Ticket {
             ResidencyState::Absent
         };
         runtime.blocks[self.block].replica.state = state;
-        let stats = &mut runtime.loading.as_mut().unwrap().stats;
+        let stats = &mut runtime.loading_mut().stats;
         stats.pending_replicas -= 1;
         stats.cancelled_loads += 1;
     }
@@ -828,15 +808,8 @@ impl Request {
             published = true;
             runtime.cache.stats.reserved_bytes[ticket.owner] -= ticket.bytes;
             runtime.cache.loading_bytes[ticket.owner] -= ticket.bytes;
-            runtime.loading.as_mut().unwrap().stats.pending_replicas -= 1;
-            let slot = &mut runtime.blocks[ticket.block].replica;
-            let reload = slot.loads != 0;
-            slot.loads += 1;
-            slot.tensor = Some(value.clone());
-            slot.state = ResidencyState::Ready;
-            if reload {
-                runtime.cache.stats.reloads += 1;
-            }
+            runtime.loading_mut().stats.pending_replicas -= 1;
+            runtime.publish(ticket.block, value.clone());
         }
         for block in runtime.groups[self.group.id].blocks.clone() {
             ensure!(
@@ -851,7 +824,7 @@ impl Request {
         if published {
             runtime.loaded_groups += 1;
         }
-        runtime.loading.as_mut().unwrap().stats.prepared_groups += 1;
+        runtime.loading_mut().stats.prepared_groups += 1;
         Ok(PreparedGroup {
             lease: Some(GroupLease {
                 group: self.group.clone(),

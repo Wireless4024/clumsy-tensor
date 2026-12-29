@@ -1650,6 +1650,10 @@ async fn qat_master_expands_only_a_source_sized_budget() -> Result<()> {
             let report = result?;
             assert_eq!(report.weight_bytes["cpu"], 98);
             assert_eq!(report.weight_budgets["cpu"], 98);
+            placement.materialize_training().await?;
+            let cache = placement.stats()?.cache;
+            assert_eq!(cache.allocated_bytes, [98]);
+            assert_eq!(cache.peak_allocated_bytes, [98]);
         } else {
             assert!(result.unwrap_err().to_string().contains("budget"));
             assert_eq!(placement.stats()?.source.payload_bytes, 0);
