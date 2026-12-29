@@ -968,14 +968,8 @@ impl Backend for Placement {
             schema.state_info(&name)?.clone()
         } else {
             StateInfo {
-                name: name.clone(),
-                role: request.role,
-                dtype: request.dtype,
-                shape: request.shape.to_vec(),
                 encoding: hf_fp8.as_ref().map(|weight| weight.format),
-                policy: None,
-                gradient_dtype: None,
-                held: None,
+                ..StateInfo::dense(name.clone(), request.role, request.dtype, request.shape.to_vec())
             }
         };
         info.validate_gradient()?;

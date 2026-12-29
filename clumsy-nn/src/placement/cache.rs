@@ -643,7 +643,7 @@ impl Runtime {
                     self.source
                         .read_value_at(&value.source, &mut self.cache.source_buffer, offset)
                         .await?;
-                    super::blocks::format(value).validate_bytes(
+                    value.info.storage_format().validate_bytes(
                         &self.cache.source_buffer[offset..offset + value.source.len()],
                         &value.info.shape,
                     )?;

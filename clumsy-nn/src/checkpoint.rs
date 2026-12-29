@@ -183,16 +183,12 @@ impl<'a> SourceArchive<'a> {
                     "tensor conflicts with target alias: {name}"
                 );
                 let tensor = &other.tensors()[source];
-                state.push(StateInfo {
-                    name: name.clone(),
-                    role: crate::Role::Parameter,
-                    dtype: tensor.tensor_dtype()?,
-                    encoding: None,
-                    shape: tensor.shape.to_vec(),
-                    policy: None,
-                    gradient_dtype: None,
-                    held: None,
-                });
+                state.push(StateInfo::dense(
+                    name.clone(),
+                    crate::Role::Parameter,
+                    tensor.tensor_dtype()?,
+                    tensor.shape.to_vec(),
+                ));
             }
             Some(immutable_schema(&state, &manifest.aliases, &manifest.metadata)?)
         } else {

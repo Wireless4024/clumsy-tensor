@@ -172,14 +172,8 @@ impl<'a> GgufArchive<'a> {
                 },
             );
             state.push(crate::StateInfo {
-                name,
-                role: crate::Role::Parameter,
-                dtype,
                 encoding,
-                shape: t.shape.into_vec(),
-                policy: None,
-                gradient_dtype: None,
-                held: None,
+                ..crate::StateInfo::dense(name, crate::Role::Parameter, dtype, t.shape.into_vec())
             });
         }
         let schema = crate::checkpoint::immutable_schema(&state, &BTreeMap::new(), &BTreeMap::new())?;

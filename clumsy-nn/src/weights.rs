@@ -72,10 +72,10 @@ impl<'a> Weights<'a> {
                         "encoded GGUF mutable buffers are not implemented"
                     );
                     clumsy_tensor::QuantizedType::new(format, request.dtype)?;
-                    return Ok(StorageFormat::Encoded(format));
+                } else {
+                    ensure!(info.dtype == request.dtype, "GGUF dtype mismatch for {}", request.name);
                 }
-                ensure!(info.dtype == request.dtype, "GGUF dtype mismatch for {}", request.name);
-                return Ok(StorageFormat::Dense(info.dtype));
+                return Ok(info.storage_format());
             }
             Import::Cast(from, to)
                 if request.dtype == *to && physical.dtype == crate::checkpoint::file_dtype(*from)? =>

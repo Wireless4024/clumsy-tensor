@@ -380,7 +380,7 @@ impl WeightLoader {
                     let entry = &runtime.entries[i];
                     let (files, regions) = runtime.source.loading_value(
                         &entry.source,
-                        super::blocks::format(entry),
+                        entry.info.storage_format(),
                         entry.slots[owner].expect("planned source slot").offset,
                     )?;
                     ranges.extend(files);
@@ -674,7 +674,7 @@ impl WeightLoader {
                 let entry = &runtime.entries[i];
                 let (files, regions) = runtime.source.loading_value(
                     &entry.source,
-                    super::blocks::format(entry),
+                    entry.info.storage_format(),
                     entry.slots[ticket.owner].expect("planned source slot").offset,
                 )?;
                 ranges.extend(files);

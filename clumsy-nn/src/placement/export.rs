@@ -99,15 +99,7 @@ pub enum QatExport {
     TrainableOnly,
 }
 fn alignment(info: &StateInfo) -> usize {
-    if let Some(encoding) = info.encoding {
-        encoding.storage_alignment()
-    } else {
-        match info.dtype {
-            DType::FloatExpansion32 { .. } | DType::BigDecimal { .. } => 4,
-            DType::FloatExpansion64 { .. } => 8,
-            _ => info.dtype.size_in_bytes(),
-        }
-    }
+    info.storage_format().storage_alignment()
 }
 #[derive(Clone, Debug, Serialize)]
 pub struct ExportReport {
@@ -518,16 +510,7 @@ impl Placement {
                 } else {
                     let physical = runtime.source.tensor(name)?;
                     let dtype = physical.tensor_dtype()?;
-                    StateInfo {
-                        name: name.clone(),
-                        role: Role::Parameter,
-                        dtype,
-                        shape: physical.shape.to_vec(),
-                        encoding: None,
-                        policy: None,
-                        gradient_dtype: None,
-                        held: None,
-                    }
+                    StateInfo::dense(name.clone(), Role::Parameter, dtype, physical.shape.to_vec())
                 };
                 (info, ValueSource::Contiguous(runtime.source.range(name)?))
             };
@@ -1351,16 +1334,7 @@ async fn hf_values(
     let physical = source.tensors().clone();
     let mut values = BTreeMap::new();
     let mut weights = 0usize;
-    let info = |name: Rc<str>, dtype, shape| StateInfo {
-        name,
-        role: Role::Parameter,
-        dtype,
-        shape,
-        encoding: None,
-        policy: None,
-        gradient_dtype: None,
-        held: None,
-    };
+    let info = |name, dtype, shape| StateInfo::dense(name, Role::Parameter, dtype, shape);
     for (name, tensor) in physical {
         let range = source.range(&name)?;
         if imported {

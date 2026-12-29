@@ -57,6 +57,24 @@ pub struct StateInfo {
     pub held: Option<Held>,
 }
 impl StateInfo {
+    /// A whole dense tensor without training policy or gradient declarations.
+    pub fn dense(name: Rc<str>, role: Role, dtype: DType, shape: Vec<usize>) -> Self {
+        Self {
+            name,
+            role,
+            dtype,
+            shape,
+            encoding: None,
+            policy: None,
+            gradient_dtype: None,
+            held: None,
+        }
+    }
+    /// Physical representation, independent of the decoded dtype of encoded weights.
+    pub fn storage_format(&self) -> StorageFormat {
+        self.encoding
+            .map_or(StorageFormat::Dense(self.dtype), StorageFormat::Encoded)
+    }
     pub(crate) fn validate_gradient(&self) -> Result<()> {
         if let Some(dtype) = self.gradient_dtype {
             ensure!(
@@ -64,11 +82,8 @@ impl StateInfo {
                 "only parameters have gradient declarations: {}",
                 self.name
             );
-            let format = self
-                .encoding
-                .map_or(StorageFormat::Dense(self.dtype), StorageFormat::Encoded);
             ensure!(
-                format.supports_gradient_dtype(dtype),
+                self.storage_format().supports_gradient_dtype(dtype),
                 "unsupported gradient declaration for {}: {:?}",
                 self.name,
                 dtype

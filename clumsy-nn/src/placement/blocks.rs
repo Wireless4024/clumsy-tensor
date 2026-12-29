@@ -43,9 +43,7 @@ impl Block {
         if self.packed {
             StorageFormat::Dense(DType::U8)
         } else {
-            let info = &entries[self.members[0]].info;
-            info.encoding
-                .map_or(StorageFormat::Dense(info.dtype), StorageFormat::Encoded)
+            entries[self.members[0]].info.storage_format()
         }
     }
     pub fn shape<'a>(&self, entries: &'a [Entry]) -> Cow<'a, [usize]> {
@@ -62,20 +60,19 @@ impl Block {
         }
         // Both import paths validate each complete representation before the raw
         // block becomes ready. Region publication freezes all writable aliases.
-        let value =
-            unsafe { tensor.storage_region(offset..offset + entry.source.len(), format(entry), &entry.info.shape)? };
+        let value = unsafe {
+            tensor.storage_region(
+                offset..offset + entry.source.len(),
+                entry.info.storage_format(),
+                &entry.info.shape,
+            )?
+        };
         if entry.info.encoding.is_some() {
             value.with_dequant_dtype(entry.info.dtype)
         } else {
             Ok(value)
         }
     }
-}
-pub(super) fn format(entry: &Entry) -> StorageFormat {
-    entry
-        .info
-        .encoding
-        .map_or(StorageFormat::Dense(entry.info.dtype), StorageFormat::Encoded)
 }
 fn aligned(bytes: usize, alignment: usize) -> Result<usize> {
     Ok(bytes
@@ -84,7 +81,7 @@ fn aligned(bytes: usize, alignment: usize) -> Result<usize> {
         & !(alignment - 1))
 }
 fn alignment(entry: &Entry) -> usize {
-    ALIGNMENT.max(format(entry).storage_alignment())
+    ALIGNMENT.max(entry.info.storage_format().storage_alignment())
 }
 fn class(value: Residency) -> usize {
     match value {
