@@ -288,8 +288,8 @@ pub enum Drafter {
     /// The checkpoint's multi-token prediction head. The load fails when the
     /// checkpoint has none this load can use.
     Mtp,
-    /// A DSpark draft model, attached through
-    /// [`ModelLoadOptions::draft_model`]. The load fails without one.
+    /// A DSpark draft model from the checkpoint or [`ModelLoadOptions::draft_model`].
+    /// The load fails without one.
     Dspark,
 }
 /// Drafting policy of an inference load.
@@ -417,8 +417,7 @@ impl ModelLoadOptions {
     /// Move the drafter's weights from [`Self::draft_model`] into `source`, so
     /// the model's one placement loads them, and require that drafter from
     /// then on. A DSpark draft model's tensors take the scope
-    /// [`crate::dspark::SCOPE`], and its configuration goes into the index
-    /// metadata under [`crate::dspark::CONFIG_KEY`].
+    /// [`crate::dspark::SCOPE`], with a portable [`crate::dspark::CONFIG_KEY`] document.
     async fn attach_draft_model(&mut self, source: &mut SourceArchive<'_>, target: &TransformerConfig) -> Result<()> {
         let Some(path) = self.draft_model.take() else {
             return Ok(());
@@ -456,7 +455,7 @@ impl ModelLoadOptions {
                     })
                     .with_context(|| format!("take the DSpark draft model {}", path.display()))?;
                 ensure!(count != 0, "draft model {} has no tensors", path.display());
-                source.set_index_metadata(crate::dspark::CONFIG_KEY, config);
+                source.attach_metadata(crate::dspark::CONFIG_KEY, config)?;
                 self.drafting.drafter = Drafter::Dspark;
             }
             other => {

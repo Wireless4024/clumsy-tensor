@@ -528,6 +528,9 @@ JSON record with `format_version: 1`, normalized model configuration and an
 optional generation EOS override. The selected architecture name, including a
 supported text-tower alias, survives the round trip. Tensor shape/dtype/codec
 descriptors and tied aliases remain in the native state schema.
+Inference exports keep a loaded [Gemma assistant](decoding.md#gemma-4-assisted-decoding)
+or [DSpark head](decoding.md#dspark-draft-scoring) with its named configuration
+document. `Drafter::Auto` can activate it on reload for Gemma 4 and Qwen3.5.
 
 To get a config and its weights without constructing a model, open a local
 HF directory, native checkpoint file/index, or (with `ggml`) a supported GGUF:

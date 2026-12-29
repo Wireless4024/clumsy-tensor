@@ -122,31 +122,32 @@ impl Config {
         Ok(())
     }
     pub(super) fn attached(
-        source: &SourceArchive<'_>,
+        source: &mut SourceArchive<'_>,
         target: &Target,
         options: &ModelLoadOptions,
         format: KvFormat,
     ) -> Result<Option<Self>> {
-        if options.drafting.drafter == Drafter::None {
+        if options.mode != clumsy_nn::LoadMode::Inference || options.drafting.drafter == Drafter::None {
+            source.detach_metadata(KEY);
             return Ok(None);
         }
         ensure!(
             options.drafting.drafter != Drafter::Dspark,
             "Gemma requires a Gemma assistant, not DSpark"
         );
-        let Some(json) = source.index_metadata().get(KEY) else {
+        if source.metadata().document(KEY).is_none() {
             ensure!(
                 options.drafting.drafter != Drafter::Mtp,
                 "Gemma MTP requires an attached Gemma assistant"
             );
             return Ok(None);
-        };
+        }
         require_assistant_target(source)?;
         ensure!(
             !matches!(format, KvFormat::Fp8),
             "Gemma assistant requires independent KV row scales"
         );
-        let config: Self = serde_json::from_value(json.clone())?;
+        let config: Self = source.deserialize_metadata(KEY)?;
         config.validate(target)?;
         Ok(Some(config))
     }
@@ -171,7 +172,7 @@ pub(super) fn adopt(
         source.adopt(donor, |name| Some(format!("assistant.{name}").into()))? > 0,
         "empty Gemma assistant"
     );
-    source.set_index_metadata(KEY, json);
+    source.attach_metadata(KEY, json)?;
     Ok(())
 }
 

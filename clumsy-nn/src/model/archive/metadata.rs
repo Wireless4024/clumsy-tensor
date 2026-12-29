@@ -21,6 +21,7 @@ use std::{
     fmt,
     rc::Rc,
 };
+use transformer::NativeDocument;
 pub use transformer::{
     SamplingHints,
     TransformerCheckpointRecord,
@@ -60,6 +61,12 @@ pub struct ArchiveMetadata {
 impl ArchiveMetadata {
     pub(crate) const KEY: &str = "clumsy.metadata.v1";
 
+    /// Named documents with their type tags for cache identities, without the
+    /// flat GGUF header (which can include the entire tokenizer).
+    pub fn documents(&self) -> impl Serialize + '_ {
+        &self.documents
+    }
+
     pub fn document(&self, name: &str) -> Option<&MetadataValue> {
         match self.documents.get(name)? {
             Document::Json(v) | Document::Typed(v) => Some(v),
@@ -81,11 +88,7 @@ impl ArchiveMetadata {
     }
 
     fn check_name(&self, name: &str, host: &BTreeMap<String, Rc<str>>) -> Result<(), MetadataError> {
-        if self.namespace(name)
-            || host.contains_key(name)
-            || (name == TransformerCheckpointRecord::MODEL_CONFIG
-                && host.contains_key(TransformerCheckpointRecord::KEY))
-        {
+        if self.namespace(name) || NativeDocument::find(host, name)?.is_some() {
             return Err(MetadataError::Conflict { name: name.into() });
         }
         Ok(())
@@ -119,22 +122,12 @@ impl ArchiveMetadata {
     }
 
     pub(crate) fn encode(&self, host: &BTreeMap<String, Rc<str>>) -> crate::Result<Option<String>> {
-        // A transformer export supplies its selected config in the native
-        // record. The input HF sidecar is not a second output configuration.
-        let config = TransformerCheckpointRecord::MODEL_CONFIG;
-        if let Some(record) = host.get(TransformerCheckpointRecord::KEY)
-            && matches!(self.documents.get(config), Some(Document::Json(_)))
-        {
-            TransformerCheckpointRecord::model_config(record)?;
-            let mut selected = self.clone();
-            selected.documents.remove(config);
-            return selected.encode(host);
-        }
-        if self == &Self::default() {
+        let selected = NativeDocument::for_export(self, host)?;
+        if *selected == Self::default() {
             return Ok(None);
         }
-        self.check_documents(host)?;
-        let encoded = serde_json::to_string(self)?;
+        selected.check_documents(host)?;
+        let encoded = serde_json::to_string(selected.as_ref())?;
         // In particular, do not publish nested documents beyond the reader's depth limit.
         serde_json::from_str::<Self>(&encoded)?;
         Ok(Some(encoded))
@@ -173,10 +166,6 @@ impl std::error::Error for MetadataError {
             _ => None,
         }
     }
-}
-enum NativeDocument {
-    Literal(Rc<str>),
-    TransformerConfig(Rc<str>),
 }
 impl SourceArchive<'_> {
     /// Borrow the same typed inventory persisted by native exports and blocks.
@@ -235,20 +224,10 @@ impl SourceArchive<'_> {
         }
     }
 
-    fn embedded_document(&self, name: &str) -> Result<Option<NativeDocument>, MetadataError> {
-        let Some(host) = self.host_documents(name)? else {
-            return Ok(None);
-        };
-        let literal = host.metadata.get(name).cloned();
-        if name == TransformerCheckpointRecord::MODEL_CONFIG
-            && let Some(record) = host.metadata.get(TransformerCheckpointRecord::KEY)
-        {
-            if literal.is_some() {
-                return Err(MetadataError::Conflict { name: name.into() });
-            }
-            return Ok(Some(NativeDocument::TransformerConfig(record.clone())));
-        }
-        Ok(literal.map(NativeDocument::Literal))
+    /// Omit the attached document of a component excluded from this load and
+    /// its exports. This does not alter native host records or GGUF fields.
+    pub fn detach_metadata(&mut self, name: &str) {
+        self.metadata.documents.remove(name);
     }
 
     /// Attach a missing logical document without masking an embedded document or
@@ -279,7 +258,11 @@ impl SourceArchive<'_> {
         if self.metadata.namespace(name) {
             return de::header(&self.metadata.values, name);
         }
-        let embedded = self.embedded_document(name)?;
+        let host = self.host_documents(name)?;
+        let embedded = match host.as_ref() {
+            Some(saved) => NativeDocument::find(&saved.metadata, name)?,
+            None => None,
+        };
         if let Some(document) = self.metadata.documents.get(name) {
             if embedded.is_some() {
                 return Err(MetadataError::Conflict { name: name.into() });
@@ -291,15 +274,6 @@ impl SourceArchive<'_> {
             .map_err(|e| MetadataError::invalid(name, e));
         }
         let document = embedded.ok_or_else(|| MetadataError::Missing { name: name.into() })?;
-        match document {
-            NativeDocument::TransformerConfig(record) => {
-                let config =
-                    TransformerCheckpointRecord::model_config(&record).map_err(|e| MetadataError::invalid(name, e))?;
-                serde_json::from_value(config).map_err(|e| MetadataError::invalid(name, e))
-            }
-            NativeDocument::Literal(record) => {
-                serde_json::from_str(&record).map_err(|e| MetadataError::invalid(name, e))
-            }
-        }
+        document.deserialize().map_err(|e| MetadataError::invalid(name, e))
     }
 }

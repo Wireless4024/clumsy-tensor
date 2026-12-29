@@ -472,6 +472,7 @@ impl ModelLoadPlan {
         Ok(serde_json::to_value((
             self.config.source_json(self.options.images.is_some())?,
             self.archive.index_metadata(),
+            self.archive.metadata().documents(),
             self.archive.shards(),
             self.archive.tensors(),
         ))?)

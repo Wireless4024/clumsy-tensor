@@ -309,7 +309,7 @@ impl ModelConfig for Config {
     }
     fn load<'a>(
         &'a self,
-        source: SourceArchive<'a>,
+        mut source: SourceArchive<'a>,
         device: Device,
         options: ModelLoadOptions,
         format: KvFormat,
@@ -322,7 +322,7 @@ impl ModelConfig for Config {
                 "explicit SmolLM3 drafting requires resident weights"
             );
             let layout = WeightLayout::from_archive(&source)?;
-            let head_metadata = drafting::Head::metadata(&source, &options)?;
+            let head_metadata = drafting::Head::metadata(&mut source, &options)?;
             let profile = options.resolved_placement()?;
             let placement = Placement::from_profile_with_budget(
                 source.into_owned(),

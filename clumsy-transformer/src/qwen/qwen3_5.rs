@@ -732,7 +732,7 @@ impl Model {
     }
     async fn declare(
         config: Config,
-        source: SourceArchive<'_>,
+        mut source: SourceArchive<'_>,
         device: Device,
         weight_budget: u64,
         kv_format: KvFormat,
@@ -785,7 +785,8 @@ impl Model {
                 // A DSpark draft model's ID offsets are decoded on the host.
                 |name| name.strip_prefix(crate::dspark::SCOPE) == Some("d2t"),
             );
-        let head = HeadMetadata::read(&source)?;
+        let drafting = (options.mode == LoadMode::Inference).then_some(options.drafting);
+        let head = HeadMetadata::read(&mut source, drafting)?;
         let placement = Placement::from_archive(
             source.into_owned(),
             vec![PlacementOwner::new("model", device.clone(), weight_budget)],
@@ -815,13 +816,7 @@ impl Model {
             );
         }
         let norm = Norm::ordinary(config.norm, variables.pp("norm"), layout).await?;
-        let speculator = head
-            .attach(
-                (options.mode == LoadMode::Inference).then_some(options.drafting),
-                &root,
-                &config,
-            )
-            .await?;
+        let speculator = head.attach(&root, &config).await?;
         let layers = layers
             .into_iter()
             .enumerate()

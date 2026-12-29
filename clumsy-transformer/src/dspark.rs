@@ -52,8 +52,7 @@ use serde::Deserialize;
 /// The scope a DSpark draft model's tensors take in the archive of the model
 /// it drafts for.
 pub(crate) const SCOPE: &str = "dspark.";
-/// The index-metadata key of that archive which holds the draft model's
-/// `config.json`.
+/// The portable document holding the draft model's `config.json`.
 pub(crate) const CONFIG_KEY: &str = "clumsy.dspark.config";
 
 /// The `config.json` of a DSpark draft model, as the `speculators` library

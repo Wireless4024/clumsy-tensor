@@ -718,17 +718,9 @@ impl<'a> SourceArchive<'a> {
             }
         }
     }
+    /// Physical index fields, not logical sidecars attached to the weight inventory.
     pub fn index_metadata(&self) -> &BTreeMap<String, serde_json::Value> {
         &self.index_metadata
-    }
-    /// Record `value` under `key` in the index metadata, where a loader finds
-    /// what a component taken from another file needs beside its tensors.
-    pub fn set_index_metadata(&mut self, key: impl Into<String>, value: serde_json::Value) {
-        let key = key.into();
-        if matches!(key.as_str(), crate::STATE_METADATA_KEY | MODEL_METADATA_KEY) {
-            self.native = Rc::default();
-        }
-        self.index_metadata.insert(key, value);
     }
     pub fn tensors(&self) -> &BTreeMap<Rc<str>, SourceTensor> {
         &self.tensors
@@ -765,7 +757,7 @@ impl<'a> SourceArchive<'a> {
         }
         Ok(
             serde_json::json!({"files":files, "shards":self.shards, "tensors":self.tensors,
-            "metadata":self.index_metadata, "gguf":self.is_gguf()}),
+            "metadata":self.index_metadata, "documents":self.metadata.documents(), "gguf":self.is_gguf()}),
         )
     }
     pub fn stats(&self) -> ArchiveReadStats {

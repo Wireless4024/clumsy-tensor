@@ -166,10 +166,15 @@ mod tests {
         let invalid = serde_json::Value::Null;
         let err = assistant::adopt(&target, &mut source, gguf_source()?, invalid.clone()).unwrap_err();
         assert!(err.to_string().contains("safetensors"), "{err:#}");
-        source.set_index_metadata("gemma4_assistant.config", invalid);
-        let err = assistant::Config::attached(&source, &target, &Default::default(), crate::decoder::KvFormat::Bf16)
-            .err()
-            .expect("must reject a GGUF with an attached assistant");
+        source.attach_metadata("gemma4_assistant.config", invalid)?;
+        let err = assistant::Config::attached(
+            &mut source,
+            &target,
+            &Default::default(),
+            crate::decoder::KvFormat::Bf16,
+        )
+        .err()
+        .expect("must reject a GGUF with an attached assistant");
         assert!(err.to_string().contains("safetensors"), "{err:#}");
         Ok(())
     }

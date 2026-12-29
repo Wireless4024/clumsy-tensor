@@ -257,6 +257,42 @@ async fn block_streams_state_and_restores_aliases() -> Result<()> {
     Ok(())
 }
 
+#[clumsy_compute_macros::test]
+async fn attached_documents_distinguish_the_same_file_for_caching() -> Result<()> {
+    let fixture = Fixture::new("metadata-identity")?;
+    let mut source = SourceArchive::open(fixture.path.join("model.safetensors")).await?;
+    let mut other = source.fork();
+    source.attach_metadata("draft", serde_json::json!({"width": 1}))?;
+    other.attach_metadata("draft", serde_json::json!({"width": 2}))?;
+    assert_ne!(
+        source.file_generation_identity().await?,
+        other.file_generation_identity().await?
+    );
+    Ok(())
+}
+
+#[clumsy_compute_macros::test]
+async fn native_envelope_cannot_override_a_second_host_config() -> Result<()> {
+    let store = VarStore::new();
+    let record = TransformerCheckpointRecord::new(serde_json::json!({"width": 1}), None, None);
+    store.put_metadata(TransformerCheckpointRecord::KEY, serde_json::to_string(&record)?)?;
+    store.put_metadata(TransformerCheckpointRecord::MODEL_CONFIG, "{}")?;
+    assert!(store.to_safetensors().await.is_err());
+
+    let state = serde_json::json!({"format_version": 1, "state": [], "aliases": {}, "metadata": *store.metadata()});
+    let bytes = safetensors::serialize(
+        std::iter::empty::<(&str, safetensors::tensor::TensorView<'_>)>(),
+        Some([(STATE_METADATA_KEY.into(), state.to_string())].into()),
+    )?;
+    let source = SourceArchive::from_bytes(&bytes)?;
+    let error = TransformerCheckpointRecord::read_native(&source).err().unwrap();
+    assert!(matches!(
+        error.downcast_ref::<MetadataError>(),
+        Some(MetadataError::Conflict { .. })
+    ));
+    Ok(())
+}
+
 #[test]
 fn metadata_infers_lossless_storage_and_lets_serde_convert_on_request() -> Result<()> {
     use MetadataArray as A;

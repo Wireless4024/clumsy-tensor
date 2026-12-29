@@ -823,7 +823,7 @@ impl Model {
     }
     async fn declare(
         config: Config,
-        source: SourceArchive<'_>,
+        mut source: SourceArchive<'_>,
         device: Device,
         weight_budget: u64,
         kv_format: KvFormat,
@@ -845,7 +845,7 @@ impl Model {
                 "sliding attention requires a positive window"
             );
         }
-        let assistant = assistant::Config::attached(&source, &config, options, kv_format)?;
+        let assistant = assistant::Config::attached(&mut source, &config, options, kv_format)?;
         let gguf_layout = source.uses_gguf_layout()?;
         let prefix = decoder_scope(source.tensors());
         let import = Rc::new(if gguf_layout {
