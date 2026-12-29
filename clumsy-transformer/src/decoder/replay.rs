@@ -4,6 +4,38 @@
 use super::RecurrentId;
 use clumsy_nn::Tensor;
 
+pub(crate) fn resident_enabled(
+    device: &clumsy_nn::Device,
+    placement: &clumsy_nn::Placement,
+) -> clumsy_nn::Result<bool> {
+    Ok(!matches!(device, clumsy_nn::Device::Cpu)
+        && crate::model::graph_capture_enabled()?
+        && placement.is_resident_on(device)?)
+}
+
+/// Each decoder owns its history layout. A native recording, including any
+/// companion draft recording, belongs to one execution of that cache.
+macro_rules! decoder_cache {
+    ($cache:ty $(, |$this:ident| $reset:block)?) => {
+        #[cfg(any(feature = "cuda", feature = "hip"))]
+        impl $crate::decoder::replay::ReplayCache for $cache {
+            fn replay(&mut self) -> &mut $crate::decoder::replay::DecodeReplay { &mut self.replay }
+        }
+        impl $crate::decoder::CacheState for $cache {
+            fn storage(&self) -> &LaneStorage { &self.state }
+            fn storage_mut(&mut self) -> &mut LaneStorage { &mut self.state }
+            #[cfg(any(feature = "cuda", feature = "hip"))]
+            fn replay_stats(&self) -> $crate::decoder::ReplayStats { self.replay.stats }
+            #[cfg(any(feature = "cuda", feature = "hip"))]
+            fn reset_execution(&mut self) {
+                self.replay.invalidate();
+                $(let $this = self; $reset)?
+            }
+        }
+    };
+}
+pub(crate) use decoder_cache;
+
 /// Either bind independent past values, or select the committed half of
 /// each decoder-owned pair via a small, refreshable device vector.
 pub(crate) struct RecurrentInputs {

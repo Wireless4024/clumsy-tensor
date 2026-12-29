@@ -660,15 +660,21 @@ async fn directory_and_index_loading_share_forward_without_tokenizers() -> Resul
 
 #[clumsy_compute_macros::test]
 #[ignore = "generated HF fixtures: see clumsy-transformer/MANUAL_TESTS.md"]
-async fn qwen_native_aliases_preserve_prefix_and_delta_dtypes() -> Result<()> {
-    let path = fixture("qwen3_5");
+async fn native_aliases_preserve_decoder_scope_and_delta_dtypes() -> Result<()> {
+    for family in ["qwen3_5", "gemma4"] {
+        check_native_decoder_aliases(family).await?;
+    }
+    Ok(())
+}
+async fn check_native_decoder_aliases(family: &str) -> Result<()> {
+    let path = fixture(family);
     let mut source = SourceArchive::open(&path).await?;
     let store = clumsy_nn::VarStore::new();
     let names = source.tensors().keys().cloned().collect::<Vec<_>>();
     for (index, name) in names.iter().enumerate() {
         let canonical = format!("state.{index}");
         let value = source.load_tensor(name, &Device::Cpu).await?;
-        store.insert_parameter(&canonical, clumsy_nn::TensorMut::copy(&value).await?)?;
+        insert_dense(&store, name, &canonical, value).await?;
         let logical = name.strip_prefix("model.").map_or_else(
             || name.clone(),
             |suffix| format!("model.language_model.{suffix}").into(),
@@ -680,12 +686,14 @@ async fn qwen_native_aliases_preserve_prefix_and_delta_dtypes() -> Result<()> {
     let inventory = archive.inspect_state()?;
     assert_eq!(inventory.reads.payload_bytes, 0);
     assert_eq!(inventory.aliases.len(), names.len());
-    let delta = "model.language_model.layers.0.linear_attn.A_log";
-    assert!(archive.tensor(delta).is_err());
-    assert_eq!(
-        inventory.state_info(delta)?.dtype,
-        source.tensor("model.layers.0.linear_attn.A_log")?.tensor_dtype()?
-    );
+    if family == "qwen3_5" {
+        let delta = "model.language_model.layers.0.linear_attn.A_log";
+        assert!(archive.tensor(delta).is_err());
+        assert_eq!(
+            inventory.state_info(delta)?.dtype,
+            source.tensor("model.layers.0.linear_attn.A_log")?.tensor_dtype()?
+        );
+    }
     let config = TransformerConfig::from_json(serde_json::from_slice(&fs::read(path.join("config.json"))?)?)?;
     let device = Device::from_env()?;
     let bf16 = ModelLoadOptions {
@@ -756,6 +764,15 @@ async fn qwen_native_aliases_preserve_prefix_and_delta_dtypes() -> Result<()> {
     Ok(())
 }
 
+async fn insert_dense(store: &clumsy_nn::VarStore, logical: &str, canonical: &str, value: Tensor) -> Result<()> {
+    if logical.ends_with(".layer_scalar") {
+        store.insert_constant(canonical, value)?;
+    } else {
+        store.insert_parameter(canonical, clumsy_nn::TensorMut::copy(&value).await?)?;
+    }
+    Ok(())
+}
+
 #[clumsy_compute_macros::test]
 #[ignore = "generated HF fixtures: see clumsy-transformer/MANUAL_TESTS.md"]
 async fn pretrained_mixed_weights_select_compute_and_reset() -> Result<()> {
@@ -788,7 +805,7 @@ async fn pretrained_mixed_weights_select_compute_and_reset() -> Result<()> {
                     .await?,
                 )?;
             } else {
-                store.insert_parameter(&name, clumsy_nn::TensorMut::copy(&value).await?)?;
+                insert_dense(&store, &name, &name, value).await?;
             }
         }
         assert!(

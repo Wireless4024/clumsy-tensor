@@ -1,4 +1,6 @@
 //! Upload policies over model-declared groups, independent of architecture.
+pub(crate) mod text;
+pub(crate) mod tower;
 use super::ModelLoadOptions;
 use anyhow::{
     Context,

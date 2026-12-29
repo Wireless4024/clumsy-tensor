@@ -25,7 +25,6 @@
 // dense text and optional resident still-image input are included; no audio or MoE.
 use crate::decoder::{
     CacheLayout,
-    CacheState,
     DecoderStep,
     DeviceProposals,
     HistoryId,
@@ -45,16 +44,24 @@ use crate::gated_mlp::{
     self,
     Mlp,
 };
+use crate::model::text::{
+    self,
+    Declared,
+    TextLoad,
+    TextModel,
+    decoder_scope,
+};
+use crate::model::tower::{
+    self,
+    Tower,
+};
 use crate::model::{
     AdapterFuture,
     Architecture,
-    LoadedModel,
     Logits,
     ModelCapabilities,
     ModelConfig,
-    ModelLoadFuture,
     ModelLoadOptions,
-    ResidentLoading,
     TransformerConfig,
     TransformerModel,
 };
@@ -119,12 +126,7 @@ pub use vision::{
 
 /// Visual metadata retained without loading the tower. Native image loading
 /// validates it separately from the accepted text/projected-input configuration.
-#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
-pub struct ImageModelConfig {
-    pub vision: VisionConfig,
-    pub start_token_id: Option<u32>,
-    pub end_token_id: Option<u32>,
-}
+pub type ImageModelConfig = tower::ImageModelConfig<VisionConfig>;
 
 use crate::rotary::{
     self,
@@ -448,16 +450,6 @@ impl AttentionConfig {
 }
 struct ImageContext(Config);
 
-/// Constructor scope of the text decoder in the selected base. GGUF binds its
-/// physical tensor names to the same scopes as standalone text safetensors.
-fn decoder_scope<T>(tensors: &BTreeMap<Rc<str>, T>) -> &'static str {
-    if tensors.contains_key("model.language_model.embed_tokens.weight") {
-        "model.language_model"
-    } else {
-        "model"
-    }
-}
-
 fn supports(config: &Config) -> Result<()> {
     ensure!(
         config.decoder.model_type.as_ref() == "gemma4_text",
@@ -549,31 +541,7 @@ impl ModelConfig for Config {
             config.context("Gemma assistant needs its config.json")?,
         )
     }
-    fn as_any(&self) -> &dyn std::any::Any {
-        self
-    }
-    fn to_json(&self) -> Result<serde_json::Value> {
-        Ok(serde_json::to_value(self)?)
-    }
-    fn checkpoint_json(&self, images: bool) -> Result<serde_json::Value> {
-        let mut config = self.clone();
-        if !images {
-            config.decoder.image_model = None;
-        }
-        Ok(serde_json::to_value(config)?)
-    }
-    fn image_asset_filename(&self) -> Option<&'static str> {
-        self.decoder.image_model.as_ref().map(|_| "processor_config.json")
-    }
-    fn supports_image_training(&self) -> bool {
-        self.decoder.image_model.is_some()
-    }
-    fn vocab_size(&self) -> usize {
-        self.embedding.vocab_size
-    }
-    fn max_seq_len(&self) -> usize {
-        self.decoder.max_position_embeddings
-    }
+    text::text_config!(Model, "processor_config.json");
     fn evaluation_bos(&self) -> Result<Option<U24>> {
         let id = self.decoder.bos_token_id.context("missing Gemma bos_token_id")?;
         ensure!(
@@ -582,74 +550,74 @@ impl ModelConfig for Config {
         );
         Ok(Some(U24::checked(id).context("BOS exceeds U24 capacity")?))
     }
-    fn supports(&self) -> Result<()> {
-        supports(self)
-    }
     fn read_adapter<'a>(
         &'a self,
         weights: &'a SourceArchive<'_>,
         adapter: &'a crate::AdapterSource,
     ) -> AdapterFuture<'a> {
-        let decoder = decoder_scope(weights.tensors());
-        Box::pin(adapter.file().read_mapped(move |module| {
-            Ok(module
-                .strip_prefix("model.")
-                .and_then(|relative| crate::pretrained::text_decoder_target(decoder, relative))
-                .unwrap_or_else(|| module.to_owned()))
-        }))
-    }
-    fn load<'a>(
-        &'a self,
-        source: SourceArchive<'a>,
-        device: Device,
-        options: ModelLoadOptions,
-        kv_format: KvFormat,
-    ) -> ModelLoadFuture<'a> {
         Box::pin(async move {
-            if options.mode == clumsy_nn::LoadMode::Inference
-                && let Some(lora) = &options.lora
-            {
-                for scope in &lora.targets {
-                    ensure!(
-                        !scope.starts_with("model.vision_tower."),
-                        "Gemma inference adapters do not support vision tower target {scope}"
-                    );
-                }
-            }
-            let image_setup = if let Some(options) = &options.images {
+            let decoder = decoder_scope(weights)?;
+            adapter
+                .file()
+                .read_mapped(|module| {
+                    Ok(module
+                        .strip_prefix("model.")
+                        .and_then(|relative| crate::pretrained::text_decoder_target(decoder, relative))
+                        .unwrap_or_else(|| module.to_owned()))
+                })
+                .await
+        })
+    }
+}
+
+tower::image_backend!();
+impl Config {
+    fn prepare_features(
+        &self,
+        tokens: Vec<U24>,
+        features: Vec<ImageFeatures>,
+        _geometry: &[crate::image::ImageGeometry],
+    ) -> Result<PreparedPrompt> {
+        self.prepare_prompt(tokens, features)
+    }
+}
+
+impl TextModel for Model {
+    type Config = Config;
+    type Deferred = Option<Weight>;
+    async fn declare_text(
+        config: Config,
+        source: SourceArchive<'_>,
+        device: Device,
+        load: &TextLoad<'_>,
+    ) -> Result<(Declared<Self>, Self::Deferred)> {
+        let options = load.options;
+        if options.mode == clumsy_nn::LoadMode::Inference
+            && let Some(lora) = &options.lora
+        {
+            for scope in &lora.targets {
                 ensure!(
-                    !source.is_gguf(),
-                    "Gemma image input requires a safetensors visual tower"
+                    !scope.starts_with("model.vision_tower."),
+                    "Gemma inference adapters do not support vision tower target {scope}"
                 );
-                let metadata = self
-                    .decoder
-                    .image_model
-                    .as_ref()
-                    .context("Gemma visual configuration is missing")?;
-                let assets = options
-                    .assets
-                    .as_ref()
-                    .context("Gemma image processor assets are missing")?
-                    .clone();
-                let processor = ImageProcessor::from_json(serde_json::from_str(assets.processor_json())?)?;
-                metadata.vision.validate_processor(&processor)?;
+            }
+        }
+        let setup = Tower::prepare(
+            &source,
+            config.decoder.image_model.as_ref(),
+            options,
+            ImageProcessor::from_json,
+            |metadata, processor| {
+                metadata.vision.validate_processor(processor)?;
                 ensure!(
-                    metadata.vision.out_hidden_size == self.embedding.hidden_size,
+                    metadata.vision.out_hidden_size == config.embedding.hidden_size,
                     "Gemma visual/text geometry mismatch"
                 );
                 let start = metadata.start_token_id.context("Gemma boi_token_id is missing")?;
                 let end = metadata.end_token_id.context("Gemma eoi_token_id is missing")?;
-                let (image, vocab) = self.validate_image_input()?;
-                ensure!(
-                    [start, end].iter().all(|&id| (id as usize) < vocab),
-                    "Gemma image wrapper is outside the vocabulary"
-                );
+                let (image, vocab) = config.validate_image_input()?;
                 let constants = VisionEncoder::constant_dtypes(&metadata.vision, &source)?;
-                Some((
-                    metadata.vision.clone(),
-                    processor,
-                    assets,
-                    constants,
+                Ok((
                     crate::image::ImageTokens {
                         vocab_size: vocab,
                         image,
@@ -660,75 +628,41 @@ impl ModelConfig for Config {
                         end_text: "<image|>",
                         template_has_wrappers: false,
                     },
+                    (metadata.vision.clone(), constants),
                 ))
-            } else {
-                None
-            };
-            let loading = ResidentLoading::new(&source, &device, &options);
-            let (mut model, factors) =
-                Model::declare(self.clone(), source, device.clone(), u64::MAX, kv_format, &options).await?;
-            let placement = model.placement().clone();
-            let image_input = if let Some((vision, processor, assets, constants, tokens)) = image_setup {
-                let encoder = VisionEncoder::declare(vision, placement.clone(), device, &constants).await?;
-                Some(crate::image::ImageModel::bind(
-                    ImageRuntime {
-                        config: self.clone(),
-                        processor,
-                        encoder,
-                    },
-                    tokens,
-                    assets,
-                )?)
-            } else {
-                None
-            };
-            let profile = options.resolved_placement()?;
-            let training = loading
-                .materialize(&placement, Some(&profile), || {
-                    model.state_spec(model.kv_format).map(|(spec, ..)| spec)
-                })
-                .await?;
-            model.global_factors = weights::read_factors(factors).await?;
-            model.activation_checkpointing = options.activation_checkpointing;
-            if options.mode == clumsy_nn::LoadMode::Inference {
-                model.select_decode_replay()?;
-            }
-            Ok(LoadedModel::new(model, placement, training, &options)
-                .await?
-                .with_image_input(image_input))
-        })
+            },
+        )?;
+        let (model, factors) =
+            Self::declare(config, source, device.clone(), load.weight_budget, load.format, options).await?;
+        let placement = model.placement.clone();
+        let image_input = Tower::bind(
+            setup,
+            &model.config,
+            &placement,
+            device,
+            async |(vision, constants), placement, device| {
+                VisionEncoder::declare(vision, placement, device, &constants).await
+            },
+        )
+        .await?;
+        Ok((
+            Declared {
+                model,
+                placement,
+                image_input,
+            },
+            factors,
+        ))
     }
-}
-
-struct ImageRuntime {
-    config: Config,
-    processor: ImageProcessor,
-    encoder: VisionEncoder,
-}
-impl crate::image::ImageBackend for ImageRuntime {
-    fn max_context_tokens(&self) -> usize {
-        self.config.decoder.max_position_embeddings
+    fn state(&self) -> Result<StateSpec> {
+        self.state_spec(self.kv_format).map(|(spec, ..)| spec)
     }
-    fn plan(&self, sizes: &[[usize; 2]]) -> Result<crate::image::ImagePlan> {
-        self.processor.plan(sizes)
+    async fn finish(&mut self, factors: Self::Deferred) -> Result<()> {
+        self.global_factors = weights::read_factors(factors).await?;
+        Ok(())
     }
-    async fn encode(&self, images: &[crate::image::RgbImage], max_output_bytes: usize) -> Result<Vec<Tensor>> {
-        self.encoder
-            .encode(
-                &self
-                    .processor
-                    .prepare(images, self.encoder.device(), max_output_bytes)
-                    .await?,
-            )
-            .await
-    }
-    fn prepare(
-        &self,
-        tokens: Vec<U24>,
-        features: Vec<ImageFeatures>,
-        _geometry: &[crate::image::ImageGeometry],
-    ) -> Result<PreparedPrompt> {
-        self.config.prepare_prompt(tokens, features)
+    async fn select_replay(&mut self, _: &Placement) -> Result<()> {
+        self.select_decode_replay()
     }
 }
 impl TransformerModel for Model {
@@ -783,48 +717,7 @@ pub struct Model {
     rotary_slots: Box<[usize]>,
 }
 impl Model {
-    pub async fn load(path: impl AsRef<Path>, device: Device) -> Result<Self> {
-        Self::load_with_placement(path, device, u64::MAX, None).await
-    }
-    /// Weight budgets account for immutable device replicas, not activations or
-    /// KV. Select `Residency::Streamed` and host-byte retention in the existing
-    /// PlacementProfile; completed groups are explicitly trimmed after use.
-    pub async fn load_with_placement(
-        path: impl AsRef<Path>,
-        device: Device,
-        weight_budget: u64,
-        profile: Option<&PlacementProfile>,
-    ) -> Result<Self> {
-        let (config, weights) = crate::open_archive::<Config>(path).await?;
-        Self::from_archive(config, weights, device, weight_budget, profile).await
-    }
-    pub async fn from_archive(
-        config: Config,
-        source: SourceArchive<'_>,
-        device: Device,
-        weight_budget: u64,
-        profile: Option<&PlacementProfile>,
-    ) -> Result<Self> {
-        let options = crate::model::ModelLoadOptions::default();
-        let loading = crate::model::ResidentLoading::new(&source, &device, &options);
-        let (mut model, factors) = Self::declare(
-            config,
-            source,
-            device,
-            weight_budget,
-            ARCHITECTURE.capabilities.default_kv_format,
-            &options,
-        )
-        .await?;
-        loading
-            .materialize(&model.placement, profile, || {
-                model.state_spec(model.kv_format).map(|(spec, ..)| spec)
-            })
-            .await?;
-        model.global_factors = weights::read_factors(factors).await?;
-        model.select_decode_replay()?;
-        Ok(model)
-    }
+    text::placed_loader!();
     async fn declare(
         config: Config,
         mut source: SourceArchive<'_>,
@@ -851,7 +744,7 @@ impl Model {
         }
         let assistant = assistant::Config::attached(&mut source, &config, options, kv_format)?;
         let gguf_layout = source.uses_gguf_layout()?;
-        let prefix = decoder_scope(source.tensors());
+        let prefix = decoder_scope(&source)?;
         let import = Rc::new(if gguf_layout {
             weights::Import::from_gguf_layout(&config, &source, prefix)?
         } else {
@@ -980,7 +873,7 @@ impl Model {
                 ple_norm,
                 ple_group,
                 layers: layers.into_boxed_slice(),
-                activation_checkpointing: false,
+                activation_checkpointing: options.activation_checkpointing,
                 norm,
                 replay_weights,
                 native_replay: false,
@@ -992,11 +885,8 @@ impl Model {
         ))
     }
     fn select_decode_replay(&mut self) -> Result<()> {
-        self.native_replay = self.assistant.is_none()
-            && self.replay_weights
-            && !matches!(self.device, Device::Cpu)
-            && crate::model::graph_capture_enabled()?
-            && self.placement.is_resident_on(&self.device)?;
+        self.native_replay =
+            self.assistant.is_none() && self.replay_weights && replay::resident_enabled(&self.device, &self.placement)?;
         Ok(())
     }
     pub fn config(&self) -> &Config {
@@ -1034,28 +924,7 @@ struct Verified {
     tokens: Box<[U24]>,
     hidden: Option<Tensor>,
 }
-#[cfg(any(feature = "cuda", feature = "hip"))]
-impl replay::ReplayCache for Cache {
-    fn replay(&mut self) -> &mut replay::DecodeReplay {
-        &mut self.replay
-    }
-}
-impl CacheState for Cache {
-    #[cfg(any(feature = "cuda", feature = "hip"))]
-    fn replay_stats(&self) -> crate::decoder::ReplayStats {
-        self.replay.stats
-    }
-    #[cfg(any(feature = "cuda", feature = "hip"))]
-    fn reset_execution(&mut self) {
-        self.replay.invalidate();
-    }
-    fn storage(&self) -> &LaneStorage {
-        &self.state
-    }
-    fn storage_mut(&mut self) -> &mut LaneStorage {
-        &mut self.state
-    }
-}
+replay::decoder_cache!(Cache);
 impl Model {
     fn state_spec(&self, format: KvFormat) -> Result<(StateSpec, Vec<HistoryId>, Option<RecurrentId>)> {
         let c = &self.config;

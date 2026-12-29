@@ -82,6 +82,8 @@ pub(crate) use loading::{
     ResidentLoading,
     TranscriptionSource,
     materialize_streaming,
+    text,
+    tower,
 };
 pub(crate) use registry::{
     AdapterFuture,
@@ -664,6 +666,7 @@ impl LoadedModel {
         model: M,
         placement: Placement,
         training: Option<VarStore>,
+        image_input: Option<Rc<dyn ImageInput>>,
         options: &ModelLoadOptions,
     ) -> Result<Self> {
         if let Some(progress) = &options.progress {
@@ -673,12 +676,8 @@ impl LoadedModel {
             runtime: runtime::runtime(model, options.lanes).await?,
             placement,
             training,
-            image_input: None,
+            image_input,
         })
-    }
-    pub(crate) fn with_image_input(mut self, image_input: Option<Rc<dyn ImageInput>>) -> Self {
-        self.image_input = image_input;
-        self
     }
 }
 impl AutoTransformerModel {
