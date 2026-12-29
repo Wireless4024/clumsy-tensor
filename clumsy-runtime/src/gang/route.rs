@@ -961,6 +961,15 @@ impl Route {
         self.apart.as_deref()
     }
 
+    /// Host capacity reserved at this end, even when card-to-card traffic
+    /// bypasses it. Shared routes map the same two backings at both ends.
+    pub fn host_staging_bytes(&self) -> u64 {
+        [&self.inward, &self.outward]
+            .into_iter()
+            .map(|lane| lane.memory.stats().allocated_bytes as u64)
+            .sum()
+    }
+
     /// Payload bytes this end has sent or landed, including host slots,
     /// byte streams and card memory. Counts each chunk once here, not the
     /// underlying copies or protocol messages. Its peer counts it too.
@@ -1003,7 +1012,8 @@ impl Route {
         let slot = self.free.borrow_mut().get_mut(number).and_then(Option::take);
         let mut slot =
             slot.ok_or_else(|| io::Error::other(format!("a credit names slot {credit}, which is not there to lend")))?;
-        slot.set_range(0..length)?;
+        let start = slot.range().start;
+        slot.set_range(start..start + length)?;
         Ok((number, slot, twin))
     }
 
@@ -1861,9 +1871,17 @@ mod tests {
     #[test]
     fn transfers_of_every_length_cross_both_ways_in_memory_and_in_the_session() -> io::Result<()> {
         crate::block_on(async {
+            // Keep an unrelated local pool full throughout both directions.
+            let local = ReadBuffers::regions(2 * CHUNK, CHUNK)?;
+            let mut source = local.acquire(CHUNK)?;
+            let mut destination = local.acquire(CHUNK)?;
+            assert!(local.try_acquire(1)?.is_none());
             let (out, back) = (payload(9 * CHUNK + 5, 1), payload(9 * CHUNK + 5, 2));
             for choice in [RouteChoice::Shared, RouteChoice::Staged] {
                 let (here, there) = pair(choice).await?;
+                assert_eq!(here.inward.slots().allocations().count(), 1);
+                assert_eq!(here.host_staging_bytes(), 32 << 20);
+                assert!(!here.outward.slots().owns(&source));
                 for (round, bytes) in [0, 1, CHUNK - 1, CHUNK, CHUNK + 1, 9 * CHUNK + 5]
                     .into_iter()
                     .enumerate()
@@ -1871,16 +1889,25 @@ mod tests {
                     let (out, back) = (&out[..bytes], &back[..bytes]);
                     let (mut landed, mut returned) = (HostLanding::new(bytes), HostLanding::new(bytes));
                     let label = [round as u8];
-                    try_join4(
-                        here.send(&label, &out),
-                        there.receive(&label, bytes, &mut landed),
-                        there.send(&label, &back),
-                        here.receive(&label, bytes, &mut returned),
+                    source.as_bytes_mut().fill(round as u8);
+                    let (crossing, copied) = futures_util::future::join(
+                        try_join4(
+                            here.send(&label, &out),
+                            there.receive(&label, bytes, &mut landed),
+                            there.send(&label, &back),
+                            here.receive(&label, bytes, &mut returned),
+                        ),
+                        crate::transfer(source, destination),
                     )
-                    .await?;
+                    .await;
+                    crossing?;
+                    copied.result?;
+                    (source, destination) = (copied.source, copied.destination);
+                    assert_eq!(destination.as_bytes(), source.as_bytes());
                     assert!(landed.into_bytes() == out, "{bytes} bytes out, {choice:?}");
                     assert!(returned.into_bytes() == back, "{bytes} bytes back, {choice:?}");
                 }
+                assert_eq!(local.stats().free_bytes, 0);
                 // Every slot is where a later transfer finds it.
                 for route in [&here, &there] {
                     assert_eq!(route.inward.memory.stats().checked_out, 0);

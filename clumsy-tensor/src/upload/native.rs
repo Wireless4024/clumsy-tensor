@@ -9,6 +9,7 @@ use clumsy_gpu_driver::{
     Buffer,
     Completion,
     GpuBackend,
+    HostSlot,
     OwnedTransfer,
     PinnedHost,
     Stream,
@@ -32,14 +33,10 @@ use std::{
 #[cfg(test)]
 pub(crate) mod tests;
 
-fn pool<B: GpuBackend>(
-    stream: &Rc<Stream<B>>,
-    bytes: usize,
-    cached: Option<TransferPool<B>>,
-) -> Result<TransferPool<B>> {
+fn staging<B: GpuBackend>(stream: &Rc<Stream<B>>, bytes: usize, cached: Option<HostSlot<B>>) -> Result<HostSlot<B>> {
     Ok(match cached {
-        Some(pool) => pool,
-        None => TransferPool::new(stream.clone(), bytes, 1)?,
+        Some(slot) => slot,
+        None => TransferPool::new(stream.clone(), bytes, 1)?.acquire(bytes)?,
     })
 }
 
@@ -47,13 +44,12 @@ pub(super) fn write<B: GpuBackend>(
     buffer: &Buffer<B, u8>,
     owner: Tensor,
     bytes: &[u8],
-    cached: Option<TransferPool<B>>,
+    cached: Option<HostSlot<B>>,
 ) -> Result<OwnedTransfer<B>> {
     let destination = buffer.lease_write(0..bytes.len())?.keep_alive(owner);
-    let pool = pool(buffer.stream(), bytes.len(), cached)?;
-    let mut host = pool.acquire(bytes.len())?;
+    let mut host = staging(buffer.stream(), bytes.len(), cached)?;
     host.as_bytes_mut().copy_from_slice(bytes);
-    Ok(pool.upload_leased(host, destination)?)
+    Ok(host.pool().upload_leased(host, destination)?)
 }
 
 type PacketTransfer<B> = Completion<B, (PinnedHost<B>, Buffer<B, u8>)>;
@@ -78,7 +74,7 @@ impl<B: GpuBackend, T> Drop for Submitted<B, T> {
 pub(super) async fn scatter<B: NativeLoader>(
     stream: &Rc<Stream<B>>,
     modules: &RefCell<Modules<B>>,
-    cached: Option<TransferPool<B>>,
+    cached: Option<HostSlot<B>>,
     layout: PacketLayout,
     sources: &[&[u8]],
     destinations: Box<[WriteLease<B>]>,
@@ -100,8 +96,7 @@ pub(super) async fn scatter<B: NativeLoader>(
         .iter()
         .map(|lease| Ok(lease.device_ptr(stream)?))
         .collect::<Result<Box<[_]>>>()?;
-    let pool = pool(stream, layout.bytes, cached)?;
-    let mut host = pool.acquire(layout.bytes)?;
+    let mut host = staging(stream, layout.bytes, cached)?;
     let bytes = host.as_bytes_mut();
     // SAFETY: MaybeUninit<u8> has the same layout. This exclusive reborrow
     // covers the initialized staging slice; encode only writes initialized

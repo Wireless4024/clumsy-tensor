@@ -188,7 +188,7 @@ pub async fn upload_many(uploads: &mut [Upload<'_>]) -> Result<()> {
             native::scatter(
                 device.stream(),
                 device.modules(),
-                device.staging_pool(layout.bytes)?,
+                device.staging_slot(layout.bytes)?,
                 layout,
                 &sources,
                 leases,
@@ -214,7 +214,7 @@ pub async fn upload_many(uploads: &mut [Upload<'_>]) -> Result<()> {
             native::scatter(
                 device.stream(),
                 device.modules(),
-                device.staging_pool(layout.bytes)?,
+                device.staging_slot(layout.bytes)?,
                 layout,
                 &sources,
                 leases,
@@ -243,13 +243,13 @@ async fn write_bytes(allocation: &mut Allocation, owner: Tensor, bytes: &[u8]) -
         #[cfg(feature = "cuda")]
         Allocation::Cuda(data) => {
             let buffer = data.data.as_ref().expect("nonempty allocation");
-            drop(native::write(buffer, owner, bytes, data.device.staging_pool(bytes.len())?)?.await?);
+            drop(native::write(buffer, owner, bytes, data.device.staging_slot(bytes.len())?)?.await?);
             Ok(())
         }
         #[cfg(feature = "hip")]
         Allocation::Hip(data) => {
             let buffer = data.data.as_ref().expect("nonempty allocation");
-            drop(native::write(buffer, owner, bytes, data.device.staging_pool(bytes.len())?)?.await?);
+            drop(native::write(buffer, owner, bytes, data.device.staging_slot(bytes.len())?)?.await?);
             Ok(())
         }
         #[cfg(feature = "dynamic")]
@@ -271,8 +271,8 @@ struct PacketLayout {
 }
 impl PacketLayout {
     // One DATA workgroup per descriptor. Bound long copies to 16 rounds of
-    // 256 aligned 16-byte transfers without growing any packet that fits
-    // a 64 KiB staging slot. A split adds a descriptor, not another upload.
+    // 256 aligned 16-byte transfers. A split adds a descriptor to the same
+    // packet, not another host-to-device submission.
     const REGION_LIMIT: u32 = 64 * 1024;
 
     fn new(lengths: impl Iterator<Item = usize>) -> Option<Self> {

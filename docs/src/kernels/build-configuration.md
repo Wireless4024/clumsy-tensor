@@ -204,6 +204,17 @@ represent later data or cache conditions. Fork overhead is measured separately
 for each multi-worker domain or the global pool. Inline, single-worker and
 already-on-worker calls use the fixed rule.
 
+## Ordinary GPU transfer cache
+
+`clumsy.transfer.cache_mib` sets the retained host memory **per CUDA or HIP
+execution owner** in whole MiB (1–1024, default `32`). A single packet can use
+up to half the cache, or 16 MiB by default. To reduce the host and pinned
+reservations to 2 MiB per owner, build the application with
+`CLUMSY_CONFIG_SET='clumsy.transfer.cache_mib=2'`. Tensor reads this at compile
+time, not at device open. Rebuild the host application, not the kernel images. See
+[borrowed transfers](../runtime/completion.md#borrowed-transfers) for misses
+and independent budgets.
+
 ## How a checkpoint is read
 
 `clumsy.mesh.checkpoint.read` selects how a process of a

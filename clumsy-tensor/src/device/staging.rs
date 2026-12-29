@@ -2,6 +2,7 @@
 use crate::Result;
 use clumsy_gpu_driver::{
     GpuBackend,
+    HostSlot,
     Stream,
     TransferPool,
 };
@@ -10,9 +11,9 @@ use std::{
     rc::Rc,
 };
 
-const SLOT_BYTES: usize = 64 * 1024;
-const SLOTS: usize = 32;
-pub(super) const CAPACITY: u64 = (SLOT_BYTES * SLOTS) as u64;
+const CACHE_MIB: usize = clumsy_compute_macros::clumsy_config_literal!("clumsy.transfer.cache_mib", [1..=1024], 32);
+pub(super) const CAPACITY: u64 = (CACHE_MIB << 20) as u64;
+const LIMIT: usize = CAPACITY as usize / 2;
 
 pub(super) struct Staging<B: GpuBackend> {
     stream: Rc<Stream<B>>,
@@ -25,27 +26,23 @@ impl<B: GpuBackend> Staging<B> {
             pool: RefCell::new(None),
         }
     }
-    pub(super) fn pool(&self, bytes: usize) -> Result<Option<TransferPool<B>>> {
+    pub(super) fn try_acquire(&self, bytes: usize) -> Result<Option<HostSlot<B>>> {
         let mut cached = self.pool.borrow_mut();
-        if let Some(pool) = cached.as_ref() {
+        if bytes == 0 || bytes > LIMIT || self.stream.has_capture_frame() {
             anyhow::ensure!(
-                !pool.stats().failed,
+                cached.as_ref().is_none_or(|pool| !pool.stats().failed),
                 "execution owner's transfer staging has a failed submission"
             );
-        }
-        if bytes == 0 || bytes > SLOT_BYTES {
             return Ok(None);
         }
         if cached.is_none() {
-            *cached = Some(TransferPool::new(self.stream.clone(), SLOT_BYTES, SLOTS)?);
+            let memory = clumsy_runtime::buf::ReadBuffers::regions(CAPACITY as usize, LIMIT)?;
+            *cached = Some(TransferPool::over(self.stream.clone(), memory)?);
         }
         let pool = cached.as_ref().expect("initialized staging pool");
-        // Selection and the following transfer submission occur in the same
-        // local poll. With every slot busy the caller transfers without this
-        // pool, through temporary staging or a read straight into its buffer:
-        // the retained cache does not grow and no possibly forgotten lease is
-        // waited for.
-        Ok((pool.stats().checked_out < SLOTS).then(|| pool.clone()))
+        // Reserve now, not a check followed by another search on submission.
+        // Fragmentation and forgotten leases are misses, never reasons to wait.
+        Ok(pool.try_acquire(bytes)?)
     }
 }
 
@@ -59,26 +56,22 @@ mod tests {
         let weak = Rc::downgrade(&device);
         let stream = device.new_stream()?;
         let cache = Staging::new(stream.clone());
-        assert!(cache.pool(0)?.is_none());
-        assert!(cache.pool(SLOT_BYTES + 1)?.is_none());
+        assert!(cache.try_acquire(0)?.is_none());
+        assert!(cache.try_acquire(LIMIT + 1)?.is_none());
         assert!(cache.pool.borrow().is_none());
-        let first = cache.pool(4)?.expect("small transfer");
-        assert_eq!(first.stats().pinned_bytes as u64, CAPACITY);
-        let mut held = Vec::with_capacity(SLOTS);
-        for _ in 0..SLOTS {
-            let next = cache.pool(8)?.expect("available cached slot");
-            assert!(first.shares_memory(&next));
-            held.push(next.acquire(8)?);
+        let first = cache.try_acquire(LIMIT)?.expect("half the arena");
+        let other = cache.try_acquire(LIMIT)?.expect("exact requests are not halved");
+        assert!(cache.try_acquire(4)?.is_none(), "full cache must not grow or wait");
+        assert_eq!(first.pool().stats().pinned_bytes as u64, CAPACITY);
+        println!("{} cached={CAPACITY} max_packet={LIMIT}", B::BACKEND.name());
+        assert_eq!(first.pool().allocations().count(), 1);
+        drop(other);
+        for bytes in [65536, 65552, LIMIT] {
+            let reused = cache.try_acquire(bytes)?.expect("returned region");
+            assert_eq!(reused.range(), LIMIT..LIMIT + bytes);
+            assert!(first.allocation().same_allocation(&reused.allocation()));
         }
-        assert_eq!(first.stats().checked_out, SLOTS);
-        assert!(cache.pool(4)?.is_none(), "full cache must not grow or wait");
-        drop(held.pop());
-        let reused = cache.pool(SLOT_BYTES)?.expect("returned slot");
-        assert!(first.shares_memory(&reused));
-        assert_eq!(reused.stats().pinned_bytes as u64, CAPACITY);
-        let returned = reused.acquire(SLOT_BYTES)?;
-        assert!(cache.pool(4)?.is_none(), "reused slot restores the retained limit");
-        drop((held, returned, first, reused, stream, device));
+        drop((first, stream, device));
         assert!(weak.upgrade().is_some(), "cache retains its execution owner");
         drop(cache);
         assert!(weak.upgrade().is_none(), "cache must not form an owner cycle");

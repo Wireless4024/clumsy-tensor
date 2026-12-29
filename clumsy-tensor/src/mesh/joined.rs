@@ -184,6 +184,11 @@ impl GangExchange {
         self.attempt.finish().err_into()
     }
 
+    /// Host credit reservations mapped by this member, once per peer.
+    pub fn host_staging_bytes(&self) -> u64 {
+        self.counted(Route::host_staging_bytes)
+    }
+
     /// Total payload sent and received within this gang, over every route.
     pub fn payload_bytes(&self) -> u64 {
         self.counted(Route::payload_bytes)

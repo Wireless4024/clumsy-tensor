@@ -79,6 +79,63 @@ async fn producers_keep_capacity_and_initialization_separate() -> Result<()> {
     Ok(())
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires native io_uring fixed-buffer registration"]
+fn model_reads_reuse_registered_regions_alongside_a_producer() -> Result<()> {
+    use clumsy_runtime::{
+        Backend,
+        Runtime,
+        fs::File,
+    };
+    use clumsy_tensor::{
+        DType,
+        FileRange,
+        StorageFormat,
+    };
+    let device = Device::from_env()?;
+    let mut runtime = Runtime::builder().backend(Backend::IoUring).build()?;
+    runtime.block_on(async {
+        let file = File::open(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("Cargo.toml")
+                .as_path(),
+        )
+        .await?;
+        let expected = file.metadata().await?;
+        let ranges = [0..113, 113..320].map(|destination| FileRange {
+            file: file.clone(),
+            expected,
+            options: Default::default(),
+            offset: destination.start as u64,
+            destination,
+            format: StorageFormat::Dense(DType::U8),
+        });
+        let buffers = HostBuffers::regions(device.clone(), 4 * 8192, 2 * 8192)?;
+        assert_eq!(buffers.allocated_bytes(), 4 * 8192);
+        let mut other = buffers.acquire::<u32>(2049)?;
+        other.writer().try_push(43)?;
+        let mut fixed_bytes = 0;
+        for _ in 0..2 {
+            let loaded = buffers
+                .read_ranges(320, &ranges, |report, failed| {
+                    assert!(!failed);
+                    fixed_bytes += report.io.fixed.completed_bytes;
+                })
+                .await?;
+            let bytes = &include_bytes!("../Cargo.toml")[..320];
+            assert_eq!(&*loaded.as_slice(), bytes);
+            if !matches!(device, Device::Cpu) {
+                let tensor = loaded.upload(&[320]).await?;
+                assert_eq!(tensor.to_device(&Device::Cpu).await?.as_slice::<u8>()?, bytes);
+            }
+        }
+        assert_eq!(fixed_bytes, 640);
+        assert_eq!(&*other.as_slice(), &[43]);
+        Ok(())
+    })
+}
+
 #[cfg(any(feature = "cuda", feature = "hip"))]
 async fn native(device: Device) -> Result<()> {
     for copy_stream in [false, true] {

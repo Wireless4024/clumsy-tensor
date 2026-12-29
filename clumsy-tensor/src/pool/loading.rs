@@ -29,8 +29,10 @@ use clumsy_runtime::{
     buf::ReadBuffers,
     fs::{
         File,
+        FixedIo,
         Metadata,
         ReadRequest,
+        RegisteredBuffers,
         read_batch,
     },
 };
@@ -158,7 +160,7 @@ impl Part<'_> {
         let start = self.source.destination.start + self.local * if self.expand_scales { 4 } else { 1 };
         start..start + self.output_bytes()
     }
-    fn request(mut self, buffer: Slot) -> Result<ReadRequest<Self, Slot>> {
+    fn request(mut self, buffer: Slot, buffers: &HostBuffers) -> Result<ReadRequest<Self, Slot>> {
         let buffer = if self.expand_scales {
             let (input, spare) = buffer.split_at(self.bytes)?;
             self.spare = Some(spare);
@@ -169,7 +171,9 @@ impl Part<'_> {
         let file = self.source.file.clone();
         let offset = self.source.offset + self.local as u64;
         let expected = self.source.expected;
-        Ok(ReadRequest::new(self, file, offset, buffer).checked(expected))
+        Ok(ReadRequest::new(self, file, offset, buffer)
+            .checked(expected)
+            .registered(buffers.registration(), FixedIo::Prefer))
     }
     fn complete(mut self, buffer: Slot) -> Result<(Self, Slot)> {
         let mut buffer = if let Some(spare) = self.spare.take() {
@@ -246,6 +250,7 @@ fn observe_read(
 /// Split final backing into disjoint destinations, then restore it only after all
 /// exact reads and representation checks succeed. Gaps retain zero-filled leases.
 pub(super) async fn read_host_regions(
+    buffers: &HostBuffers,
     mut host: Slot,
     ranges: &[FileRange],
     encoded: &[Fp8FileRegion],
@@ -272,7 +277,7 @@ pub(super) async fn read_host_regions(
         let (region, rest) = tail.split_at(part.output_bytes())?;
         tail = rest;
         cursor = start + part.output_bytes();
-        requests.push(part.request(region)?);
+        requests.push(part.request(region, buffers)?);
     }
     regions.push((cursor, tail));
     let mut reads = read_batch(requests);
@@ -370,14 +375,16 @@ impl UploadStream {
     }
 }
 
-/// Fixed host slots shared by file reads, producers and GPU readback.
-/// CUDA/HIP register each slot once at setup; CPU slots are not GPU-registered.
+/// Local host regions shared by file reads, producers and GPU readback.
+/// CUDA/HIP register each mapping once at setup; file registration is lazy and
+/// independent. A registration unavailable on the current ring permits ordinary I/O.
 /// Setup and native allocation can block; file and DMA completion are awaitable.
 /// Owners remain local. Exhaustion fails without growing or allocating more slots.
 pub struct HostBuffers {
     pub(super) device: Device,
     slot_bytes: usize,
-    slots: usize,
+    allocated_bytes: usize,
+    file_registration: std::cell::OnceCell<RegisteredBuffers>,
     pub(super) kind: Buffers,
 }
 pub use HostBuffers as FileLoadBuffers;
@@ -401,31 +408,19 @@ impl HostBuffers {
         Self::on_stream(&UploadStream::new(device, _copy_stream)?, slot_bytes, slots)
     }
     pub fn on_stream(upload: &UploadStream, slot_bytes: usize, slots: usize) -> Result<Self> {
-        let kind = match &upload.kind {
-            UploadKind::Cpu => Buffers::Cpu(ReadBuffers::new(slot_bytes, slots)?),
-            #[cfg(feature = "cuda")]
-            UploadKind::Cuda(stream) => {
-                Buffers::Cuda(clumsy_gpu_driver::TransferPool::new(stream.clone(), slot_bytes, slots)?)
-            }
-            #[cfg(feature = "hip")]
-            UploadKind::Hip(stream) => {
-                Buffers::Hip(clumsy_gpu_driver::TransferPool::new(stream.clone(), slot_bytes, slots)?)
-            }
-        };
-        Ok(Self {
-            device: upload.device.clone(),
-            slot_bytes,
-            slots,
-            kind,
-        })
+        Self::over(upload, ReadBuffers::new(slot_bytes, slots)?)
     }
-    #[cfg(not(target_arch = "wasm32"))]
-    /// Slots that another owner made and keeps the leases of, such as the ones a
-    /// gang route shares with its peer: a card registers them once here, and a
-    /// transfer takes the slot its owner [lends](Self::lend). Nothing is
-    /// acquired from these buffers while their owner holds every lease.
+    /// Independent exact leases on a single backing, in 8 KiB units. Unlike
+    /// numbered slots, the count depends on live lengths and fragmentation.
+    /// `bytes` must be a multiple of 8 KiB; `limit` bounds one request.
+    pub fn regions(device: Device, bytes: usize, limit: usize) -> Result<Self> {
+        Self::over(&UploadStream::new(device, false)?, ReadBuffers::regions(bytes, limit)?)
+    }
+    /// Register the original mappings. A gang supplies a registration-only
+    /// view here; its credits remain the only source of leases.
     pub(crate) fn over(upload: &UploadStream, memory: ReadBuffers) -> Result<Self> {
-        let (slot_bytes, slots) = (memory.slot_bytes(), memory.slots());
+        let slot_bytes = memory.slot_bytes();
+        let allocated_bytes = memory.stats().allocated_bytes;
         let kind = match &upload.kind {
             UploadKind::Cpu => Buffers::Cpu(memory),
             #[cfg(feature = "cuda")]
@@ -436,9 +431,22 @@ impl HostBuffers {
         Ok(Self {
             device: upload.device.clone(),
             slot_bytes,
-            slots,
+            allocated_bytes,
+            file_registration: Default::default(),
             kind,
         })
+    }
+    pub(crate) fn registration(&self) -> &RegisteredBuffers {
+        self.file_registration.get_or_init(|| match &self.kind {
+            Buffers::Cpu(pool) => RegisteredBuffers::new(pool.allocations()),
+            #[cfg(feature = "cuda")]
+            Buffers::Cuda(pool) => RegisteredBuffers::new(pool.allocations()),
+            #[cfg(feature = "hip")]
+            Buffers::Hip(pool) => RegisteredBuffers::new(pool.allocations()),
+        })
+    }
+    pub(crate) fn registered(&self) -> Option<&RegisteredBuffers> {
+        self.file_registration.get()
     }
     fn upload_stream(&self) -> UploadStream {
         let kind = match &self.kind {
@@ -489,7 +497,8 @@ impl HostBuffers {
             Ok(Self {
                 device,
                 slot_bytes: self.slot_bytes,
-                slots: self.slots,
+                allocated_bytes: self.allocated_bytes,
+                file_registration: Default::default(),
                 kind,
             })
         }
@@ -566,7 +575,7 @@ impl HostBuffers {
         }
     }
     pub fn allocated_bytes(&self) -> usize {
-        self.slot_bytes * self.slots
+        self.allocated_bytes
     }
     pub fn peak_checked_out(&self) -> usize {
         match &self.kind {
@@ -875,7 +884,7 @@ impl FileImport {
                 let part = parts.next().unwrap();
                 let (region, rest) = tail.split_at(part.output_bytes())?;
                 tail = rest;
-                requests.push(part.request(region)?);
+                requests.push(part.request(region, buffers)?);
             }
             drop(tail);
             let mut reads = read_batch(requests);
@@ -983,24 +992,24 @@ fn upload_region(
             Ok(None)
         }
         #[cfg(feature = "cuda")]
-        Slot::Cuda(host, pool) => {
+        Slot::Cuda(host) => {
             let buffer = block
                 .cuda()?
                 .data
                 .as_ref()
                 .expect("nonempty import")
                 .slice(destination)?;
-            Ok(Some(Upload::Cuda(pool.upload(host, buffer)?)))
+            Ok(Some(Upload::Cuda(host.pool().upload(host, buffer)?)))
         }
         #[cfg(feature = "hip")]
-        Slot::Hip(host, pool) => {
+        Slot::Hip(host) => {
             let buffer = block
                 .hip()?
                 .data
                 .as_ref()
                 .expect("nonempty import")
                 .slice(destination)?;
-            Ok(Some(Upload::Hip(pool.upload(host, buffer)?)))
+            Ok(Some(Upload::Hip(host.pool().upload(host, buffer)?)))
         }
     }
 }

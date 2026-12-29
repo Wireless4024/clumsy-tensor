@@ -14,6 +14,7 @@ use crate::{
     WriteLease,
 };
 use alloc::{
+    boxed::Box,
     collections::VecDeque,
     rc::Rc,
     vec::Vec,
@@ -73,7 +74,7 @@ impl<B: GpuBackend> Drop for Registration<B> {
 struct Pool<B: GpuBackend> {
     stream: Rc<Stream<B>>,
     memory: ReadBuffers,
-    _registrations: Vec<Registration<B>>,
+    _registrations: Box<[Registration<B>]>,
     failure: Cell<bool>,
 }
 /// Requested slot bytes, not OS page rounding or native registration overhead.
@@ -157,8 +158,9 @@ impl<B: GpuBackend> TransferPool<B> {
         })
     }
     fn register(stream: Rc<Stream<B>>, memory: ReadBuffers) -> Result<Self> {
-        let mut registered = Vec::with_capacity(memory.slots());
-        for allocation in memory.allocations() {
+        let allocations = memory.allocations();
+        let mut registered = Vec::with_capacity(allocations.size_hint().0);
+        for allocation in allocations {
             let (pointer, bytes) = (allocation.address(), allocation.len());
             stream.context().bind_to_thread()?;
             unsafe {
@@ -174,7 +176,7 @@ impl<B: GpuBackend> TransferPool<B> {
             inner: Rc::new(Pool {
                 stream,
                 memory,
-                _registrations: registered,
+                _registrations: registered.into_boxed_slice(),
                 failure: Cell::new(false),
             }),
         })
@@ -225,15 +227,21 @@ impl<B: GpuBackend> TransferPool<B> {
     }
     /// Temporary slot exhaustion is separate from device/binding failures.
     pub fn try_acquire(&self, bytes: usize) -> Result<Option<HostSlot<B>>> {
+        self.lease(|memory| memory.try_acquire(bytes))
+    }
+    /// Accept a shorter contiguous prefix for streaming, never for a packet.
+    pub fn try_acquire_up_to(&self, bytes: usize) -> Result<Option<HostSlot<B>>> {
+        self.lease(|memory| memory.try_acquire_up_to(bytes))
+    }
+    fn lease(
+        &self,
+        take: impl FnOnce(&ReadBuffers) -> std::io::Result<Option<ReadBuffer>>,
+    ) -> Result<Option<HostSlot<B>>> {
         if self.inner.failure.get() {
             return Err(Error::Invalid("transfer pool has a failed submission"));
         }
         self.inner.stream.context().bind_to_thread()?;
-        let buffer = self
-            .inner
-            .memory
-            .try_acquire(bytes)
-            .map_err(|_| Error::Invalid("staging slot exceeds capacity"))?;
+        let buffer = take(&self.inner.memory).map_err(|_| Error::Invalid("staging region exceeds capacity"))?;
         Ok(buffer.map(|buffer| HostSlot {
             buffer,
             pool: self.inner.clone(),
@@ -266,7 +274,9 @@ impl<B: GpuBackend> TransferPool<B> {
     /// Captured static uploads reuse their recorded allocation and bytes without
     /// acquiring a staging slot during replay.
     pub async fn clone_htod_async<T: MemoryValue>(&self, values: &[T]) -> Result<Buffer<B, T>> {
-        self.stream().clone_htod_staged(values, Some(self)).await
+        self.stream()
+            .clone_htod_staged(values, |bytes| self.acquire(bytes).map(Some))
+            .await
     }
     /// Read into uninitialized host memory through this pool's registered staging.
     /// No DMA writes to dst; it is touched only after completion. Source and slot
@@ -283,10 +293,14 @@ impl<B: GpuBackend> TransferPool<B> {
     pub async unsafe fn download_raw_async(&self, source: Buffer<B, u8>, dst: *mut [u8]) -> Result<()> {
         // SAFETY: the caller supplies this source's initialization and the full
         // writable destination required by the shared staged readback path.
-        unsafe { self.stream().download_raw_staged(source, dst, Some(self)).await }
+        unsafe {
+            self.stream()
+                .download_raw_staged(source, dst, |bytes| self.acquire(bytes).map(Some))
+                .await
+        }
     }
-    /// Copy exact device extents through one shared host slot, chunking at the
-    /// fixed slot capacity. Each source DMA completes before the destination
+    /// Copy exact device extents through shared host regions, chunking at the
+    /// available streaming capacity. Each source DMA completes before the destination
     /// reads the same bytes; there is no CPU payload copy between the two legs.
     /// Each call processes one chunk at a time, without pipelining the DMA legs.
     /// Buffers must belong to their respective pool streams. Both are retained
@@ -313,10 +327,11 @@ impl<B: GpuBackend> TransferPool<B> {
         }
         let mut done = 0;
         while done < source.len() {
-            let count = self.inner.memory.slot_bytes().min(source.len() - done);
-            let (host, _source) = self
-                .download(self.acquire(count)?, source.slice(done..done + count)?)?
-                .await?;
+            let slot = self
+                .try_acquire_up_to(source.len() - done)?
+                .ok_or(Error::Unsupported("staging regions are still leased"))?;
+            let count = slot.len();
+            let (host, _source) = self.download(slot, source.slice(done..done + count)?)?.await?;
             let host = other.adopt(host)?;
             let completed = other.upload(host, destination.slice(done..done + count)?)?.await?;
             drop(completed);
@@ -645,6 +660,39 @@ pub struct HostSlot<B: GpuBackend> {
     pool: Rc<Pool<B>>,
 }
 impl<B: GpuBackend> HostSlot<B> {
+    /// The registration that owns this lease, not a new allocation.
+    pub fn pool(&self) -> TransferPool<B> {
+        TransferPool {
+            inner: self.pool.clone(),
+        }
+    }
+    /// Upload through this exact reservation on its own stream.
+    pub async fn clone_htod_async<T: MemoryValue>(self, values: &[T]) -> Result<Buffer<B, T>> {
+        self.pool()
+            .stream()
+            .clone_htod_staged(values, |bytes| self.exact(bytes))
+            .await
+    }
+    /// Read back through this exact reservation on its own stream.
+    ///
+    /// # Safety
+    /// The initialization and writable destination requirements of
+    /// [`TransferPool::download_raw_async`] apply here too.
+    pub async unsafe fn download_raw_async(self, source: Buffer<B, u8>, dst: *mut [u8]) -> Result<()> {
+        // SAFETY: the caller provides the shared staged readback contract.
+        unsafe {
+            self.pool()
+                .stream()
+                .download_raw_staged(source, dst, |bytes| self.exact(bytes))
+                .await
+        }
+    }
+    fn exact(self, bytes: usize) -> Result<Option<Self>> {
+        if self.len() != bytes {
+            return Err(Error::Invalid("staging region and transfer extents differ"));
+        }
+        Ok(Some(self))
+    }
     /// The lease by itself, for the owner that [lent](TransferPool::lend) it.
     pub fn into_buffer(self) -> ReadBuffer {
         self.buffer

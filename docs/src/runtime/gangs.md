@@ -1261,6 +1261,14 @@ it is asked for and fills the next chunk while a finished one is on its way,
 and a card copies the chunks it has heard of one behind the other; they land
 in the order they were asked for.
 
+Budget four numbered 4 MiB host regions per direction per peer, independent of
+the ordinary GPU cache. `World::host_staging_bytes()` counts the two lane
+mappings once per peer in this process (32 MiB). When both ends share them,
+count the pair only once for physical host memory. A credit can still authorize
+a peer write even if the local card is idle. Local transfers cannot use these
+regions. Each participating card registers a lane's backing on first use;
+direct card copies do not stage their payload here.
+
 Two members whose session joins **one address** are on one host and in one
 network namespace. Each lends the other four slots of memory that both map,
 made once while the session opens. A chunk is written into a slot and read

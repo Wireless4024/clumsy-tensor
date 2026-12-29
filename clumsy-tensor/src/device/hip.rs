@@ -119,11 +119,11 @@ impl HipDevice {
             context,
         }))
     }
-    pub(crate) fn staging_pool(
+    pub(crate) fn staging_slot(
         &self,
         bytes: usize,
-    ) -> Result<Option<clumsy_gpu_driver::TransferPool<clumsy_gpu_driver::Hip>>> {
-        self.0.staging.pool(bytes)
+    ) -> Result<Option<clumsy_gpu_driver::HostSlot<clumsy_gpu_driver::Hip>>> {
+        self.0.staging.try_acquire(bytes)
     }
     /// Submit one typed entry of any module with a code object for this GPU on
     /// this device's stream, ordered with every tensor operation. The decision is

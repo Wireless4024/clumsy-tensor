@@ -83,11 +83,11 @@ impl PinnedTensor {
             let host = pool
                 .try_acquire_slot(count)?
                 .expect("new final backing has one free slot");
-            match super::loading::read_host_regions(host, ranges, encoded, observe).await? {
+            match super::loading::read_host_regions(&pool, host, ranges, encoded, observe).await? {
                 #[cfg(feature = "cuda")]
-                super::host::Slot::Cuda(host, _) => Bytes::Cuda(host.freeze()),
+                super::host::Slot::Cuda(host) => Bytes::Cuda(host.freeze()),
                 #[cfg(feature = "hip")]
-                super::host::Slot::Hip(host, _) => Bytes::Hip(host.freeze()),
+                super::host::Slot::Hip(host) => Bytes::Hip(host.freeze()),
                 _ => unreachable!("pinned backing requires a native owner"),
             }
         };

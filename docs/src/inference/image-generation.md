@@ -623,12 +623,11 @@ Already-submitted GPU work still has to finish before its buffers can be release
 
 ## Resource settings
 
-Each GPU execution owner lazily retains 32 registered 64 KiB transfer slots for
-small uploads and readbacks. Phase admission includes that planned 2 MiB once
+GPU owners lazily retain a [transfer cache](../kernels/build-configuration.md#ordinary-gpu-transfer-cache)
+for uploads and readbacks. Phase admission counts its capacity (32 MiB by default) once
 per distinct owner in both host and pinned totals, including before first use.
-The same slots are reused across the serial image components and released with
-the owner after the request. Larger transfers and exhausted slots use temporary
-staging rather than enlarging the retained pool.
+Serial image components reuse the same mapping until the owner is released.
+Temporary staging for cache misses is outside that retained budget.
 
 The local configuration accepts these optional limits:
 

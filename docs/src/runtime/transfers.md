@@ -80,6 +80,13 @@ destinations remain supported. Offsets and lengths are checked U32 byte quantiti
 packets outside that domain use ordinary joined writes. A single nonempty region
 and Dynamic providers also use ordinary writes. Empty batches do no transfer.
 
+The [owner's cache](completion.md#borrowed-transfers) must fit the **whole packet**.
+For example, eight 512 KiB inputs take 4 MiB plus 1,040 bytes: one header and
+64 descriptors, one per 64 KiB of work. This fits the default 32 MiB cache.
+With an 8 MiB cache the packet exceeds the 4 MiB per-request limit and needs
+temporary staging. Either way it stays one upload and one scatter, not a series
+of 64 KiB uploads.
+
 Successful completion proves every copy finished. Cancellation or a backend
 error can leave changed values; the operation does not roll back a batch. Native
 cancellation drains submitted work before releasing staging or destination
@@ -90,9 +97,11 @@ policy can add a stream wait when the temporary scatter packet is freed.
 
 ## Direct producer uploads
 
-`HostBuffers` exposes the same
-fixed slots used by file loading. Select a CUDA/HIP owner at setup to register
-the host allocation once, then write final output directly into a typed lease:
+Use `HostBuffers::regions(device, bytes, limit)` for variable-size producers
+sharing [one mapping](file-io.md#stable-buffers-and-disjoint-regions), or `new`
+and `with_copy_stream` for a fixed number of slots. These explicit budgets do
+not grow on exhaustion. Select a CUDA/HIP owner at setup to register the host
+memory once, then write final output directly into a typed lease:
 
 ```rust
 use clumsy_tensor::{Device, HostBuffers};

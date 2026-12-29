@@ -2,12 +2,14 @@
 use super::{
     IoBuf,
     IoBufMut,
+    region::Regions,
 };
-use crate::sync::pool::{
-    Lease,
-    Pool,
+use crate::sync::{
+    LocalSemaphore,
+    OwnedPermit,
 };
 use std::{
+    cell::RefCell,
     io,
     ops::Range,
     rc::Rc,
@@ -23,6 +25,18 @@ struct Memory {
 #[derive(Clone)]
 pub struct BufferAllocation(Rc<Memory>);
 impl BufferAllocation {
+    fn from_mapping(mut mapping: memmap2::MmapMut) -> Self {
+        Self(Rc::new(Memory {
+            pointer: mapping.as_mut_ptr(),
+            length: mapping.len(),
+            _mapping: mapping,
+        }))
+    }
+
+    fn anonymous(bytes: usize) -> io::Result<Self> {
+        Ok(Self::from_mapping(memmap2::MmapOptions::new().len(bytes).map_anon()?))
+    }
+
     pub fn same_allocation(&self, other: &Self) -> bool {
         Rc::ptr_eq(&self.0, &other.0)
     }
@@ -37,27 +51,94 @@ impl BufferAllocation {
     }
 }
 struct Buffers {
-    memory: Vec<Rc<Memory>>,
-    /// The slots to lease. A view that [leases none](ReadBuffers::unleased) has no pool.
-    available: Option<Pool<Rc<Memory>>>,
-    bytes: usize,
+    memory: Box<[BufferAllocation]>,
+    unit: usize,
+    units: usize,
+    limit: usize,
+    regions: RefCell<Regions>,
+    // Only equal-size reservations can promise a region to a waiter.
+    permits: Option<LocalSemaphore>,
+}
+
+struct Reservation {
+    owner: Rc<Buffers>,
+    units: Range<usize>,
+    _permit: Option<OwnedPermit>,
+}
+
+impl Reservation {
+    fn allocation(&self) -> &BufferAllocation {
+        let memory = &self.owner.memory;
+        &memory[if memory.len() == 1 { 0 } else { self.units.start }]
+    }
+}
+
+impl Drop for Reservation {
+    fn drop(&mut self) {
+        // Release the borrow before dropping the permit: a wake can reenter.
+        self.owner.regions.borrow_mut().release(self.units.clone());
+    }
 }
 /// Requested allocation accounting, not RSS, page rounding or GPU registration.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ReadBufferStats {
     pub allocated_bytes: usize,
+    /// Maximum simultaneous minimum-size reservations, not registration count.
     pub slots: usize,
+    pub free_bytes: usize,
     pub checked_out: usize,
     pub peak_checked_out: usize,
 }
-/// One fixed byte budget shared by every clone. A split lease retains its original
-/// slot until its last region is released. Allocation and registration are not
-/// repeated for each read, and exhaustion never allocates a fallback buffer.
+/// A local budget of numbered reservations or variable, contiguous regions.
+/// Clones share availability. A split retains just its original reservation
+/// until the last view retires; no acquisition grows the pool.
 #[derive(Clone)]
 pub struct ReadBuffers {
     inner: Rc<Buffers>,
+    can_lease: bool,
 }
 impl ReadBuffers {
+    /// Allocation quantum for variable regions. Padding never enters an I/O request.
+    pub const REGION_BYTES: usize = 8 << 10;
+
+    /// One stable mapping. A request must fit `limit` even in an empty pool.
+    pub fn regions(bytes: usize, limit: usize) -> io::Result<Self> {
+        let unit = Self::REGION_BYTES;
+        if limit == 0 || limit > bytes || bytes > isize::MAX as usize || !bytes.is_multiple_of(unit) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid staging arena or region limit",
+            ));
+        }
+        Ok(Self::from_memory(
+            Box::new([BufferAllocation::anonymous(bytes)?]),
+            unit,
+            bytes / unit,
+            limit,
+            None,
+        ))
+    }
+
+    fn from_memory(
+        memory: Box<[BufferAllocation]>,
+        unit: usize,
+        units: usize,
+        limit: usize,
+        permits: Option<LocalSemaphore>,
+    ) -> Self {
+        Self {
+            inner: Rc::new(Buffers {
+                memory,
+                unit,
+                units,
+                limit,
+                regions: RefCell::new(Regions::new(units)),
+                permits,
+            }),
+            can_lease: true,
+        }
+    }
+
     fn sized(slot_bytes: usize, slots: usize) -> io::Result<()> {
         if slot_bytes == 0
             || slots == 0
@@ -71,26 +152,25 @@ impl ReadBuffers {
         }
         Ok(())
     }
+    /// Reserve `slots` numbered regions. Preserve alignment for odd strides
+    /// without charging unrequested padding to the budget.
     pub fn new(slot_bytes: usize, slots: usize) -> io::Result<Self> {
         Self::sized(slot_bytes, slots)?;
-        let mut memory = Vec::with_capacity(slots);
-        for _ in 0..slots {
-            let mut mapping = memmap2::MmapOptions::new().len(slot_bytes).map_anon()?;
-            let pointer = mapping.as_mut_ptr();
-            memory.push(Rc::new(Memory {
-                _mapping: mapping,
-                pointer,
-                length: slot_bytes,
-            }));
-        }
-        let available = Some(Pool::new(memory.iter().cloned()));
-        Ok(Self {
-            inner: Rc::new(Buffers {
-                memory,
-                available,
-                bytes: slot_bytes,
-            }),
-        })
+        #[cfg(target_os = "linux")]
+        let aligned = slot_bytes.is_multiple_of(crate::pages::page_size());
+        #[cfg(not(target_os = "linux"))]
+        let aligned = slot_bytes.is_multiple_of(align_of::<u128>());
+        let count = if aligned { 1 } else { slots };
+        let memory = (0..count)
+            .map(|_| BufferAllocation::anonymous(slot_bytes * slots / count))
+            .collect::<io::Result<Box<[_]>>>()?;
+        Ok(Self::from_memory(
+            memory,
+            slot_bytes,
+            slots,
+            slot_bytes,
+            Some(LocalSemaphore::new(slots)),
+        ))
     }
     /// Slots that are views of one file which another process maps too: slot `i` is the bytes
     /// `i * slot_bytes..(i + 1) * slot_bytes` of `file`, which holds at least all of them.
@@ -103,61 +183,42 @@ impl ReadBuffers {
     #[cfg(target_os = "linux")]
     pub unsafe fn mapped(file: &std::fs::File, slot_bytes: usize, slots: usize) -> io::Result<Self> {
         Self::sized(slot_bytes, slots)?;
-        // SAFETY: the page size is asked of the system and changes nothing.
-        let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as usize;
-        if !slot_bytes.is_multiple_of(page) {
+        if !slot_bytes.is_multiple_of(crate::pages::page_size()) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "a slot of a mapped file is a whole number of pages",
             ));
         }
-        let mut memory = Vec::with_capacity(slots);
-        for slot in 0..slots {
-            let mut options = memmap2::MmapOptions::new();
-            options.offset((slot * slot_bytes) as u64).len(slot_bytes);
-            // SAFETY: the caller keeps the file's length and the other process out of a leased slot.
-            let mut mapping = unsafe { options.map_mut(file)? };
-            let pointer = mapping.as_mut_ptr();
-            memory.push(Rc::new(Memory {
-                _mapping: mapping,
-                pointer,
-                length: slot_bytes,
-            }));
-        }
-        let available = Some(Pool::new(memory.iter().cloned()));
-        Ok(Self {
-            inner: Rc::new(Buffers {
-                memory,
-                available,
-                bytes: slot_bytes,
-            }),
-        })
+        // SAFETY: the caller keeps the file's length and orders peer access by slot.
+        let mapping = unsafe { memmap2::MmapOptions::new().len(slot_bytes * slots).map_mut(file)? };
+        Ok(Self::from_memory(
+            Box::new([BufferAllocation::from_mapping(mapping)]),
+            slot_bytes,
+            slots,
+            slot_bytes,
+            Some(LocalSemaphore::new(slots)),
+        ))
     }
     /// The same slots with none to acquire: for an owner that registers their memory once or
     /// tells whether a lease is of them, while every lease is still made by `self` and goes
     /// back to it. Every slot counts as checked out there, and an acquisition fails.
     pub fn unleased(&self) -> Self {
         Self {
-            inner: Rc::new(Buffers {
-                memory: self.inner.memory.clone(),
-                available: None,
-                bytes: self.inner.bytes,
-            }),
+            inner: self.inner.clone(),
+            can_lease: false,
         }
     }
-    /// Which slot `buffer` is a region of, counted as the slots were made. `None` for a
-    /// buffer of other slots.
+    /// The original slot number (first unit for variable regions), even after splitting.
     pub fn number(&self, buffer: &ReadBuffer) -> Option<usize> {
-        self.inner
-            .memory
-            .iter()
-            .position(|memory| Rc::ptr_eq(memory, &buffer.lease))
+        self.owns(buffer).then_some(buffer.lease.units.start)
     }
+    /// Largest exact request. For variable regions this spans multiple units.
     pub fn slot_bytes(&self) -> usize {
-        self.inner.bytes
+        self.inner.limit
     }
+    /// Number of allocation units, not the number of mappings.
     pub fn slots(&self) -> usize {
-        self.inner.memory.len()
+        self.inner.units
     }
     fn check(&self, bytes: usize) -> io::Result<()> {
         if bytes > self.slot_bytes() {
@@ -168,59 +229,121 @@ impl ReadBuffers {
         }
         Ok(())
     }
-    fn leased(&self, lease: Lease<Rc<Memory>>, bytes: usize) -> ReadBuffer {
-        ReadBuffer {
-            lease: Rc::new(lease),
-            bounds: 0..self.slot_bytes(),
-            range: 0..bytes,
-        }
+    fn take(&self, bytes: usize, flexible: bool, permit: Option<OwnedPermit>) -> Option<ReadBuffer> {
+        let unit = self.inner.unit;
+        let wanted = bytes.div_ceil(unit).max(1);
+        let units = self.inner.regions.borrow_mut().take(wanted, flexible)?;
+        let start = if self.inner.memory.len() == 1 {
+            units.start * unit
+        } else {
+            0
+        };
+        let len = bytes.min(units.len() * unit);
+        // A numbered reservation may be refilled to its full length. No
+        // variable-size lease can expose the allocator's rounding slack.
+        let bound = if permit.is_some() { unit } else { len };
+        Some(ReadBuffer {
+            lease: Rc::new(Reservation {
+                owner: self.inner.clone(),
+                units,
+                _permit: permit,
+            }),
+            bounds: start..start + bound,
+            range: start..start + len,
+        })
     }
+    /// Take the whole request or return `None` without waiting for other owners.
     pub fn try_acquire(&self, bytes: usize) -> io::Result<Option<ReadBuffer>> {
         self.check(bytes)?;
-        let lease = self.inner.available.as_ref().and_then(Pool::try_acquire);
-        Ok(lease.map(|lease| self.leased(lease, bytes)))
+        if !self.can_lease {
+            return Ok(None);
+        }
+        let permit = if let Some(permits) = &self.inner.permits {
+            let Some(permit) = permits.try_acquire() else {
+                return Ok(None);
+            };
+            Some(permit)
+        } else {
+            None
+        };
+        Ok(self.take(bytes, false, permit))
+    }
+    /// Stream a prefix. A variable arena offers up to half the free units
+    /// (at least one if available), capped by the largest run and request limit.
+    /// A numbered pool lends one reservation, never a fraction of a credit.
+    pub fn try_acquire_up_to(&self, bytes: usize) -> io::Result<Option<ReadBuffer>> {
+        let bytes = bytes.min(self.slot_bytes());
+        if self.inner.permits.is_some() || !self.can_lease {
+            return self.try_acquire(bytes);
+        }
+        Ok(self.take(bytes, true, None))
     }
     pub fn acquire(&self, bytes: usize) -> io::Result<ReadBuffer> {
         self.try_acquire(bytes)?
             .ok_or_else(|| io::Error::new(io::ErrorKind::WouldBlock, "read buffer capacity exhausted"))
     }
+    /// Wait only on a numbered pool whose owner drives the outstanding work.
+    /// Variable regions and registration-only views never queue for capacity.
     pub async fn acquire_async(&self, bytes: usize) -> io::Result<ReadBuffer> {
         self.check(bytes)?;
-        let Some(available) = &self.inner.available else {
-            return Err(io::Error::new(
-                io::ErrorKind::WouldBlock,
-                "read buffer slots are leased by their owner alone",
-            ));
-        };
-        Ok(self.leased(available.acquire().await, bytes))
+        if self.can_lease
+            && let Some(permits) = &self.inner.permits
+        {
+            let permit = permits.acquire().await;
+            return Ok(self
+                .take(bytes, false, Some(permit))
+                .expect("permit reserves a numbered region"));
+        }
+        self.acquire(bytes)
     }
     pub fn stats(&self) -> ReadBufferStats {
-        let available = self.inner.available.as_ref();
+        let regions = self.inner.regions.borrow();
         ReadBufferStats {
-            allocated_bytes: self.slot_bytes() * self.slots(),
+            allocated_bytes: self.inner.unit * self.slots(),
             slots: self.slots(),
-            checked_out: available.map_or(self.slots(), Pool::checked_out),
-            peak_checked_out: available.map_or(self.slots(), Pool::peak_checked_out),
+            free_bytes: if self.can_lease {
+                regions.free * self.inner.unit
+            } else {
+                0
+            },
+            checked_out: if self.can_lease {
+                regions.checked_out
+            } else {
+                self.slots()
+            },
+            peak_checked_out: if self.can_lease { regions.peak } else { self.slots() },
+        }
+    }
+    /// Largest free run, before the per-request limit. Scans only on demand.
+    pub fn largest_free_bytes(&self) -> usize {
+        if !self.can_lease {
+            return 0;
+        }
+        let regions = self.inner.regions.borrow();
+        if self.inner.memory.len() == 1 {
+            regions.largest() * self.inner.unit
+        } else {
+            regions.free.min(1) * self.inner.unit
         }
     }
     pub fn shares_memory(&self, other: &Self) -> bool {
         Rc::ptr_eq(&self.inner, &other.inner)
     }
     pub fn owns(&self, buffer: &ReadBuffer) -> bool {
-        self.inner.memory.iter().any(|memory| Rc::ptr_eq(memory, &buffer.lease))
+        Rc::ptr_eq(&self.inner, &buffer.lease.owner)
     }
     /// Retained mappings for external registration, independently of slot leases.
     pub fn allocations(&self) -> impl Iterator<Item = BufferAllocation> + '_ {
-        self.inner.memory.iter().cloned().map(BufferAllocation)
+        self.inner.memory.iter().cloned()
     }
 }
 
 /// An exclusive initialized region. Splitting consumes its original view and
 /// creates disjoint bounds; neither child can widen into its sibling. All regions
-/// retain the same slot permit and mapping through asynchronous I/O completion.
+/// of a split retain their original reservation through asynchronous I/O completion.
 /// This local owner needs no unsafe Send/Sync implementation or whole-map lock.
 pub struct ReadBuffer {
-    lease: Rc<Lease<Rc<Memory>>>,
+    lease: Rc<Reservation>,
     bounds: Range<usize>,
     range: Range<usize>,
 }
@@ -233,12 +356,14 @@ impl ReadBuffer {
     pub fn is_empty(&self) -> bool {
         self.range.is_empty()
     }
+    /// Byte offsets in [`Self::allocation`], not offsets from the lease start.
     pub fn range(&self) -> Range<usize> {
         self.range.clone()
     }
     pub fn truncate(&mut self, bytes: usize) {
         self.range.end = self.range.start + bytes.min(self.len());
     }
+    /// Select a mapping-relative window within this view's exclusive bounds.
     pub fn set_range(&mut self, range: Range<usize>) -> io::Result<()> {
         if range.start > range.end || range.start < self.bounds.start || range.end > self.bounds.end {
             return Err(io::Error::new(
@@ -281,17 +406,17 @@ impl ReadBuffer {
         Ok(self)
     }
     pub fn allocation(&self) -> BufferAllocation {
-        BufferAllocation((**self.lease).clone())
+        self.lease.allocation().clone()
     }
     pub fn as_bytes(&self) -> ReadBytes<'_> {
         // The lease owns these initialized bytes exclusively in this process; siblings
         // have disjoint bounds and cannot mutate or widen into this borrowed region. Where
         // another process maps them too, the contract of `ReadBuffers::mapped` keeps it
         // from writing them while a lease is read.
-        unsafe { std::slice::from_raw_parts(self.lease.pointer.add(self.range.start), self.len()) }
+        unsafe { std::slice::from_raw_parts(self.read_ptr(), self.len()) }
     }
     pub fn as_bytes_mut(&mut self) -> ReadBytesMut<'_> {
-        unsafe { std::slice::from_raw_parts_mut(self.lease.pointer.add(self.range.start), self.len()) }
+        unsafe { std::slice::from_raw_parts_mut(self.write_ptr(), self.len()) }
     }
 }
 impl AsRef<[u8]> for ReadBuffer {
@@ -305,7 +430,7 @@ impl AsRef<[u8]> for ReadBuffer {
 // I/O completion.
 unsafe impl IoBuf for ReadBuffer {
     fn read_ptr(&self) -> *const u8 {
-        unsafe { self.lease.pointer.add(self.range.start) }
+        unsafe { self.lease.allocation().address().add(self.range.start) }
     }
     fn bytes_init(&self) -> usize {
         self.len()
@@ -313,7 +438,7 @@ unsafe impl IoBuf for ReadBuffer {
 }
 unsafe impl IoBufMut for ReadBuffer {
     fn write_ptr(&mut self) -> *mut u8 {
-        unsafe { self.lease.pointer.add(self.range.start) }
+        unsafe { self.lease.allocation().address().add(self.range.start) }
     }
     fn bytes_total(&mut self) -> usize {
         self.len()
@@ -327,6 +452,76 @@ unsafe impl IoBufMut for ReadBuffer {
 mod tests {
     use super::*;
     use futures_util::FutureExt;
+    const UNIT: usize = ReadBuffers::REGION_BYTES;
+
+    #[test]
+    fn exact_regions_keep_the_last_half_and_release_independently() -> io::Result<()> {
+        let pool = ReadBuffers::regions(32 << 20, 16 << 20)?;
+        let first = pool.acquire(8 << 20)?;
+        let mut second = pool.acquire(8 << 20)?;
+        let third = pool.acquire(16 << 20)?;
+        assert!(first.allocation().same_allocation(&third.allocation()));
+        assert_eq!(third.range(), (16 << 20)..(32 << 20));
+        assert!(pool.acquire((16 << 20) + 1).is_err());
+        assert!(pool.try_acquire(1)?.is_none());
+        second.as_bytes_mut().fill(71);
+        let (left, right) = first.split_at(65552)?;
+        drop(left);
+        assert_eq!(pool.stats().free_bytes, 0);
+        drop(right);
+        let mut replacement = pool.acquire(65552)?;
+        assert_eq!(pool.stats().free_bytes, (8 << 20) - 9 * UNIT);
+        assert!(replacement.set_range(0..65553).is_err());
+        replacement.as_bytes_mut().fill(15);
+        assert!(second.as_bytes().iter().all(|&v| v == 71));
+        drop((second, replacement));
+        assert_eq!(pool.acquire(16 << 20)?.range(), 0..16 << 20);
+        assert_eq!(pool.stats().checked_out, 1);
+        drop(third);
+        assert_eq!(pool.largest_free_bytes(), 32 << 20);
+        Ok(())
+    }
+
+    #[test]
+    fn smallest_fit_and_flexible_streams_respect_holes() -> io::Result<()> {
+        let pool = ReadBuffers::regions(131 * UNIT, 100 * UNIT)?;
+        let large = pool.acquire(65 * UNIT)?;
+        let fence = pool.acquire(UNIT)?;
+        let short = pool.acquire(61 * UNIT)?;
+        let tail = pool.acquire(4 * UNIT)?;
+        drop((large, short));
+        assert_eq!(pool.largest_free_bytes(), 65 * UNIT);
+        assert!(pool.try_acquire(66 * UNIT)?.is_none());
+        assert!(pool.acquire_async(66 * UNIT).now_or_never().unwrap().is_err());
+        let fit = pool.acquire(60 * UNIT)?;
+        assert_eq!(fit.range().start, 66 * UNIT);
+        let stream = pool.try_acquire_up_to(usize::MAX)?.unwrap();
+        assert_eq!(stream.len(), 33 * UNIT);
+        assert!(stream.join(fit).is_err());
+        drop((fence, tail));
+        assert_eq!(pool.stats().free_bytes, 131 * UNIT);
+        let a = pool.acquire(UNIT)?;
+        let b = pool.acquire(UNIT)?;
+        assert!(a.join(b).is_err(), "adjacency is not lease identity");
+        Ok(())
+    }
+
+    #[test]
+    fn streams_take_the_last_unit_but_not_a_forgotten_neighbors_bytes() -> io::Result<()> {
+        let pool = ReadBuffers::regions(8 * UNIT, 4 * UNIT)?;
+        let mut held = Vec::new();
+        for units in [4, 2, 1, 1] {
+            let part = pool.try_acquire_up_to(8 * UNIT)?.unwrap();
+            assert_eq!(part.len(), units * UNIT);
+            held.push(part);
+        }
+        assert!(pool.try_acquire_up_to(1)?.is_none());
+        std::mem::forget(held.remove(0));
+        drop(held);
+        assert_eq!(pool.acquire(4 * UNIT)?.range(), 4 * UNIT..8 * UNIT);
+        Ok(())
+    }
+
     #[test]
     fn split_regions_rejoin_and_hold_one_slot() -> io::Result<()> {
         let pool = ReadBuffers::new(16, 1)?;

@@ -18,7 +18,6 @@ use clumsy_runtime::sync::LocalSemaphore;
 use std::{
     cell::{
         Cell,
-        OnceCell,
         RefCell,
     },
     future::Future,
@@ -61,7 +60,6 @@ pub struct TransferCapacity {
 struct CopyOwner {
     buffers: HostBuffers,
     slots: LocalSemaphore,
-    file_registration: OnceCell<clumsy_runtime::fs::RegisteredBuffers>,
 }
 struct State {
     identity: Rc<()>,
@@ -104,7 +102,6 @@ impl TransferQueue {
                 copies.push(CopyOwner {
                     buffers: HostBuffers::with_copy_stream(device.clone(), limits.staging_bytes, limits.staging_slots)?,
                     slots: LocalSemaphore::new(limits.staging_slots),
-                    file_registration: OnceCell::new(),
                 });
             }
         }
@@ -189,7 +186,7 @@ impl TransferQueue {
         self.0
             .copies
             .iter()
-            .filter_map(|copy| copy.file_registration.get().map(|r| r.io_stats()))
+            .filter_map(|copy| copy.buffers.registered().map(|r| r.io_stats()))
             .collect()
     }
     pub fn observation_identity(&self) -> Weak<()> {
@@ -200,16 +197,12 @@ impl TransferQueue {
             .copies
             .iter()
             .filter_map(|copy| {
-                copy.file_registration
-                    .get()
+                copy.buffers
+                    .registered()
                     .and_then(|r| r.unavailable_reason())
                     .map(|error| error.to_string())
             })
             .collect()
-    }
-    fn registration(copy: &CopyOwner) -> &clumsy_runtime::fs::RegisteredBuffers {
-        copy.file_registration
-            .get_or_init(|| clumsy_runtime::fs::RegisteredBuffers::new(copy.buffers.allocations()))
     }
     /// Pipeline bounded D2H slots with exact writes. A slot remains exclusively
     /// leased through both stages, including ordinary worker-I/O fallback.
@@ -251,7 +244,7 @@ impl TransferQueue {
         }
         let mut work = stream::iter(chunks.into_iter().map(|(source, offset)| async move {
             let copy = self.copy_owner(source.device())?;
-            let registration = Self::registration(copy);
+            let registration = copy.buffers.registration();
             let _slot = copy.slots.acquire().await;
             let slot = copy.buffers.download_slot(&source).await?;
             let mut stats = self.0.stats.get();
@@ -340,7 +333,7 @@ impl TransferQueue {
                 StoredBytes::File { backing, offset, .. } => {
                     let read = clumsy_runtime::fs::ReadRequest::new((), backing.file().clone(), offset, part)
                         .checked(backing.expected())
-                        .registered(Self::registration(copy), clumsy_runtime::fs::FixedIo::Prefer)
+                        .registered(copy.buffers.registration(), clumsy_runtime::fs::FixedIo::Prefer)
                         .read()
                         .await;
                     read.result?;
@@ -413,7 +406,7 @@ impl TransferQueue {
                 .context("admitted transfer slot unavailable")?;
             let read = clumsy_runtime::fs::ReadRequest::new((), backing.file().clone(), offset + start as u64, slot)
                 .checked(backing.expected())
-                .registered(Self::registration(copy), clumsy_runtime::fs::FixedIo::Prefer)
+                .registered(copy.buffers.registration(), clumsy_runtime::fs::FixedIo::Prefer)
                 .read()
                 .await;
             read.result?;

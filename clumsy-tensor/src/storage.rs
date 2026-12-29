@@ -697,7 +697,7 @@ fn bytes<T: TensorElement>(values: &[T]) -> &[u8] {
     unsafe { core::slice::from_raw_parts(values.as_ptr().cast(), size_of_val(values)) }
 }
 
-// Readback uses an available small owner-local staging slot, otherwise staging
+// Readback uses an available owner-local staging region, otherwise staging
 // the driver registers for the transfer, which a long one crosses an extent at a
 // time. The driver retains staging and source through completion. No borrowed
 // destination pointer is handed to DMA, including when this future is forgotten.
@@ -705,7 +705,7 @@ fn bytes<T: TensorElement>(values: &[T]) -> &[u8] {
 async fn download_native<B: clumsy_gpu_driver::GpuBackend>(
     data: Option<&clumsy_gpu_driver::Buffer<B, u8>>,
     stream: &std::rc::Rc<clumsy_gpu_driver::Stream<B>>,
-    pool: Option<clumsy_gpu_driver::TransferPool<B>>,
+    slot: Option<clumsy_gpu_driver::HostSlot<B>>,
 ) -> Result<CpuAllocation> {
     let Some(data) = data else {
         return CpuAllocation::new(0, 64);
@@ -715,7 +715,7 @@ async fn download_native<B: clumsy_gpu_driver::GpuBackend>(
     // output is writable for the full byte extent and is published only on success.
     unsafe {
         let bytes = core::ptr::slice_from_raw_parts_mut(output.as_mut_ptr(), data.len());
-        read_native(data, stream, pool, bytes).await?;
+        read_native(data, stream, slot, bytes).await?;
     }
     Ok(output)
 }
@@ -729,13 +729,13 @@ async fn download_native<B: clumsy_gpu_driver::GpuBackend>(
 async unsafe fn read_native<B: clumsy_gpu_driver::GpuBackend>(
     data: &clumsy_gpu_driver::Buffer<B, u8>,
     stream: &std::rc::Rc<clumsy_gpu_driver::Stream<B>>,
-    pool: Option<clumsy_gpu_driver::TransferPool<B>>,
+    slot: Option<clumsy_gpu_driver::HostSlot<B>>,
     dst: *mut [u8],
 ) -> Result<()> {
     // SAFETY: the caller's contract is the driver's.
     unsafe {
-        match pool {
-            Some(pool) => pool.download_raw_async(data.clone(), dst).await?,
+        match slot {
+            Some(slot) => slot.download_raw_async(data.clone(), dst).await?,
             None => stream.download_raw_async(data.clone(), dst).await?,
         }
     }
