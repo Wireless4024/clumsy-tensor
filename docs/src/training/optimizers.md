@@ -240,7 +240,8 @@ Its compute and storage layouts must match; the local operation owns decoding.
 
 The same [mesh row](../tensors/mesh.md#going-backward) describes the views
 for one owner or many. To [share weights across gangs](mesh-training.md#bind-the-weights),
-pin storage on replica 0. `mesh::inputs` binds named inputs to the store and
+pin storage on replica 0 or [cut storage and gradients](mesh-training.md#shard-weights-across-replicas)
+across all replicas. `mesh::inputs` binds named inputs to the store and
 `Run::backward` returns cotangents in storage order. For a full example see
 [the CPU training fixture](https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-nn/tests/held.rs).
 

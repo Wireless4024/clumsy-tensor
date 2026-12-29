@@ -302,19 +302,18 @@ async fn unary(
     })
 }
 
-async fn binary(
-    op: OpKey,
-    class: OpClass,
-    partial: bool,
-    [lhs, rhs]: [&Held; 2],
-    compute: impl AsyncFnOnce(&Tensor, &Tensor) -> Result<Tensor>,
-) -> Result<Held> {
+async fn binary(op: OpKey, class: OpClass, partial: bool, [lhs, rhs]: [&Held; 2]) -> Result<Held> {
     let recorded = record(op, class, &[lhs.handle, rhs.handle], partial)?;
     let local = match computing(&recorded) {
+        Some((seat, step)) if lhs.local.is_none() || rhs.local.is_none() => Some(
+            seat.borrow_weight(step, [lhs.local.as_ref(), rhs.local.as_ref()])
+                .await?,
+        ),
         Some((seat, step)) => {
             let lhs = seat.operand(step, 0, payload(lhs)?)?;
             let rhs = seat.operand(step, 1, payload(rhs)?)?;
-            Some(seat.compute(step, compute(&lhs, &rhs)).await?)
+            let class = &seat.plan.steps()[step as usize].class;
+            Some(seat.compute(step, evaluate(class, &lhs, &rhs)).await?)
         }
         None => None,
     };
@@ -324,24 +323,35 @@ async fn binary(
     })
 }
 
-async fn add(partial: bool, operands: [&Held; 2]) -> Result<Held> {
-    binary(ADD, OpClass::Add, partial, operands, async |lhs, rhs| {
-        lhs.add(rhs).await
-    })
-    .await
+pub(super) async fn evaluate(class: &OpClass, input: &Tensor, weights: &Tensor) -> Result<Tensor> {
+    match class {
+        OpClass::Add => input.add(weights).await,
+        OpClass::Mul => input.mul(weights).await,
+        OpClass::MatMul { rhs_transposed: true } => input.matmul(&weights.transpose(-2, -1)?, None).await,
+        OpClass::WeightedSum { axes } => {
+            let mut target = input.shape();
+            for &axis in axes {
+                target[axis] = 1;
+            }
+            let (sum, weight) = weighted_sum_to_shape(input, weights, &target[..]).await?;
+            let last = sum.rank();
+            stack(&[sum, weight][..], last).await
+        }
+        _ => unreachable!("not a binary mesh operation"),
+    }
 }
 
-async fn mul(partial: bool, operands: [&Held; 2]) -> Result<Held> {
-    binary(MUL, OpClass::Mul, partial, operands, async |lhs, rhs| {
-        lhs.mul(rhs).await
-    })
-    .await
+fn add(partial: bool, operands: [&Held; 2]) -> impl Future<Output = Result<Held>> {
+    binary(ADD, OpClass::Add, partial, operands)
+}
+
+fn mul(partial: bool, operands: [&Held; 2]) -> impl Future<Output = Result<Held>> {
+    binary(MUL, OpClass::Mul, partial, operands)
 }
 
 /// The matrix product of the left operand with the transpose of the right one.
-async fn linear(partial: bool, operands: [&Held; 2]) -> Result<Held> {
-    let product = async |input: &Tensor, weight: &Tensor| input.matmul(&weight.transpose(-2, -1)?, None).await;
-    binary(LINEAR, LINEAR_CLASS, partial, operands, product).await
+fn linear(partial: bool, operands: [&Held; 2]) -> impl Future<Output = Result<Held>> {
+    binary(LINEAR, LINEAR_CLASS, partial, operands)
 }
 
 /// Run the recorded transition on this coordinate's local tensor of its source.
@@ -520,17 +530,8 @@ impl MeshValue {
     /// is whole.
     pub async fn weighted_mean(&self, weights: &Self, axes: &[usize]) -> Result<MeshMean> {
         let class = OpClass::WeightedSum { axes: axes.into() };
-        let pair = async |input: &Tensor, weights: &Tensor| {
-            let mut target = input.shape();
-            for &axis in axes {
-                target[axis] = 1;
-            }
-            let (sum, weight) = weighted_sum_to_shape(input, weights, &target[..]).await?;
-            let last = sum.rank();
-            stack(&[sum, weight][..], last).await
-        };
         Ok(MeshMean(
-            binary(WEIGHTED_SUM, class, true, [&self.0, &weights.0], pair).await?,
+            binary(WEIGHTED_SUM, class, true, [&self.0, &weights.0]).await?,
         ))
     }
 

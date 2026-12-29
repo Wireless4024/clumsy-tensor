@@ -898,7 +898,9 @@ BNB8 blocks must stay intact in storage but can span compute slices.
 The row derives the backward exchanges for each group of uses that contribute
 in the same layout. Each changed axis takes one all-reduce, all-gather or
 broadcast. A replica shared across both sample and head cuts gets the sum
-across both axes, slices before replicas. The cross-gang limit still applies.
+across both axes, slices before replicas. The [ZeRO-3 MLP](../training/mesh-training.md#shard-weights-across-replicas)
+gathers named replica shards per use and returns each partial cotangent
+with a reduce-scatter. Unequal and disjoint pieces are supported.
 `Run::backward_with` delivers completed input gradients during backward;
 `Run::backward` collects them all.
 
@@ -906,7 +908,7 @@ across both axes, slices before replicas. The cross-gang limit still applies.
 | --- | --- |
 | Reduction kind of a partial | `Sum`, `SumOfSquares`, `WeightedMean` and `MaxWithIndex`. The single-owner operations are under [reductions](#reductions-and-normalization) |
 | `mesh::uniform`, `mesh::normal` | F32, F64, BF16, as a replica, a shard or a pinned value. Never tracked |
-| Hand-off between coordinates | `LocalExchange`: tasks of one thread, bytes copied through host memory. `GangExchange`: the members of a `clumsy_runtime::gang` attempt, one coordinate per slot and one run at a time, little-endian host bytes over the [route](../runtime/gangs.md#how-a-payload-crosses) between two members: memory they share on one address, and bytes otherwise, over framed TCP or, where the program is built for it, a libfabric provider; two members whose cards lend each other memory are the row on card to card below. Between gangs: named inputs broadcast from gang 0 and sums of input cotangents reduced in gang order by [corresponding slots](../tensors/mesh.md#replicas-in-gangs) |
+| Hand-off between coordinates | `LocalExchange`: tasks of one thread, bytes copied through host memory. `GangExchange`: the members of a `clumsy_runtime::gang` attempt, one coordinate per slot and one run at a time, little-endian host bytes over the [route](../runtime/gangs.md#how-a-payload-crosses) between two members: memory they share on one address, and bytes otherwise, over framed TCP or, where the program is built for it, a libfabric provider; two members whose cards lend each other memory are the row on card to card below. Between gangs: named input broadcasts from gang 0, all-gathers of named shards, and input cotangent all-reduces or reduce-scatters in gang order by [corresponding slots](../tensors/mesh.md#replicas-in-gangs) |
 | Where a program's coordinates run | `World::enter`: every coordinate in a process started on its own, one coordinate in each process that takes the invitation of [`clumsy-gang`](../runtime/gangs.md), which has run on one machine, where the gangs of a job of several are the [replicas of the mesh](../tensors/mesh.md#replicas-in-gangs) |
 | Card to card between two members | Linux, CUDA and HIP. `World::enter(mesh, &device)` names the card; a dense, contiguous tensor on it lands in a tensor on the other member's card through memory the two cards lend each other, a chunk of 1 MiB or more at a time, and through host memory otherwise. Where its card lends [memory for it](../runtime/gangs.md#how-a-payload-crosses), a tensor of 4 MiB or more lands there with one copy and keeps that memory lent while it lives. Run with two members on one card of each vendor and between two CUDA cards; HIP links one card only. `World::card_bytes` counts what crossed so and `World::block_bytes` what landed with one copy |
 | Payload accounting | `World::payload_bytes` counts this process's sends and receives inside its gang, including `card_bytes` and host routes. Both ends count each transfer; no framing, control messages or inter-gang traffic |

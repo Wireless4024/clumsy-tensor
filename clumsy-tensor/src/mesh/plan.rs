@@ -3,7 +3,10 @@
 //! A row names no coordinate. Every coordinate that runs the region derives it from the same
 //! labels, so two rows can be compared before anything is exchanged.
 
-use std::collections::BinaryHeap;
+use std::collections::{
+    BTreeMap,
+    BinaryHeap,
+};
 use std::sync::Arc;
 
 use clumsy_compute::ops::Operation;
@@ -28,11 +31,15 @@ use super::rules::{
     adjoint,
     cotangent_exchanges,
     declared_cotangent,
+    slot,
 };
 use super::{
+    MeshAxis,
     MeshLayout,
     MeshShape,
     OpClass,
+    ReduceKind,
+    Spread,
     Transition,
     TransitionKind,
     ValueLabel,
@@ -104,6 +111,21 @@ pub struct Step {
     pub operands: Box<[ValueId]>,
 }
 
+// A binding can put several changes of placement between a stored input
+// and its uses. The view is still named; the result of arithmetic is not.
+fn named_view<'a>(inputs: &'a [Option<InputBinding>], steps: &[Step], mut value: ValueId) -> Option<&'a InputBinding> {
+    while let Some(step) = (value.0 as usize).checked_sub(inputs.len()) {
+        let step = &steps[step];
+        match step.class {
+            OpClass::Transition(
+                Transition::BroadcastFrom { .. } | Transition::AllGather { .. } | Transition::TakeShard { .. },
+            ) => value = step.operands[0],
+            _ => return None,
+        }
+    }
+    inputs[value.0 as usize].as_ref()
+}
+
 /// One operand slot of one step.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Use {
@@ -117,6 +139,9 @@ pub struct Use {
 pub enum ExchangeEntry {
     /// The transition this step performs.
     Forward { step: u32 },
+    /// Materialize the named `shard` just for this operand, in forward or
+    /// again for its local VJP. Each use has its own exchange key.
+    Gather { used: Use, shard: ValueId },
     /// One hop of a cotangent exchange. Consecutive entries with the same `uses`
     /// carry a single sum from the layout those uses contribute through each
     /// intermediate layout to the one `value` declares.
@@ -156,6 +181,10 @@ impl SemanticPlan {
         self.inputs.get(input)?.as_ref()
     }
 
+    pub(super) fn named_view(&self, value: ValueId) -> bool {
+        named_view(&self.inputs, &self.steps, value).is_some()
+    }
+
     pub fn values(&self) -> &[PlannedValue] {
         &self.values
     }
@@ -189,10 +218,11 @@ impl SemanticPlan {
 
     /// The entry of the exchange step `step` performs, or `None` when it performs none.
     pub fn forward_entry(&self, step: u32) -> Option<u32> {
-        let entry = self
-            .forward_entries()
-            .iter()
-            .position(|entry| matches!(entry, ExchangeEntry::Forward { step: at } if *at == step))?;
+        let entry = self.forward_entries().iter().position(|entry| match entry {
+            ExchangeEntry::Forward { step: at } => *at == step,
+            ExchangeEntry::Gather { used, .. } => used.step == step,
+            ExchangeEntry::Backward { .. } => unreachable!(),
+        })?;
         Some(entry as u32)
     }
 
@@ -311,25 +341,22 @@ impl PlanBuilder {
     /// Close the row: list the forward exchanges, then walk the steps backward and derive every
     /// exchange the cotangents owe.
     pub(super) fn finish(&self, outputs: Box<[ValueId]>) -> Result<SemanticPlan, Refusal> {
-        let mut entries: Vec<ExchangeEntry> = self
-            .steps
-            .iter()
-            .zip(0..)
-            .filter(|(step, _)| matches!(&step.class, OpClass::Transition(transition) if transition.exchanges()))
-            .map(|(_, step)| ExchangeEntry::Forward { step })
-            .collect();
-        let mut incoming = Vec::new();
-
         let mut reached = vec![false; self.values.len()];
         for output in &outputs {
             reached[output.0 as usize] = true;
         }
+        // Outputs and operands used outside the backward walk need an
+        // ordinary forward value. They cannot rely on a scheduled replay.
+        let mut materialize = reached.clone();
         let mut contributions: Vec<Vec<(Use, MeshLayout)>> = vec![Vec::new(); self.values.len()];
         for value in (0..self.values.len()).rev() {
             let Some(index) = value.checked_sub(self.inputs.len()) else {
                 continue;
             };
             if !(reached[value] && self.values[value].tracked) {
+                for operand in &self.steps[index].operands {
+                    materialize[operand.0 as usize] = true;
+                }
                 continue;
             }
             let step = &self.steps[index];
@@ -354,6 +381,31 @@ impl PlanBuilder {
                 }
             }
         }
+        let mut entries = Vec::new();
+        let mut incoming = Vec::new();
+        let mut pending: Vec<_> = contributions.iter().map(Vec::len).collect();
+        let mut returns = BTreeMap::new();
+        for (index, step) in self.steps.iter().enumerate() {
+            let value = self.inputs.len() + index;
+            if !materialize[value]
+                && self.values[value].tracked
+                && let Some(shard) = self.borrowed(step, &contributions[value])
+            {
+                // The gather is a logical view. Its uses will send each sum
+                // straight to the shard, not through a whole cotangent here.
+                for (used, layout) in contributions[value].drain(..) {
+                    returns.insert(used.step as usize, (used, shard, layout));
+                }
+            } else if matches!(&step.class, OpClass::Transition(t) if t.exchanges()) {
+                entries.push(ExchangeEntry::Forward { step: index as u32 });
+            }
+            if let Some((used, shard, _)) = returns.get(&index) {
+                entries.push(ExchangeEntry::Gather {
+                    used: *used,
+                    shard: *shard,
+                });
+            }
+        }
         // Seed all outputs first. Each operand is ready as soon as its last
         // reachable use has run, even when it is an input (or a chain of
         // placement transitions) numbered before the rest of the model.
@@ -365,7 +417,6 @@ impl PlanBuilder {
                 .is_some_and(|step| !matches!(self.steps[step].class, OpClass::Transition(_)));
             (!local, value)
         };
-        let mut pending: Vec<_> = contributions.iter().map(Vec::len).collect();
         let mut ready = BinaryHeap::new();
         for (value, &count) in pending.iter().enumerate() {
             if count == 0 && self.values[value].tracked && (reached[value] || value < self.inputs.len()) {
@@ -380,6 +431,25 @@ impl PlanBuilder {
                 incoming.push(layout);
             }
             if let Some(step) = value.checked_sub(self.inputs.len()) {
+                if let Some((used, shard, layout)) = returns.remove(&step) {
+                    let stored = &self.value(shard).label.layout;
+                    entries.push(ExchangeEntry::Gather { used, shard });
+                    incoming.push(stored.clone());
+                    let axis = MeshAxis::Replica;
+                    let Some(Spread::Shard { tensor_axis, pieces }) = stored.spread(axis) else {
+                        unreachable!()
+                    };
+                    entries.push(ExchangeEntry::Backward {
+                        value: shard,
+                        transition: Transition::ReduceScatter {
+                            axis,
+                            tensor_axis: *tensor_axis,
+                            pieces: pieces.clone(),
+                        },
+                        uses: Arc::from([used]),
+                    });
+                    incoming.push(layout);
+                }
                 for operand in &self.steps[step].operands {
                     let index = operand.0 as usize;
                     if self.values[index].tracked {
@@ -401,6 +471,33 @@ impl PlanBuilder {
             backward: backward.into(),
             outputs,
         })
+    }
+
+    // A data-parallel binary step has at most one such operand: the other
+    // supplies the sample cut. Keep the ordinary gather for a view handed out
+    // as a result or used by anything we cannot replay from its row alone.
+    fn borrowed(&self, step: &Step, contributions: &[(Use, MeshLayout)]) -> Option<ValueId> {
+        let axis = MeshAxis::Replica;
+        if step.class != OpClass::Transition(Transition::AllGather { axis }) {
+            return None;
+        }
+        let shard = step.operands[0];
+        let layout = &self.value(shard).label.layout;
+        let gradient = named_view(&self.inputs, &self.steps, shard)?.gradient.as_ref()?;
+        let matches = |other: &MeshLayout, at| slot(other, at) == slot(layout, at);
+        if !MeshAxis::ALL.into_iter().all(|at| matches(gradient, at)) {
+            return None;
+        }
+        contributions
+            .iter()
+            .all(|(used, sent)| {
+                matches!(
+                    self.steps[used.step as usize].class,
+                    OpClass::Add | OpClass::Mul | OpClass::MatMul { rhs_transposed: true }
+                ) && sent.spread(axis) == Some(&Spread::Partial(ReduceKind::Sum))
+                    && MeshAxis::ALL.into_iter().all(|at| at == axis || matches(sent, at))
+            })
+            .then_some(shard)
     }
 
     /// The exchanges one value's cotangent needs. Uses whose contribution is spread like the
@@ -522,6 +619,11 @@ impl Canon for ExchangeEntry {
             Self::Forward { step } => {
                 out.u8(0);
                 out.u32(*step);
+            }
+            Self::Gather { used, shard } => {
+                out.u8(2);
+                out.put(used);
+                out.put(shard);
             }
             Self::Backward {
                 value,

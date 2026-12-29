@@ -308,7 +308,12 @@ the hub finishes the gang's sessions are closed and the job ends with status
 
 A mesh program takes its end of the cohort through its `World`. With several
 gangs each runs one replica of the mesh, and members in corresponding slots
-sum the cotangents across replicas. The
+exchange named weights and sum input cotangents. `Publisher::shards`,
+`Relay::shards` and `Spoke::shards` send unequal parts on the slot's hub
+links. In `Gather`, each source supplies its shard once; in `Scatter`, it
+sends each peer the term for that peer's shard. The owners add the terms.
+These exchanges require the full seal. As for a broadcast, a loss during
+the exchange voids the window; results are not safe to apply on their own. The
 `World` hands `asking` and `admit` on to the program, and the driver of a
 mesh program that trains takes a gang back
 [on a checkpoint](../training/mesh-training.md#take-a-lost-gang-back). The
@@ -1645,7 +1650,7 @@ one once for each attempt.
   which is how long that agreement takes the hub.
 - **The publisher is the hub's member in slot 0.** No setting gives the part
   to another member.
-- **A `World` exchanges only [named inputs from gang 0 and sums of input
+- **A `World` exchanges only [named weights and sums of input
   cotangents](../tensors/mesh.md#replicas-in-gangs) between gangs.** A row that
   moves anything else between gangs is refused. Within one gang the same windows
   are available without that restriction. The cohort carries bytes and no tensor.

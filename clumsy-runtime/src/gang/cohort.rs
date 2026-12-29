@@ -8,7 +8,8 @@
 //! says on to the spokes in its slot, and tells the publisher what it finds there.
 //!
 //! In a window the hub can [broadcast](Publisher::broadcast) entries to the spokes of
-//! each slot. The members of a slot also [reduce](Publisher::reduce) entries together:
+//! each slot. A full slot can also [exchange unequal shards](Publisher::shards)
+//! over the hub links. The members of a slot [reduce](Publisher::reduce) entries together:
 //! one takes the shares and sends the result back. The publisher need not be on the
 //! path between two spokes. Each spoke [reports](Spoke::report), each relay
 //! [reports on its slot](Relay::report), and the publisher [decides](Publisher::decide)
@@ -134,6 +135,9 @@ use zerocopy::{
 };
 
 mod reduction;
+mod shards;
+
+pub use shards::Shards;
 
 const PREAMBLE: &str = "clumsy cohort session 7";
 
@@ -151,6 +155,8 @@ const TERM: u8 = 0;
 const SUM: u8 = 1;
 const READY: u8 = 2;
 const BROADCAST: u8 = 3;
+const GATHER: u8 = 4;
+const SCATTER: u8 = 5;
 
 /// One incarnation of one gang.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
