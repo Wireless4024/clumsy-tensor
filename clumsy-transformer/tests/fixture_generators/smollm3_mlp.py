@@ -92,7 +92,7 @@ def emit_rust_mlp(module, recipe):
             expected = {"in_features": parameters[source], "out_features": parameters[target], "bias": False}
             if spec["config"] != expected:
                 raise ValueError(f"Linear {scope} does not match its constructor dimension binding")
-            children[scope] = f'linear_b(self.{source}.get(), self.{target}.get(), false, variables.pp("{scope}")).await?'
+            children[scope] = f'projection(self.{source}.get(), self.{target}.get(), {scope}).await?'
             expression = f"self.{scope}.forward_single_t({value(inputs[0], borrow=True)}, train).await?"
         elif identity == ("clumsy.math.silu", 3):
             if spec["config"] != {"variant": "native"}:
@@ -105,6 +105,8 @@ def emit_rust_mlp(module, recipe):
             raise ValueError(f"unsupported Rust operation: {identity}")
         name = f"v{index}"
         forward.append(f"        let {name} = {expression};")
+        if identity == ("clumsy.nn.linear", 1):
+            forward.append(f"        observe({scope}, &{name});")
         values[node["name"]] = name
         # Release consumed intermediates rather than retaining the entire graph until return.
         for argument in inputs:
@@ -118,7 +120,9 @@ def emit_rust_mlp(module, recipe):
     forward.append(f"        Ok({value(result)}{'.clone()' if result['source'] == 'input' else ''})")
     key = f"{type(module).__module__}.{type(module).__qualname__}"
     typed = {"kind": key, "version": 2, "config": {**parameters, "hidden_act": activation}}
-    fields = "\n".join(f"    {name}: Linear," for name in children)
+    scopes = ", ".join(children)
+    names = ", ".join(f'"{name}"' for name in children)
+    fields = "\n".join(f"    {name}: P," for name in children)
     loads = "\n".join(f"            {name}: {expression}," for name, expression in children.items())
     config_fields = "\n".join(f"    pub {name}: std::num::NonZeroUsize," for name in parameters)
     body = "\n".join(forward)
@@ -154,19 +158,38 @@ pub struct MlpConfig {{
 
 /// Concrete children and one Tensor result; no graph or registry is needed to execute it.
 /// The last input dimension is `hidden_size`; leading dimensions may vary between calls.
-pub struct Mlp {{
+#[derive(Debug)]
+pub struct Mlp<P = Linear> {{
 {fields}
     config: MlpConfig,
     tuning: Option<clumsy_nn::tuning::ProfileContext>,
 }}
-impl ModuleConfiguration for MlpConfig {{
-    type Module = Mlp;
-    async fn load(self, variables: VarBuilder) -> Result<Mlp> {{
+pub(crate) const PROJECTIONS: [&str; {len(children)}] = [{names}];
+impl MlpConfig {{
+    pub(crate) fn new(hidden_size: usize, intermediate_size: usize, hidden_act: clumsy_nn::Activation) -> Result<Self> {{
+        Ok(Self {{hidden_size: hidden_size.try_into()?, intermediate_size: intermediate_size.try_into()?, hidden_act}})
+    }}
+    // Vision wraps each projection in checkpoint-supplied clipping bounds.
+    pub(crate) async fn load_with<P>(self, variables: VarBuilder,
+        projection: impl AsyncFn(usize, usize, VarBuilder) -> Result<P>) -> Result<Mlp<P>> {{
+        let [{scopes}] = PROJECTIONS.map(|name| variables.pp(name));
         Ok(Mlp {{
             tuning: variables.tuning_context().cloned(),
 {loads}
             config: self,
         }})
+    }}
+}}
+impl ModuleConfiguration for MlpConfig {{
+    type Module = Mlp;
+    async fn load(self, variables: VarBuilder) -> Result<Mlp> {{
+        self.load_with(variables, async |input, output, v| linear_b(input, output, false, v).await).await
+    }}
+}}
+impl<P: Module<Output = Tensor>> Mlp<P> {{
+    pub(crate) async fn forward_observed(&self, input: &Tensor, train: bool,
+        [{scopes}]: [&str; {len(children)}], observe: &mut impl FnMut(&str, &Tensor)) -> Result<Tensor> {{
+{body}
     }}
 }}
 #[clumsy_nn::module]
@@ -175,7 +198,7 @@ impl ModuleImpl for Mlp {{
         self.tuning.as_ref()
     }}
     async fn forward_impl_t(&self, [input]: &[Tensor; 1], train: bool) -> Result<Tensor> {{
-{body}
+        self.forward_observed(input, train, PROJECTIONS, &mut |_, _| {{}}).await
     }}
 }}
 impl SerializableModule for Mlp {{

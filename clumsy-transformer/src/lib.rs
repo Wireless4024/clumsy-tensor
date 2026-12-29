@@ -24,7 +24,6 @@ pub mod gemma;
 pub mod grouped_attention;
 pub mod image;
 pub mod input;
-mod mlp;
 mod model;
 pub mod pretrained;
 pub mod progress;

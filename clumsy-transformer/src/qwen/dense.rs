@@ -12,6 +12,10 @@
 // limitations under the License.
 // Changes: shared BF16 tensor/NN operations, explicit head geometry, request-local
 // paged history and observational outputs for unpadded speech sequences.
+use crate::gated_mlp::{
+    Mlp,
+    MlpConfig,
+};
 use crate::rotary::{
     Frequencies,
     Rope,
@@ -29,6 +33,7 @@ use clumsy_nn::{
     KvSequence,
     Linear,
     Module,
+    ModuleConfiguration,
     PagedBatch,
     Result,
     Tensor,
@@ -306,9 +311,7 @@ struct Layer {
     output: Linear,
     query_norm: Bf16RmsNorm,
     key_norm: Bf16RmsNorm,
-    gate: Linear,
-    up: Linear,
-    down: Linear,
+    mlp: Mlp,
 }
 /// A layer with the residency group and builder that block replay rebuilds it from.
 struct PlacedLayer {
@@ -380,9 +383,9 @@ impl Layer {
                 .with_bf16_bias_before_rounding(),
             query_norm: Bf16RmsNorm::load(c.head_dim, eps, v.pp("self_attn.q_norm").with_dtype(norms[2])).await?,
             key_norm: Bf16RmsNorm::load(c.head_dim, eps, v.pp("self_attn.k_norm").with_dtype(norms[3])).await?,
-            gate: linear_b(h, c.intermediate_size, false, v.pp("mlp.gate_proj")).await?,
-            up: linear_b(h, c.intermediate_size, false, v.pp("mlp.up_proj")).await?,
-            down: linear_b(c.intermediate_size, h, false, v.pp("mlp.down_proj")).await?,
+            mlp: MlpConfig::new(h, c.intermediate_size, c.hidden_act)?
+                .load(v.pp("mlp"))
+                .await?,
         })
     }
     async fn forward(
@@ -433,15 +436,10 @@ impl Layer {
         let residual = input.add(&attention).await?;
         let norm = self.post_norm.forward_single(&residual).await?;
         observe("post_attention_layernorm", &norm);
-        let gate = self.gate.forward_single(&norm).await?;
-        let up = self.up.forward_single(&norm).await?;
-        observe("mlp.gate_proj", &gate);
-        observe("mlp.up_proj", &up);
         let mlp = self
-            .down
-            .forward_single(&c.hidden_act.forward_single(&gate).await?.mul(&up).await?)
+            .mlp
+            .forward_observed(&norm, false, ["mlp.gate_proj", "mlp.up_proj", "mlp.down_proj"], observe)
             .await?;
-        observe("mlp.down_proj", &mlp);
         residual.add(&mlp).await
     }
 }

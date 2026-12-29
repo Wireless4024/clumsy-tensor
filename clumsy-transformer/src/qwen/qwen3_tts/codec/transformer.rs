@@ -19,6 +19,10 @@ use super::{
     dense_weight,
     layers::scale,
 };
+use crate::gated_mlp::{
+    Mlp,
+    MlpConfig,
+};
 use anyhow::{
     Context,
     ensure,
@@ -27,6 +31,7 @@ use clumsy_nn::{
     Device,
     Linear,
     Module,
+    ModuleConfiguration,
     Result,
     RmsNorm,
     Tensor,
@@ -169,13 +174,10 @@ impl Transformer {
 
 #[derive(Debug)]
 struct Layer {
-    activation: clumsy_nn::Activation,
     norm1: RmsNorm,
     norm2: RmsNorm,
     attention: Attention,
-    gate: Linear,
-    up: Linear,
-    down: Linear,
+    mlp: Mlp,
     attention_scale: Weight,
     mlp_scale: Weight,
 }
@@ -185,10 +187,9 @@ impl Layer {
             norm1: rms_norm(c.hidden_size, c.rms_norm_eps, v.pp("input_layernorm")).await?,
             norm2: rms_norm(c.hidden_size, c.rms_norm_eps, v.pp("post_attention_layernorm")).await?,
             attention: Attention::load(v.pp("self_attn"), c).await?,
-            activation: c.hidden_act,
-            gate: linear_b(c.hidden_size, c.intermediate_size, false, v.pp("mlp.gate_proj")).await?,
-            up: linear_b(c.hidden_size, c.intermediate_size, false, v.pp("mlp.up_proj")).await?,
-            down: linear_b(c.intermediate_size, c.hidden_size, false, v.pp("mlp.down_proj")).await?,
+            mlp: MlpConfig::new(c.hidden_size, c.intermediate_size, c.hidden_act)?
+                .load(v.pp("mlp"))
+                .await?,
             attention_scale: v
                 .pp("self_attn_layer_scale")
                 .with_group("layer_scale", async |v| {
@@ -221,14 +222,7 @@ impl Layer {
         let residual = input.add(&x).await?;
         let x = self.norm2.forward_single(&residual).await?;
         observe(&format!("{name}.post_attention_layernorm"), &x);
-        let gate = self.gate.forward_single(&x).await?;
-        let x = self
-            .activation
-            .forward_single(&gate)
-            .await?
-            .mul(&self.up.forward_single(&x).await?)
-            .await?;
-        let x = self.down.forward_single(&x).await?;
+        let x = self.mlp.forward_single(&x).await?;
         observe(&format!("{name}.mlp"), &x);
         let x = scale(&x, &self.mlp_scale).await?;
         observe(&format!("{name}.mlp_layer_scale"), &x);

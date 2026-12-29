@@ -44,41 +44,69 @@ pub struct MlpConfig {
 
 /// Concrete children and one Tensor result; no graph or registry is needed to execute it.
 /// The last input dimension is `hidden_size`; leading dimensions may vary between calls.
-pub struct Mlp {
-    gate_proj: Linear,
-    up_proj: Linear,
-    down_proj: Linear,
+#[derive(Debug)]
+pub struct Mlp<P = Linear> {
+    gate_proj: P,
+    up_proj: P,
+    down_proj: P,
     config: MlpConfig,
     tuning: Option<clumsy_nn::tuning::ProfileContext>,
+}
+pub(crate) const PROJECTIONS: [&str; 3] = ["gate_proj", "up_proj", "down_proj"];
+impl MlpConfig {
+    pub(crate) fn new(hidden_size: usize, intermediate_size: usize, hidden_act: clumsy_nn::Activation) -> Result<Self> {
+        Ok(Self {
+            hidden_size: hidden_size.try_into()?,
+            intermediate_size: intermediate_size.try_into()?,
+            hidden_act,
+        })
+    }
+    // Vision wraps each projection in checkpoint-supplied clipping bounds.
+    pub(crate) async fn load_with<P>(
+        self,
+        variables: VarBuilder,
+        projection: impl AsyncFn(usize, usize, VarBuilder) -> Result<P>,
+    ) -> Result<Mlp<P>> {
+        let [gate_proj, up_proj, down_proj] = PROJECTIONS.map(|name| variables.pp(name));
+        Ok(Mlp {
+            tuning: variables.tuning_context().cloned(),
+            gate_proj: projection(self.hidden_size.get(), self.intermediate_size.get(), gate_proj).await?,
+            up_proj: projection(self.hidden_size.get(), self.intermediate_size.get(), up_proj).await?,
+            down_proj: projection(self.intermediate_size.get(), self.hidden_size.get(), down_proj).await?,
+            config: self,
+        })
+    }
 }
 impl ModuleConfiguration for MlpConfig {
     type Module = Mlp;
     async fn load(self, variables: VarBuilder) -> Result<Mlp> {
-        Ok(Mlp {
-            tuning: variables.tuning_context().cloned(),
-            gate_proj: linear_b(
-                self.hidden_size.get(),
-                self.intermediate_size.get(),
-                false,
-                variables.pp("gate_proj"),
-            )
-            .await?,
-            up_proj: linear_b(
-                self.hidden_size.get(),
-                self.intermediate_size.get(),
-                false,
-                variables.pp("up_proj"),
-            )
-            .await?,
-            down_proj: linear_b(
-                self.intermediate_size.get(),
-                self.hidden_size.get(),
-                false,
-                variables.pp("down_proj"),
-            )
-            .await?,
-            config: self,
+        self.load_with(variables, async |input, output, v| {
+            linear_b(input, output, false, v).await
         })
+        .await
+    }
+}
+impl<P: Module<Output = Tensor>> Mlp<P> {
+    pub(crate) async fn forward_observed(
+        &self,
+        input: &Tensor,
+        train: bool,
+        [gate_proj, up_proj, down_proj]: [&str; 3],
+        observe: &mut impl FnMut(&str, &Tensor),
+    ) -> Result<Tensor> {
+        let v0 = self.gate_proj.forward_single_t(input, train).await?;
+        observe(gate_proj, &v0);
+        let v1 = self.config.hidden_act.forward_single_t(&v0, train).await?;
+        drop(v0);
+        let v2 = self.up_proj.forward_single_t(input, train).await?;
+        observe(up_proj, &v2);
+        let v3 = v1.mul(&v2).await?;
+        drop(v1);
+        drop(v2);
+        let v4 = self.down_proj.forward_single_t(&v3, train).await?;
+        observe(down_proj, &v4);
+        drop(v3);
+        Ok(v4)
     }
 }
 #[clumsy_nn::module]
@@ -87,16 +115,7 @@ impl ModuleImpl for Mlp {
         self.tuning.as_ref()
     }
     async fn forward_impl_t(&self, [input]: &[Tensor; 1], train: bool) -> Result<Tensor> {
-        let v0 = self.gate_proj.forward_single_t(input, train).await?;
-        let v1 = self.config.hidden_act.forward_single_t(&v0, train).await?;
-        drop(v0);
-        let v2 = self.up_proj.forward_single_t(input, train).await?;
-        let v3 = v1.mul(&v2).await?;
-        drop(v1);
-        drop(v2);
-        let v4 = self.down_proj.forward_single_t(&v3, train).await?;
-        drop(v3);
-        Ok(v4)
+        self.forward_observed(input, train, PROJECTIONS, &mut |_, _| {}).await
     }
 }
 impl SerializableModule for Mlp {

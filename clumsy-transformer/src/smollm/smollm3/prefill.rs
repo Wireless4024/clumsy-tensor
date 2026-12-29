@@ -54,7 +54,7 @@ pub(super) fn profile(model: &Model<Mlp>, context: &ProfileContext) -> Result<Op
         if let Some(context) = layer.mlp.tuning_context() {
             // The concrete Mlp owns these three row-preserving projections.
             // Resolve their retained construction sites once, never in dispatch.
-            for name in ["gate_proj", "up_proj", "down_proj"] {
+            for name in crate::gated_mlp::PROJECTIONS {
                 rows.push(PackedRowBinding {
                     site: context.child(name).site(),
                     scale: 1,

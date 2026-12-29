@@ -67,7 +67,7 @@ fn qwen_and_gemma_edit_shared_text_settings_in_checkpoint_coordinates() -> Resul
             qwen.attention.hidden_size,
             qwen.delta.hidden_size,
             qwen.norm.hidden_size,
-            qwen.mlp.hidden_size
+            qwen.mlp.hidden_size.get()
         ],
         [48; 5]
     );

@@ -41,9 +41,9 @@ use crate::decoder::{
     TokenModel,
     replay,
 };
-use crate::mlp::{
-    GatedMlp,
-    GatedMlpConfig,
+use crate::gated_mlp::{
+    self,
+    Mlp,
 };
 use crate::model::{
     AdapterFuture,
@@ -82,6 +82,7 @@ use clumsy_nn::{
     KvSequence,
     Linear,
     Module,
+    ModuleConfiguration,
     PagedBatch,
     Placement,
     PlacementOwner,
@@ -303,18 +304,15 @@ pub struct MlpConfig {
     pub use_double_wide_mlp: bool,
 }
 impl MlpConfig {
-    fn for_layer(&self, shared: bool) -> Result<GatedMlpConfig> {
-        Ok(GatedMlpConfig {
-            hidden_size: self.hidden_size,
-            intermediate_size: if shared && self.use_double_wide_mlp {
-                self.intermediate_size
-                    .checked_mul(2)
-                    .context("double-wide Gemma MLP extent overflow")?
-            } else {
-                self.intermediate_size
-            },
-            hidden_act: self.hidden_activation,
-        })
+    fn for_layer(&self, shared: bool) -> Result<gated_mlp::MlpConfig> {
+        let width = if shared && self.use_double_wide_mlp {
+            self.intermediate_size
+                .checked_mul(2)
+                .context("double-wide Gemma MLP extent overflow")?
+        } else {
+            self.intermediate_size
+        };
+        gated_mlp::MlpConfig::new(self.hidden_size, width, self.hidden_activation)
     }
 }
 
@@ -1762,7 +1760,7 @@ struct Layer {
     pre_mlp_norm: Norm,
     post_mlp_norm: Norm,
     attention: Attention,
-    mlp: GatedMlp,
+    mlp: Mlp,
     ple: Option<(Bf16Linear, Bf16Linear, Norm)>,
     scalar: Weight,
 }
@@ -1777,7 +1775,7 @@ impl Layer {
             pre_mlp_norm: Norm::load(c.norm, weight("pre_feedforward_layernorm")).await?,
             post_mlp_norm: Norm::load(c.norm, weight("post_feedforward_layernorm")).await?,
             attention: Attention::load(v.pp("self_attn"), &c.attention, c.norm, index, import).await?,
-            mlp: GatedMlp::load(v.pp("mlp"), &c.mlp.for_layer(shared)?).await?,
+            mlp: c.mlp.for_layer(shared)?.load(v.pp("mlp")).await?,
             ple: if c.ple.hidden_size_per_layer_input == 0 {
                 None
             } else {
@@ -1812,7 +1810,7 @@ impl Layer {
         observe(&format!("layer.{index}.pre_mlp_input"), &hidden);
         let normalized = self.pre_mlp_norm.forward(&hidden).await?;
         observe(&format!("layer.{index}.pre_mlp_norm"), &normalized);
-        let mlp = self.mlp.forward(&normalized).await?;
+        let mlp = self.mlp.forward_single(&normalized).await?;
         observe(&format!("layer.{index}.mlp"), &mlp);
         let hidden = hidden.add(&self.post_mlp_norm.forward(&mlp).await?).await?;
         let output = if let Some((gate, projection, norm)) = &self.ple {

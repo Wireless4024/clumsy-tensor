@@ -46,8 +46,10 @@ use crate::decoder::{
     StateTensor,
     TokenModel,
 };
-use crate::mlp::GatedMlp;
-pub use crate::mlp::GatedMlpConfig;
+use crate::gated_mlp::{
+    Mlp,
+    MlpConfig,
+};
 use crate::model::{
     AdapterFuture,
     Architecture,
@@ -89,6 +91,7 @@ use clumsy_nn::{
     Linear,
     LoadMode,
     Module,
+    ModuleConfiguration,
     PagedBatch,
     Placement,
     PlacementOwner,
@@ -183,7 +186,8 @@ pub struct Config {
     pub norm: RmsConfig<f32>,
     pub attention: AttentionConfig,
     pub delta: DeltaConfig,
-    pub mlp: GatedMlpConfig,
+    #[config(keys("hidden_size", "intermediate_size", "hidden_act"))]
+    pub mlp: MlpConfig,
     #[config(at("rope_parameters"))]
     pub rope: Rope,
 }
@@ -1819,7 +1823,7 @@ struct Layer {
     input_norm: Norm,
     post_norm: Norm,
     mixer: Mixer,
-    mlp: GatedMlp,
+    mlp: Mlp,
 }
 // Layer weights dominate storage; retain direct ownership of either mixer.
 #[allow(clippy::large_enum_variant)]
@@ -1905,7 +1909,7 @@ impl Layer {
             } else {
                 Mixer::Delta(Delta::load(v.pp("linear_attn"), &c.delta, delta_dtypes, layout).await?)
             },
-            mlp: GatedMlp::load(v.pp("mlp"), &c.mlp).await?,
+            mlp: c.mlp.clone().load(v.pp("mlp")).await?,
         })
     }
     async fn forward(
@@ -1952,7 +1956,7 @@ impl Layer {
                     &format!("model.layers.{index}.post_attention_layernorm.output"),
                     normalized,
                 );
-                self.mlp.forward(normalized).await
+                self.mlp.forward_single(normalized).await
             })
             .await?;
         observe(&format!("model.layers.{index}.mlp.down_proj.output"), &mlp);
