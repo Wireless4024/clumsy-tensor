@@ -340,11 +340,16 @@ async fn plain_run(f: &Files, device: Device) -> Result<()> {
     );
     assert!(!vb.allows_initialization());
     assert!(!vb.contains("missing")?);
-    assert!(vb.get_with_hints(&[2], "missing", Init::Zeros).await.is_err());
-    assert!(vb.get(&[3, 2], "shared.weight").await.is_err());
-    assert!(vb.with_dtype(DType::F64).get(&[2, 2], "shared.weight").await.is_err());
+    assert!(vb.get(&[2], "missing", Init::Zeros.into()).await.is_err());
+    assert!(vb.get(&[3, 2], "shared.weight", Default::default()).await.is_err());
+    assert!(
+        vb.with_dtype(DType::F64)
+            .get(&[2, 2], "shared.weight", Default::default())
+            .await
+            .is_err()
+    );
     let store = VarBuilder::from_store(model.store().clone(), DType::F32, device.clone());
-    assert!(store.get(&[2], "missing").await.is_err());
+    assert!(store.get(&[2], "missing", Default::default()).await.is_err());
     println!(
         "PLAIN_WEIGHTS_PASS {device:?}: unchanged shards + caller config, output [55,116], shared identities, unused state absent, no placement lookup"
     );
@@ -399,7 +404,7 @@ async fn plain_tensor_loading_preserves_dtype_until_explicit_conversion() -> Res
         )?,
     )?;
     let strict = VarBuilder::from_archive(SourceArchive::open(&f.0).await?, DType::F32, Device::Cpu);
-    assert!(strict.get(&[2, 2], "shared.weight").await.is_err());
+    assert!(strict.get(&[2, 2], "shared.weight", Default::default()).await.is_err());
     let mut source = SourceArchive::open(&f.0).await?;
     let stored = source.load_tensor("shared.weight", &Device::Cpu).await?;
     assert_eq!(stored.dtype(), DType::BF16);
@@ -421,9 +426,19 @@ async fn plain_tensor_loading_preserves_dtype_until_explicit_conversion() -> Res
     );
     assert!(source.load_tensor("missing", &Device::Cpu).await.is_err());
     let variables = VarBuilder::from_archive_with_cast(source.into_owned(), DType::BF16, DType::F32, Device::Cpu);
-    assert!(variables.get(&[3, 2], "shared.weight").await.is_err());
-    assert!(variables.get(&[2, 2], "unsupported.weight").await.is_err());
-    assert!(variables.get_with_hints(&[2], "missing", Init::Zeros).await.is_err());
+    assert!(
+        variables
+            .get(&[3, 2], "shared.weight", Default::default())
+            .await
+            .is_err()
+    );
+    assert!(
+        variables
+            .get(&[2, 2], "unsupported.weight", Default::default())
+            .await
+            .is_err()
+    );
+    assert!(variables.get(&[2], "missing", Init::Zeros.into()).await.is_err());
     let loaded = variables.get_existing("shared.weight").await?;
     assert_eq!(to_le_bytes(&loaded).await?, to_le_bytes(&weight).await?);
     let bindings = std::collections::BTreeMap::from([("weight".into(), "shared.weight".into())]);
@@ -501,7 +516,7 @@ async fn state_checkpoints_reject_old_groups_and_ordinary_buffer_loading_stays_s
     let grouped = VarBuilder::from_store(loaded.clone(), DType::F32, Device::Cpu);
     grouped
         .with_group("new-runtime-group", async |v| {
-            v.get(&[1], "p").await?;
+            v.get(&[1], "p", Default::default()).await?;
             Ok(())
         })
         .await?;

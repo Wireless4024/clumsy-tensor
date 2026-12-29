@@ -297,13 +297,14 @@ async fn seed_dspark(dir: &Path, width: usize, vocab: usize, mask: u32, train: &
         ("layers.0.mlp.down_proj", width, 256),
     ] {
         b.pp(name)
-            .get_with_hints(
+            .get(
                 &[rows, cols],
                 "weight",
                 clumsy_nn::Init::Normal {
                     mean: 0.,
                     std: 1. / (cols as f64).sqrt(),
-                },
+                }
+                .into(),
             )
             .await?;
     }

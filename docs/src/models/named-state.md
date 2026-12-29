@@ -12,7 +12,7 @@ fn main() -> Result<()> {clumsy_runtime::block_on(run())}
 async fn run() -> Result<()> {
     let store = VarStore::new();
     let vb = VarBuilder::from_store(store.clone(), DType::F32, Device::Cpu);
-    let weight = vb.pp("layer").get_with_hints(&[2], "weight", Init::Const(3f32.into())).await?;
+    let weight = vb.pp("layer").get(&[2], "weight", Init::Const(3f32.into()).into()).await?;
     store.alias("tied.weight", "layer.weight")?;
     assert!(weight.shares_storage(&store.get("tied.weight")?));
     assert_eq!(store.parameters().len(), 1);

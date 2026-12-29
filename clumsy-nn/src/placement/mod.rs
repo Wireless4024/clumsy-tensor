@@ -877,7 +877,7 @@ impl Runtime {
         Ok(())
     }
 }
-impl Backend for Placement {
+impl crate::BackendInfo for Placement {
     fn weight_bindings(&self) -> Rc<crate::StateAliases> {
         let runtime = self.inner.runtime.borrow();
         let mut bindings = runtime.source.weight_bindings();
@@ -914,12 +914,6 @@ impl Backend for Placement {
     fn execution_group(&self, name: &str) -> Result<Option<ExecutionGroup>> {
         Ok(Some(self.group(name)?))
     }
-    async fn get(&self, _: &Request<'_>, _: Option<Initialization<'_>>) -> Result<Tensor> {
-        self.reject_tensor()
-    }
-    async fn get_existing(&self, _: &str) -> Result<Tensor> {
-        self.reject_tensor()
-    }
     fn contains(&self, name: &str) -> Result<bool> {
         let mut runtime = self
             .inner
@@ -932,6 +926,14 @@ impl Backend for Placement {
             return Ok(true);
         }
         Ok(false)
+    }
+}
+impl Backend for Placement {
+    async fn get(&self, _: &Request<'_>, _: Option<Initialization<'_>>) -> Result<Tensor> {
+        self.reject_tensor()
+    }
+    async fn get_existing(&self, _: &str) -> Result<Tensor> {
+        self.reject_tensor()
     }
     async fn get_weight(
         &self,

@@ -738,7 +738,7 @@ fn extent(shape: &[usize]) -> Result<usize> {
         .context("Whisper tensor extent overflow")
 }
 async fn dense_weight(v: &VarBuilder, shape: &[usize], name: &str) -> Result<Weight> {
-    let weight = v.get_weight(shape, name).await?;
+    let weight = v.get_weight(shape, name, Default::default()).await?;
     ensure!(
         weight.quantization().is_none() && weight.dtype() == DType::F32,
         "Whisper weights must be dense F32"

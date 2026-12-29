@@ -38,23 +38,34 @@ pub struct Initialization<'a> {
     pub recipe: Init,
     pub rng: &'a Rng,
 }
-/// Read-only backends ignore initialization hints and fail on missing tensors.
-/// Returned values must match the request; no implicit conversion or transfer.
-pub trait Backend {
+/// Parameter creation and optimizer declarations travel together. Constants
+/// come from the source, never from a recipe (including `VarBuilder::with_init`).
+#[derive(Clone, Debug)]
+pub enum WeightOptions {
+    Parameter {
+        init: Init,
+        policy: Option<ParameterPolicy>,
+    },
+    Constant,
+}
+impl Default for WeightOptions {
+    fn default() -> Self {
+        Init::Zeros.into()
+    }
+}
+impl From<Init> for WeightOptions {
+    fn from(init: Init) -> Self {
+        Self::Parameter { init, policy: None }
+    }
+}
+
+/// Synchronous capabilities of a [`Backend`]. Implement this trait even if the
+/// default (lookup-only, no aliases, groups local to the builder) is sufficient.
+pub trait BackendInfo {
     /// Fallback names for requests absent from this backend. A backend providing
     /// fallbacks must support exact `contains` queries. Explicit module bindings win.
     fn weight_bindings(&self) -> Rc<crate::StateAliases> {
         Rc::default()
-    }
-    /// Ordinary backends return direct resident weights. Placement backends bind
-    /// logical descriptors and reject callers that require Tensors during discovery.
-    async fn get_weight(
-        &self,
-        request: &Request<'_>,
-        init: Option<Initialization<'_>>,
-        _: Option<&crate::ExecutionGroup>,
-    ) -> Result<crate::Weight> {
-        Ok(self.get(request, init).await?.into())
     }
     fn execution_group(&self, _: &str) -> Result<Option<crate::ExecutionGroup>> {
         Ok(None)
@@ -81,11 +92,6 @@ pub trait Backend {
     fn allows_initialization(&self) -> bool {
         false
     }
-    async fn get(&self, request: &Request<'_>, init: Option<Initialization<'_>>) -> Result<Tensor>;
-    async fn get_existing(&self, name: &str) -> Result<Tensor>;
-    async fn get_mutable(&self, _: &Request<'_>, _: Option<Initialization<'_>>) -> Result<TensorMut> {
-        bail!("backend does not support mutable buffers")
-    }
     fn contains(&self, _: &str) -> Result<bool> {
         bail!("backend does not support presence queries")
     }
@@ -101,18 +107,39 @@ pub trait Backend {
         bail!("backend does not describe values that are held in part")
     }
 }
-impl Backend for BTreeMap<Rc<str>, Tensor> {
+/// Read-only backends ignore initialization hints and fail on missing tensors.
+/// Returned values must match the request; no implicit conversion or transfer.
+pub trait Backend: BackendInfo {
+    /// Ordinary backends return direct resident weights. Placement backends bind
+    /// logical descriptors and reject callers that require Tensors during discovery.
+    async fn get_weight(
+        &self,
+        request: &Request<'_>,
+        init: Option<Initialization<'_>>,
+        _: Option<&crate::ExecutionGroup>,
+    ) -> Result<crate::Weight> {
+        Ok(self.get(request, init).await?.into())
+    }
+    async fn get(&self, request: &Request<'_>, init: Option<Initialization<'_>>) -> Result<Tensor>;
+    async fn get_existing(&self, name: &str) -> Result<Tensor>;
+    async fn get_mutable(&self, _: &Request<'_>, _: Option<Initialization<'_>>) -> Result<TensorMut> {
+        bail!("backend does not support mutable buffers")
+    }
+}
+impl BackendInfo for BTreeMap<Rc<str>, Tensor> {
     fn group_member(&self, name: &str) -> Result<Option<Rc<str>>> {
         Ok(self.get_key_value(name).map(|(name, _)| name.clone()))
     }
+    fn contains(&self, name: &str) -> Result<bool> {
+        Ok(self.contains_key(name))
+    }
+}
+impl Backend for BTreeMap<Rc<str>, Tensor> {
     async fn get(&self, request: &Request<'_>, _: Option<Initialization<'_>>) -> Result<Tensor> {
         map_value(self, request.name, Some(request))
     }
     async fn get_existing(&self, name: &str) -> Result<Tensor> {
         map_value(self, name, None)
-    }
-    fn contains(&self, name: &str) -> Result<bool> {
-        Ok(self.contains_key(name))
     }
 }
 
@@ -129,7 +156,7 @@ fn map_value(map: &BTreeMap<Rc<str>, Tensor>, name: &str, request: Option<&Reque
 
 // Only builder storage erases backend futures; author implementations remain
 // concrete and may borrow request fields, initialization state and the owner.
-trait ErasedBackend {
+trait ErasedBackend: BackendInfo {
     fn get_weight<'a>(
         &'a self,
         request: &'a Request<'_>,
@@ -147,15 +174,6 @@ trait ErasedBackend {
         request: &'a Request<'_>,
         init: Option<Initialization<'a>>,
     ) -> LocalBoxFuture<'a, Result<TensorMut>>;
-    fn execution_group(&self, name: &str) -> Result<Option<crate::ExecutionGroup>>;
-    fn is_placement(&self) -> bool;
-    fn check_group_declaration(&self) -> Result<()>;
-    fn group_member(&self, name: &str) -> Result<Option<Rc<str>>>;
-    fn allows_initialization(&self) -> bool;
-    fn contains(&self, name: &str) -> Result<bool>;
-    fn get_metadata(&self, name: &str) -> Result<Option<Rc<str>>>;
-    fn set_metadata(&self, name: &str, value: String) -> Result<()>;
-    fn declare_held(&self, name: &str, held: &crate::Held) -> Result<()>;
 }
 impl<B: Backend> ErasedBackend for B {
     fn get_weight<'a>(
@@ -183,33 +201,6 @@ impl<B: Backend> ErasedBackend for B {
     ) -> LocalBoxFuture<'a, Result<TensorMut>> {
         Backend::get_mutable(self, request, init).boxed_local()
     }
-    fn execution_group(&self, name: &str) -> Result<Option<crate::ExecutionGroup>> {
-        Backend::execution_group(self, name)
-    }
-    fn is_placement(&self) -> bool {
-        Backend::is_placement(self)
-    }
-    fn check_group_declaration(&self) -> Result<()> {
-        Backend::check_group_declaration(self)
-    }
-    fn group_member(&self, name: &str) -> Result<Option<Rc<str>>> {
-        Backend::group_member(self, name)
-    }
-    fn allows_initialization(&self) -> bool {
-        Backend::allows_initialization(self)
-    }
-    fn contains(&self, name: &str) -> Result<bool> {
-        Backend::contains(self, name)
-    }
-    fn get_metadata(&self, name: &str) -> Result<Option<Rc<str>>> {
-        Backend::get_metadata(self, name)
-    }
-    fn set_metadata(&self, name: &str, value: String) -> Result<()> {
-        Backend::set_metadata(self, name, value)
-    }
-    fn declare_held(&self, name: &str, held: &crate::Held) -> Result<()> {
-        Backend::declare_held(self, name, held)
-    }
 }
 
 #[derive(Clone)]
@@ -232,7 +223,7 @@ pub struct VarBuilder {
 }
 impl VarBuilder {
     pub fn new(backend: impl Backend + 'static, dtype: DType, device: Device) -> Self {
-        let groups = Backend::group_registry(&backend);
+        let groups = backend.group_registry();
         let fallbacks = backend.weight_bindings();
         Self {
             backend: Rc::new(backend),
@@ -472,83 +463,6 @@ impl VarBuilder {
                 .map(Option::flatten)
         })
     }
-    pub async fn get_weight(&self, shape: &[usize], name: &str) -> Result<crate::Weight> {
-        self.get_weight_with_hints(shape, name, Init::Zeros).await
-    }
-    pub async fn get_weight_with_hints(&self, shape: &[usize], name: &str, init: Init) -> Result<crate::Weight> {
-        self.request_weight(shape, name, init, None, Role::Parameter).await
-    }
-    /// Look up immutable checkpoint state through the ordinary residency and
-    /// placement path. Constants are never initialized from parameter recipes,
-    /// tracked as trainable leaves, or exposed as mutable buffers.
-    pub async fn get_constant_weight(&self, shape: &[usize], name: &str) -> Result<crate::Weight> {
-        self.request_weight(shape, name, Init::Zeros, None, Role::Constant)
-            .await
-    }
-    pub async fn get_weight_with_hints_and_policy(
-        &self,
-        shape: &[usize],
-        name: &str,
-        init: Init,
-        policy: ParameterPolicy,
-    ) -> Result<crate::Weight> {
-        self.request_weight(shape, name, init, Some(policy), Role::Parameter)
-            .await
-    }
-    async fn request_weight(
-        &self,
-        shape: &[usize],
-        name: &str,
-        init: Init,
-        policy: Option<ParameterPolicy>,
-        role: Role,
-    ) -> Result<crate::Weight> {
-        self.group_work(async {
-            if let Some(policy) = &policy {
-                policy.validate(shape)?;
-            }
-            let resolved = self.resolve(name)?;
-            let group = self.execution_group()?;
-            let request = Request {
-                name: &resolved,
-                shape,
-                dtype: self.dtype,
-                device: &self.device,
-                role,
-                policy,
-            };
-            let value = self
-                .backend
-                .get_weight(
-                    &request,
-                    if role == Role::Constant {
-                        None
-                    } else {
-                        self.initialization(Some(self.init.unwrap_or(init)))
-                    },
-                    group.as_ref(),
-                )
-                .await?;
-            ensure!(
-                value.layout().dims().eq(shape.iter().copied()) && value.dtype() == self.dtype,
-                "logical weight shape/dtype mismatch for {resolved}"
-            );
-            if !value.is_logical() {
-                crate::store::validate(value.as_tensor()?, &request)?;
-                ensure!(
-                    role != Role::Constant || !value.as_tensor()?.requires_grad(),
-                    "constant {resolved} must not require gradients"
-                );
-                name_value(&resolved, value.as_tensor()?)?;
-            }
-            if let Some(context) = &self.adaptation {
-                context.record_state(self.path(name), &resolved)?;
-            }
-            self.record_group(&resolved)?;
-            Ok(value)
-        })
-        .await
-    }
     fn group_request<T>(&self, action: impl FnOnce() -> Result<T>) -> Result<T> {
         if let Some(group) = &self.group {
             group.check_open()?;
@@ -565,14 +479,6 @@ impl VarBuilder {
         self.group_request(|| Ok(()))?;
         let result = work.await;
         self.group_request(|| result)
-    }
-    fn record_group(&self, name: &str) -> Result<()> {
-        if let Some(group) = &self.group
-            && let Some(member) = self.backend.group_member(name)?
-        {
-            group.member(member)?;
-        }
-        Ok(())
     }
     pub fn with_dtype(&self, dtype: DType) -> Self {
         Self { dtype, ..self.clone() }
@@ -636,81 +542,37 @@ impl VarBuilder {
         }
         Ok(path.into())
     }
-    pub async fn get(&self, shape: &[usize], name: &str) -> Result<Tensor> {
-        self.request(
-            shape,
-            name,
-            Role::Parameter,
-            Some(self.init.unwrap_or(Init::Zeros)),
-            None,
-        )
-        .await
-    }
-    pub async fn get_with_policy(&self, shape: &[usize], name: &str, policy: ParameterPolicy) -> Result<Tensor> {
-        self.request(
-            shape,
-            name,
-            Role::Parameter,
-            Some(self.init.unwrap_or(Init::Zeros)),
-            Some(policy),
-        )
-        .await
-    }
-    pub async fn get_with_hints(&self, shape: &[usize], name: &str, init: Init) -> Result<Tensor> {
-        self.request(shape, name, Role::Parameter, Some(self.init.unwrap_or(init)), None)
-            .await
-    }
-    pub async fn get_with_hints_and_policy(
+    /// Bind a resident or logical weight. The default is a parameter with a
+    /// zero initializer and no policy declaration. Use `init.into()` for a recipe.
+    pub fn get_weight(
         &self,
         shape: &[usize],
         name: &str,
-        init: Init,
-        policy: ParameterPolicy,
-    ) -> Result<Tensor> {
-        self.request(
-            shape,
-            name,
-            Role::Parameter,
-            Some(self.init.unwrap_or(init)),
-            Some(policy),
-        )
-        .await
+        options: WeightOptions,
+    ) -> impl Future<Output = Result<crate::Weight>> {
+        self.request(shape, name, StateOptions::Weight(options))
     }
-    pub async fn get_buffer(&self, shape: &[usize], name: &str, init: Init) -> Result<Tensor> {
-        self.request(shape, name, Role::Buffer, Some(init), None).await
+    /// Like [`Self::get_weight`], but require a resident tensor. Placement
+    /// discovery rejects this request rather than binding a logical descriptor.
+    pub fn get(&self, shape: &[usize], name: &str, options: WeightOptions) -> impl Future<Output = Result<Tensor>> {
+        self.request(shape, name, StateOptions::Weight(options))
+    }
+    pub fn get_buffer(&self, shape: &[usize], name: &str, init: Init) -> impl Future<Output = Result<Tensor>> {
+        self.request(shape, name, StateOptions::Buffer(Some(init)))
     }
     /// Retain a mutable Buffer owner. Read-only backends cannot upgrade a Tensor.
     /// Initialization is lazy and strict builders still reject missing buffers.
-    pub async fn get_buffer_mut(&self, shape: &[usize], name: &str, init: Init) -> Result<TensorMut> {
-        self.request_buffer_mut(shape, name, Some(init)).await
+    pub fn get_buffer_mut(&self, shape: &[usize], name: &str, init: Init) -> impl Future<Output = Result<TensorMut>> {
+        self.request_buffer_mut(shape, name, Some(init))
     }
     // Existing optimizer metadata requires complete moments even in a fresh store.
-    pub(crate) async fn request_buffer_mut(
+    pub(crate) fn request_buffer_mut(
         &self,
         shape: &[usize],
         name: &str,
         init: Option<Init>,
-    ) -> Result<TensorMut> {
-        self.group_work(async {
-            let resolved = self.resolve(name)?;
-            let request = Request {
-                name: &resolved,
-                shape,
-                dtype: self.dtype,
-                device: &self.device,
-                role: Role::Buffer,
-                policy: None,
-            };
-            let value = self.backend.get_mutable(&request, self.initialization(init)).await?;
-            crate::store::validate(value.as_tensor(), &request)?;
-            ensure!(!value.requires_grad(), "optimizer buffers must be untracked");
-            if let Some(context) = &self.adaptation {
-                context.record_state(self.path(name), &resolved)?;
-            }
-            name_value(&resolved, value.as_tensor())?;
-            Ok(value)
-        })
-        .await
+    ) -> impl Future<Output = Result<TensorMut>> {
+        self.request(shape, name, StateOptions::Buffer(init))
     }
     /// Describe the buffer under `name` as holding what a parameter holds of its value.
     pub(crate) fn declare_held(&self, name: &str, held: &crate::Held) -> Result<()> {
@@ -748,51 +610,72 @@ impl VarBuilder {
     /// Shape/dtype-free lookup for explicit graph edges; still enforces the target
     /// execution owner. An absent value cannot be initialized without a shape.
     pub async fn get_existing(&self, name: &str) -> Result<Tensor> {
-        self.group_work(async {
-            let resolved = self.resolve(name)?;
-            let tensor = self.backend.get_existing(&resolved).await?;
+        self.lookup(name, None, async |resolved| {
+            let tensor = self.backend.get_existing(resolved).await?;
             ensure!(
                 tensor.device().same_device(&self.device.as_ref()),
                 "execution owner mismatch for {resolved}"
             );
-            if let Some(context) = &self.adaptation {
-                context.record_state(self.path(name), &resolved)?;
-            }
-            name_value(&resolved, &tensor)?;
-            self.record_group(&resolved)?;
             Ok(tensor)
         })
         .await
     }
-    async fn request(
-        &self,
-        shape: &[usize],
-        name: &str,
-        role: Role,
-        init: Option<Init>,
-        policy: Option<ParameterPolicy>,
-    ) -> Result<Tensor> {
-        self.group_work(async {
-            if let Some(policy) = &policy {
-                policy.validate(shape)?;
+    async fn request<T: Requested>(&self, shape: &[usize], name: &str, options: StateOptions) -> Result<T> {
+        let (role, init, policy) = match options {
+            StateOptions::Weight(WeightOptions::Parameter { init, policy }) => {
+                (Role::Parameter, Some(self.init.unwrap_or(init)), policy)
             }
-            let resolved = self.resolve(name)?;
+            StateOptions::Weight(WeightOptions::Constant) => (Role::Constant, None, None),
+            StateOptions::Buffer(init) => (Role::Buffer, init, None),
+        };
+        // Resolving a fallback can record source presence for later imports.
+        // Reject bad declarations before that first backend query.
+        if let Some(policy) = &policy {
+            self.group_request(|| policy.validate(shape))?;
+        }
+        self.lookup(name, Some(role), async |resolved| {
             let request = Request {
-                name: &resolved,
+                name: resolved,
                 shape,
                 dtype: self.dtype,
                 device: &self.device,
                 role,
                 policy,
             };
-            let value = self.backend.get(&request, self.initialization(init)).await?;
-            crate::store::validate(&value, &request)?;
+            let value = T::load(self, &request, self.initialization(init)).await?;
+            if let Some(tensor) = value.resident() {
+                crate::store::validate(tensor, &request)?;
+                ensure!(
+                    role != Role::Constant || !tensor.requires_grad(),
+                    "constant {resolved} must not require gradients"
+                );
+            }
+            Ok(value)
+        })
+        .await
+    }
+    async fn lookup<T: Requested>(
+        &self,
+        name: &str,
+        role: Option<Role>,
+        load: impl AsyncFnOnce(&str) -> Result<T>,
+    ) -> Result<T> {
+        self.group_work(async {
+            let resolved = self.resolve(name)?;
+            let value = load(&resolved).await?;
             if let Some(context) = &self.adaptation {
                 context.record_state(self.path(name), &resolved)?;
             }
-            name_value(&resolved, &value)?;
-            if role != Role::Buffer {
-                self.record_group(&resolved)?;
+            if let Some(tensor) = value.resident() {
+                name_value(&resolved, tensor)?;
+            }
+            // A raw map has no stored roles. For shape-free reads only the
+            // backend knows whether the resolved name denotes a buffer.
+            if role != Some(Role::Buffer)
+                && let Some(group) = &self.group
+                && let Some(member) = self.backend.group_member(&resolved)?
+            {
+                group.member(member)?;
             }
             Ok(value)
         })
@@ -804,6 +687,53 @@ impl VarBuilder {
         } else {
             None
         }
+    }
+}
+
+enum StateOptions {
+    Weight(WeightOptions),
+    Buffer(Option<Init>),
+}
+
+// The requested handle selects the backend call before discovery has side
+// effects. In particular a TensorMut cannot be recovered from a Weight.
+trait Requested: Sized {
+    async fn load(builder: &VarBuilder, request: &Request<'_>, init: Option<Initialization<'_>>) -> Result<Self>;
+    fn resident(&self) -> Option<&Tensor>;
+}
+impl Requested for Tensor {
+    async fn load(builder: &VarBuilder, request: &Request<'_>, init: Option<Initialization<'_>>) -> Result<Self> {
+        builder.backend.get(request, init).await
+    }
+    fn resident(&self) -> Option<&Tensor> {
+        Some(self)
+    }
+}
+impl Requested for TensorMut {
+    async fn load(builder: &VarBuilder, request: &Request<'_>, init: Option<Initialization<'_>>) -> Result<Self> {
+        let value = builder.backend.get_mutable(request, init).await?;
+        ensure!(!value.requires_grad(), "optimizer buffers must be untracked");
+        Ok(value)
+    }
+    fn resident(&self) -> Option<&Tensor> {
+        Some(self.as_tensor())
+    }
+}
+impl Requested for crate::Weight {
+    async fn load(builder: &VarBuilder, request: &Request<'_>, init: Option<Initialization<'_>>) -> Result<Self> {
+        let group = builder.execution_group()?;
+        let value = builder.backend.get_weight(request, init, group.as_ref()).await?;
+        if value.is_logical() {
+            ensure!(
+                value.layout().dims().eq(request.shape.iter().copied()) && value.dtype() == request.dtype,
+                "logical weight shape/dtype mismatch for {}",
+                request.name
+            );
+        }
+        Ok(value)
+    }
+    fn resident(&self) -> Option<&Tensor> {
+        self.direct()
     }
 }
 

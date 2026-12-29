@@ -107,7 +107,7 @@ impl<'a> Weights<'a> {
         Ok(())
     }
 }
-impl Backend for Weights<'_> {
+impl crate::BackendInfo for Weights<'_> {
     fn weight_bindings(&self) -> Rc<crate::StateAliases> {
         self.source.borrow().weight_bindings()
     }
@@ -117,6 +117,31 @@ impl Backend for Weights<'_> {
     fn group_member(&self, name: &str) -> Result<Option<Rc<str>>> {
         self.store.group_member(name)
     }
+    fn contains(&self, name: &str) -> Result<bool> {
+        let present = self
+            .source
+            .try_borrow()
+            .context("weight source is borrowed")?
+            .tensors()
+            .get_key_value(name)
+            .map(|(name, _)| name.clone());
+        if let Some(name) = present {
+            self.present
+                .try_borrow_mut()
+                .context("source presence is borrowed")?
+                .insert(name);
+            return Ok(true);
+        }
+        self.store.contains(name)
+    }
+    fn get_metadata(&self, key: &str) -> Result<Option<Rc<str>>> {
+        crate::BackendInfo::get_metadata(&self.store, key)
+    }
+    fn set_metadata(&self, key: &str, value: String) -> Result<()> {
+        self.store.put_metadata(key, value)
+    }
+}
+impl Backend for Weights<'_> {
     #[allow(clippy::await_holding_refcell_ref)] // Archive I/O reuses scratch whose borrowed bytes must remain live through import.
     async fn get(&self, request: &Request<'_>, _: Option<Initialization<'_>>) -> Result<Tensor> {
         ensure!(
@@ -230,28 +255,5 @@ impl Backend for Weights<'_> {
         );
         self.get(request, None).await?;
         self.store.get_mutable(request.name)
-    }
-    fn contains(&self, name: &str) -> Result<bool> {
-        let present = self
-            .source
-            .try_borrow()
-            .context("weight source is borrowed")?
-            .tensors()
-            .get_key_value(name)
-            .map(|(name, _)| name.clone());
-        if let Some(name) = present {
-            self.present
-                .try_borrow_mut()
-                .context("source presence is borrowed")?
-                .insert(name);
-            return Ok(true);
-        }
-        self.store.contains(name)
-    }
-    fn get_metadata(&self, key: &str) -> Result<Option<Rc<str>>> {
-        Backend::get_metadata(&self.store, key)
-    }
-    fn set_metadata(&self, key: &str, value: String) -> Result<()> {
-        self.store.put_metadata(key, value)
     }
 }

@@ -516,7 +516,7 @@ async fn unsupported_tensor_constructors_fail_without_placeholders() -> Result<(
     let failed: Result<()> = vb
         .pp("proj")
         .with_group("payload-dependent", async |vb| {
-            let _ignored = vb.get(&[2, 2], "weight").await;
+            let _ignored = vb.get(&[2, 2], "weight", Default::default()).await;
             Ok(())
         })
         .await;

@@ -418,7 +418,7 @@ fn safetensors_weight_names_are_exact() -> Result<()> {
         let vb = VarBuilder::from_archive(source, DType::F32, Device::Cpu);
         assert_eq!(
             vb.pp("model.layers.1.mlp")
-                .get(&[1], "up_proj.weight")
+                .get(&[1], "up_proj.weight", Default::default())
                 .await?
                 .as_slice::<f32>()?,
             [13.]
@@ -428,7 +428,7 @@ fn safetensors_weight_names_are_exact() -> Result<()> {
             "model.language_model.layers.1.mlp.up_proj.weight",
         ] {
             assert!(!vb.contains(other)?);
-            assert!(vb.get(&[1], other).await.is_err());
+            assert!(vb.get(&[1], other, Default::default()).await.is_err());
         }
         Ok(())
     })

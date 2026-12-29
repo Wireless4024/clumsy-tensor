@@ -208,11 +208,15 @@ impl Head {
                     ordering: v
                         .pp("masked_embedding")
                         .with_dtype(DType::I64)
-                        .get_constant_weight(&[c.embedding.vocab_size], "token_ordering")
+                        .get_weight(
+                            &[c.embedding.vocab_size],
+                            "token_ordering",
+                            clumsy_nn::WeightOptions::Constant,
+                        )
                         .await?,
                     table: v
                         .pp("model.embed_tokens")
-                        .get_weight(&[c.embedding.vocab_size, h], "weight")
+                        .get_weight(&[c.embedding.vocab_size, h], "weight", Default::default())
                         .await?,
                     token_ids: OnceCell::new(),
                     capacity: options.max_tokens.unwrap_or(DraftOptions::MTP_TOKENS),

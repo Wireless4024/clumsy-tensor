@@ -145,7 +145,7 @@ impl SerializableModule for PolicyNetwork {
             ("actor", actions),
             ("critic", 1),
         ] {
-            vb.pp(name).get_with_hints(&[width], "bias", Init::Zeros).await?;
+            vb.pp(name).get(&[width], "bias", Init::Zeros.into()).await?;
         }
         let trunk = with_linear_init(Init::XavierUniform { gain: 1.0 }, async {
             Ok::<_, clumsy_nn::Error>(
@@ -167,7 +167,7 @@ impl SerializableModule for PolicyNetwork {
         let log_std = match config.head {
             HeadSpec::Gaussian { .. } => {
                 vb.pp("actor")
-                    .get_with_hints(&[actions], "log_std", Init::Const((-0.5f32).into()))
+                    .get(&[actions], "log_std", Init::Const((-0.5f32).into()).into())
                     .await?
             }
             HeadSpec::Categorical { .. } => Tensor::from_slice_on(&[0f32], &[1], vb.device()).await?,

@@ -8,7 +8,7 @@ use crate::{
     Result,
     Tensor,
 };
-use anyhow::bail;
+use anyhow::Context;
 use clumsy_tensor::{
     DynLayout,
     QuantizedFormat,
@@ -183,17 +183,19 @@ impl Weight {
         self.quantization().is_some()
     }
     pub fn is_logical(&self) -> bool {
-        matches!(&self.inner, WeightValue::Logical { .. })
+        self.direct().is_none()
+    }
+    pub(crate) fn direct(&self) -> Option<&Tensor> {
+        match &self.inner {
+            WeightValue::Direct(t) => Some(t),
+            WeightValue::Logical { .. } => None,
+        }
     }
     /// Borrow a directly owned Tensor only. Logical weights never expose a stale
     /// CPU/device copy as a permanently borrowed Tensor; use acquire instead.
     pub fn as_tensor(&self) -> Result<&Tensor> {
-        match &self.inner {
-            WeightValue::Direct(t) => Ok(t),
-            WeightValue::Logical { .. } => {
-                bail!("logical weight has no permanent Tensor; acquire its group")
-            }
-        }
+        self.direct()
+            .context("logical weight has no permanent Tensor; acquire its group")
     }
     pub fn reshape(&self, shape: &[usize]) -> Result<Self> {
         Ok(match &self.inner {

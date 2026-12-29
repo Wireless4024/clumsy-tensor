@@ -37,7 +37,7 @@ use clumsy_compute::ops::{UAdd, UPowi};
 struct Network { gain: Tensor }
 impl Network {
     async fn new(vb: VarBuilder) -> Result<Self> {
-        Ok(Self { gain: vb.get_with_hints(&[], "gain", Init::Const(3f32.into())).await? })
+        Ok(Self { gain: vb.get(&[], "gain", Init::Const(3f32.into()).into()).await? })
     }
 }
 #[module(outputs("prediction"))]

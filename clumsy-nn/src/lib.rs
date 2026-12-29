@@ -225,9 +225,11 @@ pub use value::{
 };
 pub use var_builder::{
     Backend,
+    BackendInfo,
     Initialization,
     Request,
     VarBuilder,
+    WeightOptions,
 };
 
 pub use adaptation::{

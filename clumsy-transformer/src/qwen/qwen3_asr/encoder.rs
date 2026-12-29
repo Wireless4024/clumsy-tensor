@@ -47,8 +47,10 @@ struct Conv {
 impl Conv {
     async fn load(v: VarBuilder, input: usize, output: usize) -> Result<Self> {
         Ok(Self {
-            weight: v.get_weight(&[output, input, 3, 3], "weight").await?,
-            bias: v.get_weight(&[output], "bias").await?,
+            weight: v
+                .get_weight(&[output, input, 3, 3], "weight", Default::default())
+                .await?,
+            bias: v.get_weight(&[output], "bias", Default::default()).await?,
         })
     }
     async fn forward(&self, x: &Tensor) -> Result<Tensor> {

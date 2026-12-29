@@ -131,13 +131,39 @@ async fn duplicate_identity_and_conflicting_layer_policy_are_rejected() -> Resul
         geometry: ParameterGeometry::DenseMatrix,
         ..Default::default()
     };
-    vb.get_with_policy(&[2, 2], "x", matrix.clone()).await?;
+    vb.get(
+        &[2, 2],
+        "x",
+        WeightOptions::Parameter {
+            init: Init::Zeros,
+            policy: Some(matrix.clone()),
+        },
+    )
+    .await?;
     assert!(
-        vb.get_with_policy(&[2, 2], "x", ParameterPolicy::default())
-            .await
-            .is_err()
+        vb.get(
+            &[2, 2],
+            "x",
+            WeightOptions::Parameter {
+                init: Init::Zeros,
+                policy: Some(ParameterPolicy::default())
+            }
+        )
+        .await
+        .is_err()
     );
-    assert!(vb.get_with_policy(&[4], "invalid", matrix).await.is_err());
+    assert!(
+        vb.get(
+            &[4],
+            "invalid",
+            WeightOptions::Parameter {
+                init: Init::Zeros,
+                policy: Some(matrix)
+            }
+        )
+        .await
+        .is_err()
+    );
     assert!(!a.contains("invalid")?);
     assert!(ParameterDecay::exact(f32::NAN).is_err());
     assert!(ParameterDecay::exact(-1f32).is_err());

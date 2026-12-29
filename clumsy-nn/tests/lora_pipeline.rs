@@ -1230,7 +1230,7 @@ impl SerializableModule for UnusedStateNetwork {
         &()
     }
     async fn load(_: (), _: &ModuleRegistry, variables: VarBuilder) -> Result<Self> {
-        variables.get(&[1], "unused").await?;
+        variables.get(&[1], "unused", Default::default()).await?;
         Ok(Self(Network::new(variables).await?))
     }
 }

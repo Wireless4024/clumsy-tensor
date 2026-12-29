@@ -405,7 +405,7 @@ input layer norm and post-attention layer norm. For `qwen35` both prefixes also
 cover DeltaNet projections, convolution, `A_log`, `dt_bias` and norm. A separate output head is
 `lm_head.weight`, outside either decoder prefix. Only weights present in the
 archive get a binding. Qwen3-Embedding uses bare text names and Qwen3-VL uses
-`model.language_model.` for its text tower. For example, `vb.pp("model.layers.12.mlp").get_weight(&shape, "up_proj.weight")`
+`model.language_model.` for its text tower. For example, `vb.pp("model.layers.12.mlp").get_weight(&shape, "up_proj.weight", Default::default())`
 requests `blk.12.ffn_up.weight` in GGUF and the exact HF key in safetensors.
 This is a name lookup, not a layout conversion: it does not recreate vocabulary
 padding trimmed by Gemma's converter or reorder projections. Inspect a weight

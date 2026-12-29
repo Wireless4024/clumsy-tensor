@@ -1765,7 +1765,7 @@ impl Norm {
         variables
             .with_group("rms_norm", async |v| {
                 Ok(Self {
-                    weight: v.get_weight(&[width], "weight").await?,
+                    weight: v.get_weight(&[width], "weight", Default::default()).await?,
                     epsilon: crate::weights::rms_epsilon(f64::from(epsilon))? as f32,
                     add_unit,
                 })
@@ -2094,12 +2094,16 @@ impl Delta {
             output: linear_b(value, h, false, v.pp("out_proj")).await?,
             conv: match layout {
                 WeightLayout::Hf => {
-                    v.get_weight(&[conv, 1, c.linear_conv_kernel_dim], "conv1d.weight")
-                        .await?
+                    v.get_weight(
+                        &[conv, 1, c.linear_conv_kernel_dim],
+                        "conv1d.weight",
+                        Default::default(),
+                    )
+                    .await?
                 }
                 WeightLayout::Ggml => v
                     .with_dtype(DType::F32)
-                    .get_weight(&[conv, c.linear_conv_kernel_dim], "conv1d.weight")
+                    .get_weight(&[conv, c.linear_conv_kernel_dim], "conv1d.weight", Default::default())
                     .await?
                     .reshape(&[conv, 1, c.linear_conv_kernel_dim])?,
             },
@@ -2107,11 +2111,11 @@ impl Delta {
             log_decay: layout == WeightLayout::Hf,
             decay: v
                 .with_dtype(a_log)
-                .get_weight(&[c.linear_num_value_heads], "A_log")
+                .get_weight(&[c.linear_num_value_heads], "A_log", Default::default())
                 .await?,
             dt_bias: v
                 .with_dtype(dt_bias)
-                .get_weight(&[c.linear_num_value_heads], "dt_bias")
+                .get_weight(&[c.linear_num_value_heads], "dt_bias", Default::default())
                 .await?,
             norm: Norm::load(
                 c.linear_value_head_dim,

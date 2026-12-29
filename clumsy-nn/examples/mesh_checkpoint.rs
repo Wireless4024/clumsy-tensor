@@ -89,7 +89,7 @@ async fn seats(world: &World, label: &ValueLabel, device: &Device, init: Init) -
         let held = clumsy_nn::mesh::held(label, *coord)?;
         let model = VarStore::new();
         let variables = VarBuilder::from_store(model.clone(), DType::F32, device.clone()).with_rng(Rng::new(at as u64));
-        variables.get_with_hints(&held.dims(), "weight", init).await?;
+        variables.get(&held.dims(), "weight", init.into()).await?;
         model.declare_held("weight", held)?;
         let kept = VarStore::new();
         let state = VarBuilder::from_store(kept.clone(), DType::F32, device.clone()).pp("optimizer");

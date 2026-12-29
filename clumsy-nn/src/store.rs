@@ -620,7 +620,7 @@ pub(crate) fn validate(value: &Tensor, request: &Request<'_>) -> Result<()> {
     Ok(())
 }
 
-impl crate::Backend for VarStore {
+impl crate::BackendInfo for VarStore {
     fn weight_bindings(&self) -> Rc<crate::StateAliases> {
         self.archive_metadata().bindings.clone()
     }
@@ -635,6 +635,20 @@ impl crate::Backend for VarStore {
     fn allows_initialization(&self) -> bool {
         !self.lookup_only
     }
+    fn contains(&self, name: &str) -> Result<bool> {
+        self.contains(name)
+    }
+    fn get_metadata(&self, key: &str) -> Result<Option<Rc<str>>> {
+        Ok(self.read()?.metadata.get(key).cloned())
+    }
+    fn set_metadata(&self, key: &str, value: String) -> Result<()> {
+        self.put_metadata(key, value)
+    }
+    fn declare_held(&self, name: &str, held: &Held) -> Result<()> {
+        self.declare_held(name, held.clone())
+    }
+}
+impl crate::Backend for VarStore {
     async fn get(&self, request: &Request<'_>, init: Option<Initialization<'_>>) -> Result<Tensor> {
         if let Some(init) = init.filter(|_| !self.lookup_only) {
             return self.get_or_init(request, init).await;
@@ -649,18 +663,6 @@ impl crate::Backend for VarStore {
         crate::Backend::get(self, request, init).await?;
         self.get_mutable(request.name)
     }
-    fn contains(&self, name: &str) -> Result<bool> {
-        self.contains(name)
-    }
-    fn get_metadata(&self, key: &str) -> Result<Option<Rc<str>>> {
-        Ok(self.read()?.metadata.get(key).cloned())
-    }
-    fn set_metadata(&self, key: &str, value: String) -> Result<()> {
-        self.put_metadata(key, value)
-    }
-    fn declare_held(&self, name: &str, held: &Held) -> Result<()> {
-        self.declare_held(name, held.clone())
-    }
 }
 
 #[cfg(test)]
@@ -671,8 +673,8 @@ mod capture_tests {
         let store = VarStore::new();
         let weak = Rc::downgrade(&store.state);
         let vb = crate::VarBuilder::from_store(store, DType::F32, crate::Device::Cpu);
-        let weight = vb.get_with_hints(&[], "gain", crate::Init::Const(3f32.into())).await?;
-        vb.get(&[257], "unused").await?;
+        let weight = vb.get(&[], "gain", crate::Init::Const(3f32.into()).into()).await?;
+        vb.get(&[257], "unused", Default::default()).await?;
         drop(vb);
         assert!(weak.upgrade().is_none());
         assert_eq!(clumsy_tensor::capture::state_name(&weight), Some("gain"));

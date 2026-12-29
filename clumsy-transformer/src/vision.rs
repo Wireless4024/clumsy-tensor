@@ -33,7 +33,7 @@ pub(crate) async fn linear(input: usize, output: usize, bias: bool, variables: V
     Ok(layer)
 }
 pub(crate) async fn weight(shape: &[usize], name: &str, variables: &VarBuilder) -> Result<Weight> {
-    let weight = variables.get_weight(shape, name).await?;
+    let weight = variables.get_weight(shape, name, Default::default()).await?;
     ensure!(
         weight.quantization().is_none(),
         "vision weight {name} must remain dense"
@@ -81,7 +81,10 @@ pub(crate) fn constant_dtype(source: &SourceArchive<'_>, name: &str) -> Result<D
     Ok(dtype)
 }
 pub(crate) async fn constant(shape: &[usize], name: &str, dtype: DType, variables: &VarBuilder) -> Result<Weight> {
-    let weight = variables.with_dtype(dtype).get_constant_weight(shape, name).await?;
+    let weight = variables
+        .with_dtype(dtype)
+        .get_weight(shape, name, clumsy_nn::WeightOptions::Constant)
+        .await?;
     ensure!(
         weight.quantization().is_none(),
         "vision constant {name} must remain dense"

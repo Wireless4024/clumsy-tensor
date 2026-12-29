@@ -180,7 +180,7 @@ fn observe_image(name: &str, x: &Tensor, observe: &mut impl FnMut(&str, &Tensor)
     Ok(())
 }
 async fn dense_weight(v: &VarBuilder, shape: &[usize], name: &str) -> Result<Weight> {
-    let weight = v.get_weight(shape, name).await?;
+    let weight = v.get_weight(shape, name, Default::default()).await?;
     ensure!(
         weight.quantization().is_none() && matches!(weight.dtype(), DType::BF16 | DType::F32),
         "VAE convolution, bias and normalization weights must be dense F32/BF16"
@@ -227,7 +227,7 @@ impl Conv {
     ) -> Result<Self> {
         let shape = [output, input, kernel, kernel];
         let (weight, pointwise_format) = if v.prefix() == POST_QUANT && kernel == 1 {
-            let mut weight = v.get_weight(&shape, "weight").await?;
+            let mut weight = v.get_weight(&shape, "weight", Default::default()).await?;
             let selected = weight.bind_pointwise_weight(v.prefix())?;
             (weight, selected)
         } else {

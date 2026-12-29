@@ -1164,7 +1164,9 @@ async fn ue8m0_placement(path: &Path, shape: &[usize]) -> Result<(Placement, Wei
     )?;
     let weight = placement
         .builder(DType::BF16)?
-        .with_group("projection", async |vb| vb.get_weight(shape, "proj.weight").await)
+        .with_group("projection", async |vb| {
+            vb.get_weight(shape, "proj.weight", Default::default()).await
+        })
         .await?;
     placement.resolve(None)?;
     Ok((placement, weight))

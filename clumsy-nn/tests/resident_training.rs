@@ -360,7 +360,10 @@ async fn invalid_later_payload_does_not_publish_earlier_training_parameters() ->
     let (first, last) = p
         .builder(DType::F32)?
         .with_group("pair", async |vb| {
-            Ok((vb.get_weight(&[1], "first").await?, vb.get_weight(&[32], "last").await?))
+            Ok((
+                vb.get_weight(&[1], "first", Default::default()).await?,
+                vb.get_weight(&[32], "last", Default::default()).await?,
+            ))
         })
         .await?;
     p.resolve(None)?;

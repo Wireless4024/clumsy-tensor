@@ -78,13 +78,15 @@ impl Conv {
         dilation: usize,
     ) -> Result<Self> {
         v.with_group("conv", async |v| {
-            let mut weight = v.get_weight(&[output, input, kernel], "weight").await?;
+            let mut weight = v
+                .get_weight(&[output, input, kernel], "weight", Default::default())
+                .await?;
             let pointwise_format = if v.prefix() == super::OUTPUT && kernel == 1 {
                 weight.bind_pointwise_weight(v.prefix())?
             } else {
                 None
             };
-            let bias = v.get_weight(&[output], "bias").await?;
+            let bias = v.get_weight(&[output], "bias", Default::default()).await?;
             ensure!(
                 matches!(v.dtype(), DType::F32 | DType::BF16)
                     && (weight.quantization().is_none() || pointwise_format.is_some())

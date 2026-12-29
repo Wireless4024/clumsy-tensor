@@ -98,9 +98,12 @@ impl Import {
         // GGUF declares its bound weights as parameters even for inference-only
         // scales. The dense HF scale is a buffer, not an optimizer parameter.
         if let Some(&dtype) = self.dtypes.get(&format!("{}.layer_scalar", v.prefix())) {
-            v.with_dtype(dtype).get_weight(&[1], "layer_scalar").await
+            v.with_dtype(dtype)
+                .get_weight(&[1], "layer_scalar", Default::default())
+                .await
         } else {
-            v.get_constant_weight(&[1], "layer_scalar").await
+            v.get_weight(&[1], "layer_scalar", clumsy_nn::WeightOptions::Constant)
+                .await
         }
     }
 }

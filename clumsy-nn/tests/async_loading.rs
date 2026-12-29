@@ -846,7 +846,10 @@ fn rolling_capacity_preserves_aliases_of_unlisted_streamed_groups() -> Result<()
         let a = vb
             .pp("a")
             .with_group("unit", async |v| {
-                v.root().pp("other.layer0").get_weight(&[2, 2], "weight").await?;
+                v.root()
+                    .pp("other.layer0")
+                    .get_weight(&[2, 2], "weight", Default::default())
+                    .await?;
                 Ok(v.execution_group()?.unwrap())
             })
             .await?;
@@ -856,7 +859,7 @@ fn rolling_capacity_preserves_aliases_of_unlisted_streamed_groups() -> Result<()
                 for index in 0..2 {
                     v.root()
                         .pp(format!("expert.layer{index}"))
-                        .get_weight(&[2, 2], "weight")
+                        .get_weight(&[2, 2], "weight", Default::default())
                         .await?;
                 }
                 Ok(v.execution_group()?.unwrap())
@@ -864,11 +867,14 @@ fn rolling_capacity_preserves_aliases_of_unlisted_streamed_groups() -> Result<()
             .await?;
         vb.pp("c")
             .with_group("unit", async |v| {
-                v.root().pp("other.layer0").get_weight(&[2, 2], "weight").await?;
+                v.root()
+                    .pp("other.layer0")
+                    .get_weight(&[2, 2], "weight", Default::default())
+                    .await?;
                 for index in 2..5 {
                     v.root()
                         .pp(format!("expert.layer{index}"))
-                        .get_weight(&[2, 2], "weight")
+                        .get_weight(&[2, 2], "weight", Default::default())
                         .await?;
                 }
                 Ok(())
@@ -1022,7 +1028,10 @@ fn rolling_shared_backing_does_not_consume_duplicate_slots() -> Result<()> {
             if protected {
                 vb.pp("base")
                     .with_group("base", async |v| {
-                        v.root().pp("other.layer0").get_weight(&[2, 2], "weight").await
+                        v.root()
+                            .pp("other.layer0")
+                            .get_weight(&[2, 2], "weight", Default::default())
+                            .await
                     })
                     .await?;
             }
@@ -1032,7 +1041,10 @@ fn rolling_shared_backing_does_not_consume_duplicate_slots() -> Result<()> {
                     .with_group("decoder_layer", async |v| {
                         Ok((
                             v.execution_group()?.unwrap(),
-                            v.root().pp("other.layer0").get_weight(&[2, 2], "weight").await?,
+                            v.root()
+                                .pp("other.layer0")
+                                .get_weight(&[2, 2], "weight", Default::default())
+                                .await?,
                         ))
                     })
                     .await?;
@@ -1090,10 +1102,13 @@ fn shared_unit_admission_regression() -> Result<()> {
                 .with_group("expert", async |v| {
                     Ok((
                         v.execution_group()?.unwrap(),
-                        v.root().pp("other.layer0").get_weight(&[2, 2], "weight").await?,
+                        v.root()
+                            .pp("other.layer0")
+                            .get_weight(&[2, 2], "weight", Default::default())
+                            .await?,
                         v.root()
                             .pp(format!("expert.layer{index}"))
-                            .get_weight(&[2, 2], "weight")
+                            .get_weight(&[2, 2], "weight", Default::default())
                             .await?,
                     ))
                 })
@@ -1416,7 +1431,9 @@ async fn pipelined_staging_contention(device: Device, label: &str) -> Result<()>
     for index in 0..2 {
         weights.push(
             vb.pp(format!("expert.layer{index}"))
-                .with_group("expert", async |v| v.get_weight(&[2, 2], "weight").await)
+                .with_group("expert", async |v| {
+                    v.get_weight(&[2, 2], "weight", Default::default()).await
+                })
                 .await?,
         );
     }
@@ -1991,7 +2008,10 @@ fn cuda_rolling_large_sources_overlap_fixture() -> Result<()> {
                 let (group, weight) = vb
                     .pp(format!("layer{i}"))
                     .with_group("decoder_layer", async |v| {
-                        Ok((v.execution_group()?.unwrap(), v.get_weight(&[bytes], "weight").await?))
+                        Ok((
+                            v.execution_group()?.unwrap(),
+                            v.get_weight(&[bytes], "weight", Default::default()).await?,
+                        ))
                     })
                     .await?;
                 groups.push(group);

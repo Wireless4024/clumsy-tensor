@@ -5,7 +5,7 @@ use super::{
     ResidencyState,
 };
 use crate::{
-    Backend,
+    BackendInfo,
     DType,
     Result,
     Role,

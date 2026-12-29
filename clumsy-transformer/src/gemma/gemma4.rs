@@ -872,7 +872,9 @@ impl Model {
             Some(
                 root.pp("rope_freqs")
                     .with_dtype(DType::F32)
-                    .with_group("rotary", async |v| v.get_weight(&[n], "weight").await)
+                    .with_group("rotary", async |v| {
+                        v.get_weight(&[n], "weight", Default::default()).await
+                    })
                     .await?,
             )
         } else {
@@ -1542,7 +1544,9 @@ impl Norm {
         variables
             .with_group("rms_norm", async |v| {
                 Ok(Self {
-                    weight: v.get_weight(&[config.hidden_size], "weight").await?,
+                    weight: v
+                        .get_weight(&[config.hidden_size], "weight", Default::default())
+                        .await?,
                     epsilon: crate::weights::rms_epsilon(f64::from(config.rms_norm_eps))? as f32,
                 })
             })

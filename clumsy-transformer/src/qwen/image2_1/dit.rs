@@ -165,7 +165,7 @@ impl Inputs {
             let d = c.hidden_size()?;
             let text_norm = v
                 .pp("txt_in.text_norm")
-                .get_weight(&[c.context_in_dim], "weight")
+                .get_weight(&[c.context_in_dim], "weight", Default::default())
                 .await?;
             ensure!(
                 text_norm.quantization().is_none(),

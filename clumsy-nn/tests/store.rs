@@ -101,35 +101,85 @@ async fn initializer_runs_without_registry_borrow_and_conflicts_do_not_replace_s
     Ok(())
 }
 #[clumsy_compute_macros::test]
+async fn external_backend_sees_only_valid_requests_and_no_read_only_recipes() -> Result<()> {
+    use std::rc::Rc;
+
+    struct Source(Rc<Cell<usize>>);
+    impl BackendInfo for Source {
+        fn weight_bindings(&self) -> Rc<StateAliases> {
+            Rc::new(StateAliases::from([("w".into(), "saved".into())]))
+        }
+        fn contains(&self, name: &str) -> Result<bool> {
+            self.0.set(self.0.get() + 1);
+            Ok(name == "saved")
+        }
+    }
+    impl Backend for Source {
+        async fn get(&self, request: &Request<'_>, init: Option<Initialization<'_>>) -> Result<Tensor> {
+            assert!(init.is_none());
+            self.get_existing(request.name).await
+        }
+        async fn get_existing(&self, name: &str) -> Result<Tensor> {
+            assert_eq!(name, "saved");
+            Tensor::from_slice(&[7f32], &[1])
+        }
+    }
+
+    let queries = Rc::new(Cell::new(0));
+    let vb = VarBuilder::new(Source(queries.clone()), DType::F32, Device::Cpu);
+    let options = WeightOptions::Parameter {
+        init: Init::Zeros,
+        policy: Some(ParameterPolicy {
+            geometry: ParameterGeometry::DenseMatrix,
+            ..Default::default()
+        }),
+    };
+    assert!(vb.get(&[1], "w", options).await.is_err());
+    assert_eq!(queries.get(), 0);
+    let w = vb.get_weight(&[1], "w", Init::Zeros.into()).await?;
+    assert_eq!(queries.get(), 1);
+    assert_eq!(w.as_tensor()?.as_slice::<f32>()?, [7.]);
+    Ok(())
+}
+#[clumsy_compute_macros::test]
 async fn builder_prefixes_bindings_and_readonly_backend_have_one_effective_dtype() -> Result<()> {
     let store = VarStore::new();
     let vb = VarBuilder::from_store(store.clone(), DType::F32, Device::Cpu);
-    let a = vb
-        .pp("a")
-        .get_with_hints(&[2], "weight", Init::Const(2f32.into()))
-        .await?;
-    let b = vb
-        .pp("b")
-        .get_with_hints(&[2], "weight", Init::Const(3f32.into()))
-        .await?;
+    let a = vb.pp("a").get(&[2], "weight", Init::Const(2f32.into()).into()).await?;
+    let b = vb.pp("b").get(&[2], "weight", Init::Const(3f32.into()).into()).await?;
     assert!(!a.shares_storage(&b));
-    assert!(vb.root().get(&[2], "a.weight").await?.shares_storage(&a));
+    assert!(
+        vb.root()
+            .get(&[2], "a.weight", Default::default())
+            .await?
+            .shares_storage(&a)
+    );
     let mut bindings = BTreeMap::new();
     bindings.insert("weight".into(), "a.weight".into());
     assert!(
         vb.pp("other")
             .with_bindings(&bindings)?
-            .get(&[2], "weight")
+            .get(&[2], "weight", Default::default())
             .await?
             .shares_storage(&a)
     );
-    assert!(vb.with_dtype(DType::F64).get(&[2], "a.weight").await.is_err());
+    assert!(
+        vb.with_dtype(DType::F64)
+            .get(&[2], "a.weight", Default::default())
+            .await
+            .is_err()
+    );
     let mut readonly = BTreeMap::new();
     readonly.insert("weight".into(), a.clone());
     let read = VarBuilder::new(readonly, DType::F32, Device::Cpu);
-    assert!(read.get(&[2], "weight").await?.shares_storage(&a));
-    assert!(read.get_with_hints(&[2], "missing", Init::Zeros).await.is_err());
-    assert!(read.with_dtype(DType::F64).get(&[2], "weight").await.is_err());
+    assert!(read.get(&[2], "weight", Default::default()).await?.shares_storage(&a));
+    assert!(read.get(&[2], "missing", Init::Zeros.into()).await.is_err());
+    assert!(
+        read.with_dtype(DType::F64)
+            .get(&[2], "weight", Default::default())
+            .await
+            .is_err()
+    );
     Ok(())
 }
 #[clumsy_compute_macros::test]
@@ -184,9 +234,7 @@ impl SerializableModule for Gain {
     }
     async fn load(config: GainConfig, _: &ModuleRegistry, vb: VarBuilder) -> Result<Self> {
         Ok(Self {
-            gain: vb
-                .get_with_hints(&[], "weight", Init::Const(config.initial.into()))
-                .await?,
+            gain: vb.get(&[], "weight", Init::Const(config.initial.into()).into()).await?,
             config,
         })
     }
@@ -271,15 +319,15 @@ async fn module_bindings_reuse_canonical_parameters_across_native_scopes() -> Re
 async fn training_parameter_identity_is_stable_but_inference_with_autograd_stays_untracked() -> Result<()> {
     let train = VarStore::for_training()?;
     let vb = VarBuilder::from_store(train.clone(), DType::F64, Device::Cpu);
-    let a = vb.get(&[3], "weight").await?;
-    let b = vb.get(&[3], "weight").await?;
+    let a = vb.get(&[3], "weight", Default::default()).await?;
+    let b = vb.get(&[3], "weight", Default::default()).await?;
     assert!(a.requires_grad());
     assert_eq!(a.id(), b.id());
     train.alias("tied", "weight")?;
     assert_eq!(a.id(), train.get("tied")?.id());
     let inference = VarStore::new();
     let vb = VarBuilder::from_store(inference, DType::F32, Device::Cpu);
-    assert!(!vb.get(&[3], "weight").await?.requires_grad());
+    assert!(!vb.get(&[3], "weight", Default::default()).await?.requires_grad());
     assert!(
         train
             .insert_parameter("integer", TensorMut::full(1u32, &[], &Device::Cpu).await?)

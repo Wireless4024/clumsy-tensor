@@ -242,13 +242,26 @@ impl Drafter {
                 let markov = variables.pp("markov_head");
                 Ok((
                     markov
-                        .get_weight(&[target_vocab, config.markov_rank], "markov_w1.weight")
+                        .get_weight(
+                            &[target_vocab, config.markov_rank],
+                            "markov_w1.weight",
+                            Default::default(),
+                        )
                         .await?,
                     markov
-                        .get_weight(&[draft_vocab, config.markov_rank], "markov_w2.weight")
+                        .get_weight(
+                            &[draft_vocab, config.markov_rank],
+                            "markov_w2.weight",
+                            Default::default(),
+                        )
                         .await?,
                     if let Some(width) = offset_width {
-                        Some(variables.with_dtype(DType::I64).get_weight(&[width], "d2t").await?)
+                        Some(
+                            variables
+                                .with_dtype(DType::I64)
+                                .get_weight(&[width], "d2t", Default::default())
+                                .await?,
+                        )
                     } else {
                         None
                     },

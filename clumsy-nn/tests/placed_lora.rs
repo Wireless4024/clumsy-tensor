@@ -264,7 +264,7 @@ async fn pointwise(device: &Device, kernel: &[usize]) -> Result<(Placement, Poin
         .builder(DType::F32)?
         .pp("proj")
         .with_group("pointwise", async |v| {
-            let weight = v.get_weight(kernel, "weight").await?;
+            let weight = v.get_weight(kernel, "weight", Default::default()).await?;
             PointwiseLora::declare(v.prefix(), &weight)
         })
         .await?

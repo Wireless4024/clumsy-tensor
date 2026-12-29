@@ -289,7 +289,7 @@ struct Config { initial_gain: f32 }
 struct Network { gain: Tensor }
 impl Network {
     async fn new(cfg: &Config, vb: VarBuilder) -> Result<Self> {
-        Ok(Self { gain: vb.get_with_hints(&[], "gain", Init::Const(cfg.initial_gain.into())).await? })
+        Ok(Self { gain: vb.get(&[], "gain", Init::Const(cfg.initial_gain.into()).into()).await? })
     }
 }
 #[module(outputs("prediction"))]
@@ -319,7 +319,7 @@ assert_eq!(restored.forward(&inputs).await?.as_slice::<f32>()?, [74.25]);
 # }).unwrap();
 ```
 
-`get_with_hints` is lazy: it fills the final storage only for a missing entry in
+`VarBuilder::get` is lazy: it fills the final storage only for a missing entry in
 an initializing builder. Do not construct a fallback `TensorMut::full` before
 lookup; argument evaluation would allocate even when the weight already exists.
 Checkpoint-loaded stores are already lookup-only with `from_store`, without a

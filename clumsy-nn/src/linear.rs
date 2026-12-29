@@ -316,7 +316,7 @@ async fn bind_linear(config: LinearConfig, variables: VarBuilder) -> Result<Line
         "unsupported Linear value dtype"
     );
     let weight = variables
-        .get_weight_with_hints(&[out_features, in_features], "weight", init::weight_init())
+        .get_weight(&[out_features, in_features], "weight", init::weight_init().into())
         .await?;
     if let Some(QuantizedFormat::BlockScaledF8E4M3FN(layout)) = weight.quantization() {
         grid_weight_scale(layout.grid)?;
@@ -343,13 +343,15 @@ async fn bind_linear(config: LinearConfig, variables: VarBuilder) -> Result<Line
     let bias = if bias {
         Some(
             variables
-                .get_weight_with_hints_and_policy(
+                .get_weight(
                     &[out_features],
                     "bias",
-                    bias_init,
-                    crate::ParameterPolicy {
-                        decay: crate::ParameterDecay::Disabled,
-                        ..Default::default()
+                    crate::WeightOptions::Parameter {
+                        init: bias_init,
+                        policy: Some(crate::ParameterPolicy {
+                            decay: crate::ParameterDecay::Disabled,
+                            ..Default::default()
+                        }),
                     },
                 )
                 .await?,
