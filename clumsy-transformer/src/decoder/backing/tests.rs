@@ -223,16 +223,21 @@ async fn merge_keeps_backing_and_pending_producers_under_one_budget() -> Result<
     second.merge(&first)?;
     assert_eq!((second.usage().retained_bytes, second.usage().reserved_bytes), (8, 8));
     assert!(first.same_owner(&second));
+    let third = BackingStore::new(16);
+    third.merge(&first)?;
+    assert!(third.same_owner(&second));
+    assert_eq!(third.usage().reserved_bytes, 8);
     writer.unwrap().publish(payload(vec![2; 8])?)?;
+    assert_eq!(third.usage().reserved_bytes, 0);
     assert_eq!(first.usage().retained_bytes, 16);
     let (reused, duplicate) = first.request(CopyKey::recurrent(&owner, 1), 8)?;
     assert!(duplicate.is_none());
     drop(reused);
-    second.clear_unused();
+    assert!(first.evict_one());
     assert_eq!(second.usage().retained_bytes, 8);
     drop(pending);
-    second.clear_unused();
-    assert_eq!(second.usage().retained_bytes, 0);
+    first.clear_unused_host();
+    assert_eq!(third.usage().retained_bytes, 0);
     Ok(())
 }
 

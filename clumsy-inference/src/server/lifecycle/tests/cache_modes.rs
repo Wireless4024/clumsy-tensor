@@ -33,7 +33,7 @@ async fn disk_recipe(service: &Service, directory: &Directory) -> Result<Rc<resi
         capacity_bytes: 1024 * 1024,
         capacity_files: DiskCacheConfig::DEFAULT_CAPACITY_FILES,
         host_bytes: 0,
-        namespace,
+        namespace: namespace.into(),
     });
     Ok(recipe)
 }

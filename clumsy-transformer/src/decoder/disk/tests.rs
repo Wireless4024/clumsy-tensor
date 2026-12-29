@@ -199,11 +199,16 @@ async fn bounded_roundtrip(device: Device, worker: bool) -> Result<()> {
     assert_eq!(queue.peak_staging_slots(), 2);
     assert!(target.transfer_queue()?.peak_staging_slots() <= 2);
     let status = store.disk_status().unwrap();
+    store.observe_io(&queue);
+    assert_eq!(store.disk_status().unwrap()["io"], status["io"]);
+    // KV files use host staging, never DMA-BUF reads.
+    assert_eq!(status["io"]["dma_buf"]["reads"], 0);
     if worker {
         assert_eq!(status["io"]["fixed"]["writes"], 0);
         assert!(status["io"]["worker"]["writes"].as_u64().unwrap() > 0);
         assert!(status["io"]["worker"]["reads"].as_u64().unwrap() > 0);
         assert!(status["io"]["fallback_selections"].as_u64().unwrap() > 0);
+        assert!(status["io"]["last_fallback"].is_string());
     } else {
         assert!(
             status["io"]["fixed"]["writes"].as_u64().unwrap()
