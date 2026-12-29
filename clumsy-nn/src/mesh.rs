@@ -14,6 +14,7 @@ use clumsy_tensor::mesh::{
     MeshAxis,
     MeshCoord,
     MeshLayout,
+    PieceMap,
     Spread,
     ValueLabel,
 };
@@ -65,6 +66,36 @@ pub use train::{
     Settled,
     Trainer,
 };
+
+/// Cut a window of `samples` for a job with one replica per gang. The launcher
+/// sets `--setting shares=40:60` for two gangs, for example. Without `shares`
+/// each gang gets an equal weight. A member cannot override the job's split.
+/// Use the returned [`PieceMap`] on the input's sample axis before deriving the
+/// row; [`Trainer`] reads the counts from that same input.
+pub fn replica_samples(job: &gang::Bootstrap, samples: usize) -> Result<PieceMap> {
+    let setting = job.job.get("shares");
+    if let Some(local) = job.member.get("shares")
+        && Some(local) != setting
+    {
+        return Err(refused(
+            "replica shares must be set alike for the whole job with --setting shares=…".into(),
+        ));
+    }
+    let shares: Box<[u32]> = match setting {
+        None => vec![1; job.gangs as usize].into(),
+        Some(text) => text
+            .split(':')
+            .map(|s| {
+                s.parse()
+                    .map_err(|_| refused(format!("invalid replica share `{s}` in `{text}`")))
+            })
+            .collect::<Result<_>>()?,
+    };
+    if shares.len() != job.gangs as usize {
+        return Err(refused(format!("{} shares for {} replicas", shares.len(), job.gangs)));
+    }
+    PieceMap::from_shares(samples, &shares).map_err(|error| refused(format!("invalid replica shares: {error}")))
+}
 
 /// What the coordinate `coord` holds of the value that `label` describes, in the terms a
 /// [`VarStore`](crate::VarStore) is [told](crate::VarStore::declare_held): the ranges of each

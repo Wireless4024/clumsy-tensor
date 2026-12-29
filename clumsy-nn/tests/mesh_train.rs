@@ -214,6 +214,8 @@ struct Asked {
     unlogged: bool,
     /// The sample a driver that keeps nothing starts at.
     starts: Option<u64>,
+    /// A cut from the job's shares or one supplied by hand.
+    samples: Option<Arc<PieceMap>>,
     /// Whether the driver is told of other counts of samples than the row was derived for.
     miscounts: bool,
     /// The device every coordinate of the process holds its values on and computes on, which
@@ -365,7 +367,10 @@ async fn train<T: Real>(world: &World, asked: &Asked, until: Position, replay: V
     // An axis of one holder is left whole.
     let cut = |extent: u32, cuts: &'static [usize]| if extent == 1 { &[][..] } else { cuts };
     let pieces = |cuts| PieceMap::new(SAMPLES, 1, cut(replicas, cuts), &holders(replicas), replicas);
-    let samples = Arc::new(pieces(if replicas == 2 { &[2] } else { &[1, 3] })?);
+    let samples = match &asked.samples {
+        Some(map) => map.clone(),
+        None => Arc::new(pieces(if replicas == 2 { &[2] } else { &[1, 3] })?),
+    };
     let inner = Arc::new(PieceMap::new(INNER, 1, cut(slices, &[2]), &holders(slices), slices)?);
     // What the driver is told the replicas take, which a program may get wrong.
     let counted = match asked.miscounts {
@@ -1036,6 +1041,10 @@ fn a_member_of_a_job_that_trains() {
             // Only the last member of that incarnation is slow.
             slow: world.setting("slow").is_some() && bootstrap.gang.incarnation == 4 && bootstrap.slot == 1,
             unrecorded: world.setting("unrecorded").is_some(),
+            samples: world
+                .setting("shares")
+                .map(|_| mesh::replica_samples(&bootstrap, SAMPLES).map(Arc::new))
+                .transpose()?,
             miscounts: strays || world.setting("counts").is_some_and(|counts| numbers(counts)[0] == gang),
             lingers: world.setting("lingers").map(|lingers| numbers(lingers)[0]),
             poison,
@@ -1080,7 +1089,15 @@ fn job(name: &str, settings: &[(&str, String)], restarts: u32) -> (End, PathBuf)
 
 /// A [`job`] whose waits on a peer have the deadline `pass_deadline`.
 fn job_within(name: &str, settings: &[(&str, String)], restarts: u32, pass_deadline: Duration) -> (End, PathBuf) {
-    job_traced(name, settings, restarts, pass_deadline, Box::default(), None)
+    job_traced(
+        name,
+        settings,
+        restarts,
+        pass_deadline,
+        Box::default(),
+        None,
+        Default::default(),
+    )
 }
 
 /// A [`job`] whose member in slot 0 of each gang holds at `point` whenever it passes it. The
@@ -1128,7 +1145,15 @@ fn job_holding(name: &str, settings: &[(&str, String)], restarts: u32, point: &s
     let pass_deadline = Duration::from_secs(60);
     let ended = {
         let _done = Done(done);
-        job_traced(name, settings, restarts, pass_deadline, [holds].into(), Some(&trace))
+        job_traced(
+            name,
+            settings,
+            restarts,
+            pass_deadline,
+            [holds].into(),
+            Some(&trace),
+            Default::default(),
+        )
     };
     watcher.join().unwrap();
     ended
@@ -1167,6 +1192,7 @@ fn job_traced(
     pass_deadline: Duration,
     holds: Box<[Hold]>,
     trace: Option<&std::path::Path>,
+    members: [Entries; 2],
 ) -> (End, PathBuf) {
     let seen = scratch(&format!("seen-{name}"));
     let mut all = vec![("seen", seen.to_str().unwrap().to_owned())];
@@ -1179,7 +1205,7 @@ fn job_traced(
         rendezvous_deadline: Duration::from_secs(if cards { 300 } else { 60 }),
         pass_deadline,
         settings: Entries::new(all).unwrap(),
-        members: vec![Entries::default(); 2].into(),
+        members: members.into(),
         gangs: settings
             .iter()
             .find(|(key, _)| *key == "gangs")
@@ -1371,9 +1397,17 @@ fn one_window_protocol_counts_each_sample_once() {
 #[test]
 fn the_gangs_of_a_job_train_what_a_process_alone_trains() {
     let (logs, own) = (scratch("job-log"), scratch("own-log"));
-    let (ended, seen) = job("job", &[("log", logs.to_str().unwrap().to_owned())], 0);
+    // The job takes 3, 1 and 2 samples by share; the reference cuts at 3 and 4.
+    let settings = [
+        ("log", logs.to_str().unwrap().to_owned()),
+        ("shares", "30:10:20".to_owned()),
+        ("observe", String::new()),
+    ];
+    let (ended, seen) = job("job", &settings, 0);
     assert_eq!(ended, End::Finished);
     let asked = Asked {
+        samples: Some(Arc::new(PieceMap::new(SAMPLES, 1, &[3, 4], &[0, 1, 2], 3).unwrap())),
+        shows: Shows::Windows,
         log: Some(own.clone()),
         ..Default::default()
     };
@@ -1400,6 +1434,37 @@ fn the_gangs_of_a_job_train_what_a_process_alone_trains() {
         window.sealed = [].into();
     }
     assert_eq!(theirs.windows, ours.windows);
+}
+
+#[test]
+fn a_job_refuses_empty_or_disputed_shares_before_training() {
+    // Even 11:10:9 would put both cuts in the same places as 1:1:1.
+    let different = Entries::new([("shares", "11:10:9")]).unwrap();
+    for (shares, second, cause) in [
+        ("1:10:10", Entries::default(), "holder 0"),
+        ("1:1:1", different, "whole job"),
+    ] {
+        let logs = scratch("shares-log");
+        let settings = [
+            ("log", logs.to_str().unwrap().to_owned()),
+            ("shares", shares.to_owned()),
+        ];
+        let (ended, seen) = job_traced(
+            "shares",
+            &settings,
+            0,
+            Duration::from_secs(60),
+            Box::default(),
+            None,
+            [Entries::default(), second],
+        );
+        let End::Refused { gang, slot } = ended else {
+            panic!("{shares}: {ended:?}");
+        };
+        let told = said(&seen, gang, slot);
+        assert!(told.contains(cause), "{shares}: {told}");
+        assert!(!log_path(&logs, 1).exists());
+    }
 }
 
 #[test]
@@ -1812,7 +1877,15 @@ fn a_gang_that_is_slow_in_one_slot_when_it_is_taken_back_is_lost_alone() {
         slot: Some(1),
         lasts: None,
     };
-    let (ended, seen) = job_traced("slow", &settings, 2, Duration::from_secs(3), [holds].into(), None);
+    let (ended, seen) = job_traced(
+        "slow",
+        &settings,
+        2,
+        Duration::from_secs(3),
+        [holds].into(),
+        None,
+        Default::default(),
+    );
     assert_eq!(ended, End::Finished);
     // The window is void at the deadline, and the gang is all that is lost: the gangs that
     // stood go on under the same epoch, and the next incarnation comes back later.
