@@ -126,7 +126,7 @@ fn response_status_and_usage_follow_the_actual_finish() {
                 last: None,
                 queued: Instant::now(),
             },
-            "answer".into(),
+            reasoning::Text::Plain("answer".into()),
             0,
             None,
         );
@@ -259,7 +259,7 @@ fn response_output_round_trips_with_unicode_and_known_metadata() {
                 last: None,
                 queued: Instant::now(),
             },
-            "ก😀\nquoted \"text\"".into(),
+            reasoning::Text::Plain("ก😀\nquoted \"text\"".into()),
             0,
             None,
         );

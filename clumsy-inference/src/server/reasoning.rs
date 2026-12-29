@@ -274,36 +274,47 @@ pub(super) fn render_error(error: anyhow::Error, state: Option<&State>) -> ApiEr
     }
 }
 
-fn boundary(text: &str, tools: bool) -> Option<(usize, bool)> {
-    let end = text.find(END).map(|index| (index, false));
-    let tool = tools.then(|| text.find(TOOL)).flatten().map(|index| (index, true));
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Boundary {
+    End,
+    Tool,
+}
+impl Boundary {
+    fn answer(self, text: &str, index: usize) -> &str {
+        match self {
+            Self::End => &text[index + END.len()..],
+            Self::Tool => &text[index..],
+        }
+    }
+}
+fn boundary(text: &str, tools: bool) -> Option<(usize, Boundary)> {
+    let end = text.find(END).map(|index| (index, Boundary::End));
+    let tool = tools
+        .then(|| text.find(TOOL))
+        .flatten()
+        .map(|index| (index, Boundary::Tool));
     match (end, tool) {
         (Some(a), Some(b)) => Some(if a.0 < b.0 { a } else { b }),
         (a, b) => a.or(b),
     }
 }
-#[cfg(test)]
-pub(super) fn split(text: &str) -> (&str, Option<&str>) {
-    split_mode(text, false)
+pub(super) enum Text {
+    Plain(Box<str>),
+    Thinking(Box<str>),
+    Answered { thought: Box<str>, answer: Box<str> },
 }
-pub(super) fn split_mode(text: &str, tools: bool) -> (&str, Option<&str>) {
-    boundary(text, tools).map_or((text, None), |(index, tool)| {
-        (&text[..index], Some(&text[index + if tool { 0 } else { END.len() }..]))
-    })
-}
-// A tool may implicitly close thinking and then emit its explicit closing
-// wrapper after the complete call. Never remove markers from argument strings.
-pub(super) fn tool_answer(text: &str) -> &str {
-    if let Some((index, true)) = boundary(text, true) {
-        let answer = &text[index..];
-        if let Some(body) = answer.trim_end().strip_suffix(END)
-            && body.trim_end().ends_with("</tool_call>")
-        {
-            return body.trim_end();
+impl Text {
+    pub fn thought(&self) -> Option<&str> {
+        match self {
+            Self::Plain(_) => None,
+            Self::Thinking(thought) | Self::Answered { thought, .. } => Some(thought),
         }
-        answer
-    } else {
-        split_mode(text, true).1.unwrap_or_default()
+    }
+    pub fn answer(&self) -> Option<&str> {
+        match self {
+            Self::Thinking(_) => None,
+            Self::Plain(answer) | Self::Answered { answer, .. } => Some(answer),
+        }
     }
 }
 pub(super) fn item(id: &str, text: &str, status: &str) -> Value {
@@ -335,34 +346,39 @@ impl History {
     }
 }
 
-// Withhold a possible structural-marker prefix until its meaning is known.
+// The token completing a decoded boundary belongs to reasoning usage. This
+// includes alternate tokenizations and forced protocol tokens.
 #[derive(Clone, Default)]
-pub(super) struct Stream {
+struct Counter {
+    tokens: usize,
     pending: String,
     emitted: usize,
-    closed: bool,
+    end: Option<Boundary>,
     tools: bool,
 }
-impl Stream {
+impl Counter {
     pub fn new(tools: bool) -> Self {
         Self {
             tools,
             ..Self::default()
         }
     }
-    pub fn push(&mut self, delta: &str) -> (String, Option<String>) {
-        if self.closed {
-            return (String::new(), Some(delta.into()));
+    fn observe(&mut self, delta: Option<&str>) {
+        if self.end.is_none() {
+            self.tokens += 1;
+            if let Some(delta) = delta {
+                self.push(delta);
+            }
         }
+    }
+    // Withhold a possible structural-marker prefix until its meaning is known.
+    fn push(&mut self, delta: &str) {
         self.pending.push_str(delta);
-        if let Some((index, tool)) = boundary(&self.pending, self.tools) {
-            let result = (
-                self.pending[..index].into(),
-                Some(self.pending[index + if tool { 0 } else { END.len() }..].into()),
-            );
+        if let Some((index, end)) = boundary(&self.pending, self.tools) {
+            self.emitted += index;
+            self.end = Some(end);
             self.pending.clear();
-            self.closed = true;
-            return result;
+            return;
         }
         let keep = [Some(END), self.tools.then_some(TOOL)]
             .into_iter()
@@ -372,40 +388,86 @@ impl Stream {
             .map(str::len)
             .max()
             .unwrap_or(0);
-        let emitted: String = self.pending.drain(..self.pending.len() - keep).collect();
-        self.emitted += emitted.len();
-        (emitted, None)
-    }
-    pub fn finish(&mut self) -> String {
-        std::mem::take(&mut self.pending)
+        let emitted = self.pending.len() - keep;
+        self.pending.drain(..emitted);
+        self.emitted += emitted;
     }
 }
 
-// The token completing a decoded boundary belongs to reasoning usage. This
-// includes alternate tokenizations and forced protocol tokens.
-#[derive(Clone, Default)]
-pub(super) struct Counter {
-    stream: Stream,
-    tokens: usize,
-    closed: bool,
+/// Keep the exact incremental prefix for verification. The same boundary that
+/// routes live deltas partitions the final text, even for buffered tool calls.
+pub(super) struct Producer<'a> {
+    output: Option<&'a engine::Operation>,
+    raw: String,
+    counter: Option<Counter>,
 }
-impl Counter {
-    pub fn new(tools: bool) -> Self {
+impl<'a> Producer<'a> {
+    pub fn new(plan: Option<&Plan>, output: Option<&'a engine::Operation>) -> Self {
         Self {
-            stream: Stream::new(tools),
-            ..Self::default()
-        }
-    }
-    pub fn observe(&mut self, delta: Option<&str>) {
-        if !self.closed {
-            self.tokens += 1;
-            if let Some(delta) = delta {
-                self.closed = self.stream.push(delta).1.is_some();
-            }
+            output,
+            raw: String::new(),
+            counter: plan
+                .filter(|plan| plan.enabled)
+                .map(|plan| Counter::new(plan.tool_boundary)),
         }
     }
     pub fn tokens(&self) -> usize {
-        self.tokens
+        self.counter.as_ref().map_or(0, |counter| counter.tokens)
+    }
+    pub fn observe(&mut self, delta: Option<&str>) -> Result<(), ApiError> {
+        self.advance(delta, false)
+    }
+    fn advance(&mut self, delta: Option<&str>, final_decode: bool) -> Result<(), ApiError> {
+        if let Some(delta) = delta {
+            self.raw.push_str(delta);
+        }
+        if let Some(counter) = self.counter.as_mut().filter(|counter| counter.end.is_none()) {
+            let start = counter.emitted;
+            if final_decode {
+                counter.push(delta.unwrap_or_default());
+                if counter.end.is_none() {
+                    counter.emitted = self.raw.len();
+                }
+            } else {
+                counter.observe(delta);
+            }
+            if let Some(output) = self.output
+                && (start != counter.emitted || counter.end.is_some())
+            {
+                output.emit(engine::Event::Thought {
+                    delta: self.raw[start..counter.emitted].into(),
+                    answer: counter.end.map(|end| end.answer(&self.raw, counter.emitted).into()),
+                })?;
+            }
+        } else if let (Some(output), Some(delta)) = (self.output, delta) {
+            output.emit(engine::Event::Answer(delta.into()))?;
+        }
+        Ok(())
+    }
+    pub fn finish(mut self, complete: String) -> Result<Text, ApiError> {
+        let suffix = complete
+            .strip_prefix(&self.raw)
+            .ok_or_else(|| ApiError::internal("incremental text differs from final tokenizer decoding"))?;
+        self.advance((!suffix.is_empty()).then_some(suffix), true)?;
+        let Some(counter) = self.counter else {
+            return Ok(Text::Plain(complete.into()));
+        };
+        let Some(end) = counter.end else {
+            return Ok(Text::Thinking(complete.into()));
+        };
+        let mut answer = end.answer(&complete, counter.emitted);
+        // An implicit tool boundary can have an explicit closing wrapper after
+        // the complete call. Never remove markers from argument strings.
+        if end == Boundary::Tool
+            && let Some(body) = answer.trim_end().strip_suffix(END)
+            && body.trim_end().ends_with("</tool_call>")
+        {
+            answer = body.trim_end();
+        }
+        Ok(Text::Answered {
+            thought: complete[..counter.emitted].into(),
+            answer: answer.into(),
+        })
     }
 }
 
@@ -415,7 +477,7 @@ impl Counter {
 #[derive(Clone)]
 pub(super) struct Decoder {
     decode: clumsy_transformer::chat::ChatStreamDecoder,
-    pub counter: Counter,
+    counter: Counter,
     budget: usize,
     closing: Vec<U24>,
     forced: bool,
@@ -441,18 +503,23 @@ impl Decoder {
         self.counter.observe(delta.as_deref());
         Ok(())
     }
+    pub fn tokens(&self) -> usize {
+        self.counter.tokens
+    }
     pub fn force(&mut self, remaining: usize) -> Option<&[U24]> {
-        if self.forced || self.counter.closed || self.counter.tokens < self.budget || self.closing.len() > remaining {
+        if self.forced
+            || self.counter.end.is_some()
+            || self.counter.tokens < self.budget
+            || self.closing.len() > remaining
+        {
             return None;
         }
-        if !self.counter.stream.pending.is_empty() {
-            let (tokens, emitted) = *self
-                .grace
-                .get_or_insert((self.counter.tokens, self.counter.stream.emitted));
+        if !self.counter.pending.is_empty() {
+            let (tokens, emitted) = *self.grace.get_or_insert((self.counter.tokens, self.counter.emitted));
             // Resolve only the candidate present when the budget expired. A
             // replacement prefix cannot renew the allowance; skipped tokens
             // cannot extend it beyond the longest ASCII marker either.
-            if self.counter.stream.emitted == emitted && self.counter.tokens - tokens < MARKER_GRACE {
+            if self.counter.emitted == emitted && self.counter.tokens - tokens < MARKER_GRACE {
                 return None;
             }
         }
@@ -562,22 +629,15 @@ pub(super) fn render(
 
 pub(super) fn history(meta: &engine::ResponseMeta, result: &engine::GenerationResult) -> Vec<tools::HistoryItem> {
     let mut history = Vec::new();
-    let text = if let Some(state) = meta
-        .reasoning
-        .as_ref()
-        .filter(|_| result.reasoning.as_ref().is_some_and(|plan| plan.enabled))
-    {
-        let (thought, answer) = split_mode(&result.text, state.tool_boundary);
+    let answer = result.text.answer();
+    if let Some(thought) = result.text.thought() {
         history.push(tools::HistoryItem::Reasoning(History {
             id: Some(meta.reasoning_id()),
             text: thought.into(),
             status: if answer.is_some() { "completed" } else { "incomplete" },
         }));
-        answer
-    } else {
-        Some(result.text.as_str())
-    };
-    if let Some(text) = text {
+    }
+    if let Some(text) = answer {
         history.push(
             Message {
                 role: Role::Assistant,
@@ -743,13 +803,13 @@ mod tests {
             for chunk in chunks {
                 counter.observe(chunk);
             }
-            assert_eq!(counter.tokens(), expected);
+            assert_eq!(counter.tokens, expected);
         }
         let mut partial = Counter::default();
         for chunk in [Some("work"), None, Some("</thi")] {
             partial.observe(chunk);
         }
-        assert_eq!(partial.tokens(), 3);
+        assert_eq!(partial.tokens, 3);
     }
 
     #[test]
@@ -779,7 +839,7 @@ mod tests {
                 let delta = decode.push(*token)?;
                 counter.observe(delta.as_deref());
             }
-            assert_eq!(counter.tokens(), expected);
+            assert_eq!(counter.tokens, expected);
             println!("REASONING_MARKER tokens={} reasoning_tokens={expected}", tokens.len());
         }
         Ok(())
@@ -787,45 +847,47 @@ mod tests {
 
     #[test]
     fn cloned_reasoning_cursor_preserves_partial_marker() {
-        let mut stream = Stream::default();
-        assert_eq!(stream.push("work</thi"), ("work".into(), None));
-        let mut restored = stream.clone();
-        for delta in ["nk", ">answer"] {
-            assert_eq!(stream.push(delta), restored.push(delta));
-        }
         let mut counter = Counter::default();
         counter.observe(Some("work</thi"));
         let mut restored = counter.clone();
         for delta in [None, Some("nk>answer"), Some("after")] {
             counter.observe(delta);
             restored.observe(delta);
-            assert_eq!((counter.tokens, counter.closed), (restored.tokens, restored.closed));
-            assert_eq!(counter.stream.pending, restored.stream.pending);
+            assert_eq!((counter.tokens, counter.end), (restored.tokens, restored.end));
+            assert_eq!(counter.pending, restored.pending);
+            assert_eq!(counter.emitted, restored.emitted);
         }
     }
 
     #[test]
-    fn stream_separates_reasoning_across_every_marker_boundary() {
-        for text in ["héllo</think>\nanswer</think>", "héllo</thi", "", "</think>"] {
+    fn stream_separates_reasoning_across_every_marker_boundary() -> Result<()> {
+        let plan = Plan {
+            enabled: true,
+            available_output_tokens: 64,
+            effective_budget_tokens: None,
+            disabled_reason: None,
+            tool_boundary: true,
+        };
+        for (text, thought, answer) in [
+            ("héllo</think>\nanswer</think>", "héllo", Some("\nanswer</think>")),
+            ("héllo</thi", "héllo</thi", None),
+            ("", "", None),
+            ("</think>", "", Some("")),
+            ("x<tool_call>y</think>", "x", Some("<tool_call>y</think>")),
+        ] {
             for boundary in 0..=text.len() {
                 if !text.is_char_boundary(boundary) {
                     continue;
                 }
-                let mut stream = Stream::default();
-                let mut thought = String::new();
-                let mut answer = None::<String>;
-                for chunk in [&text[..boundary], &text[boundary..]] {
-                    let (reasoning, output) = stream.push(chunk);
-                    thought.push_str(&reasoning);
-                    if let Some(output) = output {
-                        answer.get_or_insert_default().push_str(&output);
-                    }
-                }
-                thought.push_str(&stream.finish());
-                let expected = split(text);
-                assert_eq!((thought.as_str(), answer.as_deref()), expected, "{boundary}: {text}");
+                let mut producer = Producer::new(Some(&plan), None);
+                producer.observe(Some(&text[..boundary]))?;
+                // The full decoder can supply a suffix without another token.
+                let result = producer.finish(text.into())?;
+                assert_eq!(result.thought(), Some(thought), "{boundary}: {text}");
+                assert_eq!(result.answer(), answer, "{boundary}: {text}");
             }
         }
+        Ok(())
     }
 
     #[test]

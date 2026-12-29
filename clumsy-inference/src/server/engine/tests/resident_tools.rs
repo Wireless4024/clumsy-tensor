@@ -1122,9 +1122,8 @@ async fn two_tools_share_one_admission_identity_budget_and_transaction() -> Resu
                 match output.next().await.unwrap()? {
                     Event::Item(item) => emitted.push(item),
                     Event::Finished(result) => break result,
-                    Event::Delta(_) => panic!("tool protocol text must not enter the ordinary delta channel"),
+                    Event::Answer(_) | Event::Thought { .. } => panic!("tool segments must not stream raw text"),
                     Event::Phase(phase) => phases.push(phase),
-                    Event::Reasoning(_) => panic!("buffered tool segments do not switch the delta parser"),
                 }
             };
             assert_eq!(completed.response["output"], json!(emitted));
@@ -1732,9 +1731,13 @@ fn reasoning_budget_resolves_partial_markers_before_forcing() -> Result<()> {
     assert!(control.force(255).is_none(), "closure is scheduled only once");
     let call = wire("Note", "literal </think> in argument");
     let text = format!("thought{call}</think>\n");
-    assert_eq!(reasoning::tool_answer(&text), call);
+    let mut producer = reasoning::Producer::new(Some(&plan), None);
+    producer.observe(Some(&text))?;
+    let result = producer.finish(text)?;
+    let answer = result.answer().unwrap();
+    assert_eq!(answer, call);
     assert_eq!(
-        clumsy_transformer::chat::tools::parse_qwen3_tool_calls(reasoning::tool_answer(&text), 1)?
+        clumsy_transformer::chat::tools::parse_qwen3_tool_calls(answer, 1)?
             .unwrap()
             .calls[0]
             .arguments["text"],
@@ -1845,6 +1848,7 @@ async fn compaction_segment_does_not_inherit_reply_reasoning() -> Result<()> {
     answer_text(job, &tokenizer, "ordinary handover", FinishReason::Eos).await;
     let result = future.await??;
     assert_eq!(result.reasoning_tokens, 0);
-    assert_eq!(result.text, "ordinary handover");
+    assert_eq!(result.text.thought(), None);
+    assert_eq!(result.text.answer(), Some("ordinary handover"));
     Ok(())
 }

@@ -740,7 +740,14 @@ impl Service {
         let metrics = self.generation_metrics(operation, input_tokens, &result.generated, None);
         let temporary = result.history.clone();
         let mut candidate = session.clone();
-        candidate.summary = Some(result.text.trim().to_owned());
+        candidate.summary = Some(
+            result
+                .text
+                .answer()
+                .expect("compaction never enables thinking")
+                .trim()
+                .to_owned(),
+        );
         candidate.messages.clear();
         candidate.kv_histories.remove(&self.instance_id);
         candidate.compactions += 1;

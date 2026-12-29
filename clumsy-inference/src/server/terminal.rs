@@ -278,7 +278,6 @@ mod linux {
         let mut current = None;
         let mut pending = VecDeque::<Pending>::new();
         let mut active: Option<Output> = None;
-        let mut reasoning_stream: Option<reasoning::Stream> = None;
         let mut starting: Option<Starting> = None;
         let mut eof = false;
         let mut reported_failure = None;
@@ -368,7 +367,6 @@ mod linux {
                     starting = None;
                     match result {
                         Ok(output) => {
-                            reasoning_stream = output.meta.reasoning.as_ref().map(|state| reasoning::Stream::new(state.tool_boundary));
                             writer.value("response.created", json!({"request_id":output.meta.id,"session_id":id})).await?;
                             active = Some(output);
                         }
@@ -378,16 +376,11 @@ mod linux {
                 event=async {match &mut active {Some(output)=>output.next().await,None=>std::future::pending().await}}.fuse()=>{
                     let output=active.as_ref().unwrap();
                     match event {
-                        Some(Ok(Event::Reasoning(plan)))=>{
-                            reasoning_stream = plan.filter(|plan| plan.enabled).map(|plan| reasoning::Stream::new(plan.tool_boundary));
+                        Some(Ok(Event::Thought { delta, answer }))=>{
+                            writer.reasoning(output, &delta).await?;
+                            if let Some(answer) = answer { writer.delta(output, &answer).await?; }
                         },
-                        Some(Ok(Event::Delta(delta)))=>{
-                            if let Some(reasoning) = &mut reasoning_stream {
-                                let (thought, answer) = reasoning.push(&delta);
-                                writer.reasoning(output, &thought).await?;
-                                if let Some(answer) = answer { writer.delta(output, &answer).await?; }
-                            } else { writer.delta(output,&delta).await?; }
-                        },
+                        Some(Ok(Event::Answer(delta)))=>writer.delta(output, &delta).await?,
                         Some(Ok(Event::Item(item)))=>{
                             if item["type"] == "reasoning" { writer.reasoning(output, item["content"][0]["text"].as_str().unwrap_or_default()).await?; }
                             else if let Some(text)=item["content"][0]["text"].as_str() { writer.delta(output,text).await?; }
@@ -395,7 +388,6 @@ mod linux {
                         },
                         Some(Ok(Event::Phase(phase)))=>writer.value("phase",json!({"request_id":output.meta.id,"session_id":output.meta.session_id,"phase":phase})).await?,
                         Some(Ok(Event::Finished(result)))=>{
-                            if let Some(reasoning) = &mut reasoning_stream { writer.reasoning(output, &reasoning.finish()).await?; }
                             writer.value("response.done",json!({"session_id":output.meta.session_id,"response":result.response,"metrics":result.metrics})).await?;
                             active=None;
                         },

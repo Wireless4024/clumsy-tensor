@@ -637,8 +637,7 @@ struct SegmentAccounting {
 }
 impl Accounting {
     pub fn observe_reasoning(&mut self, tokens: usize) {
-        let tokens = tokens.max(self.segment.reasoning_tokens);
-        self.reasoning_tokens += tokens - self.segment.reasoning_tokens;
+        self.reasoning_tokens = self.reasoning_tokens - self.segment.reasoning_tokens + tokens;
         self.segment.reasoning_tokens = tokens;
     }
     pub fn begin(&mut self, input_tokens: usize) {
@@ -649,7 +648,8 @@ impl Accounting {
         self.input_tokens += input_tokens;
         self.model_segments += 1;
     }
-    pub fn finish(&mut self, generated: &engine::Generated) {
+    pub fn finish(&mut self, generated: &engine::Generated, reasoning_tokens: usize) {
+        self.observe_reasoning(reasoning_tokens);
         self.observe(
             generated.queued,
             generated.admitted,
@@ -1026,13 +1026,8 @@ impl Service {
             // never executed or streamed as ordinary assistant text.
             let result = self.generate_input_mode(operation, input, false, false).await?;
             histories.push(result.history);
-            let answer = if let Some(state) = operation
-                .meta
-                .reasoning
-                .as_ref()
-                .filter(|_| result.reasoning.as_ref().is_some_and(|plan| plan.enabled))
-            {
-                let (thought, answer) = reasoning::split_mode(&result.text, state.tool_boundary);
+            let answer = result.text.answer();
+            if let Some(thought) = result.text.thought() {
                 let thought = reasoning::History {
                     id: Some(format!("rs_{}_{}", operation.meta.id, items.len())),
                     text: thought.into(),
@@ -1044,16 +1039,13 @@ impl Service {
                 let thought = HistoryItem::Reasoning(thought);
                 history.push(thought.clone());
                 appended.push(thought);
-                if answer.is_none() {
-                    break Some(if result.generated.finish == FinishReason::Eos {
-                        "reasoning_end_missing"
-                    } else {
-                        "max_output_tokens"
-                    });
-                }
-                reasoning::tool_answer(&result.text)
-            } else {
-                &result.text
+            }
+            let Some(answer) = answer else {
+                break Some(if result.generated.finish == FinishReason::Eos {
+                    "reasoning_end_missing"
+                } else {
+                    "max_output_tokens"
+                });
             };
             if result.generated.finish != FinishReason::Eos {
                 append_text(

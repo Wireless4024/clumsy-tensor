@@ -795,9 +795,9 @@ async fn slow_consumer_keeps_its_terminal_failure_separate() -> Result<()> {
     assert!(matches!(receiver.try_recv(), Err(mpsc::error::TryRecvError::Empty)));
     assert_eq!(service.accepted.get(), 2);
     for _ in 0..EVENT_BACKLOG {
-        operation.emit(Event::Delta("x".into())).unwrap();
+        operation.emit(Event::Answer("x".into())).unwrap();
     }
-    let error = operation.emit(Event::Delta("overflow".into())).unwrap_err();
+    let error = operation.emit(Event::Answer("overflow".into())).unwrap_err();
     assert_eq!(error.code, "slow_consumer");
     assert!(done.send(Err(error)).is_ok());
     drop(operation);
@@ -805,7 +805,7 @@ async fn slow_consumer_keeps_its_terminal_failure_separate() -> Result<()> {
     let mut terminal_error = false;
     while let Some(event) = output.next().await {
         match event {
-            Ok(Event::Delta(_)) => count += 1,
+            Ok(Event::Answer(_)) => count += 1,
             Err(error) => {
                 assert_eq!(error.code, "slow_consumer");
                 terminal_error = true;
@@ -1038,16 +1038,16 @@ async fn output_keeps_queued_events_when_a_temporary_waiter_is_cancelled() -> Re
         service.operation(None, 16, Sampling::default(), None, service.admit().unwrap());
     let mut waiter = Box::pin(output.next());
     assert!(futures_util::poll!(&mut waiter).is_pending());
-    operation.emit(Event::Delta("assigned".into())).unwrap();
+    operation.emit(Event::Answer("assigned".into())).unwrap();
     drop(waiter);
-    assert!(matches!(output.next().await, Some(Ok(Event::Delta(value))) if value == "assigned"));
+    assert!(matches!(output.next().await, Some(Ok(Event::Answer(value))) if &*value == "assigned"));
     let mut waiter = Box::pin(output.next());
     assert!(futures_util::poll!(&mut waiter).is_pending());
-    operation.emit(Event::Delta("last".into())).unwrap();
+    operation.emit(Event::Answer("last".into())).unwrap();
     assert!(done.send(Err(ApiError::slow())).is_ok());
     drop(operation);
     drop(waiter);
-    assert!(matches!(output.next().await, Some(Ok(Event::Delta(value))) if value == "last"));
+    assert!(matches!(output.next().await, Some(Ok(Event::Answer(value))) if &*value == "last"));
     assert!(matches!(output.next().await, Some(Err(error)) if error.code == "slow_consumer"));
     assert!(output.next().await.is_none());
     assert_eq!(service.accepted.get(), 0);
@@ -1464,6 +1464,7 @@ mod image_context_cleanup {
 async fn reasoning_items_stream_account_and_replay_without_entering_answer_text() -> Result<()> {
     for (thinking, complete, text, thought, answer_text) in [
         (false, true, "plain", "", Some("plain")),
+        (true, true, "</think>", "", Some("")),
         (true, true, "héllo</think>\nanswer", "héllo", Some("\nanswer")),
         (true, true, "thought only", "thought only", None),
         (true, false, "héllo</thi", "héllo</thi", None),
@@ -1511,10 +1512,14 @@ async fn reasoning_items_stream_account_and_replay_without_entering_answer_text(
                 .as_ref()
                 .map(|state| reasoning::Plan::new(state, &service.ready().unwrap().tokenizer, 0, 16))
                 .transpose()?;
+            let mut producer = reasoning::Producer::new(plan.as_ref(), Some(&operation));
+            for character in text.chars() {
+                producer.observe(Some(&character.to_string()))?;
+            }
             let expected = operation.meta.response(
                 1,
                 &generated,
-                text.into(),
+                producer.finish(text.into())?,
                 if !thinking {
                     0
                 } else if answer_text.is_some() {
@@ -1524,10 +1529,6 @@ async fn reasoning_items_stream_account_and_replay_without_entering_answer_text(
                 },
                 plan.as_ref(),
             );
-            operation.emit(Event::Reasoning(plan))?;
-            for character in text.chars() {
-                operation.emit(Event::Delta(character.to_string()))?;
-            }
             assert!(
                 done.send(Ok(Completed {
                     response: expected.clone(),

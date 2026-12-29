@@ -308,7 +308,6 @@ struct Sse {
     text_open: bool,
     reasoning_open: bool,
     reasoning_text: String,
-    reasoning: Option<reasoning::Stream>,
     output: Output,
     peer: PeerWatch,
     pending: VecDeque<Bytes>,
@@ -340,11 +339,6 @@ impl Sse {
             .push_back(self.output.retention.bytes(sse_frame(Vec::new(), Some(kind), &value)));
     }
     fn new(output: Output, peer: LocalSocket, local: bool, chat_usage: Option<bool>) -> Self {
-        let reasoning = output
-            .meta
-            .reasoning
-            .as_ref()
-            .map(|state| reasoning::Stream::new(state.tool_boundary));
         let mut stream = Self {
             chat_usage,
             chat_calls: Default::default(),
@@ -352,7 +346,6 @@ impl Sse {
             text_open: false,
             reasoning_open: false,
             reasoning_text: String::new(),
-            reasoning,
             output,
             peer: Some(peer.peer_read()),
             pending: VecDeque::new(),
@@ -408,26 +401,6 @@ impl Sse {
             json!({"item_id":self.output.meta.item_id,
             "output_index":self.items.len(),"content_index":0,"delta":delta,"logprobs":[]}),
         );
-    }
-    fn delta(&mut self, delta: &str) {
-        if let Some(reasoning) = &mut self.reasoning {
-            let (thought, answer) = reasoning.push(delta);
-            self.reasoning_delta(&thought);
-            if let Some(answer) = answer {
-                if self.items.is_empty() {
-                    self.complete_item(reasoning::item(
-                        &self.output.meta.reasoning_id(),
-                        &self.reasoning_text,
-                        "completed",
-                    ));
-                }
-                if !answer.is_empty() {
-                    self.message_delta(&answer);
-                }
-            }
-        } else {
-            self.message_delta(delta);
-        }
     }
     fn complete_item(&mut self, item: Value) {
         let index = self.items.len();
@@ -535,10 +508,18 @@ impl Sse {
                     self.failed(ApiError::unavailable());
                 }
                 Poll::Ready(Some(Err(error))) => self.failed(error),
-                Poll::Ready(Some(Ok(Event::Reasoning(plan)))) => {
-                    self.reasoning = plan
-                        .filter(|plan| plan.enabled)
-                        .map(|plan| reasoning::Stream::new(plan.tool_boundary));
+                Poll::Ready(Some(Ok(Event::Thought { delta, answer }))) => {
+                    self.reasoning_delta(&delta);
+                    if let Some(answer) = answer {
+                        self.complete_item(reasoning::item(
+                            &self.output.meta.reasoning_id(),
+                            &self.reasoning_text,
+                            "completed",
+                        ));
+                        if !answer.is_empty() {
+                            self.message_delta(&answer);
+                        }
+                    }
                 }
                 Poll::Ready(Some(Ok(Event::Phase(phase)))) => {
                     if self.local {
@@ -548,15 +529,11 @@ impl Sse {
                         );
                     }
                 }
-                Poll::Ready(Some(Ok(Event::Delta(delta)))) => self.delta(&delta),
+                Poll::Ready(Some(Ok(Event::Answer(delta)))) => self.message_delta(&delta),
                 Poll::Ready(Some(Ok(Event::Item(item)))) => self.complete_item(item),
                 Poll::Ready(Some(Ok(Event::Finished(result)))) => {
                     self.ended = true;
                     self.peer.take();
-                    if let Some(reasoning) = &mut self.reasoning {
-                        let tail = reasoning.finish();
-                        self.reasoning_delta(&tail);
-                    }
                     if let Some(items) = result.response["output"].as_array() {
                         for item in items.iter().skip(self.items.len()) {
                             self.complete_item(item.clone());

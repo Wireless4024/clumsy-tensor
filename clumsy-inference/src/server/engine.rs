@@ -102,7 +102,7 @@ impl ResponseMeta {
                 last: None,
                 queued: Instant::now(),
             },
-            String::new(),
+            reasoning::Text::Plain("".into()),
             0,
             None,
         );
@@ -116,15 +116,12 @@ impl ResponseMeta {
         &self,
         input_tokens: usize,
         generated: &Generated,
-        text: String,
+        text: reasoning::Text,
         reasoning_tokens: usize,
         plan: Option<&reasoning::Plan>,
     ) -> Value {
-        let active = self
-            .reasoning
-            .as_ref()
-            .filter(|_| plan.is_some_and(|plan| plan.enabled));
-        let reasoning_open = active.is_some_and(|state| reasoning::split_mode(&text, state.tool_boundary).1.is_none());
+        let answer = text.answer();
+        let reasoning_open = answer.is_none();
         let complete = generated.finish == FinishReason::Eos && !reasoning_open;
         let output_tokens = generated.tokens.len();
         let mut usage = openai::usage(input_tokens, output_tokens, generated.cached_tokens);
@@ -133,21 +130,18 @@ impl ResponseMeta {
             json!({"id":self.item_id,"type":"message","role":"assistant","status":status,
             "content":[{"type":"output_text","text":text,"annotations":[],"logprobs":[]}]})
         };
-        let output = if let Some(reasoning) = active {
+        let mut output = Vec::new();
+        if let Some(thought) = text.thought() {
             usage["output_tokens_details"]["reasoning_tokens"] = reasoning_tokens.into();
-            let (thought, answer) = reasoning::split_mode(&text, reasoning.tool_boundary);
-            let mut items = vec![reasoning::item(
+            output.push(reasoning::item(
                 &self.reasoning_id(),
                 thought,
                 if answer.is_some() { "completed" } else { "incomplete" },
-            )];
-            if let Some(answer) = answer {
-                items.push(message(answer));
-            }
-            items
-        } else {
-            vec![message(&text)]
-        };
+            ));
+        }
+        if let Some(answer) = answer {
+            output.push(message(answer));
+        }
         let reasoning = self.reasoning.as_ref().map(|state| {
             let mut value = state.value();
             value["segments"] = json!(plan.into_iter().collect::<Vec<_>>());
@@ -188,8 +182,10 @@ pub(super) struct Completed {
 // Finished is produced once from the result channel, not queued with every delta.
 #[allow(clippy::large_enum_variant)]
 pub(super) enum Event {
-    Reasoning(Option<reasoning::Plan>),
-    Delta(String),
+    // The closing token can also start the answer. Some("") closes an
+    // otherwise empty thought without adding a second event to the backlog.
+    Thought { delta: Box<str>, answer: Option<Box<str>> },
+    Answer(Box<str>),
     Item(Value),
     Phase(String),
     Finished(Completed),
@@ -302,7 +298,7 @@ pub(super) struct GenerationResult {
     pub reasoning: Option<reasoning::Plan>,
     pub reasoning_tokens: usize,
     pub generated: Generated,
-    pub text: String,
+    pub text: reasoning::Text,
     pub history: Vec<U24>,
 }
 // Each generation segment queues one owning job. Admission bounds this queue;
@@ -360,10 +356,7 @@ struct Active {
 impl Active {
     fn observe_progress(&self) {
         if let Some(reasoning) = &self.reasoning {
-            self.job
-                .accounting
-                .borrow_mut()
-                .observe_reasoning(reasoning.counter.tokens());
+            self.job.accounting.borrow_mut().observe_reasoning(reasoning.tokens());
         }
         self.job.accounting.borrow_mut().observe(
             self.job.queued,
@@ -644,9 +637,6 @@ impl Service {
             reasoning: plan,
         } = input;
         let plan = plan.filter(|_| !compacting);
-        if stream_text {
-            operation.emit(Event::Reasoning(plan.clone()))?;
-        }
         {
             let mut accounting = operation.accounting.borrow_mut();
             // Internal segments retain the same admission; its wait counts once.
@@ -658,11 +648,12 @@ impl Service {
         }
         let mut history = prompt.clone();
         let mut decoder = ready.tokenizer.stream_decoder();
-        let mut reasoning = plan
+        let mut producer = reasoning::Producer::new(plan.as_ref(), stream_text.then_some(operation));
+        // When forcing is armed, the worker reports even tokens that never
+        // reach this channel. Otherwise only the producer decodes them.
+        let report_progress = plan
             .as_ref()
-            .filter(|plan| plan.enabled)
-            .map(|state| reasoning::Counter::new(state.tool_boundary));
-        let mut text = String::new();
+            .is_some_and(|plan| plan.enabled && plan.effective_budget_tokens.is_none());
         let (tokens, mut receive) = mpsc::channel(TOKEN_BACKLOG);
         let (reply, result) = oneshot::channel();
         let job = Job {
@@ -695,33 +686,24 @@ impl Service {
             let delta = decoder
                 .push(token)
                 .map_err(|_| ApiError::internal("incremental text decoding failed"))?;
-            if let Some(reasoning) = &mut reasoning {
-                reasoning.observe(delta.as_deref());
-                operation.accounting.borrow_mut().observe_reasoning(reasoning.tokens());
+            let emitted = producer.observe(delta.as_deref());
+            if report_progress {
+                operation.accounting.borrow_mut().observe_reasoning(producer.tokens());
             }
-            if let Some(delta) = delta {
-                if stream_text {
-                    operation.emit(Event::Delta(delta.clone()))?;
-                }
-                text.push_str(&delta);
-            }
+            emitted?;
         }
         let generated = result.await.map_err(|_| ApiError::unavailable())??;
-        operation.accounting.borrow_mut().finish(&generated);
+        let reasoning_tokens = producer.tokens();
+        operation.accounting.borrow_mut().finish(&generated, reasoning_tokens);
         let complete = ready.tokenizer.decode(&generated.tokens).map_err(ApiError::internal)?;
-        let suffix = complete
-            .strip_prefix(&text)
-            .ok_or_else(|| ApiError::internal("incremental text differs from final tokenizer decoding"))?;
-        if stream_text && !suffix.is_empty() {
-            operation.emit(Event::Delta(suffix.into()))?;
-        }
+        let text = producer.finish(complete)?;
         // The final sampled token was not fed back into attention.
         history.extend_from_slice(&generated.tokens[..generated.tokens.len().saturating_sub(1)]);
         Ok(GenerationResult {
             reasoning: plan,
-            reasoning_tokens: reasoning.map_or(0, |counter| counter.tokens()),
+            reasoning_tokens,
             generated,
-            text: complete,
+            text,
             history,
         })
     }
