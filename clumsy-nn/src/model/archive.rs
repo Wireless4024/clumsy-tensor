@@ -62,15 +62,13 @@ pub use block::{
     BlockRegion,
 };
 pub use fp8::HfFp8Config;
-pub(crate) use fp8::{
-    ValueSource,
-    expand_ue8m0_scales,
-};
+pub(crate) use fp8::ValueSource;
 #[cfg(feature = "ggml")]
 pub use gguf::{
     GgufArchive,
     GgufTensor,
 };
+pub(crate) use io::resize_scratch;
 pub use metadata::{
     ArchiveMetadata,
     MetadataArray,
@@ -202,6 +200,14 @@ impl SourceRange {
                 .checked_add(bytes.start as u64)
                 .context("source offset overflow")?,
             length: bytes.end - bytes.start,
+        })
+    }
+    /// Relative offset and checked interval. Empty tensors need no staging buffer.
+    pub(crate) fn chunks(&self, size: usize) -> impl Iterator<Item = Result<(usize, Self)>> {
+        let size = if self.is_empty() { 1 } else { size };
+        (0..self.length).step_by(size).map(move |start| {
+            let end = start.saturating_add(size).min(self.length);
+            Ok((start, self.subrange(start..end)?))
         })
     }
 }
@@ -882,6 +888,19 @@ impl<'a> SourceArchive<'a> {
                 .is_some_and(|src| Rc::ptr_eq(src.owner(), &range.owner)),
             "range belongs to another source generation"
         );
+        Ok(())
+    }
+    pub(crate) async fn copy_range(
+        &mut self,
+        range: &SourceRange,
+        file: &mut impl std::io::Write,
+        buffer: &mut Vec<u8>,
+    ) -> Result<()> {
+        for chunk in range.chunks(buffer.len()) {
+            let (_, part) = chunk?;
+            self.read_owned_range(&part, buffer).await?;
+            file.write_all(&buffer[..part.len()])?;
+        }
         Ok(())
     }
     /// Internal staging owners can lend their Vec slot, avoiding a second payload

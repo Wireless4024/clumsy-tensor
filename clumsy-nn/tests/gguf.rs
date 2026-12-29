@@ -1563,13 +1563,13 @@ async fn qat_master_expands_only_a_source_sized_budget() -> Result<()> {
 }
 
 #[clumsy_compute_macros::test]
-async fn qat_replacements_account_for_both_sources_before_payload_loading() -> Result<()> {
+async fn qat_replacements_account_for_both_sources_and_patch_only_selected_bytes() -> Result<()> {
     let temp = Temp::new();
     let base = temp.0.join("base.gguf");
     let patch = temp.0.join("selected.safetensors");
     let (bytes, _) = file(&[("q.weight", vec![1, 32], 8, q8()), ("k.weight", vec![1, 32], 8, q8())]);
-    std::fs::write(&base, bytes)?;
-    let source = GgufArchive::open(base).await?.into_inference_weight_source()?;
+    std::fs::write(&base, &bytes)?;
+    let source = GgufArchive::open(&base).await?.into_inference_weight_source()?;
     let placement = Placement::from_profile_with_budget(source.fork(), Device::Cpu, &Default::default(), None)?;
     placement.configure_qat_projections(&["q".into()], None)?;
     let builder = placement.builder(DType::BF16)?;
@@ -1581,6 +1581,19 @@ async fn qat_replacements_account_for_both_sources_before_payload_loading() -> R
     placement
         .export_weight_qat(&patch, clumsy_nn::QatExport::TrainableOnly, &BTreeMap::new())
         .await?;
+    // Make the replacement distinguishable even if QAT reproduced the input exactly.
+    let mut replacement = std::fs::read(&patch)?;
+    let payload = SourceArchive::from_bytes(&replacement)?.range("q.weight")?;
+    let offset = payload.offset() as usize;
+    replacement[offset + 2] = 42;
+    std::fs::write(&patch, &replacement)?;
+    let output = temp.0.join("patched.gguf");
+    assert_eq!(GgufArchive::write_patched(&base, &patch, &output).await?, 1);
+    let mut expected = bytes;
+    let start = source.range("q.weight")?.offset() as usize;
+    expected[start..start + payload.len()].copy_from_slice(&replacement[offset..offset + payload.len()]);
+    assert_eq!(std::fs::read(output)?, expected);
+
     let update = SourceArchive::open(patch).await?;
     let headers = source.stats().header_bytes + update.stats().header_bytes;
     let replaced = source.with_gguf_replacements(update).await?;

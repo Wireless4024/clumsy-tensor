@@ -178,12 +178,7 @@ impl Part<'_> {
             buffer
         };
         if self.expand_scales {
-            let bytes = buffer.bytes_mut();
-            for index in (0..self.bytes).rev() {
-                let scale = clumsy_compute::F8E8M0FNU::from_bits(bytes[index]);
-                ensure!(scale.is_finite(), "FP8 UE8M0 scale must be finite");
-                bytes[4 * index..4 * index + 4].copy_from_slice(&scale.to_f32().to_le_bytes());
-            }
+            crate::bytes::expand_ue8m0_scales(&mut buffer.bytes_mut()[..self.output_bytes()])?;
         }
         Ok((self, buffer))
     }

@@ -160,7 +160,7 @@ impl Destination<'_> {
         match self {
             Self::Owned(bytes, _) => Ok(bytes),
             Self::Borrowed(bytes, scratch) => {
-                resize(scratch, bytes.len())?;
+                resize_scratch(scratch, bytes.len())?;
                 Ok(scratch)
             }
         }
@@ -171,7 +171,7 @@ impl Destination<'_> {
         }
     }
 }
-fn resize(scratch: &mut Vec<u8>, length: usize) -> Result<()> {
+pub(crate) fn resize_scratch(scratch: &mut Vec<u8>, length: usize) -> Result<()> {
     if scratch.len() < length {
         scratch.try_reserve_exact(length - scratch.len())?;
     }
@@ -195,7 +195,7 @@ impl Source<'_> {
             stats.set(current);
             return Ok(&bytes[offset as usize..offset as usize + length]);
         }
-        resize(scratch, length)?;
+        resize_scratch(scratch, length)?;
         self.read(offset, Destination::Owned(scratch, 0..length), options, stats)
             .await?;
         Ok(scratch)

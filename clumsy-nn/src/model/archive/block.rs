@@ -379,11 +379,11 @@ impl SourceArchive<'_> {
         let mut buffer = Vec::new();
         for (name, tensor) in &inventory.tensors {
             let range = self.range(name)?;
-            for start in (0..tensor.length).step_by(CHUNK) {
-                let n = CHUNK.min(tensor.length - start);
+            for chunk in range.chunks(CHUNK) {
+                let (start, part) = chunk?;
+                let n = part.len();
                 buffer.resize(padded(n as u64, page)? as usize, 0);
-                self.read_owned_range(&range.subrange(start..start + n)?, &mut buffer)
-                    .await?;
+                self.read_owned_range(&part, &mut buffer).await?;
                 id.update(&buffer[..n]);
                 buffer[n..].fill(0);
                 buffer = parts[tensor.shard].write(tensor.offset + start as u64, buffer).await?;

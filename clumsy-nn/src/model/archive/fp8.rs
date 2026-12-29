@@ -254,22 +254,10 @@ impl<'a> SourceArchive<'a> {
                 self.read_owned_range_at(scales, destination, offset + scales_offset)
                     .await?;
                 if *scale_dtype == crate::DType::F8E8M0FNU {
-                    expand_ue8m0_scales(&mut destination[offset + scales_offset..end])?;
+                    clumsy_tensor::bytes::expand_ue8m0_scales(&mut destination[offset + scales_offset..end])?;
                 }
                 Ok(())
             }
         }
     }
-}
-
-/// The first quarter contains stored UE8M0 bytes; the whole slice is their F32
-/// destination. Reverse traversal preserves unread codes without a second buffer.
-pub(crate) fn expand_ue8m0_scales(bytes: &mut [u8]) -> Result<()> {
-    ensure!(bytes.len().is_multiple_of(4), "UE8M0 scale destination extent mismatch");
-    for index in (0..bytes.len() / 4).rev() {
-        let scale = clumsy_compute::F8E8M0FNU::from_bits(bytes[index]);
-        ensure!(scale.is_finite(), "FP8 UE8M0 scale must be finite");
-        bytes[4 * index..4 * index + 4].copy_from_slice(&scale.to_f32().to_le_bytes());
-    }
-    Ok(())
 }

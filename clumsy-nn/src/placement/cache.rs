@@ -627,10 +627,7 @@ impl Runtime {
             // block, not the model's largest weight; unretained buffers can grow.
             if self.cache.source_buffer.len() < count {
                 log::trace!("weight_staging_begin weight={} bytes={count}", info.name);
-                self.cache
-                    .source_buffer
-                    .try_reserve_exact(count - self.cache.source_buffer.len())?;
-                self.cache.source_buffer.resize(count, 0);
+                crate::model::archive::resize_scratch(&mut self.cache.source_buffer, count)?;
                 log::trace!(
                     "weight_staging_done weight={} elapsed_ms={:?}",
                     info.name,

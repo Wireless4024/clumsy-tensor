@@ -2,7 +2,7 @@
 use super::Placement;
 use crate::model::archive::{
     ValueSource,
-    expand_ue8m0_scales,
+    resize_scratch,
 };
 use crate::{
     DType,
@@ -19,6 +19,7 @@ use anyhow::{
     ensure,
 };
 use clumsy_tensor::bytes::{
+    expand_ue8m0_scales,
     from_le_bytes,
     to_le_bytes,
 };
@@ -866,8 +867,7 @@ impl Placement {
                 .unwrap_or(0),
         );
         let mut buffer = Vec::new();
-        buffer.try_reserve_exact(buffer_len)?;
-        buffer.resize(buffer_len, 0);
+        resize_scratch(&mut buffer, buffer_len)?;
         let mut index = BTreeMap::new();
         let mut merged = Vec::new();
         let mut shards = 0usize;
@@ -1081,35 +1081,16 @@ async fn cast_f32_to_bf16(
         range.is_empty() || capacity > 0,
         "BF16 preparation buffer cannot hold an F32 scalar"
     );
-    let mut at = 0;
-    while at < range.len() {
-        let count = capacity.min(range.len() - at);
-        source
-            .read_owned_range(&range.subrange(at..at + count)?, buffer)
-            .await?;
+    for chunk in range.chunks(capacity) {
+        let (_, part) = chunk?;
+        let count = part.len();
+        source.read_owned_range(&part, buffer).await?;
         for index in 0..count / 4 {
             let bytes = buffer[index * 4..index * 4 + 4].try_into().unwrap();
             let value = crate::BF16::from_f32(f32::from_le_bytes(bytes));
             buffer[index * 2..index * 2 + 2].copy_from_slice(&value.to_bits().to_le_bytes());
         }
         file.write_all(&buffer[..count / 2])?;
-        at += count;
-    }
-    Ok(())
-}
-async fn copy_range(
-    source: &mut crate::SourceArchive<'_>,
-    range: &SourceRange,
-    file: &mut File,
-    buffer: &mut Vec<u8>,
-) -> Result<()> {
-    let mut at = 0;
-    while at < range.len() {
-        let size = buffer.len().min(range.len() - at);
-        let part = range.subrange(at..at + size)?;
-        source.read_owned_range(&part, buffer).await?;
-        file.write_all(&buffer[..size])?;
-        at += size;
     }
     Ok(())
 }
@@ -1243,7 +1224,7 @@ async fn copy_value(
     buffer: &mut Vec<u8>,
 ) -> Result<()> {
     match value {
-        ValueSource::Contiguous(range) => copy_range(source, range, file, buffer).await,
+        ValueSource::Contiguous(range) => source.copy_range(range, file, buffer).await,
         ValueSource::TensorFp8 { .. } => {
             anyhow::bail!("native export cannot preserve the HF tensorwide FP8 activation policy")
         }
@@ -1271,26 +1252,23 @@ async fn copy_value(
                 "invalid compound FP8 export extent"
             );
             file.write_all(header)?;
-            copy_range(source, payload, file, buffer).await?;
+            source.copy_range(payload, file, buffer).await?;
             file.write_all(&[0u8; 15][..padding])?;
             if *scale_dtype == DType::F8E8M0FNU {
                 ensure!(
                     buffer.len() >= 4,
                     "UE8M0 export requires a buffer of at least four bytes"
                 );
-                let mut at = 0;
-                while at < scales.len() {
-                    let count = (buffer.len() / 4).min(scales.len() - at);
-                    source
-                        .read_owned_range(&scales.subrange(at..at + count)?, buffer)
-                        .await?;
-                    expand_ue8m0_scales(&mut buffer[..count * 4])?;
-                    file.write_all(&buffer[..count * 4])?;
-                    at += count;
+                for chunk in scales.chunks(buffer.len() / 4) {
+                    let (_, part) = chunk?;
+                    source.read_owned_range(&part, buffer).await?;
+                    let expanded = &mut buffer[..part.len() * 4];
+                    expand_ue8m0_scales(expanded)?;
+                    file.write_all(expanded)?;
                 }
                 Ok(())
             } else {
-                copy_range(source, scales, file, buffer).await
+                source.copy_range(scales, file, buffer).await
             }
         }
     }
@@ -1315,12 +1293,10 @@ async fn validate_fp8_scales(
     let width = dtype.size_in_bytes();
     let capacity = buffer_bytes / width * width;
     let mut buffer = vec![0u8; capacity.min(range.len())];
-    let mut done = 0;
-    while done < range.len() {
-        let count = buffer.len().min(range.len() - done);
-        source
-            .read_owned_range(&range.subrange(done..done + count)?, &mut buffer)
-            .await?;
+    for chunk in range.chunks(capacity) {
+        let (_, part) = chunk?;
+        let count = part.len();
+        source.read_owned_range(&part, &mut buffer).await?;
         if dtype == DType::F8E8M0FNU {
             ensure!(
                 buffer[..count]
@@ -1337,7 +1313,6 @@ async fn validate_fp8_scales(
                 "FP8 scale must be finite and positive"
             );
         }
-        done += count;
     }
     Ok(())
 }
@@ -1440,14 +1415,10 @@ async fn hf_values(
                 "native FP8 physical extent/dtype mismatch for {name}"
             );
             let mut header = vec![0u8; buffer_bytes.min(32)];
-            let mut offset = 0;
-            while offset < 32 {
-                let count = header.len().min(32 - offset);
-                source
-                    .read_owned_range(&range.subrange(offset..offset + count)?, &mut header)
-                    .await?;
-                layout.validate_fragment(offset, &header[..count])?;
-                offset += count;
+            for chunk in range.subrange(0..32)?.chunks(header.len()) {
+                let (offset, part) = chunk?;
+                source.read_owned_range(&part, &mut header).await?;
+                layout.validate_fragment(offset, &header[..part.len()])?;
             }
             drop(header);
             let payload = range.subrange(32..32 + layout.values()?)?;

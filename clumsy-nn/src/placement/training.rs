@@ -225,8 +225,7 @@ impl Placement {
                 let mut bytes = std::mem::take(&mut runtime.cache.source_buffer);
                 let read = async {
                     if bytes.len() < count {
-                        bytes.try_reserve_exact(count - bytes.len())?;
-                        bytes.resize(count, 0);
+                        crate::model::archive::resize_scratch(&mut bytes, count)?;
                     }
                     runtime.source.read_value_at(&source, &mut bytes, 0).await
                 }
