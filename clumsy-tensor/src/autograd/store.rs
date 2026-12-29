@@ -343,6 +343,18 @@ impl GradStore {
             Ok(())
         }
     }
+    /// Consume a completed leaf without keeping its allocation for another pass.
+    pub(crate) fn finish_leaf(&mut self, leaf: &Tensor) -> Result<Option<Tensor>> {
+        self.check_valid()?;
+        self.take(leaf)
+            .map(|gradient| {
+                gradient
+                    .into_tensor()
+                    .ok_or_else(|| anyhow::anyhow!("leaf structural zero was not finalized"))
+            })
+            .transpose()
+    }
+
     pub(super) fn take(&mut self, tensor: &Tensor) -> Option<Gradient> {
         self.take_id(tensor.id()?)
     }

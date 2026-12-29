@@ -4,6 +4,8 @@ use std::sync::Arc;
 use clumsy_nn::*;
 use clumsy_tensor::StorageFormat;
 use clumsy_tensor::mesh::{
+    Declared,
+    InputBinding,
     MeshAxis,
     MeshCoord,
     MeshLayout,
@@ -103,6 +105,23 @@ pub const DIMS: [&[usize]; 5] = [
 /// The tensor axis each trained input is cut on along the slices, if it is cut.
 pub const CUT: [Option<usize>; 5] = [None, None, Some(0), Some(0), Some(1)];
 pub const NAMES: [&str; 5] = ["samples", "scale", "gate", "up", "down"];
+
+/// A data-parallel program in which every replica stores and steps its own weights.
+pub fn replicated(labels: &[ValueLabel; 5]) -> [Declared; 5] {
+    core::array::from_fn(|input| {
+        let label = labels[input].clone();
+        let binding = (input != 0).then(|| InputBinding {
+            name: NAMES[input].into(),
+            gradient: Some(label.layout.clone()),
+            compute: label.layout.clone(),
+        });
+        Declared {
+            label,
+            tracked: true,
+            binding,
+        }
+    })
+}
 
 /// `down(silu(gate(h)) * up(h)) + h` with `h = x * scale`: the gate and up weights are cut by
 /// output row and the down weight by input column.

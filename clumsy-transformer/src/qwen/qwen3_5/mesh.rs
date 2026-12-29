@@ -1,0 +1,402 @@
+//! Full-sequence text training on a mesh, from dense HF safetensors.
+//! [`Training::declare`] checks the ordinary model declaration and records the
+//! region before payload I/O. Agree on [`Training::plan`] in the `World`, load
+//! each seat, then use [`Training::samples`] (axis 0) with the NN trainer.
+//! Tokens and unshifted labels are U24 matrices, one sequence per sample.
+use super::*;
+use clumsy_nn::{
+    FullRank,
+    StateAliases,
+    VarStore,
+    mesh::{
+        Parameter,
+        PlacedParameter,
+    },
+};
+use clumsy_tensor::{
+    StorageFormat,
+    mesh::{
+        Declared,
+        MeshAxis::{
+            Replica,
+            Slice,
+            Stage,
+        },
+        MeshCoord,
+        MeshLayout,
+        MeshShape,
+        MeshValue,
+        PieceMap,
+        RegionOutput,
+        SemanticPlan,
+        Spread,
+        UnitAxis,
+        ValueLabel,
+        dry_run,
+        local,
+    },
+    optim::Bnb8Moments,
+};
+use std::{
+    collections::BTreeMap,
+    rc::Rc,
+};
+mod operations;
+#[cfg(test)]
+mod tests;
+use operations::{
+    Heads,
+    Kernel,
+    Lookup,
+    Loss,
+    Normalize,
+    Op,
+    axis,
+};
+
+/// Maps from complete logical units to slices. The same cuts apply in each
+/// layer and replica; no requirement that two cards get equal shares.
+pub struct Slices {
+    /// Rows of the embedding and output head (including a tied table).
+    pub vocabulary: PieceMap,
+    /// KV heads, each including its query and gate heads.
+    pub attention: PieceMap,
+    /// Key heads, each including its value heads.
+    pub delta: PieceMap,
+    /// Intermediate neurons, shared by gate, up and down projections.
+    pub mlp: PieceMap,
+}
+
+/// Weight policy independent of the cut. Selected weights are always dense.
+#[derive(Default)]
+pub struct Weights {
+    pub selection: FullRank,
+    /// Opt into lossy Q8_0 for frozen row-partitioned block projections.
+    /// Requires `ggml` and whole 32-element blocks per row. Tables, column
+    /// projections, convolutions, norms and biases stay in source precision.
+    pub q8_frozen_rows: bool,
+}
+
+impl Weights {
+    /// Select complete zero-based decoder layers in a text or multimodal HF
+    /// archive. `Training::declare` checks each path against the inventory.
+    pub fn for_layers(source: &SourceArchive<'_>, layers: &[usize]) -> Result<Self> {
+        let prefix = decoder_scope(source, None)?;
+        Ok(Self {
+            selection: FullRank {
+                subtrees: layers.iter().map(|i| format!("{prefix}.layers.{i}").into()).collect(),
+                ..Default::default()
+            },
+            ..Default::default()
+        })
+    }
+}
+
+/// An agreed region's logical weights and their placements. No tensors live
+/// here: the same program runs with every seat's current parameters.
+pub struct Training {
+    plan: Rc<SemanticPlan>,
+    parameters: Box<[PlacedParameter]>,
+    program: Program,
+}
+
+impl Training {
+    /// `samples` assigns sequences to replicas. `length` includes masked rows.
+    /// Selected weights that fit in one BNB8 block have one update owner at
+    /// the origin, even with dense moments. `cuts` still governs computation.
+    /// For larger sharded weights, BNB8 requires block-aligned storage cuts.
+    pub async fn declare(
+        config: Config,
+        source: &SourceArchive<'_>,
+        mesh: MeshShape,
+        samples: PieceMap,
+        length: usize,
+        cuts: &Slices,
+        weights: &Weights,
+    ) -> Result<Self> {
+        ensure!(mesh.extent(Stage) == 1, "decoder training does not use pipeline stages");
+        ensure!(
+            length > 0 && length <= config.decoder.max_position_embeddings && u32::try_from(length).is_ok(),
+            "empty input or context limit exceeded"
+        );
+        ensure!(
+            WeightLayout::from_archive(source)? == WeightLayout::Hf && crate::vision::stored_state(source)?.is_none(),
+            "sliced training requires dense HF weights"
+        );
+        let prefix = decoder_scope(source, None)?;
+        // Construction validates names, shapes, dtypes and ties. Resolving the
+        // declaration does not acquire a single resident weight.
+        let model = Model::declare(
+            config,
+            source.fork(),
+            Device::Cpu,
+            u64::MAX,
+            ARCHITECTURE.capabilities.default_kv_format,
+            false,
+            &ModelLoadOptions {
+                mode: LoadMode::Training,
+                ..Default::default()
+            },
+        )
+        .await?;
+        model.placement.resolve(None)?;
+        let mut inventory = model.placement.mesh_parameters()?;
+        // The fork has its own counters: checking the caller's reader alone
+        // would miss an accidental resident load during declaration.
+        debug_assert_eq!(model.placement.stats()?.source.requested_bytes, 0);
+        let c = model.config();
+        let mut aliases = StateAliases::new();
+        if c.decoder.tie_word_embeddings {
+            aliases.insert(
+                "lm_head.weight".into(),
+                source.weight_name(&format!("{prefix}.embed_tokens.weight"))?.clone(),
+            );
+        }
+        weights.selection.select(&mut inventory, &aliases)?;
+        let origin = MeshLayout::at(mesh, MeshCoord::ORIGIN)?;
+        let mut bind = Bind {
+            inventory: inventory.into_vec().into_iter().map(|p| (p.name.clone(), p)).collect(),
+            origin: origin.clone(),
+            placed: Vec::new(),
+        };
+        let program = Program::bind(&mut bind, prefix, c, cuts)?;
+        ensure!(
+            bind.inventory.is_empty(),
+            "unbound decoder parameters: {:?}",
+            bind.inventory.keys()
+        );
+        let mut parameters = bind.placed.into_boxed_slice();
+        if weights.q8_frozen_rows {
+            for (i, parameter) in parameters.iter_mut().enumerate() {
+                let p = parameter.parameter();
+                if i != program.embedding.weights[0]
+                    && i != program.head
+                    && !p.policy.enabled
+                    && p.dims.len() == 2
+                    && matches!(
+                        parameter.declared().label.layout.spread(Slice),
+                        Some(Spread::Shard { tensor_axis: 0, .. })
+                    )
+                {
+                    parameter.encode_frozen_rows()?;
+                }
+            }
+        }
+        let samples = ValueLabel {
+            dims: [samples.extent(), length].into(),
+            format: StorageFormat::Dense(DType::U24),
+            layout: origin
+                .across(Replica, axis(0, 1).shard(&samples)?)?
+                .across(Slice, Spread::Replica)?,
+        };
+        let inputs = [Declared::new(samples.clone(), false), Declared::new(samples, false)]
+            .into_iter()
+            .chain(parameters.iter().map(PlacedParameter::declared))
+            .collect::<Box<[_]>>();
+        let plan = dry_run(mesh, inputs, async |inputs: Box<[MeshValue]>| {
+            program.forward(&inputs).await
+        })
+        .await?;
+        Ok(Self {
+            plan: Rc::new(plan),
+            program,
+            parameters,
+        })
+    }
+
+    pub fn plan(&self) -> &Rc<SemanticPlan> {
+        &self.plan
+    }
+    pub fn samples(&self) -> &ValueLabel {
+        &self.plan.values()[0].label
+    }
+    pub fn parameters(&self) -> &[PlacedParameter] {
+        &self.parameters
+    }
+
+    /// Read just the storage ranges owned by `coord` from the declared archive.
+    pub async fn load(&self, coord: MeshCoord, source: &mut SourceArchive<'_>, device: &Device) -> Result<VarStore> {
+        let store = VarStore::for_training()?;
+        for parameter in &self.parameters {
+            parameter.load_dense(coord, &store, source, device).await?;
+        }
+        Ok(store)
+    }
+
+    /// Region for [`clumsy_tensor::mesh::follow`]. Bind tokens and labels at
+    /// 0 and 1 via [`clumsy_nn::mesh::At::inputs`]. Returns all-row logits and
+    /// the mean causal loss of each sample. Seed the latter with ones: the
+    /// trainer, not the model, divides the sum by the window's sample count.
+    pub async fn forward(&self, inputs: Box<[MeshValue]>) -> Result<[RegionOutput; 2]> {
+        ensure!(inputs.len() == self.plan.inputs(), "wrong decoder input count");
+        self.program.forward(&inputs).await
+    }
+}
+
+struct Bind {
+    inventory: BTreeMap<Rc<str>, Parameter>,
+    origin: MeshLayout,
+    placed: Vec<PlacedParameter>,
+}
+
+impl Bind {
+    fn parameter(&mut self, name: &str, shard: Option<Spread>) -> Result<usize> {
+        let p = self
+            .inventory
+            .remove(name)
+            .with_context(|| format!("undeclared parameter {name}"))?;
+        let compute = self
+            .origin
+            .clone()
+            .across(Slice, shard.clone().unwrap_or(Spread::Replica))?
+            .across(Replica, Spread::Replica)?;
+        let (storage, gradient) = if p.policy.enabled {
+            // A single global block has no legal cut between updaters. The
+            // mesh distributes the weight and returns the complete gradient.
+            let owner = match shard {
+                Some(cut) if p.dims.iter().product::<usize>() > Bnb8Moments::BLOCK => {
+                    self.origin.clone().across(Slice, cut)?
+                }
+                _ => self.origin.clone(),
+            };
+            (owner.clone(), Some(owner))
+        } else {
+            // Frozen replicas read the source independently.
+            (compute.clone(), None)
+        };
+        let index = self.placed.len();
+        self.placed.push(p.place(storage, gradient, compute)?);
+        Ok(index)
+    }
+
+    fn op<K: Kernel>(&mut self, scope: &str, kernel: K, cut: Option<&PieceMap>) -> Result<Bound<K>> {
+        let family = kernel.partition();
+        ensure!(
+            family.as_ref().map(|f| f.count) == cut.map(PieceMap::extent),
+            "wrong unit count at {scope}"
+        );
+        let mut weights = Vec::new();
+        for (port, name) in K::INPUTS.iter().enumerate().skip(1) {
+            let shard = match (&family, cut) {
+                (Some(f), Some(cut)) => f.inputs[port].as_ref().map(|axis| axis.shard(cut)).transpose()?,
+                _ => None,
+            };
+            weights.push(self.parameter(&format!("{scope}.{name}"), shard)?);
+        }
+        Ok(Bound {
+            operation: Op(kernel),
+            weights: weights.into(),
+        })
+    }
+}
+
+struct Bound<K> {
+    operation: Op<K>,
+    weights: Box<[usize]>,
+}
+
+impl<K: Kernel> Bound<K> {
+    async fn apply(&self, x: &MeshValue, weights: &[MeshValue]) -> Result<MeshValue> {
+        let inputs: Box<[_]> = std::iter::once(x)
+            .chain(self.weights.iter().map(|&i| &weights[i]))
+            .collect();
+        local(&self.operation, &inputs).await
+    }
+}
+
+struct Program {
+    embedding: Bound<Lookup>,
+    layers: Box<[LayerPorts]>,
+    norm: Bound<Normalize>,
+    head: usize,
+}
+
+type LayerPorts = Layer<Bound<Normalize>, MixerPorts, Bound<GatedMlpConfig>>;
+
+enum MixerPorts {
+    Attention(Bound<Heads<false>>),
+    Biased(Bound<Heads<true>>, usize),
+    Delta(Bound<DeltaConfig>),
+}
+
+impl Program {
+    fn bind(bind: &mut Bind, prefix: &str, c: &Config, cuts: &Slices) -> Result<Self> {
+        let embedding = bind.op(
+            &format!("{prefix}.embed_tokens"),
+            Lookup(c.embedding.clone()),
+            Some(&cuts.vocabulary),
+        )?;
+        let head = if c.decoder.tie_word_embeddings {
+            embedding.weights[0]
+        } else {
+            bind.parameter("lm_head.weight", Some(axis(0, 1).shard(&cuts.vocabulary)?))?
+        };
+        let mut layers = Vec::new();
+        for (index, kind) in c.decoder.layer_types.iter().enumerate() {
+            let scope = format!("{prefix}.layers.{index}");
+            let mixer = if kind.as_ref() == "full_attention" {
+                let a = &c.attention;
+                ensure!(
+                    a.num_key_value_heads > 0 && a.num_attention_heads.is_multiple_of(a.num_key_value_heads),
+                    "invalid attention head ratio"
+                );
+                let scope = format!("{scope}.self_attn");
+                if a.attention_bias {
+                    MixerPorts::Biased(
+                        bind.op(&scope, Heads(a.clone(), c.rope.clone()), Some(&cuts.attention))?,
+                        bind.parameter(&format!("{scope}.o_proj.bias"), None)?,
+                    )
+                } else {
+                    MixerPorts::Attention(bind.op(&scope, Heads(a.clone(), c.rope.clone()), Some(&cuts.attention))?)
+                }
+            } else {
+                MixerPorts::Delta(bind.op(&format!("{scope}.linear_attn"), c.delta.clone(), Some(&cuts.delta))?)
+            };
+            layers.push(LayerPorts {
+                input_norm: bind.op(&format!("{scope}.input_layernorm"), Normalize(c.norm), None)?,
+                mixer,
+                post_norm: bind.op(&format!("{scope}.post_attention_layernorm"), Normalize(c.norm), None)?,
+                mlp: bind.op(&format!("{scope}.mlp"), c.mlp, Some(&cuts.mlp))?,
+            });
+        }
+        let norm = bind.op(&format!("{prefix}.norm"), Normalize(c.norm), None)?;
+        Ok(Self {
+            embedding,
+            layers: layers.into(),
+            norm,
+            head,
+        })
+    }
+
+    async fn forward(&self, inputs: &[MeshValue]) -> Result<[RegionOutput; 2]> {
+        let [tokens, labels, weights @ ..] = inputs else {
+            anyhow::bail!("missing tokens and labels")
+        };
+        let hidden = self.embedding.apply(tokens, weights).await?;
+        let hidden = layer_stack(hidden, 0..self.layers.len(), async |index, hidden| {
+            let (output, ()) = self.layers[index]
+                .block(
+                    &hidden,
+                    &mut (),
+                    async |norm, x| norm.apply(x, weights).await,
+                    async |mixer, x, _| {
+                        let mixed = match mixer {
+                            MixerPorts::Delta(op) => op.apply(&x, weights).await?,
+                            MixerPorts::Attention(op) => op.apply(&x, weights).await?,
+                            MixerPorts::Biased(op, bias) => op.apply(&x, weights).await?.add(&weights[*bias]).await?,
+                        };
+                        Ok((mixed, ()))
+                    },
+                    async |mlp, x, _| mlp.apply(&x, weights).await,
+                    MeshValue::add,
+                )
+                .await?;
+            Ok(output)
+        })
+        .await?;
+        let hidden = self.norm.apply(&hidden, weights).await?;
+        let logits = hidden.linear(&weights[self.head]).await?.all_gather(Slice).await?;
+        let loss = local(&Op(Loss), &[&logits, labels]).await?;
+        Ok([logits.into(), loss.into()])
+    }
+}

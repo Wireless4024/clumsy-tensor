@@ -115,12 +115,24 @@ async fn exchanged(
     };
 
     let result = match transition {
-        Transition::BroadcastFrom { root, .. } if own == *root => {
-            let whole = present()?;
-            lane.share(whole).await?;
-            whole.clone()
+        Transition::BroadcastFrom { root, .. } => {
+            if let Some(broadcast) = seat.exchange.broadcast(
+                seat.pass,
+                entry,
+                seat.coord,
+                (lane.axis, *root),
+                source.as_ref(),
+                lane.landing(&dims),
+            ) {
+                broadcast.await?
+            } else if own == *root {
+                let whole = present()?;
+                lane.share(whole).await?;
+                whole.clone()
+            } else {
+                lane.receive(*root, &dims).await?
+            }
         }
-        Transition::BroadcastFrom { root, .. } => lane.receive(*root, &dims).await?,
         Transition::AllReduce { .. } => {
             let mine = present()?;
             let candidates = matches!(
@@ -129,7 +141,10 @@ async fn exchanged(
             );
             if candidates {
                 try_join(lane.share(mine), lane.collect(mine, from)).await?.1
-            } else if let Some(sum) = lane.summed(mine, &dims) {
+            } else if let Some(sum) =
+                seat.exchange
+                    .sum(seat.pass, entry, seat.coord, lane.axis, mine, lane.landing(&dims))
+            {
                 sum.await?
             } else {
                 try_join(lane.share(mine), lane.sum(mine, &dims)).await?.1
@@ -229,28 +244,18 @@ impl<'a> Lane<'a> {
     {
         let seat = self.seat;
         let key = ExchangeKey::new(seat.pass, self.entry, self.at(peer), seat.coord);
-        let landing = Landing {
-            dtype: self.dtype,
-            dims,
-            device: &seat.device,
-        };
-        seat.exchange.receive(key, landing)
+        seat.exchange.receive(key, self.landing(dims))
     }
 
-    /// The sum along the axis as the carrier adds it, with `mine` as this coordinate's term, or
-    /// `None` when the carrier leaves the adding to the coordinates.
-    fn summed<'b>(&self, mine: &'b Tensor, dims: &'b [usize]) -> Option<LocalBoxFuture<'b, Result<Tensor>>>
+    fn landing<'b>(&self, dims: &'b [usize]) -> Landing<'b>
     where
         'a: 'b,
     {
-        let seat = self.seat;
-        let landing = Landing {
+        Landing {
             dtype: self.dtype,
             dims,
-            device: &seat.device,
-        };
-        seat.exchange
-            .sum(seat.pass, self.entry, seat.coord, self.axis, mine, landing)
+            device: &self.seat.device,
+        }
     }
 
     /// The sum along the axis in ascending index order, with `mine` as this coordinate's term.

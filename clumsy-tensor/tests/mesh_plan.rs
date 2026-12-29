@@ -3,10 +3,10 @@
 use std::sync::Arc;
 
 use clumsy_tensor::mesh::{
-    Algorithm,
     Cause,
     Declared,
     ExchangeEntry,
+    InputBinding,
     InputFault,
     Lowering,
     MeshAxis,
@@ -53,7 +53,7 @@ fn declared(layout: MeshLayout, dims: &[usize]) -> Declared {
         dims: dims.into(),
         format: StorageFormat::Dense(DType::F32),
     };
-    Declared { label, tracked: true }
+    Declared::new(label, true)
 }
 
 /// The inner axis of the MLP, cut evenly over the slices of `mesh`.
@@ -130,7 +130,7 @@ fn at(step: u32, key: &'static str) -> Option<RefusedAt> {
     })
 }
 
-fn all_reduce_of(value: u32, uses: &[(u32, u8)]) -> ExchangeEntry {
+fn all_reduce_of(value: u32, uses: &[(u32, usize)]) -> ExchangeEntry {
     ExchangeEntry::Backward {
         value: ValueId(value),
         transition: Transition::AllReduce { axis: SLICE },
@@ -443,7 +443,7 @@ async fn a_value_at_one_slice_owes_broadcasts_both_ways() -> Result<()> {
 }
 
 #[clumsy_compute_macros::test]
-async fn a_cotangent_spread_over_two_axes_is_refused() -> Result<()> {
+async fn a_cotangent_spread_over_two_axes_sums_locally_before_crossing_replicas() -> Result<()> {
     let mesh = MeshShape::new(2, 1, 2).unwrap();
     let rows = Arc::new(PieceMap::new(ROWS, 1, &[1], &[0, 1], 2).unwrap());
     let columns = Arc::new(PieceMap::new(WIDTH, 1, &[2], &[0, 1], 2).unwrap());
@@ -478,21 +478,31 @@ async fn a_cotangent_spread_over_two_axes_is_refused() -> Result<()> {
     };
     let scale = async |[value, gain]: [MeshValue; 2]| Ok([RegionOutput::from(value.mul(&gain).await?)]);
 
-    // Every coordinate sums its block into the gain's cotangent: a partial along two axes,
-    // which no single transition brings back.
-    let refused = dry_run(mesh, inputs(true), scale).await.unwrap_err();
-    let expected = Refusal {
-        at: at(0, "clumsy.math.mul"),
-        cause: Cause::Illegal {
-            rule: Rule::CotangentSpreads,
-            operand: 1,
-            axis: SLICE,
-            lowering: Lowering::Missing(Algorithm::MultiAxisCotangent),
-        },
-    };
-    assert_eq!(*refusal(&refused), expected);
+    let plan = dry_run(mesh, inputs(true), scale).await?;
+    assert!(plan.forward_entries().is_empty());
+    assert_eq!(plan.backward_entries().len(), 2);
+    let used = Use { step: 0, operand: 1 };
+    assert_eq!(plan.backward_entry(used), Some(0));
+    let mut layout = inputs(true)[1]
+        .label
+        .layout
+        .clone()
+        .across(MeshAxis::Replica, Spread::Partial(ReduceKind::Sum))?
+        .across(SLICE, Spread::Partial(ReduceKind::Sum))?;
+    for (entry, axis) in [SLICE, MeshAxis::Replica].into_iter().enumerate() {
+        assert_eq!(plan.contribution(entry as u32).unwrap().layout, layout);
+        assert_eq!(
+            plan.entries()[entry],
+            ExchangeEntry::Backward {
+                value: ValueId(1),
+                transition: Transition::AllReduce { axis },
+                uses: [used].into(),
+            }
+        );
+        layout = layout.across(axis, Spread::Replica)?;
+    }
 
-    // The forward product is legal, so the region runs when no cotangent flows to the gain.
+    // An untracked gain needs neither hop.
     let plan = dry_run(mesh, inputs(false), scale).await?;
     assert!(plan.entries().is_empty());
     Ok(())
@@ -557,6 +567,64 @@ fn hex(digest: [u8; 32]) -> String {
 }
 
 #[clumsy_compute_macros::test]
+async fn placement_at_the_only_index_is_a_replica_in_both_directions() -> Result<()> {
+    let pin = MeshLayout::world_of_one();
+    let replica = pin.clone().across(SLICE, Spread::Replica)?;
+    for (storage, gradient) in [(&pin, &replica), (&replica, &pin)] {
+        let mut input = declared(storage.clone(), &[WIDTH]);
+        input.binding = Some(InputBinding {
+            name: "scale".into(),
+            gradient: Some(gradient.clone()),
+            compute: storage.clone(),
+        });
+        let plan = dry_run(slices(1), [input], async |[weight]: [MeshValue; 1]| {
+            Ok([RegionOutput::from(weight)])
+        })
+        .await?;
+        assert!(plan.steps().is_empty());
+        assert!(plan.entries().is_empty());
+    }
+    Ok(())
+}
+
+#[clumsy_compute_macros::test]
+async fn agreement_includes_names_and_the_gradient_boundary_even_for_identical_steps() -> Result<()> {
+    let mesh = slices(2);
+    let owner = MeshLayout::at(mesh, MeshCoord::ORIGIN)?;
+    let compute = owner.clone().across(SLICE, Spread::Replica)?;
+    let bound = |name: &str, gradient: &MeshLayout| {
+        let mut input = declared(owner.clone(), &[WIDTH]);
+        input.binding = Some(InputBinding {
+            name: name.into(),
+            gradient: Some(gradient.clone()),
+            compute: compute.clone(),
+        });
+        input
+    };
+    let region = async |[value]: [MeshValue; 1]| Ok([RegionOutput::from(value.silu().await?)]);
+    let plan = dry_run(mesh, [bound("a", &owner)], region).await?;
+    for other in [bound("b", &owner), bound("a", &compute)] {
+        let other = dry_run(mesh, [other], region).await?;
+        assert_eq!(plan.steps(), other.steps());
+        assert_ne!(plan.digest(), other.digest());
+    }
+    let repeated = [bound("a", &owner), bound("a", &compute)];
+    let refused = dry_run(mesh, repeated, async |[a, _]: [MeshValue; 2]| {
+        Ok([RegionOutput::from(a)])
+    })
+    .await
+    .unwrap_err();
+    assert_eq!(
+        refused.downcast_ref::<Refusal>().unwrap().cause,
+        Cause::Input {
+            input: 1,
+            fault: InputFault::Binding
+        }
+    );
+    Ok(())
+}
+
+#[clumsy_compute_macros::test]
 async fn a_row_has_one_digest() -> Result<()> {
     let mesh = slices(2);
     let plan = dry_run(mesh, mlp_inputs(mesh), mlp).await?;
@@ -567,7 +635,7 @@ async fn a_row_has_one_digest() -> Result<()> {
     // serialised form or cotangent type of its element type moves.
     assert_eq!(
         hex(plan.digest()),
-        "17659333f9874372a1bd74c6e5ef9c9ce4b20afb0311967b80a7857a0ac29be6"
+        "01d6b7a611c706edad2a37fa925a010111bd7272ea035dce6a4f18bab2174dc2"
     );
     Ok(())
 }

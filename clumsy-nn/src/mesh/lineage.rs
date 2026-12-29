@@ -1,12 +1,10 @@
 //! What a mesh program keeps in its lineage: checkpoints of what its seats hold, each taken
 //! in a window of its own.
 //!
-//! A checkpoint is a directory of the lineage, `checkpoint-<epoch>-<window>`. Each coordinate
-//! of replica 0 writes two parts there, `model-<stage>-<slice>.safetensors` and
-//! `state-<stage>-<slice>.safetensors`: the two stores of its [seat](Seat), as
-//! [`VarStore::to_safetensors`] writes them, with one more header entry that says which
-//! window, coordinate and position the part is of, and the XXH128 of the bytes of each
-//! value. The other replicas hold copies of the same values and write nothing.
+//! In `checkpoint-<epoch>-<window>`, one holder of each named range writes its bytes.
+//! A writer's `model-<replica>-<stage>-<slice>.safetensors` and `state-…` identify
+//! their window, coordinate, position and each value's XXH128. Other holders check
+//! their copies without writing them. Coordinates locate files, not parameters.
 //! `manifest.json` lists the parts. A checkpoint is complete when the
 //! [ledger](gang::Ledger) of the lineage holds the mark of its window, whose token is the
 //! SHA-256 of the manifest's bytes. A directory without a mark is not a checkpoint.
@@ -17,7 +15,10 @@ use core::sync::atomic::{
     Ordering,
 };
 use core::time::Duration;
-use std::collections::BTreeMap;
+use std::collections::{
+    BTreeMap,
+    BTreeSet,
+};
 use std::fs::{
     self,
     File,
@@ -60,6 +61,7 @@ use sha2::{
 };
 
 use super::log::Position;
+use super::refused;
 use super::train::Seat;
 pub(super) use crate::checkpoint::Room;
 use crate::checkpoint::{
@@ -71,6 +73,7 @@ use crate::checkpoint::{
 };
 use crate::model::archive::SourceArchive;
 use crate::{
+    AdamW,
     Result,
     StateAliases,
     StateInfo,
@@ -78,14 +81,10 @@ use crate::{
 };
 
 const FORMAT: &str = "clumsy.checkpoint";
-const VERSION: u32 = 2;
+const VERSION: u32 = 3;
 /// The header entry of a part that says what the part is of.
 const PART_KEY: &str = "clumsy.checkpoint.part";
 const MANIFEST: &str = "manifest.json";
-
-fn refused(reason: String) -> anyhow::Error {
-    gang::Refusal::new(reason).into()
-}
 
 fn hex(bytes: &[u8]) -> Box<str> {
     bytes
@@ -119,9 +118,16 @@ impl Kind {
         }
     }
 
-    fn file(self, [stage, slice]: [u32; 2]) -> String {
-        format!("{}-{stage}-{slice}.safetensors", self.name())
+    fn file(self, [replica, stage, slice]: Coord) -> String {
+        format!("{}-{replica}-{stage}-{slice}.safetensors", self.name())
     }
+}
+
+type Coord = [u32; 3];
+type Metadata = BTreeMap<String, Rc<str>>;
+
+fn indices(coord: MeshCoord) -> Coord {
+    [MeshAxis::Replica, MeshAxis::Stage, MeshAxis::Slice].map(|axis| coord.index(axis))
 }
 
 /// The lineage a mesh program keeps its log and its checkpoints in, as one epoch sees it.
@@ -193,6 +199,7 @@ impl Lineage {
 #[derive(Clone, Debug)]
 pub(super) struct Identity {
     pub root: Box<Path>,
+    pub optimizer: String,
     pub epoch: u64,
     pub window: u64,
     pub at: Position,
@@ -214,8 +221,7 @@ fn directory(root: &Path, epoch: u64, window: u64) -> PathBuf {
 struct Described {
     epoch: u64,
     window: u64,
-    stage: u32,
-    slice: u32,
+    coord: Coord,
     at: Position,
     /// The XXH128 of the bytes of each value, by its name.
     hashes: BTreeMap<Box<str>, Box<str>>,
@@ -229,18 +235,33 @@ struct Stored {
     state: Vec<StateInfo>,
     aliases: StateAliases,
     hashes: BTreeMap<Box<str>, Box<str>>,
+    /// A writer's AdamW bindings can be a subset of the manifest's.
+    metadata_hash: Box<str>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Part {
-    stage: u32,
-    slice: u32,
+    coord: Coord,
     model: Stored,
     state: Stored,
 }
 
 impl Part {
+    fn layout<T>(seat: &Seat<T>) -> Self {
+        let describe = |store: &VarStore| Stored {
+            state: store.info(),
+            aliases: store.aliases(),
+            hashes: BTreeMap::new(),
+            metadata_hash: "".into(),
+        };
+        Self {
+            coord: indices(seat.coord()),
+            model: describe(seat.model()),
+            state: describe(seat.state()),
+        }
+    }
+
     fn stored(&self, kind: Kind) -> &Stored {
         match kind {
             Kind::Model => &self.model,
@@ -282,21 +303,166 @@ struct Manifest {
     /// The extents of the mesh along its replica, stage and slice axes.
     mesh: [u32; 3],
     at: Position,
-    /// The host metadata of the model stores, which every part holds alike.
-    model: BTreeMap<String, Rc<str>>,
-    /// The host metadata of the state stores, which every part holds alike.
-    state: BTreeMap<String, Rc<str>>,
-    /// Ascending by stage, then by slice.
+    model: Metadata,
+    /// Common metadata, including the combined AdamW selection and counters.
+    state: Metadata,
+    /// Writers in coordinate order, each logical range listed once.
     parts: Vec<Part>,
 }
 
 impl Manifest {
-    fn metadata(&self, kind: Kind) -> &BTreeMap<String, Rc<str>> {
-        match kind {
-            Kind::Model => &self.model,
-            Kind::State => &self.state,
-        }
+    fn local_state<T: OptimizerElement + Serialize + DeserializeOwned>(
+        &self,
+        key: &str,
+        model: &[StateInfo],
+    ) -> Result<Metadata> {
+        let mut state = self.state.clone();
+        let record = state
+            .get_mut(key)
+            .with_context(|| format!("no AdamW host metadata under {key}"))?;
+        *record = AdamW::<T>::local_record(record, model)?;
+        Ok(state)
     }
+}
+
+/// The epoch's complete inventory, including names that would disappear
+/// altogether if a gang were lost. A job declares each seat before World::start;
+/// the first sealed window can read them all, without a second rendezvous.
+pub(super) struct Owners {
+    parts: Vec<Part>,
+    required: Option<[BTreeSet<Rc<str>>; 2]>,
+}
+
+fn declaration(root: &Path, epoch: u64, [replica, stage, slice]: Coord) -> PathBuf {
+    root.join(format!("seat-{epoch}-{replica}-{stage}-{slice}.json"))
+}
+
+impl Owners {
+    pub(super) fn register<T>(
+        world: &World,
+        lineage: &Lineage,
+        seats: &[Seat<T>],
+        base: Option<&Checkpoint>,
+    ) -> Result<Self> {
+        if world.epoch() == 0 {
+            let parts = seats.iter().map(Part::layout).collect();
+            return Ok(Self { parts, required: None });
+        }
+        for seat in seats {
+            let part = Part::layout(seat);
+            let path = declaration(lineage.directory(), lineage.epoch, part.coord);
+            // A gang coming back into this epoch must supply the same ranges.
+            if path.try_exists()? {
+                let previous: Part = serde_json::from_slice(&fs::read(&path)?)?;
+                ensure!(
+                    previous == part,
+                    "the ownership of {} changed within the epoch",
+                    seat.coord()
+                );
+            } else {
+                let temporary = path.with_extension("tmp");
+                fs::write(&temporary, serde_json::to_vec(&part)?)?;
+                fs::rename(temporary, path)?;
+            }
+        }
+        let required = base.map(|base| {
+            Kind::ALL.map(|kind| {
+                base.manifest
+                    .parts
+                    .iter()
+                    .flat_map(|part| &part.stored(kind).state)
+                    .map(|info| info.name.clone())
+                    .collect()
+            })
+        });
+        Ok(Self {
+            parts: Vec::new(),
+            required,
+        })
+    }
+
+    pub(super) fn ready(&mut self, world: &World, root: &Path, epoch: u64) -> Result<()> {
+        if self.parts.is_empty() {
+            let mut parts = Vec::new();
+            for coord in world.mesh().coords().map(indices) {
+                let path = declaration(root, epoch, coord);
+                let bytes = fs::read(&path).with_context(|| format!("read {}", path.display()))?;
+                let part: Part = serde_json::from_slice(&bytes)?;
+                ensure!(part.coord == coord, "{} describes the wrong seat", path.display());
+                parts.push(part);
+            }
+            if let Some(required) = &self.required {
+                one_state(&parts).map_err(|cause| refused(cause.into()))?;
+                for (kind, names) in Kind::ALL.into_iter().zip(required) {
+                    let live: BTreeSet<_> = parts
+                        .iter()
+                        .flat_map(|part| &part.stored(kind).state)
+                        .map(|info| &info.name)
+                        .collect();
+                    if let Some(name) = names.iter().find(|name| !live.contains(name)) {
+                        return Err(refused(format!(
+                            "no seat holds {name} of the checkpoint's {} store",
+                            kind.name()
+                        )));
+                    }
+                }
+            }
+            self.parts = parts;
+        }
+        Ok(())
+    }
+
+    /// Assign each range to its first participating holder. Copies can replace
+    /// one another; no other cut or name can stand in for a missing range.
+    pub(super) fn writers(&self, replicas: &[u32]) -> Result<Writers<'_>> {
+        let mut seen: BTreeMap<_, Vec<_>> = BTreeMap::new();
+        let mut writers = BTreeMap::new();
+        for part in &self.parts {
+            if !replicas.contains(&part.coord[0]) {
+                continue;
+            }
+            let mut names = BTreeSet::new();
+            for kind in Kind::ALL {
+                for info in &part.stored(kind).state {
+                    let ranges = seen.entry((kind, &info.name)).or_default();
+                    if !ranges.contains(&&info.held) {
+                        ranges.push(&info.held);
+                        names.insert((kind, info.name.clone()));
+                    }
+                }
+            }
+            if !names.is_empty() {
+                writers.insert(part.coord, names);
+            }
+        }
+        for part in &self.parts {
+            if replicas.contains(&part.coord[0]) {
+                continue;
+            }
+            for kind in Kind::ALL {
+                for info in &part.stored(kind).state {
+                    ensure!(
+                        seen.get(&(kind, &info.name))
+                            .is_some_and(|ranges| ranges.contains(&&info.held)),
+                        "no remaining owner of {} {:?} in the {} store",
+                        info.name,
+                        info.held,
+                        kind.name()
+                    );
+                }
+            }
+        }
+        ensure!(!writers.is_empty(), "no state to checkpoint");
+        Ok(Writers {
+            holders: &self.parts,
+            names: writers,
+        })
+    }
+}
+
+pub(super) struct Writers<'a> {
+    holders: &'a [Part],
+    names: BTreeMap<Coord, BTreeSet<(Kind, Rc<str>)>>,
 }
 
 /// What one process holds in a checkpoint window, read once.
@@ -307,17 +473,21 @@ pub(super) struct Taken {
     pub digests: Box<[(MeshCoord, [u8; 32])]>,
 }
 
-/// Whether a checkpoint can cut what `seat` holds, which it can of dense values only. A
-/// program that holds a value that is encoded and described as held of a value holds it in
-/// every attempt, so that seat is [refused](gang::Refusal).
+/// Q8_0 frozen weights are cut by complete rows. Neither a block nor its
+/// scale straddles a run when the checkpoint is read under a different cut.
 pub(super) fn cuts<T>(seat: &Seat<T>) -> Result<()> {
     let coord = seat.coord();
     for kind in Kind::ALL {
         let store = kind.of(seat);
-        if let Some(info) = (store.info().into_iter()).find(|info| info.encoding.is_some() && info.held.is_some()) {
+        if let Some(info) = store.info().into_iter().find(|info| match (&info.held, info.encoding) {
+            (Some(held), Some(clumsy_tensor::QuantizedFormat::Q8_0)) => {
+                held.cuts().iter().any(|axis| axis.axis() + 1 == held.whole().len())
+            }
+            (Some(_), Some(_)) => true,
+            _ => false,
+        }) {
             return Err(refused(format!(
-                "{} at {coord} is encoded and described as held of a value, and a checkpoint cuts dense \
-                 values only",
+                "{} at {coord} is encoded; a checkpoint cuts only dense values and whole Q8_0 rows",
                 info.name
             )));
         }
@@ -341,47 +511,57 @@ enum CheckpointRoom {
     Released,
 }
 
-/// Read what `seats` hold for the checkpoint `identity`: the parts of the coordinates of
-/// replica 0 among them, and the hash of what each coordinate holds. Every value is copied
-/// to host memory, into the buffers `room` has for it, and hashed on this thread. Under
-/// [`CheckpointRoom::Kept`], what is hashed and not written leaves its buffers to the values
-/// read after it.
-pub(super) async fn take<T>(seats: &[Seat<T>], identity: &Identity, room: &mut Room) -> Result<Taken> {
+/// Read every local value once. A copy contributes to the report, not the files.
+pub(super) async fn take<T>(
+    seats: &[Seat<T>],
+    identity: &Identity,
+    room: &mut Room,
+    writers: &Writers<'_>,
+) -> Result<Taken> {
     let mut files = Vec::new();
     let mut digests = Vec::with_capacity(seats.len());
     let kept = CheckpointRoom::default() == CheckpointRoom::Kept;
     room.begin();
     for seat in seats {
         let coord = seat.coord();
-        let [stage, slice] = [MeshAxis::Stage, MeshAxis::Slice].map(|axis| coord.index(axis));
+        let at = indices(coord);
+        let writes = writers.names.get(&at);
         // A store is shared, and may have been told of such a value since its driver was built.
         cuts(seat)?;
+        ensure!(
+            writers.holders.contains(&Part::layout(seat)),
+            "the ownership of {coord} changed within the epoch"
+        );
         let mut digest = Sha256::new();
         for kind in Kind::ALL {
             let store = kind.of(seat);
-            let mut snapshot = store.snapshot(room).await?;
-            let hashes: BTreeMap<Box<str>, Box<str>> = (snapshot.hashes().iter())
-                .map(|(name, hash)| ((**name).into(), hex(hash)))
-                .collect();
-            for info in store.info() {
-                let hash = hashes
-                    .get(&*info.name)
-                    .with_context(|| format!("{} was not read", info.name))?;
-                held(&mut digest, kind, &info.name, hash);
+            let snapshot = store.snapshot(room).await?;
+            let mut hashes = BTreeMap::new();
+            for (name, bytes) in snapshot.hashes() {
+                let hash = hex(&bytes);
+                held(&mut digest, kind, name, &hash);
+                if writes.is_some_and(|names| names.contains(&(kind, name.clone()))) {
+                    hashes.insert(Box::from(&**name), hash);
+                }
             }
-            if coord.index(MeshAxis::Replica) == 0 {
-                let described = Described {
-                    epoch: identity.epoch,
-                    window: identity.window,
-                    stage,
-                    slice,
-                    at: identity.at,
-                    hashes,
-                };
-                snapshot.describe(PART_KEY, serde_json::to_string(&described)?);
-                files.push((kind.file([stage, slice]), snapshot.into_staged()));
-            } else if kept {
-                room.keep(snapshot.into_buffers());
+            digest.update(serde_json::to_vec(snapshot.metadata())?);
+            let described = Described {
+                epoch: identity.epoch,
+                window: identity.window,
+                coord: at,
+                at: identity.at,
+                hashes,
+            };
+            let description = writes
+                .map(|_| serde_json::to_string(&described))
+                .transpose()?
+                .map(|text| (PART_KEY, text));
+            if let Some(staged) = snapshot.stage(
+                |name| described.hashes.contains_key(name),
+                description,
+                kept.then_some(room),
+            )? {
+                files.push((kind.file(at), staged));
             }
         }
         digests.push((coord, digest.finalize().into()));
@@ -455,10 +635,9 @@ pub(super) async fn put(
 /// What a process says of a checkpoint window when it closes it.
 #[derive(Debug, Default, Serialize, Deserialize)]
 pub(super) struct Said {
-    /// The stage and the slice of the coordinate a member of a job runs, and the hash of what
-    /// it holds there.
+    /// The hash of the values and metadata here. The World identifies the seat.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub held: Option<([u32; 2], Box<str>)>,
+    held: Option<Box<str>>,
     /// Why the process wrote nothing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub failed: Option<Box<str>>,
@@ -488,22 +667,7 @@ pub(super) fn fitted(
 }
 
 impl Said {
-    /// How many bytes the note that says what a coordinate holds takes at most in a mesh of
-    /// `stages` stages and `slices` slices.
-    pub(super) fn longest(stages: u32, slices: u32) -> usize {
-        let at = [stages.saturating_sub(1), slices.saturating_sub(1)];
-        let whole = Self {
-            held: Some((at, "0".repeat(SAID).into())),
-            failed: None,
-        };
-        serde_json::to_vec(&whole).map_or(usize::MAX, |note| note.len())
-    }
-
-    /// The note of a process whose write came to `written`, on what it `taken` holds. A
-    /// process that runs one coordinate says the hash of it, for the process that publishes
-    /// to compare with the part of that stage and slice. A driver that keeps a lineage is
-    /// built only on a mesh whose reports hold [that note](Self::longest). The cause of a
-    /// write that failed is cut until the note takes at most `longest` bytes.
+    /// A member reports a fixed-size digest. A failure is cut to fit the report instead.
     pub(super) fn note(taken: &Taken, written: &Outcome<(), Box<str>>, longest: usize) -> Result<Vec<u8>> {
         if let Err(cause) = written {
             let said = |cause: &str| {
@@ -514,19 +678,22 @@ impl Said {
             };
             return Ok(fitted(cause, longest, said)?);
         }
-        let [(coord, digest)] = &*taken.digests else {
+        let [(_, digest)] = &*taken.digests else {
             return Ok(serde_json::to_vec(&Self::default())?);
         };
-        let at = [MeshAxis::Stage, MeshAxis::Slice].map(|axis| coord.index(axis));
         Ok(serde_json::to_vec(&Self {
-            held: Some((at, hex(digest)[..SAID].into())),
+            held: Some(hex(digest)[..SAID].into()),
             failed: None,
         })?)
     }
 }
 
 /// Open a part and read what it says of itself and what it was saved from.
-async fn part(directory: &Path, kind: Kind, at: [u32; 2]) -> Result<(SourceArchive<'static>, Described, Stored)> {
+async fn part(
+    directory: &Path,
+    kind: Kind,
+    at: Coord,
+) -> Result<(SourceArchive<'static>, Described, Stored, Metadata)> {
     let path = directory.join(kind.file(at));
     let archive = SourceArchive::open(&path)
         .await
@@ -539,14 +706,13 @@ async fn part(directory: &Path, kind: Kind, at: [u32; 2]) -> Result<(SourceArchi
         state: saved.state,
         aliases: saved.aliases,
         hashes: described.hashes.clone(),
+        metadata_hash: hex(&Sha256::digest(serde_json::to_vec(&saved.metadata)?)),
     };
-    Ok((archive, described, stored))
+    Ok((archive, described, stored, saved.metadata))
 }
 
-/// Publish the checkpoint `identity` of a mesh of extents `mesh`: see that every coordinate
-/// of replica 0 wrote its parts and that the parts are one state, list them in the manifest,
-/// and mark the window in the ledger. The answer is the token of the mark, or why there is
-/// none.
+/// Publish only once the writers cover the epoch's state and each participant's
+/// values and optimizer record agree with what those writers saved.
 ///
 /// `said` is what the processes said of the window, with the gang and the slot of each, and
 /// `held` what this process itself holds at the coordinates it runs. `within` bounds the
@@ -559,10 +725,10 @@ async fn part(directory: &Path, kind: Kind, at: [u32; 2]) -> Result<(SourceArchi
 /// An error is one after which nobody knows whether the window has its mark, one that came
 /// before the mark was begun, after which the window has none, or the
 /// [refusal](gang::Refusal) of an epoch that another has followed, which marks nothing.
-pub(super) async fn publish(
+pub(super) async fn publish<T: OptimizerElement + Serialize + DeserializeOwned>(
     world: &World,
     identity: &Identity,
-    mesh: [u32; 3],
+    writers: &Writers<'_>,
     said: &[(u32, u32, Said)],
     held: &[(MeshCoord, [u8; 32])],
     within: Option<Duration>,
@@ -570,7 +736,7 @@ pub(super) async fn publish(
     // Set once the publication is given up, so that a mark nobody has begun to make is not
     // made. One that is being made when the time runs out may still land.
     let abandoned = Arc::new(AtomicBool::new(false));
-    let published = published(world, identity, mesh, said, held, abandoned.clone());
+    let published = published::<T>(world, identity, writers, said, held, abandoned.clone());
     match within {
         None => published.await,
         Some(within) => match world.within(within, published).await {
@@ -583,84 +749,19 @@ pub(super) async fn publish(
     }
 }
 
-async fn published(
+async fn published<T: OptimizerElement + Serialize + DeserializeOwned>(
     world: &World,
     identity: &Identity,
-    mesh: [u32; 3],
+    writers: &Writers<'_>,
     said: &[(u32, u32, Said)],
     held: &[(MeshCoord, [u8; 32])],
     abandoned: Arc<AtomicBool>,
 ) -> Result<Outcome<Box<str>, Box<str>>> {
-    if let Some((gang, slot, failed)) =
-        (said.iter()).find_map(|(gang, slot, said)| Some((gang, slot, said.failed.as_ref()?)))
-    {
-        // Only a part of replica 0 is missed. What another process could not do is told.
-        if *gang == 0 {
-            return Ok(Err(format!("slot {slot}: {failed}").into()));
-        }
-    }
     let directory = identity.directory();
-    let mut manifest = Manifest {
-        format: FORMAT.into(),
-        version: VERSION,
-        epoch: identity.epoch,
-        window: identity.window,
-        mesh,
-        at: identity.at,
-        model: BTreeMap::new(),
-        state: BTreeMap::new(),
-        parts: Vec::new(),
+    let manifest = match assemble::<T>(world, identity, writers, said, held).await {
+        Ok(manifest) => manifest,
+        Err(error) => return Ok(Err(format!("{error:#}").into())),
     };
-    for stage in 0..mesh[1] {
-        for slice in 0..mesh[2] {
-            let mut stores = Vec::with_capacity(2);
-            for kind in Kind::ALL {
-                let (archive, described, stored) = match part(&directory, kind, [stage, slice]).await {
-                    Ok(part) => part,
-                    Err(error) => return Ok(Err(format!("a part is not there: {error:#}").into())),
-                };
-                let ours = Described {
-                    epoch: identity.epoch,
-                    window: identity.window,
-                    stage,
-                    slice,
-                    at: identity.at,
-                    hashes: described.hashes.clone(),
-                };
-                if described != ours || !same_names(&stored) {
-                    let file = kind.file([stage, slice]);
-                    return Ok(Err(format!("{file} is not a part of this window").into()));
-                }
-                let metadata = saved_state(&archive)?.metadata;
-                let first = stage == 0 && slice == 0;
-                let kept = match kind {
-                    Kind::Model => &mut manifest.model,
-                    Kind::State => &mut manifest.state,
-                };
-                if first {
-                    *kept = metadata;
-                } else if *kept != metadata {
-                    let name = kind.name();
-                    return Ok(Err(format!(
-                        "the {name} stores of stage {stage}, slice {slice} and of stage 0, slice 0 hold other host metadata"
-                    )
-                    .into()));
-                }
-                stores.push(stored);
-            }
-            let state = stores.pop().expect("two stores");
-            let model = stores.pop().expect("two stores");
-            manifest.parts.push(Part {
-                stage,
-                slice,
-                model,
-                state,
-            });
-        }
-    }
-    if let Err(cause) = one_state(&manifest).and_then(|()| copies(&manifest, said, held)) {
-        return Ok(Err(cause));
-    }
     let bytes = serde_json::to_vec(&manifest)?;
     let token = hex(&Sha256::digest(&bytes));
     let (root, epoch, window) = (identity.root.clone(), identity.epoch, identity.window);
@@ -707,36 +808,36 @@ fn same_names(stored: &Stored) -> bool {
     stored.state.len() == stored.hashes.len() && stored.state.iter().all(|info| stored.hashes.contains_key(&*info.name))
 }
 
-/// Whether the parts of `manifest` are one state: of each store, every value is described the
+/// Whether the parts are one state: of each store, every value is described the
 /// same way wherever it is held, its copies are equal, and what is held of it in parts is
 /// all of it, once. An alias names one value, and every part that holds the value knows it by
 /// that alias, so a seat restores the aliases of what it holds whichever parts it reads.
-fn one_state(manifest: &Manifest) -> Outcome<(), Box<str>> {
+fn one_state(parts: &[Part]) -> Outcome<(), Box<str>> {
     for kind in Kind::ALL {
         let store = kind.name();
+        let mut values: BTreeMap<&str, Vec<(&StateInfo, &str)>> = BTreeMap::new();
+        for part in parts {
+            let stored = part.stored(kind);
+            for info in &stored.state {
+                let hash = stored.hashes.get(&*info.name).map_or("", |hash| hash);
+                values.entry(&info.name).or_default().push((info, hash));
+            }
+        }
         let mut known: BTreeMap<&str, &str> = BTreeMap::new();
-        for part in &manifest.parts {
+        for part in parts {
             for (alias, name) in &part.stored(kind).aliases {
-                if *known.entry(alias).or_insert(name) != &**name {
+                if values.contains_key(alias.as_ref()) || *known.entry(alias).or_insert(name) != &**name {
                     return Err(format!("{alias} names two values of the {store} stores").into());
                 }
             }
         }
-        for part in &manifest.parts {
+        for part in parts {
             let stored = part.stored(kind);
             for (alias, name) in &known {
                 let holds = stored.state.iter().any(|info| &*info.name == *name);
                 if holds && stored.aliases.get(*alias).map(|name| &**name) != Some(*name) {
                     return Err(format!("{name} of the {store} stores is not known as {alias} by every holder").into());
                 }
-            }
-        }
-        let mut values: BTreeMap<&str, Vec<(&StateInfo, &str)>> = BTreeMap::new();
-        for part in &manifest.parts {
-            let stored = part.stored(kind);
-            for info in &stored.state {
-                let hash = stored.hashes.get(&*info.name).map_or("", |hash| hash);
-                values.entry(&info.name).or_default().push((info, hash));
             }
         }
         for (name, holders) in values {
@@ -794,34 +895,129 @@ fn one_state(manifest: &Manifest) -> Outcome<(), Box<str>> {
     Ok(())
 }
 
-/// Whether every replica holds what replica 0 wrote: each coordinate another process spoke
-/// of, and each this process runs itself, has the hash of the part of its stage and slice.
-fn copies(manifest: &Manifest, said: &[(u32, u32, Said)], held: &[(MeshCoord, [u8; 32])]) -> Outcome<(), Box<str>> {
-    let written = |at: [u32; 2]| {
-        let part = manifest.parts.iter().find(|part| [part.stage, part.slice] == at);
-        part.map(|part| hex(&part.digest()))
-    };
+async fn assemble<T: OptimizerElement + Serialize + DeserializeOwned>(
+    world: &World,
+    identity: &Identity,
+    writers: &Writers<'_>,
+    said: &[(u32, u32, Said)],
+    own: &[(MeshCoord, [u8; 32])],
+) -> Result<Manifest> {
+    let mut reports = BTreeMap::new();
     for (gang, slot, said) in said {
-        let Some((at, digest)) = &said.held else {
-            continue;
-        };
-        // A process says the first digits of its hash.
-        let same = digest.len() == SAID && written(*at).is_some_and(|written| written.starts_with(&**digest));
-        if !same {
-            let [stage, slice] = at;
-            return Err(format!(
-                "gang {gang}, slot {slot} holds another state at stage {stage}, slice {slice} than replica 0 wrote"
-            )
-            .into());
+        if let Some(failed) = &said.failed {
+            bail!("gang {gang}, slot {slot}: {failed}");
+        }
+        if let Some(coord) = world.coord_of(*gang, *slot) {
+            let hash = said.held.as_ref().context("missing checkpoint report")?;
+            ensure!(hash.len() == SAID, "invalid checkpoint report from {coord}");
+            reports.insert(indices(coord), (format!("gang {gang}, slot {slot}"), hash.clone()));
         }
     }
-    for (coord, digest) in held {
-        let at = [MeshAxis::Stage, MeshAxis::Slice].map(|axis| coord.index(axis));
-        if written(at) != Some(hex(digest)) {
-            return Err(format!("{coord} holds another state than replica 0 wrote").into());
+    for (coord, digest) in own {
+        reports.insert(indices(*coord), (coord.to_string(), hex(digest)));
+    }
+    one_state(writers.holders).map_err(anyhow::Error::msg)?;
+    let directory = identity.directory();
+    let mut manifest = Manifest {
+        format: FORMAT.into(),
+        version: VERSION,
+        epoch: identity.epoch,
+        window: identity.window,
+        mesh: MeshAxis::ALL.map(|axis| world.mesh().extent(axis)),
+        at: identity.at,
+        model: Metadata::new(),
+        state: Metadata::new(),
+        parts: Vec::new(),
+    };
+    let key = &identity.optimizer;
+    let mut records = Vec::new();
+    for (&coord, names) in &writers.names {
+        ensure!(reports.contains_key(&coord), "missing checkpoint writer at {coord:?}");
+        let mut stores = Vec::new();
+        for kind in Kind::ALL {
+            let (_, described, stored, mut metadata) =
+                part(&directory, kind, coord).await.context("a part is not there")?;
+            let ours = Described {
+                epoch: identity.epoch,
+                window: identity.window,
+                coord,
+                at: identity.at,
+                hashes: described.hashes.clone(),
+            };
+            ensure!(
+                described == ours
+                    && same_names(&stored)
+                    && stored
+                        .state
+                        .iter()
+                        .all(|info| names.contains(&(kind, info.name.clone()))),
+                "{} is not a part of this window",
+                kind.file(coord)
+            );
+            let common = match kind {
+                Kind::Model => &mut manifest.model,
+                Kind::State => {
+                    records.push(
+                        metadata
+                            .remove(key)
+                            .with_context(|| format!("no AdamW host metadata under {key}"))?,
+                    );
+                    &mut manifest.state
+                }
+            };
+            if manifest.parts.is_empty() {
+                *common = metadata;
+            } else {
+                ensure!(
+                    *common == metadata,
+                    "the {} stores hold different host metadata",
+                    kind.name()
+                );
+            }
+            stores.push(stored);
+        }
+        let state = stores.pop().expect("two stores");
+        let model = stores.pop().expect("two stores");
+        manifest.parts.push(Part { coord, model, state });
+    }
+    let record = AdamW::<T>::combined_record(records.iter().map(Rc::as_ref), identity.at.version)?;
+    manifest.state.insert(key.clone(), record);
+    one_state(&manifest.parts).map_err(anyhow::Error::msg)?;
+    for holder in writers.holders {
+        if let Some((from, digest)) = reports.get(&holder.coord) {
+            let expected = manifest.report::<T>(key, holder)?;
+            ensure!(
+                expected.starts_with(&**digest),
+                "{from} holds another state than the checkpoint owners wrote"
+            );
         }
     }
-    Ok(())
+    Ok(manifest)
+}
+
+impl Manifest {
+    /// Reconstruct a seat's report in its own order. Its ranges need not be
+    /// in one file, and its optimizer need not step every selected parameter.
+    fn report<T: OptimizerElement + Serialize + DeserializeOwned>(&self, key: &str, holder: &Part) -> Result<Box<str>> {
+        let mut digest = Sha256::new();
+        let state = self.local_state::<T>(key, &holder.model.state)?;
+        for (kind, metadata) in [(Kind::Model, &self.model), (Kind::State, &state)] {
+            for info in &holder.stored(kind).state {
+                let hash = self
+                    .parts
+                    .iter()
+                    .find_map(|part| {
+                        let stored = part.stored(kind);
+                        let hash = stored.hashes.get(&*info.name)?;
+                        stored.state.contains(info).then_some(hash)
+                    })
+                    .with_context(|| format!("missing range of {} in the {} store", info.name, kind.name()))?;
+                held(&mut digest, kind, &info.name, hash);
+            }
+            digest.update(serde_json::to_vec(metadata)?);
+        }
+        Ok(hex(&digest.finalize()))
+    }
 }
 
 /// A complete checkpoint of a lineage.
@@ -902,7 +1098,7 @@ impl Checkpoint {
 
     /// What the checkpoint holds, as one hash that depends on how its mesh cuts the values.
     ///
-    /// It is the SHA-256 over the parts, ascending by stage and then by slice, of the SHA-256
+    /// It is the SHA-256 over the parts in writer coordinate order, of the SHA-256
     /// of each part. The hash of a part is over its model store and then its state store, and
     /// in each over the values in the order of the store: the name of the store, a zero byte,
     /// the name of the value, a zero byte, the XXH128 of the value's little-endian bytes in
@@ -919,7 +1115,15 @@ impl Checkpoint {
     /// of, so that it restores into them: [`restore`](Self::restore) writes nothing unless
     /// this holds. `every` says that the process runs every coordinate of its World, so a
     /// value the checkpoint holds and no seat does is a value the program lacks.
-    fn fits<T: OptimizerElement + Serialize + DeserializeOwned>(&self, seats: &[Seat<T>], every: bool) -> Result<()> {
+    fn fits<T: OptimizerElement + Serialize + DeserializeOwned>(
+        &self,
+        seats: &[Seat<T>],
+        every: bool,
+    ) -> Result<Vec<Metadata>> {
+        if every {
+            let parts: Vec<_> = seats.iter().map(Part::layout).collect();
+            one_state(&parts).map_err(|cause| refused(cause.into()))?;
+        }
         for kind in Kind::ALL {
             let store = kind.name();
             let mut known: BTreeMap<&str, &StateInfo> = BTreeMap::new();
@@ -980,17 +1184,22 @@ impl Checkpoint {
                 )));
             }
         }
+        let mut states = Vec::with_capacity(seats.len());
         for seat in seats {
             let coord = seat.coord();
-            let step = seat.optimizer().accepts(&self.manifest.state);
+            let optimizer = seat.optimizer();
+            let key = optimizer.record_key();
+            let state = self.manifest.local_state::<T>(&key, &seat.model().info())?;
+            let step = optimizer.accepts(&state[&key]);
             let step =
                 step.map_err(|error| refused(format!("the optimizer at {coord} and the checkpoint: {error:#}")))?;
             if step != self.manifest.at.version {
                 let version = self.manifest.at.version;
                 bail!("the checkpoint is of version {version} and its optimizers have taken {step} steps");
             }
+            states.push(state);
         }
-        Ok(())
+        Ok(states)
     }
 
     /// Restore the checkpoint into `seats`, the seats of one process: every value of both
@@ -1006,14 +1215,14 @@ impl Checkpoint {
         seats: &[Seat<T>],
         every: bool,
     ) -> Result<()> {
-        self.fits(seats, every)?;
+        let states = self.fits(seats, every)?;
         let mut parts = Parts {
             checkpoint: self,
             open: BTreeMap::new(),
         };
         let mut scratch = Scratch::default();
-        for seat in seats {
-            for kind in Kind::ALL {
+        for (seat, state) in seats.iter().zip(states) {
+            for (kind, metadata) in [(Kind::Model, self.manifest.model.clone()), (Kind::State, state)] {
                 let store = kind.of(seat);
                 let mut values = Listed {
                     parts: &mut parts,
@@ -1025,7 +1234,7 @@ impl Checkpoint {
                 };
                 write_values(store, &mut values).await?;
                 let archive = parts.any(kind).await?;
-                store.restore_metadata(self.manifest.metadata(kind).clone(), archive.metadata())?;
+                store.restore_metadata(metadata, archive.metadata())?;
             }
         }
         Ok(())
@@ -1074,19 +1283,16 @@ impl Parts<'_> {
         if !self.open.contains_key(&(index, kind)) {
             let manifest = &self.checkpoint.manifest;
             let listed = &manifest.parts[index];
-            let at = [listed.stage, listed.slice];
-            let (archive, described, stored) = part(&self.checkpoint.directory, kind, at).await?;
+            let at = listed.coord;
+            let (archive, described, stored, _) = part(&self.checkpoint.directory, kind, at).await?;
             let ours = Described {
                 epoch: manifest.epoch,
                 window: manifest.window,
-                stage: listed.stage,
-                slice: listed.slice,
+                coord: at,
                 at: manifest.at,
                 hashes: listed.stored(kind).hashes.clone(),
             };
-            let same = described == ours
-                && stored == *listed.stored(kind)
-                && saved_state(&archive)?.metadata == *manifest.metadata(kind);
+            let same = described == ours && stored == *listed.stored(kind);
             ensure!(
                 same,
                 "{} in {} is not the part its manifest lists",
@@ -1149,10 +1355,7 @@ impl Parts<'_> {
             ensure!(
                 *hex(&value_hash(saved)) == *hash,
                 "{name} in {} of {} is not the value its manifest lists",
-                kind.file([
-                    checkpoint.manifest.parts[index].stage,
-                    checkpoint.manifest.parts[index].slice
-                ]),
+                kind.file(checkpoint.manifest.parts[index].coord),
                 checkpoint.directory.display()
             );
             Ok(())
@@ -1184,8 +1387,11 @@ impl Parts<'_> {
             if elements == 0 {
                 continue;
             }
-            let width = saved.len() / elements;
-            let room = listed(wanted)?.checked_mul(width);
+            let (block, width) = match info.encoding {
+                Some(format) => (format.block_values(), format.block_bytes()),
+                None => (1, saved.len() / elements),
+            };
+            let room = (listed(wanted)? / block).checked_mul(width);
             let room = room.with_context(|| format!("{name} is larger than memory"))?;
             if joined.is_empty() {
                 (joined.try_reserve_exact(room)).with_context(|| format!("{name} is larger than memory"))?;
@@ -1193,7 +1399,8 @@ impl Parts<'_> {
             }
             // What both hold is copied a stretch at a time, as the ranges of the two say.
             wanted.runs(held, |at, from, len| {
-                joined[at * width..][..len * width].copy_from_slice(&saved[from * width..][..len * width]);
+                let bytes = |values| values / block * width;
+                joined[bytes(at)..][..bytes(len)].copy_from_slice(&saved[bytes(from)..][..bytes(len)]);
                 filled += len;
             });
         }
@@ -1232,11 +1439,8 @@ mod tests {
         let note = |written: Outcome<(), Box<str>>, longest| Said::note(&taken, &written, longest).unwrap();
         let read = |note: &[u8]| serde_json::from_slice::<Said>(note).unwrap();
         let whole = note(Ok(()), gang::NOTE_MAX);
-        assert_eq!(read(&whole).held, Some(([0, 1], "ab".repeat(SAID / 2).into())));
-        // It is as long as a mesh is counted to need, and longer with the digits of a stage
-        // or a slice.
-        assert_eq!(whole.len(), Said::longest(1, 2));
-        assert_eq!(Said::longest(11, 101), whole.len() + 3);
+        assert_eq!(read(&whole).held, Some("ab".repeat(SAID / 2).into()));
+        assert!(whole.len() <= gang::report_note_max(53));
         // A cause is cut to what fits, with what its escapes take.
         let cause = "\"\u{1}\u{e9}".repeat(100);
         let failed = note(Err(cause.as_str().into()), 64);
@@ -1251,10 +1455,10 @@ mod tests {
             state: Vec::new(),
             aliases: StateAliases::new(),
             hashes: BTreeMap::new(),
+            metadata_hash: "".into(),
         };
         let part = |slice: usize, (held, hash): &(&Held, &str)| Part {
-            stage: 0,
-            slice: slice as u32,
+            coord: [0, 0, slice as u32],
             model: Stored {
                 state: vec![StateInfo {
                     name: "w".into(),
@@ -1292,7 +1496,7 @@ mod tests {
     #[test]
     fn the_parts_of_a_value_hold_each_place_of_it_once() {
         let rows = |whole: &[usize], rows: core::ops::Range<usize>| Held::new(whole, [(0, rows)]).unwrap();
-        let state = |parts: &[(&Held, &str)]| one_state(&of_parts(parts)).map_err(String::from);
+        let state = |parts: &[(&Held, &str)]| one_state(&of_parts(parts).parts).map_err(String::from);
         let refused = |parts: &[(&Held, &str)], text: &str| assert_eq!(state(parts), Err(text.into()));
         let [low, high, across, last] = [0..3, 3..6, 2..5, 4..6].map(|held| rows(&[6, 2], held));
         assert_eq!(state(&[(&low, "a"), (&high, "b")]), Ok(()));
@@ -1325,24 +1529,17 @@ mod tests {
     }
 
     #[test]
-    fn a_copy_is_the_part_of_its_stage_and_slice_by_every_digit_a_note_says() {
-        let held = Held::entire(&[2]);
-        let manifest = of_parts(&[(&held, "a")]);
-        let written = hex(&manifest.parts[0].digest());
-        let told = |at: [u32; 2], digest: &str| {
-            let said = Said {
-                held: Some((at, digest.into())),
-                failed: None,
-            };
-            copies(&manifest, &[(1, 0, said)], &[]).map_err(String::from)
-        };
-        assert_eq!(told([0, 0], &written[..SAID]), Ok(()));
-        let other = "gang 1, slot 0 holds another state at stage 0, slice 0 than replica 0 wrote";
-        // Fewer digits than a note says are of no copy, and neither is a hash of another state.
-        for digest in ["", &written[..SAID - 1], &"0".repeat(SAID)] {
-            assert_eq!(told([0, 0], digest), Err(other.into()), "{digest}");
-        }
-        let nowhere = "gang 1, slot 0 holds another state at stage 0, slice 1 than replica 0 wrote";
-        assert_eq!(told([0, 1], &written[..SAID]), Err(nowhere.into()));
+    fn a_loss_can_remove_a_copy_but_not_the_last_owner_of_a_range() {
+        let [low, high] = [0..2, 2..4].map(|rows| Held::new(&[4], [(0, rows)]).unwrap());
+        let mut parts = of_parts(&[(&low, "a"), (&high, "b"), (&high, "b")]).parts;
+        parts[1].coord = [1, 0, 0];
+        parts[2].coord = [2, 0, 0];
+        let owners = Owners { parts, required: None };
+        let writers = owners.writers(&[0, 2]).unwrap();
+        assert_eq!(
+            writers.names.keys().copied().collect::<Vec<_>>(),
+            [[0, 0, 0], [2, 0, 0]]
+        );
+        assert!(owners.writers(&[0]).is_err());
     }
 }

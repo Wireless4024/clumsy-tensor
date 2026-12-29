@@ -15,7 +15,9 @@ use clumsy_tensor::mesh::{
     SemanticPlan,
     Spread,
     ValueLabel,
+    World,
     dry_run,
+    exit_status,
     follow,
 };
 use futures_util::future::try_join_all;
@@ -23,6 +25,268 @@ use futures_util::future::try_join_all;
 #[path = "common/mesh_block.rs"]
 mod mesh_block;
 use mesh_block::*;
+
+fn parameter(input: usize) -> mesh::Parameter {
+    mesh::Parameter {
+        name: NAMES[input].into(),
+        dims: DIMS[input].into(),
+        dtype: DType::F64,
+        policy: ParameterPolicy {
+            enabled: input != 4,
+            ..Default::default()
+        },
+    }
+}
+
+#[test]
+fn placement_checks_each_view_before_loading() -> Result<()> {
+    let mesh = MeshShape::new(1, 1, 2)?;
+    let root = MeshLayout::at(mesh, MeshCoord::ORIGIN)?;
+    let replica = root.clone().across(SLICE, Spread::Replica)?;
+    let shard = root.clone().across(
+        SLICE,
+        Spread::Shard {
+            tensor_axis: 0,
+            pieces: Arc::new(PieceMap::new(INNER, 1, &[2], &[0, 1], 2)?),
+        },
+    )?;
+    let wrong = |gradient, compute| {
+        parameter(1)
+            .place(root.clone(), gradient, compute)
+            .unwrap_err()
+            .to_string()
+    };
+    assert!(wrong(Some(shard.clone()), replica.clone()).contains("Shape"));
+    assert!(wrong(Some(replica.clone()), shard).contains("Shape"));
+    assert!(wrong(Some(root.clone()), MeshLayout::world_of_one()).contains("OtherMesh"));
+    assert!(wrong(Some(replica.clone()), root.clone()).contains("Placement"));
+    assert!(wrong(None, replica.clone()).contains("Binding"));
+    let empty = root.clone().across(
+        SLICE,
+        Spread::Shard {
+            tensor_axis: 0,
+            pieces: Arc::new(PieceMap::new(WIDTH, 1, &[], &[0], 2)?),
+        },
+    )?;
+    assert!(wrong(Some(empty), replica.clone()).contains("EmptyShard"));
+    let partial = root
+        .clone()
+        .across(SLICE, Spread::Partial(clumsy_tensor::mesh::ReduceKind::Sum))?;
+    assert!(wrong(Some(root.clone()), partial).contains("Partial"));
+    assert!(
+        parameter(1)
+            .place(replica.clone(), Some(replica.clone()), replica.clone())
+            .unwrap_err()
+            .to_string()
+            .contains("more than one updater")
+    );
+    assert!(parameter(4).place(replica.clone(), None, replica).is_ok());
+    Ok(())
+}
+
+#[cfg(feature = "ggml")]
+#[test]
+fn frozen_encoding_needs_local_whole_rows() -> Result<()> {
+    let mesh = MeshShape::new(1, 1, 2)?;
+    let root = MeshLayout::at(mesh, MeshCoord::ORIGIN)?;
+    let columns = root.clone().across(
+        SLICE,
+        Spread::Shard {
+            tensor_axis: 1,
+            pieces: Arc::new(PieceMap::new(64, 1, &[32], &[0, 1], 2)?),
+        },
+    )?;
+    let matrix = |enabled, width| mesh::Parameter {
+        dims: [2, width].into(),
+        dtype: DType::BF16,
+        policy: ParameterPolicy {
+            enabled,
+            ..Default::default()
+        },
+        ..parameter(4)
+    };
+    let encode = |p: mesh::Parameter, storage: MeshLayout, compute| {
+        let gradient = p.policy.enabled.then(|| storage.clone());
+        p.place(storage, gradient, compute)?.encode_frozen_rows()
+    };
+    assert!(encode(matrix(true, 64), root.clone(), root.clone()).is_err());
+    assert!(encode(matrix(false, 48), root.clone(), root.clone()).is_err());
+    assert!(encode(matrix(false, 64), columns.clone(), columns.clone()).is_err());
+    assert!(encode(matrix(false, 64), root.clone(), columns).is_err());
+    encode(matrix(false, 64), root.clone(), root)
+}
+
+/// The same block and windows, changing only the cuts. The scale lives on the last slice;
+/// `gate` is stored by column, has a replicated gradient and is computed by row. The frozen
+/// down projection still has to send a gradient back to both trainable input projections.
+async fn placed_block(slices: u32) -> Result<(Vec<Vec<f64>>, Box<[mesh::Seat<f64>]>)> {
+    let shape = MeshShape::new(1, 1, slices)?;
+    let world = World::enter(shape, &Device::Cpu).await?;
+    let (inner, columns) = if slices == 1 {
+        (PieceMap::whole(INNER), PieceMap::whole(WIDTH))
+    } else {
+        (
+            PieceMap::new(INNER, 1, &[2], &[0, 1], 2)?,
+            PieceMap::new(WIDTH, 1, &[1, 2, 3], &[0, 1, 0, 1], 2)?,
+        )
+    };
+    let [samples, scale, gate, up, down] =
+        labels(shape, &Arc::new(PieceMap::whole(SAMPLES)), &Arc::new(inner), DType::F64);
+    let owner = MeshLayout::at(shape, MeshCoord::new(0, 0, slices - 1))?.across(REPLICA, Spread::Replica)?;
+    let by_column = scale.layout.clone().across(
+        SLICE,
+        Spread::Shard {
+            tensor_axis: 1,
+            pieces: Arc::new(columns),
+        },
+    )?;
+    let weights = [
+        parameter(1).place(owner.clone(), Some(owner), scale.layout.clone())?,
+        parameter(2).place(by_column, Some(scale.layout), gate.layout)?,
+        parameter(3).place(up.layout.clone(), Some(up.layout.clone()), up.layout)?,
+        parameter(4).place(down.layout.clone(), None, down.layout)?,
+    ];
+    let [scale, gate, up, down] = weights.each_ref().map(mesh::PlacedParameter::declared);
+    let plan = Rc::new(
+        dry_run(
+            shape,
+            [Declared::new(samples.clone(), false), scale, gate, up, down],
+            block,
+        )
+        .await?,
+    );
+    world.agree(&plan).await?;
+    let mut seats = Vec::new();
+    for coord in shape.coords() {
+        let model = VarStore::for_training()?;
+        let slice = coord.index(SLICE);
+        let shared = weights[0].local(coord)?;
+        assert_eq!(shared.compute, Some(Held::entire(DIMS[1])));
+        assert_eq!(shared.storage, shared.gradient);
+        assert_eq!(shared.storage.is_some(), slice + 1 == slices);
+        let gate = weights[1].local(coord)?;
+        assert_eq!(gate.gradient, Some(Held::entire(DIMS[2])));
+        if slices == 2 {
+            let start = slice as usize;
+            assert_eq!(
+                gate.storage,
+                Some(Held::new(DIMS[2], [(1, start..start + 1), (1, start + 2..start + 3)])?)
+            );
+            assert_eq!(
+                gate.compute,
+                Some(Held::new(DIMS[2], [(0, if slice == 0 { 0..2 } else { 2..5 })])?)
+            );
+        }
+        assert!(weights[3].local(coord)?.gradient.is_none());
+        for (index, weight) in weights.iter().enumerate() {
+            weight
+                .load(coord, &model, async |held| {
+                    assert!(index != 0 || slice + 1 == slices);
+                    let whole = wave(held.whole(), 1.4 + index as f64);
+                    TensorMut::from_slice(&part(&whole, held), &held.dims())
+                })
+                .await?;
+        }
+        assert!(!model.get("down")?.requires_grad());
+        assert!(model.get("gate")?.requires_grad());
+        assert_eq!(model.contains("scale")?, shared.storage.is_some());
+        let state = VarStore::new();
+        // With beta1 = 0 the first moment is exactly the last window's mean gradient.
+        let config = AdamWConfig {
+            beta1: 0.,
+            ..config::<f64>()
+        };
+        let adam = AdamW::new_typed(model.parameters(), config, builder::<f64>(&state)).await?;
+        assert!(adam.moments("down").is_err());
+        assert_eq!(adam.moments("scale").is_ok(), shared.storage.is_some());
+        seats.push(mesh::Seat::new(coord, model, state, adam)?);
+    }
+    if slices == 2 {
+        // The two stores hold equal shapes of gate but disjoint global columns.
+        let mut swapped = plan.values()[2].label.clone();
+        let pieces = Arc::new(PieceMap::new(WIDTH, 1, &[1, 2, 3], &[1, 0, 1, 0], 2)?);
+        swapped.layout = swapped.layout.across(SLICE, Spread::Shard { tensor_axis: 1, pieces })?;
+        let wrong = VarStore::for_training()?;
+        let part = mesh::held(&swapped, MeshCoord::ORIGIN)?;
+        wrong.insert_parameter("gate", TensorMut::from_slice(&[0f64; 10], &part.dims())?)?;
+        // A local tensor of the right shape, without ranges, denotes a whole value.
+        let bind = || mesh::inputs::<[_; 5]>(&plan, MeshCoord::ORIGIN, &wrong, |_| Ok(None)).unwrap_err();
+        let refused = bind();
+        assert_eq!(exit_status(&refused), 78, "{refused:#}");
+        assert!(refused.to_string().contains("wrong ranges of gate"), "{refused:#}");
+        wrong.declare_held("gate", part)?;
+        let refused = bind();
+        assert_eq!(exit_status(&refused), 78, "{refused:#}");
+        assert!(refused.to_string().contains("wrong ranges of gate"), "{refused:#}");
+    }
+    let mut trainer = mesh::Trainer::new(&world, seats, &samples, 0, mesh::Position::default())?;
+    world.start().await?;
+    let outputs = std::cell::RefCell::new(Vec::new());
+    let x = tensor::<f64>(&wave(DIMS[0], 0.4), DIMS[0])?;
+    let each = async |at: &mesh::At<'_, f64>| {
+        let inputs = at.inputs(&plan, |_| Ok(Some(x.clone())))?;
+        let run = follow(
+            &plan,
+            at.coord(),
+            at.pass(),
+            &Device::Cpu,
+            world.exchange(),
+            inputs,
+            block,
+        )
+        .await?;
+        let output = run.outputs()[0].clone().unwrap();
+        outputs.borrow_mut().push(read::<f64>(&output)?);
+        at.backward(run, [Some(output)], 0).await
+    };
+    let until = mesh::Position {
+        version: 2,
+        cursor: 2 * SAMPLES as u64,
+    };
+    while let Some(step) = trainer.step(until, &each).await? {
+        assert_eq!(step.verdict, mesh::Decision::Commit);
+    }
+    assert_eq!(trainer.position(), until);
+    world.finish().await?;
+    Ok((outputs.into_inner(), trainer.into_seats()))
+}
+
+#[clumsy_compute_macros::test]
+async fn the_placement_returns_gradients_and_steps_only_the_owners() -> Result<()> {
+    let (whole, owner) = placed_block(1).await?;
+    let (outputs, slices) = placed_block(2).await?;
+    let close = |seen: &[f64], expected: &[f64]| {
+        assert_eq!(seen.len(), expected.len());
+        for (a, b) in seen.iter().zip(expected) {
+            assert!((a - b).abs() <= 1e-12, "{a} vs {b}");
+        }
+    };
+    assert_eq!((whole.len(), outputs.len()), (2, 4));
+    assert_ne!(whole[0], whole[1]);
+    for (at, output) in outputs.iter().enumerate() {
+        close(output, &whole[at / 2]);
+    }
+    for seat in &slices {
+        for p in seat.optimizer().parameters().iter() {
+            let (name, held) = (p.name(), p.variable().held().unwrap());
+            let value = read::<f64>(p.variable().tensor())?;
+            let expected = read::<f64>(&owner[0].model().get(name)?)?;
+            close(&value, &part(&expected, held));
+            if name == "down" {
+                assert_eq!(value, part(&wave(DIMS[4], 4.4), held));
+                assert_eq!(seat.optimizer().parameter_update_count(name)?, 0);
+                continue;
+            }
+            assert_eq!(seat.optimizer().parameter_update_count(name)?, 2);
+            let (gradient, second) = seat.optimizer().moments(name)?;
+            let (expected, squared) = owner[0].optimizer().moments(name)?;
+            assert!(read::<f64>(gradient)?.iter().any(|v| *v != 0.));
+            close(&read::<f64>(gradient)?, &part(&read::<f64>(expected)?, held));
+            close(&read::<f64>(second)?, &part(&read::<f64>(squared)?, held));
+        }
+    }
+    Ok(())
+}
 
 /// A store that holds `held` of each whole value in `wholes`, and says so.
 fn holder<T: Real>(wholes: &[(&str, Vec<f64>, Held)]) -> Result<VarStore> {
@@ -42,6 +306,22 @@ fn record(state: &VarStore) -> BTreeMap<String, Rc<str>> {
 
 const STEPS: usize = 5;
 
+// These tiny projections split a single BNB8 block. Choose dense moments on every holder.
+async fn dense_adam<T: Real>(model: &VarStore, state: &VarStore) -> Result<AdamW<T>> {
+    let options = AdamWOptions {
+        moments: MomentPolicy::Dense,
+        ..Default::default()
+    };
+    AdamW::new_with_options(
+        model.parameters(),
+        config(),
+        StepSchedules::default(),
+        options,
+        builder::<T>(state),
+    )
+    .await
+}
+
 /// AdamW over the parts of a value against AdamW over all of it, with the same cotangents.
 async fn the_parts_take_the_steps_of_the_whole<T: Real>() -> Result<()> {
     let whole = [6, 4];
@@ -56,7 +336,7 @@ async fn the_parts_take_the_steps_of_the_whole<T: Real>() -> Result<()> {
     for held in &cuts {
         let model = holder::<T>(&[("weight", weights.clone(), held.clone())])?;
         let state = VarStore::new();
-        let adam = AdamW::<T>::new_typed(model.parameters(), config(), builder::<T>(&state)).await?;
+        let adam = dense_adam::<T>(&model, &state).await?;
         stores.push((model, state, adam));
     }
     for step in 0..STEPS {
@@ -116,51 +396,132 @@ async fn adamw_on_the_parts_of_a_value_is_adamw_on_the_whole() -> Result<()> {
 }
 
 #[clumsy_compute_macros::test]
-async fn a_value_that_is_described_keeps_dense_moments() -> Result<()> {
-    let whole = [300, 4];
-    let weights = wave(&whole, 0.4);
-    let moments = |state: &VarStore| {
-        let names = state.info().into_iter().map(|info| info.name.to_string());
-        names
-            .filter(|name| name.contains("parameters.weight."))
-            .collect::<Vec<_>>()
-    };
-    // A plain F32 value takes the compressed moments by default.
-    let plain = VarStore::new();
-    let values: Vec<f32> = weights.iter().map(|value| *value as f32).collect();
-    plain.insert_parameter("weight", TensorMut::from_slice(&values, &whole)?)?;
+async fn placement_of_whole_inputs_preserves_bnb8_and_optimizer_exclusions() -> Result<()> {
+    let shape = MeshShape::ONE;
+    let world = World::enter(shape, &Device::Cpu).await?;
+    let labels = labels(
+        shape,
+        &Arc::new(PieceMap::whole(SAMPLES)),
+        &Arc::new(PieceMap::whole(INNER)),
+        DType::F32,
+    );
+    let plan = Rc::new(dry_run(shape, replicated(&labels), block).await?);
+    world.agree(&plan).await?;
+    let mut unknown = replicated(&labels);
+    unknown[1].binding.as_mut().unwrap().name = "missing".into();
+    let unknown = dry_run(shape, unknown, block).await?;
+
+    let model = VarStore::for_training()?;
+    for input in 1..5 {
+        let values: Vec<f32> = wave(DIMS[input], 0.4 + input as f64)
+            .into_iter()
+            .map(|v| v as f32)
+            .collect();
+        model.insert_parameter(NAMES[input], TensorMut::from_slice(&values, DIMS[input])?)?;
+    }
+    let before = |name| read::<f32>(&model.get(name)?);
+    let (scale, gate) = (before("scale")?, before("gate")?);
+    let mut parameters = model.parameters();
+    parameters.exclude_names(&["scale"])?;
     let state = VarStore::new();
-    AdamW::<f32>::new_typed(plain.parameters(), config(), builder::<f32>(&state)).await?;
-    assert!(moments(&state).iter().any(|name| name.ends_with("first_codes")));
+    let adam = AdamW::new_typed(parameters, config(), builder::<f32>(&state)).await?;
+    let seat = mesh::Seat::new(MeshCoord::ORIGIN, model, state, adam)?;
+    let mut trainer = mesh::Trainer::new(&world, vec![seat], &labels[0], 0, mesh::Position::default())?;
+    world.start().await?;
+    let x = tensor::<f32>(&wave(DIMS[0], 0.4), DIMS[0])?;
+    let each = async |at: &mesh::At<'_, f32>| {
+        let bad = at.inputs::<[_; 5]>(&unknown, |_| Ok(None)).unwrap_err();
+        assert_eq!(exit_status(&bad), 78, "{bad:#}");
+        assert!(bad.to_string().contains("missing"), "{bad:#}");
+        let transient = at
+            .inputs::<[_; 5]>(&plan, |_| anyhow::bail!("sample read failed"))
+            .unwrap_err();
+        assert_eq!(exit_status(&transient), 1, "{transient:#}");
+        let inputs = at.inputs(&plan, |_| Ok(Some(x.clone())))?;
+        let run = follow(
+            &plan,
+            at.coord(),
+            at.pass(),
+            &Device::Cpu,
+            world.exchange(),
+            inputs,
+            block,
+        )
+        .await?;
+        let seed = run.outputs()[0].clone();
+        at.backward(run, [seed], 0).await
+    };
+    let until = mesh::Position {
+        version: 1,
+        cursor: SAMPLES as u64,
+    };
+    assert_eq!(
+        trainer.step(until, each).await?.unwrap().verdict,
+        mesh::Decision::Commit
+    );
+    let seat = &trainer.seats()[0];
+    assert!(seat.optimizer().encoded_moments("gate").is_ok());
+    assert_eq!(seat.optimizer().parameter_update_count("gate")?, 1);
+    assert_ne!(read::<f32>(&seat.model().get("gate")?)?, gate);
+    assert!(seat.optimizer().encoded_moments("scale").is_err());
+    assert!(seat.optimizer().moments("scale").is_err());
+    assert_eq!(seat.optimizer().parameter_update_count("scale")?, 0);
+    assert_eq!(read::<f32>(&seat.model().get("scale")?)?, scale);
+    world.finish().await?;
+    Ok(())
+}
 
-    // A described value has dense ones, held whole or in part, and its holders write one record.
-    let mut records = Vec::new();
-    for held in [Held::entire(&whole), Held::new(&whole, [(0, 100..300)])?] {
-        let model = holder::<f32>(&[("weight", weights.clone(), held.clone())])?;
-        let state = VarStore::new();
-        AdamW::<f32>::new_typed(model.parameters(), config(), builder::<f32>(&state)).await?;
-        let names = moments(&state);
-        assert!(names.iter().any(|name| name.ends_with("first_moment")), "{names:?}");
-        assert!(!names.iter().any(|name| name.ends_with("first_codes")), "{names:?}");
-        records.push(record(&state));
-
-        // Asking for the compressed moments by name is refused.
-        let options = AdamWOptions {
-            moments: MomentPolicy::Bnb8 { min_elements: 0 },
-            ..Default::default()
-        };
-        let state = VarStore::new();
-        let asked = AdamW::<f32>::new_with_options(
-            model.parameters(),
-            config(),
+#[clumsy_compute_macros::test]
+async fn bnb8_policy_and_block_boundaries_use_global_positions() -> Result<()> {
+    let whole = [2, 768];
+    let weights = wave(&whole, 0.4);
+    let model = |held| holder::<f32>(&[("weight", weights.clone(), held)]);
+    let columns = |range| Held::new(&whole, [(1, range)]);
+    let options = AdamWOptions {
+        moments: MomentPolicy::Bnb8 { min_elements: 1024 },
+        ..Default::default()
+    };
+    let make = async |held, state: &VarStore, options| {
+        AdamW::new_with_options(
+            model(held)?.parameters(),
+            config::<f32>(),
             StepSchedules::default(),
             options,
-            builder::<f32>(&state),
-        );
-        let refused = asked.await.err().expect("compressed moments of a described value");
-        assert!(refused.to_string().contains("dense moments"), "{refused:#}");
+            builder::<f32>(state),
+        )
+        .await
+    };
+
+    // 512 local elements, but 1,536 in the parameter. The middle block of
+    // each row is held here: two disjoint ranges of both codes and scales.
+    let state = VarStore::new();
+    let adam = make(columns(256..512)?, &state, options).await?;
+    assert_eq!(adam.encoded_moments("weight")?.first_scale.numel(), 2);
+    let full = VarStore::new();
+    make(Held::entire(&whole), &full, options).await?;
+    assert_eq!(record(&state), record(&full));
+    let codes = Held::new(&[1536], [(0, 256..512), (0, 1024..1280)])?;
+    let scales = Held::new(&[6], [(0, 1..2), (0, 4..5)])?;
+    for info in state.info() {
+        let expected = if info.dtype == DType::U8 { &codes } else { &scales };
+        assert_eq!(info.held.as_ref(), Some(expected), "{}", info.name);
     }
-    assert_eq!(records[0], records[1]);
+    // Equal local shapes are not interchangeable on direct state lookup.
+    assert!(make(columns(0..256)?, &state, options).await.is_err());
+
+    // Even a multiple of 256 elements can contain pieces of different blocks.
+    for (cut, options) in [(0..128, AdamWOptions::default()), (128..384, options)] {
+        let state = VarStore::new();
+        let error = make(columns(cut)?, &state, options).await.err().expect("split block");
+        assert!(format!("{error:#}").contains("splits"), "{error:#}");
+        assert!(state.is_empty() && state.metadata().is_empty());
+    }
+    let dense = AdamWOptions {
+        moments: MomentPolicy::Bnb8 { min_elements: 1537 },
+        ..options
+    };
+    let adam = make(columns(0..128)?, &VarStore::new(), dense).await?;
+    assert!(adam.moments("weight").is_ok());
     Ok(())
 }
 
@@ -251,7 +612,7 @@ async fn trained<T: Real>(mesh: MeshShape, samples: &[usize], inner: &[usize]) -
     let samples = Arc::new(PieceMap::new(SAMPLES, 1, samples, &holders(replicas), replicas)?);
     let inner = Arc::new(PieceMap::new(INNER, 1, inner, &holders(slices), slices)?);
     let labels = labels(mesh, &samples, &inner, T::DTYPE);
-    let declared = labels.clone().map(|label| Declared { label, tracked: true });
+    let declared = replicated(&labels);
     let plan: Rc<SemanticPlan> = Rc::new(dry_run(mesh, declared, block).await?);
 
     let mut seats = Vec::new();
@@ -262,7 +623,7 @@ async fn trained<T: Real>(mesh: MeshShape, samples: &[usize], inner: &[usize]) -
             .collect();
         let model = holder::<T>(&wholes)?;
         let state = VarStore::new();
-        let adam = AdamW::<T>::new_typed(model.parameters(), config(), builder::<T>(&state)).await?;
+        let adam = dense_adam::<T>(&model, &state).await?;
         let samples = tensor::<T>(&part(&wave(DIMS[0], 0.4), &held[0]), &held[0].dims())?;
         seats.push(Seat {
             coord,
@@ -276,16 +637,16 @@ async fn trained<T: Real>(mesh: MeshShape, samples: &[usize], inner: &[usize]) -
     let exchange: Rc<dyn Exchange> = Rc::new(LocalExchange::new());
     for pass in 0..STEPS as u64 {
         let step = async |seat: &mut Seat<T>| -> Result<()> {
-            let mut inputs = vec![Some(seat.samples.clone())];
-            for name in &NAMES[1..] {
-                inputs.push(Some(seat.model.get(name)?));
-            }
-            let inputs = <[Option<Tensor>; 5]>::try_from(inputs).expect("five inputs");
+            let inputs = mesh::inputs(&plan, seat.coord, &seat.model, |_| Ok(Some(seat.samples.clone())))?;
             let run = follow(&plan, seat.coord, pass, &Device::Cpu, exchange.clone(), inputs, block).await?;
             // The loss is half the square of the output, so its cotangent is the output.
             let output = run.outputs()[0].clone().expect("every coordinate has its samples");
             let cotangents = run.backward([Some(output)]).await?;
-            let of = |name: &str| NAMES.iter().position(|known| *known == name).expect("a trained input");
+            let of = |name: &str| {
+                (0..plan.inputs())
+                    .find(|&i| plan.binding(i).is_some_and(|b| &*b.name == name))
+                    .unwrap()
+            };
             // What the mesh sends back is handed on as it is, zeros too.
             let taken = (seat.adam)
                 .step_with(async |parameter| Ok(cotangents[of(parameter.name())].clone()))
@@ -332,9 +693,7 @@ async fn the_coordinates_of_a_mesh_train_what_a_world_of_one_trains() -> Result<
     let began = wave(DIMS[2], 2.4);
     assert_ne!(read::<f64>(&alone.model.get(NAMES[2])?)?, began);
 
-    // In F32 moments that were dense only where a value is cut would give the World of one,
-    // which holds every value whole, another record than the mesh. A described value has dense
-    // ones wherever it is held, so the records of the two worlds are one.
+    // The F32 record must also agree between the world of one and the mesh.
     let one = trained::<f32>(MeshShape::new(1, 1, 1)?, &[], &[]).await?;
     let six = trained::<f32>(MeshShape::new(3, 1, 2)?, &[1, 3], &[2]).await?;
     for seat in &six {
@@ -359,7 +718,7 @@ fn a_label_says_what_a_coordinate_holds() {
     assert_eq!(held(4, at(0, 1)), Held::new(DIMS[4], [(1, 2..5)]).unwrap());
     assert_eq!(held(4, at(2, 1)), held(4, at(0, 1)));
 
-    // A value that lives at one slice is not one that every coordinate holds.
+    // A pinned value lives on its submesh only.
     let pinned = ValueLabel {
         layout: MeshLayout::at(mesh, MeshCoord::ORIGIN)
             .unwrap()
@@ -367,8 +726,8 @@ fn a_label_says_what_a_coordinate_holds() {
             .unwrap(),
         ..labels[1].clone()
     };
-    let refused = clumsy_nn::mesh::held(&pinned, at(0, 0)).unwrap_err();
-    assert!(refused.to_string().contains("every coordinate holds"), "{refused:#}");
+    assert_eq!(mesh::held(&pinned, at(0, 0)).unwrap(), Held::entire(DIMS[1]));
+    assert!(mesh::held(&pinned, at(0, 1)).is_err());
     // Nor is a coordinate outside the mesh one that holds anything.
     assert!(clumsy_nn::mesh::held(&labels[1], at(3, 0)).is_err());
 }

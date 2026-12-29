@@ -1,4 +1,4 @@
-//! The hand-off of a job of several gangs, each of which runs one replica of the mesh.
+//! Windows of a launched mesh, and the hand-off between gangs when each runs a replica.
 
 use core::cell::{
     OnceCell,
@@ -84,19 +84,12 @@ impl Part {
     }
 }
 
-/// A hand-off between the coordinates of a mesh whose replicas are the gangs of one job: gang
-/// `g` runs replica `g`, and its slots run the coordinates of that replica.
-///
-/// Between the members of one gang a payload crosses as a [`GangExchange`] carries it. Between
-/// gangs one thing crosses: the sum that brings the cotangent of a region's input to every
-/// replica. The member of gang 0 in the same slot adds the terms, its own first and then each
-/// other gang's in the order of their numbers, and sends every gang the sum. A gang that was
-/// lost adds no term. Such a sum runs inside a [window](Window), under a pass that carries the
-/// window's number, so a window carries one run.
+/// In one gang every payload follows its gang route. With several, gang `g` runs replica
+/// `g`, and the runtime reduces input cotangents between corresponding slots in a window.
 pub(super) struct CohortExchange {
     gang: GangExchange,
-    /// What every gang of the job must hold alike: the mesh and the build.
-    settings: [u8; 32],
+    /// With several gangs, check mesh and build between gangs as well as inside each one.
+    settings: Option<[u8; 32]>,
     /// This member's end of the cohort, once the gangs have joined each other.
     part: OnceCell<Part>,
     /// The digests of the plans this member checked before the gangs joined each other.
@@ -106,9 +99,7 @@ pub(super) struct CohortExchange {
 }
 
 impl CohortExchange {
-    /// The hand-off of a member whose gang runs the replica of its number. `settings` is a
-    /// digest of what every gang of the job must hold alike.
-    pub(super) fn new(gang: GangExchange, settings: [u8; 32]) -> Self {
+    pub(super) fn new(gang: GangExchange, settings: Option<[u8; 32]>) -> Self {
         Self {
             gang,
             settings,
@@ -120,6 +111,10 @@ impl CohortExchange {
 
     pub(super) fn gang(&self) -> &GangExchange {
         &self.gang
+    }
+
+    pub(super) fn several(&self) -> bool {
+        self.settings.is_some()
     }
 
     /// Whether this member opens and decides the windows of its job: the member in slot 0 of
@@ -141,9 +136,11 @@ impl CohortExchange {
     }
 
     /// Check with the other members of this gang that they follow `plan`, and with the other
-    /// gangs once they have joined. A plan that moves anything between gangs but the sum of an
-    /// input's cotangent is refused.
+    /// gangs once they have joined. Keep activation exchanges inside a gang.
     pub(super) async fn agree(&self, plan: &SemanticPlan) -> Result<()> {
+        if !self.several() {
+            return self.gang.agree(plan).await;
+        }
         crosses(plan)?;
         self.gang.agree(plan).await?;
         let digest = plan.digest();
@@ -167,9 +164,11 @@ impl CohortExchange {
             (0, _) => Part::Relay(Relay::gather(attempt).await?),
             _ => Part::Spoke(Spoke::call(attempt).await?),
         };
-        part.agree("mesh and build", &self.settings).await?;
-        for digest in self.plans.take() {
-            part.agree("plan digest", &digest).await?;
+        if let Some(settings) = self.settings {
+            part.agree("mesh and build", &settings).await?;
+            for digest in self.plans.take() {
+                part.agree("plan digest", &digest).await?;
+            }
         }
         let _ = self.part.set(part);
         Ok(())
@@ -274,19 +273,29 @@ impl CohortExchange {
         Ok(decided)
     }
 
-    /// Part from the other gangs, if this member joined them, and then from its own.
+    /// A peer can be waiting for either a pass announcement or a window. In one gang send
+    /// both goodbyes before waiting for either answer.
     pub(super) async fn finish(&self) -> Result<()> {
         self.closed()?;
+        if !self.several() {
+            futures_util::future::try_join(self.part_cohort(), self.gang.finish()).await?;
+            return Ok(());
+        }
+        self.part_cohort().await?;
+        self.gang.finish().await
+    }
+
+    async fn part_cohort(&self) -> Result<()> {
         match self.part.get() {
             Some(Part::Publisher(hub)) => hub.finish().await?,
             Some(Part::Relay(relay)) => relay.finish().await?,
             Some(Part::Spoke(spoke)) => spoke.finish().await?,
             None => {}
         }
-        self.gang.finish().await
+        Ok(())
     }
 
-    /// The window the pass `pass` adds its cotangents in.
+    /// The window the pass `pass` exchanges inputs and their cotangents in.
     fn window_of(&self, pass: u64) -> Result<Rc<Window>> {
         let open = self.window.borrow().clone();
         if let Some(window) = open.filter(|window| window.number == pass) {
@@ -294,7 +303,7 @@ impl CohortExchange {
         }
         self.gang.attempt().check()?;
         Err(refused(format!(
-            "pass {pass} adds a cotangent across gangs outside a window of its number"
+            "pass {pass} exchanges data across gangs outside a window of its number"
         )))
     }
 
@@ -312,7 +321,7 @@ impl CohortExchange {
 
     /// The sum of `term` and every other gang's term of entry `entry`, as this member's end of
     /// the cohort comes by it. The term is the one of `at`, which is this member's coordinate:
-    /// the hub adds what a gang sends as the term of that gang's replica.
+    /// each slot contributes the term of its own replica.
     async fn across(
         &self,
         pass: u64,
@@ -329,31 +338,63 @@ impl CohortExchange {
         }
         let window = self.window_of(pass)?;
         let bytes = landing.bytes().context("a cotangent is larger than memory")?;
-        let mut sum = None;
-        match self.part()? {
-            Part::Spoke(spoke) => {
-                let share = to_le_bytes(term).await?;
-                let reduced = spoke.share(&window, entry, &share).await?;
-                return from_le_bytes(&reduced, landing.dtype, landing.dims, landing.device).await;
-            }
-            Part::Publisher(hub) => {
-                hub.reduce(&window, entry, bytes, adding(term, landing, &mut sum))
-                    .await?
-            }
-            Part::Relay(hub) => {
-                hub.reduce(&window, entry, bytes, adding(term, landing, &mut sum))
-                    .await?
-            }
+        let share = to_le_bytes(term).await?;
+        if share.len() != bytes {
+            return Err(refused("the term and its landing have different lengths"));
+        }
+        let fold = async |shares| {
+            add(shares, landing)
+                .await
+                .map_err(|error| io::Error::other(format!("{error:#}")))
         };
-        sum.context("the fold of an entry keeps its sum")
+        let reduced = match self.part()? {
+            Part::Publisher(hub) => hub.reduce(&window, entry, share, fold).await?,
+            Part::Relay(relay) => relay.reduce(&window, entry, share, fold).await?,
+            Part::Spoke(spoke) => spoke.reduce(&window, entry, share, fold).await?,
+        };
+        from_le_bytes(&reduced, landing.dtype, landing.dims, landing.device).await
+    }
+
+    /// The owner is in the one gang every seal includes. Only the slots holding
+    /// the result participate; for a pinned norm this can be just one per gang.
+    async fn distribute(
+        &self,
+        pass: u64,
+        entry: u32,
+        at: MeshCoord,
+        root: u32,
+        source: Option<&Tensor>,
+        landing: Landing<'_>,
+    ) -> Result<Tensor> {
+        if at != self.gang.coord() || root != 0 || source.is_some() != (at.index(REPLICA) == 0) {
+            return Err(refused("only the corresponding slot in gang 0 supplies a broadcast"));
+        }
+        let window = self.window_of(pass)?;
+        let bytes = landing.bytes().context("a broadcast is larger than memory")?;
+        let part = self.part()?;
+        if let Part::Spoke(spoke) = part {
+            let value = spoke.broadcast(&window, entry, bytes).await?;
+            return from_le_bytes(&value, landing.dtype, landing.dims, landing.device).await;
+        }
+        let source = source.context("gang 0 holds the broadcast source")?;
+        let value = to_le_bytes(source).await?;
+        if value.len() != bytes {
+            return Err(refused("the broadcast and its landing have different lengths"));
+        }
+        match part {
+            Part::Publisher(hub) => hub.broadcast(&window, entry, &value).await?,
+            Part::Relay(relay) => relay.broadcast(&window, entry, &value).await?,
+            Part::Spoke(_) => unreachable!(),
+        }
+        Ok(source.clone())
     }
 
     /// Refuse a payload that would cross between gangs.
     fn in_gang(&self, key: ExchangeKey) -> Result<()> {
         let [from, to] = [key.sender(), key.receiver()].map(|coord: MeshCoord| coord.index(REPLICA));
-        if from != to {
+        if self.several() && from != to {
             return Err(refused(format!(
-                "{key:?} crosses between gangs, where only the sum of an input's cotangent does"
+                "{key:?} crosses between gangs outside a window collective"
             )));
         }
         Ok(())
@@ -366,52 +407,57 @@ fn refused(reason: impl Into<Box<str>>) -> crate::Error {
     gang::Refusal::new(reason).into()
 }
 
-/// A fold for a member of gang 0: it adds the shares of the other gangs to `term`, this
-/// member's own and the first in the order of the gangs, in the order it is handed them, and
-/// keeps the sum in `sum`.
-fn adding<'a>(
-    term: &'a Tensor,
-    landing: Landing<'a>,
-    sum: &'a mut Option<Tensor>,
-) -> impl AsyncFnOnce(Vec<(u32, Vec<u8>)>) -> io::Result<Vec<u8>> + 'a {
-    async move |shares| {
-        let added: Result<Vec<u8>> = async {
-            let mut added = term.clone();
-            for (_, share) in &shares {
-                let share = from_le_bytes(share, landing.dtype, landing.dims, landing.device).await?;
-                added = added.add(&share).await?;
-            }
-            let bytes = to_le_bytes(&added).await?;
-            *sum = Some(added);
-            Ok(bytes)
-        }
-        .await;
-        added.map_err(|error| io::Error::other(format!("{error:#}")))
+/// The runtime orders all shares, including this member's own, by gang number.
+async fn add(shares: Vec<(u32, Vec<u8>)>, landing: Landing<'_>) -> Result<Vec<u8>> {
+    let read = |share| from_le_bytes(share, landing.dtype, landing.dims, landing.device);
+    let mut sum = read(&shares[0].1).await?;
+    for (_, share) in &shares[1..] {
+        sum = sum.add(&read(share).await?).await?;
     }
+    to_le_bytes(&sum).await
 }
 
-/// Refuse a plan that moves anything along the replica axis but the sum that brings the
-/// cotangent of an input to every replica.
+/// A binding can put several changes of placement between a stored input
+/// and its uses. Its cotangent sums belong to the view, not the storage id.
+fn named_view(plan: &SemanticPlan, mut value: usize) -> bool {
+    while let Some(step) = value.checked_sub(plan.inputs()) {
+        let step = &plan.steps()[step];
+        match step.class {
+            OpClass::Transition(
+                Transition::BroadcastFrom { .. } | Transition::AllGather { .. } | Transition::TakeShard { .. },
+            ) => {
+                value = step.operands[0].0 as usize;
+            }
+            _ => return false,
+        }
+    }
+    plan.binding(value).is_some()
+}
+
 fn crosses(plan: &SemanticPlan) -> Result<(), gang::Refusal> {
     for (entry, exchange) in plan.entries().iter().enumerate() {
-        let (transition, way, summed) = match exchange {
+        let (transition, way, allowed) = match exchange {
             ExchangeEntry::Forward { step } => {
-                let OpClass::Transition(transition) = &plan.steps()[*step as usize].class else {
+                let step = &plan.steps()[*step as usize];
+                let OpClass::Transition(transition) = &step.class else {
                     continue;
                 };
-                (transition, "forward", false)
+                let broadcast = matches!(transition, Transition::BroadcastFrom { root: 0, .. })
+                    && named_view(plan, step.operands[0].0 as usize);
+                (transition, "forward", broadcast)
             }
             ExchangeEntry::Backward { value, transition, .. } => {
-                let at_input = (value.0 as usize) < plan.inputs();
+                let value = value.0 as usize;
+                let at_input = value < plan.inputs() || named_view(plan, value);
                 let summed = at_input && matches!(transition, Transition::AllReduce { .. });
                 (transition, "back", summed)
             }
         };
-        if transition.axis() == REPLICA && !summed {
+        if transition.axis() == REPLICA && !allowed {
             let kind = transition.kind();
             return Err(gang::Refusal::new(format!(
                 "entry {entry} of the plan is a {kind:?} along the replica axis on the way {way}, and between the \
-                 gangs of a job only the sum of an input's cotangent crosses"
+                 gangs of a job only named inputs from gang 0 and sums of input cotangents cross"
             )));
         }
     }
@@ -433,6 +479,19 @@ impl Exchange for CohortExchange {
         }
     }
 
+    fn broadcast<'a>(
+        &'a self,
+        pass: u64,
+        entry: u32,
+        at: MeshCoord,
+        (axis, root): (MeshAxis, u32),
+        source: Option<&'a Tensor>,
+        landing: Landing<'a>,
+    ) -> Option<LocalBoxFuture<'a, Result<Tensor>>> {
+        (self.several() && axis == REPLICA)
+            .then(|| self.distribute(pass, entry, at, root, source, landing).boxed_local())
+    }
+
     fn sum<'a>(
         &'a self,
         pass: u64,
@@ -442,7 +501,7 @@ impl Exchange for CohortExchange {
         term: &'a Tensor,
         landing: Landing<'a>,
     ) -> Option<LocalBoxFuture<'a, Result<Tensor>>> {
-        (axis == REPLICA).then(|| self.across(pass, entry, at, term, landing).boxed_local())
+        (self.several() && axis == REPLICA).then(|| self.across(pass, entry, at, term, landing).boxed_local())
     }
 
     fn poison(&self, cause: &str) {

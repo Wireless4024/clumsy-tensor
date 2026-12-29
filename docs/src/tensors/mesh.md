@@ -43,9 +43,13 @@ each, and prints the same sums. Built for it and asked to, the two write the pas
 
 Every region goes through the same four steps:
 
-1. **Label the inputs.** A `ValueLabel` is the global shape, a dense element
-   type and a `MeshLayout`: how the value lies on the mesh. A label holds no
-   tensor.
+1. **Label the inputs.** A `ValueLabel` describes a value's global shape,
+   storage format and `MeshLayout` (how it lies on the mesh). It holds no
+   tensor. `Declared::new(label, tracked)` supplies an operand as it is.
+   A named state input can also specify an `InputBinding`. Use an array of
+   declarations for `[MeshValue; N]` or a boxed slice for `Box<[MeshValue]>`
+   when a model supplies the count. The same choice applies to local inputs
+   and returned cotangents; outputs are a fixed array in either case.
 2. **Dry-run the region.** `dry_run` runs the function on labels alone. It
    returns a `SemanticPlan`, the row of steps and exchanges, or the `Refusal`
    that names the step that does not fit and the transition that would repair
@@ -71,11 +75,9 @@ Every region goes through the same four steps:
      accepted one tells the others each pass and they wait for it.
    - In a job of several gangs each member holds a hand-off that keeps the
      exchanges of its own gang as above and carries the one sum that crosses
-     between [replicas in gangs](#replicas-in-gangs). The member of gang 0 in
-     a slot times the other gangs: its wait for a share ends at the pass
-     deadline, and a gang that is late is
-     [lost to the cohort](../runtime/gangs.md#run-several-gangs-as-one-job).
-     A member of another gang waits for the sum as long as gang 0 lives.
+     between [replicas in gangs](#replicas-in-gangs). The runtime chooses
+     a reducer in each slot; gang 0 coordinates the window and
+     [times the other gangs](../runtime/gangs.md#run-several-gangs-as-one-job).
 4. **Send cotangents back.** `Run::backward` takes the cotangent of each
    output and returns one per input. Every coordinate that ran the region
    calls it, again together.
@@ -143,7 +145,59 @@ let (maximum, index) = values.max_with_index(1).await?.all_reduce(MeshAxis::Slic
 A region takes its steps one at a time and awaits each before the next. The
 row lists them in that order.
 
+## Declaring a local operation
+
+Use [`mesh::local`](https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-tensor/src/mesh/value.rs) for a stretch
+of ordinary tensor math that can run independently on parts of its inputs.
+The model calls it the same way on one owner and on slices:
+
+```rust,ignore
+let projected = mesh::local(&projection, &[&x, &weight, &gain]).await?;
+let result = projected.add(&residual).await?;
+```
+
+[`LocalOperation::declare`](https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-tensor/src/mesh/local.rs) checks the global shapes and formats of all the
+input ports, including the frozen ones. It gives the output's shape and
+format and names the families of independent units. For example, a projection
+can **keep** samples and **sum** groups of heads. For each family, each input
+either carries units on a tensor axis or is shared. A gain shared by both
+families is a replica along both cuts.
+
+`UnitAxis::shard` translates a `PieceMap` of units into tensor pieces.
+Section widths `[2, 1]` put two rows per head in the first section and one
+per head in the second. Both sections must assign each complete head to the
+same holder, as must every other input carrying heads. A kept axis reuses the
+pieces of the first input packed the same way, so adjacent pieces on one
+holder still line up with a residual. For other output widths, it scales the
+piece boundaries from the first section of the first carrier. The dry run
+refuses split units, missing carriers and cuts on undeclared axes. The row
+includes the key, version, port names, canonical JSON configuration and
+declaration.
+
+`LocalOperation::forward` receives only the local tensors and one `PieceSet`
+per family. The operation owns the math and any fallback. The mesh checks the
+result against its row and sums each cut of a summed family **before** the
+next operation, so the residual above is added once. If the mesh needs to add
+terms, the dry run checks that Tensor addition supports the output dtype.
+Layout checks cannot prove independence. Compare the output and each gradient
+with one owner, as in the [CPU fixture](https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-tensor/tests/mesh_local.rs).
+
 ## Going backward
+
+For a [named weight](../training/optimizers.md#values-held-in-parts),
+the input label describes storage. Before the region runs, the row brings
+the weight to its gradient layout (if tracked) and then its compute layout.
+An unchanged layout needs no step. A changed axis uses a broadcast from a
+pin or a gather of shards, then takes the requested pieces if needed. This
+can materialize a replica; it is not a direct shard-to-shard transfer. On
+an axis longer than one a view cannot introduce or move a pin. On a
+length-one axis a pin is equivalent to a replica and needs no exchange.
+Agreement includes the canonical name and the two layouts, even when the
+sequence of steps is the same.
+
+On the way back, the ordinary adjoints combine the contributions of the
+uses, assemble the specified gradient view and return only the stored
+ranges. A broadcast does not sum copies of an already complete gradient.
 
 `Declared::tracked` says which inputs get a cotangent, and the dry run derives
 the rest under the recording mode around it: a row derived under `no_grad`
@@ -157,14 +211,28 @@ A cotangent is spread like its value, with a replica where the value is
 partial. So the example's activations get their whole cotangent at both
 slices, and each weight gets the cotangent of the pieces its slice holds. Its
 element type is the one a leaf of that format takes by convention: F32 for
-BF16 values.
+BF16 values. If the last operation inside `local` produces BF16 with a BF16
+cotangent, the mesh still combines contributions in F32. The cast adjoint
+converts that combined seed once at the local boundary, without changing
+the forward value.
 
 The exchanges a backward pass needs are entries of the row, beside the forward
 ones. A replica that the slices read together with their shards is owed a
 share of its cotangent by each of them, and the block's one backward exchange
-carries those shares. A
-coordinate with nothing to send for an entry sends zeros, because silence
-would leave its peers waiting.
+carries those shares. Uses that contribute in the same layout share a single
+local sum. When it must cross several axes, the row carries that sum through
+each intermediate layout in slice, stage, replica order, skipping unchanged
+axes. Only the last result is added to the value's cotangent. A coordinate
+with nothing to send sends zeros, because silence would leave its peers waiting.
+
+The agreed row counts uses reachable from the outputs. After the last use
+of a value it combines its contributions and releases the local tape for
+that step. Ready input gradients and placement transitions take priority
+over the next local derivative. `Run::backward` collects all input gradients;
+`Run::backward_with` instead hands each tracked, locally held input to an
+async callback once, including zeros. One callback can overlap the walk to
+the next input. Do not update a weight there: backward may still need it,
+and [the window can still be vetoed](../training/mesh-training.md#what-the-driver-settles).
 
 The cotangents a coordinate gets back are those of the parts it holds, which
 is what an optimizer of its process takes: a store that is told what its
@@ -173,27 +241,27 @@ with AdamW as one owner would train the whole.
 
 ## Replicas in gangs
 
-With `clumsy-gang --gangs N` the gangs of a job are the replicas of the mesh.
+One gang seats the entire mesh in coordinate order. With `clumsy-gang --gangs N`
+for *N* greater than one, the gangs of a job are the replicas of the mesh.
 The mesh has *N* replicas, gang *g* runs replica *g*, and each gang has one
 member for every stage and slice. `World::enter` refuses a mesh with another
 number of replicas than the job has gangs, and `World::agree` refuses a row
 that was derived for another mesh than the `World`'s.
 
-Between gangs one thing crosses: the sum that brings the cotangent of a
-region's input to every replica. Cut the sample axis of a batch along the
-replica axis and leave what is trained a replica there. Each replica then
-computes its own samples, nothing crosses on the way forward, and on the way
-back the cotangent of each trained input is one share per replica. The member
-of gang 0 in the same slot adds the shares, its own first and then each other
-gang's in the order of their numbers, and sends every gang the sum. That is
-the order a coordinate adds in, so a job of gangs computes bit for bit what
-the same replicas compute as tasks of one thread, where the device of that
-member adds as the device of each coordinate does. A row that moves anything
+Cut the sample axis of a batch along the replica axis. Each replica computes
+on its own samples. A named weight pinned on replica 0 can be broadcast to
+the corresponding slots of the sealed gangs on the way forward. On the way
+back each replica contributes its share of the input's cotangent, including
+when the region uses a distributed view of a [single owner's weight](../training/mesh-training.md#bind-the-weights). The runtime
+sends shares directly to the reducer for the corresponding slot. It adds them
+in gang order, including its own in place, and sends every gang the same sum.
+This matches the order used in one thread, so the results agree bit for bit
+when the devices compute alike. A row that moves anything
 else along the replica axis is refused by `World::agree` in every gang: a
-reduction on the way forward, a gather, or a sum at a value inside the region.
+reduction on the way forward, a gather, or a sum of an activation's cotangent.
 
-The replicas meet in *windows*, the [rounds of the cohort](../runtime/gangs.md#run-several-gangs-as-one-job)
-their gangs join into when the `World` starts. One process opens a window on
+One gang and several use the same *windows*, the [rounds of the cohort](../runtime/gangs.md#run-several-gangs-as-one-job)
+formed when the `World` starts. Slot 0 of gang 0 opens a window on
 a version of the state, every process follows its row with the window's
 number as the pass, and each closes the window with what it found:
 
@@ -246,9 +314,10 @@ lengths they have in a job of one gang for each replica, so a program that
 runs alone says nothing a job could not. A note that is longer, or a record
 that fails, ends its windows as it ends a member's attempt: the window stays
 undecided and every later call to open, await or close one returns the cause.
-`world.replicas(&window)`
-says which replicas a window has terms of: every one alone, and those of the
-gangs that stand in a job.
+`world.replicas(&window)` says which replicas a window has terms of: all of
+them alone or in one gang, and those of the gangs that stand in a job of several.
+`world.coord_of(gang, slot)` maps a job member's report to its coordinate. A
+process alone reports for all its coordinates at once.
 
 What a program gets wrong about its windows it gets wrong in every attempt,
 so the process is refused, with status 78 and no restart, alone and in a job
@@ -267,8 +336,8 @@ without a refusal. A program whose step failed leaves with that error, and
 does not finish first.
 
 A window is committed when every process holds its results, computed from the
-window's version, and only a committed window is applied. A gang that is lost
-inside a window makes it void: its sums may be short of that replica's share,
+window's version, and only a committed window is applied. A spoke gang lost
+inside a window makes it void: its sums may be partial,
 and the program computes the window again under the next number. A window
 that is opened without the lost gang has the sums of the replicas that are
 left: what an owner of everything computes when the lost replica's samples
@@ -342,20 +411,17 @@ value would find there, however the value is cut.
   on [one machine](../runtime/gangs.md#limits). Each opens the device
   its program chooses, and a launcher's setting
   [can name one](../runtime/gangs.md#write-a-program-for-a-gang).
-- **Between gangs only the sum of an input's cotangent crosses**, inside a
-  window, and a window carries one run. Anything else that would cross
+- **Between gangs only named weights from gang 0 and sums of input cotangents
+  cross**, inside a window, and a window carries one run. Anything else that would cross
   refuses the process. In a `World` of one gang, or of a
   process alone, the replicas hand their shares to each other as its slices
-  do. A process alone has windows of its own. One gang has none, however
-  many processes it has, and refuses one: its members have no way to tell
-  each other what they found. A gang that was lost joins again only when the
+  do. A gang that was lost joins again only when the
   program [takes it back](#replicas-in-gangs). A `World` weighs nothing:
   `world.replicas(&window)` says which replicas a window is left with, and
   the [training driver](../training/mesh-training.md#what-the-driver-settles)
-  weighs their samples. Replicas in gangs have run as three gangs of two
-  members, in F64 and F32: on the CPU, and
-  [on a CUDA card and a HIP card](../training/mesh-training.md#replicas-on-other-devices)
-  where they train.
+  weighs their samples. The rotating reduction has run on the CPU. See
+  [replicas on other devices](../training/mesh-training.md#replicas-on-other-devices)
+  for the scope of the CUDA and HIP measurements.
 - **A gang carries one run at a time.** A `LocalExchange` keeps several
   passes in flight apart by their keys. Between two members of a gang one
   transfer moves each way at a time, so a second run in flight can ask for
@@ -364,15 +430,15 @@ value would find there, however the value is cut.
 - **A split sum is added in another order.** Two owners agree with one owner
   within rounding, not bit for bit. The forward pass of a World of one,
   `MeshShape::ONE`, is the plain arithmetic bit for bit.
-- **A short list of operations.** `silu`, `add`, `mul`, `linear`,
-  `linear_partial`, `sum_squares`, `weighted_mean`, `max_with_index`, the
-  five transitions and the two draws. There is no reshape, indexing,
-  normalization or attention on a mesh value.
+- **Local operations** return one dense value. Inputs are dense or frozen
+  Q8_0 matrices held by whole rows, with no change of placement. The operation
+  must support the local formats and device and owns any decoding. There
+  are no built-in mesh operations for normalization or attention. The
+  [Qwen3.5 decoder](../training/mesh-training.md#qwen35-text-on-slices)
+  declares its own. Multi-axis cotangent routes are checked on CPU only.
 - **An input is never a partial.** A region takes replicas, shards and pinned
   values, and may hand back a `MeshPartial`. A `MeshMean` and a `MeshMax` are
   reduced inside the region.
-- **One transition per cotangent.** A use whose cotangent is spread otherwise
-  than its value's along two mesh axes is refused in the dry run.
 - **Four kinds of partial.** A sum and a sum of squares add to their own
   kind only. A weighted mean and a maximum take nothing but `all_reduce` and
   `reduce_scatter`. A total weight of zero divides by zero as it does for one
@@ -382,8 +448,8 @@ value would find there, however the value is cut.
   owner while it chooses, and `reduce_scatter` of a maximum sends what
   `all_reduce` sends before each coordinate keeps its pieces. The maximum uses
   only operations the CPU, CUDA and HIP have, and has run on the CPU.
-- **Checked on the CPU**, with F64, F32 and BF16 values. On cards three cases
-  are tested: a block like the one above in F32 as a
+- **Checked on the CPU**, with F64, F32 and BF16 values. Card tests include
+  a small BF16 Qwen3.5 training window and a block like the one above in F32 as a
   [gang](../runtime/gangs.md#limits), with CUDA at slot 0 and HIP at slot 1,
   a value of several chunks handed between those two cards either way,
   and a job that trains such a block in F32 and F64 with

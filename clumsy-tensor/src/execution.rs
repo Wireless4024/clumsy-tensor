@@ -169,11 +169,28 @@ async fn binary_on_owner<Op: 'static>(op: &Op, operation: &'static str, values: 
     capture.finish(result)
 }
 
+/// Whether the registered Tensor addition can combine two terms and keep
+/// the result in the same dtype. This says nothing about device images.
+pub(crate) fn supports_add(dtype: crate::DType) -> bool {
+    use clumsy_compute::ops::Add;
+    macro_rules! dispatch {
+        ($($dtype:pat => $ty:ty),+ $(,)?) => {
+            match dtype {
+                $($dtype => <Add as Binary<$ty, $ty>>::output_dtype() == Some(dtype),)+
+                _ => false,
+            }
+        };
+    }
+    crate::capabilities::runtime_scalars!(dispatch)
+}
+
 // Method-only specialization bridges ordered runtime dtype pairs to BinaryOp<T, R>.
 // There is no per-operation table or specialized associated type. Operator
 // TYPES remain 'static; no specialization on erased borrowed lifetimes.
 // https://rust-lang.github.io/rfcs/1210-impl-specialization.html
 trait Binary<T: TensorElement, R: TensorElement> {
+    fn output_dtype() -> Option<crate::DType>;
+
     // None requests input preparation after all typed checks, before execution.
     fn apply<'a>(
         &'a self,
@@ -184,6 +201,10 @@ trait Binary<T: TensorElement, R: TensorElement> {
     ) -> Result<Option<BinaryOutput<'a>>>;
 }
 impl<T: TensorElement, R: TensorElement, Op: 'static> Binary<T, R> for Op {
+    default fn output_dtype() -> Option<crate::DType> {
+        None
+    }
+
     default fn apply<'a>(
         &'a self,
         operation: &'static str,
@@ -205,6 +226,10 @@ where
     Op: BinaryOp<T, R> + 'static,
     Op::Output: TensorElement,
 {
+    fn output_dtype() -> Option<crate::DType> {
+        Some(Op::Output::DTYPE)
+    }
+
     fn apply<'a>(
         &'a self,
         _operation: &'static str,

@@ -24,6 +24,7 @@ use clumsy_tensor::mesh::{
     Decided,
     MeshAxis,
     MeshCoord,
+    RegionInputs,
     Run,
     Spread,
     ValueLabel,
@@ -55,7 +56,15 @@ use super::log::{
 };
 #[cfg(feature = "fastrace")]
 use super::tracing;
-use crate::optim::all_finite;
+use super::{
+    refused,
+    refusing,
+};
+use crate::optim::{
+    GradientBytes,
+    PreparedStep,
+    all_finite,
+};
 use crate::{
     AdamW,
     DType,
@@ -68,41 +77,18 @@ use crate::{
 
 const REPLICA: MeshAxis = MeshAxis::Replica;
 
-/// An error of the program's own, which another attempt would meet again in every process. A
-/// member of a job that leaves with one ends the job, and no gang is started again for it.
-fn refused(reason: String) -> Error {
-    gang::Refusal::new(reason).into()
-}
-
-/// `made`, with an error of it [refused](gang::Refusal): what is wrong with what a program
-/// hands its driver is wrong the same way in every attempt.
-fn refusing<T>(made: Result<T>) -> Result<T> {
-    made.map_err(|error| match error.is::<gang::Refusal>() {
-        true => error,
-        false => refused(format!("{error:#}")),
-    })
-}
-
 /// How many bytes the loss of a step takes at most in what a process says of its window: the
 /// longest an `f64` and a `u64` are written.
 const LOSS_SAID: usize = 56;
 
-/// Refuse a mesh of these extents whose processes have no room for what a driver has them
-/// say of a window. A report is shorter the more replicas a mesh has, in a job and alone
-/// alike. The longest a driver says is the loss of a step, or, when it `keeps` checkpoints,
-/// the hash of what a coordinate holds. A longer report would end the process that says it
-/// in the window it is said in.
-fn roomy([replicas, stages, slices]: [u32; 3], keeps: bool) -> Result<()> {
+/// Reports get shorter with more replicas. A loss is the longest report;
+/// a checkpoint sends only the digest, not a coordinate or a list of ranges.
+fn roomy(replicas: u32) -> Result<()> {
     let holds = gang::report_note_max(replicas);
-    let held = match keeps {
-        true => lineage::Said::longest(stages, slices),
-        false => 0,
-    };
-    let longest = LOSS_SAID.max(held);
     ensure!(
-        longest <= holds,
+        LOSS_SAID <= holds,
         "a mesh of {replicas} replicas leaves what a process says of a window {holds} bytes, and this driver says \
-         up to {longest}"
+         up to {LOSS_SAID}"
     );
     Ok(())
 }
@@ -114,7 +100,6 @@ pub struct Seat<T> {
     model: VarStore,
     state: VarStore,
     optimizer: AdamW<T>,
-    kept: RefCell<Kept>,
 }
 
 /// What one window leaves at a seat.
@@ -122,8 +107,6 @@ pub struct Seat<T> {
 struct Kept {
     /// Whether the run of the window was sent back.
     returned: bool,
-    /// The cotangent of each parameter the seat's optimizer updates, by its name.
-    cotangents: Box<[(Box<str>, Tensor)]>,
     loss: Option<(f64, u64)>,
     /// A cotangent or a loss here is not finite.
     veto: bool,
@@ -173,7 +156,6 @@ impl<T: OptimizerElement + Serialize + DeserializeOwned> Seat<T> {
             model,
             state,
             optimizer,
-            kept: RefCell::default(),
         })
     }
 }
@@ -206,8 +188,8 @@ pub struct Settled {
     pub verdict: Decision,
     /// Where the run stands after the window.
     pub at: Position,
-    /// The sum of the losses the coordinates said and the number of samples it is over, for a
-    /// committed window in which any said one.
+    /// The summed loss and sample count of the replicas that reported a loss, once per
+    /// replica. Only a committed window can have one. See [`At::loss`].
     pub loss: Option<(f64, u64)>,
 }
 
@@ -300,6 +282,7 @@ enum CheckpointRead {
 struct Keeps {
     root: Box<Path>,
     epoch: u64,
+    owners: lineage::Owners,
 }
 
 /// How the process that opens the windows takes back the gangs that ask.
@@ -333,11 +316,16 @@ struct Said {
     loss: Option<(f64, u64)>,
 }
 
-/// The losses of `said`, added in their order. Nothing when nobody said one, and nothing for
-/// a sum that is not finite, which a note has no way to say.
-fn total(said: impl IntoIterator<Item = Option<(f64, u64)>>) -> Option<(f64, u64)> {
+/// Each replica reports its whole loss. Use its first reporting coordinate, in mesh
+/// order both locally and on the wire. Every coordinate still has a veto.
+fn total(said: impl IntoIterator<Item = (u32, Option<(f64, u64)>)>) -> Option<(f64, u64)> {
     let mut all = None;
-    for (sum, count) in said.into_iter().flatten() {
+    let mut previous = None;
+    for (replica, loss) in said {
+        let Some((sum, count)) = loss else { continue };
+        if previous.replace(replica) == Some(replica) {
+            continue;
+        }
         let (so_far, counted): (f64, u64) = all.unwrap_or((0.0, 0));
         all = Some((so_far + sum, counted.saturating_add(count)));
     }
@@ -405,6 +393,14 @@ fn takes(world: &World, samples: &ValueLabel, axis: usize) -> Result<Box<[u64]>>
         "the samples are a value of another mesh than the World's"
     );
     let replicas = mesh.extent(REPLICA);
+    for other in [MeshAxis::Slice, MeshAxis::Stage] {
+        if let Some(Spread::Shard { tensor_axis, .. }) = samples.layout.spread(other)
+            && *tensor_axis == axis
+            && mesh.extent(other) > 1
+        {
+            bail!("the samples are cut along {other:?}: only replicas take different samples");
+        }
+    }
     let takes: Box<[u64]> = match samples.layout.spread(REPLICA) {
         Some(Spread::Shard { tensor_axis, pieces }) => {
             ensure!(
@@ -461,7 +457,8 @@ impl<'w, T: OptimizerElement + Serialize + DeserializeOwned> Trainer<'w, T> {
     /// `samples` is the label of the row's input of samples, which are counted along its
     /// tensor axis `axis`. A replica takes as many samples in a window as it holds of that
     /// value, so the label the row was derived from is also what cuts the data. A mesh of one
-    /// replica takes the whole axis.
+    /// replica takes the whole axis. Only the replica axis may split the samples: slices
+    /// and stages of a replica work on the same range.
     ///
     /// Every optimizer has taken as many steps as `from` has versions. What is wrong with the
     /// seats, the samples or the start is [refused](gang::Refusal): another attempt would be
@@ -480,7 +477,8 @@ impl<'w, T: OptimizerElement + Serialize + DeserializeOwned> Trainer<'w, T> {
             met: false,
             stepped: false,
         };
-        let made = roomy(extents(world), false).and_then(|()| Self::seated(world, seats, samples, axis, from, source));
+        let made =
+            roomy(world.mesh().extent(REPLICA)).and_then(|()| Self::seated(world, seats, samples, axis, from, source));
         refusing(made)
     }
 
@@ -553,13 +551,6 @@ impl<'w, T: OptimizerElement + Serialize + DeserializeOwned> Trainer<'w, T> {
         if let Some(stray) = seats.first() {
             bail!("this process does not run {}, and was given a seat for it", stray.coord);
         }
-        for seat in &placed {
-            ensure!(
-                seat.optimizer.parameters().active_len() > 0,
-                "the optimizer at {} updates no parameter",
-                seat.coord
-            );
-        }
         let trainer = Self {
             world,
             seats: placed.into(),
@@ -587,9 +578,12 @@ impl<'w, T: OptimizerElement + Serialize + DeserializeOwned> Trainer<'w, T> {
     /// process that runs every coordinate also holds every value the checkpoint does. An epoch
     /// without a base starts at sample 0 and at the version its optimizers have counted to.
     ///
-    /// A seat that holds a value that is encoded and described as held of a value is
-    /// [refused](gang::Refusal) here: a checkpoint cuts dense values only, and the first one
-    /// asked of the driver would be refused after the training up to it. So is a mesh whose
+    /// A seat can own any subset of the selection, including no parameters.
+    /// Each seat declares its ranges before the World starts. A job checks the
+    /// combined coverage of a restore at its first window, before doing work.
+    ///
+    /// Checkpoints cut dense values and frozen Q8_0 rows only. Other encoded
+    /// cuts are [refused](gang::Refusal) here. So is a mesh whose
     /// reports have no room for the loss of a step, or for the hash of what a coordinate
     /// holds in a checkpoint.
     ///
@@ -623,8 +617,8 @@ impl<'w, T: OptimizerElement + Serialize + DeserializeOwned> Trainer<'w, T> {
         axis: usize,
         lineage: &Lineage,
     ) -> Result<Self> {
-        roomy(extents(world), true)?;
-        let start = match lineage.base() {
+        roomy(world.mesh().extent(REPLICA))?;
+        let (start, checkpoint) = match lineage.base() {
             Some(base) => {
                 let checkpoint = Checkpoint::open(lineage.directory(), base.epoch, base.window)?;
                 ensure!(
@@ -635,14 +629,26 @@ impl<'w, T: OptimizerElement + Serialize + DeserializeOwned> Trainer<'w, T> {
                     lineage.epoch()
                 );
                 checkpoint.restore(&seats, world.epoch() == 0).await?;
-                checkpoint.position()
+                (checkpoint.position(), Some(checkpoint))
             }
             None => {
-                let first = seats.first().context("this process was given no seat")?;
-                Position {
-                    version: first.optimizer.step_count()?,
-                    cursor: 0,
-                }
+                let (first, others) = seats.split_first().context("this process was given no seat")?;
+                let version = first.optimizer.step_count()?;
+                let key = first.optimizer.record_key();
+                ensure!(
+                    others.iter().all(|seat| seat.optimizer.record_key() == key),
+                    "different AdamW metadata keys"
+                );
+                let records = seats
+                    .iter()
+                    .map(|seat| {
+                        seat.state
+                            .get_metadata(&key)
+                            .with_context(|| format!("no AdamW host metadata under {key}"))
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                AdamW::<T>::combined_record(records.iter().map(|record| record.as_ref()), version)?;
+                (Position { version, cursor: 0 }, None)
             }
         };
         let source = Source::World {
@@ -655,6 +661,7 @@ impl<'w, T: OptimizerElement + Serialize + DeserializeOwned> Trainer<'w, T> {
         trainer.kept = Some(Keeps {
             root: lineage.directory().into(),
             epoch: lineage.epoch(),
+            owners: lineage::Owners::register(world, lineage, &trainer.seats, checkpoint.as_ref())?,
         });
         Ok(trainer)
     }
@@ -821,7 +828,7 @@ impl<'w, T: OptimizerElement + Serialize + DeserializeOwned> Trainer<'w, T> {
     /// last step reached its bound waits for no window, so a checkpoint after the last step
     /// is asked of every process.
     ///
-    /// Each process of replica 0 writes the two stores of its seat, off the thread that
+    /// One holder writes each range, off the thread that
     /// serves its routes and within `within` of the process that opened the window. A
     /// process is idle to its launcher while it reads, hashes and writes its stores: a write
     /// ends at `within`, and a process that stalls while it reads or hashes is found only by
@@ -830,7 +837,7 @@ impl<'w, T: OptimizerElement + Serialize + DeserializeOwned> Trainer<'w, T> {
     /// judges a pass.
     ///
     /// The process that decides the window then sees that the parts are one state and that
-    /// every other replica holds the same, lists them, and marks the window in the ledger of
+    /// every other copy agrees, lists them, and marks the window in the ledger of
     /// the lineage. In a job it gives that up at the deadline of a pass, and is idle to its
     /// launcher until then: the line it writes in the log afterwards has the time of a pass
     /// of its own. What it finds wrong leaves the window without a mark and is the cause in
@@ -946,18 +953,22 @@ impl<'w, T: OptimizerElement + Serialize + DeserializeOwned> Trainer<'w, T> {
     async fn serving(&mut self, window: Rc<gang::Window>, within: Duration) -> Result<Saved> {
         let world = self.world;
         let number = window.number;
-        let keeps = self.kept.as_ref().ok_or_else(|| {
+        let keeps = self.kept.as_mut().ok_or_else(|| {
             refused(format!(
                 "window {number} takes a checkpoint, and this driver was built without a lineage to keep one in"
             ))
         })?;
         let identity = Identity {
             root: keeps.root.clone(),
+            optimizer: self.seats[0].optimizer.record_key(),
             epoch: keeps.epoch,
             window: number,
             at: self.at,
         };
-        let take = lineage::take(&self.seats, &identity, &mut self.room);
+        let replicas = world.replicas(&window);
+        keeps.owners.ready(world, &keeps.root, keeps.epoch)?;
+        let writers = keeps.owners.writers(&replicas)?;
+        let take = lineage::take(&self.seats, &identity, &mut self.room, &writers);
         let mut taken = match CheckpointRead::default() {
             CheckpointRead::Idle => world.idle(take).await??,
             CheckpointRead::Running => take.await?,
@@ -975,10 +986,9 @@ impl<'w, T: OptimizerElement + Serialize + DeserializeOwned> Trainer<'w, T> {
             cursor: self.at.cursor,
             kept: Err("".into()),
         };
-        let mesh = extents(world);
-        // A process of one coordinate says what it holds in its note. One that runs more
-        // compares them here.
-        let own: &[_] = if taken.digests.len() == 1 { &[] } else { &taken.digests };
+        // In a job the World identifies every report's author. A process
+        // alone has the full digests for all its coordinates here.
+        let own: &[_] = if world.epoch() == 0 { &taken.digests } else { &[] };
         let record = async |decided: &Decided<'_>| {
             let read = |(gang, slot, note): (u32, u32, &[u8])| {
                 let said = serde_json::from_slice::<lineage::Said>(note);
@@ -991,7 +1001,8 @@ impl<'w, T: OptimizerElement + Serialize + DeserializeOwned> Trainer<'w, T> {
                     Err("a process holds another version of the state than the window was opened on".into())
                 }
                 Ok(said) => {
-                    let publishing = lineage::publish(world, &identity, mesh, &said, own, world.pass_deadline());
+                    let publishing =
+                        lineage::publish::<T>(world, &identity, &writers, &said, own, world.pass_deadline());
                     #[cfg(feature = "fastrace")]
                     let publishing =
                         tracing::under(tracing::of_window("mesh.publish", number), publishing, tracing::kept);
@@ -1201,6 +1212,14 @@ impl<'w, T: OptimizerElement + Serialize + DeserializeOwned> Trainer<'w, T> {
         // The cut is derived from the gangs the window is sealed with, never sent: the note
         // was taken before they were sealed.
         let replicas = world.replicas(&window);
+        if let Some(keeps) = &mut self.kept {
+            keeps.owners.ready(world, &keeps.root, keeps.epoch)?;
+            if replicas.len() < self.takes.len() {
+                // Losing a gang voids the step. Missing a sole owner in a
+                // subsequent seal must not turn that into a partial update.
+                keeps.owners.writers(&replicas)?;
+            }
+        }
         let cut = replicas
             .iter()
             .map(|replica| [u64::from(*replica), self.takes[*replica as usize]]);
@@ -1234,7 +1253,9 @@ impl<'w, T: OptimizerElement + Serialize + DeserializeOwned> Trainer<'w, T> {
                 let read = |(gang, slot, note): (u32, u32, &[u8])| {
                     let said = serde_json::from_slice::<Said>(note);
                     let said = said.with_context(|| format!("the note of gang {gang}, slot {slot}"))?;
-                    Ok(said.loss)
+                    // A process alone sends one already totalled report.
+                    let replica = world.coord_of(gang, slot).map_or(0, |coord| coord.index(REPLICA));
+                    Ok((replica, said.loss))
                 };
                 total(decided.notes().map(read).collect::<Result<Vec<_>>>()?)
             } else {
@@ -1256,7 +1277,7 @@ impl<'w, T: OptimizerElement + Serialize + DeserializeOwned> Trainer<'w, T> {
                 loss = said
                     .with_context(|| format!("the note on the outcome of window {number}"))?
                     .loss;
-                apply(&mut self.seats, number).await?;
+                apply(&mut self.seats, found.steps, number).await?;
                 self.at.version += 1;
                 self.at.cursor += samples;
                 self.in_step()?;
@@ -1318,7 +1339,7 @@ impl<'w, T: OptimizerElement + Serialize + DeserializeOwned> Trainer<'w, T> {
                 !found.veto,
                 "the log says window {number} was committed, and this run finds in it what is not finite"
             );
-            apply(&mut self.seats, number).await?;
+            apply(&mut self.seats, found.steps, number).await?;
             loss = found.loss;
         }
         self.at = record.after();
@@ -1333,7 +1354,8 @@ impl<'w, T: OptimizerElement + Serialize + DeserializeOwned> Trainer<'w, T> {
 }
 
 /// What the coordinates of one process found in a window.
-struct Found {
+struct Found<T: OptimizerElement> {
+    steps: Box<[PreparedStep<T>]>,
     veto: bool,
     loss: Option<(f64, u64)>,
 }
@@ -1348,19 +1370,20 @@ async fn run<T: OptimizerElement + Serialize + DeserializeOwned>(
     cut: &[[u64; 2]],
     controls: StepControls<T>,
     each: &impl AsyncFn(&At<'_, T>) -> Result<()>,
-) -> Result<Found> {
+) -> Result<Found<T>> {
     let samples: u64 = cut.iter().map(|[_, count]| count).sum();
     ensure!(samples > 0, "window {pass} takes no sample");
     // One division, the same in every process: the seeds of a window are weighed alike.
     let weight = 1.0 / samples as f64;
     let mut ats = Vec::with_capacity(seats.len());
     for seat in seats {
-        *seat.kept.borrow_mut() = Kept::default();
         let replica = u64::from(seat.coord.index(REPLICA));
         let earlier = cut.iter().filter(|[held, _]| *held < replica);
         let from = cursor + earlier.map(|[_, count]| count).sum::<u64>();
         let count = cut.iter().find(|[held, _]| *held == replica).map(|[_, count]| *count);
         ats.push(At {
+            kept: RefCell::default(),
+            step: RefCell::default(),
             seat,
             pass,
             samples: from..from + count.unwrap_or(0),
@@ -1373,30 +1396,29 @@ async fn run<T: OptimizerElement + Serialize + DeserializeOwned>(
 
     let mut veto = false;
     let mut losses = Vec::with_capacity(ats.len());
-    for at in &ats {
-        let (coord, kept) = (at.seat.coord, at.seat.kept.borrow());
-        if !kept.returned {
+    let mut steps = Vec::with_capacity(ats.len());
+    for at in ats {
+        let (coord, kept) = (at.seat.coord, at.kept.into_inner());
+        let Some(step) = at.step.into_inner() else {
             return Err(refused(format!(
                 "{coord} sent nothing back in window {pass}: every coordinate hands its run to `At::backward`"
             )));
+        };
+        if let Some(name) = at.seat.optimizer.missing(&step) {
+            return Err(refused(format!(
+                "no cotangent came back for the parameter {name}, which the optimizer at {coord} updates: \
+                     the row must bind each trained input by name"
+            )));
         }
-        let selected = at.seat.optimizer.parameters();
-        for parameter in selected.iter().filter(|parameter| parameter.options().enabled) {
-            let name = parameter.name();
-            if !kept.cotangents.iter().any(|(known, _)| **known == *name) {
-                return Err(refused(format!(
-                    "no cotangent came back for the parameter {name}, which the optimizer at {coord} updates: \
-                     `At::backward` is told which input each parameter is"
-                )));
-            }
-        }
+        steps.push(step);
         // A replica the window has no term of says nothing of it.
         if at.weight.is_some() {
             veto |= kept.veto;
-            losses.push(kept.loss);
+            losses.push((coord.index(REPLICA), kept.loss));
         }
     }
     Ok(Found {
+        steps: steps.into(),
         veto,
         loss: total(losses),
     })
@@ -1404,17 +1426,14 @@ async fn run<T: OptimizerElement + Serialize + DeserializeOwned>(
 
 /// Take the step of the committed window `window` at every seat, with what its run left
 /// there.
-async fn apply<T: OptimizerElement + Serialize + DeserializeOwned>(seats: &mut [Seat<T>], window: u64) -> Result<()> {
-    for seat in seats {
-        let kept = core::mem::take(seat.kept.get_mut());
-        let held = |name: &str| {
-            let found = kept.cotangents.iter().find(|(known, _)| **known == *name);
-            found.map(|(_, cotangent)| cotangent.clone())
-        };
+async fn apply<T: OptimizerElement + Serialize + DeserializeOwned>(
+    seats: &mut [Seat<T>],
+    steps: Box<[PreparedStep<T>]>,
+    window: u64,
+) -> Result<()> {
+    for (seat, step) in seats.iter_mut().zip(steps) {
         let updated = seat.optimizer.parameters().active_len();
-        let taken = (seat.optimizer)
-            .step_with(async |parameter| Ok(held(parameter.name())))
-            .await?;
+        let taken = seat.optimizer.commit(step).await?;
         ensure!(
             taken == updated,
             "window {window} is committed, and the optimizer at {} took {taken} of its {updated} updates",
@@ -1437,7 +1456,9 @@ async fn weighed(seed: &Tensor, weight: f64) -> Result<Tensor> {
 }
 
 /// One coordinate's part in one window, as [`Trainer::step`] hands it to the program.
-pub struct At<'a, T> {
+pub struct At<'a, T: OptimizerElement> {
+    kept: RefCell<Kept>,
+    step: RefCell<Option<PreparedStep<T>>>,
     seat: &'a Seat<T>,
     pass: u64,
     samples: Range<u64>,
@@ -1450,6 +1471,16 @@ pub struct At<'a, T> {
 impl<T: OptimizerElement + Serialize + DeserializeOwned> At<'_, T> {
     pub fn coord(&self) -> MeshCoord {
         self.seat.coord
+    }
+
+    /// Bind named inputs to this seat's weights, leaving the program to supply only its
+    /// other operands. See [`inputs`](super::inputs).
+    pub fn inputs<P: RegionInputs<Option<Tensor>>>(
+        &self,
+        plan: &clumsy_tensor::mesh::SemanticPlan,
+        operand: impl FnMut(usize) -> Result<Option<Tensor>>,
+    ) -> Result<P> {
+        super::inputs(plan, self.coord(), &self.seat.model, operand)
     }
 
     /// The pass to follow the row under: the window's number. It is not a count of steps: a
@@ -1471,19 +1502,27 @@ impl<T: OptimizerElement + Serialize + DeserializeOwned> At<'_, T> {
         self.controls
     }
 
-    /// Say the sum of the losses of `count` samples this coordinate computed. The window's
-    /// loss is the sum over every coordinate that says one, in the order of the coordinates,
-    /// so a loss that every slice of a replica holds is said at one of them. A sum that is not
-    /// finite vetoes the window.
-    pub fn loss(&self, sum: f64, count: u64) {
+    /// Report a summed loss over [`Self::samples`]. Multiple calls at one coordinate
+    /// contribute to the same sum. If several coordinates hold it, report it at any
+    /// or all of them. The first reporting coordinate of each replica in mesh order
+    /// supplies its loss once; a nonfinite sum at **any** coordinate vetoes the window.
+    pub fn loss(&self, sum: f64) {
         if self.weight.is_none() {
             return;
         }
-        let mut kept = self.seat.kept.borrow_mut();
-        let (so_far, counted) = kept.loss.unwrap_or((0.0, 0));
+        let mut kept = self.kept.borrow_mut();
+        let (so_far, _) = kept.loss.unwrap_or_default();
         let sum = so_far + sum;
         kept.veto |= !sum.is_finite();
-        kept.loss = Some((sum, counted.saturating_add(count)));
+        kept.loss = Some((sum, self.samples.end - self.samples.start));
+    }
+
+    /// Prepared gradient payload by location after [`Self::backward`], zero before it.
+    pub fn gradient_bytes(&self) -> GradientBytes {
+        self.step
+            .borrow()
+            .as_ref()
+            .map_or_else(GradientBytes::default, PreparedStep::gradient_bytes)
     }
 
     /// Send the seeds of `run` back, and keep what returns for the optimizer of this
@@ -1494,17 +1533,25 @@ impl<T: OptimizerElement + Serialize + DeserializeOwned> At<'_, T> {
     /// the window takes over all its replicas, so the program weighs nothing itself. A
     /// coordinate of a replica the window has no term of sends none.
     ///
-    /// `parameters` says which parameter each input of the row is, by the name the seat's
-    /// optimizer knows it under, and nothing for an input that is not trained. A window
-    /// carries one run, so a coordinate calls this once in each.
-    pub async fn backward<const I: usize, const O: usize>(
+    /// Named inputs in the agreed row identify the parameters. Only the coordinates that
+    /// store them keep their cotangents. A window carries one run, so call this once in each.
+    ///
+    /// `gpu_gradient_budget` is the number of bytes this seat may keep on CUDA or HIP
+    /// through the verdict, **in addition** to the memory needed with host staging.
+    /// Divide available space among seats sharing a card. Each completed gradient
+    /// that fits spends its entire backing size; the others go to host RAM. Pass zero
+    /// for host staging only. CPU and other providers always hold gradients on the host.
+    pub async fn backward<I: RegionInputs, const O: usize>(
         &self,
         run: Run<I, O>,
         seeds: [Option<Tensor>; O],
-        parameters: [Option<&str>; I],
+        mut gpu_gradient_budget: u64,
     ) -> Result<()> {
         let (coord, pass) = (self.seat.coord, self.pass);
-        let again = core::mem::replace(&mut self.seat.kept.borrow_mut().returned, true);
+        if run.coord() != coord || run.pass() != pass {
+            return Err(refused(format!("the run is not for {coord} in window {pass}")));
+        }
+        let again = core::mem::replace(&mut self.kept.borrow_mut().returned, true);
         if again {
             return Err(refused(format!(
                 "{coord} sends a second run back in window {pass}, and a window carries one"
@@ -1518,31 +1565,38 @@ impl<T: OptimizerElement + Serialize + DeserializeOwned> At<'_, T> {
                 }
             }
         }
-        let returned = run.backward(sent).await?;
-
         let selected = self.seat.optimizer.parameters();
-        let mut cotangents: Vec<(Box<str>, Tensor)> = Vec::new();
-        let mut veto = false;
-        for (input, name) in parameters.iter().enumerate() {
-            let Some(name) = name else { continue };
+        let mut updates = vec![None; run.plan().inputs()];
+        for (input, update) in updates.iter_mut().enumerate() {
+            let Some(binding) = run.plan().binding(input) else {
+                continue;
+            };
+            let name = &*binding.name;
+            let stored = &run.plan().values()[input];
+            if !stored.tracked || !stored.label.layout.holds(coord) {
+                continue;
+            }
             let Ok(parameter) = selected.get(name) else {
                 return Err(refused(format!(
                     "input {input} is said to be the parameter {name}, which the optimizer at {coord} does not hold"
                 )));
             };
-            if !parameter.options().enabled {
-                continue;
+            let variable = parameter.variable();
+            refusing(super::parameter::check_variable(variable, name, stored, coord))?;
+            if !run.tracks_input(input, variable.tensor()) {
+                return Err(refused(format!("input {input} is not the parameter {name} at {coord}")));
             }
+            // An optimizer exclusion skips the update, not the input's autograd history.
+            if parameter.options().enabled {
+                *update = Some(parameter);
+            }
+        }
+        let optimizer = &self.seat.optimizer;
+        let mut step = optimizer.prepare_step(self.controls)?;
+        let mut veto = false;
+        run.backward_with(sent, async |input, cotangent| {
+            let Some(parameter) = updates[input] else { return Ok(()) };
             let name = parameter.name();
-            if cotangents.iter().any(|(known, _)| **known == *name) {
-                return Err(refused(format!("two inputs are said to be the parameter {name}")));
-            }
-            let Some(cotangent) = &returned[input] else {
-                return Err(refused(format!(
-                    "nothing came back for input {input} at {coord}, which is the parameter {name}: its optimizer \
-                     updates it, so the row tracks it"
-                )));
-            };
             let held = parameter.variable().tensor();
             if !cotangent.layout().dims().eq(held.layout().dims()) {
                 let (came, holds): (Vec<_>, Vec<_>) =
@@ -1568,14 +1622,16 @@ impl<T: OptimizerElement + Serialize + DeserializeOwned> At<'_, T> {
             // What a replica the window has no term of receives is the sum of the others'
             // terms, which they check themselves.
             if self.weight.is_some() {
-                let finite = all_finite(cotangent).await;
+                let finite = all_finite(&cotangent).await;
                 veto |= !finite.with_context(|| format!("the cotangent of the parameter {name} at {coord}"))?;
             }
-            cotangents.push((name.into(), cotangent.clone()));
-        }
-        let mut kept = self.seat.kept.borrow_mut();
-        kept.cotangents = cotangents.into();
-        kept.veto |= veto;
+            optimizer
+                .stage(&mut step, name, &cotangent, &mut gpu_gradient_budget)
+                .await
+        })
+        .await?;
+        *self.step.borrow_mut() = Some(step);
+        self.kept.borrow_mut().veto |= veto;
         Ok(())
     }
 }
@@ -1601,19 +1657,10 @@ mod tests {
         });
         assert_eq!(longest.unwrap().len(), LOSS_SAID);
         // 53 replicas leave a report that many bytes, and one more does not.
-        roomy([53, 1, 1], false).unwrap();
-        roomy([53, 9, 9], true).unwrap();
-        let told = roomy([54, 1, 1], false).unwrap_err().to_string();
+        roomy(53).unwrap();
+        let told = roomy(54).unwrap_err().to_string();
         assert!(
             told.contains("a mesh of 54 replicas leaves") && told.contains("55 bytes"),
-            "{told}"
-        );
-        // A driver that keeps checkpoints says the hash of a coordinate with the numbers of its
-        // stage and slice, which take more room the more digits they have.
-        roomy([53, 10_000_000, 10], false).unwrap();
-        let told = roomy([53, 10_000_000, 10], true).unwrap_err().to_string();
-        assert!(
-            told.contains("a mesh of 53 replicas leaves") && told.contains("up to 57"),
             "{told}"
         );
     }

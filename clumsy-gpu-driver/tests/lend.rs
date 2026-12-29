@@ -157,6 +157,7 @@ fn filled_by_a_borrower<B: Vendor>(borrower: &str) -> Outcome {
     let (slab, lent) = stream.lend((5 << 20) + 4096)?;
     assert!(lent.bytes >= (5 << 20) + 4096);
     assert_eq!(slab.len(), lent.bytes);
+    assert_eq!(stream.context().take_allocation_peak(), lent.bytes);
     let (child, mut talk) = started(&stream, borrower, "fills", lent)?;
     talk.hear(b'd')?;
     left_well(child)?;
@@ -267,6 +268,7 @@ fn borrower<B: Vendor>() -> Outcome {
     );
     // SAFETY: the lender's own description of the memory behind the descriptor.
     let slot = unsafe { stream.borrow(&Lent { descriptor, bytes })? };
+    assert_eq!(stream.context().take_allocation_peak(), 0, "the lender owns the slab");
     let release = |slot| {
         drop(slot);
         stream.synchronize()

@@ -112,6 +112,7 @@ use std::path::Path;
 mod delta;
 mod dspark;
 pub mod image;
+pub mod mesh;
 mod mtp;
 mod speculator;
 use crate::draft_layer::{
@@ -1549,12 +1550,12 @@ impl Model {
         let attached_layers =
             matches!((inputs, speculation.as_ref()), (DraftInputs::Layers(ids), Some(block)) if ids == block.layers);
         let mut start = 0;
-        let mut run = async |cluster: usize, mut hidden: Tensor| -> Result<Tensor> {
+        let mut run = async |cluster: usize, hidden: Tensor| -> Result<Tensor> {
             let end = match &model.streaming {
                 Some(plan) => start + plan.clusters[cluster].groups().len(),
                 None => model.layers.len(),
             };
-            for index in start..end {
+            let hidden = layer_stack(hidden, start..end, async |index, hidden| {
                 let layer = &model.layers[index];
                 let past = lanes
                     .iter()
@@ -1618,7 +1619,7 @@ impl Model {
                         })
                         .await?
                 };
-                hidden = output;
+                let hidden = output;
                 if let Some(slots) = &mut tapped {
                     layer.capture_output(&hidden, slots);
                 }
@@ -1685,7 +1686,9 @@ impl Model {
                 if trim {
                     model.placement.trim_evictable().await?;
                 }
-            }
+                Ok(hidden)
+            })
+            .await?;
             start = end;
             Ok(hidden)
         };
@@ -1822,11 +1825,11 @@ struct PlacedLayer {
     layout: WeightLayout,
     body: Layer,
 }
-struct Layer {
-    input_norm: Norm,
-    post_norm: Norm,
-    mixer: Mixer,
-    mlp: GatedMlp,
+struct Layer<N = Norm, M = Mixer, F = GatedMlp> {
+    input_norm: N,
+    post_norm: N,
+    mixer: M,
+    mlp: F,
 }
 // Layer weights dominate storage; retain direct ownership of either mixer.
 #[allow(clippy::large_enum_variant)]
@@ -1896,6 +1899,41 @@ impl PlacedLayer {
         Ok(output)
     }
 }
+// A rolling execution runs this fold once per cluster. A training region
+// runs the whole stack; the order and the two residual joins are identical.
+async fn layer_stack<V>(
+    mut hidden: V,
+    layers: std::ops::Range<usize>,
+    mut apply: impl AsyncFnMut(usize, V) -> Result<V>,
+) -> Result<V> {
+    for index in layers {
+        hidden = apply(index, hidden).await?;
+    }
+    Ok(hidden)
+}
+
+impl<N, M, F> Layer<N, M, F> {
+    // Resident layers can pass a packed ProjectionInput and carry cache
+    // state. For a mesh each projection returns its complete sum, including
+    // any shared bias. Neither binding chooses where the residual goes.
+    async fn block<V, P, S, O>(
+        &self,
+        input: &V,
+        observe: &mut O,
+        normalize: impl AsyncFn(&N, &V) -> Result<P>,
+        mix: impl AsyncFnOnce(&M, P, &mut O) -> Result<(V, S)>,
+        feed_forward: impl AsyncFnOnce(&F, P, &mut O) -> Result<V>,
+        add: impl AsyncFn(&V, &V) -> Result<V>,
+    ) -> Result<(V, S)> {
+        let x = normalize(&self.input_norm, input).await?;
+        let (mixed, state) = mix(&self.mixer, x, observe).await?;
+        let hidden = add(input, &mixed).await?;
+        let x = normalize(&self.post_norm, &hidden).await?;
+        let mlp = feed_forward(&self.mlp, x, observe).await?;
+        Ok((add(&hidden, &mlp).await?, state))
+    }
+}
+
 impl Layer {
     async fn build(
         v: &VarBuilder,
@@ -1908,7 +1946,9 @@ impl Layer {
             input_norm: Norm::ordinary(c.norm, v.pp("input_layernorm"), layout).await?,
             post_norm: Norm::ordinary(c.norm, v.pp("post_attention_layernorm"), layout).await?,
             mixer: if c.decoder.layer_types[index].as_ref() == "full_attention" {
-                Mixer::Attention(Attention::load(v.pp("self_attn"), &c.attention, layout).await?)
+                Mixer::Attention(
+                    Attention::load(v.pp("self_attn"), &c.attention, layout, c.attention.attention_bias).await?,
+                )
             } else {
                 Mixer::Delta(Delta::load(v.pp("linear_attn"), &c.delta, delta_dtypes, layout).await?)
             },
@@ -1927,43 +1967,52 @@ impl Layer {
         observe: &mut impl FnMut(&str, &Tensor),
         rows: Option<&mut Rows>,
     ) -> Result<(Tensor, Option<Vec<RecurrentState>>)> {
-        let normalized = self.input_norm.projection(input, rotary.cached_decode).await?;
-        let (mixed, state) = normalized
-            .project(async |normalized| {
-                observe(&format!("model.layers.{index}.input_layernorm.output"), normalized);
-                match &self.mixer {
-                    Mixer::Attention(attention) => Ok((
-                        attention.forward(normalized, history, rotary, &c.attention).await?,
-                        None,
-                    )),
-                    Mixer::Delta(delta) => {
-                        let (output, state) = delta
-                            .forward(normalized, counts, past, &c.delta, index, observe, rows)
-                            .await?;
-                        Ok((output, Some(state)))
-                    }
-                }
-            })
-            .await?;
-        let mixer = if matches!(&self.mixer, Mixer::Attention(_)) {
-            "self_attn.o_proj"
-        } else {
-            "linear_attn.out_proj"
-        };
-        observe(&format!("model.layers.{index}.{mixer}.output"), &mixed);
-        let hidden = input.add(&mixed).await?;
-        let normalized = self.post_norm.projection(&hidden, rotary.cached_decode).await?;
-        let mlp = normalized
-            .project(async |normalized| {
-                observe(
-                    &format!("model.layers.{index}.post_attention_layernorm.output"),
-                    normalized,
-                );
-                self.mlp.forward(normalized).await
-            })
-            .await?;
-        observe(&format!("model.layers.{index}.mlp.down_proj.output"), &mlp);
-        Ok((hidden.add(&mlp).await?, state))
+        self.block(
+            input,
+            observe,
+            async |norm, x| norm.projection(x, rotary.cached_decode).await,
+            async |mixer, normalized: ProjectionInput, observe| {
+                let (mixed, state) = normalized
+                    .project(async |normalized| {
+                        observe(&format!("model.layers.{index}.input_layernorm.output"), normalized);
+                        match mixer {
+                            Mixer::Attention(attention) => Ok((
+                                attention.forward(normalized, history, rotary, &c.attention).await?,
+                                None,
+                            )),
+                            Mixer::Delta(delta) => {
+                                let (output, state) = delta
+                                    .forward(normalized, counts, past, &c.delta, index, observe, rows)
+                                    .await?;
+                                Ok((output, Some(state)))
+                            }
+                        }
+                    })
+                    .await?;
+                let mixer = if matches!(mixer, Mixer::Attention(_)) {
+                    "self_attn.o_proj"
+                } else {
+                    "linear_attn.out_proj"
+                };
+                observe(&format!("model.layers.{index}.{mixer}.output"), &mixed);
+                Ok((mixed, state))
+            },
+            async |mlp, normalized: ProjectionInput, observe| {
+                let mlp = normalized
+                    .project(async |normalized| {
+                        observe(
+                            &format!("model.layers.{index}.post_attention_layernorm.output"),
+                            normalized,
+                        );
+                        mlp.forward(normalized).await
+                    })
+                    .await?;
+                observe(&format!("model.layers.{index}.mlp.down_proj.output"), &mlp);
+                Ok(mlp)
+            },
+            Tensor::add,
+        )
+        .await
     }
 }
 
@@ -1976,7 +2025,7 @@ struct Attention {
     key_norm: Norm,
 }
 impl Attention {
-    async fn load(v: VarBuilder, c: &AttentionConfig, layout: WeightLayout) -> Result<Self> {
+    async fn load(v: VarBuilder, c: &AttentionConfig, layout: WeightLayout, output_bias: bool) -> Result<Self> {
         let h = c.hidden_size;
         let d = c.head_dim;
         let q = c
@@ -1997,7 +2046,7 @@ impl Attention {
             .await?,
             key: linear_b(h, kv, c.attention_bias, v.pp("k_proj")).await?,
             value: linear_b(h, kv, c.attention_bias, v.pp("v_proj")).await?,
-            output: linear_b(q, h, c.attention_bias, v.pp("o_proj")).await?,
+            output: linear_b(q, h, output_bias, v.pp("o_proj")).await?,
             query_norm: Norm::ordinary(
                 RmsConfig {
                     hidden_size: d,

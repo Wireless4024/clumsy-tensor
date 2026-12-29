@@ -167,7 +167,12 @@ impl<'a> ResidentLoading<'a> {
                 }
                 Ok(None)
             }
-            LoadMode::Training => Ok(Some(placement.materialize_training().await?)),
+            LoadMode::Training => {
+                if let Some(selection) = &options.full_rank {
+                    placement.select_full_rank(selection)?;
+                }
+                Ok(Some(placement.materialize_training().await?))
+            }
         }
     }
 }
