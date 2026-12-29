@@ -1961,10 +1961,10 @@ impl Layer {
         })
     }
     // Returns one erased future per layer call. A layer future holds every
-    // future it awaits, down to the kernel launch, and each caller up to the
-    // entry point holds the layer future in turn. With tracing and every
-    // backend enabled, that single type nests deeper than rustc's layout
-    // query limit; boxing here splits the nest near its middle.
+    // future it awaits, down to the kernel launch. Left unboxed, each caller
+    // up to the entry point holds it in turn, and in the widest build
+    // (tracing, GGML and every backend) that single type nests deeper than
+    // rustc's layout query limit. Boxing here cuts it in two.
     fn forward<'a>(
         &'a self,
         input: &'a Tensor,
