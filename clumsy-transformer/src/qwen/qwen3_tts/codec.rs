@@ -123,8 +123,7 @@ impl Decoder {
         device: Device,
         options: LoadOptions,
     ) -> Result<Self> {
-        let policy =
-            crate::model::ComponentWeights::speech(options.mode, options.lora, options.adapter.as_ref()).await?;
+        let policy = crate::model::ComponentWeights::speech(options.mode, options.lora, options.adapter)?;
         Self::from_archive_admitted(config, source, device, options.resident, policy, |_| Ok(())).await
     }
     pub(crate) async fn from_archive_admitted(

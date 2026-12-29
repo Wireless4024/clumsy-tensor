@@ -116,12 +116,10 @@ impl Embedder {
         options: LoadOptions,
     ) -> Result<Model> {
         let batch = Batch::new(&self.config, inputs, dimensions, &options)?;
-        let mut policy = crate::model::ComponentWeights::default();
-        if let Some(adapter) = &self.adapter {
-            let (config, factors) = adapter.read().await?;
-            policy.lora = Some(config);
-            policy.lora_factors = Some(factors);
-        }
+        let policy = crate::model::ComponentWeights {
+            adapter: self.adapter.clone(),
+            ..Default::default()
+        };
         Model::from_archive_admitted(
             self.config.clone(),
             self.source.fork(),

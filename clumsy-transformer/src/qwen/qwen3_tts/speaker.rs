@@ -139,8 +139,7 @@ impl Encoder {
         device: Device,
         options: LoadOptions,
     ) -> Result<Self> {
-        let policy =
-            crate::model::ComponentWeights::speech(options.mode, options.lora, options.adapter.as_ref()).await?;
+        let policy = crate::model::ComponentWeights::speech(options.mode, options.lora, options.adapter)?;
         #[cfg(feature = "ggml")]
         let policy = match options.output_qat {
             Some(format) => policy.qat(OUTPUT, format)?,
@@ -158,7 +157,7 @@ impl Encoder {
     ) -> Result<Self> {
         config.validate()?;
         let load = options.begin(policy.mode)?;
-        let dtype = Self::archive_dtype(&source, policy.mode == LoadMode::Inference && policy.lora.is_none())?;
+        let dtype = Self::archive_dtype(&source, policy.mode == LoadMode::Inference && policy.lora().is_none())?;
         load.component("qwen3_tts_speaker", source, &device)?
             .load_with(
                 &policy,

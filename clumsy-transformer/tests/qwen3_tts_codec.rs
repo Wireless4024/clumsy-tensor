@@ -293,9 +293,9 @@ async fn fixed_codes_projection_adapter_reload() -> Result<()> {
     let adapter = clumsy_nn::peft::AdapterFile::open(&dir.0).await?;
     let frozen = Decoder::load_with_options(
         &root,
-        device,
+        device.clone(),
         LoadOptions {
-            adapter: Some(adapter),
+            adapter: Some(adapter.clone()),
             ..Default::default()
         },
     )
@@ -307,6 +307,29 @@ async fn fixed_codes_projection_adapter_reload() -> Result<()> {
         to_le_bytes(&reopened).await? == trained,
         "frozen adapter changed the trained waveform"
     );
+
+    // A stale adapter would fail its generation check if the loader touched it before admission.
+    std::fs::write(dir.0.join(clumsy_nn::peft::WEIGHTS), [])?;
+    let denied = Decoder::load_with_options(
+        &root,
+        device,
+        LoadOptions {
+            adapter: Some(adapter),
+            resident: clumsy_transformer::ResidentOptions {
+                phase_memory: clumsy_nn::resource::MemoryPolicy {
+                    host_bytes: Some(1),
+                    ..Default::default()
+                },
+                retained_host_bytes: 2,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    )
+    .await
+    .err()
+    .context("host budget must reject the load")?;
+    ensure!(format!("{denied:#}").contains("host needs"), "{denied:#}");
     Ok(())
 }
 

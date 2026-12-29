@@ -90,6 +90,10 @@ pub struct LoadProgress(Arc<Mutex<LoadStatus>>);
 impl LoadProgress {
     pub(crate) fn clear_memory(&self) {
         let mut status = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        // A component may start inside a larger operation with its own active stage.
+        if status.stage == LoadStage::Ready {
+            status.stage = LoadStage::Pending;
+        }
         status.resource_bundle = None;
         status.memory_admission = None;
         status.allocated_weight_bytes.clear();

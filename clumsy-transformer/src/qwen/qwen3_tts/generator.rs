@@ -150,8 +150,7 @@ impl Model {
         device: Device,
         options: LoadOptions,
     ) -> Result<Self> {
-        let policy =
-            crate::model::ComponentWeights::speech(options.mode, options.lora, options.adapter.as_ref()).await?;
+        let policy = crate::model::ComponentWeights::speech(options.mode, options.lora, options.adapter)?;
         #[cfg(feature = "ggml")]
         let policy = match options.codec_head_qat {
             Some(format) => policy.qat(CODEC_HEAD, format)?,
@@ -194,7 +193,7 @@ impl Model {
                     && info.name == *name
                     && !state.aliases.values().any(|target| target == name)
                     && policy.mode == clumsy_nn::LoadMode::Inference
-                    && policy.lora.is_none()
+                    && policy.lora().is_none()
                 {
                     continue;
                 }

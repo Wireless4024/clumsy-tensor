@@ -112,31 +112,33 @@ pub(crate) struct ComponentWeights {
     pub mode: LoadMode,
     pub lora: Option<clumsy_nn::LoraConfig>,
     pub lora_factors: Option<clumsy_nn::LoraFactors>,
+    pub adapter: Option<clumsy_nn::peft::AdapterFile>,
     pub weight_qat: Box<[Box<str>]>,
     pub weight_qat_format: Option<clumsy_compute::encoding::QuantizedFormat>,
 }
 impl ComponentWeights {
-    pub(crate) async fn speech(
+    pub(crate) fn speech(
         mode: LoadMode,
         lora: Option<clumsy_nn::LoraConfig>,
-        adapter: Option<&clumsy_nn::peft::AdapterFile>,
+        adapter: Option<clumsy_nn::peft::AdapterFile>,
     ) -> Result<Self> {
         ensure!(
             lora.is_none() || mode == LoadMode::Training,
             "LoRA requires training mode"
         );
-        let mut weights = Self {
+        ensure!(
+            adapter.is_none() || mode == LoadMode::Inference,
+            "a saved adapter requires inference mode"
+        );
+        Ok(Self {
             mode,
             lora,
+            adapter,
             ..Default::default()
-        };
-        if let Some(adapter) = adapter {
-            ensure!(mode == LoadMode::Inference, "a saved adapter requires inference mode");
-            let (lora, factors) = adapter.read().await?;
-            weights.lora = Some(lora);
-            weights.lora_factors = Some(factors);
-        }
-        Ok(weights)
+        })
+    }
+    pub(crate) fn lora(&self) -> Option<&clumsy_nn::LoraConfig> {
+        self.adapter.as_ref().map(|file| file.config()).or(self.lora.as_ref())
     }
 
     #[cfg(feature = "ggml")]
@@ -163,6 +165,7 @@ struct ResidentPolicy<'a> {
     full_rank: Option<&'a clumsy_nn::FullRank>,
     adapted: bool,
     lora_factors: Option<&'a clumsy_nn::LoraFactors>,
+    adapter: Option<&'a clumsy_nn::peft::AdapterFile>,
     weight_block_bytes: Option<u64>,
     lanes: Option<super::DecoderConfig>,
     phase_memory: clumsy_nn::resource::MemoryPolicy,
@@ -177,6 +180,7 @@ impl ModelLoadOptions {
             full_rank: self.full_rank.as_ref(),
             adapted: self.lora.is_some(),
             lora_factors: self.lora_factors.as_ref(),
+            adapter: None,
             weight_block_bytes: self.weight_block_bytes,
             lanes: self.lanes,
             phase_memory: self.phase_memory,
@@ -263,8 +267,9 @@ impl Component<'_> {
         let options = self.options;
         let policy = ResidentPolicy {
             mode: weights.mode,
-            adapted: weights.lora.is_some(),
+            adapted: weights.lora().is_some(),
             lora_factors: weights.lora_factors.as_ref(),
+            adapter: weights.adapter.as_ref(),
             weight_block_bytes: options.weight_block_bytes,
             phase_memory: options.phase_memory,
             retained_host_bytes: options.retained_host_bytes,
@@ -273,7 +278,7 @@ impl Component<'_> {
         };
         let loading = ResidentLoading::for_source(self.supports_async, self.execution, policy);
         let placement = self.placement;
-        if let Some(config) = &weights.lora {
+        if let Some(config) = weights.lora() {
             placement.configure_lora(config)?;
         }
         if !weights.weight_qat.is_empty() {
@@ -411,6 +416,9 @@ impl<'a> ResidentLoading<'a> {
             preflight(placement, &self.execution, options, state)?;
         }
         admit(placement)?;
+        if let Some(adapter) = options.adapter {
+            placement.set_lora_factors(adapter.read_factors().await?)?;
+        }
         log::info!(
             "weight_layout blocks={} payload_bytes={} allocation_bytes={} block_limit_bytes={:?}",
             report.blocks.len(),
@@ -606,6 +614,12 @@ mod tests {
                 !fail_setup
             );
         }
+        let invalid = ResidentOptions {
+            retained_host_bytes: u64::MAX,
+            ..options
+        };
+        assert!(invalid.begin(LoadMode::Inference).is_err());
+        assert_eq!(progress.current_stage(), crate::progress::LoadStage::Pending);
         Ok(())
     }
     #[cfg(any(feature = "cuda", feature = "hip"))]

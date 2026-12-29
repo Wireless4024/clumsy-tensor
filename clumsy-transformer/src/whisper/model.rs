@@ -356,8 +356,7 @@ impl Model {
         if let Some(adapter) = &options.adapter {
             config.validate_decoder_adapter(adapter)?;
         }
-        let policy =
-            crate::model::ComponentWeights::speech(options.mode, options.lora, options.adapter.as_ref()).await?;
+        let policy = crate::model::ComponentWeights::speech(options.mode, options.lora, options.adapter)?;
         #[cfg(feature = "ggml")]
         let policy = match options.cross_attention_value_qat {
             Some((layer, format)) => policy.qat(format!("model.decoder.layers.{layer}.encoder_attn.v_proj"), format)?,

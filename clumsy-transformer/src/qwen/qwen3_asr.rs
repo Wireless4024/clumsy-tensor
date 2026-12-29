@@ -163,8 +163,7 @@ impl Model {
         if let Some(adapter) = &options.adapter {
             config.validate_projector_adapter(adapter)?;
         }
-        let policy =
-            crate::model::ComponentWeights::speech(options.mode, options.lora, options.adapter.as_ref()).await?;
+        let policy = crate::model::ComponentWeights::speech(options.mode, options.lora, options.adapter)?;
         #[cfg(feature = "ggml")]
         let policy = match options.projector_qat {
             Some(format) => policy.qat(PROJECTOR, format)?,
