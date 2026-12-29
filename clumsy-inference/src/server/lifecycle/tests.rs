@@ -39,7 +39,7 @@ impl Drop for WorkloadHistory {
 fn selected_cache_stays_protected_through_residency_transitions() -> Result<()> {
     let (mut service, _queue) = service(64, 2, TEMPLATE)?;
     let cache = PathBuf::from("/owned-fixture/hub");
-    Rc::get_mut(&mut service).unwrap().cache_dir = Some(cache.clone());
+    Rc::get_mut(&mut service).unwrap().source_paths = Box::new([cache.clone()]);
     let (controller, _changes) = Controller::with_instance(service.clone());
     for phase in [
         ModelState::Loading,
@@ -74,9 +74,21 @@ fn aliased_local_sources_protect_managed_files_without_a_cache_override() -> Res
     let result = (|| {
         let cache = root.join("allocation/hub");
         let file = cache.join("model.safetensors");
-        let source = serde_json::from_value(json!({"model":file}))?;
-        Rc::get_mut(&mut service).unwrap().source_paths = source_paths(&source, &Default::default());
-        assert!(service.cache_dir.is_none());
+        let adapter = root.join("external-adapter");
+        std::fs::create_dir(&adapter)?;
+        #[cfg(unix)]
+        {
+            let factors = root.join("linked-factors");
+            std::fs::write(&factors, b"factors")?;
+            std::os::unix::fs::symlink(factors, adapter.join(clumsy_nn::peft::WEIGHTS))?;
+        }
+        let source: profiles::catalog::SourceRequest = serde_json::from_value(json!({"model":file,"adapter":adapter}))?;
+        let options = configuration::LoadOptions {
+            disk_cache_dir: Some("relative/cache".into()),
+            ..Default::default()
+        };
+        Rc::get_mut(&mut service).unwrap().source_paths = source.storage_paths(Some(&options));
+        assert!(source.cache_dir.is_none());
         let (controller, _changes) = Controller::with_instance(service.clone());
         for phase in [
             ModelState::Loading,
@@ -86,18 +98,21 @@ fn aliased_local_sources_protect_managed_files_without_a_cache_override() -> Res
         ] {
             service.set_phase(phase);
             assert!(controller.cache_in_use("library-alias", &cache)?);
+            #[cfg(unix)]
+            assert!(controller.storage_in_use(&root.join("linked-factors"))?);
+            assert!(controller.storage_in_use(&std::path::absolute("relative")?)?);
             assert!(!controller.cache_in_use("another", &root.join("elsewhere/hub"))?);
         }
         service.set_phase(ModelState::Retired);
         assert!(!controller.cache_in_use("library-alias", &cache)?);
-        let source = serde_json::from_value(
+        let source: profiles::catalog::SourceRequest = serde_json::from_value(
             json!({"model":"org/repo", "adapter":cache.join("adapter.safetensors"), "chat_assets":cache.join("tokenizer")}),
         )?;
         let options = configuration::LoadOptions {
             spec_draft_model: Some(cache.join("drafter")),
             ..Default::default()
         };
-        let paths = source_paths(&source, &options);
+        let paths = source.storage_paths(Some(&options));
         for member in ["adapter.safetensors", "tokenizer", "drafter"] {
             assert!(paths.contains(&cache.join(member)));
         }

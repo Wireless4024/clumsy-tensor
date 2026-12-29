@@ -209,7 +209,7 @@ mod enabled {
         settings: Settings,
         fixed_steps: Option<usize>,
         selector: DeviceSelector,
-        profile: Option<String>,
+        profile: Option<Box<str>>,
         profile_directory: Option<PathBuf>,
     }
     #[derive(Clone)]

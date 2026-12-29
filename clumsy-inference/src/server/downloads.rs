@@ -434,7 +434,7 @@ pub(super) fn catalog(controller: &Controller) -> Result<Response<ResponseBody>,
     let profiles = profiles::catalog::discover(controller.profiles_root.as_deref())
         .map_err(|error| ApiError::internal(format!("discover profiles: {error:#}")))?;
     let selected = controller.selected();
-    let image_profiles = image_profiles::discover(controller.profiles_root.as_deref())
+    let image_profiles = image_profiles::Profile::discover(controller.profiles_root.as_deref())
         .map_err(|error| ApiError::internal(format!("discover image profiles: {error:#}")))?;
     Ok(json_response(
         StatusCode::OK,

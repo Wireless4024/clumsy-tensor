@@ -13,7 +13,6 @@ use std::collections::BTreeSet;
 const MODEL_FORMAT: &str = "clumsy.inference.models.v1";
 const MODEL_FILE: &str = "models.json";
 const MAX_MODELS: usize = 1024;
-pub(super) const MANAGED_DIRECTORY: &str = "model-cache";
 
 impl SourceRequest {
     pub fn is_local(&self) -> bool {
@@ -21,7 +20,7 @@ impl SourceRequest {
     }
     /// A captured request stores absolute local paths and relative Hub IDs.
     /// Admission and removal must agree even when an ID has a local namesake.
-    pub fn storage_paths(&self) -> Vec<PathBuf> {
+    pub(in crate::server) fn storage_paths(&self, load: Option<&configuration::LoadOptions>) -> Box<[PathBuf]> {
         let mut paths = Vec::new();
         let local = Path::new(&self.model);
         let mut hub = !self.is_local();
@@ -34,13 +33,28 @@ impl SourceRequest {
         if let Some(adapter) = self.adapter.as_deref().map(Path::new) {
             if adapter.is_absolute() {
                 paths.push(adapter.to_owned());
+                // Reopening a record must not reclassify its inputs or require
+                // them to exist. A live load also needs the actual PEFT lookups.
+                if load.is_some() {
+                    if adapter.is_dir() {
+                        paths.extend(adapter_files(adapter));
+                    } else if adapter.is_file() {
+                        paths.push(adapter.with_file_name(clumsy_nn::peft::CONFIG));
+                    }
+                }
             } else {
                 hub = true;
             }
         }
         paths.extend(cache_for(hub, self.cache_dir.as_deref()));
         paths.extend(self.chat_assets.iter().cloned());
-        paths
+        // Drafts (including resolved aliases) and disk backing belong to a
+        // live load, not the acquisition record. Keep relative lookup paths
+        // and symlinks intact for the storage owner's removal checks.
+        if let Some(load) = load {
+            paths.extend(load.spec_draft_model.iter().chain(&load.disk_cache_dir).cloned());
+        }
+        paths.into_boxed_slice()
     }
 }
 
@@ -398,13 +412,20 @@ impl Registry {
 
     pub fn open(root: Option<&Path>) -> Result<Self> {
         let (mut records, retained) = match root
-            .map(|root| read_optional(&root.join(MODEL_FILE)))
+            .map(|root| {
+                read_versioned::<Stored>(
+                    &root.join(MODEL_FILE),
+                    MODEL_FORMAT,
+                    |s| &s.format,
+                    None,
+                    |e| anyhow::Error::from(e).context("parse registered models"),
+                    |_| "unsupported registered model format".into(),
+                )
+            })
             .transpose()?
             .flatten()
         {
-            Some(json) => {
-                let stored: Stored = serde_json::from_str(&json).context("parse registered models")?;
-                ensure!(stored.format == MODEL_FORMAT, "unsupported registered model format");
+            Some(stored) => {
                 ensure!(
                     stored.records.len() <= MAX_MODELS,
                     "model registry exceeds {MAX_MODELS} records"
@@ -546,15 +567,16 @@ impl Registry {
         if let Some(root) = &self.root {
             let stored = Stored {
                 format: MODEL_FORMAT.into(),
-                records: records.clone(),
-                retained: retained.clone(),
+                records,
+                retained,
             };
-            let json = serde_json::to_string_pretty(&stored)? + "\n";
+            let json = pretty(&stored)?;
             fs::create_dir_all(root).context("create model registry directory")?;
             write_atomic(&root.join(MODEL_FILE), &json)?;
+            (self.records, self.retained) = (stored.records, stored.retained);
+        } else {
+            (self.records, self.retained) = (records, retained);
         }
-        self.records = records;
-        self.retained = retained;
         Ok(())
     }
 
@@ -711,7 +733,7 @@ impl Registry {
     fn validate_paths(&self, source: &SourceRequest, permitted: Option<&Path>) -> Result<()> {
         let Some(root) = &self.root else { return Ok(()) };
         let managed = root.join(MANAGED_DIRECTORY);
-        for path in &source.storage_paths() {
+        for path in &source.storage_paths(None) {
             if storage::within(path, &managed)? {
                 ensure!(
                     permitted

@@ -30,6 +30,14 @@ pub(super) struct Recipe {
     pub defaults: image_profiles::Settings,
 }
 impl Recipe {
+    pub fn initial_settings(&self, device: String, cache_dir: Option<PathBuf>) -> image_profiles::Settings {
+        image_profiles::Settings {
+            device,
+            cache_dir,
+            ..self.defaults.clone()
+        }
+    }
+
     /// Resolve only cached assets. Loading a profile never starts an implicit
     /// download and does not persist machine-specific snapshot paths as intent.
     pub async fn resolve_settings(&self, mut settings: image_profiles::Settings) -> Result<image_profiles::Settings> {
@@ -194,27 +202,18 @@ impl Selection {
         let mut preset = find(&request.preset)?;
         let profile = request.profile.unwrap_or_else(|| preset.id.clone());
         // Validate the ID and saved record before starting an owned job.
-        let resolved = image_profiles::Profile::resolve(
-            root.as_deref(),
-            image_profiles::RequestSettings {
-                profile: profile.clone(),
-                preset: None,
-                overrides: Default::default(),
-            },
-            default_device,
-        )?;
-        let cache_dir = request.cache_dir.unwrap_or(resolved.requested.settings.cache_dir);
-        if let Some(saved) = resolved
-            .saved
-            .and_then(|saved| saved.recipe)
-            .filter(|saved| saved.id == request.preset)
-        {
-            preset = saved;
+        let saved = image_profiles::Profile::saved(root.as_deref(), &profile)?;
+        let mut cache_dir = None;
+        if let Some(saved) = saved {
+            cache_dir = saved.settings.cache_dir;
+            if let Some(recipe) = saved.recipe.filter(|recipe| recipe.id == request.preset) {
+                preset = recipe;
+            }
         }
         Ok(Self {
             preset,
             profile,
-            cache_dir,
+            cache_dir: request.cache_dir.unwrap_or(cache_dir),
             offline: request.offline,
             profiles_root: root,
             default_device,
@@ -307,22 +306,17 @@ async fn acquire(selection: &Selection, progress: LoadProgress) -> Result<Prepar
 pub(super) async fn prepare(selection: Selection, progress: LoadProgress) -> Result<Preparation> {
     let mut result = acquire(&selection, progress).await?;
     if selection.profiles_root.is_some() {
-        let mut profile = image_profiles::Profile::resolve(
-            selection.profiles_root.as_deref(),
-            image_profiles::RequestSettings {
-                profile: selection.profile,
-                preset: None,
-                overrides: Default::default(),
-            },
-            selection.default_device,
-        )?;
         // A completed acquisition initializes an absent source profile only.
         // It must not overwrite deployment preferences or activate a device.
-        profile.requested.settings = selection.preset.defaults.clone();
-        profile.requested.settings.device = selection.default_device.to_string();
-        profile.requested.settings.cache_dir = selection.cache_dir;
-        profile.requested.recipe = Some(selection.preset);
-        profile.save(false)?;
+        let mut profile = image_profiles::Profile::open(selection.profiles_root.as_deref(), selection.profile, || {
+            selection
+                .preset
+                .initial_settings(selection.default_device.to_string(), selection.cache_dir)
+        })?;
+        if profile.saved.is_none() {
+            profile.requested.recipe = Some(selection.preset);
+            profile.persist(false)?;
+        }
         result
             .details
             .insert("profile_directory".into(), json!(profile.directory));

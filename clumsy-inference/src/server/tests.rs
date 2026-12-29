@@ -59,7 +59,6 @@ pub(super) fn service_with_compaction(
         phase: Cell::new(ModelState::Ready),
         configuration: RefCell::new(Value::Null),
         model: "tiny".into(),
-        cache_dir: None,
         source_paths: Box::default(),
         accepts_images: false,
         cache_mode: clumsy_transformer::decoder::CacheMode::Resident,

@@ -22,6 +22,10 @@ pub(super) use enabled::*;
 #[cfg(feature = "audio-io")]
 mod enabled {
     use super::*;
+    use profiles::store::{
+        Action,
+        Payload,
+    };
     use speech_profiles::{
         Profile,
         RequestSettings,
@@ -56,26 +60,7 @@ mod enabled {
 
     impl Settings {
         fn references_storage(&self, storage: &Path) -> Result<bool> {
-            let cache = profiles::models::effective_cache_dir(&self.source, self.cache_dir.as_deref());
-            let designer_cache = self
-                .designer_source
-                .as_deref()
-                .and_then(|source| profiles::models::effective_cache_dir(source, self.cache_dir.as_deref()));
-            let source = Path::new(&self.source);
-            profiles::models::paths_reference_storage(
-                storage,
-                (source.is_absolute() || source.exists())
-                    .then_some(source)
-                    .into_iter()
-                    .chain(
-                        self.designer_source
-                            .as_deref()
-                            .map(Path::new)
-                            .filter(|path| path.is_absolute() || path.exists()),
-                    )
-                    .chain(cache.as_deref())
-                    .chain(designer_cache.as_deref()),
-            )
+            self.paths().references(storage)
         }
     }
 
@@ -83,7 +68,7 @@ mod enabled {
         settings
             .validate()
             .map_err(|e| ApiError::invalid("configuration", format!("{e:#}")))?;
-        parse_device(&settings.device).and_then(compiled_device)
+        profiles::media::parse_compiled_device(&settings.device)
     }
     #[derive(Default)]
     pub(in crate::server) struct Previews {
@@ -164,21 +149,38 @@ mod enabled {
                     "independent_predictor":true,"native_seed_replay":true}})
         }
     }
-    pub(crate) async fn configure(
+    pub(crate) async fn profile(
         request: Request<Incoming>,
         controller: &Controller,
+        action: Action,
     ) -> Result<Response<ResponseBody>, ApiError> {
         let _permit = controller.admit_transport()?;
         let request: RequestSettings = serde_json::from_slice(&body_limit(request, BODY_LIMIT).await?)
             .map_err(|e| ApiError::invalid("body", e.to_string()))?;
+        let field = if action == Action::Load {
+            "configuration"
+        } else {
+            "profile"
+        };
         let mut profile = Profile::resolve(
             controller.profiles_root.as_deref(),
             &request.profile,
             request.overrides,
             controller.discovery.default_device(),
         )
-        .map_err(|e| ApiError::invalid("configuration", format!("{e:#}")))?;
+        .map_err(|e| ApiError::invalid(field, format!("{e:#}")))?;
         profile.requested.settings.resolve_sources(controller).await?;
+        match action {
+            Action::Load => (),
+            Action::Resolve | Action::Save => {
+                if action == Action::Save {
+                    profile
+                        .save(true)
+                        .map_err(|e| ApiError::invalid("profile", format!("{e:#}")))?;
+                }
+                return Ok(json_response(StatusCode::OK, profile.snapshot()));
+            }
+        }
         let settings = profile.requested.settings.clone();
         let selector = validate_settings(&settings)?;
         let operation = controller.speech.begin_change(controller)?;
@@ -281,34 +283,10 @@ mod enabled {
         Ok(json_response(StatusCode::OK, controller.speech.status()))
     }
     pub(crate) fn list_profiles(controller: &Controller) -> Result<Response<ResponseBody>, ApiError> {
-        let profiles = speech_profiles::discover(controller.profiles_root.as_deref())
+        let profiles = Profile::discover(controller.profiles_root.as_deref())
             .map_err(|e| ApiError::invalid("profile", format!("{e:#}")))?;
         Ok(json_response(StatusCode::OK, json!({"profiles":profiles})))
     }
-    pub(crate) async fn profile(
-        request: Request<Incoming>,
-        controller: &Controller,
-        save: bool,
-    ) -> Result<Response<ResponseBody>, ApiError> {
-        let _permit = controller.admit_transport()?;
-        let request: RequestSettings = serde_json::from_slice(&body_limit(request, BODY_LIMIT).await?)
-            .map_err(|e| ApiError::invalid("body", e.to_string()))?;
-        let mut profile = Profile::resolve(
-            controller.profiles_root.as_deref(),
-            &request.profile,
-            request.overrides,
-            controller.discovery.default_device(),
-        )
-        .map_err(|e| ApiError::invalid("profile", format!("{e:#}")))?;
-        profile.requested.settings.resolve_sources(controller).await?;
-        if save {
-            profile
-                .save(true)
-                .map_err(|e| ApiError::invalid("profile", format!("{e:#}")))?;
-        }
-        Ok(json_response(StatusCode::OK, profile.snapshot()))
-    }
-
     #[derive(Deserialize)]
     #[serde(deny_unknown_fields)]
     struct SpeechRequest {
@@ -693,6 +671,20 @@ mod enabled {
                 ..Default::default()
             };
             assert!(!settings.references_storage(&storage)?);
+            settings.adapter = Some(storage.join("adapter"));
+            assert!(settings.references_storage(&storage)?);
+            #[cfg(unix)]
+            {
+                let dir = crate::server::fixture::Directory::new()?;
+                let rows = dir.0.join("rows");
+                std::fs::write(&rows, b"preset")?;
+                let package = dir.0.join("adapter");
+                std::fs::create_dir(&package)?;
+                std::os::unix::fs::symlink(&rows, package.join("extra_tensors.safetensors"))?;
+                settings.adapter = Some(package);
+                assert!(settings.references_storage(&rows)?);
+            }
+            settings.adapter = None;
             settings.designer_source = Some(storage.join("designer").to_string_lossy().into_owned());
             assert!(settings.references_storage(&storage)?);
             settings.designer_source = None;

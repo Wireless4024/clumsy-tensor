@@ -289,12 +289,18 @@ fn named_gguf_profile_paths_reject_traversal_and_bound_discovery_depth() -> Resu
 fn managed_cache_namespace_is_not_a_profile_or_discovery_subtree() -> Result<()> {
     let directory = Directory::new()?;
     let root = directory.0.join("profiles");
-    let managed = root.join(models::MANAGED_DIRECTORY);
+    let managed = root.join(MANAGED_DIRECTORY);
     fs::create_dir_all(managed.join("cache/hub/nested"))?;
     fs::write(managed.join("cache/hub/nested/settings.json"), "{")?;
     assert!(discover(Some(&root))?.is_empty());
     assert!(profile_key("model-cache/repo").is_err());
     assert!(profile_key(managed.to_str().unwrap()).is_err());
+    // Media names aren't reserved. The two formats can coexist.
+    let shared = root.join(profile_key("images/example")?);
+    fs::create_dir_all(&shared)?;
+    fs::write(shared.join("image.json"), "{}")?;
+    fs::write(shared.join("settings.json"), json!({"format": FORMAT}).to_string())?;
+    assert_eq!(discover(Some(&root))?.len(), 1);
     let local = directory.0.join("local-model");
     fs::create_dir_all(&local)?;
     assert!(Selection::resolve(Some(&root), &request(&local))?.is_local());

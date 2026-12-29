@@ -3,17 +3,22 @@
 use super::*;
 use clumsy_nn::resource::MemoryPolicy;
 use clumsy_transformer::qwen::qwen3_tts::ModelIdentity;
+use profiles::{
+    media as common,
+    store::{
+        self,
+        Payload,
+        bounded_file_size,
+        entries,
+        read_bounded,
+    },
+};
 use std::{
     fs,
-    io::{
-        Read,
-        Write,
-    },
+    io::Write,
     path::Path,
 };
 
-const FORMAT: &str = "clumsy.inference.speech.v1";
-const FILE: &str = "speech.json";
 pub(super) const VOICE_FORMAT: &str = "clumsy.inference.voice.v1";
 pub(super) const PREPARATION_VERSION: u32 = 1;
 pub(super) const MAX_TEXT_BYTES: usize = 16 * 1024;
@@ -64,8 +69,8 @@ impl Default for Settings {
             adapter: None,
             model: "qwen3-tts".into(),
             designer_source: None,
-            revision: "main".into(),
-            designer_revision: "main".into(),
+            revision: common::DEFAULT_REVISION.into(),
+            designer_revision: common::DEFAULT_REVISION.into(),
             device: "cpu".into(),
             cache_dir: None,
             offline: false,
@@ -99,7 +104,7 @@ impl Settings {
             self.source.len() <= pretrained::MAX_SOURCE_BYTES,
             "source exceeds 4096 bytes"
         );
-        bounded_text("model alias", &self.model, 128)?;
+        bounded_text("model alias", &self.model, common::MAX_ALIAS_BYTES)?;
         bounded_text("revision", &self.revision, pretrained::MAX_REVISION_BYTES)?;
         bounded_text(
             "designer revision",
@@ -110,15 +115,15 @@ impl Settings {
         if let Some(source) = &self.designer_source {
             bounded_text("designer source", source, pretrained::MAX_SOURCE_BYTES)?;
         }
-        ensure!(
+        common::limits(
+            self.workspace_bytes,
+            &self.phase_memory,
             (1..=300).contains(&self.max_frames)
                 && (1..=MAX_TEXT_BYTES).contains(&self.max_text_bytes)
-                && self.weight_budget > 0
-                && self.workspace_bytes <= isize::MAX as u64,
-            "speech requires 1–300 frames, 1–16384 text bytes and a positive weight budget"
-        );
-        self.phase_memory.validate()?;
-        Ok(())
+                && self.weight_budget > 0,
+            || "speech requires 1–300 frames, 1–16384 text bytes and a positive weight budget".into(),
+        )
+        .map_err(|e| anyhow::anyhow!(e.message))
     }
 }
 
@@ -132,23 +137,42 @@ pub(super) struct RequestSettings {
     #[schemars(with = "Settings", title = "Speech settings", extend("x-group" = true))]
     pub overrides: serde_json::Map<String, Value>,
 }
-#[derive(Clone, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-pub(super) struct Saved {
-    pub format: String,
-    pub settings: Settings,
-}
-#[derive(Clone)]
-pub(super) struct Profile {
-    pub id: String,
-    pub directory: Option<PathBuf>,
-    pub saved: Option<Saved>,
-    pub requested: Saved,
+pub(super) type Profile = store::Profile<Settings>;
+impl Payload for Settings {
+    const KIND: store::Kind = store::Kind::Speech;
+    const FORMAT: &str = "clumsy.inference.speech.v1";
+    const FILE: &str = "speech.json";
+    const LIMITS: Option<store::Limits> = Some(store::Limits {
+        bytes: MAX_METADATA_BYTES,
+        profiles: MAX_PROFILES,
+    });
+    type Recipe = ();
+    fn validate_id(id: &str) -> Result<()> {
+        validate_id(id)
+    }
+    fn paths(&self) -> common::Paths<'_> {
+        let mut paths = common::Paths::default();
+        for source in std::iter::once(self.source.as_str()).chain(self.designer_source.as_deref()) {
+            paths.source(source, self.cache_dir.as_deref());
+        }
+        paths.adapter(self.adapter.as_deref());
+        if let Some(adapter) = &self.adapter {
+            // Qwen3-TTS preset packages also supply the sparse speaker rows.
+            paths.add(adapter.join("extra_tensors.safetensors"));
+        }
+        paths
+    }
+    fn check_saved(&self, _: &()) -> Result<()> {
+        self.validate()
+    }
+    fn check_save(&self, _: &()) -> Result<()> {
+        self.validate()
+    }
 }
 
 fn bounded_text(name: &str, value: &str, maximum: usize) -> Result<()> {
     ensure!(
-        !value.trim().is_empty() && value.len() <= maximum && !value.contains('\0'),
+        common::nonblank(value, maximum) && !value.contains('\0'),
         "{name} must contain 1–{maximum} bytes"
     );
     Ok(())
@@ -163,61 +187,6 @@ pub(super) fn validate_id(id: &str) -> Result<()> {
     );
     Ok(())
 }
-fn profile_directory(root: Option<&Path>, id: &str) -> Result<Option<PathBuf>> {
-    validate_id(id)?;
-    Ok(root.map(|root| root.join("speech").join(id)))
-}
-fn bounded_file_size(path: &Path, maximum: usize) -> Result<usize> {
-    let metadata = fs::symlink_metadata(path).with_context(|| format!("inspect {}", path.display()))?;
-    ensure!(
-        metadata.is_file() && !metadata.file_type().is_symlink(),
-        "expected a regular file: {}",
-        path.display()
-    );
-    ensure!(
-        metadata.len() <= maximum as u64,
-        "{} exceeds its byte limit",
-        path.display()
-    );
-    Ok(metadata.len() as usize)
-}
-fn read_bounded(path: &Path, maximum: usize) -> Result<Vec<u8>> {
-    bounded_file_size(path, maximum)?;
-    let mut bytes = Vec::new();
-    fs::File::open(path)?.take(maximum as u64 + 1).read_to_end(&mut bytes)?;
-    ensure!(bytes.len() <= maximum, "{} exceeds its byte limit", path.display());
-    Ok(bytes)
-}
-fn read_profile(directory: &Path) -> Result<Option<Saved>> {
-    if !profiles::real_directory(directory, true)? {
-        return Ok(None);
-    }
-    let path = directory.join(FILE);
-    match fs::symlink_metadata(&path) {
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(error.into()),
-        Ok(_) => (),
-    }
-    let saved: Saved =
-        serde_json::from_slice(&read_bounded(&path, MAX_METADATA_BYTES)?).context("parse speech profile")?;
-    ensure!(saved.format == FORMAT, "unsupported speech profile format");
-    saved.settings.validate()?;
-    Ok(Some(saved))
-}
-// Enumeration is bounded even when a directory contains unrelated or unfinished entries.
-fn entries(directory: &Path, maximum: usize) -> Result<Vec<fs::DirEntry>> {
-    let entries = match fs::read_dir(directory) {
-        Ok(entries) => entries,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(error) => return Err(error.into()),
-    };
-    let mut found = Vec::new();
-    for entry in entries.take(maximum + 1) {
-        found.push(entry?);
-    }
-    ensure!(found.len() <= maximum, "too many entries in {}", directory.display());
-    Ok(found)
-}
 impl Profile {
     pub(super) fn resolve(
         root: Option<&Path>,
@@ -225,90 +194,16 @@ impl Profile {
         overrides: serde_json::Map<String, Value>,
         default_device: DeviceSelector,
     ) -> Result<Self> {
-        let directory = profile_directory(root, profile)?;
-        let saved = directory.as_deref().map(read_profile).transpose()?.flatten();
-        let mut requested = saved.clone().unwrap_or_else(|| Saved {
-            format: FORMAT.into(),
-            settings: Settings {
-                device: default_device.to_string(),
-                ..Settings::default()
-            },
-        });
-        let mut merged = serde_json::to_value(&requested.settings)?;
-        merged.as_object_mut().expect("settings object").extend(overrides);
-        requested.settings = serde_json::from_value(merged).context("invalid speech settings")?;
-        requested.settings.validate_draft()?;
-        let profile = Self {
-            id: profile.into(),
-            directory,
-            saved,
-            requested,
-        };
+        let mut profile = Self::open(root, profile.into(), || Settings {
+            device: default_device.to_string(),
+            ..Settings::default()
+        })?;
+        profile.merge(overrides)?;
+        profile.requested.settings.validate_draft()?;
         if let Some(directory) = &profile.directory {
             profile.guard_directory(directory)?;
         }
         Ok(profile)
-    }
-    pub(super) fn snapshot(&self) -> Value {
-        json!({"profile":self.id, "profile_directory":self.directory,
-            "saved":self.saved, "requested":self.requested,
-            "form_values":{"profile":self.id,"overrides":self.requested.settings}})
-    }
-    pub(super) fn path(&self) -> Result<&Path> {
-        self.directory
-            .as_deref()
-            .context("profile saving is disabled by --no-profile")
-    }
-    fn guard_directory(&self, directory: &Path) -> Result<()> {
-        let settings = &self.requested.settings;
-        for source in std::iter::once(settings.source.as_str()).chain(settings.designer_source.as_deref()) {
-            if !source.is_empty() {
-                let path = Path::new(source);
-                profiles::ensure_separate_profile(
-                    directory,
-                    if path.is_file() {
-                        path.parent().unwrap_or(path)
-                    } else {
-                        path
-                    },
-                )?;
-            }
-        }
-        if let Some(cache) = &settings.cache_dir {
-            profiles::ensure_separate_profile(directory, cache)?;
-        }
-        Ok(())
-    }
-    fn prepare_directory(&self) -> Result<&Path> {
-        let directory = self.path()?;
-        self.guard_directory(directory)?;
-        let parent = directory.parent().context("speech profile parent")?;
-        if !profiles::real_directory(directory, true)? {
-            let count = entries(parent, MAX_PROFILES + 4)?
-                .iter()
-                .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
-                .count();
-            ensure!(count < MAX_PROFILES, "speech profile limit ({MAX_PROFILES}) reached");
-        }
-        fs::create_dir_all(directory)?;
-        profiles::real_directory(directory, false)?;
-        Ok(directory)
-    }
-    pub(super) fn save(&mut self, replace: bool) -> Result<()> {
-        self.requested.settings.validate()?;
-        let directory = self.prepare_directory()?;
-        if !replace && directory.join(FILE).try_exists()? {
-            self.saved = read_profile(directory)?;
-            return Ok(());
-        }
-        let json = serde_json::to_string_pretty(&self.requested)? + "\n";
-        ensure!(
-            json.len() <= MAX_METADATA_BYTES,
-            "speech profile exceeds its byte limit"
-        );
-        profiles::write_atomic(&directory.join(FILE), &json)?;
-        self.saved = read_profile(directory)?;
-        Ok(())
     }
     fn voice_directory(&self, id: &str) -> Result<PathBuf> {
         validate_id(id)?;
@@ -535,30 +430,6 @@ fn write_new(path: &Path, bytes: &[u8]) -> Result<()> {
     file.sync_all()?;
     Ok(())
 }
-pub(super) fn discover(root: Option<&Path>) -> Result<Vec<Value>> {
-    let Some(root) = root else {
-        return Ok(Vec::new());
-    };
-    let directory = root.join("speech");
-    if !profiles::real_directory(&directory, true)? {
-        return Ok(Vec::new());
-    }
-    let mut found = Vec::new();
-    for entry in entries(&directory, MAX_PROFILES + 4)? {
-        let id = entry.file_name().to_string_lossy().into_owned();
-        if validate_id(&id).is_err() {
-            continue;
-        }
-        match read_profile(&entry.path()) {
-            Ok(Some(saved)) => found.push(json!({"profile":id,"profile_directory":entry.path(),"saved":saved})),
-            Ok(None) => (),
-            Err(error) => found.push(json!({"profile":id,"error":format!("{error:#}")})),
-        }
-    }
-    found.sort_by(|a, b| a["profile"].as_str().cmp(&b["profile"].as_str()));
-    Ok(found)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -569,6 +440,24 @@ mod tests {
             "model":"explicit-base", "max_frames":30
         }))?;
         Profile::resolve(Some(directory), "test-voices", overrides, DeviceSelector::Cpu)
+    }
+
+    #[test]
+    fn speech_envelope_rejects_image_keys_and_oversized_files() -> Result<()> {
+        let root = Directory::new()?;
+        let mut saved = profile(&root.0)?;
+        saved.save(true)?;
+        let path = saved.path()?.join(Settings::FILE);
+        let mut record: Value = serde_json::from_slice(&fs::read(&path)?)?;
+        assert!(record.get("recipe").is_none());
+        record["recipe"] = Value::Null;
+        fs::write(&path, record.to_string())?;
+        assert!(profile(&root.0).is_err());
+        // Whitespace leaves the JSON valid so only the read limit can reject it.
+        record.as_object_mut().unwrap().remove("recipe");
+        fs::write(&path, record.to_string() + &" ".repeat(MAX_METADATA_BYTES))?;
+        assert!(profile(&root.0).err().unwrap().to_string().contains("byte limit"));
+        Ok(())
     }
 
     #[test]
@@ -652,7 +541,7 @@ mod tests {
         assert_eq!(saved.prompt, prompt);
         assert_eq!(saved.metadata.description, voice.description);
         assert_eq!(saved.metadata.designer, voice.designer);
-        assert_eq!(discover(Some(&directory.0))?.len(), 1);
+        assert_eq!(Profile::discover(Some(&directory.0))?.len(), 1);
         assert_eq!(reopened.voices(Some(&voice.base))?[0]["compatible"], true);
         let other = ModelIdentity {
             revision: "different-commit".into(),

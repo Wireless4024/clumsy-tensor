@@ -47,7 +47,7 @@ mod enabled {
                 source: String::new(),
                 model: "whisper".into(),
                 device: "cpu".into(),
-                revision: "main".into(),
+                revision: profiles::media::DEFAULT_REVISION.into(),
                 cache_dir: None,
                 projector_adapter: None,
                 decoder_adapter: None,
@@ -62,51 +62,37 @@ mod enabled {
     }
     impl Settings {
         fn references_storage(&self, storage: &Path) -> Result<bool> {
-            let cache = profiles::models::effective_cache_dir(&self.source, self.cache_dir.as_deref());
-            let source = Path::new(&self.source);
-            let adapter = self.decoder_adapter.as_deref().or(self.projector_adapter.as_deref());
-            let files = adapter.map(|dir| [dir.join(clumsy_nn::peft::CONFIG), dir.join(clumsy_nn::peft::WEIGHTS)]);
-            profiles::models::paths_reference_storage(
-                storage,
-                (source.is_absolute() || source.exists())
-                    .then_some(source)
-                    .into_iter()
-                    .chain(cache.as_deref())
-                    .chain(adapter)
-                    .chain(files.iter().flatten().map(PathBuf::as_path)),
-            )
+            let mut paths = profiles::media::Paths::default();
+            paths.source(&self.source, self.cache_dir.as_deref());
+            paths.adapter(self.decoder_adapter.as_deref().or(self.projector_adapter.as_deref()));
+            paths.references(storage)
         }
 
         fn validate(&self) -> Result<DeviceSelector, ApiError> {
-            if self.source.trim().is_empty() || self.source.len() > pretrained::MAX_SOURCE_BYTES {
+            if !profiles::media::source(&self.source) {
                 return Err(ApiError::invalid(
                     "source",
                     "source must contain a local model path or Hub ID",
                 ));
             }
-            if self.model.trim().is_empty() || self.model.len() > 128 {
-                return Err(ApiError::invalid("model", "model alias must contain 1–128 bytes"));
-            }
+            profiles::media::alias(&self.model, "model")?;
             if self.revision.trim().is_empty() || !pretrained::is_revision(&self.revision) {
                 return Err(ApiError::invalid("revision", "revision must contain 1–256 bytes"));
             }
-            if !(1..=Recognizer::MAX_NEW_TOKENS).contains(&self.max_new_tokens)
-                || !(1..=MAX_SAMPLES).contains(&self.max_samples)
-                || self.weight_budget == 0
-                || self.workspace_bytes > isize::MAX as u64
-            {
-                return Err(ApiError::invalid(
-                    "configuration",
+            profiles::media::limits(
+                self.workspace_bytes,
+                &self.phase_memory,
+                (1..=Recognizer::MAX_NEW_TOKENS).contains(&self.max_new_tokens)
+                    && (1..=MAX_SAMPLES).contains(&self.max_samples)
+                    && self.weight_budget > 0,
+                || {
                     format!(
                         "audio limits require 1–{} new tokens within backend capacity, 1–{MAX_SAMPLES} samples and a positive weight budget",
                         Recognizer::MAX_NEW_TOKENS
-                    ),
-                ));
-            }
-            self.phase_memory
-                .validate()
-                .map_err(|e| ApiError::invalid("phase_memory", e.to_string()))?;
-            parse_device(&self.device).and_then(compiled_device)
+                    )
+                },
+            )?;
+            profiles::media::parse_compiled_device(&self.device)
         }
     }
     pub(in crate::server) struct Configured {
