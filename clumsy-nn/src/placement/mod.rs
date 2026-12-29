@@ -1115,7 +1115,8 @@ impl ExecutionGroup {
     }
     /// Shared preparation boundary. Explicitly move inputs to this group's
     /// concrete owner; standalone Tensor mismatch rules stay unchanged. Nested
-    /// children share the active group and only the outermost call waits.
+    /// calls on the same group normally share the outermost wait. If a direct
+    /// load holds the lease counts, nested calls also wait before release.
     ///
     /// A group runs as one unit: a model layer, a routed expert or a
     /// loader-run module, each with many dispatches inside. The whole execution
@@ -1258,7 +1259,6 @@ impl PreparedGroup {
         Self::finish_all(std::slice::from_mut(&mut self)).await
     }
     // A scope's leases all belong to the same placement and execution owner.
-    // Only the outermost lease needs to prove completion before release.
     fn last_owner(leases: &[Self]) -> Option<&Device> {
         let first = leases.first()?;
         let inner = &first.group.placement.inner;
