@@ -124,7 +124,37 @@ pub(crate) struct Input<'a> {
     error: Option<Failure>,
 }
 impl Input<'_> {
-    pub fn history(&self) -> Result<Vec<HistoryItem>, ApiError> {
+    /// A client may send the compact pair, the presentation image, or both.
+    /// Consume an adjacent pair only once, without concealing conflicting payloads.
+    pub fn append_history<'a>(
+        &'a self,
+        history: &mut Vec<HistoryItem>,
+        seen: &mut BTreeSet<&'a str>,
+    ) -> Result<(), ApiError> {
+        let replay = self.history()?;
+        if !seen.insert(&self.clumsy.call_id) {
+            return Err(ApiError::invalid("input", "duplicate generated-image item"));
+        }
+        if let [.., HistoryItem::Tool(ToolItem::FunctionCall { call_id, .. }), _] = history.as_slice()
+            && call_id.as_ref() == self.clumsy.call_id
+        {
+            let paired = &history[history.len() - 2..];
+            if !paired
+                .iter()
+                .zip(&replay)
+                .all(|(a, b)| matches!((a,b), (HistoryItem::Tool(a),HistoryItem::Tool(b)) if a.same_payload(b)))
+            {
+                return Err(ApiError::invalid(
+                    "input",
+                    "generated-image item conflicts with its paired tool record",
+                ));
+            }
+        } else {
+            history.extend(replay);
+        }
+        Ok(())
+    }
+    fn history(&self) -> Result<[HistoryItem; 2], ApiError> {
         if self.kind != "image_generation_call"
             || !valid_id(self.id)
             || !valid_id(&self.clumsy.call_id)
@@ -160,10 +190,7 @@ impl Input<'_> {
                 ));
             }
         };
-        Ok(canonical(&self.clumsy.call_id, &arguments, result)?
-            .into_iter()
-            .map(HistoryItem::Tool)
-            .collect())
+        Ok(canonical(&self.clumsy.call_id, &arguments, result)?.map(HistoryItem::Tool))
     }
 }
 fn validate_png_result(encoded: &str, expected: usize) -> Result<(), ApiError> {

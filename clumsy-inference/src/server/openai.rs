@@ -132,6 +132,58 @@ fn validate_model(service: &Service, model: &str) -> std::result::Result<(), Api
     }
     Ok(())
 }
+/// Plain prompts borrow the wire text; replay owns just what survives the request.
+enum Transcript<'out, 'a> {
+    Plain(&'out mut Vec<StructuredMessageRef<'a>>),
+    Replay(&'out mut Vec<tools::HistoryItem>),
+}
+impl<'a> Transcript<'_, 'a> {
+    fn message(&mut self, message: StructuredMessageRef<'a>) -> Result<(), ApiError> {
+        match self {
+            Self::Plain(messages) => messages.push(message),
+            Self::Replay(history) => history.push(Message::retain_text(message)?.into()),
+        }
+        Ok(())
+    }
+    fn append(mut self, input: &Input<'a>) -> Result<(), ApiError> {
+        let items = match input {
+            Input::Text(text) => {
+                return self.message(StructuredMessageRef {
+                    role: Role::User,
+                    content: ContentRef::Text(text),
+                });
+            }
+            Input::Messages(items) => items,
+        };
+        if items.is_empty() {
+            return Err(ApiError::invalid("input", "message history must not be empty"));
+        }
+        let mut images = 0;
+        let mut image_calls = std::collections::BTreeSet::new();
+        for (index, item) in items.iter().enumerate() {
+            match item {
+                InputItem::Message(message) => self.message(input_message(message, index, &mut images)?)?,
+                InputItem::Reasoning(item) => match &mut self {
+                    Self::Plain(_) => item.validate()?,
+                    Self::Replay(history) => history.push(tools::HistoryItem::Reasoning(item.owned()?)),
+                },
+                InputItem::Tool(item) => self.tool_history()?.push(tools::HistoryItem::Tool(item.normalized())),
+                InputItem::ImageGeneration(item) => item.append_history(self.tool_history()?, &mut image_calls)?,
+            }
+        }
+        Ok(())
+    }
+    fn tool_history(&mut self) -> Result<&mut Vec<tools::HistoryItem>, ApiError> {
+        match self {
+            Self::Replay(history) => Ok(history),
+            Self::Plain(_) => Err(ApiError::invalid(
+                "input",
+                "tool history requires structured rendering and cannot be compacted",
+            )),
+        }
+    }
+}
+
 /// Keep request text borrowed through validation, rendering and tokenization.
 pub(super) fn messages<'a>(
     input: &Input<'a>,
@@ -139,37 +191,13 @@ pub(super) fn messages<'a>(
     require_user: bool,
 ) -> std::result::Result<Vec<StructuredMessageRef<'a>>, ApiError> {
     let mut messages = Vec::new();
-    let mut image_count = 0;
     if let Some(instructions) = instructions {
         messages.push(StructuredMessageRef {
             role: Role::System,
             content: ContentRef::Text(instructions),
         });
     }
-    match input {
-        Input::Text(text) => messages.push(StructuredMessageRef {
-            role: Role::User,
-            content: ContentRef::Text(text),
-        }),
-        Input::Messages(input) => {
-            if input.is_empty() {
-                return Err(ApiError::invalid("input", "message history must not be empty"));
-            }
-            for (index, message) in input.iter().enumerate() {
-                if let InputItem::Reasoning(item) = message {
-                    item.validate()?;
-                    continue;
-                }
-                let InputItem::Message(message) = message else {
-                    return Err(ApiError::invalid(
-                        "input",
-                        "tool history requires structured rendering and cannot be compacted",
-                    ));
-                };
-                messages.push(input_message(message, index, &mut image_count)?);
-            }
-        }
-    }
+    Transcript::Plain(&mut messages).append(input)?;
     if require_user && messages.last().is_none_or(|message| message.role != Role::User) {
         return Err(ApiError::invalid("input", "history must end with a user message"));
     }
@@ -177,13 +205,7 @@ pub(super) fn messages<'a>(
         .iter()
         .map(|message| match &message.content {
             ContentRef::Text(text) => text.len(),
-            ContentRef::Parts(parts) => parts
-                .iter()
-                .map(|part| match part {
-                    ContentPartRef::Text { text } => text.len(),
-                    ContentPartRef::Image => 0,
-                })
-                .sum(),
+            ContentRef::Parts(parts) => media::text_bytes(parts.iter().copied()),
         })
         .sum::<usize>();
     if text_bytes > BODY_LIMIT {
@@ -215,9 +237,6 @@ fn input_message<'a>(
     let content = match &message.content {
         Content::Text(text) => ContentRef::Text(text),
         Content::Parts(parts) => {
-            if parts.is_empty() {
-                return Err(ApiError::invalid("input", "content parts must not be empty"));
-            }
             let mut content = Vec::with_capacity(parts.len());
             for part in parts {
                 if let Some(detail) = part.detail {
@@ -242,7 +261,7 @@ fn input_message<'a>(
                 }
                 match (part.kind, part.text, part.image_url) {
                     ("input_text" | "output_text", Some(text), None) => content.push(ContentPartRef::Text { text }),
-                    ("input_image", None, Some(url)) if message.role == Role::User && index == 0 => {
+                    ("input_image", None, Some(url)) if index == 0 => {
                         media::validate_image_url(url)?;
                         *image_count += 1;
                         if *image_count > 1 {
@@ -268,6 +287,7 @@ fn input_message<'a>(
             }
         }
     };
+    content.validate(message.role)?;
     Ok(StructuredMessageRef {
         role: message.role,
         content,
@@ -285,79 +305,7 @@ pub(super) fn history(input: &Input<'_>, instructions: Option<Rc<str>>) -> Resul
             .into(),
         );
     }
-    match input {
-        Input::Text(text) => history.push(
-            Message {
-                role: Role::User,
-                content: (*text).into(),
-            }
-            .into(),
-        ),
-        Input::Messages(items) => {
-            let mut images = 0;
-            let mut image_calls = std::collections::BTreeSet::new();
-            for (index, item) in items.iter().enumerate() {
-                if let InputItem::ImageGeneration(item) = item {
-                    let replay = item.history()?;
-                    if let Some(tools::HistoryItem::Tool(tools::ToolItem::FunctionCall { call_id, .. })) =
-                        replay.first()
-                        && !image_calls.insert(call_id.clone())
-                    {
-                        return Err(ApiError::invalid("input", "duplicate generated-image item"));
-                    }
-                    // Direct clients may resend both the compact pair and its
-                    // presentation image. Consume that adjacent pair once and
-                    // reject any conflicting representation of the same call.
-                    let paired = history.len().checked_sub(2).map(|start| &history[start..]);
-                    let same_call = matches!((paired, replay.first()),
-                        (Some([tools::HistoryItem::Tool(tools::ToolItem::FunctionCall {call_id:left,..}), _]),
-                        Some(tools::HistoryItem::Tool(tools::ToolItem::FunctionCall {call_id:right,..}))) if left == right);
-                    if same_call {
-                        if !paired.unwrap().iter().zip(&replay).all(|(a, b)| {
-                            matches!((a,b),
-                            (tools::HistoryItem::Tool(a),tools::HistoryItem::Tool(b)) if a.same_payload(b))
-                        }) {
-                            return Err(ApiError::invalid(
-                                "input",
-                                "generated-image item conflicts with its paired tool record",
-                            ));
-                        }
-                    } else {
-                        history.extend(replay);
-                    }
-                    continue;
-                }
-                history.push(match item {
-                    InputItem::Reasoning(item) => tools::HistoryItem::Reasoning(item.owned()?),
-                    InputItem::Tool(item) => tools::HistoryItem::Tool(item.normalized()),
-                    InputItem::ImageGeneration(_) => unreachable!("expanded before message conversion"),
-                    InputItem::Message(message) => {
-                        let message = input_message(message, index, &mut images)?;
-                        let content = match message.content {
-                            ContentRef::Text(text) => text.into(),
-                            ContentRef::Parts(parts) => media::Content::Parts(
-                                parts
-                                    .into_iter()
-                                    .map(|part| match part {
-                                        ContentPartRef::Text { text } => Ok(media::Part::Text { text: text.into() }),
-                                        ContentPartRef::Image => Err(ApiError::invalid(
-                                            "input",
-                                            "tools with image conversations are not supported",
-                                        )),
-                                    })
-                                    .collect::<Result<Rc<[_]>, _>>()?,
-                            ),
-                        };
-                        Message {
-                            role: message.role,
-                            content,
-                        }
-                        .into()
-                    }
-                });
-            }
-        }
-    }
+    Transcript::Replay(&mut history).append(input)?;
     if history.last().is_none_or(|item| {
         !item.is_user()
             && !matches!(
@@ -557,22 +505,8 @@ pub(super) async fn compact(
     // Instructions stay outside the lossy history; clients resend them next turn.
     let messages = messages(&spec.input, None, false)?
         .into_iter()
-        .map(|message| Message {
-            role: message.role,
-            content: match message.content {
-                ContentRef::Text(text) => text.into(),
-                ContentRef::Parts(parts) => media::Content::Parts(
-                    parts
-                        .into_iter()
-                        .map(|part| match part {
-                            ContentPartRef::Text { text } => media::Part::Text { text: text.into() },
-                            ContentPartRef::Image => unreachable!("images rejected before compaction"),
-                        })
-                        .collect(),
-                ),
-            },
-        })
-        .collect();
+        .map(Message::retain_text)
+        .collect::<Result<_, _>>()?;
     let output = service.start_compaction(spec.instructions.map(Rc::from), messages, permit.clone())?;
     transport::respond(output, false, peer, transport::View::Responses).await
 }

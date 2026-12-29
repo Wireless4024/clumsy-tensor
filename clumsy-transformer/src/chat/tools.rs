@@ -47,14 +47,7 @@ impl ChatTokenizer {
                 message.reasoning_content.is_none() || message.message.role == Role::Assistant,
                 "only assistants carry reasoning content"
             );
-            if let ContentRef::Parts(parts) = &message.message.content {
-                ensure!(!parts.is_empty(), "message content parts must not be empty");
-                ensure!(
-                    message.message.role == Role::User
-                        || parts.iter().all(|part| matches!(part, ContentPartRef::Text { .. })),
-                    "images are supported only in user messages"
-                );
-            }
+            message.message.content.validate(message.message.role)?;
             ensure!(
                 message.tool_calls.is_empty() || message.message.role == Role::Assistant,
                 "only assistants call tools"

@@ -67,6 +67,38 @@ pub enum ContentPartRef<'a> {
     Image,
 }
 
+/// Template constraints shared by ordinary and tool-aware messages. Limits on
+/// image count, size and placement within a conversation belong to the caller.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ContentError {
+    EmptyParts,
+    ImageRole,
+}
+impl std::fmt::Display for ContentError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::EmptyParts => "message content parts must not be empty",
+            Self::ImageRole => "images are supported only in user messages",
+        })
+    }
+}
+impl std::error::Error for ContentError {}
+
+impl ContentRef<'_> {
+    /// Check the shape a template can consume before rendering or admitting a turn.
+    pub fn validate(&self, role: Role) -> Result<(), ContentError> {
+        if let Self::Parts(parts) = self {
+            if parts.is_empty() {
+                return Err(ContentError::EmptyParts);
+            }
+            if role != Role::User && parts.iter().any(|part| matches!(part, ContentPartRef::Image)) {
+                return Err(ContentError::ImageRole);
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Borrowed ordered content for the checkpoint's ordinary chat template.
 #[derive(Clone, Debug, Serialize)]
 pub struct StructuredMessageRef<'a> {
@@ -359,13 +391,7 @@ impl ChatTokenizer {
         add_generation_prompt: bool,
     ) -> Result<String> {
         for message in messages {
-            if let ContentRef::Parts(parts) = &message.content {
-                ensure!(!parts.is_empty(), "message content parts must not be empty");
-                ensure!(
-                    message.role == Role::User || parts.iter().all(|part| matches!(part, ContentPartRef::Text { .. })),
-                    "images are supported only in user messages"
-                );
-            }
+            message.content.validate(message.role)?;
         }
         self.render_messages(messages, options, today, add_generation_prompt)
     }
@@ -679,6 +705,41 @@ mod tests {
                 tokenizer.render(&messages, false, "25 November 2026".parse()?)?,
                 expected
             );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn structured_renderers_report_the_same_typed_content_errors() -> Result<()> {
+        let tokenizer = templated("{{ messages|length }}")?;
+        let date = "25 November 2026".parse()?;
+        for (parts, error) in [
+            (vec![], ContentError::EmptyParts),
+            (vec![ContentPartRef::Image], ContentError::ImageRole),
+        ] {
+            let message = StructuredMessageRef {
+                role: Role::Assistant,
+                content: ContentRef::Parts(parts),
+            };
+            let plain = tokenizer
+                .render_structured(std::slice::from_ref(&message), false, date)
+                .unwrap_err();
+            let tools = tokenizer
+                .render_with_tools(
+                    &[tools::ToolMessageRef {
+                        message,
+                        reasoning_content: None,
+                        tool_calls: vec![],
+                        tool_call_id: None,
+                    }],
+                    &[],
+                    false,
+                    date,
+                )
+                .unwrap_err();
+            for failure in [plain, tools] {
+                assert_eq!(failure.downcast_ref::<ContentError>(), Some(&error));
+            }
         }
         Ok(())
     }
