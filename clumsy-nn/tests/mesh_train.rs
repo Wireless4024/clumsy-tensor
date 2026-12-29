@@ -162,6 +162,8 @@ struct Asked {
     lossless: Option<u64>,
     /// Whether the last parameter goes unnamed in the row.
     forgets: bool,
+    /// Give each gang its own rows of the scale instead of a copy.
+    shard_scale: bool,
     /// The learning rate of the optimizer at the last coordinate before its first step and
     /// after it. The others take 1e-2 at every step.
     rates: Option<[f64; 2]>,
@@ -373,6 +375,25 @@ async fn train<T: Real>(world: &World, asked: &Asked, until: Position, replay: V
     let labels = labels(mesh, &samples, &inner, T::DTYPE);
     let counted = counted.unwrap_or_else(|| labels[0].clone());
     let mut declared = replicated(&labels);
+    if asked.shard_scale {
+        // Scale and samples have matching rows. Gathering columns within a
+        // gang requires no exchange that would notice a missing row owner.
+        let compute = labels[0].layout.clone();
+        let storage = compute.clone().across(
+            SLICE,
+            clumsy_tensor::mesh::Spread::Shard {
+                tensor_axis: 1,
+                pieces: Arc::new(PieceMap::new(WIDTH, 1, &[2], &[0, 1], slices)?),
+            },
+        )?;
+        let scale = mesh::Parameter {
+            name: NAMES[1].into(),
+            dims: labels[0].dims.clone(),
+            dtype: T::DTYPE,
+            policy: ParameterPolicy::default(),
+        };
+        declared[1] = scale.place(storage.clone(), Some(storage), compute)?.declared();
+    }
     if asked.forgets {
         declared[4].binding = None;
     }
@@ -384,8 +405,9 @@ async fn train<T: Real>(world: &World, asked: &Asked, until: Position, replay: V
     for coord in coords.iter() {
         let wholes: Vec<_> = (1..5)
             .map(|input| {
-                let held = clumsy_nn::mesh::held(&labels[input], *coord).unwrap();
-                (NAMES[input], wave(DIMS[input], 0.4 + input as f64), held)
+                let label = &plan.values()[input].label;
+                let held = clumsy_nn::mesh::held(label, *coord).unwrap();
+                (NAMES[input], wave(&label.dims, 0.4 + input as f64), held)
             })
             .collect();
         // A store that holds a part of each whole value, and says so unless it is asked not to.
@@ -570,7 +592,9 @@ async fn train<T: Real>(world: &World, asked: &Asked, until: Position, replay: V
 
     let outputs = RefCell::new(Vec::new());
     let observe = asked.shows == Shows::Windows;
+    let lost_shard = std::cell::Cell::new(false);
     let each = async |at: &At<'_, T>| -> Result<()> {
+        anyhow::ensure!(!lost_shard.get(), "started another row after losing a scale shard");
         let coord = at.coord();
         let (replica, slice, taken) = (coord.index(REPLICA), coord.index(SLICE), at.samples());
         let dies = asked.dies.contains(&(world.epoch(), replica, at.pass())) && slice + 1 == slices;
@@ -605,7 +629,10 @@ async fn train<T: Real>(world: &World, asked: &Asked, until: Position, replay: V
     };
     let mut settled = Vec::new();
     loop {
-        while let Some(window) = trainer.step(until, &each).await? {
+        while let Some(window) = trainer.step(until, &plan, &each).await? {
+            if asked.shard_scale && window.verdict == Decision::Void {
+                lost_shard.set(true);
+            }
             let loss = window.loss.map(|(sum, count)| (sum.to_bits(), count));
             settled.push((window.window, window.verdict, window.at, loss));
             if observe {
@@ -997,6 +1024,7 @@ fn a_member_of_a_job_that_trains() {
             lossless: world.setting("lossless").map(|window| numbers(window)[0]),
             after_backward: world.setting("after_backward").is_some(),
             forgets: world.setting("forgets").is_some(),
+            shard_scale: world.setting("shard_scale").is_some(),
             log: world.setting("log").map(PathBuf::from),
             checkpoints: world.setting("checkpoint").map_or_else(Vec::new, numbers),
             leads: world.setting("leads").is_some(),
@@ -1414,6 +1442,19 @@ fn the_gangs_that_stand_train_on_without_a_gang_that_is_lost() {
     let replayed = alone(Asked::default(), UNTIL, vec![log]).unwrap();
     assert_eq!(verdicts(&replayed), [Commit, Void, Commit, Commit, Commit]);
     agree(&seen, &[0, 2], &replayed, false);
+}
+
+#[test]
+fn a_lost_scale_shard_stops_training_without_a_lineage() {
+    let settings = [
+        ("gangs", "2".to_owned()),
+        ("shard_scale", String::new()),
+        ("dies", "1:1:1".to_owned()),
+        ("after_backward", String::new()),
+    ];
+    let (end, seen) = job("lost-scale", &settings, 0);
+    let cause = said(&seen, 0, 0);
+    assert!(cause.contains("no remaining owner of scale"), "{end:?}: {cause}");
 }
 
 /// The windows of `log` that took a step, with what each came to, and those that took a
@@ -2150,7 +2191,7 @@ async fn bnb8_checkpoint_on(device: &Device) -> Result<()> {
             *value *= (1 + index / 256) as f64;
         }
         let each = async |at: &At<'_, f32>| {
-            let inputs = at.inputs(&plan, |_| unreachable!())?;
+            let inputs = at.inputs(|_| unreachable!())?;
             let run = follow(&plan, at.coord(), at.pass(), device, world.exchange(), inputs, region).await?;
             let held = weight.local(at.coord())?.compute.unwrap();
             let seed = placed::<f32>(&part(&gradient, &held), &held.dims(), device)
@@ -2163,7 +2204,7 @@ async fn bnb8_checkpoint_on(device: &Device) -> Result<()> {
             version,
             cursor: version,
         };
-        assert_eq!(trainer.step(until, each).await?.unwrap().verdict, Commit);
+        assert_eq!(trainer.step(until, &plan, each).await?.unwrap().verdict, Commit);
         let seed = placed::<f32>(&gradient, &dims, device).await?.into_tensor();
         owner.step_with(async |_| Ok(Some(seed.clone()))).await?;
         check(&trainer, version).await?;

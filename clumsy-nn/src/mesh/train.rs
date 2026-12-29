@@ -26,6 +26,7 @@ use clumsy_tensor::mesh::{
     MeshCoord,
     RegionInputs,
     Run,
+    SemanticPlan,
     Spread,
     ValueLabel,
     World,
@@ -1074,6 +1075,10 @@ impl<'w, T: OptimizerElement + Serialize + DeserializeOwned> Trainer<'w, T> {
 
     /// Run one window, and say what it came to.
     ///
+    /// Pass the agreed `plan` that `each` follows. Before calling `each`, the driver
+    /// checks that the sealed gangs still hold every named input range, even when
+    /// the run keeps no lineage. Losing the only owner ends this attempt.
+    ///
     /// The process that opens the windows opens the next one, and every other process waits
     /// for it. `each` is then called once for every coordinate this process runs, all of them
     /// together: it follows the row under [`At::pass`] on the samples of [`At::samples`], says
@@ -1103,13 +1108,17 @@ impl<'w, T: OptimizerElement + Serialize + DeserializeOwned> Trainer<'w, T> {
     pub async fn step(
         &mut self,
         until: Position,
+        plan: &SemanticPlan,
         each: impl AsyncFn(&At<'_, T>) -> Result<()>,
     ) -> Result<Option<Settled>> {
+        if plan.mesh() != self.world.mesh() {
+            return Err(refused("the step's plan is for another mesh".into()));
+        }
         self.in_step()?;
         let reached = self.at.version >= until.version || self.at.cursor >= until.cursor;
         match &mut self.source {
             Source::Log(_) if reached => Ok(None),
-            Source::Log(_) => self.replayed(&each).await,
+            Source::Log(_) => self.replayed(plan, &each).await,
             Source::World { writer, unheard, .. } if reached => {
                 // The last window was closed, so every process that stands has heard of it.
                 if let (Some(writer), true) = (writer, *unheard) {
@@ -1118,11 +1127,15 @@ impl<'w, T: OptimizerElement + Serialize + DeserializeOwned> Trainer<'w, T> {
                 }
                 Ok(None)
             }
-            Source::World { .. } => self.windowed(&each).await,
+            Source::World { .. } => self.windowed(plan, &each).await,
         }
     }
 
-    async fn windowed(&mut self, each: &impl AsyncFn(&At<'_, T>) -> Result<()>) -> Result<Option<Settled>> {
+    async fn windowed(
+        &mut self,
+        plan: &SemanticPlan,
+        each: &impl AsyncFn(&At<'_, T>) -> Result<()>,
+    ) -> Result<Option<Settled>> {
         let world = self.world;
         // A window that takes a checkpoint is served where it is met, and the wait goes on
         // for one that takes a step.
@@ -1212,11 +1225,11 @@ impl<'w, T: OptimizerElement + Serialize + DeserializeOwned> Trainer<'w, T> {
         // The cut is derived from the gangs the window is sealed with, never sent: the note
         // was taken before they were sealed.
         let replicas = world.replicas(&window);
+        super::parameter::check_owners(plan, &replicas)?;
         if let Some(keeps) = &mut self.kept {
             keeps.owners.ready(world, &keeps.root, keeps.epoch)?;
             if replicas.len() < self.takes.len() {
-                // Losing a gang voids the step. Missing a sole owner in a
-                // subsequent seal must not turn that into a partial update.
+                // A lineage also requires the state outside the row, including moments.
                 keeps.owners.writers(&replicas)?;
             }
         }
@@ -1224,7 +1237,7 @@ impl<'w, T: OptimizerElement + Serialize + DeserializeOwned> Trainer<'w, T> {
             .iter()
             .map(|replica| [u64::from(*replica), self.takes[*replica as usize]]);
         let cut: Box<[[u64; 2]]> = cut.collect();
-        let found = run(&self.seats, window.number, self.at.cursor, &cut, controls, each).await?;
+        let found = run(&self.seats, window.number, self.at.cursor, &cut, controls, plan, each).await?;
         let finding = if found.veto { Finding::Veto } else { Finding::Holds };
         let note = serde_json::to_vec(&Said {
             loss: found.loss.filter(|_| !found.veto),
@@ -1302,7 +1315,11 @@ impl<'w, T: OptimizerElement + Serialize + DeserializeOwned> Trainer<'w, T> {
         }))
     }
 
-    async fn replayed(&mut self, each: &impl AsyncFn(&At<'_, T>) -> Result<()>) -> Result<Option<Settled>> {
+    async fn replayed(
+        &mut self,
+        plan: &SemanticPlan,
+        each: &impl AsyncFn(&At<'_, T>) -> Result<()>,
+    ) -> Result<Option<Settled>> {
         let Source::Log(records) = &mut self.source else {
             unreachable!("the windows of a World are not replayed");
         };
@@ -1334,7 +1351,7 @@ impl<'w, T: OptimizerElement + Serialize + DeserializeOwned> Trainer<'w, T> {
                 theirs == said,
                 "the log's window {number} was computed with {theirs} and this run would take {said}"
             );
-            let found = run(&self.seats, number, record.cursor, &record.cut, controls, each).await?;
+            let found = run(&self.seats, number, record.cursor, &record.cut, controls, plan, each).await?;
             ensure!(
                 !found.veto,
                 "the log says window {number} was committed, and this run finds in it what is not finite"
@@ -1369,6 +1386,7 @@ async fn run<T: OptimizerElement + Serialize + DeserializeOwned>(
     cursor: u64,
     cut: &[[u64; 2]],
     controls: StepControls<T>,
+    plan: &SemanticPlan,
     each: &impl AsyncFn(&At<'_, T>) -> Result<()>,
 ) -> Result<Found<T>> {
     let samples: u64 = cut.iter().map(|[_, count]| count).sum();
@@ -1382,6 +1400,7 @@ async fn run<T: OptimizerElement + Serialize + DeserializeOwned>(
         let from = cursor + earlier.map(|[_, count]| count).sum::<u64>();
         let count = cut.iter().find(|[held, _]| *held == replica).map(|[_, count]| *count);
         ats.push(At {
+            plan,
             kept: RefCell::default(),
             step: RefCell::default(),
             seat,
@@ -1457,6 +1476,7 @@ async fn weighed(seed: &Tensor, weight: f64) -> Result<Tensor> {
 
 /// One coordinate's part in one window, as [`Trainer::step`] hands it to the program.
 pub struct At<'a, T: OptimizerElement> {
+    plan: &'a SemanticPlan,
     kept: RefCell<Kept>,
     step: RefCell<Option<PreparedStep<T>>>,
     seat: &'a Seat<T>,
@@ -1477,10 +1497,9 @@ impl<T: OptimizerElement + Serialize + DeserializeOwned> At<'_, T> {
     /// other operands. See [`inputs`](super::inputs).
     pub fn inputs<P: RegionInputs<Option<Tensor>>>(
         &self,
-        plan: &clumsy_tensor::mesh::SemanticPlan,
         operand: impl FnMut(usize) -> Result<Option<Tensor>>,
     ) -> Result<P> {
-        super::inputs(plan, self.coord(), &self.seat.model, operand)
+        super::inputs(self.plan, self.coord(), &self.seat.model, operand)
     }
 
     /// The pass to follow the row under: the window's number. It is not a count of steps: a
@@ -1550,6 +1569,11 @@ impl<T: OptimizerElement + Serialize + DeserializeOwned> At<'_, T> {
         let (coord, pass) = (self.seat.coord, self.pass);
         if run.coord() != coord || run.pass() != pass {
             return Err(refused(format!("the run is not for {coord} in window {pass}")));
+        }
+        if !core::ptr::eq(run.plan(), self.plan) && run.plan() != self.plan {
+            return Err(refused(format!(
+                "the run at {coord} follows another plan in window {pass}"
+            )));
         }
         let again = core::mem::replace(&mut self.kept.borrow_mut().returned, true);
         if again {

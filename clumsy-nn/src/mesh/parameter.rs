@@ -238,6 +238,30 @@ impl PlacedParameter {
     }
 }
 
+/// Named inputs are stored state, unlike samples that the surviving gangs
+/// can divide up again. Check storage, not the possibly replicated compute view.
+pub(super) fn check_owners(plan: &SemanticPlan, replicas: &[u32]) -> Result<()> {
+    let axis = MeshAxis::Replica;
+    if replicas.len() == plan.mesh().extent(axis) as usize {
+        return Ok(());
+    }
+    for input in 0..plan.inputs() {
+        let Some(binding) = plan.binding(input) else {
+            continue;
+        };
+        let storage = &plan.values()[input].label.layout;
+        // A named shard has a nonempty, distinct piece on every holder.
+        // Only a copy or a surviving pin can tolerate an absent replica.
+        ensure!(
+            storage.spread(axis) == Some(&Spread::Replica)
+                || storage.pinned(axis).is_some_and(|owner| replicas.contains(&owner)),
+            "no remaining owner of {} range on sealed replicas {replicas:?}",
+            binding.name
+        );
+    }
+    Ok(())
+}
+
 /// Supply a region's named inputs from the store and the other inputs (samples, for
 /// example) from `operand`. Check the actual ranges, not just the tensor dimensions:
 /// equal-sized shards are not interchangeable. A parameter without declared ranges

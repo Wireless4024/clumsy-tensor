@@ -26,13 +26,13 @@ world.start().await?;
 let until = Position { version: 1000, cursor: data_len };
 let each = async |at: &At<'_, f32>| {
     let batch = samples_of(at.coord(), at.samples())?;
-    let inputs = at.inputs(&plan, |_| Ok(Some(batch.clone())))?;
+    let inputs = at.inputs(|_| Ok(Some(batch.clone())))?;
     let run = follow(&plan, at.coord(), at.pass(), &device, world.exchange(), inputs, block).await?;
     let (sum, seed) = loss_of(&run)?;
     at.loss(sum);
     at.backward(run, [Some(seed)], 0).await // no extra GPU memory for prepared gradients
 };
-while let Some(settled) = trainer.step(until, &each).await? {
+while let Some(settled) = trainer.step(until, &plan, &each).await? {
     println!("window {} {:?} at {:?}", settled.window, settled.verdict, settled.at);
     if settled.verdict == Decision::Commit && settled.at.version % 100 == 0 {
         let Some(saved) = trainer.checkpoint(Duration::from_secs(120)).await? else { break };
@@ -44,7 +44,13 @@ while let Some(settled) = trainer.step(until, &each).await? {
 world.finish().await?;
 ```
 
-Each `step` is one window. The driver calls `each` once for every coordinate
+Each `step` is one window. Pass the agreed plan that `each` follows. Before
+calling `each`, the driver checks that the sealed gangs still hold every
+stored range of every named input, even without a lineage. Samples can be
+divided up again. A surviving copy or pin is enough for a weight, but losing
+the only owner of a shard or a pinned weight stops the attempt.
+
+The driver calls `each` once for every coordinate
 the process runs, all of them together, because a coordinate waits for its
 peers inside the row. Inside it the program follows its row under `at.pass()`
 on the samples of `at.samples()`, and hands the run and its seeds to
@@ -562,7 +568,8 @@ window, and a launcher ends the job without starting a gang again:
   directory;
 - when keeping a lineage, incompatible optimizer bindings, incomplete coverage
   on restore, or an unsupported cut of an encoded value;
-- a coordinate whose closure never calls `at.backward`, or calls it twice;
+- a step with a plan for another mesh, or a coordinate that does not call
+  `at.backward` exactly once with a run of that plan;
 - a binding that disagrees with the store's name, ranges, selection or
   format, a tracked parameter the optimizer does not hold, or two inputs
   named as one parameter. Errors from the program's operand closure keep
@@ -586,7 +593,9 @@ refused the same way where it would mark its next checkpoint: no other
 attempt would be let to mark it either.
 
 A process that comes to differ later has diverged and leaves with an ordinary
-error: controls or a version that are no longer the window's.
+error: controls or a version that are no longer the window's. A seal that
+leaves a stored range without an owner also ends the attempt with an
+ordinary error, so a new attempt can bring the missing gang back.
 
 ## The log of the windows
 
@@ -641,9 +650,9 @@ let second = Log::<f32>::read(&log_path(&directory, 2))?;
 let base = second.header.as_ref().and_then(|header| header.base.clone()).expect("epoch 2 resumed");
 
 let mut trainer = Trainer::replay(&world, seats, &samples, 0, first.below(&base)?)?;
-while trainer.step(until, &each).await?.is_some() {}
+while trainer.step(until, &plan, &each).await?.is_some() {}
 let mut trainer = Trainer::replay(&world, trainer.into_seats().into_vec(), &samples, 0, second)?;
-while trainer.step(until, &each).await?.is_some() {}
+while trainer.step(until, &plan, &each).await?.is_some() {}
 ```
 
 ## Follow the windows in a trace

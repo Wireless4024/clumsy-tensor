@@ -310,6 +310,7 @@ async fn measure(args: &Args, device: Device) -> Result<()> {
 
     let reading = Cell::new(Window::default());
     let budget = Cell::new(0);
+    let plan = decoder.plan();
     let each = async |at: &At<'_, f32>| {
         let first = at.samples().start * args.length as u64;
         let row: Box<[_]> = (first..first + args.length as u64)
@@ -317,8 +318,7 @@ async fn measure(args: &Args, device: Device) -> Result<()> {
             .collect();
         let tokens = Tensor::from_slice_on(&row, &[1, args.length], &device).await?;
         // Unshifted labels are the tokens themselves. The loss shifts them.
-        let plan = decoder.plan();
-        let inputs = at.inputs(plan, |_| Ok(Some(tokens.clone())))?;
+        let inputs = at.inputs(|_| Ok(Some(tokens.clone())))?;
         let run = follow(
             plan,
             at.coord(),
@@ -362,7 +362,7 @@ async fn measure(args: &Args, device: Device) -> Result<()> {
         } else {
             peer(&world, version).await?;
         }
-        let step = trainer.step(end, &each).await?.context("missing window")?;
+        let step = trainer.step(end, plan, &each).await?.context("missing window")?;
         device.synchronize().await?;
         // Neither member starts validation until both updates have drained.
         world.begin(version, &[]).await?;

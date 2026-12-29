@@ -377,7 +377,7 @@ async fn train(path: &Path, mesh: MeshShape, device: Device, case: Case) -> Resu
         let ids = async |rows: Box<[U24]>| Tensor::from_slice_on(&rows, &[batch.len(), LENGTH], &device).await;
         let tokens = ids(batch.as_flattened().iter().copied().map(U24::new).collect()).await?;
         let targets = ids(batch.iter().copied().flat_map(labels).map(U24::new).collect()).await?;
-        let inputs = at.inputs(plan, |i| Ok(Some([&tokens, &targets][i].clone())))?;
+        let inputs = at.inputs(|i| Ok(Some([&tokens, &targets][i].clone())))?;
         let run = follow(
             plan,
             at.coord(),
@@ -417,7 +417,7 @@ async fn train(path: &Path, mesh: MeshShape, device: Device, case: Case) -> Resu
         Ok(())
     };
     let end = Position { version: 1, cursor: 2 };
-    let step = trainer.step(end, &each).await?.context("missing window")?;
+    let step = trainer.step(end, plan, &each).await?.context("missing window")?;
     assert_eq!(step.verdict, Decision::Commit);
     assert_eq!(step.at, end);
     assert_eq!(step.loss.unwrap().1, 2);
@@ -530,17 +530,13 @@ fn launch_mesh<const N: usize>(path: &Path, gangs: u32, devices: [&str; N], case
 // A second reference for one owner: ordinary training without any mesh
 // operations. Each sequence sees only its own context and shifted labels.
 async fn resident(path: &Path, owner: &Report, tied: bool, q8_frozen_rows: bool) -> Result<()> {
-    let mut selected = selection();
-    if tied {
-        selected.subtrees[3] = "model.embed_tokens".into();
-    }
     let model = AutoTransformerModel::load_with_options(
         path,
         Device::Cpu,
         ModelLoadOptions {
             mode: LoadMode::Training,
             lanes: None,
-            full_rank: Some(selected),
+            full_rank: Some(selection()),
             ..Default::default()
         },
     )

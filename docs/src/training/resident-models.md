@@ -53,12 +53,15 @@ for saving; reapply the selection on load. `parameters()` includes frozen
 dense parameters with updates disabled. Their operations still differentiate
 with respect to tracked inputs.
 
-For a [mesh program](mesh-training.md#bind-the-weights), use
-`selection.select(&mut parameters, &aliases)?` before `Parameter::place`.
-Use `StateAliases::new()` when there are no aliases. `placement.mesh_parameters()?`
-returns the dense inventory after resolution, before materialization. The
-[Qwen3.5 binding](mesh-training.md#qwen35-text-on-slices) handles the tied
-head and placement for you.
+For a [mesh program](mesh-training.md#bind-the-weights), call
+`placement.select_full_rank(&selection)?` before `placement.mesh_parameters()?`.
+If you build the inventory yourself, use `selection.select(&mut parameters, &aliases)?`
+before `Parameter::place`. Use `StateAliases::new()` when there are no aliases.
+
+On a dense HF Qwen3.5 model with tied embeddings, `lm_head` selects the same
+embedding weight once, both on a resident model and in the
+[mesh binding](mesh-training.md#qwen35-text-on-slices). The tie adds no alias
+to the saved checkpoint.
 
 ## Canonical state, not mutable replicas
 

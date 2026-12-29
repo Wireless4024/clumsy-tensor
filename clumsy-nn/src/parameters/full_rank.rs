@@ -51,7 +51,7 @@ impl FullRank {
     pub(crate) fn resolve<'a>(
         &self,
         inventory: impl Iterator<Item = (&'a Rc<str>, &'a [usize], bool)>,
-        aliases: &'a StateAliases,
+        aliases: impl IntoIterator<Item = (&'a Rc<str>, &'a Rc<str>)>,
     ) -> Result<BTreeSet<Rc<str>>> {
         let mut paths = BTreeMap::new();
         for (name, shape, enabled) in inventory {

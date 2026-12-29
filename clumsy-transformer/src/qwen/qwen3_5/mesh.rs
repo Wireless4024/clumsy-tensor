@@ -6,7 +6,6 @@
 use super::*;
 use clumsy_nn::{
     FullRank,
-    StateAliases,
     VarStore,
     mesh::{
         Parameter,
@@ -140,19 +139,12 @@ impl Training {
         )
         .await?;
         model.placement.resolve(None)?;
-        let mut inventory = model.placement.mesh_parameters()?;
+        model.placement.select_full_rank(&weights.selection)?;
+        let inventory = model.placement.mesh_parameters()?;
         // The fork has its own counters: checking the caller's reader alone
         // would miss an accidental resident load during declaration.
         debug_assert_eq!(model.placement.stats()?.source.requested_bytes, 0);
         let c = model.config();
-        let mut aliases = StateAliases::new();
-        if c.decoder.tie_word_embeddings {
-            aliases.insert(
-                "lm_head.weight".into(),
-                source.weight_name(&format!("{prefix}.embed_tokens.weight"))?.clone(),
-            );
-        }
-        weights.selection.select(&mut inventory, &aliases)?;
         let origin = MeshLayout::at(mesh, MeshCoord::ORIGIN)?;
         let mut bind = Bind {
             inventory: inventory.into_vec().into_iter().map(|p| (p.name.clone(), p)).collect(),

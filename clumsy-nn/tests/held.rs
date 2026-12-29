@@ -224,7 +224,7 @@ async fn placed_block(slices: u32) -> Result<(Vec<Vec<f64>>, Box<[mesh::Seat<f64
     let outputs = std::cell::RefCell::new(Vec::new());
     let x = tensor::<f64>(&wave(DIMS[0], 0.4), DIMS[0])?;
     let each = async |at: &mesh::At<'_, f64>| {
-        let inputs = at.inputs(&plan, |_| Ok(Some(x.clone())))?;
+        let inputs = at.inputs(|_| Ok(Some(x.clone())))?;
         let run = follow(
             &plan,
             at.coord(),
@@ -243,7 +243,7 @@ async fn placed_block(slices: u32) -> Result<(Vec<Vec<f64>>, Box<[mesh::Seat<f64
         version: 2,
         cursor: 2 * SAMPLES as u64,
     };
-    while let Some(step) = trainer.step(until, &each).await? {
+    while let Some(step) = trainer.step(until, &plan, &each).await? {
         assert_eq!(step.verdict, mesh::Decision::Commit);
     }
     assert_eq!(trainer.position(), until);
@@ -425,19 +425,19 @@ async fn placement_of_whole_inputs_preserves_bnb8_and_optimizer_exclusions() -> 
     parameters.exclude_names(&["scale"])?;
     let state = VarStore::new();
     let adam = AdamW::new_typed(parameters, config(), builder::<f32>(&state)).await?;
+    let bad = mesh::inputs::<[_; 5]>(&unknown, MeshCoord::ORIGIN, &model, |_| Ok(None)).unwrap_err();
+    assert_eq!(exit_status(&bad), 78, "{bad:#}");
+    assert!(bad.to_string().contains("missing"), "{bad:#}");
     let seat = mesh::Seat::new(MeshCoord::ORIGIN, model, state, adam)?;
     let mut trainer = mesh::Trainer::new(&world, vec![seat], &labels[0], 0, mesh::Position::default())?;
     world.start().await?;
     let x = tensor::<f32>(&wave(DIMS[0], 0.4), DIMS[0])?;
     let each = async |at: &mesh::At<'_, f32>| {
-        let bad = at.inputs::<[_; 5]>(&unknown, |_| Ok(None)).unwrap_err();
-        assert_eq!(exit_status(&bad), 78, "{bad:#}");
-        assert!(bad.to_string().contains("missing"), "{bad:#}");
         let transient = at
-            .inputs::<[_; 5]>(&plan, |_| anyhow::bail!("sample read failed"))
+            .inputs::<[_; 5]>(|_| anyhow::bail!("sample read failed"))
             .unwrap_err();
         assert_eq!(exit_status(&transient), 1, "{transient:#}");
-        let inputs = at.inputs(&plan, |_| Ok(Some(x.clone())))?;
+        let inputs = at.inputs(|_| Ok(Some(x.clone())))?;
         let run = follow(
             &plan,
             at.coord(),
@@ -456,7 +456,7 @@ async fn placement_of_whole_inputs_preserves_bnb8_and_optimizer_exclusions() -> 
         cursor: SAMPLES as u64,
     };
     assert_eq!(
-        trainer.step(until, each).await?.unwrap().verdict,
+        trainer.step(until, &plan, each).await?.unwrap().verdict,
         mesh::Decision::Commit
     );
     let seat = &trainer.seats()[0];

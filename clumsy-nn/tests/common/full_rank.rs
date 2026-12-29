@@ -165,7 +165,7 @@ pub(super) async fn train(world: &World, directory: Option<&std::path::Path>) ->
         let range = at.samples();
         let rows = range.start as usize..range.end as usize;
         let x = tensor::<f64>(&data[rows.start * WIDTH..rows.end * WIDTH], &[rows.len(), WIDTH])?;
-        let inputs = at.inputs(&plan, |_| Ok(Some(x.clone())))?;
+        let inputs = at.inputs(|_| Ok(Some(x.clone())))?;
         let run = follow(
             &plan,
             at.coord(),
@@ -196,7 +196,7 @@ pub(super) async fn train(world: &World, directory: Option<&std::path::Path>) ->
         );
         held.push(holds(&trainer).await?);
     }
-    while let Some(step) = trainer.step(until, &each).await? {
+    while let Some(step) = trainer.step(until, &plan, &each).await? {
         assert_eq!(step.verdict, Commit);
         for seat in trainer.seats() {
             let adam = seat.optimizer();

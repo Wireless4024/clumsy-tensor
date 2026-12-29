@@ -18,6 +18,27 @@ use anyhow::{
 };
 use clumsy_tensor::bytes::from_le_bytes;
 
+impl crate::Weight {
+    /// Give a tied logical weight another name for [`crate::FullRank`] selection.
+    /// Declare the tie while building the model. It neither renames the stored
+    /// parameter nor adds an alias to the checkpoint.
+    pub fn alias_for_selection(&self, alias: &str) -> Result<()> {
+        crate::store::valid_name(alias)?;
+        let super::weight::WeightValue::Logical { group, entry, .. } = &self.inner else {
+            anyhow::bail!("selection aliases require a logical weight");
+        };
+        let mut runtime = group.placement.inner.runtime.try_borrow_mut()?;
+        runtime.building()?;
+        let name = runtime.entries[*entry].info.name.clone();
+        ensure!(
+            !runtime.aliases.contains_key(alias) && !runtime.selection_aliases.contains_key(alias),
+            "duplicate selection alias {alias}"
+        );
+        runtime.selection_aliases.insert(alias.into(), name);
+        Ok(())
+    }
+}
+
 impl Placement {
     /// Take the model's dense declaration to a mesh without materializing
     /// resident weights. The caller places the canonical parameters, not the
@@ -81,7 +102,8 @@ impl Placement {
                 && info.policy.as_ref().is_none_or(|p| p.enabled);
             (&info.name, info.shape.as_slice(), enabled)
         });
-        let selected = selection.resolve(inventory, &runtime.aliases)?;
+        let aliases = runtime.aliases.iter().chain(&runtime.selection_aliases);
+        let selected = selection.resolve(inventory, aliases)?;
         runtime.full_rank = Some(selected);
         Ok(())
     }

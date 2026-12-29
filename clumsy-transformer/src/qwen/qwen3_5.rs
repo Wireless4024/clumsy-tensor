@@ -804,7 +804,12 @@ impl Model {
             .with_group("embedding", async |v| {
                 let embedding = config.embedding.table(packed_table, v.clone()).await?;
                 let head = if config.decoder.tie_word_embeddings {
-                    config.embedding.head(v).await?
+                    let head = config.embedding.head(v).await?;
+                    // Plain HF archives have no alias metadata for this tie.
+                    if options.mode == LoadMode::Training && state.is_none() {
+                        head.weight().alias_for_selection("lm_head.weight")?;
+                    }
+                    head
                 } else {
                     config.embedding.head(root.pp("lm_head")).await?
                 };
