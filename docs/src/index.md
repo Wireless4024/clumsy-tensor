@@ -26,7 +26,7 @@ puts one of four labels on each crate, from eyeballed to smoke test.
 | Set up native Windows | [Windows installation](getting-started/windows.md) |
 | Understand why the components are designed this way | [Component design](design/index.md) |
 | Choose a CPU or GPU | [Devices](getting-started/devices.md) |
-| Run on Vulkan or Apple Metal through WGPU | [WGPU provider](backends/wgpu.md), [SPIR-V shaders](backends/spirv.md) |
+| Run on Vulkan or Apple Metal through WGPU | [WGPU provider](backends/wgpu.md), [SPIR-V and WGSL artifacts](backends/spirv.md) |
 | Run tensors in a browser worker | [Browser CPU](https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-tensor/README.md#run-on-the-browser-cpu), [browser WebGPU](backends/wgpu.md#browser-webgpu) |
 | Configure runtime, builds and diagnostics | [Environment variables](getting-started/environment.md) |
 | Load a transformer or Hub model | [Transformer loading](models/transformers.md) |
@@ -39,11 +39,11 @@ puts one of four labels on each crate, from eyeballed to smoke test.
 | Take a fractional derivative or integral of a sampled history | [Fractional calculus](tensors/caputo.md) |
 | Place layers across devices | [Placement](models/placement.md) |
 | Split one computation over several owners of a tensor | [Values spread over a mesh](tensors/mesh.md) |
-| Run one program as several processes | [Gangs](runtime/gangs.md), [training in windows](training/mesh-training.md) |
+| Run one program as several processes | [Gangs](runtime/gangs.md), [training a mesh program](training/mesh-training.md) |
 | Load selected experts | [Routed experts](models/routed-experts.md) |
 | Reuse file-read and upload buffers | [File I/O](runtime/file-io.md) |
 | Extend a kernel | [Kernel architecture](kernels/architecture.md) |
-| Compare speed with PyTorch on your GPUs | [Benchmarks with the Phoronix Test Suite](https://github.com/Wireless4024/clumsy-tensor/blob/main/tools/phoronix/README.md) |
+| Compare speed with PyTorch on your GPUs, or take a benchmark to another machine | [Benchmarks with the Phoronix Test Suite](https://github.com/Wireless4024/clumsy-tensor/blob/main/tools/phoronix/README.md), [copyable runner](https://github.com/Wireless4024/clumsy-tensor/blob/main/tools/phoronix/README.md#copy-a-runner-to-another-machine) |
 | Investigate an execution problem | [Troubleshooting](development/troubleshooting.md) |
 
 ## Choose only the components you need

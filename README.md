@@ -72,7 +72,7 @@ with a documented workload and check [what is not supported](STATUS.md#not-suppo
 | Train a control policy with typed actions | [Learn by building](docs/src/learn/index.md), [CartPole](docs/src/learn/reinforcement-learning/cartpole.md) | [Reinforcement-learning examples](clumsy-reinforcement-learning/README.md) |
 | Load text/chat data and pipeline a tiny Transformer training run | [Async datasets and preparation](docs/src/training/datasets.md) | [Tiny WikiText training](clumsy-transformer/examples/wikitext_train.rs) |
 | Compose higher derivatives or fit a scientific model | [Derivative transforms](docs/src/tensors/derivative-transforms.md), [Taylor mode](docs/src/tensors/taylor.md) | [Parameter sensitivities](clumsy-tensor/examples/parameter_sensitivity.rs), [beam PINN](clumsy-tensor/examples/taylor_pinn.rs) |
-| Take a fractional derivative or integral of a sampled history | [Fractional calculus](docs/src/tensors/caputo.md) | [Five physical cases](clumsy-tensor/examples/caputo_l1.rs), [inverse fPINN](clumsy-tensor/examples/inverse_fpinn.rs) |
+| Take a fractional derivative or integral of a sampled history | [Fractional calculus](docs/src/tensors/caputo.md) | [Five physical cases](clumsy-tensor/examples/caputo_l1.rs), [integrals and higher orders](clumsy-tensor/examples/fractional_calculus.rs), [inverse fPINN](clumsy-tensor/examples/inverse_fpinn.rs) |
 | Explore high-precision arithmetic | [Precision contracts](docs/src/tensors/precision-contracts.md), [Taylor/Li calculation](docs/src/tensors/taylor.md#decimal-li-example) | [Decimal Li coefficients](clumsy-tensor/examples/decimal_li.rs) |
 | Load weights and generate with a supported transformer | [Transformer loading and generation](docs/src/models/transformers.md) | [Tiny CPU model, no download](clumsy-transformer/examples/smollm3_decode.rs) |
 | Pack weights and typed metadata into relocatable file regions | [Aligned archive blocks](docs/src/models/loading.md#aligned-archive-blocks) | [SourceArchive block reader and writer](clumsy-nn/src/model/archive/block.rs) |
@@ -81,12 +81,12 @@ with a documented workload and check [what is not supported](STATUS.md#not-suppo
 | Explore paged attention and compressed KV caches | [Paged attention](docs/src/tensors/paged-attention.md), [TurboQuant](docs/src/tensors/turboquant.md) | [Paged-KV example](clumsy-tensor/examples/paged_kv.rs) |
 | Place or stream weights across memory budgets | [Placement](docs/src/models/placement.md), [streaming](docs/src/models/streaming.md) | [Placed MLP](clumsy-nn/examples/placed_mlp.rs), [concurrent loading](clumsy-nn/examples/concurrent_loading.rs) |
 | Split one computation over several owners of a tensor | [Values spread over a mesh](docs/src/tensors/mesh.md) | [Two-slice feed-forward block](clumsy-tensor/examples/mesh_mlp.rs) |
-| Run one program as several processes | [Gangs](docs/src/runtime/gangs.md), [training in windows](docs/src/training/mesh-training.md) | [`clumsy-gang` launcher](clumsy-runtime/src/bin/clumsy-gang.rs) |
-| Run on Vulkan or Apple Metal through WGPU | [WGPU provider](docs/src/backends/wgpu.md), [SPIR-V shaders](docs/src/backends/spirv.md) | [Device example](clumsy-tensor/examples/device.rs), [external consumer](tools/wgpu-backend-example/README.md) |
+| Run one program as several processes | [Gangs](docs/src/runtime/gangs.md), [training a mesh program](docs/src/training/mesh-training.md) | [`clumsy-gang` launcher](clumsy-runtime/src/bin/clumsy-gang.rs) |
+| Run on Vulkan or Apple Metal through WGPU | [WGPU provider](docs/src/backends/wgpu.md), [SPIR-V and WGSL artifacts](docs/src/backends/spirv.md) | [Device example](clumsy-tensor/examples/device.rs), [external consumer](tools/wgpu-backend-example/README.md) |
 | Run tensors in a browser worker | [Browser CPU](clumsy-tensor/README.md#run-on-the-browser-cpu), [browser WebGPU](docs/src/backends/wgpu.md#browser-webgpu) | [WebAssembly CPU example](clumsy-tensor/examples/browser_cpu.rs), [WebGPU operations and gradients](clumsy-tensor/examples/browser_webgpu.rs) |
 | Write a kernel or add a derivative rule | [Kernel architecture](docs/src/kernels/architecture.md), [custom operations](docs/src/tensors/custom-operations.md) | [Downstream kernel and VJP example](tools/downstream-kernel-example/README.md) |
 | Integrate async execution and owned-buffer I/O | [Runtime](clumsy-runtime/README.md), [file I/O](docs/src/runtime/file-io.md) | [File provider](clumsy-nn/examples/file_provider.rs) |
-| Compare speed with PyTorch on your GPUs | [Benchmarks with the Phoronix Test Suite](tools/phoronix/README.md) | [`benchmark.py`](tools/phoronix/benchmark.py), [copyable `clumsy-bench`](clumsy-tensor/examples/clumsy-bench.rs) |
+| Compare speed with PyTorch on your GPUs, or take a benchmark to another machine | [Benchmarks with the Phoronix Test Suite](tools/phoronix/README.md) | [`benchmark.py`](tools/phoronix/benchmark.py), [copyable `clumsy-bench` runner](clumsy-tensor/examples/clumsy-bench.rs) |
 
 For the rest of the workspace, use the [guide's task index](docs/src/index.md),
 [workspace map](#workspace-layers), or [environment-variable reference](docs/src/getting-started/environment.md).
@@ -234,10 +234,9 @@ order it fits a small network and the diffusivity, using the
 [Caputo L1 scheme](docs/src/tensors/caputo.md#differentiate-a-history) for the
 time derivative of the predicted histories, then lets held-out readings select
 the order. In the [recorded run](docs/src/tensors/caputo.md#infer-tracer-transport)
-it selects the true order 0.80 and reaches a 0.30% test error, against 4.61% for
-an ordinary first-order PINN. The measurements are noiseless and the true order
-is on the search grid; a different grid, training budget or sensor noise can
-change the winner.
+they pick the true order, and the fractional fit lands more than ten times
+closer to an unseen test field than an ordinary first-order PINN. The guide has
+the numbers, the setup and the limits of the comparison.
 
 ### Compose high-precision special functions
 
@@ -258,7 +257,7 @@ not prove the Riemann hypothesis.
 For other workloads, try [parameter sensitivities](docs/src/tensors/derivative-transforms.md#run-the-parameter-sensitivity-cookbook),
 [Hamiltonian dynamics](docs/src/tensors/autograd.md#shared-example-and-checks),
 [Neural ODE fitting](docs/src/training/optimizers.md#neural-ode-application), or
-[fractional derivatives of measured histories](docs/src/tensors/caputo.md#try-five-physical-examples).
+[fractional derivatives of sampled histories](docs/src/tensors/caputo.md#try-five-physical-examples).
 The [scientific examples guide](docs/src/getting-started/scientific-examples.md)
 collects setup, commands and verified backend coverage.
 
