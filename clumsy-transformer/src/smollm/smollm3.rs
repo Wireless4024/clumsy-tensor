@@ -69,7 +69,6 @@ use clumsy_nn::{
     KvSequence,
     PagedBatch,
 };
-use clumsy_tensor::operation::shape;
 use serde::{
     Deserialize,
     Serialize,
@@ -90,6 +89,7 @@ use crate::rotary::{
     Rope,
     RopeClass,
     RopeType,
+    Rotary,
 };
 use crate::text_config::{
     RmsConfig,
@@ -748,7 +748,13 @@ impl<M: Module> TokenModel for Model<M> {
         let hidden = self.lookup_rows(&input).await?;
         #[cfg(any(feature = "cuda", feature = "hip"))]
         if self.native_replay && observe.is_none() && step.lanes.iter().all(|lane| lane.tokens.len() == 1) {
-            let rope = Rotary::new(&self.rotary, &input.positions, &self.device).await?;
+            let rope = Rotary::text(
+                &self.rotary.inverse,
+                self.rotary.attention,
+                input.positions.iter().map(|&p| p as f32),
+                &self.device,
+            )
+            .await?;
             return clumsy_nn::no_grad(replay::run(
                 cache,
                 step,
@@ -756,10 +762,11 @@ impl<M: Module> TokenModel for Model<M> {
                 &[&rope.cos, &rope.sin],
                 self.placement.as_ref(),
                 async |cache, bindings| {
-                    let rope = Rotary {
-                        cos: bindings.parameters[0].to_tensor(),
-                        sin: bindings.parameters[1].to_tensor(),
-                    };
+                    let rope = Rotary::split(
+                        bindings.parameters[0].to_tensor(),
+                        bindings.parameters[1].to_tensor(),
+                        false,
+                    );
                     let logits = self
                         .forward_prepared(
                             cache,
@@ -809,7 +816,15 @@ impl<M: Module> Model<M> {
         let batches = cache.state.prepare_histories(&input.sequences, input.max_len()).await?;
         let mut rotary = Vec::with_capacity(batches.len());
         for pool in &cache.state.pools {
-            rotary.push(Rotary::new(&self.rotary, &input.positions, pool.device()).await?);
+            rotary.push(
+                Rotary::text(
+                    &self.rotary.inverse,
+                    self.rotary.attention,
+                    input.positions.iter().map(|&p| p as f32),
+                    pool.device(),
+                )
+                .await?,
+            );
         }
         let last = if logits == crate::Logits::Last {
             let owner = cache.layers.last().context("SmolLM3 has no layers")?.0;
@@ -1062,10 +1077,6 @@ struct Layer<M> {
     mlp: M,
     use_rope: bool,
 }
-struct Rotary {
-    cos: Tensor,
-    sin: Tensor,
-}
 
 #[derive(Clone, Copy, Default)]
 struct WeightLayout {
@@ -1254,41 +1265,6 @@ impl<M: Module> Layer<M> {
         );
         let output = hidden.add(mlp).await?;
         Ok(output)
-    }
-}
-impl Rotary {
-    async fn new(frequencies: &Frequencies, positions: &[u32], device: &Device) -> Result<Self> {
-        let count = positions.len();
-        let (frequencies, attention) = (&frequencies.inverse, frequencies.attention);
-        let half = frequencies.len();
-        let mut angles = Vec::with_capacity(count * half);
-        for &position in positions {
-            for frequency in frequencies {
-                angles.push(position as f32 * frequency);
-            }
-        }
-        // Evaluate on the model device, as HF does. Host sin_cos rounding can
-        // change a rotated query's BF16 rounding and propagate through attention.
-        let angles = Tensor::from_slice_on(&angles, &[count, 1, half], device).await?;
-        // HF rounds the F32 coefficients to the activation dtype before RoPE.
-        let (mut cos, mut sin) = (angles.cos().await?, angles.sin().await?);
-        if attention != 1. {
-            cos = cos.mul_scalar(attention).await?;
-            sin = sin.mul_scalar(attention).await?;
-        }
-        Ok(Self {
-            cos: cos.to_dtype(DType::BF16).await?,
-            sin: sin.to_dtype(DType::BF16).await?,
-        })
-    }
-    async fn apply(&self, input: &Tensor) -> Result<Tensor> {
-        let axis = input.layout().rank() - 1;
-        let half = input.layout().dim(axis) / 2;
-        let first = input.narrow(axis, 0, half)?;
-        let second = input.narrow(axis, half, half)?;
-        let left = first.mul(&self.cos).await?.sub(&second.mul(&self.sin).await?).await?;
-        let right = second.mul(&self.cos).await?.add(&first.mul(&self.sin).await?).await?;
-        shape::cat(&[&left, &right], axis).await
     }
 }
 

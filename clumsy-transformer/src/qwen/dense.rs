@@ -20,6 +20,7 @@ use crate::rotary::{
     Frequencies,
     Rope,
     RopeClass,
+    Rotary,
 };
 use crate::weights::Bf16RmsNorm;
 use anyhow::{
@@ -40,7 +41,6 @@ use clumsy_nn::{
     VarBuilder,
     linear_b,
 };
-use clumsy_tensor::operation::shape;
 
 /// Full-causal dense Qwen arithmetic; wrappers validate checkpoint-specific
 /// metadata. The norms and the rotary refuse an epsilon, base or head width
@@ -152,6 +152,9 @@ pub(crate) struct Transformer {
     replay: bool,
 }
 impl Transformer {
+    pub(crate) async fn paired_rotary(&self, start: usize, count: usize, device: &Device) -> Result<Rotary> {
+        Rotary::paired(&self.frequencies.inverse, start, count, device).await
+    }
     pub async fn load(v: VarBuilder, c: &Config, rope: &Rope) -> Result<Self> {
         Self::load_with_norm_dtypes(v, c, rope, DType::BF16, &vec![[DType::BF16; 4]; c.num_hidden_layers]).await
     }
@@ -224,7 +227,13 @@ impl Transformer {
         } else {
             None
         };
-        let rotary = Rotary::new(&self.frequencies.inverse, start, count, &input.device().to_owned()).await?;
+        let rotary = Rotary::text(
+            &self.frequencies.inverse,
+            1.,
+            (start..start + count).map(|p| p as f32),
+            &input.device().to_owned(),
+        )
+        .await?;
         observe("rotary.cos", &rotary.cos);
         observe("rotary.sin", &rotary.sin);
         let replay = self.replay && cache.is_none();
@@ -343,11 +352,7 @@ impl PlacedLayer {
         let (config, norms) = (*c, self.norms);
         let [output] = clumsy_nn::activation_checkpoint::inferred_region(&ports, async move |ports| {
             let body = Layer::build(&bind(&ports[WEIGHTS..])?, &config, norms).await?;
-            let rotary = Rotary {
-                cos: ports[1].clone(),
-                sin: ports[2].clone(),
-                paired: false,
-            };
+            let rotary = Rotary::split(ports[1].clone(), ports[2].clone(), false);
             Ok([body.forward(&ports[0], &rotary, &config, None, &mut |_, _| {}).await?])
         })
         .await?;
@@ -441,68 +446,6 @@ impl Layer {
             .forward_observed(&norm, false, ["mlp.gate_proj", "mlp.up_proj", "mlp.down_proj"], observe)
             .await?;
         residual.add(&mlp).await
-    }
-}
-
-/// Rotation tables of consecutive positions. Unpaired tables hold one
-/// `[count, 1, head_dim / 2]` cosine and sine per pair of channels. Paired
-/// tables cover the whole head, `[cos, cos]` and `[-sin, sin]`, and rotate a
-/// row with half the operations and the same products and sums.
-pub(crate) struct Rotary {
-    cos: Tensor,
-    sin: Tensor,
-    paired: bool,
-}
-impl Rotary {
-    async fn new(frequencies: &[f32], start: usize, count: usize, device: &Device) -> Result<Self> {
-        let half = frequencies.len();
-        let mut angles = Vec::new();
-        angles.try_reserve_exact(count.checked_mul(half).context("Qwen rotary extent overflow")?)?;
-        angles.extend(
-            (start..start + count)
-                .flat_map(|position| frequencies.iter().map(move |&frequency| position as f32 * frequency)),
-        );
-        let angles = Tensor::from_slice_on(&angles, &[count, 1, half], device).await?;
-        Ok(Self {
-            cos: angles.cos().await?.to_dtype(DType::BF16).await?,
-            sin: angles.sin().await?.to_dtype(DType::BF16).await?,
-            paired: false,
-        })
-    }
-    /// Paired tables of `count` positions from `start` on.
-    pub async fn paired(stack: &Transformer, start: usize, count: usize, device: &Device) -> Result<Self> {
-        let Self { cos, sin, .. } = Self::new(&stack.frequencies.inverse, start, count, device).await?;
-        Ok(Self {
-            cos: shape::cat(&[&cos, &cos], 2).await?,
-            sin: shape::cat(&[&sin.neg().await?, &sin], 2).await?,
-            paired: true,
-        })
-    }
-    /// Paired tables a caller holds, as [`Self::tables`] returned them.
-    #[cfg(any(feature = "cuda", feature = "hip"))]
-    pub fn from_paired(cos: Tensor, sin: Tensor) -> Self {
-        Self { cos, sin, paired: true }
-    }
-    #[cfg(any(feature = "cuda", feature = "hip"))]
-    pub fn tables(&self) -> [&Tensor; 2] {
-        [&self.cos, &self.sin]
-    }
-    async fn apply(&self, input: &Tensor) -> Result<Tensor> {
-        if self.paired {
-            let half = self.cos.layout().dim(2) / 2;
-            let swapped = shape::cat(&[&input.narrow(2, half, half)?, &input.narrow(2, 0, half)?], 2).await?;
-            return input.mul(&self.cos).await?.add(&swapped.mul(&self.sin).await?).await;
-        }
-        let half = self.cos.layout().dim(2);
-        let left = input.narrow(2, 0, half)?;
-        let right = input.narrow(2, half, half)?;
-        let first = left
-            .mul(&self.cos)
-            .await?
-            .add(&right.neg().await?.mul(&self.sin).await?)
-            .await?;
-        let second = right.mul(&self.cos).await?.add(&left.mul(&self.sin).await?).await?;
-        shape::cat(&[&first, &second], 2).await
     }
 }
 

@@ -1,6 +1,5 @@
-//! Host rotary rules and frequencies. A model builds its table from a
-//! standardized rule with [`Frequencies::from_config`] or selects its rotated
-//! width itself; each chooses its positions and builds its device tables.
+//! Host rotary rules and device tables. Each model supplies its position
+//! schedule and selects a layout for the frequencies from [`Frequencies::from_config`].
 //! Neither activation dtype nor KV format selects the scaling rule.
 // YaRN and the rotary-document standardization adapted from Transformers 5.20.1
 // `modeling_rope_utils.py` (`_compute_yarn_parameters`, `convert_rope_params_to_dict`,
@@ -17,6 +16,7 @@
 // limitations under the License.
 // Changes: host-side Rust frequency blending, attention scaling and validation;
 // a key-moving reader of config objects in place of the config mixin.
+mod tables;
 use anyhow::{
     Context,
     Result,
@@ -26,6 +26,7 @@ use serde::{
     Deserialize,
     Serialize,
 };
+pub(crate) use tables::Rotary;
 
 /// Transformers' `rope_type` spellings.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]

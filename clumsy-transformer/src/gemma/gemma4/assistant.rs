@@ -3,13 +3,13 @@
 // Licensed under the Apache License, Version 2.0 (http://www.apache.org/licenses/LICENSE-2.0).
 // Changes: resident Rust archive binding, paged cross-attention and host greedy proposal selection.
 use super::{
+    Bf16RmsNorm,
     Cache,
     Config as Target,
     Layer,
     Model,
-    Norm,
-    Rotary,
     scale_embedding,
+    text_rotary,
     weights,
 };
 use crate::{
@@ -180,7 +180,7 @@ pub(super) struct Head {
     config: Config,
     pre: Linear,
     post: Linear,
-    norm: Norm,
+    norm: Bf16RmsNorm,
     layers: Box<[Layer]>,
     centroids: Linear,
     ordering: Weight,
@@ -202,7 +202,7 @@ impl Head {
                 Ok(Self {
                     pre: linear_b(config.backbone_hidden_size * 2, h, false, v.pp("pre_projection")).await?,
                     post: linear_b(h, config.backbone_hidden_size, false, v.pp("post_projection")).await?,
-                    norm: Norm::load(c.norm, v.pp("model.norm")).await?,
+                    norm: Bf16RmsNorm::load_final(c.norm, v.pp("model.norm")).await?,
                     layers: layers.into_boxed_slice(),
                     centroids: linear_b(h, config.num_centroids, false, v.pp("masked_embedding.centroids")).await?,
                     ordering: v
@@ -326,7 +326,7 @@ impl Head {
                 let id = cache.producers[producer];
                 // Admission established that these rotations match the KV producer's.
                 let table = &model.rotary_tables[model.rotary_slots[producer]].1;
-                let rotary = Rotary::new(table, &[lane.position], None, &model.device).await?;
+                let rotary = text_rotary(table, &[lane.position], None, &model.device).await?;
                 (hidden, _) = layer
                     .forward(
                         &hidden,
@@ -340,7 +340,7 @@ impl Head {
                     )
                     .await?;
             }
-            hidden = self.norm.forward(&hidden).await?;
+            hidden = self.norm.forward_single(&hidden).await?;
             token = self.winner(&hidden).await?;
             out.push(token);
             hidden = self.post.forward_single(&hidden).await?;

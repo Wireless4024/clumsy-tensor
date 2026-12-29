@@ -19,6 +19,7 @@
 // reference images, adjacent-pair real RoPE, owned target-only velocity, and
 // request-local bounded prefix caching using existing SDPA operators.
 use super::source::ComponentSource;
+use crate::rotary::Rotary;
 use crate::weights::Bf16Linear;
 use crate::weights::Bf16RmsNorm;
 use anyhow::{
@@ -697,7 +698,7 @@ impl Transformer {
             image
         };
         observe("joint_input", &hidden);
-        let rotary = Rotary::new(c, layout, active_prefix, height, width, &self.device).await?;
+        let rotary = image_rotary(c, layout, active_prefix, height, width, &self.device).await?;
         observe("rotary.cos", &rotary.cos);
         observe("rotary.sin", &rotary.sin);
         let sinusoid = time_embedding(timestep, &self.device).await?;
@@ -898,10 +899,7 @@ impl PlacedBlock {
                 zero: ports[6].clone(),
                 epsilon,
             };
-            let rotary = Rotary {
-                cos: ports[7].clone(),
-                sin: ports[8].clone(),
-            };
+            let rotary = Rotary::from_adjacent(ports[7].clone(), ports[8].clone());
             let context = BlockContext {
                 prefix,
                 segments: &segments,
@@ -1054,56 +1052,31 @@ async fn time_embedding(timestep: f32, device: &Device) -> Result<Tensor> {
         .await?;
     shape::cat(&[&angles.cos().await?, &angles.sin().await?], 1).await
 }
-struct Rotary {
-    cos: Tensor,
-    sin: Tensor,
-}
-impl Rotary {
-    async fn new(
-        c: &Config,
-        layout: &PrefixLayout,
-        active_prefix: usize,
-        height: usize,
-        width: usize,
-        device: &Device,
-    ) -> Result<Self> {
-        let rows = active_prefix + height * width;
-        let mut angles = Vec::with_capacity(extent(&[rows, c.attention_head_dim / 2])?);
-        for index in 0..rows {
-            let coordinates = if index < active_prefix {
-                layout.coordinates(index)
-            } else {
-                let image = index - active_prefix;
-                [
-                    layout.target_frame as f32,
-                    (image / width) as f32 - (height / 2) as f32,
-                    (image % width) as f32 - (width / 2) as f32,
-                ]
-            };
-            for (position, dim) in coordinates.into_iter().zip(c.axes_dims_rope) {
-                angles.extend((0..dim / 2).map(|i| position * (1. / 10000f32.powf((2 * i) as f32 / dim as f32))));
-            }
+async fn image_rotary(
+    c: &Config,
+    layout: &PrefixLayout,
+    active_prefix: usize,
+    height: usize,
+    width: usize,
+    device: &Device,
+) -> Result<Rotary> {
+    let rows = active_prefix + height * width;
+    let mut angles = Vec::with_capacity(extent(&[rows, c.attention_head_dim / 2])?);
+    for index in 0..rows {
+        let coordinates = if index < active_prefix {
+            layout.coordinates(index)
+        } else {
+            let image = index - active_prefix;
+            [
+                layout.target_frame as f32,
+                (image / width) as f32 - (height / 2) as f32,
+                (image % width) as f32 - (width / 2) as f32,
+            ]
+        };
+        for (position, dim) in coordinates.into_iter().zip(c.axes_dims_rope) {
+            angles.extend((0..dim / 2).map(|i| position * (1. / 10000f32.powf((2 * i) as f32 / dim as f32))));
         }
-        let angles = Tensor::from_slice_on(&angles, &[rows, 1, c.attention_head_dim / 2], device).await?;
-        Ok(Self {
-            cos: angles.cos().await?,
-            sin: angles.sin().await?,
-        })
     }
-    async fn apply(&self, input: &Tensor) -> Result<Tensor> {
-        let shape = input.shape();
-        let pairs = input
-            .to_dtype(DType::F32)
-            .await?
-            .reshape(&[shape[0], shape[1], shape[2] / 2, 2])?;
-        let real = pairs.narrow(3, 0, 1)?.squeeze(3)?;
-        let imaginary = pairs.narrow(3, 1, 1)?.squeeze(3)?;
-        let re = real.mul(&self.cos).await?.sub(&imaginary.mul(&self.sin).await?).await?;
-        let im = real.mul(&self.sin).await?.add(&imaginary.mul(&self.cos).await?).await?;
-        shape::stack(&[&re, &im], 3)
-            .await?
-            .reshape(&shape)?
-            .to_dtype(DType::BF16)
-            .await
-    }
+    let angles = Tensor::from_slice_on(&angles, &[rows, 1, c.attention_head_dim / 2], device).await?;
+    Rotary::adjacent(angles).await
 }

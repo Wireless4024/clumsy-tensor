@@ -4,6 +4,10 @@ Original Rust integration and exporter code retain the project's MIT OR
 Apache-2.0 license choice. Complete texts are shipped as [LICENSE-MIT](LICENSE-MIT)
 and [LICENSE-APACHE](LICENSE-APACHE).
 
+The Apache-2.0 adaptations below include the shared device rotary tables in
+`src/rotary/tables.rs` (Gemma 4, Qwen3.5, Qwen3-VL, Qwen3-TTS and Qwen-Image)
+and the affine rounding rules in `src/weights/norm.rs` (Gemma 4 and Qwen3.5).
+
 ## Encoding policy design research
 
 The separation of a physical codec from a per-model export policy was researched

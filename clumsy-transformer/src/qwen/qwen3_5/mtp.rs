@@ -15,13 +15,14 @@
 // Changes: Rust tensor composition over the Qwen3.5 decoder layer, a paged
 // attention history in the request cache and greedy drafts only.
 use super::{
+    Bf16RmsNorm,
     Cache,
     Config,
     Model,
-    Norm,
     PlacedLayer,
     Rotary,
     WeightLayout,
+    load_norm,
 };
 use crate::decoder::{
     DecoderStep,
@@ -50,9 +51,9 @@ use clumsy_tensor::operation::shape;
 
 pub(super) struct Mtp {
     fc: Linear,
-    embedding_norm: Norm,
-    hidden_norm: Norm,
-    norm: Norm,
+    embedding_norm: Bf16RmsNorm,
+    hidden_norm: Bf16RmsNorm,
+    norm: Bf16RmsNorm,
     layer: PlacedLayer,
     /// A full-attention layer index of the target, which names the layer kind.
     kind: usize,
@@ -91,9 +92,9 @@ impl Mtp {
         let width = c.embedding.hidden_size;
         Ok(Self {
             fc: linear_b(2 * width, width, false, v.pp("fc")).await?,
-            embedding_norm: Norm::ordinary(c.norm, v.pp("pre_fc_norm_embedding"), layout).await?,
-            hidden_norm: Norm::ordinary(c.norm, v.pp("pre_fc_norm_hidden"), layout).await?,
-            norm: Norm::ordinary(c.norm, v.pp("norm"), layout).await?,
+            embedding_norm: load_norm(c.norm, v.pp("pre_fc_norm_embedding"), layout).await?,
+            hidden_norm: load_norm(c.norm, v.pp("pre_fc_norm_hidden"), layout).await?,
+            norm: load_norm(c.norm, v.pp("norm"), layout).await?,
             layer: PlacedLayer::load(v.pp("layers.0"), c, kind, [DType::BF16; 3], layout).await?,
             kind,
         })
@@ -184,7 +185,7 @@ impl Mtp {
             let output = self
                 .rows(model, cache, position, lane.blocks, &embedded, &hidden)
                 .await?;
-            let last = self.norm.forward(&output.narrow(0, n - 1, 1)?).await?;
+            let last = self.norm.forward_single(&output.narrow(0, n - 1, 1)?).await?;
             let logits = model.lm_head.forward_single(&last).await?;
             if let Some(observe) = &mut observe {
                 observe(format!("mtp.{index}.norm.output"), &last);
@@ -229,15 +230,22 @@ impl Mtp {
         let stop = position + u32::try_from(n)?;
         let input = shape::cat(
             &[
-                &self.embedding_norm.forward(embedding).await?,
-                &self.hidden_norm.forward(hidden).await?,
+                &self.embedding_norm.forward_single(embedding).await?,
+                &self.hidden_norm.forward_single(hidden).await?,
             ],
             1,
         )
         .await?;
         let input = self.fc.forward_single(&input).await?;
         let positions: Vec<_> = (position..stop).map(|position| [position; 3]).collect();
-        let rotary = Rotary::new(&model.rotary, c.rope.mrope_section, &positions, &model.device, false).await?;
+        let rotary = Rotary::mrope(
+            &model.rotary,
+            c.rope.mrope_section.unwrap_or(super::DEFAULT_SECTIONS),
+            positions.iter().copied(),
+            &model.device,
+            false,
+        )
+        .await?;
         let sequences = [KvSequence {
             position,
             count: n,

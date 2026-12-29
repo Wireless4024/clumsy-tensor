@@ -23,12 +23,12 @@ use crate::gated_mlp::{
     Mlp,
     MlpConfig,
 };
+use crate::rotary::Rotary;
 use anyhow::{
     Context,
     ensure,
 };
 use clumsy_nn::{
-    Device,
     Linear,
     Module,
     ModuleConfiguration,
@@ -132,7 +132,8 @@ impl Transformer {
             0
         };
         let keys = history + frames;
-        let rotary = Rotary::new(&self.frequencies.inverse, position, frames, &input.device().to_owned()).await?;
+        let rotary =
+            Rotary::head_major(&self.frequencies.inverse, position, frames, &input.device().to_owned()).await?;
         observe("pre_transformer.cos", &rotary.cos);
         observe("pre_transformer.sin", &rotary.sin);
         let values: Vec<_> = (0..frames)
@@ -364,36 +365,5 @@ impl Attention {
             .contiguous()
             .await?
             .reshape(&[batch, self.heads, frames, self.dim])
-    }
-}
-
-struct Rotary {
-    cos: Tensor,
-    sin: Tensor,
-}
-impl Rotary {
-    async fn new(frequencies: &[f32], start: usize, frames: usize, device: &Device) -> Result<Self> {
-        let angles: Vec<_> = (start..start + frames)
-            .flat_map(|position| frequencies.iter().map(move |&frequency| position as f32 * frequency))
-            .collect();
-        let angles = Tensor::from_slice_on(&angles, &[1, frames, frequencies.len()], device).await?;
-        let angles = shape::cat(&[&angles, &angles], 2).await?;
-        Ok(Self {
-            cos: angles.cos().await?,
-            sin: angles.sin().await?,
-        })
-    }
-    async fn apply(&self, input: &Tensor) -> Result<Tensor> {
-        let half = input.layout().dim(3) / 2;
-        let rotated = shape::cat(
-            &[&input.narrow(3, half, half)?.neg().await?, &input.narrow(3, 0, half)?],
-            3,
-        )
-        .await?;
-        input
-            .mul(&self.cos.unsqueeze(1)?)
-            .await?
-            .add(&rotated.mul(&self.sin.unsqueeze(1)?).await?)
-            .await
     }
 }

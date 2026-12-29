@@ -46,6 +46,7 @@ use crate::rotary::{
     Frequencies,
     Rope,
     RopeClass,
+    Rotary,
 };
 use crate::weights::Bf16RmsNorm;
 use crate::weights::TokenTable;
@@ -714,19 +715,21 @@ impl TextEncoder {
                 hidden = replace_rows(&hidden, range, image.hidden_states()).await?;
             }
             observe("visual_embeddings", &hidden);
-            Rotary::from_positions(
+            Rotary::mrope(
                 &self.frequencies,
                 sections,
                 visual_positions(tokens.len(), image_ranges, features)?.into_iter(),
                 &self.device,
+                false,
             )
             .await?
         } else {
-            Rotary::from_positions(
+            Rotary::mrope(
                 &self.frequencies,
                 sections,
                 (0..u32::try_from(tokens.len()).context("Qwen3-VL text position exceeds u32")?).map(|p| [p; 3]),
                 &self.device,
+                false,
             )
             .await?
         };
@@ -870,10 +873,7 @@ impl PlacedLayer {
         let (config, norms) = (*c, self.norms);
         let [output] = clumsy_nn::activation_checkpoint::inferred_region(&ports, async move |ports| {
             let body = Layer::build(&bind(&ports[WEIGHTS..])?, &config, norms).await?;
-            let rotary = Rotary {
-                cos: ports[1].clone(),
-                sin: ports[2].clone(),
-            };
+            let rotary = Rotary::split(ports[1].clone(), ports[2].clone(), false);
             Ok([body.forward(&ports[0], &rotary, &config, &mut |_, _| {}).await?])
         })
         .await?;
@@ -947,46 +947,6 @@ impl Layer {
         residual.add(&mlp).await
     }
 }
-struct Rotary {
-    cos: Tensor,
-    sin: Tensor,
-}
-impl Rotary {
-    async fn from_positions(
-        frequencies: &Frequencies,
-        sections: [usize; 3],
-        positions: impl ExactSizeIterator<Item = [u32; 3]>,
-        device: &Device,
-    ) -> Result<Self> {
-        let shape = [positions.len(), 1, frequencies.inverse.len()];
-        let angles = positions
-            .flat_map(|position| {
-                frequencies
-                    .inverse
-                    .iter()
-                    .enumerate()
-                    .map(move |(i, &frequency)| position[rotary::mrope_axis(sections, i)] as f32 * frequency)
-            })
-            .collect::<Vec<_>>();
-        let angles = Tensor::from_slice_on(&angles, &shape, device).await?;
-        Ok(Self {
-            cos: angles.cos().await?.to_dtype(DType::BF16).await?,
-            sin: angles.sin().await?.to_dtype(DType::BF16).await?,
-        })
-    }
-    async fn apply(&self, input: &Tensor) -> Result<Tensor> {
-        let half = self.cos.layout().dim(2);
-        let left = input.narrow(2, 0, half)?;
-        let right = input.narrow(2, half, half)?;
-        let first = left
-            .mul(&self.cos)
-            .await?
-            .add(&right.neg().await?.mul(&self.sin).await?)
-            .await?;
-        let second = right.mul(&self.cos).await?.add(&left.mul(&self.sin).await?).await?;
-        shape::cat(&[&first, &second], 2).await
-    }
-}
 
 #[cfg(test)]
 mod tests {
@@ -1019,11 +979,12 @@ mod tests {
             let expected: Vec<u32> = serde_json::from_value(probe["inv_freq"].clone())?;
             let axes: Vec<usize> = serde_json::from_value(probe["axes"].clone())?;
             let position = [1, 3, 5];
-            let table = Rotary::from_positions(
+            let table = Rotary::mrope(
                 &frequencies,
                 config.rope.mrope_section.unwrap_or(DEFAULT_SECTIONS),
                 [position].into_iter(),
                 &Device::Cpu,
+                false,
             )
             .await?;
             assert_eq!(frequencies.inverse.len(), expected.len(), "{name}");

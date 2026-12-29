@@ -69,11 +69,13 @@ use crate::rotary::{
     Rope,
     RopeClass,
     RopeType,
+    Rotary,
 };
 use crate::text_config::{
     RmsConfig,
     TokenConfig,
 };
+use crate::weights::Bf16RmsNorm;
 use crate::{
     ImageFeatures,
     PreparedPrompt,
@@ -96,7 +98,6 @@ use clumsy_nn::{
     Placement,
     PlacementOwner,
     PlacementProfile,
-    ProjectionInput,
     Result,
     SourceArchive,
     Tensor,
@@ -671,7 +672,7 @@ pub struct Model {
     lm_head: Linear,
     layers: Box<[DraftLayer<PlacedLayer>]>,
     activation_checkpointing: bool,
-    norm: Norm,
+    norm: Bf16RmsNorm,
     speculator: Speculator,
     streaming: Option<clumsy_nn::StreamingPlan>,
     replay_weights: bool,
@@ -816,7 +817,7 @@ impl Model {
                 PlacedLayer::load(variables.pp(format!("layers.{index}")), &config, index, dtypes, layout).await?,
             );
         }
-        let norm = Norm::ordinary(config.norm, variables.pp("norm"), layout).await?;
+        let norm = load_norm(config.norm, variables.pp("norm"), layout).await?;
         let speculator = head.attach(&root, &config).await?;
         let layers = layers
             .into_iter()
@@ -1344,10 +1345,10 @@ impl Model {
         if !model.is_rolling() {
             model.placement.trim_evictable().await?;
         }
-        let rotary = Rotary::new(
+        let rotary = Rotary::mrope(
             &model.rotary,
-            c.rope.mrope_section,
-            &positions,
+            c.rope.mrope_section.unwrap_or(DEFAULT_SECTIONS),
+            positions.iter().copied(),
             &model.device,
             cached_decode,
         )
@@ -1393,15 +1394,11 @@ impl Model {
                 cache,
                 step,
                 &hidden,
-                &[&rotary.cos, &rotary.sin],
+                &rotary.tables(),
                 Some(&self.placement),
                 None,
                 async |cache, input| {
-                    let rotary = Rotary {
-                        cos: input.parameters[0].to_tensor(),
-                        sin: input.parameters[1].to_tensor(),
-                        cached_decode: true,
-                    };
+                    let rotary = Rotary::split(input.parameters[0].to_tensor(), input.parameters[1].to_tensor(), true);
                     self.forward_layers(
                         lanes,
                         Some(cache),
@@ -1432,15 +1429,11 @@ impl Model {
                 cache,
                 step,
                 &hidden,
-                &[&rotary.cos, &rotary.sin],
+                &rotary.tables(),
                 Some(&self.placement),
                 Some(layers),
                 async |cache, input| {
-                    let rotary = Rotary {
-                        cos: input.parameters[0].to_tensor(),
-                        sin: input.parameters[1].to_tensor(),
-                        cached_decode: false,
-                    };
+                    let rotary = Rotary::split(input.parameters[0].to_tensor(), input.parameters[1].to_tensor(), false);
                     let mut rows = Speculation {
                         layers,
                         proposals,
@@ -1694,7 +1687,7 @@ impl Model {
         let hidden = if let Some(slots) = &mut tapped
             && inputs.final_norm()
         {
-            let rows = model.norm.forward(&hidden).await?;
+            let rows = model.norm.forward_single(&hidden).await?;
             slots[0] = Some(rows.clone());
             let selected = match last {
                 Some(last) => {
@@ -1712,7 +1705,7 @@ impl Model {
             } else {
                 hidden
             };
-            model.norm.projection(&hidden, rotary.cached_decode).await?
+            model.norm.projection(&hidden, rotary.cached_decode()).await?
         };
         let logits = hidden
             .project(async |hidden| {
@@ -1746,72 +1739,13 @@ impl Model {
     }
 }
 
-struct Norm {
-    weight: Weight,
-    epsilon: f32,
-    add_unit: bool,
-}
-impl Norm {
-    async fn ordinary(config: RmsConfig<f32>, v: VarBuilder, layout: WeightLayout) -> Result<Self> {
-        Self::load(
-            config.hidden_size,
-            config.rms_norm_eps,
-            if layout == WeightLayout::Ggml {
-                v.with_dtype(DType::F32)
-            } else {
-                v
-            },
-            layout == WeightLayout::Hf,
-        )
-        .await
-    }
-    async fn load(width: usize, epsilon: f32, variables: VarBuilder, add_unit: bool) -> Result<Self> {
-        variables
-            .with_group("rms_norm", async |v| {
-                Ok(Self {
-                    weight: v.get_weight(&[width], "weight", Default::default()).await?,
-                    epsilon: crate::weights::rms_epsilon(f64::from(epsilon))? as f32,
-                    add_unit,
-                })
-            })
-            .await
-    }
-    /// GGML stores the final affine scale. HF adds one to the parameter,
-    /// and ordinary attention Q/K norms have no packed projection consumer.
-    async fn projection(&self, input: &Tensor, cached_decode: bool) -> Result<ProjectionInput> {
-        #[cfg(feature = "ggml")]
-        if cached_decode && !self.add_unit {
-            let weight = self.weight.acquire().await?;
-            let normalized = ProjectionInput::rms_norm(input, &weight, self.epsilon).await;
-            weight.finish().await?;
-            return normalized;
-        }
-        #[cfg(not(feature = "ggml"))]
-        let _ = cached_decode;
-        Ok(self.forward(input).await?.into())
-    }
-    async fn forward(&self, input: &Tensor) -> Result<Tensor> {
-        let weight = self.weight.acquire().await?;
-        let eps = f64::from(self.epsilon);
-        let output = if self.add_unit {
-            clumsy_nn::normalization::rms_norm_unit_offset(input, &weight, eps).await
-        } else {
-            let affine = weight.to_dtype(DType::F32).await?;
-            clumsy_nn::normalization::rms_norm(&input.to_dtype(DType::F32).await?, &affine, eps)
-                .await?
-                .to_dtype(input.dtype())
-                .await
-        };
-        weight.finish().await?;
-        output
-    }
-    async fn gated(&self, input: &Tensor, gate: &Tensor) -> Result<Tensor> {
-        let weight = self.weight.acquire().await?;
-        let output = gated_delta::gated_norm(input, &weight, gate, self.epsilon).await;
-        weight.finish().await?;
-        output
+async fn load_norm(config: RmsConfig<f32>, v: VarBuilder, layout: WeightLayout) -> Result<Bf16RmsNorm> {
+    match layout {
+        WeightLayout::Ggml => Bf16RmsNorm::load_final(config, v.with_dtype(DType::F32)).await,
+        WeightLayout::Hf => Bf16RmsNorm::load_offset(config, v).await,
     }
 }
+
 struct PlacedLayer {
     group: ExecutionGroup,
     variables: VarBuilder,
@@ -1820,8 +1754,8 @@ struct PlacedLayer {
     body: Layer,
 }
 struct Layer {
-    input_norm: Norm,
-    post_norm: Norm,
+    input_norm: Bf16RmsNorm,
+    post_norm: Bf16RmsNorm,
     mixer: Mixer,
     mlp: Mlp,
 }
@@ -1868,11 +1802,7 @@ impl PlacedLayer {
         let (c, counts) = (c.clone(), counts.to_vec());
         let [output] = inferred_region(&ports, async move |ports| {
             let body = Layer::build(&bind(&ports[3..])?, &c, index, dtypes, layout).await?;
-            let rotary = Rotary {
-                cos: ports[1].clone(),
-                sin: ports[2].clone(),
-                cached_decode: false,
-            };
+            let rotary = Rotary::split(ports[1].clone(), ports[2].clone(), false);
             let past = (0..counts.len()).map(|_| None).collect::<Vec<_>>();
             let (output, _) = body
                 .forward(
@@ -1902,8 +1832,8 @@ impl Layer {
         layout: WeightLayout,
     ) -> Result<Self> {
         Ok(Self {
-            input_norm: Norm::ordinary(c.norm, v.pp("input_layernorm"), layout).await?,
-            post_norm: Norm::ordinary(c.norm, v.pp("post_attention_layernorm"), layout).await?,
+            input_norm: load_norm(c.norm, v.pp("input_layernorm"), layout).await?,
+            post_norm: load_norm(c.norm, v.pp("post_attention_layernorm"), layout).await?,
             mixer: if c.decoder.layer_types[index].as_ref() == "full_attention" {
                 Mixer::Attention(Attention::load(v.pp("self_attn"), &c.attention, layout).await?)
             } else {
@@ -1924,7 +1854,7 @@ impl Layer {
         observe: &mut impl FnMut(&str, &Tensor),
         rows: Option<&mut Rows>,
     ) -> Result<(Tensor, Option<Vec<RecurrentState>>)> {
-        let normalized = self.input_norm.projection(input, rotary.cached_decode).await?;
+        let normalized = self.input_norm.projection(input, rotary.cached_decode()).await?;
         let (mixed, state) = normalized
             .project(async |normalized| {
                 observe(&format!("model.layers.{index}.input_layernorm.output"), normalized);
@@ -1949,7 +1879,7 @@ impl Layer {
         };
         observe(&format!("model.layers.{index}.{mixer}.output"), &mixed);
         let hidden = input.add(&mixed).await?;
-        let normalized = self.post_norm.projection(&hidden, rotary.cached_decode).await?;
+        let normalized = self.post_norm.projection(&hidden, rotary.cached_decode()).await?;
         let mlp = normalized
             .project(async |normalized| {
                 observe(
@@ -1969,8 +1899,8 @@ struct Attention {
     key: Linear,
     value: Linear,
     output: Linear,
-    query_norm: Norm,
-    key_norm: Norm,
+    query_norm: Bf16RmsNorm,
+    key_norm: Bf16RmsNorm,
 }
 impl Attention {
     async fn load(v: VarBuilder, c: &AttentionConfig, layout: WeightLayout) -> Result<Self> {
@@ -1995,7 +1925,7 @@ impl Attention {
             key: linear_b(h, kv, c.attention_bias, v.pp("k_proj")).await?,
             value: linear_b(h, kv, c.attention_bias, v.pp("v_proj")).await?,
             output: linear_b(q, h, c.attention_bias, v.pp("o_proj")).await?,
-            query_norm: Norm::ordinary(
+            query_norm: load_norm(
                 RmsConfig {
                     hidden_size: d,
                     rms_norm_eps: c.rms_norm_eps,
@@ -2004,7 +1934,7 @@ impl Attention {
                 layout,
             )
             .await?,
-            key_norm: Norm::ordinary(
+            key_norm: load_norm(
                 RmsConfig {
                     hidden_size: d,
                     rms_norm_eps: c.rms_norm_eps,
@@ -2028,10 +1958,10 @@ impl Attention {
         let d = c.head_dim;
         let projection = self.query.forward_single(input).await?.reshape(&[n, h, d * 2])?;
         let gate = projection.narrow(2, d, d)?.contiguous().await?.reshape(&[n, h * d])?;
-        let query = self.query_norm.forward(&projection.narrow(2, 0, d)?).await?;
+        let query = self.query_norm.forward_single(&projection.narrow(2, 0, d)?).await?;
         let query = rotary.apply(&query).await?;
         let key = self.key.forward_single(input).await?.reshape(&[n, kv, d])?;
-        let key = rotary.apply(&self.key_norm.forward(&key).await?).await?;
+        let key = rotary.apply(&self.key_norm.forward_single(&key).await?).await?;
         let value = self.value.forward_single(input).await?.reshape(&[n, kv, d])?;
         let scale = (d as f64).powf(-0.5) as f32;
         let output = if let Some((cache, layer, batch)) = history {
@@ -2057,7 +1987,7 @@ struct Delta {
     heads: [usize; 2],
     log_decay: bool,
     dt_bias: Weight,
-    norm: Norm,
+    norm: Bf16RmsNorm,
 }
 impl Delta {
     async fn load(v: VarBuilder, c: &DeltaConfig, dtypes: [DType; 3], layout: WeightLayout) -> Result<Self> {
@@ -2121,11 +2051,12 @@ impl Delta {
                 .with_dtype(dt_bias)
                 .get_weight(&[c.linear_num_value_heads], "dt_bias", Default::default())
                 .await?,
-            norm: Norm::load(
-                c.linear_value_head_dim,
-                c.rms_norm_eps,
+            norm: Bf16RmsNorm::load_final(
+                RmsConfig {
+                    hidden_size: c.linear_value_head_dim,
+                    rms_norm_eps: c.rms_norm_eps,
+                },
                 v.pp("norm").with_dtype(norm),
-                false,
             )
             .await?,
         })
@@ -2283,51 +2214,6 @@ impl Delta {
             self.output.forward_single(&output.reshape(&[n, vh * vd])?).await?,
             states,
         ))
-    }
-}
-
-struct Rotary {
-    cos: Tensor,
-    sin: Tensor,
-    cached_decode: bool,
-}
-impl Rotary {
-    async fn new(
-        frequencies: &Frequencies,
-        sections: Option<[usize; 3]>,
-        positions: &[[u32; 3]],
-        device: &Device,
-        cached_decode: bool,
-    ) -> Result<Self> {
-        let half = frequencies.inverse.len();
-        let sections = sections.unwrap_or(DEFAULT_SECTIONS);
-        // Transformers 5.20.1 interleaves H/W into the temporal frequency row.
-        // Text-only positions coincide on all axes, including old text bundles.
-        let attention = frequencies.attention;
-        let angles: Vec<_> = positions
-            .iter()
-            .flat_map(|p| {
-                frequencies
-                    .inverse
-                    .iter()
-                    .enumerate()
-                    .map(move |(i, &f)| p[rotary::mrope_axis(sections, i)] as f32 * f)
-            })
-            .collect();
-        let angles = Tensor::from_slice_on(&angles, &[positions.len(), 1, half], device).await?;
-        let (mut cos, mut sin) = (angles.cos().await?, angles.sin().await?);
-        if attention != 1. {
-            let factor = Tensor::from_slice_on(&[attention], &[1, 1, 1], device).await?;
-            (cos, sin) = (cos.mul(&factor).await?, sin.mul(&factor).await?);
-        }
-        Ok(Self {
-            cos: cos.to_dtype(DType::BF16).await?,
-            sin: sin.to_dtype(DType::BF16).await?,
-            cached_decode,
-        })
-    }
-    async fn apply(&self, input: &Tensor) -> Result<Tensor> {
-        clumsy_nn::rotary_split_half(input, &self.cos, &self.sin, self.cached_decode).await
     }
 }
 
