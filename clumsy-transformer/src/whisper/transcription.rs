@@ -248,14 +248,14 @@ impl Transcriber {
             |placement| self.admit(placement, &device, samples.len(), &options),
         )
         .await?;
-        stage(&options, "audio_frontend");
+        stage(&options, crate::progress::LoadStage::AudioFrontend);
         let features = {
             let bank = Tensor::from_slice_on(&self.filters, &[self.config.num_mel_bins, 201], &device).await?;
             let frontend = WhisperFrontend::new(bank).await?;
             let audio = Tensor::from_slice_on(samples, &[samples.len()], &device).await?;
             frontend.log_mel(&audio).await?
         };
-        stage(&options, "audio_encoder");
+        stage(&options, crate::progress::LoadStage::AudioEncoder);
         let encoder = model.encode(&features).await?;
         drop(features);
         let mut prefix: Vec<_> = self
@@ -267,7 +267,7 @@ impl Transcriber {
         prefix.try_reserve_exact(options.max_new_tokens)?;
         let mut generated = Vec::with_capacity(options.max_new_tokens);
         let mut finish_reason = "length";
-        stage(&options, "audio_decoder");
+        stage(&options, crate::progress::LoadStage::AudioDecoder);
         let decoder = model.prepare_decoder(&encoder).await?;
         drop(encoder);
         for index in 0..options.max_new_tokens {
@@ -282,7 +282,7 @@ impl Transcriber {
             prefix.push(U24::checked(token).context("Whisper generated token exceeds U24")?);
         }
         let text = assets::decode(&self.tokenizer, &generated, self.cleanup)?;
-        stage(&options, "completed");
+        stage(&options, crate::progress::LoadStage::Completed);
         Ok(Transcription {
             text,
             tokens: generated,
@@ -355,7 +355,7 @@ impl Transcriber {
     }
 }
 
-fn stage(options: &TranscribeOptions, stage: &str) {
+fn stage(options: &TranscribeOptions, stage: crate::progress::LoadStage) {
     if let Some(progress) = &options.load.progress {
         progress.stage(stage);
     }

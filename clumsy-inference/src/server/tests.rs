@@ -96,7 +96,6 @@ pub(super) fn service_with_compaction(
         worker_generation: Cell::new(0),
     });
     service.configure_compaction()?;
-    service.progress.stage("ready");
     Ok((service, receiver))
 }
 

@@ -160,7 +160,7 @@ impl Model {
         let mut output = Vec::with_capacity(inputs.len());
         for input in inputs {
             if let Some(progress) = &options.progress {
-                progress.stage("embedding");
+                progress.stage(crate::progress::LoadStage::Embedding);
             }
             output.push(self.embedding(input, Some(batch.dimensions)).await?);
         }

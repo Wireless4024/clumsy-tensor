@@ -1197,7 +1197,7 @@ mod enabled {
                 else {
                     panic!("expected suspend")
                 };
-                text.mark_released();
+                text.set_phase(ModelState::Released);
                 reply.send(Ok(())).unwrap();
                 prepare.await?;
             }
@@ -1210,7 +1210,7 @@ mod enabled {
                 panic!("expected resume")
             };
             *text.ready.borrow_mut() = Some(ready);
-            text.mark_ready();
+            text.set_phase(ModelState::Ready);
             reply.send(Ok(())).unwrap();
             resume.await?;
             Ok(())

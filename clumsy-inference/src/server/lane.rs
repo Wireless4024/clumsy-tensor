@@ -172,7 +172,10 @@ impl<C: Configuration> Manager<C> {
                 "wait for owned model removal to finish",
             ));
         }
-        if matches!(controller.state(), "stopping" | "unloading") {
+        if matches!(
+            controller.state(),
+            ControllerState::Stopping | ControllerState::Unloading
+        ) {
             return Err(transition());
         }
         self.begin_owned()

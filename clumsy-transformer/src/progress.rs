@@ -41,9 +41,37 @@ pub struct WeightProgress {
     pub state: WeightState,
     pub members: Vec<String>,
 }
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LoadStage {
+    #[default]
+    #[serde(rename = "")]
+    Pending,
+    Resolving,
+    ResolvingAdapter,
+    OpeningAssets,
+    Downloading,
+    CheckingMemory,
+    LoadingWeights,
+    ReadingAdapter,
+    AllocatingCache,
+    Ready,
+    Failed,
+    Embedding,
+    AudioFrontend,
+    AudioEncoder,
+    AudioPrefill,
+    AudioDecoder,
+    TtsSpeaker,
+    TtsGeneration,
+    TtsWaveform,
+    TtsStreaming,
+    Completed,
+}
+
 #[derive(Clone, Debug, Default, Serialize)]
 pub struct LoadStatus {
-    pub stage: String,
+    pub stage: LoadStage,
     pub revision: Option<String>,
     pub assets: Vec<AssetProgress>,
     pub current_group: Option<String>,
@@ -72,20 +100,27 @@ impl LoadProgress {
     }
     pub(crate) fn memory(&self, bundle: clumsy_nn::resource::Bundle, report: clumsy_nn::resource::Report) {
         let mut status = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        status.stage = "checking_memory".into();
+        status.stage = LoadStage::CheckingMemory;
         status.resource_bundle = Some(bundle);
         status.memory_admission = Some(report);
+    }
+    /// Read the stage without cloning asset, placement or admission details.
+    pub fn current_stage(&self) -> LoadStage {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).stage
     }
     pub fn snapshot(&self) -> LoadStatus {
         self.0.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
-    pub fn stage(&self, stage: &str) {
-        self.0.lock().unwrap_or_else(|e| e.into_inner()).stage = stage.into();
+    pub fn stage(&self, stage: LoadStage) {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).stage = stage;
     }
     pub fn failed(&self, error: String) {
         let mut status = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        status.stage = "failed".into();
+        status.stage = LoadStage::Failed;
         status.error = Some(error);
+    }
+    pub fn current_revision(&self) -> Option<String> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).revision.clone()
     }
     /// Record the immutable revision selected by an acquisition owner.
     pub fn revision(&self, revision: Option<&str>) {
@@ -94,7 +129,7 @@ impl LoadProgress {
     /// Register a required asset or mark its acquisition complete.
     pub fn asset(&self, name: &str, ready: bool) {
         let mut status = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        status.stage = "opening_assets".into();
+        status.stage = LoadStage::OpeningAssets;
         let state = if ready { AssetState::Ready } else { AssetState::Loading };
         if let Some(asset) = status.assets.iter_mut().find(|a| a.name == name) {
             asset.state = state;
@@ -120,7 +155,7 @@ impl LoadProgress {
     pub fn download(&self, name: &str, completed: u64, total: u64) {
         // Progress is coalesced. A contended snapshot must never block a Hub callback.
         if let Ok(mut status) = self.0.try_lock() {
-            if status.stage == "failed" {
+            if status.stage == LoadStage::Failed {
                 return;
             }
             if let Some(asset) = status.assets.iter_mut().find(|a| a.name == name) {
@@ -130,15 +165,15 @@ impl LoadProgress {
                 asset.state = AssetState::Downloading;
                 asset.completed_bytes = completed;
                 asset.total_bytes = Some(total);
-                if matches!(status.stage.as_str(), "opening_assets" | "resolving" | "downloading") {
-                    status.stage = "downloading".into();
+                if matches!(status.stage, LoadStage::OpeningAssets | LoadStage::Resolving) {
+                    status.stage = LoadStage::Downloading;
                 }
             }
         }
     }
     pub(crate) fn placement(&self, report: &clumsy_nn::ResolvedPlacement) {
         let mut status = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        status.stage = "loading_weights".into();
+        status.stage = LoadStage::LoadingWeights;
         status.weights = report
             .groups
             .iter()
@@ -189,6 +224,9 @@ mod tests {
     #[test]
     fn progress_states_keep_their_wire_names() {
         use serde_json::json;
+        assert_eq!(json!(LoadStage::default()), "");
+        assert_eq!(json!(LoadStage::LoadingWeights), "loading_weights");
+        assert_eq!(json!(LoadStage::TtsGeneration), "tts_generation");
         assert_eq!(
             json!([
                 AssetState::Loading,
@@ -211,10 +249,10 @@ mod tests {
         progress.asset("weights", false);
         progress.download("weights", 50, 100);
         progress.asset("weights", true);
-        progress.stage("ready");
+        progress.stage(LoadStage::Ready);
         progress.download("weights", 75, 100);
         let status = progress.snapshot();
-        assert_eq!(status.stage, "ready");
+        assert_eq!(status.stage, LoadStage::Ready);
         assert_eq!(status.assets[0].state, AssetState::Ready);
         assert_eq!(status.assets[0].completed_bytes, 100);
     }

@@ -286,14 +286,25 @@ async fn resolve_assets(selection: &Selection, progress: LoadProgress) -> Result
 async fn resolve_assets(_: &Selection, _: LoadProgress) -> Result<Vec<ResolvedAsset>> {
     anyhow::bail!("preset acquisition requires the hf-hub build feature")
 }
-async fn acquire(selection: &Selection, progress: LoadProgress) -> Result<Value> {
+use profiles::models::{
+    Availability,
+    Preparation,
+};
+async fn acquire(selection: &Selection, progress: LoadProgress) -> Result<Preparation> {
     let assets = resolve_assets(selection, progress).await?;
-    Ok(
-        json!({"preset":selection.preset.id,"availability":"downloaded","assets":assets,
-        "readiness":selection.preset.readiness()}),
-    )
+    Ok(Preparation {
+        availability: Some(Availability::Downloaded),
+        details: [
+            ("preset".into(), json!(selection.preset.id)),
+            ("assets".into(), json!(assets)),
+            ("readiness".into(), json!(selection.preset.readiness())),
+        ]
+        .into_iter()
+        .collect(),
+        ..Default::default()
+    })
 }
-pub(super) async fn prepare(selection: Selection, progress: LoadProgress) -> Result<Value> {
+pub(super) async fn prepare(selection: Selection, progress: LoadProgress) -> Result<Preparation> {
     let mut result = acquire(&selection, progress).await?;
     if selection.profiles_root.is_some() {
         let mut profile = image_profiles::Profile::resolve(
@@ -312,7 +323,9 @@ pub(super) async fn prepare(selection: Selection, progress: LoadProgress) -> Res
         profile.requested.settings.cache_dir = selection.cache_dir;
         profile.requested.recipe = Some(selection.preset);
         profile.save(false)?;
-        result["profile_directory"] = json!(profile.directory);
+        result
+            .details
+            .insert("profile_directory".into(), json!(profile.directory));
     }
     Ok(result)
 }
@@ -337,15 +350,16 @@ pub(super) async fn handle(
         return Ok(json_response(
             StatusCode::OK,
             match result {
-                Ok(value) => value,
+                Ok(value) => json!(value),
                 Err(e) => json!({"preset":selection.preset.id,"availability":"missing","error":format!("{e:#}"),
                 "progress":progress.snapshot(),"readiness":selection.preset.readiness()}),
             },
         ));
     }
-    let job = controller
-        .downloads
-        .start_preset(controller.id("download"), selection)?;
+    let job = controller.downloads.start(
+        controller.id("download"),
+        downloads::Target::Preset(Box::new(selection)),
+    )?;
     Ok(json_response(StatusCode::ACCEPTED, job))
 }
 
@@ -631,7 +645,7 @@ mod tests {
             assert!(!root.0.join("profiles/images/sample/image.json").exists());
             fs::write(two.join("config.json"), b"{}")?;
             let progress = LoadProgress::default();
-            let result = prepare(selection.clone(), progress.clone()).await?;
+            let result = json!(prepare(selection.clone(), progress.clone()).await?);
             assert_eq!(result["availability"], "downloaded");
             assert_eq!(
                 result["readiness"]["runnable"],

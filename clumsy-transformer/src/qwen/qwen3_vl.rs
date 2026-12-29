@@ -458,7 +458,7 @@ impl TextEncoder {
             .materialize_admitted(&placement, None, || Ok(crate::decoder::StateSpec::default()), admit)
             .await?;
         if let Some(progress) = &policy.progress {
-            progress.stage("ready");
+            progress.stage(crate::progress::LoadStage::Ready);
         }
         Ok(Self {
             config,

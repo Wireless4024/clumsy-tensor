@@ -1,4 +1,9 @@
+use super::super::attempts::RETAINED_LIMIT;
 use super::*;
+use profiles::models::{
+    Acquisition as SavedAcquisition,
+    AcquisitionPhase,
+};
 
 const MODEL_COMMIT: &str = "1111111111111111111111111111111111111111";
 const ADAPTER_COMMIT: &str = "2222222222222222222222222222222222222222";
@@ -106,7 +111,7 @@ async fn split_preparation_uses_raw_inventory_for_both_local_selectors() -> Resu
         let (result, capabilities) = prepare(&selection, LoadProgress::default()).await;
         assert!(capabilities.is_none());
         assert_eq!(
-            result?,
+            json!(result?),
             json!({"files":[first,second],"tensors":1,"resolved_revision":null})
         );
     }
@@ -134,15 +139,19 @@ async fn owned_download_uses_its_allocation_and_removed_jobs_cannot_retry() -> R
     );
     let models = Rc::new(RefCell::new(profiles::models::Registry::open(Some(&root.0))?));
     let removing = Rc::new(Cell::new(false));
-    let downloads = Downloads::new(models.clone(), removing.clone());
+    let downloads = Downloads::new(models.clone(), removing.clone(), Rc::new(Notify::new()));
     let selected = Selection::resolve(Some(&root.0), &selection().request()?)?;
     downloads
-        .spawn_text("owned".into(), "alias".into(), selected, |selection, _| async move {
-            let cache = selection.cache_dir.expect("owned cache passed to worker");
-            std::fs::write(cache.join("completed-part"), b"one part")?;
-            std::fs::write(cache.join("unfinished.incomplete"), b"partial")?;
-            Ok(serde_json::to_value(prepared())?)
-        })
+        .start_with(
+            "owned".into(),
+            Target::text(Some("alias".into()), selected),
+            |selection, _| async move {
+                let cache = selection.cache_dir.expect("owned cache passed to worker");
+                std::fs::write(cache.join("completed-part"), b"one part")?;
+                std::fs::write(cache.join("unfinished.incomplete"), b"partial")?;
+                Ok(Preparation::from(prepared()))
+            },
+        )
         .unwrap();
     assert_eq!(terminal(&downloads, "owned").await["state"], "succeeded");
     let reopened = profiles::models::Registry::open(Some(&root.0))?;
@@ -194,15 +203,17 @@ async fn prepared_source_pins_revision_and_keeps_matching_model_metadata() -> Re
     };
     downloads.models.borrow_mut().upsert(record.clone())?;
     downloads
-        .spawn_text("attempt".into(), record.id.clone(), selection, |_, _| async {
-            Ok(serde_json::to_value(prepared())?)
-        })
+        .start_with(
+            "attempt".into(),
+            Target::text(Some(record.id.clone()), selection),
+            |_, _| async { Ok(Preparation::from(prepared())) },
+        )
         .unwrap();
     assert_eq!(downloads.model_jobs().len(), 1);
     let job = terminal(&downloads, "attempt").await;
     assert_eq!(job["state"], "succeeded");
     record.source.revision = Some(MODEL_COMMIT.into());
-    record.prepared = Some(serde_json::to_value(prepared())?);
+    record.prepared = Some(Preparation::from(prepared()));
     record.acquisition = Some(SavedAcquisition {
         id: "attempt".into(),
         phase: AcquisitionPhase::Succeeded,
@@ -210,7 +221,14 @@ async fn prepared_source_pins_revision_and_keeps_matching_model_metadata() -> Re
         error: None,
     });
     assert_eq!(downloads.models.borrow().get("alias"), Some(&record));
-    assert_eq!(downloads.model_jobs(), vec![job]);
+    assert_eq!(
+        downloads
+            .model_jobs()
+            .iter()
+            .map(|job| job.snapshot(false))
+            .collect::<Vec<_>>(),
+        vec![job]
+    );
     downloads.shutdown().await;
     Ok(())
 }
@@ -223,10 +241,10 @@ async fn prepared_source_pins_its_adapter_and_stays_the_download_of_that_commit(
         &serde_json::from_value(json!({"model":"test/model","adapter":"test/adapter","offline":true}))?,
     )?;
     let id = selection.default_id();
-    let mut result = serde_json::to_value(prepared())?;
-    result[ADAPTER_REVISION] = json!(ADAPTER_COMMIT);
+    let mut result = Preparation::from(prepared());
+    result.adapter_resolved_revision = Some(ADAPTER_COMMIT.into());
     downloads
-        .spawn("attempt".into(), selection.clone(), {
+        .start_with("attempt".into(), Target::text(None, selection.clone()), {
             let result = result.clone();
             move |_, _| async move { Ok(result) }
         })
@@ -237,7 +255,14 @@ async fn prepared_source_pins_its_adapter_and_stays_the_download_of_that_commit(
     assert_eq!(source(&downloads).revision.as_deref(), Some(MODEL_COMMIT));
     assert_eq!(source(&downloads).adapter_revision.as_deref(), Some(ADAPTER_COMMIT));
     assert_eq!(downloads.models.borrow().get(&id).unwrap().prepared, Some(result));
-    assert_eq!(downloads.model_jobs(), vec![job.clone()]);
+    assert_eq!(
+        downloads
+            .model_jobs()
+            .iter()
+            .map(|job| job.snapshot(false))
+            .collect::<Vec<_>>(),
+        vec![job.clone()]
+    );
 
     // A load reports the model's commit and names the adapter's branch.
     let loaded = |commit: &str| {
@@ -251,7 +276,14 @@ async fn prepared_source_pins_its_adapter_and_stays_the_download_of_that_commit(
         )
     };
     loaded(ADAPTER_COMMIT)?;
-    assert_eq!(downloads.model_jobs(), vec![job]);
+    assert_eq!(
+        downloads
+            .model_jobs()
+            .iter()
+            .map(|job| job.snapshot(false))
+            .collect::<Vec<_>>(),
+        vec![job]
+    );
     let retry = downloads.retry("attempt", "again".into()).unwrap();
     assert_eq!(retry["source"]["revision"], MODEL_COMMIT);
     assert_eq!(retry["source"]["adapter_revision"], ADAPTER_COMMIT);
@@ -287,10 +319,14 @@ async fn superseded_acquisition_keeps_the_new_alias_source_and_metadata() -> Res
     let downloads = Downloads::default();
     let (release, held) = oneshot::channel();
     downloads
-        .spawn_text("attempt".into(), "alias".into(), selection(), |_, _| async {
-            held.await?;
-            Ok(serde_json::to_value(prepared())?)
-        })
+        .start_with(
+            "attempt".into(),
+            Target::text(Some("alias".into()), selection()),
+            |_, _| async {
+                held.await?;
+                Ok(Preparation::from(prepared()))
+            },
+        )
         .unwrap();
     assert_eq!(downloads.model_jobs().len(), 1);
     let source = Selection::resolve(
@@ -302,7 +338,7 @@ async fn superseded_acquisition_keeps_the_new_alias_source_and_metadata() -> Res
         id: "alias".into(),
         source,
         images: true,
-        prepared: Some(json!({"weight_files":2})),
+        prepared: Some(serde_json::from_value(json!({"weight_files":2}))?),
         capabilities: Some(json!({"images":true})),
         owned_cache: None,
         acquisition: None,
@@ -313,7 +349,10 @@ async fn superseded_acquisition_keeps_the_new_alias_source_and_metadata() -> Res
         downloads.model_jobs().is_empty(),
         "old progress cannot describe the new source"
     );
-    assert!(downloads.active(), "raw superseded work still blocks cache removal");
+    assert!(
+        downloads.active().is_some(),
+        "raw superseded work still blocks cache removal"
+    );
     release.send(()).unwrap();
     let job = terminal(&downloads, "attempt").await;
     assert_eq!(job["state"], "succeeded");
@@ -336,7 +375,7 @@ async fn cancelled_attempt_drops_work_and_freezes_progress_without_a_waiter() ->
     let observer = Rc::new(RefCell::new(None));
     let (started, ready) = oneshot::channel();
     downloads
-        .spawn("first".into(), selection(), {
+        .start_with("first".into(), Target::text(None, selection()), {
             let released = released.clone();
             let observer = observer.clone();
             move |_, progress| async move {
@@ -349,7 +388,10 @@ async fn cancelled_attempt_drops_work_and_freezes_progress_without_a_waiter() ->
         .unwrap();
     ready.await?;
     assert_eq!(
-        downloads.start("busy".into(), selection()).unwrap_err().code,
+        downloads
+            .start("busy".into(), Target::text(None, selection()))
+            .unwrap_err()
+            .code,
         "download_busy"
     );
     assert_eq!(
@@ -374,7 +416,10 @@ async fn cancelled_attempt_drops_work_and_freezes_progress_without_a_waiter() ->
     assert!(retry["error"].is_null());
     downloads.shutdown().await;
     assert_eq!(
-        downloads.start("closed".into(), selection()).unwrap_err().code,
+        downloads
+            .start("closed".into(), Target::text(None, selection()))
+            .unwrap_err()
+            .code,
         "server_stopping"
     );
     Ok(())
@@ -386,7 +431,7 @@ async fn terminal_retention_and_shutdown_keep_worker_ownership_bounded() -> Resu
     for number in 0..RETAINED_LIMIT + 1 {
         let id = number.to_string();
         downloads
-            .spawn(id.clone(), selection(), |_, _| async {
+            .start_with(id.clone(), Target::text(None, selection()), |_, _| async {
                 anyhow::bail!("fixture failure")
             })
             .unwrap();
@@ -397,7 +442,7 @@ async fn terminal_retention_and_shutdown_keep_worker_ownership_bounded() -> Resu
     let released = Rc::new(Cell::new(false));
     let (started, ready) = oneshot::channel();
     downloads
-        .spawn("pending".into(), selection(), {
+        .start_with("pending".into(), Target::text(None, selection()), {
             let released = released.clone();
             move |_, _| async move {
                 let _released = Released(released);

@@ -665,7 +665,7 @@ impl LoadedModel {
         options: &ModelLoadOptions,
     ) -> Result<Self> {
         if let Some(progress) = &options.progress {
-            progress.stage("allocating_cache");
+            progress.stage(crate::progress::LoadStage::AllocatingCache);
         }
         Ok(Self {
             runtime: runtime::runtime(model, options.lanes).await?,
@@ -734,7 +734,7 @@ impl AutoTransformerModel {
         let kv_format = options.validate(&config)?;
         if let Some(adapter) = options.adapter.take() {
             if let Some(progress) = &options.progress {
-                progress.stage("reading_adapter");
+                progress.stage(crate::progress::LoadStage::ReadingAdapter);
             }
             let (lora, factors) = config.read_adapter(&source, &adapter).await?;
             options.lora = Some(lora);
@@ -773,7 +773,7 @@ impl AutoTransformerModel {
         } = config.load(source, device, options, kv_format).await?;
         runtime.bind_cache_namespace(namespace)?;
         if let Some(progress) = &progress {
-            progress.stage("ready");
+            progress.stage(crate::progress::LoadStage::Ready);
         }
         log::info!(
             "model_ready architecture={architecture} model_type={model_type} elapsed_ms={}",

@@ -333,7 +333,7 @@ impl Synthesizer {
             },
         )
         .await?;
-        stage(&options, "tts_speaker");
+        stage(&options, crate::progress::LoadStage::TtsSpeaker);
         let result = async {
             check()?;
             let waveform = Tensor::from_slice_on(samples, &[samples.len()], &device).await?;
@@ -451,7 +451,7 @@ impl Synthesizer {
                 )
             })
             .await?;
-        stage(&options, "tts_generation");
+        stage(&options, crate::progress::LoadStage::TtsGeneration);
         let generated = model
             .generate_checked(&tokens, voice, language, options.generation.clone(), &mut check)
             .await;
@@ -484,7 +484,7 @@ impl Synthesizer {
             },
         )
         .await?;
-        stage(&options, "tts_waveform");
+        stage(&options, crate::progress::LoadStage::TtsWaveform);
         let result = async {
             check()?;
             let waveform = decoder.decode(&codes).await?;
@@ -512,7 +512,7 @@ impl Synthesizer {
         drop(decoder);
         cleanup?;
         if result.is_ok() {
-            stage(&options, "completed");
+            stage(&options, crate::progress::LoadStage::Completed);
         }
         result
     }
@@ -612,7 +612,7 @@ impl Synthesizer {
                 },
             )
             .await?;
-            stage(&options, "tts_streaming");
+            stage(&options, crate::progress::LoadStage::TtsStreaming);
             let mut stream = decoder.stream(1, frames)?;
             let check = std::cell::RefCell::new(&mut check);
             let mut emitted = 0;
@@ -682,7 +682,7 @@ impl Synthesizer {
         drop(model);
         cleanup?;
         if result.is_ok() {
-            stage(&options, "completed");
+            stage(&options, crate::progress::LoadStage::Completed);
         }
         result
     }
@@ -759,7 +759,7 @@ fn native_source(source: &SourceArchive<'_>, prefix: &str, dtype: DType) -> Resu
     ensure!(count > 0, "TTS archive has no {prefix} tensors");
     Ok(())
 }
-fn stage(options: &SynthesisOptions, name: &str) {
+fn stage(options: &SynthesisOptions, name: crate::progress::LoadStage) {
     if let Some(progress) = &options.load.progress {
         progress.stage(name);
     }

@@ -342,7 +342,7 @@ impl Selection {
 
     pub async fn acquire_adapter(&self, progress: LoadProgress) -> Result<Option<AdapterSource>> {
         let Some(adapter) = &self.adapter else { return Ok(None) };
-        progress.stage("resolving_adapter");
+        progress.stage(clumsy_transformer::progress::LoadStage::ResolvingAdapter);
         AdapterSource::from_source(self.transfer(adapter, progress))
             .await
             .map(Some)

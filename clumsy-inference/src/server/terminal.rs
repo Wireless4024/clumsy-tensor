@@ -210,14 +210,7 @@ mod linux {
             })
         }
         fn is_live(&self) -> bool {
-            matches!(
-                self.model.phase.get(),
-                ModelState::Loading
-                    | ModelState::Ready
-                    | ModelState::Releasing
-                    | ModelState::Released
-                    | ModelState::Reloading
-            )
+            self.model.phase.get().admits()
         }
     }
     struct Starting {
@@ -290,8 +283,9 @@ mod linux {
             }
             // Failed preload input is never replayed against a later instance.
             pending.retain(Pending::is_live);
-            if service.state() == "error" {
-                let instance = service.status()["instance_id"].as_u64();
+            let selected_model = service.selected();
+            if selected_model.state == ControllerState::Model(ModelState::Error) {
+                let instance = selected_model.instance_id();
                 if reported_failure != instance {
                     reported_failure = instance;
                     writer.error(service.unavailable()).await?;
@@ -446,7 +440,7 @@ mod linux {
                 1,
                 "{% for message in messages %}{{ message.content }} {% endfor %}",
             )?;
-            model.phase.set(ModelState::Loading);
+            model.set_phase(ModelState::Loading);
             model.ready.borrow_mut().take();
             let (controller, _changes) = Controller::with_instance(model.clone());
             let id = controller.create_session(SessionSettings::default()).unwrap();
@@ -514,7 +508,7 @@ mod linux {
                 2,
                 "{% for message in messages %}{{ message.content }} {% endfor %}",
             )?;
-            model.phase.set(ModelState::Loading);
+            model.set_phase(ModelState::Loading);
             let (controller, _changes) = Controller::with_instance(model.clone());
             let id = controller.create_session(SessionSettings::default()).unwrap();
             let next = Pending::new(
@@ -529,7 +523,7 @@ mod linux {
             .unwrap();
             assert_eq!(next.model.instance_id, model.instance_id);
             let mut pending = VecDeque::from([next]);
-            model.phase.set(ModelState::Ready);
+            model.set_phase(ModelState::Ready);
             assert_eq!(controller.can_change().unwrap_err().code, "model_busy");
             model.fail("preload failed");
             pending.retain(Pending::is_live);

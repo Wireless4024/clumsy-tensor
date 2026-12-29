@@ -244,7 +244,7 @@ async fn bounded_transcription_admission_and_retry() -> Result<()> {
     let second = transcriber.transcribe(&audio, Device::Cpu, request()).await?;
     assert_eq!(first.tokens, second.tokens);
     let report = progress.snapshot();
-    assert_eq!(report.stage, "completed");
+    assert_eq!(report.stage, clumsy_transformer::progress::LoadStage::Completed);
     let resource = report.resource_bundle.context("missing memory declaration")?;
     for (name, expected) in [("request/encoder", 20_496_000), ("request/decoder", 744_180)] {
         assert_eq!(

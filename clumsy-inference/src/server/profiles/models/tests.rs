@@ -55,7 +55,7 @@ fn export_reservation_is_durable_before_any_output_is_published() -> Result<()> 
         pending.acquisition.as_ref().unwrap().phase,
         AcquisitionPhase::Interrupted
     );
-    assert_eq!(pending.prepared.as_ref().unwrap()["operation"], "export");
+    assert!(pending.exported());
     assert!(registry.begin_export("small-balanced", "attempt_2", json!({})).is_err());
     assert_eq!(registry.list().len(), 1);
     let mut ephemeral = Registry::open(None)?;
@@ -168,24 +168,20 @@ fn pending_shared_cache_removal_cannot_be_forgotten_or_replaced() -> Result<()> 
         entrypoint: String::new(),
         requested_revision: "main".into(),
     });
-    source.prepared = Some(json!({"cache_removal":{"selected":"fixture"}}));
+    source.prepared = Some(serde_json::from_value(json!({"cache_removal":{
+        "alias":"cached", "repository":"owner/model", "cache_dir":source.source.cache_dir, "revision":"main", "members":[]
+    }}))?);
     registry.register(source)?;
     assert!(registry.forget_library("cached").is_err());
     let mut overwritten = registry.get("cached").unwrap().clone();
     overwritten.prepared = None;
     assert!(registry.register(overwritten).is_err());
     let mut reopened = Registry::open(Some(&root))?;
-    assert!(
-        reopened
-            .get("cached")
-            .unwrap()
-            .prepared
-            .as_ref()
-            .unwrap()
-            .get("cache_removal")
-            .is_some()
-    );
-    reopened.finish_cache_remove("cached")?;
+    assert!(matches!(
+        reopened.get("cached").unwrap().removal(),
+        Some(RemovalIntent::Shared(_))
+    ));
+    reopened.finish_remove("cached")?;
     assert!(Registry::open(Some(&root))?.list().is_empty());
     Ok(())
 }
@@ -237,7 +233,9 @@ fn registry_reopens_captured_source_without_inheriting_changed_preferences() -> 
     model.source.chat_assets = Some(directory.0.join("chat"));
     model.source.offline = true;
     model.images = true;
-    model.prepared = Some(json!({"resolved_revision":"immutable-commit","weight_files":2}));
+    model.prepared = Some(serde_json::from_value(
+        json!({"resolved_revision":"immutable-commit","weight_files":2}),
+    )?);
     model.capabilities = Some(json!({"text":true}));
     registry.register(model)?;
     let captured = registry.selection("friendly-alias")?.request()?;
@@ -559,7 +557,7 @@ fn managed_acquisition_reuses_ownership_and_reopens_running_as_interrupted() -> 
     );
     let mut complete = first.clone();
     complete.source.revision = Some("immutable-commit".into());
-    complete.prepared = Some(json!({"files":["first","second"],"tensors":2}));
+    complete.prepared = Some(serde_json::from_value(json!({"files":["first","second"],"tensors":2}))?);
     complete.acquisition.as_mut().unwrap().phase = AcquisitionPhase::Succeeded;
     registry.register(complete)?;
     let retry = registry.selection("alias")?;

@@ -453,7 +453,7 @@ impl Model {
             )
             .await?;
         if let Some(progress) = &policy.progress {
-            progress.stage("ready");
+            progress.stage(crate::progress::LoadStage::Ready);
         }
         Ok(model)
     }

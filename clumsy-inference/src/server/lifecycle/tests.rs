@@ -49,12 +49,12 @@ fn selected_cache_stays_protected_through_residency_transitions() -> Result<()> 
         ModelState::Reloading,
         ModelState::Error,
     ] {
-        service.phase.set(phase);
+        service.set_phase(phase);
         assert!(controller.cache_in_use("another-alias", &cache)?, "{phase:?}");
         assert!(controller.cache_in_use("tiny", std::path::Path::new("/other-fixture/hub"))?);
         assert!(!controller.cache_in_use("another-alias", std::path::Path::new("/other-fixture/hub"))?);
     }
-    service.phase.set(ModelState::Retired);
+    service.set_phase(ModelState::Retired);
     assert!(!controller.cache_in_use("tiny", &cache)?);
     Ok(())
 }
@@ -84,11 +84,11 @@ fn aliased_local_sources_protect_managed_files_without_a_cache_override() -> Res
             ModelState::Released,
             ModelState::Error,
         ] {
-            service.phase.set(phase);
+            service.set_phase(phase);
             assert!(controller.cache_in_use("library-alias", &cache)?);
             assert!(!controller.cache_in_use("another", &root.join("elsewhere/hub"))?);
         }
-        service.phase.set(ModelState::Retired);
+        service.set_phase(ModelState::Retired);
         assert!(!controller.cache_in_use("library-alias", &cache)?);
         let source = serde_json::from_value(
             json!({"model":"org/repo", "adapter":cache.join("adapter.safetensors"), "chat_assets":cache.join("tokenizer")}),
@@ -335,7 +335,7 @@ async fn fifo_deleted_session_releases_checkpoint_published_before_its_turn() ->
     assert!(service.sessions.borrow().get(&id).is_err());
     *service.suspended.borrow_mut() = Some(checkpoint);
     drop(generator);
-    service.mark_released();
+    service.set_phase(ModelState::Released);
     drop(head);
     clumsy_runtime::time::timeout(Duration::from_secs(3), deleting).await??;
     assert_eq!(service.host_cache_bytes(), 0);
@@ -370,7 +370,7 @@ async fn fifo_cancelled_restore_can_retry_before_driver_reaps_its_worker() -> Re
     assert!(observed["totals"]["steps"].as_u64().unwrap() > 0);
     *service.suspended.borrow_mut() = Some(Rc::new(generator.export_context(context).await?.unwrap()));
     drop(generator);
-    service.mark_released();
+    service.set_phase(ModelState::Released);
     let bytes = service.host_cache_bytes();
     assert!(bytes > 0);
     let instance_id = service.instance_id;
@@ -489,7 +489,7 @@ async fn numerical_worker_release_and_reload_keeps_one_logical_owner() -> Result
         let (request, result) = service.transition(
             operation.permit.clone(),
             operation.cancel.clone(),
-            Some((&operation).into()),
+            Some(operation.accounting.clone()),
         );
         let restoring = residency::restore(service.clone(), recipe.clone(), request);
         stopped.set(false);
@@ -551,8 +551,8 @@ async fn real_restore_cancellation_and_source_failure_release_partial_owners() -
         let permit = service.admit()?;
         service.claim_residency(residency::Policy::ReleaseReplay, &permit)?;
         service.claim_phase(&permit)?;
-        service.mark_released();
-        service.phase.set(ModelState::Reloading);
+        service.set_phase(ModelState::Released);
+        service.set_phase(ModelState::Reloading);
         let cancel = Rc::new(engine::Cancellation::default());
         let accounting = Rc::new(RefCell::new(tools::Accounting::default()));
         if stage == "source" {
@@ -589,16 +589,8 @@ async fn real_restore_cancellation_and_source_failure_release_partial_owners() -
                     pool: None,
                 }))
             }));
-            progress.stage("before_restore");
         }
-        let (request, result) = service.transition(
-            permit,
-            cancel.clone(),
-            Some(residency::ToolObservation {
-                request_id: "restore_fixture".into(),
-                accounting: accounting.clone(),
-            }),
-        );
+        let (request, result) = service.transition(permit, cancel.clone(), Some(accounting.clone()));
         let mut restoring = Box::pin(residency::restore(service.clone(), recipe, request));
         if cancelled {
             clumsy_runtime::time::timeout(Duration::from_secs(5), async {
@@ -615,9 +607,14 @@ async fn real_restore_cancellation_and_source_failure_release_partial_owners() -
                         assert!(service.ready.borrow().is_none());
                         assert_eq!(controller.can_change().unwrap_err().code, "model_busy");
                         assert!(service.phase_busy.get());
+                        let before = json!(service.status.borrow().memory_admission);
+                        let wire = service.status();
+                        assert_eq!(wire["runtime"]["memory_admission"]["phases"][0]["name"], "load_model");
+                        assert_eq!(wire["runtime"]["memory_admission"], wire["load"]["memory_admission"]);
                         assert_eq!(
-                            service.status()["runtime"]["memory_admission"]["phases"][0]["name"],
-                            "load_model"
+                            before,
+                            json!(service.status.borrow().memory_admission),
+                            "polling must not publish a report"
                         );
                         eprintln!(
                             "partial restore before cancellation: groups={}/{} allocated_weight_bytes={allocated}",
@@ -629,13 +626,9 @@ async fn real_restore_cancellation_and_source_failure_release_partial_owners() -
                 }
             })
             .await?;
-            service.record(Metrics {
-                request_id: "restore_fixture".into(),
-                phase: "cancelled".into(),
-                error: Some("cancelled before cleanup".into()),
-                memory_admissions: accounting.borrow().memory_admissions.clone(),
-                ..Default::default()
-            });
+            accounting.borrow_mut().request_id = "restore_fixture".into();
+            accounting.borrow_mut().error = Some("cancelled before cleanup".into());
+            service.publish(&accounting, RequestPhase::Cancelled);
             cancel.cancel(ApiError::cancelled());
         }
         assert!(
@@ -682,10 +675,12 @@ async fn real_restore_cancellation_and_source_failure_release_partial_owners() -
             let terminal = status
                 .recent
                 .iter()
-                .find(|metrics| metrics.request_id == "restore_fixture")
-                .unwrap();
+                .find(|row| row.borrow().request_id == "restore_fixture")
+                .unwrap()
+                .borrow()
+                .metrics();
             assert_eq!(terminal.memory_admissions.len(), 2);
-            assert_eq!(terminal.phase, "cancelled");
+            assert_eq!(terminal.phase, RequestPhase::Cancelled);
             assert_eq!(terminal.error.as_deref(), Some("cancelled before cleanup"));
         }
         assert_eq!(
@@ -751,17 +746,10 @@ async fn loader_memory_denial_retains_structured_error_and_artifact() -> Result<
     assert!(service.resources.bundle.borrow().as_ref().unwrap().backings.is_empty());
     let permit = service.admit()?;
     service.claim_phase(&permit)?;
-    service.mark_released();
-    service.phase.set(ModelState::Reloading);
+    service.set_phase(ModelState::Released);
+    service.set_phase(ModelState::Reloading);
     let accounting = Rc::new(RefCell::new(tools::Accounting::default()));
-    let (request, result) = service.transition(
-        permit,
-        Rc::default(),
-        Some(residency::ToolObservation {
-            request_id: "loader_denial".into(),
-            accounting: accounting.clone(),
-        }),
-    );
+    let (request, result) = service.transition(permit, Rc::default(), Some(accounting.clone()));
     assert!(residency::restore(service.clone(), recipe, request).await.is_err());
     let error = result.await?.unwrap_err();
     assert_eq!(error.status, StatusCode::SERVICE_UNAVAILABLE);
@@ -808,6 +796,55 @@ fn failure_revokes_queued_input_but_keeps_activated_work_busy() -> Result<()> {
     assert_eq!(service.accepted.get(), 0);
     assert_eq!(controller.transports.get(), 0);
     assert!(controller.can_change().is_ok());
+    Ok(())
+}
+
+#[clumsy_compute_macros::test]
+async fn failed_release_observation_stops_worker_before_publishing_error() -> Result<()> {
+    struct OnCancel {
+        service: Rc<Service>,
+        ordered: Rc<Cell<bool>>,
+    }
+    impl Drop for OnCancel {
+        fn drop(&mut self) {
+            self.ordered
+                .set(self.service.phase.get() == ModelState::Releasing && self.service.device.borrow().is_some());
+        }
+    }
+
+    // The CPU fixture has a device but no placement snapshot, so the first
+    // observation fails after the worker has acknowledged SaveContext.
+    let (service, mut receiver) = service(64, 2, TEMPLATE)?;
+    let ordered = Rc::new(Cell::new(false));
+    let probe = OnCancel {
+        service: service.clone(),
+        ordered: ordered.clone(),
+    };
+    let worker = clumsy_runtime::spawn(async move {
+        let _probe = probe;
+        let Some(Command::SaveContext { reply, .. }) = receiver.recv().await else {
+            anyhow::bail!("expected SaveContext");
+        };
+        let _ = reply.send(Ok(None));
+        std::future::pending::<Result<()>>().await
+    });
+    let mut instance = OwnedInstance {
+        service: service.clone(),
+        worker: Some(worker),
+    };
+    let permit = service.admit()?;
+    permit.wait_turn().await?;
+    let error = instance.release(&permit, true).await.unwrap_err();
+    assert_eq!(error.code, "model_release_failed");
+    assert!(error.message.contains("no placement snapshot"));
+    assert!(ordered.get());
+    assert!(instance.worker.is_none());
+    assert_eq!(service.phase.get(), ModelState::Error);
+    assert!(service.device.borrow().is_none());
+    assert_eq!(
+        service.progress.snapshot().error.as_deref(),
+        Some(error.message.as_str())
+    );
     Ok(())
 }
 
@@ -930,10 +967,9 @@ fn instance_activity_and_publications_are_independent_of_default_selection() -> 
     *controller.default.borrow_mut() = Some(second.clone());
     let before = controller.status();
     first.progress.failed("late old callback".into());
-    first.record(Metrics {
-        request_id: "late-old-response".into(),
-        ..Default::default()
-    });
+    let old_row = Rc::new(RefCell::new(tools::Accounting::default()));
+    old_row.borrow_mut().request_id = "late-old-response".into();
+    first.publish(&old_row, RequestPhase::Queued);
     let after = controller.status();
     assert_eq!(after["load"], before["load"]);
     assert_eq!(after["runtime"], before["runtime"]);
@@ -953,11 +989,11 @@ async fn accepted_unload_finishes_when_the_http_waiter_is_dropped() -> Result<()
     let (stop, stopped) = oneshot::channel();
     let driver = clumsy_runtime::spawn(controller.clone().run(changes, stopped));
     let result = controller.unload().unwrap();
-    assert_eq!(controller.state(), "unloading");
+    assert_eq!(controller.state(), ControllerState::Unloading);
     assert_eq!(controller.can_change().unwrap_err().code, "model_busy");
     drop(result);
     clumsy_runtime::time::timeout(Duration::from_secs(3), async {
-        while controller.state() != "idle" {
+        while controller.state() != ControllerState::Idle {
             clumsy_runtime::yield_now().await;
         }
     })
