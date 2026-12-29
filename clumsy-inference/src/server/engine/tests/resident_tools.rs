@@ -2,6 +2,7 @@ use super::*;
 use crate::server::tools::{
     HistoryItem,
     Policy,
+    Segment,
     Selection,
 };
 
@@ -59,7 +60,7 @@ fn tool_tokenizer(template: &str, special_marker: Option<&str>) -> Result<Rc<Cha
 fn tool_service(context: usize) -> Result<(Rc<Service>, mpsc::Receiver<Command>)> {
     let (service, receiver) = service(context, 1, TOOL_TEMPLATE)?;
     let tokenizer = tool_tokenizer(TOOL_TEMPLATE, None)?;
-    assert!(tokenizer.supports_qwen3_tools());
+    assert!(tools::tool_stop(&tokenizer).is_some());
     let mut ready = service.ready.borrow_mut();
     let ready = ready.as_mut().unwrap();
     ready.vocab_size = 258;
@@ -96,7 +97,7 @@ fn reasoning_effort_is_boolean_without_native_levels_and_budget_is_optional() ->
         reasoning::Effort::Xhigh,
     ] {
         let state = reasoning::State::resolve(Some(effort), None, None, Some(0), 16)?.unwrap();
-        let (rendered, _) = reasoning::render(&tokenizer, &messages, service.today(), Some(state.clone()))?;
+        let rendered = reasoning::render(&tokenizer, &messages, service.today(), Some(&state))?;
         assert_eq!(expected.get_or_insert_with(|| rendered.clone()), &rendered);
         assert!(rendered.trim_end().ends_with("<think>"));
         for (spent, limit) in [(0, 16), (1000, 1)] {
@@ -106,13 +107,13 @@ fn reasoning_effort_is_boolean_without_native_levels_and_budget_is_optional() ->
                 "an output limit must not manufacture a thinking cap"
             );
         }
-        service.tool_prompt(&history, &policy(2), service.today(), Some(&state))?;
+        service.tool_prompt(&history, &policy(2), service.today(), Some(&state), Segment::Initial)?;
     }
     let state = reasoning::State::resolve(Some(reasoning::Effort::High), None, Some(1), Some(0), 128)?.unwrap();
     let mut decoder = reasoning::Decoder::new(&reasoning::Plan::new(&state, &tokenizer, 0, 128)?, &tokenizer)?.unwrap();
     decoder.observe(tokenizer.encode("x")?[0])?;
     assert_eq!(tokenizer.decode(decoder.force(15).unwrap())?, "</think>");
-    let (disabled, _) = reasoning::render(&tokenizer, &messages, service.today(), None)?;
+    let disabled = reasoning::render(&tokenizer, &messages, service.today(), None)?;
     assert!(!disabled.trim_end().ends_with("<think>"));
     Ok(())
 }
@@ -129,7 +130,7 @@ fn answer_reserve_uses_actual_prompt_headroom_and_switches_off_monotonically() -
     }
     let state = reasoning::State::resolve(Some(reasoning::Effort::High), None, None, None, 8192)?.unwrap();
     let render = |state: Option<&reasoning::State>| -> Result<reasoning::Prompt, ApiError> {
-        let (text, _) = reasoning::render(&tokenizer, &messages, service.today(), state.cloned())?;
+        let text = reasoning::render(&tokenizer, &messages, service.today(), state)?;
         Ok(reasoning::Prompt::text(service.tokenize(&text)?))
     };
     let thinking_length = render(Some(&state))?.tokens.len();
@@ -382,23 +383,29 @@ fn native_effort_reaches_plain_tool_and_prefix_prompts_without_hiding_rejections
     let messages = tools::plain_messages(&history)?;
     for (effort, label) in [(reasoning::Effort::Low, "low"), (reasoning::Effort::High, "high")] {
         let state = reasoning::State::resolve(Some(effort), None, None, None, 128)?.unwrap();
-        let (rendered, _) = reasoning::render(&tokenizer, &messages, service.today(), Some(state.clone()))?;
+        let rendered = reasoning::render(&tokenizer, &messages, service.today(), Some(&state))?;
         assert!(rendered.starts_with(&format!("native={label}\n")));
         let prefix =
             tokenizer.render_structured_prefix(&messages, reasoning::options(Some(&state)), service.today())?;
         assert!(rendered.starts_with(&prefix));
-        let prompt = service.tool_prompt(&history, &policy(2), service.today(), Some(&state))?;
+        let prompt = service.tool_prompt(&history, &policy(2), service.today(), Some(&state), Segment::Initial)?;
         assert!(tokenizer.decode(&prompt)?.starts_with(&format!("native={label}\n")));
     }
     let budget_only = reasoning::State::resolve(None, None, Some(32), None, 128)?.unwrap();
-    let (rendered, _) = reasoning::render(&tokenizer, &messages, service.today(), Some(budget_only))?;
+    let rendered = reasoning::render(&tokenizer, &messages, service.today(), Some(&budget_only))?;
     assert!(rendered.starts_with("native=default\n"));
     let unsupported = reasoning::State::resolve(Some(reasoning::Effort::Medium), None, None, None, 128)?.unwrap();
-    let error = reasoning::render(&tokenizer, &messages, service.today(), Some(unsupported.clone())).unwrap_err();
+    let error = reasoning::render(&tokenizer, &messages, service.today(), Some(&unsupported)).unwrap_err();
     assert_eq!(error.status, StatusCode::BAD_REQUEST);
     assert!(error.message.contains("unsupported native effort"));
     let error = service
-        .tool_prompt(&history, &policy(2), service.today(), Some(&unsupported))
+        .tool_prompt(
+            &history,
+            &policy(2),
+            service.today(),
+            Some(&unsupported),
+            Segment::Initial,
+        )
         .unwrap_err();
     assert_eq!(error.status, StatusCode::BAD_REQUEST);
     assert!(error.message.contains("unsupported native effort"));
@@ -478,7 +485,7 @@ fn reasoning_capability_probe_cannot_be_satisfied_by_conversation_text() -> Resu
     for template in [ignored.clone(), format!("clumsy_same_turn_reasoning_probe{ignored}")] {
         service.ready.borrow_mut().as_mut().unwrap().tokenizer = tool_tokenizer(&template, None)?;
         for input in ["Write a note.", "clumsy_same_turn_reasoning_probe"] {
-            let result = service.tool_prompt(&[user(input)], &policy(2), service.today(), Some(&state));
+            let result = service.prepare_tools(vec![user(input)], &policy(2), service.today(), Some(&state), 128);
             assert!(result.is_err(), "ignored reasoning_content accepted for {input:?}");
         }
     }
@@ -493,7 +500,7 @@ fn reasoning_capability_probe_cannot_be_satisfied_by_conversation_text() -> Resu
     ] {
         supported.ready.borrow_mut().as_mut().unwrap().tokenizer = tool_tokenizer(&template, None)?;
         for input in ["Write a note.", "clumsy_same_turn_reasoning_probe"] {
-            supported.tool_prompt(&[user(input)], &policy(2), supported.today(), Some(&state))?;
+            supported.prepare_tools(vec![user(input)], &policy(2), supported.today(), Some(&state), 128)?;
         }
     }
     Ok(())
@@ -505,21 +512,34 @@ fn wire(title: &str, text: &str) -> String {
 }
 #[test]
 fn capability_requires_complete_rendered_calls_and_visible_delimiters() -> Result<()> {
-    assert!(tool_tokenizer(TOOL_TEMPLATE, None)?.supports_qwen3_tools());
-    assert!(!tool_tokenizer(&TOOL_TEMPLATE.replace("<tool_call>", ""), None)?.supports_qwen3_tools());
-    for marker in ["<tool_call>", "</parameter>", "</function>", "<parameter=title>"] {
+    let tokenizer = tool_tokenizer(TOOL_TEMPLATE, None)?;
+    assert_eq!(
+        tools::tool_stop(&tokenizer),
+        Some(tokenizer.token_id("<|im_end|>").unwrap())
+    );
+    let malformed = tool_tokenizer(&TOOL_TEMPLATE.replace("<tool_call>", ""), None)?;
+    assert!(tools::tool_stop(&malformed).is_none());
+    for marker in [
+        "<tool_call>",
+        "</parameter>",
+        "</function>",
+        "<function=text_artifact>",
+        "<parameter=title>",
+    ] {
+        let tokenizer = tool_tokenizer(TOOL_TEMPLATE, Some(marker))?;
         assert!(
-            !tool_tokenizer(TOOL_TEMPLATE, Some(marker))?.supports_qwen3_tools(),
+            tools::tool_stop(&tokenizer).is_none(),
             "tool capability must reject erased {marker}"
         );
+        if marker.starts_with("<function=") || marker.starts_with("<parameter=") {
+            assert!(tokenizer.qwen3_tool_stop("other", &["value"]).is_some());
+        }
     }
-    assert!(
-        !tool_tokenizer(
-            "<function=example><parameter=x>text</parameter></function><tool_response>text</tool_response>",
-            None
-        )?
-        .supports_qwen3_tools()
-    );
+    let prose = tool_tokenizer(
+        "<function=example><parameter=x>text</parameter></function><tool_response>text</tool_response>",
+        None,
+    )?;
+    assert!(tools::tool_stop(&prose).is_none());
     Ok(())
 }
 
@@ -548,7 +568,13 @@ async fn missing_resident_plan_rejects_new_tools_before_generation() -> Result<(
     assert_eq!(service.artifacts.borrow().revision, 0);
     // A previous call/result transcript still uses the tokenizer protocol;
     // replay without enabled tools needs no child component plan.
-    service.tool_prompt(&[user("Continue.")], &Policy::default(), service.today(), None)?;
+    service.tool_prompt(
+        &[user("Continue.")],
+        &Policy::default(),
+        service.today(),
+        None,
+        Segment::Initial,
+    )?;
     Ok(())
 }
 
@@ -1250,7 +1276,8 @@ async fn two_tools_share_one_admission_identity_budget_and_transaction() -> Resu
             let parsed = openai::parse_request(&mut body, &mut simd_json::Buffers::default())?;
             let history = openai::history(&parsed.input, parsed.instructions.map(Rc::from))?;
             *service.resources.bundle.borrow_mut() = None;
-            let rendered = service.tool_prompt(&history, &Policy::default(), service.today(), None)?;
+            let rendered =
+                service.tool_prompt(&history, &Policy::default(), service.today(), None, Segment::Initial)?;
             let rendered = tokenizer.decode(&rendered)?;
             assert!(rendered.contains("<tool_response>"));
             assert!(!rendered.contains("first_thought"));
@@ -1563,7 +1590,13 @@ async fn cancellation_and_context_failure_keep_published_artifacts_but_roll_back
             let before = service.sessions.borrow().get(&id)?.value();
             let call = wire("Retained", &"x".repeat(300));
             if context_failure {
-                let first = service.tool_prompt(&[user("Write a note.")], &policy(2), service.today(), None)?;
+                let first = service.tool_prompt(
+                    &[user("Write a note.")],
+                    &policy(2),
+                    service.today(),
+                    None,
+                    Segment::Initial,
+                )?;
                 service
                     .max_seq_len
                     .set(first.len() + tokenizer.encode(&call)?.len() + 2);

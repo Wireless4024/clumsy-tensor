@@ -460,7 +460,7 @@ pub(super) async fn execute(
         spec.max_output_tokens.unwrap_or(DEFAULT_MAX_OUTPUT_TOKENS),
         0,
         |state| {
-            let (rendered, _) = reasoning::render(&ready.tokenizer, &messages, date, state.cloned())?;
+            let rendered = reasoning::render(&ready.tokenizer, &messages, date, state)?;
             if let Some(media) = &media {
                 let (tokens, image) = service.image_prompt(&rendered, None, media.clone(), None, false)?;
                 Ok(reasoning::Prompt {

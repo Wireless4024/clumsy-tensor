@@ -53,6 +53,10 @@ impl Selection {
     }
 }
 
+pub(super) fn tool_stop(tokenizer: &ChatTokenizer) -> Option<U24> {
+    tokenizer.qwen3_tool_stop(Selection::TextArtifact.name(), &["text", "title"])
+}
+
 #[derive(Clone, Debug)]
 pub(super) struct Policy {
     pub tools: Vec<Selection>,
@@ -769,6 +773,17 @@ impl Accounting {
     }
 }
 
+pub(super) struct Prepared {
+    history: Vec<HistoryItem>,
+    date: ChatDate,
+    input: engine::GenerationInput,
+}
+
+pub(super) enum Segment {
+    Initial,
+    Continuation,
+}
+
 pub(super) struct Run {
     pub completed: engine::Completed,
     pub appended: Vec<HistoryItem>,
@@ -802,6 +817,7 @@ impl Service {
         policy: &Policy,
         date: ChatDate,
         reasoning: Option<&reasoning::State>,
+        segment: Segment,
     ) -> Result<Vec<U24>, ApiError> {
         if policy
             .tools
@@ -930,17 +946,13 @@ impl Service {
             }
         }
         let tokenizer = self.ready()?.tokenizer;
-        let options = reasoning::options(reasoning);
-        let rendered = tokenizer
-            .render_with_tools(&messages, &definitions, options, date)
-            .map_err(|error| reasoning::render_error(error, reasoning))?;
-        if reasoning.is_some() {
-            let mut disabled_options = options;
-            disabled_options.enable_thinking = false;
-            let disabled = tokenizer
-                .render_with_tools(&messages, &definitions, disabled_options, date)
-                .map_err(|error| reasoning::render_error(error, reasoning))?;
-            reasoning::validate_render(&tokenizer, &rendered, &disabled)?;
+        let rendered = reasoning::render_checked(&tokenizer, reasoning, |options| {
+            tokenizer.render_with_tools(&messages, &definitions, options, date)
+        })?;
+        // The probe depends on the template, date and request controls, not
+        // the evolving transcript. Check the requested mode before fallback.
+        if reasoning.is_some() && matches!(segment, Segment::Initial) {
+            let options = reasoning::options(reasoning);
             const PROBE: &str = "clumsy_same_turn_reasoning_probe";
             let mut probe = [
                 ToolMessageRef {
@@ -978,6 +990,25 @@ impl Service {
         }
         self.tokenize(&rendered)
     }
+    pub fn prepare_tools(
+        &self,
+        history: Vec<HistoryItem>,
+        policy: &Policy,
+        date: ChatDate,
+        reasoning: Option<&reasoning::State>,
+        requested: u32,
+    ) -> Result<Prepared, ApiError> {
+        let input = reasoning::prepare(self, reasoning, requested, 0, |state| {
+            Ok(reasoning::Prompt::text(self.tool_prompt(
+                &history,
+                policy,
+                date,
+                state,
+                Segment::Initial,
+            )?))
+        })?;
+        Ok(Prepared { history, date, input })
+    }
     pub fn start_tool_response(
         self: &Rc<Self>,
         history: Vec<HistoryItem>,
@@ -988,12 +1019,7 @@ impl Service {
         permit: Rc<Admission>,
         reasoning: Option<reasoning::State>,
     ) -> Result<Output, ApiError> {
-        let date = self.today();
-        reasoning::prepare(self, reasoning.as_ref(), requested, 0, |state| {
-            Ok(reasoning::Prompt::text(
-                self.tool_prompt(&history, &policy, date, state)?,
-            ))
-        })?;
+        let prepared = self.prepare_tools(history, &policy, self.today(), reasoning.as_ref(), requested)?;
         self.claim_residency(policy.residency, &permit)?;
         let (operation, output, done) = self.operation_with_options(
             instructions,
@@ -1010,7 +1036,7 @@ impl Service {
         clumsy_runtime::spawn(observability::trace("inference.tool_operation", async move {
             let result = futures_util::select_biased! {
                 error=operation.cancel.wait().fuse()=>Err(error),
-                result=service.tool_loop(&operation, history, date).fuse()=>result.map(|run|run.completed),
+                result=service.tool_loop(&operation, prepared).fuse()=>result.map(|run|run.completed),
             };
             service.finish_operation(&operation, &result);
             let _ = done.send(result);
@@ -1018,12 +1044,13 @@ impl Service {
         .detach();
         Ok(output)
     }
-    pub async fn tool_loop(
-        &self,
-        operation: &engine::Operation,
-        mut history: Vec<HistoryItem>,
-        date: ChatDate,
-    ) -> Result<Run, ApiError> {
+    pub async fn tool_loop(&self, operation: &engine::Operation, prepared: Prepared) -> Result<Run, ApiError> {
+        let Prepared {
+            mut history,
+            date,
+            input,
+        } = prepared;
+        let mut initial = Some(input);
         // Configuration cannot change while this parent owns the FIFO. Bind it
         // once before the first text segment, never from a model-generated call.
         let image_tool = operation
@@ -1044,23 +1071,23 @@ impl Service {
             if remaining == 0 {
                 break Some(Incomplete::MaxOutputTokens);
             }
-            let spent = operation.accounting.borrow().reasoning_tokens;
-            let input = reasoning::prepare(self, operation.meta.reasoning.as_ref(), remaining, spent, |state| {
-                Ok(reasoning::Prompt::text(self.tool_prompt(
-                    &history,
-                    &operation.meta.tools,
-                    date,
-                    state,
-                )?))
-            })?;
-            self.tool_phase(
-                operation,
-                if operation.accounting.borrow().model_segments == 0 {
-                    "generating"
-                } else {
-                    "continuing"
-                },
-            )?;
+            let input = if let Some(input) = initial.take() {
+                self.tool_phase(operation, "generating")?;
+                input
+            } else {
+                let spent = operation.accounting.borrow().reasoning_tokens;
+                let input = reasoning::prepare(self, operation.meta.reasoning.as_ref(), remaining, spent, |state| {
+                    Ok(reasoning::Prompt::text(self.tool_prompt(
+                        &history,
+                        &operation.meta.tools,
+                        date,
+                        state,
+                        Segment::Continuation,
+                    )?))
+                })?;
+                self.tool_phase(operation, "continuing")?;
+                input
+            };
             // Tool segments are buffered to their normal EOS. A partial call is
             // never executed or streamed as ordinary assistant text.
             let result = self.generate_input_mode(operation, input, false, false).await?;

@@ -217,10 +217,11 @@ impl Recipe {
             service.text_context.set(Some(context));
             // Keep the last valid checkpoint through all fallible load setup below.
         }
-        let tools = self.tokenizer.supports_qwen3_tools();
-        if tools {
-            generator.add_stop_tokens(&[self.tokenizer.token_id("<|im_end|>").expect("checked tool turn token")])?;
+        let tool_stop = tools::tool_stop(&self.tokenizer);
+        if let Some(stop) = tool_stop {
+            generator.add_stop_tokens(&[stop])?;
         }
+        let tools = tool_stop.is_some();
         let images = generator.image_input();
         if let Some(images) = &images {
             images.validate_tokenizer(&self.tokenizer)?;

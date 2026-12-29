@@ -44,6 +44,12 @@ impl Default for SessionSettings {
         }
     }
 }
+enum SessionPrompt {
+    Compact,
+    Tools(Box<tools::Prepared>),
+    Plain(Option<String>),
+}
+
 #[derive(Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Turn {
@@ -418,11 +424,11 @@ impl Service {
     ) -> std::result::Result<Vec<U24>, ApiError> {
         let ready = self.ready()?;
         let messages = session.messages(input);
-        let (text, _) = reasoning::render(
+        let text = reasoning::render(
             &ready.tokenizer,
             &tools::plain_messages(&messages)?,
             session.date,
-            reasoning.cloned(),
+            reasoning,
         )?;
         self.tokenize(&text)
     }
@@ -439,11 +445,10 @@ impl Service {
         &self,
         session: &Session,
         input: &media::Content,
-        reasoning: Option<&reasoning::State>,
+        before: usize,
     ) -> std::result::Result<usize, ApiError> {
         // Measure the actual template's assistant closing/user opening boundaries.
         // Recheck the complete generated text before committing the turn as well.
-        let before = self.session_tokens(session, input, reasoning)?.len();
         let mut next = session.clone();
         next.messages.push(
             Message {
@@ -523,7 +528,7 @@ impl Service {
         if let Some(reasoning) = &mut reasoning {
             reasoning.tool_boundary = policy.enabled() || snapshot.has_tools();
         }
-        if policy.enabled() || snapshot.has_tools() {
+        let prepared = if policy.enabled() || snapshot.has_tools() {
             if compact {
                 return Err(ApiError::invalid(
                     "input",
@@ -542,15 +547,16 @@ impl Service {
                     "tool conversation history limit reached; start a new conversation",
                 ));
             }
-            reasoning::prepare(self, reasoning.as_ref(), limit, 0, |state| {
-                Ok(reasoning::Prompt::text(self.tool_prompt(
-                    &snapshot.messages(&turn.input),
-                    &policy,
-                    snapshot.date,
-                    state,
-                )?))
-            })?;
-        }
+            Some(self.prepare_tools(
+                snapshot.messages(&turn.input),
+                &policy,
+                snapshot.date,
+                reasoning.as_ref(),
+                limit,
+            )?)
+        } else {
+            None
+        };
         let images = turn.input.images();
         if compact && (snapshot.media.is_some() || !images.is_empty()) {
             return Err(ApiError::invalid(
@@ -579,14 +585,26 @@ impl Service {
                 ));
             }
         }
-        if reasoning.is_some() && !policy.enabled() && !snapshot.has_tools() {
-            reasoning::render(
-                &ready.tokenizer,
-                &tools::plain_messages(&snapshot.messages(&turn.input))?,
-                snapshot.date,
-                reasoning.clone(),
-            )?;
-        }
+        let prompt = if let Some(prepared) = prepared {
+            SessionPrompt::Tools(Box::new(prepared))
+        } else if compact {
+            SessionPrompt::Compact
+        } else {
+            // Reject unsupported reasoning before committing the stream. Keep
+            // the validated text for either tokenization or image expansion.
+            let rendered = reasoning
+                .as_ref()
+                .map(|state| {
+                    reasoning::render(
+                        &ready.tokenizer,
+                        &tools::plain_messages(&snapshot.messages(&turn.input))?,
+                        snapshot.date,
+                        Some(state),
+                    )
+                })
+                .transpose()?;
+            SessionPrompt::Plain(rendered)
+        };
         self.claim_residency(policy.residency, &permit)?;
         let (operation, output, done) = self.operation_with_options(
             (!snapshot.settings.instructions.is_empty()).then(|| snapshot.settings.instructions.clone()),
@@ -612,7 +630,7 @@ impl Service {
         clumsy_runtime::spawn(observability::trace("inference.operation", async move {
             let result = futures_util::select_biased! {
                 error=operation.cancel.wait().fuse()=>Err(error),
-                result=service.session_operation(&operation,snapshot,turn,compact).fuse()=>result,
+                result=service.session_operation(&operation,snapshot,turn,prompt).fuse()=>result,
             };
             service.finish_operation(&operation, &result);
             drop(lease);
@@ -697,7 +715,7 @@ impl Service {
         let empty_tokens = self.session_tokens(&scaffold, pending, None)?.len();
         let reserve = 16
             + if self.auto_compact(session) {
-                self.handover_reserve(&scaffold, pending, None)?
+                self.handover_reserve(&scaffold, pending, empty_tokens)?
             } else {
                 0
             };
@@ -755,7 +773,7 @@ impl Service {
         let after = self.session_tokens(&candidate, pending, None)?.len();
         let reserve = 16
             + if self.auto_compact(&candidate) {
-                self.handover_reserve(&candidate, pending, None)?
+                self.handover_reserve(&candidate, pending, after)?
             } else {
                 0
             };
@@ -849,84 +867,96 @@ impl Service {
         operation: &Operation,
         mut session: Session,
         turn: Turn,
-        compact: bool,
+        prompt: SessionPrompt,
     ) -> std::result::Result<Completed, ApiError> {
         let context = self.max_seq_len.get();
-        if !compact && (operation.meta.tools.enabled() || session.has_tools()) {
-            let run = self
-                .tool_loop(operation, session.messages(&turn.input), session.date)
-                .await?;
-            session.messages.push(
-                Message {
-                    role: Role::User,
-                    content: turn.input,
+        let rendered = match prompt {
+            SessionPrompt::Tools(prepared) => {
+                let run = self.tool_loop(operation, *prepared).await?;
+                session.messages.push(
+                    Message {
+                        role: Role::User,
+                        content: turn.input,
+                    }
+                    .into(),
+                );
+                session.messages.extend(run.appended);
+                if !operation.accounting.borrow().releases.is_empty() {
+                    session.kv_histories.remove(&self.instance_id);
                 }
-                .into(),
-            );
-            session.messages.extend(run.appended);
-            if !operation.accounting.borrow().releases.is_empty() {
-                session.kv_histories.remove(&self.instance_id);
+                session
+                    .kv_histories
+                    .entry(self.instance_id)
+                    .or_default()
+                    .extend(run.histories);
+                self.commit_session(operation, session)?;
+                return Ok(run.completed);
             }
-            session
-                .kv_histories
-                .entry(self.instance_id)
-                .or_default()
-                .extend(run.histories);
-            self.commit_session(operation, session)?;
-            return Ok(run.completed);
-        }
-        if session.media.is_some() && !compact {
-            return self.image_session_operation(operation, session, turn).await;
-        }
-        if compact {
-            let (candidate, mut report, obsolete, mut metrics) =
-                self.handover(operation, &session, &"Continue.".into()).await?;
-            let summary = candidate.summary.clone().unwrap();
-            report["evicted_cached_blocks"] = self
-                .evict_histories(
-                    obsolete,
-                    Some(&session.id),
-                    Some(&operation.meta.id),
-                    Vec::new(),
-                    operation.permit.clone(),
-                )
-                .await?
-                .into();
-            // No await after publication: cancellation cannot report a discarded
-            // turn after it has already changed the committed conversation.
-            self.commit_session(operation, candidate)?;
-            metrics.total_ms = operation.started.elapsed().as_secs_f64() * 1000.0;
-            metrics.compaction = Some(report.clone());
-            return Ok(Completed {
-                response: response::Body::Compaction(
-                    json!({"object":"clumsy.compaction","id":operation.meta.id,"session_id":operation.meta.session_id,
+            SessionPrompt::Compact => {
+                let (candidate, mut report, obsolete, mut metrics) =
+                    self.handover(operation, &session, &"Continue.".into()).await?;
+                let summary = candidate.summary.clone().unwrap();
+                report["evicted_cached_blocks"] = self
+                    .evict_histories(
+                        obsolete,
+                        Some(&session.id),
+                        Some(&operation.meta.id),
+                        Vec::new(),
+                        operation.permit.clone(),
+                    )
+                    .await?
+                    .into();
+                // No await after publication: cancellation cannot report a discarded
+                // turn after it has already changed the committed conversation.
+                self.commit_session(operation, candidate)?;
+                metrics.total_ms = operation.started.elapsed().as_secs_f64() * 1000.0;
+                metrics.compaction = Some(report.clone());
+                return Ok(Completed {
+                    response: response::Body::Compaction(
+                        json!({"object":"clumsy.compaction","id":operation.meta.id,"session_id":operation.meta.session_id,
                 "summary":summary,"compaction":report}),
-                ),
-                metrics,
-                retention: operation.retention.clone(),
-            });
+                    ),
+                    metrics,
+                    retention: operation.retention.clone(),
+                });
+            }
+            SessionPrompt::Plain(rendered) => rendered,
+        };
+        if session.media.is_some() {
+            return self.image_session_operation(operation, session, turn, rendered).await;
         }
         let requested = turn.max_output_tokens.unwrap_or(session.settings.max_output_tokens);
-        let mut reserve = if self.auto_compact(&session) {
-            self.handover_reserve(&session, &turn.input, operation.meta.reasoning.as_ref())?
-        } else {
-            0
+        let prompt_for = |session: &Session, state: Option<&reasoning::State>, rendered: Option<String>| {
+            let tokens = match rendered {
+                Some(text) => self.tokenize(&text)?,
+                None => self.session_tokens(session, &turn.input, state)?,
+            };
+            let context_reserve = if self.auto_compact(session) {
+                self.handover_reserve(session, &turn.input, tokens.len())?
+            } else {
+                0
+            };
+            Ok::<_, ApiError>(reasoning::Prompt {
+                tokens,
+                image: None,
+                context_reserve,
+            })
         };
-        let mut prompt = self.session_tokens(&session, &turn.input, operation.meta.reasoning.as_ref())?;
+        let mut prompt = prompt_for(&session, operation.meta.reasoning.as_ref(), rendered)?;
         let mut report = None;
         let mut obsolete = Vec::new();
         let mut skipped_handover = None;
         if self.auto_compact(&session)
             && !session.messages.is_empty()
-            && (prompt.len() + requested as usize + reserve > context || session.turns() >= MAX_TURNS)
+            && (prompt.tokens.len() + requested as usize + prompt.context_reserve > context
+                || session.turns() >= MAX_TURNS)
         {
             match self.handover(operation, &session, &turn.input).await {
                 Ok(result) => {
                     session = result.0;
                     report = Some(result.1);
                     obsolete = result.2;
-                    prompt = self.session_tokens(&session, &turn.input, operation.meta.reasoning.as_ref())?;
-                    reserve = self.handover_reserve(&session, &turn.input, operation.meta.reasoning.as_ref())?;
+                    prompt = prompt_for(&session, operation.meta.reasoning.as_ref(), None)?;
                 }
                 Err(error) if error.code == "compaction_not_useful" && session.turns() < MAX_TURNS => {
                     // A smaller nonthinking prompt may fit even when this
@@ -936,25 +966,9 @@ impl Service {
                 Err(error) => return Err(error),
             }
         }
-        let mut initial = Some(reasoning::Prompt {
-            tokens: prompt,
-            image: None,
-            context_reserve: reserve,
-        });
+        let mut initial = Some(prompt);
         let mut input = reasoning::prepare(self, operation.meta.reasoning.as_ref(), requested, 0, |state| {
-            if let Some(prompt) = initial.take() {
-                return Ok(prompt);
-            }
-            let context_reserve = if self.auto_compact(&session) {
-                self.handover_reserve(&session, &turn.input, state)?
-            } else {
-                0
-            };
-            Ok(reasoning::Prompt {
-                tokens: self.session_tokens(&session, &turn.input, state)?,
-                image: None,
-                context_reserve,
-            })
+            initial.take().map_or_else(|| prompt_for(&session, state, None), Ok)
         })
         .map_err(|error| {
             if error.code == "context_length_exceeded" {
@@ -1039,13 +1053,17 @@ impl Service {
         operation: &Operation,
         mut session: Session,
         turn: Turn,
+        mut initial: Option<String>,
     ) -> Result<Completed, ApiError> {
         let ready = self.ready()?;
         let messages = session.messages(&turn.input);
         let borrowed = tools::plain_messages(&messages)?;
         let requested = turn.max_output_tokens.unwrap_or(session.settings.max_output_tokens);
         let input = reasoning::prepare(self, operation.meta.reasoning.as_ref(), requested, 0, |state| {
-            let (rendered, _) = reasoning::render(&ready.tokenizer, &borrowed, session.date, state.cloned())?;
+            let rendered = match initial.take() {
+                Some(rendered) => rendered,
+                None => reasoning::render(&ready.tokenizer, &borrowed, session.date, state)?,
+            };
             let stable = ready
                 .tokenizer
                 .render_structured_prefix(&borrowed, reasoning::options(state), session.date)

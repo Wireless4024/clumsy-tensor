@@ -3,11 +3,15 @@ use super::*;
 use clumsy_transformer::chat::{
     ChatOptions,
     StructuredMessageRef,
+    THINK_END as END,
+    tools::{
+        QWEN3_TOOL_CLOSE,
+        QWEN3_TOOL_OPEN as TOOL,
+    },
 };
 use response::Status;
+use std::sync::Arc;
 
-const END: &str = "</think>";
-const TOOL: &str = "<tool_call>";
 const MARKER_GRACE: usize = TOOL.len();
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq)]
@@ -139,8 +143,8 @@ impl Plan {
         let explicit = state
             .budget_tokens
             .map(|budget| (budget as usize).saturating_sub(spent));
-        let capacity = if state.answer_reserve_tokens > 0 {
-            let closing = tokenizer.encode(END).map_err(ApiError::internal)?.len();
+        let capacity = if state.answer_reserve_tokens > 0 || explicit.is_some() {
+            let closing = tokenizer.think_end_tokens().map_err(ApiError::internal)?.len();
             // Marker resolution may continue after the threshold. Account for
             // that bounded grace as well as the forced suffix before reserving
             // output space; neither may spend the answer's allowance.
@@ -148,9 +152,6 @@ impl Plan {
                 .saturating_add(closing)
                 .saturating_add(MARKER_GRACE);
             Some((available as usize).saturating_sub(reserved))
-        } else if explicit.is_some() {
-            let closing = tokenizer.encode(END).map_err(ApiError::internal)?.len();
-            Some((available as usize).saturating_sub(closing + MARKER_GRACE))
         } else {
             None
         };
@@ -458,7 +459,7 @@ impl<'a> Producer<'a> {
         // the complete call. Never remove markers from argument strings.
         if end == Boundary::Tool
             && let Some(body) = answer.trim_end().strip_suffix(END)
-            && body.trim_end().ends_with("</tool_call>")
+            && body.trim_end().ends_with(QWEN3_TOOL_CLOSE)
         {
             answer = body.trim_end();
         }
@@ -477,7 +478,7 @@ pub(super) struct Decoder {
     decode: clumsy_transformer::chat::ChatStreamDecoder,
     counter: Counter,
     budget: usize,
-    closing: Vec<U24>,
+    closing: Arc<[U24]>,
     forced: bool,
     grace: Option<(usize, usize)>,
 }
@@ -486,7 +487,7 @@ impl Decoder {
         let Some(budget) = plan.effective_budget_tokens.filter(|_| plan.enabled) else {
             return Ok(None);
         };
-        let closing = tokenizer.encode(END).map_err(ApiError::internal)?;
+        let closing = tokenizer.think_end_tokens().map_err(ApiError::internal)?;
         Ok(Some(Self {
             decode: tokenizer.stream_decoder(),
             counter: Counter::new(plan.tool_boundary),
@@ -575,44 +576,40 @@ impl InputItem<'_> {
     }
 }
 
-pub(super) fn validate_render(tokenizer: &ChatTokenizer, rendered: &str, disabled: &str) -> Result<(), ApiError> {
-    let closing_tokens = tokenizer.encode(END).map_err(ApiError::internal)?;
-    if rendered == disabled
-        || !rendered.trim_end().ends_with("<think>")
-        || closing_tokens.is_empty()
-        || tokenizer.decode(&closing_tokens).map_err(ApiError::internal)? != END
-    {
-        return Err(ApiError::invalid(
-            "reasoning",
-            "the loaded chat template/tokenizer does not expose the supported <think> mode",
-        ));
-    }
-    Ok(())
-}
 pub(super) fn render(
     tokenizer: &ChatTokenizer,
     messages: &[StructuredMessageRef<'_>],
     date: ChatDate,
-    state: Option<State>,
-) -> Result<(String, Option<State>), ApiError> {
-    let options = options(state.as_ref());
-    let rendered = tokenizer
-        .render_structured(messages, options, date)
-        .map_err(|error| render_error(error, state.as_ref()))?;
+    state: Option<&State>,
+) -> Result<String, ApiError> {
+    render_checked(tokenizer, state, |options| {
+        tokenizer.render_structured(messages, options, date)
+    })
+}
+
+pub(super) fn render_checked(
+    tokenizer: &ChatTokenizer,
+    state: Option<&State>,
+    render: impl Fn(ChatOptions<'static>) -> anyhow::Result<String>,
+) -> Result<String, ApiError> {
+    let mut options = options(state);
+    let rendered = render(options).map_err(|error| render_error(error, state))?;
     if state.is_some() {
-        let disabled = tokenizer
-            .render_structured(
-                messages,
-                ChatOptions {
-                    enable_thinking: false,
-                    ..options
-                },
-                date,
-            )
-            .map_err(|error| render_error(error, state.as_ref()))?;
-        validate_render(tokenizer, &rendered, &disabled)?;
+        options.enable_thinking = false;
+        let disabled = render(options).map_err(|error| render_error(error, state))?;
+        let closing = tokenizer.think_end_tokens().map_err(ApiError::internal)?;
+        if rendered == disabled
+            || !rendered.trim_end().ends_with("<think>")
+            || closing.is_empty()
+            || tokenizer.decode(&closing).map_err(ApiError::internal)? != END
+        {
+            return Err(ApiError::invalid(
+                "reasoning",
+                "the loaded chat template/tokenizer does not expose the supported <think> mode",
+            ));
+        }
     }
-    Ok((rendered, state))
+    Ok(rendered)
 }
 
 #[cfg(test)]
@@ -883,15 +880,14 @@ mod tests {
             role: Role::User,
             content: clumsy_transformer::chat::ContentRef::Text("t1"),
         }];
-        let (plain, mode) = render(&ready.tokenizer, &messages, service.today(), None).unwrap();
+        let plain = render(&ready.tokenizer, &messages, service.today(), None).unwrap();
         assert_eq!(plain, "t1");
-        assert!(mode.is_none());
         assert!(
             render(
                 &ready.tokenizer,
                 &messages,
                 service.today(),
-                State::resolve(Some(Effort::Medium), None, None, None, 64)?
+                State::resolve(Some(Effort::Medium), None, None, None, 64)?.as_ref()
             )
             .is_err()
         );

@@ -235,12 +235,15 @@ impl ChatAssets {
     }
 }
 
+pub const THINK_END: &str = "</think>";
+
 /// Builds from local or embedded assets and compiles the template once; does not
 /// fetch tokenizers or synthesize a chat format.
 #[derive(Clone)]
 pub struct ChatTokenizer {
     tokenizer: Arc<Tokenizer>,
     environment: Environment<'static>,
+    think_end: std::sync::OnceLock<Result<Arc<[U24]>, Box<str>>>,
 }
 impl ChatTokenizer {
     pub fn load(directory: impl AsRef<Path>) -> Result<Self> {
@@ -350,7 +353,21 @@ impl ChatTokenizer {
         Ok(Self {
             tokenizer: tokenizer.into(),
             environment,
+            think_end: Default::default(),
         })
+    }
+    /// Resolve the forced reasoning suffix once, without requiring ordinary
+    /// chat tokenizers to support thinking when loaded.
+    pub fn think_end_tokens(&self) -> Result<Arc<[U24]>> {
+        self.think_end
+            .get_or_init(|| {
+                self.encode(THINK_END)
+                    .map(Arc::from)
+                    .map_err(|error| error.to_string().into())
+            })
+            .as_ref()
+            .cloned()
+            .map_err(|error| anyhow!("{error}"))
     }
     /// Render the checkpoint template, including its assistant generation prefix.
     pub fn render<'a>(
@@ -560,6 +577,7 @@ mod tests {
         let tokenizer = ChatTokenizer {
             tokenizer: raw.into(),
             environment: Environment::new(),
+            think_end: Default::default(),
         };
         for (ids, expected) in [
             (vec![1, 2, 3, 4, 5, 6, 7], "😀 hi"),
@@ -846,6 +864,7 @@ mod tests {
         let tokenizer = ChatTokenizer {
             tokenizer: Tokenizer::new(model).into(),
             environment: Environment::new(),
+            think_end: Default::default(),
         };
         let tokens = tokenizer.encode("word")?;
         assert_eq!(tokens, [U24::new(65536)]);
