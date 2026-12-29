@@ -32,10 +32,9 @@ fn enqueue_metadata(device: &CudaDevice, bytes: &[u8]) -> Result<Option<CudaSlic
     {
         return Ok(None);
     }
-    let Some(pool) = device.staging_pool(bytes.len())? else {
+    let Some(mut slot) = device.staging_slot(bytes.len())? else {
         return Ok(None);
     };
-    let mut slot = pool.acquire(bytes.len())?;
     slot.as_bytes_mut().copy_from_slice(bytes);
     // SAFETY: the same-stream upload initializes the full allocation before
     // any consumer is submitted. No uninitialized buffer escapes on error.

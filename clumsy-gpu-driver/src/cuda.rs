@@ -251,8 +251,10 @@ impl GpuBackend for Cuda {
             })
         }
     }
-    unsafe fn host_register(d: &Native, pointer: *mut c_void, bytes: usize) -> Result<()> {
-        unsafe { check(d.api.cuMemHostRegister_v2(pointer, bytes, 0)) }
+    unsafe fn host_register(d: &Native, pointer: *mut c_void, bytes: usize, portable: bool) -> Result<()> {
+        const CU_MEMHOSTREGISTER_PORTABLE: u32 = 1;
+        let flags = if portable { CU_MEMHOSTREGISTER_PORTABLE } else { 0 };
+        unsafe { check(d.api.cuMemHostRegister_v2(pointer, bytes, flags)) }
     }
     unsafe fn host_unregister(d: &Native, pointer: *mut c_void) -> Result<()> {
         unsafe { check(d.api.cuMemHostUnregister(pointer)) }

@@ -926,7 +926,7 @@ across both axes, slices before replicas. The cross-gang limit still applies.
 | `take_allocation_peak()` | Returns `None` | [Peak live allocation bytes](clumsy-gpu-driver.md#cuda-and-hip) on this owner; starts a new interval at the current live total | Returns `None` |
 | [Memory preflight](../models/resource-preflight.md#allocator-aware-gpu-capacity) | Unmeasured or explicit budget | Measured, with eligible driver pool credit, or explicit budget | Unmeasured or explicit budget. Shared per reported PCI address, otherwise per owner |
 | `preload`, raw `launch` and `plan`, `with_module` | No | Yes | No. `DynamicDevice::load_module` instead |
-| Transfer staging cache | None | 32 slots of 64 KiB per device | None |
+| Transfer staging cache | None | [Configurable per execution owner](../kernels/build-configuration.md#ordinary-gpu-transfer-cache), 32 MiB by default, up to half per request | None |
 | Vendor GEMM | No | cuBLASLt, hipBLASLt | No |
 
 `Tensor` is neither `Send` nor `Sync`, and a device owner belongs to its

@@ -192,7 +192,11 @@ impl<B: GpuBackend> DeviceDestination<'_, B> {
             .map_err(io::Error::other)?
             .into_parts();
         let permission = Rc::new(permission);
-        let mut slot = self.pool.slot(bytes.min(self.pool.inner.memory.slot_bytes()))?;
+        let mut slot = self
+            .pool
+            .try_acquire_up_to(bytes)
+            .map_err(io::Error::other)?
+            .ok_or(io::ErrorKind::WouldBlock)?;
         while report.completed_bytes < bytes {
             let at = report.completed_bytes;
             let count = slot.len().min(bytes - at);

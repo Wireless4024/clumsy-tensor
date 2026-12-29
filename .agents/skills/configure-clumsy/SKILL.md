@@ -70,6 +70,7 @@ dots is different from nested objects. Follow the existing Cargo
 | `clumsy.numerical.policy` | `Pytorch` / `Accuracy` / `Fast` algorithm selection; distinct from Full/Approx |
 | `clumsy.gemm.mode` | `Mma` / `Alu` custom dense GEMM selection in [nn.rs](../../../clumsy-compute/src/nn.rs) |
 | `clumsy.layout.inline_rank` | Inline metadata capacity in [dynamic.rs](../../../clumsy-compute/src/dynamic.rs), not maximum Tensor rank |
+| `clumsy.transfer.cache_mib` | Retained host MiB per CUDA/HIP owner in [staging.rs](../../../clumsy-tensor/src/device/staging.rs); [rebuild the host](../../../docs/src/kernels/build-configuration.md#ordinary-gpu-transfer-cache) |
 
 For a focused CPU setting/behavior check:
 

@@ -129,11 +129,11 @@ impl CudaDevice {
             context,
         }))
     }
-    pub(crate) fn staging_pool(
+    pub(crate) fn staging_slot(
         &self,
         bytes: usize,
-    ) -> Result<Option<clumsy_gpu_driver::TransferPool<clumsy_gpu_driver::Cuda>>> {
-        self.0.staging.pool(bytes)
+    ) -> Result<Option<clumsy_gpu_driver::HostSlot<clumsy_gpu_driver::Cuda>>> {
+        self.0.staging.try_acquire(bytes)
     }
     /// Dimensions and strides are immutable. Reuse exact small layouts
     /// on this stream, but let graph recording/capture own its upload sequence.

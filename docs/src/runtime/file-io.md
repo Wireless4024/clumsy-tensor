@@ -103,18 +103,28 @@ rolled back. Exact completion does not imply `fsync` durability.
 
 ## Stable buffers and disjoint regions
 
-`clumsy_runtime::buf::ReadBuffers::new(slot_bytes, slots)` allocates fixed anonymous
-host mappings. `acquire(length)` obtains an exclusive initialized byte lease.
-A released slot keeps the same backing address. Exhaustion does not allocate a
-fallback buffer; `try_acquire` returns `None`, or `acquire_async` awaits a slot.
+`clumsy_runtime::buf::ReadBuffers::regions(bytes, limit)` leases independent
+regions on one stable mapping. Choose a multiple of 8 KiB for `bytes` and a
+maximum exact length `limit` within it. The local allocator takes the smallest
+contiguous free run that fits. Returning adjacent regions coalesces them without
+moving live bytes. `try_acquire` never shortens a request: an excessive length
+is an error, and exhaustion or fragmentation returns `None`. `try_acquire_up_to`
+offers a streaming prefix bounded by the request, limit, largest run and half
+the free units (at least one unit when available). Neither waits for an owner
+that might never return.
+
+`ReadBuffers::new(slot_bytes, slots)` reserves numbered slots instead. Aligned
+slots share a mapping; strides that would break alignment use separate mappings.
+Only a numbered pool can wait in `acquire_async`, for pipelines that drive the
+outstanding work. Use `try_acquire` when progress is not guaranteed.
 Old bytes are not automatically cleared: a successful exact read must fill its
 requested extent before the consumer treats it as valid.
 
 `ReadBuffer::split_at` consumes one view and creates exclusive non-overlapping
 regions. Children cannot widen into their siblings. Independent requests can fill
 these destinations concurrently without a whole-allocation write lock. `join`
-restores adjacent regions after completion. The last region returns the original
-slot permit; releasing only one child cannot recycle the backing.
+restores adjacent views of the **same** lease. Ranges are relative to the backing
+mapping. The last view returns that reservation, not its independent neighbors.
 
 ## Optional registered file I/O
 
@@ -244,6 +254,11 @@ uploads wait during submission and return completed tickets without event/wake
 overhead. The same loader consumes these tickets in either mode; overlap depends
 on waiting behavior and available work. Successful raw I/O alone does not
 establish a valid Q8 tensor.
+
+`HostBuffers` lazily registers the backing mappings on first file use, separately
+from GPU registration. Both model loading and `TransferQueue` prefer fixed I/O;
+an unavailable registration or another runtime selects ordinary I/O before
+submission. A submitted operation is never replayed through another route.
 
 Packed tensor loads split reusable bounded staging, upload completed chunks while
 other reads are pending, and recycle only after DMA completion. Retained-host

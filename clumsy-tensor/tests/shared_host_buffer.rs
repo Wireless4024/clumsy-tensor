@@ -64,7 +64,9 @@ async fn pending_chunked_copy_excludes_aliased_writes() -> Result<()> {
 
 async fn transit(origin: Device, target: Device) -> Result<()> {
     let source = HostBuffers::new(origin.clone(), 17, 1)?;
+    let first = source.share_with(target.clone())?;
     let destination = source.share_with(target.clone())?;
+    drop(first);
     assert_eq!(source.allocated_bytes(), 17);
     assert_eq!(destination.allocated_bytes(), 17);
     let values = (0..26u32).collect::<Vec<_>>();

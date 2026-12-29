@@ -165,9 +165,10 @@ pub trait GpuBackend: sealed::Sealed + fmt::Debug + 'static {
     fn api(device: &Self::Native) -> &'static Self::Api;
     fn device_properties(device: &Self::Native) -> Result<(Capabilities, clumsy_compute::launch::Gpu)>;
     fn default_stream() -> Self::RawStream;
+    /// A portable registration is usable by every context of this backend.
     /// # Safety
     /// The device is current; pointer owns a valid host range through unregistration and all GPU use.
-    unsafe fn host_register(device: &Self::Native, pointer: *mut c_void, bytes: usize) -> Result<()>;
+    unsafe fn host_register(device: &Self::Native, pointer: *mut c_void, bytes: usize, portable: bool) -> Result<()>;
     /// # Safety
     /// pointer is the registered base; all GPU access has completed. Unregister does not free host bytes.
     unsafe fn host_unregister(device: &Self::Native, pointer: *mut c_void) -> Result<()>;

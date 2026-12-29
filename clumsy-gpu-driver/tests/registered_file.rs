@@ -39,7 +39,11 @@ fn contract<B: GpuBackend>() -> Result<(), Box<dyn Error>> {
     static NEXT: AtomicUsize = AtomicUsize::new(0);
     let device = Device::<B>::new(0)?;
     let stream = device.new_stream()?;
-    let pool = TransferPool::new(stream.clone(), 8192, 1)?;
+    let arena = clumsy_runtime::buf::ReadBuffers::regions(4 * 8192, 2 * 8192)?;
+    let pool = TransferPool::over(stream.clone(), arena)?;
+    let mut neighbor = pool.acquire(8191)?;
+    neighbor.as_bytes_mut().fill(0xd1);
+    assert_eq!(pool.allocations().count(), 1);
     let allocation = pool.allocations().next().unwrap();
     let mut expected = (0..8192).map(|i| (i % 251) as u8).collect::<Vec<_>>();
     expected[..31].fill(7);
@@ -77,7 +81,10 @@ fn contract<B: GpuBackend>() -> Result<(), Box<dyn Error>> {
                 assert_eq!(report.direct, Some(false));
                 assert_eq!(report.io, read.io);
                 let host = prefix.join(read.buffer)?;
-                assert_eq!(host.as_bytes().as_ptr(), allocation.address().cast_const());
+                assert_eq!(
+                    host.as_bytes().as_ptr(),
+                    allocation.address().wrapping_add(8192).cast_const()
+                );
                 let destination = unsafe { stream.alloc::<u8>(8192)? };
                 let (mut host, destination) = pool.upload(host, destination)?.await?;
                 host.as_bytes_mut().fill(0);
@@ -89,8 +96,8 @@ fn contract<B: GpuBackend>() -> Result<(), Box<dyn Error>> {
                     .write()
                     .await;
                 write.result?;
-                assert_eq!(pool.stats().checked_out, 1);
-                assert_eq!(pool.stats().pinned_bytes, 8192);
+                assert_eq!(pool.stats().checked_out, 2);
+                assert_eq!(pool.stats().pinned_bytes, 4 * 8192);
                 if backend == Backend::IoUring {
                     assert_eq!(read.io.fixed.reads, 1);
                     assert_eq!(write.io.fixed.writes, 1);
@@ -105,7 +112,8 @@ fn contract<B: GpuBackend>() -> Result<(), Box<dyn Error>> {
             if let Some(stats) = registered.registration_stats() {
                 assert_eq!(stats.registrations, 1);
             }
-            assert_eq!(pool.stats().checked_out, 0);
+            assert_eq!(pool.stats().checked_out, 1);
+            assert!(neighbor.as_bytes().iter().all(|&byte| byte == 0xd1));
             println!(
                 "REGISTERED_FILE_GPU {} backend={backend:?} backing_bytes={} stats={:?}",
                 B::BACKEND.name(),

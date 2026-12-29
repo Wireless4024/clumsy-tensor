@@ -129,6 +129,46 @@ pub(crate) fn delay(device: &Device) -> Result<Delay> {
 }
 
 #[clumsy_compute_macros::test]
+#[ignore = "requires a CUDA or HIP DATA image"]
+async fn native_packet_crosses_64k_in_one_cached_region() -> Result<()> {
+    let device = Device::from_env()?;
+    let mut left = TensorMut::from_slice_on(&[0u8; 16], &[16], &device).await?;
+    let payload = vec![17u8; 65473];
+    let mut right = TensorMut::from_slice_on(&payload, &[payload.len()], &device).await?;
+    let packet = PacketLayout::new([16, payload.len()].into_iter()).unwrap();
+    assert_eq!(packet.bytes, 65552);
+    // Hold a neighbor so a temporary fallback would miss the new high-water
+    // mark. Check before any readback can use the cache itself.
+    macro_rules! check {
+        ($owner:expr) => {{
+            let mut neighbors = Vec::new();
+            let pool = $owner.staging_slot(16)?.unwrap().pool();
+            assert_eq!(pool.stats().peak_checked_out, 1);
+            for byte in [7u8, 29] {
+                neighbors.push(pool.acquire(16)?);
+                let source = vec![byte; payload.len()];
+                crate::upload_many(&mut [
+                    crate::Upload::new(&mut left, &[byte; 16])?,
+                    crate::Upload::new(&mut right, &source)?,
+                ])
+                .await?;
+                assert_eq!(pool.stats().peak_checked_out, neighbors.len() + 1);
+                assert_eq!(pool.stats().checked_out, neighbors.len());
+                assert_eq!(right.to_device(&Device::Cpu).await?.as_slice::<u8>()?, source);
+            }
+        }};
+    }
+    match &device {
+        #[cfg(feature = "cuda")]
+        Device::Cuda(owner) => check!(owner),
+        #[cfg(feature = "hip")]
+        Device::Hip(owner) => check!(owner),
+        _ => anyhow::bail!("native test requires CUDA or HIP"),
+    }
+    Ok(())
+}
+
+#[clumsy_compute_macros::test]
 #[ignore = "requires native DATA image and explicit completion fixture"]
 async fn native_joined_setters_submit_past_the_cached_slot_limit() -> Result<()> {
     let device = Device::from_env()?;
@@ -136,28 +176,24 @@ async fn native_joined_setters_submit_past_the_cached_slot_limit() -> Result<()>
     let mut second = TensorMut::from_slice_on(&[0u8; 64], &[64], &device).await?;
     let mut third = TensorMut::from_slice_on(&[0u8; 64], &[64], &device).await?;
     first.set_slice(&[1u8; 64]).await?;
-    // Reserve every slot except two without depending on GPU duration or the
+    // Reserve every unit except two without depending on GPU duration or the
     // number of children a large try_join_all polls before yielding.
-    let reserved = ((device.transfer_staging_bytes() / (64 * 1024)) as usize).saturating_sub(2);
+    let reserved = device.transfer_staging_bytes() as usize / 2 - clumsy_runtime::buf::ReadBuffers::REGION_BYTES;
     #[cfg(feature = "cuda")]
     let _cuda_slots = if let Device::Cuda(owner) = &device {
-        let pool = owner.staging_pool(64)?.expect("warm small-transfer cache");
-        Some(
-            (0..reserved)
-                .map(|_| pool.acquire(64))
-                .collect::<core::result::Result<Box<[_]>, _>>()?,
-        )
+        Some([
+            owner.staging_slot(reserved)?.unwrap(),
+            owner.staging_slot(reserved)?.unwrap(),
+        ])
     } else {
         None
     };
     #[cfg(feature = "hip")]
     let _hip_slots = if let Device::Hip(owner) = &device {
-        let pool = owner.staging_pool(64)?.expect("warm small-transfer cache");
-        Some(
-            (0..reserved)
-                .map(|_| pool.acquire(64))
-                .collect::<core::result::Result<Box<[_]>, _>>()?,
-        )
+        Some([
+            owner.staging_slot(reserved)?.unwrap(),
+            owner.staging_slot(reserved)?.unwrap(),
+        ])
     } else {
         None
     };
@@ -175,9 +211,9 @@ async fn native_joined_setters_submit_past_the_cached_slot_limit() -> Result<()>
     );
     match &device {
         #[cfg(feature = "cuda")]
-        Device::Cuda(device) => assert!(device.staging_pool(64)?.is_none(), "all cached slots are held"),
+        Device::Cuda(device) => assert!(device.staging_slot(64)?.is_none(), "all cached slots are held"),
         #[cfg(feature = "hip")]
-        Device::Hip(device) => assert!(device.staging_pool(64)?.is_none(), "all cached slots are held"),
+        Device::Hip(device) => assert!(device.staging_slot(64)?.is_none(), "all cached slots are held"),
         _ => anyhow::bail!("native test requires CUDA or HIP"),
     }
     joined.await?;
@@ -227,14 +263,14 @@ async fn native_setter_cancellation_and_logical_pool_ownership() -> Result<()> {
                     data.data.as_ref().unwrap(),
                     owner,
                     &[91u8; 64],
-                    data.device.staging_pool(64)?,
+                    data.device.staging_slot(64)?,
                 )?),
                 #[cfg(feature = "hip")]
                 crate::storage::Allocation::Hip(data) => Transfer::Hip(write(
                     data.data.as_ref().unwrap(),
                     owner,
                     &[91u8; 64],
-                    data.device.staging_pool(64)?,
+                    data.device.staging_slot(64)?,
                 )?),
                 _ => anyhow::bail!("native test requires CUDA or HIP"),
             }

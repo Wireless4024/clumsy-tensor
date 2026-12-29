@@ -17,6 +17,7 @@ mod access;
 #[cfg(target_os = "linux")]
 mod dma_buf;
 mod pool;
+mod region;
 pub use access::{
     Access,
     AccessError,

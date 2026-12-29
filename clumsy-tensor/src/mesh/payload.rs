@@ -4,7 +4,7 @@
 //! stands. A payload whose bytes are its storage read in order is read chunk by chunk from
 //! where the tensor is into those slots, and its landing writes each chunk from the slot it
 //! crossed in to where the tensor will be: the payload passes through no host buffer of its
-//! own. A card registers the slots of a lane once, with the first chunk it moves there.
+//! own. Each GPU backend registers the lane's mappings once, on first use by any of its owners.
 //!
 //! Where the two ends of a route lend each other memory of their cards, a chunk whose source
 //! and landing both lie on those cards crosses in that memory, and through no host memory at

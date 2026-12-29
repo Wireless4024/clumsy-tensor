@@ -283,7 +283,10 @@ impl ByteDestination for FileSink<'_> {
             {
                 return Err(io::Error::new(io::ErrorKind::InvalidInput, "overlapping file transfer"));
             }
-            let mut slot = self.buffers.acquire(bytes.min(self.buffers.slot_bytes()))?;
+            let mut slot = self
+                .buffers
+                .try_acquire_up_to(bytes)?
+                .ok_or(io::ErrorKind::WouldBlock)?;
             while report.completed_bytes < bytes {
                 let at = report.completed_bytes;
                 let count = slot.len().min(bytes - at);

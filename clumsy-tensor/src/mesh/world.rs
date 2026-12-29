@@ -254,6 +254,13 @@ impl World {
         Ok(told.into_iter().find_map(|entries| entries.get(name)).map(Box::from))
     }
 
+    /// Host staging mapped by this process for its gang peers, independent of
+    /// device caches. Do not add both members' views of a shared mapping when
+    /// budgeting physical host memory. Zero for a process alone.
+    pub fn host_staging_bytes(&self) -> u64 {
+        self.carrier.gang().map_or(0, GangExchange::host_staging_bytes)
+    }
+
     /// Payload bytes this process has sent and received **within its gang**,
     /// including host-staged transfers and [`Self::card_bytes`]. Excludes
     /// framing, control messages, and transfers between gangs. After a

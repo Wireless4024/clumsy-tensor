@@ -29,8 +29,10 @@ use clumsy_runtime::{
     buf::ReadBuffers,
     fs::{
         File,
+        FixedIo,
         Metadata,
         ReadRequest,
+        RegisteredBuffers,
         read_batch,
     },
 };
@@ -158,7 +160,7 @@ impl Part<'_> {
         let start = self.source.destination.start + self.local * if self.expand_scales { 4 } else { 1 };
         start..start + self.output_bytes()
     }
-    fn request(mut self, buffer: Slot) -> Result<ReadRequest<Self, Slot>> {
+    fn request(mut self, buffer: Slot, buffers: &HostBuffers) -> Result<ReadRequest<Self, Slot>> {
         let buffer = if self.expand_scales {
             let (input, spare) = buffer.split_at(self.bytes)?;
             self.spare = Some(spare);
@@ -169,7 +171,9 @@ impl Part<'_> {
         let file = self.source.file.clone();
         let offset = self.source.offset + self.local as u64;
         let expected = self.source.expected;
-        Ok(ReadRequest::new(self, file, offset, buffer).checked(expected))
+        Ok(ReadRequest::new(self, file, offset, buffer)
+            .checked(expected)
+            .registered(buffers.registration(), FixedIo::Prefer))
     }
     fn complete(mut self, buffer: Slot) -> Result<(Self, Slot)> {
         let mut buffer = if let Some(spare) = self.spare.take() {
@@ -246,6 +250,7 @@ fn observe_read(
 /// Split final backing into disjoint destinations, then restore it only after all
 /// exact reads and representation checks succeed. Gaps retain zero-filled leases.
 pub(super) async fn read_host_regions(
+    buffers: &HostBuffers,
     mut host: Slot,
     ranges: &[FileRange],
     encoded: &[Fp8FileRegion],
@@ -272,7 +277,7 @@ pub(super) async fn read_host_regions(
         let (region, rest) = tail.split_at(part.output_bytes())?;
         tail = rest;
         cursor = start + part.output_bytes();
-        requests.push(part.request(region)?);
+        requests.push(part.request(region, buffers)?);
     }
     regions.push((cursor, tail));
     let mut reads = read_batch(requests);
@@ -370,14 +375,16 @@ impl UploadStream {
     }
 }
 
-/// Fixed host slots shared by file reads, producers and GPU readback.
-/// CUDA/HIP register each slot once at setup; CPU slots are not GPU-registered.
+/// Local host regions shared by file reads, producers and GPU readback.
+/// CUDA/HIP register each mapping once at setup; file registration is lazy and
+/// independent. A registration unavailable on the current ring permits ordinary I/O.
 /// Setup and native allocation can block; file and DMA completion are awaitable.
 /// Owners remain local. Exhaustion fails without growing or allocating more slots.
 pub struct HostBuffers {
     pub(super) device: Device,
     slot_bytes: usize,
-    slots: usize,
+    allocated_bytes: usize,
+    file_registration: std::cell::OnceCell<RegisteredBuffers>,
     pub(super) kind: Buffers,
 }
 pub use HostBuffers as FileLoadBuffers;
@@ -401,31 +408,19 @@ impl HostBuffers {
         Self::on_stream(&UploadStream::new(device, _copy_stream)?, slot_bytes, slots)
     }
     pub fn on_stream(upload: &UploadStream, slot_bytes: usize, slots: usize) -> Result<Self> {
-        let kind = match &upload.kind {
-            UploadKind::Cpu => Buffers::Cpu(ReadBuffers::new(slot_bytes, slots)?),
-            #[cfg(feature = "cuda")]
-            UploadKind::Cuda(stream) => {
-                Buffers::Cuda(clumsy_gpu_driver::TransferPool::new(stream.clone(), slot_bytes, slots)?)
-            }
-            #[cfg(feature = "hip")]
-            UploadKind::Hip(stream) => {
-                Buffers::Hip(clumsy_gpu_driver::TransferPool::new(stream.clone(), slot_bytes, slots)?)
-            }
-        };
-        Ok(Self {
-            device: upload.device.clone(),
-            slot_bytes,
-            slots,
-            kind,
-        })
+        Self::over(upload, ReadBuffers::new(slot_bytes, slots)?)
     }
-    #[cfg(not(target_arch = "wasm32"))]
-    /// Slots that another owner made and keeps the leases of, such as the ones a
-    /// gang route shares with its peer: a card registers them once here, and a
-    /// transfer takes the slot its owner [lends](Self::lend). Nothing is
-    /// acquired from these buffers while their owner holds every lease.
+    /// Independent exact leases on a single backing, in 8 KiB units. Unlike
+    /// numbered slots, the count depends on live lengths and fragmentation.
+    /// `bytes` must be a multiple of 8 KiB; `limit` bounds one request.
+    pub fn regions(device: Device, bytes: usize, limit: usize) -> Result<Self> {
+        Self::over(&UploadStream::new(device, false)?, ReadBuffers::regions(bytes, limit)?)
+    }
+    /// Register the original mappings. A gang supplies a registration-only
+    /// view here; its credits remain the only source of leases.
     pub(crate) fn over(upload: &UploadStream, memory: ReadBuffers) -> Result<Self> {
-        let (slot_bytes, slots) = (memory.slot_bytes(), memory.slots());
+        let slot_bytes = memory.slot_bytes();
+        let allocated_bytes = memory.stats().allocated_bytes;
         let kind = match &upload.kind {
             UploadKind::Cpu => Buffers::Cpu(memory),
             #[cfg(feature = "cuda")]
@@ -436,9 +431,22 @@ impl HostBuffers {
         Ok(Self {
             device: upload.device.clone(),
             slot_bytes,
-            slots,
+            allocated_bytes,
+            file_registration: Default::default(),
             kind,
         })
+    }
+    pub(crate) fn registration(&self) -> &RegisteredBuffers {
+        self.file_registration.get_or_init(|| match &self.kind {
+            Buffers::Cpu(pool) => RegisteredBuffers::new(pool.allocations()),
+            #[cfg(feature = "cuda")]
+            Buffers::Cuda(pool) => RegisteredBuffers::new(pool.allocations()),
+            #[cfg(feature = "hip")]
+            Buffers::Hip(pool) => RegisteredBuffers::new(pool.allocations()),
+        })
+    }
+    pub(crate) fn registered(&self) -> Option<&RegisteredBuffers> {
+        self.file_registration.get()
     }
     fn upload_stream(&self) -> UploadStream {
         let kind = match &self.kind {
@@ -453,10 +461,11 @@ impl HostBuffers {
             kind,
         }
     }
-    /// Register these same allocations with the other native backend. Both views
-    /// share one slot budget and exclusive leases; allocated_bytes is not additive.
-    /// CUDA/HIP dual registration is platform-dependent and setup can block/fail;
-    /// release all leases before sharing. Registration happens once for the view.
+    /// Share these allocations with the other native backend. All views share
+    /// one byte budget and exclusive leases; `allocated_bytes` is not additive.
+    /// Each backend registers each mapping once while any of its views remain.
+    /// Release all leases before sharing. CUDA/HIP dual registration depends on
+    /// platform support and setup can block or fail.
     /// Failure never substitutes a second host allocation plus a CPU copy.
     /// The peer uses its device's compute stream, suitable for readback and upload.
     ///
@@ -489,7 +498,8 @@ impl HostBuffers {
             Ok(Self {
                 device,
                 slot_bytes: self.slot_bytes,
-                slots: self.slots,
+                allocated_bytes: self.allocated_bytes,
+                file_registration: Default::default(),
                 kind,
             })
         }
@@ -566,7 +576,29 @@ impl HostBuffers {
         }
     }
     pub fn allocated_bytes(&self) -> usize {
-        self.slot_bytes * self.slots
+        self.allocated_bytes
+    }
+    // Pack complete parts, including any expanded scales, without charging the
+    // unused end of a window to a variable-size arena. Each part fits by itself.
+    async fn import_window(&self, sizes: impl Iterator<Item = usize>, pending: &mut Vec<Upload>) -> Result<Slot> {
+        let mut bytes = 0;
+        for size in sizes {
+            if size > self.slot_bytes - bytes {
+                break;
+            }
+            bytes += size;
+        }
+        assert!(bytes > 0, "a nonempty import window must fit at least one part");
+        if let Some(slot) = self.try_acquire_slot(bytes)? {
+            return Ok(slot);
+        }
+        if pending.is_empty() {
+            return Err(FileLoadCapacity.into());
+        }
+        for upload in pending.drain(..) {
+            upload.wait().await?;
+        }
+        self.try_acquire_slot(bytes)?.ok_or_else(|| FileLoadCapacity.into())
     }
     pub fn peak_checked_out(&self) -> usize {
         match &self.kind {
@@ -845,7 +877,7 @@ impl FileImport {
             encoded.iter().all(|region| region.block().is_none()) || buffers.slot_bytes >= FP8_GRID_HEADER_BYTES,
             "file slot cannot contain a complete FP8 header"
         );
-        let mut parts = parts(ranges, buffers.slot_bytes, encoded)?.into_iter().peekable();
+        let mut parts = parts(ranges, buffers.slot_bytes, encoded)?.into_iter();
         self.prepare_upload(buffers)?;
         // Cancellation must not recycle backing retained by any submitted DMA.
         let recycler = core::mem::take(&mut self.block.recycler);
@@ -860,22 +892,16 @@ impl FileImport {
             super::import::zero_range(&mut self.block, end..bytes)?;
         }
         let mut pending: Vec<Upload> = Vec::new();
-        while parts.peek().is_some() {
-            let host = if let Some(host) = buffers.try_acquire_slot(buffers.slot_bytes)? {
-                host
-            } else {
-                for upload in pending.drain(..) {
-                    upload.wait().await?;
-                }
-                buffers.try_acquire_slot(buffers.slot_bytes)?.ok_or(FileLoadCapacity)?
-            };
-            let mut tail = host;
+        while !parts.as_slice().is_empty() {
+            let mut tail = buffers
+                .import_window(parts.as_slice().iter().map(Part::output_bytes), &mut pending)
+                .await?;
             let mut requests = Vec::new();
-            while parts.peek().is_some_and(|part| part.output_bytes() <= tail.len()) {
+            while tail.len() != 0 {
                 let part = parts.next().unwrap();
                 let (region, rest) = tail.split_at(part.output_bytes())?;
                 tail = rest;
-                requests.push(part.request(region)?);
+                requests.push(part.request(region, buffers)?);
             }
             drop(tail);
             let mut reads = read_batch(requests);
@@ -897,20 +923,12 @@ impl FileImport {
         }
         let mut headers = encoded.iter().filter_map(|region| region.block()).peekable();
         while headers.peek().is_some() {
-            let host = if let Some(host) = buffers.try_acquire_slot(buffers.slot_bytes)? {
-                host
-            } else {
-                for upload in pending.drain(..) {
-                    upload.wait().await?;
-                }
-                buffers.try_acquire_slot(buffers.slot_bytes)?.ok_or(FileLoadCapacity)?
-            };
-            let mut tail = host;
+            let mut tail = buffers
+                .import_window(headers.clone().map(|_| FP8_GRID_HEADER_BYTES), &mut pending)
+                .await?;
             let mut staged = Vec::new();
-            while tail.len() >= FP8_GRID_HEADER_BYTES {
-                let Some((offset, layout)) = headers.next() else {
-                    break;
-                };
+            while tail.len() != 0 {
+                let (offset, layout) = headers.next().unwrap();
                 let (mut header, rest) = tail.split_at(FP8_GRID_HEADER_BYTES)?;
                 tail = rest;
                 header.bytes_mut().copy_from_slice(&layout.header()?);
@@ -983,24 +1001,24 @@ fn upload_region(
             Ok(None)
         }
         #[cfg(feature = "cuda")]
-        Slot::Cuda(host, pool) => {
+        Slot::Cuda(host) => {
             let buffer = block
                 .cuda()?
                 .data
                 .as_ref()
                 .expect("nonempty import")
                 .slice(destination)?;
-            Ok(Some(Upload::Cuda(pool.upload(host, buffer)?)))
+            Ok(Some(Upload::Cuda(host.pool().upload(host, buffer)?)))
         }
         #[cfg(feature = "hip")]
-        Slot::Hip(host, pool) => {
+        Slot::Hip(host) => {
             let buffer = block
                 .hip()?
                 .data
                 .as_ref()
                 .expect("nonempty import")
                 .slice(destination)?;
-            Ok(Some(Upload::Hip(pool.upload(host, buffer)?)))
+            Ok(Some(Upload::Hip(host.pool().upload(host, buffer)?)))
         }
     }
 }

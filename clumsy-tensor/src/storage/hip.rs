@@ -49,8 +49,8 @@ impl HipAllocation {
         let data = if bytes.is_empty() {
             None
         } else {
-            let copied = match device.staging_pool(bytes.len())? {
-                Some(pool) => pool.clone_htod_async(bytes).await,
+            let copied = match device.staging_slot(bytes.len())? {
+                Some(slot) => slot.clone_htod_async(bytes).await,
                 None => device.stream().clone_htod_async(bytes).await,
             };
             Some(copied.context("copy tensor bytes to HIP")?)
@@ -159,7 +159,7 @@ impl HipAllocation {
             super::download_native(
                 self.data.as_ref(),
                 self.device.stream(),
-                self.device.staging_pool(self.num_bytes())?,
+                self.device.staging_slot(self.num_bytes())?,
             )
             .await
             .context("copy tensor bytes from HIP")
@@ -189,16 +189,16 @@ impl HipAllocation {
             return Ok(into);
         };
         let data = data.slice(start..end)?;
-        let pool = self.device.staging_pool(count)?;
+        let slot = self.device.staging_slot(count)?;
         let work = async {
-            let read: Result<Vec<u8>> = match pool {
-                Some(pool) => {
+            let read: Result<Vec<u8>> = match slot {
+                Some(slot) => {
                     let bytes = core::ptr::from_mut(&mut into.spare_capacity_mut()[..count]) as *mut [u8];
                     // SAFETY: the caller answers for the source. The room is
                     // this future's own and holds `count` bytes, which the
                     // completed read initialized.
                     unsafe {
-                        pool.download_raw_async(data, bytes).await?;
+                        slot.download_raw_async(data, bytes).await?;
                         into.set_len(count);
                     }
                     Ok(into)

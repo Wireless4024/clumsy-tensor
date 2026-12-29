@@ -50,7 +50,7 @@ driver path still loads the host's `libcuda` at run time.
 | Pool retention | The default pool keeps its memory unless `CLUMSY_MEMPOOL_RETAIN=0` | The same |
 | Pinned host memory | Registers the host mapping | The same |
 | Host to device, device to host | Asynchronous copies on a stream or blocking transfers. `clone_dtoh` and unsafe `download_vec` return a filled `Vec<T>` without a second host copy by Clumsy | The same |
-| [`TransferPool::destination`](../runtime/file-io.md#file-to-gpu) | Embedded bytes or files through one pooled host slot | The same, with automatic native DMA-BUF reads on eligible Linux targets |
+| [`TransferPool::destination`](../runtime/file-io.md#file-to-gpu) | Embedded bytes or files through one [leased host region](../runtime/file-io.md#stable-buffers-and-disjoint-regions) at a time | The same, with automatic native DMA-BUF reads on eligible Linux targets |
 | [Tagged send and receive](../runtime/index.md#tagged-device-messages) | One pooled slot per message, or opt-in CUDA `FI_HMEM` registration on 64-bit Linux | The same staging, ROCr `FI_HMEM` or `FI_MR_DMABUF` registration on 64-bit Linux, or explicit staged receive through a writable DMA-BUF mapping |
 | `Buffer<u8>::export_dma_buf` | No | Linux only. Owned, exclusive ROCr export via `libhsa-runtime64.so.1`. Host writes require a writable CPU mapping |
 | Device to device | Linux only: `Stream::copy` between two extents one device addresses. `TransferPool::copy_to` goes through one registered host slot, across devices and across backends alike | The same |
