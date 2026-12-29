@@ -687,81 +687,82 @@ impl OwnedInstance {
             .map_err(|_| ApiError::unavailable())?;
         *service.suspended.borrow_mut() = result.await.map_err(|_| ApiError::unavailable())??.map(Rc::new);
         service.set_phase(ModelState::Releasing);
-        let result = async {
-            let release = {
-                let device = service.device.borrow().clone().context("worker has no device")?;
-                device.synchronize().await?;
-                let mut release = {
-                    let status = service.status.borrow();
-                    residency::Release {
-                        worker_generation: service.worker_generation.get(),
-                        resident_weight_bytes: status
-                            .weight_memory
-                            .as_ref()
-                            .context("ready worker has no placement snapshot")?
-                            .resident_weight_bytes
-                            .values()
-                            .sum(),
-                        cache_allocated_bytes: status
-                            .cache
-                            .as_ref()
-                            .context("ready worker has no cache snapshot")?
-                            .usage
-                            .allocated_bytes,
-                        before: residency::Memory::read(&device)?,
-                        after: None,
-                    }
-                };
-                service.ready.borrow_mut().take();
-                service.sessions.borrow_mut().retire_instance(service.instance_id);
-                service.pending_histories.borrow_mut().clear();
-                service.text_context.set(None);
-                if let Some(worker) = self.worker.take() {
-                    let _ = worker.cancel().await;
-                }
-                service.drain_transfers().await;
-                // Complete stream-ordered frees before observing reusable allocator
-                // backing. The temporary Device observer is dropped before the ack.
-                device.synchronize().await?;
+        // Once SaveContext succeeds we must finish teardown, even if the
+        // first synchronization or memory observation fails. Preserve that
+        // original error until the driver no longer owns a pollable worker.
+        let before = self.release_snapshot().await;
+        service.ready.borrow_mut().take();
+        service.sessions.borrow_mut().retire_instance(service.instance_id);
+        service.pending_histories.borrow_mut().clear();
+        service.text_context.set(None);
+        let stopped = self.stop_worker().await;
+        let service = &self.service;
+        let release = before
+            .and_then(|(device, mut release)| {
+                stopped?;
                 release.after = residency::Memory::read(&device)?;
-                service.set_phase(ModelState::Released);
-                release
-            };
-            service.tuning.save().await;
-            log::info!(
-                "worker_released instance_id={} release={}",
-                service.instance_id,
-                json!(release)
-            );
-            Ok::<_, anyhow::Error>(release)
-        }
-        .await;
-        result.map_err(|error| {
-            service.fail(format!("worker release failed: {error:#}"));
-            ApiError::new(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "model_release_failed",
-                format!("worker release failed: {error:#}"),
-            )
-        })
+                Ok(release)
+            })
+            .map_err(|error| {
+                let message = format!("worker release failed: {error:#}");
+                service.fail(message.clone());
+                ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "model_release_failed", message)
+            })?;
+        service.set_phase(ModelState::Released);
+        service.tuning.save().await;
+        log::info!(
+            "worker_released instance_id={} release={}",
+            service.instance_id,
+            json!(release)
+        );
+        Ok(release)
     }
-    async fn retire(mut self) {
-        self.service.set_phase(ModelState::Retired);
+    async fn release_snapshot(&self) -> Result<(Device, residency::Release)> {
+        let service = &self.service;
+        let device = service.device.borrow().clone().context("worker has no device")?;
+        device.synchronize().await?;
+        let status = service.status.borrow();
+        let release = residency::Release {
+            worker_generation: service.worker_generation.get(),
+            resident_weight_bytes: status
+                .weight_memory
+                .as_ref()
+                .context("ready worker has no placement snapshot")?
+                .resident_weight_bytes
+                .values()
+                .sum(),
+            cache_allocated_bytes: status
+                .cache
+                .as_ref()
+                .context("ready worker has no cache snapshot")?
+                .usage
+                .allocated_bytes,
+            before: residency::Memory::read(&device)?,
+            after: None,
+        };
+        Ok((device, release))
+    }
+    // Cancellation drops the task future, not its outstanding transfers.
+    // Finish stream-ordered frees before observing or releasing the device.
+    async fn stop_worker(&mut self) -> Result<()> {
         if let Some(worker) = self.worker.take() {
             let _ = worker.cancel().await;
         }
         self.service.drain_transfers().await;
         let device = self.service.device.borrow().clone();
-        if let Some(device) = device
-            && let Err(error) = device.synchronize().await
-        {
+        if let Some(device) = device {
+            device.synchronize().await?;
+        }
+        Ok(())
+    }
+    async fn retire(mut self) {
+        self.service.set_phase(ModelState::Retired);
+        if let Err(error) = self.stop_worker().await {
             log::error!(
                 "model_retirement_cleanup_failed instance_id={} error={error:#}",
                 self.service.instance_id
             );
         }
-        // cancel().await is the task-future drop boundary, not an owned file-I/O
-        // drain. Never overlap a new model with this worker's numerical owners.
         self.service.clear_worker();
         self.service.reload.borrow_mut().take();
         self.service.suspended.borrow_mut().take();

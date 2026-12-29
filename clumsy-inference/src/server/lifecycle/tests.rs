@@ -800,6 +800,55 @@ fn failure_revokes_queued_input_but_keeps_activated_work_busy() -> Result<()> {
 }
 
 #[clumsy_compute_macros::test]
+async fn failed_release_observation_stops_worker_before_publishing_error() -> Result<()> {
+    struct OnCancel {
+        service: Rc<Service>,
+        ordered: Rc<Cell<bool>>,
+    }
+    impl Drop for OnCancel {
+        fn drop(&mut self) {
+            self.ordered
+                .set(self.service.phase.get() == ModelState::Releasing && self.service.device.borrow().is_some());
+        }
+    }
+
+    // The CPU fixture has a device but no placement snapshot, so the first
+    // observation fails after the worker has acknowledged SaveContext.
+    let (service, mut receiver) = service(64, 2, TEMPLATE)?;
+    let ordered = Rc::new(Cell::new(false));
+    let probe = OnCancel {
+        service: service.clone(),
+        ordered: ordered.clone(),
+    };
+    let worker = clumsy_runtime::spawn(async move {
+        let _probe = probe;
+        let Some(Command::SaveContext { reply, .. }) = receiver.recv().await else {
+            anyhow::bail!("expected SaveContext");
+        };
+        let _ = reply.send(Ok(None));
+        std::future::pending::<Result<()>>().await
+    });
+    let mut instance = OwnedInstance {
+        service: service.clone(),
+        worker: Some(worker),
+    };
+    let permit = service.admit()?;
+    permit.wait_turn().await?;
+    let error = instance.release(&permit, true).await.unwrap_err();
+    assert_eq!(error.code, "model_release_failed");
+    assert!(error.message.contains("no placement snapshot"));
+    assert!(ordered.get());
+    assert!(instance.worker.is_none());
+    assert_eq!(service.phase.get(), ModelState::Error);
+    assert!(service.device.borrow().is_none());
+    assert_eq!(
+        service.progress.snapshot().error.as_deref(),
+        Some(error.message.as_str())
+    );
+    Ok(())
+}
+
+#[clumsy_compute_macros::test]
 async fn retirement_awaits_worker_and_releases_readiness_owners() -> Result<()> {
     let (service, mut receiver) = service(64, 2, TEMPLATE)?;
     let ready = service.ready().unwrap();
