@@ -72,9 +72,11 @@ instead become an automatically named constant, as described below. Unknown
 tracked values still require a named state or input boundary. A Tensor constructed
 inside the current capture still needs a recorded producer or an explicit boundary.
 
-`capture::module(&network, &inputs, &store)` also supports explicit external state, with input
-and output names from a native Module's signature. It traces the existing forward
-body; the native type needs no SerializableModule implementation. See the runnable
+The recipe references only named weights used by the forward, not every entry
+in the store. For external state without a builder label, call
+`capture::state("gain", &gain)?` before use inside `with_capture`. Explicit
+registration always declares a boundary. Transparent capture needs no
+`SerializableModule` implementation. See the runnable
 [capture_forward.rs example](https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-nn/examples/capture_forward.rs):
 
 ```sh

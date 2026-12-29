@@ -59,7 +59,8 @@ pub trait Module {
         self.forward_t(std::slice::from_ref(input), train).await
     }
     async fn forward_into(&self, inputs: &[Tensor], outputs: &mut Vec<Tensor>, train: bool) -> Result<()>;
-    /// Export this forward using its automatic typed boundary and optional state.
+    /// Export this forward. Typed modules name their ports automatically;
+    /// builder-named state enters the recipe on first use.
     async fn capture(&self, inputs: &[Tensor]) -> Result<crate::capture::Captured<Self::Output>>
     where
         Self::Output: clumsy_tensor::TensorOutputs,

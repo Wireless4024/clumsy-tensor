@@ -154,6 +154,8 @@ struct Session {
     scopes: Vec<String>,
     failure: Option<String>,
     provenance: BTreeMap<NonZeroU64, usize>,
+    // An adapted model can reserve names without making unused weights graph inputs.
+    reserved_state: BTreeMap<Rc<str>, NonZeroU64>,
     unnamed_state: Vec<(usize, Tensor)>,
 }
 impl Session {
@@ -162,7 +164,7 @@ impl Session {
             .capture_identity()
             .and_then(|identity| self.provenance.get(&identity).copied())
     }
-    fn publish(&mut self, tensor: &Tensor, value: usize) -> Result<()> {
+    fn identity(tensor: &Tensor) -> Result<NonZeroU64> {
         let identity = match tensor.capture_identity() {
             Some(identity) => identity,
             None => {
@@ -177,6 +179,42 @@ impl Session {
                 identity
             }
         };
+        Ok(identity)
+    }
+    fn registered(&self, name: &str, tensor: &Tensor, input: bool) -> Result<bool> {
+        let boundaries = if input { &self.trace.inputs } else { &self.trace.state };
+        let value = self.value(tensor);
+        if let Some(old) = boundaries.iter().find(|old| old.name == name) {
+            ensure!(
+                value == Some(old.value),
+                "capture name {name} was registered with another Tensor"
+            );
+            return Ok(true);
+        }
+        ensure!(
+            value.is_none(),
+            "Tensor already has capture provenance; alias its existing boundary instead"
+        );
+        Ok(false)
+    }
+    fn publish(&mut self, tensor: &Tensor, value: usize, state: Option<&str>) -> Result<()> {
+        let identity = Self::identity(tensor)?;
+        if let Some(name) = state
+            && let Some(expected) = self.reserved_state.remove(name)
+        {
+            ensure!(
+                expected == identity,
+                "capture name {name} was reserved for another Tensor"
+            );
+        }
+        // The reserved handle itself cannot be published as an input, a different
+        // state name or an operation output instead of its frozen boundary.
+        if let Some(name) = tensor.capture_state_name() {
+            ensure!(
+                self.reserved_state.get(name) != Some(&identity),
+                "reserved state {name} cannot be rebound"
+            );
+        }
         self.provenance.insert(identity, value);
         Ok(())
     }
@@ -352,7 +390,7 @@ fn finish_capture<T: TensorOutputs>(output: T) -> Result<Captured<T>> {
                 let name = loop {
                     let name = format!("unnamed.{index}");
                     index += 1;
-                    if names.insert(name.clone()) {
+                    if !session.reserved_state.contains_key(name.as_str()) && names.insert(name.clone()) {
                         break name;
                     }
                 };
@@ -464,8 +502,8 @@ fn identify(session: &mut Session, tensor: &Tensor) -> Result<usize> {
     };
     let value = session.trace.values.len();
     session.trace.values.push(ValueInfo::of(tensor));
+    session.publish(tensor, value, Some(&name))?;
     session.trace.state.push(Boundary { name, value });
-    session.publish(tensor, value)?;
     Ok(value)
 }
 fn value_id(tensor: &Tensor) -> Result<usize> {
@@ -477,22 +515,9 @@ fn register(name: &str, tensor: &Tensor, input: bool) -> Result<()> {
     }
     session(|session| {
         ensure!(!name.is_empty(), "empty capture boundary name");
-        let boundaries = if input {
-            &session.trace.inputs
-        } else {
-            &session.trace.state
-        };
-        if let Some(old) = boundaries.iter().find(|old| old.name == name).map(|old| old.value) {
-            ensure!(
-                identify(session, tensor)? == old,
-                "capture name {name} was registered with another Tensor"
-            );
+        if session.registered(name, tensor, input)? {
             return Ok(());
         }
-        ensure!(
-            session.value(tensor).is_none(),
-            "Tensor already has capture provenance; alias its existing boundary instead"
-        );
         let value = session.trace.values.len();
         session.trace.values.push(ValueInfo::of(tensor));
         let boundary = Boundary {
@@ -504,7 +529,26 @@ fn register(name: &str, tensor: &Tensor, input: bool) -> Result<()> {
         } else {
             session.trace.state.push(boundary);
         }
-        session.publish(tensor, value)
+        session.publish(tensor, value, (!input).then_some(name))
+    })
+}
+/// Reserve a canonical handle for an adapted model without recording an unused
+/// boundary. The first actual use must still publish this exact handle and name.
+#[doc(hidden)]
+pub fn reserve_state(name: Rc<str>, tensor: &Tensor) -> Result<()> {
+    session(|session| {
+        ensure!(
+            is_active() && tensor.capture_state_name() == Some(&name),
+            "expected named state {name} during capture"
+        );
+        if !session.registered(&name, tensor, false)? {
+            let identity = Session::identity(tensor)?;
+            ensure!(
+                *session.reserved_state.entry(name).or_insert(identity) == identity,
+                "different Tensors reserved the same state name"
+            );
+        }
+        Ok(())
     })
 }
 pub fn input(name: &str, tensor: &Tensor) -> Result<()> {
@@ -566,7 +610,7 @@ fn append(
             );
             let value = session.trace.values.len();
             session.trace.values.push(ValueInfo::of(tensor));
-            session.publish(tensor, value)?;
+            session.publish(tensor, value, None)?;
             ids.push(value);
         }
         let prefix = session.scopes.join("/");

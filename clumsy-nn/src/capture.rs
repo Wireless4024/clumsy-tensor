@@ -12,7 +12,6 @@ use crate::{
     Model,
     ModelSpec,
     ModuleImpl,
-    ModuleOutput,
     ModuleRegistry,
     ModuleSpec,
     Result,
@@ -95,28 +94,22 @@ impl AdaptationScope {
         recording::scope("lora_state", async {
             let output = result?;
             let plan = plan.context("missing adapted capture plan")?;
-            // Register actual handles after forward so automatic root input
-            // discovery is unchanged. Unused frozen names cannot match another
-            // model's different Tensor without a recorder identity error.
-            for info in plan
-                .retained_state()
-                .iter()
-                .filter(|info| info.role == crate::Role::Parameter)
-            {
-                state(&info.name, &store.get(&info.name)?)?;
-            }
             CONTEXT.with(|context| {
                 let mut state = context
                     .frozen_state
                     .try_borrow_mut()
                     .context("frozen capture state is borrowed")?;
                 let state = state.as_mut().context("missing NN capture session")?;
-                state.extend(
-                    plan.retained_state()
-                        .iter()
-                        .filter(|info| info.role == crate::Role::Parameter)
-                        .map(|info| info.name.clone()),
-                );
+                // Freeze only observed boundaries, but guard even unused names
+                // against a different model's trainable handles in this capture.
+                for info in plan
+                    .retained_state()
+                    .iter()
+                    .filter(|info| info.role == crate::Role::Parameter)
+                {
+                    recording::reserve_state(info.name.clone(), &store.get(&info.name)?)?;
+                    state.insert(info.name.clone());
+                }
                 Ok::<_, crate::Error>(())
             })?;
             Ok(output)
@@ -385,47 +378,6 @@ pub async fn with_capture<T: TensorOutputs>(
             })
         })
         .await
-}
-/// Register canonical store handles once. Explicit aliases already share their
-/// provenance, so they must not be registered again as independent parameters.
-pub fn variables(store: &VarStore) -> Result<()> {
-    if !is_active() {
-        return Ok(());
-    }
-    for (name, entry) in store.entries() {
-        state(&name, entry.tensor())?;
-    }
-    Ok(())
-}
-/// Capture a native module with boundary names from its signature. Its ordinary
-/// forward implementation is traced through; no SerializableModule impl is needed.
-pub async fn module<M: crate::Module + ?Sized>(
-    module: &M,
-    inputs: &[Tensor],
-    store: &VarStore,
-) -> Result<Captured<M::Output>>
-where
-    M::Output: TensorOutputs,
-{
-    let signature = module.signature();
-    signature.validate()?;
-    ensure!(inputs.len() == signature.inputs.len(), "capture input count mismatch");
-    with_capture(async {
-        for (name, value) in signature.inputs.iter().zip(inputs) {
-            input(name, value)?;
-        }
-        variables(store)?;
-        let values = module.forward(inputs).await?;
-        ensure!(
-            values.as_tensors().len() == signature.outputs.len(),
-            "capture output count mismatch"
-        );
-        for (name, value) in signature.outputs.iter().zip(values.as_tensors()) {
-            output(name, value)?;
-        }
-        Ok(values)
-    })
-    .await
 }
 /// Opt-in pure native boundary: one module event, not its internal Tensor events.
 /// The supplied spec must reconstruct this actual module; factories are trusted code.

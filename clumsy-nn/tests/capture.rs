@@ -40,12 +40,12 @@ async fn state() -> Result<VarStore> {
 #[clumsy_compute_macros::test]
 async fn ambient_forward_captures_untracked_ops_and_packages_later_weights() -> Result<()> {
     let store = state().await?;
+    store.insert_parameter("unused", TensorMut::from_slice(&[1f32], &[])?)?;
     let gain = store.get("gain")?;
     let x = Tensor::from_slice(&[2f32], &[])?;
     let calls = Cell::new(0);
     let captured = capture::with_capture(async {
         capture::input("x", &x)?;
-        capture::variables(&store)?;
         calls.set(calls.get() + 1);
         let y = forward(&x, &gain).await?;
         capture::output("prediction", &y)?;
@@ -58,6 +58,7 @@ async fn ambient_forward_captures_untracked_ops_and_packages_later_weights() -> 
     let graph: GraphConfig = serde_json::from_value(captured.spec.root.config.clone())?;
     assert_eq!(graph.nodes.len(), 4);
     assert_eq!(graph.state.len(), 1);
+    assert_eq!(graph.state[0].name, "gain");
     assert!(graph.nodes.iter().all(|node| node.name.starts_with("block/")));
     assert_eq!(graph.output_names, ["prediction"]);
     // JSON has references, not a snapshot of the gain. Update after exporting it.
@@ -196,7 +197,6 @@ async fn captured_gradients_match_direct_and_preserve_detach_and_no_grad() -> Re
     let x = Tensor::from_slice(&[2f32], &[])?.with_grad()?;
     let captured = capture::with_capture(async {
         capture::input("x", &x)?;
-        capture::variables(&store)?;
         forward(&x, &gain).await
     })
     .await?;
@@ -653,9 +653,12 @@ impl SerializableModule for Choose {
 async fn explicit_opaque_native_boundary_replays_its_real_value_dependent_control_flow() -> Result<()> {
     let x = Tensor::from_slice(&[2f32], &[])?;
     assert!(
-        capture::module(&Choose, std::slice::from_ref(&x), &VarStore::new())
-            .await
-            .is_err(),
+        capture::with_capture(async {
+            capture::input("input", &x)?;
+            Choose.forward_single(&x).await
+        })
+        .await
+        .is_err(),
         "transparent value-dependent branching is rejected"
     );
     let mut registry = ModuleRegistry::with_builtins()?;
