@@ -116,7 +116,7 @@ async fn safe_file_load_never_allocates_the_whole_checkpoint() -> Result<()> {
     }
     let registry = ModuleRegistry::with_builtins()?;
     let model = Model::build(
-        ModelSpec::new(builtin::Identity.spec()?, DType::U8),
+        ModelSpec::new(builtin::IDENTITY.spec()?, DType::U8),
         store,
         Device::Cpu,
         &registry,

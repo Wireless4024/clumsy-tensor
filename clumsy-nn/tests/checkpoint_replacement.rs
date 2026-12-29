@@ -33,7 +33,7 @@ async fn state_and_model_replacement_preserve_open_readers() -> Result<()> {
     let directory = Directory::new()?;
     let store = VarStore::new();
     store.insert_parameter("weight", TensorMut::from_slice(&[1f32], &[1])?)?;
-    let recipe = ModelSpec::new(builtin::Identity.spec()?, DType::F32);
+    let recipe = ModelSpec::new(builtin::IDENTITY.spec()?, DType::F32);
     for model in [false, true] {
         let path = directory.0.join(if model {
             "model.safetensors"

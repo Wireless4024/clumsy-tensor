@@ -19,17 +19,16 @@ use clumsy_compute::ops::{
     OperationConfigVisitor,
     ScalarConfigFamily,
 };
-use clumsy_tensor::operation::reduction;
+use clumsy_tensor::capture::builtin::{
+    self,
+    Replay,
+};
 use futures_util::FutureExt;
 use futures_util::future::LocalBoxFuture;
 pub use ops::{
     EmptyConfig as Empty,
     PowiConfig,
     ScalarConfig,
-};
-use serde::{
-    Deserialize,
-    Serialize,
 };
 
 // These reusable numerical bindings pass their stored value by copy on each
@@ -176,78 +175,38 @@ macro_rules! math_bindings {
 math_bindings!(Binary:[Add,Sub,Mul,Div], Unary:[Neg,Abs,Sqr,Cube,Relu,Sign,Ceil,Floor,Round,
     Sqrt,Rsqrt,Recip,Exp,Log,Sigmoid,Silu,Tanh,Gelu,Sin,Cos]);
 
-// Tensor-level contracts have their own replay identity. They must not fall
-// through the generic pointwise Binary adapter and lose shape validation.
-macro_rules! tensor_binary_bindings {
-    ($($name:ident => $method:ident $(($option:expr))?, $key:literal);+ $(;)?) => { $(
-        pub struct $name;
-        impl ModuleImpl for $name {
-            type Parameters = [Tensor; 2];
-            type Output = Tensor;
-            fn parameter_names() -> &'static [&'static str] { &["lhs", "rhs"] }
-            async fn forward_impl_t(&self, [lhs, rhs]: &Self::Parameters, _train: bool) -> Result<Tensor> { lhs.$method(rhs $(, $option)?).await }
-        }
-        impl SerializableModule for $name {
-            type Config = Empty;
-            const KEY: &'static str = $key;
-            fn config(&self) -> &Self::Config { &Empty {} }
-            async fn load(_: Empty, _: &ModuleRegistry, _: VarBuilder) -> Result<Self> { Ok(Self) }
-        }
-    )+
-        fn register_tensor_binary(registry: &mut ModuleRegistry) -> Result<()> {
-            $(registry.register::<$name>()?;)+ Ok(())
-        }
-    };
-}
-tensor_binary_bindings!(
-    AddSameShape => add_same_shape, "clumsy.math.add_same_shape";
-    SubSameShape => sub_same_shape, "clumsy.math.sub_same_shape";
-    MulSameShape => mul_same_shape, "clumsy.math.mul_same_shape";
-    DivSameShape => div_same_shape, "clumsy.math.div_same_shape";
-    Matmul => matmul(None), "clumsy.nn.matmul";
-);
+/// Execute a Tensor forward recipe, including its shape checks, without redefining it in NN.
+pub struct Recorded<Op, const N: usize>(pub Op);
 
-struct BiasedMatmul;
-impl ModuleImpl for BiasedMatmul {
-    type Parameters = [Tensor; 3];
+pub const IDENTITY: Recorded<builtin::Identity, 1> = Recorded(builtin::Identity {});
+
+impl<Op: Replay<N>, const N: usize> ModuleImpl for Recorded<Op, N> {
+    type Parameters = [Tensor; N];
     type Output = Tensor;
     fn parameter_names() -> &'static [&'static str] {
-        &["lhs", "rhs", "bias"]
+        Op::INPUTS
     }
-    async fn forward_impl_t(&self, [lhs, rhs, bias]: &Self::Parameters, _train: bool) -> Result<Tensor> {
-        lhs.matmul(rhs, Some(bias)).await
+    fn output_names() -> &'static [&'static str] {
+        Op::OUTPUTS
+    }
+    async fn forward_impl_t(&self, inputs: &Self::Parameters, _train: bool) -> Result<Tensor> {
+        self.0.replay(inputs).await
     }
 }
-impl SerializableModule for BiasedMatmul {
-    type Config = Empty;
-    const KEY: &'static str = "clumsy.nn.matmul_bias";
+impl<Op: Replay<N>, const N: usize> SerializableModule for Recorded<Op, N> {
+    type Config = Op;
+    const KEY: &'static str = Op::KEY;
+    const VERSION: u32 = Op::VERSION;
     fn config(&self) -> &Self::Config {
-        &Empty {}
+        &self.0
     }
-    async fn load(_: Empty, _: &ModuleRegistry, _: VarBuilder) -> Result<Self> {
-        Ok(Self)
-    }
-}
-
-pub struct Identity;
-impl ModuleImpl for Identity {
-    type Parameters = [Tensor; 1];
-    type Output = Tensor;
-    fn parameter_names() -> &'static [&'static str] {
-        &["input"]
-    }
-    async fn forward_impl_t(&self, [input]: &Self::Parameters, _train: bool) -> Result<Tensor> {
-        Ok(input.clone())
+    async fn load(config: Op, _: &ModuleRegistry, _: VarBuilder) -> Result<Self> {
+        Ok(Self(config))
     }
 }
-impl SerializableModule for Identity {
-    type Config = Empty;
-    const KEY: &'static str = "clumsy.identity";
-    fn config(&self) -> &Self::Config {
-        &Empty {}
-    }
-    async fn load(_: Empty, _: &ModuleRegistry, _: VarBuilder) -> Result<Self> {
-        Ok(Self)
+impl builtin::Visitor for ModuleRegistry {
+    fn register<Op: Replay<N>, const N: usize>(&mut self) -> Result<()> {
+        self.register::<Recorded<Op, N>>()
     }
 }
 
@@ -319,43 +278,10 @@ fn load_clamp(config: serde_json::Value, _: &ModuleRegistry, _: VarBuilder) -> L
     .boxed_local()
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ShapeConfig {
-    pub dims: Vec<usize>,
-}
-/// Reshape logical values for graph replay, materializing noncontiguous inputs.
-/// Contiguous inputs share their storage. [`Tensor::reshape`] remains the strict
-/// view operation; replay can encounter canonicalized external constant layouts.
-pub struct Reshape(ShapeConfig);
-impl ModuleImpl for Reshape {
-    type Parameters = [Tensor; 1];
-    type Output = Tensor;
-    fn parameter_names() -> &'static [&'static str] {
-        &["input"]
-    }
-    async fn forward_impl_t(&self, [input]: &Self::Parameters, _train: bool) -> Result<Tensor> {
-        input.contiguous().await?.reshape(&self.0.dims)
-    }
-}
-impl SerializableModule for Reshape {
-    type Config = ShapeConfig;
-    const KEY: &'static str = "clumsy.view.reshape";
-    fn config(&self) -> &Self::Config {
-        &self.0
-    }
-    async fn load(config: ShapeConfig, _: &ModuleRegistry, _: VarBuilder) -> Result<Self> {
-        Ok(Self(config))
-    }
-}
-
 pub(crate) fn register(registry: &mut ModuleRegistry) -> Result<()> {
-    registry.register::<Identity>()?;
-    registry.register::<Reshape>()?;
+    builtin::visit(registry)?;
     register_math(registry)?;
     registry.register::<Unary<ops::Identity>>()?;
-    register_tensor_binary(registry)?;
-    registry.register::<BiasedMatmul>()?;
     registry.register::<crate::Linear>()?;
     registry.register::<crate::RmsNorm>()?;
     registry.register::<crate::LayerNorm>()?;
@@ -373,68 +299,9 @@ pub(crate) fn register(registry: &mut ModuleRegistry) -> Result<()> {
         <ops::Clamp<f32> as ops::Operation>::VERSION,
         load_clamp,
     )?;
-    registry.register::<Permute>()?;
-    registry.register::<CopyValue>()?;
-    registry.register::<Detach>()?;
     registry.register::<WithoutGrad>()?;
-    registry.register::<Broadcast>()?;
-    registry.register::<SumTo>()?;
     Ok(())
 }
-
-macro_rules! view_module {
-    ($name:ident, $key:literal, $config:ty, $value:ident, $this:ident, $body:expr) => {
-        pub struct $name($config);
-        impl ModuleImpl for $name {
-            type Parameters = [Tensor; 1];
-            type Output = Tensor;
-            fn parameter_names() -> &'static [&'static str] {
-                &["input"]
-            }
-            async fn forward_impl_t(&self, inputs: &Self::Parameters, _train: bool) -> Result<Tensor> {
-                let $value = &inputs[0];
-                let $this = &self.0;
-                Ok($body)
-            }
-        }
-        impl SerializableModule for $name {
-            type Config = $config;
-            const KEY: &'static str = $key;
-            fn config(&self) -> &Self::Config {
-                &self.0
-            }
-            async fn load(config: Self::Config, _: &ModuleRegistry, _: VarBuilder) -> Result<Self> {
-                Ok(Self(config))
-            }
-        }
-    };
-}
-view_module!(
-    Permute,
-    "clumsy.view.permute",
-    ShapeConfig,
-    x,
-    config,
-    x.permute(&config.dims)?
-);
-view_module!(CopyValue, "clumsy.view.copy", Empty, x, _config, x.copy().await?);
-view_module!(Detach, "clumsy.view.detach", Empty, x, _config, x.detach());
-view_module!(
-    Broadcast,
-    "clumsy.view.broadcast",
-    ShapeConfig,
-    x,
-    config,
-    x.broadcast_as(&config.dims)?
-);
-view_module!(
-    SumTo,
-    "clumsy.view.sum_to",
-    ShapeConfig,
-    x,
-    config,
-    reduction::sum_to_shape(x, &config.dims).await?
-);
 
 pub struct WithoutGrad(DynModule, ModuleSpec);
 impl Module for WithoutGrad {

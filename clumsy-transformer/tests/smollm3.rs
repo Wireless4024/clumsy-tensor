@@ -1150,7 +1150,7 @@ async fn mlp_recipes_use_the_model_prefill_and_cache_path() -> Result<()> {
         config,
         SourceArchive::from_bytes(&bytes)?,
         Device::Cpu,
-        clumsy_nn::builtin::Identity.spec()?,
+        clumsy_nn::builtin::IDENTITY.spec()?,
     )
     .await?;
     drop(bytes);

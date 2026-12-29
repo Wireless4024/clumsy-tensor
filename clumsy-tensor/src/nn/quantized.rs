@@ -597,9 +597,12 @@ async fn product(inputs: [Tensor; 2], prepared: PreparedMatmul, operand: Operand
         dense_product(lhs, rhs).await?
     };
     if operand == Operand::Activation {
-        crate::capture::binary("clumsy.nn.matmul", lhs, rhs, &output, || {
-            crate::capture::ShapeRule::Matmul
-        })?;
+        crate::capture::record(
+            || crate::capture::builtin::Matmul {}.describe(),
+            &[lhs, rhs],
+            &[],
+            &output,
+        )?;
         if crate::autograd::recording() && (lhs.requires_grad() || rhs.requires_grad()) {
             return super::backward::quantized(output, lhs, rhs);
         }

@@ -106,14 +106,7 @@ async fn product(lhs: &Tensor, rhs: &Tensor, bias: Option<&Tensor>) -> Result<Te
     if let Some(bias) = bias
         && let Some(description) = crate::capture::if_capture(|| {
             // A broadcast add alone loses the exact column-width check on replay.
-            Ok(crate::capture::Description::new(
-                "clumsy.nn.matmul_bias",
-                1,
-                serde_json::json!({}),
-                &["lhs", "rhs", "bias"],
-                &["output"],
-            )
-            .with_shape_rule(crate::capture::ShapeRule::Matmul))
+            crate::capture::builtin::BiasedMatmul {}.describe()
         })?
     {
         // Keep the extra capture state out of ordinary model futures.
@@ -321,9 +314,12 @@ async fn matmul(lhs: &Tensor, rhs: &Tensor, policy: Gemm) -> Result<Tensor> {
                 prepared.into_output_layout(),
                 0,
             )?;
-            crate::capture::binary("clumsy.nn.matmul", lhs, rhs, &output, || {
-                crate::capture::ShapeRule::Matmul
-            })?;
+            crate::capture::record(
+                || crate::capture::builtin::Matmul {}.describe(),
+                &[lhs, rhs],
+                &[],
+                &output,
+            )?;
             return if tracked {
                 backward::quantized(output, lhs, rhs)
             } else {
@@ -430,9 +426,12 @@ fn finish_dense(
     // complete fresh output in lhs.dtype(), including when K is zero.
     let storage = unsafe { Storage::initialized(lhs.dtype(), allocation) };
     let output = Tensor::from_storage(storage, prepared.into_output_layout(), 0)?;
-    crate::capture::binary("clumsy.nn.matmul", lhs, rhs, &output, || {
-        crate::capture::ShapeRule::Matmul
-    })?;
+    crate::capture::record(
+        || crate::capture::builtin::Matmul {}.describe(),
+        &[lhs, rhs],
+        &[],
+        &output,
+    )?;
     let output = if tracked {
         backward::record(output, lhs, rhs)?
     } else {

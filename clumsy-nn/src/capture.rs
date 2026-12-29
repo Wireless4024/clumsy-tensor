@@ -428,7 +428,7 @@ fn graph(trace: recording::Trace, frozen: &BTreeSet<std::rc::Rc<str>>) -> Result
         }
         nodes.push(GraphNode {
             name: name.clone(),
-            module: ModuleSpec::typed::<crate::builtin::Detach>(crate::builtin::Empty {})?,
+            module: crate::builtin::Recorded(recording::builtin::Detach {}).spec()?,
             inputs: vec![ValueRef::state(&boundary.name)],
         });
         references[boundary.value] = Some(ValueRef::node(name));

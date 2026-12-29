@@ -25,6 +25,11 @@ the equality precondition is enforced on replay even if input boundary shapes
 are later relaxed. These checked nodes reuse the existing arithmetic and
 autograd implementations; they add no second numerical kernel.
 
+`ModuleRegistry::with_builtins()` also replays captured casts, min/max reductions,
+argmin/argmax and softmax. Index reductions retain their recorded axis and strict
+selection policy. Softmax records axis moves separately from row normalization.
+Replay requires a backend that supports the recorded operations and dtypes.
+
 ## Capture an existing forward
 
 Use the [typed module interface](modules.md): name the inputs by destructuring the

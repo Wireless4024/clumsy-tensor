@@ -39,7 +39,7 @@ impl Files {
         store.insert_constant("empty", Tensor::from_slice::<f32>(&[], &[0, 2])?)?;
         let state = store.info();
         let model = Model::build(
-            ModelSpec::new(builtin::Identity.spec()?, DType::F32),
+            ModelSpec::new(builtin::IDENTITY.spec()?, DType::F32),
             store,
             Device::Cpu,
             &ModuleRegistry::with_builtins()?,

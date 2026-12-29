@@ -1,4 +1,5 @@
 //! Tensor binding for the shared reduction family.
+use crate::capture::builtin;
 use crate::execution::family::{
     self,
     output_bytes,
@@ -169,12 +170,16 @@ async fn sum_to_shape_on_owner(input: &Tensor, dims: impl crate::Axes) -> Result
             // The literal target may come from another input's shape. Keep
             // the reduction boundary even when this observation skips work.
             let output = input.capture_fresh_alias();
-            crate::capture::view(
-                "clumsy.view.sum_to",
-                || serde_json::json!({"dims": output.shape()}),
-                input,
+            crate::capture::record(
+                || {
+                    builtin::SumTo {
+                        dims: output.layout().dims().collect(),
+                    }
+                    .describe()
+                },
+                &[input],
+                &[],
                 &output,
-                || crate::capture::ShapeRule::Opaque,
             )?;
             return Ok(output);
         }
@@ -251,12 +256,16 @@ async fn sum_to_shape_on_owner(input: &Tensor, dims: impl crate::Axes) -> Result
     } else {
         result
     };
-    crate::capture::view(
-        "clumsy.view.sum_to",
-        || serde_json::json!({"dims": result.layout().dims().collect::<Vec<_>>()}),
-        input,
+    crate::capture::record(
+        || {
+            builtin::SumTo {
+                dims: result.layout().dims().collect(),
+            }
+            .describe()
+        },
+        &[input],
+        &[],
         &result,
-        || crate::capture::ShapeRule::Opaque,
     )?;
     Ok(result)
 }
@@ -707,16 +716,18 @@ async fn extreme_on_owner(input: &Tensor, dims: impl crate::Axes, maximum: bool)
     } else {
         result
     };
-    crate::capture::view(
-        if maximum {
-            "clumsy.view.max_to"
-        } else {
-            "clumsy.view.min_to"
+    crate::capture::record(
+        || {
+            let dims = result.layout().dims().collect();
+            if maximum {
+                builtin::MaxTo { dims }.describe()
+            } else {
+                builtin::MinTo { dims }.describe()
+            }
         },
-        || serde_json::json!({"dims": result.layout().dims().collect::<Vec<_>>()}),
-        input,
+        &[input],
+        &[],
         &result,
-        || crate::capture::ShapeRule::Opaque,
     )?;
     Ok(result)
 }
@@ -822,16 +833,17 @@ fn index_result(
         prepared.into_output_layout(),
         0,
     )?;
-    crate::capture::view(
-        if maximum {
-            "clumsy.view.argmax"
-        } else {
-            "clumsy.view.argmin"
+    crate::capture::record(
+        || {
+            if maximum {
+                builtin::ArgMax { axis, strict }.describe()
+            } else {
+                builtin::ArgMin { axis, strict }.describe()
+            }
         },
-        || serde_json::json!({"axis": axis,"strict": strict}),
-        input,
+        &[input],
+        &[],
         &result,
-        || crate::capture::ShapeRule::Opaque,
     )?;
     Ok(result)
 }
@@ -865,16 +877,7 @@ async fn softmax_rows(input: &Tensor) -> Result<Tensor> {
     if input.dtype() == DType::BF16 {
         let source = input.contiguous().await?;
         return crate::capture::opaque(
-            || {
-                Ok(crate::capture::Description::new(
-                    "clumsy.view.softmax",
-                    1,
-                    serde_json::json!({}),
-                    &["input"],
-                    &["output"],
-                )
-                .with_shape_rule(crate::capture::ShapeRule::PreserveLayout { input: 0 }))
-            },
+            || builtin::Softmax {}.describe(source.dtype()),
             core::slice::from_ref(&source),
             backward::bf16_softmax_rows(&source),
         )
@@ -897,18 +900,11 @@ async fn softmax_rows(input: &Tensor) -> Result<Tensor> {
     } else {
         result
     };
-    crate::capture::view(
-        "clumsy.view.softmax",
-        || serde_json::json!({}),
-        &source,
+    crate::capture::record(
+        || builtin::Softmax {}.describe(source.dtype()),
+        &[&source],
+        &[],
         &result,
-        || {
-            if matches!(source.dtype(), DType::F32 | DType::F64) {
-                crate::capture::ShapeRule::PreserveLayout { input: 0 }
-            } else {
-                crate::capture::ShapeRule::Opaque
-            }
-        },
     )?;
     Ok(result)
 }

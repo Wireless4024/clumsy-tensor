@@ -138,6 +138,61 @@ async fn captures_integer_values_views_and_recycled_headers_without_autograd() -
 }
 
 #[clumsy_compute_macros::test]
+async fn direct_recipes_round_trip_axes_casts_and_extrema_on_new_values() -> Result<()> {
+    async fn run(x: &Tensor) -> Result<[Tensor; 7]> {
+        Ok([
+            x.softmax(0).await?,
+            x.to_dtype(DType::BF16).await?.softmax(1).await?,
+            x.to_dtype(DType::F64).await?,
+            x.max(1, true).await?,
+            x.min(0, true).await?,
+            reduction::extreme_index(x, 1, reduction::Extremum::Max, true)?,
+            reduction::extreme_index(x, 0, reduction::Extremum::Min, false)?,
+        ])
+    }
+    let x = Tensor::from_slice(&[0f32; 6], &[2, 3])?;
+    let captured = capture::with_capture(async {
+        capture::input("x", &x)?;
+        run(&x).await
+    })
+    .await?;
+    let graph: GraphConfig = serde_json::from_value(captured.spec.root.config.clone())?;
+    for (kind, config) in [
+        ("clumsy.view.softmax", serde_json::json!({})),
+        ("clumsy.view.cast", serde_json::json!({"dtype": "BF16"})),
+        ("clumsy.view.max_to", serde_json::json!({"dims": [2, 1]})),
+        ("clumsy.view.min_to", serde_json::json!({"dims": [1, 3]})),
+        ("clumsy.view.argmax", serde_json::json!({"axis": 1, "strict": true})),
+        ("clumsy.view.argmin", serde_json::json!({"axis": 0, "strict": false})),
+    ] {
+        let node = graph.nodes.iter().find(|n| n.module.kind == kind).unwrap();
+        assert_eq!(node.module.version, 1);
+        assert_eq!(node.module.config, config, "{kind}");
+    }
+    let model = Model::from_json(
+        &captured.spec.to_json()?,
+        VarStore::new(),
+        Device::Cpu,
+        &ModuleRegistry::with_builtins()?,
+        Rng::new(0),
+    )
+    .await?;
+    let other = Tensor::from_slice(&[2f32, 4., 4., -1., 6., 3.], &[2, 3])?;
+    let actual = model.forward_single(&other).await?;
+    let expected = run(&other).await?;
+    assert_eq!(actual.len(), expected.len());
+    for (value, direct) in actual.iter().zip(expected) {
+        assert_eq!(value.dtype(), direct.dtype());
+        assert_eq!(value.shape(), direct.shape());
+        assert_eq!(
+            to_le_bytes(&value.contiguous().await?).await?,
+            to_le_bytes(&direct.contiguous().await?).await?
+        );
+    }
+    Ok(())
+}
+
+#[clumsy_compute_macros::test]
 async fn captured_broadcast_and_reductions_replay_without_an_autograd_requirement() -> Result<()> {
     let x = Tensor::from_slice(&[1f32, 2., 3., 4., 5., 6.], &[2, 3])?;
     let captured = capture::with_capture(async {

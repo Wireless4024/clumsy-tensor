@@ -95,7 +95,7 @@ async fn linear_parent_mlp_and_independent_experts_share_canonical_dependencies(
         ["model.projection.bias", "model.projection.weight"].map(std::rc::Rc::from)
     );
     let model = Model::build(
-        ModelSpec::new(builtin::Identity.spec()?, DType::F32),
+        ModelSpec::new(builtin::IDENTITY.spec()?, DType::F32),
         store,
         Device::Cpu,
         &registry()?,

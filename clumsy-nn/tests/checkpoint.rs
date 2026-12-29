@@ -8,7 +8,7 @@ use serde_json::Value;
 
 async fn model(store: VarStore) -> Result<Model> {
     Model::build(
-        ModelSpec::new(builtin::Identity.spec()?, DType::F32),
+        ModelSpec::new(builtin::IDENTITY.spec()?, DType::F32),
         store,
         Device::Cpu,
         &ModuleRegistry::with_builtins()?,

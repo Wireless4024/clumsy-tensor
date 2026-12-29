@@ -206,7 +206,12 @@ impl Tensor {
             return Ok(self.clone());
         }
         let output = self.capture_fresh_alias();
-        crate::capture::view("clumsy.identity", || serde_json::json!({}), self, &output, shape)?;
+        crate::capture::record(
+            || crate::capture::builtin::Identity {}.describe(shape()),
+            &[self],
+            &[],
+            &output,
+        )?;
         Ok(output)
     }
     /// A strided view with reshape semantics: the same values in a new logical

@@ -28,6 +28,7 @@ use std::{
     num::NonZeroU64,
     rc::Rc,
 };
+pub mod builtin;
 pub mod shapes;
 pub use shapes::ShapeRule;
 #[cfg(test)]
@@ -686,41 +687,14 @@ pub(crate) fn operation<Op: 'static>(
     }
     Ok(())
 }
-pub(crate) fn binary(
-    kind: &'static str,
-    lhs: &Tensor,
-    rhs: &Tensor,
-    output: &Tensor,
-    shape: impl FnOnce() -> ShapeRule,
-) -> Result<()> {
-    if let Some(description) = if_capture(|| {
-        Ok(Description::new(kind, 1, serde_json::json!({}), &["lhs", "rhs"], &["output"]).with_shape_rule(shape()))
-    })? {
-        append(description, &[lhs, rhs], &[], &[output], gradients())?;
-    }
-    Ok(())
-}
-pub(crate) fn view(
-    kind: &'static str,
-    config: impl FnOnce() -> Value,
-    input: &Tensor,
-    output: &Tensor,
-    shape: impl FnOnce() -> ShapeRule,
-) -> Result<()> {
-    view_with_shape_inputs(kind, config, input, &[], output, shape)
-}
-pub(crate) fn view_with_shape_inputs(
-    kind: &'static str,
-    config: impl FnOnce() -> Value,
-    input: &Tensor,
+pub(crate) fn record(
+    describe: impl FnOnce() -> Result<Description>,
+    inputs: &[&Tensor],
     shape_inputs: &[&Tensor],
     output: &Tensor,
-    shape: impl FnOnce() -> ShapeRule,
 ) -> Result<()> {
-    if let Some(description) =
-        if_capture(|| Ok(Description::new(kind, 1, config(), &["input"], &["output"]).with_shape_rule(shape())))?
-    {
-        append(description, &[input], shape_inputs, &[output], gradients())?;
+    if let Some(description) = if_capture(describe)? {
+        append(description, inputs, shape_inputs, &[output], gradients())?;
     }
     Ok(())
 }

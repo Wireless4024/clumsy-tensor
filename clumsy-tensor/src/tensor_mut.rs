@@ -285,12 +285,11 @@ impl Tensor {
             // A singleton axis can make a permuted view contiguous. Capture the
             // alias decision so another extent cannot silently require a copy.
             let output = self.capture_fresh_alias();
-            crate::capture::view(
-                "clumsy.identity",
-                || serde_json::json!({}),
-                self,
+            crate::capture::record(
+                || crate::capture::builtin::Identity {}.describe(crate::capture::ShapeRule::Contiguous),
+                &[self],
+                &[],
                 &output,
-                || crate::capture::ShapeRule::Contiguous,
             )?;
             Ok(output)
         } else {
@@ -309,7 +308,12 @@ impl Tensor {
         } else {
             output
         };
-        crate::capture::view("clumsy.view.copy", || serde_json::json!({}), self, &output, shape)?;
+        crate::capture::record(
+            || crate::capture::builtin::CopyValue {}.describe(shape()),
+            &[self],
+            &[],
+            &output,
+        )?;
         Ok(output)
     }
 }
