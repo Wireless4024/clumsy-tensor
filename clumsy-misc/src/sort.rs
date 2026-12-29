@@ -150,7 +150,8 @@ pub fn sort_host(
 
 /// Sort `len` device pairs in place on `device`'s stream: `from` holds the input
 /// and receives the output, `to` a pair of buffers of the same size and `counts`
-/// at least `count_words` words. Nothing waits for the stream.
+/// at least `count_words` words. All five buffers must belong to the same
+/// execution owner as `device`, not just the same GPU. Nothing waits for the stream.
 #[cfg(any(feature = "cuda", feature = "hip"))]
 pub fn sort_device(
     device: &Device,
@@ -170,13 +171,19 @@ pub fn sort_device(
         "sort scratch is too small for {len} pairs"
     );
     validate(len, key_bits)?;
+    for buffer in [&from.0, &from.1, &to.0, &to.1, counts] {
+        ensure!(
+            buffer.device() == device.as_ref(),
+            "sort buffers must belong to the launch owner"
+        );
+    }
     let swapped = {
         let (keys, _keys) = from.0.write();
         let (values, _values) = from.1.write();
         let (out_keys, _out_keys) = to.0.write();
         let (out_values, _out_values) = to.1.write();
         let (counts, _counts) = counts.write();
-        // SAFETY: the checked buffers stay guarded on their stream through all passes.
+        // SAFETY: all five disjoint buffers are guarded on the launch stream through submission.
         unsafe { launch_pairs(device, (keys, values), (out_keys, out_values), counts, len, key_bits)? }
     };
     if swapped {

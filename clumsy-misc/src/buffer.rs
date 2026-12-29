@@ -3,6 +3,7 @@
 use clumsy_compute::memory::MemoryValue;
 use clumsy_tensor::{
     Device,
+    DeviceRef,
     Result,
 };
 
@@ -72,6 +73,14 @@ impl Buffer {
     }
     fn unsupported(device: &Device) -> Result<Self> {
         anyhow::bail!("{device:?} owns no device buffers for module launches")
+    }
+    pub(crate) fn device(&self) -> DeviceRef<'_> {
+        match &self.0 {
+            #[cfg(feature = "cuda")]
+            Backing::Cuda(allocation) => DeviceRef::Cuda(allocation.device()),
+            #[cfg(feature = "hip")]
+            Backing::Hip(allocation) => DeviceRef::Hip(allocation.device()),
+        }
     }
     pub fn len(&self) -> usize {
         match &self.0 {

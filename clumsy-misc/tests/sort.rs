@@ -98,3 +98,45 @@ fn cuda_owner_sorts_stably() {
 fn hip_owner_sorts_stably() {
     check(&Device::hip(0).unwrap(), 1 << 22);
 }
+
+#[cfg(any(feature = "cuda", feature = "hip"))]
+fn check_sort_owners(selector: clumsy_misc::DeviceSelector) -> clumsy_misc::Result<()> {
+    use clumsy_misc::buffer::Buffer;
+    use clumsy_misc::sort::{
+        count_words,
+        sort_device,
+    };
+    let device = clumsy_misc::open(selector)?;
+    let other = clumsy_misc::open(selector)?;
+    // Use a size that needs count scratch. Change one owner at a time, including the launch itself.
+    let len = clumsy_compute::sort::pairs::local_limit(device.as_ref().native_gpu().map(|gpu| gpu.backend)) + 1;
+    let input = vec![0; len * size_of::<u32>()].into_boxed_slice();
+    for slot in 0..6 {
+        let mut owners = [&device; 6];
+        owners[slot] = &other;
+        let [launch, keys, values, out_keys, out_values, scratch] = owners;
+        let mut from = (Buffer::upload(keys, &input)?, Buffer::upload(values, &input)?);
+        let mut to = (
+            Buffer::new(out_keys, input.len())?,
+            Buffer::new(out_values, input.len())?,
+        );
+        let mut counts = Buffer::new(scratch, count_words(len) * size_of::<u32>())?;
+        let error = sort_device(launch, &mut from, &mut to, &mut counts, len, 32).unwrap_err();
+        assert!(error.to_string().contains("launch owner"), "slot {slot}: {error}");
+    }
+    Ok(())
+}
+
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "requires a CUDA device; run explicitly with --ignored"]
+fn cuda_sort_rejects_mixed_owners() -> clumsy_misc::Result<()> {
+    check_sort_owners(clumsy_misc::DeviceSelector::Cuda(0))
+}
+
+#[cfg(feature = "hip")]
+#[test]
+#[ignore = "requires a HIP device; run explicitly with --ignored"]
+fn hip_sort_rejects_mixed_owners() -> clumsy_misc::Result<()> {
+    check_sort_owners(clumsy_misc::DeviceSelector::Hip(0))
+}

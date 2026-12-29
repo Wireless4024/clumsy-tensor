@@ -98,7 +98,9 @@ RUN set -eu; set -- ca-certificates; \
     rm -rf /var/lib/apt/lists/*; ldconfig; \
     install -d -o 1000 -g 1000 /var/lib/clumsy
 COPY --from=builder /usr/local/bin/clumsy-inference /usr/local/bin/
-COPY LICENSE-* NOTICE.md clumsy-inference/LICENSE-AUDIO-DEPENDENCIES clumsy-inference/LICENSE-PILLOW clumsy-inference/LICENSE-TORCHAUDIO clumsy-inference/THIRD_PARTY_NOTICES.md /usr/share/doc/clumsy-inference/
+COPY LICENSE-* NOTICE.md clumsy-compute/LICENSE-ROCPRIM \
+    clumsy-inference/LICENSE-AUDIO-DEPENDENCIES clumsy-inference/LICENSE-PILLOW clumsy-inference/LICENSE-TORCHAUDIO \
+    clumsy-inference/THIRD_PARTY_NOTICES.md /usr/share/doc/clumsy-inference/
 # Retain the builder's package notice even when the kernels use no ROCm bitcode.
 COPY --from=build-sdk /opt/rocm-7.2.4/share/doc/rocm-device-libs/LICENSE.TXT /usr/share/doc/clumsy-inference/licenses/rocm-device-libs.txt
 ENV HOME=/var/lib/clumsy RUST_BACKTRACE=1
