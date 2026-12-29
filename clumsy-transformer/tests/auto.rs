@@ -943,6 +943,13 @@ async fn native_gemma_assistant_reloads_without_the_donor() -> Result<()> {
             clumsy_transformer::TransformerExport::Shards(Default::default()),
         )
         .await?;
+    let mut fp8 = options.clone();
+    fp8.kv_format = Some(KvFormat::Fp8);
+    let error = AutoTransformerModel::load_with_options(&exported.index, Device::Cpu, fp8)
+        .await
+        .err()
+        .expect("FP8 must not admit the attached assistant");
+    assert!(error.to_string().contains("independent KV row scales"), "{error:#}");
     let auto = AutoTransformerModel::load_with_options(exported.index, Device::Cpu, options).await?;
     assert!(auto.placement().groups()?.iter().any(|g| g.kind == "gemma_assistant"));
     Ok(())
