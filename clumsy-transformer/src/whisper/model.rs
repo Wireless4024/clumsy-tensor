@@ -19,6 +19,10 @@ use anyhow::{
     ensure,
 };
 use clumsy_nn::{
+    Conv,
+    Conv1dConfig,
+    Conv1dPadding,
+    ConvKernel,
     DType,
     Device,
     Embedding,
@@ -49,7 +53,6 @@ use std::path::Path;
 mod layers;
 use layers::{
     AttentionInput,
-    Conv,
     DecoderLayer,
     EncoderLayer,
     ProjectedKv,
@@ -460,9 +463,25 @@ impl Model {
         let (conv1, conv2, audio_positions) = v
             .pp("model.encoder")
             .with_group("audio_input", async |v| {
+                let conv = |name, input, stride| {
+                    Conv::load(
+                        input,
+                        c.d_model,
+                        ConvKernel::D1(
+                            3,
+                            Conv1dConfig {
+                                stride,
+                                padding: Conv1dPadding::Explicit([1, 1]),
+                                ..Default::default()
+                            },
+                        ),
+                        Default::default(),
+                        v.pp(name),
+                    )
+                };
                 Ok((
-                    Conv::load(v.pp("conv1"), c.num_mel_bins, c.d_model, 1).await?,
-                    Conv::load(v.pp("conv2"), c.d_model, c.d_model, 2).await?,
+                    conv("conv1", c.num_mel_bins, 1).await?,
+                    conv("conv2", c.d_model, 2).await?,
                     dense_weight(&v, &[c.max_source_positions, c.d_model], "embed_positions.weight").await?,
                 ))
             })
@@ -671,11 +690,11 @@ impl Model {
             .contiguous()
             .await?
             .reshape(&[1, c.num_mel_bins, c.input_frames()?])?;
-        let x = self.conv1.forward(&x).await?;
+        let x = self.conv1.forward_single(&x).await?;
         observe("encoder.conv1", &x.reshape(&[c.d_model, c.input_frames()?])?);
         let x = x.gelu_erf().await?;
         observe("encoder.conv1_gelu", &x.reshape(&[c.d_model, c.input_frames()?])?);
-        let x = self.conv2.forward(&x).await?;
+        let x = self.conv2.forward_single(&x).await?;
         observe("encoder.conv2", &x.reshape(&[c.d_model, c.max_source_positions])?);
         let x = x.gelu_erf().await?;
         observe("encoder.conv2_gelu", &x.reshape(&[c.d_model, c.max_source_positions])?);

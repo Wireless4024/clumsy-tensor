@@ -26,9 +26,12 @@ use clumsy_compute::ops::Clamp;
 use clumsy_nn::{
     BF16,
     Conv2dConfig,
+    ConvKernel,
+    ConvOptions,
     DType,
     Device,
     LoadMode,
+    Module,
     Placement,
     PlacementOwner,
     Result,
@@ -188,21 +191,13 @@ async fn dense_weight(v: &VarBuilder, shape: &[usize], name: &str) -> Result<Wei
     Ok(weight)
 }
 
-struct Conv {
-    adapter: Option<clumsy_nn::PointwiseLora>,
-    pointwise_format: Option<clumsy_compute::encoding::QuantizedFormat>,
-    name: String,
-    weight: Weight,
-    bias: Weight,
-    config: Conv2dConfig,
-    channels: usize,
+struct ObservedConv {
+    name: Box<str>,
+    layer: clumsy_nn::Conv,
 }
-impl Conv {
-    /// An ungrouped, unit-stride convolution that preserves the spatial size. With a
-    /// unit kernel it projects channels independently at each position, so a LoRA
-    /// load that selects its scope binds factors to it.
-    async fn load(v: VarBuilder, input: usize, output: usize, kernel: usize) -> Result<Self> {
-        let mut conv = Self::load_with_config(
+impl ObservedConv {
+    fn load(v: VarBuilder, input: usize, output: usize, kernel: usize) -> impl Future<Output = Result<Self>> {
+        Self::load_with_config(
             v,
             input,
             output,
@@ -212,11 +207,6 @@ impl Conv {
                 ..Default::default()
             },
         )
-        .await?;
-        if kernel == 1 && conv.weight.quantization().is_none() {
-            conv.adapter = clumsy_nn::PointwiseLora::declare(&conv.name, &conv.weight)?;
-        }
-        Ok(conv)
     }
     async fn load_with_config(
         v: VarBuilder,
@@ -225,66 +215,18 @@ impl Conv {
         kernel: usize,
         config: Conv2dConfig,
     ) -> Result<Self> {
-        let shape = [output, input, kernel, kernel];
-        let (weight, pointwise_format) = if v.prefix() == POST_QUANT && kernel == 1 {
-            let mut weight = v.get_weight(&shape, "weight", Default::default()).await?;
-            let selected = weight.bind_pointwise_weight(v.prefix())?;
-            (weight, selected)
-        } else {
-            (dense_weight(&v, &shape, "weight").await?, None)
+        let options = ConvOptions {
+            widen_cpu: true,
+            pointwise_encoding: v.prefix() == POST_QUANT && kernel == 1,
+            ..Default::default()
         };
         Ok(Self {
-            name: v.prefix().to_owned(),
-            adapter: None,
-            pointwise_format,
-            weight,
-            bias: dense_weight(&v, &[output], "bias").await?,
-            config,
-            channels: output,
+            name: v.prefix().into(),
+            layer: clumsy_nn::Conv::load(input, output, ConvKernel::D2([kernel; 2], config), options, v).await?,
         })
     }
     async fn forward(&self, input: &Tensor, observe: &mut impl FnMut(&str, &Tensor)) -> Result<Tensor> {
-        let weight = self.weight.acquire().await?;
-        // The CUDA reference materializes convolution in the input dtype
-        // before adding bias. Both GPU adapters preserve that boundary;
-        // the CPU/oneDNN contract keeps bias in the F32 accumulator.
-        // See ATen/native/Convolution.cpp, ConvBackend::Cudnn.
-        let convolution_dtype = match input.device() {
-            #[cfg(feature = "cuda")]
-            clumsy_nn::DeviceRef::Cuda(_) => input.dtype(),
-            #[cfg(feature = "hip")]
-            clumsy_nn::DeviceRef::Hip(_) => input.dtype(),
-            _ => DType::F32,
-        };
-        let kernel: &Tensor = &weight;
-        let kernel = if let Some(format) = self.pointwise_format {
-            &clumsy_tensor::quantized::pointwise_weight(kernel, format).await?
-        } else {
-            kernel
-        };
-        let x = spatial::conv2d(
-            &input.to_dtype(convolution_dtype).await?,
-            &kernel.to_dtype(convolution_dtype).await?,
-            self.config,
-        )
-        .await?;
-        weight.finish().await?;
-        let bias = self.bias.acquire().await?;
-        let x = x
-            .add(
-                &bias
-                    .to_dtype(convolution_dtype)
-                    .await?
-                    .reshape(&[1, self.channels, 1, 1])?,
-            )
-            .await?
-            .to_dtype(DType::BF16)
-            .await?;
-        bias.finish().await?;
-        let x = match &self.adapter {
-            Some(adapter) => adapter.apply(input, x).await?,
-            None => x,
-        };
+        let x = self.layer.forward_single(input).await?;
         observe_image(&self.name, &x, observe)?;
         Ok(x)
     }
@@ -339,23 +281,23 @@ impl ChannelNorm {
 struct Residual {
     name: String,
     norm1: ChannelNorm,
-    conv1: Conv,
+    conv1: ObservedConv,
     norm2: ChannelNorm,
-    conv2: Conv,
-    shortcut: Option<Conv>,
+    conv2: ObservedConv,
+    shortcut: Option<ObservedConv>,
 }
 impl Residual {
     async fn load(v: VarBuilder, input: usize, output: usize) -> Result<Self> {
         Ok(Self {
             name: v.prefix().to_owned(),
             norm1: ChannelNorm::load(v.pp("norm1"), input, false).await?,
-            conv1: Conv::load(v.pp("conv1"), input, output, 3).await?,
+            conv1: ObservedConv::load(v.pp("conv1"), input, output, 3).await?,
             norm2: ChannelNorm::load(v.pp("norm2"), output, false).await?,
-            conv2: Conv::load(v.pp("conv2"), output, output, 3).await?,
+            conv2: ObservedConv::load(v.pp("conv2"), output, output, 3).await?,
             shortcut: if input == output {
                 None
             } else {
-                Some(Conv::load(v.pp("conv_shortcut"), input, output, 1).await?)
+                Some(ObservedConv::load(v.pp("conv_shortcut"), input, output, 1).await?)
             },
         })
     }
@@ -376,8 +318,8 @@ struct Attention {
     name: String,
     channels: usize,
     norm: ChannelNorm,
-    qkv: Conv,
-    proj: Conv,
+    qkv: ObservedConv,
+    proj: ObservedConv,
 }
 impl Attention {
     async fn load(v: VarBuilder, channels: usize) -> Result<Self> {
@@ -385,8 +327,8 @@ impl Attention {
             name: v.prefix().to_owned(),
             channels,
             norm: ChannelNorm::load(v.pp("norm"), channels, true).await?,
-            qkv: Conv::load(v.pp("to_qkv"), channels, extent(&[channels, 3])?, 1).await?,
-            proj: Conv::load(v.pp("proj"), channels, channels, 1).await?,
+            qkv: ObservedConv::load(v.pp("to_qkv"), channels, extent(&[channels, 3])?, 1).await?,
+            proj: ObservedConv::load(v.pp("proj"), channels, channels, 1).await?,
         })
     }
     async fn forward(
@@ -474,7 +416,7 @@ async fn duplicate_upsample(x: &Tensor, output: usize, temporal: usize) -> Resul
 struct UpBlock {
     name: String,
     resnets: Vec<Residual>,
-    upsample: Option<Conv>,
+    upsample: Option<ObservedConv>,
     channels: usize,
     temporal: usize,
 }
@@ -497,7 +439,7 @@ impl UpBlock {
             channels: output,
             temporal,
             upsample: if upsample {
-                Some(Conv::load(v.pp("upsampler.resample.1"), output, output, 3).await?)
+                Some(ObservedConv::load(v.pp("upsampler.resample.1"), output, output, 3).await?)
             } else {
                 None
             },
@@ -552,14 +494,14 @@ pub struct Decoder {
     device: Device,
     placement: Placement,
     training: Option<clumsy_nn::VarStore>,
-    post_quant: Conv,
-    input: Conv,
+    post_quant: ObservedConv,
+    input: ObservedConv,
     mid_before: Residual,
     attention: Attention,
     mid_after: Residual,
     up: Vec<UpBlock>,
     norm: ChannelNorm,
-    output: Conv,
+    output: ObservedConv,
 }
 impl Decoder {
     /// Prepare the original F32 decoder as a standalone BF16 native artifact.
@@ -751,7 +693,7 @@ impl Decoder {
             .await
             .context("declaring BF16 VAE weights; use Decoder::prepare for an original F32 checkpoint")?;
         ensure!(
-            model.post_quant.weight.quantization().is_none()
+            model.post_quant.layer.weight().quantization().is_none()
                 || (policy.mode == LoadMode::Inference && policy.lora.is_none()),
             "a packed VAE decoder is for unadapted inference; train from the dense BF16 source"
         );
@@ -776,13 +718,13 @@ impl Decoder {
         ensure!(width > 0, "VAE decoder needs a positive channel width");
         let (post_quant, input, norm, output) = v
             .with_group("input_output", async |v| {
-                let post_quant = Conv::load(v.pp(POST_QUANT), 64, 64, 1).await?;
+                let post_quant = ObservedConv::load(v.pp(POST_QUANT), 64, 64, 1).await?;
                 config.check_latent_statistics()?;
                 Ok((
                     post_quant,
-                    Conv::load(v.pp("decoder.conv_in"), 64, widest, 3).await?,
+                    ObservedConv::load(v.pp("decoder.conv_in"), 64, widest, 3).await?,
                     ChannelNorm::load(v.pp("decoder.norm_out"), width, false).await?,
-                    Conv::load(v.pp("decoder.conv_out"), width, 4, 3).await?,
+                    ObservedConv::load(v.pp("decoder.conv_out"), width, 4, 3).await?,
                 ))
             })
             .await?;

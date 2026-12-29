@@ -24,6 +24,7 @@ mod batch;
 pub mod builtin;
 pub mod capture;
 mod checkpoint;
+mod conv;
 mod embedding;
 mod graph;
 mod groups;
@@ -144,6 +145,11 @@ pub use clumsy_tensor::{
 pub use clumsy_tensor::{
     capture_scope,
     no_grad,
+};
+pub use conv::{
+    Conv,
+    ConvKernel,
+    ConvOptions,
 };
 pub use groups::{
     ResidencyGroup,

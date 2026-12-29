@@ -47,8 +47,8 @@ pub use frontend::{
 };
 
 use layers::{
-    Conv,
     Pool,
+    ReflectConv,
     Residual,
     Tdnn,
 };
@@ -67,7 +67,7 @@ pub struct Encoder {
     residuals: Vec<Residual>,
     aggregate: Tdnn,
     pool: Pool,
-    output: Conv,
+    output: ReflectConv,
     training: Option<clumsy_nn::VarStore>,
 }
 impl Encoder {
@@ -271,7 +271,7 @@ impl Encoder {
         )
         .await?;
         let pool = Pool::load(v.pp("asp"), width, config.enc_attention_channels).await?;
-        let output = Conv::load(v.pp("fc"), width * 2, config.enc_dim, 1, 1).await?;
+        let output = ReflectConv::load(v.pp("fc"), width * 2, config.enc_dim, 1, 1).await?;
         let training = loading
             .materialize_admitted(&placement, None, || Ok(crate::decoder::StateSpec::default()), admit)
             .await?;
@@ -317,7 +317,7 @@ impl Encoder {
     }
     pub fn working_bytes(&self, samples: usize) -> Result<u64> {
         let dense = self.config.working_bytes(samples)?;
-        if self.output.pointwise_format.is_some() {
+        if self.output.layer.pointwise_format().is_some() {
             // The decoded BF16 operand can overlap the CPU's widened convolution weight.
             let channels = self.config.enc_channels.last().expect("validated channels");
             return dense

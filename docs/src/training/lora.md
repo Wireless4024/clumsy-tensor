@@ -51,9 +51,9 @@ the update is added [as on a `Linear`](#linear-computation). See the
 [Qwen3-TTS speaker encoder](../models/qwen3-tts.md#training-the-base-speaker-encoder),
 the [Qwen3-TTS codec decoder](../models/qwen3-tts.md#inputs-and-output) and the
 [Qwen-Image VAE](../models/image-decoding.md#train-on-a-still-image-reconstruction)
-for their scopes. A custom Placement loader binds them itself: call
-`PointwiseLora::declare` with the convolution's weight at its constructor
-scope, then pass the convolution's input and base output to `apply`. These
+for their scopes. `clumsy_nn::Conv` binds eligible dense projections automatically.
+For a custom convolution, call `PointwiseLora::declare` with its weight at the
+constructor scope, then pass the convolution's input and base output to `apply`. These
 factors belong to Placement loads; [native `Model` checkpoints](#dense-native-model-checkpoints),
 their resume and their dense merge adapt Linear layers only.
 

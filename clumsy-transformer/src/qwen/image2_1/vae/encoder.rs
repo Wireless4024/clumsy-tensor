@@ -95,7 +95,7 @@ async fn average_downsample(x: &Tensor, temporal: usize, spatial: usize) -> Resu
 struct DownBlock {
     name: String,
     resnets: Vec<Residual>,
-    downsample: Option<Conv>,
+    downsample: Option<ObservedConv>,
     temporal: usize,
 }
 impl DownBlock {
@@ -116,7 +116,7 @@ impl DownBlock {
             resnets,
             downsample: if downsample {
                 Some(
-                    Conv::load_with_config(
+                    ObservedConv::load_with_config(
                         v.pp("downsampler.resample.1"),
                         output,
                         output,
@@ -158,14 +158,14 @@ pub struct Encoder {
     device: Device,
     placement: Placement,
     training: Option<clumsy_nn::VarStore>,
-    input: Conv,
+    input: ObservedConv,
     down: Vec<DownBlock>,
     mid_before: Residual,
     attention: Attention,
     mid_after: Residual,
     norm: ChannelNorm,
-    output: Conv,
-    quant: Conv,
+    output: ObservedConv,
+    quant: ObservedConv,
 }
 impl Encoder {
     /// Prepare a standalone BF16 encoder artifact from dense F32/BF16 weights.
@@ -301,10 +301,10 @@ impl Encoder {
         let (input, norm, output, quant) = v
             .with_group("input_output", async |v| {
                 Ok((
-                    Conv::load(v.pp("encoder.conv_in"), 4, width, 3).await?,
+                    ObservedConv::load(v.pp("encoder.conv_in"), 4, width, 3).await?,
                     ChannelNorm::load(v.pp("encoder.norm_out"), widest, false).await?,
-                    Conv::load(v.pp("encoder.conv_out"), widest, 128, 3).await?,
-                    Conv::load(v.pp("quant_conv"), 128, 128, 1).await?,
+                    ObservedConv::load(v.pp("encoder.conv_out"), widest, 128, 3).await?,
+                    ObservedConv::load(v.pp("quant_conv"), 128, 128, 1).await?,
                 ))
             })
             .await?;

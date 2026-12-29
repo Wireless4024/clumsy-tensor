@@ -23,7 +23,9 @@ use anyhow::{
     ensure,
 };
 use clumsy_nn::{
+    Conv,
     Conv2dConfig,
+    ConvKernel,
     DType,
     Device,
     LayerNorm,
@@ -32,50 +34,11 @@ use clumsy_nn::{
     Result,
     Tensor,
     VarBuilder,
-    Weight,
     layer_norm,
     linear_b,
     sdpa_noncausal,
 };
 use clumsy_tensor::operation::shape;
-use clumsy_tensor::operation::spatial;
-
-struct Conv {
-    weight: Weight,
-    bias: Weight,
-}
-impl Conv {
-    async fn load(v: VarBuilder, input: usize, output: usize) -> Result<Self> {
-        Ok(Self {
-            weight: v
-                .get_weight(&[output, input, 3, 3], "weight", Default::default())
-                .await?,
-            bias: v.get_weight(&[output], "bias", Default::default()).await?,
-        })
-    }
-    async fn forward(&self, x: &Tensor) -> Result<Tensor> {
-        let weight = self.weight.acquire().await?;
-        let bias = self.bias.acquire().await?;
-        let result = async {
-            spatial::conv2d(
-                x,
-                &weight,
-                Conv2dConfig {
-                    stride: [2, 2],
-                    padding: [[1, 1], [1, 1]],
-                    ..Default::default()
-                },
-            )
-            .await?
-            .add(&bias.reshape(&[1, bias.numel(), 1, 1])?)
-            .await
-        }
-        .await;
-        bias.finish().await?;
-        weight.finish().await?;
-        result
-    }
-}
 
 pub(super) struct Encoder {
     conv: [Conv; 3],
@@ -91,11 +54,20 @@ impl Encoder {
             .pp("audio_tower")
             .with_group("audio_convolutions", async |v| {
                 let d = c.downsample_hidden_size;
+                let kernel = ConvKernel::D2(
+                    [3; 2],
+                    Conv2dConfig {
+                        stride: [2; 2],
+                        padding: [[1; 2]; 2],
+                        ..Default::default()
+                    },
+                );
+                let conv = |name, input| Conv::load(input, d, kernel, Default::default(), v.pp(name));
                 Ok((
                     [
-                        Conv::load(v.pp("conv2d1"), 1, d).await?,
-                        Conv::load(v.pp("conv2d2"), d, d).await?,
-                        Conv::load(v.pp("conv2d3"), d, d).await?,
+                        conv("conv2d1", 1).await?,
+                        conv("conv2d2", d).await?,
+                        conv("conv2d3", d).await?,
                     ],
                     linear_b(
                         d.checked_mul(16).context("ASR flattened convolution width overflow")?,
@@ -159,7 +131,7 @@ impl Encoder {
             // convolutions. Only the final projected rows are cropped.
             let mut x = features.narrow(1, index * 100, 100)?.unsqueeze(0)?.unsqueeze(0)?;
             for (stage, conv) in self.conv.iter().enumerate() {
-                x = conv.forward(&x).await?;
+                x = conv.forward_single(&x).await?;
                 observe(&format!("chunk.{index}.conv{}", stage + 1), &x);
                 x = x.gelu_erf().await?;
                 observe(&format!("chunk.{index}.gelu{}", stage + 1), &x);

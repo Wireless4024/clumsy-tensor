@@ -15,12 +15,13 @@
 use super::dense_weight;
 use anyhow::Context;
 use clumsy_tensor::operation::shape;
-use clumsy_tensor::operation::spatial;
 #[cfg(test)]
 mod tests;
 use clumsy_nn::{
     Conv1dConfig,
     Conv1dPadding,
+    ConvKernel,
+    ConvOptions,
     ConvTranspose1dConfig,
     LayerNorm,
     Linear,
@@ -33,11 +34,6 @@ use clumsy_nn::{
     linear_b,
 };
 
-#[derive(Debug)]
-enum Geometry {
-    Causal(Conv1dConfig),
-    Transpose(ConvTranspose1dConfig),
-}
 /// Compact input history; a stream never retains a view into a larger activation.
 #[derive(Debug, Default)]
 pub(super) struct ConvState {
@@ -55,14 +51,12 @@ impl ConvState {
     }
 }
 #[derive(Debug)]
-pub(super) struct Conv {
-    weight: Weight,
-    adapter: Option<clumsy_nn::PointwiseLora>,
-    bias: Option<Weight>,
-    output: usize,
-    geometry: Geometry,
+pub(super) struct StreamingConv {
+    layer: clumsy_nn::Conv,
+    history: usize,
+    stride: usize,
 }
-impl Conv {
+impl StreamingConv {
     pub(super) async fn causal(
         v: VarBuilder,
         input: usize,
@@ -72,37 +66,32 @@ impl Conv {
         groups: usize,
         bias: bool,
     ) -> Result<Self> {
-        v.with_group("conv", async |v| {
-            let per_group = input
-                .checked_div(groups)
-                .context("codec convolution needs channel groups")?;
-            let weight = dense_weight(&v, &[output, per_group, kernel], "weight").await?;
-            // Unit stride throughout: an ungrouped unit kernel projects channels
-            // independently at each frame, so a LoRA load that selects this scope
-            // binds factors to it.
-            let adapter = if kernel == 1 && groups == 1 {
-                clumsy_nn::PointwiseLora::declare(v.prefix(), &weight)?
-            } else {
-                None
-            };
-            Ok(Self {
-                weight,
-                adapter,
-                bias: if bias {
-                    Some(dense_weight(&v, &[output], "bias").await?)
-                } else {
-                    None
-                },
-                output,
-                geometry: Geometry::Causal(Conv1dConfig {
-                    padding: Conv1dPadding::Explicit([(kernel - 1) * dilation, 0]),
-                    dilation,
-                    groups,
-                    ..Default::default()
-                }),
-            })
+        let history = kernel
+            .checked_sub(1)
+            .and_then(|n| n.checked_mul(dilation))
+            .context("invalid causal kernel extent")?;
+        let config = Conv1dConfig {
+            padding: Conv1dPadding::Causal,
+            dilation,
+            groups,
+            ..Default::default()
+        };
+        let layer = clumsy_nn::Conv::load(
+            input,
+            output,
+            ConvKernel::D1(kernel, config),
+            ConvOptions {
+                bias,
+                ..Default::default()
+            },
+            v,
+        )
+        .await?;
+        Ok(Self {
+            layer,
+            history,
+            stride: 1,
         })
-        .await
     }
     pub(super) async fn transpose(
         v: VarBuilder,
@@ -111,53 +100,30 @@ impl Conv {
         kernel: usize,
         stride: usize,
     ) -> Result<Self> {
-        v.with_group("conv_transpose", async |v| {
-            Ok(Self {
-                weight: dense_weight(&v, &[input, output, kernel], "weight").await?,
-                adapter: None,
-                bias: Some(dense_weight(&v, &[output], "bias").await?),
-                output,
-                geometry: Geometry::Transpose(ConvTranspose1dConfig {
-                    stride,
-                    padding: [0, kernel - stride],
-                    ..Default::default()
-                }),
-            })
+        let crop = kernel - stride;
+        let config = ConvTranspose1dConfig {
+            stride,
+            padding: [0, crop],
+            ..Default::default()
+        };
+        let layer = clumsy_nn::Conv::load(
+            input,
+            output,
+            ConvKernel::Transpose1d(kernel, config),
+            Default::default(),
+            v,
+        )
+        .await?;
+        Ok(Self {
+            layer,
+            history: crop.div_ceil(stride),
+            stride,
         })
-        .await
     }
-    pub(super) async fn forward(&self, input: &Tensor) -> Result<Tensor> {
-        let weight = self.weight.acquire().await?;
-        let result = match self.geometry {
-            Geometry::Causal(config) => spatial::conv1d(input, &weight, config).await,
-            Geometry::Transpose(config) => spatial::conv_transpose1d(input, &weight, config).await,
-        };
-        weight.finish().await?;
-        let output = result?;
-        let output = if let Some(bias) = &self.bias {
-            let bias = bias.acquire().await?;
-            let result = output.add(&bias.reshape(&[1, self.output, 1])?).await;
-            bias.finish().await?;
-            result?
-        } else {
-            output
-        };
-        match &self.adapter {
-            Some(adapter) => adapter.apply(input, output).await,
-            None => Ok(output),
-        }
+    pub(super) fn forward(&self, input: &Tensor) -> impl Future<Output = Result<Tensor>> {
+        self.layer.forward_single(input)
     }
     pub(super) async fn forward_stream(&self, input: &Tensor, state: &mut ConvState) -> Result<Tensor> {
-        let (history, stride) = match self.geometry {
-            Geometry::Causal(config) => {
-                let kernel = self.weight.layout().dim(2);
-                ((kernel - 1) * config.dilation, 1)
-            }
-            Geometry::Transpose(config) => {
-                let kernel = self.weight.layout().dim(2);
-                ((kernel - config.stride).div_ceil(config.stride), config.stride)
-            }
-        };
         let prefix = state.previous.as_ref().map_or(0, |value| value.layout().dim(2));
         let joined = if let Some(previous) = &state.previous {
             shape::cat(&[previous, input], 2).await?
@@ -171,11 +137,11 @@ impl Conv {
             output
         } else {
             output
-                .narrow(2, prefix * stride, input.layout().dim(2) * stride)?
+                .narrow(2, prefix * self.stride, input.layout().dim(2) * self.stride)?
                 .copy()
                 .await?
         };
-        let keep = history.min(joined.layout().dim(2));
+        let keep = self.history.min(joined.layout().dim(2));
         state.previous = if keep == 0 {
             None
         } else {
@@ -194,7 +160,7 @@ pub(super) async fn scale(input: &Tensor, scale: &Weight) -> Result<Tensor> {
 
 #[derive(Debug)]
 pub(super) struct ConvNeXt {
-    conv: Conv,
+    conv: StreamingConv,
     norm: LayerNorm,
     input: Linear,
     output: Linear,
@@ -204,7 +170,7 @@ impl ConvNeXt {
     pub(super) async fn load(v: VarBuilder, width: usize) -> Result<Self> {
         let expanded = width.checked_mul(4).context("codec pointwise width overflow")?;
         Ok(Self {
-            conv: Conv::causal(v.pp("dwconv.conv"), width, width, 7, 1, width, true).await?,
+            conv: StreamingConv::causal(v.pp("dwconv.conv"), width, width, 7, 1, width, true).await?,
             norm: layer_norm(width, 1e-6, v.pp("norm")).await?,
             input: linear_b(width, expanded, true, v.pp("pwconv1")).await?,
             output: linear_b(expanded, width, true, v.pp("pwconv2")).await?,
@@ -300,17 +266,17 @@ impl Snake {
 #[derive(Debug)]
 struct Residual {
     act1: Snake,
-    conv1: Conv,
+    conv1: StreamingConv,
     act2: Snake,
-    conv2: Conv,
+    conv2: StreamingConv,
 }
 impl Residual {
     async fn load(v: VarBuilder, width: usize, dilation: usize) -> Result<Self> {
         Ok(Self {
             act1: Snake::load(v.pp("act1"), width).await?,
-            conv1: Conv::causal(v.pp("conv1.conv"), width, width, 7, dilation, 1, true).await?,
+            conv1: StreamingConv::causal(v.pp("conv1.conv"), width, width, 7, dilation, 1, true).await?,
             act2: Snake::load(v.pp("act2"), width).await?,
-            conv2: Conv::causal(v.pp("conv2.conv"), width, width, 1, 1, 1, true).await?,
+            conv2: StreamingConv::causal(v.pp("conv2.conv"), width, width, 1, 1, 1, true).await?,
         })
     }
     async fn forward(
@@ -340,7 +306,7 @@ impl Residual {
 #[derive(Debug)]
 pub(super) struct VocoderBlock {
     act: Snake,
-    upsample: Conv,
+    upsample: StreamingConv,
     residuals: Vec<Residual>,
 }
 #[derive(Debug, Default)]
@@ -362,7 +328,7 @@ impl VocoderBlock {
         }
         Ok(Self {
             act: Snake::load(v.pp("0"), width).await?,
-            upsample: Conv::transpose(v.pp("1.conv"), width, width / 2, 2 * rate, rate).await?,
+            upsample: StreamingConv::transpose(v.pp("1.conv"), width, width / 2, 2 * rate, rate).await?,
             residuals,
         })
     }

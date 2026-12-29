@@ -87,7 +87,7 @@ async fn primitives(device: Device, backend: &str) -> Result<()> {
         );
     }
     let v = VarBuilder::from_archive(SourceArchive::open(path).await?, DType::BF16, device.clone());
-    let conv = Conv::load_with_config(
+    let conv = ObservedConv::load_with_config(
         v.pp("downsample"),
         2,
         2,

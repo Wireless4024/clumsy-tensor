@@ -18,13 +18,14 @@ use clumsy_compute::ops::Clamp;
 use clumsy_nn::{
     BF16,
     Conv1dConfig,
+    ConvKernel,
+    ConvOptions,
     DType,
+    Module,
     Result,
     Tensor,
     VarBuilder,
-    Weight,
 };
-use clumsy_tensor::operation::spatial;
 use clumsy_tensor::operation::{
     creation,
     shape,
@@ -59,17 +60,11 @@ pub(super) async fn reflect(input: &Tensor, axis: usize, padding: [usize; 2]) ->
     shape::cat(&[&before, input, &after], axis).await
 }
 
-pub(super) struct Conv {
-    weight: Weight,
-    pub(super) pointwise_format: Option<clumsy_compute::encoding::QuantizedFormat>,
-    adapter: Option<clumsy_nn::PointwiseLora>,
-    bias: Weight,
-    output: usize,
+pub(super) struct ReflectConv {
+    pub(super) layer: clumsy_nn::Conv,
     padding: usize,
-    dilation: usize,
-    dtype: DType,
 }
-impl Conv {
+impl ReflectConv {
     pub(super) async fn load(
         v: VarBuilder,
         input: usize,
@@ -77,44 +72,19 @@ impl Conv {
         kernel: usize,
         dilation: usize,
     ) -> Result<Self> {
-        v.with_group("conv", async |v| {
-            let mut weight = v
-                .get_weight(&[output, input, kernel], "weight", Default::default())
-                .await?;
-            let pointwise_format = if v.prefix() == super::OUTPUT && kernel == 1 {
-                weight.bind_pointwise_weight(v.prefix())?
-            } else {
-                None
-            };
-            let bias = v.get_weight(&[output], "bias", Default::default()).await?;
-            ensure!(
-                matches!(v.dtype(), DType::F32 | DType::BF16)
-                    && (weight.quantization().is_none() || pointwise_format.is_some())
-                    && bias.quantization().is_none()
-                    && weight.dtype() == v.dtype()
-                    && bias.dtype() == v.dtype(),
-                "speaker convolutions require uniform native F32 or BF16 weights"
-            );
-            // Unit stride and one group throughout: a unit kernel projects channels
-            // independently at each frame, so a LoRA load that selects this scope
-            // binds factors to it.
-            let adapter = if kernel == 1 && pointwise_format.is_none() {
-                clumsy_nn::PointwiseLora::declare(v.prefix(), &weight)?
-            } else {
-                None
-            };
-            Ok(Self {
-                adapter,
-                pointwise_format,
-                weight,
-                bias,
-                output,
-                padding: (kernel - 1) * dilation / 2,
-                dilation,
-                dtype: v.dtype(),
-            })
+        let options = ConvOptions {
+            widen_cpu: true,
+            pointwise_encoding: v.prefix() == super::OUTPUT && kernel == 1,
+            ..Default::default()
+        };
+        let config = Conv1dConfig {
+            dilation,
+            ..Default::default()
+        };
+        Ok(Self {
+            layer: clumsy_nn::Conv::load(input, output, ConvKernel::D1(kernel, config), options, v).await?,
+            padding: (kernel - 1) * dilation / 2,
         })
-        .await
     }
     pub(super) async fn forward(
         &self,
@@ -123,66 +93,14 @@ impl Conv {
         observe: &mut impl FnMut(&str, &Tensor),
     ) -> Result<Tensor> {
         let input = reflect(input, 2, [self.padding, self.padding]).await?;
-        let weight = self.weight.acquire().await?;
-        let bias = match self.bias.acquire().await {
-            Ok(bias) => bias,
-            Err(error) => {
-                weight.finish().await?;
-                return Err(error);
-            }
-        };
-        let result = async {
-            // The CUDA reference materializes convolution in the native dtype
-            // before adding bias. Both GPU adapters preserve that boundary;
-            // the CPU/oneDNN contract keeps bias in the F32 accumulator.
-            // See ATen/native/Convolution.cpp, ConvBackend::Cudnn.
-            let convolution_dtype = match input.device() {
-                #[cfg(feature = "cuda")]
-                clumsy_nn::DeviceRef::Cuda(_) => self.dtype,
-                #[cfg(feature = "hip")]
-                clumsy_nn::DeviceRef::Hip(_) => self.dtype,
-                _ => DType::F32,
-            };
-            let input = input.to_dtype(convolution_dtype).await?;
-            let kernel: &Tensor = &weight;
-            let kernel = if let Some(format) = self.pointwise_format {
-                &clumsy_tensor::quantized::pointwise_weight(kernel, format).await?
-            } else {
-                kernel
-            };
-            let widened_weight = kernel.to_dtype(convolution_dtype).await?;
-            let widened_bias = bias.to_dtype(convolution_dtype).await?;
-            spatial::conv1d(
-                &input,
-                &widened_weight,
-                Conv1dConfig {
-                    dilation: self.dilation,
-                    ..Default::default()
-                },
-            )
-            .await?
-            .add(&widened_bias.reshape(&[1, self.output, 1])?)
-            .await?
-            .to_dtype(self.dtype)
-            .await
-        }
-        .await;
-        let weight_done = weight.finish().await;
-        let bias_done = bias.finish().await;
-        weight_done?;
-        bias_done?;
-        let output = result?;
-        let output = match &self.adapter {
-            Some(adapter) => adapter.apply(&input, output).await?,
-            None => output,
-        };
+        let output = self.layer.forward_single(&input).await?;
         observe(name, &output);
         Ok(output)
     }
 }
 
 pub(super) struct Tdnn {
-    conv: Conv,
+    conv: ReflectConv,
 }
 impl Tdnn {
     pub(super) async fn load(
@@ -193,7 +111,7 @@ impl Tdnn {
         dilation: usize,
     ) -> Result<Self> {
         Ok(Self {
-            conv: Conv::load(v.pp("conv"), input, output, kernel, dilation).await?,
+            conv: ReflectConv::load(v.pp("conv"), input, output, kernel, dilation).await?,
         })
     }
     pub(super) async fn forward(
@@ -245,14 +163,14 @@ impl Res2Net {
 }
 
 struct SqueezeExcitation {
-    first: Conv,
-    second: Conv,
+    first: ReflectConv,
+    second: ReflectConv,
 }
 impl SqueezeExcitation {
     async fn load(v: VarBuilder, channels: usize, hidden: usize) -> Result<Self> {
         Ok(Self {
-            first: Conv::load(v.pp("conv1"), channels, hidden, 1, 1).await?,
-            second: Conv::load(v.pp("conv2"), hidden, channels, 1, 1).await?,
+            first: ReflectConv::load(v.pp("conv1"), channels, hidden, 1, 1).await?,
+            second: ReflectConv::load(v.pp("conv2"), hidden, channels, 1, 1).await?,
         })
     }
     async fn forward(&self, input: &Tensor, name: &str, observe: &mut impl FnMut(&str, &Tensor)) -> Result<Tensor> {
@@ -332,13 +250,13 @@ impl Residual {
 
 pub(super) struct Pool {
     tdnn: Tdnn,
-    conv: Conv,
+    conv: ReflectConv,
 }
 impl Pool {
     pub(super) async fn load(v: VarBuilder, channels: usize, attention: usize) -> Result<Self> {
         Ok(Self {
             tdnn: Tdnn::load(v.pp("tdnn"), channels * 3, attention, 1, 1).await?,
-            conv: Conv::load(v.pp("conv"), attention, channels, 1, 1).await?,
+            conv: ReflectConv::load(v.pp("conv"), attention, channels, 1, 1).await?,
         })
     }
     pub(super) async fn forward(&self, input: &Tensor, observe: &mut impl FnMut(&str, &Tensor)) -> Result<Tensor> {

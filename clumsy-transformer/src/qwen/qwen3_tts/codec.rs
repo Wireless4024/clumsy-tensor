@@ -43,9 +43,9 @@ pub use config::{
     TransformerConfig,
 };
 use layers::{
-    Conv,
     ConvNeXt,
     Snake,
+    StreamingConv,
     VocoderBlock,
 };
 pub use stream::DecodeStream;
@@ -83,13 +83,13 @@ pub struct Decoder {
     device: Device,
     placement: Placement,
     quantizer: Quantizer,
-    pre_conv: Conv,
+    pre_conv: StreamingConv,
     transformer: Transformer,
-    upsample: Vec<(Conv, ConvNeXt)>,
-    input: Conv,
+    upsample: Vec<(StreamingConv, ConvNeXt)>,
+    input: StreamingConv,
     blocks: Vec<VocoderBlock>,
     activation: Snake,
-    output: Conv,
+    output: StreamingConv,
     training: Option<clumsy_nn::VarStore>,
 }
 impl Decoder {
@@ -247,12 +247,13 @@ impl Decoder {
         let v = placement.builder(DType::F32)?.pp("decoder");
         let c = &config.decoder_config;
         let quantizer = Quantizer::load(v.pp("quantizer"), c).await?;
-        let pre_conv = Conv::causal(v.pp("pre_conv.conv"), c.codebook_dim, c.latent_dim, 3, 1, 1, true).await?;
+        let pre_conv =
+            StreamingConv::causal(v.pp("pre_conv.conv"), c.codebook_dim, c.latent_dim, 3, 1, 1, true).await?;
         let transformer = Transformer::load(v.pp("pre_transformer"), &c.transformer, &c.rope, c.latent_dim).await?;
         let mut upsample = Vec::new();
         for (i, &ratio) in c.upsampling_ratios.iter().enumerate() {
             upsample.push((
-                Conv::transpose(
+                StreamingConv::transpose(
                     v.pp(format!("upsample.{i}.0.conv")),
                     c.latent_dim,
                     c.latent_dim,
@@ -263,7 +264,7 @@ impl Decoder {
                 ConvNeXt::load(v.pp(format!("upsample.{i}.1")), c.latent_dim).await?,
             ));
         }
-        let input = Conv::causal(v.pp("decoder.0.conv"), c.latent_dim, c.decoder_dim, 7, 1, 1, true).await?;
+        let input = StreamingConv::causal(v.pp("decoder.0.conv"), c.latent_dim, c.decoder_dim, 7, 1, 1, true).await?;
         ensure!(
             c.decoder_dim > 0 && c.decoder_dim.is_multiple_of(16),
             "TTS vocoder width must halve evenly in four stages"
@@ -274,7 +275,7 @@ impl Decoder {
         }
         let width = c.decoder_dim >> c.upsample_rates.len();
         let activation = Snake::load(v.pp("decoder.5"), width).await?;
-        let output = Conv::causal(v.pp("decoder.6.conv"), width, 1, 7, 1, 1, true).await?;
+        let output = StreamingConv::causal(v.pp("decoder.6.conv"), width, 1, 7, 1, 1, true).await?;
         Ok(Self {
             config,
             device,
@@ -424,8 +425,8 @@ impl Codebook {
 #[derive(Debug)]
 struct Quantizer {
     books: Vec<Codebook>,
-    first: Conv,
-    rest: Conv,
+    first: StreamingConv,
+    rest: StreamingConv,
 }
 impl Quantizer {
     async fn load(v: VarBuilder, c: &DecoderConfig) -> Result<Self> {
@@ -448,7 +449,7 @@ impl Quantizer {
         }
         Ok(Self {
             books,
-            first: Conv::causal(
+            first: StreamingConv::causal(
                 v.pp("rvq_first.output_proj"),
                 c.codebook_dim / 2,
                 c.codebook_dim,
@@ -458,7 +459,7 @@ impl Quantizer {
                 false,
             )
             .await?,
-            rest: Conv::causal(
+            rest: StreamingConv::causal(
                 v.pp("rvq_rest.output_proj"),
                 c.codebook_dim / 2,
                 c.codebook_dim,
