@@ -519,6 +519,22 @@ function libraryDialogs(manager) {
   return manager;
 }
 
+test("without direct encoders the Library offers an unchanged copy and reports it as copying", async () => {
+  const discovery = encodingFixture();
+  for (const format of discovery.formats) format.available = false;
+  const manager = libraryDialogs(libraryManager(async path => {
+    if (path === "/api/library/encoding") return discovery;
+    if (path === "/api/library/exports") return { job: { id: "copy", state: "running", encoding: null } };
+    return { items: [] };
+  }));
+  await manager.refreshEncoding();
+  manager.showExport({ id: "base", availability: "local" });
+  assert.equal(manager.exportFormat, "copy");
+  await manager.startExport();
+  assert.equal(manager.exportNotice.title, "Copying: base-copy");
+  assert.equal(manager.libraryState({ conversion: manager.exportJobs[0] }), "Copying");
+});
+
 test("IQ4_XS shares the balanced depth policy and explicit tier/layer choices reach one new alias", async () => {
   const bodies = [], manager = libraryDialogs(libraryManager(async (path, options) => {
     if (path === "/api/library/exports") {

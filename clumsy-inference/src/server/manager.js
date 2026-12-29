@@ -580,13 +580,21 @@ function modelManager(request = api) {
     libraryJob(item) { return this.libraryConversion(item) || this.jobs.find(job => job.id === item.download?.id) || item.download; },
     libraryReady(item) { return ["downloaded", "local"].includes(item.availability); },
     libraryActive(item) { const job = this.libraryJob(item); return job && this.jobActive(job); },
-    libraryState(item) { const job = this.libraryJob(item); return job && ["running", "cancelling", "failed", "cancelled"].includes(job.state) ? ({ running: this.libraryConversion(item) ? "Quantizing" : "Downloading", cancelling: "Cancelling", failed: this.libraryConversion(item) ? "Export failed" : "Download failed", cancelled: "Cancelled" }[job.state]) : ({ local: "On server", downloaded: "Cached", downloading: "Downloading", converting: "Quantizing", incomplete: "Incomplete", registered: "Not downloaded" }[item.availability] || item.availability); },
+    libraryState(item) {
+      const job = this.libraryJob(item);
+      if (job && ["running", "cancelling", "failed", "cancelled"].includes(job.state)) {
+        if (this.libraryConversion(item)) return this.exportState(job);
+        return { running: "Downloading", cancelling: "Cancelling", failed: "Download failed", cancelled: "Cancelled" }[job.state];
+      }
+      return { local: "On server", downloaded: "Cached", downloading: "Downloading", converting: "Exporting", incomplete: "Incomplete", registered: "Not downloaded" }[item.availability] || item.availability;
+    },
     libraryProgress(item) { const job = this.libraryJob(item); return this.libraryConversion(item) ? this.exportProgress(job) : job ? this.jobProgress(job) : 0; },
     libraryProgressText(item) { const job = this.libraryJob(item); return job?.error || (this.libraryActive(item) ? job.progress?.stage || "Preparing files…" : ""); },
     libraryAssetLabel(item) { return item.kind === "model" || item.kind === "adapter" ? "Checkpoint" : item.kind === "directory" || item.asset_type === "assets" ? "Asset collection" : "Asset"; },
     libraryAliasHint(item) { return this.libraryAssetLabel(item) === "Asset collection" ? `Select one component with @${item.id}/path/to/file.` : ""; },
     get exportBusy() { return this.exportJobs.some(job => this.jobActive(job)); },
     get exportFormats() { return (this.encoding?.formats || []).filter(format => format.available); },
+    get copyUnchanged() { return this.exportFormat === "copy"; },
     get selectedExportFormat() { return this.exportFormats.find(format => format.id === this.exportFormat); },
     get selectedExportPreset() { return this.encoding?.presets?.find(preset => preset.id === this.exportPreset); },
     get exportBalancedAvailable() { return Boolean(this.selectedExportFormat?.default_tiers); },
@@ -596,6 +604,7 @@ function modelManager(request = api) {
     },
     encodingLabel(format) { return this.encoding?.formats?.find(item => item.id === format)?.label || format || "Unchanged"; },
     get exportRecipeSummary() {
+      if (this.copyUnchanged) return "Copy all weights with their original encodings. GGUF requires a complete model and compatible chat assets.";
       if (this.exportPreset === "uniform") return `${this.encodingLabel(this.exportFormat)} for eligible projections in selected layers.`;
       const tiers = this.exportTierFormats.map(format => this.encodingLabel(format));
       return tiers.length === 3 ? `Early third: ${tiers[0]} · Middle third: ${tiers[1]} · Final third: ${tiers[2]}. Layer positions use the original model depth.` : "Select a base encoding with a balanced policy.";
@@ -605,7 +614,7 @@ function modelManager(request = api) {
       this.encodingLoading = true; this.encodingError = "";
       try {
         this.encoding = await request("/api/library/encoding");
-        if (!this.exportFormats.some(format => format.id === this.exportFormat)) this.exportFormat = this.exportFormats[0]?.id || "";
+        if (!this.copyUnchanged && !this.selectedExportFormat) this.exportFormat = this.exportFormats[0]?.id || "copy";
         this.changeExportFormat();
       } catch (error) { this.encodingError = error.message; }
       finally { this.encodingLoading = false; }
@@ -658,9 +667,12 @@ function modelManager(request = api) {
         if (!source.startsWith("@") || source.length < 2) throw new Error("Choose a ready Library alias or @alias/path to a checkpoint.");
         if (!alias || alias.startsWith("@")) throw new Error("Enter a new alias without the @ prefix.");
         if (this.library.some(item => item.id === alias)) throw new Error("That alias already exists. Choose a new output alias.");
-        if (!this.selectedExportFormat || this.exportPreset === "balanced" && !this.exportBalancedAvailable) throw new Error("Choose an available encoding and tensor policy.");
-        body = { source, alias, encoding: { format: this.exportFormat, preset: this.exportPreset,
-          layers: this.selectedExportLayers(), tier_formats: this.exportPreset === "balanced" && this.exportCustomTiers ? this.exportTierFormats : null } };
+        body = { source, alias };
+        if (!this.copyUnchanged) {
+          if (!this.selectedExportFormat || this.exportPreset === "balanced" && !this.exportBalancedAvailable) throw new Error("Choose an available encoding and tensor policy.");
+          body.encoding = { format: this.exportFormat, preset: this.exportPreset,
+            layers: this.selectedExportLayers(), tier_formats: this.exportPreset === "balanced" && this.exportCustomTiers ? this.exportTierFormats : null };
+        }
       } catch (error) { this.exportError = error.message; return; }
       this.pending = "export";
       try {
@@ -672,7 +684,7 @@ function modelManager(request = api) {
       } catch (error) { this.exportError = error.message; }
       finally { this.pending = ""; }
     },
-    exportState(job) { return ({ running: "Quantizing", cancelling: "Cancelling", succeeded: "Ready", failed: "Export failed", cancelled: "Cancelled" })[job?.state] || job?.state || ""; },
+    exportState(job) { return ({ running: job?.encoding ? "Quantizing" : "Copying", cancelling: "Cancelling", succeeded: "Ready", failed: "Export failed", cancelled: "Cancelled" })[job?.state] || job?.state || ""; },
     exportProgress(job) {
       const progress = job?.progress;
       return job?.state === "succeeded" ? 1 : progress?.total_tensors ? Math.min(1, (progress.completed_tensors || 0) / progress.total_tensors) : 0;
@@ -685,7 +697,7 @@ function modelManager(request = api) {
     },
     exportJobRecipe(job) {
       const encoding = job?.encoding;
-      if (!encoding) return "";
+      if (!encoding) return "Copy unchanged · All weights";
       return `${this.encodingLabel(encoding.format)} · ${encoding.preset === "balanced" ? "Balanced depth tiers" : "Uniform"}${encoding.layers ? ` · ${encoding.layers.length} selected layers` : " · All layers"}`;
     },
     updateExportNotice() {

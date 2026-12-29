@@ -28,7 +28,7 @@ const MEMORY_NOTE: &str = "Export loads the full source model into CPU RAM and n
 struct Start {
     source: String,
     alias: String,
-    encoding: EncodingOptions,
+    encoding: Option<EncodingOptions>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -56,7 +56,7 @@ struct Job {
     id: Box<str>,
     source: Box<str>,
     alias: Box<str>,
-    encoding: EncodingOptions,
+    encoding: Option<EncodingOptions>,
     control: ExportControl,
     state: Rc<RefCell<State>>,
     supervisor: Option<clumsy_runtime::JoinHandle<()>>,
@@ -205,23 +205,10 @@ impl Exports {
         }
         configuration::validate_model_id(&request.alias)
             .map_err(|error| ApiError::invalid("alias", error.to_string()))?;
-        request
-            .encoding
-            .validate()
-            .map_err(|error| ApiError::invalid("encoding", format!("{error:#}")))?;
-        if request
-            .encoding
-            .layers
-            .as_ref()
-            .is_some_and(|layers| layers.is_empty() || layers.len() > 65536)
-        {
-            return Err(ApiError::invalid(
-                "layers",
-                "select between 1 and 65536 model layers, or use all layers",
-            ));
-        }
+        let encoding = request.encoding.as_ref();
         let description = json!({"source":request.source,"encoding":request.encoding,
-            "recipe":request.encoding.preset.description(),"label":request.encoding.label()});
+            "recipe":encoding.map(|options| options.preset.description()),
+            "label":encoding.map_or_else(|| "Unchanged".into(), EncodingOptions::label)});
         let output = self
             .models
             .borrow_mut()
@@ -239,7 +226,7 @@ impl Exports {
             cache_dir: None,
             offline: true,
             buffer_bytes: COPY_BUFFER_BYTES,
-            encoding: Some(request.encoding.clone()),
+            encoding: request.encoding.clone(),
         };
         let (reply, result) = oneshot::channel();
         let thread = std::thread::Builder::new()
@@ -395,20 +382,13 @@ pub(super) fn encoding(controller: &Controller) -> Response<ResponseBody> {
             description
         })
         .collect();
-    let available = formats.iter().any(|format| format["available"] == true);
     let persistent = controller.profiles_root.is_some();
-    let reason = if !persistent {
-        Some("Enable persistent profiles to create managed Library exports.")
-    } else if !available {
-        Some("This build has no direct export encoders; enable ggml.")
-    } else {
-        None
-    };
+    let reason = (!persistent).then_some("Enable persistent profiles to create managed Library exports.");
     json_response(
         StatusCode::OK,
         json!({"formats":formats,
         "presets":EncodingPreset::ALL.iter().map(|preset| preset.description()).collect::<Vec<_>>(),
-        "container":"safetensors","memory_note":MEMORY_NOTE,"enabled":persistent && available,"disabled_reason":reason}),
+        "container":"safetensors","memory_note":MEMORY_NOTE,"enabled":persistent,"disabled_reason":reason}),
     )
 }
 
@@ -430,10 +410,21 @@ pub(super) async fn start(
             "choose a downloaded Library @alias or @alias/path",
         ));
     }
-    request
-        .encoding
-        .validate()
-        .map_err(|error| ApiError::invalid("encoding", format!("{error:#}")))?;
+    if let Some(encoding) = &request.encoding {
+        encoding
+            .validate()
+            .map_err(|error| ApiError::invalid("encoding", format!("{error:#}")))?;
+        if encoding
+            .layers
+            .as_ref()
+            .is_some_and(|layers| layers.is_empty() || layers.len() > 65536)
+        {
+            return Err(ApiError::invalid(
+                "layers",
+                "select between 1 and 65536 model layers, or use all layers",
+            ));
+        }
+    }
     let model = library::resolve_reference(controller, &request.source).await?;
     let job = controller.exports.start(controller.id("export"), request, model)?;
     Ok(json_response(StatusCode::ACCEPTED, json!({"job":job})))

@@ -60,6 +60,69 @@ function checkpointFiles() {
   };
 }
 
+// One SmolLM3 block with Q8_0 matrices, F32 norms and self-contained byte-level
+// chat assets. A Library job cannot borrow a tokenizer from --chat-assets.
+function ggufCheckpoint() {
+  const u32 = n => { const bytes = Buffer.alloc(4); bytes.writeUInt32LE(n); return bytes; };
+  const u64 = n => { const bytes = Buffer.alloc(8); bytes.writeBigUInt64LE(BigInt(n)); return bytes; };
+  const f32 = n => { const bytes = Buffer.alloc(4); bytes.writeFloatLE(n); return bytes; };
+  const text = s => Buffer.concat([u64(Buffer.byteLength(s)), Buffer.from(s)]);
+  const array = (type, items) => Buffer.concat([u32(type), u64(items.length), ...items]);
+  const pad = length => Buffer.alloc((32 - length % 32) % 32);
+  let next = 256;
+  const tokens = Array.from({ length: 256 }, (_, b) => String.fromCodePoint(
+    b < 33 || (b > 126 && b < 161) || b === 173 ? next++ : b));
+  tokens.push("<|eos|>");
+  const template = "{% for message in messages %}{{ message.content }}{% endfor %}{{ eos_token }}";
+  const fields = [
+    ["general.architecture", 8, text("smollm3")], ["tokenizer.ggml.model", 8, text("gpt2")],
+    ["tokenizer.ggml.pre", 8, text("smaug-bpe")], ["tokenizer.chat_template", 8, text(template)],
+    ["tokenizer.ggml.tokens", 9, array(8, tokens.map(text))], ["tokenizer.ggml.merges", 9, array(8, [])],
+    ["tokenizer.ggml.token_type", 9, array(5, tokens.map((_, id) => u32(id === 256 ? 3 : 1)))],
+    ["tokenizer.ggml.eos_token_id", 4, u32(256)], ["smollm3.attention.layer_norm_rms_epsilon", 6, f32(1e-6)],
+    ["smollm3.rope.freq_base", 6, f32(10000)],
+    ...Object.entries({ vocab_size: tokens.length, block_count: 1, context_length: 64, embedding_length: 32,
+      feed_forward_length: 64, "attention.head_count": 4, "attention.head_count_kv": 2, "rope.dimension_count": 8 })
+      .map(([key, n]) => [`smollm3.${key}`, 4, u32(n)])
+  ];
+  const tensors = new Map(), descriptors = [], payload = [];
+  let offset = 0;
+  function tensor(name, ...shape) {
+    const packed = shape.length === 2;
+    const bytes = packed ? Buffer.alloc(shape[0] * shape[1] / 32 * 34, tensors.size + 1) : Buffer.alloc(128, f32(1));
+    if (packed) for (let i = 0; i < bytes.length; i += 34) bytes.writeUInt16LE(0x3c00, i);
+    tensors.set(name, { shape, bytes });
+    descriptors.push(text(name), u32(shape.length), ...shape.slice().reverse().map(u64), u32(packed ? 8 : 0), u64(offset));
+    payload.push(bytes, pad(bytes.length)); offset += bytes.length + payload.at(-1).length;
+  }
+  tensor("token_embd.weight", tokens.length, 32); tensor("output_norm.weight", 32);
+  for (const norm of ["attn_norm", "ffn_norm"]) tensor(`blk.0.${norm}.weight`, 32);
+  for (const [name, rows] of Object.entries({ attn_q: 32, attn_k: 16, attn_v: 16, attn_output: 32, ffn_gate: 64, ffn_up: 64 })) {
+    tensor(`blk.0.${name}.weight`, rows, 32);
+  }
+  tensor("blk.0.ffn_down.weight", 32, 64);
+  const header = Buffer.concat([Buffer.from("GGUF"), u32(3), u64(tensors.size), u64(fields.length),
+    ...fields.flatMap(([key, type, value]) => [text(key), u32(type), value]), ...descriptors]);
+  return { file: Buffer.concat([header, pad(header.length), ...payload]), tensors, template };
+}
+
+function checkCopy(filename, source) {
+  const bytes = fs.readFileSync(filename), start = 8 + Number(bytes.readBigUInt64LE());
+  const header = JSON.parse(bytes.subarray(8, start));
+  const state = JSON.parse(header.__metadata__["clumsy.state.v1"]);
+  assert.equal(JSON.parse(state.metadata["clumsy.chat.v1"]).chat_template, source.template);
+  assert.equal(state.metadata["clumsy.encoding.recipe.v1"], undefined);
+  assert.equal(state.state.length, source.tensors.size);
+  for (const { name, encoding, shape } of state.state) {
+    const original = source.tensors.get(name), physical = header[name];
+    assert.deepEqual(shape, original.shape, name);
+    assert.equal(encoding, shape.length === 2 ? "ggml.q8_0.v1" : undefined, name);
+    assert.equal(physical.dtype, encoding ? "U8" : "F32", name);
+    const [from, to] = physical.data_offsets;
+    assert(bytes.subarray(start + from, start + to).equals(original.bytes), `${name} was not copied exactly`);
+  }
+}
+
 function archive(filename, base, selected = null, source = null) {
   const bytes = fs.readFileSync(filename), size = Number(bytes.readBigUInt64LE());
   assert(size > 0 && size < 4 * 1024 * 1024);
@@ -131,14 +194,21 @@ async function run({ api, inspect, add, finish, complete, base, root, cache, com
   const formats = await api("/api/library/encoding");
   assert.equal(formats.enabled, true);
   assert.deepEqual(formats.formats.find(format => format.id === "iq4_xs").default_tiers, ["iq4_xs", "q5_k", "q6_k"]);
+  const terminalExport = async ({ job }, timeout = 60000) => {
+    const deadline = Date.now() + timeout;
+    do {
+      job = await api(`/api/library/exports/${job.id}`);
+      if (!["running", "cancelling"].includes(job.state)) return job;
+      await pause(20);
+    } while (Date.now() < deadline);
+    assert.fail(`export did not finish: ${JSON.stringify(job)}`);
+  };
   const exportJob = async (alias, format, layers = null) => {
     const accepted = await api("/api/library/exports", { source: "@bf16", alias,
       encoding: { format, preset: "balanced", layers, tier_formats: null } }, 202);
     const start = Date.now(); await api("/health", undefined, 503);
     assert(Date.now() - start < 2000, "the HTTP listener remains responsive while export uses its worker");
-    const deadline = Date.now() + 60000;
-    let job;
-    do { job = await api(`/api/library/exports/${accepted.job.id}`); if (!["running", "cancelling"].includes(job.state)) break; await pause(20); } while (Date.now() < deadline);
+    const job = await terminalExport(accepted);
     assert.equal(job.state, "succeeded", JSON.stringify(job));
     assert.equal(job.progress.stage, "published");
     assert(job.progress.plan.tensors.some(tensor => tensor.newly_quantized));
@@ -159,14 +229,30 @@ async function run({ api, inspect, add, finish, complete, base, root, cache, com
   assert.equal(requests.length, beforeInvalid);
   checks.push("real BF16-to-native Q4/Q5/Q6 and IQ4_XS subset exports store the chosen encodings; source and protected weights survive");
 
+  const gguf = ggufCheckpoint(), file = path.join(root, "tiny.gguf");
+  fs.writeFileSync(file, gguf.file);
+  await add({ alias: "tiny", source: file, kind: "file", download: false }, 200);
+  const copy = { source: "@tiny", alias: "tiny-copy" };
+  const copied = await terminalExport(await api("/api/library/exports", copy, 202));
+  assert.equal(copied.state, "succeeded", JSON.stringify(copied));
+  assert.equal(copied.encoding, null);
+  assert.equal(copied.progress.stage, "published");
+  assert.equal(copied.progress.completed_tensors, gguf.tensors.size);
+  assert.equal(copied.progress.quantized_tensors, 0);
+  await api("/api/library/exports", copy, 400);
+  const rejected = await terminalExport(await api("/api/library/exports", { source: "@tiny", alias: "tiny-encoded",
+    encoding: { format: "q8_0", preset: "uniform" } }, 202));
+  assert.equal(rejected.state, "failed");
+  assert.match(rejected.error, /GGUF export requires unchanged weights/);
+  const items = (await api("/api/library")).items;
+  assert.equal(items.find(item => item.id === rejected.alias).local_path, null);
+  checkCopy(items.find(item => item.id === copied.alias).local_path, gguf);
+  assert(fs.readFileSync(file).equals(gguf.file));
+  checks.push("complete GGUF exports preserve all packed and dense weights and chat template; no overwrite or re-encoding");
+
   const cancellation = await api("/api/library/exports", { source: "@bf16", alias: "cancelled-copy", encoding: { format: "q8_0", preset: "uniform" } }, 202);
   await api(`/api/library/exports/${cancellation.job.id}/cancel`, {});
-  let cancelled;
-  for (let attempt = 0; attempt < 2000; attempt++) {
-    cancelled = await api(`/api/library/exports/${cancellation.job.id}`);
-    if (!["running", "cancelling"].includes(cancelled.state)) break;
-    await pause(10);
-  }
+  const cancelled = await terminalExport(cancellation, 20000);
   assert(["cancelled", "succeeded"].includes(cancelled.state), JSON.stringify(cancelled));
   const cancelledEntry = (await api("/api/library")).items.find(item => item.id === "cancelled-copy");
   if (cancelled.state === "cancelled") assert.equal(cancelledEntry.local_path, null, "cancelled output never publishes a partial bundle");
@@ -223,7 +309,9 @@ async function browserReview(base, root) {
     assert(!response.headers()["content-security-policy"].includes("unsafe-"));
     await page.waitForFunction(() => window.Alpine && Alpine.$data(document.body).connected && !Alpine.$data(document.body).libraryLoading);
     const card = alias => page.locator("#library-panel .library-card").filter({ has: page.getByRole("heading", { name: alias, exact: true }) });
-    await card("bf16").getByRole("button", { name: "Quantize…", exact: true }).click();
+    await card("bf16").getByRole("button", { name: "Export…", exact: true }).click();
+    await page.waitForFunction(() => !Alpine.$data(document.body).encodingLoading);
+    assert.equal(await page.locator("#export-format").inputValue(), "q8_0");
     await page.locator("#export-format").selectOption("iq4_xs"); await page.locator("#export-policy").selectOption("balanced");
     const dialog = page.locator("#library-export-dialog");
     assert.match(await dialog.locator(".encoding-summary").innerText(), /IQ4_XS.*Q5_K.*Q6_K/);
@@ -231,7 +319,16 @@ async function browserReview(base, root) {
     await page.setViewportSize({ width: 390, height: 844 });
     assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
     await page.screenshot({ path: path.join(root, "compiled-encoding-mobile.png") });
-    await dialog.getByRole("button", { name: "Cancel", exact: true }).click();
+    await page.locator("#export-all-layers").uncheck();
+    await page.locator("#export-format").selectOption("copy");
+    assert.equal(await page.locator("#export-policy").isVisible(), false);
+    assert.equal(await page.locator("#export-layers").isDisabled(), true);
+    assert.equal(await page.locator("#export-alias").inputValue(), "bf16-copy");
+    await page.locator("#export-alias").fill("ui-copy");
+    const posted = page.waitForRequest(request => request.method() === "POST" && request.url() === base + "/api/library/exports");
+    await page.locator("#start-library-export").click();
+    assert.deepEqual((await posted).postDataJSON(), { source: "@bf16", alias: "ui-copy" });
+    await card("ui-copy").getByText("On server", { exact: true }).waitFor();
     await page.setViewportSize({ width: 1440, height: 1000 });
     await page.locator(".export-job").filter({ has: page.getByRole("heading", { name: "balanced", exact: true }) })
       .getByRole("button", { name: "Tensor plan and details", exact: true }).click();

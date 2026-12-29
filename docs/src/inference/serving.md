@@ -1485,8 +1485,10 @@ or save serving profiles.
 
 With `ggml`, the CLI and server can copy a complete GGUF inventory into a
 native bundle without re-encoding. The model must declare every weight and
-have compatible chat assets. Omit `--quantize-weight`; partial GGUF copies
-and re-encoding are rejected, including when progress reporting is enabled.
+have compatible chat assets. Omit `--quantize-weight` on the CLI. In the
+[Library](model-library.md#export-to-a-new-alias), choose **Copy unchanged**
+and use a source with embedded chat assets. Partial GGUF copies and
+re-encoding are rejected, including when progress reporting is enabled.
 
 For a complete Qwen3.5 or causal Gemma4 E2B image bundle, pass `export --images`.
 This loads and includes its declared visual weights, immutable constants and

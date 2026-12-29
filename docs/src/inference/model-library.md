@@ -107,14 +107,18 @@ also maps common ComfyUI folder roles to the corresponding Clumsy component and
 weight fields. Those folder roles do not imply encoding compatibility; see the
 [image component guide](image-generation.md).
 
-## Quantize to a new alias
+## Export to a new alias
 
-Choose **Quantize** on an available source, then enter a new output alias. The
-result is a native safetensors bundle containing encoded tensors, model
-configuration and chat assets. Its container stays safetensors regardless of the
-chosen block codecs. The source files remain unchanged.
+Choose **Export** on an available source, then enter a new output alias. The
+result is a native safetensors bundle containing weights, model configuration
+and chat assets. The source files remain unchanged.
 
-Choose a **Base encoding** separately from its **policy**:
+Under **Base encoding**, choose **Copy unchanged** to preserve all weight
+encodings. For GGUF this is the only option: use a `ggml` build and a complete
+text model with a supported embedded tokenizer and chat template. The Library
+does not write GGUF or accept a separate chat assets directory.
+
+To quantize instead, choose a base codec and a **Tensor policy**:
 
 - **Uniform** applies the base codec to eligible dense BF16 projections.
 - **Balanced** increases precision across the early, middle and late thirds of
@@ -243,7 +247,7 @@ merely because a physical GPU is installed.
 | `GET /api/sources/complete` | Complete aliases, local server paths or Hub repository paths |
 | `POST /api/sources/normalize` | Normalize a copied Hub location without network access |
 | `GET /api/library/encoding` | Available direct encoders, policies, tiers and export requirements |
-| `GET` / `POST /api/library/exports` | Observe or start a conversion to a new alias |
+| `GET` / `POST /api/library/exports` | Observe or start an export to a new alias. For an unchanged copy, omit `encoding` or set it to `null`, e.g. `{"source":"@model","alias":"model-copy"}` |
 | `GET /api/library/exports/{id}` | Conversion status and detailed tensor plan |
 | `POST /api/library/exports/{id}/cancel` | Request cancellation before publication |
 | `POST /api/library/removal-plan` | Preview selected-file retention and reclaimable bytes |

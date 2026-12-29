@@ -1,6 +1,6 @@
 "use strict";
 // Focused HTTP acceptance for the Library owner. The only upstream is this
-// process's loopback mock. --followup-only adds one small generated BF16 model
+// process's loopback mock. --followup-only adds small generated BF16 and GGUF models
 // to exercise native export and cache cleanup through the real HTTP handlers.
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
