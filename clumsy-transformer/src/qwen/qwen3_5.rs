@@ -423,6 +423,8 @@ pub(super) static ARCHITECTURE: Architecture = Architecture {
     model_type: "qwen3_5_text",
     capabilities: ModelCapabilities {
         training: true,
+        activation_checkpointing: true,
+        projection_encoding: true,
         generation: true,
         default_kv_format: KvFormat::BUILD_DEFAULT,
         inference_adapters: true,
@@ -446,6 +448,9 @@ impl crate::ArchiveConfig for Config {
     }
 }
 impl ModelConfig for Config {
+    fn layer_count(&self) -> usize {
+        self.decoder.num_hidden_layers
+    }
     fn adopt_mtp(
         &self,
         target: &mut SourceArchive<'_>,

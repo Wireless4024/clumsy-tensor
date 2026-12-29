@@ -48,10 +48,8 @@ pub(super) fn scope(decoder: &str, module: &str) -> String {
 }
 
 fn projection(scope: &str) -> Result<&str> {
-    let path = scope
-        .strip_prefix(HfTextTower::CausalLm.prefix())
-        .or_else(|| scope.strip_prefix(HfTextTower::ConditionalGeneration.prefix()))
-        .with_context(|| format!("unknown Qwen text namespace: {scope}"))?;
+    let path =
+        crate::pretrained::text_layer_path(scope).with_context(|| format!("unknown Qwen text namespace: {scope}"))?;
     let (index, module) = path
         .split_once('.')
         .with_context(|| format!("missing layer or projection: {scope}"))?;

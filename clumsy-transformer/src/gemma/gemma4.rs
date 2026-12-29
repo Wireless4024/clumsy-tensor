@@ -509,6 +509,8 @@ pub(super) static ARCHITECTURE: Architecture = Architecture {
     model_type: "gemma4_text",
     capabilities: ModelCapabilities {
         training: true,
+        activation_checkpointing: true,
+        projection_encoding: true,
         generation: true,
         inference_adapters: true,
         ..ModelCapabilities::INFERENCE_ONLY
@@ -531,6 +533,9 @@ impl crate::ArchiveConfig for Config {
     }
 }
 impl ModelConfig for Config {
+    fn layer_count(&self) -> usize {
+        self.attention.num_hidden_layers
+    }
     fn adopt_mtp(
         &self,
         target: &mut SourceArchive<'_>,

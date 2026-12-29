@@ -238,6 +238,8 @@ pub(super) static ARCHITECTURE: Architecture = Architecture {
     model_type: "smollm3",
     capabilities: ModelCapabilities {
         training: true,
+        activation_checkpointing: false,
+        projection_encoding: true,
         resident_placement: true,
         default_kv_format: KvFormat::BUILD_DEFAULT,
         packed_weights: true,
@@ -264,6 +266,9 @@ impl From<Config> for TransformerConfig {
     }
 }
 impl ModelConfig for Config {
+    fn layer_count(&self) -> usize {
+        self.decoder.num_hidden_layers
+    }
     fn adopt_mtp(
         &self,
         target: &mut SourceArchive<'_>,

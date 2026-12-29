@@ -456,7 +456,7 @@ async fn activation_checkpointing_rejects_a_model_without_block_replay() -> Resu
     .err()
     .expect("SmolLM3 has no checkpointed blocks");
     assert!(
-        format!("{error:#}").contains("activation checkpointing requires resident Qwen3.5 or Gemma 4"),
+        format!("{error:#}").contains("activation checkpointing requires resident LoRA training"),
         "{error:#}"
     );
     Ok(())

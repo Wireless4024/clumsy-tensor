@@ -537,12 +537,12 @@ impl ModelLoadOptions {
         }
         if self.activation_checkpointing {
             ensure!(
-                (config.downcast_ref::<crate::qwen::qwen3_5::Config>().is_some()
-                    || config.downcast_ref::<crate::gemma::gemma4::Config>().is_some())
+                capabilities.activation_checkpointing
                     && self.mode == LoadMode::Training
                     && adapted
                     && self.weight_streaming.is_none(),
-                "activation checkpointing requires resident Qwen3.5 or Gemma 4 LoRA training"
+                "activation checkpointing requires resident LoRA training on a supported architecture (got {})",
+                config.architecture()
             );
         }
         ensure!(
