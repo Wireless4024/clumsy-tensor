@@ -30,8 +30,8 @@ pub(super) fn null_clear() -> Value {
 }
 
 pub(super) fn device(_: &mut SchemaGenerator) -> Schema {
-    json_schema!({"type":"string", "title":"Device", "pattern":"^\\s*(cpu|(cuda|hip)(\\([0-9]+\\))?)\\s*$",
-        "description":"cpu, cuda(index), or hip(index). Loading checks build support and available memory.",
+    json_schema!({"type":"string", "title":"Device", "pattern":"^\\s*(cpu|(cuda|hip)(:[0-9]+|\\([0-9]+\\))?)\\s*$",
+        "description":"cpu, cuda or hip. GPU indices accept cuda:0 or cuda(0), likewise for hip. Loading checks build support and available memory.",
         "x-widget":"device"})
 }
 pub(super) fn kv(_: &mut SchemaGenerator) -> Schema {
