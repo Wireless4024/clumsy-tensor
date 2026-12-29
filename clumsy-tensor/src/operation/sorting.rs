@@ -104,20 +104,21 @@ async fn typed<T: TensorElement + RowSortKernel>(
     let cols = source.layout().dim(source.layout().rank() - 1);
     let rows = source.numel().checked_div(cols).unwrap_or(0);
     let large_rows = rows != 0 && cols > large::RUN_COLS as usize;
-    let allocation = if indices
-        && large_rows
-        && let Some(entries) = T::LARGE_ARGSORT
-    {
-        launch_large(&source, bytes, entries, rows, cols, sort, operation)?
-    } else if !indices
-        && large_rows
-        && let Some(entries) = T::LARGE_KEYS
-    {
-        launch_large(&source, bytes, entries, rows, cols, sort, operation)?
-    } else if indices {
-        return single(&source, T::ARGSORT, rows, cols, sort).await;
+    // Dynamic providers receive a single ordinary packet; only built-in
+    // owners can bind the scratch shared by the ordered merge dispatches.
+    #[cfg(feature = "dynamic")]
+    let large_rows = large_rows && !matches!(source.device(), crate::DeviceRef::Dynamic(_));
+    if !large_rows {
+        return if indices {
+            single(&source, T::ARGSORT, rows, cols, sort).await
+        } else {
+            single(&source, T::KEYS, rows, cols, sort).await
+        };
+    }
+    let allocation = if indices {
+        launch_large(&source, bytes, T::LARGE_ARGSORT, rows, cols, sort, operation)?
     } else {
-        return single(&source, T::KEYS, rows, cols, sort).await;
+        launch_large(&source, bytes, T::LARGE_KEYS, rows, cols, sort, operation)?
     };
     Tensor::from_storage(
         // SAFETY: the large-row pipeline initializes all seed runs, then reads only
@@ -159,12 +160,18 @@ fn launch_large<T: Copy, U: Copy>(
     operation: &'static str,
 ) -> Result<crate::storage::Allocation> {
     let plan = large::Plan::new(entries, rows, cols, sort)?;
-    family::launch_dispatches(
+    let mut scratch = None;
+    family::launch_with_scratch(
         family::Family::Data,
         &[source],
         bytes,
         &[],
-        bytes,
+        |device| {
+            // The intermediate stores only U scalars, not over-aligned kernel workspace.
+            let block = scratch.insert(crate::pool::allocate(bytes, device)?);
+            anyhow::ensure!(block.alignment() >= align_of::<U>(), "misaligned row sort scratch");
+            Ok(Some(block.allocation_mut()))
+        },
         operation,
         |p, output, _, scratch| Ok(plan.bind(p[0] as *const T, output as *mut U, scratch as *mut U)),
     )

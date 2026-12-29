@@ -30,9 +30,10 @@ use clumsy_compute::{
 use clumsy_kernels::data::dropout::{
     DropoutArgs,
     DropoutKernel,
-    backward::{
-        BackwardArgs,
-        BackwardKernel,
+    projected::{
+        AccumulateKernel,
+        ProjectedArgs,
+        ProjectedKernel,
     },
 };
 use std::cell::Cell;
@@ -102,7 +103,28 @@ impl DropoutReplay {
             scale: scale.conv::<T::Compute>(),
         }
     }
-    async fn write<T: TensorElement + BackwardKernel>(
+    // A view changes only the source address. Forward, replay and detached
+    // gradients share the same projection bounds and packing fallback.
+    async fn source(&self, input: &Tensor) -> Result<(Tensor, Axes<4>)> {
+        let layout = input.layout();
+        if self.probability == 1. || layout.is_contiguous() {
+            // Drop-all writes +0 without reading even a strided source.
+            return Ok((input.clone(), Axes::flat()));
+        }
+        #[cfg(feature = "dynamic")]
+        if matches!(input.device(), crate::DeviceRef::Dynamic(_)) {
+            return Ok((input.contiguous().await?, Axes::flat()));
+        }
+        match PreparedAxes::normalized::<{ Axes::<4>::CAPACITY }>(
+            layout,
+            |i| [layout.stride(i)],
+            |dims, strides| Axes::inline(dims, strides, Dividers::CountAndSpans),
+        )? {
+            PreparedAxes::Inline(axes) if axes.has_narrow_dividers() => Ok((input.clone(), axes)),
+            _ => Ok((input.contiguous().await?, Axes::flat())),
+        }
+    }
+    async fn write<T: TensorElement + AccumulateKernel>(
         &self,
         grad: &Tensor,
         axes: Axes<4>,
@@ -126,12 +148,15 @@ impl DropoutReplay {
                     })
                     .await;
             }
-            Kernel::new(&owner, &clumsy_kernels::DATA, &T::BACKWARD)
+            let entry = match mode {
+                WriteMode::Overwrite => T::PROJECTED,
+                WriteMode::Add => T::ACCUMULATE,
+            };
+            Kernel::new(&owner, &clumsy_kernels::DATA, &entry)
                 .write_into(&[grad], &mut [target], &[], &(), |i, o, _| {
-                    Ok(BackwardArgs {
+                    Ok(ProjectedArgs {
                         replay: self.packet(i[0].dense::<T>()?, o[0].dense()?, self.stream),
                         axes,
-                        add: u32::from(mode == WriteMode::Add),
                     })
                 })
                 .await
@@ -183,15 +208,11 @@ impl DropoutReplay {
         } else {
             None
         };
-        let source = if self.probability == 1. {
-            // The kernel writes +0 without reading even a strided source.
-            input.clone()
-        } else {
-            input.contiguous().await?
-        };
+        let (source, axes) = self.source(input).await?;
         let rng = rng.filter(|_| self.len != 0 && self.probability < 1.);
-        async fn run<T: TensorElement + DropoutKernel>(
+        async fn run<T: TensorElement + ProjectedKernel>(
             input: &Tensor,
+            axes: Axes<4>,
             replay: &DropoutReplay,
             rng: Option<&Rng>,
         ) -> Result<(Tensor, DropoutReplay)>
@@ -234,6 +255,20 @@ impl DropoutReplay {
                         .await?
                     }
                 }
+                _ if !axes.is_contiguous() => family::launch_fallible(
+                    family::Family::Data,
+                    &[input],
+                    family::output_bytes(input.numel(), size_of::<T>())?,
+                    &[],
+                    T::PROJECTED,
+                    "dropout",
+                    |p, out, _| {
+                        Ok(ProjectedArgs {
+                            replay: replay.packet(p[0] as *const T, out as *mut T, reserve()?),
+                            axes,
+                        })
+                    },
+                )?,
                 _ => family::launch_fallible(
                     family::Family::Data,
                     &[input],
@@ -245,7 +280,7 @@ impl DropoutReplay {
                 )?,
             };
             let result = Tensor::from_storage(
-                // SAFETY: both launches write all len values, including +0
+                // SAFETY: all entries write all len values, including +0
                 // for discarded lanes, before publication on the input owner.
                 unsafe { Storage::initialized(T::DTYPE, a) },
                 layout,
@@ -260,10 +295,10 @@ impl DropoutReplay {
             ))
         }
         let (result, replay) = match input.dtype() {
-            DType::F32 => run::<f32>(&source, self, rng).await,
-            DType::F64 => run::<f64>(&source, self, rng).await,
-            DType::F16 => run::<crate::F16>(&source, self, rng).await,
-            DType::BF16 => run::<crate::BF16>(&source, self, rng).await,
+            DType::F32 => run::<f32>(&source, axes, self, rng).await,
+            DType::F64 => run::<f64>(&source, axes, self, rng).await,
+            DType::F16 => run::<crate::F16>(&source, axes, self, rng).await,
+            DType::BF16 => run::<crate::BF16>(&source, axes, self, rng).await,
             _ => unreachable!(),
         }?;
         let result = if let Some(gradient) = gradient {
@@ -313,19 +348,7 @@ impl crate::operation::record::SingleRule<1> for DropoutBackward {
                 .contribute(0, Contribution::Value(self.replay.apply(grad).await?))
                 .await;
         }
-        let layout = grad.layout();
-        let (grad, axes) = if self.replay.probability == 1. || layout.is_contiguous() {
-            (grad.clone(), Axes::flat())
-        } else {
-            match PreparedAxes::normalized::<{ Axes::<4>::CAPACITY }>(
-                layout,
-                |i| [layout.stride(i)],
-                |dims, strides| Axes::inline(dims, strides, Dividers::CountAndSpans),
-            )? {
-                PreparedAxes::Inline(axes) if axes.has_narrow_dividers() => (grad.clone(), axes),
-                _ => (grad.contiguous().await?, Axes::flat()),
-            }
-        };
+        let (grad, axes) = self.replay.source(grad).await?;
         sink.write(0, async |target, mode| match grad.dtype() {
             DType::F32 => self.replay.write::<f32>(&grad, axes, target, mode).await,
             DType::F64 => self.replay.write::<f64>(&grad, axes, target, mode).await,

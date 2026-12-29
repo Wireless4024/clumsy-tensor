@@ -523,6 +523,36 @@ pub(crate) fn launch_dispatches_retained<A, P: IntoIterator<Item = (TypedKernel<
     operation: &'static str,
     bind: impl Fn(&[usize], usize, usize, usize) -> Result<P>,
 ) -> Result<(Allocation, Option<Allocation>)> {
+    let mut scratch = None;
+    let output = launch_with_scratch(
+        family,
+        inputs,
+        bytes,
+        metadata,
+        |device| {
+            if scratch_bytes != 0 {
+                scratch = Some(Allocation::new(scratch_bytes, device)?);
+            }
+            Ok(scratch.as_mut())
+        },
+        operation,
+        bind,
+    )?;
+    Ok((output, scratch))
+}
+
+/// Request the caller's scratch on the output owner after output allocation.
+/// Keep its exclusive write guard across every pass, including reads of previous
+/// passes. A temporary can then return to its stream's pool without a host wait.
+pub(crate) fn launch_with_scratch<'a, A, P: IntoIterator<Item = (TypedKernel<A>, A)>>(
+    family: Family,
+    inputs: &[&Tensor],
+    bytes: usize,
+    metadata: &[u64],
+    scratch: impl FnOnce(crate::DeviceRef<'_>) -> Result<Option<&'a mut Allocation>>,
+    operation: &'static str,
+    bind: impl Fn(&[usize], usize, usize, usize) -> Result<P>,
+) -> Result<Allocation> {
     for input in &inputs[1..] {
         if !input.device().same_device(&inputs[0].device()) {
             return Err(anyhow::Error::new(TensorError::BackendMismatch).context(operation));
@@ -550,29 +580,26 @@ pub(crate) fn launch_dispatches_retained<A, P: IntoIterator<Item = (TypedKernel<
                 })
                 .collect::<core::result::Result<Vec<_>, _>>()?;
             let mut output = crate::CpuAllocation::new(bytes, 64)?;
-            let mut scratch = if scratch_bytes == 0 {
-                None
-            } else {
-                Some(crate::CpuAllocation::new(scratch_bytes, 64)?)
-            };
+            let scratch = scratch(crate::DeviceRef::Cpu)?
+                .map(|a| a.cpu_mut(operation))
+                .transpose()?;
             let passes = required_passes(bind(
                 &addresses,
                 output.as_mut_ptr() as usize,
                 metadata.as_ptr() as usize,
-                scratch.as_mut().map_or(0, |v| v.as_mut_ptr() as usize),
+                scratch.map_or(0, |v| v.as_mut_ptr() as usize),
             )?)?;
             // SAFETY: the dispatched arguments are whatever `bind` built from the inputs' guarded element
             // addresses, the fresh `bytes`-sized output, the metadata and the scratch; the entries stay in
             // bounds only if the caller derived extents and strides from the validated layouts and the sizes
-            // it passed here, which every caller of `launch_dispatches` does (`launch_fallible`, hence
-            // `launch` and dropout; the reduce extremes and row normalization; indexing). The guards
-            // outlive the dispatch.
+            // it passed here. Row sort, for example, binds two disjoint output-sized buffers
+            // and initializes each run before merging. The guards outlive the dispatch.
             unsafe {
                 for (entry, args) in passes {
                     entry.dispatch(args);
                 }
             }
-            Ok((Allocation::Cpu(output), scratch.map(Allocation::Cpu)))
+            Ok(Allocation::Cpu(output))
         }
         #[cfg(feature = "cuda")]
         Allocation::Cuda(first) => {
@@ -581,13 +608,9 @@ pub(crate) fn launch_dispatches_retained<A, P: IntoIterator<Item = (TypedKernel<
             let stream = device.stream();
             let mut output = crate::CudaAllocation::new(bytes, device)?;
             if bytes == 0 {
-                return Ok((Allocation::Cuda(output), None));
+                return Ok(Allocation::Cuda(output));
             }
-            let mut scratch = if scratch_bytes == 0 {
-                None
-            } else {
-                Some(crate::CudaAllocation::new(scratch_bytes, device)?)
-            };
+            let scratch = scratch(crate::DeviceRef::Cuda(device))?;
             device.context().bind_to_thread()?;
             let uploaded = if metadata.is_empty() {
                 None
@@ -612,8 +635,9 @@ pub(crate) fn launch_dispatches_retained<A, P: IntoIterator<Item = (TypedKernel<
                     Some(data) => data.device_ptr(stream)?,
                     None => (0, UseGuard::empty()),
                 };
-                let (scratch_address, _scratch_guard) = match &mut scratch {
-                    Some(data) => data.write(),
+                let (scratch_address, _scratch_guard) = match scratch {
+                    Some(Allocation::Cuda(data)) => data.write(),
+                    Some(_) => return Err(TensorError::BackendMismatch.into()),
                     None => (0, UseGuard::empty()),
                 };
                 let passes = bind(
@@ -630,7 +654,7 @@ pub(crate) fn launch_dispatches_retained<A, P: IntoIterator<Item = (TypedKernel<
                 })?;
             }
             device.context().check_err()?;
-            Ok((Allocation::Cuda(output), scratch.map(Allocation::Cuda)))
+            Ok(Allocation::Cuda(output))
         }
         #[cfg(feature = "hip")]
         Allocation::Hip(first) => {
@@ -639,13 +663,9 @@ pub(crate) fn launch_dispatches_retained<A, P: IntoIterator<Item = (TypedKernel<
             let stream = device.stream();
             let mut output = crate::HipAllocation::new(bytes, device)?;
             if bytes == 0 {
-                return Ok((Allocation::Hip(output), None));
+                return Ok(Allocation::Hip(output));
             }
-            let mut scratch = if scratch_bytes == 0 {
-                None
-            } else {
-                Some(crate::HipAllocation::new(scratch_bytes, device)?)
-            };
+            let scratch = scratch(crate::DeviceRef::Hip(device))?;
             device.context().bind_to_thread()?;
             let uploaded = if metadata.is_empty() {
                 None
@@ -668,8 +688,9 @@ pub(crate) fn launch_dispatches_retained<A, P: IntoIterator<Item = (TypedKernel<
                     Some(data) => data.device_ptr(stream)?,
                     None => (0, UseGuard::empty()),
                 };
-                let (scratch_address, _scratch_guard) = match &mut scratch {
-                    Some(data) => data.write(),
+                let (scratch_address, _scratch_guard) = match scratch {
+                    Some(Allocation::Hip(data)) => data.write(),
+                    Some(_) => return Err(TensorError::BackendMismatch.into()),
                     None => (0, UseGuard::empty()),
                 };
                 let passes = bind(
@@ -686,7 +707,7 @@ pub(crate) fn launch_dispatches_retained<A, P: IntoIterator<Item = (TypedKernel<
                 })?;
             }
             device.context().check_err()?;
-            Ok((Allocation::Hip(output), scratch.map(Allocation::Hip)))
+            Ok(Allocation::Hip(output))
         }
         #[cfg(feature = "dynamic")]
         Allocation::Dynamic(value) => Err(clumsy_kernels::backend::UnsupportedOperation {

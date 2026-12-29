@@ -457,9 +457,10 @@ async fn dropout_contract(device: Device) -> Result<()> {
     );
     assert_eq!(rng.position(), 1);
     let seed = Tensor::from_slice_on(&vec![0.25f64; 259], &[7, 37], &device).await?;
-    let grads = backward(&y, Some(&seed), BackwardMode::Detached).await?;
+    let mut grads = backward(&y, Some(&seed), BackwardMode::Detached).await?;
+    let first = host(grads.get(&x)?.unwrap()).await?;
     close(
-        &host(grads.get(&x).unwrap().unwrap()).await?,
+        &first,
         &keep
             .iter()
             .map(|k| if *k { 0.25 / (1. - 0.3) } else { 0. })
@@ -471,6 +472,14 @@ async fn dropout_contract(device: Device) -> Result<()> {
         to_le_bytes(graph.get(&x)?.unwrap()).await?,
         to_le_bytes(grads.get(&x)?.unwrap()).await?
     );
+    // The transposed input as cotangent must add exactly the forward value.
+    grads.accumulate(&y, Some(&x.detach())).await?;
+    let sum = first
+        .into_iter()
+        .zip(host(&y).await?)
+        .map(|(a, b)| a + b)
+        .collect::<Vec<_>>();
+    assert_eq!(host(grads.get(&x)?.unwrap()).await?, sum);
     assert_eq!(rng.position(), 1);
     let (_, next) = rng.clone().dropout(&x, 0.3).await?;
     assert_eq!(next.stream(), 1);
@@ -525,21 +534,24 @@ async fn dropout_contract(device: Device) -> Result<()> {
     let seed = pairs.view(DynLayout::strided(&[5], &[2])?, 1)?;
     let opposite = pairs.view(DynLayout::strided(&[5], &[2])?, 2)?;
     for dtype in [DType::F16, DType::BF16] {
-        let input = Tensor::from_slice_on(&[0.2f32, 0.4, 0.6, 0.8, 1.], &[5], &device)
+        // Both the view origin and step matter. An ignored one reads a guard.
+        let input = Tensor::from_slice_on(&[99f32, 0.2, 99., 0.4, 99., 0.6, 99., 0.8, 99., 1.], &[10], &device)
             .await?
             .to_dtype(dtype)
             .await?
+            .view(DynLayout::strided(&[5], &[2])?, 1)?
             .with_grad()?;
         let narrow_rng = Rng::new(31);
         let (actual, token) = narrow_rng.dropout(&input, 0.3).await?;
+        assert!(actual.layout().is_contiguous());
         let expected = token
-            .apply(&input.detach().to_dtype(DType::F32).await?)
+            .apply(&input.detach().contiguous().await?.to_dtype(DType::F32).await?)
             .await?
             .to_dtype(dtype)
             .await?;
         assert_eq!(to_le_bytes(&actual).await?, to_le_bytes(&expected).await?);
 
-        let expected = to_le_bytes(&token.apply(&seed).await?).await?;
+        let expected = to_le_bytes(&token.apply(&seed.contiguous().await?).await?).await?;
         let mut store = GradStore::new();
         store.accumulate(&actual, Some(&opposite)).await?;
         let held = store.get(&input)?.unwrap().clone();

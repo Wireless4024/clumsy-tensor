@@ -7,13 +7,15 @@ use crate::{
     GpuBackend,
     Result,
 };
-#[cfg(any(feature = "cuda", feature = "hip"))]
-use alloc::collections::VecDeque;
 use alloc::{
     borrow::Cow,
     rc::Rc,
-    vec,
     vec::Vec,
+};
+#[cfg(any(feature = "cuda", feature = "hip"))]
+use alloc::{
+    collections::VecDeque,
+    vec,
 };
 use clumsy_compute::memory::MemoryValue;
 use clumsy_runtime::buf::{
@@ -26,12 +28,10 @@ use core::{
         Cell,
         RefCell,
     },
-    ffi::{
-        CStr,
-        c_void,
-    },
+    ffi::CStr,
     fmt,
     marker::PhantomData,
+    mem::ManuallyDrop,
     ops::Range,
 };
 mod capture;
@@ -537,16 +537,18 @@ impl<B: GpuBackend> Stream<B> {
         }
         let bytes = size_of_val(values);
         if bytes != 0 {
-            let stage = HostStage::<B>::new(&self.device, bytes)?;
-            unsafe {
-                core::ptr::copy_nonoverlapping(values.as_ptr().cast::<u8>(), stage.raw.cast(), bytes);
-            }
+            let mut stage = ManuallyDrop::new(HostStage::<B, T>::new(&self.device, values.len())?);
+            // Copy the representation without calling user Clone code after the access check.
+            let src = stage.values.spare_capacity_mut()[..values.len()]
+                .write_copy_of_slice(values)
+                .as_ptr()
+                .cast();
             let copied = crate::profiling::copy(self, true, bytes, || unsafe {
-                B::htod(&self.device.native, self.raw, output.address(), stage.raw, bytes)
+                B::htod(&self.device.native, self.raw, output.address(), src, bytes)
             });
             let completed = self.synchronize_raw();
-            if completed.is_err() {
-                core::mem::forget(stage);
+            if completed.is_ok() {
+                drop(ManuallyDrop::into_inner(stage));
             }
             copied?;
             completed?;
@@ -554,22 +556,27 @@ impl<B: GpuBackend> Stream<B> {
         }
         Ok(())
     }
-    /// Read initialized device values, completing the host destination before return.
-    pub fn memcpy_dtoh<T: MemoryValue>(self: &Rc<Self>, source: &Buffer<B, T>, output: &mut [T]) -> Result<()> {
+    fn readback_address<T: MemoryValue>(self: &Rc<Self>, source: &Buffer<B, T>, len: usize) -> Result<u64> {
         source.check_stream(self)?;
-        if output.len() > source.len {
+        if len > source.len {
             return Err(Error::Invalid("GPU readback exceeds the source view"));
         }
         source.allocation.access.check(
             Access::Read,
-            core::slice::from_ref(&(source.offset..source.offset + size_of_val(output))),
+            core::slice::from_ref(&(source.offset..source.offset + len * size_of::<T>())),
         )?;
-        unsafe { self.download_raw(source.address(), output.as_mut_ptr().cast(), size_of_val(output)) }
+        Ok(source.address())
     }
-    pub fn clone_dtoh<T: MemoryValue + Default>(self: &Rc<Self>, source: &Buffer<B, T>) -> Result<Vec<T>> {
-        let mut output = vec![T::default(); source.len];
-        self.memcpy_dtoh(source, &mut output)?;
-        Ok(output)
+    /// Read initialized device values, completing the host destination before return.
+    pub fn memcpy_dtoh<T: MemoryValue>(self: &Rc<Self>, source: &Buffer<B, T>, output: &mut [T]) -> Result<()> {
+        let address = self.readback_address(source, output.len())?;
+        unsafe { self.download_raw(address, output.as_mut_ptr().cast(), size_of_val(output)) }
+    }
+    /// Read a whole view into a new vector, blocking until its stream has filled it.
+    pub fn clone_dtoh<T: MemoryValue>(self: &Rc<Self>, source: &Buffer<B, T>) -> Result<Vec<T>> {
+        let address = self.readback_address(source, source.len)?;
+        // The checked view retains initialized T values on this stream.
+        unsafe { self.download_vec(address, source.len) }
     }
     /// Await readback into owned staging, then copy into the borrowed destination.
     /// A destination that one staging slot holds is untouched unless the read
@@ -689,30 +696,43 @@ impl<B: GpuBackend> Stream<B> {
     /// The readable device extent belongs to this stream, dst is writable for
     /// bytes, and the resulting bytes must satisfy any subsequently exposed type.
     pub unsafe fn download_raw(&self, source: u64, dst: *mut u8, bytes: usize) -> Result<()> {
+        // Never give the driver a borrowed destination that could escape on a failed wait.
+        let stage = unsafe { self.download_vec::<u8>(source, bytes)? };
+        if bytes != 0 {
+            unsafe { core::ptr::copy_nonoverlapping(stage.as_ptr(), dst, bytes) };
+        }
+        Ok(())
+    }
+    /// Block until this stream has read `len` values into their final host vector.
+    /// Unlike [`Self::download_raw`], no copy out of a staging buffer is needed.
+    /// The native driver may still stage pageable memory internally.
+    ///
+    /// # Safety
+    /// `source` must remain readable on this stream for `len` initialized, valid
+    /// `T` representations, including all required ordering and access guards.
+    pub unsafe fn download_vec<T: MemoryValue>(&self, source: u64, len: usize) -> Result<Vec<T>> {
+        let bytes = extent::<T>(len)?;
         self.device.bind_to_thread()?;
         if bytes == 0 {
-            return Ok(());
+            return Ok(Vec::new());
         }
         if self.is_capturing()? {
             return Err(Error::Unsupported(
                 "host readback during native graph capture is not supported",
             ));
         }
-        let stage = HostStage::<B>::new(&self.device, bytes)?;
+        let mut stage = ManuallyDrop::new(HostStage::<B, T>::new(&self.device, len)?);
+        let dst = stage.values.as_mut_ptr().cast();
         let copied = crate::profiling::copy(self, false, bytes, || unsafe {
-            B::dtoh(&self.device.native, self.raw, stage.raw, source, bytes)
+            B::dtoh(&self.device.native, self.raw, dst, source, bytes)
         });
-        let completed = self.synchronize_raw();
-        if let Err(error) = completed {
-            core::mem::forget(stage);
-            return Err(error);
-        }
+        self.synchronize_raw()?;
+        let mut values = ManuallyDrop::into_inner(stage).values;
         copied?;
         self.device.check_err()?;
-        unsafe {
-            core::ptr::copy_nonoverlapping(stage.raw.cast::<u8>(), dst, bytes);
-        }
-        Ok(())
+        // Only a successful submission and wait initialize the complete spare extent.
+        unsafe { values.set_len(len) };
+        Ok(values)
     }
     /// Capture the work already submitted, not arbitrary future submissions.
     /// The device retains up to 32 idle handles across its streams after observed completion.
@@ -766,27 +786,20 @@ impl<B: GpuBackend> Drop for Stream<B> {
     }
 }
 
-// Staging never outlives completion except deliberate retention after an uncertain
-// failed wait. It is not a second device allocator or a pool.
-struct HostStage<B: GpuBackend> {
-    raw: *mut c_void,
-    _bytes: Vec<u8>,
+// While a copy can be pending, ManuallyDrop retains both the pageable storage
+// and its device even if synchronization fails or submission unwinds.
+struct HostStage<B: GpuBackend, T> {
+    values: Vec<T>,
     _device: Rc<Device<B>>,
 }
-impl<B: GpuBackend> HostStage<B> {
-    fn new(device: &Rc<Device<B>>, bytes: usize) -> Result<Self> {
-        // Synchronously completed pageable transfers are supported by the native
-        // APIs. Avoid pin/unpin per tiny metadata copy. An owned staging extent
-        // can still be retained if a failed native wait cannot prove completion.
-        let mut storage = Vec::new();
-        storage
-            .try_reserve_exact(bytes)
+impl<B: GpuBackend, T> HostStage<B, T> {
+    fn new(device: &Rc<Device<B>>, len: usize) -> Result<Self> {
+        let mut values = Vec::new();
+        values
+            .try_reserve_exact(len)
             .map_err(|_| Error::Invalid("host staging allocation failed"))?;
-        storage.resize(bytes, 0);
-        let raw = storage.as_mut_ptr().cast();
         Ok(Self {
-            raw,
-            _bytes: storage,
+            values,
             _device: device.clone(),
         })
     }

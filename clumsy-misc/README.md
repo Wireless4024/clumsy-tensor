@@ -92,17 +92,12 @@ running one by hand.
 ## sort
 
 `clumsy_misc::sort::sort_pairs` is a stable least-significant-digit radix sort of
-`u32` keys carrying `u32` values, four key bits per pass, so a 20-bit hash key costs
-five passes. Each pass is three entries over the bodies in `clumsy_compute::sort`
-(the data family's descriptors; GPU owners resolve them by name in the misc image,
-the CPU owner runs them directly) on one argument record: per-tile digit counts, one exclusive scan of every count in
-digit-major order, and the stable scatter; the host alternates two key/value
-buffers between passes. Tiles are 4096 pairs handled by 256 work-items, each owning
-16 consecutive pairs, with the tile's keys, the per-item counts, their column
-scans and the tile's sorted order in `LaunchShared` regions: the keys are staged
-with coalesced loads, and the scatter orders the tile in shared memory first so
-its writes to each digit's run are coalesced too. The CPU owner visits all
-work-items in order within each phase, so the same bodies are the reference.
+`u32` keys carrying `u32` values. Request 1–32 low key bits, rounded up to a
+multiple of four. Higher bits travel with the key without breaking ties.
+Up to 4096 pairs sort in one workgroup. A few such runs merge in one more
+launch. Larger arrays use two setup launches and one pass per byte, so a
+20-bit hash key takes three passes, the last comparing only four bits.
+CPU and native GPU owners use the same algorithm.
 `clumsy-misc sort --len N --bits B` sorts
 pseudo-random pairs on the selected owner, checks the order against the standard
 library and reports the time including transfers. The compressor's match finder
@@ -128,8 +123,9 @@ no further than a sufficient length (256 by default, libzstd's target at level
 the block parser extends the match it takes. The 3-byte tier, like libzstd's
 `hash3`, takes only the nearest occurrence within 256 KiB, for the three-byte
 matches and repeats that the optimal parse prices from `--min-match 3`. Each
-tier costs a sort of as many pairs as positions, 5 passes for the 4-byte tier's
-20-bit hash and 6 for the 24-bit hashes of the others. The input is one
+tier sorts as many pairs as there are prefix positions, using the [standalone
+sort](#sort) with 20-bit hashes for the 4-byte tier and 24-bit hashes for the
+others by default. The input is one
 window-addressed segment of at most 4 GiB; `zstd::compress` feeds it segments.
 `clumsy-misc matches <file>` summarizes how much of a file matches, how long
 and how far back.
@@ -157,7 +153,7 @@ otherwise. The input is processed in segments (`--segment-log`, 32 MiB by
 default), each matched together with the window of input before it, so matches
 reach across segment boundaries, the output does not depend on the segment
 size, and the finder's device memory scales with the segment: it needs about
-48 bytes per input byte, 32 of them the matches, three per position in one
+49 bytes per input byte, 32 of them the matches, three per position in one
 32-byte sector each. The matches come from `find_matches`, three per
 position in increasing length; `clumsy_zstd_parse` then assigns one workgroup
 per Zstandard block to parse them into sequences and literals by the chosen `--parse`: `optimal`
@@ -239,7 +235,7 @@ splitter. What remains of that, and of the speed:
   statistics the first pass gathered, as libzstd carries them between blocks,
   for a few tenths of a percent at twice the parse time.
 - The block body (histogram, Huffman streams, sequence coding) still runs on
-  one work-item per block; the finder's sorts take four bits per pass.
+  one work-item per block; the resident frame's finder sorts four bits per pass.
 - A pinned double-buffered host pipeline overlapping a segment's finder with
   the previous segment's encode.
 

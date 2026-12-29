@@ -270,32 +270,58 @@ struct PacketLayout {
     bytes: usize,
 }
 impl PacketLayout {
+    // One DATA workgroup per descriptor. Bound long copies to 16 rounds of
+    // 256 aligned 16-byte transfers without growing any packet that fits
+    // a 64 KiB staging slot. A split adds a descriptor, not another upload.
+    const REGION_LIMIT: u32 = 64 * 1024;
+
     fn new(lengths: impl Iterator<Item = usize>) -> Option<Self> {
         let mut regions = 0u32;
-        let mut payload = 0u32;
+        let mut bytes = HEADER_BYTES;
+        let mut splits = 0;
         for len in lengths {
             let len = u32::try_from(len).ok()?;
             let padded = len.checked_add(ALIGNMENT - 1)? & !(ALIGNMENT - 1);
-            payload = payload.checked_add(padded)?;
-            regions = regions.checked_add(1)?;
+            bytes = bytes.checked_add(REGION_BYTES)?.checked_add(padded)?;
+            regions += 1;
+            splits += len.saturating_sub(1) / Self::REGION_LIMIT;
         }
-        let bytes = HEADER_BYTES
-            .checked_add(regions.checked_mul(REGION_BYTES)?)?
-            .checked_add(payload)? as usize;
-        (bytes <= isize::MAX as usize).then_some(Self { regions, bytes })
+        // A valid compact packet near the address limit must still fit.
+        // If the extra descriptors don't fit, keep one per destination.
+        let room = (u32::MAX as usize)
+            .min(isize::MAX as usize)
+            .checked_sub(bytes as usize)?;
+        if splits as usize <= room / REGION_BYTES as usize {
+            regions += splits;
+            bytes += splits * REGION_BYTES;
+        }
+        Some(Self {
+            regions,
+            bytes: bytes as usize,
+        })
     }
+
     fn encode(self, packet: &mut [MaybeUninit<u8>], sources: &[&[u8]], destinations: &[u64]) {
         assert_eq!(packet.len(), self.bytes);
-        assert_eq!(sources.len(), self.regions as usize);
         assert_eq!(sources.len(), destinations.len());
         packet[..8].write_copy_of_slice(&u64::from(self.regions).to_le_bytes());
         packet[8..HEADER_BYTES as usize].fill(MaybeUninit::new(0));
-        let mut offset = HEADER_BYTES as usize + sources.len() * REGION_BYTES as usize;
-        for (i, (&source, &destination)) in sources.iter().zip(destinations).enumerate() {
-            let at = HEADER_BYTES as usize + i * REGION_BYTES as usize;
-            packet[at..at + 4].write_copy_of_slice(&(offset as u32).to_le_bytes());
-            packet[at + 4..at + 8].write_copy_of_slice(&(source.len() as u32).to_le_bytes());
-            packet[at + 8..at + 16].write_copy_of_slice(&destination.to_le_bytes());
+        let limit = if self.regions as usize > sources.len() {
+            Self::REGION_LIMIT as usize
+        } else {
+            self.bytes
+        };
+        let mut at = HEADER_BYTES as usize;
+        let payload = at + self.regions as usize * REGION_BYTES as usize;
+        let mut offset = payload;
+        for (&source, &destination) in sources.iter().zip(destinations) {
+            for start in (0..source.len()).step_by(limit) {
+                let len = (source.len() - start).min(limit);
+                packet[at..at + 4].write_copy_of_slice(&((offset + start) as u32).to_le_bytes());
+                packet[at + 4..at + 8].write_copy_of_slice(&(len as u32).to_le_bytes());
+                packet[at + 8..at + 16].write_copy_of_slice(&(destination + start as u64).to_le_bytes());
+                at += REGION_BYTES as usize;
+            }
             let end = offset + source.len();
             packet[offset..end].write_copy_of_slice(source);
             let next = offset + ((source.len() + ALIGNMENT as usize - 1) & !(ALIGNMENT as usize - 1));
@@ -304,6 +330,7 @@ impl PacketLayout {
             packet[end..next].fill(MaybeUninit::new(0));
             offset = next;
         }
+        assert_eq!(at, payload);
         debug_assert_eq!(offset, self.bytes);
     }
 }
@@ -311,6 +338,19 @@ impl PacketLayout {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn long_uploads_share_work_without_losing_compact_packets_at_the_address_limit() {
+        let chunk = PacketLayout::REGION_LIMIT as usize;
+        let layout = PacketLayout::new([chunk, 2 * chunk + 3].into_iter()).unwrap();
+        assert_eq!(layout.regions, 4);
+        assert_eq!(layout.bytes, 16 + 4 * 16 + 3 * chunk + 16);
+
+        // The largest aligned packet still fits with just the original descriptors.
+        let bytes = (u32::MAX as usize).min(isize::MAX as usize) & !15;
+        let layout = PacketLayout::new([bytes - 64, 16].into_iter()).unwrap();
+        assert_eq!(layout, PacketLayout { regions: 2, bytes });
+    }
+
     #[test]
     fn compact_layout_checks_padding_and_u32_domain() {
         assert_eq!(

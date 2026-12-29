@@ -717,10 +717,10 @@ transform or complex element type.
 | `Rng::uniform`, `Rng::normal` | F32, F64, BF16 | Yes | F32, BF16; optional F64 |
 | `Rng::dropout`, `DropoutReplay::apply` | F32, F64, F16, BF16 | Yes | F32, F16, BF16; optional F64. First-order backward replays in F32 or F64 |
 
-On CPU, CUDA and HIP, detached dropout backward replays directly into the
-[gradient destination](clumsy-kernels.md#dropout-gradient-destinations).
-It packs strided seeds outside the kernel's indexing bounds. F16 and BF16
-inputs use F32 gradients. Recorded backward retains the seed's history.
+On CPU, CUDA and HIP, dropout and replay read strided inputs and cotangents
+directly, packing only views outside the [kernel's indexing bounds](clumsy-kernels.md#dropout-gradient-destinations).
+Detached backward writes directly into gradient storage. F16 and BF16 inputs
+use F32 gradients. Recorded backward retains the seed's history.
 
 On WGPU, F64 needs the [Data shaders](clumsy-kernels.md#data-shader-entries)
 with native Float64 and their required float controls. A zero-standard-deviation
@@ -957,6 +957,7 @@ through host memory. CUDA to HIP and back use one registered host allocation.
 | --- | --- | --- | --- |
 | `TensorPool::acquire` | Yes | Yes. Refused while a native graph is being captured | No |
 | `TensorPool::scope` for unary and binary pointwise, F32/F64 sum, fill and copy outputs | Yes | Yes. Implicit selection bypasses native resource recording and capture | Direct allocation |
+| `TensorPool::scope` for [wide-row sorting](../tensors/sorting.md#layouts-and-execution-costs) scratch | Yes | Yes, on the same stream | No merge scratch |
 | `GradStore::with_pool` for detached intermediates and ordinary derivative outputs | Yes | Yes | No pooled backing |
 | Return to the pool on release | Yes | Yes | Not pooled |
 | `load_bytes` | Pooled | Pooled | A fresh allocation |

@@ -72,7 +72,9 @@ fn shared_float_tiles_preserve_bits_stability_and_row_ownership() {
         2, 17, 127, 128, 129, 256, 257, 512, 513, 1024, 1025, 2048, 2049, 4096, 4097,
     ] {
         let mut state = 17u64;
-        let values = (0..3 * cols)
+        // Fill several comparison tiles and leave the last one partially occupied.
+        let rows = if cols <= 64 { 131 } else { 3 };
+        let values = (0..rows * cols)
             .map(|i| {
                 state ^= state << 13;
                 state ^= state >> 7;
@@ -83,6 +85,7 @@ fn shared_float_tiles_preserve_bits_stability_and_row_ownership() {
                     2 => u64::MAX,
                     3 => 0x7ff8000000001234,
                     4 => 0x7ff0000000000001,
+                    5 | 6 => u64::MAX >> 1,
                     _ => state,
                 }
             })
@@ -95,7 +98,7 @@ fn shared_float_tiles_preserve_bits_stability_and_row_ownership() {
         check_rows(
             &values
                 .iter()
-                .map(|&bits| f32::from_bits((bits ^ (bits >> 32)) as u32))
+                .map(|&bits| f32::from_bits((bits >> 32) as u32))
                 .collect::<Vec<_>>(),
             cols,
             f32::total_cmp,
@@ -161,34 +164,58 @@ fn reference_order_stability_and_guards() {
     // All equal keys must retain their positions under Stable in both directions.
     check(&[5u32; 17], u32::cmp);
 }
+
+#[test]
+fn integer_rows_keep_extrema_and_column_ties_across_tile_boundaries() {
+    let pattern = [0, -1, i64::MIN, i64::MAX, 1, 1 << 53, (1 << 53) + 1, -1, 0];
+    for (rows, cols) in [
+        (67, 2),
+        (9, 17),
+        (3, 64),
+        (3, 65),
+        (3, 128),
+        (3, 129),
+        (2, 2048),
+        (2, 2049),
+        (2, 4096),
+    ] {
+        let values = pattern.into_iter().cycle().take(rows * cols).collect::<Vec<_>>();
+        check_rows(&values, cols, i64::cmp);
+        check_rows(&values.iter().map(|&x| x as u32).collect::<Vec<_>>(), cols, u32::cmp);
+        check_rows(&values.iter().map(|&x| x as u16).collect::<Vec<_>>(), cols, u16::cmp);
+        check_rows(&values.iter().map(|&x| x as u8).collect::<Vec<_>>(), cols, u8::cmp);
+    }
+}
+
 #[test]
 fn narrow_total_order_and_empty_pointer_contract() {
     // Independently ordered bit patterns include both NaN signs and signaling,
     // subnormals, signed zero and infinities, without float conversion.
     let half = [
-        0xfe11u16, 0xfc01, 0xfc00, 0xc280, 0x8001, 0x8000, 0, 1, 0x4280, 0x7c00, 0x7c01, 0x7e11,
+        0xffffu16, 0xfe11, 0xfc01, 0xfc00, 0xc280, 0x8001, 0x8000, 0, 1, 0x4280, 0x7c00, 0x7c01, 0x7e11, 0x7fff,
     ];
     let bf = [
-        0xffd1u16, 0xff81, 0xff80, 0xc050, 0x8001, 0x8000, 0, 1, 0x4050, 0x7f80, 0x7f81, 0x7fd1,
+        0xffffu16, 0xffd1, 0xff81, 0xff80, 0xc050, 0x8001, 0x8000, 0, 1, 0x4050, 0x7f80, 0x7f81, 0x7fd1, 0x7fff,
     ];
     let h = half.map(clumsy_compute::F16::from_bits);
     let b = bf.map(clumsy_compute::BF16::from_bits);
     assert!(h.windows(2).all(|w| w[0].sort_key() < w[1].sort_key()));
     assert!(b.windows(2).all(|w| w[0].sort_key() < w[1].sort_key()));
-    let mut h = h.to_vec();
-    h.reverse();
-    let mut b = b.to_vec();
-    b.reverse();
-    check(&h, |a, b| {
-        half.iter()
-            .position(|&v| v == a.to_bits())
-            .cmp(&half.iter().position(|&v| v == b.to_bits()))
-    });
-    check(&b, |a, b| {
-        bf.iter()
-            .position(|&v| v == a.to_bits())
-            .cmp(&bf.iter().position(|&v| v == b.to_bits()))
-    });
+    // Repeated extremes tie the padding on all significant radix digits.
+    for (rows, cols) in [(5, 17), (2, 257), (2, 4095)] {
+        let values = h.into_iter().rev().cycle().take(rows * cols).collect::<Vec<_>>();
+        check_rows(&values, cols, |a, b| {
+            half.iter()
+                .position(|&v| v == a.to_bits())
+                .cmp(&half.iter().position(|&v| v == b.to_bits()))
+        });
+        let values = b.into_iter().rev().cycle().take(rows * cols).collect::<Vec<_>>();
+        check_rows(&values, cols, |a, b| {
+            bf.iter()
+                .position(|&v| v == a.to_bits())
+                .cmp(&bf.iter().position(|&v| v == b.to_bits()))
+        });
+    }
     for (rows, cols) in [(0, 17), (4, 0), (0, 0)] {
         unsafe {
             f32::ARGSORT.dispatch(RowSortArgs::new(
@@ -243,23 +270,54 @@ fn launch_checks_flags_indices_extents_and_empty_work() {
         local_bytes: 0,
         max_dynamic_shared_bytes: 49152,
     };
-    let mut args = RowSortArgs::<f32, u32>::new(std::ptr::null(), std::ptr::null_mut(), 3, 17, Sort::default());
-    let plan = |args: &RowSortArgs<f32, u32>| {
-        f32::ARGSORT.plan(
-            args,
-            &(),
-            &LaunchContext {
-                gpu: &gpu,
-                function: &resources,
-            },
-        )
+    let context = LaunchContext {
+        gpu: &gpu,
+        function: &resources,
     };
+    // U8 tiles stage whole words. Only packed argsort needs a separate index plane.
+    for (cols, words, index_words) in [
+        (1, 0, 0),
+        (16, 128, 256),
+        (17, 128, 256),
+        (128, 128, 256),
+        (129, 1156, 1156),
+        (2049, 4224, 4224),
+        (4097, 0, 0),
+    ] {
+        let keys = RowSortArgs::new(std::ptr::null(), std::ptr::null_mut(), 2049, cols, Sort::default());
+        let indices = RowSortArgs::new(std::ptr::null(), std::ptr::null_mut(), 2049, cols, Sort::default());
+        let LaunchDecision::Run(values) = u8::KEYS.plan(&keys, &(), &context).unwrap() else {
+            panic!("nonempty keys")
+        };
+        let LaunchDecision::Run(order) = u8::ARGSORT.plan(&indices, &(), &context).unwrap() else {
+            panic!("nonempty indices")
+        };
+        assert_eq!(values.config.dynamic_shared_bytes, words * 4);
+        assert_eq!(order.config.dynamic_shared_bytes, index_words * 4);
+        // The short grid reuses its scratch without truncating the logical extent.
+        assert_eq!(order.work_items, indices.rows);
+        if cols == 16 {
+            assert_eq!(order.config.workgroup_count, [192, 1, 1]);
+        } else if cols == 17 {
+            assert_eq!(order.config.workgroup_count, [513, 1, 1]);
+        } else if cols == 2049 {
+            assert_eq!(order.config.workgroup_size, [256, 1, 1]);
+        }
+    }
+    let mut args = RowSortArgs::<f32, u32>::new(std::ptr::null(), std::ptr::null_mut(), 3, 17, Sort::default());
+    let plan = |args: &RowSortArgs<f32, u32>| f32::ARGSORT.plan(args, &(), &context);
     let LaunchDecision::Run(tile) = plan(&args).unwrap() else {
         panic!("nonempty row sort")
     };
-    assert_eq!(tile.config.workgroup_count, [3, 1, 1]);
+    assert_eq!(tile.config.workgroup_count, [1, 1, 1]);
     assert_eq!(tile.config.workgroup_size, [64, 1, 1]);
-    assert_eq!(tile.config.dynamic_shared_bytes, 32 * 8);
+    assert_eq!(tile.config.dynamic_shared_bytes, 128 * 8);
+    assert_eq!(tile.work_items, args.rows);
+    args.rows = 5;
+    let LaunchDecision::Run(tile) = plan(&args).unwrap() else {
+        panic!("partial tile")
+    };
+    assert_eq!(tile.config.workgroup_count, [2, 1, 1]);
     args.cols = 256;
     let LaunchDecision::Run(tile) = plan(&args).unwrap() else {
         panic!("radix row sort")

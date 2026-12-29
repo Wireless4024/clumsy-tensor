@@ -71,20 +71,32 @@ materialized in logical order on their existing owner before sorting.
 Empty supported tensors preserve shape. CPU/CUDA/HIP empty execution needs no
 numerical kernel image.
 
-F32/F64 rows of 2 to 128 columns use a shared comparison network; rows of
-129 to 4096 columns use register-blocked radix tiles. Wider F32/F64 rows sort
-4096-element runs in parallel, then merge the runs in ordered passes. This path
-uses one temporary allocation the same size as the output: U32 indices for
-argsort or the original value dtype for keys-only sorting. It submits one seed
-pass plus `ceil(log2(ceil(cols / 4096)))` merge passes, at most 21 dispatches in
-total. Alternating the output and temporary buffers leaves the result in its
-final allocation without a terminal copy. Other dtypes use iterative serial
-heapsort, with the output as workspace and no additional device scratch.
+On CPU, CUDA and HIP, all supported dtypes use a packed comparison network
+for 2 to 128 columns and register-blocked radix tiles for 129 to 4096 columns.
+For wider rows, the first pass sorts runs of up to 4096 elements. CPU processes
+the runs serially; CUDA and HIP distribute them across workgroups. Subsequent
+passes merge adjacent runs. This path uses one temporary allocation the same
+size as the output: U32 indices for argsort or the original value dtype for
+keys-only sorting. It submits one seed pass plus `ceil(log2(ceil(cols / 4096)))`
+merge passes, at most 21 dispatches in total. Alternating the output and
+temporary buffers leaves the result in its final allocation without a terminal copy.
+
+For repeated wide sorts on CPU, CUDA or HIP, keep one [pool](pools.md) and
+call `pool.scope(argsort(&x, -1, options)).await?`. The temporary can be
+reused after submission on the same owner; the result still gets fresh storage.
+Allow room in the idle budget for one output-sized block and, for strided
+inputs, the separate contiguous copy. Without a pool the sort releases its
+temporary on each call.
+
+WGPU uses iterative heapsort for every supported width. CPU, CUDA and HIP use
+it only for single-column rows. One worker sorts each row using the output as
+workspace.
+
 Stable argsort preserves original column order for equal keys. Unstable sorting
 permits equal-key reordering; the tile and merge paths keep column order when
 they carry indices. Keys-only sorting writes just values.
 
-`argsort` needs one dispatch outside the wide F32/F64 path. `sort` also
+`argsort` needs one dispatch outside the wide-row path. `sort` also
 uses [checked gather](indexing.md), which reads back bounds status on GPUs.
 Untracked `sort_values` avoids the index allocation and that validation wait
 except on WGPU for U8, U16, F16 and BF16. There it uses `sort` because

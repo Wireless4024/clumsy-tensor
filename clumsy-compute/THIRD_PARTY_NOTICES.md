@@ -10,8 +10,8 @@ expression is:
 Clumsy's original code is available under either [MIT](LICENSE-MIT) or
 [Apache-2.0](LICENSE-APACHE), at the recipient's option. The `OR` applies to that
 code, not to the third-party portions below. The separate `AND MIT` records
-MIT-licensed libm/GGML material even when Apache-2.0 is selected for original
-code. The aggregate expression identifies the included licenses; it does not
+MIT-licensed libm, GGML and rocPRIM material even when Apache-2.0 is selected
+for original code. The aggregate expression identifies the included licenses; it does not
 relicense upstream code or apply every license to every file.
 
 This inventory covers source shipped in the package, including optional-feature
@@ -465,6 +465,21 @@ row-oriented matrix reductions in this owner. That design credit is broader
 than the specific layout and accumulator-handoff source adaptations listed above.
 LLVM intrinsic bindings remain in the separately licensed
 `clumsy-gpu-intrinsics` package; no AMD SDK binary is included here.
+
+## AMD rocPRIM — MIT
+
+The byte radix sort in `src/sort/pairs.rs` adapts subgroup peer ranking,
+bitwise digit matching, ordered tile assignment and per-digit prefix lookback
+from AMD rocPRIM in `rocm-7.2.0`:
+
+- [block_radix_rank_match.hpp](https://github.com/ROCm/rocm-libraries/blob/rocm-7.2.0/projects/rocprim/rocprim/include/rocprim/block/detail/block_radix_rank_match.hpp)
+- [warp.hpp](https://github.com/ROCm/rocm-libraries/blob/rocm-7.2.0/projects/rocprim/rocprim/include/rocprim/intrinsics/warp.hpp)
+- [ordered_block_id.hpp](https://github.com/ROCm/rocm-libraries/blob/rocm-7.2.0/projects/rocprim/rocprim/include/rocprim/device/detail/ordered_block_id.hpp)
+- [device_radix_sort.hpp](https://github.com/ROCm/rocm-libraries/blob/rocm-7.2.0/projects/rocprim/rocprim/include/rocprim/device/detail/device_radix_sort.hpp)
+
+This Rust adaptation shares workgroup phases across CPU, CUDA and HIP,
+reuses tile histograms as lookback slots, and retains partial-byte order.
+The package's `AND MIT` covers these portions; retain [LICENSE-ROCPRIM](LICENSE-ROCPRIM).
 
 ## Redistribution and external dependencies
 

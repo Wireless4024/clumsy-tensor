@@ -80,13 +80,16 @@ parameter initialization contracts.
 
 ## Dropout apply and replay
 
-`DropoutArgs<T, Compute>` supplies immutable dense source, disjoint output, length,
-seed, stream, logical offset, integer drop threshold and scale. Four entries cover
-F32/F64/F16/BF16. Apply and backward/recomputation use the same kernel; there is no
-mask buffer. Every dtype uses four raw Philox words per block, and the logical
-offset can partition a request without changing its mask. Narrow multiplication
-uses F32 then one final rounding. A discarded value becomes positive zero without
-reading its source. The native argument record is 64 bytes.
+The 64-byte `DropoutArgs<T, Compute>` supplies an immutable dense source, disjoint
+output, length, seed, stream, logical offset, integer drop threshold and scale.
+The dense entries cover F32/F64/F16/BF16. On CPU, CUDA and HIP, `ProjectedArgs`
+adds [source strides](../../docs/src/features/clumsy-kernels.md#dropout-gradient-destinations)
+for the same four types and supports separate F32/F64 gradient accumulation entries.
+
+All entries use four raw Philox words per block without a mask buffer. The
+logical offset can partition a request without changing its mask. Narrow
+multiplication uses F32 then one final rounding. A discarded value becomes
+positive zero without reading its source.
 
 This mask threshold uses all 32 random bits rather than the uniform fill's 24-bit
 F32 grid. It is not a cuRAND compatibility promise. Tensor's `Rng::dropout` and
@@ -134,29 +137,34 @@ Flags encode descending in bit zero and stable in bit one; other bits reject.
 dispatch. Zero rows or columns do no work. Raw callers retain the full pointer,
 extent, flags, initialization and launch-lifetime obligations in the API docs.
 
-U8/U16/U32/I64/F16/BF16 rows are serially heap-sorted using the output as
-workspace, with no shared memory, recursion or scratch allocation. F32/F64 rows
-of 2 to 4096 columns take the tile path in [`compute::sort::row`](../../clumsy-compute/src/sort/row.rs), a comparison
-network for short rows and register-blocked radix passes for longer ones, which
-plans dynamic shared memory on a GPU. These ordinary entries retain the heap
-fallback for wider rows; use the separate large-row plan below for parallel
-F32/F64 sorting beyond 4096 columns. Float order uses a
-sign-bit transform (complement negative encodings, flip the sign bit of positive
-encodings); signed integers flip their sign bit. Descending complements the key.
+On CPU, CUDA and HIP, all eight dtypes use a packed comparison network for
+2 to 128 columns and register-blocked radix tiles for 129 to
+4096 columns. Both paths in [`compute::sort::row`](../../clumsy-compute/src/sort/row.rs)
+use dynamic shared memory on a GPU. Outside those ranges, and for all supported
+WGPU rows, the ordinary entries use iterative heapsort with the output as
+workspace. Use the separate large-row plan below to sort rows wider than
+4096 columns on CPU, CUDA and HIP.
+
+Float order complements negative encodings and flips the sign bit of positive
+encodings. Signed integers flip their sign bit. Descending complements the key.
 Stable argsort appends the original column as a tie-break, without reversing it
 for descending. Unstable heap sorting compares keys alone; the tile path keeps
 equal keys in column order whenever it carries indices. Equal transformed keys have equal
 bits, so keys-only sorting requires no tie-index storage even when stable.
 
-Eight additional entries, `clumsy_argsort_runs_*`, `clumsy_argsort_merge_*`,
-`clumsy_sort_keys_runs_*` and `clumsy_sort_keys_merge_*` for F32/F64, form the
+Four more entries per dtype, `clumsy_argsort_runs_*`, `clumsy_argsort_merge_*`,
+`clumsy_sort_keys_runs_*` and `clumsy_sort_keys_merge_*`, form the
 large-row pipeline. `row_sort::large::Plan` checks the nonempty shape, U32 column
 limit and byte extents, and binds a bounded sequence of typed dispatches. Its
 56-byte `large::Args<T,U>` packet carries source, previous and output pointers,
-row/column counts, input run width and flags. The seed sorts independent
-4096-element runs; each merge finds every output's position in two sorted runs.
+row/column counts, input run width and flags. The seed sorts independent runs
+of up to 4096 elements; each merge combines adjacent sorted runs. CUDA and HIP
+parallelize work within a pass, while CPU executes it serially.
 Argsort compares the ordered source key and original column, retaining stable
-ties in both directions. Keys-only merges require no index tensor.
+ties in both directions. When both fit in a U32 (up to 2²⁴ columns for U8
+or 2¹⁶ for U16, F16 and BF16), intermediate words carry the ordered key above
+the column to avoid looking up the source on each comparison. The last merge
+emits plain columns. Keys-only merges require no index tensor.
 
 Callers provide disjoint source, output and output-sized scratch allocations
 and submit the plan's dispatches in order on one owner stream. Each pass reads
@@ -164,33 +172,28 @@ the preceding pass's initialized buffer. The plan alternates output and scratch
 so the final pass needs no copy, with at most 21 dispatches. Use `Plan` to retain
 these width and buffer-parity invariants instead of assembling passes manually.
 
-CPU, CUDA and HIP export all twenty-four entries. Tensor selects the large-row
-plan for F32/F64 rows wider than 4096 columns and supplies checked layout
+CPU, CUDA and HIP export all 48 entries. Tensor selects the large-row
+plan for rows wider than 4096 columns and supplies checked layout
 materialization through the APIs in
 [sorting tensor rows](../../docs/src/tensors/sorting.md).
 
 ### Radix pairs and prefix scan
 
-Six entries on CPU (with `alloc`), CUDA and HIP: `clumsy_sort_count`, `clumsy_sort_scan` and
-`clumsy_sort_scatter` are the three phases of one pass of a stable
-least-significant-digit radix sort of `u32` keys carrying `u32` values, four key
-bits per pass; `clumsy_scan_sums`, `clumsy_scan_tiles` and `clumsy_scan_apply`
-are the three phases of an in-place exclusive prefix sum of `u32` words. The
-bodies, argument records and launch plans are `clumsy_compute::sort` and
-`clumsy_compute::scan`; this family and `clumsy-misc-kernels` export the same
-entries over them (misc's on device targets only). The misc zstd frame kernel
-fuses the sort phases and its BPE kernels use `scan::for_each_item`.
+On CPU (with `alloc`), CUDA and HIP, `sort::passes` schedules a stable sort of
+up to `u32::MAX` `u32` key/value pairs. Compare the requested low 1–32 bits,
+rounded up to a multiple of four. Dispatch each pass on one `PairArgs` record
+and swap the input and output buffers afterwards. `clumsy_sort_runs` sorts
+up to 4096 pairs per workgroup. Two to eleven such runs (sixteen on HIP)
+need just one more launch, `clumsy_sort_merge`. Larger arrays use `clumsy_sort_histogram`,
+`clumsy_sort_offsets` and one `clumsy_sort_sweep` per byte. Provide
+`clumsy_compute::sort::pairs::count_words(len)` scratch words for the whole
+sequence. This bound covers every owner, including those that switch to
+the sweep sooner.
 
-A tile has 256 work-items, each owning 16 consecutive elements, with the
-tile's keys, digit counts, their scans and the sorted order in `LaunchShared`
-regions separated by barriers (24 KiB for the count, 40 KiB for the scatter);
-the CPU owner visits the work-items in order with caller-owned stack arrays.
-This family's CPU sort/scan exports are gated by `alloc`; the underlying compute
-workers are available without it. A pass
-reads `keys`/`values`, writes `out_keys`/`out_values` and `DIGITS * tiles`
-count words, digit-major; the host alternates the two pairs between passes.
-`shift` stays below 32, at most `u32::MAX` pairs because the counts are 32-bit,
-equal keys keep their input order, and key bits above the sorted width are
-ignored. The scan's `sums` holds `tiles + 1` words with the grand total last;
+The misc image exports the same entries on GPU. Its resident zstd encoder
+instead fuses four-bit phases on a smaller workgroup. `clumsy_scan_sums`,
+`clumsy_scan_tiles` and `clumsy_scan_apply` run the independent, in-place
+exclusive prefix sum of `u32` words from `clumsy_compute::scan`.
+The scan's `sums` holds `tiles + 1` words with the grand total last;
 no words still write the zero total. Tensor row sorting uses the separate entries above,
 not these multi-pass radix-pair entries.
