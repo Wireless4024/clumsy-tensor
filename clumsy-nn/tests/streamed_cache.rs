@@ -156,9 +156,12 @@ async fn packed_padding_preflight_and_oversized_fallback() -> Result<()> {
 #[clumsy_compute_macros::test]
 async fn compact_resident_blocks_charge_populated_extents_and_preserve_limits() -> Result<()> {
     let f = Fixture::new("compact-resident")?;
-    let (p, mut map) = Placement::from_spec_with_packing(SourceArchive::open(&f.0).await?, Device::Cpu, "", Some(64))?;
+    let mut map = PlacementProfile {
+        weight_blocks: Some(WeightBlocks::compact(64)?),
+        ..Default::default()
+    };
+    let p = Placement::from_profile(SourceArchive::open(&f.0).await?, Device::Cpu, &map, None)?;
     let layers = layers(&p).await?;
-    assert_eq!(map.weight_blocks, Some(WeightBlocks::compact(64)?));
     map.weight_budgets.insert("cpu".into(), 72);
     assert!(
         p.resolve(Some(&map)).is_err(),
@@ -199,11 +202,9 @@ async fn compact_resident_blocks_charge_populated_extents_and_preserve_limits() 
     assert_eq!(p.stats()?.source.payload_bytes, 72);
     assert_eq!(p.stats()?.cache.allocated_bytes, [80]);
     assert_eq!(p.resident_plan()?.additional_bytes()?, 0);
-    for bytes in [0, u64::MAX] {
-        assert!(
-            Placement::from_spec_with_packing(SourceArchive::open(&f.0).await?, Device::Cpu, "", Some(bytes)).is_err()
-        );
-    }
+    assert!(WeightBlocks::compact(0).is_err());
+    map.weight_blocks = Some(WeightBlocks::compact(u64::MAX)?);
+    assert!(Placement::from_profile(SourceArchive::open(&f.0).await?, Device::Cpu, &map, None).is_err());
     Ok(())
 }
 #[clumsy_compute_macros::test]
@@ -220,7 +221,11 @@ async fn compact_source_budget_includes_declared_leading_regions() -> Result<()>
             None,
         )?,
     )?;
-    let (p, map) = Placement::from_spec_with_packing(SourceArchive::open(&f.0).await?, Device::Cpu, "", Some(64))?;
+    let map = PlacementProfile {
+        weight_blocks: Some(WeightBlocks::compact(64)?),
+        ..Default::default()
+    };
+    let p = Placement::from_profile(SourceArchive::open(&f.0).await?, Device::Cpu, &map, None)?;
     let full = StateInfo {
         name: "whole".into(),
         role: Role::Parameter,
@@ -272,7 +277,11 @@ async fn compact_source_budget_ignores_unused_numerical_types() -> Result<()> {
         )?,
     )?;
     for block in [None, Some(64)] {
-        let (p, map) = Placement::from_spec_with_packing(SourceArchive::open(&f.0).await?, Device::Cpu, "", block)?;
+        let map = PlacementProfile {
+            weight_blocks: block.map(WeightBlocks::compact).transpose()?,
+            ..Default::default()
+        };
+        let p = Placement::from_profile(SourceArchive::open(&f.0).await?, Device::Cpu, &map, None)?;
         let layer = linear_b(1, 1, false, p.builder(DType::F32)?.pp("layer")).await?;
         p.resolve(Some(&map))?;
         p.materialize_resident().await?;

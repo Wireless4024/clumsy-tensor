@@ -222,6 +222,17 @@ fn headroom_and_synchronous_demand_cannot_spend_unrelated_pool_credit() -> Resul
 }
 
 #[test]
+fn checked_byte_extents_stop_at_the_addressable_limit() -> Result<()> {
+    let limit = isize::MAX as u64;
+    assert_eq!(bytes(4, &[3, 7])?, 84);
+    assert_eq!(add(&[limit - 84, 84])?, limit);
+    assert!(bytes(2, &[limit as usize / 2 + 1]).is_err());
+    assert!(bytes(4, &[usize::MAX, 2]).is_err());
+    assert!(add(&[limit, 1]).is_err());
+    Ok(())
+}
+
+#[test]
 fn malformed_and_overflow_plans_do_not_mutate_geometry() -> Result<()> {
     let mut bundle = Bundle::default();
     let a = bundle.backing("huge", Arena::Host { pinned: false }, u64::MAX);

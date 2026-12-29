@@ -196,50 +196,6 @@ impl fmt::Debug for Placement {
     }
 }
 impl Placement {
-    /// Explicit startup routing over one archive and shared execution owners.
-    /// The returned profile is resolved after module declarations and before any
-    /// payload is read. Native state metadata preserves encoding and aliases.
-    /// The default owner is retained, not reopened.
-    pub fn from_env(source: SourceArchive<'static>, default: Device) -> Result<(Self, PlacementProfile)> {
-        let spec = match std::env::var("CLUMSY_PLACEMENT") {
-            Ok(value) => value,
-            Err(std::env::VarError::NotPresent) => String::new(),
-            Err(error) => return Err(error).context("read CLUMSY_PLACEMENT"),
-        };
-        Self::from_spec(source, default, &spec)
-    }
-    /// Programmatic form of from_env. Source bytes bound the per-owner weight
-    /// budget; this is not a prediction of activation/gradient/optimizer memory.
-    pub fn from_spec(source: SourceArchive<'static>, default: Device, spec: &str) -> Result<(Self, PlacementProfile)> {
-        Self::from_spec_with_packing(source, default, spec, None)
-    }
-    /// Resident routing with optional compact inference blocks. The per-owner
-    /// source budget includes conservative alignment headroom when packing is
-    /// selected. Block size limits packing, not oversized individual tensors or
-    /// host staging. Explicit owner limits remain available through new().
-    pub fn from_spec_with_packing(
-        source: SourceArchive<'static>,
-        default: Device,
-        spec: &str,
-        block_bytes: Option<u64>,
-    ) -> Result<(Self, PlacementProfile)> {
-        Self::from_spec_with_budget(source, default, spec, block_bytes, None)
-    }
-    /// Optional hard weight limit for the supplied default execution device.
-    /// Explicitly routed additional devices keep independent source-sized limits.
-    pub fn from_spec_with_budget(
-        source: SourceArchive<'static>,
-        default: Device,
-        spec: &str,
-        block_bytes: Option<u64>,
-        weight_budget: Option<u64>,
-    ) -> Result<(Self, PlacementProfile)> {
-        let mut profile = PlacementProfile::from_spec(spec)?;
-        profile.weight_blocks = block_bytes.map(WeightBlocks::compact).transpose()?;
-        let placement = Self::from_profile_with_budget(source, default, &profile, weight_budget)?;
-        profile.default_compute = Some(placement.inner.owners[0].id.clone());
-        Ok((placement, profile))
-    }
     /// Bind a typed policy's compute selectors to execution owners, retaining the
     /// supplied default owner. Aliases use DeviceSelector spelling. Policy/group
     /// validation still happens at resolve(), after model declarations.
@@ -248,7 +204,7 @@ impl Placement {
     /// of dense QAT masters. Caller limits are not expanded. Fixed blocks need
     /// explicit profile caps to bound their unused capacity.
     #[cfg_attr(feature = "fastrace", fastrace::trace(name = "placement.from_profile"))]
-    pub fn from_profile_with_budget(
+    pub fn from_profile(
         source: SourceArchive<'static>,
         default: Device,
         profile: &PlacementProfile,

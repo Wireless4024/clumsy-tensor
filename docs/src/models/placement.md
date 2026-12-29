@@ -35,8 +35,8 @@ errors. Budgets apply to supplied owners, not a global physical-GPU quota.
 
 Each CUDA/HIP owner also retains its own immutable completion policy. Clones and
 upload streams share that policy; cooperative and blocking owners can coexist in
-one placement. `Placement::from_spec` and related selector-based helpers retain
-the supplied default owner but construct additional owners using their normal
+one placement. `Placement::from_profile` retains
+the supplied default owner but constructs additional owners using their normal
 initialization defaults, including `CLUMSY_GPU_COMPLETION`. Those new owners do
 not inherit the supplied owner's explicit options. Use `Placement::new` with
 explicitly configured owners to choose mixed policies. See
@@ -68,7 +68,7 @@ Only an explicitly supplied profile is used. `PlacementProfile::from_json` parse
 text; `load(path)` reads the requested file. `Placement::resolve` applies a profile
 to existing owners, selecting their IDs and optionally lowering their budgets.
 
-`Placement::from_profile_with_budget` binds a profile's `default_compute` and rule
+`Placement::from_profile(source, default, &profile, weight_budget)` binds a profile's `default_compute` and rule
 `compute` selectors before group resolution. It retains the supplied default
 device and opens additional devices named by those selectors, using
 `DeviceSelector` spellings such as `cpu` or `cuda(0)`. Group validation happens

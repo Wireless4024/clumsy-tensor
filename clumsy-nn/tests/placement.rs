@@ -360,11 +360,8 @@ async fn prefix_ranges_resolve_before_payload_and_reuse_the_default_owner() -> R
     ] {
         assert!(PlacementProfile::from_spec(spec).is_err(), "{spec}");
     }
-    let (placement, mut profile) = Placement::from_spec(
-        SourceArchive::open(&files.0).await?,
-        Device::Cpu,
-        "model.layers.[..3]=cpu",
-    )?;
+    let mut profile = PlacementProfile::from_spec("model.layers.[..3]=cpu")?;
+    let placement = Placement::from_profile(SourceArchive::open(&files.0).await?, Device::Cpu, &profile, None)?;
     let variables = placement.builder(DType::F32)?;
     for name in names {
         let _ = linear(2, 2, variables.pp(name)).await?;
@@ -665,10 +662,11 @@ async fn encoded_schema(device: Device, label: &str) -> Result<()> {
     let bytes = store.to_safetensors().await?;
     let path = files.0.join("fp8.safetensors");
     fs::write(&path, &bytes)?;
-    let (placement, mut profile) =
-        Placement::from_spec_with_budget(SourceArchive::open(&path).await?, device.clone(), "", None, Some(104))?;
-    profile.default_residency = Residency::Deferred;
-    let owner = profile.default_compute.as_ref().unwrap();
+    let profile = PlacementProfile {
+        default_residency: Residency::Deferred,
+        ..Default::default()
+    };
+    let placement = Placement::from_profile(SourceArchive::open(&path).await?, device.clone(), &profile, Some(104))?;
     let vb = placement
         .builder(DType::BF16)?
         .pp("projection")
@@ -678,7 +676,8 @@ async fn encoded_schema(device: Device, label: &str) -> Result<()> {
     assert!(placement.require_dense_weights(DType::BF16).is_err());
     let report = placement.resolve(Some(&profile))?;
     assert_eq!(&*report.groups[0].members, &["base".into()]);
-    assert_eq!(report.weight_bytes[owner], 104);
+    let owner = device.to_string();
+    assert_eq!(report.weight_bytes[&owner], 104);
     assert_eq!(layer.weight().dtype(), DType::BF16);
     assert_eq!(placement.stats()?.source.payload_bytes, 0);
     // F32 input, BF16 reconstruction, F32 accumulation/output. No policy cast.
@@ -692,7 +691,7 @@ async fn encoded_schema(device: Device, label: &str) -> Result<()> {
     assert!(weight.quantization().is_some());
     assert_eq!(weight.dtype(), DType::BF16);
     assert_eq!(weight.storage().num_bytes(), 104);
-    assert_eq!(placement.stats()?.resident_weight_bytes[owner], 104);
+    assert_eq!(placement.stats()?.resident_weight_bytes[&owner], 104);
     weight.finish().await?;
     assert_eq!(placement.stats()?.source.payload_bytes, 104);
     assert_eq!(fs::read(path)?, bytes);

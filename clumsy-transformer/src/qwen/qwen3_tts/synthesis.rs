@@ -29,6 +29,8 @@ use clumsy_nn::{
         Arena,
         Bundle,
         Phase,
+        add,
+        bytes,
     },
 };
 use std::path::{
@@ -951,20 +953,6 @@ fn output_phases(bundle: &mut Bundle, name: &str, native: bool, waveform: u64) -
         Phase::new(format!("{name}/readback"), common.iter().copied().chain([readback])),
         Phase::new(format!("{name}/output"), common.into_iter().chain([output])),
     ])
-}
-fn bytes(width: u64, shape: &[usize]) -> Result<u64> {
-    shape
-        .iter()
-        .try_fold(width, |n, &dimension| n.checked_mul(dimension as u64))
-        .filter(|&n| n <= isize::MAX as u64)
-        .context("TTS working storage extent overflow")
-}
-fn add(sizes: &[u64]) -> Result<u64> {
-    sizes
-        .iter()
-        .try_fold(0u64, |n, &size| n.checked_add(size))
-        .filter(|&n| n <= isize::MAX as u64)
-        .context("TTS working storage extent overflow")
 }
 fn stack_work(c: &generator::StackConfig, rows: usize, capacity: usize, sms: usize) -> Result<u64> {
     // Conservative explicit backing for a layer's hidden/projection/MLP/rotary

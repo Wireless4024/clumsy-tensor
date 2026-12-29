@@ -322,7 +322,7 @@ impl TextModel for Model {
             .map(|_| drafting::Head::metadata(&mut source, options))
             .transpose()?;
         let placement = match load.profile.as_deref() {
-            Some(profile) => Placement::from_profile_with_budget(
+            Some(profile) => Placement::from_profile(
                 source.into_owned(),
                 device,
                 profile,

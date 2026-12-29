@@ -56,6 +56,11 @@ pub struct StateTensor {
     pub dtype: DType,
     pub device: Device,
 }
+impl StateTensor {
+    fn bytes(&self) -> Result<u64> {
+        clumsy_nn::resource::bytes(self.dtype.size_in_bytes() as u64, &self.dims)
+    }
+}
 struct HistorySpec {
     id: HistoryId,
     retained: Option<usize>,
@@ -399,11 +404,6 @@ pub struct LaneStorage {
     versioned_pages: bool,
     revisions: Box<[u64]>,
 }
-fn bytes(dims: &[usize], dtype: DType) -> Result<u64> {
-    dims.iter().try_fold(dtype.size_in_bytes() as u64, |size, &dim| {
-        size.checked_mul(dim as u64).context("state byte extent overflow")
-    })
-}
 /// Exact persistent state backing before allocation. The adjusted physical page
 /// layout and declarations are retained together so allocation uses the same plan.
 /// This excludes temporary initialization tensors and later execution workspace.
@@ -454,7 +454,8 @@ impl StateSpec {
                     component.dims.iter().all(|&n| n > 0),
                     "recurrent state dimensions must be positive"
                 );
-                let n = bytes(&component.dims, component.dtype)?
+                let n = component
+                    .bytes()?
                     .checked_mul(lanes as u64)
                     .and_then(|n| n.checked_mul(2))
                     .context("recurrent slab byte overflow")?;
@@ -612,7 +613,7 @@ impl StatePlan {
         for group in spec.recurrent {
             let mut components = Vec::new();
             for spec in group {
-                let count = usize::try_from(bytes(&spec.dims, spec.dtype)? / spec.dtype.size_in_bytes() as u64)?;
+                let count = usize::try_from(spec.bytes()? / spec.dtype.size_in_bytes() as u64)?;
                 let shape = [lanes.checked_mul(2).context("recurrent lane capacity overflow")?, count];
                 let slab = match spec.dtype {
                     DType::BF16 => TensorMut::full(BF16::from_f32(0.), &shape, &spec.device).await?,
@@ -923,7 +924,7 @@ impl LaneStorage {
             if lane.is_none_or(|lane| group.valid[lane]) {
                 for component in &group.components {
                     size = size
-                        .checked_add(bytes(&component.spec.dims, component.spec.dtype)?)
+                        .checked_add(component.spec.bytes()?)
                         .context("lane byte overflow")?;
                 }
             }
@@ -1125,7 +1126,7 @@ fn host_resources<'a>(
     for spec in recurrent {
         requirements.add(
             &spec.device,
-            bytes(&spec.dims, spec.dtype)?
+            spec.bytes()?
                 .checked_mul(HOST_COPY_JOBS as u64)
                 .context("recurrent copy capacity overflow")?,
         )?;

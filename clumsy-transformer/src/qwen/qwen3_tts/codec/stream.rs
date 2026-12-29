@@ -18,7 +18,6 @@ use super::{
     Codes,
     Decoder,
     DecoderConfig,
-    config::extent,
     layers::{
         ConvState,
         VocoderState,
@@ -33,6 +32,10 @@ use clumsy_compute::ops::Clamp;
 use clumsy_nn::{
     Result,
     Tensor,
+    resource::{
+        add,
+        bytes,
+    },
 };
 
 #[derive(Debug)]
@@ -87,7 +90,7 @@ impl Decoder {
             "codec stream capacity exceeds model context"
         );
         c.stream_state_bytes(batch)?;
-        extent(&[batch, capacity, 1920])?;
+        bytes(4, &[batch, capacity, 1920])?;
         Ok(DecodeStream {
             decoder: self,
             state: State::new(c),
@@ -198,23 +201,26 @@ impl DecoderConfig {
         self.check_stream_geometry(batch)?;
         let t = &self.transformer;
         let mut sizes = vec![
-            bytes(&[
-                batch,
-                t.num_hidden_layers,
-                2,
-                t.num_key_value_heads,
-                t.sliding_window - 1,
-                t.head_dim,
-            ])?,
-            bytes(&[batch, self.codebook_dim, 2])?,
-            bytes(&[batch, self.upsampling_ratios.len(), self.latent_dim, 6])?,
-            bytes(&[batch, self.latent_dim, 6])?,
-            bytes(&[batch, self.decoder_dim >> self.upsample_rates.len(), 6])?,
+            bytes(
+                4,
+                &[
+                    batch,
+                    t.num_hidden_layers,
+                    2,
+                    t.num_key_value_heads,
+                    t.sliding_window - 1,
+                    t.head_dim,
+                ],
+            )?,
+            bytes(4, &[batch, self.codebook_dim, 2])?,
+            bytes(4, &[batch, self.upsampling_ratios.len(), self.latent_dim, 6])?,
+            bytes(4, &[batch, self.latent_dim, 6])?,
+            bytes(4, &[batch, self.decoder_dim >> self.upsample_rates.len(), 6])?,
         ];
         for i in 0..self.upsample_rates.len() {
             let input = self.decoder_dim >> i;
-            sizes.push(bytes(&[batch, input])?);
-            sizes.push(bytes(&[batch, input / 2, 6 + 18 + 54])?);
+            sizes.push(bytes(4, &[batch, input])?);
+            sizes.push(bytes(4, &[batch, input / 2, 6 + 18 + 54])?);
         }
         add(&sizes)
     }
@@ -226,31 +232,37 @@ impl DecoderConfig {
         let keys = self.stream_keys(batch, frames)?;
         let t = &self.transformer;
         let mut time = frames.checked_mul(4).context("codec stream extent overflow")?;
-        let mut convolution = bytes(&[
-            batch,
-            time.checked_add(64).context("codec stream extent overflow")?,
-            self.latent_dim,
-            16,
-        ])?;
-        for (i, rate) in self.upsample_rates.iter().enumerate() {
-            time = time.checked_mul(*rate).context("codec stream extent overflow")?;
-            convolution = convolution.max(bytes(&[
+        let mut convolution = bytes(
+            4,
+            &[
                 batch,
                 time.checked_add(64).context("codec stream extent overflow")?,
-                self.decoder_dim >> (i + 1),
+                self.latent_dim,
                 16,
-            ])?);
+            ],
+        )?;
+        for (i, rate) in self.upsample_rates.iter().enumerate() {
+            time = time.checked_mul(*rate).context("codec stream extent overflow")?;
+            convolution = convolution.max(bytes(
+                4,
+                &[
+                    batch,
+                    time.checked_add(64).context("codec stream extent overflow")?,
+                    self.decoder_dim >> (i + 1),
+                    16,
+                ],
+            )?);
         }
         add(&[
             self.stream_state_bytes(batch)?,
             convolution,
-            bytes(&[self.codebook_size, self.codebook_dim])?,
-            bytes(&[batch, frames, self.codebook_dim, 6])?,
-            bytes(&[batch, frames, t.hidden_size, 10])?,
-            bytes(&[batch, frames, t.intermediate_size, 3])?,
-            bytes(&[batch, keys, t.num_attention_heads, t.head_dim, 6])?,
-            bytes(&[batch, frames, keys, t.num_attention_heads, 3])?,
-            bytes(&[batch, frames, 1920])?,
+            bytes(4, &[self.codebook_size, self.codebook_dim])?,
+            bytes(4, &[batch, frames, self.codebook_dim, 6])?,
+            bytes(4, &[batch, frames, t.hidden_size, 10])?,
+            bytes(4, &[batch, frames, t.intermediate_size, 3])?,
+            bytes(4, &[batch, keys, t.num_attention_heads, t.head_dim, 6])?,
+            bytes(4, &[batch, frames, keys, t.num_attention_heads, 3])?,
+            bytes(4, &[batch, frames, 1920])?,
         ])
     }
     /// Conservative transient host payload for gathered IDs, rotary inputs and
@@ -259,19 +271,19 @@ impl DecoderConfig {
     pub fn stream_host_bytes(&self, batch: usize, frames: usize) -> Result<u64> {
         let keys = self.stream_keys(batch, frames)?;
         add(&[
-            bytes(&[2, batch, frames])?,
-            bytes(&[2, self.transformer.head_dim / 2])?,
-            bytes(&[2, frames, self.transformer.head_dim / 2])?,
-            bytes(&[2, frames, keys])?,
+            bytes(4, &[2, batch, frames])?,
+            bytes(4, &[2, self.transformer.head_dim / 2])?,
+            bytes(4, &[2, frames, self.transformer.head_dim / 2])?,
+            bytes(4, &[2, frames, keys])?,
         ])
     }
     /// Largest single host-to-device payload; a caller adds its shared staging
     /// pool allowance and any concurrent audio readback separately.
     pub fn stream_upload_bytes(&self, batch: usize, frames: usize) -> Result<u64> {
         let keys = self.stream_keys(batch, frames)?;
-        Ok(bytes(&[batch, frames])?
-            .max(bytes(&[frames, self.transformer.head_dim / 2])?)
-            .max(bytes(&[frames, keys])?)
+        Ok(bytes(4, &[batch, frames])?
+            .max(bytes(4, &[frames, self.transformer.head_dim / 2])?)
+            .max(bytes(4, &[frames, keys])?)
             .max(4))
     }
     fn stream_keys(&self, batch: usize, frames: usize) -> Result<usize> {
@@ -309,19 +321,6 @@ impl DecoderConfig {
         );
         Ok(())
     }
-}
-fn bytes(shape: &[usize]) -> Result<u64> {
-    u64::try_from(extent(shape)?)?
-        .checked_mul(4)
-        .filter(|&bytes| bytes <= isize::MAX as u64)
-        .context("codec stream byte extent overflow")
-}
-fn add(values: &[u64]) -> Result<u64> {
-    values
-        .iter()
-        .try_fold(0u64, |sum, value| sum.checked_add(*value))
-        .filter(|&bytes| bytes <= isize::MAX as u64)
-        .context("codec stream backing extent overflow")
 }
 
 #[cfg(test)]

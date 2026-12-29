@@ -233,10 +233,7 @@ impl Config {
                 self.max_source_positions,
             ],
         ] {
-            extent(&shape)?
-                .checked_mul(size_of::<f32>())
-                .filter(|&bytes| bytes <= isize::MAX as usize)
-                .context("Whisper byte extent overflow")?;
+            clumsy_nn::resource::bytes(4, &shape)?;
         }
         Ok(())
     }
@@ -641,7 +638,7 @@ impl Model {
         positions.finish().await?;
         observe("decoder.embedding", &x);
         let length = tokens.len();
-        let mut mask = vec![0f32; extent(&[length, length])?];
+        let mut mask = vec![0f32; (clumsy_nn::resource::bytes(4, &[length, length])? / 4) as usize];
         for row in 0..length {
             mask[row * length + row + 1..(row + 1) * length].fill(f32::MIN);
         }
@@ -663,13 +660,6 @@ impl Model {
     }
 }
 
-fn extent(shape: &[usize]) -> Result<usize> {
-    shape
-        .iter()
-        .try_fold(1usize, |size, &dim| size.checked_mul(dim))
-        .filter(|&size| size <= isize::MAX as usize)
-        .context("Whisper tensor extent overflow")
-}
 async fn dense_weight(v: &VarBuilder, shape: &[usize], name: &str) -> Result<Weight> {
     let weight = v.get_weight(shape, name, Default::default()).await?;
     ensure!(

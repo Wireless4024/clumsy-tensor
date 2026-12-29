@@ -1,8 +1,4 @@
 //! Metadata-only resolution and request-owned short-form greedy ASR.
-use super::config::{
-    add,
-    bytes,
-};
 use super::{
     Config,
     Frontend,
@@ -38,6 +34,8 @@ use clumsy_nn::{
     resource::{
         Arena,
         Phase,
+        add,
+        bytes,
     },
 };
 use serde::{
@@ -204,13 +202,13 @@ impl Transcriber {
         );
         options.load.resident.phase_memory.validate()?;
         let host = add(&[
-            bytes(&[samples.len()], 4)?,
-            bytes(&[self.filters.len()], 4)?,
-            bytes(&[self.config.text_config.vocab_size], 4)?,
-            bytes(&[prefix.len()], std::mem::size_of::<U24>() as u64)?,
-            bytes(&[options.max_new_tokens], 4)?,
-            bytes(&[options.max_new_tokens, self.text.decoded_token_bytes(), 3], 1)?,
-            bytes(&[options.prompt.as_ref().map_or(0, String::len)], 1)?,
+            bytes(4, &[samples.len()])?,
+            bytes(4, &[self.filters.len()])?,
+            bytes(4, &[self.config.text_config.vocab_size])?,
+            bytes(std::mem::size_of::<U24>() as u64, &[prefix.len()])?,
+            bytes(4, &[options.max_new_tokens])?,
+            bytes(1, &[options.max_new_tokens, self.text.decoded_token_bytes(), 3])?,
+            bytes(1, &[options.prompt.as_ref().map_or(0, String::len)])?,
         ])?;
         options.load.resident.retained_host_bytes = add(&[options.load.resident.retained_host_bytes, host])?;
         let model = Model::from_archive_admitted(
@@ -303,34 +301,34 @@ impl Transcriber {
         let extra = bundle.backing("request/extra_workspace", Arena::on(device)?, options.workspace_bytes);
         let common = bundle.component("request/common", [host, staging, extra])?;
         let frontend = add(&[
-            bytes(&[samples], 4)?,
-            bytes(&[samples.max(8000)], 4)?,
-            bytes(&[400, 5], 4)?,
-            bytes(&[201, valid + 1, 2], 4)?,
-            bytes(&[201, valid, 3], 4)?,
-            bytes(&[128, 201], 4)?,
-            bytes(&[128, frames, 5], 4)?,
-            bytes(&[128, frames], 2)?,
+            bytes(4, &[samples])?,
+            bytes(4, &[samples.max(8000)])?,
+            bytes(4, &[400, 5])?,
+            bytes(4, &[201, valid + 1, 2])?,
+            bytes(4, &[201, valid, 3])?,
+            bytes(4, &[128, 201])?,
+            bytes(4, &[128, frames, 5])?,
+            bytes(2, &[128, frames])?,
         ])?;
         // Chunks execute serially; account overlapping conv/bias/activation
         // outputs at the largest stage and all retained projected chunk rows.
         let encoder = add(&[
-            bytes(&[128, frames], 2)?,
-            bytes(&[a.downsample_hidden_size, 64, 50, 3], 2)?,
-            bytes(&[13, a.downsample_hidden_size, 16], 2)?,
-            bytes(&[rows, block.width, 12], 4)?,
-            bytes(&[rows, block.intermediate, 3], 4)?,
-            bytes(&[block.heads, rows, window, 3], 4)?,
-            bytes(&[rows, t.backbone.hidden_size, 3], 2)?,
+            bytes(2, &[128, frames])?,
+            bytes(2, &[a.downsample_hidden_size, 64, 50, 3])?,
+            bytes(2, &[13, a.downsample_hidden_size, 16])?,
+            bytes(4, &[rows, block.width, 12])?,
+            bytes(4, &[rows, block.intermediate, 3])?,
+            bytes(4, &[block.heads, rows, window, 3])?,
+            bytes(2, &[rows, t.backbone.hidden_size, 3])?,
         ])?;
         let decoder = add(&[
             crate::qwen::dense::Cache::bytes(&t.backbone, capacity)?,
-            bytes(&[rows, t.backbone.hidden_size], 2)?,
-            bytes(&[prefix, t.backbone.hidden_size, 12], 4)?,
-            bytes(&[prefix, t.backbone.intermediate_size, 3], 4)?,
-            bytes(&[prefix, t.backbone.num_attention_heads, t.backbone.head_dim, 6], 4)?,
-            bytes(&[t.backbone.num_attention_heads, prefix, capacity, 3], 4)?,
-            bytes(&[t.vocab_size, 3], 4)?,
+            bytes(2, &[rows, t.backbone.hidden_size])?,
+            bytes(4, &[prefix, t.backbone.hidden_size, 12])?,
+            bytes(4, &[prefix, t.backbone.intermediate_size, 3])?,
+            bytes(4, &[prefix, t.backbone.num_attention_heads, t.backbone.head_dim, 6])?,
+            bytes(4, &[t.backbone.num_attention_heads, prefix, capacity, 3])?,
+            bytes(4, &[t.vocab_size, 3])?,
         ])?;
         let mut phases = Vec::new();
         for (name, size) in [("frontend", frontend), ("encoder", encoder), ("decoder", decoder)] {

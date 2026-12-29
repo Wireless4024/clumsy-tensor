@@ -84,16 +84,10 @@ impl Declarations {
             let projection = self.targets.get(target).with_context(|| {
                 format!("LoRA target {target:?} was not constructed as an adapter-capable projection")
             })?;
-            let extent = projection
-                .input
-                .checked_add(projection.output)
-                .and_then(|v| v.checked_mul(self.config.rank))
-                .and_then(|v| v.checked_mul(4))
-                .context("LoRA factor extent overflow")?;
             let total = groups.entry(projection.group).or_insert(0u64);
-            *total = total
-                .checked_add(u64::try_from(extent)?)
-                .context("LoRA group extent overflow")?;
+            for shape in projection.factor_shapes(self.config.rank) {
+                *total = crate::resource::add(&[*total, crate::resource::bytes(4, &shape)?])?;
+            }
         }
         Ok(groups)
     }

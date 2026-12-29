@@ -256,25 +256,26 @@ impl Placement {
         if let Some(setup) = adapters {
             let mut backings = Vec::new();
             for (index, owner) in self.inner.owners.iter().enumerate() {
-                let members: Vec<_> = setup
+                let mut members = Vec::new();
+                let mut bytes = 0;
+                for (name, shape, _) in setup
                     .factors()
                     .filter(|(_, _, group)| runtime.groups[*group].owner == index)
-                    .map(|(name, shape, _)| Member {
+                {
+                    let payload_bytes = crate::resource::bytes(4, &shape)?;
+                    bytes = crate::resource::add(&[bytes, payload_bytes])?;
+                    members.push(Member {
                         name,
                         shape: shape.to_vec(),
                         dtype: DType::F32,
                         encoding: None,
-                        payload_bytes: (shape[0] * shape[1] * 4) as u64,
-                    })
-                    .collect();
+                        payload_bytes,
+                    });
+                }
                 if members.is_empty() {
                     continue;
                 }
-                let id = bundle.backing(
-                    format!("adapter/{}", owner.id),
-                    Arena::on(&owner.device)?,
-                    members.iter().map(|member| member.payload_bytes).sum(),
-                );
+                let id = bundle.backing(format!("adapter/{}", owner.id), Arena::on(&owner.device)?, bytes);
                 bundle.backings[id].members = members;
                 if setup.materialized()
                     && let Some(live) = &mut live
