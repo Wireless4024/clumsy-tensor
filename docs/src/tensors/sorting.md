@@ -81,6 +81,13 @@ keys-only sorting. It submits one seed pass plus `ceil(log2(ceil(cols / 4096)))`
 merge passes, at most 21 dispatches in total. Alternating the output and
 temporary buffers leaves the result in its final allocation without a terminal copy.
 
+For repeated wide sorts on CPU, CUDA or HIP, keep one [pool](pools.md) and
+call `pool.scope(argsort(&x, -1, options)).await?`. The temporary can be
+reused after submission on the same owner; the result still gets fresh storage.
+Allow room in the idle budget for one output-sized block and, for strided
+inputs, the separate contiguous copy. Without a pool the sort releases its
+temporary on each call.
+
 WGPU uses iterative heapsort for every supported width. CPU, CUDA and HIP use
 it only for single-column rows. One worker sorts each row using the output as
 workspace.

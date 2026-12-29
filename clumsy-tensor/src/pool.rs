@@ -224,8 +224,10 @@ impl State {
 pub struct TensorPool(Rc<RefCell<State>>);
 impl TensorPool {
     /// Reuse backing for ordinary unary and binary pointwise, F32/F64 sum, fill
-    /// and copy outputs while polling `work`. The caller supplies the idle-byte budget and keeps the
-    /// pool across requests; nested scopes restore the enclosing selection.
+    /// and copy outputs while polling `work`. Sorting rows wider than 4096 also
+    /// reuses one output-sized temporary, not the result. The caller supplies the
+    /// idle-byte budget and keeps the pool across requests; nested scopes restore
+    /// the enclosing selection.
     ///
     /// Outputs and saved values retain their backing until final release, even
     /// after the scope ends. Independently spawned tasks need their own scope.

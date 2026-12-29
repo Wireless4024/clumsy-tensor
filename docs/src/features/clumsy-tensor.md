@@ -923,6 +923,7 @@ through host memory. CUDA to HIP and back use one registered host allocation.
 | --- | --- | --- | --- |
 | `TensorPool::acquire` | Yes | Yes. Refused while a native graph is being captured | No |
 | `TensorPool::scope` for unary and binary pointwise, F32/F64 sum, fill and copy outputs | Yes | Yes. Implicit selection bypasses native resource recording and capture | Direct allocation |
+| `TensorPool::scope` for [wide-row sorting](../tensors/sorting.md#layouts-and-execution-costs) scratch | Yes | Yes, on the same stream | No merge scratch |
 | `GradStore::with_pool` for detached intermediates and ordinary derivative outputs | Yes | Yes | No pooled backing |
 | Return to the pool on release | Yes | Yes | Not pooled |
 | `load_bytes` | Pooled | Pooled | A fresh allocation |

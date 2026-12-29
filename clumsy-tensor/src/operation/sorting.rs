@@ -160,12 +160,18 @@ fn launch_large<T: Copy, U: Copy>(
     operation: &'static str,
 ) -> Result<crate::storage::Allocation> {
     let plan = large::Plan::new(entries, rows, cols, sort)?;
-    family::launch_dispatches(
+    let mut scratch = None;
+    family::launch_with_scratch(
         family::Family::Data,
         &[source],
         bytes,
         &[],
-        bytes,
+        |device| {
+            // The intermediate stores only U scalars, not over-aligned kernel workspace.
+            let block = scratch.insert(crate::pool::allocate(bytes, device)?);
+            anyhow::ensure!(block.alignment() >= align_of::<U>(), "misaligned row sort scratch");
+            Ok(Some(block.allocation_mut()))
+        },
         operation,
         |p, output, _, scratch| Ok(plan.bind(p[0] as *const T, output as *mut U, scratch as *mut U)),
     )

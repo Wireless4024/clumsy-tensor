@@ -8,6 +8,7 @@ use clumsy_tensor::{
     SortOrder,
     SortStability,
     Tensor,
+    TensorPool,
 };
 use std::time::Instant;
 
@@ -26,7 +27,38 @@ fn bits(index: usize) -> u64 {
     }
 }
 
+async fn scoped_scratch(device: &Device) -> Result<()> {
+    // Two runs write scratch first, three write the final buffer first. A
+    // previous user's U32 indices must never leak into the next user's keys.
+    for cols in [4097, 8193] {
+        let values = (0..cols).map(|i| (i * 73 % 157) as f32).collect::<Vec<_>>();
+        let input = Tensor::from_slice_on(&values, &[cols], device).await?;
+        let bytes = cols * size_of::<u32>();
+        let pool = TensorPool::new(bytes);
+        let indices = pool.scope(sorting::argsort(&input, -1, Sort::default())).await?;
+        // No readback or synchronization between scopes. Both results stay live.
+        let keys = pool.scope(sorting::sort_values(&input, -1, Sort::default())).await?;
+        let warm = pool.stats();
+        assert_eq!((warm.misses, warm.hits), (1, 1));
+        assert_eq!((warm.cached_blocks, warm.cached_bytes), (1, bytes));
+        let mut expected = (0..cols as u32).collect::<Vec<_>>();
+        expected.sort_by(|&a, &b| values[a as usize].total_cmp(&values[b as usize]));
+        assert_eq!(indices.to_device(&Device::Cpu).await?.as_slice::<u32>()?, expected);
+        let sorted = expected.iter().map(|&i| values[i as usize]).collect::<Vec<_>>();
+        assert_eq!(keys.to_device(&Device::Cpu).await?.as_slice::<f32>()?, sorted);
+
+        drop(sorting::argsort(&input, -1, Sort::default()).await?);
+        assert_eq!(pool.stats(), warm);
+        pool.set_limit(bytes - 1);
+        drop(pool.scope(sorting::argsort(&input, -1, Sort::default())).await?);
+        assert_eq!(pool.stats().misses, 2);
+        assert_eq!(pool.stats().cached_bytes, 0);
+    }
+    Ok(())
+}
+
 async fn contract(device: &Device) -> Result<()> {
+    scoped_scratch(device).await?;
     macro_rules! check {
         ($ty:ty, $convert:expr) => {{
             for (rows, cols) in [(3, 4097), (1, 8191), (3, 8192), (3, 8193), (1, 16385), (1, 65537)] {
