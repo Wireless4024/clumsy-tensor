@@ -223,6 +223,7 @@ to 64). Read stdout as JSON lines, with slices in slot order:
 
 - **The samples.** A replica takes as many samples in a window as it holds of
   the sample input, so the label the row was derived from also cuts the data.
+  To give a slower device less work, [set replica shares](#set-replica-shares).
   The replicas of a window take theirs one after another from the cursor, and
   `at.samples()` gives every slice and stage of a replica the same range.
   Cutting the sample axis between slices or stages is refused. Slices exchange
@@ -549,6 +550,67 @@ first of them window 38. In F64 the loss of every window was the same.
   feature, other cards, replicas on separate machines, a replay on a card, a
   job that resumes an epoch with a replica on a card, and the restore of an
   F32 checkpoint in a job or on a CUDA card.
+
+## Set replica shares
+
+Give `clumsy-gang` a job-wide `--setting shares=40:60` to split a window
+between two gangs, in gang order. The
+[replica_shares example](https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-nn/examples/replica_shares.rs)
+uses one slot per gang. Without `shares` it gives every replica equal weight;
+without `devices` it runs on the CPU. Neither setting changes during the job.
+
+In your program, pass the bootstrap from `clumsy_runtime::gang::arrive()`
+and the window size to `clumsy_nn::mesh::replica_samples`. Use the returned
+[`PieceMap`](../tensors/mesh.md) to shard the sample axis along `MeshAxis::Replica`
+before `dry_run`. Give that same input label to `Trainer`. Feed `at.samples()`
+and send back the seeds of the **sum** of local losses. The driver already
+accounts for the actual counts; don't scale the gradients by the shares again.
+
+The setting takes one positive `u32` per gang, not percentages that must
+add to 100. Each cut rounds down the cumulative share: `1:2:2` takes 2, 4
+and 5 of 11 samples. A malformed list, a replica left with no samples or a
+conflicting `--member` setting is refused before the first window, even if
+different shares would round to the same cuts.
+
+To time three devices, put the [CUDA](../backends/cuda.md) and
+[HIP](../backends/hip.md) images for both cards in the directory named by
+[`CLUMSY_KERNEL_IMAGES`](../getting-started/devices.md#select-from-the-environment).
+The device list, like the shares, is in gang order.
+
+```sh
+cargo build --locked -p clumsy-runtime --bin clumsy-gang
+cargo build --locked -p clumsy-nn --features cuda,hip --example replica_shares
+export CLUMSY_DEVICE_LOCK=wait
+target/debug/clumsy-gang --slots 1 --gangs 3 --rendezvous-deadline-ms 300000 \
+  --setting devices=cpu+cuda+hip -- target/debug/examples/replica_shares
+target/debug/clumsy-gang --slots 1 --gangs 3 --rendezvous-deadline-ms 300000 \
+  --setting devices=cpu+cuda+hip --setting shares=1:511:256 -- target/debug/examples/replica_shares
+```
+
+The example repeats a window of 24,576 rows of width 128. It applies the
+same dense F32 projection four times, then trains it with AdamW and dense
+moments. This keeps the single gradient at 64 KiB while giving each replica
+more computation. The loss per row is half the sum of squared outputs.
+
+**Local** runs from binding inputs through forward and backward to the
+device-synchronized gradient, before the replica sum. **Window** times
+`Trainer::step` through device synchronization, including waiting, the sum,
+the verdict and the update. Neither includes generating or uploading the
+input. Each number is a median over nine committed windows after two warm-ups.
+
+| Replica (default Cargo dev profile, one host) | Equal rows | Local (ms) | Window (ms) | `1:511:256` rows | Local (ms) | Window (ms) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 0 · CPU, Ryzen 9 9950X3D2 | 8,192 | 1,216.368 | 1,223.128 | 32 | 5.573 | 9.233 |
+| 1 · CUDA, RTX 4080 (`sm_89`) | 8,192 | 1.553 | 1,222.900 | 16,352 | 2.732 | 9.041 |
+| 2 · HIP, RX 9070 XT (`gfx1201`) | 8,192 | 7.654 | 1,222.872 | 8,192 | 4.322 | 9.144 |
+
+The CPU spent most of the equal window computing while the cards waited.
+Moving 8,160 rows from CPU to CUDA cut the hub's median window from 1,223
+to 9.23 ms. Local work still took about 60% of that shorter window. This
+is a manual split for this block and build, not a recommended ratio for
+other jobs. Changing the cut can change rounding; using shares or spelling
+out **the same cuts** gave identical weights and AdamW moments in the CPU
+F64 test with three gangs of two members.
 
 ## What ends a process
 

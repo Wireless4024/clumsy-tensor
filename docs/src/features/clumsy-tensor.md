@@ -839,7 +839,9 @@ a region runs once per coordinate on local tensors. Input ports are a fixed
 array or a boxed slice, as in [Qwen3.5 text training](../training/mesh-training.md#qwen35-text-on-slices).
 Along one mesh axis a
 value is a replica, a shard of one tensor axis, a partial (a contribution to a
-reduction that has not happened yet), or pinned to one index. The operands of
+reduction that has not happened yet), or pinned to one index. A shard's
+`PieceMap` takes explicit cuts or [relative shares](../training/mesh-training.md#set-replica-shares)
+(`PieceMap::from_shares`, one nonempty piece per holder). The operands of
 a built-in step have one dense element type, except that the choice of a
 maximum takes the U32 indices of its candidates beside their values. `silu`, `add`, `mul`
 and `linear` take element types that have a cotangent, so not an index.

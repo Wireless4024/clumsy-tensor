@@ -27,6 +27,40 @@ pub struct PieceMap {
 }
 
 impl PieceMap {
+    /// Give each holder one contiguous, nonempty piece, in holder order.
+    /// For example, `from_shares(10, &[40, 60])` puts the cut at 4.
+    /// Each cut rounds down the *cumulative* share of `extent`, so no
+    /// elements are lost to rounding. A share that gets nothing is an error.
+    pub fn from_shares(extent: usize, shares: &[u32]) -> Result<Self, MeshError> {
+        let count = u32::try_from(shares.len())
+            .ok()
+            .filter(|&n| n != 0)
+            .ok_or(MeshError::ShareCount(shares.len()))?;
+        // At most u32::MAX shares of u32::MAX: their sum fits 64 bits,
+        // and multiplying by any supported axis extent fits 128.
+        let total: u128 = shares.iter().copied().map(u128::from).sum();
+        let mut bounds = Vec::with_capacity(shares.len() + 1);
+        bounds.push(0);
+        let mut cumulative = 0u128;
+        for (holder, &share) in (0..count).zip(shares) {
+            if share == 0 {
+                return Err(MeshError::EmptyShare(holder));
+            }
+            cumulative += u128::from(share);
+            let end = (extent as u128 * cumulative / total) as usize;
+            if end == bounds[holder as usize] {
+                return Err(MeshError::EmptyShare(holder));
+            }
+            bounds.push(end);
+        }
+        Ok(Self {
+            granule: 1,
+            bounds: bounds.into(),
+            holders: (0..count).collect(),
+            holder_extent: count,
+        })
+    }
+
     /// Cuts an axis of `extent` elements at each of `cuts`, giving one more piece than there are
     /// cuts. `holders` names the holder of each piece among the `holder_extent` indices of the
     /// spread axis.

@@ -124,6 +124,19 @@ fn a_holder_of_separate_pieces_has_a_dense_local_axis() {
 }
 
 #[test]
+fn shares_round_at_the_cut_and_never_drop_a_sample() {
+    let hand = PieceMap::new(11, 1, &[2, 6], &[0, 1, 2], 3).unwrap();
+    assert_eq!(PieceMap::from_shares(11, &[1, 2, 2]).unwrap(), hand);
+    let large = PieceMap::from_shares(usize::MAX, &[u32::MAX; 3]).unwrap();
+    assert_eq!(large.held_by(1).len(), usize::MAX / 3);
+    assert_eq!(PieceMap::from_shares(4, &[7]).unwrap(), PieceMap::whole(4));
+    assert_eq!(PieceMap::from_shares(4, &[]), Err(MeshError::ShareCount(0)));
+    assert_eq!(PieceMap::from_shares(4, &[0]), Err(MeshError::EmptyShare(0)));
+    assert_eq!(PieceMap::from_shares(4, &[3, 0]), Err(MeshError::EmptyShare(1)));
+    assert_eq!(PieceMap::from_shares(4, &[5, 1, 4]), Err(MeshError::EmptyShare(1)));
+}
+
+#[test]
 fn a_map_that_is_not_a_cut_is_refused() {
     assert_eq!(PieceMap::new(8, 0, &[4], &[0, 1], 2), Err(MeshError::ZeroGranule));
     assert_eq!(

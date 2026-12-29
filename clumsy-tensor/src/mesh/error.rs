@@ -13,6 +13,10 @@ pub enum MeshError {
     CoordOutOfMesh { axis: MeshAxis, index: u32, extent: u32 },
     /// A piece map was given a granule of zero elements.
     ZeroGranule,
+    /// The number of shares must fit a nonempty mesh axis.
+    ShareCount(usize),
+    /// This holder's share is zero or rounds to no elements.
+    EmptyShare(u32),
     /// A cut is not strictly between the previous cut and the end of the axis.
     CutOutOfOrder { cut: usize, previous: usize, extent: usize },
     /// A cut falls inside an encoding granule.
@@ -37,6 +41,12 @@ impl fmt::Display for MeshError {
                 write!(f, "index {index} is outside mesh axis {axis} of extent {extent}")
             }
             Self::ZeroGranule => f.write_str("a piece map needs a granule of at least one element"),
+            Self::ShareCount(n) => write!(
+                f,
+                "{n} shares do not name a nonempty mesh axis of up to {} holders",
+                u32::MAX
+            ),
+            Self::EmptyShare(holder) => write!(f, "the share of holder {holder} leaves it no elements"),
             Self::CutOutOfOrder { cut, previous, extent } => {
                 write!(
                     f,

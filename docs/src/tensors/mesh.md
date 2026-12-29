@@ -100,6 +100,12 @@ hold at least one: a run with an empty shard is refused. Two values line up
 when they hold the same pieces, so the weights of the example are cut by
 equal maps.
 
+For one contiguous piece per holder, `PieceMap::from_shares(11, &[1, 2, 2])`
+cuts at 2 and 6. It rounds each cumulative fraction down, so the last piece
+ends at 11, not 10. The shares are positive `u32` weights in holder order;
+an empty list or a piece that rounds to zero elements is refused. See
+[setting replica shares](../training/mesh-training.md#set-replica-shares) for a training job.
+
 A local tensor is always in this sense. `follow` takes a replica whole and a
 shard as the held pieces, and gives its outputs back the same way.
 
