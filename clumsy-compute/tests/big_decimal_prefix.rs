@@ -152,6 +152,47 @@ macro_rules! width {
                     assert_eq!(output, [Decimal::TWO; 2]);
                 }
             }
+            #[test]
+            fn large_arguments_match_the_scalar_coefficients() {
+                let context = MathContext::new(28, RoundingMode::TowardZero).unwrap();
+                let mut scratch = [const { MaybeUninit::<DecimalCoefficientScratch<$a>>::uninit() }; 2];
+                let scratch = scratch.as_mut_ptr().cast::<DecimalCoefficientScratch<$a>>();
+                let mut output = [Decimal::TWO; 2];
+                let far = Decimal::from_parts(BigInteger::ONE, -1000);
+                let near = Decimal::from(BigInteger::from(1000));
+                for deflated in [false, true] {
+                    // Order zero alone needs no q^-s; the first-order coefficient
+                    // is about 2^-s, below every scale.
+                    unsafe {
+                        assert_eq!(
+                            far.zeta_coefficients_into(0, 0, deflated, &context, output.as_mut_ptr(), 1, scratch),
+                            Ok(())
+                        );
+                    }
+                    assert_eq!(Ok(output[0]), far.zeta_coefficient_with_context(0, deflated, &context));
+                    unsafe {
+                        assert_eq!(
+                            far.zeta_coefficients_into(0, 1, deflated, &context, output.as_mut_ptr(), 1, scratch),
+                            Err(DecimalError::ScaleOverflow)
+                        );
+                    }
+                    // Order zero shares the series with order one, where 2^-s is
+                    // below every working precision.
+                    unsafe {
+                        assert_eq!(
+                            near.zeta_coefficients_into(0, 1, deflated, &context, output.as_mut_ptr(), 1, scratch),
+                            Ok(())
+                        );
+                    }
+                    for order in 0..2 {
+                        assert_eq!(
+                            Ok(output[order as usize]),
+                            near.zeta_coefficient_with_context(order, deflated, &context),
+                            "order {order}"
+                        );
+                    }
+                }
+            }
         }
     };
 }
@@ -170,3 +211,24 @@ width!(
     // Manual-only all-core reference workload; --include-ignored must not select it.
     // #[test]
 );
+
+#[test]
+fn coefficients_beside_a_log_gamma_zero_are_certified() {
+    type Decimal = BigDecimal<15>;
+    let context = MathContext::new(1, RoundingMode::HalfEven).unwrap();
+    let mut scratch = [const { MaybeUninit::<DecimalCoefficientScratch<33>>::uninit() }; 2];
+    let scratch = scratch.as_mut_ptr().cast::<DecimalCoefficientScratch<33>>();
+    let mut output = [Decimal::TWO; 2];
+    // At 1+h log Gamma is about -g*h and its first coefficient about -g, with
+    // Euler's g = 0.577.... The first 143 decimal places of the order-zero sum
+    // cancel, and no series term passes the stop that is relative to the rest.
+    let x = Decimal::from_parts(format!("1{}1", "0".repeat(142)).parse().unwrap(), 143);
+    unsafe {
+        assert_eq!(
+            x.log_gamma_coefficients_into(0, 1, &context, output.as_mut_ptr(), 1, scratch),
+            Ok(())
+        );
+    }
+    let rounded = |scale| Decimal::from_parts(BigInteger::from(-6), scale);
+    assert_eq!(output, [rounded(144), rounded(1)]);
+}

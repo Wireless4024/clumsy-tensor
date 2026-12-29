@@ -163,8 +163,20 @@ impl<T: ExpansionBase, const N: usize> FloatExpansion<T, N> {
             };
         }
         let e = crate::math::full::ilogb_f64(x.head().abs().max(y.head().abs()));
+        let below = y.head() < 0.0;
         let x = x.ldexp(-e);
         let y = y.ldexp(-e);
+        if y.is_zero() {
+            // `y / x` is below the component range, so the angle rounds onto the
+            // x axis. `y` still decides from which side: -pi, not +pi, below it.
+            return if x.head() > 0.0 {
+                Self::zero()
+            } else if below {
+                -Self::pi()
+            } else {
+                Self::pi()
+            };
+        }
         let mut angle = Self::number(crate::math::full::atan2_f64(y.head(), x.head()));
         for _ in 0..Self::iterations() {
             let (s, c) = angle.sin_cos();
