@@ -18,7 +18,96 @@ use anyhow::{
 };
 use clumsy_tensor::bytes::from_le_bytes;
 
+impl crate::Weight {
+    /// Give a tied logical weight another name for [`crate::FullRank`] selection.
+    /// Declare the tie while building the model. It neither renames the stored
+    /// parameter nor adds an alias to the checkpoint.
+    pub fn alias_for_selection(&self, alias: &str) -> Result<()> {
+        crate::store::valid_name(alias)?;
+        let super::weight::WeightValue::Logical { group, entry, .. } = &self.inner else {
+            anyhow::bail!("selection aliases require a logical weight");
+        };
+        let mut runtime = group.placement.inner.runtime.try_borrow_mut()?;
+        runtime.building()?;
+        let name = runtime.entries[*entry].info.name.clone();
+        ensure!(
+            runtime.canonical(alias) == alias && !runtime.selection_aliases.contains_key(alias),
+            "duplicate selection alias {alias}"
+        );
+        runtime.selection_aliases.insert(alias.into(), name);
+        Ok(())
+    }
+}
+
 impl Placement {
+    /// Take the model's dense declaration to a mesh without materializing
+    /// resident weights. The caller places the canonical parameters, not the
+    /// constructor groups (which may mention the same weight many times).
+    pub fn mesh_parameters(&self) -> Result<Box<[crate::mesh::Parameter]>> {
+        let runtime = self.inner.runtime.try_borrow()?;
+        runtime.ready()?;
+        ensure!(
+            runtime.training.is_none()
+                && self.inner.lora.try_borrow()?.is_none()
+                && runtime.pending_qat_scopes.is_none()
+                && runtime.qat.is_none(),
+            "mesh parameters require a dense declaration before materialization"
+        );
+        runtime
+            .entries
+            .iter()
+            .map(|entry| {
+                let info = &entry.info;
+                ensure!(
+                    info.role == Role::Parameter && info.encoding.is_none() && info.held.is_none(),
+                    "{} is not a whole dense parameter",
+                    info.name
+                );
+                let mut policy = info.policy.clone().unwrap_or_default();
+                if let Some(selected) = &runtime.full_rank {
+                    policy.enabled = selected.contains(&info.name);
+                }
+                Ok(crate::mesh::Parameter {
+                    name: info.name.clone(),
+                    dims: info.shape.as_slice().into(),
+                    dtype: info.dtype,
+                    policy,
+                })
+            })
+            .collect()
+    }
+
+    /// Select full-rank weights after resolving the complete declaration and before
+    /// materializing training state. Reject unmatched paths before any payload I/O.
+    pub fn select_full_rank(&self, selection: &crate::FullRank) -> Result<()> {
+        ensure!(
+            self.inner.lora.try_borrow()?.is_none(),
+            "full-rank selection excludes LoRA"
+        );
+        let mut runtime = self
+            .inner
+            .runtime
+            .try_borrow_mut()
+            .context("placement store is borrowed")?;
+        runtime.ready()?;
+        ensure!(runtime.training.is_none(), "training state is already materialized");
+        ensure!(
+            runtime.pending_qat_scopes.is_none() && runtime.qat.is_none(),
+            "full-rank selection excludes QAT"
+        );
+        let inventory = runtime.entries.iter().map(|entry| {
+            let info = &entry.info;
+            let enabled = info.role == Role::Parameter
+                && info.encoding.is_none()
+                && info.policy.as_ref().is_none_or(|p| p.enabled);
+            (&info.name, info.shape.as_slice(), enabled)
+        });
+        let aliases = runtime.aliases().chain(&runtime.selection_aliases);
+        let selected = selection.resolve(inventory, aliases)?;
+        runtime.full_rank = Some(selected);
+        Ok(())
+    }
+
     /// Select whole opted-in projection weights before declaring groups. Dense BF16/F32 targets require
     /// an explicit deployment encoding; original GGUF targets keep their individual formats.
     /// With no selection, restore the inference arithmetic of a native GGUF QAT export.
@@ -112,8 +201,9 @@ impl Placement {
     /// dense base, BF16 for GGUF) with F32 gradients. Other weights stay frozen.
     /// Otherwise materialize all declared protected weights into an ordinary training
     /// VarStore on their resolved owners. Resident AND deferred groups are loaded
-    /// explicitly. Dense BF16/F32/F64 parameters become tracked; encoded parameters
-    /// remain frozen. Groups retain the exact canonical training values, not stale copies.
+    /// explicitly. Dense BF16/F32/F64 parameters are tracked unless frozen by
+    /// [`Self::select_full_rank`]; encoded parameters remain frozen. Groups retain
+    /// the exact canonical training values, not stale copies.
     ///
     /// Call after resolve and before any acquisition or concurrent loader setup.
     /// Each canonical state needs one owner; tied cross-owner replicas and streamed
@@ -271,8 +361,16 @@ impl Placement {
                         from_le_bytes(&bytes[..count], info.dtype, &info.shape, device).await
                     } else if info.role == Role::Parameter {
                         let value = TensorMut::from_le_bytes(&bytes[..count], info.dtype, &info.shape, device).await?;
-                        let value = value.with_grad_dtype(info.gradient_dtype.unwrap_or(info.dtype))?;
-                        store.insert_state(&info, crate::store::Entry::Parameter(value), true)
+                        let tracked = runtime
+                            .full_rank
+                            .as_ref()
+                            .is_none_or(|names| names.contains(&info.name));
+                        let value = if tracked {
+                            value.with_grad_dtype(info.gradient_dtype.unwrap_or(info.dtype))?
+                        } else {
+                            value
+                        };
+                        store.insert_state(&info, crate::store::Entry::Parameter(value), tracked)
                     } else {
                         store.insert_state(
                             &info,

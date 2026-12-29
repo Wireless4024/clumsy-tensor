@@ -31,6 +31,25 @@ runs baseline checks and scratch probes, and briefs read-only reviewers.
 Until the mode is settled, do not sample implementations, fan out to agents, or
 assume the recommendation was selected.
 
+## Trace a suspected cost in either mode
+
+Apply the [working rules](../../../AGENTS.md#working-rules) within the selected
+scope. Test the reason for the work before suggesting its removal.
+
+- **Ownership:** Follow the value through its consumers. A `Vec` drained by
+  `swap_remove` needs a changing length even if nobody calls `push`. A `Tensor`
+  clone shares storage, but can keep a large allocation alive. Check the last
+  use of each owner before recommending a borrow, move or copy.
+- **Scale:** Count expensive evaluations separately from the operations that
+  consume their results. If `M` rows share `N` expensive weights, storing one
+  row can cut weight evaluations from `M × N` to `N` without storing a full
+  matrix. The weighted sums still use `M × N` terms.
+- **Tradeoff:** Compare recomputing with storing and reusing the result at a
+  representative shape. Weigh reuse count against setup, reads, writes,
+  synchronization and peak live memory. More memory is not a finding by itself.
+  If the choice is unclear, name the workload and measurement that would
+  settle it. A byte count alone is not a timing result.
+
 ## Path mode: review one bounded path
 
 A chunk is one question about one production path: for example, “How does a
@@ -52,9 +71,9 @@ for context compaction to produce a verdict.
    or a neighboring caller of the same operation); don't inventory neighbors.
    If the clue needs a separate path or would crowd out the primary verdict,
    name it in the handoff instead.
-2. Look for work that can be omitted or reused: allocations or lookups inside
-   a repeat path, layers that only forward arguments, or two owners enforcing
-   the same rule. Look equally hard for *too little* design: a swallowed error,
+2. [Trace suspected costs](#trace-a-suspected-cost-in-either-mode) such as
+   allocations or lookups inside a loop. Look for layers that only forward
+   arguments or two owners enforcing the same rule. Check for a swallowed error,
    a fixture-shaped branch, or a fallback that bypasses the normal contract.
    In a hot loop, ask what changes per iteration. Flag a repeated load,
    conversion or address calculation only if its inputs stay fixed and moving
@@ -116,7 +135,8 @@ when the row is taken up.
    along module ownership. Read the cross-cutting core yourself; give each
    other part to a fresh read-only reviewer. Tests are contract evidence, not
    review targets.
-4. **Brief each reviewer like a peer.** Name its files. Ask for concrete
+4. **Brief each reviewer like a peer.** Name its files. Ask reviewers to
+   [trace suspected costs](#trace-a-suspected-cost-in-either-mode) and look for concrete
    defects and for design items alike: patch accretion, a missing abstraction,
    a private name where PyTorch, CUDA or HIP already has a word. List the
    repository conventions that become findings when violated

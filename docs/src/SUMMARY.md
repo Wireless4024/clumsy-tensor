@@ -47,6 +47,7 @@
 - [Sorting tensor rows](tensors/sorting.md)
 - [Convolution](tensors/convolution.md)
 - [Spectral transforms](tensors/spectral.md)
+- [Fractional calculus on sampled histories](tensors/caputo.md)
 - [Image patches and overlap sums](tensors/image-columns.md)
 - [Pooling images](tensors/pooling.md)
 - [Resizing images](tensors/resizing.md)

@@ -625,8 +625,10 @@ impl<const N: usize, S: DecimalScale> BigDecimal<N, S> {
         let negative = a_negative != b_negative;
         Self::finish(quotient, negative, scale, mode, !numerator.is_zero())
     }
-    /// Exact division. Inexact includes recurring quotients and terminating
-    /// quotients needing more significant digits than the coefficient can hold.
+    /// Exact division. `Inexact` covers recurring quotients and terminating
+    /// quotients with more than `max_precision() + 1` significant digits. A
+    /// quotient with exactly that many digits is returned when its coefficient
+    /// fits and is a `CoefficientOverflow` otherwise.
     pub fn exact_div(self, rhs: Self) -> Result<Self, DecimalError> {
         self.div_impl(rhs, ArithmeticMode::Exact)
     }

@@ -143,6 +143,21 @@ impl Device {
             Self::Dynamic(_) => None,
         }
     }
+    /// Take this CUDA or HIP owner's high-water mark in live allocation bytes.
+    /// The next interval starts at the current live total, including retained
+    /// caches. This counts requested backing, not driver reserves or other
+    /// owners' VRAM. It does not synchronize. CPU and providers return `None`.
+    pub fn take_allocation_peak(&self) -> Option<usize> {
+        match self {
+            Self::Cpu => None,
+            #[cfg(feature = "cuda")]
+            Self::Cuda(owner) => Some(owner.context().take_allocation_peak()),
+            #[cfg(feature = "hip")]
+            Self::Hip(owner) => Some(owner.context().take_allocation_peak()),
+            #[cfg(feature = "dynamic")]
+            Self::Dynamic(_) => None,
+        }
+    }
     /// Query raw availability and the actual allocation pool without waiting for
     /// pending frees, trimming caches, or changing allocator policy. Pool and OS
     /// counters are not atomic; other threads/processes may change them at any time.

@@ -1,0 +1,714 @@
+//! One dense Qwen checkpoint, the resident forward, and a real training
+//! window on one owner or on one or two gangs. No downloaded model.
+use anyhow::{
+    Context,
+    Result,
+    ensure,
+};
+use clumsy_nn::{
+    AdamW,
+    AdamWConfig,
+    AdamWOptions,
+    BF16,
+    DType,
+    Device,
+    FullRank,
+    Held,
+    LoadMode,
+    MomentPolicy,
+    Tensor,
+    TensorMut,
+    U24,
+    VarBuilder,
+    VarStore,
+    mesh::{
+        At,
+        Decision,
+        Position,
+        Seat,
+        Trainer,
+    },
+};
+use clumsy_runtime::gang::{
+    End,
+    Entries,
+    Fabric,
+    Job,
+    arrive,
+    launch,
+};
+use clumsy_tensor::{
+    autograd::{
+        BackwardMode,
+        backward,
+    },
+    mesh::{
+        MeshAxis,
+        MeshCoord,
+        MeshShape,
+        MeshValue,
+        PieceMap,
+        ValueId,
+        World,
+        follow,
+    },
+};
+use clumsy_transformer::{
+    AutoTransformerModel,
+    Logits,
+    ModelLoadOptions,
+    causal_lm_loss,
+    qwen::qwen3_5::{
+        Config,
+        mesh::{
+            Slices,
+            Training,
+            Weights,
+        },
+    },
+};
+use safetensors::{
+    Dtype,
+    tensor::TensorView,
+};
+use serde::{
+    Deserialize,
+    Serialize,
+};
+use std::{
+    cell::RefCell,
+    collections::{
+        BTreeMap,
+        BTreeSet,
+    },
+    path::{
+        Path,
+        PathBuf,
+    },
+    process::Command,
+    time::Duration,
+};
+
+const TOKENS: [[u32; 6]; 2] = [[1, 17, 13, 4, 29, 2], [31, 1, 9, 22, 3, 1]];
+const LENGTH: usize = TOKENS[0].len();
+
+fn labels(mut row: [u32; LENGTH]) -> [u32; LENGTH] {
+    row[..2].fill(U24::MAX);
+    row
+}
+
+struct Fixture(PathBuf);
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+enum Case {
+    Dense,
+    FrozenQ8,
+    Bnb8,
+}
+
+// Include nonzero output biases, mixed delta dtypes and a tensor the text
+// decoder must not read.
+fn fixture(tied: bool, name: &str, case: Case) -> Result<Fixture> {
+    let mut config: serde_json::Value = serde_json::from_str(include_str!("fixtures/qwen3_5/config.json"))?;
+    config["attention_bias"] = (!tied).into();
+    config["tie_word_embeddings"] = tied.into();
+    config["num_hidden_layers"] = 3.into();
+    config["layer_types"] = serde_json::json!(["linear_attention", "full_attention", "full_attention"]);
+    // Match the 9B gate vectors for BNB8. Each slice has 64 Q and K rows
+    // (256 convolution taps apiece) and 256 output-projection columns.
+    let (keys, heads, width) = if case == Case::Bnb8 { (16, 32, 16) } else { (2, 4, 8) };
+    config["linear_num_key_heads"] = keys.into();
+    config["linear_num_value_heads"] = heads.into();
+    config["linear_value_head_dim"] = width.into();
+    let mut data = Vec::new();
+    let mut seed = 20261227u32;
+    let mut weight = |name: String, dims: &[usize]| {
+        let scale = if name.ends_with("conv1d.weight") { 0.5 } else { 0.06 };
+        let offset = if name.ends_with("linear_attn.norm.weight") {
+            1.
+        } else {
+            0.
+        };
+        let float = name.ends_with("A_log") || (case != Case::Bnb8 && name.ends_with("dt_bias"));
+        let mut bytes = Vec::new();
+        for _ in 0..dims.iter().product::<usize>() {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            let value = offset + scale * (seed as i32 as f32 / i32::MAX as f32);
+            if float {
+                bytes.extend(value.to_le_bytes());
+            } else {
+                bytes.extend(BF16::from_f32(value).to_bits().to_le_bytes());
+            }
+        }
+        let dtype = if float { Dtype::F32 } else { Dtype::BF16 };
+        data.push((
+            name.into_boxed_str(),
+            Box::<[usize]>::from(dims),
+            dtype,
+            bytes.into_boxed_slice(),
+        ));
+    };
+    weight("model.visual.unused".into(), &[16, 32]);
+    weight("model.embed_tokens.weight".into(), &[32, 32]);
+    if !tied {
+        weight("lm_head.weight".into(), &[32, 32]);
+    }
+    weight("model.norm.weight".into(), &[32]);
+    for i in 0..3 {
+        let mut add = |name: &str, shape: &[usize]| weight(format!("model.layers.{i}.{name}"), shape);
+        add("input_layernorm.weight", &[32]);
+        add("post_attention_layernorm.weight", &[32]);
+        add("mlp.gate_proj.weight", &[48, 32]);
+        add("mlp.up_proj.weight", &[48, 32]);
+        add("mlp.down_proj.weight", &[32, 48]);
+        if i == 0 {
+            let values = heads * width;
+            let packed = 2 * keys * 8 + values;
+            for (proj, rows) in [("qkv", packed), ("z", values), ("a", heads), ("b", heads)] {
+                add(&format!("linear_attn.in_proj_{proj}.weight"), &[rows, 32]);
+            }
+            add("linear_attn.out_proj.weight", &[32, values]);
+            add("linear_attn.conv1d.weight", &[packed, 1, 4]);
+            add("linear_attn.A_log", &[heads]);
+            add("linear_attn.dt_bias", &[heads]);
+            add("linear_attn.norm.weight", &[width]);
+        } else {
+            for (proj, rows) in [("q", 64), ("k", 16), ("v", 16), ("o", 32)] {
+                add(&format!("self_attn.{proj}_proj.weight"), &[rows, 32]);
+                if !tied {
+                    add(&format!("self_attn.{proj}_proj.bias"), &[rows]);
+                }
+            }
+            for norm in ["q", "k"] {
+                add(&format!("self_attn.{norm}_norm.weight"), &[8]);
+            }
+        }
+    }
+    let path = std::env::temp_dir().join(format!("qwen-{name}-{}-{tied}", std::process::id()));
+    std::fs::create_dir(&path)?;
+    let fixture = Fixture(path);
+    std::fs::write(fixture.0.join("config.json"), serde_json::to_vec(&config)?)?;
+    let views = data
+        .iter()
+        .map(|(name, dims, dtype, bytes)| Ok((name.as_ref(), TensorView::new(*dtype, dims.to_vec(), bytes)?)))
+        .collect::<Result<Vec<_>>>()?;
+    safetensors::serialize_to_file(views, None, &fixture.0.join("model.safetensors"))?;
+    Ok(fixture)
+}
+
+fn selection() -> FullRank {
+    FullRank {
+        subtrees: ["model.layers.0", "model.layers.2", "model.norm", "lm_head"]
+            .map(Into::into)
+            .into(),
+        ..Default::default()
+    }
+}
+
+async fn values(x: &Tensor) -> Result<Box<[f32]>> {
+    Ok(x.to_dtype(DType::F32)
+        .await?
+        .to_device(&Device::Cpu)
+        .await?
+        .contiguous()
+        .await?
+        .as_slice::<f32>()?
+        .as_ref()
+        .into())
+}
+
+#[derive(Serialize, Deserialize)]
+struct Shard {
+    held: Held,
+    first: Box<[f32]>,
+    second: Box<[f32]>,
+    updated: Box<[f32]>,
+}
+
+#[derive(Default, Serialize, Deserialize)]
+struct Report {
+    start: usize,
+    logits: Box<[f32]>,
+    losses: Box<[f32]>,
+    initial: BTreeMap<Box<str>, (Held, Box<[f32]>)>,
+    parameters: BTreeMap<Box<str>, Shard>,
+}
+
+fn positions(held: &Held) -> Vec<usize> {
+    let mut positions = vec![0];
+    for (axis, &width) in held.whole().iter().enumerate() {
+        let indices = match held.cuts().iter().find(|cut| cut.axis() == axis) {
+            Some(cut) => cut.ranges().flatten().collect::<Vec<_>>(),
+            None => (0..width).collect(),
+        };
+        positions = positions
+            .into_iter()
+            .flat_map(|i| indices.iter().map(move |j| i * width + j))
+            .collect();
+    }
+    positions
+}
+
+async fn train(path: &Path, mesh: MeshShape, device: Device, case: Case) -> Result<Report> {
+    let world = World::enter(mesh, &device).await?;
+    let [coord] = *world.coords() else {
+        anyhow::bail!("expected one local seat")
+    };
+    let (config, mut file) = clumsy_transformer::open_archive::<Config>(path).await?;
+    let cut = |axis, count, split| -> Result<PieceMap> {
+        Ok(if mesh.extent(axis) == 1 {
+            PieceMap::whole(count)
+        } else {
+            PieceMap::new(count, 1, &[split], &[0, 1], 2)?
+        })
+    };
+    let keys = config.delta.linear_num_key_heads;
+    let slices = Slices {
+        vocabulary: cut(MeshAxis::Slice, 32, 12)?,
+        attention: cut(MeshAxis::Slice, 2, 1)?,
+        delta: cut(MeshAxis::Slice, keys, keys / 2)?,
+        mlp: cut(MeshAxis::Slice, 48, 16)?,
+    };
+    let samples = cut(MeshAxis::Replica, 2, 1)?;
+    let q8_frozen_rows = case == Case::FrozenQ8;
+    let weights = Weights {
+        selection: if case == Case::Bnb8 {
+            FullRank {
+                subtrees: ["model.layers.0.linear_attn".into()].into(),
+                ..Default::default()
+            }
+        } else {
+            selection()
+        },
+        q8_frozen_rows,
+    };
+    let decoder = Training::declare(config, &file, mesh, samples, LENGTH, &slices, &weights).await?;
+    let plan = decoder.plan();
+    world.agree(plan).await?;
+    assert_eq!(file.stats().requested_bytes, 0);
+    let store = decoder.load(coord, &mut file, &device).await?;
+    let mut bytes = 0;
+    let mut resident_bytes = 0;
+    let mut gradient_bytes = 0;
+    let mut initial = BTreeMap::new();
+    for (i, weight) in decoder.parameters().iter().enumerate() {
+        let p = weight.parameter();
+        let local = weight.local(coord)?;
+        assert_eq!(plan.cotangent(ValueId(i as u32 + 2)).is_some(), p.policy.enabled);
+        assert_eq!(store.contains(&p.name)?, local.storage.is_some());
+        if mesh.extent(MeshAxis::Slice) == 2
+            && let Some(port @ ("A_log" | "dt_bias" | "conv1d.weight")) =
+                p.name.strip_prefix("model.layers.0.linear_attn.")
+        {
+            assert!(p.policy.enabled);
+            let compute = local.compute.as_ref().unwrap();
+            assert!(compute.is_cut());
+            // The small convolution fills exactly one block. The wider one
+            // spans several and must stay sharded, including its updates.
+            let storage = if port == "conv1d.weight" && case == Case::Bnb8 {
+                Some(compute.clone())
+            } else {
+                (coord == MeshCoord::ORIGIN).then(|| Held::entire(&p.dims))
+            };
+            assert_eq!(local.storage, storage, "{}", p.name);
+            assert_eq!(local.gradient, storage, "{}", p.name);
+        }
+        if let Some(held) = local.storage {
+            let value = store.get(&p.name)?;
+            assert_eq!(value.requires_grad(), p.policy.enabled);
+            bytes += value.numel() * p.dtype.size_in_bytes();
+            resident_bytes += value.format().bytes_for_shape(&value.shape())?;
+            if p.policy.enabled {
+                gradient_bytes += value.numel() * 4;
+            }
+            let value = if value.quantization().is_some() {
+                assert!(q8_frozen_rows && !p.policy.enabled && store.named_parameter(&p.name).is_err());
+                clumsy_tensor::quantized::dequantize::<BF16>(&value).await?
+            } else {
+                value
+            };
+            initial.insert(Box::from(&*p.name), (held, values(&value).await?));
+        }
+    }
+    assert_eq!(file.stats().requested_bytes, bytes as u64);
+    assert_eq!(file.stats().payload_bytes, bytes as u64);
+    assert_eq!(resident_bytes < bytes, q8_frozen_rows);
+    eprintln!("{coord}: {bytes} payload bytes, {resident_bytes} stored, {gradient_bytes} prepared gradient bytes");
+    let state = VarStore::new();
+    // With beta1 zero the first moment exposes the applied gradient,
+    // up to quantization in the BNB8 case.
+    let adam = AdamW::for_seat(
+        store.parameters(),
+        AdamWConfig {
+            beta1: 0f32,
+            ..Default::default()
+        },
+        Default::default(),
+        AdamWOptions {
+            moments: if case == Case::Bnb8 {
+                MomentPolicy::Bnb8 { min_elements: 0 }
+            } else {
+                MomentPolicy::Dense
+            },
+            ..Default::default()
+        },
+        VarBuilder::from_store(state.clone(), DType::F32, device.clone()).pp("optimizer"),
+    )
+    .await?;
+    let seat = Seat::new(coord, store, state, adam)?;
+    // Compare a resident one-card reference with slices that spill part of
+    // their gradients. The CPU fixtures must never spend a GPU allowance.
+    let budget = if mesh == MeshShape::ONE {
+        u64::MAX
+    } else {
+        gradient_bytes as u64 / 2
+    };
+    let mut trainer = Trainer::new(&world, vec![seat], decoder.samples(), 0, Position::default())?;
+    world.start().await?;
+    let report = RefCell::new(Report::default());
+    let each = async |at: &At<'_, f32>| {
+        let range = at.samples();
+        let batch = &TOKENS[range.start as usize..range.end as usize];
+        let ids = async |rows: Box<[U24]>| Tensor::from_slice_on(&rows, &[batch.len(), LENGTH], &device).await;
+        let tokens = ids(batch.as_flattened().iter().copied().map(U24::new).collect()).await?;
+        let targets = ids(batch.iter().copied().flat_map(labels).map(U24::new).collect()).await?;
+        let inputs = at.inputs(|i| Ok(Some([&tokens, &targets][i].clone())))?;
+        let run = follow(
+            plan,
+            at.coord(),
+            at.pass(),
+            &device,
+            world.exchange(),
+            inputs,
+            async |ports: Box<[MeshValue]>| decoder.forward(ports).await,
+        )
+        .await?;
+        let [Some(scores), Some(loss)] = run.outputs() else {
+            anyhow::bail!("missing decoder outputs")
+        };
+        let logits = values(scores).await?;
+        let losses = values(loss).await?;
+        at.loss(losses.iter().copied().map(f64::from).sum());
+        *report.borrow_mut() = Report {
+            start: range.start as usize,
+            logits,
+            losses,
+            ..Default::default()
+        };
+        let seed = TensorMut::full(1f32, &[batch.len()], &device).await?.into_tensor();
+        at.backward(run, [None, Some(seed)], budget).await?;
+        let bytes = at.gradient_bytes();
+        assert_eq!(bytes.host + bytes.gpu, gradient_bytes);
+        if matches!(device, Device::Cpu) {
+            assert_eq!(bytes.gpu, 0);
+        } else if mesh == MeshShape::ONE {
+            assert_eq!(bytes.host, 0);
+        } else {
+            assert!(
+                bytes.gpu > 0 && bytes.gpu as u64 <= budget && bytes.host > 0,
+                "{bytes:?}"
+            );
+        }
+        Ok(())
+    };
+    let end = Position { version: 1, cursor: 2 };
+    let step = trainer.step(end, plan, &each).await?.context("missing window")?;
+    assert_eq!(step.verdict, Decision::Commit);
+    assert_eq!(step.at, end);
+    assert_eq!(step.loss.unwrap().1, 2);
+    let mut report = report.into_inner();
+    report.initial = initial;
+    let seat = &trainer.seats()[0];
+    let adam = seat.optimizer();
+    assert_eq!(adam.step_count()?, 1);
+    for p in &seat.model().parameters() {
+        let name = p.name();
+        if !p.options().enabled {
+            assert!(adam.moments(name).is_err());
+            assert_eq!(adam.parameter_update_count(name)?, 0);
+            assert_eq!(values(p.variable().tensor()).await?, report.initial[name].1, "{name}");
+            continue;
+        }
+        assert_eq!(adam.parameter_update_count(name)?, 1);
+        assert!(adam.master_weight(name)?.is_none());
+        let (first, second) = if case == Case::Bnb8 {
+            adam.encoded_moments(name)?.decode().await?
+        } else {
+            let (first, second) = adam.moments(name)?;
+            (first.clone(), second.clone())
+        };
+        report.parameters.insert(
+            name.into(),
+            Shard {
+                held: p.variable().held().unwrap().clone(),
+                first: values(&first).await?,
+                second: values(&second).await?,
+                updated: values(p.variable().tensor()).await?,
+            },
+        );
+    }
+    if case == Case::Bnb8 && coord == MeshCoord::ORIGIN {
+        for name in ["model.layers.0.linear_attn.A_log", "model.layers.0.linear_attn.dt_bias"] {
+            let gate = &report.parameters[name];
+            for half in [0..16, 16..32] {
+                assert!(gate.first[half.clone()].iter().any(|&x| x != 0.), "{name} {half:?}");
+                assert_ne!(gate.updated[half.clone()], report.initial[name].1[half], "{name}");
+            }
+        }
+    }
+    world.finish().await?;
+    Ok(report)
+}
+
+#[test]
+fn member() -> Result<()> {
+    let Some(b) = arrive()? else { return Ok(()) };
+    let path = Path::new(b.job.get("path").unwrap());
+    let result = clumsy_runtime::run(async {
+        let device = b
+            .member
+            .get("device")
+            .unwrap()
+            .parse::<clumsy_tensor::DeviceSelector>()?
+            .open_with_env_images()?;
+        eprintln!("gang {} slot {}: {device:?}", b.gang.gang, b.slot);
+        train(
+            path,
+            MeshShape::new(b.gangs, 1, b.gang.slots)?,
+            device,
+            serde_json::from_str(b.job.get("case").unwrap())?,
+        )
+        .await
+    })?;
+    std::fs::write(
+        path.join(format!("{}-{}", b.gang.gang, b.slot)),
+        serde_json::to_vec(&result)?,
+    )?;
+    Ok(())
+}
+
+fn launch_mesh<const N: usize>(path: &Path, gangs: u32, devices: [&str; N], case: Case) -> Result<Box<[Report]>> {
+    let job = Job {
+        name: "Qwen decoder".into(),
+        rendezvous_deadline: Duration::from_secs(300),
+        pass_deadline: Duration::from_secs(90),
+        settings: Entries::new([
+            ("path", path.to_str().unwrap()),
+            ("case", &serde_json::to_string(&case)?),
+        ])?,
+        members: devices.map(|d| Entries::new([("device", d)]).unwrap()).into(),
+        gangs,
+        starts: None,
+        memory_node_per_run: false,
+        fabric: Fabric::LOOPBACK,
+        record: false,
+        restarts: 0,
+        lineage: None,
+        base: None,
+        holds: Box::default(),
+        trace: None,
+    };
+    let mut command = Command::new(std::env::current_exe()?);
+    command.args(["--exact", "member", "--nocapture"]);
+    assert_eq!(launch(&job, &mut command)?, End::Finished);
+    (0..gangs)
+        .flat_map(|g| (0..N).map(move |s| (g, s)))
+        .map(|(g, s)| {
+            let file = path.join(format!("{g}-{s}"));
+            let result = serde_json::from_slice(&std::fs::read(&file)?)?;
+            std::fs::remove_file(file)?;
+            Ok(result)
+        })
+        .collect()
+}
+
+// A second reference for one owner: ordinary training without any mesh
+// operations. Each sequence sees only its own context and shifted labels.
+async fn resident(path: &Path, owner: &Report, tied: bool, q8_frozen_rows: bool) -> Result<()> {
+    let model = AutoTransformerModel::load_with_options(
+        path,
+        Device::Cpu,
+        ModelLoadOptions {
+            mode: LoadMode::Training,
+            lanes: None,
+            full_rank: Some(selection()),
+            ..Default::default()
+        },
+    )
+    .await?;
+    if q8_frozen_rows {
+        // Match the effective weights independently of the mesh loader. The
+        // resident decoder runs ordinary dense BF16 math without replay.
+        let parameters = model.parameters()?;
+        for projection in ["self_attn.q", "self_attn.k", "self_attn.v", "mlp.gate", "mlp.up"] {
+            let p = parameters.get(&format!("model.layers.1.{projection}_proj.weight"))?;
+            let rows =
+                clumsy_tensor::quantized::quantize_direct(p.variable().tensor(), clumsy_tensor::QuantizedFormat::Q8_0)
+                    .await?;
+            let dense = clumsy_tensor::quantized::dequantize::<BF16>(&rows).await?;
+            p.variable().mutable().set(&dense).await?;
+        }
+    }
+    let mut losses = Vec::new();
+    let mut logits = Vec::new();
+    for row in TOKENS {
+        let scores = model.forward(&row.map(U24::new), Logits::All).await?;
+        logits.extend(values(&scores).await?);
+        losses.push(causal_lm_loss(&scores, &labels(row).map(U24::new)).await?);
+    }
+    assert_eq!(&*owner.logits, logits.as_slice());
+    for (i, loss) in losses.iter().enumerate() {
+        assert_eq!(owner.losses[i], values(loss).await?[0]);
+    }
+    let mean = losses[0].add(&losses[1]).await?.affine(0.5f32, 0.).await?;
+    let grads = backward(&mean, None, BackwardMode::Detached).await?;
+    let mut worst = 0f32;
+    for p in &model.parameters()? {
+        assert_eq!(
+            owner.initial[p.name()].1,
+            values(p.variable().tensor()).await?,
+            "{}",
+            p.name()
+        );
+        let selected = !p.name().starts_with("model.layers.1.") && (tied || p.name() != "model.embed_tokens.weight");
+        assert_eq!(p.options().enabled, selected);
+        assert_eq!(owner.parameters.contains_key(p.name()), selected, "{}", p.name());
+        if selected {
+            let grad = values(grads.get(p.variable().tensor())?.context("missing resident gradient")?).await?;
+            let got = &owner.parameters[p.name()].first;
+            assert!(got.iter().any(|&v| v != 0.), "lost gradient: {}", p.name());
+            worst = worst.max(compare(p.name(), got, &grad, 0.02)?);
+        }
+    }
+    eprintln!("resident vs one owner: logits and loss exact, worst gradient max abs {worst:e}");
+    Ok(())
+}
+
+fn compare(name: &str, got: &[f32], expected: &[f32], tolerance: f32) -> Result<f32> {
+    assert_eq!(got.len(), expected.len(), "{name}");
+    let mut max = 0f32;
+    let mut error = 0.;
+    let mut norm = 0.;
+    for (&a, &b) in got.iter().zip(expected) {
+        max = max.max((a - b).abs());
+        error += (a - b).powi(2);
+        norm += b * b;
+    }
+    ensure!(
+        error.sqrt() <= tolerance * norm.sqrt(),
+        "{name}: relative L2 {}, max abs {max:e}",
+        (error / norm).sqrt()
+    );
+    Ok(max)
+}
+
+fn check(owner: &Report, reports: Box<[Report]>) -> Result<()> {
+    let mut coverage = BTreeSet::new();
+    let mut worst = [0f32; 5];
+    for report in reports {
+        // Check columns and packed sections against a whole read by the
+        // owner. A member never opens a second reader for an oracle.
+        for (name, (held, data)) in report.initial {
+            let full = &owner.initial[&name].1;
+            let expected: Box<[_]> = positions(&held).iter().map(|&i| full[i]).collect();
+            assert_eq!(data, expected, "{name}");
+        }
+        let at = report.start * LENGTH * 32;
+        worst[0] = worst[0].max(compare(
+            "logits",
+            &report.logits,
+            &owner.logits[at..at + report.logits.len()],
+            0.04,
+        )?);
+        worst[1] = worst[1].max(compare(
+            "loss",
+            &report.losses,
+            &owner.losses[report.start..report.start + report.losses.len()],
+            0.002,
+        )?);
+        for (name, shard) in report.parameters {
+            let (name, reference) = owner.parameters.get_key_value(&name).unwrap();
+            let positions = positions(&shard.held);
+            for &i in &positions {
+                assert!(coverage.insert((name, i)), "two updates for {name}[{i}]");
+            }
+            for (field, got, expected, tolerance) in [
+                (2, shard.first, &reference.first, 0.08),
+                (3, shard.second, &reference.second, 0.16),
+                (4, shard.updated, &reference.updated, 0.02),
+            ] {
+                let part: Box<[_]> = positions.iter().map(|&i| expected[i]).collect();
+                worst[field] = worst[field].max(compare(&format!("{name} field {field}"), &got, &part, tolerance)?);
+            }
+        }
+    }
+    assert_eq!(
+        coverage.len(),
+        owner.parameters.values().map(|p| p.first.len()).sum::<usize>()
+    );
+    eprintln!(
+        "{} trained elements; worst abs [logits, loss, first moment, second moment, weight] {worst:?}",
+        coverage.len()
+    );
+    Ok(())
+}
+
+#[test]
+fn decoder_training_on_slices() -> Result<()> {
+    for tied in [false, true] {
+        let path = fixture(tied, "cpu", Case::Dense)?;
+        let owner = clumsy_runtime::run(async {
+            let owner = train(&path.0, MeshShape::ONE, Device::Cpu, Case::Dense).await?;
+            resident(&path.0, &owner, tied, false).await?;
+            Ok::<_, anyhow::Error>(owner)
+        })?;
+        check(&owner, launch_mesh(&path.0, 1, ["cpu"; 2], Case::Dense)?)?;
+        if !tied {
+            check(&owner, launch_mesh(&path.0, 2, ["cpu"; 2], Case::Dense)?)?;
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn bnb8_delta_on_slices() -> Result<()> {
+    let path = fixture(false, "bnb8", Case::Bnb8)?;
+    let owner = clumsy_runtime::run(train(&path.0, MeshShape::ONE, Device::Cpu, Case::Bnb8))?;
+    check(&owner, launch_mesh(&path.0, 1, ["cpu"; 2], Case::Bnb8)?)
+}
+
+#[cfg(feature = "ggml")]
+#[test]
+fn frozen_rows_are_encoded_once_and_replayed_through_the_middle_block() -> Result<()> {
+    let path = fixture(false, "frozen", Case::FrozenQ8)?;
+    let owner = clumsy_runtime::run(async {
+        let owner = train(&path.0, MeshShape::ONE, Device::Cpu, Case::FrozenQ8).await?;
+        resident(&path.0, &owner, false, true).await?;
+        Ok::<_, anyhow::Error>(owner)
+    })?;
+    check(&owner, launch_mesh(&path.0, 2, ["cpu"; 2], Case::FrozenQ8)?)
+}
+
+#[cfg(all(feature = "cuda", feature = "hip"))]
+#[test]
+#[ignore = "requires CUDA and HIP devices with matching kernel images"]
+fn cuda_and_hip_decoder_training() -> Result<()> {
+    // Only the members open cards and take device locks. The reference
+    // exits before the pair starts, even with a process-wide device pool.
+    for case in [
+        Case::Dense,
+        Case::Bnb8,
+        #[cfg(feature = "ggml")]
+        Case::FrozenQ8,
+    ] {
+        let path = fixture(false, "native", case)?;
+        let owner = launch_mesh(&path.0, 1, ["cuda"], case)?;
+        check(&owner[0], launch_mesh(&path.0, 1, ["cuda", "hip"], case)?)?;
+    }
+    Ok(())
+}

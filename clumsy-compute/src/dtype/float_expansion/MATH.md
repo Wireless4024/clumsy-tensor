@@ -140,11 +140,14 @@ let _ = Simd128::splat(FloatExpansion64::<128>::from(1.0));
 
 Decimal input accepts an optional sign, digits and decimal point, and optional
 signed `e`/`E` exponent. It rejects whitespace, separators, NaN and infinity.
-Out-of-range finite components return `ParseFloatExpansionError::Range`;
-underflow may yield zero. It retains 664 significant decimal digits plus a
-sticky tail, enough to cover the F64 exponent span with guard digits, and rounds
-successive rational residuals into components. It is not a promise of correctly
-rounded complete-expansion arithmetic or an external binary codec.
+A value whose leading component is beyond the finite range returns
+`ParseFloatExpansionError::Range`. So does a value just inside it whose rounded
+components would normalize past the largest finite component, which the
+expansion cannot hold in normalized form. Underflow may yield zero. The parser
+retains 1384 significant decimal digits, enough to hold every component
+rounding boundary of the F64 exponent span exactly, plus a sticky tail, and
+rounds successive rational residuals into components. It is not a promise of
+correctly rounded complete-expansion arithmetic or an external binary codec.
 
 Both Display and LowerExp use scientific notation. Formatting precision is the
 number of fractional decimal digits, rounded nearest-even on the **exact sum**

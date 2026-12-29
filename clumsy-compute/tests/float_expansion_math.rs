@@ -64,6 +64,23 @@ fn comparisons_rounding_and_random_use_the_sum_not_the_raw_array() {
 }
 
 #[test]
+fn nearest_rounding_compares_the_fraction_with_the_exact_midpoint() {
+    // For the predecessor of one half, `x - floor(x)` is 0.5 + 2^-54 (F32:
+    // 0.5 + 2^-25), one bit more than a single component holds.
+    type One = FloatExpansion64<1>;
+    let below = One::from(f64::from_bits(0x3fdf_ffff_ffff_ffff));
+    let narrow = FloatExpansion32::<1>::from(f32::from_bits(0x3eff_ffff));
+    for mode in [RoundMode::NearestEven, RoundMode::NearestAway] {
+        assert!(below.round(mode).is_zero());
+        assert!((-below).round(mode).is_zero());
+        assert!(narrow.round(mode).is_zero());
+        assert!((-narrow).round(mode).is_zero());
+    }
+    assert!(One::from(-0.5).round(RoundMode::NearestEven).is_zero());
+    assert_eq!(One::from(-0.5).round(RoundMode::NearestAway), One::from(-1.0));
+}
+
+#[test]
 fn every_scalar_adapter_shares_the_expansion_owner_and_keeps_operand_types() {
     let x = E::from(0.375);
     macro_rules! check { ($($op:expr => $method:ident),+ $(,)?) => {$(
@@ -137,6 +154,28 @@ fn scaled_extremes_tiny_increments_and_endpoint_domains_are_not_base_fallbacks()
 }
 
 #[test]
+fn atan2_keeps_the_side_of_a_coordinate_that_underflows_when_scaled() {
+    fn check<const N: usize>() {
+        let pi = FloatExpansion64::<N>::pi();
+        for (y, x) in [(f64::from_bits(1), 2.0), (1e-200, 1e200)] {
+            let y = FloatExpansion64::<N>::from(y);
+            let x = FloatExpansion64::<N>::from(x);
+            assert_eq!(y.atan2(-x), pi);
+            assert_eq!((-y).atan2(-x), -pi);
+            assert!(y.atan2(x).is_zero());
+            assert!((-y).atan2(x).is_zero());
+        }
+    }
+    check::<1>();
+    check::<2>();
+    check::<4>();
+    let y = FloatExpansion32::<2>::from(f32::from_bits(1));
+    let x = FloatExpansion32::<2>::from(-8388608.0);
+    assert_eq!(y.atan2(x), FloatExpansion32::pi());
+    assert_eq!((-y).atan2(x), -FloatExpansion32::pi());
+}
+
+#[test]
 fn decimal_conversion_rounds_the_exact_sum_and_roundtrips_sparse_limbs() {
     for value in [
         E::pi(),
@@ -189,6 +228,96 @@ fn decimal_conversion_rounds_the_exact_sum_and_roundtrips_sparse_limbs() {
         "1e39".parse::<FloatExpansion32<2>>(),
         Err(ParseFloatExpansionError::Range)
     );
+}
+
+/// Decimal digits of `start * 5^1075`. With a decimal exponent of -1075 that is
+/// `start * 2^-1075`, in half units of F64's smallest subnormal.
+fn halves_of_the_smallest_subnormal(start: u8) -> String {
+    let mut digits = vec![start];
+    for _ in 0..1075 {
+        let mut carry = 0;
+        for digit in &mut digits {
+            let product = *digit * 5 + carry;
+            *digit = product % 10;
+            carry = product / 10;
+        }
+        if carry != 0 {
+            digits.push(carry);
+        }
+    }
+    digits.iter().rev().map(|digit| (b'0' + digit) as char).collect()
+}
+
+#[test]
+fn decimal_input_decides_every_tie_from_its_exact_digits() {
+    type One = FloatExpansion64<1>;
+    let subnormal = |count| One::from(f64::from_bits(count));
+    let half = halves_of_the_smallest_subnormal(1);
+    assert_eq!(half.len(), 752);
+    assert!(format!("{half}e-1075").parse::<One>().unwrap().is_zero());
+    assert_eq!(format!("{half}1e-1076").parse::<One>().unwrap(), subnormal(1));
+    let three_halves = halves_of_the_smallest_subnormal(3);
+    assert_eq!(format!("{three_halves}e-1075").parse::<One>().unwrap(), subnormal(2));
+    // 309 integer and 1075 fractional digits: the longest tie there is.
+    type Wide = FloatExpansion64<16>;
+    let large = "1e308".parse::<Wide>().unwrap();
+    let tie = format!("1{}.{}{half}", "0".repeat(308), "0".repeat(1075 - half.len()));
+    assert_eq!(tie.parse::<Wide>().unwrap(), large);
+    assert_eq!(
+        format!("{tie}1").parse::<Wide>().unwrap(),
+        large + Wide::from(f64::from_bits(1))
+    );
+    // The widest scratch: as many digits again below the smallest leading digit.
+    assert!(
+        format!("0.{}e-349", "9".repeat(1500))
+            .parse::<Wide>()
+            .unwrap()
+            .is_zero()
+    );
+}
+
+#[test]
+fn decimal_input_rejects_values_that_normalize_past_the_largest_finite_one() {
+    use ParseFloatExpansionError::Range;
+    // Just below the midpoint above MAX. One component rounds down to MAX; the
+    // remainder of a second one rounds up to half of MAX's last place.
+    let text = "3.4028235677973366e38";
+    assert_eq!(text.parse::<FloatExpansion32<1>>().unwrap().limbs, [f32::MAX]);
+    assert_eq!(text.parse::<FloatExpansion32<2>>(), Err(Range));
+    assert_eq!(text.parse::<FloatExpansion32<3>>(), Err(Range));
+    let text = "1.7976931348623158079372897140530341e308";
+    assert_eq!(text.parse::<FloatExpansion64<1>>().unwrap().limbs, [f64::MAX]);
+    assert_eq!(text.parse::<FloatExpansion64<2>>(), Err(Range));
+    // F32 values are exact in u128: MAX, half of its last place, and the
+    // predecessors that the next components can still hold below a tie.
+    let max = ((1u128 << 24) - 1) << 104;
+    let below_half = (1u128 << 103) - (1 << 79);
+    let below_quarter = (1u128 << 78) - (1 << 54);
+    let second = below_half as f32;
+    let third = below_quarter as f32;
+    let largest = (max + below_half + below_quarter).to_string();
+    assert_eq!(
+        largest.parse::<FloatExpansion32<2>>().unwrap().limbs,
+        [f32::MAX, second]
+    );
+    assert_eq!(
+        largest.parse::<FloatExpansion32<3>>().unwrap().limbs,
+        [f32::MAX, second, third]
+    );
+    // Midway between the second component's two candidates. The tie rounds to
+    // even, which is half of MAX's last place.
+    let tie = max + below_half + (1 << 78);
+    assert_eq!(tie.to_string().parse::<FloatExpansion32<2>>(), Err(Range));
+    // One below that tie the second component stays where it is and the third
+    // rounds up to half of its last place. Normalizing then carries through
+    // the second component into MAX.
+    let carried = (tie - 1).to_string();
+    assert_eq!(
+        carried.parse::<FloatExpansion32<2>>().unwrap().limbs,
+        [f32::MAX, second]
+    );
+    assert_eq!(carried.parse::<FloatExpansion32<3>>(), Err(Range));
+    assert_eq!(format!("-{carried}").parse::<FloatExpansion32<3>>(), Err(Range));
 }
 
 #[test]

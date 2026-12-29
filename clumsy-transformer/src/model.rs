@@ -203,6 +203,9 @@ pub async fn causal_lm_loss(logits: &Tensor, labels: &[U24]) -> Result<Tensor> {
 #[derive(Clone, Debug)]
 pub struct ModelLoadOptions {
     pub mode: LoadMode,
+    /// Train only these dense weights. Other parameters remain in the resident
+    /// model and its save, without autograd leaves or optimizer moments.
+    pub full_rank: Option<clumsy_nn::FullRank>,
     /// Exact Linear scopes, e.g. `model.layers.3.self_attn.k_proj` or, on a paired
     /// Qwen3.5 image model, `model.visual.merger.linear_fc2`.
     /// Train dense projections in `weight_qat_format`, or GGUF projections in their own source formats.
@@ -322,6 +325,7 @@ impl Default for ModelLoadOptions {
     fn default() -> Self {
         Self {
             mode: LoadMode::Inference,
+            full_rank: None,
             weight_qat: Box::default(),
             weight_qat_format: None,
             qat_replacements: None,
@@ -507,6 +511,14 @@ impl ModelLoadOptions {
             "an adapter source supplies the LoRA selection and its factors; set either the adapter or lora"
         );
         let adapted = self.lora.is_some() || self.adapter.is_some();
+        ensure!(
+            self.full_rank.is_none()
+                || (self.mode == LoadMode::Training
+                    && !adapted
+                    && self.weight_qat.is_empty()
+                    && self.qat_replacements.is_none()),
+            "full-rank selection requires training without adapters or QAT"
+        );
         ensure!(
             self.weight_qat_format.is_none() || !self.weight_qat.is_empty(),
             "a deployment encoding requires selected QAT projections"

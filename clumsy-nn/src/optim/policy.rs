@@ -21,9 +21,9 @@ pub enum MomentPolicy {
     /// selects BNB8. This capability choice does not guarantee that a particular
     /// backend provides every kernel needed for the optimizer step.
     ///
-    /// A parameter that its store [describes as held](crate::VarStore::declare_held)
-    /// keeps dense moments instead: its state is cut as the value is, and BNB8
-    /// blocks follow one tensor's own order.
+    /// Blocks follow the whole parameter in row-major order, 256 elements at a
+    /// time with a possibly shorter last block. A [cut](crate::Held) in storage
+    /// that splits one between updaters is refused, not converted to dense.
     #[default]
     Auto,
     /// Keep two ordinary moment buffers in the optimizer's working dtype.
@@ -38,10 +38,9 @@ pub enum MomentPolicy {
     /// Smaller parameters keep dense working-dtype moments. Unlike [`Self::Auto`],
     /// an enabled parameter meeting the threshold must support BNB8 or optimizer
     /// construction returns an error. There is no implicit threshold default.
-    /// An enabled parameter that its store describes as held is refused at any
-    /// size, since it keeps dense moments.
+    /// The same block boundaries as [`Self::Auto`] apply.
     Bnb8 {
-        /// Inclusive minimum number of elements in each parameter tensor.
+        /// Inclusive minimum size of the whole parameter, not the part held locally.
         min_elements: u64,
     },
 }
@@ -86,11 +85,17 @@ pub enum MomentFormat {
     Bnb8 { block_size: u32, codebook_sha256: String },
 }
 impl MomentPolicy {
-    pub(super) fn resolve(self, len: usize, bnb8_supported: bool) -> MomentFormat {
+    pub(super) fn resolve(self, variable: &NamedVar, bnb8_supported: bool) -> MomentFormat {
         let encoded = match self {
             Self::Auto => bnb8_supported,
             Self::Dense => false,
-            Self::Bnb8 { min_elements } => len as u64 >= min_elements,
+            Self::Bnb8 { min_elements } => {
+                let total = variable
+                    .held()
+                    .map_or(Some(variable.tensor().numel()), Held::elements_of_whole)
+                    .expect("validated parameter dimensions");
+                total as u64 >= min_elements
+            }
         };
         if encoded {
             MomentFormat::Bnb8 {

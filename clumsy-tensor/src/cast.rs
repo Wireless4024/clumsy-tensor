@@ -119,6 +119,21 @@ async fn cast_on_owner(input: Tensor, dtype: DType) -> Result<Tensor> {
     Ok(result)
 }
 
+/// Keep the BF16 value and its history, but accept an F32 seed at the
+/// boundary. The ordinary cast VJP converts it to the producer's BF16 seed.
+pub(crate) fn wide_bf16_cotangent(value: Tensor) -> Result<Tensor> {
+    if value.dtype() == DType::BF16 && value.gradient_spec().is_some_and(|g| g.dtype() == DType::BF16) {
+        crate::operation::record::record_single(
+            value.detach(),
+            [value],
+            backward::Cast { graph: false },
+            crate::spec::services::<f32>(),
+        )
+    } else {
+        Ok(value)
+    }
+}
+
 mod backward {
     use super::*;
     use crate::operation::{

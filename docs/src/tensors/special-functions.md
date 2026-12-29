@@ -153,6 +153,36 @@ Decimal Tensor execution is CPU-only with the repository's kernel catalogues.
 An admitted high-order request does not imply equivalent coverage for every
 center, layout, seed path or backend.
 
+`RoundingUncertain` is a stable answer for some arguments, not a transient one:
+each width has a largest working precision and never tries more digits.
+
+- Directed rounding has to know on which side of a representable decimal the
+  value lies, and returns the error where the value is closer to such a
+  decimal than the width can resolve and no bound settles the side. Half-even
+  rounding returns the value there. With DECIMAL128 this includes `gamma` and
+  `digamma` at tiny arguments (`gamma(1e-200)` is `1e200` less Euler's
+  constant), zeta and deflated zeta near zero (`zeta(1e-1000)` is just below
+  `-1/2`), high-order coefficients at small arguments, `polygamma` at huge
+  arguments (`polygamma(1)` at `1e200` is just above `1e-200`) and deflated
+  zeta coefficients of order one and above at large arguments whose pole term
+  is a finite decimal (order one at `s=1001` is just below `1e-6`). DECIMAL512
+  has more working digits and resolves, for example, `gamma(1e-200)`.
+- `Unnecessary` proves an inexact result only from an enclosure that excludes
+  the rounded candidate. Where the enclosure ends at a representable decimal,
+  as zeta does at 1 for large arguments, it returns `RoundingUncertain` instead
+  of `Inexact`.
+
+Zeta and deflated zeta of order zero have no upper argument limit. Above one
+zeta exceeds 1 and the deflated form lies between `1 - 1/(s-1)` and 1. The
+enclosure is cut at those bounds, and the series is skipped beyond four times
+the working digits, where the terms after the first sum to less than the last
+working digit, so `zeta(1e1000)` rounds to 1 or to its upper neighbor as the
+mode directs.
+Coefficients of order one and above, and coefficient ranges that include them,
+evaluate `q^-s` and return `ScaleOverflow` where that leaves the exponential's
+range: from about s=1.2e9 at 144 digits and s=1.5e9 at 28, although the
+coefficient itself stays representable up to about s=7e9.
+
 The reusable fixtures are `big_decimal_special` and `big_decimal_whole_taylor`.
 The [decimal Li accuracy policy](taylor.md#accuracy-policy) defines that
 application's error gates and strict diagnostics; it does not change the scalar

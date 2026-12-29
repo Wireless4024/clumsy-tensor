@@ -217,35 +217,53 @@ impl SourceArchive<'_> {
 pub(crate) fn value_hash(bytes: &[u8]) -> [u8; 16] {
     twox_hash::XxHash3_128::oneshot(bytes).to_be_bytes()
 }
-/// The values of a store, read once: what [`VarStore::to_safetensors`] writes, before it is
-/// written.
+/// Every value of a store, read once. A mesh writes only the ranges assigned to
+/// this writer, but checks the other copies against them too.
 pub(crate) struct Snapshot {
     header: std::collections::HashMap<String, String>,
+    manifest: Manifest,
     data: Vec<NamedBytes>,
 }
 impl Snapshot {
+    fn finish(mut self) -> Result<(std::collections::HashMap<String, String>, Vec<NamedBytes>)> {
+        self.header
+            .insert(STATE_METADATA_KEY.into(), serde_json::to_string(&self.manifest)?);
+        Ok((self.header, self.data))
+    }
     /// The [hash](value_hash) of the bytes of each value, by its name, in the order of the
     /// store.
-    pub(crate) fn hashes(&self) -> Vec<(Rc<str>, [u8; 16])> {
-        let hash = |value: &NamedBytes| (value.name.clone(), value_hash(&value.bytes));
-        self.data.iter().map(hash).collect()
+    pub(crate) fn hashes(&self) -> impl Iterator<Item = (&Rc<str>, [u8; 16])> {
+        self.data.iter().map(|value| (&value.name, value_hash(&value.bytes)))
     }
-    /// Put one more entry in the header of the file.
-    pub(crate) fn describe(&mut self, key: &str, value: String) {
-        self.header.insert(key.to_owned(), value);
+    pub(crate) fn metadata(&self) -> &BTreeMap<String, Rc<str>> {
+        &self.manifest.saved.metadata
     }
-    /// The buffers the values were read into, for a snapshot that was only hashed.
-    pub(crate) fn into_buffers(self) -> impl Iterator<Item = Vec<u8>> {
-        self.data.into_iter().map(|value| value.bytes)
-    }
-    /// The values and the header, free of the store they were read from, for the thread that
-    /// writes the file.
-    pub(crate) fn into_staged(self) -> Staged {
-        let value = |value: NamedBytes| ((*value.name).into(), value.dtype, value.shape, value.bytes);
-        Staged {
-            header: self.header,
-            values: self.data.into_iter().map(value).collect(),
+    /// Keep the data, schema and aliases of the same subset together.
+    pub(crate) fn stage(
+        mut self,
+        writes: impl Fn(&str) -> bool,
+        description: Option<(&str, String)>,
+        room: Option<&mut Room>,
+    ) -> Result<Option<Staged>> {
+        let copies: Vec<_>;
+        (self.data, copies) = self.data.into_iter().partition(|value| writes(&value.name));
+        if let Some(room) = room {
+            room.keep(copies.into_iter().map(|value| value.bytes));
         }
+        let Some((key, description)) = description else {
+            return Ok(None);
+        };
+        let mut saved = self.manifest.saved;
+        saved.state = saved.state.into_iter().filter(|info| writes(&info.name)).collect();
+        saved.aliases.retain(|_, name| writes(name));
+        self.manifest.saved = saved;
+        let (mut header, data) = self.finish()?;
+        header.insert(key.to_owned(), description);
+        let value = |value: NamedBytes| ((*value.name).into(), value.dtype, value.shape, value.bytes);
+        Ok(Some(Staged {
+            header,
+            values: data.into_iter().map(value).collect(),
+        }))
     }
 }
 /// The buffers that held the values of a checkpoint, for the next one to be read into. A
@@ -305,7 +323,8 @@ impl VarStore {
     /// writes, into the buffers `room` has for them.
     pub(crate) async fn snapshot(&self, room: &mut Room) -> Result<Snapshot> {
         Ok(Snapshot {
-            header: self.safetensors_metadata(STATE_METADATA_KEY, &Manifest::snapshot(self))?,
+            header: self.archive_header()?,
+            manifest: Manifest::snapshot(self),
             data: snapshot_values(self, room).await?,
         })
     }
@@ -314,7 +333,12 @@ impl VarStore {
         key: &str,
         manifest: &impl Serialize,
     ) -> Result<std::collections::HashMap<String, String>> {
-        let mut header = std::collections::HashMap::from([(key.to_owned(), serde_json::to_string(manifest)?)]);
+        let mut header = self.archive_header()?;
+        header.insert(key.to_owned(), serde_json::to_string(manifest)?);
+        Ok(header)
+    }
+    fn archive_header(&self) -> Result<std::collections::HashMap<String, String>> {
+        let mut header = std::collections::HashMap::new();
         if let Some(encoded) = self.archive_metadata().encode(&self.metadata())? {
             header.insert(crate::ArchiveMetadata::KEY.into(), encoded);
         }
@@ -324,7 +348,7 @@ impl VarStore {
     /// Snapshot named parameters/buffers/constants and host metadata without a
     /// forward recipe. A separate optimizer store saves only its own state.
     pub async fn to_safetensors(&self) -> Result<Vec<u8>> {
-        let Snapshot { header, data } = self.snapshot(&mut Room::default()).await?;
+        let (header, data) = self.snapshot(&mut Room::default()).await?.finish()?;
         Ok(safetensors::serialize(views(&data)?, Some(header))?)
     }
     /// Save a complete state snapshot through safetensors' same-directory
@@ -333,7 +357,7 @@ impl VarStore {
     /// all selected values in host memory and does not promise crash durability.
     #[cfg_attr(feature = "fastrace", fastrace::trace(name = "checkpoint.save"))]
     pub async fn save(&self, path: impl AsRef<Path>) -> Result<()> {
-        let Snapshot { header, data } = self.snapshot(&mut Room::default()).await?;
+        let (header, data) = self.snapshot(&mut Room::default()).await?.finish()?;
         safetensors::serialize_to_file(views(&data)?, Some(header), path.as_ref()).context("save state safetensors")
     }
     /// Materialize a single-file or sharded state source with its Clumsy schema.

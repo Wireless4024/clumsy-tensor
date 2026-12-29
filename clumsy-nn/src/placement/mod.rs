@@ -141,6 +141,9 @@ struct Runtime {
     cache: cache::Cache,
     units: Vec<usize>,
     rolling_slots: Option<(usize, usize)>,
+    // Model ties affect selection, not the alias schema of the archive or its exports.
+    selection_aliases: crate::StateAliases,
+    full_rank: Option<BTreeSet<Rc<str>>>,
     training: Option<crate::VarStore>,
     loading: Option<Box<loading::Loading>>,
     /// LoRA factor bytes per owner that the resolved layout still has to allocate.
@@ -313,6 +316,8 @@ impl Placement {
                     cache,
                     units: Vec::new(),
                     rolling_slots: None,
+                    selection_aliases: BTreeMap::new(),
+                    full_rank: None,
                     training: None,
                     loading: None,
                     pending_factor_bytes: Vec::new(),

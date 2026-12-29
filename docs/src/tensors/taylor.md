@@ -56,6 +56,7 @@ below remain decimal-only.
 | --- | --- |
 | [Parameter sensitivity](https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-tensor/examples/parameter_sensitivity.rs) | One F32/F64/DECIMAL128/DECIMAL512 workload comparing automatic Taylor and repeated JVP, with parameter products and retained seed histories |
 | [Taylor PINN](https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-tensor/examples/taylor_pinn.rs) | F64 automatic Taylor versus repeated JVP, batched second/fourth derivatives, and a beam objective shared by AdamW and [CPU Newton–CG](../training/optimizers.md#beam-pinn-application) |
+| [Fractional calculus](caputo.md#differentiate-above-order-one) | Expand a whole time grid before applying a fractional Caputo derivative; reuse one expansion for several orders |
 | [Decimal Li](https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-tensor/examples/decimal_li.rs) | DECIMAL128/512 high-order special-function composition, final Li values and a retained center derivative |
 | [Scientific workloads](https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-tensor/examples/scientific.rs) | Shared physics/ODE verification and F64 Neural ODE fitting with SGD or [CPU Newton–CG](../training/optimizers.md#neural-ode-application) |
 

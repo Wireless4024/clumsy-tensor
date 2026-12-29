@@ -20,8 +20,13 @@ use std::{
     rc::Rc,
 };
 mod exact_decay;
+mod full_rank;
 use clumsy_tensor::optim::OptimizerScalar;
 pub use exact_decay::ExactDecayMultiplier;
+pub use full_rank::{
+    FullRank,
+    WeightKinds,
+};
 use serde::de::DeserializeOwned;
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]

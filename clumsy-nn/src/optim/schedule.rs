@@ -134,7 +134,8 @@ impl<T: OptimizerElement> Schedule<T> {
 ///
 /// Optimizers evaluate these curves using the number of completed updates with
 /// at least one present gradient, starting at zero. All-missing calls do not
-/// advance that clock; present-zero gradients do. Each parameter's Adam bias
+/// advance that clock; present-zero gradients do. A compute-only mesh seat
+/// follows the owners' clock on each committed window. Each parameter's Adam bias
 /// correction has its own present-gradient count. Local decay policies apply
 /// after the global scheduled decay is selected.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

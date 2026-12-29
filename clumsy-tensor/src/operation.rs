@@ -34,6 +34,7 @@ pub use sink::{
 pub mod checkpoint;
 pub mod creation;
 pub mod fma;
+pub mod fractional;
 pub mod kernel;
 /// Matrix products with an explicit numerical policy and unit-lower solves.
 pub mod linalg {

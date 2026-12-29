@@ -575,10 +575,7 @@ async fn a_drawn_value_takes_no_cotangent() -> Result<()> {
     let pieces = Arc::new(PieceMap::new(6, 1, &[1, 4], &[0, 1, 0], 2).unwrap());
     let spread = || over(shard(1, &pieces));
     let noise = label(spread(), &[2, 6], DType::F64);
-    let input = Declared {
-        label: label(spread(), &[2, 6], DType::F64),
-        tracked: true,
-    };
+    let input = Declared::new(label(spread(), &[2, 6], DType::F64), true);
     let region = async |[value]: [MeshValue; 1]| {
         let noise = normal(KEY, noise.clone(), 0., 1.).await?;
         Ok([RegionOutput::from(value.mul(&noise).await?), noise.into()])

@@ -52,7 +52,7 @@ impl<B: GpuBackend> Stream<B> {
             descriptor: loan.descriptor,
             bytes: loan.bytes,
         };
-        Ok((self.mapped(loan.base, loan.bytes, loan.mapping), lent))
+        Ok((self.mapped(loan.base, loan.bytes, loan.mapping, false), lent))
     }
     /// Map memory that another process lent. The driver refuses a card that cannot reach the
     /// one holding the memory. Dropping the buffer unmaps it and leaves the lender's memory as
@@ -68,7 +68,7 @@ impl<B: GpuBackend> Stream<B> {
         self.shareable(lent.bytes)?;
         // SAFETY: the retained device is current; the caller vouches for the description.
         let (base, owner) = unsafe { B::borrow(&self.device.native, lent.descriptor.as_fd(), lent.bytes)? };
-        Ok(self.mapped(base, lent.bytes, Some(owner)))
+        Ok(self.mapped(base, lent.bytes, Some(owner), true))
     }
     fn shareable(&self, bytes: usize) -> Result<()> {
         if bytes == 0 {
@@ -80,17 +80,19 @@ impl<B: GpuBackend> Stream<B> {
         }
         Ok(())
     }
-    fn mapped(self: &Rc<Self>, base: u64, bytes: usize, mapping: Option<u64>) -> Buffer<B, u8> {
+    fn mapped(self: &Rc<Self>, base: u64, bytes: usize, mapping: Option<u64>, borrowed: bool) -> Buffer<B, u8> {
         Buffer {
-            allocation: Rc::new(Allocation {
+            allocation: Allocation {
                 access: RangeAccess::default(),
                 captured: Cell::new(false),
                 base,
                 bytes,
                 kind: AllocationKind::Synchronous,
+                borrowed,
                 mapping,
                 stream: self.clone(),
-            }),
+            }
+            .share(),
             offset: 0,
             len: bytes,
             _type: PhantomData,

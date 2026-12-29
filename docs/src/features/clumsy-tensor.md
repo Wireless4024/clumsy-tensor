@@ -680,6 +680,21 @@ recurrence and the zero gradient for diagonal/upper matrix entries are preserved
 On Vulkan, tracking either input needs I64 index selection. Only a matrix gradient
 also needs an F32 matrix product, negation and U8 mask selection.
 
+### Fractional calculus
+
+[`operation::fractional`](../tensors/caputo.md) supports dense F32 and F64
+histories along one axis, including strided views. `caputo_l1` uses adjacent
+differences; `riemann_liouville` uses left endpoints and may pack strided
+histories. Both use [`conv1d`](#spatial) with one shared weight vector on the
+input device, or an empty sum for one sample. Gradients are with respect to
+samples, not order or spacing. The selected backend must support the component
+operations and, for backward, their adjoints. No capture or Taylor rule for
+the quadrature itself.
+
+`caputo_from_taylor` consumes existing [Taylor rows](../tensors/taylor.md)
+before quadrature. Exact integer orders need only the corresponding ordinary
+derivative. Parameter gradients require retained rows and differentiable operations.
+
 ### Spectral
 
 | Operation | Element type | Limits |
@@ -820,15 +835,18 @@ before widening it for an F32 cotangent request.
 ### Distributed values
 
 `clumsy_tensor::mesh` computes [values spread over a mesh](../tensors/mesh.md):
-a region runs once per coordinate on local tensors. Along one mesh axis a
+a region runs once per coordinate on local tensors. Input ports are a fixed
+array or a boxed slice, as in [Qwen3.5 text training](../training/mesh-training.md#qwen35-text-on-slices).
+Along one mesh axis a
 value is a replica, a shard of one tensor axis, a partial (a contribution to a
 reduction that has not happened yet), or pinned to one index. The operands of
-a step have one dense element type, except that the choice of a maximum takes
-the U32 indices of its candidates beside their values. `silu`, `add`, `mul`
+a built-in step have one dense element type, except that the choice of a
+maximum takes the U32 indices of its candidates beside their values. `silu`, `add`, `mul`
 and `linear` take element types that have a cotangent, so not an index.
 
 | Operation | Operands along a mesh axis | Result there |
 | --- | --- | --- |
+| [`mesh::local`](../tensors/mesh.md#declaring-a-local-operation) | Dense inputs or frozen Q8_0 matrices held by whole rows, replicated or cut into matching complete units; shared inputs are replicas on that axis | Replica when uncut or summed, shard of the declared output axis when kept. One all-reduce per cut of a summed family |
 | `silu` | Replica, shard or pinned | As the operand |
 | `add`, `mul` | Two replicas | Replica |
 | `add`, `mul` | Two shards with the same pieces of the tensor axes that broadcasting aligns | Shard |
@@ -863,21 +881,36 @@ partials do not compile.
 | `take_shard` | Replica to shard | Nothing | Is gathered from every peer |
 | `broadcast_from` | Pinned to replica | The root sends the value to every peer | The root keeps what it holds |
 
-A value whose uses send back cotangents spread otherwise than its own gets
-them through a backward exchange, which is an all-reduce, an all-gather or a
-broadcast: a replica read together with shards is owed a sum over the
-coordinates.
+When `all_reduce` or `reduce_scatter` sums terms from multiple coordinates,
+the element type must support Tensor addition with the same result type.
+This does not apply to collecting maximum candidates or to a sum computed
+entirely inside a local operation.
+
+Named [mesh inputs](../tensors/mesh.md#going-backward) can use separate
+storage, gradient and compute layouts. Changing layouts uses the transitions
+above; it can require a full replica. On an axis longer than one the row
+cannot introduce or move a pin. A pin at the only index is a replica.
+For [AdamW in `clumsy-nn`](../training/optimizers.md#values-held-in-parts),
+BNB8 blocks must stay intact in storage but can span compute slices.
+
+The row derives the backward exchanges for each group of uses that contribute
+in the same layout. Each changed axis takes one all-reduce, all-gather or
+broadcast. A replica shared across both sample and head cuts gets the sum
+across both axes, slices before replicas. The cross-gang limit still applies.
+`Run::backward_with` delivers completed input gradients during backward;
+`Run::backward` collects them all.
 
 | Capability | Supported |
 | --- | --- |
 | Reduction kind of a partial | `Sum`, `SumOfSquares`, `WeightedMean` and `MaxWithIndex`. The single-owner operations are under [reductions](#reductions-and-normalization) |
 | `mesh::uniform`, `mesh::normal` | F32, F64, BF16, as a replica, a shard or a pinned value. Never tracked |
-| Hand-off between coordinates | `LocalExchange`: tasks of one thread, bytes copied through host memory. `GangExchange`: the members of a `clumsy_runtime::gang` attempt, one coordinate per slot and one run at a time, little-endian host bytes over the [route](../runtime/gangs.md#how-a-payload-crosses) between two members: memory they share on one address, and bytes otherwise, over framed TCP or, where the program is built for it, a libfabric provider; two members whose cards lend each other memory are the row on card to card below. Between the gangs of a job: the sum of a region input's cotangent along the replica axis, added by the member of gang 0 in the same slot, and nothing else |
+| Hand-off between coordinates | `LocalExchange`: tasks of one thread, bytes copied through host memory. `GangExchange`: the members of a `clumsy_runtime::gang` attempt, one coordinate per slot and one run at a time, little-endian host bytes over the [route](../runtime/gangs.md#how-a-payload-crosses) between two members: memory they share on one address, and bytes otherwise, over framed TCP or, where the program is built for it, a libfabric provider; two members whose cards lend each other memory are the row on card to card below. Between gangs: named inputs broadcast from gang 0 and sums of input cotangents reduced in gang order by [corresponding slots](../tensors/mesh.md#replicas-in-gangs) |
 | Where a program's coordinates run | `World::enter`: every coordinate in a process started on its own, one coordinate in each process that takes the invitation of [`clumsy-gang`](../runtime/gangs.md), which has run on one machine, where the gangs of a job of several are the [replicas of the mesh](../tensors/mesh.md#replicas-in-gangs) |
 | Card to card between two members | Linux, CUDA and HIP. `World::enter(mesh, &device)` names the card; a dense, contiguous tensor on it lands in a tensor on the other member's card through memory the two cards lend each other, a chunk of 1 MiB or more at a time, and through host memory otherwise. Where its card lends [memory for it](../runtime/gangs.md#how-a-payload-crosses), a tensor of 4 MiB or more lands there with one copy and keeps that memory lent while it lives. Run with two members on one card of each vendor and between two CUDA cards; HIP links one card only. `World::card_bytes` counts what crossed so and `World::block_bytes` what landed with one copy |
-| Windows of a state that changes in steps | `World::open`, `opened` and `close`, in a process alone and in a job of several gangs, where `asking` and `admit` take back a gang that was lost. A `World` of one gang refuses a window |
+| Payload accounting | `World::payload_bytes` counts this process's sends and receives inside its gang, including `card_bytes` and host routes. Both ends count each transfer; no framing, control messages or inter-gang traffic |
+| Windows of a state that changes in steps | `World::open`, `opened` and `close` in a process alone, one gang or several. Slot 0 of gang 0 decides in a job. With several gangs, `asking` and `admit` take back a gang that was lost |
 | Differentiation | First order, through `Run::backward`. The cotangent of a BF16 value is F32 |
-| Element types run | F64, F32 and BF16 on the CPU. F32 in a gang with CUDA at slot 0 and HIP at slot 1, within the F32 reference bound of the CPU. F32 and F64 in a job that trains with a CUDA card or a HIP card for each replica. No region has run on WGPU |
+| Element types run | F64, F32 and BF16 on the CPU. F32 in a gang with CUDA at slot 0 and HIP at slot 1, within the F32 reference bound of the CPU; BF16 in a [small Qwen3.5 training window](../training/mesh-training.md#qwen35-text-on-slices) on the same pair of backends. F32 and F64 in a job that trains with a CUDA card or a HIP card for each replica. No region has run on WGPU |
 
 ## Runtime
 
@@ -890,6 +923,7 @@ coordinates.
 | `Device::list()` | Listed; no device-memory capacity | Name, target and total memory without opening an execution owner | Not listed |
 | Development device lock | Not taken | Optional, off by default | Optional, off by default |
 | `memory_info()` | Returns `None` | Free and total bytes | Returns `None` |
+| `take_allocation_peak()` | Returns `None` | [Peak live allocation bytes](clumsy-gpu-driver.md#cuda-and-hip) on this owner; starts a new interval at the current live total | Returns `None` |
 | [Memory preflight](../models/resource-preflight.md#allocator-aware-gpu-capacity) | Unmeasured or explicit budget | Measured, with eligible driver pool credit, or explicit budget | Unmeasured or explicit budget. Shared per reported PCI address, otherwise per owner |
 | `preload`, raw `launch` and `plan`, `with_module` | No | Yes | No. `DynamicDevice::load_module` instead |
 | Transfer staging cache | None | 32 slots of 64 KiB per device | None |

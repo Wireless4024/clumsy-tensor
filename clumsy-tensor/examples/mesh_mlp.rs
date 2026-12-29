@@ -126,10 +126,7 @@ async fn program() -> Result<()> {
     // A dry run computes nothing: it checks the region on labels and gives the row that every
     // slice follows.
     let drawn = Rc::new(dry_run(mesh(), [], weights).await?);
-    let declared = |dims: &[usize], cut| Declared {
-        label: label(dims, cut),
-        tracked: true,
-    };
+    let declared = |dims: &[usize], cut| Declared::new(label(dims, cut), true);
     let inputs = [
         declared(&[2, WIDTH], None),
         declared(&[INNER, WIDTH], Some(0)),

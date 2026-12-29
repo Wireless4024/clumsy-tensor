@@ -1,4 +1,4 @@
-//! Adapter-only SFT through the public resident model loader.
+//! Selective SFT through the public resident model loader.
 use clumsy_tensor::autograd::{
     BackwardMode,
     backward,
@@ -97,6 +97,50 @@ fn inference_options() -> ModelLoadOptions {
         }),
         ..Default::default()
     }
+}
+
+#[clumsy_compute_macros::test]
+async fn full_rank_load_tracks_only_the_named_matrix() -> Result<()> {
+    let (config, bytes) = fixture(false).await?;
+    let model = AutoTransformerModel::from_archive(
+        config,
+        SourceArchive::from_bytes(&bytes)?,
+        Device::Cpu,
+        ModelLoadOptions {
+            mode: LoadMode::Training,
+            full_rank: Some(clumsy_nn::FullRank {
+                matrices: [SMOL.into()].into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        },
+    )
+    .await?;
+    let tokens = [1, 7, 13, 4, 9, 2].map(U24::new);
+    let logits = model.forward(&tokens, Logits::All).await?;
+    let gradients = backward(&causal_lm_loss(&logits, &tokens).await?, None, BackwardMode::Detached).await?;
+    let params = model.parameters()?;
+    assert_eq!(params.active_len(), 1);
+    assert!(params.len() > 1);
+    let target = format!("{SMOL}.weight");
+    let store = model.training_state().unwrap();
+    for p in &params {
+        let value = p.variable().tensor();
+        let selected = p.name() == target;
+        assert_eq!(p.options().enabled, selected);
+        assert_eq!(store.named_parameter(p.name())?.policy().enabled, selected);
+        assert_eq!(value.requires_grad(), selected);
+        assert_eq!(gradients.get(value)?.is_some(), selected);
+    }
+    let mut optimizer = AdamW::new(
+        params,
+        AdamWConfig::default(),
+        VarBuilder::from_store(VarStore::new(), DType::F32, Device::Cpu),
+    )
+    .await?;
+    assert_eq!(optimizer.step(&gradients).await?, 1);
+    assert_eq!(optimizer.parameter_update_count(&target)?, 1);
+    Ok(())
 }
 
 fn text_fixture(family: &str) -> Result<(TransformerConfig, Vec<u8>)> {

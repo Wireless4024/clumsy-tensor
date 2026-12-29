@@ -100,11 +100,13 @@ define the admitted combinations.
 retained representation independently of the update coefficients.
 
 - `MomentPolicy::Auto` uses BNB8 whenever supported, with **no size threshold**.
-  A value that is [described as held](#values-held-in-parts) keeps dense
-  moments instead.
 - `Dense` keeps both moments in the working dtype.
-- `Bnb8 { min_elements }` explicitly keeps smaller tensors dense; parameters
+- `Bnb8 { min_elements }` compares the threshold with the **whole parameter**,
+  not the part held here. Smaller parameters stay dense; enabled parameters
   meeting the threshold must support BNB8.
+
+If the policy selects BNB8, [storage cuts](#values-held-in-parts) must keep
+each block intact. A split block is an error, not a reason to switch formats.
 
 For [first-order training on WGPU](../backends/wgpu.md#first-order-training),
 `Auto` selects by format, not by device limits. Vulkan SPIR-V needs nine
@@ -149,8 +151,10 @@ weight-decay curves. Choose `Constant`, `Linear`, `Cosine` or `Piecewise`,
 and use `new_scheduled` or AdamW's `new_with_options`.
 
 The clock counts completed updates with at least one present gradient, starting
-at zero. Missing gradients and present zeros differ. `next_controls().await`
-previews the next controls; `last_controls()` reports the last completed update.
+at zero. In a [mesh window](mesh-training.md#bind-the-weights), a compute-only
+seat follows the owners' clock. Missing gradients and present zeros differ.
+`next_controls().await` previews the next controls; `last_controls()` reports
+the last completed update.
 Replace curves with `set_schedules()`; direct rate setters reject changes while
 that field has an active schedule.
 
@@ -199,23 +203,46 @@ still follows the backend's own error contract.
 ## Values held in parts
 
 A process of a [mesh program](../tensors/mesh.md) may hold a part of a value,
-some rows of a weight say, beside values it holds whole. Tell the store what
-each of its tensors holds, and AdamW trains the part as one owner would train
-those elements of the whole:
+some rows of a weight say, beside values it holds whole. Declare a dense
+parameter by its canonical name, global dimensions, element type and training
+policy. Place it separately. For example, store a projection by column, form
+the complete gradient on each slice and use the weight by output row. For
+two slices, cut the 768 columns at 256 and the five rows at two:
 
 ```rust,ignore
-use clumsy_nn::{AdamW, VarStore};
+use clumsy_nn::{DType, ParameterPolicy, VarStore, mesh::Parameter};
+use clumsy_tensor::mesh::dry_run;
 
-let model = VarStore::new();
-model.insert_parameter("gate", rows)?;
-// What this coordinate holds of the value the label describes: here rows 2..5 of 5.
-model.declare_held("gate", clumsy_nn::mesh::held(&label, coord)?)?;
+let gate = Parameter {
+    name: "gate".into(), dims: [5, 768].into(), dtype: DType::F32,
+    policy: ParameterPolicy::default(),
+}.place(columns, Some(replicated), rows)?;
+let plan = dry_run(mesh, [samples, gate.declared()], project).await?;
 
-let mut adam = AdamW::new(model.parameters(), config, state.pp("optimizer")).await?;
-let run = follow(&plan, coord, pass, &device, exchange, inputs, region).await?;
-let cotangents = run.backward([Some(seed)]).await?;
-adam.step_with(async |parameter| Ok(cotangents[input_of(parameter.name())].clone())).await?;
+let model = VarStore::for_training()?;
+gate.load(coord, &model, async |held| read_columns(held).await).await?;
+let parameters = model.parameters(); // Give these to AdamW on this coordinate.
 ```
+
+`gate.local(coord)` describes all three views as ranges. Only the storage
+view is persistent. For a selected weight each range has **one** updater:
+pin or shard storage on every mesh axis longer than one. A shared scale can
+live on one slice and be broadcast to the others each forward. A coordinate
+without storage reads no bytes and keeps no moments for that weight. For
+a frozen weight set `policy.enabled` to `false` and use `None` for the
+gradient: its operation can still send gradients to earlier inputs.
+Excluding a parameter only from the optimizer with `exclude_names` skips
+its moments and update without turning off gradient tracking.
+
+`PlacedParameter::encode_frozen_rows()` opts a local frozen BF16 matrix into
+[Q8_0 storage](mesh-training.md#qwen35-text-on-slices) before declaration.
+Its compute and storage layouts must match; the local operation owns decoding.
+
+The same [mesh row](../tensors/mesh.md#going-backward) describes the views
+for one owner or many. To [share weights across gangs](mesh-training.md#bind-the-weights),
+pin storage on replica 0. `mesh::inputs` binds named inputs to the store and
+`Run::backward` returns cotangents in storage order. For a full example see
+[the CPU training fixture](https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-nn/tests/held.rs).
 
 [`Held`][held] is the dims of the whole value and the ranges of it that the
 tensor lists along each axis it is cut on. It names no mesh, so a store on
@@ -223,29 +250,36 @@ another mesh that holds the same ranges describes the value alike.
 [`clumsy_nn::mesh::held`][nn-mesh] derives it from a value's label and a
 coordinate, and `Held::new` and `Held::entire` build one by hand. Describe a
 value that is held whole too when other holders have parts of its neighbours:
-it is the description that makes the rules below apply. The steps of such
-optimizers are settled together by the driver in
-[Training a mesh program in windows](mesh-training.md).
+the [window driver](mesh-training.md) settles their steps together.
+
+An ordinary parameter without `Held` can bind only to a whole value of
+the declared shape. `PlacedParameter::load` declares `Held` even for a
+whole value, so a mesh checkpoint can restore it under another legal cut.
+
+For **BNB8**, number each parameter's elements in global row-major order.
+Each group of 256 belongs to one updater, including a shorter group at the
+very end. In the example, the first slice owns blocks 0, 3, 6, 9 and 12.
+Moving the column cut to 128 would split a block in every row. AdamW rejects
+that storage when constructed. Change the storage cut or choose `Dense`
+explicitly. A compute cut can cross blocks: backward returns the gradient to
+the owner before the update.
 
 | What | For a described value |
 | --- | --- |
-| Optimizer record | Keeps the dims of the whole value. Every holder writes the same record, and a record written over one cut is taken up over another |
-| Moments and master weights | Dense, of the dims of the tensor held, and described as the parameter is. `MomentPolicy::Auto` means dense, and `Bnb8 { .. }` is refused for a parameter the optimizer updates: BNB8 blocks follow one tensor's own order. Dense F32 moments take 8 bytes an element where BNB8 takes about 2 |
-| Checkpoint | The [state manifest][checkpoint] says what each tensor holds. A store's own file is restored only into a store that holds the same part of every value, so a file of another holder with tensors of the same shape is refused. The [checkpoint of a mesh program](mesh-training.md#keep-a-lineage-and-go-on-from-a-checkpoint) is the files of every holder, and restores a value into whatever part of it a store holds |
+| Optimizer record | Keeps the dims of the whole value. Holders with the same named parameters write the same record regardless of their cuts |
+| Dense moments and optional master weight | Same shape and ranges as the stored parameter |
+| BNB8 moments | Both U8 code arrays follow the flat element ranges. Both F32 scale arrays follow the corresponding block indices. A new cut moves these bytes without decoding or requantizing |
+| Checkpoint | The [state manifest][checkpoint] says what each tensor holds. Restoring a store's own file requires the same ranges, not just the same local shapes. A [mesh checkpoint](mesh-training.md#what-restores-and-into-what) saves each named range once and can restore it across different owners |
 | `Sgd`, `Muon`, `clip_grad_norm` | Refuse a parameter that holds a part. Muon's update and a gradient norm are functions of the whole value. All three take a value that is described as whole |
 
-An update is one element at a time, so nothing crosses between the holders for
-it: a holder of a part ends with the bits one owner of the whole has at those
-elements, given the same cotangents. Hand on what `Run::backward` returns as it
-is, zeros included, since a cotangent that is left out skips the step for that
-value in one process only. Every process must take the same steps.
+The update needs no exchange between holders once each has its cotangents:
+dense moments update per element, BNB8 per intact block. Hand on what
+`Run::backward` returns, zeros included. Omitting a cotangent skips the
+step for that value in one process only. Every process must take the same steps.
 
-Three things are not offered. `clip_grad_norm` refuses a parameter that holds
-a part: it reads a `GradStore` and would see one process's part of the norm.
-`clumsy_nn::mesh::held` describes no value that lives at one index of a mesh
-axis longer than one: its holders and the processes without it would write
-different records. And BNB8 moments do not follow a value from one cut to
-another, so no described value has them.
+With the [window driver](mesh-training.md#bind-the-weights), an optimizer can
+have a different subset of the parameters on each seat. The checkpoint merges
+bindings and counters by name, not by their position in a local record.
 
 ## Named state and strict resume
 

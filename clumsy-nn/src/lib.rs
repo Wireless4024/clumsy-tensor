@@ -161,6 +161,7 @@ pub use held::{
 };
 pub use parameters::{
     ExactDecayMultiplier,
+    FullRank,
     NamedVar,
     ParameterDecay,
     ParameterGeometry,
@@ -168,6 +169,7 @@ pub use parameters::{
     ParameterPolicy,
     Parameters,
     SelectedParameter,
+    WeightKinds,
 };
 pub use placement::{
     CacheEntry,
