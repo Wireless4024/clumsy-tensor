@@ -341,3 +341,24 @@ fn uncertified_rounding_is_an_error_instead_of_a_guess() {
         Err(DecimalError::Inexact)
     );
 }
+
+#[test]
+fn results_beside_a_log_gamma_zero_are_certified() {
+    type Decimal = BigDecimal<15>;
+    let context = |precision| MathContext::new(precision, RoundingMode::HalfEven).unwrap();
+    let decimal = |digits: String, scale| Decimal::from_parts(digits.parse::<BigInteger<15>>().unwrap(), scale);
+    // log Gamma vanishes at 1 and 2. Beside them its series sum cancels down
+    // to about -g*h at 1+h and (1-g)*h at 2+h, with Euler's g = 0.5772156649...,
+    // so no series term is small relative to the result.
+    let x = decimal(format!("1{}1", "0".repeat(142)), 143);
+    assert_eq!(
+        x.log_gamma_with_context(&context(7)),
+        Ok(Decimal::from_parts(BigInteger::from(-5772157), 150))
+    );
+    // Gamma is about 1-g*h and 1+(1-g)*h there. The nearest 144-digit decimals
+    // are the one just below 1 for h = 10^-144, and 1 for h = 10^-143.
+    let x = decimal(format!("1{}1", "0".repeat(143)), 144);
+    assert_eq!(x.gamma_with_context(&context(144)), Ok(decimal("9".repeat(144), 144)));
+    let x = decimal(format!("2{}1", "0".repeat(142)), 143);
+    assert_eq!(x.gamma_with_context(&context(144)), Ok(Decimal::ONE));
+}

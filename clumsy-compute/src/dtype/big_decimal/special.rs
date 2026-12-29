@@ -232,6 +232,16 @@ fn epsilon<const A: usize>(d: &Directed) -> Work<A> {
 fn acceptable<const A: usize>(sum: Bounds<A>, error: Work<A>, d: &Directed) -> Result<bool, DecimalError> {
     Ok(error <= sum.magnitude()?.mul_with_context(epsilon(d), &d.down)?)
 }
+// Stirling's series is asymptotic and its coefficient table finite, so beside
+// a zero of the result no term may pass `acceptable`. The remainder is below
+// the first omitted term wherever the series stops, and rounding has already
+// given the partial sum a width that later terms cannot remove. The series
+// therefore also stops once that term is within that width: the enclosure is
+// then at most three times as wide as rounding alone makes it, and the caller
+// decides whether it rounds.
+fn stirling_stops<const A: usize>(partial: Bounds<A>, error: Work<A>, d: &Directed) -> Result<bool, DecimalError> {
+    Ok(acceptable(partial, error, d)? || error <= partial.hi.sub_with_context(partial.lo, &d.up)?)
+}
 
 // Normalized local log-Gamma coefficients. For k>=2, C_k=(-1)^k*zeta(k,x)/k.
 // Shifting x is bounded by working precision and derivative order, not its scale.
@@ -288,7 +298,7 @@ fn log_gamma<const A: usize>(
         let term = coefficients.get(k, d)?.mul(signed, d)?.mul(power, d)?;
         let error = term.magnitude()?;
         let corrected = sum.sub(correction, d)?;
-        if acceptable(corrected, error, d)? {
+        if stirling_stops(corrected, error, d)? {
             return corrected.widen(error, d);
         }
         sum = sum.add(term, d)?;

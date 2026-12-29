@@ -167,13 +167,6 @@ each width has a largest working precision and never tries more digits.
   zeta coefficients of order one and above at large arguments whose pole term
   is a finite decimal (order one at `s=1001` is just below `1e-6`). DECIMAL512
   has more working digits and resolves, for example, `gamma(1e-200)`.
-- Next to a zero of the function the result is far smaller than the terms of
-  the series behind it, and the fixed coefficient table cannot bound the
-  remainder that tightly. At the default 144 digits a DECIMAL512 argument
-  within about `1e-132` of the zeros of `log_gamma` at 1 and 2, or within
-  about `1e-134` of the zero of `digamma` near 1.4616, returns the error in
-  every rounding mode. A context of fewer digits reaches closer: 28 digits
-  resolve `log_gamma` to about `1e-142` from 1.
 - `Unnecessary` proves an inexact result only from an enclosure that excludes
   the rounded candidate. Where the enclosure ends at a representable decimal,
   as zeta does at 1 for large arguments, it returns `RoundingUncertain` instead

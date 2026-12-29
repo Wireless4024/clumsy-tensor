@@ -211,3 +211,24 @@ width!(
     // Manual-only all-core reference workload; --include-ignored must not select it.
     // #[test]
 );
+
+#[test]
+fn coefficients_beside_a_log_gamma_zero_are_certified() {
+    type Decimal = BigDecimal<15>;
+    let context = MathContext::new(1, RoundingMode::HalfEven).unwrap();
+    let mut scratch = [const { MaybeUninit::<DecimalCoefficientScratch<33>>::uninit() }; 2];
+    let scratch = scratch.as_mut_ptr().cast::<DecimalCoefficientScratch<33>>();
+    let mut output = [Decimal::TWO; 2];
+    // At 1+h log Gamma is about -g*h and its first coefficient about -g, with
+    // Euler's g = 0.577..., so the order-zero sum cancels down to its 143rd
+    // digit and no series term is small relative to it.
+    let x = Decimal::from_parts(format!("1{}1", "0".repeat(142)).parse().unwrap(), 143);
+    unsafe {
+        assert_eq!(
+            x.log_gamma_coefficients_into(0, 1, &context, output.as_mut_ptr(), 1, scratch),
+            Ok(())
+        );
+    }
+    let rounded = |scale| Decimal::from_parts(BigInteger::from(-6), scale);
+    assert_eq!(output, [rounded(144), rounded(1)]);
+}

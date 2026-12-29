@@ -233,7 +233,7 @@ fn log_gamma_prefix<const A: usize, M: Memory<DecimalCoefficientScratch<A>, Acce
                 let error = term.magnitude()?;
                 let sum = w.get(n, SUM);
                 let corrected = sum.sub(w.get(n, RISING), d)?;
-                if acceptable(corrected, error, d)? {
+                if stirling_stops(corrected, error, d)? {
                     w.finish(n, corrected.widen(error, d)?);
                 } else {
                     w.set(n, SUM, sum.add(term, d)?);
