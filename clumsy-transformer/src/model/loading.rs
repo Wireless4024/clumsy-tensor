@@ -456,9 +456,10 @@ impl<'a> ResidentLoading<'a> {
                 if let Some(loader) = &loader {
                     loader.materialize_host().await?;
                 }
-                admitted.materialize(observe).await?;
                 if options.adapted {
-                    placement.materialize_frozen_lora().await?;
+                    admitted.materialize_frozen_lora(observe).await?;
+                } else {
+                    admitted.materialize(observe).await?;
                 }
                 Ok(None)
             }

@@ -198,21 +198,24 @@ async fn rejects_before_reading(configured: bool) -> Result<()> {
         vec![PlacementOwner::new("cpu", Device::Cpu, 24)],
     )?;
     let _layer = crate::linear(2, 2, placement.builder(DType::F32)?.pp("layer")).await?;
+    placement.resolve(None)?;
     let loader = if configured {
-        Some(
-            WeightLoader::new(
-                placement.clone(),
-                LoadOptions {
-                    slot_bytes: 16,
-                    slots_per_owner: 1,
-                },
-            )
-            .await?,
+        let admitted = placement.resident_plan()?.admit_weights()?;
+        let loader = WeightLoader::new(
+            placement.clone(),
+            LoadOptions {
+                slot_bytes: 16,
+                slots_per_owner: 1,
+            },
         )
+        .await?;
+        let error = admitted.materialize(|_, _, _, _| unreachable!()).await.unwrap_err();
+        assert!(error.to_string().contains("loading configuration changed"));
+        assert_eq!(placement.stats()?.source.requested_bytes, 0);
+        Some(loader)
     } else {
         None
     };
-    placement.resolve(None)?;
     let bundle = placement.resource_bundle()?;
     let loading = bundle
         .components

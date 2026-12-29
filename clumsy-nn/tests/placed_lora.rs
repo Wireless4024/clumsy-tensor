@@ -154,8 +154,15 @@ async fn saved_factors_install_frozen_beside_resident_weights() -> Result<()> {
     placement.resolve(None)?;
     let demand = || placement.resident_plan()?.additional_bytes();
     assert_eq!(demand()?, WEIGHT_BYTES + FACTOR_BYTES);
-    placement.materialize_resident().await?;
+    placement.prepare_execution(&Device::Cpu).await?.finish().await?;
     assert_eq!(demand()?, FACTOR_BYTES);
+    let denied = placement.resident_plan()?.admit(
+        &Default::default(),
+        Default::default(),
+        |_| Ok(clumsy_nn::memory::Capacity::Budget(WEIGHT_BYTES)),
+        |_, report| assert_eq!(report.phases[0].devices[0].additional_bytes, FACTOR_BYTES),
+    );
+    assert!(denied.is_err());
     placement.materialize_frozen_lora().await?;
     assert_eq!(demand()?, 0);
     let a = layer.adapter().unwrap().a().id();

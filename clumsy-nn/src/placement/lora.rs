@@ -1,5 +1,6 @@
 //! Placed projection declarations bind their factors, fresh or saved, on their weight owner after resolution.
 use super::{
+    AdmittedResident,
     ExecutionGroup,
     Placement,
     Residency,
@@ -194,8 +195,12 @@ impl Placement {
     /// decoding included, and nothing is tracked for gradients. Call after
     /// resident materialization; requires `set_lora_factors`. Repeating the call
     /// changes nothing.
-    #[allow(clippy::await_holding_refcell_ref)] // One exclusive materialization owns the adapter state until the factors are published.
     pub async fn materialize_frozen_lora(&self) -> Result<()> {
+        self.frozen_lora(Materialization::Frozen).await
+    }
+
+    #[allow(clippy::await_holding_refcell_ref)] // One exclusive materialization owns the adapter state until the factors are published.
+    async fn frozen_lora(&self, mode: Materialization) -> Result<()> {
         clumsy_tensor::reject_capture("adapter materialization inside capture")?;
         self.inner
             .lora
@@ -203,10 +208,25 @@ impl Placement {
             .context("adapter materialization is busy")?
             .as_mut()
             .context("frozen LoRA factors need a LoRA configuration")?
-            .materialize(self, false)
+            .materialize(self, mode)
             .await
             .map(|_| ())
     }
+}
+
+impl AdmittedResident<'_> {
+    /// Load the base and install saved factors under the same admission.
+    pub async fn materialize_frozen_lora(self, observe: impl FnMut(&str, bool, usize, usize)) -> Result<()> {
+        let placement = self.placement;
+        self.materialize(observe).await?;
+        placement.frozen_lora(Materialization::AdmittedFrozen).await
+    }
+}
+
+pub(super) enum Materialization {
+    Training,
+    Frozen,
+    AdmittedFrozen,
 }
 
 impl Declarations {
@@ -215,7 +235,8 @@ impl Declarations {
     /// materialization registers them as tracked parameters. A frozen one keeps them
     /// out of gradient tracking and requires saved values: fresh factors would leave
     /// every projection unchanged.
-    pub(super) async fn materialize(&mut self, placement: &Placement, trainable: bool) -> Result<VarStore> {
+    pub(super) async fn materialize(&mut self, placement: &Placement, mode: Materialization) -> Result<VarStore> {
+        let trainable = matches!(mode, Materialization::Training);
         if let Some(store) = &self.store {
             ensure!(
                 store.tracks_gradients() == trainable,
@@ -249,12 +270,13 @@ impl Declarations {
                     .any(|block| block.replica.state != ResidencyState::Ready),
             )
         };
-        if load_base {
-            placement
-                .plan_with_adapters(Some(self))?
-                .admit_weights()?
-                .materialize(|_, _, _, _| {})
-                .await?;
+        // An ordinary group acquisition can make the base ready without
+        // ever checking capacity for the factors.
+        if !matches!(mode, Materialization::AdmittedFrozen) {
+            let admitted = placement.plan_with_adapters(Some(self))?.admit_weights()?;
+            if load_base {
+                admitted.materialize(|_, _, _, _| {}).await?;
+            }
         }
         let store = if trainable {
             VarStore::for_training()?

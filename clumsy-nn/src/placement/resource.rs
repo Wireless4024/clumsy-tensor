@@ -12,13 +12,17 @@ use crate::resource::{
 /// detached bundles always describe the complete fresh footprint.
 pub struct ResidentPlan<'a> {
     placement: &'a Placement,
+    concurrent: bool,
     bundle: Bundle,
     live: Vec<usize>,
 }
 
 /// One admitted load, consumed by materialization. Not a capacity reservation.
 #[derive(Debug)]
-pub struct AdmittedResident<'a>(&'a Placement);
+pub struct AdmittedResident<'a> {
+    pub(super) placement: &'a Placement,
+    concurrent: bool,
+}
 
 impl<'a> ResidentPlan<'a> {
     /// Add simultaneous state, staging or workspace to this load.
@@ -65,7 +69,10 @@ impl<'a> ResidentPlan<'a> {
         self.bundle.backings.truncate(start);
         observe(self.bundle, &report);
         report.require()?;
-        Ok(AdmittedResident(self.placement))
+        Ok(AdmittedResident {
+            placement: self.placement,
+            concurrent: self.concurrent,
+        })
     }
 
     pub(super) fn admit_weights(self) -> Result<AdmittedResident<'a>> {
@@ -84,24 +91,32 @@ impl AdmittedResident<'_> {
     /// Observers run outside the placement borrow, on the caller's thread.
     #[cfg_attr(feature = "fastrace", fastrace::trace(name = "placement.materialize_resident"))]
     pub async fn materialize(self, mut observe: impl FnMut(&str, bool, usize, usize)) -> Result<()> {
-        let placement = self.0;
-        let (groups, configured) = {
+        let placement = self.placement;
+        let groups = {
             let runtime = placement
                 .inner
                 .runtime
                 .try_borrow()
                 .context("placement store is borrowed")?;
             runtime.ready()?;
-            let groups = runtime
+            // A loader can be installed once, even after resolution. Never
+            // switch from the admitted synchronous staging to its slot pool.
+            ensure!(
+                runtime.loading.is_some() == self.concurrent,
+                "loading configuration changed after planning"
+            );
+            runtime
                 .groups
                 .iter()
                 .enumerate()
                 .filter(|(_, group)| group.residency == Residency::Resident)
                 .map(|(id, group)| (id, group.name.clone()))
-                .collect::<Vec<_>>();
-            (groups, runtime.loading.is_some())
+                .collect::<Vec<_>>()
         };
-        let loader = configured.then(|| WeightLoader::configured(placement)).transpose()?;
+        let loader = self
+            .concurrent
+            .then(|| WeightLoader::configured(placement))
+            .transpose()?;
         let total = groups.len();
         for (completed, (id, name)) in groups.into_iter().enumerate() {
             observe(&name, false, completed, total);
@@ -166,8 +181,10 @@ impl Placement {
     pub(super) fn plan_with_adapters(&self, adapters: Option<&lora::Declarations>) -> Result<ResidentPlan<'_>> {
         let mut live = Vec::new();
         let bundle = self.resources(adapters, Some(&mut live))?;
+        let concurrent = self.inner.runtime.borrow().loading.is_some();
         Ok(ResidentPlan {
             placement: self,
+            concurrent,
             bundle,
             live,
         })
