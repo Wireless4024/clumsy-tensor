@@ -500,6 +500,46 @@ async fn merged_export_adds_the_update_to_a_dense_base() -> Result<()> {
     Ok(())
 }
 
+#[clumsy_compute_macros::test]
+async fn merged_export_checks_finiteness_after_dense_rounding_and_before_packing() -> Result<()> {
+    let base = weights()?;
+    let directory = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("overflow-{}", std::process::id()));
+    // MAX * 1 stays finite in F32 but rounds to infinity in BF16. MAX * 2
+    // overflows in F32 and must not reach the block encoder.
+    for (base, b) in [
+        (base.to_dtype(DType::BF16).await?, 1f32),
+        #[cfg(feature = "ggml")]
+        (
+            clumsy_tensor::quantized::quantize::<clumsy_compute::encoding::Q8_0>(&base).await?,
+            2.,
+        ),
+    ] {
+        let (placement, _layer) = declare(&base, SCOPE, 1 << 20).await?;
+        placement.resolve(None)?;
+        let store = placement.materialize_training().await?;
+        let [a_name, b_name] = LoraConfig::factor_names(SCOPE);
+        store.get_mutable(&a_name)?.fill(f32::MAX).await?;
+        store.get_mutable(&b_name)?.fill(b).await?;
+        let error = placement
+            .export(
+                &directory,
+                ExportRequest::Merge {
+                    options: ExportOptions::default(),
+                    metadata: &Default::default(),
+                },
+            )
+            .await
+            .expect_err("a non-finite weight cannot be exported");
+        let error = format!("{error:#}");
+        assert!(
+            error.contains(&format!("non-finite merged weight {SCOPE}.weight")),
+            "{error}"
+        );
+        std::fs::remove_dir(directory.as_path())?;
+    }
+    Ok(())
+}
+
 /// Two adapted weights get two report rows, each paired with its own weight and update.
 #[clumsy_compute_macros::test]
 async fn merged_export_reports_each_weight_with_its_own_update() -> Result<()> {

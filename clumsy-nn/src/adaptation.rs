@@ -19,7 +19,6 @@ use anyhow::{
     Context,
     ensure,
 };
-use clumsy_compute::ops::UMul;
 use serde::{
     Deserialize,
     Serialize,
@@ -334,20 +333,9 @@ impl LoraPlan {
         for info in &self.state {
             let value = source.get(&info.name)?;
             let value = if let Some(layer) = self.layers.iter().find(|layer| layer.weight == info.name) {
-                let a = source.get(&layer.a)?.detach();
-                let b = source.get(&layer.b)?.detach();
-                let delta = b.matmul(&a, None).await?.apply(UMul(layer.scale as f32)).await?;
-                let merged = value.detach().add_same_shape(&delta).await?;
-                ensure!(
-                    merged
-                        .to_device(&Device::Cpu)
-                        .await?
-                        .as_slice::<f32>()?
-                        .iter()
-                        .all(|value| value.is_finite()),
-                    "non-finite merged weight {}",
-                    info.name
-                );
+                let state = LoraState::new(source.get(&layer.a)?, source.get(&layer.b)?, layer.scale);
+                let (merged, _) = state.merge_weight(value, info).await?;
+                crate::lora::check_merged_weight(&info.name, &merged.to_device(&Device::Cpu).await?)?;
                 merged
             } else {
                 value.detach()

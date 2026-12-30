@@ -3,11 +3,15 @@ use crate::{
     DType,
     Device,
     Result,
+    StateInfo,
     Tensor,
     TensorMut,
     resource,
 };
-use anyhow::ensure;
+use anyhow::{
+    Context,
+    ensure,
+};
 use clumsy_compute::ops::UMul;
 use serde::{
     Deserialize,
@@ -133,6 +137,25 @@ impl LoraState {
     pub fn scaling(&self) -> f64 {
         self.scale
     }
+    /// Multiply before scaling: folding the scale into a factor can overflow in F32.
+    async fn delta(&self, device: &Device) -> Result<Tensor> {
+        let a = self.a.detach().to_device(device).await?;
+        let b = self.b.detach().to_device(device).await?;
+        b.matmul(&a, None).await?.apply(UMul(self.scale as f32)).await
+    }
+    /// Merge on the F32 base's device. Native weights keep their owner; an archive
+    /// decoded on the host brings only the factors across. Export also measures the delta.
+    pub(crate) async fn merge_weight(&self, base: Tensor, info: &StateInfo) -> Result<(Tensor, Tensor)> {
+        let mut delta = self.delta(&base.device().to_owned()).await?;
+        if info.shape.len() > 2 {
+            // A pointwise convolution stores the matrix with trailing unit axes.
+            delta = delta
+                .reshape(info.shape.as_slice())
+                .with_context(|| format!("LoRA factors do not match the shape of {}", info.name))?;
+        }
+        let merged = base.detach().add_same_shape(&delta).await?;
+        Ok((merged, delta))
+    }
     /// The scaled update for a projection's input, in factor precision.
     pub(crate) async fn residual(&self, input: &Tensor) -> Result<Tensor> {
         let mut input = input.to_dtype(self.a.dtype()).await?;
@@ -150,6 +173,16 @@ impl LoraState {
         update.apply(UMul(self.scale as f32)).await
     }
 }
+
+/// Check host F32 values before packing or after rounding to the dense storage type.
+pub(crate) fn check_merged_weight(name: &str, values: &Tensor) -> Result<()> {
+    ensure!(
+        values.as_slice::<f32>()?.iter().all(|value| value.is_finite()),
+        "non-finite merged weight {name}"
+    );
+    Ok(())
+}
+
 /// Add a factor-precision residual to the output of its projection. A half-precision
 /// output is widened to factor precision for the add, so the sum is rounded to the
 /// output's type once, as PEFT adds an adapter to a half-precision layer; rounding the
