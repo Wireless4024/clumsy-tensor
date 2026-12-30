@@ -71,17 +71,25 @@ use clumsy_compute::{
     F8E5M2,
     F16,
 };
+#[cfg(not(clumsy_spirv))]
+use clumsy_compute::{
+    Complex,
+    ops::{
+        AbsSquared,
+        Conj,
+    },
+};
 
 // One emitter for unit, configured, exponent and bound-value parameters. Roles
 // are table data; no operation or dtype token is classified by the emitters.
 macro_rules! unary_table {
-    ($($name:ident: ($op:ty, $ty:ty, $parameter:ty),
+    ($($name:ident: ($op:ty, $ty:ty $(=> $out:ty)?, $parameter:ty),
         $value:pat => $construct:expr, $this:ident => $capture:expr;
         $scalar:ident, $grouped:ident, $backward:ident $([$($entries:tt)*])?;
-    )*) => {$(unary_table!(@entry $name, $op, $ty, $parameter,
+    )*) => {$(unary_table!(@entry $name, $op, $ty $(=> $out)?, $parameter,
         $value => $construct, $this => $capture, $scalar, $grouped,
         $backward $([$($entries)*])?);)*};
-    (@entry $name:ident, $op:ty, $ty:ty, $parameter:ty,
+    (@entry $name:ident, $op:ty, $ty:ty $(=> $out:ty)?, $parameter:ty,
         $value:pat => $construct:expr, $this:ident => $capture:expr,
         $scalar:ident, $grouped:ident, $backward:ident $([$($entries:tt)*])?
     ) => {paste::paste! {
@@ -90,31 +98,43 @@ macro_rules! unary_table {
         #[clumsy_compute::kernel(launch=unary::plan_contiguous,admit=unary::admit_contiguous,work=clumsy_compute::raw_tensor::MapWork,selection=$name)]
         /// # Safety
         /// unary::map_contiguous's dense storage and execution contract.
-        pub unsafe fn [<$name _contiguous>](args: UnaryArgs<$ty, $parameter>) {
+        pub unsafe fn [<$name _contiguous>](args: UnaryArgs<$ty, $parameter $(, $out)?>) {
             let $value = args.parameter;
             unary::scalar_entry!($scalar, $op, $ty, map_contiguous, &$construct, &args);
         }
         #[clumsy_compute::kernel(launch=unary::plan_strided,admit=unary::admit_strided,work=clumsy_compute::raw_tensor::MapWork,selection=$name)]
         /// # Safety
         /// unary::map_strided's metadata, storage and execution contract.
-        pub unsafe fn [<$name _strided>](args: UnaryArgs<$ty, $parameter>) {
+        pub unsafe fn [<$name _strided>](args: UnaryArgs<$ty, $parameter $(, $out)?>) {
             let $value = args.parameter;
             unary::scalar_entry!($scalar, $op, $ty, map_strided, &$construct, &args);
         }
-        impl sealed::Export<$ty> for $op {}
-        impl UnaryKernel<$ty> for $op {
+        impl sealed::Export<$ty $(, $out)?> for $op {}
+        impl UnaryKernel<$ty $(, $out)?> for $op {
             type Parameter = $parameter;
             fn parameter(&$this) -> Self::Parameter {$capture}
-            const CONTIGUOUS: Kernel<$ty, $parameter> = [<$name _contiguous>]::TYPED;
-            const STRIDED: Kernel<$ty, $parameter> = [<$name _strided>]::TYPED;
+            const CONTIGUOUS: Kernel<$ty, $parameter $(, $out)?> = [<$name _contiguous>]::TYPED;
+            const STRIDED: Kernel<$ty, $parameter $(, $out)?> = [<$name _strided>]::TYPED;
             unary::grouped_descriptor!($grouped, $ty, $name);
         }
     }};
 }
 
-// Columns: selection stem: (operation, storage, parameter), construct, capture;
+// Columns: selection stem: (operation, input [=> output], parameter), construct, capture;
 // scalar role, grouped role, backward [symbol suffix => gradient storage => mapper].
 // An empty backward suffix is the ordinary same-storage gradient entry.
+#[cfg(not(clumsy_spirv))]
+unary_table! {
+    clumsy_conj_c64: (Conj, Complex<f32>, ()), () => Conj, self => (); unswitch, none, forward_only;
+    clumsy_conj_c128: (Conj, Complex<f64>, ()), () => Conj, self => (); unswitch, none, forward_only;
+    clumsy_neg_c64: (Neg, Complex<f32>, ()), () => Neg, self => (); unswitch, none, forward_only;
+    clumsy_neg_c128: (Neg, Complex<f64>, ()), () => Neg, self => (); unswitch, none, forward_only;
+    clumsy_abs_c64: (Abs, Complex<f32> => f32, ()), () => Abs, self => (); unswitch, none, forward_only;
+    clumsy_abs_c128: (Abs, Complex<f64> => f64, ()), () => Abs, self => (); unswitch, none, forward_only;
+    clumsy_abs_squared_c64: (AbsSquared, Complex<f32> => f32, ()), () => AbsSquared, self => (); unswitch, none, forward_only;
+    clumsy_abs_squared_c128: (AbsSquared, Complex<f64> => f64, ()), () => AbsSquared, self => (); unswitch, none, forward_only;
+}
+
 unary_table! {
     clumsy_sqr_u8: (Sqr, u8, ()), () => Sqr, self => (); unswitch, none, forward_only;
     clumsy_sqr_i8: (Sqr, i8, ()), () => Sqr, self => (); unswitch, none, forward_only;

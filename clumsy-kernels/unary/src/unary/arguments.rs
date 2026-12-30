@@ -14,7 +14,7 @@ use clumsy_compute::{
 };
 use core::ffi::c_void;
 pub(crate) mod sealed {
-    pub trait Export<T> {}
+    pub trait Export<T, U = T> {}
 }
 
 /// One by-value argument: 128 bytes for (), 136 bytes for F32/F64/U32 parameters
@@ -23,24 +23,26 @@ pub(crate) mod sealed {
 /// The last two inline rows hold prepared dividers only when count and source
 /// span fit signed 32 bits; the packet carries the prepared/span proofs.
 /// The uniform exponent has its actual type and is never narrowed to input T.
+/// Offsets in the axes count `T` elements. Each job writes one `U` to the
+/// dense output, even when a complex input maps to a smaller real result.
 #[repr(C)]
 #[derive(clumsy_compute::ShaderArg)]
-pub struct UnaryArgs<T, P = ()> {
+pub struct UnaryArgs<T, P = (), U = T> {
     pub input: Global<T>,
-    pub output: Global<T, ReadWrite>,
+    pub output: Global<U, ReadWrite>,
     pub len: u64,
     pub(crate) axes: Axes<4>,
     pub parameter: P,
 }
-impl<T, P: Copy> Copy for UnaryArgs<T, P> {}
-impl<T, P: Copy> Clone for UnaryArgs<T, P> {
+impl<T, P: Copy, U> Copy for UnaryArgs<T, P, U> {}
+impl<T, P: Copy, U> Clone for UnaryArgs<T, P, U> {
     fn clone(&self) -> Self {
         *self
     }
 }
-pub type Kernel<T, P = ()> = clumsy_compute::TypedKernel<UnaryArgs<T, P>, MapWork>;
-impl<T, P> UnaryArgs<T, P> {
-    pub const fn new(input: *const T, output: *mut T, len: usize, parameter: P) -> Self {
+pub type Kernel<T, P = (), U = T> = clumsy_compute::TypedKernel<UnaryArgs<T, P, U>, MapWork>;
+impl<T, P, U> UnaryArgs<T, P, U> {
+    pub const fn new(input: *const T, output: *mut U, len: usize, parameter: P) -> Self {
         Self {
             input: Global::new(input),
             output: Global::new_mut(output),
@@ -92,7 +94,7 @@ impl<T, P> UnaryArgs<T, P> {
     pub fn kernel_params(&self) -> [*mut c_void; 1] {
         clumsy_compute::kernel_params(self)
     }
-    pub fn kernel<O: UnaryKernel<T, Parameter = P>>(&self, _: &O) -> Kernel<T, P> {
+    pub fn kernel<O: UnaryKernel<T, U, Parameter = P>>(&self, _: &O) -> Kernel<T, P, U> {
         if self.is_contiguous() {
             O::CONTIGUOUS
         } else {
@@ -103,12 +105,12 @@ impl<T, P> UnaryArgs<T, P> {
     /// reading tensor data or metadata (which may already live on the device).
     /// HIP may specialize dense grouped IO; eligibility and fallbacks are shared.
     /// Select by the execution device, not the host's enabled Cargo features.
-    pub fn kernel_for<O: UnaryKernel<T, Parameter = P>>(
+    pub fn kernel_for<O: UnaryKernel<T, U, Parameter = P>>(
         &self,
         backend: Backend,
         op: &O,
         work: &MapWork,
-    ) -> Result<Kernel<T, P>, LaunchError> {
+    ) -> Result<Kernel<T, P, U>, LaunchError> {
         let grouped = if self.is_contiguous() {
             let standard = O::CONTIGUOUS_GROUPED.or(O::GROUPED);
             match backend {
@@ -121,12 +123,12 @@ impl<T, P> UnaryArgs<T, P> {
         };
         self.select_grouped(op, work, grouped)
     }
-    fn select_grouped<O: UnaryKernel<T, Parameter = P>>(
+    fn select_grouped<O: UnaryKernel<T, U, Parameter = P>>(
         &self,
         op: &O,
         work: &MapWork,
-        grouped: Option<Kernel<T, P>>,
-    ) -> Result<Kernel<T, P>, LaunchError> {
+        grouped: Option<Kernel<T, P, U>>,
+    ) -> Result<Kernel<T, P, U>, LaunchError> {
         if work.elements() != self.len {
             return Err(LaunchError::InvalidWork("unary work count differs from arguments"));
         }
@@ -134,7 +136,7 @@ impl<T, P> UnaryArgs<T, P> {
         // row-broadcast F32 on sm_89 and gfx1201. Keep smaller launches scalar.
         if self.len >= 256 * 1024
             && let Some(grouped) = grouped
-            && work.for_memories::<T, T>(&[&self.input], &self.output)?.packet_jobs() != 0
+            && work.for_memories::<T, U>(&[&self.input], &self.output)?.packet_jobs() != 0
         {
             return Ok(grouped);
         }
@@ -144,21 +146,21 @@ impl<T, P> UnaryArgs<T, P> {
 /// One tensor-input catalogue; value arity can be unary or binary with a uniform
 /// parameter. Scalar layout roles remain available; native F32 forward
 /// operations can additionally select the shared grouped traversal.
-pub trait UnaryKernel<T>: sealed::Export<T> {
+pub trait UnaryKernel<T, U = T>: sealed::Export<T, U> {
     type Parameter: Copy;
     /// Copy the captured value into launch arguments, never into tensor storage.
     fn parameter(&self) -> Self::Parameter;
-    const CONTIGUOUS: Kernel<T, Self::Parameter>;
-    const STRIDED: Kernel<T, Self::Parameter>;
-    const GROUPED: Option<Kernel<T, Self::Parameter>> = None;
+    const CONTIGUOUS: Kernel<T, Self::Parameter, U>;
+    const STRIDED: Kernel<T, Self::Parameter, U>;
+    const GROUPED: Option<Kernel<T, Self::Parameter, U>> = None;
     /// Dense-layout specialization of the shared grouped traversal.
-    const CONTIGUOUS_GROUPED: Option<Kernel<T, Self::Parameter>> = None;
+    const CONTIGUOUS_GROUPED: Option<Kernel<T, Self::Parameter, U>> = None;
     /// AMD-only export with a host descriptor; never selected for CUDA.
     #[cfg(not(any(clumsy_spirv, clumsy_cuda)))]
-    const HIP_CONTIGUOUS_GROUPED: Option<Kernel<T, Self::Parameter>> = None;
+    const HIP_CONTIGUOUS_GROUPED: Option<Kernel<T, Self::Parameter, U>> = None;
 }
 
-impl<T, P> crate::mapping::MappingAxes<2> for UnaryArgs<T, P> {
+impl<T, P, U> crate::mapping::MappingAxes<2> for UnaryArgs<T, P, U> {
     type Inline<'a>
         = (usize, &'a [u32; INLINE_AXIS_CAP])
     where
@@ -188,9 +190,9 @@ impl<T, P> crate::mapping::MappingAxes<2> for UnaryArgs<T, P> {
         self.axes_external()
     }
 }
-impl<T, P> crate::mapping::UnaryMapping<T, P> for UnaryArgs<T, P> {
+impl<T, P, U> crate::mapping::UnaryMapping<T, P, U> for UnaryArgs<T, P, U> {
     type Input = Global<T>;
-    type Output = Global<T, ReadWrite>;
+    type Output = Global<U, ReadWrite>;
     #[inline(always)]
     fn input(&self) -> Self::Input {
         self.input

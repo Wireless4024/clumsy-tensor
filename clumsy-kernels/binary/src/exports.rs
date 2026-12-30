@@ -149,18 +149,49 @@ macro_rules! comparison_exports {
 }
 comparison_exports!(packet,scalar;f16=>(F16,16),bf16=>(BF16,24),f32=>(f32,32),f64=>(f64,40),u16=>(u16,56),u32=>(u32,64),i64=>(i64,72));
 comparison_exports!(packet,packet;u8=>(u8,48));
+
+// Complex storage is outside the shader profile. Both mixed operand orders
+// use the complex selector; only equality and inequality write byte masks.
+cfg_if::cfg_if! {
+    if #[cfg(not(clumsy_spirv))] {
+        type C64 = clumsy_compute::Complex<f32>;
+        type C128 = clumsy_compute::Complex<f64>;
+        binary_exports!(scalar,(Add,Sub,Mul,Div); c64=>(C64,80),c128=>(C128,84));
+        entry!(scalar, Equal, C64, u8, clumsy_equal_c64, 88);
+        entry!(scalar, NotEqual, C64, u8, clumsy_not_equal_c64, 89);
+        entry!(scalar, Equal, C128, u8, clumsy_equal_c128, 90);
+        entry!(scalar, NotEqual, C128, u8, clumsy_not_equal_c128, 91);
+        entry!(scalar, Add, C64, f32, C64, clumsy_add_c64_f32_c64, clumsy_add_c64, 92);
+        entry!(scalar, Sub, C64, f32, C64, clumsy_sub_c64_f32_c64, clumsy_sub_c64, 93);
+        entry!(scalar, Mul, C64, f32, C64, clumsy_mul_c64_f32_c64, clumsy_mul_c64, 94);
+        entry!(scalar, Div, C64, f32, C64, clumsy_div_c64_f32_c64, clumsy_div_c64, 95);
+        entry!(scalar, Add, f32, C64, C64, clumsy_add_f32_c64_c64, clumsy_add_c64, 96);
+        entry!(scalar, Sub, f32, C64, C64, clumsy_sub_f32_c64_c64, clumsy_sub_c64, 97);
+        entry!(scalar, Mul, f32, C64, C64, clumsy_mul_f32_c64_c64, clumsy_mul_c64, 98);
+        entry!(scalar, Div, f32, C64, C64, clumsy_div_f32_c64_c64, clumsy_div_c64, 99);
+        entry!(scalar, Add, C128, f64, C128, clumsy_add_c128_f64_c128, clumsy_add_c128, 100);
+        entry!(scalar, Sub, C128, f64, C128, clumsy_sub_c128_f64_c128, clumsy_sub_c128, 101);
+        entry!(scalar, Mul, C128, f64, C128, clumsy_mul_c128_f64_c128, clumsy_mul_c128, 102);
+        entry!(scalar, Div, C128, f64, C128, clumsy_div_c128_f64_c128, clumsy_div_c128, 103);
+        entry!(scalar, Add, f64, C128, C128, clumsy_add_f64_c128_c128, clumsy_add_c128, 104);
+        entry!(scalar, Sub, f64, C128, C128, clumsy_sub_f64_c128_c128, clumsy_sub_c128, 105);
+        entry!(scalar, Mul, f64, C128, C128, clumsy_mul_f64_c128_c128, clumsy_mul_c128, 106);
+        entry!(scalar, Div, f64, C128, C128, clumsy_div_f64_c128_c128, clumsy_div_c128, 107);
+    }
+}
+
 // Comparison masks stay in U8 for conjunction/disjunction on the device.
 entry!(packet, BitAnd, u8, u8, clumsy_bitand_u8, crate::BINARY_TUNING_SLOTS - 2);
 entry!(packet, BitOr, u8, u8, clumsy_bitor_u8, crate::BINARY_TUNING_SLOTS - 1);
 
 #[cfg(feature = "bigdecimal")]
-binary_exports!(scalar,(Add,Sub,Mul,Div); decimal512=>(clumsy_compute::BigDecimal<15>,80));
+binary_exports!(scalar,(Add,Sub,Mul,Div); decimal512=>(clumsy_compute::BigDecimal<15>,108));
 #[cfg(feature = "bigdecimal")]
-binary_exports!(scalar,(Add,Sub,Mul,Div); decimal128=>(clumsy_compute::BigDecimal<3>,84));
+binary_exports!(scalar,(Add,Sub,Mul,Div); decimal128=>(clumsy_compute::BigDecimal<3>,112));
 #[cfg(feature = "bigdecimal")]
-comparison_exports!(scalar,scalar;decimal512=>(clumsy_compute::BigDecimal<15>,88));
+comparison_exports!(scalar,scalar;decimal512=>(clumsy_compute::BigDecimal<15>,116));
 #[cfg(feature = "bigdecimal")]
-comparison_exports!(scalar,scalar;decimal128=>(clumsy_compute::BigDecimal<3>,96));
+comparison_exports!(scalar,scalar;decimal128=>(clumsy_compute::BigDecimal<3>,124));
 
 entry!(
     scalar,

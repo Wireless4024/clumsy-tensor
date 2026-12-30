@@ -529,16 +529,17 @@ fn recipe_traversals_preserve_division_policies_and_extreme_nan_payloads() {
 fn exported_signature_slots_are_dense_and_unique() {
     use clumsy_compute::{
         BF16,
+        Complex,
         F16,
         ops::*,
     };
     let mut slots = std::collections::BTreeSet::new();
     macro_rules! arithmetic {
-        ($($ty:ty),+) => {$(
-            assert!(slots.insert(<Add as BinaryKernel<$ty>>::TUNING_SLOT));
-            assert!(slots.insert(<Sub as BinaryKernel<$ty>>::TUNING_SLOT));
-            assert!(slots.insert(<Mul as BinaryKernel<$ty>>::TUNING_SLOT));
-            assert!(slots.insert(<Div as BinaryKernel<$ty>>::TUNING_SLOT));
+        ($($ty:ty $(=> $rhs:ty)?),+) => {$(
+            assert!(slots.insert(<Add as BinaryKernel<$ty $(, $rhs)?>>::TUNING_SLOT));
+            assert!(slots.insert(<Sub as BinaryKernel<$ty $(, $rhs)?>>::TUNING_SLOT));
+            assert!(slots.insert(<Mul as BinaryKernel<$ty $(, $rhs)?>>::TUNING_SLOT));
+            assert!(slots.insert(<Div as BinaryKernel<$ty $(, $rhs)?>>::TUNING_SLOT));
         )+};
     }
     macro_rules! comparison {
@@ -554,6 +555,12 @@ fn exported_signature_slots_are_dense_and_unique() {
         )+};
     }
     arithmetic!(F16, BF16, f32, f64);
+    arithmetic!(Complex<f32>, Complex<f32> => f32, f32 => Complex<f32>);
+    arithmetic!(Complex<f64>, Complex<f64> => f64, f64 => Complex<f64>);
+    assert!(slots.insert(<Equal as BinaryKernel<Complex<f32>>>::TUNING_SLOT));
+    assert!(slots.insert(<NotEqual as BinaryKernel<Complex<f32>>>::TUNING_SLOT));
+    assert!(slots.insert(<Equal as BinaryKernel<Complex<f64>>>::TUNING_SLOT));
+    assert!(slots.insert(<NotEqual as BinaryKernel<Complex<f64>>>::TUNING_SLOT));
     comparison!(F16, BF16, f32, f64, u8, u16, u32, i64);
     assert!(slots.insert(<Add as BinaryKernel<clumsy_compute::BF16, f32>>::TUNING_SLOT));
     assert!(slots.insert(<clumsy_compute::ops::BitAnd as BinaryKernel<u8>>::TUNING_SLOT));

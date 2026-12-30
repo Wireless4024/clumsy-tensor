@@ -46,7 +46,7 @@ pub use prepare::{
 };
 
 #[clumsy_compute::kernel(plan)]
-fn count<T, P>(args: &UnaryArgs<T, P>, work: &MapWork) -> Result<(), LaunchError> {
+fn count<T, P, U>(args: &UnaryArgs<T, P, U>, work: &MapWork) -> Result<(), LaunchError> {
     if args.len != work.elements() {
         return Err(LaunchError::InvalidWork("unary work count differs from arguments"));
     }
@@ -55,7 +55,7 @@ fn count<T, P>(args: &UnaryArgs<T, P>, work: &MapWork) -> Result<(), LaunchError
 /// The contiguous entries' metadata predicate: one job per element.
 /// Numerical parameters do not change the job count.
 #[clumsy_compute::kernel(plan)]
-pub fn admit_contiguous<T, P>(args: &UnaryArgs<T, P>) -> Result<u64, LaunchError> {
+pub fn admit_contiguous<T, P, U>(args: &UnaryArgs<T, P, U>) -> Result<u64, LaunchError> {
     if args.len != 0 && !args.is_contiguous() {
         return Err(LaunchError::InvalidWork("unary contiguous entry requires dense input"));
     }
@@ -63,7 +63,7 @@ pub fn admit_contiguous<T, P>(args: &UnaryArgs<T, P>) -> Result<u64, LaunchError
 }
 /// Scalar flat traversal over the admitted jobs.
 #[clumsy_compute::kernel(plan)]
-pub fn plan_contiguous<T, P>(args: &UnaryArgs<T, P>, work: &MapWork, context: &LaunchContext<'_>) -> PlanResult {
+pub fn plan_contiguous<T, P, U>(args: &UnaryArgs<T, P, U>, work: &MapWork, context: &LaunchContext<'_>) -> PlanResult {
     count(args, work)?;
     LaunchPlan::linear(admit_contiguous(args)?, 128, 4, context)
 }
@@ -71,12 +71,16 @@ pub fn plan_contiguous<T, P>(args: &UnaryArgs<T, P>, work: &MapWork, context: &L
 /// layout the packet describes. In particular, it never dereferences
 /// external axes.
 #[clumsy_compute::kernel(plan)]
-pub fn admit_strided<T, P>(args: &UnaryArgs<T, P>) -> Result<u64, LaunchError> {
+pub fn admit_strided<T, P, U>(args: &UnaryArgs<T, P, U>) -> Result<u64, LaunchError> {
     Ok(args.len)
 }
 /// Scalar logical traversal with indexing, not another packet classifier.
 #[clumsy_compute::kernel(plan)]
-pub fn plan_strided<T: 'static, P>(args: &UnaryArgs<T, P>, work: &MapWork, context: &LaunchContext<'_>) -> PlanResult {
+pub fn plan_strided<T: 'static, P, U>(
+    args: &UnaryArgs<T, P, U>,
+    work: &MapWork,
+    context: &LaunchContext<'_>,
+) -> PlanResult {
     count(args, work)?;
     let jobs = admit_strided(args)?;
     if let Some((rank, axes)) = crate::mapping::UnaryMapping::prepared_axes(args) {
@@ -220,9 +224,10 @@ macro_rules! layout {
 /// output, valid lifetimes, no conflicting accesses, one-dimensional GPU
 /// launch or one CPU caller per share. Handles already include storage offsets.
 #[inline(always)]
-pub unsafe fn map<T, P>(op: &impl UnaryOp<T, Output = T>, args: &impl crate::mapping::UnaryMapping<T, P>)
+pub unsafe fn map<T, P, U>(op: &impl UnaryOp<T, Output = U>, args: &impl crate::mapping::UnaryMapping<T, P, U>)
 where
     T: MemoryValue,
+    U: MemoryValue,
 {
     layout!(args, |input, output| {
         input.map(&output, op);
@@ -271,9 +276,9 @@ pub(crate) unsafe fn map_contiguous_grouped<T, P>(
 /// map's storage/execution contract, with contiguous input.
 #[cfg_attr(any(not(feature = "fast-cpu-compile"), clumsy_device), inline(always))]
 #[cfg_attr(all(feature = "fast-cpu-compile", clumsy_host), optimize(none))]
-pub unsafe fn map_contiguous<T: MemoryValue, P>(
-    op: &impl UnaryOp<T, Output = T>,
-    args: &impl crate::mapping::UnaryMapping<T, P>,
+pub unsafe fn map_contiguous<T: MemoryValue, P, U: MemoryValue>(
+    op: &impl UnaryOp<T, Output = U>,
+    args: &impl crate::mapping::UnaryMapping<T, P, U>,
 ) {
     if args.len() == 0 {
         return;
@@ -290,9 +295,9 @@ pub unsafe fn map_contiguous<T: MemoryValue, P>(
 /// Prepared work uses plan_strided's one-value grid-stride geometry.
 #[cfg_attr(any(not(feature = "fast-cpu-compile"), clumsy_device), inline(always))]
 #[cfg_attr(all(feature = "fast-cpu-compile", clumsy_host), optimize(none))]
-pub unsafe fn map_strided<T: MemoryValue, P>(
-    op: &impl UnaryOp<T, Output = T>,
-    args: &impl crate::mapping::UnaryMapping<T, P>,
+pub unsafe fn map_strided<T: MemoryValue, P, U: MemoryValue>(
+    op: &impl UnaryOp<T, Output = U>,
+    args: &impl crate::mapping::UnaryMapping<T, P, U>,
 ) {
     let mut scratch = core::mem::MaybeUninit::uninit();
     let scratch = scratch.as_mut_ptr();

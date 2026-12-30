@@ -5,9 +5,9 @@ use clumsy_compute::memory::{
     Writable,
 };
 
-pub trait UnaryMapping<T, P>: MappingAxes<2> {
+pub trait UnaryMapping<T, P, U = T>: MappingAxes<2> {
     type Input: Memory<T>;
-    type Output: Memory<T, Access: Writable>;
+    type Output: Memory<U, Access: Writable>;
     fn input(&self) -> Self::Input;
     fn output(&self) -> Self::Output;
     /// Proven signed-32-bit count/offsets: dimensions, strides, multipliers, shifts.

@@ -37,15 +37,21 @@ element (16 bytes). The alignment is that of one component. Use an ordinary
 `Tensor`; a two-element axis on its own is never a dtype.
 
 ```rust
-use clumsy_tensor::{Complex, Result, Tensor};
+use clumsy_tensor::{Complex, Device, Result, Tensor};
 
 #[clumsy_tensor::main]
 async fn main() -> Result<()> {
-    let z = Tensor::from_slice(&[Complex::new(3f32, 4.)], &[1])?;
-    assert_eq!(z.abs_squared().await?.as_slice::<f32>()?, [25.]);
+    let device = Device::from_env()?;
+    let z = Tensor::from_slice_on(&[Complex::new(3f32, 4.)], &[1], &device).await?;
     let pairs = z.view_as_real()?;
     assert_eq!(pairs.shape(), [1, 2]);
     assert!(pairs.view_as_complex()?.shares_storage(&z));
+
+    let product = z.mul(&z.conj().await?).await?;
+    let power = z.abs_squared().await?;
+    let host = product.to_device(&Device::Cpu).await?;
+    assert_eq!(host.as_slice::<Complex<f32>>()?, [Complex::new(25., 0.)]);
+    assert_eq!(power.to_device(&Device::Cpu).await?.as_slice::<f32>()?, [25.]);
     Ok(())
 }
 ```
@@ -56,9 +62,10 @@ async fn main() -> Result<()> {
 an even starting offset and even strides for the other axes that advance
 through storage. These views reject tracked inputs and forward capture.
 
-For [CPU arithmetic](../features/clumsy-tensor.md#element-types), use a real
-Tensor of matching component precision to scale a complex Tensor. `abs()`
-returns a real magnitude; `abs_squared()` computes `re² + im²` directly.
+The example runs on CPU by default. For CUDA or HIP, enable the backend and
+load matching [unary and binary images](../features/clumsy-kernels.md#native-complex-kernels).
+To scale a complex tensor, use a real tensor of matching component precision.
+`abs()` returns a real magnitude; `abs_squared()` computes `re² + im²` directly.
 See [spectral power](spectral.md) for why the rounding difference matters
 and [quantum dynamics](../getting-started/scientific-examples.md#gravity-and-a-two-state-quantum-system)
 for a runnable example.

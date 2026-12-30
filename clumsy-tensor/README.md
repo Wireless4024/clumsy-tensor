@@ -37,7 +37,9 @@ guards**. See [CPU cooperative checkpoints](../docs/src/design/async-execution.m
 for the scheduling and transfer boundaries.
 Views share backing, explicit copies own independent values, and
 device selection does not imply an automatic transfer. Native execution needs
-the backend feature and matching operation images.
+the backend feature and matching operation images. The
+[complex number example](../docs/src/tensors/datatypes.md#complex-numbers)
+shows a shared component view and a real-valued result on CPU, CUDA or HIP.
 
 The optional `dynamic` feature connects providers through one erased
 device/buffer/dispatch interface. On native hosts link a provider crate explicitly,

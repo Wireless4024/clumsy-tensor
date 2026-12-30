@@ -24,6 +24,17 @@ targets build concurrently. The installed package contains the native compiler
 helpers, including the CUDA scheduler source. See
 [installation](../getting-started/installation.md#gpu-kernel-build-cli) for setup.
 
+## Native complex kernels
+
+For CUDA and HIP, [select](../kernels/build-configuration.md#selecting-device-kernels-for-iteration)
+`dtype-c64` or `dtype-c128` in the `unary` and `binary` families. Selection
+follows the complex operand, even when the result is real or a U8 mask.
+For example, `kernel-abs-squared,dtype-c64` writes F32, and
+`kernel-mul,dtype-c64` includes C64 × C64, C64 × F32 and F32 × C64.
+Complex sums use the `reduce` family on F32 or F64 component views.
+See [Tensor operations by backend](clumsy-tensor.md#operations-by-backend)
+for the supported signatures. There are no complex backward entries.
+
 ## Shader storage
 
 For WGPU, [select SPIR-V, WGSL or both](../backends/wgpu.md#enable-and-select)

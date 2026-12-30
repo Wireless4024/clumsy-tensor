@@ -107,75 +107,78 @@ async fn spectra_share_their_bins_and_keep_the_rounded_power_contract() -> Resul
     Ok(())
 }
 
+async fn check<T: clumsy_tensor::TensorElement + PartialEq + std::fmt::Debug>(
+    device: &Device,
+    result: Tensor,
+    expected: &[T],
+) -> Result<()> {
+    assert!(result.device().same_device(&device.as_ref()));
+    assert_eq!(result.dtype(), T::DTYPE);
+    assert_eq!(result.to_device(&Device::Cpu).await?.as_slice::<T>()?, expected);
+    Ok(())
+}
+
 macro_rules! arithmetic {
     ($test:ident, $t:ty) => {
         #[clumsy_tensor::test]
         async fn $test() -> Result<()> {
+            let d = Device::from_env()?;
             let c = Complex::<$t>::new;
-            let i = Tensor::from_slice(&[c(0., 1.)], &[])?;
-            let z = Tensor::from_slice(&[c(3., 4.), c(1., -2.)], &[2])?;
-            assert_eq!(i.mul(&i).await?.get::<Complex<$t>>(&[])?, c(-1., 0.));
-            assert_eq!(
-                z.add(&i).await?.as_slice::<Complex<$t>>()?,
-                [c(3., 5.), c(1., -1.)]
+            let i = Tensor::from_slice_on(&[c(0., 1.)], &[], &d).await?;
+            let x = Tensor::from_slice_on(&[2. as $t], &[], &d).await?;
+            check(&d, i.mul(&i).await?, &[c(-1., 0.)]).await?;
+            check(&d, x.div(&i).await?, &[c(0., -2.)]).await?;
+
+            let values = [c(3., 4.), c(1., -2.)];
+            let dense = Tensor::from_slice_on(&values, &[2], &d).await?;
+            let padded = Tensor::from_slice_on(&[c(9., 9.), values[0], c(8., 8.), values[1]], &[4], &d).await?;
+            let strided = padded.view(DynLayout::strided(&[2], &[2])?, 1)?;
+            for z in [&dense, &strided] {
+                check(&d, z.add(&i).await?, &[c(3., 5.), c(1., -1.)]).await?;
+                check(&d, z.sub(&i).await?, &[c(3., 3.), c(1., -3.)]).await?;
+                check(&d, z.mul(&i).await?, &[c(-4., 3.), c(2., 1.)]).await?;
+                check(&d, z.div(&i).await?, &[c(4., -3.), c(-2., -1.)]).await?;
+                check(&d, z.conj().await?, &[c(3., -4.), c(1., 2.)]).await?;
+                check(&d, z.neg().await?, &[c(-3., -4.), c(-1., 2.)]).await?;
+                check(&d, z.abs().await?, &[5. as $t, (5. as $t).sqrt()]).await?;
+                check(&d, z.abs_squared().await?, &[25. as $t, 5.]).await?;
+                check(&d, z.sum(.., false).await?, &[c(4., 2.)]).await?;
+                check(&d, z.add(&x).await?, &[c(5., 4.), c(3., -2.)]).await?;
+                check(&d, x.add(z).await?, &[c(5., 4.), c(3., -2.)]).await?;
+                check(&d, z.sub(&x).await?, &[c(1., 4.), c(-1., -2.)]).await?;
+                check(&d, x.sub(z).await?, &[c(-1., -4.), c(1., 2.)]).await?;
+                check(&d, z.mul(&x).await?, &[c(6., 8.), c(2., -4.)]).await?;
+                check(&d, x.mul(z).await?, &[c(6., 8.), c(2., -4.)]).await?;
+                check(&d, z.div(&x).await?, &[c(1.5, 2.), c(0.5, -1.)]).await?;
+                check(&d, z.eq(&dense).await?, &[1u8, 1]).await?;
+                check(&d, z.ne(&i).await?, &[1u8, 1]).await?;
+            }
+            assert!(dense.maximum(&dense).await.is_err());
+            assert!(dense.mul(&x.with_grad()?).await.is_err());
+            assert!(
+                dense
+                    .add(&Tensor::from_slice_on(&[1i32], &[], &d).await?)
+                    .await
+                    .is_err()
             );
-            assert_eq!(
-                z.sub(&i).await?.as_slice::<Complex<$t>>()?,
-                [c(3., 3.), c(1., -3.)]
-            );
-            assert_eq!(
-                z.mul(&i).await?.as_slice::<Complex<$t>>()?,
-                [c(-4., 3.), c(2., 1.)]
-            );
-            assert_eq!(
-                z.div(&i).await?.as_slice::<Complex<$t>>()?,
-                [c(4., -3.), c(-2., -1.)]
-            );
-            assert_eq!(
-                z.conj().await?.as_slice::<Complex<$t>>()?,
-                [c(3., -4.), c(1., 2.)]
-            );
-            assert_eq!(z.abs().await?.get::<$t>(&[0])?, 5.);
-            assert_eq!(z.abs_squared().await?.as_slice::<$t>()?, [25., 5.]);
-            assert_eq!(z.sum(.., false).await?.get::<Complex<$t>>(&[])?, c(4., 2.));
-            let x = Tensor::from_slice(&[2. as $t], &[])?;
-            assert_eq!(
-                z.add(&x).await?.as_slice::<Complex<$t>>()?,
-                [c(5., 4.), c(3., -2.)]
-            );
-            assert_eq!(
-                x.sub(&z).await?.as_slice::<Complex<$t>>()?,
-                [c(-1., -4.), c(1., 2.)]
-            );
-            assert_eq!(
-                x.mul(&z).await?.as_slice::<Complex<$t>>()?,
-                [c(6., 8.), c(2., -4.)]
-            );
-            assert_eq!(
-                z.div(&x).await?.as_slice::<Complex<$t>>()?,
-                [c(1.5, 2.), c(0.5, -1.)]
-            );
-            assert_eq!(x.div(&i).await?.get::<Complex<$t>>(&[])?, c(0., -2.));
-            assert_eq!(z.eq(&z).await?.as_slice::<u8>()?, [1, 1]);
-            assert!(z.maximum(&z).await.is_err());
-            assert!(z.mul(&x.with_grad()?).await.is_err());
-            assert!(z.add(&Tensor::from_slice(&[1i32], &[])?).await.is_err());
 
             // 2a overflows before cancellation in the real or imaginary component.
             let a = 2. / <$t>::MIN_POSITIVE;
-            let lhs = Tensor::from_slice(&[c(a, a / 2.)], &[])?;
-            let rhs = Tensor::from_slice(&[c(2., 0.5), c(-0.5, 2.), c(2., 4.)], &[3])?;
-            assert_eq!(
-                lhs.mul(&rhs).await?.as_slice::<Complex<$t>>()?,
-                [c(1.75 * a, 1.5 * a), c(-1.5 * a, 1.75 * a), c(0., <$t>::INFINITY)]
-            );
+            let lhs = Tensor::from_slice_on(&[c(a, a / 2.)], &[], &d).await?;
+            let rhs = Tensor::from_slice_on(&[c(2., 0.5), c(-0.5, 2.), c(2., 4.)], &[3], &d).await?;
+            check(
+                &d,
+                lhs.mul(&rhs).await?,
+                &[c(1.75 * a, 1.5 * a), c(-1.5 * a, 1.75 * a), c(0., <$t>::INFINITY)],
+            )
+            .await?;
 
             // Both scales break the naive sum-of-squares denominator.
             for s in [0.5 / <$t>::MIN_POSITIVE, <$t>::MIN_POSITIVE] {
-                let w = Tensor::from_slice(&[c(3. * s, 4. * s)], &[])?;
-                assert_eq!(w.abs().await?.get::<$t>(&[])?, (3. * s).hypot(4. * s));
-                let v = Tensor::from_slice(&[c(s, s)], &[])?;
-                assert_eq!(w.div(&v).await?.get::<Complex<$t>>(&[])?, c(3.5, 0.5));
+                let w = Tensor::from_slice_on(&[c(3. * s, 4. * s)], &[], &d).await?;
+                check(&d, w.abs().await?, &[(3. * s).hypot(4. * s)]).await?;
+                let v = Tensor::from_slice_on(&[c(s, s)], &[], &d).await?;
+                check(&d, w.div(&v).await?, &[c(3.5, 0.5)]).await?;
             }
             let extremes = c(<$t>::MAX, <$t>::from_bits(1));
             assert_eq!(extremes / extremes, c(1., 0.));
