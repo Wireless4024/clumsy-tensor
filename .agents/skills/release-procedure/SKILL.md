@@ -25,11 +25,13 @@ description: >
    Reproduce a lint finding with `cargo xtask clippy --case <name>`; a focused
    lint rerun does not qualify the matrix. If the backends
    need different runners, use `cargo xtask test --case <case>` on the matching
-   machines. A single case passing is not a suite pass. `spirv-artifacts` needs
-   the shader toolchain but no GPU. `wgpu-pipelines` needs that toolchain and a
-   hardware Vulkan adapter with SPIR-V passthrough; CUDA and HIP device cases
-   need discrete cards. Missing hardware gives `RELEASE_TEST_UNVERIFIED` and
-   `RELEASE_SUITE_UNVERIFIED`, not a pass. Run those cases on a suitable runner.
+   machines. A single case passing is not a suite pass. `wasm32-book` builds
+   the book's libraries with `rust-src`; it does not run browser examples.
+   `spirv-artifacts` needs the shader toolchain but no GPU. `wgpu-pipelines`
+   needs that toolchain and a hardware Vulkan adapter with SPIR-V passthrough.
+   CUDA and HIP device cases need discrete cards. Missing hardware gives
+   `RELEASE_TEST_UNVERIFIED` and `RELEASE_SUITE_UNVERIFIED`, not a pass. Run
+   those cases on a suitable runner.
 3. Fix failures before tagging. Use the failing case to verify the repair;
    a dirty worktree is fine for this step. If a required runner or SDK is
    unavailable, report the case as blocked, not passed.

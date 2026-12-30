@@ -134,7 +134,7 @@ behavior. No tag or clean worktree is needed to diagnose a release failure.
 
 ```sh
 cargo xtask test --list
-cargo xtask test                    # lint matrix first, then the runtime and SDK cases
+cargo xtask test                    # lint matrix first, then build, runtime and SDK cases
 cargo xtask test --case cpu-default # one case on its runner, or a focused rerun
 ```
 
@@ -207,6 +207,7 @@ create, move or push tags.
 | `clippy` | All [host and cross-architecture lint cases](#cross-architecture-clippy). |
 | `cpu-default` | Default Transformer → NN → Tensor model loading and forward on CPU. Prepare the small model fixtures with `cargo xtask fixture` first. |
 | `cpu-ggml-trace` | CPU GGML decode/matmul against the tracked reference and `fastrace` span assertions. No model fixture setup required. |
+| `wasm32-book` | Build `clumsy-tensor` and `clumsy-nn` together in release mode for `wasm32-unknown-unknown`, with `fast-cpu-compile` and no default features. The pinned nightly builds `std` from `rust-src`. This checks library compilation only: no browser, GPU or playground compiler required. |
 | `spirv-artifacts` | [Post-build validation](../backends/spirv.md#verify-the-published-spir-v) of all published SPIR-V records. Requires the [shader toolchain](../backends/spirv.md#prerequisites), not a GPU. |
 | `wgpu-pipelines` | Create a [WGPU](../backends/wgpu.md) pipeline for every compatible SPIR-V record, including fallbacks. Requires the same toolchain and a Vulkan 1.2 or newer hardware adapter with passthrough. |
 | `cuda-cublaslt` | Native Tensor vendor GEMM and custom fallback on the CUDA card. Requires cuBLASLt with its `cublasLt.h` and libclang for the generated bindings, and `ptxas` for the cubin directory the run builds. |
