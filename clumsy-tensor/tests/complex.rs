@@ -206,3 +206,66 @@ macro_rules! arithmetic {
 }
 arithmetic!(c64_operations, f32);
 arithmetic!(c128_operations, f64);
+
+#[clumsy_tensor::test]
+async fn c128_division_preserves_cancellation_and_range() -> Result<()> {
+    let device = Device::from_env()?;
+    let c = Complex::<f64>::new;
+    // The imaginary numerators are exactly -1 and +1. Rounding the products
+    // separately loses both; rounding the denominator ratio can flip the sign.
+    let n = 2f64.powi(52);
+    let a = n * n;
+    let e = f64::EPSILON;
+    let lhs = Tensor::from_slice_on(&[c(a, a + n); 2], &[2], &device).await?;
+    let rhs = Tensor::from_slice_on(&[c(1. - e, 1.), c(1. + e, 1. + 2. * e)], &[2], &device).await?;
+    check(
+        &device,
+        lhs.div(&rhs).await?,
+        &[c(a + n, -0.5 - e / 2.), c(a - n, 0.5 - 1.5 * e)],
+    )
+    .await?;
+
+    // Multiplying by a rounded reciprocal alone gives 49 * (1/49) != 1.
+    let tiny = f64::from_bits(1);
+    let z = Tensor::from_slice_on(&[c(7., 0.), c(f64::MAX, f64::MAX), c(tiny, tiny)], &[3], &device).await?;
+    check(&device, z.div(&z).await?, &[c(1., 0.); 3]).await?;
+    Ok(())
+}
+
+#[clumsy_tensor::test]
+async fn c64_division_preserves_cancellation_and_range() -> Result<()> {
+    let device = Device::from_env()?;
+    let c = Complex::<f32>::new;
+    // The exact cross product is -1, although both rounded products are 2^46.
+    // Reverse the terms to exercise both signs and scale without changing the quotient.
+    let a = (1u64 << 46) as f32;
+    let b = a + (1 << 23) as f32;
+    let r = 1. - f32::EPSILON;
+    let im = 0.5 + f32::EPSILON / 2.;
+    for s in [2f32.powi(-23), 2f32.powi(80), 2f32.powi(-100)] {
+        let lhs = Tensor::from_slice_on(&[c(a * s, b * s), c(b * s, a * s)], &[2], &device).await?;
+        let rhs = Tensor::from_slice_on(&[c(r * s, s), c(s, r * s)], &[2], &device).await?;
+        check(&device, lhs.div(&rhs).await?, &[c(b, -im), c(b, im)]).await?;
+    }
+    let tiny = f32::from_bits(1);
+    let z = Tensor::from_slice_on(&[c(f32::MAX, f32::MAX), c(tiny, tiny)], &[2], &device).await?;
+    check(&device, z.div(&z).await?, &[c(1., 0.); 2]).await?;
+
+    // The first norm rounds to 0.25 in F32, turning a finite quotient into infinity.
+    // At the other end of the range, the small term breaks a tie with zero.
+    let large = 2f32.powi(127);
+    let lhs = Tensor::from_slice_on(&[c(large, 0.), c(large, 0.), c(tiny, tiny)], &[3], &device).await?;
+    let rhs = Tensor::from_slice_on(
+        &[c(0.5, 2f32.powi(-13)), c(0.5, 0.), c(2., 2f32.powi(-40))],
+        &[3],
+        &device,
+    )
+    .await?;
+    check(
+        &device,
+        lhs.div(&rhs).await?,
+        &[c(f32::MAX, -f32::MAX / 4096.), c(f32::INFINITY, 0.), c(tiny, 0.)],
+    )
+    .await?;
+    Ok(())
+}

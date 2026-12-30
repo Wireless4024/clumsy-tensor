@@ -5,6 +5,7 @@ use super::{
     Scalar,
     sealed,
 };
+use crate::FusedMulAdd;
 use crate::memory::MemoryValue;
 use core::ops::{
     Add,
@@ -130,6 +131,26 @@ macro_rules! component {
             pub fn abs_squared(self) -> $real {
                 self.re * self.re + self.im * self.im
             }
+
+            // Compute self * conj(rhs) and |rhs|² only when all the products
+            // and their rounding errors fit without rescaling.
+            fn division_terms(self, rhs: Self, limit: $real) -> Option<(Self, $real)> {
+                fn dot(a: $real, b: $real, c: $real, d: $real) -> $real {
+                    // Subtract the rounding error of c*d. Rounding both products
+                    // before adding can erase a component near cancellation.
+                    let p = c * d;
+                    a.mul_add_full(b, p) - (-c).mul_add_full(d, p)
+                }
+
+                let ordinary = |x: $real| x == 0. || (1. / limit..limit).contains(&x.abs());
+                let (a, b) = (self.re, self.im);
+                let (c, d) = (rhs.re, rhs.im);
+                if ordinary(a) && ordinary(b) && ordinary(c) && ordinary(d) {
+                    Some((Self::new(dot(a, c, b, d), dot(b, c, -a, d)), dot(c, c, d, d)))
+                } else {
+                    None
+                }
+            }
         }
     };
 }
@@ -139,7 +160,15 @@ component!(f64, C128, libm::hypot);
 impl Div for Complex<f32> {
     type Output = Self;
     fn div(self, rhs: Self) -> Self {
-        // Every product of two finite F32 values fits exactly in F64.
+        // Nonzero products lie in [2^-62, 2^62), so their lowest bit
+        // (2^-108) stays normal and even a sum divided by 2^-62 fits.
+        const LIMIT: f32 = (1u32 << 31) as f32;
+        if let Some((num, norm)) = self.division_terms(rhs, LIMIT) {
+            return Self::new(num.re / norm, num.im / norm);
+        }
+
+        // Scaling alone can still round a finite quotient to infinity or a
+        // subnormal to zero. Every product of finite F32s fits exactly in F64.
         let (a, b) = (self.re as f64, self.im as f64);
         let (c, d) = (rhs.re as f64, rhs.im as f64);
         let norm = c * c + d * d;
@@ -150,6 +179,21 @@ impl Div for Complex<f32> {
 impl Div for Complex<f64> {
     type Output = Self;
     fn div(self, rhs: Self) -> Self {
+        // Products are multiples of 2^-552 and the norm is below 2^449.
+        // Even a single surviving low bit yields a normal quotient.
+        const LIMIT: f64 = f64::from_bits((1023 + 224) << 52);
+        if let Some((num, norm)) = self.division_terms(rhs, LIMIT) {
+            // Share one reciprocal, then correct each quotient using its
+            // fused residual. Subtracting the excess preserves signed zero.
+            let inv = 1. / norm;
+            let divide = |x: f64| {
+                let q = x * inv;
+                let excess = q.mul_add_full(norm, -x);
+                (-inv).mul_add_full(excess, q)
+            };
+            return Self::new(divide(num.re), divide(num.im));
+        }
+
         let (a, b) = (self.re, self.im);
         let (c, d) = (rhs.re, rhs.im);
         let (norm, e) = scaled_dot(c, c, d, d);
