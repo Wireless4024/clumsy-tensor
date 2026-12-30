@@ -161,6 +161,15 @@ macro_rules! arithmetic {
             assert!(z.mul(&x.with_grad()?).await.is_err());
             assert!(z.add(&Tensor::from_slice(&[1i32], &[])?).await.is_err());
 
+            // 2a overflows before cancellation in the real or imaginary component.
+            let a = 2. / <$t>::MIN_POSITIVE;
+            let lhs = Tensor::from_slice(&[c(a, a / 2.)], &[])?;
+            let rhs = Tensor::from_slice(&[c(2., 0.5), c(-0.5, 2.), c(2., 4.)], &[3])?;
+            assert_eq!(
+                lhs.mul(&rhs).await?.as_slice::<Complex<$t>>()?,
+                [c(1.75 * a, 1.5 * a), c(-1.5 * a, 1.75 * a), c(0., <$t>::INFINITY)]
+            );
+
             // Both scales break the naive sum-of-squares denominator.
             for s in [0.5 / <$t>::MIN_POSITIVE, <$t>::MIN_POSITIVE] {
                 let w = Tensor::from_slice(&[c(3. * s, 4. * s)], &[])?;
