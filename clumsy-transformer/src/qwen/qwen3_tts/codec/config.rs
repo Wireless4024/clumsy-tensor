@@ -15,6 +15,7 @@
 use super::super::{
     SAMPLE_RATE,
     SAMPLES_PER_FRAME,
+    generator::CodeFrame,
 };
 use anyhow::{
     Context,
@@ -113,7 +114,7 @@ pub struct Codes {
     pub(super) batch: usize,
     pub(super) quantizers: usize,
     pub(super) frames: usize,
-    pub(super) values: Vec<u32>,
+    pub(super) values: Box<[u32]>,
 }
 impl Codes {
     pub fn new(batch: usize, quantizers: usize, frames: usize, values: Vec<u32>) -> Result<Self> {
@@ -130,8 +131,17 @@ impl Codes {
             batch,
             quantizers,
             frames,
-            values,
+            values: values.into(),
         })
+    }
+    /// Transpose a complete utterance or a chunk of generated frames to `[1,16,frames]`.
+    pub fn from_frames(frames: &[CodeFrame]) -> Result<Self> {
+        let mut values = Vec::new();
+        values.try_reserve_exact(frames.len().checked_mul(16).context("TTS code extent overflow")?)?;
+        for book in 0..16 {
+            values.extend(frames.iter().map(|frame| frame.codes()[book]));
+        }
+        Self::new(1, 16, frames.len(), values)
     }
     pub fn shape(&self) -> [usize; 3] {
         [self.batch, self.quantizers, self.frames]

@@ -269,6 +269,7 @@ from the text Auto/TokenModel runtime.
 | --- | --- |
 | `Config::from_json` | Reads waveform decoder settings without constructing the model. Sliding-window settings are grouped in Rust under `decoder_config.transformer` but remain flat in the checkpoint's `decoder_config`. |
 | `Codes::new` | Host-owned contiguous `[batch,quantizers,frames]` IDs, nonempty axes and checked storage extent |
+| `Codes::from_frames` | Converts a nonempty slice of generated `CodeFrame`s (the whole utterance or just the new chunk) to `[1,16,frames]` codebook order. |
 | `Decoder::load_with_options` | Local tokenizer directory or safetensors/index with adjacent `config.json`. Use `codec::LoadOptions` for full F32 training, LoRA or a saved inference adapter. |
 | `Decoder::decode` | F32 `[batch,1,frames*1920]`, clamped to `[-1,1]`, on the model's device |
 | `Decoder::output_sample_rate` | Native 24,000 Hz; no output resampling |

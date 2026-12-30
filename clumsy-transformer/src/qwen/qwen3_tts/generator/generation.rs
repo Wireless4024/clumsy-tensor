@@ -24,7 +24,6 @@ use super::{
         semantic_scores,
     },
 };
-use crate::qwen::qwen3_tts::codec::Codes;
 use anyhow::{
     Context,
     ensure,
@@ -138,15 +137,8 @@ pub struct GeneratedCodes {
     pub seed: u64,
 }
 impl GeneratedCodes {
-    /// Convert frame-major output to the decoder's `[1,16,frames]` code order.
-    pub fn codec_codes(&self) -> Result<Codes> {
-        let count = self.frames.len();
-        let mut codes = Vec::new();
-        codes.try_reserve_exact(count.checked_mul(16).context("TTS code extent overflow")?)?;
-        for book in 0..16 {
-            codes.extend(self.frames.iter().map(|frame| frame.codes()[book]));
-        }
-        Codes::new(1, 16, count, codes)
+    pub(in crate::qwen::qwen3_tts) fn output_tokens(&self) -> usize {
+        self.frames.len() * 16 + usize::from(self.finish_reason == FinishReason::Eos)
     }
 }
 

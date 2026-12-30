@@ -25,6 +25,7 @@ use clumsy_tensor::operation::loss::{
     cross_entropy,
 };
 use clumsy_tensor::operation::shape;
+use clumsy_transformer::qwen::qwen3_tts::codec::Codes;
 use clumsy_transformer::qwen::qwen3_tts::generator::{
     CodeFrame,
     Config,
@@ -1394,7 +1395,7 @@ async fn generation(root: &Path, checkpoint: &Path, device: Device) -> Result<()
             prompt.name
         );
         assert_eq!(actual.finish_reason, FinishReason::Length);
-        let codec = actual.codec_codes()?;
+        let codec = Codes::from_frames(&actual.frames)?;
         assert_eq!(codec.shape(), [1, 16, 2]);
         for book in 0..16 {
             assert_eq!(
