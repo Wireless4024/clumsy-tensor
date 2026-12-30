@@ -53,6 +53,7 @@ mod checkpoints;
 mod pool_tests;
 mod preparation;
 pub(crate) mod replay;
+mod rows;
 mod sampling;
 mod session;
 mod state;
@@ -85,6 +86,11 @@ pub use preparation::{
     PreparationPhase,
     PreparationReport,
     PreparationStep,
+};
+pub(crate) use rows::{
+    HostInput,
+    PackedRows,
+    select_rows,
 };
 pub use sampling::{
     InvalidSampling,
@@ -267,13 +273,16 @@ pub struct LaneStep<'a> {
     /// `None` keeps the original prepared prompt's complete token contract.
     pub prepared_prefix: Option<usize>,
 }
-impl LaneStep<'_> {
-    pub(crate) fn validate_prepared_tokens(&self, vocab: usize) -> Result<()> {
-        let Some(prompt) = self.prepared else {
-            return Ok(());
-        };
-        prompt.validate_append(self.position as usize, self.tokens, vocab, self.prepared_prefix)?;
-        Ok(())
+impl<'a> LaneStep<'a> {
+    pub(crate) fn fresh(tokens: &'a [U24], prepared: Option<&'a PreparedPrompt>, blocks: &'a [u32]) -> Self {
+        Self {
+            lane: 0,
+            position: 0,
+            tokens,
+            blocks,
+            prepared,
+            prepared_prefix: None,
+        }
     }
 }
 pub struct DecoderStep<'a> {

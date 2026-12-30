@@ -35,10 +35,12 @@ use crate::decoder::{
     DeviceProposals,
     HistoryId,
     HistoryPool,
+    HostInput,
     KvFormat,
     LaneStep,
     LaneStorage,
     ModelSession,
+    PackedRows,
     Proposals,
     RecurrentId,
     StateSpec,
@@ -95,7 +97,6 @@ use anyhow::{
 use clumsy_nn::{
     DType,
     Device,
-    KvSequence,
     Linear,
     LoadMode,
     Module,
@@ -805,11 +806,10 @@ struct RowStates {
     history: Tensor,
     recurrent: Vec<Tensor>,
 }
-struct LayerInput {
+struct LayerInput<'a> {
     hidden: Tensor,
     rotary: Rotary,
-    last: Option<Box<[u32]>>,
-    max_len: u32,
+    rows: PackedRows<'a>,
 }
 struct Speculation<'a> {
     layers: &'a [usize],
@@ -1118,18 +1118,8 @@ impl Model {
         prepared: Option<&PreparedPrompt>,
         logits: Logits,
     ) -> Result<Tensor> {
-        if let Some(prompt) = prepared {
-            self.validate_prompt(prompt)?;
-        }
-        let lanes = [LaneStep {
-            lane: 0,
-            position: 0,
-            tokens,
-            blocks: &[],
-            prepared,
-            prepared_prefix: None,
-        }];
-        let input = self.prepare_layers(&lanes, logits, false, None, &mut None).await?;
+        let lanes = [LaneStep::fresh(tokens, prepared, &[])];
+        let input = self.prepare_layers(&lanes, false, None, &mut None).await?;
         let output = self
             .forward_layers(
                 &lanes,
@@ -1137,7 +1127,7 @@ impl Model {
                 input.hidden,
                 &input.rotary,
                 &[],
-                input.last.as_deref(),
+                input.rows.selection(logits),
                 None,
                 None,
                 None,
@@ -1146,42 +1136,23 @@ impl Model {
         debug_assert!(output.next.is_empty());
         Ok(output.logits)
     }
-    async fn prepare_layers(
+    async fn prepare_layers<'a>(
         &self,
-        lanes: &[LaneStep<'_>],
-        logits: Logits,
+        lanes: &'a [LaneStep<'a>],
         cached_decode: bool,
         proposals: Option<&DeviceProposals>,
         observe: &mut Option<Observer<'_>>,
-    ) -> Result<LayerInput> {
+    ) -> Result<LayerInput<'a>> {
         let model = self;
         let c = &model.config;
-        ensure!(!lanes.is_empty(), "Qwen batch is empty");
-        ensure!(
-            proposals.is_none() || matches!(lanes, [lane] if lane.tokens.len() == 1 && lane.prepared.is_none()),
-            "device proposals need one text anchor"
-        );
-        let mut tokens = Vec::new();
-        let mut positions = Vec::new();
-        let mut last = Vec::with_capacity(lanes.len());
-        let mut max_len = 0;
-        for lane in lanes {
-            let end = lane
-                .position
-                .checked_add(u32::try_from(
-                    lane.tokens.len() + proposals.map_or(0, DeviceProposals::count),
-                )?)
-                .context("context length overflow")?;
-            ensure!(
-                !lane.tokens.is_empty() && end as usize <= c.decoder.max_position_embeddings,
-                "empty input or context limit exceeded"
-            );
-            if let Some(prompt) = lane.prepared {
-                self.validate_prompt(prompt)?;
-                lane.validate_prepared_tokens(c.embedding.vocab_size)?;
+        let HostInput {
+            tokens,
+            positions,
+            rows,
+        } = HostInput::new(self, lanes, proposals, Some(0), |prompt, range, positions| {
+            if let Some(prompt) = prompt {
                 let context = prompt.context::<ImageContext>()?;
-                tokens.extend(prompt.lookup_tokens(lane.position as usize, lane.tokens, U24::new(0)));
-                for position in lane.position..end {
+                for position in range {
                     positions.push(if let Some(&axes) = context.positions.get(position as usize) {
                         axes
                     } else {
@@ -1192,16 +1163,10 @@ impl Model {
                     });
                 }
             } else {
-                ensure!(
-                    lane.tokens.iter().all(|t| (t.get() as usize) < c.embedding.vocab_size),
-                    "token outside Qwen vocabulary"
-                );
-                tokens.extend_from_slice(lane.tokens);
-                positions.extend((lane.position..end).map(|position| [position; 3]));
+                positions.extend(range.map(|position| [position; 3]));
             }
-            last.push(u32::try_from(positions.len() - 1)?);
-            max_len = max_len.max(end);
-        }
+            Ok(())
+        })?;
         let hidden = match proposals {
             Some(ids) => {
                 let TokenTable::Dense(table) = &model.embedding else {
@@ -1217,12 +1182,7 @@ impl Model {
             if lanes.iter().any(|lane| lane.prepared.is_some()) {
                 observe(
                     ForwardPoint::Positions,
-                    &Tensor::from_slice_on(
-                        &positions.iter().flatten().copied().collect::<Vec<_>>(),
-                        &[positions.len(), 3],
-                        &model.device,
-                    )
-                    .await?,
+                    &Tensor::from_slice_on(positions.as_flattened(), &[positions.len(), 3], &model.device).await?,
                 );
             }
         }
@@ -1237,12 +1197,7 @@ impl Model {
             cached_decode,
         )
         .await?;
-        Ok(LayerInput {
-            hidden,
-            rotary,
-            last: (logits == Logits::Last).then(|| last.into_boxed_slice()),
-            max_len,
-        })
+        Ok(LayerInput { hidden, rotary, rows })
     }
     async fn forward_cached(
         &self,
@@ -1259,13 +1214,8 @@ impl Model {
         let proposals = speculation.as_ref().and_then(|s| s.proposals);
         // A speculative block keeps the ordinary rotary tables for all its rows.
         let cached_decode = feedback.is_some() && speculation.is_none() && matches!(lanes, [lane] if lane.position > 0);
-        let LayerInput {
-            hidden,
-            rotary,
-            last,
-            max_len,
-        } = self
-            .prepare_layers(lanes, logits, cached_decode, proposals, &mut observe)
+        let LayerInput { hidden, rotary, rows } = self
+            .prepare_layers(lanes, cached_decode, proposals, &mut observe)
             .await?;
         #[cfg(any(feature = "cuda", feature = "hip"))]
         if self.native_replay
@@ -1277,6 +1227,7 @@ impl Model {
             let replayed = replay::run_block(
                 cache,
                 step,
+                &rows,
                 &hidden,
                 &rotary.tables(),
                 Some(&self.placement),
@@ -1312,6 +1263,7 @@ impl Model {
             let replayed = replay::run_block(
                 cache,
                 step,
+                &rows,
                 &hidden,
                 &rotary.tables(),
                 Some(&self.placement),
@@ -1359,22 +1311,14 @@ impl Model {
                 .collect();
             return Ok(replayed.logits);
         }
-        let sequences = lanes
-            .iter()
-            .map(|lane| KvSequence {
-                position: lane.position,
-                count: lane.tokens.len() + proposals.map_or(0, DeviceProposals::count),
-                blocks: lane.blocks,
-            })
-            .collect::<Vec<_>>();
-        let batches = cache.state.prepare_histories(&sequences, max_len).await?;
+        let batches = rows.prepare(&cache.state).await?;
         let layers = self.forward_layers(
             lanes,
             Some(cache),
             hidden,
             &rotary,
             &batches,
-            last.as_deref(),
+            rows.selection(logits),
             observe,
             None,
             speculation,
@@ -1575,22 +1519,9 @@ impl Model {
         {
             let rows = model.norm.forward_single(&hidden).await?;
             slots[0] = Some(rows.clone());
-            let selected = match last {
-                Some(last) => {
-                    rows.index_select(&Tensor::from_slice_on(last, &[last.len()], &model.device).await?, 0)
-                        .await?
-                }
-                None => rows,
-            };
-            selected.into()
+            crate::decoder::select_rows(rows, last, &model.device).await?.into()
         } else {
-            let hidden = if let Some(last) = last {
-                hidden
-                    .index_select(&Tensor::from_slice_on(last, &[last.len()], &model.device).await?, 0)
-                    .await?
-            } else {
-                hidden
-            };
+            let hidden = crate::decoder::select_rows(hidden, last, &model.device).await?;
             model.norm.projection(&hidden, rotary.cached_decode()).await?
         };
         let logits = hidden

@@ -14,32 +14,9 @@ impl<M: Module> TransformerModel for Model<M> {
         self.config.decoder.max_position_embeddings
     }
     async fn forward(&self, tokens: &[U24], logits: Logits) -> Result<Tensor> {
-        ensure!(!tokens.is_empty(), "SmolLM3 forward needs at least one token");
-        ensure!(
-            tokens.len() <= self.config.decoder.max_position_embeddings,
-            "SmolLM3 context limit exceeded"
-        );
-        ensure!(
-            tokens
-                .iter()
-                .all(|id| (id.get() as usize) < self.config.embedding.vocab_size),
-            "token outside SmolLM3 vocabulary"
-        );
-        let count = u32::try_from(tokens.len())?;
-        let lanes = [LaneStep {
-            lane: 0,
-            position: 0,
-            tokens,
-            blocks: &[0],
-            prepared: None,
-            prepared_prefix: None,
-        }];
-        let step = DecoderStep {
-            block_size: count,
-            max_seq_len: count,
-            lanes: &lanes,
-        };
-        let input = HostInput::new(self, &step, None)?;
+        let lanes = [LaneStep::fresh(tokens, None, &[0])];
+        let input = HostInput::text(self, &lanes, None, None)?;
+        let count = input.rows.max_len;
         let mut cache = self
             .allocate_state(
                 DecoderConfig {

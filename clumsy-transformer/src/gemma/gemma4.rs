@@ -29,6 +29,7 @@ use crate::decoder::{
     DeviceProposals,
     HistoryId,
     HistoryPool,
+    HostInput,
     KvFormat,
     LaneStep,
     LaneStorage,
@@ -87,7 +88,6 @@ use clumsy_nn::{
     DType,
     Device,
     ExecutionGroup,
-    KvSequence,
     Linear,
     Module,
     ModuleConfiguration,
@@ -676,16 +676,8 @@ impl TransformerModel for Model {
         self.forward_sequence(tokens, logits).await
     }
     async fn forward_prepared(&self, prompt: &PreparedPrompt, logits: Logits) -> Result<Tensor> {
-        self.validate_prompt(prompt)?;
         self.forward(
-            &[LaneStep {
-                lane: 0,
-                position: 0,
-                tokens: prompt.tokens(),
-                blocks: &[],
-                prepared: Some(prompt),
-                prepared_prefix: None,
-            }],
+            &[LaneStep::fresh(prompt.tokens(), Some(prompt), &[])],
             None,
             logits,
             None,
@@ -1101,21 +1093,8 @@ enum Feedback<'a> {
 }
 impl Model {
     pub(crate) async fn forward_sequence(&self, tokens: &[U24], logits: crate::Logits) -> Result<Tensor> {
-        self.forward(
-            &[LaneStep {
-                lane: 0,
-                position: 0,
-                tokens,
-                blocks: &[],
-                prepared: None,
-                prepared_prefix: None,
-            }],
-            None,
-            logits,
-            None,
-            |_, _| {},
-        )
-        .await
+        self.forward(&[LaneStep::fresh(tokens, None, &[])], None, logits, None, |_, _| {})
+            .await
     }
     async fn forward(
         &self,
@@ -1130,39 +1109,11 @@ impl Model {
         }
         let model = self;
         let c = &model.config;
-        ensure!(!lanes.is_empty(), "Gemma batch is empty");
-        let mut tokens = Vec::new();
-        let mut positions = Vec::new();
-        let mut last = Vec::new();
-        let mut max_len = 0;
-        for lane in lanes {
-            let end = lane
-                .position
-                .checked_add(u32::try_from(lane.tokens.len())?)
-                .context("context length overflow")?;
-            ensure!(
-                !lane.tokens.is_empty() && end as usize <= c.decoder.max_position_embeddings,
-                "empty input or context limit exceeded"
-            );
-            if let Some(prompt) = lane.prepared {
-                self.validate_prompt(prompt)?;
-                lane.validate_prepared_tokens(c.embedding.vocab_size)?;
-                tokens.extend(prompt.lookup_tokens(
-                    lane.position as usize,
-                    lane.tokens,
-                    U24::new(c.decoder.pad_token_id.context("Gemma image input requires PAD")?),
-                ));
-            } else {
-                ensure!(
-                    lane.tokens.iter().all(|t| (t.get() as usize) < c.embedding.vocab_size),
-                    "token outside Gemma vocabulary"
-                );
-                tokens.extend_from_slice(lane.tokens);
-            }
-            positions.extend(lane.position..end);
-            last.push(u32::try_from(tokens.len() - 1)?);
-            max_len = max_len.max(end);
-        }
+        let HostInput {
+            tokens,
+            positions,
+            rows,
+        } = HostInput::text(self, lanes, None, c.decoder.pad_token_id)?;
         let ids = Tensor::from_slice_on(&tokens, &[tokens.len()], &model.device).await?;
         let embedding = model
             .embedding
@@ -1220,6 +1171,7 @@ impl Model {
             return replay::run(
                 cache.context("generated decode needs a cache")?,
                 step,
+                &rows,
                 &hidden,
                 &parameters,
                 Some(&model.placement),
@@ -1248,15 +1200,7 @@ impl Model {
             .await;
         }
         let batches = if let Some(cache) = &cache {
-            let sequences = lanes
-                .iter()
-                .map(|lane| KvSequence {
-                    position: lane.position,
-                    count: lane.tokens.len(),
-                    blocks: lane.blocks,
-                })
-                .collect::<Vec<_>>();
-            cache.state.prepare_histories(&sequences, max_len).await?
+            rows.prepare(&cache.state).await?
         } else {
             Vec::new()
         };
@@ -1267,7 +1211,7 @@ impl Model {
                 &ple,
                 &rotaries,
                 &batches,
-                (logits == Logits::Last).then_some(last.as_slice()),
+                rows.selection(logits),
                 observe,
                 true,
             )
@@ -1282,7 +1226,11 @@ impl Model {
                 });
             } else if let Some(id) = cache.feedback {
                 for (i, lane) in lanes.iter().enumerate() {
-                    let row = if logits == Logits::Last { i } else { last[i] as usize };
+                    let row = if logits == Logits::Last {
+                        i
+                    } else {
+                        rows.last[i] as usize
+                    };
                     cache
                         .state
                         .stage_recurrent(id, lane.lane as usize, &[hidden.narrow(0, row, 1)?])
@@ -1353,13 +1301,7 @@ impl Model {
                 model.placement.trim_evictable().await?;
             }
         }
-        let hidden = if let Some(last) = last {
-            hidden
-                .index_select(&Tensor::from_slice_on(last, &[last.len()], &model.device).await?, 0)
-                .await?
-        } else {
-            hidden
-        };
+        let hidden = crate::decoder::select_rows(hidden, last, &model.device).await?;
         let hidden = model.norm.forward_single(&hidden).await?;
         observe("norm", &hidden);
         if trim {

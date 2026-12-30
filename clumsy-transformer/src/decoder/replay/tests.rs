@@ -58,7 +58,7 @@ async fn trajectory<M: TokenModel>(model: &M, replay: bool) -> Result<Vec<Vec<u8
             decoder
                 .append(&[LaneInput {
                     lane,
-                    tokens: &[U24::new(71), U24::new(29)],
+                    tokens: &[U24::new(23), U24::new(29)],
                 }])
                 .await?;
         }
@@ -96,16 +96,17 @@ async fn trajectory<M: TokenModel>(model: &M, replay: bool) -> Result<Vec<Vec<u8
 }
 
 async fn generate(model: &impl TokenModel, replay: bool) -> Result<Vec<U24>> {
-    let mut batcher = ContinuousBatcher::new(
+    let decoder = TokenDecoder::new(
         model,
         DecoderConfig {
             max_seq_len: 32,
             block_size: 32,
             ..Default::default()
         },
-        NonZeroUsize::new(4).unwrap(),
     )
     .await?;
+    // Count a fixed number of feedback steps, even if a small fixture predicts EOS.
+    let mut batcher = ContinuousBatcher::from_decoder(decoder, NonZeroUsize::new(4).unwrap(), Some(vec![]))?;
     batcher.submit([1, 2, 3, 4].map(U24::new).to_vec(), 12)?;
     let mut ids = Vec::new();
     let mut times = Vec::new();

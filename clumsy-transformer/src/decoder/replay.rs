@@ -97,6 +97,7 @@ mod native {
     use crate::decoder::{
         CacheState,
         DecoderStep,
+        PackedRows,
         ReplayStats,
     };
     use anyhow::{
@@ -171,6 +172,7 @@ mod native {
     pub(crate) async fn run<C: ReplayCache>(
         cache: &mut C,
         step: &DecoderStep<'_>,
+        layout: &PackedRows<'_>,
         hidden: &Tensor,
         parameters: &[&Tensor],
         placement: Option<&Placement>,
@@ -180,9 +182,11 @@ mod native {
             step.lanes.iter().all(|lane| lane.tokens.len() == 1),
             "expected one token per decode lane"
         );
-        Ok(run_block(cache, step, hidden, parameters, placement, None, forward)
-            .await?
-            .logits)
+        Ok(
+            run_block(cache, step, layout, hidden, parameters, placement, None, forward)
+                .await?
+                .logits,
+        )
     }
 
     /// The caller has admitted a resident inference forward with the same token
@@ -194,6 +198,7 @@ mod native {
     pub(crate) async fn run_block<C: ReplayCache>(
         cache: &mut C,
         step: &DecoderStep<'_>,
+        layout: &PackedRows<'_>,
         hidden: &Tensor,
         parameters: &[&Tensor],
         placement: Option<&Placement>,
@@ -204,35 +209,17 @@ mod native {
         // once per step, recording runs it three times and a steady replay
         // never does. Each call boxes its future, which keeps the model's
         // layers out of the layout of the future that awaits this block.
-        // A verification step may supply the proposal embeddings directly. The
-        // bound input, not the host anchor, has one row per verified token.
-        let block_rows = outputs.map(|_| hidden.layout().dim(0));
+        let sequences = layout.sequences();
         ensure!(
-            block_rows.is_none() || step.lanes.len() == 1,
+            outputs.is_none() || sequences.len() == 1,
             "speculative replay expects one lane"
         );
-        let sequences = step
-            .lanes
-            .iter()
-            .map(|lane| KvSequence {
-                position: lane.position,
-                blocks: lane.blocks,
-                count: block_rows.unwrap_or(lane.tokens.len()),
-            })
-            .collect::<Vec<_>>();
         let rows = sequences.first().map_or(0, |s| s.count);
         ensure!(
             step.block_size > 0 && rows > 0 && sequences.iter().all(|s| s.count == rows),
             "expected the same nonzero token count on every decode lane"
         );
-        let required_end = sequences
-            .iter()
-            .map(|s| s.position)
-            .max()
-            .unwrap()
-            .checked_add(u32::try_from(rows)?)
-            .context("decode capacity overflow")?;
-        let capacity = cache.storage().replay_capacity(required_end, step.max_seq_len)?;
+        let capacity = cache.storage().replay_capacity(layout.max_len, step.max_seq_len)?;
         let signature = Signature {
             lanes: sequences.len(),
             capacity,

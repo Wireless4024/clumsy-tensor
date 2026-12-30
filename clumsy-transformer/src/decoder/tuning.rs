@@ -78,14 +78,7 @@ pub(crate) async fn full_forward<M: TokenModel, F: Future<Output = Result<Tensor
     logits: Logits,
     forward: impl FnOnce() -> F,
 ) -> Result<Tensor> {
-    let lanes = [LaneStep {
-        lane: 0,
-        position: 0,
-        tokens,
-        blocks: &[],
-        prepared,
-        prepared_prefix: None,
-    }];
+    let lanes = [LaneStep::fresh(tokens, prepared, &[])];
     let step = DecoderStep {
         block_size: 0,
         max_seq_len: u32::try_from(tokens.len())?,

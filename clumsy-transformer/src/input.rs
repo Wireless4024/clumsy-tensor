@@ -264,16 +264,14 @@ impl PreparedPrompt {
         );
         Ok(())
     }
-    pub(crate) fn lookup_tokens(&self, position: usize, tokens: &[U24], image_lookup: U24) -> Vec<U24> {
-        let mut ids = tokens.to_vec();
+    pub(crate) fn fill_image_ids(&self, position: usize, ids: &mut [U24], image_lookup: U24) {
         for image in &self.0.images {
             let start = image.start.max(position);
-            let end = image.end.min(position + tokens.len());
+            let end = image.end.min(position + ids.len());
             if start < end {
                 ids[start - position..end - position].fill(image_lookup);
             }
         }
-        ids
     }
 }
 

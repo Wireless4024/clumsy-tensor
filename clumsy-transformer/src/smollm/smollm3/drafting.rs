@@ -159,7 +159,7 @@ impl<M: Module> Model<M> {
         proposals: Option<&DeviceProposals>,
     ) -> Result<Tensor> {
         let head = self.head.as_ref().context("no SmolLM3 head")?;
-        let input = HostInput::new(self, step, proposals)?;
+        let input = HostInput::text(self, step.lanes, proposals, None)?;
         let hidden = match proposals {
             Some(ids) => {
                 let TokenTable::Dense(table) = &self.embedding else {

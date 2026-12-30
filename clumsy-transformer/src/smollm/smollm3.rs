@@ -11,6 +11,7 @@ use crate::decoder::{
     DeviceProposals,
     HistoryId,
     HistoryPool,
+    HostInput,
     KvFormat,
     LaneStorage,
     ModelSession,
@@ -49,6 +50,7 @@ use anyhow::{
     Context,
     ensure,
 };
+use clumsy_nn::PagedBatch;
 use clumsy_nn::{
     DType,
     Device,
@@ -68,10 +70,6 @@ use clumsy_nn::{
     U24,
     VarBuilder,
     rms_norm,
-};
-use clumsy_nn::{
-    KvSequence,
-    PagedBatch,
 };
 use serde::{
     Deserialize,
@@ -749,7 +747,7 @@ impl<M: Module> TokenModel for Model<M> {
                 )
                 .await;
         }
-        let input = HostInput::new(self, step, None)?;
+        let input = HostInput::text(self, step.lanes, None, None)?;
         let hidden = self.lookup_rows(&input).await?;
         #[cfg(any(feature = "cuda", feature = "hip"))]
         if self.native_replay && observe.is_none() && step.lanes.iter().all(|lane| lane.tokens.len() == 1) {
@@ -763,6 +761,7 @@ impl<M: Module> TokenModel for Model<M> {
             return clumsy_nn::no_grad(replay::run(
                 cache,
                 step,
+                &input.rows,
                 &hidden,
                 &[&rope.cos, &rope.sin],
                 self.placement.as_ref(),
@@ -818,7 +817,7 @@ impl<M: Module> Model<M> {
         logits: crate::Logits,
         observe: Option<&mut dyn FnMut(ForwardPoint, &Tensor)>,
     ) -> Result<Tensor> {
-        let batches = cache.state.prepare_histories(&input.sequences, input.max_len()).await?;
+        let batches = input.rows.prepare(&cache.state).await?;
         let mut rotary = Vec::with_capacity(batches.len());
         for device in cache.state.history_devices() {
             rotary.push(
@@ -831,9 +830,9 @@ impl<M: Module> Model<M> {
                 .await?,
             );
         }
-        let last = if logits == crate::Logits::Last {
+        let last = if let Some(last) = input.rows.selection(logits) {
             let id = *cache.layers.last().context("SmolLM3 has no layers")?;
-            Some(Tensor::from_slice_on(&input.last, &[input.last.len()], cache.state.history_device(id)).await?)
+            Some(Tensor::from_slice_on(last, &[last.len()], cache.state.history_device(id)).await?)
         } else {
             None
         };
@@ -860,71 +859,6 @@ impl Cache {
     }
     pub fn replay_stats(&self) -> ReplayStats {
         CacheState::replay_stats(self)
-    }
-}
-struct HostInput<'a> {
-    tokens: Vec<U24>,
-    positions: Vec<u32>,
-    last: Vec<u32>,
-    sequences: Vec<KvSequence<'a>>,
-}
-impl<'a> HostInput<'a> {
-    fn new<M: Module>(
-        model: &Model<M>,
-        step: &'a DecoderStep<'_>,
-        proposals: Option<&DeviceProposals>,
-    ) -> Result<Self> {
-        ensure!(!step.lanes.is_empty(), "SmolLM3 batch is empty");
-        ensure!(
-            proposals.is_none() || matches!(step.lanes, [lane] if lane.tokens.len() == 1),
-            "device proposals need one anchor"
-        );
-        let extra = proposals.map_or(0, DeviceProposals::count);
-        let mut tokens = Vec::new();
-        let mut positions = Vec::new();
-        let mut last = Vec::new();
-        for lane in step.lanes {
-            ensure!(
-                lane.prepared.is_none(),
-                "projected image input is not supported by SmolLM3"
-            );
-            ensure!(!lane.tokens.is_empty(), "SmolLM3 lane is empty");
-            ensure!(
-                lane.tokens
-                    .iter()
-                    .all(|token| (token.get() as usize) < model.config.embedding.vocab_size),
-                "token outside SmolLM3 vocabulary"
-            );
-            let end = lane
-                .position
-                .checked_add(u32::try_from(lane.tokens.len() + extra)?)
-                .context("SmolLM3 position overflow")?;
-            ensure!(
-                end as usize <= model.config.decoder.max_position_embeddings,
-                "SmolLM3 context limit exceeded"
-            );
-            tokens.extend_from_slice(lane.tokens);
-            positions.extend(lane.position..end);
-            last.push(u32::try_from(positions.len() - 1)?);
-        }
-        let sequences = step
-            .lanes
-            .iter()
-            .map(|lane| KvSequence {
-                position: lane.position,
-                count: lane.tokens.len() + extra,
-                blocks: lane.blocks,
-            })
-            .collect::<Vec<_>>();
-        Ok(Self {
-            tokens,
-            positions,
-            last,
-            sequences,
-        })
-    }
-    fn max_len(&self) -> u32 {
-        self.positions.iter().copied().max().unwrap() + 1
     }
 }
 impl<M: Module> Model<M> {
