@@ -65,23 +65,40 @@ impl<T: Copy + Mul<Output = T> + Add<Output = T> + Sub<Output = T>> Mul for Comp
     }
 }
 
-// Represent a*b + c*d as a significand and a power of two. Scaling the
-// input pairs instead of the products can erase a small quotient component.
+// Subtract the rounding error of c*d. Rounding both products before adding
+// can erase a component near cancellation.
+fn compensated_dot<T>(a: T, b: T, c: T, d: T) -> T
+where
+    T: FusedMulAdd + Mul<Output = T> + Neg<Output = T> + Sub<Output = T>,
+{
+    let p = c * d;
+    a.mul_add_full(b, p) - (-c).mul_add_full(d, p)
+}
+
+// Represent a*b + c*d as a significand and a power of two.
 fn scaled_dot(a: f64, b: f64, c: f64, d: f64) -> (f64, i32) {
     let (a, ea) = libm::frexp(a);
     let (b, eb) = libm::frexp(b);
     let (c, ec) = libm::frexp(c);
     let (d, ed) = libm::frexp(d);
-    let (x, y) = (a * b, c * d);
     let (ex, ey) = (ea + eb, ec + ed);
-    if x == 0. {
+    // Nonzero finite significand products are normal. Zero must not set
+    // the scale, and infinities have no finite rounding error to subtract.
+    let (x, y) = (a * b, c * d);
+    if !x.is_normal() {
         return (x + y, ey);
     }
-    if y == 0. {
+    if !y.is_normal() {
         return (x + y, ex);
     }
-    let e = ex.max(ey);
-    (libm::scalbn(x, ex - e) + libm::scalbn(y, ey - e), e)
+
+    // Align the smaller product by scaling one factor before the fused
+    // operation. Scaling the rounded product would lose its low bits.
+    if ex < ey {
+        (compensated_dot(libm::scalbn(a, ex - ey), b, c, d), ey)
+    } else {
+        (compensated_dot(a, b, libm::scalbn(c, ey - ex), d), ex)
+    }
 }
 
 macro_rules! component {
@@ -135,18 +152,12 @@ macro_rules! component {
             // Compute self * conj(rhs) and |rhs|² only when all the products
             // and their rounding errors fit without rescaling.
             fn division_terms(self, rhs: Self, limit: $real) -> Option<(Self, $real)> {
-                fn dot(a: $real, b: $real, c: $real, d: $real) -> $real {
-                    // Subtract the rounding error of c*d. Rounding both products
-                    // before adding can erase a component near cancellation.
-                    let p = c * d;
-                    a.mul_add_full(b, p) - (-c).mul_add_full(d, p)
-                }
-
                 let ordinary = |x: $real| x == 0. || (1. / limit..limit).contains(&x.abs());
                 let (a, b) = (self.re, self.im);
                 let (c, d) = (rhs.re, rhs.im);
                 if ordinary(a) && ordinary(b) && ordinary(c) && ordinary(d) {
-                    Some((Self::new(dot(a, c, b, d), dot(b, c, -a, d)), dot(c, c, d, d)))
+                    let num = Self::new(compensated_dot(a, c, b, d), compensated_dot(b, c, -a, d));
+                    Some((num, compensated_dot(c, c, d, d)))
                 } else {
                     None
                 }

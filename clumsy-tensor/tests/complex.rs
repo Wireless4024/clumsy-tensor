@@ -211,19 +211,25 @@ arithmetic!(c128_operations, f64);
 async fn c128_division_preserves_cancellation_and_range() -> Result<()> {
     let device = Device::from_env()?;
     let c = Complex::<f64>::new;
-    // The imaginary numerators are exactly -1 and +1. Rounding the products
-    // separately loses both; rounding the denominator ratio can flip the sign.
+    // Before scaling, the imaginary numerators are exactly -1 and +1.
+    // Rounding the products separately loses both; rounding the ratio can flip the sign.
     let n = 2f64.powi(52);
     let a = n * n;
     let e = f64::EPSILON;
-    let lhs = Tensor::from_slice_on(&[c(a, a + n); 2], &[2], &device).await?;
-    let rhs = Tensor::from_slice_on(&[c(1. - e, 1.), c(1. + e, 1. + 2. * e)], &[2], &device).await?;
-    check(
-        &device,
-        lhs.div(&rhs).await?,
-        &[c(a + n, -0.5 - e / 2.), c(a - n, 0.5 - 1.5 * e)],
-    )
-    .await?;
+    // A common power of two leaves the quotient unchanged, even when the
+    // individual products would overflow or underflow.
+    for k in [0, 119, 120, -225, 900, -1000] {
+        let s = 2f64.powi(k);
+        let lhs = Tensor::from_slice_on(&[c(a * s, (a + n) * s); 2], &[2], &device).await?;
+        let rhs = [c((1. - e) * s, s), c((1. + e) * s, (1. + 2. * e) * s)];
+        let rhs = Tensor::from_slice_on(&rhs, &[2], &device).await?;
+        check(
+            &device,
+            lhs.div(&rhs).await?,
+            &[c(a + n, -0.5 - e / 2.), c(a - n, 0.5 - 1.5 * e)],
+        )
+        .await?;
+    }
 
     // Multiplying by a rounded reciprocal alone gives 49 * (1/49) != 1.
     let tiny = f64::from_bits(1);
