@@ -13,6 +13,11 @@ use crate::pretrained::{
     LocalRoot,
     RootCheckpoint,
 };
+use crate::progress::LoadStage;
+use crate::speech::{
+    Residency,
+    SpeechWork,
+};
 use anyhow::{
     Context,
     ensure,
@@ -20,7 +25,6 @@ use anyhow::{
 use clumsy_nn::{
     DType,
     Device,
-    Placement,
     Result,
     Sidecar,
     SourceArchive,
@@ -52,11 +56,7 @@ pub struct SynthesisOptions {
 impl SynthesisOptions {
     fn validate_memory(&self) -> Result<()> {
         self.load.phase_memory.validate()?;
-        ensure!(
-            self.workspace_bytes <= isize::MAX as u64,
-            "TTS workspace exceeds addressable extent"
-        );
-        Ok(())
+        crate::speech::validate_workspace(self.workspace_bytes)
     }
 }
 
@@ -267,15 +267,13 @@ impl Synthesizer {
             options,
             policy,
             |placement| {
-                admit(
-                    placement,
-                    device,
-                    request,
-                    Residency::Single(phase),
-                    plan.work,
-                    0,
-                    plan.upload,
-                )
+                SpeechWork::Synthesis {
+                    residency: Residency::Single(phase),
+                    work: plan.work,
+                    output: 0,
+                    upload: plan.upload,
+                }
+                .admit(placement, device, &request.load, request.workspace_bytes)
             },
         )
         .await?;
@@ -340,19 +338,17 @@ impl Synthesizer {
             options.load.clone(),
             Default::default(),
             |placement| {
-                admit(
-                    placement,
-                    &device,
-                    &options,
-                    Residency::Single("tts_speaker"),
+                SpeechWork::Synthesis {
+                    residency: Residency::Single("tts_speaker"),
                     work,
-                    bytes(4, &[config.enc_dim])?,
-                    config.upload_bytes(samples.len())?,
-                )
+                    output: bytes(4, &[config.enc_dim])?,
+                    upload: config.upload_bytes(samples.len())?,
+                }
+                .admit(placement, &device, &options.load, options.workspace_bytes)
             },
         )
         .await?;
-        stage(&options, crate::progress::LoadStage::TtsSpeaker);
+        options.load.stage(LoadStage::TtsSpeaker);
         let result = async {
             check()?;
             let waveform = Tensor::from_slice_on(samples, &[samples.len()], &device).await?;
@@ -498,7 +494,7 @@ impl Synthesizer {
         let plan = self.plan_generation(text, voice, language, &device, &mut options, &mut check)?;
         let voice = generator_voice(voice, &plan.instructions);
         let model = self.load_generator(&device, &options, &plan, "tts_generation").await?;
-        stage(&options, crate::progress::LoadStage::TtsGeneration);
+        options.load.stage(LoadStage::TtsGeneration);
         let generated = model
             .generate_checked(&plan.tokens, voice, language, options.generation.clone(), &mut check)
             .await;
@@ -520,19 +516,17 @@ impl Synthesizer {
             options.load.clone(),
             Default::default(),
             |placement| {
-                admit(
-                    placement,
-                    &device,
-                    &options,
-                    Residency::Single("tts_waveform"),
-                    decoder_work,
-                    waveform_bytes,
-                    0,
-                )
+                SpeechWork::Synthesis {
+                    residency: Residency::Single("tts_waveform"),
+                    work: decoder_work,
+                    output: waveform_bytes,
+                    upload: 0,
+                }
+                .admit(placement, &device, &options.load, options.workspace_bytes)
             },
         )
         .await?;
-        stage(&options, crate::progress::LoadStage::TtsWaveform);
+        options.load.stage(LoadStage::TtsWaveform);
         let result = async {
             check()?;
             let waveform = decoder.decode(&codes).await?;
@@ -553,7 +547,7 @@ impl Synthesizer {
         drop(decoder);
         cleanup?;
         if result.is_ok() {
-            stage(&options, crate::progress::LoadStage::Completed);
+            options.load.stage(LoadStage::Completed);
         }
         result
     }
@@ -625,19 +619,17 @@ impl Synthesizer {
                         codec.stream_state_bytes(1)?,
                         codec.stream_work_bytes(1, chunk_frames)?,
                     ])?;
-                    admit(
-                        placement,
-                        &device,
-                        &options,
-                        Residency::Streaming(&model.placement().resource_bundle()?),
+                    SpeechWork::Synthesis {
+                        residency: Residency::Streaming(&model.placement().resource_bundle()?),
                         work,
-                        bytes(4, &[chunk_frames, SAMPLES_PER_FRAME])?,
-                        plan.upload.max(codec.stream_upload_bytes(1, chunk_frames)?),
-                    )
+                        output: bytes(4, &[chunk_frames, SAMPLES_PER_FRAME])?,
+                        upload: plan.upload.max(codec.stream_upload_bytes(1, chunk_frames)?),
+                    }
+                    .admit(placement, &device, &options.load, options.workspace_bytes)
                 },
             )
             .await?;
-            stage(&options, crate::progress::LoadStage::TtsStreaming);
+            options.load.stage(LoadStage::TtsStreaming);
             let mut stream = decoder.stream(1, frames)?;
             let check = std::cell::RefCell::new(&mut check);
             let result = async {
@@ -703,7 +695,7 @@ impl Synthesizer {
         drop(model);
         cleanup?;
         if result.is_ok() {
-            stage(&options, crate::progress::LoadStage::Completed);
+            options.load.stage(LoadStage::Completed);
         }
         result
     }
@@ -780,11 +772,6 @@ fn native_source(source: &SourceArchive<'_>, prefix: &str, dtype: DType) -> Resu
     ensure!(count > 0, "TTS archive has no {prefix} tensors");
     Ok(())
 }
-fn stage(options: &SynthesisOptions, name: crate::progress::LoadStage) {
-    if let Some(progress) = &options.load.progress {
-        progress.stage(name);
-    }
-}
 
 struct GenerationPlan {
     tokens: Box<[U24]>,
@@ -794,111 +781,6 @@ struct GenerationPlan {
     upload: u64,
 }
 
-enum Residency<'a> {
-    Single(&'a str),
-    /// The generator is already resident at codec load time.
-    Streaming(&'a Bundle),
-}
-
-fn admit(
-    placement: &Placement,
-    device: &Device,
-    options: &SynthesisOptions,
-    residency: Residency<'_>,
-    work: u64,
-    waveform: u64,
-    upload: u64,
-) -> Result<()> {
-    let staging = add(&[
-        // Both components share one execution owner's retained transfer cache.
-        // Awaited uploads serialize use of any temporary fallback slot.
-        placement.transfer_staging_bytes(device)?,
-        if matches!(device, Device::Cpu) { 0 } else { upload },
-    ])?;
-    let (bundle, phases, live) = request_plan(
-        placement.resource_bundle()?,
-        device,
-        options,
-        residency,
-        work,
-        waveform,
-        staging,
-    )?;
-    let report = bundle.evaluate(&phases, &live, options.load.phase_memory, |selector| {
-        placement.resource_capacity(selector)
-    })?;
-    if let Some(progress) = &options.load.progress {
-        progress.memory(bundle, report.clone());
-    }
-    report.require()
-}
-
-fn request_plan(
-    loading: Bundle,
-    device: &Device,
-    options: &SynthesisOptions,
-    residency: Residency<'_>,
-    work: u64,
-    waveform: u64,
-    staging: u64,
-) -> Result<(Bundle, Vec<Phase>, Vec<usize>)> {
-    let mut live = Vec::new();
-    let (mut bundle, name, staging_name) = match residency {
-        Residency::Single(name) => (loading, name, "request/weight_staging"),
-        Residency::Streaming(generator) => {
-            let mut bundle = Bundle::default();
-            bundle.append("generator/", generator)?;
-            // Only generator weights (including CPU weights), not host loading
-            // scratch, are already allocated when admitting the codec.
-            live.extend(
-                bundle
-                    .all_backings()
-                    .filter(|&id| matches!(bundle.backings[id].arena, Arena::Device { .. })),
-            );
-            bundle.append("codec/", &loading)?;
-            (bundle, "tts_streaming", "request/transfer_staging")
-        }
-    };
-    let host = bundle.backing(
-        "request/retained_host",
-        Arena::Host { pinned: false },
-        options.load.retained_host_bytes,
-    );
-    live.push(host);
-    let staging = bundle.backing(staging_name, Arena::Host { pinned: true }, staging);
-    let work = bundle.backing("request/known_working_tensors", Arena::on(device)?, work);
-    let extra = bundle.backing("request/extra_workspace", Arena::on(device)?, options.workspace_bytes);
-    bundle.component("request", [host, staging, work, extra])?;
-    let phases = output_phases(&mut bundle, name, !matches!(device, Device::Cpu), waveform)?;
-    Ok((bundle, phases, live))
-}
-
-fn output_phases(bundle: &mut Bundle, name: &str, native: bool, waveform: u64) -> Result<Vec<Phase>> {
-    let common: Vec<_> = bundle.all_components().collect();
-    if waveform == 0 {
-        return Ok(vec![Phase::new(name, common)]);
-    }
-    // On CPU the waveform tensor is already in known_working_tensors. Native
-    // readback additionally owns a CPU destination and potentially temporary
-    // pinned storage. That slot is released before the sample Vec is allocated.
-    let destination = bundle.backing(
-        "request/pcm_destination",
-        Arena::Host { pinned: false },
-        if native { waveform } else { 0 },
-    );
-    let temporary = bundle.backing(
-        "request/pcm_transfer",
-        Arena::Host { pinned: true },
-        if native { waveform } else { 0 },
-    );
-    let samples = bundle.backing("request/pcm_samples", Arena::Host { pinned: false }, waveform);
-    let readback = bundle.component("request/pcm_readback", [destination, temporary])?;
-    let output = bundle.component("request/pcm_output", [destination, samples])?;
-    Ok(vec![
-        Phase::new(format!("{name}/readback"), common.iter().copied().chain([readback])),
-        Phase::new(format!("{name}/output"), common.into_iter().chain([output])),
-    ])
-}
 fn stack_work(c: &generator::StackConfig, rows: usize, capacity: usize, sms: usize) -> Result<u64> {
     // Conservative explicit backing for a layer's hidden/projection/MLP/rotary
     // tensors and FA2 output/split workspace. BF16 storage is charged at F32 width
@@ -985,7 +867,7 @@ fn generator_work(c: &generator::Config, rows: usize, capacity: usize, device: &
 #[cfg(test)]
 mod tests {
     use super::*;
-    use clumsy_nn::resource::MemoryPolicy;
+
     #[clumsy_compute_macros::test]
     async fn waveform_readback_preserves_native_bits_and_checks_each_chunk() -> Result<()> {
         let mut samples = [0f32; SAMPLES_PER_FRAME];
@@ -1011,105 +893,6 @@ mod tests {
             "head_dim":16, "max_position_embeddings":32, "rms_norm_eps":1e-6
         }))?;
         assert!(attention_work(&c, 1, 16, 1).is_err());
-        Ok(())
-    }
-    #[test]
-    fn only_streaming_admits_the_codec_with_a_resident_generator() -> Result<()> {
-        let mut generator = Bundle::default();
-        let weight = generator.backing("weight/0", Arena::on(&Device::Cpu)?, 1000);
-        generator.component("weights/model", [weight])?;
-        let loading = generator.backing("loading/source", Arena::Host { pinned: false }, 17);
-        generator.component("loading", [loading])?;
-        let mut decoder = Bundle::default();
-        let weight = decoder.backing("weight/0", Arena::on(&Device::Cpu)?, 2000);
-        decoder.component("weights/model", [weight])?;
-        let loading = decoder.backing("loading/source", Arena::Host { pinned: false }, 19);
-        decoder.component("loading", [loading])?;
-        let mut options = SynthesisOptions {
-            load: crate::ResidentOptions {
-                retained_host_bytes: 50,
-                ..Default::default()
-            },
-            workspace_bytes: 7,
-            ..Default::default()
-        };
-        let plan = |residency, options: &SynthesisOptions| {
-            request_plan(decoder.clone(), &Device::Cpu, options, residency, 300, 100, 11)
-        };
-        let policy = MemoryPolicy {
-            host_bytes: Some(3504),
-            pinned_bytes: Some(11),
-            ..Default::default()
-        };
-        let (bundle, phases, live) = plan(Residency::Single("tts_waveform"), &options)?;
-        let report = bundle.evaluate(&phases, &live, policy, |_| Ok(None))?;
-        assert_eq!(report.peak_host_bytes, 2487);
-        assert_eq!(report.peaks[0].backing_bytes, 2307);
-        assert_eq!(report.peaks[0].additional_bytes, 2307);
-
-        let (bundle, phases, live) = plan(Residency::Streaming(&generator), &options)?;
-        let report = bundle.evaluate(&phases, &live, policy, |_| Ok(None))?;
-        assert!(report.accepted);
-        // Generator+codec weights, both loading bounds, request work, caller
-        // retention, shared transfer staging, extra workspace and one PCM Vec.
-        assert_eq!(report.peak_host_bytes, 3504);
-        assert_eq!(report.peak_pinned_bytes, 11);
-        assert_eq!(report.phases[1].additional_host_bytes, 2454);
-        // The already loaded generator is retained in the total, but is not
-        // charged as a second allocation against current device availability.
-        assert_eq!(report.peaks[0].backing_bytes, 3307);
-        assert_eq!(report.peaks[0].additional_bytes, 2307);
-        for policy in [
-            MemoryPolicy {
-                host_bytes: Some(3503),
-                ..policy
-            },
-            MemoryPolicy {
-                pinned_bytes: Some(10),
-                ..policy
-            },
-        ] {
-            assert!(!bundle.evaluate(&phases, &live, policy, |_| Ok(None))?.accepted);
-        }
-        options.load.retained_host_bytes += 1;
-        let (bundle, phases, live) = plan(Residency::Streaming(&generator), &options)?;
-        assert!(!bundle.evaluate(&phases, &live, policy, |_| Ok(None))?.accepted);
-        Ok(())
-    }
-
-    #[test]
-    fn waveform_readback_and_publish_have_distinct_peaks() -> Result<()> {
-        let waveform = 300 * 1920 * 4;
-        let mut bundle = Bundle::default();
-        let phases = output_phases(&mut bundle, "tts", true, waveform)?;
-        let policy = MemoryPolicy {
-            host_bytes: Some(2 * waveform),
-            pinned_bytes: Some(waveform),
-            ..Default::default()
-        };
-        let report = bundle.evaluate(&phases, &[], policy, |_| Ok(None))?;
-        assert!(report.accepted);
-        assert_eq!(report.peak_host_bytes, 4_608_000);
-        assert_eq!(report.peak_pinned_bytes, 2_304_000);
-        for policy in [
-            MemoryPolicy {
-                host_bytes: Some(2 * waveform - 1),
-                ..policy
-            },
-            MemoryPolicy {
-                pinned_bytes: Some(waveform - 1),
-                ..policy
-            },
-        ] {
-            assert!(!bundle.evaluate(&phases, &[], policy, |_| Ok(None))?.accepted);
-        }
-        let mut cpu = Bundle::default();
-        let pcm = cpu.backing("waveform", Arena::on(&Device::Cpu)?, waveform);
-        cpu.component("decoder", [pcm])?;
-        let phases = output_phases(&mut cpu, "tts", false, waveform)?;
-        let report = cpu.evaluate(&phases, &[], policy, |_| Ok(None))?;
-        assert_eq!(report.peak_host_bytes, 2 * waveform);
-        assert_eq!(report.peak_pinned_bytes, 0);
         Ok(())
     }
 }

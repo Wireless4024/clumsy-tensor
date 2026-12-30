@@ -17,6 +17,7 @@ use crate::{
         RootCheckpoint,
     },
     progress::LoadStage,
+    speech::SpeechWork,
     transcription::{
         AdapterKind,
         Capabilities,
@@ -161,7 +162,7 @@ impl Transcriber {
             |placement| self.admit(placement, &device, samples.len(), prefix.len(), capacity, &options),
         )
         .await?;
-        options.stage(LoadStage::AudioFrontend);
+        options.load.stage(LoadStage::AudioFrontend);
         let (features, valid) = {
             let filters = Tensor::from_slice_on(
                 &self.filters,
@@ -174,18 +175,18 @@ impl Transcriber {
             let (features, valid) = frontend.log_mel(&waveform).await?;
             (features.to_dtype(DType::BF16).await?, valid)
         };
-        options.stage(LoadStage::AudioEncoder);
+        options.load.stage(LoadStage::AudioEncoder);
         let encoded = model.encode(&features, valid).await?;
         drop(features);
         let embeddings = model.prepare_embeddings(&prefix, &encoded).await?;
         drop(encoded);
         let mut session = model.session(capacity).await?;
-        options.stage(LoadStage::AudioPrefill);
+        options.load.stage(LoadStage::AudioPrefill);
         let mut logits = session.forward_embeddings(&embeddings, Logits::Last).await?;
         drop(embeddings);
         let mut generated = Vec::with_capacity(options.max_new_tokens);
         let mut finish_reason = FinishReason::Length;
-        options.stage(LoadStage::AudioDecoder);
+        options.load.stage(LoadStage::AudioDecoder);
         for index in 0..options.max_new_tokens {
             let token =
                 crate::selection::read_logits(&logits, DType::BF16, self.config.text_config.vocab_size, next_token)
@@ -256,7 +257,13 @@ impl Transcriber {
             bytes(4, &[t.backbone.num_attention_heads, prefix, capacity, 3])?,
             bytes(4, &[t.vocab_size, 3])?,
         ])?;
-        options.admit(placement, device, super::MODEL_TYPE, [frontend, encoder, decoder])
+        SpeechWork::Recognition {
+            architecture: super::MODEL_TYPE,
+            frontend,
+            encoder,
+            decoder,
+        }
+        .admit(placement, device, &options.load, options.workspace_bytes)
     }
 }
 

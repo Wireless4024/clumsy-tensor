@@ -16,12 +16,9 @@ use anyhow::{
 };
 use clumsy_nn::{
     Device,
-    Placement,
     U24,
     peft::AdapterFile,
     resource::{
-        Arena,
-        Phase,
         add,
         bytes,
     },
@@ -172,10 +169,7 @@ impl Recognizer {
             (1..=self.capabilities().max_new_tokens).contains(&options.max_new_tokens),
             "output token limit exceeds recognition backend capacity"
         );
-        ensure!(
-            options.workspace_bytes <= isize::MAX as u64,
-            "transcription workspace extent overflow"
-        );
+        crate::speech::validate_workspace(options.workspace_bytes)?;
         let prefix = match self {
             Self::Whisper(model) => model.request_prefix(&options)?,
             Self::Qwen3Asr(model) => model.request_prefix(samples, &options)?,
@@ -245,19 +239,13 @@ impl TranscribeOptions {
         tokens: Vec<u32>,
         finish_reason: FinishReason,
     ) -> Transcription {
-        self.stage(LoadStage::Completed);
+        self.load.stage(LoadStage::Completed);
         Transcription {
             text: text.into(),
             language,
             tokens: tokens.into(),
             finish_reason,
             duration_seconds: samples as f64 / AUDIO_SAMPLE_RATE as f64,
-        }
-    }
-
-    pub(crate) fn stage(&self, stage: LoadStage) {
-        if let Some(progress) = &self.load.progress {
-            progress.stage(stage);
         }
     }
 
@@ -282,43 +270,5 @@ impl TranscribeOptions {
             bytes(1, &[self.prompt.as_deref().map_or(0, str::len)])?,
         ])?;
         Ok(())
-    }
-
-    pub(crate) fn admit(
-        &self,
-        placement: &Placement,
-        device: &Device,
-        architecture: &str,
-        [frontend, encoder, decoder]: [u64; 3],
-    ) -> Result<()> {
-        let mut bundle = placement.resource_bundle()?;
-        let base: Vec<_> = bundle.all_components().collect();
-        let host = bundle.backing(
-            "request/retained_host",
-            Arena::Host { pinned: false },
-            self.load.retained_host_bytes,
-        );
-        let staging = bundle.backing(
-            "request/weight_staging",
-            Arena::Host { pinned: true },
-            placement.transfer_staging_bytes(device)?,
-        );
-        let extra = bundle.backing("request/extra_workspace", Arena::on(device)?, self.workspace_bytes);
-        let common = bundle.component("request/common", [host, staging, extra])?;
-        let mut phases = Vec::new();
-        for (name, size) in [("frontend", frontend), ("encoder", encoder), ("decoder", decoder)] {
-            let backing = bundle.backing(format!("request/{name}"), Arena::on(device)?, size);
-            let component = bundle.component(format!("request/{name}"), [backing])?;
-            let mut components = base.clone();
-            components.extend([common, component]);
-            phases.push(Phase::new(format!("{architecture}_{name}"), components));
-        }
-        let report = bundle.evaluate(&phases, &[host], self.load.phase_memory, |selector| {
-            placement.resource_capacity(selector)
-        })?;
-        if let Some(progress) = &self.load.progress {
-            progress.memory(bundle, report.clone());
-        }
-        report.require()
     }
 }

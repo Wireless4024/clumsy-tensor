@@ -12,6 +12,7 @@ use crate::{
     audio,
     pretrained::RootCheckpoint,
     progress::LoadStage,
+    speech::SpeechWork,
     transcription::{
         AdapterKind,
         Capabilities,
@@ -207,7 +208,7 @@ impl Transcriber {
             |placement| self.admit(placement, &device, samples.len(), &options),
         )
         .await?;
-        options.stage(LoadStage::AudioFrontend);
+        options.load.stage(LoadStage::AudioFrontend);
         let features = {
             let bank =
                 Tensor::from_slice_on(&self.filters, &[self.config.num_mel_bins, audio::FFT_BINS], &device).await?;
@@ -215,12 +216,12 @@ impl Transcriber {
             let audio = Tensor::from_slice_on(samples, &[samples.len()], &device).await?;
             frontend.log_mel(&audio).await?
         };
-        options.stage(LoadStage::AudioEncoder);
+        options.load.stage(LoadStage::AudioEncoder);
         let encoder = model.encode(&features).await?;
         drop(features);
         let mut generated = Vec::with_capacity(options.max_new_tokens);
         let mut finish_reason = FinishReason::Length;
-        options.stage(LoadStage::AudioDecoder);
+        options.load.stage(LoadStage::AudioDecoder);
         let decoder = model.prepare_decoder(&encoder).await?;
         drop(encoder);
         for index in 0..options.max_new_tokens {
@@ -273,6 +274,12 @@ impl Transcriber {
             bytes(4, &[dec.heads, length, source.max(length), 3])?,
             bytes(4, &[c.vocab_size])?,
         ])?;
-        options.admit(placement, device, super::MODEL_TYPE, [frontend, encoder, decoder])
+        SpeechWork::Recognition {
+            architecture: super::MODEL_TYPE,
+            frontend,
+            encoder,
+            decoder,
+        }
+        .admit(placement, device, &options.load, options.workspace_bytes)
     }
 }

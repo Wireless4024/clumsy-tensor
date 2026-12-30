@@ -30,7 +30,8 @@ full-forward and cached-decoding behavior separately.
 | Resident/streamed materialization | [model/loading.rs](../../../clumsy-transformer/src/model/loading.rs) |
 | Residency declarations and placement | [groups.rs](../../../clumsy-nn/src/groups.rs) and [placement](../../../clumsy-nn/src/placement/) |
 | Local/Hub resolution and chat assets | [pretrained.rs](../../../clumsy-transformer/src/pretrained.rs) and [chat.rs](../../../clumsy-transformer/src/chat.rs) |
-| Recognition dispatch, preflight and admission | [transcription.rs](../../../clumsy-transformer/src/transcription.rs) |
+| Recognition dispatch and preflight | [transcription.rs](../../../clumsy-transformer/src/transcription.rs) |
+| Recognition and synthesis request admission | [speech.rs](../../../clumsy-transformer/src/speech.rs) |
 | Bounded speech model, frontend and generation | [whisper/model.rs](../../../clumsy-transformer/src/whisper/model.rs), [whisper/frontend.rs](../../../clumsy-transformer/src/whisper/frontend.rs) and [whisper/transcription.rs](../../../clumsy-transformer/src/whisper/transcription.rs) |
 | Native BF16 ASR and request-owned paged decoding | [qwen3_asr.rs](../../../clumsy-transformer/src/qwen/qwen3_asr.rs) and [qwen3_asr/transcription.rs](../../../clumsy-transformer/src/qwen/qwen3_asr/transcription.rs) |
 | Shared audio preprocessing and dense Qwen execution | [audio.rs](../../../clumsy-transformer/src/audio.rs) and [qwen/dense.rs](../../../clumsy-transformer/src/qwen/dense.rs) |

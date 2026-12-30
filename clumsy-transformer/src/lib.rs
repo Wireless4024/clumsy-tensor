@@ -32,6 +32,7 @@ pub mod qwen;
 pub mod rotary;
 mod selection;
 pub mod smollm;
+mod speech;
 pub mod text_config;
 pub mod training;
 pub mod transcription;
