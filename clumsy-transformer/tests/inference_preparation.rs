@@ -14,6 +14,7 @@ use clumsy_tensor::{
     TuningPolicy,
     tuning,
 };
+use clumsy_transformer::decoder::Submission;
 use clumsy_transformer::{
     Logits,
     decoder::{
@@ -559,7 +560,7 @@ async fn actual_model(device: Device, native: bool) -> Result<()> {
     model.reset(1)?;
     let stats = model.session(0)?.replay_stats();
     let mut generator = model.into_generator(NonZeroUsize::new(2).unwrap())?;
-    let request = generator.submit(prompt.to_vec(), 3)?;
+    let request = generator.submit(Submission::new(prompt.to_vec(), 3))?;
     generator.force_tokens(request, &[U24::new(4), U24::new(5), U24::new(6)])?;
     let mut tokens = Vec::new();
     #[cfg(feature = "fastrace")]
@@ -728,7 +729,7 @@ async fn traffic_excludes_preparation_failures_and_cancelled_appends() -> Result
     drop(decoder);
     let mut batcher = ContinuousBatcher::new(&probe, config(), NonZeroUsize::new(2).unwrap()).await?;
     batcher.set_workload_observer(Some(observer.clone()))?;
-    let request = batcher.submit(vec![U24::new(1); 3], 4)?;
+    let request = batcher.submit(Submission::new(vec![U24::new(1); 3], 4))?;
     assert!(batcher.step().await?.tokens.is_empty());
     batcher.step().await?;
     assert_eq!(observer.snapshot().totals.steps, 2);
@@ -782,8 +783,8 @@ async fn observed_joint_plan_reaches_actual_preparation_routes() -> Result<()> {
     let observer = WorkloadObserver::new(identity.clone(), collection)?;
     let mut batcher = ContinuousBatcher::new(&probe, config(), NonZeroUsize::new(8).unwrap()).await?;
     batcher.set_workload_observer(Some(observer.clone()))?;
-    batcher.submit(vec![U24::new(1); 3], 2)?;
-    batcher.submit(vec![U24::new(1); 7], 2)?;
+    batcher.submit(Submission::new(vec![U24::new(1); 3], 2))?;
+    batcher.submit(Submission::new(vec![U24::new(1); 7], 2))?;
     while !batcher.is_idle() {
         batcher.step().await?;
     }

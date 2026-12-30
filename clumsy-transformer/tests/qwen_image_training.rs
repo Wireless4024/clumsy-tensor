@@ -4,6 +4,7 @@ use clumsy_tensor::autograd::{
     backward,
 };
 use clumsy_tensor::bytes::to_le_bytes;
+use clumsy_transformer::TransformerModel;
 #[path = "support/peft.rs"]
 mod peft;
 use anyhow::{

@@ -2,6 +2,7 @@ use super::*;
 use clumsy_transformer::decoder::{
     GenerationContextId,
     ResumeContext,
+    Submission,
 };
 use std::{
     future::poll_fn,
@@ -696,11 +697,10 @@ fn resume_retained(
     let Some(context) = previous else {
         return Ok(None);
     };
-    let resumed = match stable_prefix_tokens {
-        Some(prefix) => generator.resume_context_with_checkpoint(context, prompt.to_vec(), prefix, limit, sampling),
-        None => generator.resume_context(context, prompt.to_vec(), limit, sampling),
-    }
-    .or_else(resume_or_queue)?;
+    let submission = Submission::new(prompt.to_vec(), limit)
+        .with_sampling(sampling)
+        .with_checkpoint(stable_prefix_tokens);
+    let resumed = generator.resume_context(context, submission).or_else(resume_or_queue)?;
     Ok(match resumed {
         ResumeContext::Submitted(id) => Some((id, context)),
         ResumeContext::Missing | ResumeContext::Incompatible => None,
@@ -740,7 +740,7 @@ async fn submit_image(
     let prepared = owner.prepare(image.plan, &encoded).map_err(ApiError::internal)?;
     if !image.retain {
         return generator
-            .submit_prepared_with_sampling(prepared, job.limit, sampling)
+            .submit(Submission::prepared(prepared, job.limit).with_sampling(sampling))
             .map_err(ApiError::generation);
     }
     let previous_context = image.previous.as_ref().map(|previous| previous.context);
@@ -756,13 +756,10 @@ async fn submit_image(
     let (id, context) = match resumed {
         Some(value) => value,
         None => {
-            let submitted = match job.stable_prefix_tokens {
-                Some(prefix) => {
-                    generator.submit_retained_prepared_with_checkpoint(prepared, prefix, job.limit, sampling)
-                }
-                None => generator.submit_retained_prepared(prepared, job.limit, sampling),
-            }
-            .map_err(ApiError::generation)?;
+            let submission = Submission::prepared(prepared, job.limit)
+                .with_sampling(sampling)
+                .with_checkpoint(job.stable_prefix_tokens);
+            let submitted = generator.submit_retained(submission).map_err(ApiError::generation)?;
             if let Some(previous) = previous_context {
                 generator.release_context(previous);
             }
@@ -907,12 +904,10 @@ async fn admit(
                             return Ok(id);
                         }
                         let prompt = std::mem::take(&mut job.prompt);
-                        let (id, context) = match job.stable_prefix_tokens {
-                            Some(prefix) => {
-                                generator.submit_retained_with_checkpoint(prompt, prefix, job.limit, sampling)
-                            }
-                            None => generator.submit_retained(prompt, job.limit, sampling),
-                        }?;
+                        let submission = Submission::new(prompt, job.limit)
+                            .with_sampling(sampling)
+                            .with_checkpoint(job.stable_prefix_tokens);
+                        let (id, context) = generator.submit_retained(submission)?;
                         if let Some(previous) = previous {
                             generator.release_context(previous);
                         }

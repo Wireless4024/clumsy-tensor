@@ -9,6 +9,7 @@ use clumsy_tensor::{
     do_tuning,
 };
 use clumsy_transformer::decoder::PreparationCase;
+use clumsy_transformer::decoder::Submission;
 use std::num::NonZeroUsize;
 
 #[path = "support/sparse_prefill_model.rs"]
@@ -26,7 +27,7 @@ async fn main() -> Result<()> {
     });
     do_tuning(TuningLevel::Plans, || model.prepare_inference(&cases)).await?;
     let mut generator = model.into_generator(NonZeroUsize::new(512).unwrap())?;
-    generator.submit(fixture::prompt(100, 11), 1)?;
+    generator.submit(Submission::new(fixture::prompt(100, 11), 1))?;
     let (mut processed, mut emitted) = (0, 0);
     while !generator.is_idle() {
         let step = do_tuning(TuningLevel::Heuristic, || generator.step()).await?;

@@ -4,6 +4,7 @@ mod resident_tools;
 
 use super::super::tests::service;
 use super::*;
+use clumsy_transformer::decoder::Submission;
 use std::future::Future;
 const TEMPLATE: &str = "{% for message in messages %}{{ message.content }} {% endfor %}";
 
@@ -176,7 +177,7 @@ async fn resident_barrier_and_failed_enqueue_preserve_the_selected_context_owner
         max_queued_tokens: 1,
         ..Default::default()
     })?;
-    let (_, context) = generator.submit_retained(vec![U24::new(1)], 1, Sampling::default())?;
+    let (_, context) = generator.submit_retained(Submission::new(vec![U24::new(1)], 1))?;
     let mut active = HashMap::new();
     let (reply, result) = oneshot::channel();
     admit(
@@ -210,7 +211,7 @@ async fn resident_barrier_and_failed_enqueue_preserve_the_selected_context_owner
     assert!(result.await??.is_none());
     assert_eq!(generator.cache_usage().host_bytes, 0);
     assert!(matches!(
-        generator.resume_context(context, vec![U24::new(1), U24::new(5)], 1, Sampling::default())?,
+        generator.resume_context(context, Submission::new(vec![U24::new(1), U24::new(5)], 1))?,
         clumsy_transformer::decoder::ResumeContext::Submitted(_)
     ));
     assert_eq!(generator.step().await?.tokens.len(), 1);
@@ -1282,7 +1283,7 @@ mod image_context_cleanup {
             std::num::NonZeroUsize::new(8).unwrap(),
         )
         .await?;
-        let (_, context) = generator.submit_retained_prepared(prompt, 1, Sampling::default())?;
+        let (_, context) = generator.submit_retained(Submission::prepared(prompt, 1))?;
         let step = generator.step().await?;
         assert_eq!(step.tokens[0].finish, Some(FinishReason::TokenLimit));
         assert!(generator.is_idle());

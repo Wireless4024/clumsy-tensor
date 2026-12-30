@@ -8,6 +8,7 @@ use clumsy_tensor::{
     TuningLevel,
     tuning::do_tuning,
 };
+use clumsy_transformer::decoder::Submission;
 use clumsy_transformer::{
     U24,
     decoder::{
@@ -36,7 +37,7 @@ async fn main() -> Result<()> {
         println!("This device/model used eager execution; no native replay was recorded.");
     }
     let mut generator = model.into_generator(NonZeroUsize::new(2).unwrap())?;
-    let request = generator.submit(vec![U24::new(1), U24::new(3)], 3)?;
+    let request = generator.submit(Submission::new(vec![U24::new(1), U24::new(3)], 3))?;
     // Fixed output tokens keep this synthetic, untrained fixture off EOS while
     // exercising the normal emitted-token feedback route and request cleanup.
     generator.force_tokens(request, &[U24::new(4), U24::new(5), U24::new(6)])?;

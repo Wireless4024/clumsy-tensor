@@ -19,6 +19,7 @@ use clumsy_tensor::autograd::{
     backward,
 };
 use clumsy_tensor::bytes::to_le_bytes;
+use clumsy_transformer::TransformerModel;
 use clumsy_transformer::{
     AutoTransformerModel,
     Logits,

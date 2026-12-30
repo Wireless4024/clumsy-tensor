@@ -118,9 +118,9 @@ image they can differ from rotary coordinates and the continuation delta can be
 negative.
 
 Prepared prompts skip token-only prefix lookup and publication: identical token
-IDs can carry different images. `submit_prepared` and its sampling variant use
-the ordinary continuous batcher, including chunk boundaries inside an image,
-and reset the lane on completion. Opt-in [retained generation contexts](#retained-generation-contexts)
+IDs can carry different images. `submit(Submission::prepared(prompt, limit))`
+uses the ordinary continuous batcher, including chunk boundaries inside an image,
+and resets the lane on completion. Opt-in [retained generation contexts](#retained-generation-contexts)
 can instead keep the completed lane for a later text turn.
 
 The prompt owns independent snapshots of its projected features until its last
@@ -403,16 +403,18 @@ disk.
 
 ### Retained generation contexts
 
-`ContinuousBatcher` and `AutoGenerator` expose opt-in retained contexts:
+`ContinuousBatcher` and `AutoGenerator` take a `clumsy_transformer::decoder::Submission`.
+Use `Submission::new(tokens, max_new_tokens)` for text or
+`Submission::prepared(prompt, max_new_tokens)` for a prepared prompt. Both default
+to greedy decoding. Set per-turn sampling with `.with_sampling(sampling)`.
+For retained turns only, `.with_checkpoint(Some(stable_prefix_tokens))` requests
+an optional whole-lane checkpoint as prefill reaches that boundary; `None` skips it.
 
 | Method | Result and ownership |
 | --- | --- |
-| `submit_retained(tokens, max_new_tokens, sampling)` | Retains completed ordinary text and returns request/context IDs |
-| `submit_retained_with_checkpoint(tokens, stable_prefix_tokens, max_new_tokens, sampling)` | Also requests a complete numerical checkpoint at a stable text prefix |
-| `submit_retained_prepared(prompt, max_new_tokens, sampling)` | Returns a request ID and opaque `GenerationContextId`; successful completion retains the whole lane and its original prepared context |
-| `submit_retained_prepared_with_checkpoint(prompt, stable_prefix_tokens, max_new_tokens, sampling)` | Also captures one optional image-complete prefix within the host snapshot budget |
-| `resume_context(context, full_tokens, max_new_tokens, sampling)` | Returns `Submitted`, `Missing` or `Incompatible`; typed capacity errors preserve the selected source; a queued/running context is busy |
-| `resume_context_with_checkpoint(context, full_tokens, stable_prefix_tokens, max_new_tokens, sampling)` | Resumes compatible state and replaces the stable checkpoint when prefill reaches the supplied boundary |
+| `submit(submission)` | Returns a request ID and releases the lane on completion |
+| `submit_retained(submission)` | Returns a request ID and opaque `GenerationContextId`; successful completion retains the whole lane, including any prepared context |
+| `resume_context(context, Submission::new(full_tokens, max_new_tokens))` | Returns `Submitted`, `Missing` or `Incompatible`; typed capacity errors preserve the selected source; a queued/running context is busy |
 | `release_context(context)` | Releases matching queued, running or completed state; returns whether anything was found |
 | `export_context_host_bytes(context)` | Predicts total owned host snapshot payload after retained-context export without copying; missing handles return `None` |
 | `export_context(context).await` | Returns an opaque `GenerationCheckpoint` in the selected backing tier for a completed text or prepared context, or `None` if evicted |
@@ -595,8 +597,7 @@ Retained contexts are bounded by `lane_count`. New work first uses empty lanes,
 then evicts completed contexts as needed; idle conversations do not block ordinary
 requests. `is_idle()` ignores retained completed contexts. Cancelling the
 completed request ID or calling `release_context` releases its lane. Ordinary
-`submit`, `submit_with_sampling`, `submit_prepared` and its sampling variant keep
-their existing reset-on-finish behavior.
+`submit` releases its lane on completion for text and prepared input alike.
 
 Resume reports the exact committed positions it skips as cached tokens, including
 partial blocks retained with the lane or restored checkpoint. A missing/incompatible context requires

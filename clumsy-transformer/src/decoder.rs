@@ -78,6 +78,7 @@ pub use generation::{
     GenerationUsage,
     RequestId,
     ResumeContext,
+    Submission,
 };
 pub use preparation::{
     PreparationCase,

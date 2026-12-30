@@ -229,8 +229,8 @@ async fn preservation_live_requests_oversubscribe_and_keep_exact_forced_cursors(
         if mode == CacheMode::Disk {
             batcher.set_backing_store(BackingStore::disk(directory.config(4096)).await?)?;
         }
-        let first = batcher.submit(tokens(&[1, 2, 3]), 6)?;
-        let second = batcher.submit(tokens(&[4, 5, 6]), 6)?;
+        let first = batcher.submit(Submission::new(tokens(&[1, 2, 3]), 6))?;
+        let second = batcher.submit(Submission::new(tokens(&[4, 5, 6]), 6))?;
         let expected = [tokens(&[1, 2, 3, 4, 5, 6]), tokens(&[6, 5, 4, 3, 2, 1])];
         batcher.force_tokens(first, &expected[0])?;
         batcher.force_tokens(second, &expected[1])?;
@@ -283,14 +283,14 @@ async fn waiting_disk_prefix_is_restored_only_on_admission() -> Result<()> {
     let store = BackingStore::disk(directory.config(768)).await?;
     batcher.set_backing_store(store.clone())?;
     let prefix = tokens(&[1, 2]);
-    let (_, context) = batcher.submit_retained(prefix.clone(), 1, Sampling::default())?;
+    let (_, context) = batcher.submit_retained(Submission::new(prefix.clone(), 1))?;
     batcher.step().await?;
     batcher.export_context(context).await?.unwrap();
     assert!(batcher.release_context(context));
     assert_eq!(batcher.evict_prefix(&prefix, 0), 1);
     let before = store.disk_status().unwrap();
-    batcher.submit(tokens(&[7]), 6)?;
-    let waiting = batcher.submit(tokens(&[1, 2, 3]), 4)?;
+    batcher.submit(Submission::new(tokens(&[7]), 6))?;
+    let waiting = batcher.submit(Submission::new(tokens(&[1, 2, 3]), 4))?;
     for _ in 0..2 {
         let step = batcher.step().await?;
         assert!(step.failed.is_empty() && step.admitted.iter().all(|event| event.request != waiting));
@@ -331,7 +331,11 @@ async fn disk_replaced_checkpoint_allows_single_file_export() -> Result<()> {
     disk.capacity_files = 1;
     batcher.set_backing_store(BackingStore::disk(disk).await?)?;
     let sampling = Sampling::default();
-    let (_, context) = batcher.submit_retained_with_checkpoint(tokens(&[1, 2, 3]), 2, 1, sampling)?;
+    let (_, context) = batcher.submit_retained(
+        Submission::new(tokens(&[1, 2, 3]), 1)
+            .with_sampling(sampling)
+            .with_checkpoint(Some(2)),
+    )?;
     while !batcher.is_idle() {
         assert!(batcher.step().await?.failed.is_empty());
     }
@@ -340,7 +344,12 @@ async fn disk_replaced_checkpoint_allows_single_file_export() -> Result<()> {
     // The cached first page can outlive the checkpoint. The full history fits in one run.
     let prompt = tokens(&[1, 2, 3, 4, 5]);
     assert!(matches!(
-        batcher.resume_context_with_checkpoint(context, prompt.clone(), 4, 1, sampling)?,
+        batcher.resume_context(
+            context,
+            Submission::new(prompt.clone(), 1)
+                .with_sampling(sampling)
+                .with_checkpoint(Some(4))
+        )?,
         ResumeContext::Submitted(_)
     ));
     while !batcher.is_idle() {
@@ -371,8 +380,8 @@ async fn disk_file_capacity_failure_is_request_local_and_generation_continues() 
     disk.capacity_files = 1;
     batcher.set_backing_store(BackingStore::disk(disk).await?)?;
     let ids = [
-        batcher.submit(tokens(&[1, 2, 3]), 6)?,
-        batcher.submit(tokens(&[4, 5, 6]), 6)?,
+        batcher.submit(Submission::new(tokens(&[1, 2, 3]), 6))?,
+        batcher.submit(Submission::new(tokens(&[4, 5, 6]), 6))?,
     ];
     let expected = [tokens(&[1, 2, 3, 4, 5, 6]), tokens(&[6, 5, 4, 3, 2, 1])];
     for (id, output) in ids.into_iter().zip(&expected) {
@@ -411,7 +420,7 @@ async fn disk_file_capacity_failure_is_request_local_and_generation_continues() 
     assert_eq!(status["files"]["peak"], 1);
     assert!(status["files"]["admission_failures"].as_u64().unwrap() >= 1);
     assert_eq!(status["files"]["open_failures"], 0);
-    let fresh = batcher.submit(tokens(&[7]), 2)?;
+    let fresh = batcher.submit(Submission::new(tokens(&[7]), 2))?;
     let mut output = Vec::new();
     let mut finished = false;
     for _ in 0..8 {
@@ -557,9 +566,9 @@ async fn bounded_growth_serializes_pressure_and_reclaims_only_actual_pages() -> 
         max_batch_tokens: 2,
         ..Default::default()
     })?;
-    let (first, _) = batcher.submit_retained(tokens(&[1, 2, 3]), 4, Sampling::default())?;
-    let second = batcher.submit(tokens(&[1, 2, 4]), 4)?;
-    let error = batcher.submit(tokens(&[1; 7]), 1).unwrap_err();
+    let (first, _) = batcher.submit_retained(Submission::new(tokens(&[1, 2, 3]), 4))?;
+    let second = batcher.submit(Submission::new(tokens(&[1, 2, 4]), 4))?;
+    let error = batcher.submit(Submission::new(tokens(&[1; 7]), 1)).unwrap_err();
     assert_eq!(
         error.downcast_ref::<CapacityError>(),
         Some(&CapacityError::Impossible {
@@ -617,8 +626,8 @@ async fn shared_prefix_uses_one_page_and_divergent_tails_keep_private_growth() -
         .await?;
     decoder.reset(3)?;
     let mut batcher = ContinuousBatcher::from_decoder(decoder, NonZeroUsize::new(8).unwrap(), None)?;
-    let (first, _) = batcher.submit_retained(tokens(&[1, 2, 3]), 2, Sampling::default())?;
-    let (second, _) = batcher.submit_retained(tokens(&[1, 2, 3]), 2, Sampling::default())?;
+    let (first, _) = batcher.submit_retained(Submission::new(tokens(&[1, 2, 3]), 2))?;
+    let (second, _) = batcher.submit_retained(Submission::new(tokens(&[1, 2, 3]), 2))?;
     batcher.force_tokens(first, &tokens(&[4, 5]))?;
     batcher.force_tokens(second, &tokens(&[6, 7]))?;
     let first_step = batcher.step().await?;
@@ -661,12 +670,12 @@ async fn bounded_queue_and_waiting_resume_preserve_the_retained_source() -> Resu
         max_queued_tokens: 4,
         ..Default::default()
     })?;
-    let (_, context) = batcher.submit_retained(tokens(&[1, 2]), 1, Sampling::default())?;
+    let (_, context) = batcher.submit_retained(Submission::new(tokens(&[1, 2]), 1))?;
     batcher.step().await?;
     let before = batcher.decoder.info(0)?;
-    let queued = batcher.submit(tokens(&[3]), 2)?;
+    let queued = batcher.submit(Submission::new(tokens(&[3]), 2))?;
     let error = batcher
-        .resume_context(context, tokens(&[1, 2, 3]), 3, Sampling::default())
+        .resume_context(context, Submission::new(tokens(&[1, 2, 3]), 3))
         .unwrap_err();
     assert!(matches!(
         error.downcast_ref::<CapacityError>(),
@@ -675,7 +684,7 @@ async fn bounded_queue_and_waiting_resume_preserve_the_retained_source() -> Resu
     assert_eq!(batcher.decoder.info(0)?, before);
     assert!(matches!(
         batcher
-            .submit(tokens(&[4]), 1)
+            .submit(Submission::new(tokens(&[4]), 1))
             .unwrap_err()
             .downcast_ref::<CapacityError>(),
         Some(CapacityError::QueueFull { .. })
@@ -685,13 +694,12 @@ async fn bounded_queue_and_waiting_resume_preserve_the_retained_source() -> Resu
     assert_eq!(batcher.generation_usage().queued_tokens, 0);
     assert!(matches!(
         batcher
-            .submit(tokens(&[1; 5]), 1)
+            .submit(Submission::new(tokens(&[1; 5]), 1))
             .unwrap_err()
             .downcast_ref::<CapacityError>(),
         Some(CapacityError::QueueFull { .. })
     ));
-    let ResumeContext::Submitted(id) = batcher.resume_context(context, tokens(&[1, 2, 3]), 3, Sampling::default())?
-    else {
+    let ResumeContext::Submitted(id) = batcher.resume_context(context, Submission::new(tokens(&[1, 2, 3]), 3))? else {
         panic!("waiting resume damaged its source");
     };
     assert_eq!(
@@ -718,8 +726,8 @@ async fn rotating_work_quanta_preserve_forced_tokens_and_sampling_streams() -> R
         })?;
         let sampling = Sampling::new(0.8, 1., Some(42))?;
         let ids = [
-            batcher.submit_with_sampling(tokens(&[1, 2, 3]), 4, sampling)?,
-            batcher.submit_with_sampling(tokens(&[4, 5, 6]), 4, sampling)?,
+            batcher.submit(Submission::new(tokens(&[1, 2, 3]), 4).with_sampling(sampling))?,
+            batcher.submit(Submission::new(tokens(&[4, 5, 6]), 4).with_sampling(sampling))?,
         ];
         batcher.force_tokens(ids[0], &tokens(&[5]))?;
         batcher.force_tokens(ids[1], &tokens(&[6]))?;
@@ -771,7 +779,7 @@ async fn resident_mode_forbids_host_copies_even_with_an_unlimited_host_budget() 
         NonZeroUsize::new(8).unwrap(),
     )
     .await?;
-    let (_, context) = host.submit_retained(tokens(&[1, 2]), 1, Sampling::default())?;
+    let (_, context) = host.submit_retained(Submission::new(tokens(&[1, 2]), 1))?;
     host.step().await?;
     let checkpoint = host.export_context(context).await?.unwrap();
     let mut resident = ContinuousBatcher::new(&model, config(1, 2), NonZeroUsize::new(8).unwrap()).await?;
@@ -798,13 +806,13 @@ async fn live_import_reserves_committed_pages_and_remaining_growth_against_other
     )
     .await?;
     assert_eq!(batcher.decoder().usage().capacity_blocks, 4);
-    let id = batcher.submit([1, 2, 3].map(U24::new).to_vec(), 4)?;
+    let id = batcher.submit(Submission::new([1, 2, 3].map(U24::new).to_vec(), 4))?;
     assert_eq!(batcher.step().await?.tokens.len(), 1);
     assert_eq!(batcher.step().await?.tokens.len(), 1);
     let checkpoint = batcher.export_request(id, 2, &()).await?;
     assert_eq!(checkpoint.tokens().len(), 4);
     assert!(batcher.cancel(id));
-    let competing = batcher.submit(vec![U24::new(5)], 3)?;
+    let competing = batcher.submit(Submission::new(vec![U24::new(5)], 3))?;
     batcher.step().await?;
     assert_eq!(batcher.decoder().usage().live_blocks, 1);
     let before = batcher.decoder().usage();
@@ -1081,7 +1089,7 @@ async fn disk_retained_resume_reserves_inherited_file_overhang() -> Result<()> {
     ];
     let mut previous = None;
     for prompt in &prompts {
-        let (_, context) = batcher.submit_retained(prompt.clone(), 1, Sampling::default())?;
+        let (_, context) = batcher.submit_retained(Submission::new(prompt.clone(), 1))?;
         while !batcher.is_idle() {
             assert!(batcher.step().await?.failed.is_empty());
         }
@@ -1099,7 +1107,7 @@ async fn disk_retained_resume_reserves_inherited_file_overhang() -> Result<()> {
     }
     assert_eq!(batcher.backing_store().usage().retained_bytes, 1536);
     batcher.backing_store().set_capacity(4500)?;
-    batcher.submit(tokens(&[7]), 20)?;
+    batcher.submit(Submission::new(tokens(&[7]), 20))?;
     assert!(batcher.step().await?.failed.is_empty());
     let context = previous.unwrap();
     let lane = batcher
@@ -1110,7 +1118,7 @@ async fn disk_retained_resume_reserves_inherited_file_overhang() -> Result<()> {
     let before = batcher.decoder.info(lane as u32)?;
     let mut continuation = prompts[2].clone();
     continuation.push(U24::new(4));
-    let result = batcher.resume_context(context, continuation, 1, Sampling::default());
+    let result = batcher.resume_context(context, Submission::new(continuation, 1));
     assert!(
         matches!(
             result
@@ -1127,7 +1135,7 @@ async fn disk_retained_resume_reserves_inherited_file_overhang() -> Result<()> {
     // fits alongside the running stream, but the inherited files do not.
     let mut fork = prompts[2].clone();
     fork.push(U24::new(4));
-    let waiting = batcher.submit(fork, 1)?;
+    let waiting = batcher.submit(Submission::new(fork, 1))?;
     let reused = batcher.decoder.usage().reused_tokens;
     let step = batcher.step().await?;
     assert!(step.failed.is_empty());
@@ -1155,16 +1163,16 @@ async fn disk_focus_pressure_drops_shared_coverage_before_admission() -> Result<
     // Two eight-token promises (1024 bytes each) plus one uncovered page.
     batcher.set_backing_store(BackingStore::disk(directory.config(2176)).await?)?;
     let prompt = tokens(&[1, 2, 3, 4, 5, 6, 7, 1]);
-    let (_, context) = batcher.submit_retained(prompt.clone(), 1, Sampling::default())?;
+    let (_, context) = batcher.submit_retained(Submission::new(prompt.clone(), 1))?;
     let lane = batcher.step().await?.admitted[0].lane;
     batcher.decoder.download(lane).await?;
     assert!(batcher.release_context(context));
 
     // The running fork uses one page of the file. Pinning three for the next
     // turn would cover enough bytes but leave too few pages for the focus.
-    batcher.submit(tokens(&[1, 2, 7, 7]), 5)?;
+    batcher.submit(Submission::new(tokens(&[1, 2, 7, 7]), 5))?;
     assert_eq!(batcher.step().await?.admitted[0].cached_tokens, 2);
-    batcher.submit(prompt, 1)?;
+    batcher.submit(Submission::new(prompt, 1))?;
     let step = batcher.step().await?;
     assert!(step.failed.is_empty());
     assert!(step.admitted.is_empty(), "must charge all three uncovered pages");
@@ -1188,7 +1196,7 @@ async fn disk_pending_backup_promotion_joins_one_payload_write() -> Result<()> {
     )
     .await?;
     batcher.set_backing_store(BackingStore::disk(directory.config(8192)).await?)?;
-    batcher.submit_retained(tokens(&[1, 2, 3, 4, 5, 6, 7, 1]), 1, Sampling::default())?;
+    batcher.submit_retained(Submission::new(tokens(&[1, 2, 3, 4, 5, 6, 7, 1]), 1))?;
     while !batcher.is_idle() {
         batcher.step().await?;
     }
@@ -1221,7 +1229,7 @@ async fn host_external_checkpoint_occupancy_delays_and_then_releases_admission()
         NonZeroUsize::new(2).unwrap(),
     )
     .await?;
-    let (_, old) = batcher.submit_retained(tokens(&[7; 8]), 1, Sampling::default())?;
+    let (_, old) = batcher.submit_retained(Submission::new(tokens(&[7; 8]), 1))?;
     while !batcher.is_idle() {
         batcher.step().await?;
     }
@@ -1229,8 +1237,8 @@ async fn host_external_checkpoint_occupancy_delays_and_then_releases_admission()
     assert!(batcher.release_context(old));
     assert_eq!(exported.host_bytes(), 512);
     let ids = [
-        batcher.submit(tokens(&[1, 2, 3]), 6)?,
-        batcher.submit(tokens(&[4, 5, 6]), 6)?,
+        batcher.submit(Submission::new(tokens(&[1, 2, 3]), 6))?,
+        batcher.submit(Submission::new(tokens(&[4, 5, 6]), 6))?,
     ];
     let expected = [tokens(&[1, 2, 3, 4, 5, 6]), tokens(&[6, 5, 4, 3, 2, 1])];
     for (id, output) in ids.into_iter().zip(&expected) {
@@ -1275,7 +1283,7 @@ async fn early_backup_retries_unchanged_boundary_after_backing_release() -> Resu
         NonZeroUsize::new(2).unwrap(),
     )
     .await?;
-    let (_, old) = batcher.submit_retained(tokens(&[7; 8]), 1, Sampling::default())?;
+    let (_, old) = batcher.submit_retained(Submission::new(tokens(&[7; 8]), 1))?;
     while !batcher.is_idle() {
         batcher.step().await?;
     }
@@ -1287,7 +1295,7 @@ async fn early_backup_retries_unchanged_boundary_after_backing_release() -> Resu
     assert_eq!(store.usage().retained_bytes, 512);
 
     let prompt = tokens(&[1, 2, 3, 4, 5, 6, 7, 1]);
-    batcher.submit_retained(prompt.clone(), 1, Sampling::default())?;
+    batcher.submit_retained(Submission::new(prompt.clone(), 1))?;
     while !batcher.is_idle() {
         batcher.step().await?;
     }
@@ -1354,7 +1362,7 @@ async fn early_backup_batcher(
     .await?;
     batcher.set_backing_store(store)?;
     let prompt = tokens(&[1, 2, 3, 4, 5, 6, 7, 1]);
-    batcher.submit_retained(prompt.clone(), 1, Sampling::default())?;
+    batcher.submit_retained(Submission::new(prompt.clone(), 1))?;
     while !batcher.is_idle() {
         batcher.step().await?;
     }
@@ -1544,11 +1552,11 @@ async fn host_live_import_falls_back_to_all_resident_promises() -> Result<()> {
         NonZeroUsize::new(2).unwrap(),
     )
     .await?;
-    let old = batcher.submit(tokens(&[4, 5]), 5)?;
+    let old = batcher.submit(Submission::new(tokens(&[4, 5]), 5))?;
     assert_eq!(batcher.step().await?.tokens.len(), 1);
     let checkpoint = batcher.export_request(old, 1, &()).await?;
     assert!(batcher.cancel(old));
-    batcher.submit(tokens(&[1, 2]), 5)?;
+    batcher.submit(Submission::new(tokens(&[1, 2]), 5))?;
     batcher.step().await?;
     let before = batcher.decoder.usage();
     let error = batcher.import_request(&checkpoint).await.unwrap_err();
@@ -1590,8 +1598,8 @@ async fn preservation_service_quanta_rotate_and_new_arrivals_cannot_starve_waite
             max_batch_tokens: 1,
             ..Default::default()
         })?;
-        batcher.submit(tokens(&[1, 2, 3]), 6)?;
-        batcher.submit(tokens(&[4, 5, 6]), 6)?;
+        batcher.submit(Submission::new(tokens(&[1, 2, 3]), 6))?;
+        batcher.submit(Submission::new(tokens(&[4, 5, 6]), 6))?;
         while !batcher.is_idle() {
             assert!(batcher.step().await?.failed.is_empty());
         }
@@ -1619,11 +1627,11 @@ async fn preservation_service_quanta_rotate_and_new_arrivals_cannot_starve_waite
             max_batch_tokens: 1,
             ..Default::default()
         })?;
-        batcher.submit(tokens(&[1, 2, 3]), 6)?;
+        batcher.submit(Submission::new(tokens(&[1, 2, 3]), 6))?;
         batcher.step().await?;
         batcher.step().await?;
         for _ in 0..4 {
-            let short = batcher.submit(tokens(&[4]), 1)?;
+            let short = batcher.submit(Submission::new(tokens(&[4]), 1))?;
             let mut done = false;
             for _ in 0..20 {
                 let step = batcher.step().await?;
@@ -1663,8 +1671,8 @@ async fn preservation_ready_lane_computes_during_a_blocked_restore() -> Result<(
         if mode == CacheMode::Disk {
             batcher.set_backing_store(BackingStore::disk(directory.config(8192)).await?)?;
         }
-        batcher.submit(tokens(&[1, 2, 3]), 4)?;
-        let other = batcher.submit(tokens(&[4, 5, 6]), 4)?;
+        batcher.submit(Submission::new(tokens(&[1, 2, 3]), 4))?;
+        let other = batcher.submit(Submission::new(tokens(&[4, 5, 6]), 4))?;
         assert_eq!(batcher.step().await?.processed_tokens, 4);
         batcher.decoder.offload(0).await?;
         let pause = std::rc::Rc::new(super::super::state::RestorePause::default());

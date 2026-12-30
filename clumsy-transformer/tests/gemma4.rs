@@ -11,6 +11,7 @@ use clumsy_nn::{
     SourceArchive,
     Tensor,
 };
+use clumsy_transformer::decoder::Submission;
 use clumsy_transformer::decoder::{
     DecoderConfig,
     LaneInput,
@@ -147,7 +148,7 @@ async fn published_assistant_rejects_and_continues() -> Result<()> {
         let mut generator = model.into_generator(NonZeroUsize::new(48).unwrap())?;
         let (mut proposed, mut accepted) = (0, 0);
         for (i, &(prompt, correction)) in cases.iter().enumerate() {
-            let id = generator.submit(prompt.iter().copied().map(U24::new).collect(), 24)?;
+            let id = generator.submit(Submission::new(prompt.iter().copied().map(U24::new).collect(), 24))?;
             let mut stream = Vec::new();
             while !generator.is_idle() {
                 let step = generator.step().await?;

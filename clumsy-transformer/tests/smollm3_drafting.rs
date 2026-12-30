@@ -18,6 +18,7 @@ use clumsy_nn::{
     VarBuilder,
     VarStore,
 };
+use clumsy_transformer::decoder::Submission;
 use clumsy_transformer::{
     AutoTransformerModel,
     DraftOptions,
@@ -85,7 +86,7 @@ async fn check(
             .into_generator((max_seq_len as usize).try_into()?)?;
         let (mut proposed, mut accepted, mut rejected_rounds, mut partial) = (0, 0, 0, 0);
         for (i, prompt) in prompts.iter().enumerate() {
-            generator.submit(prompt.iter().copied().map(U24::new).collect(), limit)?;
+            generator.submit(Submission::new(prompt.iter().copied().map(U24::new).collect(), limit))?;
             let mut stream = Vec::new();
             while !generator.is_idle() {
                 let step = generator.step().await?;
@@ -276,7 +277,7 @@ async fn drafts(model: AutoTransformerModel) -> Result<bool> {
     let mut generator = model
         .without_eos_stops()
         .into_generator(NonZeroUsize::new(16).unwrap())?;
-    generator.submit([1, 7, 13, 4, 9].map(U24::new).to_vec(), 6)?;
+    generator.submit(Submission::new([1, 7, 13, 4, 9].map(U24::new).to_vec(), 6))?;
     let (mut emitted, mut drafted) = (false, false);
     while !generator.is_idle() {
         let step = generator.step().await?;

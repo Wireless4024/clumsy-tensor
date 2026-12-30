@@ -42,10 +42,10 @@ async fn live_run<M: TokenModel>(
     let sampling = Sampling::new(0.8, 1., Some(42))?;
     let ids = [
         batcher
-            .submit_retained([1, 4, 7].map(U24::new).to_vec(), 6, sampling)?
+            .submit_retained(Submission::new([1, 4, 7].map(U24::new).to_vec(), 6).with_sampling(sampling))?
             .0,
         batcher
-            .submit_retained([3, 5, 9].map(U24::new).to_vec(), 6, sampling)?
+            .submit_retained(Submission::new([3, 5, 9].map(U24::new).to_vec(), 6).with_sampling(sampling))?
             .0,
     ];
     batcher.force_tokens(ids[0], &[7, 8, 9, 10, 11].map(U24::new))?;
@@ -189,19 +189,19 @@ async fn policy_run<M: TokenModel>(
         batcher.set_backing_store(crate::decoder::BackingStore::disk(directory.config(1024 * 1024)).await?)?;
     }
     let queue = batcher.decoder.cache.storage().transfer_queue()?;
-    let warm = batcher.submit([20, 20, 20].map(U24::new).to_vec(), 2)?;
+    let warm = batcher.submit(Submission::new([20, 20, 20].map(U24::new).to_vec(), 2))?;
     batcher.force_tokens(warm, &[21, 22].map(U24::new))?;
     while !batcher.is_idle() {
         batcher.step().await?;
     }
     let start_stats = queue.stats();
     let prompt = [1, 4, 7, 3, 9, 5, 6, 8].map(U24::new).to_vec();
-    let (old, context) = batcher.submit_retained(prompt.clone(), 1, Sampling::default())?;
+    let (old, context) = batcher.submit_retained(Submission::new(prompt.clone(), 1))?;
     batcher.force_tokens(old, &[U24::new(23)])?;
     while !batcher.is_idle() {
         batcher.step().await?;
     }
-    let current = batcher.submit([10, 11, 12].map(U24::new).to_vec(), 6)?;
+    let current = batcher.submit(Submission::new([10, 11, 12].map(U24::new).to_vec(), 6))?;
     batcher.force_tokens(current, &[13, 14, 15, 16, 17].map(U24::new))?;
     let submitted = Instant::now();
     let mut first = None;
@@ -245,7 +245,7 @@ async fn policy_run<M: TokenModel>(
         let mut continuation = prompt;
         continuation.push(U24::new(18));
         assert!(matches!(
-            batcher.resume_context(context, continuation, 1, Sampling::default())?,
+            batcher.resume_context(context, Submission::new(continuation, 1))?,
             ResumeContext::Submitted(_)
         ));
         let start = Instant::now();

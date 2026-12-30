@@ -487,7 +487,7 @@ projected Qwen features:
 
 ```rust,ignore
 use anyhow::Context;
-use clumsy_transformer::{ImageFeatures, qwen::qwen3_5};
+use clumsy_transformer::{ImageFeatures, decoder::Submission, qwen::qwen3_5};
 
 let config = model.config().downcast_ref::<qwen3_5::Config>()
     .context("expected Qwen3.5")?;
@@ -496,15 +496,16 @@ let prompt = config.prepare_prompt(tokens, vec![qwen3_5::Image {
     grid_thw: [1, patch_grid_height, patch_grid_width],
 }])?;
 let mut generator = model.into_generator(std::num::NonZeroUsize::new(64).unwrap())?;
-let request = generator.submit_prepared(prompt, 128)?;
+let request = generator.submit(Submission::prepared(prompt, 128))?;
 // Drive generator.step().await? as for a text request.
 ```
 
-`forward_prepared(&prompt, Logits)` evaluates a fresh sequence. For manual cached
+With `clumsy_transformer::TransformerModel` in scope, `model.forward_prepared(&prompt, logits)`
+evaluates a fresh sequence. For manual cached
 execution, pass `PreparedLaneInput { lane, input: prompt.chunk(range)? }` to
 `append_prepared`; `prompt.full()` selects the whole prompt. Both concrete and
-Auto sessions return final-token logits from `forward_prepared(chunk)`. On a
-concrete session, use `forward_prepared_with(chunk, Logits::All)` for every row.
+Auto sessions return final-token logits from `append_prepared(chunk)`. On a
+concrete session, use `append_prepared_with(chunk, Logits::All)` for every row.
 Later ordinary text appends keep the lane's prepared
 position context. See [prepared lane ownership](decoding.md#prepared-prompt-ownership)
 for reset, fork, cancellation and memory accounting.
@@ -855,13 +856,15 @@ where a redirect hides Hub metadata rely on the client's own checks. The default
 client and repository. The application can keep using Clumsy's owned local runtime:
 
 ```rust,ignore
+use clumsy_transformer::decoder::Submission;
+
 let model = AutoTransformerModel::from_pretrained(
     "Qwen/Qwen3.5-0.8B",
     Device::Cpu,
     DecoderConfig { lane_count: 1, max_seq_len: 1024, ..Default::default() },
 ).await?;
 let mut generator = model.into_generator(std::num::NonZeroUsize::new(32).unwrap())?;
-let request_id = generator.submit(prompt_token_ids, 128)?;
+let request_id = generator.submit(Submission::new(prompt_token_ids, 128))?;
 while !generator.is_idle() {
     let step = generator.step().await?;
     for token in step.tokens {
@@ -1013,8 +1016,8 @@ All IDs must fit the model vocabulary. Explicit `from_archive` loads and direct
 release the completed lane through decoder reset. Opt-in retained prepared
 submissions instead preserve it for a compatible next turn.
 
-`submit` remains greedy; use
-`submit_with_sampling` for per-request sampling. `PretrainedSource::load_sampling_hints()`
+Submissions default to greedy decoding. Use `submission.with_sampling(sampling)`
+for per-request sampling. `PretrainedSource::load_sampling_hints()`
 returns optional `SamplingHints` (`do_sample`, `temperature`, `top_p`) without
 loading weights. Native exports carry these values with the model, independently
 of neighboring HF files. The inference service can

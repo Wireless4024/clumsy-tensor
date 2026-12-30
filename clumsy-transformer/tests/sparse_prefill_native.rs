@@ -29,6 +29,7 @@ use clumsy_tensor::{
     },
     without_tuning,
 };
+use clumsy_transformer::decoder::Submission;
 use clumsy_transformer::{
     AutoGenerator,
     AutoTransformerModel,
@@ -149,7 +150,7 @@ async fn append(model: &mut AutoTransformerModel, tokens: &[U24]) -> Result<Vec<
 }
 async fn generate(generator: &mut AutoGenerator, device: &Device, prompt: &[U24]) -> Result<f64> {
     generator.evict_prefix(prompt, 0);
-    generator.submit(prompt.to_vec(), 1)?;
+    generator.submit(Submission::new(prompt.to_vec(), 1))?;
     device.synchronize().await?;
     let started = Instant::now();
     let (mut processed, mut emitted) = (0, 0);

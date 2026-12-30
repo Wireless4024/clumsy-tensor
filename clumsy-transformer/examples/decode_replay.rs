@@ -15,6 +15,7 @@ use clumsy_tensor::{
     do_tuning,
     without_tuning,
 };
+use clumsy_transformer::decoder::Submission;
 use clumsy_transformer::{
     AutoGenerator,
     decoder::{
@@ -123,7 +124,7 @@ async fn run(
     args: &Args,
 ) -> Result<Vec<Sample>> {
     let prompt = fixture::prompt(args.prompt_tokens.get(), 11);
-    generator.submit(prompt.clone(), args.new_tokens)?;
+    generator.submit(Submission::new(prompt.clone(), args.new_tokens))?;
     device.synchronize().await?;
     let before = tuning_counts();
     let mut samples = Vec::new();

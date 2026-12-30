@@ -6,6 +6,7 @@ use clumsy_tensor::autograd::{
 };
 use clumsy_tensor::bytes::to_le_bytes;
 use clumsy_tensor::operation::creation;
+use clumsy_transformer::decoder::Submission;
 #[path = "support/metrics.rs"]
 mod metrics;
 #[path = "support/peft.rs"]
@@ -864,7 +865,7 @@ async fn check_text_sft_adapters(format: clumsy_tensor::QuantizedFormat) -> Resu
         let mut generator = model
             .without_eos_stops()
             .into_generator(NonZeroUsize::new(16).unwrap())?;
-        generator.submit(tokens[..2].to_vec(), 6)?;
+        generator.submit(Submission::new(tokens[..2].to_vec(), 6))?;
         let mut generated = Vec::new();
         while !generator.is_idle() {
             let step = generator.step().await?;

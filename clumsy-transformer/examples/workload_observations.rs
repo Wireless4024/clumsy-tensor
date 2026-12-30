@@ -13,6 +13,7 @@ use clumsy_tensor::{
     do_tuning,
     without_tuning,
 };
+use clumsy_transformer::decoder::Submission;
 use clumsy_transformer::decoder::workload::{
     PreparationBudget,
     SeedReservation,
@@ -40,7 +41,7 @@ async fn main() -> Result<()> {
     model.set_workload_observer(Some(observer.clone()))?;
     let mut generator = model.into_generator(NonZeroUsize::new(8).unwrap())?;
     for length in [3, 7] {
-        let request = generator.submit(vec![U24::new(1); length], 3)?;
+        let request = generator.submit(Submission::new(vec![U24::new(1); length], 3))?;
         generator.force_tokens(request, &[U24::new(4), U24::new(5), U24::new(6)])?;
     }
     do_tuning(TuningLevel::Heuristic, || async {

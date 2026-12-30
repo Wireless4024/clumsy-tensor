@@ -761,7 +761,7 @@ impl<M: Module> TokenModel for Model<M> {
                         false,
                     );
                     let logits = self
-                        .forward_prepared(
+                        .forward_hidden(
                             cache,
                             bindings.hidden.to_tensor(),
                             &bindings.batches,
@@ -825,7 +825,7 @@ impl<M: Module> Model<M> {
         } else {
             None
         };
-        self.forward_prepared(cache, hidden, &batches, &rotary, last.as_ref(), observe)
+        self.forward_hidden(cache, hidden, &batches, &rotary, last.as_ref(), observe)
             .await
     }
 }
@@ -883,7 +883,7 @@ impl<M: Module> Model<M> {
             replay: Default::default(),
         })
     }
-    async fn forward_prepared(
+    async fn forward_hidden(
         &self,
         cache: &mut Cache,
         mut hidden: Tensor,

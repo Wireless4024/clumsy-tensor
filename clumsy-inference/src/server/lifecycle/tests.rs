@@ -1,5 +1,6 @@
 use super::*;
 use crate::server::tests::service;
+use clumsy_transformer::decoder::Submission;
 
 mod cache_modes;
 
@@ -208,7 +209,7 @@ async fn fifo_resident_release_checks_idle_without_creating_a_host_checkpoint() 
     let recipe = cpu_recipe(&service, &path, None).await?;
     *service.reload.borrow_mut() = Some(recipe.clone());
     let (mut generator, receiver) = recipe.load(&service).await?;
-    let (_, context) = generator.submit_retained(vec![U24::new(1); 8], 1, Sampling::default())?;
+    let (_, context) = generator.submit_retained(Submission::new(vec![U24::new(1); 8], 1))?;
     while !generator.is_idle() {
         generator.step().await?;
     }
@@ -255,7 +256,7 @@ async fn fifo_snapshot_denial_preserves_ready_text_without_allocating_host_state
     let recipe = cpu_recipe(&service, &path, None).await?;
     let (mut generator, receiver) = recipe.load(&service).await?;
     let prompt = vec![U24::new(1); 8];
-    let (_, context) = generator.submit_retained(prompt.clone(), 1, Sampling::default())?;
+    let (_, context) = generator.submit_retained(Submission::new(prompt.clone(), 1))?;
     while !generator.is_idle() {
         generator.step().await?;
     }
@@ -318,7 +319,7 @@ async fn fifo_deleted_session_releases_checkpoint_published_before_its_turn() ->
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../clumsy-transformer/tests/fixtures/generated/smollm3");
     let recipe = cpu_recipe(&service, &path, None).await?;
     let (mut generator, _receiver) = recipe.load(&service).await?;
-    let (_, context) = generator.submit_retained(vec![U24::new(1); 8], 1, Sampling::default())?;
+    let (_, context) = generator.submit_retained(Submission::new(vec![U24::new(1); 8], 1))?;
     while !generator.is_idle() {
         generator.step().await?;
     }
@@ -362,7 +363,7 @@ async fn fifo_cancelled_restore_can_retry_before_driver_reaps_its_worker() -> Re
     *service.reload.borrow_mut() = Some(recipe.clone());
     let (mut generator, _receiver) = recipe.load(&service).await?;
     let prompt = vec![U24::new(1); 8];
-    let (_, context) = generator.submit_retained(prompt.clone(), 1, Sampling::default())?;
+    let (_, context) = generator.submit_retained(Submission::new(prompt.clone(), 1))?;
     while !generator.is_idle() {
         generator.step().await?;
     }

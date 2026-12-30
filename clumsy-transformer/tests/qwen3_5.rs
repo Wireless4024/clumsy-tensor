@@ -34,6 +34,7 @@ use clumsy_tensor::operation::reduction::{
     extreme_index,
     extreme_index_on_owner,
 };
+use clumsy_transformer::decoder::Submission;
 use clumsy_transformer::decoder::{
     DecoderConfig,
     KvFormat,
@@ -1562,7 +1563,7 @@ async fn fp8_verification_rejects_direct_blocks_and_generation_uses_single_steps
         let mut generator = model
             .without_eos_stops()
             .into_generator(NonZeroUsize::new(4).unwrap())?;
-        generator.submit(tokens.to_vec(), 5)?;
+        generator.submit(Submission::new(tokens.to_vec(), 5))?;
         let mut emitted = 0;
         while !generator.is_idle() {
             let step = generator.step().await?;
@@ -1589,7 +1590,6 @@ async fn check_mtp_generation(device: Device, kv_format: Option<KvFormat>) -> Re
     use clumsy_transformer::decoder::{
         FinishReason,
         ResumeContext,
-        Sampling,
     };
     use clumsy_transformer::{
         DraftOptions,
@@ -1643,7 +1643,7 @@ async fn check_mtp_generation(device: Device, kv_format: Option<KvFormat>) -> Re
         for limit in limits {
             match context {
                 None => {
-                    let (request, retained) = generator.submit_retained(tokens.clone(), limit, Sampling::default())?;
+                    let (request, retained) = generator.submit_retained(Submission::new(tokens.clone(), limit))?;
                     if single_first {
                         generator.single_steps(request)?;
                     }
@@ -1654,7 +1654,7 @@ async fn check_mtp_generation(device: Device, kv_format: Option<KvFormat>) -> Re
                         let stats = generator.replay_stats();
                         ensure!(stats.replays > 0, "first turn did not replay: {stats:?}");
                     }
-                    let resumed = generator.resume_context(context, tokens.clone(), limit, Sampling::default())?;
+                    let resumed = generator.resume_context(context, Submission::new(tokens.clone(), limit))?;
                     ensure!(
                         matches!(resumed, ResumeContext::Submitted(_)),
                         "context was not resumed: {resumed:?}"
@@ -1827,7 +1827,7 @@ async fn external_qwen35_drafted_generation_keeps_the_greedy_tokens() -> Result<
         // The first pass warms kernels and recordings.
         for repeat in 0..=REPEATS {
             for (name, prompt) in &prompts {
-                generator.submit(prompt.iter().copied().map(U24::new).collect(), TOKENS)?;
+                generator.submit(Submission::new(prompt.iter().copied().map(U24::new).collect(), TOKENS))?;
                 let mut tokens = Vec::new();
                 let mut rounds = 0;
                 let mut start = None;
@@ -1971,7 +1971,7 @@ async fn check_dspark_generation(device: Device, format: KvFormat) -> Result<()>
         let mut generator = model
             .without_eos_stops()
             .into_generator(NonZeroUsize::new(128).unwrap())?;
-        generator.submit(prompt.iter().copied().map(U24::new).collect(), TOKENS)?;
+        generator.submit(Submission::new(prompt.iter().copied().map(U24::new).collect(), TOKENS))?;
         let (mut tokens, mut emitted) = (Vec::new(), Vec::new());
         while !generator.is_idle() {
             let step = generator.step().await?;

@@ -10,6 +10,7 @@ use clumsy_nn::{
     SourceArchive,
     Tensor,
 };
+use clumsy_transformer::TransformerModel;
 use clumsy_transformer::{
     AutoTransformerModel,
     Logits,

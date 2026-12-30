@@ -1,4 +1,5 @@
 use super::*;
+use clumsy_transformer::decoder::Submission;
 use clumsy_transformer::decoder::{
     CacheMode,
     DiskCacheConfig,
@@ -55,7 +56,7 @@ async fn fifo_disk_cancelled_and_failed_reload_preserves_checkpoint_for_retry() 
     *service.reload.borrow_mut() = Some(recipe.clone());
     let (mut generator, receiver) = recipe.load(&service).await?;
     let prompt = vec![U24::new(1); 8];
-    let (_, context) = generator.submit_retained(prompt.clone(), 1, Sampling::default())?;
+    let (_, context) = generator.submit_retained(Submission::new(prompt.clone(), 1))?;
     while !generator.is_idle() {
         generator.step().await?;
     }

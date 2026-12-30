@@ -134,7 +134,7 @@ async fn decoder<M: TokenModel + TransformerModel>(
         cpu,
     )
     .await?;
-    let cached = session.forward_prepared_with(prompt.full(), Logits::All).await?;
+    let cached = session.append_prepared_with(prompt.full(), Logits::All).await?;
     compare(&cached, &first, Budget::Exact, "full/cached prefill", false).await?;
     let next = session.forward_with(&reference.continuation, Logits::All).await?;
     let expected_next = expected

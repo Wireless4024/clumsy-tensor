@@ -7,6 +7,7 @@ use clumsy_tensor::bytes::{
     from_le_bytes,
     to_le_bytes,
 };
+use clumsy_transformer::decoder::Submission;
 mod fixtures;
 #[path = "support/peft.rs"]
 mod peft;
@@ -834,7 +835,7 @@ async fn generate(model: AutoTransformerModel, prompt: &[U24]) -> Result<(Vec<U2
     let mut generator = model
         .without_eos_stops()
         .into_generator(NonZeroUsize::new(16).unwrap())?;
-    generator.submit(prompt.to_vec(), 6)?;
+    generator.submit(Submission::new(prompt.to_vec(), 6))?;
     let mut generated = Vec::new();
     while !generator.is_idle() {
         let step = generator.step().await?;

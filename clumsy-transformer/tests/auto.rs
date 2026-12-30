@@ -11,6 +11,7 @@ use clumsy_tensor::operation::reduction::{
     Extremum,
     extreme_index,
 };
+use clumsy_transformer::decoder::Submission;
 use clumsy_transformer::decoder::{
     Admission,
     CacheBudget,
@@ -218,7 +219,7 @@ async fn shared_byte_budget_matches_independent_generation() -> Result<()> {
     let forced = [[7, 8, 9], [10, 11, 12]].map(|values| values.map(U24::new));
     let mut expected = vec![Vec::new(), Vec::new()];
     for index in 0..2 {
-        let id = reference.submit(prompts[index].clone(), 4)?;
+        let id = reference.submit(Submission::new(prompts[index].clone(), 4))?;
         reference.force_tokens(id, &forced[index])?;
         while !reference.is_idle() {
             let step = reference.step().await?;
@@ -247,15 +248,15 @@ async fn shared_byte_budget_matches_independent_generation() -> Result<()> {
         ..Default::default()
     })?;
     let ids = [
-        batcher.submit(prompts[0].clone(), 4)?,
-        batcher.submit(prompts[1].clone(), 4)?,
+        batcher.submit(Submission::new(prompts[0].clone(), 4))?,
+        batcher.submit(Submission::new(prompts[1].clone(), 4))?,
     ];
     for index in 0..2 {
         batcher.force_tokens(ids[index], &forced[index])?;
     }
     assert!(matches!(
         batcher
-            .submit(vec![U24::new(1); 7], 1)
+            .submit(Submission::new(vec![U24::new(1); 7], 1))
             .unwrap_err()
             .downcast_ref::<CapacityError>(),
         Some(CapacityError::Impossible { .. })
@@ -1312,8 +1313,8 @@ async fn auto_generation_reuses_the_loaded_decoder_and_reports_actual_prefix_hit
     let mut generator = model.into_generator(NonZeroUsize::new(2).unwrap())?;
     assert_eq!(generator.cache_usage().allocated_bytes, before.allocated_bytes);
     assert_eq!(generator.cache_usage().cached_blocks, before.cached_blocks);
-    let active = generator.submit(prompt.clone(), 4)?;
-    let queued = generator.submit(prompt.clone(), 4)?;
+    let active = generator.submit(Submission::new(prompt.clone(), 4))?;
+    let queued = generator.submit(Submission::new(prompt.clone(), 4))?;
     assert!(generator.cancel(queued));
     let first = generator.step().await?;
     assert_eq!(
@@ -1330,7 +1331,7 @@ async fn auto_generation_reuses_the_loaded_decoder_and_reports_actual_prefix_hit
     assert!(!generator.cancel(active));
     assert!(generator.is_idle());
     assert_eq!(generator.cache_usage().live_blocks, 0);
-    let request = generator.submit(prompt[..5].to_vec(), 2)?;
+    let request = generator.submit(Submission::new(prompt[..5].to_vec(), 2))?;
     let first = generator.step().await?;
     assert_eq!(
         first.admitted,
@@ -1350,12 +1351,12 @@ async fn auto_generation_reuses_the_loaded_decoder_and_reports_actual_prefix_hit
     // Compare the same seeded request alone and beside a cancelled greedy lane.
     let sampling = clumsy_transformer::decoder::Sampling::new(1., 0.9, Some(17))?;
     let mut solo = Vec::new();
-    generator.submit_with_sampling(prompt[..5].to_vec(), 4, sampling)?;
+    generator.submit(Submission::new(prompt[..5].to_vec(), 4).with_sampling(sampling))?;
     while !generator.is_idle() {
         solo.extend(generator.step().await?.tokens.into_iter().map(|event| event.token));
     }
-    let greedy = generator.submit(prompt[..5].to_vec(), 4)?;
-    let seeded = generator.submit_with_sampling(prompt[..5].to_vec(), 4, sampling)?;
+    let greedy = generator.submit(Submission::new(prompt[..5].to_vec(), 4))?;
+    let seeded = generator.submit(Submission::new(prompt[..5].to_vec(), 4).with_sampling(sampling))?;
     let mut mixed = Vec::new();
     while !generator.is_idle() {
         for event in generator.step().await?.tokens {
@@ -1438,7 +1439,7 @@ async fn check_generation_lifecycle(name: &str, architecture: &str) -> Result<()
         .into_generator(NonZeroUsize::new(2).unwrap())?;
     let allocated = generator.cache_usage().allocated_bytes;
     for _ in 0..2 {
-        let request = generator.submit(prompts[0].clone(), 4)?;
+        let request = generator.submit(Submission::new(prompts[0].clone(), 4))?;
         for chunk in 0..2 {
             let step = generator.step().await?;
             assert_eq!(step.processed_tokens, 2);
@@ -1471,9 +1472,9 @@ async fn check_generation_lifecycle(name: &str, architecture: &str) -> Result<()
         .find(|token| expected.iter().all(|tokens| !tokens.contains(token)))
         .unwrap();
     let mut generator = load(eos.get()).await?.into_generator(NonZeroUsize::new(2).unwrap())?;
-    let cancelled = generator.submit(prompts[0].clone(), 2)?;
-    let survivor = generator.submit(prompts[1].clone(), 2)?;
-    let queued = generator.submit(prompts[0].clone(), 2)?;
+    let cancelled = generator.submit(Submission::new(prompts[0].clone(), 2))?;
+    let survivor = generator.submit(Submission::new(prompts[1].clone(), 2))?;
+    let queued = generator.submit(Submission::new(prompts[0].clone(), 2))?;
     assert!(generator.cancel(queued));
     let step = generator.step().await?;
     assert_eq!(
@@ -1495,7 +1496,7 @@ async fn check_generation_lifecycle(name: &str, architecture: &str) -> Result<()
     assert!(step.tokens.is_empty());
     assert!(generator.cancel(cancelled));
     assert!(!generator.cancel(cancelled));
-    let restarted = generator.submit(prompts[0].clone(), 2)?;
+    let restarted = generator.submit(Submission::new(prompts[0].clone(), 2))?;
     let mut actual = Vec::new();
     for tick in 0..4 {
         let step = generator.step().await?;
@@ -1723,10 +1724,7 @@ async fn lane_allocation_and_host_limits_fail_without_discarding_state() -> Resu
 #[clumsy_compute_macros::test]
 #[ignore = "generated HF fixtures: see clumsy-transformer/MANUAL_TESTS.md"]
 async fn detached_qwen_text_checkpoint_reloads_bf16_and_q8_recurrent_state() -> Result<()> {
-    use clumsy_transformer::decoder::{
-        ResumeContext,
-        Sampling,
-    };
+    use clumsy_transformer::decoder::ResumeContext;
     async fn finish(generator: &mut clumsy_transformer::AutoGenerator) -> Result<(Vec<U24>, Vec<u32>)> {
         let mut tokens = Vec::new();
         let mut cached = Vec::new();
@@ -1763,14 +1761,14 @@ async fn detached_qwen_text_checkpoint_reloads_bf16_and_q8_recurrent_state() -> 
             AutoTransformerModel::load_with_options(fixture("qwen3_5"), device.clone(), options.clone())
                 .await?
                 .into_generator(NonZeroUsize::new(2).unwrap())?;
-        let (_, reference_context) = reference.submit_retained(prompt.clone(), 4, Sampling::default())?;
+        let (_, reference_context) = reference.submit_retained(Submission::new(prompt.clone(), 4))?;
         let reference_first = finish(&mut reference).await?.0;
         let checkpoint = {
             let mut source = plan
                 .load(device.clone())
                 .await?
                 .into_generator(NonZeroUsize::new(2).unwrap())?;
-            let (_, context) = source.submit_retained_with_checkpoint(prompt, 3, 4, Sampling::default())?;
+            let (_, context) = source.submit_retained(Submission::new(prompt, 4).with_checkpoint(Some(3)))?;
             assert_eq!(finish(&mut source).await?.0, reference_first);
             source.export_context(context).await?.unwrap()
         };
@@ -1799,10 +1797,10 @@ async fn detached_qwen_text_checkpoint_reloads_bf16_and_q8_recurrent_state() -> 
         let mut continuation = checkpoint.tokens().to_vec();
         continuation.extend([U24::new(6), U24::new(11)]);
         assert!(matches!(
-            restored.resume_context(context, continuation.clone(), 6, Sampling::default())?,
+            restored.resume_context(context, Submission::new(continuation.clone(), 6))?,
             ResumeContext::Submitted(_)
         ));
-        reference.resume_context(reference_context, continuation, 6, Sampling::default())?;
+        reference.resume_context(reference_context, Submission::new(continuation, 6))?;
         let actual = finish(&mut restored).await?;
         let expected = finish(&mut reference).await?;
         assert_eq!(actual, expected, "{format}");
@@ -1814,10 +1812,10 @@ async fn detached_qwen_text_checkpoint_reloads_bf16_and_q8_recurrent_state() -> 
         let context = restored.import_context(&checkpoint).await?;
         let rewritten = [1, 4, 7, 6, 11].map(U24::new).to_vec();
         assert!(matches!(
-            restored.resume_context_with_checkpoint(context, rewritten.clone(), 4, 4, Sampling::default())?,
+            restored.resume_context(context, Submission::new(rewritten.clone(), 4).with_checkpoint(Some(4)))?,
             ResumeContext::Submitted(_)
         ));
-        reference.submit(rewritten, 4)?;
+        reference.submit(Submission::new(rewritten, 4))?;
         let (actual, cached) = finish(&mut restored).await?;
         assert_eq!(actual, finish(&mut reference).await?.0, "{format}");
         assert_eq!(cached, [3]);

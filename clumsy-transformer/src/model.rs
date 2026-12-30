@@ -14,7 +14,7 @@ use crate::decoder::{
     ReplayStats,
     RequestId,
     ResumeContext,
-    Sampling,
+    Submission,
     TokenModel,
 };
 use crate::image::{
@@ -76,6 +76,8 @@ pub(crate) mod gguf;
 mod loading;
 mod registry;
 mod runtime;
+type ModelFuture<'a, T> = std::pin::Pin<Box<dyn Future<Output = Result<T>> + 'a>>;
+
 pub use loading::ResidentOptions;
 pub(crate) use loading::{
     ComponentWeights,
@@ -887,9 +889,6 @@ impl AutoTransformerModel {
         self.workload = observer;
         Ok(())
     }
-    pub async fn forward_prepared(&self, prompt: &PreparedPrompt, logits: Logits) -> Result<Tensor> {
-        TransformerModel::forward_prepared(self, prompt, logits).await
-    }
     /// The allocated lanes' settings, with `max_host_bytes` resolved to
     /// `CacheBudget::Bytes` (zero for Resident). A format reset resolves the
     /// original request again. Returns an error when no lanes were configured.
@@ -1089,11 +1088,11 @@ impl AutoGenerator {
     pub fn has_maintenance(&self) -> bool {
         self.inner.has_maintenance()
     }
-    pub async fn maintenance(&mut self) -> Result<()> {
-        self.inner.maintenance().await
+    pub fn maintenance(&mut self) -> impl Future<Output = Result<()>> {
+        self.inner.maintenance()
     }
-    pub async fn quiesce(&mut self) -> Result<()> {
-        self.inner.quiesce().await
+    pub fn quiesce(&mut self) -> impl Future<Output = Result<()>> {
+        self.inner.quiesce()
     }
     pub fn set_limits(&mut self, limits: crate::decoder::GenerationLimits) -> Result<()> {
         self.inner.set_limits(limits)
@@ -1118,41 +1117,13 @@ impl AutoGenerator {
     pub fn evict_prefix(&mut self, tokens: &[U24], retain_tokens: usize) -> usize {
         self.inner.evict_prefix(tokens, retain_tokens)
     }
-    pub fn submit(&mut self, prompt: Vec<U24>, max_new_tokens: u32) -> Result<RequestId> {
-        self.submit_with_sampling(prompt, max_new_tokens, Sampling::default())
+    /// Queue an independent text or prepared turn. Defaults to greedy decoding.
+    pub fn submit(&mut self, submission: Submission) -> Result<RequestId> {
+        self.inner.submit(submission)
     }
-    /// Submit an independent sampling stream; `submit` keeps greedy decoding.
-    pub fn submit_with_sampling(
-        &mut self,
-        prompt: Vec<U24>,
-        max_new_tokens: u32,
-        sampling: Sampling,
-    ) -> Result<RequestId> {
-        self.inner.submit(prompt, max_new_tokens, sampling)
-    }
-    pub fn submit_prepared(&mut self, prompt: PreparedPrompt, max_new_tokens: u32) -> Result<RequestId> {
-        self.submit_prepared_with_sampling(prompt, max_new_tokens, Sampling::default())
-    }
-    /// Retain a completed ordinary-text lane for continuation or detached export.
-    pub fn submit_retained(
-        &mut self,
-        prompt: Vec<U24>,
-        max_new_tokens: u32,
-        sampling: Sampling,
-    ) -> Result<(RequestId, GenerationContextId)> {
-        self.inner.submit_retained(prompt, max_new_tokens, sampling)
-    }
-    /// Retain text and optionally save an exact numerical checkpoint before
-    /// the template's generation suffix. See [`Self::resume_context_with_checkpoint`].
-    pub fn submit_retained_with_checkpoint(
-        &mut self,
-        prompt: Vec<U24>,
-        stable_prefix_tokens: usize,
-        max_new_tokens: u32,
-        sampling: Sampling,
-    ) -> Result<(RequestId, GenerationContextId)> {
-        self.inner
-            .submit_retained_with_checkpoint(prompt, stable_prefix_tokens, max_new_tokens, sampling)
+    /// Retain the completed lane for continuation, optionally checkpointing a stable prefix.
+    pub fn submit_retained(&mut self, submission: Submission) -> Result<(RequestId, GenerationContextId)> {
+        self.inner.submit_retained(submission)
     }
     /// Predict total owned host snapshot tensor payload after export, without copying.
     pub fn export_context_host_bytes(&self, context: GenerationContextId) -> Result<Option<u64>> {
@@ -1160,13 +1131,19 @@ impl AutoGenerator {
     }
     /// Export immutable CPU tensors without GPU ownership in the checkpoint.
     /// The source context remains usable until explicitly released or evicted.
-    pub async fn export_context(&mut self, context: GenerationContextId) -> Result<Option<GenerationCheckpoint>> {
-        self.inner.export_context(context).await
+    pub fn export_context(
+        &mut self,
+        context: GenerationContextId,
+    ) -> impl Future<Output = Result<Option<GenerationCheckpoint>>> {
+        self.inner.export_context(context)
     }
     /// Import after reloading the same immutable ModelLoadPlan. Both model
     /// generation and complete numerical representation are validated.
-    pub async fn import_context(&mut self, checkpoint: &GenerationCheckpoint) -> Result<GenerationContextId> {
-        self.inner.import_context(checkpoint).await
+    pub fn import_context<'a>(
+        &'a mut self,
+        checkpoint: &'a GenerationCheckpoint,
+    ) -> impl Future<Output = Result<GenerationContextId>> {
+        self.inner.import_context(checkpoint)
     }
     /// Additional prepared input allocations needed by an import.
     pub fn import_resources<C>(&self, checkpoint: &GenerationCheckpoint<C>) -> Result<clumsy_nn::resource::Bundle> {
@@ -1187,63 +1164,16 @@ impl AutoGenerator {
     }
     /// Restore the core with fresh IDs; the saved caller continuation remains
     /// available by reference even if this operation fails or is cancelled.
-    pub async fn import_request<C>(
-        &mut self,
-        checkpoint: &GenerationCheckpoint<C>,
-    ) -> Result<(RequestId, Option<GenerationContextId>)> {
-        self.inner.import_request(&checkpoint.core).await
+    pub fn import_request<'a, C>(
+        &'a mut self,
+        checkpoint: &'a GenerationCheckpoint<C>,
+    ) -> impl Future<Output = Result<(RequestId, Option<GenerationContextId>)>> {
+        self.inner.import_request(&checkpoint.core)
     }
-    pub fn submit_prepared_with_sampling(
-        &mut self,
-        prompt: PreparedPrompt,
-        max_new_tokens: u32,
-        sampling: Sampling,
-    ) -> Result<RequestId> {
-        self.inner.submit_prepared(prompt, max_new_tokens, sampling)
-    }
-    /// Retain the completed conditioned lane for a later text continuation.
-    pub fn submit_retained_prepared(
-        &mut self,
-        prompt: PreparedPrompt,
-        max_new_tokens: u32,
-        sampling: Sampling,
-    ) -> Result<(RequestId, GenerationContextId)> {
-        self.inner.submit_retained_prepared(prompt, max_new_tokens, sampling)
-    }
-    /// Also retain one image-complete stable prefix, within the decoder's host
-    /// snapshot budget, for templates that later rewrite their assistant preamble.
-    pub fn submit_retained_prepared_with_checkpoint(
-        &mut self,
-        prompt: PreparedPrompt,
-        stable_prefix_tokens: usize,
-        max_new_tokens: u32,
-        sampling: Sampling,
-    ) -> Result<(RequestId, GenerationContextId)> {
-        self.inner
-            .submit_retained_prepared_with_checkpoint(prompt, stable_prefix_tokens, max_new_tokens, sampling)
-    }
-    /// Resume from its complete committed prefix or an exact retained checkpoint.
-    pub fn resume_context(
-        &mut self,
-        context: GenerationContextId,
-        prompt: Vec<U24>,
-        max_new_tokens: u32,
-        sampling: Sampling,
-    ) -> Result<ResumeContext> {
-        self.inner.resume_context(context, prompt, max_new_tokens, sampling)
-    }
-    /// Reuse the complete lane when compatible, otherwise its exact stable
-    /// checkpoint; capture the next supplied boundary as prefill reaches it.
-    pub fn resume_context_with_checkpoint(
-        &mut self,
-        context: GenerationContextId,
-        prompt: Vec<U24>,
-        stable_prefix_tokens: usize,
-        max_new_tokens: u32,
-        sampling: Sampling,
-    ) -> Result<ResumeContext> {
-        self.inner
-            .resume_context_with_checkpoint(context, prompt, stable_prefix_tokens, max_new_tokens, sampling)
+    /// Reuse a compatible completed lane or its stable checkpoint. Supply the
+    /// full rendered tokens, not new projections. A capacity wait leaves the source intact.
+    pub fn resume_context(&mut self, context: GenerationContextId, submission: Submission) -> Result<ResumeContext> {
+        self.inner.resume_context(context, submission)
     }
     pub fn release_context(&mut self, context: GenerationContextId) -> bool {
         self.inner.release_context(context)
@@ -1323,7 +1253,7 @@ impl AutoSession<'_> {
         with_tuning_context(self.tuning.as_ref(), || lanes.append(&inputs, Logits::Last)).await
     }
     /// Append a prepared prefill chunk; return the final-token logits row `[1, vocabulary]`.
-    pub async fn forward_prepared(&mut self, input: PreparedInput<'_>) -> Result<Tensor> {
+    pub async fn append_prepared(&mut self, input: PreparedInput<'_>) -> Result<Tensor> {
         let inputs = [PreparedLaneInput { lane: self.lane, input }];
         let lanes = &mut *self.lanes;
         with_tuning_context(self.tuning.as_ref(), || lanes.append_prepared(&inputs, Logits::Last)).await

@@ -424,7 +424,7 @@ mod tests {
         let foreign = PreparedPrompt::new(prompt.tokens().to_vec(), prompt.0.images.clone(), 9, 4, 2, ())?;
         let allocated = model.1.get();
         let mut session = crate::decoder::ModelSession::new(&model, 8)?;
-        assert!(session.forward_prepared(foreign.full()).await.is_err());
+        assert!(session.append_prepared(foreign.full()).await.is_err());
         assert_eq!(
             model.1.get(),
             allocated,
@@ -490,7 +490,7 @@ mod tests {
         decoder.reset(0)?;
         assert_eq!(Rc::strong_count(&prompt.0), 1);
         let prepared = PreparedPrompt::new([3, 1].map(U24::new).to_vec(), prompt.0.images.clone(), 3, 4, 2, 7u32)?;
-        let logits = session.forward_prepared(prepared.full()).await?;
+        let logits = session.append_prepared(prepared.full()).await?;
         assert_eq!(logits.shape(), [1, 4]);
         let error = session.forward(&[U24::new(3)]).await.unwrap_err();
         assert!(error.to_string().contains("unbound image placeholder"), "{error:#}");

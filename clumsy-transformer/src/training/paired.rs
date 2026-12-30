@@ -5,6 +5,7 @@ use super::{
     PreparedSequence,
     Truncation,
 };
+use crate::TransformerModel;
 use crate::{
     AutoTransformerModel,
     Logits,

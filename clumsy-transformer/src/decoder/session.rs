@@ -115,11 +115,11 @@ impl<'a, M: TokenModel> ModelSession<'a, M> {
             .await
     }
     /// Append a prepared chunk and return the final token's logits.
-    pub async fn forward_prepared(&mut self, input: crate::PreparedInput<'_>) -> Result<Tensor> {
-        self.forward_prepared_with(input, Logits::Last).await
+    pub fn append_prepared(&mut self, input: crate::PreparedInput<'_>) -> impl Future<Output = Result<Tensor>> {
+        self.append_prepared_with(input, Logits::Last)
     }
     /// Append a prepared chunk with the same row selection as [`Self::forward_with`].
-    pub async fn forward_prepared_with(&mut self, input: crate::PreparedInput<'_>, logits: Logits) -> Result<Tensor> {
+    pub async fn append_prepared_with(&mut self, input: crate::PreparedInput<'_>, logits: Logits) -> Result<Tensor> {
         self.model.validate_prompt(input.prompt)?;
         ensure!(
             input.prompt.tokens().len() <= self.context_limit && input.range.start == self.len(),

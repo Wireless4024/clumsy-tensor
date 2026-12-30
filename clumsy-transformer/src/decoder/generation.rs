@@ -37,6 +37,47 @@ use std::{
 };
 mod maintenance;
 
+/// One generation turn. Text and prepared input use the same output policy.
+/// Sampling defaults to greedy; checkpoints are opt-in on retained turns.
+pub struct Submission {
+    prompt: Box<[U24]>,
+    prepared: Option<crate::PreparedPrompt>,
+    max_new_tokens: u32,
+    sampling: Sampling,
+    checkpoint: Option<usize>,
+}
+impl Submission {
+    /// Rendered tokens for a new turn or a continuation of a retained lane.
+    pub fn new(prompt: Vec<U24>, max_new_tokens: u32) -> Self {
+        Self {
+            prompt: prompt.into(),
+            prepared: None,
+            max_new_tokens,
+            sampling: Sampling::default(),
+            checkpoint: None,
+        }
+    }
+    /// Start a new turn with projected inputs. A resume uses the retained
+    /// projections and takes the complete rendered tokens via [`Self::new`].
+    pub fn prepared(prompt: crate::PreparedPrompt, max_new_tokens: u32) -> Self {
+        let tokens = prompt.tokens().to_vec();
+        Self {
+            prepared: Some(prompt),
+            ..Self::new(tokens, max_new_tokens)
+        }
+    }
+    pub fn with_sampling(mut self, sampling: Sampling) -> Self {
+        self.sampling = sampling;
+        self
+    }
+    /// Request a whole-lane checkpoint at a stable, image-complete prefix.
+    /// Only retained turns can use it. Capture is subject to the backing budget.
+    pub fn with_checkpoint(mut self, stable_prefix_tokens: Option<usize>) -> Self {
+        self.checkpoint = stable_prefix_tokens;
+        self
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct RequestId(pub u64);
 /// An optional retained lane, unique across generators in this process.
@@ -506,37 +547,22 @@ impl<'a, M: TokenModel> ContinuousBatcher<'a, M> {
         self.eos_tokens.dedup();
         Ok(())
     }
-    pub fn submit(&mut self, prompt: Vec<U24>, max_new_tokens: u32) -> Result<RequestId> {
-        self.submit_with_sampling(prompt, max_new_tokens, Sampling::default())
+    /// Queue a turn without retaining its lane after completion.
+    pub fn submit(&mut self, submission: Submission) -> Result<RequestId> {
+        ensure!(submission.checkpoint.is_none(), "checkpoint requires a retained turn");
+        self.submit_inner(submission, None)
     }
-    pub fn submit_with_sampling(
-        &mut self,
-        prompt: Vec<U24>,
-        max_new_tokens: u32,
-        sampling: Sampling,
-    ) -> Result<RequestId> {
-        self.submit_inner(prompt, None, max_new_tokens, sampling)
-    }
-    /// Retain completed ordinary text for exact-prefix continuation or export.
-    /// This uses the same bounded lane slots as prepared contexts.
-    pub fn submit_retained(
-        &mut self,
-        prompt: Vec<U24>,
-        max_new_tokens: u32,
-        sampling: Sampling,
-    ) -> Result<(RequestId, GenerationContextId)> {
-        self.submit_retained_inner(prompt, None, None, max_new_tokens, sampling)
-    }
-    /// Also save the complete state at a nonempty prefix of the rendered text.
-    /// Capture is optional and shares the decoder's backing budget.
-    pub fn submit_retained_with_checkpoint(
-        &mut self,
-        prompt: Vec<U24>,
-        stable_prefix_tokens: usize,
-        max_new_tokens: u32,
-        sampling: Sampling,
-    ) -> Result<(RequestId, GenerationContextId)> {
-        self.submit_retained_inner(prompt, None, Some(stable_prefix_tokens), max_new_tokens, sampling)
+    /// Retain the completed lane, including any projected input. The final
+    /// sampled token is not yet committed: resume with the rendered next turn.
+    pub fn submit_retained(&mut self, submission: Submission) -> Result<(RequestId, GenerationContextId)> {
+        Self::validate_checkpoint(
+            submission.prepared.as_ref(),
+            submission.prompt.len(),
+            submission.checkpoint,
+        )?;
+        let context = GenerationContextId::new()?;
+        let id = self.submit_inner(submission, Some(context))?;
+        Ok((id, context))
     }
     /// Predict total owned host snapshot payload after export, without copying.
     /// A missing/evicted handle returns None; a busy context is an error.
@@ -767,98 +793,20 @@ impl<'a, M: TokenModel> ContinuousBatcher<'a, M> {
         self.maintenance.admit(lane);
         Ok((id, context))
     }
-    pub fn submit_prepared(&mut self, prompt: crate::PreparedPrompt, max_new_tokens: u32) -> Result<RequestId> {
-        self.submit_prepared_with_sampling(prompt, max_new_tokens, Sampling::default())
-    }
-    pub fn submit_prepared_with_sampling(
-        &mut self,
-        prompt: crate::PreparedPrompt,
-        max_new_tokens: u32,
-        sampling: Sampling,
-    ) -> Result<RequestId> {
-        self.submit_inner(prompt.tokens().to_vec(), Some(prompt), max_new_tokens, sampling)
-    }
-    /// Retain the completed lane's image context and numerical state. The final
-    /// sampled token is uncommitted; a continuation supplies the actual rendered
-    /// assistant boundary and next turn instead of feeding that token blindly.
-    pub fn submit_retained_prepared(
-        &mut self,
-        prompt: crate::PreparedPrompt,
-        max_new_tokens: u32,
-        sampling: Sampling,
-    ) -> Result<(RequestId, GenerationContextId)> {
-        self.submit_retained_inner(prompt.tokens().to_vec(), Some(prompt), None, max_new_tokens, sampling)
-    }
-    /// Also retain one whole-lane checkpoint at an image-complete, stable prefix
-    /// of this rendered prompt. Prefill stops at the boundary before proceeding;
-    /// capture is optional when the decoder's host snapshot budget is exhausted.
-    pub fn submit_retained_prepared_with_checkpoint(
-        &mut self,
-        prompt: crate::PreparedPrompt,
-        stable_prefix_tokens: usize,
-        max_new_tokens: u32,
-        sampling: Sampling,
-    ) -> Result<(RequestId, GenerationContextId)> {
-        self.submit_retained_inner(
-            prompt.tokens().to_vec(),
-            Some(prompt),
-            Some(stable_prefix_tokens),
-            max_new_tokens,
-            sampling,
-        )
-    }
-    fn submit_retained_inner(
-        &mut self,
-        prompt: Vec<U24>,
-        prepared: Option<crate::PreparedPrompt>,
-        checkpoint: Option<usize>,
-        max_new_tokens: u32,
-        sampling: Sampling,
-    ) -> Result<(RequestId, GenerationContextId)> {
-        Self::validate_checkpoint(prepared.as_ref(), prompt.len(), checkpoint)?;
-        let context = GenerationContextId::new()?;
-        let mut request = self.request(prompt, prepared, max_new_tokens, sampling, Some(context), None)?;
-        request.cursor.checkpoint = checkpoint.filter(|_| self.host_mode());
-        let id = request.id;
-        self.enqueue(request)?;
-        Ok((id, context))
-    }
     /// Resume a completed context only when its committed logical tokens, or its
     /// optional stable checkpoint, exactly prefix the rendered prompt. Incompatibility and validation
     /// failures leave the context untouched. A successful submission checks out
     /// the lane destructively: cancellation releases it, without rolling back to
     /// the preceding turn. A queued or running context is busy and returns an error.
+    /// Prefer the complete lane over an earlier checkpoint. A requested stable
+    /// boundary already passed by that state is not recaptured.
     pub fn resume_context(
         &mut self,
         context: GenerationContextId,
-        prompt: Vec<U24>,
-        max_new_tokens: u32,
-        sampling: Sampling,
+        mut submission: Submission,
     ) -> Result<ResumeContext> {
-        self.resume_context_inner(context, prompt, None, max_new_tokens, sampling)
-    }
-    /// Prefer the complete retained prefix, otherwise resume its exact earlier
-    /// checkpoint when a template changed the assistant tail. Capture a new
-    /// stable boundary as prefill reaches it, replacing the preceding checkpoint.
-    /// A boundary already passed by the preferred completed state is not recaptured.
-    pub fn resume_context_with_checkpoint(
-        &mut self,
-        context: GenerationContextId,
-        prompt: Vec<U24>,
-        stable_prefix_tokens: usize,
-        max_new_tokens: u32,
-        sampling: Sampling,
-    ) -> Result<ResumeContext> {
-        self.resume_context_inner(context, prompt, Some(stable_prefix_tokens), max_new_tokens, sampling)
-    }
-    fn resume_context_inner(
-        &mut self,
-        context: GenerationContextId,
-        prompt: Vec<U24>,
-        checkpoint: Option<usize>,
-        max_new_tokens: u32,
-        sampling: Sampling,
-    ) -> Result<ResumeContext> {
+        ensure!(submission.prepared.is_none(), "resume uses the retained prepared input");
+        let prompt = &submission.prompt;
         ensure!(
             !self.queue.iter().any(|request| request.context == Some(context)),
             "generation context is busy"
@@ -882,20 +830,12 @@ impl<'a, M: TokenModel> ContinuousBatcher<'a, M> {
         } else {
             return Ok(ResumeContext::Incompatible);
         };
-        Self::validate_checkpoint(state.prepared.as_ref(), prompt.len(), checkpoint)?;
+        Self::validate_checkpoint(state.prepared.as_ref(), prompt.len(), submission.checkpoint)?;
         if let Some(prepared) = &state.prepared {
             prepared.validate_supplied_tail(&prompt[consumed..])?;
         }
-        let mut request = self.request(
-            prompt,
-            state.prepared.clone(),
-            max_new_tokens,
-            sampling,
-            Some(context),
-            state.prepared_prefix_at(consumed),
-        )?;
-        request.cursor.consumed = consumed;
-        request.cursor.checkpoint = checkpoint.filter(|&boundary| boundary >= consumed && self.host_mode());
+        submission.prepared = state.prepared.clone();
+        let request = self.request(submission, Some(context), consumed, state.prepared_prefix_at(consumed))?;
         let id = request.id;
         // Immediate resume must not bypass older queued work. A caller holding
         // complete input can submit it through the same FIFO queue instead.
@@ -970,14 +910,9 @@ impl<'a, M: TokenModel> ContinuousBatcher<'a, M> {
         }
         false
     }
-    fn submit_inner(
-        &mut self,
-        prompt: Vec<U24>,
-        prepared: Option<crate::PreparedPrompt>,
-        max_new_tokens: u32,
-        sampling: Sampling,
-    ) -> Result<RequestId> {
-        let request = self.request(prompt, prepared, max_new_tokens, sampling, None, None)?;
+    fn submit_inner(&mut self, submission: Submission, context: Option<GenerationContextId>) -> Result<RequestId> {
+        let max_new_tokens = submission.max_new_tokens;
+        let request = self.request(submission, context, 0, None)?;
         let id = request.id;
         let prompt_tokens = request.cursor.prompt.len();
         self.enqueue(request)?;
@@ -990,13 +925,18 @@ impl<'a, M: TokenModel> ContinuousBatcher<'a, M> {
     }
     fn request(
         &mut self,
-        prompt: Vec<U24>,
-        prepared: Option<crate::PreparedPrompt>,
-        max_new_tokens: u32,
-        sampling: Sampling,
+        submission: Submission,
         context: Option<GenerationContextId>,
+        consumed: usize,
         prepared_prefix: Option<usize>,
     ) -> Result<Request> {
+        let Submission {
+            prompt,
+            prepared,
+            max_new_tokens,
+            sampling,
+            checkpoint,
+        } = submission;
         ensure!(
             !prompt.is_empty() && prompt.len() <= self.decoder.config.max_seq_len as usize,
             "empty or over-context prompt"
@@ -1014,9 +954,9 @@ impl<'a, M: TokenModel> ContinuousBatcher<'a, M> {
         }
         ensure!(max_new_tokens > 0, "generation token limit must be positive");
         let cursor = Cursor {
-            prompt: prompt.into(),
-            checkpoint: None,
-            consumed: 0,
+            prompt,
+            checkpoint: checkpoint.filter(|&boundary| boundary >= consumed && self.host_mode()),
+            consumed,
             next: None,
             remaining: max_new_tokens,
             emitted: 0,
@@ -1744,8 +1684,9 @@ mod tests {
         let mut controlled = ContinuousBatcher::new(&model, context_config(1), NonZeroUsize::new(8).unwrap()).await?;
         let mut ordinary = ContinuousBatcher::new(&reference, context_config(1), NonZeroUsize::new(8).unwrap()).await?;
         let sampling = Sampling::new(0.8, 1., Some(42))?;
-        let (id, context) = controlled.submit_retained(vec![U24::new(1)], 5, sampling)?;
-        ordinary.submit_with_sampling(vec![U24::new(1)], 3, sampling)?;
+        let (id, context) =
+            controlled.submit_retained(Submission::new(vec![U24::new(1)], 5).with_sampling(sampling))?;
+        ordinary.submit(Submission::new(vec![U24::new(1)], 3).with_sampling(sampling))?;
         controlled.force_tokens(id, &[U24::new(2), U24::new(3)])?;
         assert!(controlled.force_tokens(id, &[U24::new(9)]).is_err());
         assert!(controlled.force_tokens(id, &[U24::new(4)]).is_err());
@@ -1767,7 +1708,7 @@ mod tests {
         );
         assert!(controlled.force_tokens(id, &[U24::new(1)]).is_err());
         assert!(controlled.release_context(context));
-        let id = controlled.submit(vec![U24::new(1)], 2)?;
+        let id = controlled.submit(Submission::new(vec![U24::new(1)], 2))?;
         assert!(controlled.force_tokens(id, &[U24::new(1); 3]).is_err());
         controlled.force_tokens(id, &[U24::new(2), U24::new(3)])?;
         assert_eq!(controlled.step().await?.tokens[0].finish, None);
@@ -1775,10 +1716,10 @@ mod tests {
             controlled.step().await?.tokens[0].finish,
             Some(FinishReason::TokenLimit)
         );
-        let id = controlled.submit(vec![U24::new(1)], 2)?;
+        let id = controlled.submit(Submission::new(vec![U24::new(1)], 2))?;
         controlled.force_tokens(id, &[U24::new(2)])?;
         assert!(controlled.cancel(id));
-        controlled.submit(vec![U24::new(1)], 1)?;
+        controlled.submit(Submission::new(vec![U24::new(1)], 1))?;
         assert_eq!(controlled.step().await?.tokens[0].token, U24::new(4));
         Ok(())
     }
@@ -1787,7 +1728,7 @@ mod tests {
     async fn forced_suffix_preserves_prepared_image_condition() -> Result<()> {
         let model = ContextModel::default();
         let mut batcher = ContinuousBatcher::new(&model, context_config(1), NonZeroUsize::new(8).unwrap()).await?;
-        let (id, _) = batcher.submit_retained_prepared(context_prompt(2).await?, 3, Sampling::default())?;
+        let (id, _) = batcher.submit_retained(Submission::prepared(context_prompt(2).await?, 3))?;
         let first = batcher.step().await?;
         assert_eq!(first.tokens[0].token, U24::new(2));
         batcher.force_tokens(id, &[U24::new(3)])?;
@@ -2007,17 +1948,15 @@ mod tests {
             let sampling = Sampling::new(0.7, 1., Some(42))?;
             let ids = [
                 batcher
-                    .submit_retained_prepared(
-                        checkpoint_prompt(2, [1, 7, 7, 2].map(U24::new).to_vec()).await?,
-                        5,
-                        sampling,
+                    .submit_retained(
+                        Submission::prepared(checkpoint_prompt(2, [1, 7, 7, 2].map(U24::new).to_vec()).await?, 5)
+                            .with_sampling(sampling),
                     )?
                     .0,
                 batcher
-                    .submit_retained_prepared(
-                        checkpoint_prompt(3, [2, 7, 7, 3].map(U24::new).to_vec()).await?,
-                        5,
-                        sampling,
+                    .submit_retained(
+                        Submission::prepared(checkpoint_prompt(3, [2, 7, 7, 3].map(U24::new).to_vec()).await?, 5)
+                            .with_sampling(sampling),
                     )?
                     .0,
             ];
@@ -2063,11 +2002,10 @@ mod tests {
     async fn host_restored_cpu_prepared_alias_keeps_its_charge_after_source_release() -> Result<()> {
         let model = CheckpointModel::default();
         let mut source = ContinuousBatcher::new(&model, context_config(1), NonZeroUsize::new(4).unwrap()).await?;
-        let (_, original) = source.submit_retained_prepared(
+        let (_, original) = source.submit_retained(Submission::prepared(
             checkpoint_prompt(2, [1, 7, 7, 2].map(U24::new).to_vec()).await?,
             1,
-            Sampling::default(),
-        )?;
+        ))?;
         finish_checkpoint_turn(&mut source).await?;
         let checkpoint = source.export_context(original).await?.unwrap();
         let mut target = ContinuousBatcher::new(&model, context_config(1), NonZeroUsize::new(4).unwrap()).await?;
@@ -2087,30 +2025,22 @@ mod tests {
     async fn due_checkpoint_at_resume_boundary_does_not_create_a_zero_token_step() -> Result<()> {
         let model = CheckpointModel::default();
         let mut batcher = ContinuousBatcher::new(&model, context_config(1), NonZeroUsize::new(8).unwrap()).await?;
-        let (_, context) = batcher.submit_retained_prepared_with_checkpoint(
-            checkpoint_prompt(2, [1, 7, 7, 2].map(U24::new).to_vec()).await?,
-            3,
-            1,
-            Sampling::default(),
+        let (_, context) = batcher.submit_retained(
+            Submission::prepared(checkpoint_prompt(2, [1, 7, 7, 2].map(U24::new).to_vec()).await?, 1)
+                .with_checkpoint(Some(3)),
         )?;
         finish_checkpoint_turn(&mut batcher).await?;
         // Rewind and request exactly the saved boundary; restore/capture precedes the append.
-        let resumed = batcher.resume_context_with_checkpoint(
+        let resumed = batcher.resume_context(
             context,
-            [1, 7, 7, 5].map(U24::new).to_vec(),
-            3,
-            1,
-            Sampling::default(),
+            Submission::new([1, 7, 7, 5].map(U24::new).to_vec(), 1).with_checkpoint(Some(3)),
         )?;
         assert!(matches!(resumed, ResumeContext::Submitted(_)));
         assert_eq!(finish_checkpoint_turn(&mut batcher).await?.2, 1);
         // The same boundary condition on a retained resident state.
-        let resumed = batcher.resume_context_with_checkpoint(
+        let resumed = batcher.resume_context(
             context,
-            [1, 7, 7, 5, 6].map(U24::new).to_vec(),
-            4,
-            1,
-            Sampling::default(),
+            Submission::new([1, 7, 7, 5, 6].map(U24::new).to_vec(), 1).with_checkpoint(Some(4)),
         )?;
         assert!(matches!(resumed, ResumeContext::Submitted(_)));
         assert_eq!(finish_checkpoint_turn(&mut batcher).await?.2, 1);
@@ -2123,11 +2053,9 @@ mod tests {
             NonZeroUsize::new(8).unwrap(),
         )
         .await?;
-        resident.submit_retained_prepared_with_checkpoint(
-            checkpoint_prompt(2, [1, 7, 7, 2].map(U24::new).to_vec()).await?,
-            3,
-            1,
-            Sampling::default(),
+        resident.submit_retained(
+            Submission::prepared(checkpoint_prompt(2, [1, 7, 7, 2].map(U24::new).to_vec()).await?, 1)
+                .with_checkpoint(Some(3)),
         )?;
         finish_checkpoint_turn(&mut resident).await?;
         assert_eq!(resident.decoder.usage().host_bytes, 0);
@@ -2146,11 +2074,19 @@ mod tests {
         for invalid in [0, first.len() + 1] {
             assert!(
                 source
-                    .submit_retained_with_checkpoint(first.to_vec(), invalid, 2, sampling)
+                    .submit_retained(
+                        Submission::new(first.to_vec(), 2)
+                            .with_sampling(sampling)
+                            .with_checkpoint(Some(invalid))
+                    )
                     .is_err()
             );
         }
-        let (id, _) = source.submit_retained_with_checkpoint(first.to_vec(), 3, 2, sampling)?;
+        let (id, _) = source.submit_retained(
+            Submission::new(first.to_vec(), 2)
+                .with_sampling(sampling)
+                .with_checkpoint(Some(3)),
+        )?;
         assert_eq!(source.step().await?.processed_tokens, 2);
         let pending = source.export_request(id, 0, &()).await?;
         drop(source);
@@ -2163,19 +2099,23 @@ mod tests {
         let mut edited = first;
         edited[2] = U24::new(6);
         assert_eq!(
-            batcher.resume_context(context, edited.to_vec(), 2, sampling)?,
+            batcher.resume_context(context, Submission::new(edited.to_vec(), 2).with_sampling(sampling))?,
             ResumeContext::Incompatible
         );
 
         for (prompt, cached) in [(&[1, 2, 3, 6, 5, 4][..], 3), (&[1, 2, 3, 6, 5, 1, 2], 5)] {
             let prompt = prompt.iter().copied().map(U24::new).collect::<Vec<_>>();
-            let ResumeContext::Submitted(id) =
-                batcher.resume_context_with_checkpoint(context, prompt.clone(), prompt.len() - 1, 2, sampling)?
+            let ResumeContext::Submitted(id) = batcher.resume_context(
+                context,
+                Submission::new(prompt.clone(), 2)
+                    .with_sampling(sampling)
+                    .with_checkpoint(Some(prompt.len() - 1)),
+            )?
             else {
                 panic!("expected an exact text checkpoint");
             };
             let (actual, admissions, processed) = finish_checkpoint_turn(&mut batcher).await?;
-            reference.submit_retained(prompt.clone(), 2, sampling)?;
+            reference.submit_retained(Submission::new(prompt.clone(), 2).with_sampling(sampling))?;
             assert_eq!(actual, finish_checkpoint_turn(&mut reference).await?.0);
             assert_eq!(
                 checkpoint_state(&batcher, 0).await?,
@@ -2199,7 +2139,11 @@ mod tests {
                 ..context_config(1)
             };
             let mut batcher = ContinuousBatcher::new(&model, config, NonZeroUsize::new(8).unwrap()).await?;
-            let (_, context) = batcher.submit_retained_with_checkpoint(prompt.to_vec(), 2, 1, sampling)?;
+            let (_, context) = batcher.submit_retained(
+                Submission::new(prompt.to_vec(), 1)
+                    .with_sampling(sampling)
+                    .with_checkpoint(Some(2)),
+            )?;
             finish_checkpoint_turn(&mut batcher).await?;
             assert_eq!(batcher.decoder().info(0)?.host_bytes, budget);
             if budget != 0 {
@@ -2209,12 +2153,12 @@ mod tests {
             }
             let changed = [1, 2, 5].map(U24::new).to_vec();
             assert_eq!(
-                batcher.resume_context(context, changed, 1, sampling)?,
+                batcher.resume_context(context, Submission::new(changed, 1).with_sampling(sampling))?,
                 ResumeContext::Incompatible
             );
             let full = prompt.into_iter().chain([U24::new(5)]).collect();
             assert!(matches!(
-                batcher.resume_context(context, full, 1, sampling)?,
+                batcher.resume_context(context, Submission::new(full, 1).with_sampling(sampling))?,
                 ResumeContext::Submitted(_)
             ));
             assert_eq!(finish_checkpoint_turn(&mut batcher).await?.2, 1);
@@ -2245,7 +2189,7 @@ mod tests {
         {
             let mut batcher = ContinuousBatcher::new(&model, config, NonZeroUsize::new(8).unwrap()).await?;
             batcher.set_backing_store(BackingStore::disk(disk.clone()).await?)?;
-            let (_, context) = batcher.submit_retained_with_checkpoint(tokens.to_vec(), 1, 1, Sampling::default())?;
+            let (_, context) = batcher.submit_retained(Submission::new(tokens.to_vec(), 1).with_checkpoint(Some(1)))?;
             finish_checkpoint_turn(&mut batcher).await?;
             let complete = batcher.export_context(context).await?.unwrap();
             assert_eq!(complete.tokens(), tokens);
@@ -2270,8 +2214,12 @@ mod tests {
             ..Default::default()
         })?;
         let sampling = Sampling::default();
-        batcher.submit_retained_with_checkpoint([1, 2, 3, 4].map(U24::new).to_vec(), 2, 2, sampling)?;
-        batcher.submit_retained([4, 3, 2, 1].map(U24::new).to_vec(), 2, sampling)?;
+        batcher.submit_retained(
+            Submission::new([1, 2, 3, 4].map(U24::new).to_vec(), 2)
+                .with_sampling(sampling)
+                .with_checkpoint(Some(2)),
+        )?;
+        batcher.submit_retained(Submission::new([4, 3, 2, 1].map(U24::new).to_vec(), 2).with_sampling(sampling))?;
         let (output, _, _) = finish_checkpoint_turn(&mut batcher).await?;
         assert_eq!(output.len(), 4);
         assert!(batcher.generation_usage().park_operations > 0);
@@ -2298,7 +2246,7 @@ mod tests {
         {
             let mut batcher = ContinuousBatcher::new(&model, config, NonZeroUsize::new(8).unwrap()).await?;
             batcher.set_backing_store(BackingStore::disk(directory.config(8192)).await?)?;
-            let (_, context) = batcher.submit_retained_with_checkpoint(tokens.to_vec(), 3, 1, Sampling::default())?;
+            let (_, context) = batcher.submit_retained(Submission::new(tokens.to_vec(), 1).with_checkpoint(Some(3)))?;
             finish_checkpoint_turn(&mut batcher).await?;
             batcher.export_context(context).await?.unwrap();
         }
@@ -2324,7 +2272,7 @@ mod tests {
                 ..Default::default()
             };
             let mut source = ContinuousBatcher::new(&model, config, NonZeroUsize::new(2).unwrap()).await?;
-            let (_, context) = source.submit_retained(prompt.clone(), 3, Sampling::default())?;
+            let (_, context) = source.submit_retained(Submission::new(prompt.clone(), 3))?;
             let tokens = finish_checkpoint_turn(&mut source).await?.0;
             let checkpoint = source.export_context(context).await?.unwrap();
             assert_eq!(checkpoint.host_bytes(), 2 * 2 * 16 * 2 + 2 * 4);
@@ -2352,21 +2300,21 @@ mod tests {
         bad[0] = U24::new(5);
         bad.push(U24::new(2));
         assert_eq!(
-            restored.resume_context(context, bad, 3, Sampling::default())?,
+            restored.resume_context(context, Submission::new(bad, 3))?,
             ResumeContext::Incompatible
         );
         assert_eq!(checkpoint_state(&restored, 0).await?, expected_state);
         let reference_model = CheckpointModel::default();
         let mut reference = ContinuousBatcher::new(&reference_model, config, NonZeroUsize::new(2).unwrap()).await?;
-        let (_, reference_context) = reference.submit_retained(prompt, 3, Sampling::default())?;
+        let (_, reference_context) = reference.submit_retained(Submission::new(prompt, 3))?;
         assert_eq!(finish_checkpoint_turn(&mut reference).await?.0, first_tokens);
         let mut continuation = checkpoint.tokens().to_vec();
         continuation.extend([U24::new(3), U24::new(2)]);
         assert!(matches!(
-            restored.resume_context(context, continuation.clone(), 4, Sampling::default())?,
+            restored.resume_context(context, Submission::new(continuation.clone(), 4))?,
             ResumeContext::Submitted(_)
         ));
-        reference.resume_context(reference_context, continuation, 4, Sampling::default())?;
+        reference.resume_context(reference_context, Submission::new(continuation, 4))?;
         let actual = finish_checkpoint_turn(&mut restored).await?;
         let expected = finish_checkpoint_turn(&mut reference).await?;
         assert_eq!(actual.0, expected.0);
@@ -2425,7 +2373,7 @@ mod tests {
         };
         let mut batcher = ContinuousBatcher::new(&model, config, NonZeroUsize::new(8).unwrap()).await?;
         let (first, context) =
-            batcher.submit_retained_prepared_with_checkpoint(initial.clone(), 3, 3, Sampling::default())?;
+            batcher.submit_retained(Submission::prepared(initial.clone(), 3).with_checkpoint(Some(3)))?;
         let boundary = batcher.step().await?;
         assert_eq!(
             boundary.processed_tokens, 3,
@@ -2456,10 +2404,10 @@ mod tests {
 
         let rendered = [1, 7, 7, 5, 6, 1, 2].map(U24::new).to_vec();
         let mut fresh = ContinuousBatcher::new(&model, config, NonZeroUsize::new(8).unwrap()).await?;
-        fresh.submit_retained_prepared(checkpoint_prompt(2, rendered.clone()).await?, 2, Sampling::default())?;
+        fresh.submit_retained(Submission::prepared(checkpoint_prompt(2, rendered.clone()).await?, 2))?;
         let (expected, _, _) = finish_checkpoint_turn(&mut fresh).await?;
         let ResumeContext::Submitted(second) =
-            batcher.resume_context_with_checkpoint(context, rendered.clone(), 6, 2, Sampling::default())?
+            batcher.resume_context(context, Submission::new(rendered.clone(), 2).with_checkpoint(Some(6)))?
         else {
             panic!("the exact stable prefix was not resumed");
         };
@@ -2491,7 +2439,7 @@ mod tests {
             .chain([U24::new(4), U24::new(1)])
             .collect();
         let ResumeContext::Submitted(third) =
-            batcher.resume_context_with_checkpoint(context, third_prompt, 7, 1, Sampling::default())?
+            batcher.resume_context(context, Submission::new(third_prompt, 1).with_checkpoint(Some(7)))?
         else {
             panic!("the replacement checkpoint was not resumed");
         };
@@ -2499,8 +2447,10 @@ mod tests {
         let completed = batcher.decoder.lanes[0].tokens.clone();
         let final_prompt = completed.iter().copied().chain([U24::new(5)]).collect::<Vec<_>>();
         let final_boundary = final_prompt.len();
-        let ResumeContext::Submitted(last) =
-            batcher.resume_context_with_checkpoint(context, final_prompt, final_boundary, 1, Sampling::default())?
+        let ResumeContext::Submitted(last) = batcher.resume_context(
+            context,
+            Submission::new(final_prompt, 1).with_checkpoint(Some(final_boundary)),
+        )?
         else {
             panic!("the complete retained prefix was not resumed");
         };
@@ -2524,22 +2474,36 @@ mod tests {
         let model = CheckpointModel::default();
         let initial = checkpoint_prompt(2, [1, 7, 7, 2].map(U24::new).to_vec()).await?;
         let mut batcher = ContinuousBatcher::new(&model, context_config(1), NonZeroUsize::new(8).unwrap()).await?;
+        assert!(
+            batcher
+                .submit(Submission::prepared(initial.clone(), 1).with_checkpoint(Some(3)))
+                .is_err()
+        );
         for boundary in [0, 2, 5] {
             assert!(
                 batcher
-                    .submit_retained_prepared_with_checkpoint(initial.clone(), boundary, 1, Sampling::default())
+                    .submit_retained(Submission::prepared(initial.clone(), 1).with_checkpoint(Some(boundary)))
                     .is_err()
             );
             assert!(batcher.is_idle());
         }
-        let (_, context) = batcher.submit_retained_prepared_with_checkpoint(initial, 3, 1, Sampling::default())?;
+        let (_, context) =
+            batcher.submit_retained(Submission::prepared(initial.clone(), 1).with_checkpoint(Some(3)))?;
         finish_checkpoint_turn(&mut batcher).await?;
         let before = batcher.decoder().info(0)?;
+        assert!(
+            batcher
+                .resume_context(context, Submission::prepared(initial, 1))
+                .is_err()
+        );
         let valid = [1, 7, 7, 5, 6].map(U24::new).to_vec();
         for boundary in [0, 2, 6] {
             assert!(
                 batcher
-                    .resume_context_with_checkpoint(context, valid.clone(), boundary, 1, Sampling::default())
+                    .resume_context(
+                        context,
+                        Submission::new(valid.clone(), 1).with_checkpoint(Some(boundary))
+                    )
                     .is_err()
             );
         }
@@ -2547,24 +2511,24 @@ mod tests {
         new_image.push(U24::new(7));
         assert!(
             batcher
-                .resume_context_with_checkpoint(context, new_image, 5, 1, Sampling::default())
+                .resume_context(context, Submission::new(new_image, 1).with_checkpoint(Some(5)))
                 .is_err()
         );
         assert!(
             batcher
-                .resume_context_with_checkpoint(context, valid.clone(), 4, 0, Sampling::default())
+                .resume_context(context, Submission::new(valid.clone(), 0).with_checkpoint(Some(4)))
                 .is_err()
         );
         let mut mismatch = valid.clone();
         mismatch[0] = U24::new(3);
         assert_eq!(
-            batcher.resume_context_with_checkpoint(context, mismatch, 4, 1, Sampling::default())?,
+            batcher.resume_context(context, Submission::new(mismatch, 1).with_checkpoint(Some(4)))?,
             ResumeContext::Incompatible
         );
         assert_eq!(batcher.decoder().info(0)?, before);
         assert!(batcher.decoder.lanes[0].anchor.is_some());
         let ResumeContext::Submitted(request) =
-            batcher.resume_context_with_checkpoint(context, valid, 4, 1, Sampling::default())?
+            batcher.resume_context(context, Submission::new(valid, 1).with_checkpoint(Some(4)))?
         else {
             panic!("validation damaged the retained checkpoint");
         };
@@ -2584,17 +2548,11 @@ mod tests {
             ..context_config(2)
         };
         let mut batcher = ContinuousBatcher::new(&model, config, NonZeroUsize::new(8).unwrap()).await?;
-        let (_, first) = batcher.submit_retained_prepared_with_checkpoint(
-            checkpoint_prompt(2, tokens.clone()).await?,
-            3,
-            1,
-            Sampling::default(),
+        let (_, first) = batcher.submit_retained(
+            Submission::prepared(checkpoint_prompt(2, tokens.clone()).await?, 1).with_checkpoint(Some(3)),
         )?;
-        let (_, second) = batcher.submit_retained_prepared_with_checkpoint(
-            checkpoint_prompt(3, tokens.clone()).await?,
-            3,
-            1,
-            Sampling::default(),
+        let (_, second) = batcher.submit_retained(
+            Submission::prepared(checkpoint_prompt(3, tokens.clone()).await?, 1).with_checkpoint(Some(3)),
         )?;
         finish_checkpoint_turn(&mut batcher).await?;
         assert_eq!(batcher.decoder().usage().host_bytes, 136);
@@ -2609,7 +2567,7 @@ mod tests {
         );
         let changed = [1, 7, 7, 5, 6].map(U24::new).to_vec();
         assert_eq!(
-            batcher.resume_context(second, changed.clone(), 1, Sampling::default())?,
+            batcher.resume_context(second, Submission::new(changed.clone(), 1))?,
             ResumeContext::Incompatible
         );
         assert!(batcher.release_context(first));
@@ -2617,22 +2575,19 @@ mod tests {
         assert_eq!(batcher.decoder().usage().host_bytes, 0);
         assert!(batcher.release_context(second));
 
-        let (_, evicted) = batcher.submit_retained_prepared_with_checkpoint(
-            checkpoint_prompt(2, tokens.clone()).await?,
-            3,
-            1,
-            Sampling::default(),
+        let (_, evicted) = batcher.submit_retained(
+            Submission::prepared(checkpoint_prompt(2, tokens.clone()).await?, 1).with_checkpoint(Some(3)),
         )?;
         finish_checkpoint_turn(&mut batcher).await?;
         let (_, other) =
-            batcher.submit_retained_prepared(checkpoint_prompt(3, tokens.clone()).await?, 1, Sampling::default())?;
+            batcher.submit_retained(Submission::prepared(checkpoint_prompt(3, tokens.clone()).await?, 1))?;
         finish_checkpoint_turn(&mut batcher).await?;
-        batcher.submit(vec![U24::new(1)], 1)?;
+        batcher.submit(Submission::new(vec![U24::new(1)], 1))?;
         finish_checkpoint_turn(&mut batcher).await?;
         batcher.backing_store().clear_unused();
         assert_eq!(batcher.decoder().usage().host_bytes, 0);
         assert_eq!(
-            batcher.resume_context(evicted, changed.clone(), 1, Sampling::default())?,
+            batcher.resume_context(evicted, Submission::new(changed.clone(), 1))?,
             ResumeContext::Missing
         );
         assert!(batcher.release_context(other));
@@ -2646,22 +2601,19 @@ mod tests {
             NonZeroUsize::new(8).unwrap(),
         )
         .await?;
-        let (_, context) = no_host.submit_retained_prepared_with_checkpoint(
-            checkpoint_prompt(2, tokens.clone()).await?,
-            3,
-            1,
-            Sampling::default(),
+        let (_, context) = no_host.submit_retained(
+            Submission::prepared(checkpoint_prompt(2, tokens.clone()).await?, 1).with_checkpoint(Some(3)),
         )?;
         finish_checkpoint_turn(&mut no_host).await?;
         assert_eq!(no_host.decoder().usage().host_bytes, 0);
         assert!(no_host.decoder.lanes[0].anchor.is_none());
         assert_eq!(
-            no_host.resume_context(context, changed, 1, Sampling::default())?,
+            no_host.resume_context(context, Submission::new(changed, 1))?,
             ResumeContext::Incompatible
         );
         let full = tokens.into_iter().chain([U24::new(5)]).collect();
         let ResumeContext::Submitted(resumed) =
-            no_host.resume_context_with_checkpoint(context, full, 5, 1, Sampling::default())?
+            no_host.resume_context(context, Submission::new(full, 1).with_checkpoint(Some(5)))?
         else {
             panic!("zero host budget must preserve completed-lane reuse");
         };
@@ -2675,7 +2627,7 @@ mod tests {
         let model = CheckpointModel::default();
         let initial = checkpoint_prompt(2, [1, 7, 7, 2].map(U24::new).to_vec()).await?;
         let mut batcher = ContinuousBatcher::new(&model, context_config(1), NonZeroUsize::new(8).unwrap()).await?;
-        let (_, context) = batcher.submit_retained_prepared_with_checkpoint(initial, 3, 1, Sampling::default())?;
+        let (_, context) = batcher.submit_retained(Submission::prepared(initial, 1).with_checkpoint(Some(3)))?;
         assert!(batcher.step().await?.tokens.is_empty());
         let before = checkpoint_state(&batcher, 0).await?;
         model.pause.set(true);
@@ -2700,7 +2652,7 @@ mod tests {
 
         let rendered = [1, 7, 7, 5, 6, 1].map(U24::new).to_vec();
         let ResumeContext::Submitted(request) =
-            batcher.resume_context_with_checkpoint(context, rendered.clone(), 5, 1, Sampling::default())?
+            batcher.resume_context(context, Submission::new(rendered.clone(), 1).with_checkpoint(Some(5)))?
         else {
             panic!("checkpoint was lost after a dropped step");
         };
@@ -2752,7 +2704,7 @@ mod tests {
         assert_eq!(cached, [(request, 3)]);
         assert_eq!(processed, rendered.len() - 3);
         let mut fresh = ContinuousBatcher::new(&model, context_config(1), NonZeroUsize::new(8).unwrap()).await?;
-        fresh.submit_retained_prepared(checkpoint_prompt(2, rendered).await?, 1, Sampling::default())?;
+        fresh.submit_retained(Submission::prepared(checkpoint_prompt(2, rendered).await?, 1))?;
         assert_eq!(actual, finish_checkpoint_turn(&mut fresh).await?.0);
         assert_eq!(checkpoint_state(&batcher, 0).await?, checkpoint_state(&fresh, 0).await?);
         assert!(batcher.release_context(context));
@@ -2774,7 +2726,7 @@ mod tests {
             };
             let prompt = context_prompt(2).await?;
             let mut batcher = ContinuousBatcher::new(&model, context_config(1), NonZeroUsize::new(8).unwrap()).await?;
-            let (first, context) = batcher.submit_retained_prepared(prompt.clone(), 1, Sampling::default())?;
+            let (first, context) = batcher.submit_retained(Submission::prepared(prompt.clone(), 1))?;
             let step = batcher.step().await?;
             assert_eq!(
                 step.admitted,
@@ -2798,7 +2750,7 @@ mod tests {
             let suffix = suffix.into_iter().map(U24::new).collect::<Vec<_>>();
             let rendered = prompt.tokens().iter().chain(&suffix).copied().collect::<Vec<_>>();
             let ResumeContext::Submitted(second) =
-                batcher.resume_context(context, rendered.clone(), 1, Sampling::default())?
+                batcher.resume_context(context, Submission::new(rendered.clone(), 1))?
             else {
                 panic!("compatible context was not resumed");
             };
@@ -2845,7 +2797,7 @@ mod tests {
         assert_eq!(batcher.eos_tokens, [U24::new(6)]);
         batcher.add_stop_tokens(&[U24::new(2), U24::new(2)])?;
         assert_eq!(batcher.eos_tokens, [U24::new(2), U24::new(6)]);
-        let (first, context) = batcher.submit_retained_prepared(prompt.clone(), 8, Sampling::default())?;
+        let (first, context) = batcher.submit_retained(Submission::prepared(prompt.clone(), 8))?;
         assert!(batcher.add_stop_tokens(&[U24::new(3)]).is_err());
         let step = batcher.step().await?;
         assert_eq!(
@@ -2863,8 +2815,7 @@ mod tests {
         batcher.add_stop_tokens(&[U24::new(3)])?;
         let suffix = [2, 5, 6].map(U24::new);
         let rendered = prompt.tokens().iter().chain(&suffix).copied().collect::<Vec<_>>();
-        let ResumeContext::Submitted(second) =
-            batcher.resume_context(context, rendered.clone(), 1, Sampling::default())?
+        let ResumeContext::Submitted(second) = batcher.resume_context(context, Submission::new(rendered.clone(), 1))?
         else {
             panic!("normal turn stop lost retained context")
         };
@@ -2889,7 +2840,7 @@ mod tests {
         let model = ContextModel::default();
         let prompt = context_prompt(2).await?;
         let mut batcher = ContinuousBatcher::new(&model, context_config(1), NonZeroUsize::new(8).unwrap()).await?;
-        let (_, context) = batcher.submit_retained_prepared(prompt.clone(), 1, Sampling::default())?;
+        let (_, context) = batcher.submit_retained(Submission::prepared(prompt.clone(), 1))?;
         let rendered = prompt
             .tokens()
             .iter()
@@ -2898,7 +2849,7 @@ mod tests {
             .collect::<Vec<_>>();
         assert!(
             batcher
-                .resume_context(context, rendered.clone(), 1, Sampling::default())
+                .resume_context(context, Submission::new(rendered.clone(), 1))
                 .is_err()
         );
         batcher.step().await?;
@@ -2906,42 +2857,38 @@ mod tests {
         let mut mismatched = rendered.clone();
         mismatched[0] = U24::new(3);
         assert_eq!(
-            batcher.resume_context(context, mismatched, 1, Sampling::default())?,
+            batcher.resume_context(context, Submission::new(mismatched, 1))?,
             ResumeContext::Incompatible
         );
         assert_eq!(
-            batcher.resume_context(context, prompt.tokens().to_vec(), 1, Sampling::default())?,
+            batcher.resume_context(context, Submission::new(prompt.tokens().to_vec(), 1))?,
             ResumeContext::Incompatible
         );
         assert!(
             batcher
-                .resume_context(context, rendered.clone(), 0, Sampling::default())
+                .resume_context(context, Submission::new(rendered.clone(), 0))
                 .is_err()
         );
         let mut invalid = rendered.clone();
         invalid.push(U24::new(7));
-        assert!(
-            batcher
-                .resume_context(context, invalid, 1, Sampling::default())
-                .is_err()
-        );
+        assert!(batcher.resume_context(context, Submission::new(invalid, 1)).is_err());
         let mut over_context = rendered.clone();
         over_context.resize(33, U24::new(5));
         assert!(
             batcher
-                .resume_context(context, over_context, 1, Sampling::default())
+                .resume_context(context, Submission::new(over_context, 1))
                 .is_err()
         );
         assert_eq!(batcher.decoder.info(0)?, before);
         assert_eq!(batcher.decoder.lanes[0].tokens, prompt.tokens());
         let ResumeContext::Submitted(request) =
-            batcher.resume_context(context, rendered.clone(), 1, Sampling::default())?
+            batcher.resume_context(context, Submission::new(rendered.clone(), 1))?
         else {
             panic!("valid context was not resumed");
         };
         assert!(
             batcher
-                .resume_context(context, rendered.clone(), 1, Sampling::default())
+                .resume_context(context, Submission::new(rendered.clone(), 1))
                 .is_err()
         );
         model.fail_forward.set(true);
@@ -2952,7 +2899,7 @@ mod tests {
         assert!(batcher.is_idle());
         assert_eq!(batcher.decoder.info(0)?.seq_len, 0);
         assert_eq!(
-            batcher.resume_context(context, rendered, 1, Sampling::default())?,
+            batcher.resume_context(context, Submission::new(rendered, 1))?,
             ResumeContext::Missing
         );
         Ok(())
@@ -2966,8 +2913,8 @@ mod tests {
         assert_eq!(first_prompt.tokens(), other_prompt.tokens());
         let mut batcher = ContinuousBatcher::new(&model, context_config(1), NonZeroUsize::new(8).unwrap()).await?;
         let mut other = ContinuousBatcher::new(&model, context_config(1), NonZeroUsize::new(8).unwrap()).await?;
-        let (_, first) = batcher.submit_retained_prepared(first_prompt.clone(), 1, Sampling::default())?;
-        let (_, foreign) = other.submit_retained_prepared(other_prompt.clone(), 1, Sampling::default())?;
+        let (_, first) = batcher.submit_retained(Submission::prepared(first_prompt.clone(), 1))?;
+        let (_, foreign) = other.submit_retained(Submission::prepared(other_prompt.clone(), 1))?;
         assert_ne!(first, foreign);
         assert_eq!(batcher.step().await?.tokens[0].token, U24::new(2));
         assert_eq!(other.step().await?.tokens[0].token, U24::new(3));
@@ -2978,11 +2925,11 @@ mod tests {
             .chain([U24::new(5)])
             .collect::<Vec<_>>();
         assert_eq!(
-            batcher.resume_context(foreign, rendered.clone(), 1, Sampling::default())?,
+            batcher.resume_context(foreign, Submission::new(rendered.clone(), 1))?,
             ResumeContext::Missing
         );
         assert!(!batcher.release_context(foreign));
-        let text = batcher.submit(vec![U24::new(1)], 1)?;
+        let text = batcher.submit(Submission::new(vec![U24::new(1)], 1))?;
         let step = batcher.step().await?;
         assert_eq!(
             step.admitted,
@@ -2995,10 +2942,10 @@ mod tests {
         assert_eq!(step.tokens[0].token, U24::new(4));
         assert_eq!(batcher.decoder.info(0)?.seq_len, 0);
         assert_eq!(
-            batcher.resume_context(first, rendered, 1, Sampling::default())?,
+            batcher.resume_context(first, Submission::new(rendered, 1))?,
             ResumeContext::Missing
         );
-        let (alternate, context) = batcher.submit_retained_prepared(other_prompt, 1, Sampling::default())?;
+        let (alternate, context) = batcher.submit_retained(Submission::prepared(other_prompt, 1))?;
         let step = batcher.step().await?;
         assert_eq!(
             step.admitted,
@@ -3020,18 +2967,18 @@ mod tests {
         let model = ContextModel::default();
         let prompt = context_prompt(2).await?;
         let mut batcher = ContinuousBatcher::new(&model, context_config(2), NonZeroUsize::new(2).unwrap()).await?;
-        let (_, queued) = batcher.submit_retained_prepared(prompt.clone(), 1, Sampling::default())?;
+        let (_, queued) = batcher.submit_retained(Submission::prepared(prompt.clone(), 1))?;
         assert!(batcher.release_context(queued));
         assert!(batcher.is_idle());
-        let (_, partial) = batcher.submit_retained_prepared(prompt.clone(), 1, Sampling::default())?;
+        let (_, partial) = batcher.submit_retained(Submission::prepared(prompt.clone(), 1))?;
         assert!(batcher.step().await?.tokens.is_empty());
         assert_eq!(batcher.decoder.info(0)?.seq_len, 2);
         assert!(batcher.release_context(partial));
         assert_eq!(batcher.decoder.info(0)?.seq_len, 0);
-        let (request, retained) = batcher.submit_retained_prepared(prompt, 1, Sampling::default())?;
+        let (request, retained) = batcher.submit_retained(Submission::prepared(prompt, 1))?;
         batcher.step().await?;
         batcher.step().await?;
-        let text = batcher.submit(vec![U24::new(1)], 1)?;
+        let text = batcher.submit(Submission::new(vec![U24::new(1)], 1))?;
         assert_eq!(
             batcher.step().await?.admitted,
             [Admission {
@@ -3051,12 +2998,12 @@ mod tests {
         let model = ContextModel::default();
         let prompt = context_prompt(2).await?;
         let mut batcher = ContinuousBatcher::new(&model, context_config(1), NonZeroUsize::new(32).unwrap()).await?;
-        let (_, context) = batcher.submit_retained_prepared(prompt.clone(), 1, Sampling::default())?;
+        let (_, context) = batcher.submit_retained(Submission::prepared(prompt.clone(), 1))?;
         batcher.step().await?;
         let mut rendered = prompt.tokens().to_vec();
         rendered.resize(32, U24::new(5));
         let ResumeContext::Submitted(request) =
-            batcher.resume_context(context, rendered.clone(), 2, Sampling::default())?
+            batcher.resume_context(context, Submission::new(rendered.clone(), 2))?
         else {
             panic!("context-sized continuation was not resumed");
         };
@@ -3073,11 +3020,7 @@ mod tests {
         assert_eq!(step.tokens[0].finish, Some(FinishReason::ContextLimit));
         assert!(batcher.is_idle());
         rendered.push(U24::new(5));
-        assert!(
-            batcher
-                .resume_context(context, rendered, 1, Sampling::default())
-                .is_err()
-        );
+        assert!(batcher.resume_context(context, Submission::new(rendered, 1)).is_err());
         assert_eq!(batcher.decoder.info(0)?.seq_len, 32);
         assert!(batcher.release_context(context));
         Ok(())
@@ -3104,9 +3047,9 @@ mod tests {
                 max_queued_requests: lane_count as usize,
                 ..Default::default()
             })?;
-            batcher.submit(vec![U24::new(2); 3], 3)?;
+            batcher.submit(Submission::new(vec![U24::new(2); 3], 3))?;
             for _ in 1..lane_count {
-                batcher.submit(vec![U24::new(1)], 3)?;
+                batcher.submit(Submission::new(vec![U24::new(1)], 3))?;
             }
             batcher.step().await?;
             batcher.step().await?;
@@ -3141,8 +3084,8 @@ mod tests {
         let observer = WorkloadObserver::new(WorkloadIdentity::new("strided", config), WorkloadConfig::default())?;
         let mut batcher = ContinuousBatcher::new(&model, config, NonZeroUsize::new(2).unwrap()).await?;
         batcher.set_workload_observer(Some(observer.clone()))?;
-        let first = batcher.submit(vec![U24::new(1)], 4)?;
-        let second = batcher.submit(vec![U24::new(2); 5], 4)?;
+        let first = batcher.submit(Submission::new(vec![U24::new(1)], 4))?;
+        let second = batcher.submit(Submission::new(vec![U24::new(2); 5], 4))?;
         for _ in 0..3 {
             batcher.step().await?;
         }
@@ -3168,7 +3111,7 @@ mod tests {
         }));
         assert!(!batcher.cancel(first));
         assert!(batcher.cancel(second));
-        let request = batcher.submit(vec![U24::new(1)], 3)?;
+        let request = batcher.submit(Submission::new(vec![U24::new(1)], 3))?;
         batcher.step().await?;
         // Inject a readback error at the existing pending-result boundary after a
         // real committed append. Retrying this result must not execute again.
@@ -3220,7 +3163,7 @@ mod tests {
             NonZeroUsize::new(3).unwrap(),
         )
         .await?;
-        batcher.submit(vec![U24::new(1); 4], 2)?;
+        batcher.submit(Submission::new(vec![U24::new(1); 4], 2))?;
         assert!(batcher.step().await?.tokens.is_empty());
         assert_eq!(batcher.step().await?.tokens.len(), 1);
         assert_eq!(model.feedback_count.get(), 0);
@@ -3239,9 +3182,9 @@ mod tests {
         let model = StridedLogits::default();
         let mut batcher = ContinuousBatcher::new(&model, config, NonZeroUsize::MIN).await?;
         let options = Sampling::new(1., 1., Some(42))?;
-        let bad = batcher.submit_with_sampling(vec![U24::new(0)], 2, options)?;
-        let good = batcher.submit_with_sampling(vec![U24::new(2)], 2, options)?;
-        let queued = batcher.submit_with_sampling(vec![U24::new(1)], 1, options)?;
+        let bad = batcher.submit(Submission::new(vec![U24::new(0)], 2).with_sampling(options))?;
+        let good = batcher.submit(Submission::new(vec![U24::new(2)], 2).with_sampling(options))?;
+        let queued = batcher.submit(Submission::new(vec![U24::new(1)], 1).with_sampling(options))?;
         let first = batcher.step().await?;
         assert_eq!(first.failed.len(), 1);
         assert_eq!(first.failed[0].0, bad);
@@ -3316,7 +3259,7 @@ mod tests {
         let decoder = TokenDecoder::new(&model, config).await?;
         let mut source =
             ContinuousBatcher::from_decoder(decoder, NonZeroUsize::MIN, Some([5, 7, 5].map(U24::new).to_vec()))?;
-        let id = source.submit([1, 2].map(U24::new).to_vec(), 2)?;
+        let id = source.submit(Submission::new([1, 2].map(U24::new).to_vec(), 2))?;
         source.step().await?;
         let saved = source.export_request(id, 0, &()).await?;
         let decoder = TokenDecoder::new(&model, config).await?;
@@ -3330,15 +3273,13 @@ mod tests {
     async fn rewound_image_feedback_is_text_but_new_input_needs_bound_placeholders() -> Result<()> {
         let model = CheckpointModel::default();
         let mut batcher = ContinuousBatcher::new(&model, context_config(1), NonZeroUsize::new(8).unwrap()).await?;
-        let (_, context) = batcher.submit_retained_prepared_with_checkpoint(
-            checkpoint_prompt(2, [1, 7, 7, 2].map(U24::new).to_vec()).await?,
-            3,
-            1,
-            Sampling::default(),
+        let (_, context) = batcher.submit_retained(
+            Submission::prepared(checkpoint_prompt(2, [1, 7, 7, 2].map(U24::new).to_vec()).await?, 1)
+                .with_checkpoint(Some(3)),
         )?;
         finish_checkpoint_turn(&mut batcher).await?;
         let ResumeContext::Submitted(id) =
-            batcher.resume_context(context, [1, 7, 7, 4].map(U24::new).to_vec(), 2, Sampling::default())?
+            batcher.resume_context(context, Submission::new([1, 7, 7, 4].map(U24::new).to_vec(), 2))?
         else {
             panic!("expected rewind")
         };
@@ -3349,21 +3290,11 @@ mod tests {
         let context = target.import_context(&saved).await?;
         assert!(
             target
-                .resume_context(
-                    context,
-                    [1, 7, 7, 4, 7, 7].map(U24::new).to_vec(),
-                    1,
-                    Sampling::default()
-                )
+                .resume_context(context, Submission::new([1, 7, 7, 4, 7, 7].map(U24::new).to_vec(), 1))
                 .is_err()
         );
         assert!(matches!(
-            target.resume_context(
-                context,
-                [1, 7, 7, 4, 7, 5].map(U24::new).to_vec(),
-                1,
-                Sampling::default()
-            )?,
+            target.resume_context(context, Submission::new([1, 7, 7, 4, 7, 5].map(U24::new).to_vec(), 1))?,
             ResumeContext::Submitted(_)
         ));
         Ok(())
@@ -3375,11 +3306,10 @@ mod tests {
             let model = CheckpointModel::default();
             let config = context_config(1);
             let mut source = ContinuousBatcher::new(&model, config, NonZeroUsize::new(2).unwrap()).await?;
-            let (id, context) = source.submit_retained_prepared_with_checkpoint(
-                checkpoint_prompt(2, [1, 7, 7, 2].map(U24::new).to_vec()).await?,
-                3,
-                8,
-                Sampling::new(0.8, 1., Some(123))?,
+            let (id, context) = source.submit_retained(
+                Submission::prepared(checkpoint_prompt(2, [1, 7, 7, 2].map(U24::new).to_vec()).await?, 8)
+                    .with_sampling(Sampling::new(0.8, 1., Some(123))?)
+                    .with_checkpoint(Some(3)),
             )?;
             assert!(source.export_request(id, 0, &()).await.is_err()); // Still queued.
             let mut parser = checkpoint_text_decoder()?;
@@ -3425,12 +3355,9 @@ mod tests {
             // The stable image anchor and future capture target are distinct.
             for (batcher, context) in [(&mut source, context), (&mut restored, restored_context)] {
                 assert!(matches!(
-                    batcher.resume_context_with_checkpoint(
+                    batcher.resume_context(
                         context,
-                        [1, 7, 7, 5, 6].map(U24::new).to_vec(),
-                        3,
-                        2,
-                        Sampling::default(),
+                        Submission::new([1, 7, 7, 5, 6].map(U24::new).to_vec(), 2).with_checkpoint(Some(3))
                     )?,
                     ResumeContext::Submitted(_)
                 ));
@@ -3450,8 +3377,8 @@ mod tests {
             max_batch_tokens: 1,
             ..Default::default()
         })?;
-        let first = source.submit_prepared(context_prompt(2).await?, 2)?;
-        let second = source.submit_prepared(context_prompt(3).await?, 2)?;
+        let first = source.submit(Submission::prepared(context_prompt(2).await?, 2))?;
+        let second = source.submit(Submission::prepared(context_prompt(3).await?, 2))?;
         let step = source.step().await?;
         assert_eq!(step.admitted.len(), 2);
         let lane = source.lanes.iter().position(|slot| slot.id() == Some(second)).unwrap();
@@ -3473,7 +3400,7 @@ mod tests {
                 .all(|event| event.request == restored && event.token == U24::new(3))
         );
         // Capture a committed image prefix too, not just the empty boundary.
-        let id = source.submit_prepared(context_prompt(2).await?, 3)?;
+        let id = source.submit(Submission::prepared(context_prompt(2).await?, 3))?;
         let mut emitted = 0;
         while emitted == 0 {
             emitted += source.step().await?.tokens.len() as u32;
@@ -3494,7 +3421,7 @@ mod tests {
         )
         .await?;
         assert!(resident.import_request(&checkpoint).await.is_err());
-        let id = resident.submit(vec![U24::new(1)], 2)?;
+        let id = resident.submit(Submission::new(vec![U24::new(1)], 2))?;
         resident.step().await?;
         assert!(resident.export_request(id, 1, &()).await.is_err());
         Ok(())
@@ -3512,12 +3439,12 @@ mod tests {
         let model = CheckpointModel::default();
         let config = context_config(2);
         let mut source = ContinuousBatcher::new(&model, config, NonZeroUsize::new(2).unwrap()).await?;
-        let (_, context) = source.submit_retained([1, 2, 4].map(U24::new).to_vec(), 3, Sampling::default())?;
+        let (_, context) = source.submit_retained(Submission::new([1, 2, 4].map(U24::new).to_vec(), 3))?;
         finish_checkpoint_turn(&mut source).await?;
         let checkpoint = source.export_context(context).await?.unwrap();
         let expected = checkpoint_state(&source, 0).await?;
         let mut target = ContinuousBatcher::new(&model, config, NonZeroUsize::new(2).unwrap()).await?;
-        target.submit_retained(vec![U24::new(5)], 2, Sampling::default())?;
+        target.submit_retained(Submission::new(vec![U24::new(5)], 2))?;
         finish_checkpoint_turn(&mut target).await?;
         let survivor = checkpoint_state(&target, 0).await?;
         let before = target.decoder.usage();
@@ -3567,7 +3494,7 @@ mod tests {
         assert!(!target.decoder.info(1)?.enabled);
         // A claimed vacant lane is a progress dependency, not an invalid request.
         target.decoder.set_enabled(0, false)?;
-        let waiting = target.submit(vec![U24::new(6)], 1)?;
+        let waiting = target.submit(Submission::new(vec![U24::new(6)], 1))?;
         let waits = target.pressure_waits;
         {
             let mut pending = std::pin::pin!(target.step());
@@ -3892,7 +3819,7 @@ mod tests {
             ..Default::default()
         };
         let mut batcher = ContinuousBatcher::new(model, config, NonZeroUsize::new(8).unwrap()).await?;
-        let (id, _) = batcher.submit_retained(vec![U24::new(1)], limit, Sampling::default())?;
+        let (id, _) = batcher.submit_retained(Submission::new(vec![U24::new(1)], limit))?;
         let mut stream = Vec::new();
         let mut steps = Vec::new();
         while !batcher.is_idle() {
@@ -4002,13 +3929,13 @@ mod tests {
         };
         // A sampled request takes ordinary steps.
         let mut batcher = ContinuousBatcher::new(&model, config, NonZeroUsize::new(8).unwrap()).await?;
-        batcher.submit_with_sampling(vec![U24::new(1)], 4, Sampling::new(0.8, 1., Some(7))?)?;
+        batcher.submit(Submission::new(vec![U24::new(1)], 4).with_sampling(Sampling::new(0.8, 1., Some(7))?))?;
         while !batcher.is_idle() {
             batcher.step().await?;
         }
         assert!(model.blocks.borrow().is_empty());
         // So does a request whose caller decides after each token.
-        let held = batcher.submit(vec![U24::new(1)], 4)?;
+        let held = batcher.submit(Submission::new(vec![U24::new(1)], 4))?;
         batcher.single_steps(held)?;
         while !batcher.is_idle() {
             assert!(batcher.step().await?.tokens.len() <= 1);
@@ -4016,8 +3943,8 @@ mod tests {
         assert!(model.blocks.borrow().is_empty());
         assert!(batcher.single_steps(held).is_err());
         // Two streams share each forward; the one left alone then drafts.
-        let short = batcher.submit(vec![U24::new(1)], 3)?;
-        let long = batcher.submit(vec![U24::new(9)], 12)?;
+        let short = batcher.submit(Submission::new(vec![U24::new(1)], 3))?;
+        let long = batcher.submit(Submission::new(vec![U24::new(9)], 12))?;
         let mut tokens = std::collections::BTreeMap::<u64, Vec<u32>>::new();
         while !batcher.is_idle() {
             let alone = batcher.lanes.iter().filter(|slot| slot.request().is_some()).count() == 1;

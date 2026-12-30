@@ -6,6 +6,7 @@ use super::super::{
     TokenModel,
 };
 use super::*;
+use crate::decoder::Submission;
 use clumsy_nn::U24;
 use clumsy_tensor::operation::shape;
 use std::cell::Cell;
@@ -89,7 +90,6 @@ async fn one_shared_fp8_spare_runs_fitting_subsets_and_rejects_a_full_batch_befo
     use crate::decoder::{
         CapacityError,
         ContinuousBatcher,
-        Sampling,
     };
     let model = Model { mode: Cell::new(0) };
     let config = DecoderConfig {
@@ -129,8 +129,8 @@ async fn one_shared_fp8_spare_runs_fitting_subsets_and_rejects_a_full_batch_befo
     }
     decoder.clear();
     let mut batcher = ContinuousBatcher::from_decoder(decoder, std::num::NonZeroUsize::new(8).unwrap(), None)?;
-    let (first, _) = batcher.submit_retained(a.to_vec(), 3, Sampling::default())?;
-    let (second, _) = batcher.submit_retained(b.to_vec(), 3, Sampling::default())?;
+    let (first, _) = batcher.submit_retained(Submission::new(a.to_vec(), 3))?;
+    let (second, _) = batcher.submit_retained(Submission::new(b.to_vec(), 3))?;
     batcher.force_tokens(first, &[U24::new(3); 3])?;
     batcher.force_tokens(second, &[U24::new(4); 3])?;
     assert_eq!(batcher.step().await?.processed_tokens, 2);

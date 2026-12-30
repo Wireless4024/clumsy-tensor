@@ -27,6 +27,7 @@ use clumsy_transformer::chat::{
     ChatTokenizer,
     Message,
 };
+use clumsy_transformer::decoder::Submission;
 use clumsy_transformer::decoder::{
     Admission,
     ContinuousBatcher,
@@ -678,8 +679,8 @@ async fn check_generation(model: &Model, reference: &Reference) -> Result<()> {
     )
     .await?;
     let storage = single_storage(batcher.decoder().cache());
-    let a = batcher.submit(tokens[..3].to_vec(), 4)?;
-    let b = batcher.submit(tokens[..5].to_vec(), 1)?;
+    let a = batcher.submit(Submission::new(tokens[..3].to_vec(), 4))?;
+    let b = batcher.submit(Submission::new(tokens[..5].to_vec(), 1))?;
     let first = batcher.step().await?;
     assert_eq!(
         first.admitted,
@@ -717,7 +718,7 @@ async fn check_generation(model: &Model, reference: &Reference) -> Result<()> {
         (third.tokens[1].request, third.tokens[1].token, third.tokens[1].finish),
         (b, short[0], Some(FinishReason::TokenLimit))
     );
-    let c = batcher.submit(tokens[..3].to_vec(), 2)?;
+    let c = batcher.submit(Submission::new(tokens[..3].to_vec(), 2))?;
     let fourth = batcher.step().await?;
     assert_eq!(
         fourth.admitted,
@@ -738,7 +739,7 @@ async fn check_generation(model: &Model, reference: &Reference) -> Result<()> {
     assert_eq!(batcher.decoder().usage().reused_tokens, 2);
     assert!(batcher.cancel(a));
     assert!(!batcher.cancel(a));
-    let queued = batcher.submit(tokens[..3].to_vec(), 1)?;
+    let queued = batcher.submit(Submission::new(tokens[..3].to_vec(), 1))?;
     assert!(batcher.cancel(queued));
     let last = batcher.step().await?;
     assert!(last.admitted.is_empty());

@@ -14,6 +14,7 @@ use clumsy_tensor::autograd::{
 };
 use clumsy_tensor::bytes::to_le_bytes;
 use clumsy_transformer::ArchiveConfig;
+use clumsy_transformer::decoder::Submission;
 use clumsy_transformer::qwen::qwen3_5::{
     Config,
     LayerKind,
@@ -272,7 +273,7 @@ async fn external_gguf_generates_from_token_ids() -> Result<()> {
     let mut generator = model
         .without_native_replay()
         .into_generator(NonZeroUsize::new(4).unwrap())?;
-    generator.submit([1, 2, 3, 4].map(U24::new).to_vec(), 2)?;
+    generator.submit(Submission::new([1, 2, 3, 4].map(U24::new).to_vec(), 2))?;
     let mut ids = Vec::new();
     while !generator.is_idle() {
         ids.extend(generator.step().await?.tokens.into_iter().map(|t| t.token.get()));

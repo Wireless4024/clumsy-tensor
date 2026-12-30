@@ -1,3 +1,4 @@
+use crate::decoder::Submission;
 use crate::decoder::{
     CacheState,
     ContinuousBatcher,
@@ -105,7 +106,7 @@ async fn generate(model: &impl TokenModel, replay: bool) -> Result<Vec<U24>> {
     .await?;
     // Count a fixed number of feedback steps, even if a small fixture predicts EOS.
     let mut batcher = ContinuousBatcher::from_decoder(decoder, NonZeroUsize::new(4).unwrap(), Some(vec![]))?;
-    batcher.submit([1, 2, 3, 4].map(U24::new).to_vec(), 12)?;
+    batcher.submit(Submission::new([1, 2, 3, 4].map(U24::new).to_vec(), 12))?;
     let mut ids = Vec::new();
     let mut times = Vec::new();
     while !batcher.is_idle() {

@@ -2,6 +2,7 @@
 use super::{
     KvFormat,
     LoadedModel,
+    ModelFuture,
     ModelLoadOptions,
 };
 use anyhow::{
@@ -18,8 +19,6 @@ use clumsy_nn::{
 use std::{
     any::Any,
     fmt::Debug,
-    future::Future,
-    pin::Pin,
     rc::Rc,
 };
 
@@ -69,9 +68,8 @@ impl ModelCapabilities {
         Ok(format)
     }
 }
-pub(crate) type ModelLoadFuture<'a> = Pin<Box<dyn Future<Output = Result<LoadedModel>> + 'a>>;
-pub(crate) type AdapterFuture<'a> =
-    Pin<Box<dyn Future<Output = Result<(clumsy_nn::LoraConfig, clumsy_nn::LoraFactors)>> + 'a>>;
+pub(crate) type ModelLoadFuture<'a> = ModelFuture<'a, LoadedModel>;
+pub(crate) type AdapterFuture<'a> = ModelFuture<'a, (clumsy_nn::LoraConfig, clumsy_nn::LoraFactors)>;
 pub(crate) trait ModelConfig: Debug {
     fn as_any(&self) -> &dyn Any;
     fn to_json(&self) -> Result<serde_json::Value>;
