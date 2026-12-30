@@ -84,7 +84,6 @@ use crate::gated_mlp::{
     MlpConfig,
 };
 mod prefill;
-#[cfg(any(feature = "cuda", feature = "hip"))]
 use crate::decoder::replay;
 use crate::rotary::{
     Frequencies,
@@ -617,27 +616,15 @@ impl<M: Module> Model<M> {
         self.native_replay = false;
         self
     }
-    fn supports_native_replay(&self) -> bool {
-        match &self.device {
-            #[cfg(feature = "cuda")]
-            Device::Cuda(_) => true,
-            #[cfg(feature = "hip")]
-            Device::Hip(_) => true,
-            _ => false,
-        }
-    }
     pub(crate) async fn enable_default_native_replay(&mut self, placement: Option<clumsy_nn::Placement>) -> Result<()> {
         self.placement = placement;
-        if !graph_capture_enabled()? || !self.supports_native_replay() {
-            return Ok(());
-        }
-        if let Some(placement) = &self.placement {
-            if !placement.is_resident_on(&self.device)? {
-                return Ok(());
-            }
+        self.native_replay = replay::eligible(&self.device, self.placement.as_ref(), self.streaming.is_none())?;
+        if self.native_replay
+            && let Some(placement) = &self.placement
+        {
             placement.prepare_execution(&self.device).await?.finish().await?;
         }
-        self.enable_native_replay(None)
+        Ok(())
     }
     pub(crate) fn enable_native_replay(&mut self, placement: Option<clumsy_nn::Placement>) -> Result<()> {
         if let Some(placement) = placement {
@@ -657,8 +644,8 @@ impl<M: Module> Model<M> {
             "SmolLM3 logical weights require placement preparation for native replay"
         );
         ensure!(
-            self.supports_native_replay(),
-            "SmolLM3 native replay requires CUDA or HIP"
+            replay::eligible(&self.device, self.placement.as_ref(), true)?,
+            "SmolLM3 native replay requires resident CUDA or HIP weights on one execution owner"
         );
         self.native_replay = true;
         Ok(())

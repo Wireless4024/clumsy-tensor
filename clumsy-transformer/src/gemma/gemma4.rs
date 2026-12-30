@@ -877,8 +877,11 @@ impl Model {
         ))
     }
     fn select_decode_replay(&mut self) -> Result<()> {
-        self.native_replay =
-            self.assistant.is_none() && self.replay_weights && replay::resident_enabled(&self.device, &self.placement)?;
+        self.native_replay = replay::eligible(
+            &self.device,
+            Some(&self.placement),
+            self.assistant.is_none() && self.replay_weights,
+        )?;
         Ok(())
     }
     pub fn config(&self) -> &Config {
@@ -1164,7 +1167,7 @@ impl Model {
         #[cfg(any(feature = "cuda", feature = "hip"))]
         if self.native_replay
             && let Some(Feedback::Generated(step)) = &feedback
-            && matches!(lanes, [lane] if lane.position > 0 && lane.tokens.len() == 1 && lane.prepared.is_none())
+            && replay::text_feedback(step)
         {
             let mut parameters = vec![&ple];
             parameters.extend(rotaries.iter().flat_map(|r| [&r.cos, &r.sin]));

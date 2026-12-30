@@ -32,7 +32,7 @@ pub(crate) struct HostInput<'a, P = u32> {
 /// Device proposals add physical rows after the anchor, not host token IDs.
 /// KV addresses use physical positions, never a prompt's rotary coordinates.
 pub(crate) struct PackedRows<'a> {
-    lanes: &'a [LaneStep<'a>],
+    pub lanes: &'a [LaneStep<'a>],
     extra: usize,
     pub max_len: u32,
     pub last: Box<[u32]>,
@@ -129,6 +129,10 @@ impl<'a, P> HostInput<'a, P> {
 }
 
 impl PackedRows<'_> {
+    pub fn counts(&self) -> impl Iterator<Item = usize> + '_ {
+        self.lanes.iter().map(|lane| lane.tokens.len() + self.extra)
+    }
+
     pub fn selection(&self, logits: crate::Logits) -> Option<&[u32]> {
         (logits == crate::Logits::Last).then_some(&self.last)
     }
@@ -137,9 +141,10 @@ impl PackedRows<'_> {
     pub(super) fn sequences(&self) -> Box<[KvSequence<'_>]> {
         self.lanes
             .iter()
-            .map(|lane| KvSequence {
+            .zip(self.counts())
+            .map(|(lane, count)| KvSequence {
                 position: lane.position,
-                count: lane.tokens.len() + self.extra,
+                count,
                 blocks: lane.blocks,
             })
             .collect()

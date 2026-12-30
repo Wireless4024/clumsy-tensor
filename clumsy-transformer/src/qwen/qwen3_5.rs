@@ -28,6 +28,7 @@
 use crate::decoder::replay::{
     self,
     DecodeOutput,
+    RowStates,
 };
 use crate::decoder::{
     CacheLayout,
@@ -753,8 +754,11 @@ impl Model {
         })
     }
     fn select_decode_replay(&mut self) -> Result<()> {
-        self.native_replay =
-            !self.is_rolling() && self.replay_weights && replay::resident_enabled(&self.device, &self.placement)?;
+        self.native_replay = replay::eligible(
+            &self.device,
+            Some(&self.placement),
+            !self.is_rolling() && self.replay_weights,
+        )?;
         Ok(())
     }
     pub fn config(&self) -> &Config {
@@ -801,21 +805,10 @@ struct Rows {
     /// Recurrent state after each row.
     recurrent: Vec<Tensor>,
 }
-struct RowStates {
-    id: RecurrentId,
-    history: Tensor,
-    recurrent: Vec<Tensor>,
-}
 struct LayerInput<'a> {
     hidden: Tensor,
     rotary: Rotary,
     rows: PackedRows<'a>,
-}
-struct Speculation<'a> {
-    layers: &'a [usize],
-    proposals: Option<&'a DeviceProposals>,
-    hidden: Vec<Option<Tensor>>,
-    states: Vec<RowStates>,
 }
 /// One lane's block evaluated as consecutive decode steps. It retains every
 /// row's recurrent results, so [`Cache::keep_rows`] can publish any prefix
@@ -1034,24 +1027,32 @@ impl TokenModel for Model {
         logits: crate::Logits,
         mut observe: Option<impl FnMut(ForwardPoint, &Tensor)>,
     ) -> Result<Tensor> {
-        self.speculator.settle(self, cache, step).await?;
-        self.forward_cached(
-            step.lanes,
-            cache,
-            logits,
-            observe.as_mut().map(|f| f as Observer<'_>),
-            None,
-            None,
-        )
-        .await
+        self.forward_ordinary(cache, step, logits, observe.as_mut().map(|f| f as Observer<'_>), false)
+            .await
     }
     async fn forward_generated_token(&self, cache: &mut Cache, step: &DecoderStep<'_>) -> Result<Tensor> {
-        self.speculator.settle(self, cache, step).await?;
-        self.forward_cached(step.lanes, cache, Logits::Last, None, Some(step), None)
-            .await
+        self.forward_ordinary(cache, step, Logits::Last, None, true).await
     }
 }
 impl Model {
+    async fn forward_ordinary(
+        &self,
+        cache: &mut Cache,
+        step: &DecoderStep<'_>,
+        logits: Logits,
+        observe: Option<Observer<'_>>,
+        generated: bool,
+    ) -> Result<Tensor> {
+        self.speculator.settle(self, cache, step).await?;
+        let output = self
+            .forward_cached(cache, step, logits, observe, generated, None, None)
+            .await?;
+        // A replay refreshes draft features on every launch, not just at capture.
+        if let [lane] = step.lanes {
+            self.speculator.record(cache, lane, &output.hidden).await?;
+        }
+        Ok(output.logits)
+    }
     /// Evaluate the single cached text lane of `step` as consecutive decode
     /// steps: row `i` sees the committed prefix and the rows before it, and its
     /// DeltaNet recurrence is the single-token formula, not the chunked one
@@ -1087,25 +1088,15 @@ impl Model {
             layers.iter().all(|&layer| layer <= self.layers.len()),
             "requested output of an unknown layer"
         );
-        let mut speculation = Speculation {
-            layers,
-            proposals,
-            hidden: vec![None; layers.len()],
-            states: Vec::new(),
-        };
-        let logits = self
-            .forward_cached(step.lanes, cache, Logits::All, None, Some(step), Some(&mut speculation))
+        let output = self
+            .forward_cached(cache, step, Logits::All, None, false, Some(layers), proposals)
             .await?;
         Ok(SpeculativeBlock {
-            logits,
-            hidden: speculation
-                .hidden
-                .into_iter()
-                .collect::<Option<_>>()
-                .context("requested layer output was not produced")?,
+            logits: output.logits,
+            hidden: output.hidden,
             lane: lane.lane as usize,
             rows: lane.tokens.len() + proposals.map_or(0, DeviceProposals::count),
-            states: speculation.states,
+            states: output.rows,
             forward: cache.forward,
             epoch: cache.state.epoch(),
         })
@@ -1122,7 +1113,7 @@ impl Model {
         let input = self.prepare_layers(&lanes, false, None, &mut None).await?;
         let output = self
             .forward_layers(
-                &lanes,
+                &input.rows,
                 None,
                 input.hidden,
                 &input.rotary,
@@ -1201,41 +1192,41 @@ impl Model {
     }
     async fn forward_cached(
         &self,
-        lanes: &[LaneStep<'_>],
         cache: &mut Cache,
+        step: &DecoderStep<'_>,
         logits: Logits,
         mut observe: Option<Observer<'_>>,
-        feedback: Option<&DecoderStep<'_>>,
-        speculation: Option<&mut Speculation<'_>>,
-    ) -> Result<Tensor> {
+        generated: bool,
+        outputs: Option<&[usize]>,
+        proposals: Option<&DeviceProposals>,
+    ) -> Result<DecodeOutput> {
         static FORWARDS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         // Every forward restages recurrence and may overwrite replayed outputs.
         cache.forward = FORWARDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let proposals = speculation.as_ref().and_then(|s| s.proposals);
+        let lanes = step.lanes;
         // A speculative block keeps the ordinary rotary tables for all its rows.
-        let cached_decode = feedback.is_some() && speculation.is_none() && matches!(lanes, [lane] if lane.position > 0);
+        let cached_decode = generated && matches!(lanes, [lane] if lane.position > 0);
         let LayerInput { hidden, rotary, rows } = self
             .prepare_layers(lanes, cached_decode, proposals, &mut observe)
             .await?;
         #[cfg(any(feature = "cuda", feature = "hip"))]
-        if self.native_replay
-            && cached_decode
-            && lanes[0].prepared.is_none()
-            && lanes[0].tokens.len() == 1
-            && let Some(step) = feedback
-        {
-            let replayed = replay::run_block(
+        if self.native_replay && (outputs.is_some() || (generated && replay::text_feedback(step))) {
+            return replay::run_block(
                 cache,
                 step,
                 &rows,
                 &hidden,
                 &rotary.tables(),
                 Some(&self.placement),
-                None,
+                outputs,
                 async |cache, input| {
-                    let rotary = Rotary::split(input.parameters[0].to_tensor(), input.parameters[1].to_tensor(), true);
+                    let rotary = Rotary::split(
+                        input.parameters[0].to_tensor(),
+                        input.parameters[1].to_tensor(),
+                        cached_decode,
+                    );
                     self.forward_layers(
-                        lanes,
+                        &rows,
                         Some(cache),
                         input.hidden.to_tensor(),
                         &rotary,
@@ -1243,77 +1234,16 @@ impl Model {
                         None,
                         None,
                         Some(&input.past),
-                        None,
+                        outputs,
                     )
                     .await
                 },
             )
-            .await?;
-            // Record the fresh rows after every launch, not just while capturing the graph.
-            self.speculator.record(cache, &lanes[0], &replayed.hidden).await?;
-            return Ok(replayed.logits);
-        }
-        #[cfg(any(feature = "cuda", feature = "hip"))]
-        let mut speculation = speculation;
-        #[cfg(any(feature = "cuda", feature = "hip"))]
-        if self.native_replay
-            && let (Some(step), Some(speculation)) = (feedback, speculation.as_deref_mut())
-        {
-            let layers = speculation.layers;
-            let replayed = replay::run_block(
-                cache,
-                step,
-                &rows,
-                &hidden,
-                &rotary.tables(),
-                Some(&self.placement),
-                Some(layers),
-                async |cache, input| {
-                    let rotary = Rotary::split(input.parameters[0].to_tensor(), input.parameters[1].to_tensor(), false);
-                    let mut rows = Speculation {
-                        layers,
-                        proposals,
-                        hidden: vec![None; layers.len()],
-                        states: Vec::new(),
-                    };
-                    let mut output = self
-                        .forward_layers(
-                            lanes,
-                            Some(cache),
-                            input.hidden.to_tensor(),
-                            &rotary,
-                            &input.batches,
-                            None,
-                            None,
-                            Some(&input.past),
-                            Some(&mut rows),
-                        )
-                        .await?;
-                    output.hidden = rows
-                        .hidden
-                        .into_iter()
-                        .collect::<Option<_>>()
-                        .context("requested layer output was not produced")?;
-                    output.rows = rows
-                        .states
-                        .into_iter()
-                        .map(|state| (state.id, state.history, state.recurrent))
-                        .collect();
-                    Ok(output)
-                },
-            )
-            .await?;
-            speculation.hidden = replayed.hidden.into_iter().map(Some).collect();
-            speculation.states = replayed
-                .rows
-                .into_iter()
-                .map(|(id, history, recurrent)| RowStates { id, history, recurrent })
-                .collect();
-            return Ok(replayed.logits);
+            .await;
         }
         let batches = rows.prepare(&cache.state).await?;
         let layers = self.forward_layers(
-            lanes,
+            &rows,
             Some(cache),
             hidden,
             &rotary,
@@ -1321,7 +1251,7 @@ impl Model {
             rows.selection(logits),
             observe,
             None,
-            speculation,
+            outputs,
         );
         let output = if !self.is_rolling() {
             self.placement.execute_eager(&self.device, layers).await?
@@ -1329,14 +1259,11 @@ impl Model {
             layers.await?
         };
         debug_assert!(output.next.is_empty(), "eager forward stages recurrence directly");
-        if let [lane] = lanes {
-            self.speculator.record(cache, lane, &output.hidden).await?;
-        }
-        Ok(output.logits)
+        Ok(output)
     }
     async fn forward_layers(
         &self,
-        lanes: &[LaneStep<'_>],
+        layout: &PackedRows<'_>,
         mut cache: Option<&mut Cache>,
         hidden: Tensor,
         rotary: &Rotary,
@@ -1344,27 +1271,27 @@ impl Model {
         last: Option<&[u32]>,
         mut observe: Option<Observer<'_>>,
         bound: Option<&replay::RecurrentInputs>,
-        mut speculation: Option<&mut Speculation<'_>>,
+        outputs: Option<&[usize]>,
     ) -> Result<DecodeOutput> {
         let model = self;
         let c = &self.config;
         let trim = !self.is_rolling() && bound.is_none();
         let mut next = Vec::new();
-        let extra = speculation
-            .as_ref()
-            .and_then(|s| s.proposals)
-            .map_or(0, DeviceProposals::count);
-        let counts: Vec<_> = lanes.iter().map(|lane| lane.tokens.len() + extra).collect();
+        let lanes = layout.lanes;
+        let counts: Vec<_> = layout.counts().collect();
+        let mut states = Vec::new();
         let checkpoint = self.activation_checkpointing && cache.is_none() && observe.is_none() && bound.is_none();
         let drafted = model.speculator.active()
             && cache.is_some()
-            && speculation.is_none()
+            && outputs.is_none()
             && matches!(lanes, [lane] if lane.prepared.is_none());
         let inputs = model.speculator.inputs();
-        let mut tapped = drafted.then(|| inputs.capture());
+        let mut tapped = outputs
+            .map(DraftInputs::Layers)
+            .or_else(|| drafted.then_some(inputs))
+            .map(DraftInputs::capture);
         // Explicit diagnostic requests need not match the attached head's layers.
-        let attached_layers =
-            matches!((inputs, speculation.as_ref()), (DraftInputs::Layers(ids), Some(block)) if ids == block.layers);
+        let requested = outputs.filter(|&layers| !matches!(inputs, DraftInputs::Layers(ids) if ids == layers));
         let mut start = 0;
         let mut run = async |cluster: usize, hidden: Tensor| -> Result<Tensor> {
             let end = match &model.streaming {
@@ -1401,7 +1328,7 @@ impl Model {
                     LayerState::History(id) => Some(cache.state.history_mut(id, batches)),
                     LayerState::Recurrent(_) => None,
                 });
-                let mut rows = speculation.is_some().then(Rows::default);
+                let mut rows = outputs.is_some().then(Rows::default);
                 let (output, state) = if checkpoint {
                     let output = layer
                         .group
@@ -1437,26 +1364,23 @@ impl Model {
                 };
                 let hidden = output;
                 if let Some(slots) = &mut tapped {
-                    layer.capture_output(&hidden, slots);
-                }
-                if let Some(speculation) = &mut speculation {
                     if let (Some(cache), Some(rows)) = (&cache, rows)
                         && let (LayerState::Recurrent(id), Some(history)) = (&cache.layers[index], rows.history)
                     {
-                        speculation.states.push(RowStates {
+                        states.push(RowStates {
                             id: *id,
                             history,
                             recurrent: rows.recurrent,
                         });
                     }
-                    if attached_layers {
-                        layer.capture_output(&hidden, &mut speculation.hidden);
-                    } else {
-                        for (slot, &layer) in speculation.layers.iter().enumerate() {
+                    if let Some(layers) = requested {
+                        for (slot, &layer) in layers.iter().enumerate() {
                             if layer == index {
-                                speculation.hidden[slot] = Some(hidden.clone());
+                                slots[slot] = Some(hidden.clone());
                             }
                         }
+                    } else {
+                        layer.capture_output(&hidden, slots);
                     }
                 }
                 if let Some(states) = state {
@@ -1481,10 +1405,10 @@ impl Model {
                     let LayerState::History(id) = cache.layers[index] else {
                         unreachable!()
                     };
-                    for lane in lanes {
+                    for (lane, &count) in lanes.iter().zip(&counts) {
                         let [key, value] = cache
                             .state
-                            .history(id, lane.blocks, 0, lane.position as usize + lane.tokens.len() + extra)
+                            .history(id, lane.blocks, 0, lane.position as usize + count)
                             .await?;
                         observe(
                             ForwardPoint::State(index, StatePoint::Keys),
@@ -1515,6 +1439,7 @@ impl Model {
         };
         // Select before norm unless the attached head needs every normalized row.
         let hidden = if let Some(slots) = &mut tapped
+            && drafted
             && inputs.final_norm()
         {
             let rows = model.norm.forward_single(&hidden).await?;
@@ -1529,10 +1454,10 @@ impl Model {
                 if let Some(observe) = &mut observe {
                     observe(ForwardPoint::FinalNorm, hidden);
                 }
-                if let Some(speculation) = &mut speculation {
-                    for (slot, &layer) in speculation.layers.iter().enumerate() {
+                if let (Some(layers), Some(slots)) = (outputs, &mut tapped) {
+                    for (slot, &layer) in layers.iter().enumerate() {
                         if layer == model.layers.len() {
-                            speculation.hidden[slot] = Some(hidden.clone());
+                            slots[slot] = Some(hidden.clone());
                         }
                     }
                 }
@@ -1549,6 +1474,7 @@ impl Model {
             model.placement.trim_evictable().await?;
         }
         let mut output = DecodeOutput::new(logits, next);
+        output.rows = states;
         if let Some(slots) = tapped {
             output.hidden = DraftInputs::collect(slots)?.into_vec();
         }

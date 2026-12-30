@@ -4,13 +4,33 @@
 use super::RecurrentId;
 use clumsy_nn::Tensor;
 
-pub(crate) fn resident_enabled(
+/// Placed weights must all stay on the execution device. A direct model may
+/// instead own its tensors outright. Only native backends can record a graph.
+pub(crate) fn eligible(
     device: &clumsy_nn::Device,
-    placement: &clumsy_nn::Placement,
+    placement: Option<&clumsy_nn::Placement>,
+    weights_ok: bool,
 ) -> clumsy_nn::Result<bool> {
-    Ok(!matches!(device, clumsy_nn::Device::Cpu)
-        && crate::model::graph_capture_enabled()?
-        && placement.is_resident_on(device)?)
+    if !weights_ok || !crate::model::graph_capture_enabled()? {
+        return Ok(false);
+    }
+    let native = match device {
+        #[cfg(feature = "cuda")]
+        clumsy_nn::Device::Cuda(_) => true,
+        #[cfg(feature = "hip")]
+        clumsy_nn::Device::Hip(_) => true,
+        _ => false,
+    };
+    Ok(native
+        && match placement {
+            Some(placement) => placement.is_resident_on(device)?,
+            None => true,
+        })
+}
+
+#[cfg(any(feature = "cuda", feature = "hip"))]
+pub(crate) fn text_feedback(step: &super::DecoderStep<'_>) -> bool {
+    matches!(step.lanes, [lane] if lane.position > 0 && lane.tokens.len() == 1 && lane.prepared.is_none())
 }
 
 /// Each decoder owns its history layout. A native recording, including any
@@ -64,6 +84,15 @@ pub(crate) fn hf_weights(
 #[cfg(all(test, any(feature = "hip", feature = "cuda")))]
 mod tests;
 
+/// Each recurrent group's history and the state after every speculative row.
+/// A recording owns these tensors until the next launch on the same cache.
+#[derive(Clone)]
+pub(crate) struct RowStates {
+    pub id: RecurrentId,
+    pub history: Tensor,
+    pub recurrent: Vec<Tensor>,
+}
+
 pub(crate) struct DecodeOutput {
     pub logits: Tensor,
     /// Single-lane results for copied inputs. A paired-slot recording instead
@@ -71,10 +100,7 @@ pub(crate) struct DecodeOutput {
     pub next: Vec<(RecurrentId, Vec<Tensor>)>,
     /// Draft features of an ordinary step or requested outputs of a speculative block.
     pub hidden: Vec<Tensor>,
-    /// For each recurrent group of a speculative block: its convolution
-    /// history and the recurrent state after every row.
-    #[cfg(any(feature = "cuda", feature = "hip"))]
-    pub rows: Vec<(RecurrentId, Tensor, Vec<Tensor>)>,
+    pub rows: Vec<RowStates>,
 }
 impl DecodeOutput {
     /// Results of a forward that reports no speculative block.
@@ -83,7 +109,6 @@ impl DecodeOutput {
             logits,
             next,
             hidden: Vec::new(),
-            #[cfg(any(feature = "cuda", feature = "hip"))]
             rows: Vec::new(),
         }
     }
@@ -159,15 +184,6 @@ mod native {
         fn replay(&mut self) -> &mut DecodeReplay;
     }
 
-    /// One launch's results. `logits` and `hidden` are private copies. `rows`
-    /// may alias the recorded outputs, so they keep their values only until the
-    /// next launch on the same cache.
-    pub(crate) struct Replayed {
-        pub logits: Tensor,
-        pub hidden: Vec<Tensor>,
-        pub rows: Vec<(RecurrentId, Tensor, Vec<Tensor>)>,
-    }
-
     /// [`run_block`] for a decode step of one token per lane, returning its logits.
     pub(crate) async fn run<C: ReplayCache>(
         cache: &mut C,
@@ -195,6 +211,8 @@ mod native {
     /// tails but must not alter committed recurrence. All dynamic values are
     /// rebound outside native capture. One recording is kept per cache, so a
     /// different lane count, token count, capacity or `outputs` records again.
+    /// Logits and hidden outputs are independent of the next launch. Recurrent
+    /// rows share the recording and must be consumed before launching again.
     pub(crate) async fn run_block<C: ReplayCache>(
         cache: &mut C,
         step: &DecoderStep<'_>,
@@ -204,7 +222,7 @@ mod native {
         placement: Option<&Placement>,
         outputs: Option<&[usize]>,
         mut forward: impl AsyncFnMut(&mut C, &Bindings) -> Result<DecodeOutput>,
-    ) -> Result<Replayed> {
+    ) -> Result<DecodeOutput> {
         // `forward` is a model's whole decode step. The transfer arm runs it
         // once per step, recording runs it three times and a steady replay
         // never does. Each call boxes its future, which keeps the model's
@@ -247,39 +265,18 @@ mod native {
                 );
             }
         }
-        if transfers {
-            // Retain the cached graph: destroying it can synchronize its stream.
-            // Ordinary kernels bind exact page footprints while transfer leases
-            // exist; a recorded graph has only allocation-wide access metadata.
-            let inputs = bindings(cache, &sequences, capacity, hidden, parameters, current, None).await?;
-            let device = hidden.device().to_owned();
-            let execution = match placement {
-                Some(placement) => Some(placement.prepare_execution(&device).await?),
-                None => None,
-            };
-            let output = Box::pin(forward(cache, &inputs)).await?;
-            if let Some(execution) = execution {
-                execution.finish().await?;
-            }
-            for (id, values) in &output.next {
-                cache.storage_mut().stage_recurrent(*id, lane, values).await?;
-            }
-            return Ok(Replayed {
-                logits: output.logits.copy().await?,
-                hidden: output.hidden,
-                rows: output.rows,
-            });
-        }
-        if cache
-            .replay()
-            .entry
-            .as_ref()
-            .is_some_and(|entry| entry.signature != signature)
+        // A transfer requires exact page footprints, not the graph's whole
+        // allocations. Keep the old graph: dropping it can synchronize its stream.
+        if !transfers
+            && cache
+                .replay()
+                .entry
+                .as_ref()
+                .is_some_and(|entry| entry.signature != signature)
         {
             cache.replay().invalidate();
         }
-        let device = hidden.device().to_owned();
-        let (entry, captured) = if let Some(entry) = &mut cache.replay().entry {
+        let (mut output, recording) = if !transfers && let Some(entry) = &mut cache.replay().entry {
             let inputs = &mut entry.inputs;
             inputs.hidden.set(hidden).await?;
             ensure!(
@@ -309,7 +306,8 @@ mod native {
             }
             // A checked launch may reject a provisional value without invalidating
             // the executable. A retry refreshes *all* bindings before relaunch.
-            (cache.replay().entry.take().unwrap(), false)
+            let entry = cache.replay().entry.take().unwrap();
+            (entry.output, Some((entry.graph, entry.inputs, false)))
         } else {
             let inputs = bindings(
                 cache,
@@ -321,62 +319,70 @@ mod native {
                 slots.as_deref(),
             )
             .await?;
+            let device = hidden.device().to_owned();
             let execution = match placement {
                 Some(p) => Some(p.prepare_execution(&device).await?),
                 None => None,
             };
-            drop(Box::pin(forward(cache, &inputs)).await?);
-            let mut frame = NativeGraphCapture::record(&device)?;
-            drop(Box::pin(forward(cache, &inputs)).await?);
-            // SAFETY: provisional results were dropped; only this synchronous
-            // stream scope reuses the recorded allocations.
-            unsafe {
-                frame.begin_capture()?;
-            }
-            let output = Box::pin(forward(cache, &inputs)).await;
-            let graph = frame.finish();
-            let output = output?;
-            let mut graph = graph?;
-            // Capturing enqueues no arithmetic. Execute before publishing, just
-            // as on subsequent launches, including device-status validation.
-            unsafe {
-                graph.launch()?;
-            }
+            let (output, graph) = if transfers {
+                (Box::pin(forward(cache, &inputs)).await?, None)
+            } else {
+                drop(Box::pin(forward(cache, &inputs)).await?);
+                let mut frame = NativeGraphCapture::record(&device)?;
+                drop(Box::pin(forward(cache, &inputs)).await?);
+                // SAFETY: provisional results were dropped; only this synchronous
+                // stream scope reuses the recorded allocations.
+                unsafe {
+                    frame.begin_capture()?;
+                }
+                let output = Box::pin(forward(cache, &inputs)).await;
+                let graph = frame.finish();
+                let output = output?;
+                let mut graph = graph?;
+                // Capturing enqueues no arithmetic. Execute before publishing, just
+                // as on subsequent launches, including device-status validation.
+                unsafe {
+                    graph.launch()?;
+                }
+                (output, Some(graph))
+            };
             if let Some(execution) = execution {
                 execution.finish().await?;
             }
-            (
-                Entry {
-                    graph,
-                    signature,
-                    inputs,
-                    output,
-                },
-                true,
-            )
+            (output, graph.map(|graph| (graph, inputs, true)))
         };
         if slots.is_some() {
-            ensure!(entry.output.next.is_empty(), "paired replay returned copied state");
+            ensure!(output.next.is_empty(), "paired replay returned copied state");
             cache.storage_mut().stage_slots(lane);
         } else {
-            for (id, values) in &entry.output.next {
+            for (id, values) in &output.next {
                 cache.storage_mut().stage_recurrent(*id, lane, values).await?;
             }
         }
-        let logits = entry.output.logits.copy().await?;
-        let mut taps = Vec::with_capacity(entry.output.hidden.len());
-        for tap in &entry.output.hidden {
+        let Some((graph, inputs, captured)) = recording else {
+            output.next.clear();
+            return Ok(output);
+        };
+        let logits = output.logits.copy().await?;
+        let mut taps = Vec::with_capacity(output.hidden.len());
+        for tap in &output.hidden {
             taps.push(tap.copy().await?);
         }
-        let rows = entry.output.rows.clone();
+        let rows = output.rows.clone();
         let replay = cache.replay();
-        replay.entry = Some(entry);
+        replay.entry = Some(Entry {
+            graph,
+            signature,
+            inputs,
+            output,
+        });
         if captured {
             replay.stats.captures += 1;
         } else {
             replay.stats.replays += 1;
         }
-        Ok(Replayed {
+        Ok(DecodeOutput {
+            next: Vec::new(),
             logits,
             hidden: taps,
             rows,
