@@ -12,12 +12,19 @@ mod enabled {
         MAX_SAMPLES,
         decode_audio,
     };
-    use crate::transcribe::backend::{
-        Recognizer,
-        Request as RecognitionRequest,
-        Transcription,
+    use clumsy_nn::{
+        peft::AdapterFile,
+        resource::MemoryPolicy,
     };
-    use clumsy_nn::resource::MemoryPolicy;
+    use clumsy_transformer::{
+        ResidentOptions,
+        transcription::{
+            AdapterKind,
+            Recognizer,
+            TranscribeOptions,
+            Transcription,
+        },
+    };
     use std::path::Path;
 
     const AUDIO_BODY_LIMIT: usize = MAX_AUDIO_BYTES + 65_536;
@@ -52,7 +59,7 @@ mod enabled {
                 projector_adapter: None,
                 decoder_adapter: None,
                 offline: false,
-                max_new_tokens: 128,
+                max_new_tokens: TranscribeOptions::DEFAULT_MAX_NEW_TOKENS,
                 max_samples: MAX_SAMPLES,
                 weight_budget: u64::MAX,
                 workspace_bytes: 0,
@@ -94,11 +101,52 @@ mod enabled {
             )?;
             profiles::media::parse_compiled_device(&self.device)
         }
+
+        async fn adapter(&self, recognizer: &Recognizer) -> Result<Option<AdapterFile>, ApiError> {
+            let mut adapter = None;
+            for (field, directory, kind, required) in [
+                (
+                    "projector_adapter",
+                    &self.projector_adapter,
+                    AdapterKind::Projector,
+                    "Qwen3-ASR",
+                ),
+                (
+                    "decoder_adapter",
+                    &self.decoder_adapter,
+                    AdapterKind::Decoder,
+                    "Whisper",
+                ),
+            ] {
+                let Some(directory) = directory else { continue };
+                if recognizer.capabilities().adapter != kind {
+                    return Err(ApiError::invalid(
+                        field,
+                        format!("{field} requires a {required} source"),
+                    ));
+                }
+                if !directory.is_dir() {
+                    return Err(ApiError::invalid(
+                        field,
+                        format!("{field} must be a local PEFT directory"),
+                    ));
+                }
+                let file = AdapterFile::open_directory(directory)
+                    .await
+                    .map_err(|e| ApiError::invalid(field, format!("{e:#}")))?;
+                recognizer
+                    .validate_adapter(&file)
+                    .map_err(|e| ApiError::invalid(field, format!("{e:#}")))?;
+                adapter = Some(file);
+            }
+            Ok(adapter)
+        }
     }
     pub(in crate::server) struct Configured {
         settings: Settings,
         selector: DeviceSelector,
         transcriber: Recognizer,
+        adapter: Option<AdapterFile>,
     }
 
     pub(in crate::server) type Manager = lane::Manager<Configured>;
@@ -121,7 +169,16 @@ mod enabled {
             self.settings.references_storage(storage)
         }
         fn capabilities(&self) -> Value {
-            self.transcriber.capabilities()
+            let model = self.transcriber.capabilities();
+            let languages: Vec<_> = model.languages.iter().map(|(code, _)| *code).collect();
+            json!({
+                "task":"audio_transcription", "architecture":model.architecture, "languages":languages,
+                "language_detection":model.language_detection, "prompt":model.prompt, "timestamps":false,
+                "formats":["audio/wav","audio/webm"], "sample_rate":crate::audio_input::SAMPLE_RATE,
+                "input_sample_rate":{"min":8000,"max":crate::audio_input::MAX_INPUT_RATE}, "channels":1,
+                "max_duration_seconds":crate::audio_input::MAX_SECONDS, "max_new_tokens":model.max_new_tokens,
+                "dtype":model.dtype, "cached_decoding":model.cached_decoding
+            })
         }
     }
     pub(crate) async fn configure(
@@ -135,9 +192,9 @@ mod enabled {
         let operation = controller.audio.begin_change(controller)?;
         let (cancel, progress) = operation.configuring();
         let owner = residency::CancelOnDrop(cancel.clone());
-        let transcriber = {
+        let (transcriber, adapter) = {
             let opening = async {
-                let mut transcriber = Recognizer::resolve(
+                let transcriber = Recognizer::resolve(
                     &settings.source,
                     PretrainedOptions {
                         revision: Some(settings.revision.as_str().into()),
@@ -150,19 +207,8 @@ mod enabled {
                 )
                 .await
                 .map_err(|e| ApiError::invalid("source", format!("{e:#}")))?;
-                if let Some(directory) = &settings.projector_adapter {
-                    transcriber
-                        .set_projector_adapter(directory)
-                        .await
-                        .map_err(|e| ApiError::invalid("projector_adapter", format!("{e:#}")))?;
-                }
-                if let Some(directory) = &settings.decoder_adapter {
-                    transcriber
-                        .set_decoder_adapter(directory)
-                        .await
-                        .map_err(|e| ApiError::invalid("decoder_adapter", format!("{e:#}")))?;
-                }
-                Ok::<_, ApiError>(transcriber)
+                let adapter = settings.adapter(&transcriber).await?;
+                Ok::<_, ApiError>((transcriber, adapter))
             }
             .fuse();
             futures_util::pin_mut!(opening);
@@ -171,7 +217,7 @@ mod enabled {
                 result = opening => result?,
             }
         };
-        if settings.max_new_tokens > transcriber.max_new_tokens() {
+        if settings.max_new_tokens > transcriber.capabilities().max_new_tokens {
             return Err(ApiError::invalid(
                 "max_new_tokens",
                 "token limit exceeds the selected recognition backend capacity",
@@ -181,6 +227,7 @@ mod enabled {
             settings,
             selector,
             transcriber,
+            adapter,
         }));
         drop(owner);
         drop(operation);
@@ -193,8 +240,8 @@ mod enabled {
     }
     struct Upload {
         model: String,
-        language: Option<String>,
-        prompt: Option<String>,
+        language: Option<Box<str>>,
+        prompt: Option<Box<str>>,
         format: Format,
         bytes: Vec<u8>,
     }
@@ -243,9 +290,9 @@ mod enabled {
                 match name {
                     "model" if !value.trim().is_empty() && value.len() <= 128 => model = Some(value.to_owned()),
                     "model" => return Err(ApiError::invalid("model", "model must contain 1–128 bytes")),
-                    "language" if !value.is_empty() && value.len() <= 64 => language = Some(value.to_owned()),
+                    "language" if !value.is_empty() && value.len() <= 64 => language = Some(value.into()),
                     "language" => return Err(ApiError::invalid("language", "language must contain 1–64 bytes")),
-                    "prompt" => prompt = Some(value.to_owned()),
+                    "prompt" => prompt = Some(value.into()),
                     "temperature" if value.parse::<f64>().ok() == Some(0.) => {}
                     "temperature" => {
                         return Err(ApiError::invalid(
@@ -307,22 +354,29 @@ mod enabled {
         if samples.len() > config.settings.max_samples {
             return Err(ApiError::invalid("file", "audio exceeds the configured sample limit"));
         }
-        config
+        let mut prepared = config
             .transcriber
             .validate_request(
                 samples.len(),
-                config.settings.max_new_tokens,
-                upload.language.as_deref(),
-                upload.prompt.as_deref(),
+                TranscribeOptions {
+                    max_new_tokens: config.settings.max_new_tokens,
+                    language: upload.language,
+                    prompt: upload.prompt,
+                    load: ResidentOptions {
+                        weight_budget: config.settings.weight_budget,
+                        phase_memory: config.settings.phase_memory,
+                        ..Default::default()
+                    },
+                    adapter: config.adapter.clone(),
+                    workspace_bytes: config.settings.workspace_bytes,
+                },
             )
             .map_err(|e| ApiError::invalid("configuration", format!("{e:#}")))?;
         let format = upload.format;
-        let language = upload.language.clone();
-        let prompt = upload.prompt.clone();
-        drop(upload);
+        drop(upload.bytes);
         // Other admitted transports can retain uploads while this request owns
         // the FIFO head. The shared bound includes parsing/detachment peaks;
-        // decoded PCM is charged by Transcriber separately.
+        // decoded PCM is charged by the recognizer separately.
         let retained = controller.retained_host(resources::HostPhase::Request(0))?.total;
         let operation = controller.audio.begin(controller)?;
         let (worker, reply) = controller.audio.request(controller, operation, queued);
@@ -339,22 +393,11 @@ mod enabled {
                         retained,
                         async |device, retained, progress| {
                             state.phase("transcribing");
-                            config
-                                .transcriber
-                                .transcribe(
-                                    &samples,
-                                    device,
-                                    RecognitionRequest {
-                                        max_new_tokens: config.settings.max_new_tokens,
-                                        language,
-                                        prompt,
-                                        weight_budget: config.settings.weight_budget,
-                                        phase_memory: config.settings.phase_memory,
-                                        retained_host_bytes: retained,
-                                        progress: Some(progress),
-                                        workspace_bytes: config.settings.workspace_bytes,
-                                    },
-                                )
+                            let load = prepared.load_mut();
+                            load.retained_host_bytes = retained;
+                            load.progress = Some(progress);
+                            prepared
+                                .transcribe(&samples, device)
                                 .await
                                 .map(|mut result| {
                                     result.duration_seconds = duration_seconds;
@@ -378,7 +421,7 @@ mod enabled {
             },
         );
         let result: Transcription = reply.wait(peer).await?;
-        let finish = result.finish_reason.clone();
+        let finish = result.finish_reason.as_str();
         let mut response = match format {
             Format::Json => {
                 let mut value = serde_json::to_value(result).map_err(ApiError::internal)?;
@@ -390,7 +433,7 @@ mod enabled {
                 .status(StatusCode::OK)
                 .header("content-type", "text/plain; charset=utf-8")
                 .header("cache-control", "no-store")
-                .body(ResponseBody::full(Bytes::from(result.text)))
+                .body(ResponseBody::full(Bytes::from(result.text.into_string())))
                 .expect("fixed response headers"),
         };
         response

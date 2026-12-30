@@ -38,6 +38,8 @@ mod peft;
 mod fixtures;
 #[path = "pretrained/preparation.rs"]
 mod preparation;
+#[path = "pretrained/recognition.rs"]
+mod recognition;
 #[cfg(feature = "ggml")]
 #[path = "pretrained/split_gguf.rs"]
 mod split_gguf;

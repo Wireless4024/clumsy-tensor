@@ -16,6 +16,7 @@
 // Changes: fixed Whisper Slaney geometry, checked metadata, bounded greedy
 // English controls and explicit raw-token versus text decoding.
 use super::Config;
+use crate::audio;
 use anyhow::{
     Context,
     ensure,
@@ -30,9 +31,6 @@ use tokenizers::{
         ReplacePattern,
     },
 };
-
-pub(super) const SAMPLE_RATE: usize = 16_000;
-pub(super) const MAX_SAMPLES: usize = 480_000;
 
 /// The supported short-form processor contract. As in the upstream processor,
 /// the mel bank is constructed from these settings, not an obsolete serialized
@@ -70,7 +68,10 @@ impl ProcessorConfig {
             "Whisper frontend supports 80 or 128 mel filters"
         );
         ensure!(
-            self.sampling_rate == SAMPLE_RATE && self.hop_length == 160 && self.n_fft == 400 && self.chunk_length == 30,
+            self.sampling_rate == audio::SAMPLE_RATE
+                && self.hop_length == audio::HOP_LENGTH
+                && self.n_fft == audio::N_FFT
+                && self.chunk_length == audio::MAX_SAMPLES / audio::SAMPLE_RATE,
             "Whisper requires 16 kHz, FFT 400, hop 160 and a 30-second chunk"
         );
         ensure!(
@@ -78,7 +79,8 @@ impl ProcessorConfig {
             "Whisper requires right zero padding and no dither"
         );
         ensure!(
-            self.n_samples.is_none_or(|n| n == MAX_SAMPLES) && self.nb_max_frames.is_none_or(|n| n == 3000),
+            self.n_samples.is_none_or(|n| n == audio::MAX_SAMPLES)
+                && self.nb_max_frames.is_none_or(|n| n == audio::FEATURE_FRAMES),
             "Whisper processor frame/sample limits disagree"
         );
         Ok(())

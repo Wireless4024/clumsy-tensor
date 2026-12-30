@@ -13,7 +13,10 @@
 // limitations under the License.
 // Changes: bounded batch-one input, checked processor metadata and explicit
 // waveform/mel padding around shared native F32 signal processing.
-use crate::audio::LogMelFrontend;
+use crate::audio::{
+    self,
+    LogMelFrontend,
+};
 use anyhow::{
     Context,
     ensure,
@@ -55,14 +58,14 @@ impl ProcessorConfig {
             c.processor_class == "Qwen3ASRProcessor"
                 && f.feature_extractor_type == "Qwen3ASRFeatureExtractor"
                 && f.feature_size == 128
-                && f.sampling_rate == 16000
-                && f.hop_length == 160
-                && f.n_fft == 400
-                && f.chunk_length == 30
-                && f.min_length == 8000
+                && f.sampling_rate == audio::SAMPLE_RATE
+                && f.hop_length == audio::HOP_LENGTH
+                && f.n_fft == audio::N_FFT
+                && f.chunk_length == audio::MAX_SAMPLES / audio::SAMPLE_RATE
+                && f.min_length == Frontend::MIN_SAMPLES
                 && f.n_window == 50
-                && f.n_samples == 480000
-                && f.nb_max_frames == 3000
+                && f.n_samples == audio::MAX_SAMPLES
+                && f.nb_max_frames == audio::FEATURE_FRAMES
                 && f.padding_side == "right"
                 && f.padding_value == 0.
                 && f.dither == 0.
@@ -76,6 +79,12 @@ pub struct Frontend {
     core: LogMelFrontend,
 }
 impl Frontend {
+    pub(super) const MIN_SAMPLES: usize = audio::SAMPLE_RATE / 2;
+
+    pub(super) fn valid_frames(samples: usize) -> usize {
+        samples.max(Self::MIN_SAMPLES) / audio::HOP_LENGTH
+    }
+
     pub async fn new(filters: Tensor) -> Result<Self> {
         let core = LogMelFrontend::new(filters).await?;
         ensure!(core.mel_bins() == 128, "ASR requires 128 Slaney mel filters");
@@ -86,11 +95,11 @@ impl Frontend {
     /// is literal zero in mel space, after normalization.
     pub async fn log_mel(&self, waveform: &Tensor) -> Result<(Tensor, usize)> {
         ensure!(
-            waveform.shape().len() == 1 && (1..=480000).contains(&waveform.numel()),
+            waveform.rank() == 1 && (1..=audio::MAX_SAMPLES).contains(&waveform.numel()),
             "ASR requires 1..=480000 mono 16-kHz samples"
         );
-        let samples = waveform.numel().max(8000);
-        let valid = samples / 160;
+        let samples = waveform.numel().max(Self::MIN_SAMPLES);
+        let valid = Self::valid_frames(samples);
         let features = self
             .core
             .extract_padded(waveform, samples, valid.div_ceil(100) * 100, &mut |_, _| {})

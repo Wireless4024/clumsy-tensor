@@ -10,12 +10,19 @@ use super::{
 };
 use crate::{
     Logits,
-    PretrainedOptions,
     audio,
     pretrained::{
         EosTokens,
         GreedyControls,
         RootCheckpoint,
+    },
+    progress::LoadStage,
+    transcription::{
+        AdapterKind,
+        Capabilities,
+        FinishReason,
+        TranscribeOptions,
+        Transcription,
     },
 };
 use anyhow::{
@@ -32,49 +39,14 @@ use clumsy_nn::{
     Tensor,
     U24,
     resource::{
-        Arena,
-        Phase,
         add,
         bytes,
     },
 };
 use serde::{
     Deserialize,
-    Serialize,
     de::IgnoredAny,
 };
-
-#[derive(Clone, Debug)]
-pub struct TranscribeOptions {
-    pub max_new_tokens: usize,
-    /// ISO code or canonical name. None asks the model to detect the language.
-    pub language: Option<String>,
-    /// Up to 4096 UTF-8 bytes of context/hotwords, rendered as system content.
-    pub prompt: Option<String>,
-    pub load: LoadOptions,
-    pub workspace_bytes: u64,
-}
-impl Default for TranscribeOptions {
-    fn default() -> Self {
-        Self {
-            max_new_tokens: 128,
-            language: None,
-            prompt: None,
-            load: LoadOptions::default(),
-            workspace_bytes: 0,
-        }
-    }
-}
-
-#[derive(Clone, Debug, Serialize)]
-pub struct Transcription {
-    pub text: String,
-    pub language: Option<String>,
-    /// Generated IDs including EOS, when reached; excludes the input prompt.
-    pub tokens: Vec<u32>,
-    pub finish_reason: String,
-    pub duration_seconds: f64,
-}
 
 /// Resolves processor metadata and captures file-backed weight handles without
 /// opening a numerical device or reading weight payloads. Each call owns its
@@ -83,15 +55,10 @@ pub struct Transcriber {
     config: Config,
     source: crate::model::TranscriptionSource<'static>,
     text: TextProcessor,
-    filters: Vec<f32>,
+    filters: Box<[f32]>,
 }
 impl Transcriber {
-    pub async fn resolve(identifier: impl AsRef<str>, options: PretrainedOptions) -> Result<Self> {
-        Self::from_checkpoint(RootCheckpoint::resolve(identifier.as_ref(), options).await?).await
-    }
-
-    /// Continue from the configuration used for recognition dispatch.
-    pub async fn from_checkpoint(checkpoint: RootCheckpoint) -> Result<Self> {
+    pub(crate) async fn from_checkpoint(checkpoint: RootCheckpoint) -> Result<Self> {
         let RootCheckpoint {
             config,
             directory,
@@ -118,7 +85,7 @@ impl Transcriber {
             config,
             source,
             text,
-            filters: audio::mel_filters(128)?,
+            filters: audio::mel_filters(128)?.into(),
         })
     }
 
@@ -132,94 +99,66 @@ impl Transcriber {
     /// The short-form adapter bounds output independently of the model context.
     pub const MAX_NEW_TOKENS: usize = 512;
 
-    pub fn validate_request(
-        &self,
-        samples: usize,
-        max_new_tokens: usize,
-        language: Option<&str>,
-        prompt: Option<&str>,
-    ) -> Result<()> {
-        self.request_prefix(samples, max_new_tokens, language, prompt)
-            .map(|_| ())
+    pub(crate) fn capabilities(&self) -> Capabilities {
+        Capabilities {
+            architecture: super::MODEL_TYPE,
+            languages: super::LANGUAGES,
+            language_detection: true,
+            prompt: true,
+            max_new_tokens: Self::MAX_NEW_TOKENS,
+            dtype: "bf16",
+            cached_decoding: true,
+            adapter: AdapterKind::Projector,
+        }
     }
 
-    fn request_prefix(
-        &self,
-        samples: usize,
-        max_new_tokens: usize,
-        language: Option<&str>,
-        prompt: Option<&str>,
-    ) -> Result<(Vec<U24>, usize)> {
-        ensure!(
-            (1..=audio::MAX_SAMPLES).contains(&samples),
-            "ASR requires 1..=480000 mono 16-kHz samples"
-        );
-        ensure!(
-            (1..=Self::MAX_NEW_TOKENS).contains(&max_new_tokens),
-            "ASR max_new_tokens must be in 1..={}",
-            Self::MAX_NEW_TOKENS
-        );
-        let prefix = self
-            .text
-            .prompt(audio_rows(samples.max(8000) / 160)?, language, prompt)?;
-        let capacity = prefix
-            .len()
-            .checked_add(max_new_tokens - 1)
-            .context("ASR context extent overflow")?;
-        ensure!(
-            capacity <= self.config.text_config.backbone.max_position_embeddings,
-            "ASR audio, prompt and output exceed the decoder context"
-        );
-        Ok((prefix, capacity))
-    }
-
-    /// Caller cancellation must drain accepted file I/O and device work before
-    /// releasing admission. A nested runtime scope can own the I/O cleanup;
-    /// dropping this future alone is insufficient. No request state is retained.
-    pub async fn transcribe(
-        &self,
-        samples: &[f32],
-        device: Device,
-        mut options: TranscribeOptions,
-    ) -> Result<Transcription> {
-        let (prefix, capacity) = self.request_prefix(
-            samples.len(),
-            options.max_new_tokens,
+    pub(crate) fn request_prefix(&self, samples: usize, options: &TranscribeOptions) -> Result<Vec<U24>> {
+        let prefix = self.text.prompt(
+            audio_rows(Frontend::valid_frames(samples))?,
             options.language.as_deref(),
             options.prompt.as_deref(),
         )?;
         ensure!(
-            samples.iter().all(|v| v.is_finite() && v.abs() <= 1.),
-            "ASR samples must be finite normalized F32 in [-1,1]"
+            prefix.len()
+                <= self
+                    .config
+                    .text_config
+                    .backbone
+                    .max_position_embeddings
+                    .saturating_sub(options.max_new_tokens - 1),
+            "ASR audio, prompt and output exceed the decoder context"
         );
-        ensure!(
-            options.workspace_bytes <= isize::MAX as u64,
-            "ASR workspace extent overflow"
-        );
-        ensure!(
-            options.load.mode == clumsy_nn::LoadMode::Inference,
-            "ASR transcription requires inference mode"
-        );
-        options.load.resident.phase_memory.validate()?;
-        let host = add(&[
-            bytes(4, &[samples.len()])?,
-            bytes(4, &[self.filters.len()])?,
-            bytes(4, &[self.config.text_config.vocab_size])?,
-            bytes(std::mem::size_of::<U24>() as u64, &[prefix.len()])?,
-            bytes(4, &[options.max_new_tokens])?,
+        Ok(prefix)
+    }
+
+    pub(crate) async fn transcribe(
+        &self,
+        samples: &[f32],
+        device: Device,
+        prefix: Vec<U24>,
+        mut options: TranscribeOptions,
+    ) -> Result<Transcription> {
+        let capacity = prefix.len() + (options.max_new_tokens - 1);
+        options.retain_host(
+            samples.len(),
+            self.filters.len(),
+            self.config.text_config.vocab_size,
+            prefix.len(),
             bytes(1, &[options.max_new_tokens, self.text.decoded_token_bytes(), 3])?,
-            bytes(1, &[options.prompt.as_ref().map_or(0, String::len)])?,
-        ])?;
-        options.load.resident.retained_host_bytes = add(&[options.load.resident.retained_host_bytes, host])?;
+        )?;
         let model = Model::from_archive_admitted(
             self.config.clone(),
             self.source.fork(),
             device.clone(),
-            options.load.clone(),
+            LoadOptions {
+                resident: options.load.clone(),
+                adapter: options.adapter.take(),
+                ..Default::default()
+            },
             |placement| self.admit(placement, &device, samples.len(), prefix.len(), capacity, &options),
         )
         .await?;
-        stage(&options, crate::progress::LoadStage::AudioFrontend);
+        options.stage(LoadStage::AudioFrontend);
         let (features, valid) = {
             let filters = Tensor::from_slice_on(&self.filters, &[128, 201], &device).await?;
             let frontend = Frontend::new(filters).await?;
@@ -227,18 +166,18 @@ impl Transcriber {
             let (features, valid) = frontend.log_mel(&waveform).await?;
             (features.to_dtype(DType::BF16).await?, valid)
         };
-        stage(&options, crate::progress::LoadStage::AudioEncoder);
+        options.stage(LoadStage::AudioEncoder);
         let encoded = model.encode(&features, valid).await?;
         drop(features);
         let embeddings = model.prepare_embeddings(&prefix, &encoded).await?;
         drop(encoded);
         let mut session = model.session(capacity).await?;
-        stage(&options, crate::progress::LoadStage::AudioPrefill);
+        options.stage(LoadStage::AudioPrefill);
         let mut logits = session.forward_embeddings(&embeddings, Logits::Last).await?;
         drop(embeddings);
         let mut generated = Vec::with_capacity(options.max_new_tokens);
-        let mut finish_reason = "length";
-        stage(&options, crate::progress::LoadStage::AudioDecoder);
+        let mut finish_reason = FinishReason::Length;
+        options.stage(LoadStage::AudioDecoder);
         for index in 0..options.max_new_tokens {
             let scores = logits
                 .to_dtype(DType::F32)
@@ -250,7 +189,7 @@ impl Transcriber {
             let token = next_token(&scores.as_slice::<f32>()?)?;
             generated.push(token);
             if self.config.eos_token_id.contains(&token) {
-                finish_reason = "stop";
+                finish_reason = FinishReason::Stop;
                 break;
             }
             if index + 1 < options.max_new_tokens {
@@ -260,14 +199,13 @@ impl Transcriber {
             }
         }
         let parsed = self.text.decode(&generated, options.language.as_deref())?;
-        stage(&options, crate::progress::LoadStage::Completed);
-        Ok(Transcription {
-            text: parsed.text,
-            language: parsed.language,
-            tokens: generated,
-            finish_reason: finish_reason.into(),
-            duration_seconds: samples.len() as f64 / 16000.,
-        })
+        Ok(options.finish(
+            samples.len(),
+            parsed.text,
+            parsed.language.map(Into::into),
+            generated,
+            finish_reason,
+        ))
     }
 
     fn admit(
@@ -281,28 +219,14 @@ impl Transcriber {
     ) -> Result<()> {
         let a = &self.config.audio_config;
         let t = &self.config.text_config;
-        let valid = samples.max(8000) / 160;
+        let valid = Frontend::valid_frames(samples);
         let frames = valid.div_ceil(100) * 100;
         let rows = audio_rows(valid)?;
         let block = a.block();
         let window = rows.min(block.window_rows);
-        let mut bundle = placement.resource_bundle()?;
-        let base = bundle.all_components().collect::<Vec<_>>();
-        let host = bundle.backing(
-            "request/retained_host",
-            Arena::Host { pinned: false },
-            options.load.resident.retained_host_bytes,
-        );
-        let staging = bundle.backing(
-            "request/weight_staging",
-            Arena::Host { pinned: true },
-            placement.transfer_staging_bytes(device)?,
-        );
-        let extra = bundle.backing("request/extra_workspace", Arena::on(device)?, options.workspace_bytes);
-        let common = bundle.component("request/common", [host, staging, extra])?;
         let frontend = add(&[
             bytes(4, &[samples])?,
-            bytes(4, &[samples.max(8000)])?,
+            bytes(4, &[samples.max(Frontend::MIN_SAMPLES)])?,
             bytes(4, &[400, 5])?,
             bytes(4, &[201, valid + 1, 2])?,
             bytes(4, &[201, valid, 3])?,
@@ -330,21 +254,7 @@ impl Transcriber {
             bytes(4, &[t.backbone.num_attention_heads, prefix, capacity, 3])?,
             bytes(4, &[t.vocab_size, 3])?,
         ])?;
-        let mut phases = Vec::new();
-        for (name, size) in [("frontend", frontend), ("encoder", encoder), ("decoder", decoder)] {
-            let backing = bundle.backing(format!("request/{name}"), Arena::on(device)?, size);
-            let component = bundle.component(format!("request/{name}"), [backing])?;
-            let mut components = base.clone();
-            components.extend([common, component]);
-            phases.push(Phase::new(format!("qwen3_asr_{name}"), components));
-        }
-        let report = bundle.evaluate(&phases, &[host], options.load.resident.phase_memory, |selector| {
-            placement.resource_capacity(selector)
-        })?;
-        if let Some(progress) = &options.load.resident.progress {
-            progress.memory(bundle, report.clone());
-        }
-        report.require()
+        options.admit(placement, device, super::MODEL_TYPE, [frontend, encoder, decoder])
     }
 }
 
@@ -426,12 +336,6 @@ fn validate_generation(value: &serde_json::Value, eos: &[u32], pad: u32) -> Resu
         "ASR generation padding disagrees with config"
     );
     Ok(())
-}
-
-fn stage(options: &TranscribeOptions, name: crate::progress::LoadStage) {
-    if let Some(progress) = &options.load.resident.progress {
-        progress.stage(name);
-    }
 }
 
 #[cfg(test)]

@@ -61,14 +61,11 @@ pub use text::{
     language,
     parse_output,
 };
-pub use transcription::{
-    TranscribeOptions,
-    Transcriber,
-    Transcription,
-};
+pub use transcription::Transcriber;
 
 const PROJECTOR: &str = "model.multi_modal_projector.linear_2";
 
+pub(crate) const MODEL_TYPE: &str = "qwen3_asr";
 pub(crate) const DISCOVERY: crate::catalog::TaskFamily = crate::catalog::TaskFamily {
     description: crate::catalog::Description {
         id: "qwen3-asr",
@@ -82,7 +79,7 @@ pub(crate) const DISCOVERY: crate::catalog::TaskFamily = crate::catalog::TaskFam
         examples: &["Qwen/Qwen3-ASR-0.6B-hf"],
     },
     architectures: &[],
-    model_type: Some("qwen3_asr"),
+    model_type: Some(MODEL_TYPE),
 };
 
 impl Config {
@@ -169,7 +166,7 @@ impl Model {
             Some(format) => policy.qat(PROJECTOR, format)?,
             None => policy,
         };
-        load.component("qwen3_asr", source, &device)?
+        load.component(MODEL_TYPE, source, &device)?
             .load(
                 &policy,
                 admit,

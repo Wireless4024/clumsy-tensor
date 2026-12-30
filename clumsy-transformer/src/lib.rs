@@ -33,6 +33,7 @@ pub mod rotary;
 pub mod smollm;
 pub mod text_config;
 pub mod training;
+pub mod transcription;
 mod vision;
 mod weights;
 pub mod whisper;
