@@ -27,7 +27,6 @@ use clumsy_transformer::{
             CodeSelection,
             FinishReason,
             GenerationOptions,
-            GreedyOptions,
             Model,
             TextProcessor,
         },
@@ -176,15 +175,12 @@ async fn check(root: &Path, device: Device, seeded: bool) -> Result<()> {
     let mut answers = SourceArchive::open(root.join(reference.tensor_file)).await?;
     for case in reference.cases {
         let synthesis = Synthesizer::resolve(&case.checkpoint, PretrainedOptions::default()).await?;
-        let generation = GreedyOptions {
-            max_frames: case.max_frames,
-            ..Default::default()
-        };
+        let generation = GenerationOptions::greedy(case.max_frames);
         synthesis.validate_request(
             &case.text,
             clumsy_transformer::qwen::qwen3_tts::Voice::Preset(&case.speaker),
             &case.language,
-            &generation.clone().into(),
+            &generation,
         )?;
         assert!(
             synthesis
@@ -192,7 +188,7 @@ async fn check(root: &Path, device: Device, seeded: bool) -> Result<()> {
                     " ",
                     clumsy_transformer::qwen::qwen3_tts::Voice::Preset(&case.speaker),
                     &case.language,
-                    &generation.clone().into()
+                    &generation,
                 )
                 .is_err()
         );
@@ -202,7 +198,7 @@ async fn check(root: &Path, device: Device, seeded: bool) -> Result<()> {
                     &case.text,
                     clumsy_transformer::qwen::qwen3_tts::Voice::Preset("unknown"),
                     &case.language,
-                    &generation.clone().into()
+                    &generation,
                 )
                 .is_err()
         );
@@ -212,11 +208,7 @@ async fn check(root: &Path, device: Device, seeded: bool) -> Result<()> {
                     &case.text,
                     clumsy_transformer::qwen::qwen3_tts::Voice::Preset(&case.speaker),
                     &case.language,
-                    &GreedyOptions {
-                        max_frames: 301,
-                        ..Default::default()
-                    }
-                    .into()
+                    &GenerationOptions::greedy(301),
                 )
                 .is_err()
         );
@@ -224,7 +216,7 @@ async fn check(root: &Path, device: Device, seeded: bool) -> Result<()> {
             let model = Model::load_with_options(&case.checkpoint, device.clone(), Default::default()).await?;
             let text = TextProcessor::load(&case.checkpoint, model.config())?;
             let codes = model
-                .generate_greedy(
+                .generate(
                     &text.encode(&case.text)?,
                     clumsy_transformer::qwen::qwen3_tts::generator::Voice::Preset(&case.speaker),
                     &case.language,
@@ -256,7 +248,7 @@ async fn check(root: &Path, device: Device, seeded: bool) -> Result<()> {
                     &case.language,
                     device.clone(),
                     SynthesisOptions {
-                        generation: generation.clone().into(),
+                        generation: generation.clone(),
                         load: ResidentOptions {
                             phase_memory: MemoryPolicy {
                                 host_bytes: Some(1),
@@ -281,7 +273,7 @@ async fn check(root: &Path, device: Device, seeded: bool) -> Result<()> {
                 &case.language,
                 device.clone(),
                 SynthesisOptions {
-                    generation: generation.into(),
+                    generation,
                     ..Default::default()
                 },
             )
@@ -398,11 +390,7 @@ async fn streaming_reference(root: &Path, device: Device) -> Result<()> {
                     &case.language,
                     device.clone(),
                     SynthesisOptions {
-                        generation: GreedyOptions {
-                            max_frames: case.max_frames,
-                            ..Default::default()
-                        }
-                        .into(),
+                        generation: GenerationOptions::greedy(case.max_frames),
                         ..Default::default()
                     },
                     StreamingOptions { chunk_frames },

@@ -179,14 +179,9 @@ impl Transcriber {
         let mut finish_reason = FinishReason::Length;
         options.stage(LoadStage::AudioDecoder);
         for index in 0..options.max_new_tokens {
-            let scores = logits
-                .to_dtype(DType::F32)
-                .await?
-                .to_device(&Device::Cpu)
-                .await?
-                .contiguous()
-                .await?;
-            let token = next_token(&scores.as_slice::<f32>()?)?;
+            let token =
+                crate::selection::read_logits(&logits, DType::BF16, self.config.text_config.vocab_size, next_token)
+                    .await?;
             generated.push(token);
             if self.config.eos_token_id.contains(&token) {
                 finish_reason = FinishReason::Stop;
@@ -259,17 +254,10 @@ impl Transcriber {
 }
 
 fn next_token(scores: &[f32]) -> Result<u32> {
-    ensure!(
-        !scores.is_empty() && scores.iter().all(|v| v.is_finite()),
-        "ASR logits must be finite and nonempty"
-    );
-    let mut best = 0;
-    for index in 1..scores.len() {
-        if scores[index] > scores[best] {
-            best = index;
-        }
-    }
-    Ok(u32::try_from(best)?)
+    crate::selection::greedy(scores, |_, score| {
+        ensure!(score.is_finite(), "ASR logits must be finite");
+        Ok(false)
+    })
 }
 
 /// Qwen3-ASR keys outside the shared greedy controls. HF runs this model through the standard
@@ -399,7 +387,7 @@ mod tests {
     #[test]
     fn greedy_ties_and_nonfinite_scores() -> Result<()> {
         assert_eq!(next_token(&[1., 1., 0.])?, 0);
-        for invalid in [&[][..], &[f32::NAN], &[f32::INFINITY], &[f32::NEG_INFINITY]] {
+        for invalid in [&[][..], &[0., f32::NAN], &[0., f32::INFINITY], &[0., f32::NEG_INFINITY]] {
             assert!(next_token(invalid).is_err());
         }
         Ok(())

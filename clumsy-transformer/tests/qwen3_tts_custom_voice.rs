@@ -30,7 +30,7 @@ use clumsy_transformer::qwen::qwen3_tts::generator::{
     CodeFrame,
     Config,
     FinishReason,
-    GreedyOptions,
+    GenerationOptions,
     LoadOptions,
     Model,
     TextProcessor,
@@ -1367,12 +1367,9 @@ async fn generation(root: &Path, checkpoint: &Path, device: Device) -> Result<()
             .map(|&value| u32::try_from(value))
             .collect::<std::result::Result<Vec<_>, _>>()?;
         ensure!(expected.len() == 32, "reference must contain two complete frames");
-        let options = GreedyOptions {
-            max_frames: 2,
-            ..Default::default()
-        };
+        let options = GenerationOptions::greedy(2);
         let actual = model
-            .generate_greedy(
+            .generate(
                 &ids,
                 clumsy_transformer::qwen::qwen3_tts::generator::Voice::Preset(&prompt.speaker),
                 &prompt.language,
@@ -1406,21 +1403,18 @@ async fn generation(root: &Path, checkpoint: &Path, device: Device) -> Result<()
         assert_eq!(model.placement().stats()?.active_leases, 0);
         if prompt.name == "prompt0" {
             let one = model
-                .generate_greedy(
+                .generate(
                     &ids,
                     clumsy_transformer::qwen::qwen3_tts::generator::Voice::Preset(&prompt.speaker),
                     &prompt.language,
-                    GreedyOptions {
-                        max_frames: 1,
-                        ..options.clone()
-                    },
+                    GenerationOptions::greedy(1),
                 )
                 .await?;
             assert_eq!(one.frames, actual.frames[..1]);
             assert_eq!(one.finish_reason, FinishReason::Length);
             let mut checkpoints = 0;
             let error = model
-                .generate_greedy_checked(
+                .generate_checked(
                     &ids,
                     clumsy_transformer::qwen::qwen3_tts::generator::Voice::Preset(&prompt.speaker),
                     &prompt.language,
@@ -1438,7 +1432,7 @@ async fn generation(root: &Path, checkpoint: &Path, device: Device) -> Result<()
             assert!(error.to_string().contains("injected cancellation"));
             assert_eq!(model.placement().stats()?.active_leases, 0);
             let retry = model
-                .generate_greedy(
+                .generate(
                     &ids,
                     clumsy_transformer::qwen::qwen3_tts::generator::Voice::Preset(&prompt.speaker),
                     &prompt.language,
@@ -1452,14 +1446,11 @@ async fn generation(root: &Path, checkpoint: &Path, device: Device) -> Result<()
             assert_eq!(model.placement().stats()?.active_leases, 0);
             assert!(
                 model
-                    .generate_greedy(
+                    .generate(
                         &ids,
                         clumsy_transformer::qwen::qwen3_tts::generator::Voice::Preset(&prompt.speaker),
                         &prompt.language,
-                        GreedyOptions {
-                            max_frames: 0,
-                            ..Default::default()
-                        }
+                        GenerationOptions::greedy(0),
                     )
                     .await
                     .is_err()

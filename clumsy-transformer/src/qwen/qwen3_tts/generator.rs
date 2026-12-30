@@ -52,7 +52,6 @@ pub use generation::{
     FinishReason,
     GeneratedCodes,
     GenerationOptions,
-    GreedyOptions,
 };
 pub use sampling::CodeSelection;
 pub use text::TextProcessor;
@@ -496,8 +495,12 @@ impl Model {
 
     /// Return fifteen `[2048]` distributions for c1..c15, given the previous
     /// talker hidden row and teacher codes. The last code is not a predictor input.
-    pub async fn predictor_logits(&self, previous_hidden: &Tensor, codes: &CodeFrame) -> Result<Tensor> {
-        self.predictor_logits_observed(previous_hidden, codes, |_, _| {}).await
+    pub fn predictor_logits(
+        &self,
+        previous_hidden: &Tensor,
+        codes: &CodeFrame,
+    ) -> impl Future<Output = Result<Tensor>> {
+        self.predictor_logits_observed(previous_hidden, codes, |_, _| {})
     }
     pub async fn predictor_logits_observed(
         &self,
@@ -551,9 +554,12 @@ impl Model {
 
     /// The same teacher-forced distributions using a fresh sixteen-position
     /// BF16 cache: two-position prefill, then fourteen one-position appends.
-    pub async fn predictor_cached_logits(&self, previous_hidden: &Tensor, codes: &CodeFrame) -> Result<Tensor> {
+    pub fn predictor_cached_logits(
+        &self,
+        previous_hidden: &Tensor,
+        codes: &CodeFrame,
+    ) -> impl Future<Output = Result<Tensor>> {
         self.predictor_cached_logits_observed(previous_hidden, codes, |_, _| {})
-            .await
     }
 
     /// Observe the same cached prediction without changing its execution or
@@ -569,46 +575,73 @@ impl Model {
             self.matrix(previous_hidden, self.config.talker_config.stack.backbone.hidden_size)? == 1,
             "predictor requires one previous talker hidden row"
         );
+        let mut cache = Cache::new(
+            &self.config.talker_config.code_predictor_config.backbone,
+            16,
+            &self.device,
+        )
+        .await?;
         let execution = self.placement.prepare_execution(&self.device).await?;
         let result = async {
-            let c = &self.config.talker_config.code_predictor_config;
-            let mut cache = Cache::new(&c.backbone, 16, &self.device).await?;
-            let mut logits = Vec::new();
-            for i in 0..15 {
-                let input = if i == 0 {
-                    shape::cat(
-                        &[
-                            previous_hidden,
-                            &self.lookup(&self.codec_embedding, &codes.0[..1]).await?,
-                        ],
-                        0,
-                    )
-                    .await?
-                } else {
-                    self.lookup(&self.predictor_embeddings[i - 1], &codes.0[i..i + 1])
-                        .await?
-                };
-                observe(&format!("step.{i}.input"), &input);
-                let input = self.project_predictor(&input).await?;
-                observe(&format!("step.{i}.projected_input"), &input);
-                let hidden = self
-                    .predictor
-                    .forward(&input, &c.backbone, Some(&mut cache), &mut |name, value| {
-                        observe(&format!("step.{i}.{name}"), value)
-                    })
-                    .await?;
-                let output = self.predictor_heads[i]
-                    .forward_single(&hidden.narrow(0, hidden.layout().dim(0) - 1, 1)?)
-                    .await?;
-                observe(&format!("step.{i}.logits"), &output);
-                cache.publish(input.layout().dim(0))?;
-                logits.push(output);
-            }
+            let mut logits = Vec::with_capacity(self.predictor_heads.len());
+            self.predict_residuals(
+                previous_hidden,
+                codes.0[0],
+                &mut cache,
+                || Ok(()),
+                |i, name, value| observe(&format!("step.{i}.{name}"), value),
+                async |i, output| {
+                    logits.push(output);
+                    Ok(codes.0[i + 1])
+                },
+            )
+            .await?;
             shape::cat(&logits, 0).await
         }
         .await;
         execution.finish().await?;
         result
+    }
+
+    /// Prefill with the talker row and semantic code, then feed back each accepted
+    /// residual except the last. A failed selection leaves the KV write private.
+    async fn predict_residuals(
+        &self,
+        previous_hidden: &Tensor,
+        mut code: u32,
+        cache: &mut Cache,
+        mut check: impl FnMut() -> Result<()>,
+        mut observe: impl FnMut(usize, &str, &Tensor),
+        mut next: impl AsyncFnMut(usize, Tensor) -> Result<u32>,
+    ) -> Result<()> {
+        for (i, head) in self.predictor_heads.iter().enumerate() {
+            check()?;
+            let input = if i == 0 {
+                let semantic = self.lookup(&self.codec_embedding, &[code]).await?;
+                shape::cat(&[previous_hidden, &semantic], 0).await?
+            } else {
+                self.lookup(&self.predictor_embeddings[i - 1], &[code]).await?
+            };
+            observe(i, "input", &input);
+            let input = self.project_predictor(&input).await?;
+            observe(i, "projected_input", &input);
+            let hidden = self
+                .predictor
+                .forward(
+                    &input,
+                    &self.config.talker_config.code_predictor_config.backbone,
+                    Some(cache),
+                    &mut |name, value| observe(i, name, value),
+                )
+                .await?;
+            let output = head
+                .forward_single(&hidden.narrow(0, hidden.layout().dim(0) - 1, 1)?)
+                .await?;
+            observe(i, "logits", &output);
+            code = next(i, output).await?;
+            cache.publish(input.layout().dim(0))?;
+        }
+        Ok(())
     }
 
     async fn project_predictor(&self, input: &Tensor) -> Result<Tensor> {

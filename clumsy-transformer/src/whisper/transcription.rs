@@ -224,8 +224,10 @@ impl Transcriber {
         drop(encoder);
         for index in 0..options.max_new_tokens {
             let logits = decoder.decode(&prefix, Logits::Last).await?;
-            let logits = logits.to_device(&Device::Cpu).await?.contiguous().await?;
-            let token = self.generation.next(&logits.as_slice::<f32>()?, index == 0)?;
+            let token = crate::selection::read_logits(&logits, DType::F32, self.config.vocab_size, |scores| {
+                self.generation.next(scores, index == 0)
+            })
+            .await?;
             generated.push(token);
             if token == self.generation.eos_token_id {
                 finish_reason = FinishReason::Stop;

@@ -30,6 +30,7 @@ pub mod pretrained;
 pub mod progress;
 pub mod qwen;
 pub mod rotary;
+mod selection;
 pub mod smollm;
 pub mod text_config;
 pub mod training;

@@ -77,8 +77,9 @@ encoding and the 25 Hz diffusion codec remain separate capabilities.
 top-k 50 and top-p 1. In Rust, `CodeSelection::Sample` takes `Option<NonZeroUsize>`
 for top-k: `None` skips that cutoff. The CLI and speech API use `0` for `None`.
 Semantic repetition defaults to 1.05. `CodeSelection::Greedy`
-skips sampling warpers; `GreedyOptions` and `generate_greedy` provide the fixed
-selection reference path. Sampling processors operate in F32, with score-threshold
+skips sampling warpers for one stage. Pass `GenerationOptions::greedy(max_frames)`
+to `generate` for greedy selection at both stages and a reported seed of zero.
+Sampling processors operate in F32, with score-threshold
 top-k retaining ties and ascending cumulative top-p. A split top-p tie retains
 lower token IDs, including equal signed zeros. Native Philox streams provide
 same-seed replay for identical logits/options; PyTorch multinomial sequences

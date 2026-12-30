@@ -200,23 +200,10 @@ impl Generation {
     }
 
     pub fn next(&self, scores: &[f32], first: bool) -> Result<u32> {
-        ensure!(
-            scores.iter().all(|value| value.is_finite()),
-            "Whisper produced non-finite logits"
-        );
-        let mut best = None;
-        for (index, &score) in scores.iter().enumerate() {
-            let id = u32::try_from(index).context("Whisper vocabulary exceeds u32")?;
-            if self.suppress_tokens.contains(&id) || (first && self.begin_suppress_tokens.contains(&id)) {
-                continue;
-            }
-            // Torch argmax chooses the lowest index on a tie.
-            if best.is_none_or(|(_, previous)| score > previous) {
-                best = Some((id, score));
-            }
-        }
-        best.map(|(id, _)| id)
-            .context("all Whisper vocabulary tokens are suppressed")
+        crate::selection::greedy(scores, |id, score| {
+            ensure!(score.is_finite(), "Whisper produced non-finite logits");
+            Ok(self.suppress_tokens.contains(&id) || (first && self.begin_suppress_tokens.contains(&id)))
+        })
     }
 }
 
@@ -359,7 +346,10 @@ mod tests {
         };
         assert_eq!(generation.next(&[9.0, 2.0, 4.0, 2.0], true)?, 1);
         assert_eq!(generation.next(&[9.0, 2.0, 4.0, 2.0], false)?, 2);
-        assert!(generation.next(&[f32::NAN], false).is_err());
+        assert_eq!(generation.next(&[9., -0., 4., 0.], true)?, 1);
+        assert!(generation.next(&[f32::NAN, 1.], false).is_err());
+        assert!(generation.next(&[0., 1., f32::NEG_INFINITY], true).is_err());
+        assert!(generation.next(&[1.], false).is_err());
         assert!(generation.next(&[], false).is_err());
         Ok(())
     }

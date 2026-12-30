@@ -12,8 +12,8 @@
 // limitations under the License.
 // Changes: scalar F32 processing, explicit tie order, and native Philox
 // inverse-CDF selection. No PyTorch random-sequence compatibility is implied.
+use crate::selection;
 use anyhow::{
-    Context,
     Result,
     ensure,
 };
@@ -96,10 +96,12 @@ impl Selector {
             return argmax(scores);
         }
         let probabilities = probabilities(scores, self.mode)?;
-        let distribution = Distribution::new(&probabilities)?;
+        let weights = probabilities.iter().copied().map(f64::from);
+        let total: f64 = weights.clone().sum();
+        ensure!(total.is_finite() && total > 0., "TTS probability row is empty");
         // All policy/probability validation precedes the one F32 draw. Greedy
         // consumes no words; semantic and residual streams never consume each other.
-        distribution.select(self.rng.uniform())
+        selection::inverse_cdf(weights.enumerate(), total, f64::from(self.rng.uniform()))
     }
 }
 
@@ -142,14 +144,10 @@ pub(super) fn semantic_scores(
 }
 
 pub(super) fn argmax(scores: &[f32]) -> Result<u32> {
-    let mut best = None;
-    for (index, &score) in scores.iter().enumerate() {
+    selection::greedy(scores, |_, score| {
         ensure!(!score.is_nan() && score != f32::INFINITY, "TTS score is nonfinite");
-        if score.is_finite() && best.is_none_or(|(_, value)| score > value) {
-            best = Some((index, score));
-        }
-    }
-    u32::try_from(best.context("TTS has no available code")?.0).map_err(Into::into)
+        Ok(score == f32::NEG_INFINITY)
+    })
 }
 
 fn softmax(scores: &[f32]) -> Result<Vec<f32>> {
@@ -206,52 +204,10 @@ fn probabilities(scores: &mut [f32], mode: CodeSelection) -> Result<Vec<f32>> {
     softmax(scores)
 }
 
-/// The F32 policy is separate from native categorical selection: accumulate its
-/// probabilities in F64 in original ID order, and select the first positive
-/// cumulative weight strictly above u*total. This does not mimic multinomial RNG.
-struct Distribution<'a> {
-    probabilities: &'a [f32],
-    total: f64,
-    last: usize,
-}
-impl<'a> Distribution<'a> {
-    fn new(probabilities: &'a [f32]) -> Result<Self> {
-        ensure!(
-            probabilities.iter().all(|p| p.is_finite() && *p >= 0.),
-            "TTS invalid probability"
-        );
-        let total: f64 = probabilities.iter().map(|&p| f64::from(p)).sum();
-        ensure!(total.is_finite() && total > 0., "TTS probability row is empty");
-        let last = probabilities
-            .iter()
-            .rposition(|&p| p > 0.)
-            .context("TTS probability row is empty")?;
-        Ok(Self {
-            probabilities,
-            total,
-            last,
-        })
-    }
-    fn select(&self, uniform: f32) -> Result<u32> {
-        ensure!(
-            uniform.is_finite() && (0. ..1.).contains(&uniform),
-            "TTS random draw outside [0,1)"
-        );
-        let threshold = f64::from(uniform) * self.total;
-        let mut cumulative = 0f64;
-        for (id, &p) in self.probabilities.iter().enumerate() {
-            cumulative += f64::from(p);
-            if p > 0. && cumulative > threshold {
-                return Ok(u32::try_from(id)?);
-            }
-        }
-        Ok(u32::try_from(self.last)?)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use anyhow::Context;
 
     #[test]
     fn optional_top_k_controls_only_the_score_cutoff() -> Result<()> {
@@ -268,13 +224,7 @@ mod tests {
     }
 
     #[test]
-    fn probability_boundaries_and_streams() -> Result<()> {
-        let distribution = Distribution::new(&[0., 0.25, 0., 0.75])?;
-        assert_eq!(distribution.select(0.)?, 1);
-        assert_eq!(distribution.select(0.25)?, 3);
-        assert_eq!(distribution.select(1. - f32::EPSILON / 2.)?, 3);
-        assert!(distribution.select(1.).is_err());
-        assert!(Distribution::new(&[0., 0.]).is_err());
+    fn top_p_ties_and_seeded_streams() -> Result<()> {
         let mode = CodeSelection::Sample {
             temperature: 1.,
             top_k: None,
@@ -285,11 +235,12 @@ mod tests {
         assert_eq!(p, [0.5, 0.5, 0., 0.]);
         assert_eq!(probabilities(&mut [-0., 0., -0., 0.], mode)?, p);
         let mut semantic = Selector::new(CodeSelection::default(), 91, 0);
-        let mut replay = Selector::new(CodeSelection::default(), 91, 0);
         let mut residual = Selector::new(CodeSelection::default(), 91, 1);
-        for _ in 0..20 {
-            residual.select(&mut [0., 1., 2.])?;
-            assert_eq!(semantic.select(&mut [0., 1., 2.])?, replay.select(&mut [0., 1., 2.])?);
+        let semantic_ids = [2, 1, 2, 1, 2, 0, 2, 0, 1, 0, 1, 2, 2, 2, 2, 1, 2, 2, 2, 2];
+        let residual_ids = [1, 2, 2, 2, 2, 2, 2, 2, 2, 1, 2, 2, 2, 2, 2, 1, 2, 1, 2, 2];
+        for (semantic_id, residual_id) in semantic_ids.into_iter().zip(residual_ids) {
+            assert_eq!(residual.select(&mut [0., 1., 2.])?, residual_id);
+            assert_eq!(semantic.select(&mut [0., 1., 2.])?, semantic_id);
         }
         let mut greedy = Selector::new(CodeSelection::Greedy, 91, 0);
         greedy.select(&mut [1., 2.])?;
