@@ -19,6 +19,7 @@ use clumsy_tensor::autograd::{
     BackwardMode,
     backward,
 };
+use clumsy_transformer::TransformerModel;
 use clumsy_transformer::decoder::KvFormat;
 use clumsy_transformer::smollm::smollm3::{
     Config,
@@ -187,7 +188,7 @@ async fn placed_bf16_sft_matches_hf_and_updates_local_bnb8_state() -> Result<()>
     }
     assert_eq!(updated, parameters.len());
     assert!(
-        scalar(&causal_lm_loss(&model.forward(&reference.tokens, Logits::All).await?, &reference.labels).await?)
+        scalar(&model.sft_loss(&reference.tokens, &reference.labels).await?)
             .await?
             .is_finite()
     );
@@ -225,7 +226,7 @@ async fn bf16_sft_matches_hf_cuda_loss_gradients_and_adamw_step() -> Result<()> 
     let reference = reference()?;
     let (model, store) = model(&device).await?;
     let mut expected = fixtures::archive("smollm3/training.safetensors")?;
-    let logits = model.forward_sequence(&reference.tokens).await?;
+    let logits = model.forward(&reference.tokens, Logits::All).await?;
     assert_eq!(logits.dtype(), DType::BF16);
     assert!(logits.device().same_device(&device.as_ref()));
     close(&logits, &expected.load_tensor("logits", &Device::Cpu).await?, "logits").await?;
@@ -367,8 +368,8 @@ async fn bf16_sft_overfits_and_resumes_the_same_optimizer_state() -> Result<()> 
     .await?;
     assert_eq!(resumed_optimizer.step_count()?, optimizer.step_count()?);
     close(
-        &resumed.forward_sequence(&reference.tokens).await?,
-        &model.forward_sequence(&reference.tokens).await?,
+        &resumed.forward(&reference.tokens, Logits::All).await?,
+        &model.forward(&reference.tokens, Logits::All).await?,
         "reloaded logits",
     )
     .await?;

@@ -20,7 +20,6 @@ use clumsy_nn::{
 use clumsy_transformer::{
     AutoTransformerModel,
     Logits,
-    TransformerModel,
     decoder::{
         DecoderConfig,
         KvFormat,
@@ -106,7 +105,7 @@ async fn cached_schedule(model: &mut AutoTransformerModel, tokens: &[U24]) -> Re
             )
             .await?;
         ensure!(
-            output.layout().dims().eq([count, model.vocab_size()]),
+            output.layout().dims().eq([count, model.config().vocab_size()]),
             "cached output shape"
         );
         values.extend(host(&output).await?);
@@ -235,10 +234,10 @@ async fn main() -> Result<()> {
     );
     samples.push(sample("after_load", &device, Some(&model)).await?);
     let tokens = [1, 3, 10, 17].map(U24::new);
-    ensure!(model.vocab_size() > 17, "fixture token outside vocabulary");
+    ensure!(model.config().vocab_size() > 17, "fixture token outside vocabulary");
     let full = clumsy_nn::no_grad(model.forward(&tokens, Logits::All)).await?;
     ensure!(
-        full.layout().dims().eq([tokens.len(), model.vocab_size()]),
+        full.layout().dims().eq([tokens.len(), model.config().vocab_size()]),
         "full output shape"
     );
     let full_values = host(&full).await?;
@@ -348,7 +347,7 @@ async fn main() -> Result<()> {
     saved.insert_constant("full", full.detach())?;
     saved.insert_constant(
         "cached",
-        Tensor::from_slice(&cached, &[tokens.len(), model.vocab_size()])?
+        Tensor::from_slice(&cached, &[tokens.len(), model.config().vocab_size()])?
             .to_dtype(DType::BF16)
             .await?,
     )?;

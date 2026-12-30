@@ -662,10 +662,10 @@ impl<M: Module> TokenModel for Model<M> {
     type Cache = Cache;
     type Observation = ForwardPoint;
     fn vocab_size(&self) -> usize {
-        self.config.embedding.vocab_size
+        self.config.vocab_size()
     }
     fn max_seq_len(&self) -> usize {
-        self.config.decoder.max_position_embeddings
+        self.config.max_seq_len()
     }
     fn eos_token(&self) -> Option<U24> {
         Some(U24::new(self.config.decoder.eos_token_id))

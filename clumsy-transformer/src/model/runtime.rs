@@ -121,8 +121,6 @@ erased! {
 
 pub(super) trait Runtime {
     fn bind_cache_namespace(&mut self, namespace: CacheNamespace) -> Result<()>;
-    fn vocab_size(&self) -> usize;
-    fn max_seq_len(&self) -> usize;
     fn forward<'a>(&'a self, tokens: &'a [U24], logits: Logits) -> ModelFuture<'a, Tensor>;
     fn forward_prepared<'a>(&'a self, prompt: &'a PreparedPrompt, logits: Logits) -> ModelFuture<'a, Tensor>;
     fn lanes(&self) -> Result<&dyn Lanes>;
@@ -271,12 +269,6 @@ impl<M: TokenModel + TransformerModel + 'static> Runtime for Engine<M> {
             Self::Cached(decoder) => decoder.bind_cache_namespace(namespace),
             Self::Uncached(_) => Ok(()),
         }
-    }
-    fn vocab_size(&self) -> usize {
-        TransformerModel::vocab_size(self.model())
-    }
-    fn max_seq_len(&self) -> usize {
-        TransformerModel::max_seq_len(self.model())
     }
     fn forward<'a>(&'a self, tokens: &'a [U24], logits: Logits) -> ModelFuture<'a, Tensor> {
         Box::pin(crate::decoder::tuning::full_forward(

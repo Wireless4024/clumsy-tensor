@@ -17,7 +17,6 @@ use clumsy_tensor::operation::loss::{
 use clumsy_transformer::{
     AutoTransformerModel,
     Logits,
-    TransformerModel,
     decoder::{
         CacheState,
         DecoderConfig,
@@ -262,7 +261,7 @@ pub async fn evaluate_auto(
         lanes > 0 && lanes <= model.lane_config()?.lane_count,
         "evaluation lanes exceed loaded lanes"
     );
-    let vocab = model.vocab_size();
+    let vocab = model.config().vocab_size();
     score(
         model,
         vocab,
@@ -290,7 +289,7 @@ pub async fn score_source(
     kv_format: KvFormat,
     bos: Option<U24>,
 ) -> Result<Evaluation> {
-    let vocab = model.vocab_size();
+    let vocab = model.config().vocab_size();
     score(
         model,
         vocab,

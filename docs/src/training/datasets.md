@@ -32,10 +32,10 @@ for selecting the targets.
 use clumsy_data_loader::Dataset;
 use clumsy_nn::AdamW;
 use clumsy_tensor::autograd::{backward, BackwardMode};
-use clumsy_transformer::{smollm::smollm3::Model, training::CausalLmPreparer};
+use clumsy_transformer::{TransformerModel, training::CausalLmPreparer};
 
 async fn train(
-    model: &Model,
+    model: &impl TransformerModel,
     optimizer: &mut AdamW,
     preparer: CausalLmPreparer,
 ) -> anyhow::Result<()> {

@@ -583,7 +583,7 @@ async fn directory_and_index_loading_share_forward_without_tokenizers() -> Resul
             * vector_bytes
     );
     let tokens = [1, 2, 3, 4, 5, 6].map(U24::new);
-    let expected = direct.forward_sequence(&tokens).await?;
+    let expected = direct.forward(&tokens, Logits::All).await?;
     let all = clumsy_nn::no_grad(auto.forward(&tokens, Logits::All)).await?;
     assert!(!all.requires_grad());
     close(&all, &expected).await?;
@@ -592,8 +592,11 @@ async fn directory_and_index_loading_share_forward_without_tokenizers() -> Resul
         &expected.narrow(0, tokens.len() - 1, 1)?,
     )
     .await?;
-    assert_eq!(auto.vocab_size(), direct.config().embedding.vocab_size);
-    assert_eq!(auto.max_seq_len(), direct.config().decoder.max_position_embeddings);
+    assert_eq!(auto.config().vocab_size(), direct.config().embedding.vocab_size);
+    assert_eq!(
+        auto.config().max_seq_len(),
+        direct.config().decoder.max_position_embeddings
+    );
     assert!(auto.training_state().is_none());
     assert!(auto.parameters().is_err());
     assert!(auto.forward(&[], Logits::All).await.is_err());
@@ -1467,7 +1470,7 @@ async fn check_generation_lifecycle(name: &str, architecture: &str) -> Result<()
     }
 
     // Keep both requests decoding while cancelling a partially prefilled lane.
-    let eos = (0..reference.vocab_size() as u32)
+    let eos = (0..reference.config().vocab_size() as u32)
         .map(U24::new)
         .find(|token| expected.iter().all(|tokens| !tokens.contains(token)))
         .unwrap();
@@ -1913,7 +1916,7 @@ async fn shared_lanes_transfer_reset_and_checkpoint() -> Result<()> {
             },
         ];
         let batched = model.append(&inputs, Logits::All).await?;
-        assert!(batched.layout().dims().eq([3, model.vocab_size()]));
+        assert!(batched.layout().dims().eq([3, model.config().vocab_size()]));
         assert_eq!(model.info(1)?.host_bytes, 0);
         assert_eq!(model.info(0)?.seq_len, 5);
         close(

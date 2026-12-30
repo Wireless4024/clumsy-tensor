@@ -29,6 +29,7 @@ use clumsy_tensor::autograd::{
     backward,
 };
 use clumsy_tensor::bytes::to_le_bytes;
+use clumsy_transformer::TransformerModel;
 use clumsy_transformer::decoder::{
     DecoderConfig,
     DecoderStep,
@@ -353,7 +354,7 @@ async fn checked_training_forward(
         let fresh = Model::from_variables(model.config().clone(), variables)
             .await?
             .with_kv_format(KvFormat::Fp8);
-        let reference_logits = fresh.forward_sequence(&reference.tokens).await?;
+        let reference_logits = fresh.forward(&reference.tokens, Logits::All).await?;
         assert_eq!(
             actual,
             values(&reference_logits).await?,

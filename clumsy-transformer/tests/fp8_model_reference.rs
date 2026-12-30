@@ -17,6 +17,7 @@ use clumsy_tensor::autograd::{
     backward,
 };
 use clumsy_transformer::Logits;
+use clumsy_transformer::TransformerModel;
 use clumsy_transformer::decoder::{
     DecoderConfig,
     DecoderStep,
@@ -229,7 +230,7 @@ async fn external_fp8_model_hf_reference() -> Result<()> {
             .with_kv_format(KvFormat::Bf16);
         let tensor_bytes = std::fs::read(path.with_extension("safetensors"))?;
         let mut expected = SourceArchive::from_bytes(&tensor_bytes)?;
-        let logits = clumsy_nn::no_grad(model.forward_sequence(&reference.tokens)).await?;
+        let logits = clumsy_nn::no_grad(model.forward(&reference.tokens, Logits::All)).await?;
         if let Some(directory) = std::env::var_os("CLUMSY_FP8_MODEL_TRACE") {
             trace(&model, &reference.tokens, &logits, name, Path::new(&directory)).await?;
         }

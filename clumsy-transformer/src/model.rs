@@ -163,9 +163,14 @@ pub enum Logits {
 /// not an input token. Convert external u32 IDs with `U24::checked` before calling.
 #[allow(async_fn_in_trait)]
 pub trait TransformerModel {
-    fn vocab_size(&self) -> usize;
-    fn max_seq_len(&self) -> usize;
     async fn forward(&self, tokens: &[U24], logits: Logits) -> Result<Tensor>;
+    /// Score a complete text sequence for supervised fine-tuning. Supply labels
+    /// aligned with the inputs; [`causal_lm_loss`] validates and shifts them once.
+    /// Skip all-masked sequences in optimizer loops.
+    async fn sft_loss(&self, tokens: &[U24], labels: &[U24]) -> Result<Tensor> {
+        let logits = self.forward(tokens, Logits::All).await?;
+        causal_lm_loss(&logits, labels).await
+    }
     /// Fresh-state execution of a family-prepared projected-image prompt.
     async fn forward_prepared(&self, _prompt: &PreparedPrompt, _logits: Logits) -> Result<Tensor> {
         anyhow::bail!("projected image input is not supported by this model")
@@ -1027,12 +1032,6 @@ impl AutoTransformerModel {
     }
 }
 impl TransformerModel for AutoTransformerModel {
-    fn vocab_size(&self) -> usize {
-        self.runtime.vocab_size()
-    }
-    fn max_seq_len(&self) -> usize {
-        self.runtime.max_seq_len()
-    }
     async fn forward(&self, tokens: &[U24], logits: Logits) -> Result<Tensor> {
         let output = with_tuning_context(self.tuning.as_ref(), || self.runtime.forward(tokens, logits)).await?;
         if let Some(observer) = &self.workload {

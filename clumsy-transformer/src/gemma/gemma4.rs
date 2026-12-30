@@ -666,12 +666,6 @@ impl TextModel for Model {
     }
 }
 impl TransformerModel for Model {
-    fn vocab_size(&self) -> usize {
-        self.config().embedding.vocab_size
-    }
-    fn max_seq_len(&self) -> usize {
-        self.config().decoder.max_position_embeddings
-    }
     async fn forward(&self, tokens: &[U24], logits: Logits) -> Result<Tensor> {
         self.forward_sequence(tokens, logits).await
     }
@@ -971,10 +965,10 @@ impl TokenModel for Model {
     type Cache = Cache;
     type Observation = String;
     fn vocab_size(&self) -> usize {
-        self.config.embedding.vocab_size
+        self.config.vocab_size()
     }
     fn max_seq_len(&self) -> usize {
-        self.config.decoder.max_position_embeddings
+        self.config.max_seq_len()
     }
     fn eos_token(&self) -> Option<U24> {
         self.config.decoder.eos_token_id.map(U24::new)
