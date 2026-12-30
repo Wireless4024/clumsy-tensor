@@ -1,7 +1,6 @@
 //! Continuous generation. Admission and cancellation own lane lifetimes;
 //! the decoder remains the only owner of KV validity and prefix references.
 use super::{
-    Append,
     CacheState,
     CapacityError,
     DecoderConfig,
@@ -206,6 +205,20 @@ struct Request {
     final_blocks: u32,
     needs_tail: bool,
     host_capacity_bytes: u64,
+}
+
+impl Request {
+    fn finish(&self, token: U24, count: usize, full: bool, eos: &[U24]) -> Option<FinishReason> {
+        if eos.contains(&token) {
+            Some(FinishReason::Eos)
+        } else if count == self.remaining as usize {
+            Some(FinishReason::TokenLimit)
+        } else if full {
+            Some(FinishReason::ContextLimit)
+        } else {
+            None
+        }
+    }
 }
 struct Retained {
     request: RequestId,
@@ -1256,7 +1269,6 @@ impl<'a, M: TokenModel> ContinuousBatcher<'a, M> {
                 let mut available = self.decoder.pool.available();
                 let mut remaining = self.limits.max_batch_tokens;
                 let mut selected = Vec::<(usize, usize)>::new();
-                let mut feedback_only = true;
                 let order = focus
                     .into_iter()
                     .chain(
@@ -1336,7 +1348,6 @@ impl<'a, M: TokenModel> ContinuousBatcher<'a, M> {
                         };
                     }
                     remaining -= low;
-                    feedback_only &= !prefill;
                     selected.push((lane, low));
                 }
                 if selected.is_empty() {
@@ -1382,11 +1393,6 @@ impl<'a, M: TokenModel> ContinuousBatcher<'a, M> {
                         }
                     })
                     .collect::<Vec<_>>();
-                let append = if feedback_only && inputs.len() == 1 {
-                    Append::Generated
-                } else {
-                    Append::Supplied(crate::Logits::Last, None::<fn(M::Observation, &Tensor)>)
-                };
                 let prepared = inputs
                     .iter()
                     .map(|input| self.lanes[input.lane as usize].request().unwrap().prepared.as_ref())
@@ -1401,7 +1407,7 @@ impl<'a, M: TokenModel> ContinuousBatcher<'a, M> {
                 };
                 let logits = self
                     .decoder
-                    .append_inner(&inputs, &prepared, append, super::workload::Traffic::Scheduled(&roles))
+                    .append_scheduled(&inputs, &prepared, super::workload::Traffic::Scheduled(&roles))
                     .await?;
                 self.next_lane = (selected.last().unwrap().0 + 1) % self.lanes.len();
                 let consumed = inputs
@@ -1446,7 +1452,7 @@ impl<'a, M: TokenModel> ContinuousBatcher<'a, M> {
             let Some(request) = self.lanes[lane as usize].request_mut().filter(|r| r.id == id) else {
                 continue;
             };
-            let index = if let Some(token) = request.forced.pop_front() {
+            let index = if let Some(token) = request.forced.front() {
                 token.get()
             } else if let Some(sampler) = &mut request.sampler {
                 let start = row * vocab;
@@ -1462,33 +1468,11 @@ impl<'a, M: TokenModel> ContinuousBatcher<'a, M> {
                 indices.as_ref().unwrap()[row]
             };
             let token = U24::checked(index).expect("logit index fits the checked decoder vocabulary");
-            request.remaining -= 1;
-            request.emitted += 1;
-            let finish = if self.eos_tokens.contains(&token) {
-                Some(FinishReason::Eos)
-            } else if request.remaining == 0 {
-                Some(FinishReason::TokenLimit)
-            } else if self.decoder.info(lane)?.seq_len == self.decoder.config.max_seq_len {
-                Some(FinishReason::ContextLimit)
-            } else {
-                None
-            };
-            result.tokens.push(GeneratedToken {
-                request: id,
-                token,
-                finish,
-            });
-            if finish.is_some() {
-                if let Some(context) = request.context {
-                    self.lanes[lane as usize] = Slot::Retained(Retained { request: id, context });
-                    self.maintenance.complete(lane as usize);
-                } else {
-                    self.release_lane(lane as usize);
-                }
-                log::debug!("generation_finished request={} lane={lane} reason={finish:?}", id.0);
-            } else {
-                request.next = Some(token);
-            }
+
+            let lane = lane as usize;
+            let full = self.decoder.lanes[lane].tokens.len() == self.decoder.config.max_seq_len as usize;
+            let finish = request.finish(token, 1, full, &self.eos_tokens);
+            self.emit(lane, &[token], finish, &mut result);
         }
         log::trace!(
             "generation_step processed_tokens={} emitted_tokens={} admitted={} queued={}",
@@ -1535,9 +1519,6 @@ impl<'a, M: TokenModel> ContinuousBatcher<'a, M> {
     async fn step_drafted(&mut self, lane: usize, count: usize) -> Result<Option<GenerationStep>> {
         let request = self.lanes[lane].request().unwrap();
         let next = request.next.expect("completed prefill has a next token");
-        let id = request.id;
-        let remaining = request.remaining as usize;
-        let forced = request.forced.iter().copied().collect::<Vec<_>>();
         let room = (self.decoder.config.max_seq_len - self.decoder.info(lane as u32)?.seq_len) as usize;
         let eos = &self.eos_tokens;
         let mut emitted = Vec::new();
@@ -1548,19 +1529,11 @@ impl<'a, M: TokenModel> ContinuousBatcher<'a, M> {
             .append_drafted(lane as u32, next, count, |drafts, choices| {
                 rows = choices.len();
                 for (row, &choice) in choices.iter().enumerate() {
-                    let token = forced.get(row).copied().unwrap_or_else(|| {
+                    let token = request.forced.get(row).copied().unwrap_or_else(|| {
                         U24::checked(choice).expect("logit index fits the checked decoder vocabulary")
                     });
                     emitted.push(token);
-                    finish = if eos.contains(&token) {
-                        Some(FinishReason::Eos)
-                    } else if emitted.len() == remaining {
-                        Some(FinishReason::TokenLimit)
-                    } else if emitted.len() == room {
-                        Some(FinishReason::ContextLimit)
-                    } else {
-                        None
-                    };
+                    finish = request.finish(token, emitted.len(), emitted.len() == room, eos);
                     if finish.is_some() || drafts.get(row) != Some(&token) {
                         break;
                     }
@@ -1579,6 +1552,13 @@ impl<'a, M: TokenModel> ContinuousBatcher<'a, M> {
             processed_tokens: rows,
             ..Default::default()
         };
+        self.emit(lane, &emitted, finish, &mut result);
+        Ok(Some(result))
+    }
+    // Advance the cursor only after the decoder has published all accepted rows.
+    fn emit(&mut self, lane: usize, emitted: &[U24], finish: Option<FinishReason>, result: &mut GenerationStep) {
+        let request = self.lanes[lane].request_mut().unwrap();
+        let id = request.id;
         let last = emitted.len() - 1;
         for (index, &token) in emitted.iter().enumerate() {
             result.tokens.push(GeneratedToken {
@@ -1587,8 +1567,7 @@ impl<'a, M: TokenModel> ContinuousBatcher<'a, M> {
                 finish: finish.filter(|_| index == last),
             });
         }
-        let request = self.lanes[lane].request_mut().unwrap();
-        request.forced.drain(..emitted.len().min(forced.len()));
+        request.forced.drain(..emitted.len().min(request.forced.len()));
         request.remaining -= emitted.len() as u32;
         request.emitted += emitted.len() as u32;
         if finish.is_some() {
@@ -1602,7 +1581,6 @@ impl<'a, M: TokenModel> ContinuousBatcher<'a, M> {
         } else {
             request.next = Some(emitted[last]);
         }
-        Ok(Some(result))
     }
 
     async fn readback(&self, pending: &Pending) -> Result<(Option<Tensor>, Option<Tensor>)> {
@@ -1612,12 +1590,7 @@ impl<'a, M: TokenModel> ContinuousBatcher<'a, M> {
         });
         // Preserve strict device argmax, including for greedy lanes in a mixed batch.
         let indices = if ready.clone().any(Option::is_none) {
-            Some(
-                extreme_index_on_owner(&pending.logits, 1, Extremum::Max, true)
-                    .await?
-                    .to_device(&Device::Cpu)
-                    .await?,
-            )
+            Some(greedy_indices(&pending.logits).await?)
         } else {
             None
         };
@@ -1637,6 +1610,13 @@ impl<'a, M: TokenModel> ContinuousBatcher<'a, M> {
         };
         Ok((indices, logits))
     }
+}
+
+pub(super) async fn greedy_indices(logits: &Tensor) -> Result<Tensor> {
+    extreme_index_on_owner(logits, 1, Extremum::Max, true)
+        .await?
+        .to_device(&Device::Cpu)
+        .await
 }
 
 #[cfg(test)]
@@ -3181,23 +3161,10 @@ mod tests {
             let (route, lanes) = &calls[1];
             assert_eq!(*route, WorkloadRoute::Append);
             assert_eq!(lanes.len(), lane_count as usize);
-            assert_eq!(
-                lanes[0],
-                TokenLane {
-                    role: WorkloadRole::Supplied,
-                    context_tokens: 2,
-                    new_tokens: 1,
-                    conditioned: false,
-                }
-            );
-            assert!(lanes[1..].iter().all(|lane| *lane
-                == TokenLane {
-                    role: WorkloadRole::Generated,
-                    context_tokens: 1,
-                    new_tokens: 1,
-                    conditioned: false,
-                }));
-            assert_eq!(lanes.last().unwrap().role, WorkloadRole::Generated);
+            assert_eq!(lanes[0], TokenLane::new(0, WorkloadRole::Supplied, 2, 1, false));
+            for (id, lane) in lanes.iter().enumerate().skip(1) {
+                assert_eq!(*lane, TokenLane::new(id as u32, WorkloadRole::Generated, 1, 1, false));
+            }
         }
         Ok(())
     }
@@ -3258,13 +3225,12 @@ mod tests {
             .unwrap() as u32;
         let logits = batcher
             .decoder
-            .append_inner(
+            .append_scheduled(
                 &[LaneInput {
                     lane,
                     tokens: &[U24::new(1)],
                 }],
                 &[],
-                Append::<fn((), &Tensor)>::Generated,
                 Traffic::Scheduled(&|_| WorkloadRole::Generated),
             )
             .await?;

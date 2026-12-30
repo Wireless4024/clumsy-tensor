@@ -211,13 +211,16 @@ async fn preparation_uses_real_feedback_and_retains_other_requests_and_prefixes(
     assert_eq!(report.cases[0].batched_feedback_steps, 0);
     let steps = &report.cases[0].steps;
     assert_eq!(
-        steps.iter().map(|step| step.lanes[0].new_tokens).collect::<Vec<_>>(),
+        steps
+            .iter()
+            .map(|step| step.lanes[0].shape.new_tokens)
+            .collect::<Vec<_>>(),
         [2, 1, 1, 1]
     );
     assert_eq!(
         steps
             .iter()
-            .map(|step| step.lanes[0].context_tokens)
+            .map(|step| step.lanes[0].shape.context_tokens)
             .collect::<Vec<_>>(),
         [0, 2, 3, 4]
     );
@@ -231,7 +234,12 @@ async fn preparation_uses_real_feedback_and_retains_other_requests_and_prefixes(
                 assert_eq!(lanes.len(), 1);
                 let lane = lanes[0];
                 assert!(!lane.conditioned);
-                (*route, lane.role, lane.context_tokens, lane.new_tokens)
+                (
+                    *route,
+                    lane.shape.role,
+                    lane.shape.context_tokens,
+                    lane.shape.new_tokens,
+                )
             })
             .collect::<Vec<_>>(),
         [
@@ -288,11 +296,11 @@ async fn preparation_validates_all_cases_and_distinguishes_batched_feedback() ->
         report.cases[0].steps[0]
             .lanes
             .iter()
-            .map(|lane| lane.new_tokens)
+            .map(|lane| lane.shape.new_tokens)
             .collect::<Vec<_>>(),
         [1, 2]
     );
-    assert_eq!(report.cases[0].steps[1].lanes[0].context_tokens, 2);
+    assert_eq!(report.cases[0].steps[1].lanes[0].shape.context_tokens, 2);
     assert!(
         probe
             .calls
@@ -812,13 +820,16 @@ async fn observed_joint_plan_reaches_actual_preparation_routes() -> Result<()> {
     let report = tuning::do_tuning(clumsy_tensor::TuningLevel::Plans, || decoder.prepare_inference(&cases)).await?;
     let seeded = &report.cases[0].steps[0];
     assert_eq!(seeded.lanes.len(), 1);
-    assert_eq!((seeded.lanes[0].context_tokens, seeded.lanes[0].new_tokens), (0, 8));
+    assert_eq!(
+        (seeded.lanes[0].shape.context_tokens, seeded.lanes[0].shape.new_tokens),
+        (0, 8)
+    );
     let initial = &report.cases[1].steps[0];
     assert_eq!(
         initial
             .lanes
             .iter()
-            .map(|lane| (lane.context_tokens, lane.new_tokens))
+            .map(|lane| (lane.shape.context_tokens, lane.shape.new_tokens))
             .collect::<Vec<_>>(),
         [(0, 3), (0, 7)]
     );
@@ -828,7 +839,7 @@ async fn observed_joint_plan_reaches_actual_preparation_routes() -> Result<()> {
         feedback
             .lanes
             .iter()
-            .map(|lane| (lane.context_tokens, lane.new_tokens))
+            .map(|lane| (lane.shape.context_tokens, lane.shape.new_tokens))
             .collect::<Vec<_>>(),
         [(3, 1), (7, 1)]
     );

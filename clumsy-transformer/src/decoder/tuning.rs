@@ -4,8 +4,8 @@ use super::{
     LaneStep,
     TokenModel,
     workload::{
+        TokenLane,
         Traffic,
-        WorkloadRole,
         WorkloadRoute,
     },
 };
@@ -21,16 +21,6 @@ use clumsy_nn::{
 };
 use core::future::Future;
 
-/// One lane's actual input geometry. Supplied one-token tails remain distinct
-/// from generated feedback, independently of observation and tuning effort.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct TokenLane {
-    pub role: WorkloadRole,
-    pub context_tokens: u32,
-    pub new_tokens: usize,
-    pub conditioned: bool,
-}
-
 /// Metadata at a validated decoder call, or an outer fresh-state Auto forward.
 /// It borrows the current inputs without retaining tokens, tensors or cache state.
 pub struct TokenWorkload<'a> {
@@ -38,7 +28,6 @@ pub struct TokenWorkload<'a> {
     pub logits: Logits,
     step: &'a DecoderStep<'a>,
     traffic: &'a Traffic<'a>,
-    verification_rows: Option<usize>,
 }
 impl<'a> TokenWorkload<'a> {
     pub(super) fn new(
@@ -52,19 +41,21 @@ impl<'a> TokenWorkload<'a> {
             logits,
             step,
             traffic,
-            verification_rows: None,
         }
     }
-    pub(super) fn verification_rows(mut self, rows: usize) -> Self {
-        self.verification_rows = Some(rows);
-        self
-    }
     pub fn lanes(&self) -> impl ExactSizeIterator<Item = TokenLane> + '_ {
-        self.step.lanes.iter().enumerate().map(|(index, lane)| TokenLane {
-            role: self.traffic.role(index),
-            context_tokens: lane.position,
-            new_tokens: self.verification_rows.unwrap_or(lane.tokens.len()),
-            conditioned: lane.prepared.is_some(),
+        self.step.lanes.iter().enumerate().map(|(index, lane)| {
+            let rows = match self.traffic {
+                Traffic::Drafted(rows) => *rows,
+                _ => lane.tokens.len(),
+            };
+            TokenLane::new(
+                lane.lane,
+                self.traffic.role(index),
+                lane.position,
+                rows,
+                lane.prepared.is_some(),
+            )
         })
     }
 }
@@ -113,12 +104,13 @@ mod tests {
             assert_eq!(workload.logits, Logits::All);
             assert_eq!(
                 workload.lanes().collect::<Vec<_>>(),
-                [TokenLane {
-                    role: WorkloadRole::Supplied,
-                    context_tokens: 0,
-                    new_tokens: 3,
-                    conditioned: false,
-                }]
+                [TokenLane::new(
+                    0,
+                    crate::decoder::workload::WorkloadRole::Supplied,
+                    0,
+                    3,
+                    false
+                )]
             );
             ModelTuning::Exact
         }

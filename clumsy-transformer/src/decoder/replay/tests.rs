@@ -1,5 +1,4 @@
 use crate::decoder::{
-    Append,
     CacheState,
     ContinuousBatcher,
     DecoderConfig,
@@ -63,13 +62,12 @@ async fn trajectory<M: TokenModel>(model: &M, replay: bool) -> Result<Vec<Vec<u8
                 .await?;
         }
         let logits = decoder
-            .append_inner(
+            .append_scheduled(
                 &[LaneInput {
                     lane,
                     tokens: &[U24::new(token)],
                 }],
                 &[],
-                Append::<fn(M::Observation, &Tensor)>::Generated,
                 crate::decoder::workload::Traffic::Preparation(crate::decoder::workload::WorkloadRole::Generated),
             )
             .await?;
@@ -352,13 +350,12 @@ async fn transfer_trajectory<M: TokenModel>(model: &M, replay: bool) -> Result<V
     }
     let mut results = Vec::new();
     let logits = decoder
-        .append_inner(
+        .append_scheduled(
             &[LaneInput {
                 lane: 0,
                 tokens: &[U24::new(3)],
             }],
             &[],
-            Append::<fn(M::Observation, &Tensor)>::Generated,
             crate::decoder::workload::Traffic::Preparation(crate::decoder::workload::WorkloadRole::Generated),
         )
         .await?;
@@ -380,13 +377,12 @@ async fn transfer_trajectory<M: TokenModel>(model: &M, replay: bool) -> Result<V
         .await?;
     assert!(decoder.cache().storage().has_transfers());
     let logits = decoder
-        .append_inner(
+        .append_scheduled(
             &[LaneInput {
                 lane: 0,
                 tokens: &[U24::new(4)],
             }],
             &[],
-            Append::<fn(M::Observation, &Tensor)>::Generated,
             crate::decoder::workload::Traffic::Preparation(crate::decoder::workload::WorkloadRole::Generated),
         )
         .await?;
@@ -399,13 +395,12 @@ async fn transfer_trajectory<M: TokenModel>(model: &M, replay: bool) -> Result<V
     drop(frozen);
     assert!(!decoder.cache().storage().has_transfers());
     let logits = decoder
-        .append_inner(
+        .append_scheduled(
             &[LaneInput {
                 lane: 0,
                 tokens: &[U24::new(5)],
             }],
             &[],
-            Append::<fn(M::Observation, &Tensor)>::Generated,
             crate::decoder::workload::Traffic::Preparation(crate::decoder::workload::WorkloadRole::Generated),
         )
         .await?;

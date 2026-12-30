@@ -1081,11 +1081,12 @@ full-transformer shape graph or use total token count for every operation.
 
 `TokenDecoder` enters one tuning boundary around each validated model execution.
 It passes borrowed `TokenWorkload` metadata to `TokenModel::tuning`: route, logits
-selection and every lane's role, committed context length, appended token count
-and prepared-input presence. Supplied one-token prompt tails remain distinct
-from generated feedback. Mixed/ragged scheduling and preparation use the same
-facts without requiring a workload observer or inheriting its sampling limits.
-Preparation remains excluded from production traffic observations.
+selection and one `TokenLane` per physical lane. As in `PreparationStep::lanes`,
+`lane.shape` holds the role, committed context length and appended token count;
+`lane.lane` and `lane.conditioned` identify the binding and prepared input.
+Supplied one-token prompt tails remain distinct from generated feedback. These
+facts do not require an observer or inherit its sampling limits. Preparation
+and drafted rounds stay out of production traffic observations.
 
 The default `ModelTuning::Automatic` uses eligible packed operations' actual M.
 For a model that concatenates ragged queries, intermediate products can have

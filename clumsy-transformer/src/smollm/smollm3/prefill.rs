@@ -30,11 +30,11 @@ pub(super) fn eligible(workload: &TokenWorkload<'_>) -> Option<u64> {
     (lanes.next().is_none()
         && workload.route == WorkloadRoute::Append
         && workload.logits == Logits::Last
-        && lane.role == WorkloadRole::Supplied
-        && lane.context_tokens == 0
+        && lane.shape.role == WorkloadRole::Supplied
+        && lane.shape.context_tokens == 0
         && !lane.conditioned
-        && lane.new_tokens > 1)
-        .then_some(lane.new_tokens as u64)
+        && lane.shape.new_tokens > 1)
+        .then_some(u64::from(lane.shape.new_tokens))
 }
 
 pub(super) fn profile(model: &Model<Mlp>, context: &ProfileContext) -> Result<Option<WorkloadProfile>> {
