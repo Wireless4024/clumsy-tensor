@@ -3,6 +3,14 @@
 //! One model path serves independent sessions and continuously batched lanes.
 //! KV contains already-rotated keys and unrotated values. The decoder owns block
 //! sharing and committed lengths; model execution only writes provisional tails.
+use crate::decoder::drafting::{
+    DraftInputs,
+    DraftLayer,
+    EmbeddedHeads,
+    HeadMetadata,
+    HeadState,
+    Pending,
+};
 use crate::decoder::{
     CacheLayout,
     CacheState,
@@ -18,10 +26,6 @@ use crate::decoder::{
     Proposals,
     StateSpec,
     TokenModel,
-};
-use crate::draft_layer::{
-    DraftInputs,
-    DraftLayer,
 };
 use crate::grouped_attention::{
     Attention,
@@ -56,7 +60,6 @@ use clumsy_nn::{
     Device,
     DynModule,
     Linear,
-    LoadMode,
     Module,
     ModuleConfiguration,
     ModuleOutput,
@@ -316,7 +319,12 @@ impl TextModel for Model {
         let head_metadata = load
             .profile
             .as_ref()
-            .map(|_| drafting::Head::metadata(&mut source, options))
+            .map(|_| {
+                HeadMetadata::read(&mut source, options, EmbeddedHeads::OneStepMtp, |key| {
+                    drafting::MTP_TENSORS.contains(&key)
+                })
+                .context("parse SmolLM3 DSpark configuration")
+            })
             .transpose()?;
         let placement = match load.profile.as_deref() {
             Some(profile) => Placement::from_profile(
@@ -335,20 +343,9 @@ impl TextModel for Model {
             Self::from_streaming_variables(config, variables, layout).await?
         } else {
             let head = if let Some(head_metadata) = head_metadata {
-                drafting::Head::load(
-                    crate::dspark::inference::Target {
-                        width: config.decoder.hidden_size,
-                        layers: config.decoder.num_hidden_layers,
-                        vocab: config.embedding.vocab_size,
-                        max_positions: config.decoder.max_position_embeddings,
-                    },
-                    options,
-                    head_metadata,
-                    variables.clone(),
-                )
-                .await?
+                drafting::Head::attach(head_metadata, &variables, &config).await?
             } else {
-                None
+                drafting::Head::None
             };
             Self::from_variables_with_head(config, variables, head, layout).await?
         }
@@ -422,7 +419,7 @@ pub struct Model<M = Mlp> {
     streaming: Option<clumsy_nn::StreamingPlan>,
     prefill: Option<clumsy_nn::tuning::WorkloadProfile>,
     kv_format: KvFormat,
-    head: Option<drafting::Head>,
+    head: drafting::Head,
 }
 impl Model<Mlp> {
     pub async fn load(path: impl AsRef<Path>, device: Device) -> Result<Self> {
@@ -450,12 +447,12 @@ impl Model<Mlp> {
     /// This low-level constructor stays eager; inference archive/Auto loaders
     /// select native replay without changing training-owned parameter semantics.
     pub async fn from_variables(config: Config, variables: VarBuilder) -> Result<Self> {
-        Self::from_variables_with_head(config, variables, None, WeightLayout::default()).await
+        Self::from_variables_with_head(config, variables, drafting::Head::None, WeightLayout::default()).await
     }
     async fn from_variables_with_head(
         config: Config,
         variables: VarBuilder,
-        head: Option<drafting::Head>,
+        head: drafting::Head,
         layout: WeightLayout,
     ) -> Result<Self> {
         let context = variables.tuning_context().cloned();
@@ -471,9 +468,14 @@ impl Model<Mlp> {
     }
     async fn from_streaming_variables(config: Config, variables: VarBuilder, layout: WeightLayout) -> Result<Self> {
         let mlp = config.mlp.clone();
-        Self::build(config, variables, layout, true, None, async |variables| {
-            mlp.clone().load(variables).await
-        })
+        Self::build(
+            config,
+            variables,
+            layout,
+            true,
+            drafting::Head::None,
+            async |variables| mlp.clone().load(variables).await,
+        )
         .await
     }
     /// Load an MLP recipe with a builder scoped to `model.layers.{index}.mlp`.
@@ -502,7 +504,7 @@ impl Model<Mlp> {
             options.decoder_builder(&placement, "model")?,
             layout,
             false,
-            None,
+            drafting::Head::None,
             async |variables| {
                 let module = registry.load(&mlp, variables).await?;
                 ensure!(
@@ -527,7 +529,7 @@ impl<M: Module> Model<M> {
         variables: VarBuilder,
         layout: WeightLayout,
         split_layers: bool,
-        head: Option<drafting::Head>,
+        head: drafting::Head,
         make_mlp: impl AsyncFn(VarBuilder) -> Result<M>,
     ) -> Result<Self> {
         supports(&config)?;
@@ -546,7 +548,7 @@ impl<M: Module> Model<M> {
         config.decoder.rope_schedule()?;
         // No tensor has pinned the layer count yet, so it sizes nothing.
         let mut layers = Vec::new();
-        let inputs = head.as_ref().map_or(DraftInputs::Layers(&[]), drafting::Head::inputs);
+        let inputs = head.inputs();
         for index in 0..config.decoder.num_hidden_layers {
             layers.push(
                 inputs.wrap_layer(
@@ -671,7 +673,7 @@ impl<M: Module> TokenModel for Model<M> {
         Some(U24::new(self.config.decoder.eos_token_id))
     }
     fn draft_capacity(&self) -> usize {
-        self.head.as_ref().map_or(0, drafting::Head::capacity)
+        self.head.limit()
     }
     async fn draft(&self, cache: &mut Cache, step: &DecoderStep<'_>, count: usize) -> Result<Option<Proposals>> {
         self.propose(cache, step, count).await
@@ -687,16 +689,7 @@ impl<M: Module> TokenModel for Model<M> {
             .await
     }
     async fn keep_drafted(&self, cache: &mut Cache, tokens: &[U24]) -> Result<()> {
-        let staged = cache.staged.take().context("no staged SmolLM3 draft")?;
-        self.keep_features(
-            cache,
-            staged.lane,
-            staged.position,
-            &staged.blocks,
-            staged.block_size,
-            &staged.features.narrow(0, 0, tokens.len())?,
-        )
-        .await
+        self.keep_block(cache, tokens).await
     }
     fn tuning(&self, workload: &crate::decoder::TokenWorkload<'_>) -> crate::decoder::ModelTuning<'_> {
         match self.prefill.as_ref().zip(prefill::eligible(workload)) {
@@ -724,7 +717,7 @@ impl<M: Module> TokenModel for Model<M> {
         logits: crate::Logits,
         mut observe: Option<impl FnMut(ForwardPoint, &Tensor)>,
     ) -> Result<Tensor> {
-        if self.head.is_some() {
+        if self.head.active() {
             return self
                 .forward_with_head(
                     cache,
@@ -837,8 +830,8 @@ pub struct Cache {
     replay: replay::DecodeReplay,
     state: LaneStorage,
     layers: Box<[HistoryId]>,
-    draft: drafting::HeadState,
-    staged: Option<drafting::Staged>,
+    draft: HeadState<crate::decoder::RecurrentId>,
+    staged: Option<Pending<drafting::Pages>>,
 }
 crate::decoder::replay::decoder_cache!(Cache);
 pub use crate::decoder::ReplayStats;
@@ -864,7 +857,13 @@ impl<M: Module> Model<M> {
             );
             layers.push(id);
         }
-        let head = drafting::HeadState::declare(self, &mut spec);
+        let head = self.head.declare(&mut spec, &self.device, |spec| {
+            spec.recurrent(vec![crate::decoder::StateTensor {
+                dims: Box::new([1, self.config.decoder.hidden_size]),
+                dtype: DType::BF16,
+                device: self.device.clone(),
+            }])
+        });
         Ok(drafting::Declaration {
             spec,
             layers: layers.into(),

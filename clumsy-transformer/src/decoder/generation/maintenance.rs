@@ -3,7 +3,6 @@
 use super::*;
 use crate::decoder::{
     BackingStore,
-    CacheMode,
     DownloadedSnapshot,
     HostBackupPolicy,
     RestoredSnapshot,
@@ -181,7 +180,7 @@ impl<M: TokenModel> ContinuousBatcher<'_, M> {
         }
     }
     pub(super) fn host_mode(&self) -> bool {
-        self.decoder.config.cache_mode != CacheMode::Resident && self.decoder.host.usage().capacity_bytes != 0
+        self.decoder.config.cache_mode.backed(self.decoder.host.budget())
     }
     fn job_index(&self, lane: usize) -> Option<usize> {
         self.maintenance

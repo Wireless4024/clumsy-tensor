@@ -129,18 +129,18 @@ pub mod mesh;
 mod mtp;
 mod observation;
 mod speculator;
-use crate::draft_layer::{
+use crate::decoder::drafting::{
     DraftInputs,
     DraftLayer,
+    EmbeddedHeads,
+    HeadMetadata,
+    HeadState,
 };
 pub use observation::{
     ForwardPoint,
     StatePoint,
 };
-use speculator::{
-    HeadMetadata,
-    Speculator,
-};
+use speculator::Speculator;
 pub mod peft;
 pub mod vision;
 pub use image::ImageProcessor;
@@ -689,9 +689,8 @@ impl Model {
                 // A DSpark draft model's ID offsets are decoded on the host.
                 |name| name.strip_prefix(crate::dspark::SCOPE) == Some("d2t"),
             );
-        let drafting =
-            (options.mode == LoadMode::Inference && options.weight_streaming.is_none()).then_some(options.drafting);
-        let head = HeadMetadata::read(&mut source, drafting)?;
+        let head = HeadMetadata::read(&mut source, options, EmbeddedHeads::DsparkThenMtp, mtp::Mtp::reads)
+            .context("parse the attached DSpark configuration")?;
         let placement = Placement::from_archive(
             source.into_owned(),
             vec![PlacementOwner::new("model", device.clone(), weight_budget)],
@@ -723,7 +722,7 @@ impl Model {
             );
         }
         let norm = load_norm(config.norm, variables.pp("norm"), layout).await?;
-        let speculator = head.attach(&root, &config).await?;
+        let speculator = Speculator::attach(head, &root, &config).await?;
         let layers = layers
             .into_iter()
             .enumerate()
@@ -812,6 +811,9 @@ pub struct SpeculativeBlock {
     pub logits: Tensor,
     /// Outputs of the requested layers in request order, one row per input token.
     pub hidden: Vec<Tensor>,
+    state: SpeculativeState,
+}
+struct SpeculativeState {
     lane: usize,
     rows: usize,
     states: Vec<RowStates>,
@@ -867,6 +869,9 @@ impl Cache {
     /// Attention history past those rows stays provisional: the next step starts
     /// at the kept end and overwrites it. Publication remains the caller's commit.
     pub async fn keep_rows(&mut self, block: &SpeculativeBlock, rows: usize) -> Result<()> {
+        self.keep_states(&block.state, rows).await
+    }
+    async fn keep_states(&mut self, block: &SpeculativeState, rows: usize) -> Result<()> {
         ensure!(
             block.forward == self.forward && block.epoch == self.state.epoch(),
             "speculative block is not the latest uncommitted forward on this cache"
@@ -924,7 +929,18 @@ impl Model {
                 ]))
             });
         }
-        let draft = self.speculator.declare(&mut spec, c, &self.device, format);
+        let draft = match self.speculator.declare(&mut spec, &self.device, |spec| {
+            spec.history_with_format(
+                self.device.clone(),
+                c.attention.num_key_value_heads,
+                c.attention.head_dim,
+                None,
+                format,
+            )
+        }) {
+            HeadState::None => None,
+            HeadState::Mtp(id) | HeadState::Dspark(id) => Some(id),
+        };
         Ok((spec, layers, draft))
     }
 }
@@ -995,10 +1011,7 @@ impl TokenModel for Model {
         self.speculator.limit()
     }
     async fn draft(&self, cache: &mut Cache, step: &DecoderStep<'_>, count: usize) -> Result<Option<Proposals>> {
-        match self.speculator.propose(self, cache, step, count).await? {
-            Some(ids) => Ok(Some(ids.for_table(&self.embedding).await?)),
-            None => Ok(None),
-        }
+        self.speculator.propose(self, cache, step, count).await
     }
     async fn forward_drafted(
         &self,
@@ -1085,11 +1098,13 @@ impl Model {
         Ok(SpeculativeBlock {
             logits: output.logits,
             hidden: output.hidden,
-            lane: lane.lane as usize,
-            rows: lane.tokens.len() + proposals.map_or(0, DeviceProposals::count),
-            states: output.rows,
-            forward: cache.forward,
-            epoch: cache.state.epoch(),
+            state: SpeculativeState {
+                lane: lane.lane as usize,
+                rows: lane.tokens.len() + proposals.map_or(0, DeviceProposals::count),
+                states: output.rows,
+                forward: cache.forward,
+                epoch: cache.state.epoch(),
+            },
         })
     }
     // A fresh sequence shares the layer loop, but its future need not carry

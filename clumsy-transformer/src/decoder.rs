@@ -30,6 +30,7 @@ use std::{
 };
 
 mod backing;
+pub(crate) mod drafting;
 mod proposals;
 pub use proposals::{
     DeviceProposals,
@@ -155,6 +156,19 @@ pub enum CacheBudget {
     #[default]
     Automatic,
     Bytes(u64),
+}
+
+impl CacheMode {
+    fn backed(self, budget: CacheBudget) -> bool {
+        self != Self::Resident && budget != CacheBudget::Bytes(0)
+    }
+
+    /// Can a greedy stream verify drafts with this cache? `backing` is the
+    /// active store's budget (file bytes for Disk, not the host staging limit).
+    /// Verification must be able to discard later rows in every KV pool.
+    pub fn allows_drafting(self, backing: CacheBudget, independent_rows: bool) -> bool {
+        !self.backed(backing) && independent_rows
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

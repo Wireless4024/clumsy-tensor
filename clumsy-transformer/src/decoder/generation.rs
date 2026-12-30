@@ -1381,7 +1381,12 @@ impl<'a, M: TokenModel> ContinuousBatcher<'a, M> {
     /// lanes advance in a batch, which already shares each forward.
     fn drafted_lane(&self) -> Result<Option<(usize, usize)>> {
         let capacity = self.decoder.model().draft_capacity();
-        if capacity == 0 || self.host_mode() || !self.decoder.cache.storage().supports_drafted_prefix() {
+        if capacity == 0
+            || !self.decoder.config.cache_mode.allows_drafting(
+                self.decoder.host.budget(),
+                self.decoder.cache.storage().supports_drafted_prefix(),
+            )
+        {
             return Ok(None);
         }
         let mut running = self

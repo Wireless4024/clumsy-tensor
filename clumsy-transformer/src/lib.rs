@@ -16,7 +16,6 @@ pub mod catalog;
 pub mod chat;
 pub mod decoder;
 pub mod denoising;
-mod draft_layer;
 pub mod dspark;
 mod gated_delta;
 pub mod gated_mlp;

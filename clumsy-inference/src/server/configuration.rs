@@ -477,18 +477,14 @@ impl LoadOptions {
         4096.min(model_limit)
     }
 
-    /// Whether this load's generator can run a drafted round. It runs none
-    /// while its KV store has capacity off the device: a Disk store always has
-    /// its file budget, and a Host store has the host budget, which may be zero.
     fn drafts(&self) -> bool {
-        if !self.kv_format.is_none_or(KvFormat::supports_drafted_prefix) {
-            return false;
-        }
-        match self.cache_mode {
-            CacheMode::Resident => true,
-            CacheMode::Host => self.host_cache_budget() == CacheBudget::Bytes(0),
-            CacheMode::Disk => false,
-        }
+        let backing = match self.cache_mode {
+            // Disk validation requires a positive file budget, even with no host staging.
+            CacheMode::Disk => self.max_disk_bytes.map_or(CacheBudget::Automatic, CacheBudget::Bytes),
+            _ => self.host_cache_budget(),
+        };
+        self.cache_mode
+            .allows_drafting(backing, self.kv_format.is_none_or(KvFormat::supports_drafted_prefix))
     }
     /// The drafting policy of the model load. `auto` loads no head for a
     /// generator that cannot draft.

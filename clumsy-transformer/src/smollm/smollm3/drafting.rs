@@ -2,20 +2,10 @@
 //! or projected layer outputs in DSpark's own BF16 pages. A verification block
 //! is provisional until the decoder tells us how many target rows to keep.
 use super::*;
+use crate::decoder::drafting::DraftHead;
 use crate::decoder::{
     HistoryId,
     RecurrentId,
-    StateTensor,
-};
-use crate::{
-    Drafter,
-    dspark::{
-        self,
-        inference::{
-            Attached,
-            Target,
-        },
-    },
 };
 use clumsy_nn::linear_b;
 use clumsy_tensor::operation::reduction::{
@@ -23,7 +13,6 @@ use clumsy_tensor::operation::reduction::{
     extreme_index,
 };
 use clumsy_tensor::operation::shape;
-use std::rc::Rc;
 
 /// The tensors of the one-step head under its `mtp.` scope: the projection of
 /// the final hidden row joined with the next token's embedding, and the norm
@@ -34,118 +23,38 @@ pub(super) struct Mtp {
     fc: Linear,
     norm: RmsNorm,
 }
-pub(super) enum Head {
-    Mtp(Box<Mtp>),
-    Dspark(Box<Attached>),
-}
-/// What the archive holds for the heads a load may draft with, read before
-/// its tensors move into the placement.
-pub(super) struct HeadMetadata {
-    /// The configuration an explicit DSpark request attaches with.
-    dspark: Option<dspark::Config>,
-    /// The first tensor under `mtp.` outside `MTP_TENSORS`. The weights then
-    /// describe a head the one-step module does not implement.
-    foreign: Option<Rc<str>>,
-}
+pub(super) type Head = DraftHead<Mtp>;
 impl Head {
-    pub(super) fn metadata(source: &mut SourceArchive<'_>, options: &ModelLoadOptions) -> Result<HeadMetadata> {
-        let dspark = Attached::metadata(source, options.drafting.drafter == Drafter::Dspark)
-            .context("parse SmolLM3 DSpark configuration")?;
-        let foreign = source
-            .tensors()
-            .keys()
-            .find(|name| {
-                name.strip_prefix("mtp.")
-                    .is_some_and(|rest| !MTP_TENSORS.contains(&rest))
-            })
-            .cloned();
-        Ok(HeadMetadata { dspark, foreign })
-    }
-    pub(super) fn inputs(&self) -> DraftInputs<'_> {
-        match self {
-            Self::Mtp(_) => DraftInputs::FinalNorm,
-            Self::Dspark(head) => DraftInputs::Layers(&head.taps),
-        }
-    }
-    /// The head an inference load drafts with. `Auto` loads the one-step MTP
-    /// head when the weights hold one under `mtp.`, as a native export of a load
-    /// with an attached MTP head does, and is otherwise headless. Weights with
-    /// any other tensor under `mtp.` describe a head the one-step module does
-    /// not implement, so `Auto` warns and stays headless and `Mtp` fails. That
-    /// check precedes the presence probe, because a native export keeps a
-    /// probed tensor even when no head loads.
-    pub(super) async fn load(
-        target: Target,
-        options: &ModelLoadOptions,
-        metadata: HeadMetadata,
-        root: VarBuilder,
-    ) -> Result<Option<Self>> {
-        if options.mode != LoadMode::Inference {
-            return Ok(None);
-        }
-        let mtp = root.pp("mtp");
-        let unsupported = "drafting supports a one-step head of mtp.fc.weight and mtp.norm.weight";
-        Ok(match (options.drafting.drafter, metadata.foreign) {
-            (Drafter::None, _) => None,
-            (Drafter::Mtp, Some(name)) => anyhow::bail!("SmolLM3 MTP {unsupported}, not {name}"),
-            (Drafter::Auto, Some(name)) => {
-                log::warn!("SmolLM3 MTP head is not loaded: {unsupported}, not {name}");
-                None
-            }
-            (Drafter::Auto, None) if !mtp.contains("fc.weight")? => None,
-            (Drafter::Auto | Drafter::Mtp, None) => {
-                let w = target.width;
+    pub(super) async fn attach(metadata: HeadMetadata, root: &VarBuilder, config: &Config) -> Result<Self> {
+        let w = config.decoder.hidden_size;
+        metadata
+            .attach(root, config, w, async |mtp, required, foreign| {
+                if let Some(name) = foreign {
+                    let unsupported = "drafting supports a one-step head of mtp.fc.weight and mtp.norm.weight";
+                    ensure!(!required, "SmolLM3 MTP {unsupported}, not {name}");
+                    log::warn!("SmolLM3 MTP head is not loaded: {unsupported}, not {name}");
+                    return Ok(None);
+                }
+                if !required && !mtp.contains("fc.weight")? {
+                    return Ok(None);
+                }
                 let input = w.checked_mul(2).context("SmolLM3 MTP input width overflow")?;
-                Some(Self::Mtp(Box::new(Mtp {
+                Ok(Some(Mtp {
                     fc: linear_b(input, w, false, mtp.pp("fc")).await?,
                     norm: rms_norm(w, 1e-6, mtp.pp("norm")).await?,
-                })))
-            }
-            (Drafter::Dspark, _) => {
-                let c = metadata.dspark.context("DSpark needs an attached draft model")?;
-                Some(Self::Dspark(Box::new(
-                    Attached::load(&root, &c, target, options.drafting).await?,
-                )))
-            }
-        })
+                }))
+            })
+            .await
     }
-    pub(super) fn capacity(&self) -> usize {
-        match self {
-            Self::Mtp(_) => 1,
-            Self::Dspark(head) => head.limit,
-        }
-    }
-}
-#[derive(Clone, Copy)]
-pub(super) enum HeadState {
-    None,
-    Mtp(RecurrentId),
-    Dspark(HistoryId),
 }
 pub(super) struct Declaration {
     pub spec: StateSpec,
     pub layers: Box<[HistoryId]>,
-    pub head: HeadState,
+    pub head: HeadState<RecurrentId>,
 }
-impl HeadState {
-    pub(super) fn declare<M: Module>(model: &Model<M>, spec: &mut StateSpec) -> Self {
-        match &model.head {
-            None => Self::None,
-            Some(Head::Mtp(_)) => Self::Mtp(spec.recurrent(vec![StateTensor {
-                dims: Box::new([1, model.config.decoder.hidden_size]),
-                dtype: DType::BF16,
-                device: model.device.clone(),
-            }])),
-            Some(Head::Dspark(draft)) => Self::Dspark(draft.declare_history(spec, &model.device)),
-        }
-    }
-}
-pub(super) struct Staged {
-    pub lane: u32,
-    pub position: u32,
-    pub blocks: Vec<u32>,
-    pub block_size: u32,
-    pub features: Tensor,
+pub(super) struct Pages {
+    blocks: Box<[u32]>,
+    block_size: u32,
 }
 
 impl<M: Module> Model<M> {
@@ -158,7 +67,7 @@ impl<M: Module> Model<M> {
         staged: bool,
         proposals: Option<&DeviceProposals>,
     ) -> Result<Tensor> {
-        let head = self.head.as_ref().context("no SmolLM3 head")?;
+        let head = &self.head;
         let input = HostInput::text(self, step.lanes, proposals, None)?;
         let hidden = match proposals {
             Some(ids) => {
@@ -185,22 +94,21 @@ impl<M: Module> Model<M> {
             .forward_eager(cache, &input, hidden, logits, Some(&mut capture))
             .await?;
         let captured = DraftInputs::collect(captured)?;
-        let features = match head {
-            Head::Mtp(_) => captured.into_iter().next().unwrap(),
-            Head::Dspark(head) => head.context_from_layers(&captured).await?,
-        };
         if staged {
             let [lane] = step.lanes else {
                 anyhow::bail!("a drafted round needs one lane")
             };
-            cache.staged = Some(Staged {
-                lane: lane.lane,
-                position: lane.position,
-                blocks: lane.blocks.to_vec(),
+            let pages = Pages {
+                blocks: if inputs.final_norm() {
+                    Box::default()
+                } else {
+                    lane.blocks.into()
+                },
                 block_size: step.block_size,
-                features,
-            });
+            };
+            cache.staged = Some(Pending::new(lane, captured.into_vec(), pages));
         } else {
+            let features = head.context(&captured).await?;
             let mut start = 0;
             for lane in step.lanes {
                 let n = if inputs.final_norm() && logits == crate::Logits::Last {
@@ -222,7 +130,20 @@ impl<M: Module> Model<M> {
         }
         Ok(result)
     }
-    pub(super) async fn keep_features(
+    pub(super) async fn keep_block(&self, cache: &mut Cache, tokens: &[U24]) -> Result<()> {
+        let staged = Pending::take(&mut cache.staged, tokens.len())?;
+        let features = self.head.context(&staged.hidden).await?;
+        self.keep_features(
+            cache,
+            staged.lane,
+            staged.position,
+            &staged.target.blocks,
+            staged.target.block_size,
+            &features,
+        )
+        .await
+    }
+    async fn keep_features(
         &self,
         cache: &mut Cache,
         lane: u32,
@@ -233,13 +154,13 @@ impl<M: Module> Model<M> {
     ) -> Result<()> {
         let n = features.layout().dim(0);
         match (&self.head, cache.draft) {
-            (Some(Head::Mtp(_)), HeadState::Mtp(id)) => {
+            (Head::Mtp(..), HeadState::Mtp(id)) => {
                 cache
                     .state
                     .stage_recurrent(id, lane as usize, &[features.narrow(0, n - 1, 1)?])
                     .await
             }
-            (Some(Head::Dspark(head)), HeadState::Dspark(id)) => {
+            (Head::Dspark(head), HeadState::Dspark(id)) => {
                 head.extend_history(&mut cache.state, id, position, blocks, block_size, features)
                     .await
             }
@@ -260,7 +181,7 @@ impl<M: Module> Model<M> {
         }
         ensure!(count <= self.draft_capacity(), "too many SmolLM3 proposals");
         let choices = match (&self.head, cache.draft) {
-            (Some(Head::Mtp(head)), HeadState::Mtp(id)) => {
+            (Head::Mtp(head, _), HeadState::Mtp(id)) => {
                 let Some(rows) = cache.state.recurrent(id, lane.lane as usize)? else {
                     return Ok(None);
                 };
@@ -274,7 +195,7 @@ impl<M: Module> Model<M> {
                 let predicted = head.norm.forward_single(&head.fc.forward_single(&input).await?).await?;
                 extreme_index(&self.lm_head.forward_single(&predicted).await?, 1, Extremum::Max, true)?.reshape(&[1])?
             }
-            (Some(Head::Dspark(head)), HeadState::Dspark(id)) => {
+            (Head::Dspark(head), HeadState::Dspark(id)) => {
                 head.propose(
                     &mut cache.state,
                     id,
@@ -294,7 +215,8 @@ impl<M: Module> Model<M> {
             }
             _ => return Ok(None),
         };
-        let ids = Proposals::Device(DeviceProposals::from_head(choices, self.config.embedding.vocab_size)?);
-        Ok(Some(ids.for_table(&self.embedding).await?))
+        Ok(Some(
+            Proposals::from_head(choices, self.config.embedding.vocab_size, &self.embedding).await?,
+        ))
     }
 }

@@ -310,7 +310,9 @@ pub struct ModelLoadOptions {
 /// tokens the model scores within rounding of each other.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Drafter {
-    /// The checkpoint's own drafting head when this load can use it, else none.
+    /// Use the named donor if present. Otherwise Qwen3.5 prefers an embedded
+    /// DSpark over MTP, SmolLM3 checks only its one-step MTP, and Gemma 4
+    /// checks for its assistant. No compatible head means ordinary decoding.
     #[default]
     Auto,
     /// No drafter. A head in the checkpoint is not loaded and keeps no history.

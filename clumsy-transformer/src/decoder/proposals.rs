@@ -82,10 +82,11 @@ impl Proposals {
     }
     /// Packed embedding tables decode host-selected rows; dense tables can gather
     /// from the head's IDs on device, regardless of how it produced them.
-    pub(crate) async fn for_table(self, table: &crate::weights::TokenTable) -> Result<Self> {
-        match (table, self) {
-            (crate::weights::TokenTable::Packed(_), Self::Device(d)) => Ok(Self::Host(d.host_ids().await?)),
-            (_, ids) => Ok(ids),
+    pub(crate) async fn from_head(ids: Tensor, vocab: usize, table: &crate::weights::TokenTable) -> Result<Self> {
+        let ids = DeviceProposals::from_head(ids, vocab)?;
+        match table {
+            crate::weights::TokenTable::Packed(_) => Ok(Self::Host(ids.host_ids().await?)),
+            crate::weights::TokenTable::Dense(_) => Ok(Self::Device(ids)),
         }
     }
     /// The target needs its ordinary host lane only when IDs are already on host.

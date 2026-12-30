@@ -82,7 +82,7 @@ impl Mtp {
             "layers.0.",
         ]
         .iter()
-        .any(|scope| name["mtp.".len()..].starts_with(scope))
+        .any(|scope| name.starts_with(scope))
     }
     /// The head keeps its checkpoint's names and norm convention whatever
     /// layout the model's own weights have, because a GGUF import takes it from

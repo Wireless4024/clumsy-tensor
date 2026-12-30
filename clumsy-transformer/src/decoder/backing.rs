@@ -458,6 +458,9 @@ impl BackingStore {
     pub fn usage(&self) -> BackingUsage {
         self.root().0.usage()
     }
+    pub(super) fn budget(&self) -> super::CacheBudget {
+        super::CacheBudget::Bytes(self.root().0.budget.limit.get())
+    }
     pub fn clear_unused(&self) {
         let store = &self.root().0;
         if let Some(disk) = &store.disk {
