@@ -1,9 +1,9 @@
 //! What the processes of a mesh program tell their stores, and how they train: the driver of
 //! their steps, the log of its windows, and the lineage it keeps its checkpoints in.
 //!
-//! The driver, its log and its lineage follow a gang, which `wasm32` does not have. What is built
-//! there is what a store is told: the [parameters](Parameter) of a mesh program and what a
-//! coordinate [holds](held) of a value.
+//! `wasm32` has no gang, so the driver, its log, its lineage, `inputs` and `replica_samples` are
+//! left out there. What is built is what a store is told: the [parameters](Parameter) of a mesh
+//! program and what a coordinate [holds](held) of a value.
 use crate::{
     Held,
     Result,

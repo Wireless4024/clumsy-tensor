@@ -850,8 +850,8 @@ and `linear` take element types that have a cotangent, so not an index.
 On `wasm32-unknown-unknown` the module has the labels, the plans, the regions
 and the in-process `LocalExchange`. A gang is made of processes, so `World` is
 a type without values there, and `GangExchange`, `Seating`, `Decided` and the
-exit-status helpers are left out. This part of the wasm32 build is compiled; no
-browser run of it is recorded.
+exit-status helpers are left out. This part of the wasm32 build compiles; the
+repository has no browser check for it.
 
 | Operation | Operands along a mesh axis | Result there |
 | --- | --- | --- |

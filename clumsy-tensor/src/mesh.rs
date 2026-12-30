@@ -154,8 +154,9 @@ pub use world::{
 };
 
 /// The World a program runs in. Entering one and opening its windows go through
-/// `clumsy_runtime::gang`, which is built on processes and left out of `wasm32`. No value of
-/// this type exists there, so whatever takes a World compiles and is never reached.
+/// `clumsy_runtime::gang`, which is built on processes and left out of `wasm32`. The type has
+/// no value there. It lets code that names a World or gathers an update through one compile;
+/// the part of it that needs a World is never reached.
 #[cfg(target_arch = "wasm32")]
 pub enum World {}
 

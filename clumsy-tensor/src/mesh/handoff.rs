@@ -42,9 +42,9 @@ pub struct Landing<'a> {
 }
 
 impl Landing<'_> {
-    /// How many bytes a payload of this landing is, or `None` when it is larger than memory.
-    // Only the carriers of a gang size a payload, and `wasm32` has none.
+    // Called by `cohort` and `joined` only, which `wasm32` leaves out.
     #[cfg(not(target_arch = "wasm32"))]
+    /// How many bytes a payload of this landing is, or `None` when it is larger than memory.
     pub(super) fn bytes(&self) -> Option<usize> {
         let elements = self.dims.iter().try_fold(1usize, |count, dim| count.checked_mul(*dim));
         self.dtype.storage_bytes(elements?)
