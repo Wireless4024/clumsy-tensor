@@ -1123,6 +1123,17 @@ async fn disk_retained_resume_reserves_inherited_file_overhang() -> Result<()> {
     );
     assert_eq!(batcher.decoder.info(lane as u32)?, before);
     assert!(matches!(batcher.lanes[lane], Slot::Retained(_)));
+    // The same fork can also arrive at the queue head. Its nominal promise
+    // fits alongside the running stream, but the inherited files do not.
+    let mut fork = prompts[2].clone();
+    fork.push(U24::new(4));
+    let waiting = batcher.submit(fork, 1)?;
+    let reused = batcher.decoder.usage().reused_tokens;
+    let step = batcher.step().await?;
+    assert!(step.failed.is_empty());
+    assert!(step.admitted.iter().all(|event| event.request != waiting));
+    assert_eq!(batcher.decoder.usage().reused_tokens, reused);
+    assert_eq!(batcher.generation_usage().queued_requests, 1);
     Ok(())
 }
 

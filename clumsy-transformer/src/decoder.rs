@@ -1883,11 +1883,11 @@ impl BlockPool {
         self.0.borrow().blocks[slot].references
     }
     fn versions(&self, slots: &[u32]) -> Vec<Rc<()>> {
+        self.slot_versions(slots.iter().map(|&slot| slot as usize))
+    }
+    fn slot_versions(&self, slots: impl Iterator<Item = usize>) -> Vec<Rc<()>> {
         let pool = self.0.borrow();
-        slots
-            .iter()
-            .map(|&slot| pool.blocks[slot as usize].version.clone())
-            .collect()
+        slots.map(|slot| pool.blocks[slot].version.clone()).collect()
     }
     fn is_pristine(&self) -> bool {
         self.0

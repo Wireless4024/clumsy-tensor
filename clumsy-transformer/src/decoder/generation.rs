@@ -1149,7 +1149,8 @@ impl<'a, M: TokenModel> ContinuousBatcher<'a, M> {
                         self.decoder
                             .reserve_prefix(&request.cursor.prompt[..request.cursor.prompt.len() - 1])
                     });
-                    let backing_headroom = self.continuation_headroom(request.demand.host_capacity_bytes, None);
+                    let backing_headroom =
+                        self.continuation_headroom(request.demand.host_capacity_bytes, None, prefix.as_ref());
                     if backing_headroom.is_some() {
                         if self.decoder.pool.available() < self.host_promises() {
                             prefix = None;

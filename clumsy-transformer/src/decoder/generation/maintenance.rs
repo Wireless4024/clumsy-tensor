@@ -401,7 +401,7 @@ impl<M: TokenModel> ContinuousBatcher<'_, M> {
                     return Ok(false);
                 }
                 return Err(CapacityError::BackingBudget {
-                    required_bytes: self.continuation_backing_bytes(0, None).unwrap_or(u64::MAX),
+                    required_bytes: self.continuation_backing_bytes(0, None, None).unwrap_or(u64::MAX),
                     capacity_bytes: self.decoder.host.usage().capacity_bytes,
                 }
                 .into());
@@ -474,9 +474,14 @@ impl<M: TokenModel> ContinuousBatcher<'_, M> {
         Ok(())
     }
     pub(super) fn continuation_fits_host(&self, additional: u64, resume: Option<(usize, bool)>) -> bool {
-        self.continuation_headroom(additional, resume).is_some()
+        self.continuation_headroom(additional, resume, None).is_some()
     }
-    pub(super) fn continuation_headroom(&self, additional: u64, resume: Option<(usize, bool)>) -> Option<u64> {
+    pub(super) fn continuation_headroom(
+        &self,
+        additional: u64,
+        resume: Option<(usize, bool)>,
+        prefix: Option<&crate::decoder::Reservation>,
+    ) -> Option<u64> {
         if !self.host_mode() {
             return None;
         }
@@ -484,12 +489,27 @@ impl<M: TokenModel> ContinuousBatcher<'_, M> {
             .host
             .usage()
             .capacity_bytes
-            .checked_sub(self.continuation_backing_bytes(additional, resume)?)
+            .checked_sub(self.continuation_backing_bytes(additional, resume, prefix)?)
     }
-    fn continuation_backing_bytes(&self, additional: u64, resume: Option<(usize, bool)>) -> Option<u64> {
+    fn continuation_backing_bytes(
+        &self,
+        additional: u64,
+        resume: Option<(usize, bool)>,
+        prefix: Option<&crate::decoder::Reservation>,
+    ) -> Option<u64> {
         let external = self.decoder.protected_backing_bytes();
         let overhang = if self.decoder.host.is_disk() {
             let mut copies = Vec::new();
+            // Pinned resident pages can inherit slices of larger disk files.
+            // Include them in the same coverage union before publishing a lane.
+            if let Some(prefix) = prefix {
+                let versions = prefix.pool.slot_versions(prefix.allocated.iter().map(|page| page.slot));
+                copies.extend(self.decoder.cache.storage().history_copies(
+                    versions.len() * self.decoder.config.block_size as usize,
+                    &self.decoder.host,
+                    &versions,
+                ));
+            }
             for (lane, slot) in self.lanes.iter().enumerate() {
                 let state = &self.decoder.lanes[lane];
                 let selected = resume.filter(|&(selected, _)| selected == lane);
@@ -500,7 +520,7 @@ impl<M: TokenModel> ContinuousBatcher<'_, M> {
                 // Replacing a request promise does not release the selected
                 // context's files. Count its inherited allocation overhang
                 // before the retained slot becomes a running request.
-                if selected.is_none() && slot.request().is_none() && !matches!(slot, Slot::Vacant) {
+                if selected.is_none() && slot.request().is_none() {
                     continue;
                 }
                 if state.resident {
