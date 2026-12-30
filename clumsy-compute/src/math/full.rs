@@ -161,7 +161,7 @@ mod software_tests;
 static TWO_OVER_PI: [u32; 66] = super::constants::TWO_OVER_PI_F64;
 
 #[inline(always)]
-fn two_sum(a: f64, b: f64) -> (f64, f64) {
+pub(crate) fn two_sum(a: f64, b: f64) -> (f64, f64) {
     let hi = a + b;
     let bp = hi - a;
     let lo = (a - (hi - bp)) + (b - bp);

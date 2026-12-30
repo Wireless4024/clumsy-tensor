@@ -208,6 +208,34 @@ arithmetic!(c64_operations, f32);
 arithmetic!(c128_operations, f64);
 
 #[clumsy_tensor::test]
+async fn c128_operations_at_overflow_boundary() -> Result<()> {
+    let device = Device::from_env()?;
+    let c = Complex::<f64>::new;
+    let max = f64::MAX;
+    let inf = f64::INFINITY;
+
+    // The products 3h and 5h overflow, but their difference is exactly MAX.
+    let h = max / 2.;
+    let lhs = Tensor::from_slice_on(&[c(-h, h), c(h, h)], &[2], &device).await?;
+    let rhs = Tensor::from_slice_on(&[c(3., -5.)], &[], &device).await?;
+    check(&device, lhs.mul(&rhs).await?, &[c(max, inf), c(inf, -max)]).await?;
+
+    // The first real quotient is 2^1024 * (2+e+3e²)/(2+2e+5e²), just
+    // below MAX. The second is exactly 2^1024 and really does overflow.
+    let a = 2f64.powi(1023);
+    let e = f64::EPSILON;
+    let lhs = Tensor::from_slice_on(&[c(a * (1. + e), a * (1. - e)), c(a, 0.)], &[2], &device).await?;
+    let rhs = Tensor::from_slice_on(&[c(0.5 + e, (1. - e) / 2.), c(0.5, 0.)], &[2], &device).await?;
+    check(
+        &device,
+        lhs.div(&rhs).await?,
+        &[c(max, a * e * (1. - 2. * e)), c(inf, 0.)],
+    )
+    .await?;
+    Ok(())
+}
+
+#[clumsy_tensor::test]
 async fn c128_division_preserves_cancellation_and_range() -> Result<()> {
     let device = Device::from_env()?;
     let c = Complex::<f64>::new;

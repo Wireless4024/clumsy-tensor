@@ -6,6 +6,7 @@ use super::{
     sealed,
 };
 use crate::FusedMulAdd;
+use crate::math::full::two_sum;
 use crate::memory::MemoryValue;
 use core::ops::{
     Add,
@@ -75,30 +76,62 @@ where
     a.mul_add_full(b, p) - (-c).mul_add_full(d, p)
 }
 
-// Represent a*b + c*d as a significand and a power of two.
-fn scaled_dot(a: f64, b: f64, c: f64, d: f64) -> (f64, i32) {
+// (hi + lo) * 2^exp. The low part matters when a numerator and norm
+// round to the same significand but their quotient is just below overflow.
+#[derive(Clone, Copy)]
+struct ScaledDot {
+    hi: f64,
+    lo: f64,
+    exp: i32,
+}
+
+impl ScaledDot {
+    fn quotient(self, norm: Self) -> f64 {
+        let q = self.hi / norm.hi;
+        if q == 0. || !q.is_finite() {
+            return q;
+        }
+        let residual = (-q).mul_add_full(norm.hi, self.hi) + (-q).mul_add_full(norm.lo, self.lo);
+        libm::scalbn(q + residual / norm.hi, self.exp - norm.exp)
+    }
+}
+
+fn scaled_dot(a: f64, b: f64, c: f64, d: f64) -> ScaledDot {
     let (a, ea) = libm::frexp(a);
     let (b, eb) = libm::frexp(b);
     let (c, ec) = libm::frexp(c);
     let (d, ed) = libm::frexp(d);
     let (ex, ey) = (ea + eb, ec + ed);
-    // Nonzero finite significand products are normal. Zero must not set
-    // the scale, and infinities have no finite rounding error to subtract.
+    // A zero product must not set the scale. Preserve the other product's
+    // rounding error; nonfinite sums only use the high part.
     let (x, y) = (a * b, c * d);
     if !x.is_normal() {
-        return (x + y, ey);
+        return ScaledDot {
+            hi: x + y,
+            lo: c.mul_add_full(d, -y),
+            exp: ey,
+        };
     }
     if !y.is_normal() {
-        return (x + y, ex);
+        return ScaledDot {
+            hi: x + y,
+            lo: a.mul_add_full(b, -x),
+            exp: ex,
+        };
     }
 
-    // Align the smaller product by scaling one factor before the fused
-    // operation. Scaling the rounded product would lose its low bits.
-    if ex < ey {
-        (compensated_dot(libm::scalbn(a, ex - ey), b, c, d), ey)
+    // Align one factor before multiplying. Recover both product errors
+    // and the addition error before rounding the high part for rescaling.
+    let (a, c, exp) = if ex < ey {
+        (libm::scalbn(a, ex - ey), c, ey)
     } else {
-        (compensated_dot(a, b, libm::scalbn(c, ey - ex), d), ex)
-    }
+        (a, libm::scalbn(c, ey - ex), ex)
+    };
+    let (x, y) = (a * b, c * d);
+    let (sum, carry) = two_sum(x, y);
+    let errors = a.mul_add_full(b, -x) + c.mul_add_full(d, -y);
+    let (hi, lo) = two_sum(sum, carry + errors);
+    ScaledDot { hi, lo, exp }
 }
 
 macro_rules! component {
@@ -128,8 +161,8 @@ macro_rules! component {
                     // A product can overflow before cancellation. Rescale only
                     // the affected component, preserving ordinary IEEE arithmetic.
                     if !sum.is_finite() && [a, b, c, d].into_iter().all(<$real>::is_finite) {
-                        let (s, e) = scaled_dot(a as f64, b as f64, c as f64, d as f64);
-                        libm::scalbn(s, e) as $real
+                        let s = scaled_dot(a as f64, b as f64, c as f64, d as f64);
+                        libm::scalbn(s.hi, s.exp) as $real
                     } else {
                         sum
                     }
@@ -207,9 +240,9 @@ impl Div for Complex<f64> {
 
         let (a, b) = (self.re, self.im);
         let (c, d) = (rhs.re, rhs.im);
-        let (norm, e) = scaled_dot(c, c, d, d);
-        let (re, er) = scaled_dot(a, c, b, d);
-        let (im, ei) = scaled_dot(b, c, -a, d);
-        Self::new(libm::scalbn(re / norm, er - e), libm::scalbn(im / norm, ei - e))
+        let norm = scaled_dot(c, c, d, d);
+        let re = scaled_dot(a, c, b, d);
+        let im = scaled_dot(b, c, -a, d);
+        Self::new(re.quotient(norm), im.quotient(norm))
     }
 }
