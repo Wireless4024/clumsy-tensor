@@ -70,24 +70,17 @@ impl Producer {
     }
 
     pub(super) async fn send(&mut self, chunk: SynthesisChunk) -> Result<(), ApiError> {
-        let samples = chunk.frames.checked_mul(SAMPLES_PER_FRAME);
-        if chunk.frames == 0
-            || chunk.frames > self.chunk_frames
-            || samples != Some(chunk.samples.len())
-            || chunk.samples.capacity() > self.chunk_frames * SAMPLES_PER_FRAME
-            || chunk.sample_rate != SAMPLE_RATE
+        // The waveform owns exact-size PCM. The channel owns the negotiated
+        // limit, order and wire reservation for this particular stream.
+        if chunk.waveform.frames() > self.chunk_frames
             || chunk.sample_offset != self.sample_offset
             || self.seed.is_some_and(|seed| seed != chunk.seed)
-            || !chunk
-                .samples
-                .iter()
-                .all(|sample| sample.is_finite() && sample.abs() <= 1.)
         {
             return Err(ApiError::internal("invalid native speech stream chunk"));
         }
         let next_offset = self
             .sample_offset
-            .checked_add(chunk.samples.len())
+            .checked_add(chunk.waveform.samples().len())
             .filter(|&samples| samples <= Synthesizer::MAX_SAMPLES)
             .ok_or_else(|| ApiError::internal("speech stream sample extent overflow"))?;
         let seed = chunk.seed;
@@ -98,8 +91,8 @@ impl Producer {
                 .acquire_owned()
                 .await
                 .map_err(|_| ApiError::cancelled())?;
-            let mut raw = Vec::with_capacity(chunk.samples.len() * 2);
-            for &sample in &chunk.samples {
+            let mut raw = Vec::with_capacity(pcm_bytes(chunk.waveform.frames()));
+            for &sample in chunk.waveform.samples() {
                 raw.extend_from_slice(&pcm16(sample).to_le_bytes());
             }
             if !self.sse {
@@ -253,16 +246,15 @@ fn pcm16(sample: f32) -> i16 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use clumsy_transformer::qwen::qwen3_tts::Waveform;
     use std::future::poll_fn;
 
     fn chunk(frame: usize) -> SynthesisChunk {
         let mut samples = vec![0.; 1920];
         samples[..5].copy_from_slice(&[-1., -0.5, 0., 0.5, 1.]);
         SynthesisChunk {
-            samples,
-            sample_rate: 24_000,
+            waveform: Waveform::new(&samples, 1).unwrap(),
             sample_offset: frame * 1920,
-            frames: 1,
             seed: 721,
         }
     }
@@ -377,8 +369,9 @@ mod tests {
                 result,
             );
             let mut invalid = chunk(0);
-            invalid.samples[0] = f32::NAN;
+            invalid.waveform = Waveform::new(&[0.; 2 * SAMPLES_PER_FRAME], 2)?;
             assert!(producer.send(invalid).await.is_err());
+            assert!(producer.send(chunk(1)).await.is_err());
             producer.send(chunk(0)).await?;
             let pcm = poll_fn(|cx| body.poll(cx)).await.unwrap()?;
             assert_eq!(pcm.len(), 3840);
@@ -411,8 +404,7 @@ mod tests {
             let (mut producer, mut body) =
                 channel(sse, 16, budget.reserve(reservation_bytes(16))?, cancel, None, result);
             let mut samples = chunk(0);
-            samples.frames = 16;
-            samples.samples = vec![1.; 16 * 1920];
+            samples.waveform = Waveform::new(&vec![1.; 16 * SAMPLES_PER_FRAME], 16)?;
             producer.send(samples).await?;
             let bytes = poll_fn(|cx| body.poll(cx)).await.unwrap()?;
             assert!(bytes.len() <= event_bytes(16));

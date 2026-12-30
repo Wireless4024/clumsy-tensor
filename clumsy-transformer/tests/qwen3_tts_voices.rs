@@ -26,7 +26,7 @@ use clumsy_transformer::qwen::qwen3_tts::{
         Model,
         ModelKind,
         TextProcessor,
-        Voice,
+        TokenizedVoice,
     },
 };
 use serde::Deserialize;
@@ -302,7 +302,8 @@ async fn check(root: &Path, kind: ModelKind, device: Device, strict: bool) -> Re
                 restored.values() == original.values(),
                 "saved host speaker values changed"
             );
-            restored.validate(&identity, 64)?;
+            restored.model().check_base(&identity)?;
+            restored.validate_width(64)?;
             Some(restored)
         } else {
             None
@@ -313,14 +314,14 @@ async fn check(root: &Path, kind: ModelKind, device: Device, strict: bool) -> Re
                     speaker.is_none() && prompt.instruction.is_some() && !instructions.is_empty(),
                     "VoiceDesign requires instruction-only conditioning"
                 );
-                Voice::Design(&instructions)
+                TokenizedVoice::Design(&instructions)
             }
             ModelKind::Base => {
                 ensure!(
                     prompt.instruction.is_none() && instructions.is_empty(),
                     "Base fixture uses x-vector-only conditioning"
                 );
-                Voice::Speaker(speaker.as_ref().context("Base fixture omitted speaker vector")?)
+                TokenizedVoice::Speaker(speaker.as_ref().context("Base fixture omitted speaker vector")?)
             }
             ModelKind::CustomVoice => unreachable!(),
         };

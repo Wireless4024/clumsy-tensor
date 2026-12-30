@@ -70,6 +70,7 @@ pub use synthesis::{
     SynthesisOptions,
     SynthesisSummary,
     Synthesizer,
+    Waveform,
 };
 pub use voice::{
     ModelIdentity,

@@ -154,7 +154,7 @@ fn output_phases(bundle: &mut Bundle, name: &str, native: bool, waveform: u64) -
     }
     // On CPU the waveform tensor is already in known_working_tensors. Native
     // readback additionally owns a CPU destination and potentially temporary
-    // pinned storage. That slot is released before the sample Vec is allocated.
+    // pinned storage. That slot is released before the host samples are allocated.
     let destination = bundle.backing(
         "request/pcm_destination",
         Arena::Host { pinned: false },
@@ -252,7 +252,7 @@ mod tests {
         let report = bundle.evaluate(&phases, &live, policy, |_| Ok(None))?;
         assert!(report.accepted);
         // Generator+codec weights, both loading bounds, request work, caller
-        // retention, shared transfer staging, extra workspace and one PCM Vec.
+        // retention, shared transfer staging, extra workspace and one PCM buffer.
         assert_eq!(report.peak_host_bytes, 3504);
         assert_eq!(report.peak_pinned_bytes, 11);
         assert_eq!(report.phases[1].additional_host_bytes, 2454);

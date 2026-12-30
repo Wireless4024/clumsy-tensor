@@ -337,15 +337,10 @@ impl Prepared {
                 output,
             } => {
                 state.phase("encoding");
-                if speech.sample_rate != SAMPLE_RATE
-                    || speech.frames == 0
-                    || speech.frames > config.settings.max_frames
-                    || speech.frames.checked_mul(SAMPLES_PER_FRAME) != Some(speech.samples.len())
-                {
+                if speech.waveform.frames() > config.settings.max_frames {
                     return Err(ApiError::internal("invalid native voice preview extent"));
                 }
-                let wav =
-                    crate::synthesize::encode_wav(&speech.samples, speech.sample_rate).map_err(ApiError::internal)?;
+                let wav = crate::synthesize::encode_wav(&speech.waveform);
                 let preview = Rc::new(Preview {
                     id: id.into(),
                     base: config.synthesizer.identity().clone(),
@@ -354,8 +349,8 @@ impl Prepared {
                     input: request.input,
                     language: request.language,
                     seed: speech.seed,
-                    frames: speech.frames,
-                    samples: speech.samples.len(),
+                    frames: speech.waveform.frames(),
+                    samples: speech.waveform.samples().len(),
                     finish: crate::synthesize::finish_reason(speech.finish_reason),
                     wav: output.into_bytes(wav)?,
                 });
@@ -514,7 +509,7 @@ mod tests {
     #[test]
     fn native_preview_decode_keeps_bits_and_rejects_changed_extent_or_format() -> anyhow::Result<()> {
         let samples = (0..1920).map(|i| (i as f32 * 0.031).sin() * 0.5).collect::<Vec<_>>();
-        let wav = crate::synthesize::encode_wav(&samples, 24_000)?;
+        let wav = crate::synthesize::encode_wav(&clumsy_transformer::qwen::qwen3_tts::Waveform::new(&samples, 1)?);
         let budget = output::Budget::new(1);
         let bytes = budget.reserve(wav.len() as u64)?.into_bytes(wav)?;
         let mut preview = Preview {

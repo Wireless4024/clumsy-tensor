@@ -35,7 +35,6 @@ mod enabled {
     mod voices;
     use clumsy_transformer::ResidentOptions;
     use clumsy_transformer::qwen::qwen3_tts::{
-        PreparedSpeaker,
         SAMPLE_RATE,
         SAMPLES_PER_FRAME,
         StreamingOptions,
@@ -457,17 +456,16 @@ mod enabled {
         queued.wait(&peer).await?;
         // Reject unsupported voice/text/context before releasing healthy text.
         let prepared = if config.synthesizer.config().tts_model_type == ModelKind::Base {
-            let saved = config
-                .profile
-                .load_voice(&request.voice, config.synthesizer.identity())
-                .map_err(|e| ApiError::invalid("voice", format!("{e:#}")))?;
-            let speaker = PreparedSpeaker::from_safetensors(
-                &saved.prompt,
-                saved.metadata.base,
-                config.synthesizer.config().talker_config.stack.backbone.hidden_size,
+            Some(
+                config
+                    .profile
+                    .load_voice(
+                        &request.voice,
+                        config.synthesizer.identity(),
+                        config.synthesizer.config().talker_config.stack.backbone.hidden_size,
+                    )
+                    .map_err(|error| ApiError::invalid("voice", format!("{error:#}")))?,
             )
-            .map_err(|e| ApiError::invalid("voice", format!("{e:#}")))?;
-            Some(speaker)
         } else {
             None
         };
@@ -541,7 +539,8 @@ mod enabled {
                                     options,
                                     streaming,
                                     async |chunk: clumsy_transformer::qwen::qwen3_tts::SynthesisChunk| {
-                                        let samples = chunk.sample_offset.saturating_add(chunk.samples.len());
+                                        let samples =
+                                            chunk.sample_offset.saturating_add(chunk.waveform.samples().len());
                                         producer.send(chunk).await.map_err(anyhow::Error::new)?;
                                         if let Some(job) = state.job.borrow_mut().as_mut() {
                                             job["streamed_samples"] = samples.into();
@@ -574,11 +573,10 @@ mod enabled {
                 }
                 match speech {
                     WorkResult::Wav(speech) => {
-                        let bytes = crate::synthesize::encode_wav(&speech.samples, speech.sample_rate)
-                            .map_err(ApiError::internal)?;
+                        let bytes = crate::synthesize::encode_wav(&speech.waveform);
                         let (frames, samples, finish, seed) = (
-                            speech.frames,
-                            speech.samples.len(),
+                            speech.waveform.frames(),
+                            speech.waveform.samples().len(),
                             crate::synthesize::finish_reason(speech.finish_reason),
                             speech.seed,
                         );

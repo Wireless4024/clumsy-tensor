@@ -234,7 +234,7 @@ impl Profile {
             if validate_id(&id).is_err() {
                 continue;
             }
-            let value = match read_voice_metadata(&entry.path()) {
+            let value = match inspect_voice(&entry.path()) {
                 Ok(metadata) => {
                     let compatible = expected_base.is_some_and(|base| metadata.base == *base);
                     let mut value = serde_json::to_value(metadata)?;
@@ -256,20 +256,17 @@ impl Profile {
         found.sort_by(|a, b| a["id"].as_str().cmp(&b["id"].as_str()));
         Ok(found)
     }
-    pub(super) fn load_voice(&self, id: &str, expected_base: &ModelIdentity) -> Result<SavedVoice> {
+    pub(super) fn load_voice(&self, id: &str, expected_base: &ModelIdentity, width: usize) -> Result<PreparedSpeaker> {
         let directory = self.voice_directory(id)?;
         self.guard_directory(&directory)?;
         profiles::real_directory(directory.parent().context("voices directory")?, false)?;
         let metadata = read_voice_metadata(&directory)?;
-        ensure!(metadata.id == id, "saved voice ID does not match its directory");
-        ensure!(
-            metadata.base == *expected_base,
-            "saved voice Base source or revision does not match the configured model"
-        );
+        // The sidecar carries the binding. Reject a mismatch before opening either payload.
+        metadata.base.check_base(expected_base)?;
         let reference_wav = read_bounded(&directory.join("reference.wav"), MAX_WAV_BYTES)?;
         let prompt = read_bounded(&directory.join("prompt.safetensors"), PreparedSpeaker::MAX_FILE_BYTES)?;
-        validate_assets(&metadata, &reference_wav, &prompt)?;
-        Ok(SavedVoice { metadata, prompt })
+        metadata.validate_assets(&reference_wav, &prompt)?;
+        PreparedSpeaker::from_safetensors(&prompt, metadata.base, width)
     }
     pub(super) fn save_voice(
         &self,
@@ -278,7 +275,7 @@ impl Profile {
         prompt: &[u8],
     ) -> Result<VoiceMetadata> {
         metadata.validate()?;
-        validate_assets(&metadata, reference_wav, prompt)?;
+        metadata.validate_assets(reference_wav, prompt)?;
         // Settings may have been edited since resolve; guard every write against
         // both source directories and the explicitly selected cache.
         let profile = self.prepare_directory()?;
@@ -383,10 +380,27 @@ impl VoiceMetadata {
         );
         Ok(())
     }
-}
-pub(super) struct SavedVoice {
-    pub metadata: VoiceMetadata,
-    pub prompt: Vec<u8>,
+
+    fn validate_extents(&self, wav: usize, prompt: usize) -> Result<()> {
+        ensure!(
+            (12..=MAX_WAV_BYTES).contains(&wav) && self.samples <= wav / size_of::<f32>(),
+            "saved reference extent does not fit its WAV file"
+        );
+        ensure!(
+            (1..=PreparedSpeaker::MAX_FILE_BYTES).contains(&prompt),
+            "invalid saved prompt extent"
+        );
+        Ok(())
+    }
+
+    fn validate_assets(&self, reference_wav: &[u8], prompt: &[u8]) -> Result<()> {
+        self.validate_extents(reference_wav.len(), prompt.len())?;
+        ensure!(
+            crate::audio_input::is_wave(reference_wav),
+            "saved reference must contain WAV bytes"
+        );
+        Ok(())
+    }
 }
 fn read_voice_metadata(directory: &Path) -> Result<VoiceMetadata> {
     profiles::real_directory(directory, false)?;
@@ -398,39 +412,17 @@ fn read_voice_metadata(directory: &Path) -> Result<VoiceMetadata> {
         directory.file_name().and_then(|name| name.to_str()) == Some(metadata.id.as_str()),
         "saved voice ID does not match its directory"
     );
-    let wav_bytes = bounded_file_size(&directory.join("reference.wav"), MAX_WAV_BYTES)?;
-    ensure!(
-        wav_bytes >= 12 && metadata.samples.checked_mul(4).is_some_and(|bytes| bytes <= wav_bytes),
-        "saved reference extent does not fit its WAV file"
-    );
-    ensure!(
-        bounded_file_size(&directory.join("prompt.safetensors"), PreparedSpeaker::MAX_FILE_BYTES)? > 0,
-        "saved voice prompt is empty"
-    );
     Ok(metadata)
 }
-fn validate_assets(metadata: &VoiceMetadata, reference_wav: &[u8], prompt: &[u8]) -> Result<()> {
-    ensure!(
-        reference_wav.len() >= 12
-            && reference_wav.len() <= MAX_WAV_BYTES
-            && reference_wav.starts_with(b"RIFF")
-            && &reference_wav[8..12] == b"WAVE",
-        "saved reference must contain bounded WAV bytes"
-    );
-    ensure!(
-        !prompt.is_empty() && prompt.len() <= PreparedSpeaker::MAX_FILE_BYTES,
-        "prepared voice exceeds its byte limit"
-    );
-    // Native PreparedSpeaker validates the safetensors key, F32 dtype, finite
-    // values and exact embedding extent before publishing and after loading.
-    ensure!(
-        metadata
-            .samples
-            .checked_mul(4)
-            .is_some_and(|bytes| bytes <= reference_wav.len()),
-        "saved reference extent does not fit its WAV bytes"
-    );
-    Ok(())
+
+// Discovery checks bounded regular files without opening the WAV or speaker prompt.
+fn inspect_voice(directory: &Path) -> Result<VoiceMetadata> {
+    let metadata = read_voice_metadata(directory)?;
+    metadata.validate_extents(
+        bounded_file_size(&directory.join("reference.wav"), MAX_WAV_BYTES)?,
+        bounded_file_size(&directory.join("prompt.safetensors"), PreparedSpeaker::MAX_FILE_BYTES)?,
+    )?;
+    Ok(metadata)
 }
 fn write_new(path: &Path, bytes: &[u8]) -> Result<()> {
     let mut file = fs::OpenOptions::new()
@@ -521,13 +513,12 @@ mod tests {
             samples: 4,
         }
     }
-    // Storage sees bytes already checked by the native owner; these tests isolate
-    // publication and identity checks rather than reimplementing safetensors.
+    // An opaque prompt suffices for discovery, but not for synthesis.
     fn assets() -> (Vec<u8>, Vec<u8>) {
         let mut wav = vec![0; 56 + 4 * 4];
         wav[..4].copy_from_slice(b"RIFF");
         wav[8..12].copy_from_slice(b"WAVE");
-        (wav, b"native-validated-prompt".to_vec())
+        (wav, b"not-safetensors".to_vec())
     }
     #[test]
     fn speech_profile_and_voice_survive_reopen_without_changing_sources() -> Result<()> {
@@ -535,7 +526,8 @@ mod tests {
         let mut profile = profile(&directory.0)?;
         profile.save(false)?;
         let voice = metadata("warm-narrator");
-        let (wav, prompt) = assets();
+        let (wav, _) = assets();
+        let prompt = PreparedSpeaker::new(voice.base.clone(), vec![0.5, 0., -0.25, 1.])?.to_safetensors()?;
         profile.save_voice(voice.clone(), &wav, &prompt)?;
         let reopened = Profile::resolve(
             Some(&directory.0),
@@ -545,21 +537,28 @@ mod tests {
         )?;
         assert_eq!(reopened.requested.settings.source, "Qwen/example-base");
         assert_eq!(reopened.requested.settings.model, "explicit-base");
-        let saved = reopened.load_voice("warm-narrator", &voice.base)?;
+        let saved = reopened.load_voice("warm-narrator", &voice.base, voice.embedding_size)?;
         assert_eq!(
             fs::read(reopened.voice_directory("warm-narrator")?.join("reference.wav"))?,
             wav
         );
-        assert_eq!(saved.prompt, prompt);
-        assert_eq!(saved.metadata.description, voice.description);
-        assert_eq!(saved.metadata.designer, voice.designer);
+        assert_eq!(saved.to_safetensors()?, prompt);
+        assert_eq!(saved.model(), &voice.base);
+        let metadata = read_voice_metadata(&reopened.voice_directory("warm-narrator")?)?;
+        assert_eq!(metadata.description, voice.description);
+        assert_eq!(metadata.designer, voice.designer);
         assert_eq!(Profile::discover(Some(&directory.0))?.len(), 1);
         assert_eq!(reopened.voices(Some(&voice.base))?[0]["compatible"], true);
         let other = ModelIdentity {
             revision: "different-commit".into(),
             ..voice.base.clone()
         };
-        assert!(reopened.load_voice("warm-narrator", &other).is_err());
+        assert!(
+            reopened
+                .load_voice("warm-narrator", &other, voice.embedding_size)
+                .is_err()
+        );
+        assert!(reopened.load_voice("warm-narrator", &voice.base, 2).is_err());
         assert_eq!(reopened.voices(Some(&other))?[0]["compatible"], false);
         Ok(())
     }
@@ -575,7 +574,7 @@ mod tests {
         changed.description = "Changed description".into();
         assert!(profile.save_voice(changed, &wav, &prompt).is_err());
         assert_eq!(
-            profile.load_voice("accepted", &voice.base)?.metadata.description,
+            read_voice_metadata(&profile.voice_directory("accepted")?)?.description,
             voice.description
         );
         let staging = profile.path()?.join("voices/.unfinished.pending");
@@ -584,7 +583,14 @@ mod tests {
         assert!(profile.save_voice(metadata("unfinished"), &wav, &prompt).is_err());
         assert!(!profile.path()?.join("voices/unfinished").exists());
         assert!(staging.join("reference.wav").exists());
-        assert_eq!(profile.voices(Some(&voice.base))?.len(), 1);
+        let listed = profile.voices(Some(&voice.base))?;
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0]["compatible"], true);
+        assert!(
+            profile
+                .load_voice("accepted", &voice.base, voice.embedding_size)
+                .is_err()
+        );
         fs::remove_file(profile.path()?.join("voices/accepted/prompt.safetensors"))?;
         assert!(profile.voices(Some(&voice.base))?[0]["error"].is_string());
         Ok(())

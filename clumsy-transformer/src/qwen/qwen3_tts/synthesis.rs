@@ -60,16 +60,36 @@ impl SynthesisOptions {
     }
 }
 
+/// Complete, normalized mono F32 frames at the codec's fixed [`super::SAMPLE_RATE`].
+/// Samples cannot be mutated independently of the validated frame extent.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Waveform(Box<[f32]>);
+impl Waveform {
+    /// Copy a native codec readback only if it matches the requested frame count.
+    pub fn new(samples: &[f32], frames: usize) -> Result<Self> {
+        ensure!(
+            (1..=Synthesizer::MAX_FRAMES).contains(&frames)
+                && samples.len() == frames * SAMPLES_PER_FRAME
+                && samples.iter().all(|sample| sample.is_finite() && sample.abs() <= 1.),
+            "TTS waveform contract changed"
+        );
+        Ok(Self(samples.into()))
+    }
+    pub fn samples(&self) -> &[f32] {
+        &self.0
+    }
+    pub fn frames(&self) -> usize {
+        self.0.len() / SAMPLES_PER_FRAME
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Synthesis {
     /// Actual talker conditioning positions processed for this request.
     pub input_tokens: usize,
     /// Generated codec IDs across all codebooks, including a predicted EOS.
     pub output_tokens: usize,
-    /// Finite mono F32 samples in [-1,1], at the codec's original sample rate.
-    pub samples: Vec<f32>,
-    pub sample_rate: u32,
-    pub frames: usize,
+    pub waveform: Waveform,
     pub finish_reason: generator::FinishReason,
     /// The native request seed, including the resolved seed when none was supplied.
     pub seed: u64,
@@ -104,11 +124,9 @@ impl StreamingOptions {
 /// these samples; retaining them after its callback requires caller admission.
 #[derive(Clone, Debug)]
 pub struct SynthesisChunk {
-    pub samples: Vec<f32>,
-    pub sample_rate: u32,
+    pub waveform: Waveform,
     /// Sample index of this chunk's first value in the complete utterance.
     pub sample_offset: usize,
-    pub frames: usize,
     pub seed: u64,
 }
 
@@ -199,7 +217,11 @@ impl Synthesizer {
             }
         };
         let decoder = SourceArchive::open(codec_path).await?;
-        native_source(&generator, "talker.", DType::BF16)?;
+        ensure!(
+            generator.is_file_backed(),
+            "TTS requires captured file-backed safetensors"
+        );
+        generator::Model::validate_source(&generator, generator::SourcePolicy::Synthesis)?;
         codec::Decoder::validate_source(&decoder)?;
         if config.tts_model_type == generator::ModelKind::Base {
             let speaker = &config.speaker_encoder_config;
@@ -401,7 +423,7 @@ impl Synthesizer {
             Vec::new()
         };
         if let Voice::Speaker(speaker) = voice {
-            speaker.validate(&self.identity, self.config.talker_config.stack.backbone.hidden_size)?;
+            speaker.model().check_base(&self.identity)?;
         }
         let positions =
             generator::prompt_plan(&self.config, &tokens, generator_voice(voice, &instructions), language)?.positions;
@@ -530,14 +552,12 @@ impl Synthesizer {
         let result = async {
             check()?;
             let waveform = decoder.decode(&codes).await?;
-            let samples = read_waveform(waveform, frames).await?;
+            let waveform = read_waveform(waveform, frames).await?;
             check()?;
             Ok(Synthesis {
                 input_tokens: plan.positions,
                 output_tokens: generated.output_tokens(),
-                samples,
-                sample_rate: self.sample_rate(),
-                frames,
+                waveform,
                 finish_reason: generated.finish_reason,
                 seed: generated.seed,
             })
@@ -642,15 +662,7 @@ impl Synthesizer {
                         || (check.borrow_mut())(),
                         async |prefix, seed| {
                             if prefix.len() - stream.position() == chunk_frames || prefix.len() == frames {
-                                emit_chunk(
-                                    &mut stream,
-                                    prefix,
-                                    seed,
-                                    self.sample_rate(),
-                                    || (check.borrow_mut())(),
-                                    &mut emit,
-                                )
-                                .await?;
+                                emit_chunk(&mut stream, prefix, seed, || (check.borrow_mut())(), &mut emit).await?;
                             }
                             Ok(())
                         },
@@ -662,7 +674,6 @@ impl Synthesizer {
                         &mut stream,
                         &generated.frames,
                         generated.seed,
-                        self.sample_rate(),
                         || (check.borrow_mut())(),
                         &mut emit,
                     )
@@ -702,23 +713,16 @@ impl Synthesizer {
 }
 
 // Return the codec's native F32 samples. Drop the device and readback tensors
-// before transferring ownership of the Vec to the caller or streaming sink.
-async fn read_waveform(waveform: Tensor, frames: usize) -> Result<Vec<f32>> {
+// before transferring ownership to the caller or streaming sink.
+async fn read_waveform(waveform: Tensor, frames: usize) -> Result<Waveform> {
     let host = waveform.to_device(&Device::Cpu).await?.contiguous().await?;
-    let samples = host.as_slice::<f32>()?;
-    ensure!(
-        samples.len() == frames * SAMPLES_PER_FRAME
-            && samples.iter().all(|sample| sample.is_finite() && sample.abs() <= 1.),
-        "TTS waveform contract changed"
-    );
-    Ok(samples.to_vec())
+    Waveform::new(&host.as_slice::<f32>()?, frames)
 }
 
 async fn emit_chunk(
     decoder: &mut codec::DecodeStream<'_>,
     prefix: &[generator::CodeFrame],
     seed: u64,
-    sample_rate: u32,
     mut check: impl FnMut() -> Result<()>,
     emit: &mut impl AsyncFnMut(SynthesisChunk) -> Result<()>,
 ) -> Result<()> {
@@ -727,23 +731,21 @@ async fn emit_chunk(
     let frames = &prefix[start..];
     let codes = codec::Codes::from_frames(frames)?;
     let waveform = decoder.decode_checked(&codes, &mut check).await?;
-    let samples = read_waveform(waveform, frames.len()).await?;
+    let waveform = read_waveform(waveform, frames.len()).await?;
     check()?;
     emit(SynthesisChunk {
-        samples,
-        sample_rate,
+        waveform,
         sample_offset: start * SAMPLES_PER_FRAME,
-        frames: frames.len(),
         seed,
     })
     .await
 }
 
-fn generator_voice<'a>(voice: Voice<'a>, instructions: &'a [U24]) -> generator::Voice<'a> {
+fn generator_voice<'a>(voice: Voice<'a>, instructions: &'a [U24]) -> generator::TokenizedVoice<'a> {
     match voice {
-        Voice::Preset(name) => generator::Voice::Preset(name),
-        Voice::Design(_) => generator::Voice::Design(instructions),
-        Voice::Speaker(value) => generator::Voice::Speaker(value),
+        Voice::Preset(name) => Voice::Preset(name),
+        Voice::Design(_) => Voice::Design(instructions),
+        Voice::Speaker(value) => Voice::Speaker(value),
     }
 }
 fn voice_host_bytes(voice: Voice<'_>, instructions: usize) -> Result<u64> {
@@ -752,25 +754,6 @@ fn voice_host_bytes(voice: Voice<'_>, instructions: usize) -> Result<u64> {
         Voice::Design(description) => add(&[description.len() as u64, bytes(8, &[instructions])?]),
         Voice::Speaker(value) => bytes(4, &[value.values().len()]),
     }
-}
-
-fn native_source(source: &SourceArchive<'_>, prefix: &str, dtype: DType) -> Result<()> {
-    ensure!(
-        source.is_file_backed() && !source.is_gguf(),
-        "TTS requires captured file-backed safetensors"
-    );
-    let mut count = 0;
-    for (name, tensor) in source.tensors() {
-        if name.starts_with(prefix) {
-            ensure!(
-                tensor.tensor_dtype()? == dtype,
-                "TTS tensor {name} must retain native {dtype:?} storage"
-            );
-            count += 1;
-        }
-    }
-    ensure!(count > 0, "TTS archive has no {prefix} tensors");
-    Ok(())
 }
 
 struct GenerationPlan {
@@ -875,8 +858,15 @@ mod tests {
         let waveform = Tensor::from_slice_on(&samples, &[1, 1, samples.len()], &Device::Cpu).await?;
         assert!(read_waveform(waveform.clone(), 2).await.is_err());
         let pcm = read_waveform(waveform, 1).await?;
-        assert_eq!(pcm.len(), samples.len());
-        assert!(pcm.iter().zip(&samples).all(|(a, b)| a.to_bits() == b.to_bits()));
+        assert_eq!(pcm.frames(), 1);
+        assert!(
+            pcm.samples()
+                .iter()
+                .zip(&samples)
+                .all(|(a, b)| a.to_bits() == b.to_bits())
+        );
+        assert!(Waveform::new(&[], 0).is_err());
+        assert!(Waveform::new(&samples, usize::MAX).is_err());
         for invalid in [f32::NAN, 1.01, -1.01] {
             samples[SAMPLES_PER_FRAME - 1] = invalid;
             let waveform = Tensor::from_slice_on(&samples, &[1, 1, samples.len()], &Device::Cpu).await?;

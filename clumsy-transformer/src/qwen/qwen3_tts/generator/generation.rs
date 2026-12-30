@@ -115,7 +115,7 @@ impl Model {
     pub fn generate(
         &self,
         tokens: &[U24],
-        voice: super::Voice<'_>,
+        voice: super::TokenizedVoice<'_>,
         language: &str,
         options: GenerationOptions,
     ) -> impl Future<Output = Result<GeneratedCodes>> {
@@ -130,7 +130,7 @@ impl Model {
     pub fn generate_checked(
         &self,
         tokens: &[U24],
-        voice: super::Voice<'_>,
+        voice: super::TokenizedVoice<'_>,
         language: &str,
         options: GenerationOptions,
         check: impl FnMut() -> Result<()>,
@@ -149,7 +149,7 @@ impl Model {
     pub async fn generate_frames_checked(
         &self,
         tokens: &[U24],
-        voice: super::Voice<'_>,
+        voice: super::TokenizedVoice<'_>,
         language: &str,
         options: GenerationOptions,
         mut check: impl FnMut() -> Result<()>,

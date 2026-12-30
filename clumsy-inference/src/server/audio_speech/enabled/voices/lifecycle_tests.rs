@@ -204,7 +204,8 @@ async fn save_memory_denial_retains_preview_and_retries_same_id() -> Result<()> 
         manifest.base.clone(),
         manifest.embedding_size,
     )?;
-    prepared.validate(&manifest.base, manifest.embedding_size)?;
+    prepared.model().check_base(&manifest.base)?;
+    prepared.validate_width(manifest.embedding_size)?;
     controller.speech.shutdown().await;
     assert_eq!(controller.output_budget.managed_bytes(), 0);
     Ok(())

@@ -75,11 +75,11 @@ pub struct LoadOptions {
 
 /// Tokenized conditioning for the native generator. Design IDs use Qwen's
 /// complete user-role instruction wrapper; speech IDs use the assistant wrapper.
-#[derive(Clone, Copy, Debug)]
-pub enum Voice<'a> {
-    Preset(&'a str),
-    Design(&'a [U24]),
-    Speaker(&'a super::PreparedSpeaker),
+pub type TokenizedVoice<'a> = super::Voice<'a, &'a [U24]>;
+
+pub(super) enum SourcePolicy<'a> {
+    Synthesis,
+    Generator(&'a crate::model::ComponentWeights),
 }
 
 /// One complete 12 Hz frame in codebook order. Every entry is in 0..2048.
@@ -167,32 +167,56 @@ impl Model {
     ) -> Result<Self> {
         config.supports()?;
         let load = options.begin(policy.mode)?;
+        Self::validate_source(&source, SourcePolicy::Generator(&policy))?;
+        load.component("qwen3_tts_generator", source, &device)?
+            .load(
+                &policy,
+                admit,
+                async |placement| Self::declare(config, placement, device).await,
+                |model| &mut model.training,
+            )
+            .await
+    }
+
+    /// A packed semantic head is a frozen generator export, not a paired
+    /// synthesis bundle or a source for training or adapters.
+    pub(super) fn validate_source(source: &SourceArchive<'_>, policy: SourcePolicy<'_>) -> Result<()> {
         ensure!(!source.is_gguf(), "Qwen3-TTS requires BF16 safetensors");
+        let allow_packed_head = matches!(policy, SourcePolicy::Generator(weights)
+            if weights.mode == clumsy_nn::LoadMode::Inference && weights.lora().is_none());
         // Native aliases are generator names too, even when the backing tensor
         // is stored outside `talker.`. Check the representation placement will use.
         let state = source
             .has_schema(clumsy_nn::STATE_METADATA_KEY)
             .then(|| source.saved_state())
             .transpose()?;
-        let mut talker_names = source
+        // A paired bundle must contain physical talker weights. A standalone
+        // archive may supply every logical name through native aliases.
+        let mut physical = source
             .tensors()
             .keys()
-            .chain(state.iter().flat_map(|s| s.aliases.keys()))
             .filter(|name| name.starts_with("talker."))
             .peekable();
-        ensure!(talker_names.peek().is_some(), "checkpoint has no TTS talker weights");
-        for name in talker_names {
+        let mut aliases = state
+            .iter()
+            .flat_map(|s| s.aliases.keys())
+            .filter(|name| name.starts_with("talker."))
+            .peekable();
+        ensure!(
+            physical.peek().is_some() || (matches!(policy, SourcePolicy::Generator(_)) && aliases.peek().is_some()),
+            "checkpoint has no TTS talker weights"
+        );
+        for name in physical.chain(aliases) {
             let dense = if let Some(state) = &state {
                 let info = state.state_info(name)?;
-                if name.as_ref() == "talker.codec_head.weight"
+                if allow_packed_head
+                    && name.as_ref() == "talker.codec_head.weight"
                     && info
                         .encoding
                         .is_some_and(|format| clumsy_nn::QuantizedType::has_decoder(format, info.dtype))
                     && info.dtype == DType::BF16
                     && info.name == *name
                     && !state.aliases.values().any(|target| target == name)
-                    && policy.mode == clumsy_nn::LoadMode::Inference
-                    && policy.lora().is_none()
                 {
                     continue;
                 }
@@ -202,15 +226,7 @@ impl Model {
             };
             ensure!(dense, "TTS tensor {name} must retain BF16 storage");
         }
-        drop(state);
-        load.component("qwen3_tts_generator", source, &device)?
-            .load(
-                &policy,
-                admit,
-                async |placement| Self::declare(config, placement, device).await,
-                |model| &mut model.training,
-            )
-            .await
+        Ok(())
     }
     async fn declare(config: Config, placement: Placement, device: Device) -> Result<Self> {
         let v = placement.builder(DType::BF16)?.pp("talker");
@@ -366,13 +382,13 @@ impl Model {
 
     /// Consume the complete Qwen assistant wrapper emitted by the speech text
     /// processor. Explicit language and voice names are case-insensitive.
-    pub async fn condition(&self, tokens: &[U24], voice: Voice<'_>, language: &str) -> Result<Conditioning> {
+    pub async fn condition(&self, tokens: &[U24], voice: TokenizedVoice<'_>, language: &str) -> Result<Conditioning> {
         self.condition_observed(tokens, voice, language, |_, _| {}).await
     }
     pub async fn condition_observed(
         &self,
         tokens: &[U24],
-        voice: Voice<'_>,
+        voice: TokenizedVoice<'_>,
         language: &str,
         mut observe: impl FnMut(&str, &Tensor),
     ) -> Result<Conditioning> {
@@ -400,7 +416,7 @@ impl Model {
             let pad = controls.narrow(0, 2, 1)?;
             let tags = self.lookup(&self.codec_embedding, &metadata).await?;
             let speaker = match voice {
-                Voice::Preset(_) => {
+                TokenizedVoice::Preset(_) => {
                     let id = speaker_id.context("preset has no codec ID")?;
                     Some(if let Some(rows) = &self.preset_rows {
                         let row = rows.get(&id).context("adapter has no row for this preset")?;
@@ -412,13 +428,13 @@ impl Model {
                         self.lookup(&self.codec_embedding, &[id]).await?
                     })
                 }
-                Voice::Speaker(speaker) => Some(
+                TokenizedVoice::Speaker(speaker) => Some(
                     Tensor::from_slice_on(speaker.values(), &[1, c.stack.backbone.hidden_size], &self.device)
                         .await?
                         .to_dtype(DType::BF16)
                         .await?,
                 ),
-                Voice::Design(_) => None,
+                TokenizedVoice::Design(_) => None,
             };
             let meta = if let Some(speaker) = speaker {
                 shape::cat(&[&tags, &speaker], 0).await?
@@ -701,7 +717,12 @@ pub(crate) struct PromptPlan {
     instructions: Vec<u32>,
     pub positions: usize,
 }
-pub(crate) fn prompt_plan(config: &Config, tokens: &[U24], voice: Voice<'_>, language: &str) -> Result<PromptPlan> {
+pub(crate) fn prompt_plan(
+    config: &Config,
+    tokens: &[U24],
+    voice: TokenizedVoice<'_>,
+    language: &str,
+) -> Result<PromptPlan> {
     let c = &config.talker_config;
     let ids = tokens.iter().map(|id| id.get()).collect::<Vec<_>>();
     ensure!(
@@ -722,7 +743,7 @@ pub(crate) fn prompt_plan(config: &Config, tokens: &[U24], voice: Voice<'_>, lan
     );
     let language = language.to_lowercase();
     let (speaker_id, instructions, has_speaker) = match (config.tts_model_type, voice) {
-        (ModelKind::CustomVoice, Voice::Preset(speaker)) => {
+        (ModelKind::CustomVoice, TokenizedVoice::Preset(speaker)) => {
             let speaker = speaker.to_lowercase();
             (
                 Some(*c.spk_id.get(&speaker).context("unsupported TTS speaker")?),
@@ -730,7 +751,7 @@ pub(crate) fn prompt_plan(config: &Config, tokens: &[U24], voice: Voice<'_>, lan
                 true,
             )
         }
-        (ModelKind::VoiceDesign, Voice::Design(instruction)) => {
+        (ModelKind::VoiceDesign, TokenizedVoice::Design(instruction)) => {
             let ids = instruction.iter().map(|id| id.get()).collect::<Vec<_>>();
             ensure!(
                 ids.len() > 5
@@ -741,11 +762,8 @@ pub(crate) fn prompt_plan(config: &Config, tokens: &[U24], voice: Voice<'_>, lan
             );
             (None, ids, false)
         }
-        (ModelKind::Base, Voice::Speaker(speaker)) => {
-            ensure!(
-                speaker.values().len() == c.stack.backbone.hidden_size,
-                "speaker prompt width disagrees with Base model"
-            );
+        (ModelKind::Base, TokenizedVoice::Speaker(speaker)) => {
+            speaker.validate_width(c.stack.backbone.hidden_size)?;
             (None, Vec::new(), true)
         }
         _ => anyhow::bail!("voice conditioning does not match the configured Qwen3-TTS model kind"),
@@ -756,7 +774,7 @@ pub(crate) fn prompt_plan(config: &Config, tokens: &[U24], voice: Voice<'_>, lan
         Some(*c.codec_language_id.get(&language).context("unsupported TTS language")?)
     };
     if matches!(language.as_str(), "auto" | "chinese")
-        && let Voice::Preset(speaker) = voice
+        && let TokenizedVoice::Preset(speaker) = voice
         && let Some(Dialect::Language(dialect)) = c.spk_is_dialect.get(&speaker.to_lowercase())
     {
         language_id = Some(*c.codec_language_id.get(dialect).context("unknown TTS dialect")?);
@@ -817,5 +835,42 @@ impl TalkerSession<'_> {
             self.cache.publish(count)?;
         }
         result
+    }
+}
+
+#[cfg(all(test, feature = "ggml"))]
+mod tests {
+    use super::*;
+    use crate::model::ComponentWeights;
+
+    #[clumsy_compute_macros::test]
+    async fn packed_head_requires_standalone_frozen_inference() -> Result<()> {
+        let store = clumsy_nn::VarStore::new();
+        let weight = Tensor::from_slice_on(&[1f32; 32], &[1, 32], &Device::Cpu)
+            .await?
+            .to_dtype(DType::BF16)
+            .await?;
+        let packed =
+            clumsy_tensor::quantized::quantize_weight_training(&weight, clumsy_nn::QuantizedFormat::Q8_0).await?;
+        let head = "talker.codec_head.weight";
+        store.insert_quantized_parameter(head, packed)?;
+        let bytes = store.to_safetensors().await?;
+        let source = SourceArchive::from_bytes(&bytes)?;
+        let inference = ComponentWeights::default();
+        Model::validate_source(&source, SourcePolicy::Generator(&inference))?;
+        let training = ComponentWeights {
+            mode: clumsy_nn::LoadMode::Training,
+            ..Default::default()
+        };
+        for policy in [SourcePolicy::Synthesis, SourcePolicy::Generator(&training)] {
+            let error = Model::validate_source(&source, policy).unwrap_err();
+            assert!(error.to_string().contains(head), "{error:#}");
+        }
+        store.alias("shared", head)?;
+        let bytes = store.to_safetensors().await?;
+        assert!(
+            Model::validate_source(&SourceArchive::from_bytes(&bytes)?, SourcePolicy::Generator(&inference)).is_err()
+        );
+        Ok(())
     }
 }

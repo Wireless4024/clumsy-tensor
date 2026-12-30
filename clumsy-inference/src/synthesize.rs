@@ -2,7 +2,10 @@
 use clap::Args;
 use clumsy_tensor::DeviceSelector;
 #[cfg(any(feature = "audio-io", test))]
-use clumsy_transformer::qwen::qwen3_tts::SAMPLE_RATE;
+use clumsy_transformer::qwen::qwen3_tts::{
+    SAMPLE_RATE,
+    Waveform,
+};
 use clumsy_transformer::qwen::qwen3_tts::{
     SAMPLES_PER_FRAME,
     Synthesizer,
@@ -151,15 +154,16 @@ pub(crate) async fn run(options: Options) -> anyhow::Result<()> {
         .await;
     crate::drain(device).await?;
     let speech = result?;
-    let wav = encode_wav(&speech.samples, speech.sample_rate)?;
+    let wav = encode_wav(&speech.waveform);
+    let samples = speech.waveform.samples().len();
     let mut file =
         std::fs::File::create_new(&options.output).with_context(|| format!("create {}", options.output.display()))?;
     file.write_all(&wav).context("write speech WAV")?;
     println!(
         "{}",
-        serde_json::json!({"output":options.output,"sample_rate":speech.sample_rate,
-        "channels":1,"frames":speech.frames,"samples":speech.samples.len(),"seed":speech.seed,
-        "duration_seconds":speech.samples.len() as f64 / f64::from(speech.sample_rate),
+        serde_json::json!({"output":options.output,"sample_rate":SAMPLE_RATE,
+        "channels":1,"frames":speech.waveform.frames(),"samples":samples,"seed":speech.seed,
+        "duration_seconds":samples as f64 / f64::from(SAMPLE_RATE),
         "finish_reason":finish_reason(speech.finish_reason),"elapsed_seconds":started.elapsed().as_secs_f64()})
     );
     Ok(())
@@ -206,23 +210,14 @@ pub(crate) fn wav_header(samples: usize) -> [u8; WAV_HEADER_BYTES] {
 /// fact chunk records frame count for the non-integer PCM format. No resampling,
 /// amplitude normalization or lossy sample-format conversion occurs here.
 #[cfg(any(feature = "audio-io", test))]
-pub(crate) fn encode_wav(samples: &[f32], sample_rate: u32) -> anyhow::Result<Vec<u8>> {
-    use anyhow::ensure;
-    ensure!(
-        sample_rate == SAMPLE_RATE && (1..=Synthesizer::MAX_SAMPLES).contains(&samples.len()),
-        "speech WAV requires 1..={} native {SAMPLE_RATE}-Hz samples",
-        Synthesizer::MAX_SAMPLES
-    );
-    ensure!(
-        samples.iter().all(|sample| sample.is_finite() && sample.abs() <= 1.),
-        "speech WAV samples must be finite normalized F32"
-    );
-    let mut bytes = Vec::with_capacity(WAV_HEADER_BYTES + size_of_val(samples));
+pub(crate) fn encode_wav(waveform: &Waveform) -> Vec<u8> {
+    let samples = waveform.samples();
+    let mut bytes = Vec::with_capacity(wav_bytes(waveform.frames()));
     bytes.extend_from_slice(&wav_header(samples.len()));
     for sample in samples {
         bytes.extend_from_slice(&sample.to_le_bytes());
     }
-    Ok(bytes)
+    bytes
 }
 
 #[cfg(test)]
@@ -267,7 +262,7 @@ mod tests {
     #[test]
     fn waveform_keeps_native_bits_and_whisper_owns_resampling() -> anyhow::Result<()> {
         let samples: Vec<_> = (0..1920).map(|i| ((i as f32) * 0.073).sin() * 0.5).collect();
-        let wav = encode_wav(&samples, 24_000)?;
+        let wav = encode_wav(&Waveform::new(&samples, 1)?);
         assert_eq!(wav.len(), 56 + samples.len() * 4);
         for (actual, expected) in wav[56..].as_chunks::<4>().0.iter().zip(&samples) {
             assert_eq!(u32::from_le_bytes(*actual), expected.to_bits());
@@ -275,8 +270,6 @@ mod tests {
         let whisper = crate::audio_input::decode_wav(&wav)?;
         assert_eq!(whisper.samples.len(), 1280);
         assert_eq!(whisper.duration_seconds, 0.08);
-        assert!(encode_wav(&[f32::NAN], 24_000).is_err());
-        assert!(encode_wav(&samples, 16_000).is_err());
         Ok(())
     }
 }
