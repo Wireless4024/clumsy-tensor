@@ -137,8 +137,9 @@ async fn reduce<D: crate::Dims>(
 }
 
 /// Sum to a right-aligned broadcast-compatible shape. `&[]` gives a scalar.
-/// Returns dense F32/F64/registered decimal values on the source device. Each float output sums its
-/// source values in the input dtype using a backend reduction tree. Native
+/// Returns F32/F64, C64/C128 or registered decimal values on the source device.
+/// Complex sums reduce both components independently, without autograd or capture.
+/// Floating outputs sum in the input dtype using a backend reduction tree. Native
 /// full sums, batched F32/F64 columns and F32 rows use specialized schedules.
 /// Decimal128/512 use 57/288-digit half-even accumulators and round to 28/144 digits.
 /// Empty sums produce positive zero; no numerical-zero shortcut is taken.
@@ -152,6 +153,21 @@ pub async fn sum_to_shape(input: &Tensor, dims: impl crate::Axes) -> Result<Tens
     .await
 }
 async fn sum_to_shape_on_owner(input: &Tensor, dims: impl crate::Axes) -> Result<Tensor> {
+    if !dims.valid() {
+        return Err(TensorError::Layout(LayoutError::RankMismatch).into());
+    }
+    if matches!(input.dtype(), DType::C64 | DType::C128) {
+        // Keep the pair axis intact so one ordinary strided reduction handles
+        // both components. Neither view allocates a second data buffer.
+        let mut target = (0..dims.len()).map(|i| dims.get(i)).collect::<crate::ShapeVec>();
+        target.push(2);
+        return sum_components(&input.view_as_real()?, target.as_slice())
+            .await?
+            .view_as_complex();
+    }
+    sum_components(input, dims).await
+}
+async fn sum_components(input: &Tensor, dims: impl crate::Axes) -> Result<Tensor> {
     if !matches!(
         input.dtype(),
         DType::F32 | DType::F64 | DType::DECIMAL128 | DType::DECIMAL512
@@ -161,9 +177,6 @@ async fn sum_to_shape_on_owner(input: &Tensor, dims: impl crate::Axes) -> Result
             dtype: input.dtype(),
         }
         .into());
-    }
-    if !dims.valid() {
-        return Err(TensorError::Layout(LayoutError::RankMismatch).into());
     }
     if input.layout().dims().eq((0..dims.len()).map(|axis| dims.get(axis))) {
         if crate::capture::is_active() {

@@ -40,6 +40,44 @@ The `--no-default-features` recipes select CPU arithmetic
 without requesting native kernel images. Setting `CLUMSY_DEVICE` chooses the
 execution owner; Cargo features enable backend support. Both matter.
 
+## Gravity and a two-state quantum system
+
+```sh
+CLUMSY_DEVICE=cpu cargo run --locked -p clumsy-tensor \
+  --no-default-features --example physics_verlet
+```
+
+[physics_verlet.rs](https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-tensor/examples/physics_verlet.rs)
+uses `dynamics::verlet_step` with F64 coordinates on CPU. Each case runs for
+one period `T` with `dt = T/128`, then repeats with `dt = T/256`.
+
+- **Gravity.** Set `G = 1` and all masses to one. Place two bodies at opposite
+  ends of a diameter or three at the vertices of an equilateral triangle,
+  centered at the origin with unit pair separation. Start each at `(x, y)`
+  with velocity `√n (−y, x)` for `n` bodies. The exact orbit rotates at
+  `√n` radians per unit time, so `T = 2π/√n`. The force calculation excludes
+  self-interactions and keeps only the current pair displacements.
+- **Quantum dynamics.** Set `ℏ = 1`, `H = [[0, g], [g, 0]]` and `g = 1.25`.
+  With `ψ = q + i p`, the Schrödinger equation gives `q′ = H p`, `p′ = −H q`.
+  The initial state `(1, 0)` evolves as `(cos(gt), −i sin(gt))` with
+  `T = 2π/g`. The example checks both [C128 amplitudes](../tensors/datatypes.md#complex-numbers)
+  as well as the transition probability `sin²(gt)`. Probabilities alone
+  would miss a reversed sign in the phase.
+
+Maximum errors over a CPU run:
+
+| Quantity | 128 steps | 256 steps |
+| --- | ---: | ---: |
+| Two-body position error | 2.634e-3 | 6.590e-4 |
+| Three-body position error | 3.042e-3 | 7.609e-4 |
+| Transition probability error | 9.082e-4 | 2.272e-4 |
+| Total probability drift from one | 6.024e-4 | 1.506e-4 |
+
+For both orbits, maximum relative energy drift fell from `1.446e-6` to
+`9.064e-8`; relative angular momentum drift stayed below `3e-15`. Verlet is
+not exactly unitary. The state is never renormalized, so the measured drift
+shows the timestep error, not physical loss of probability.
+
 ## Native build prerequisites
 
 Complete the [LLVM 23 host setup](installation.md#llvm-23-build-host): LLVM

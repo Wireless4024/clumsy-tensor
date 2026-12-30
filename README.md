@@ -6,10 +6,16 @@
 [Releases](https://github.com/Wireless4024/clumsy-tensor/releases) ·
 [Discord](https://discord.gg/pZw7XxVDar)
 
-**A tensor library in Rust: one kernel source, one process and one driving
-thread across CPU, CUDA and HIP, plus a prototype WGPU provider for Vulkan,
-Metal and the browser. Autodiff, quantized weights and inference are built
-on it.**
+**Write the math once. Make every machine count.**
+
+Clumsy Tensor is a hackable, vendor-neutral Rust tensor library for model
+inference, training, and general-purpose numerical computing on heterogeneous
+hardware.
+
+You can [run a local model](#run-a-local-model) without writing Rust. In Rust,
+use the same `Tensor` API to [train a linear layer](clumsy-nn/examples/train_linear.rs),
+[simulate orbits and quantum transitions](#one-integrator-two-physical-systems)
+or [infer how a tracer spreads from eight sensor readings](#infer-a-fractional-order-from-sparse-measurements).
 
 ## Yours all the way down.
 
@@ -19,8 +25,6 @@ in one nightly-Rust repository you can read end to end. Clumsy wrote it. The
 tests check it. From here on, it's yours.
 
 The goal is the common 80% out of the box and the remaining 20% yours to build.
-Whether you're adding an operation, a kernel, a derivative rule or a model, you
-should have a foundation you can understand, extend and test.
 
 If filling a gap is harder than it should be,
 [open a discussion](https://github.com/Wireless4024/clumsy-tensor/discussions).
@@ -38,8 +42,8 @@ Help us learn, build, and make that promise real.
 
 - **Use it at the layer you need.** Work with tensors, train a model, serve a
   supported transformer, or change the kernel and its derivative rule.
-- **Mix devices in one process.** CPU, CUDA and HIP run the same kernel source.
-  One model can keep its
+- **Mix devices in one process.** CPU, CUDA and HIP share one kernel source
+  and can run together on one driving thread. One model can keep its
   [parameters on different devices](docs/src/runtime/transfers.md#complete-mixed-owner-training-example)
   or [spread its weights across their memory budgets](docs/src/models/placement.md).
 - **Reach Vulkan, Metal and the browser.** A prototype
@@ -72,6 +76,7 @@ with a documented workload and check [what is not supported](STATUS.md#not-suppo
 | Train a control policy with typed actions | [Learn by building](docs/src/learn/index.md), [CartPole](docs/src/learn/reinforcement-learning/cartpole.md) | [Reinforcement-learning examples](clumsy-reinforcement-learning/README.md) |
 | Load text/chat data and pipeline a tiny Transformer training run | [Async datasets and preparation](docs/src/training/datasets.md) | [Tiny WikiText training](clumsy-transformer/examples/wikitext_train.rs) |
 | Compose higher derivatives or fit a scientific model | [Derivative transforms](docs/src/tensors/derivative-transforms.md), [Taylor mode](docs/src/tensors/taylor.md) | [Parameter sensitivities](clumsy-tensor/examples/parameter_sensitivity.rs), [beam PINN](clumsy-tensor/examples/taylor_pinn.rs) |
+| Simulate gravity and quantum dynamics | [Initial conditions and checks](docs/src/getting-started/scientific-examples.md#gravity-and-a-two-state-quantum-system), [complex numbers](docs/src/tensors/datatypes.md#complex-numbers) | [One Verlet step for both](clumsy-tensor/examples/physics_verlet.rs) |
 | Take a fractional derivative or integral of a sampled history | [Fractional calculus](docs/src/tensors/caputo.md) | [Five physical cases](clumsy-tensor/examples/caputo_l1.rs), [integrals and higher orders](clumsy-tensor/examples/fractional_calculus.rs), [inverse fPINN](clumsy-tensor/examples/inverse_fpinn.rs) |
 | Explore high-precision arithmetic | [Precision contracts](docs/src/tensors/precision-contracts.md), [Taylor/Li calculation](docs/src/tensors/taylor.md#decimal-li-example) | [Decimal Li coefficients](clumsy-tensor/examples/decimal_li.rs) |
 | Load weights and generate with a supported transformer | [Transformer loading and generation](docs/src/models/transformers.md) | [Tiny CPU model, no download](clumsy-transformer/examples/smollm3_decode.rs) |
@@ -205,6 +210,20 @@ For a source build, follow the [inference installation steps](docs/src/getting-s
 Select the features for your backend, then reuse the same executable to choose
 models in the dashboard. Detailed settings live in the
 [inference reference](docs/src/inference/reference.md).
+
+### One integrator, two physical systems
+
+```sh
+CLUMSY_DEVICE=cpu cargo run --locked -p clumsy-tensor \
+  --no-default-features --example physics_verlet
+```
+
+[physics_verlet.rs](clumsy-tensor/examples/physics_verlet.rs) uses the same
+`verlet_step` to keep two or three bodies in orbit and to evolve a two-state
+wavefunction. Halve the timestep and the largest position and transition
+probability errors drop by about a factor of four. The example also measures
+how far total probability strays from one, without normalizing away the error.
+See the [equations and CPU results](docs/src/getting-started/scientific-examples.md#gravity-and-a-two-state-quantum-system).
 
 ### Differentiate a fourth-order PDE operator
 

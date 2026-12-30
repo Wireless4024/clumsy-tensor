@@ -35,6 +35,8 @@ fn dtype_names_preserve_the_model_wire_contract() {
         "i64",
         "f32",
         "f64",
+        "c64",
+        "c128",
         "f16",
         "bf16",
         "f8_e4m3fn",
@@ -372,6 +374,8 @@ fn scalar_families_validate_before_visiting_and_preserve_exact_configuration() {
         let arithmetic = if matches!(
             dtype,
             DType::U24
+                | DType::C64
+                | DType::C128
                 | DType::F8E8M0FNU
                 | DType::F4E2M1FN
                 | DType::FloatExpansion32 { .. }

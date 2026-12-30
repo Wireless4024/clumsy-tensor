@@ -68,6 +68,7 @@ that every operation is nonblocking.
 | Allocate constants, identity or ranges | `operation::creation::{full, eye, arange}`; `full(0f32, &dims, &device)` is dense, `full_like(&x, 0.)` and `ones_like(&x)` broadcast one independent scalar |
 | Draw random values | `Rng::new(seed)` or `Rng::thread_default()`, then `uniform` or `normal`; use `into_tensor()` for read-only values |
 | Share a logical view | `clone`, `reshape`, `permute`, `transpose(-2, -1)`, `unsqueeze`/`squeeze`, `flatten(0, -1)`, `broadcast_as`, `narrow` |
+| Use [complex values](../../../docs/src/tensors/datatypes.md#complex-numbers) | Construct `Complex<f32>` or `Complex<f64>` elements. For interleaved pairs, use `view_as_complex()`; `view_as_real()`, `real()` and `imag()` share storage. |
 | Join or split along an axis | In `operation::shape`, `stack`/`cat` and `gather_rows` pack fresh storage; `split`/`chunk` return `narrow` views |
 | Keep a shape dependency for capture | `operation::shape::{reshape_like, broadcast_like, unflatten_like}` use the reference's shape, not its values |
 | Pack logical order | `contiguous().await`; may reuse storage when already contiguous |

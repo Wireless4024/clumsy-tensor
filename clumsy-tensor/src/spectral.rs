@@ -1,5 +1,6 @@
 //! Forward-only F32 real transforms and configurable short-time framing.
-//! Complex results use a final `[real,imaginary]` axis, without a complex dtype.
+//! Results have a final `[real, imaginary]` F32 axis. [`Tensor::view_as_complex`]
+//! exposes the same bins as C64 without copying.
 //! Vulkan SPIR-V transforms need 128 invocations and 16 KiB of shared storage
 //! per workgroup. Magnitude and power also require shader Float64 for hypot.
 use crate::operation::{

@@ -43,6 +43,7 @@ functions. Every other gate is written out in its cell and collected under
 | --- | --- |
 | Integers | `u8`, `i8`, `u16`, `i16`, `u32`, `i32`, `u64`, `i64` |
 | F32, F64 | `f32`, `f64` |
+| [C64, C128](../tensors/datatypes.md#complex-numbers) | `Complex<f32>`, `Complex<f64>` |
 | F16, BF16 | `F16`, `BF16` |
 | FP8 | `F8E4M3FN`, `F8E5M2` |
 | [Multi-limb](#multi-limb-types) | `FloatExpansion32<N>`, `FloatExpansion64<N>`, `BigInteger<N>`, `UBigInteger<N>`, `BigDecimal<N>` |
@@ -51,6 +52,13 @@ functions. Every other gate is written out in its cell and collected under
 The storage-only types have `Identity` and the comparisons and no arithmetic.
 `U24` compares only for equality. There is no boolean type: a comparison
 writes `u8`.
+
+Complex scalars support `Identity`, `Neg`, `Conj`, `Sqr`, `Cube` and the
+four arithmetic operations. `Add`, `Sub`, `Mul` and `Div` also take one
+matching real component type on either side and return the complex type.
+`Abs` and `AbsSquared` return the real component type. `Equal` and `NotEqual`
+compare the components; there is no ordering. The tables below cover the
+real types.
 
 Not tabulated on this page: `u128`, `i128`, `usize` and `isize` implement the
 operations that forward to a core operator, among them `Add`, `Sub`, `Mul`,

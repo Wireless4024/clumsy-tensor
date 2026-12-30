@@ -29,7 +29,9 @@ impl Tensor {
     plain!(
         identity=>Identity:"Copy logical values through the unary path; unlike clone this produces a fresh result.",
         neg=>Neg:"Elementwise negation, with wrapping primitive integer semantics.",
-        abs=>Abs:"Absolute value. Floating backward chooses zero at the origin.",
+        abs=>Abs:"Absolute value; complex inputs yield real magnitudes. Floating backward chooses zero at the origin.",
+        abs_squared=>AbsSquared:"Real sum of squared complex components, without rounding a magnitude first.",
+        conj=>Conj:"Complex conjugate, negating only the imaginary component.",
         sqr=>Sqr:"Elementwise square using the existing multiplication rule.",
         cube=>Cube:"Elementwise cube, retaining the existing intermediate rounding.",
         relu=>Relu:"Rectified linear activation. Floating backward chooses zero at the origin.",

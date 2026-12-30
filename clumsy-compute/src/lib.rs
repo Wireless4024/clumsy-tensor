@@ -285,6 +285,7 @@ pub use conversion_native::{
 pub use dtype::{
     ArithmeticIdentity,
     BigInteger,
+    Complex,
     DType,
     ExpansionBase,
     FloatExpansion,

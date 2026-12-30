@@ -163,6 +163,7 @@ pub use clumsy_compute::ops::{
 pub use clumsy_compute::{
     ArithmeticIdentity,
     Axes,
+    Complex,
     DType,
     Scalar,
 };
