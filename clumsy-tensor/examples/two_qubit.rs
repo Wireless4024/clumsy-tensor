@@ -11,6 +11,9 @@ use std::{
     f64::consts::FRAC_PI_2,
 };
 
+#[path = "two_qubit/memory.rs"]
+mod memory;
+
 const TOL: f64 = 1e-12;
 const I: usize = 0;
 const X: usize = 1;
@@ -38,18 +41,21 @@ fn initial_bloch() -> Result<Tensor> {
 
 // For H = P/2, each pair (A, B) satisfies -i[P, A]/2 = B and -i[P, B]/2 = -A.
 // These are the four rotating planes. All other Pauli products commute with P.
-fn rotation(pulse: Pulse, angle: f64) -> Result<Tensor> {
+fn planes(pulse: Pulse) -> [(usize, usize); 4] {
     let planes = match pulse {
         Pulse::XX => [((Y, I), (Z, X)), ((Y, X), (Z, I)), ((I, Y), (X, Z)), ((X, Y), (I, Z))],
         Pulse::ZI => [((X, I), (Y, I)), ((X, X), (Y, X)), ((X, Y), (Y, Y)), ((X, Z), (Y, Z))],
     };
+    planes.map(|((a, b), (c, d))| (slot(a, b), slot(c, d)))
+}
+
+fn rotation(pulse: Pulse, angle: f64) -> Result<Tensor> {
     let mut rotation = [[0.; 15]; 15];
     for (i, row) in rotation.iter_mut().enumerate() {
         row[i] = 1.;
     }
     let (sin, cos) = angle.sin_cos();
-    for ((a, b), (c, d)) in planes {
-        let (from, to) = (slot(a, b), slot(c, d));
+    for (from, to) in planes(pulse) {
         // Each input is a row vector, so the source labels the row.
         rotation[from][from] = cos;
         rotation[from][to] = sin;
@@ -135,8 +141,7 @@ async fn compare(bloch: &Tensor, rho: &Tensor, pauli_t: &Tensor, step: usize) ->
     Ok(worst)
 }
 
-#[clumsy_tensor::main]
-async fn main() -> Result<()> {
+async fn ordinary() -> Result<()> {
     no_grad(async {
         let mut bloch = initial_bloch()?;
         let mut rho = initial_density()?;
@@ -182,7 +187,13 @@ async fn main() -> Result<()> {
     .await
 }
 
+#[clumsy_tensor::main]
+async fn main() -> Result<()> {
+    ordinary().await?;
+    memory::verify().await
+}
+
 #[test]
-fn pauli_evolution_matches_density_and_prepares_bell_state() -> Result<()> {
+fn two_qubit_dynamics() -> Result<()> {
     main()
 }

@@ -109,8 +109,33 @@ tested. For `|00⟩` it also checks both coherences, the final state fidelity
 against zero. All absolute errors must be below `1e-12`.
 
 On CPU the largest component error was `1.888e-15`, and the Bell fidelity
-rounded to `1.000000000000000`. This is state preparation in a closed system,
-not a gate fidelity measurement or a model of noise or memory.
+rounded to `1.000000000000000`. This measures state preparation in a closed
+system, not the fidelity of the entire gate.
+
+### Give the pulses a memory
+
+The same command runs [an implicit history solver](https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-tensor/examples/two_qubit/memory.rs).
+Let `s = t/τ` for a fixed reference time `τ`. Each pulse lasts one unit of
+`s`. From the same initial product states, solve
+`D_s^α ρ = −i g [P, ρ]/2` in Pauli coordinates. Here `g = π/2` is
+dimensionless; in physical time the coefficient would be `g/τ^α`.
+The [Caputo history](../tensors/caputo.md#differentiate-a-history) starts at
+zero and **does not reset** when `XX` switches to `ZI` after `s = 1`.
+
+The solver uses implicit L1 for `0 < α < 1` and its backward Euler limit at
+`α = 1`. Compare 16, 32 and 64 steps per pulse at matching times:
+
+| Order | Largest change, 16 → 32 | 32 → 64 | Bell fidelity at 64 |
+| --- | ---: | ---: | ---: |
+| 1 | 0.06817 | 0.03632 | 0.981096 |
+| 0.9 | 0.03969 | 0.02004 | 0.840561 |
+
+Even the ordinary solver loses fidelity at finite spacing. Don't count that
+loss as memory. Both final overlaps exceed `1/2`, the maximum for a separable
+state. At every sample, the example reconstructs the density matrix and checks
+unit trace, Hermiticity and positive semidefiniteness to `1e-12` without
+repairing the state. These are numerical checks on a synthetic model, not
+evidence for memory in a device.
 
 ## Native build prerequisites
 
