@@ -76,6 +76,7 @@ pub use cohort::{
     Publisher,
     Relay,
     Reports,
+    Shards,
     Spoke,
     Verdict,
     Window,

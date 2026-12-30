@@ -52,6 +52,8 @@ enum Case {
     CpuDefault,
     /// CPU GGML matmul and fastrace span assertions.
     CpuGgmlTrace,
+    /// Build the Tensor and NN libraries for the book's browser examples, without running them.
+    Wasm32Book,
     /// Build and verify all published SPIR-V records, without a GPU.
     SpirvArtifacts,
     /// Create WGPU pipelines for every compatible SPIR-V record on a Vulkan adapter.
@@ -248,6 +250,7 @@ impl Runner<'_> {
             Case::Clippy
             | Case::CpuDefault
             | Case::CpuGgmlTrace
+            | Case::Wasm32Book
             | Case::SpirvArtifacts
             | Case::WgpuPipelines
             | Case::CudaVendorSdk
@@ -320,6 +323,31 @@ impl Runner<'_> {
                 ],
                 &[],
             )?,
+            Case::Wasm32Book => {
+                let status = command
+                    // Let Cargo use the workspace's wasm32 baseline, not host CPU flags.
+                    .env_remove("RUSTFLAGS")
+                    .env_remove("CARGO_ENCODED_RUSTFLAGS")
+                    .args([
+                        "build",
+                        "--locked",
+                        "--release",
+                        "-Zbuild-std=std,panic_abort",
+                        "--target",
+                        "wasm32-unknown-unknown",
+                        "--lib",
+                        "-p",
+                        "clumsy-tensor",
+                        "-p",
+                        "clumsy-nn",
+                        "--no-default-features",
+                        "--features",
+                        "clumsy-tensor/fast-cpu-compile,clumsy-nn/fast-cpu-compile",
+                    ])
+                    .status()
+                    .context("build the book's wasm32 libraries")?;
+                ensure!(status.success(), "wasm32 book build exited with {status}");
+            }
             Case::SpirvArtifacts => {
                 self.spirv_store()?;
             }
@@ -801,18 +829,24 @@ fn ran_in_each(output: &[u8], targets: usize) -> Result<bool> {
 mod tests {
     use super::*;
 
+    fn selected(name: &str) -> Case {
+        use clap::Parser;
+        let cli = crate::Cli::try_parse_from(["xtask", "test", "--case", name]).unwrap();
+        let Some(crate::Task::Test(options)) = cli.task else {
+            unreachable!()
+        };
+        options.case.unwrap()
+    }
+
     #[test]
     fn the_full_suite_starts_with_the_standalone_lint_matrix() {
-        use clap::Parser;
         assert!(matches!(Case::value_variants().first(), Some(Case::Clippy)));
-        let cli = crate::Cli::try_parse_from(["xtask", "test", "--case", "clippy"]).unwrap();
-        assert!(matches!(
-            cli.task,
-            Some(crate::Task::Test(Options {
-                case: Some(Case::Clippy),
-                ..
-            }))
-        ));
+        assert!(matches!(selected("clippy"), Case::Clippy));
+    }
+
+    #[test]
+    fn the_book_build_is_selectable_without_running_the_other_cases() {
+        assert!(matches!(selected("wasm32-book"), Case::Wasm32Book));
     }
 
     fn device(line: &str) -> Card {

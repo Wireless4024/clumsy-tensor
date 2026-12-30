@@ -414,6 +414,7 @@ async fn measure(args: &Args, device: Device) -> Result<()> {
                     "update": version, "warmup": version == 1, "seconds": seconds, "loss": loss,
                     "tokens_per_second": args.length as f64 / seconds, "slices": [local, other],
                     "payload_bytes": payload, "direct_card_bytes": direct, "host_routed_bytes": payload - direct,
+                    "local_route_staging_bytes": world.host_staging_bytes(),
                 })
             );
         } else {

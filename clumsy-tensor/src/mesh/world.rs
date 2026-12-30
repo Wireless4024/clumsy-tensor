@@ -34,6 +34,7 @@ use sha2::{
 use super::cohort::{
     CohortExchange,
     Decided,
+    Partition,
 };
 use super::{
     Exchange,
@@ -45,11 +46,13 @@ use super::{
     Refusal,
     Seating,
     SemanticPlan,
+    transit,
 };
 use crate::{
     Device,
     Error,
     Result,
+    Tensor,
 };
 
 enum Carrier {
@@ -254,6 +257,13 @@ impl World {
         Ok(told.into_iter().find_map(|entries| entries.get(name)).map(Box::from))
     }
 
+    /// Host staging mapped by this process for its gang peers, independent of
+    /// device caches. Do not add both members' views of a shared mapping when
+    /// budgeting physical host memory. Zero for a process alone.
+    pub fn host_staging_bytes(&self) -> u64 {
+        self.carrier.gang().map_or(0, GangExchange::host_staging_bytes)
+    }
+
     /// Payload bytes this process has sent and received **within its gang**,
     /// including host-staged transfers and [`Self::card_bytes`]. Excludes
     /// framing, control messages, and transfers between gangs. After a
@@ -307,6 +317,36 @@ impl World {
         }
     }
 
+    /// After a commit, gather each stepped range of a replicated parameter.
+    /// Call in the same order at all owners, before the next window.
+    /// In-process replay uses the recorded window number as its pass.
+    pub async fn gather_update(
+        &self,
+        pass: u64,
+        plan: &SemanticPlan,
+        coord: MeshCoord,
+        input: usize,
+        part: &Tensor,
+    ) -> Result<Tensor> {
+        let Some(shard) = plan.update_shard(input) else {
+            anyhow::bail!("input {input} has no sharded update");
+        };
+        anyhow::ensure!(
+            plan.mesh() == self.mesh
+                && self.mesh.contains(coord)
+                && shard.local_dims(coord).is_some_and(|dims| *dims == *part.shape())
+                && shard.format == part.format(),
+            "wrong update shard for input {input} at {coord}"
+        );
+        let entry = u32::try_from(plan.entries().len() + input)?;
+        if let Some(cohort) = self.carrier.cohort().filter(|c| c.several()) {
+            return cohort
+                .partition(pass, entry, coord, Partition::Publish, &shard, part)
+                .await;
+        }
+        transit::gather_update(self.exchange().as_ref(), pass, entry, coord, &shard, part).await
+    }
+
     /// Check that every process of this World follows `plan`. A member that derived another
     /// row is refused, and with it the gang. Every member checks its rows in the same order,
     /// before the World [starts](Self::start). A process alone has one row.
@@ -317,8 +357,9 @@ impl World {
     ///
     /// The gangs of a job compare their rows when the World starts, and a gang that holds
     /// another row than gang 0 is refused there. Across gangs a window can broadcast
-    /// named state from gang 0 and sum input cotangents, including those of the
-    /// distributed views. Other replica-axis exchanges are refused in every gang.
+    /// named state from gang 0, gather named shards from a full set of replicas,
+    /// and sum input cotangents (all-reduce or reduce-scatter). Other replica-axis
+    /// exchanges are refused in every gang.
     ///
     /// A gang that [asks to be taken back](Self::asking) is held to the same rows in the same
     /// order when its own World starts. A row that is checked after the start is not said to

@@ -85,15 +85,106 @@ Only the owner loads the norm, holds its moments and updates it on `Commit`.
 Each forward broadcasts its current value to the corresponding slots of the
 [sealed gangs](../tensors/mesh.md#replicas-in-gangs), then across slices.
 Backward sums distinct contributions, not identical copies of a gradient.
-A matrix can instead have one owner per slice, still on replica 0. Other
-gangs may leave a window, so cannot supply its weights. Use `AdamW::for_seat`
-for the local optimizer: even a seat with no updates follows the schedule
+A matrix can instead have one owner per slice, still on replica 0, or
+[one owner per shard](#shard-weights-across-replicas). Use `AdamW::for_seat`
+when updates follow storage. Even a seat with no updates follows the schedule
 and advances its step on `Commit`. See the [two-window CPU example](https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-nn/tests/common/full_rank.rs).
 
 Use `Trainer::resume` to [keep a lineage](#keep-a-lineage-and-go-on-from-a-checkpoint),
 even when the seats own different parameters. An explicit data-parallel
-`InputBinding` with replicated
-storage still steps a separate copy per replica; that is not a single updater.
+`InputBinding` with both storage and gradients replicated still steps a
+separate copy per replica; that is not a single updater.
+
+### Shard weights across replicas
+
+Use **ZeRO-2** when every replica can hold the weights but not the whole
+gradient and optimizer state. Use **ZeRO-3** to shard the weights too.
+Both give each range of a weight one updater. For example, cut a matrix's
+columns 3:1 independently of the sample split:
+
+```rust,ignore
+let pieces = std::sync::Arc::new(PieceMap::from_shares(width, &[3, 1])?);
+let gradient = compute.clone().across(MeshAxis::Replica, Spread::Shard {
+    tensor_axis: 1, pieces,
+})?;
+let storage = if stage == 2 { compute.clone() } else { gradient.clone() };
+let gate = gate.place(storage, Some(gradient), compute)?;
+```
+
+The [MLP example](https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-nn/examples/zero.rs)
+uses `AdamW::for_mesh(parameters, config, schedules, options, state, &plan, coord)`
+with dense F32 moments and no master copy. For ZeRO-2, build the optimizer
+this way and step it through `Trainer`, not `AdamW::step`. The plan tells
+AdamW which ranges to keep even when the stored weight is whole.
+
+- **ZeRO-2:** Forward and backward read the resident weight. Immediately
+  after each local derivative, a reduce-scatter sums the terms for each
+  owner's range. Only those reduced pieces accumulate, even for a tied
+  weight. On `Commit`, owners pack and step their pieces one weight at a
+  time and gather the updated pieces into every replica. `Skip` and `Void`
+  publish nothing.
+- **ZeRO-3:** Each use gathers a weight, discards it and gathers it again
+  to replay the operation for backward. The same reduce-scatter sends
+  gradients to the owners. They can step the stored pieces in place.
+
+The block's `linear`, `linear_partial`, `mul` and `add` uses each contribute
+a partial sum across replicas and match the compute layout on other axes.
+ZeRO-2 requires such uses; other operations or returning the weight as an
+output are refused. ZeRO-3 can materialize a whole replica for such a run.
+With several slices, cut the inner dimension across slices and width across
+replicas. To broadcast a scale vector from slice 0, pin storage there. Pin
+its gradient there too for ZeRO-2; for ZeRO-3 spread the gradient across
+slices so the scale shard is broadcast before the gather.
+
+Both stages need every gang. A loss before the verdict voids the window;
+the next row cannot run without the missing owner. If an exchange of
+committed weights fails, stop and resume from a complete checkpoint, not
+the partially updated stores. A checkpoint can restore under another legal cut.
+
+To compare two CPU processes, omit `--setting devices=cuda+hip` below.
+For two cards, set up [images for both](#set-replica-shares) first.
+
+```sh
+cargo build --locked -p clumsy-runtime -p clumsy-nn --features cuda,hip \
+  --bin clumsy-gang --example zero
+CLUMSY_DEVICE_LOCK=wait target/debug/clumsy-gang --slots 1 --gangs 2 \
+  --rendezvous-deadline-ms 300000 --setting shares=1:2 --setting devices=cuda+hip \
+  -- target/debug/examples/zero
+```
+
+Each gang prints local payload bytes, median synchronized window time
+and the largest absolute difference from replicated training over its
+weights and both moments. All three runs use the same samples and initial
+weights. Times include the forward and backward passes, communication,
+verdict and update, not initialization or reading back the comparison.
+
+One local run of the commands above, using 96 F32 rows of width 128 and
+inner width 256, gave these medians in milliseconds over nine windows
+after two warmups. The CPU columns are a two-process CPU job; the card
+columns are one job with the RTX 4080 on gang 0 and HIP `gfx1201` on gang 1.
+
+| Gang (rows) | Mode | Parameter / gradient / dense moment bytes | CPU (ms) | Card (ms) |
+| --- | --- | ---: | ---: | ---: |
+| 0 (32) | Replicated | 393728 / 393728 / 787456 | 22.891 | 5.052 |
+| 0 (32) | ZeRO-2 | 393728 / 295296 / 590592 | 25.297 | 8.221 |
+| 0 (32) | ZeRO-3 | 295296 / 295296 / 590592 | 30.692 | 9.944 |
+| 1 (64) | Replicated | 393728 / 393728 / 787456 | 22.766 | 5.031 |
+| 1 (64) | ZeRO-2 | 393728 / 98432 / 196864 | 25.222 | 8.172 |
+| 1 (64) | ZeRO-3 | 98432 / 98432 / 196864 | 30.667 | 9.941 |
+
+The maximum absolute difference was zero for both stages on both jobs.
+This compares each owner with the corresponding replica in the same job,
+not CPU with GPU. ZeRO-2 checks the **entire** weight on each replica.
+The sums here use the same gang order; a different device doing an update
+need not round identically in general.
+
+These are tensor payloads, including gradients held before the verdict,
+not peak device memory. Allow room for activations, each use's temporary
+gradient, host transfers and the current weight's packed and gathered
+pieces. On this small block ZeRO-2 saved gradient and moment space but
+took longer than replication. It avoided the per-use gathers and replay of
+ZeRO-3. These are default-profile measurements on a shared machine, not a
+throughput prediction for a decoder.
 
 ## Qwen3.5 text on slices
 
@@ -223,6 +314,7 @@ to 64). Read stdout as JSON lines, with slices in slot order:
 
 - **The samples.** A replica takes as many samples in a window as it holds of
   the sample input, so the label the row was derived from also cuts the data.
+  To give a slower device less work, [set replica shares](#set-replica-shares).
   The replicas of a window take theirs one after another from the cursor, and
   `at.samples()` gives every slice and stage of a replica the same range.
   Cutting the sample axis between slices or stages is refused. Slices exchange
@@ -550,6 +642,67 @@ first of them window 38. In F64 the loss of every window was the same.
   job that resumes an epoch with a replica on a card, and the restore of an
   F32 checkpoint in a job or on a CUDA card.
 
+## Set replica shares
+
+Give `clumsy-gang` a job-wide `--setting shares=40:60` to split a window
+between two gangs, in gang order. The
+[replica_shares example](https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-nn/examples/replica_shares.rs)
+uses one slot per gang. Without `shares` it gives every replica equal weight;
+without `devices` it runs on the CPU. Neither setting changes during the job.
+
+In your program, pass the bootstrap from `clumsy_runtime::gang::arrive()`
+and the window size to `clumsy_nn::mesh::replica_samples`. Use the returned
+[`PieceMap`](../tensors/mesh.md) to shard the sample axis along `MeshAxis::Replica`
+before `dry_run`. Give that same input label to `Trainer`. Feed `at.samples()`
+and send back the seeds of the **sum** of local losses. The driver already
+accounts for the actual counts; don't scale the gradients by the shares again.
+
+The setting takes one positive `u32` per gang, not percentages that must
+add to 100. Each cut rounds down the cumulative share: `1:2:2` takes 2, 4
+and 5 of 11 samples. A malformed list, a replica left with no samples or a
+conflicting `--member` setting is refused before the first window, even if
+different shares would round to the same cuts.
+
+To time three devices, put the [CUDA](../backends/cuda.md) and
+[HIP](../backends/hip.md) images for both cards in the directory named by
+[`CLUMSY_KERNEL_IMAGES`](../getting-started/devices.md#select-from-the-environment).
+The device list, like the shares, is in gang order.
+
+```sh
+cargo build --locked -p clumsy-runtime --bin clumsy-gang
+cargo build --locked -p clumsy-nn --features cuda,hip --example replica_shares
+export CLUMSY_DEVICE_LOCK=wait
+target/debug/clumsy-gang --slots 1 --gangs 3 --rendezvous-deadline-ms 300000 \
+  --setting devices=cpu+cuda+hip -- target/debug/examples/replica_shares
+target/debug/clumsy-gang --slots 1 --gangs 3 --rendezvous-deadline-ms 300000 \
+  --setting devices=cpu+cuda+hip --setting shares=1:511:256 -- target/debug/examples/replica_shares
+```
+
+The example repeats a window of 24,576 rows of width 128. It applies the
+same dense F32 projection four times, then trains it with AdamW and dense
+moments. This keeps the single gradient at 64 KiB while giving each replica
+more computation. The loss per row is half the sum of squared outputs.
+
+**Local** runs from binding inputs through forward and backward to the
+device-synchronized gradient, before the replica sum. **Window** times
+`Trainer::step` through device synchronization, including waiting, the sum,
+the verdict and the update. Neither includes generating or uploading the
+input. Each number is a median over nine committed windows after two warm-ups.
+
+| Replica (default Cargo dev profile, one host) | Equal rows | Local (ms) | Window (ms) | `1:511:256` rows | Local (ms) | Window (ms) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 0 · CPU, Ryzen 9 9950X3D2 | 8,192 | 1,216.368 | 1,223.128 | 32 | 5.573 | 9.233 |
+| 1 · CUDA, RTX 4080 (`sm_89`) | 8,192 | 1.553 | 1,222.900 | 16,352 | 2.732 | 9.041 |
+| 2 · HIP, RX 9070 XT (`gfx1201`) | 8,192 | 7.654 | 1,222.872 | 8,192 | 4.322 | 9.144 |
+
+The CPU spent most of the equal window computing while the cards waited.
+Moving 8,160 rows from CPU to CUDA cut the hub's median window from 1,223
+to 9.23 ms. Local work still took about 60% of that shorter window. This
+is a manual split for this block and build, not a recommended ratio for
+other jobs. Changing the cut can change rounding; using shares or spelling
+out **the same cuts** gave identical weights and AdamW moments in the CPU
+F64 test with three gangs of two members.
+
 ## What ends a process
 
 What the program itself gets wrong would go wrong again in another attempt,
@@ -594,7 +747,7 @@ attempt would be let to mark it either.
 
 A process that comes to differ later has diverged and leaves with an ordinary
 error: controls or a version that are no longer the window's. A seal that
-leaves a stored range without an owner also ends the attempt with an
+leaves a stored range or optimizer shard without an owner also ends the attempt with an
 ordinary error, so a new attempt can bring the missing gang back.
 
 ## The log of the windows

@@ -162,17 +162,27 @@ impl Declared {
                 }
                 from = to;
             }
+            // A cut owns the update, not just an intermediate reduction. A
+            // broadcast may replicate its compute view but not its owners.
+            if let Some(axis) = binding
+                .update_shard(&label.layout)
+                .and_then(MeshLayout::replicated_axis)
+            {
+                return Err(InputFault::ReplicatedUpdate(axis));
+            }
         }
         Ok(())
     }
 }
 
 impl InputBinding {
-    // Lower both edges to ordinary steps. The adjoints visit the gradient view first and
-    // return only the pieces of the stored input. Equal layouts add no step to the row.
+    // For ordinary placements, lower both edges so their adjoints visit
+    // the gradient view before returning the stored pieces.
     async fn present(&self, value: &mut MeshValue, storage: &MeshLayout) -> crate::Result<()> {
         let mut from = storage;
-        for to in self.gradient.iter().chain([&self.compute]) {
+        // A ZeRO-2 cut is a return destination, not a forward reshard.
+        let middle = self.gradient.iter().filter(|_| self.update_shard(storage).is_none());
+        for to in middle.chain([&self.compute]) {
             let changed = |&axis: &MeshAxis| slot(from, axis) != slot(to, axis);
             // Free every changing tensor axis before cutting any of them: two mesh axes
             // can trade the tensor axes they cut.

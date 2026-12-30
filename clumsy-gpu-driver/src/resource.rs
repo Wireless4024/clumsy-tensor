@@ -453,13 +453,26 @@ impl<B: GpuBackend> Stream<B> {
     /// registered staging across calls.
     #[cfg(any(feature = "cuda", feature = "hip"))]
     pub async fn clone_htod_async<T: MemoryValue>(self: &Rc<Self>, values: &[T]) -> Result<Buffer<B, T>> {
-        self.clone_htod_staged(values, None).await
+        self.clone_htod_staged(values, |_| Ok(None)).await
+    }
+    #[cfg(any(feature = "cuda", feature = "hip"))]
+    fn staging(
+        self: &Rc<Self>,
+        bytes: usize,
+        slot: Option<crate::HostSlot<B>>,
+    ) -> Result<(crate::TransferPool<B>, Vec<crate::HostSlot<B>>)> {
+        if let Some(slot) = slot {
+            return Ok((slot.pool(), vec![slot]));
+        }
+        let pool = crate::TransferPool::temporary(self.clone(), bytes)?;
+        let lanes = pool.lanes()?;
+        Ok((pool, lanes))
     }
     #[cfg(any(feature = "cuda", feature = "hip"))]
     pub(crate) async fn clone_htod_staged<T: MemoryValue>(
         self: &Rc<Self>,
         values: &[T],
-        pool: Option<&crate::TransferPool<B>>,
+        reserve: impl FnOnce(usize) -> Result<Option<crate::HostSlot<B>>>,
     ) -> Result<Buffer<B, T>> {
         // SAFETY: the allocation is not published until all bytes are initialized
         // by this upload, or a matching captured static upload is reused.
@@ -474,15 +487,7 @@ impl<B: GpuBackend> Stream<B> {
         }
         let bytes = size_of_val(values);
         if bytes != 0 {
-            let temporary;
-            let (pool, mut idle) = match pool {
-                // A retained pool lends one slot, which holds the values or refuses them.
-                Some(pool) => (pool, vec![pool.acquire(bytes)?]),
-                None => {
-                    temporary = crate::TransferPool::temporary(self.clone(), bytes)?;
-                    (&temporary, temporary.lanes()?)
-                }
-            };
+            let (pool, mut idle) = self.staging(bytes, reserve(bytes)?)?;
             // SAFETY: valid MemoryValue values have no padding or uninitialized bytes;
             // this view covers exactly the borrowed input, which DMA never reads:
             // each extent is copied into an owned slot before its upload is submitted.
@@ -624,7 +629,7 @@ impl<B: GpuBackend> Stream<B> {
     pub async unsafe fn download_raw_async(self: &Rc<Self>, source: Buffer<B, u8>, dst: *mut [u8]) -> Result<()> {
         // SAFETY: the caller supplies this source's initialization and the full
         // writable destination required by the shared staged readback path.
-        unsafe { self.download_raw_staged(source, dst, None).await }
+        unsafe { self.download_raw_staged(source, dst, |_| Ok(None)).await }
     }
     /// # Safety
     /// The source initialization and writable destination contract is identical
@@ -634,7 +639,7 @@ impl<B: GpuBackend> Stream<B> {
         self: &Rc<Self>,
         source: Buffer<B, u8>,
         dst: *mut [u8],
-        pool: Option<&crate::TransferPool<B>>,
+        reserve: impl FnOnce(usize) -> Result<Option<crate::HostSlot<B>>>,
     ) -> Result<()> {
         source.check_stream(self)?;
         let bytes = source.len();
@@ -649,15 +654,7 @@ impl<B: GpuBackend> Stream<B> {
                 "host readback during native graph capture is not supported",
             ));
         }
-        let temporary;
-        let (pool, mut idle) = match pool {
-            // A retained pool lends one slot, which holds the source or refuses it.
-            Some(pool) => (pool, vec![pool.acquire(bytes)?]),
-            None => {
-                temporary = crate::TransferPool::temporary(self.clone(), bytes)?;
-                (&temporary, temporary.lanes()?)
-            }
-        };
+        let (pool, mut idle) = self.staging(bytes, reserve(bytes)?)?;
         // One slot's extent is read at a time. With a second slot the read of
         // the next extent runs while this one is copied out of its slot.
         let extent = idle[0].len();

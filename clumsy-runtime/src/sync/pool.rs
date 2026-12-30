@@ -3,10 +3,7 @@ use crate::sync::{
     OwnedPermit,
 };
 use std::{
-    cell::{
-        Cell,
-        RefCell,
-    },
+    cell::RefCell,
     ops::{
         Deref,
         DerefMut,
@@ -24,7 +21,6 @@ struct Inner<T> {
     capacity: usize,
     free: RefCell<Vec<T>>,
     semaphore: LocalSemaphore,
-    peak: Cell<usize>,
 }
 impl<T> Pool<T> {
     pub(crate) fn new(values: impl IntoIterator<Item = T>) -> Self {
@@ -34,18 +30,15 @@ impl<T> Pool<T> {
                 capacity: free.len(),
                 semaphore: LocalSemaphore::new(free.len()),
                 free: RefCell::new(free),
-                peak: Cell::new(0),
             }),
         }
     }
     pub(crate) fn len(&self) -> usize {
         self.inner.capacity
     }
+    #[cfg(test)]
     pub(crate) fn checked_out(&self) -> usize {
         self.len() - self.inner.free.borrow().len()
-    }
-    pub(crate) fn peak_checked_out(&self) -> usize {
-        self.inner.peak.get()
     }
     fn take(&self, permit: OwnedPermit) -> Lease<T> {
         let value = self
@@ -54,15 +47,11 @@ impl<T> Pool<T> {
             .borrow_mut()
             .pop()
             .expect("a semaphore permit reserves a free slot");
-        self.inner.peak.set(self.inner.peak.get().max(self.checked_out()));
         Lease {
             value: Some(value),
             _permit: permit,
             inner: self.inner.clone(),
         }
-    }
-    pub(crate) fn try_acquire(&self) -> Option<Lease<T>> {
-        self.inner.semaphore.try_acquire().map(|permit| self.take(permit))
     }
     pub(crate) async fn acquire(&self) -> Lease<T> {
         let permit = self.inner.semaphore.acquire().await;

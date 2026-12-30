@@ -31,7 +31,8 @@ These columns describe native hosts. The [browser CPU example](https://github.co
 on `wasm32-unknown-unknown` checks F32 construction, multiplication, sum and
 readback with asynchronous inputs. It runs in one Web Worker without shared
 memory or, with atomics and cross-origin isolation, with two additional Rayon
-workers. There is no `mesh` module or dynamic provider in this example.
+workers. The example uses no dynamic provider and nothing of
+[`mesh`](#distributed-values).
 Separately, `Device::webgpu().await?` opens a [browser WebGPU](../backends/wgpu.md#browser-webgpu)
 owner with the `wgpu` feature. For tested cases in the browser rather than
 native backend capabilities, see [browser operation coverage](#browser-operation-coverage).
@@ -839,10 +840,18 @@ a region runs once per coordinate on local tensors. Input ports are a fixed
 array or a boxed slice, as in [Qwen3.5 text training](../training/mesh-training.md#qwen35-text-on-slices).
 Along one mesh axis a
 value is a replica, a shard of one tensor axis, a partial (a contribution to a
-reduction that has not happened yet), or pinned to one index. The operands of
+reduction that has not happened yet), or pinned to one index. A shard's
+`PieceMap` takes explicit cuts or [relative shares](../training/mesh-training.md#set-replica-shares)
+(`PieceMap::from_shares`, one nonempty piece per holder). The operands of
 a built-in step have one dense element type, except that the choice of a
 maximum takes the U32 indices of its candidates beside their values. `silu`, `add`, `mul`
 and `linear` take element types that have a cotangent, so not an index.
+
+On `wasm32-unknown-unknown` the module has the labels, the plans, the regions
+and the in-process `LocalExchange`. A gang is made of processes, so `World` is
+a type without values there, and `GangExchange`, `Seating`, `Decided` and the
+exit-status helpers are left out. This part of the wasm32 build compiles; the
+repository has no browser check for it.
 
 | Operation | Operands along a mesh axis | Result there |
 | --- | --- | --- |
@@ -896,7 +905,10 @@ BNB8 blocks must stay intact in storage but can span compute slices.
 The row derives the backward exchanges for each group of uses that contribute
 in the same layout. Each changed axis takes one all-reduce, all-gather or
 broadcast. A replica shared across both sample and head cuts gets the sum
-across both axes, slices before replicas. The cross-gang limit still applies.
+across both axes, slices before replicas. The [ZeRO MLP](../training/mesh-training.md#shard-weights-across-replicas)
+reduce-scatters each use's partial cotangent to the owners of unequal or
+disjoint pieces. Stage 2 keeps weights replicated and gathers updates on
+commit. Stage 3 gathers named weight shards per use.
 `Run::backward_with` delivers completed input gradients during backward;
 `Run::backward` collects them all.
 
@@ -904,7 +916,7 @@ across both axes, slices before replicas. The cross-gang limit still applies.
 | --- | --- |
 | Reduction kind of a partial | `Sum`, `SumOfSquares`, `WeightedMean` and `MaxWithIndex`. The single-owner operations are under [reductions](#reductions-and-normalization) |
 | `mesh::uniform`, `mesh::normal` | F32, F64, BF16, as a replica, a shard or a pinned value. Never tracked |
-| Hand-off between coordinates | `LocalExchange`: tasks of one thread, bytes copied through host memory. `GangExchange`: the members of a `clumsy_runtime::gang` attempt, one coordinate per slot and one run at a time, little-endian host bytes over the [route](../runtime/gangs.md#how-a-payload-crosses) between two members: memory they share on one address, and bytes otherwise, over framed TCP or, where the program is built for it, a libfabric provider; two members whose cards lend each other memory are the row on card to card below. Between gangs: named inputs broadcast from gang 0 and sums of input cotangents reduced in gang order by [corresponding slots](../tensors/mesh.md#replicas-in-gangs) |
+| Hand-off between coordinates | `LocalExchange`: tasks of one thread, bytes copied through host memory. `GangExchange`: the members of a `clumsy_runtime::gang` attempt, one coordinate per slot and one run at a time, little-endian host bytes over the [route](../runtime/gangs.md#how-a-payload-crosses) between two members: memory they share on one address, and bytes otherwise, over framed TCP or, where the program is built for it, a libfabric provider; two members whose cards lend each other memory are the row on card to card below. Between gangs: named input broadcasts from gang 0, all-gathers of named shards, and input cotangent all-reduces or reduce-scatters in gang order by [corresponding slots](../tensors/mesh.md#replicas-in-gangs) |
 | Where a program's coordinates run | `World::enter`: every coordinate in a process started on its own, one coordinate in each process that takes the invitation of [`clumsy-gang`](../runtime/gangs.md), which has run on one machine, where the gangs of a job of several are the [replicas of the mesh](../tensors/mesh.md#replicas-in-gangs) |
 | Card to card between two members | Linux, CUDA and HIP. `World::enter(mesh, &device)` names the card; a dense, contiguous tensor on it lands in a tensor on the other member's card through memory the two cards lend each other, a chunk of 1 MiB or more at a time, and through host memory otherwise. Where its card lends [memory for it](../runtime/gangs.md#how-a-payload-crosses), a tensor of 4 MiB or more lands there with one copy and keeps that memory lent while it lives. Run with two members on one card of each vendor and between two CUDA cards; HIP links one card only. `World::card_bytes` counts what crossed so and `World::block_bytes` what landed with one copy |
 | Payload accounting | `World::payload_bytes` counts this process's sends and receives inside its gang, including `card_bytes` and host routes. Both ends count each transfer; no framing, control messages or inter-gang traffic |
@@ -929,7 +941,7 @@ across both axes, slices before replicas. The cross-gang limit still applies.
 | `take_allocation_peak()` | Returns `None` | [Peak live allocation bytes](clumsy-gpu-driver.md#cuda-and-hip) on this owner; starts a new interval at the current live total | Returns `None` |
 | [Memory preflight](../models/resource-preflight.md#allocator-aware-gpu-capacity) | Unmeasured or explicit budget | Measured, with eligible driver pool credit, or explicit budget | Unmeasured or explicit budget. Shared per reported PCI address, otherwise per owner |
 | `preload`, raw `launch` and `plan`, `with_module` | No | Yes | No. `DynamicDevice::load_module` instead |
-| Transfer staging cache | None | 32 slots of 64 KiB per device | None |
+| Transfer staging cache | None | [Configurable per execution owner](../kernels/build-configuration.md#ordinary-gpu-transfer-cache), 32 MiB by default, up to half per request | None |
 | Vendor GEMM | No | cuBLASLt, hipBLASLt | No |
 
 `Tensor` is neither `Send` nor `Sync`, and a device owner belongs to its

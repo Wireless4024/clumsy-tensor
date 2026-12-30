@@ -1,6 +1,8 @@
 //! The serialized selection includes excluded parameters. Only active ones own slots.
 use super::*;
 
+pub(super) type MeshStep<'a> = (&'a World, &'a SemanticPlan, MeshCoord, u64);
+
 pub(super) struct Slot<S> {
     pub variable: NamedVar,
     pub state: S,
@@ -36,6 +38,7 @@ pub(super) trait Algorithm<T: OptimizerElement>: Copy + PartialEq + Serialize + 
         parameter: &crate::SelectedParameter,
         variables: &VarBuilder,
         options: Option<AdamWOptions>,
+        shard: Option<(usize, Held)>,
     ) -> Result<(Self::Binding, Self::Plan)>;
     async fn load(
         variable: &NamedVar,
@@ -45,8 +48,17 @@ pub(super) trait Algorithm<T: OptimizerElement>: Copy + PartialEq + Serialize + 
         fresh: bool,
     ) -> Result<Self::Buffers>;
     fn buffers(state: &Self::Buffers) -> impl Iterator<Item = &Tensor>;
+    /// For an update of a replicated weight, the dense moment has the local gradient shape.
+    fn gradient_shard(_: &Self::Buffers) -> Option<&Tensor> {
+        None
+    }
     async fn prepare(&self, slot: &Slot<Self::Buffers>, value: &Tensor, count: u64) -> Result<Self::Update>;
-    async fn apply(slot: &mut Slot<Self::Buffers>, update: Self::Update, spill: Option<&TransferQueue>) -> Result<()>;
+    async fn apply(
+        slot: &mut Slot<Self::Buffers>,
+        update: Self::Update,
+        spill: Option<&TransferQueue>,
+        mesh: Option<MeshStep<'_>>,
+    ) -> Result<()>;
 }
 
 // AdamW requires a real options object. The other records have no such field,
@@ -170,7 +182,8 @@ where
         schedules: StepSchedules<T>,
         variables: VarBuilder,
         requested: Option<AdamWOptions>,
-        seat: bool,
+        // A seat may have no updates, or own cuts of otherwise replicated parameters.
+        mut seat: Option<BTreeMap<&str, (usize, Held)>>,
     ) -> Result<Self> {
         let name = C::NAME;
         reject_capture()?;
@@ -181,7 +194,7 @@ where
         let selection = C::select(&parameters)?;
         let retained = selection.as_ref().unwrap_or(&parameters);
         ensure!(
-            seat || retained.active_len() != 0,
+            seat.is_some() || retained.active_len() != 0,
             "{name} requires a nonempty active parameter selection"
         );
         ensure!(
@@ -198,7 +211,8 @@ where
         let mut bindings = Vec::with_capacity(selected.len());
         let mut active = Vec::with_capacity(retained.active_len());
         for p in selected {
-            let (binding, plan) = C::bind(p, &variables, options)?;
+            let shard = seat.as_mut().and_then(|shards| shards.remove(p.name()));
+            let (binding, plan) = C::bind(p, &variables, options, shard)?;
             if binding.policy().enabled {
                 let value = p.variable().tensor();
                 ensure!(
@@ -372,7 +386,7 @@ where
                 batch.updates[position] = Some(self.prepare(&batch, gradient).await?);
             }
         }
-        self.commit(batch, None).await
+        self.commit(batch, None, None).await
     }
 
     pub fn batch(&self, record: Record<T, C, B>, controls: StepControls<T>) -> Batch<T, C, B, C::Update> {
@@ -389,9 +403,10 @@ where
         let slot = &self.slots[position];
         let name = C::NAME;
         let parameter = slot.variable.tensor();
+        let target = C::gradient_shard(&slot.state).unwrap_or(parameter);
         let declared = self.bindings[slot.index].gradient_dtype();
         ensure!(
-            value.layout().dims().eq(parameter.layout().dims()),
+            value.layout().dims().eq(target.layout().dims()),
             "{name} gradient shape mismatch for {}",
             slot.variable.name()
         );
@@ -425,8 +440,17 @@ where
     }
 
     // Even a compute-only seat advances its clock on a committed window.
-    pub async fn commit(&mut self, batch: Batch<T, C, B, C::Update>, spill: Option<&TransferQueue>) -> Result<usize> {
+    pub async fn commit(
+        &mut self,
+        batch: Batch<T, C, B, C::Update>,
+        spill: Option<&TransferQueue>,
+        mesh: Option<MeshStep<'_>>,
+    ) -> Result<usize> {
         reject_capture()?;
+        ensure!(
+            mesh.is_some() || self.slots.iter().all(|slot| C::gradient_shard(&slot.state).is_none()),
+            "sharded updates of replicated weights require a mesh Trainer"
+        );
         let Batch {
             mut record,
             controls,
@@ -453,7 +477,7 @@ where
         self.variables.set_metadata(C::KEY, &record)?;
         for (slot, update) in self.slots.iter_mut().zip(updates) {
             if let Some(update) = update {
-                C::apply(slot, update, spill).await?;
+                C::apply(slot, update, spill, mesh).await?;
             }
         }
         record.in_progress = false;

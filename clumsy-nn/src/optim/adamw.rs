@@ -14,7 +14,13 @@ enum Moments {
     Dense { first: TensorMut, second: TensorMut },
     Bnb8(Bnb8Moments),
 }
+pub(super) struct Plan {
+    blocks: Option<(Held, Held)>,
+    shard: Option<(usize, Held)>,
+}
 pub(super) struct Buffers {
+    /// Input and update ranges when the weight itself stays replicated (ZeRO-2).
+    shard: Option<(usize, Held)>,
     moments: Moments,
     master: Option<TensorMut>,
 }
@@ -136,7 +142,7 @@ impl<T: OptimizerElement + Serialize + DeserializeOwned> AdamW<T> {
         options: AdamWOptions,
         variables: VarBuilder,
     ) -> Result<Self> {
-        State::new(parameters, config, schedules, variables, Some(options), false)
+        State::new(parameters, config, schedules, variables, Some(options), None)
             .await
             .map(Self)
     }
@@ -150,10 +156,68 @@ impl<T: OptimizerElement + Serialize + DeserializeOwned> AdamW<T> {
         options: AdamWOptions,
         variables: VarBuilder,
     ) -> Result<Self> {
-        State::new(parameters, config, schedules, variables, Some(options), true)
+        State::new(
+            parameters,
+            config,
+            schedules,
+            variables,
+            Some(options),
+            Some(BTreeMap::new()),
+        )
+        .await
+        .map(Self)
+    }
+
+    /// Build a seat's optimizer from the training row. A ZeRO-2 weight stays
+    /// in the model; only its update ranges get moments. Use [`MomentPolicy::Dense`]
+    /// and [`MasterWeights::Parameter`] for these weights. Each cut needs an
+    /// active updater. Step through [`crate::mesh::Trainer`] so that every
+    /// replica receives the committed ranges.
+    pub async fn for_mesh(
+        parameters: Parameters,
+        config: AdamWConfig<T>,
+        schedules: StepSchedules<T>,
+        options: AdamWOptions,
+        variables: VarBuilder,
+        plan: &SemanticPlan,
+        coord: MeshCoord,
+    ) -> Result<Self> {
+        plan.mesh().check(coord)?;
+        let mut shards = BTreeMap::new();
+        for input in 0..plan.inputs() {
+            if let Some(shard) = plan.update_shard(input)
+                && shard.layout.holds(coord)
+            {
+                let name = &*plan.binding(input).unwrap().name;
+                ensure!(
+                    parameters.get(name)?.options().enabled,
+                    "no updater for {name} at {coord}"
+                );
+                shards.insert(name, (input, crate::mesh::held(&shard, coord)?));
+            }
+        }
+        State::new(parameters, config, schedules, variables, Some(options), Some(shards))
             .await
             .map(Self)
     }
+
+    pub(crate) fn check_shard(&self, name: &str, plan: &SemanticPlan, coord: MeshCoord, input: usize) -> Result<()> {
+        let asked = plan
+            .update_shard(input)
+            .map(|label| crate::mesh::held(&label, coord))
+            .transpose()?;
+        let held = self
+            .0
+            .position(name)
+            .ok()
+            .and_then(|i| self.0.slots[i].state.shard.as_ref());
+        ensure!(
+            held.map(|(i, h)| (*i, h)) == asked.as_ref().map(|h| (input, h)),
+            "optimizer and plan disagree about the update ranges of {name} at {coord}"
+        );
+        Ok(())
+    }
+
     pub(crate) fn record_key(&self) -> String {
         self.0.variables.path(AdamWConfig::<T>::KEY)
     }
@@ -292,8 +356,8 @@ impl<T: OptimizerElement + Serialize + DeserializeOwned> AdamW<T> {
             .map(|(slot, _)| slot.variable.name())
     }
 
-    pub(crate) async fn commit(&mut self, step: PreparedStep<T>) -> Result<usize> {
-        self.0.commit(step.batch, step.spill.as_ref()).await
+    pub(crate) async fn commit(&mut self, step: PreparedStep<T>, mesh: Option<state::MeshStep<'_>>) -> Result<usize> {
+        self.0.commit(step.batch, step.spill.as_ref(), mesh).await
     }
 }
 
@@ -312,7 +376,7 @@ impl<T: OptimizerElement + Serialize + DeserializeOwned> Algorithm<T> for AdamWC
         "master",
     ];
     type Binding = Binding;
-    type Plan = Option<(Held, Held)>;
+    type Plan = Plan;
     type Buffers = Buffers;
     type Update = (Tensor, Prepared<T>);
     controls!();
@@ -325,6 +389,7 @@ impl<T: OptimizerElement + Serialize + DeserializeOwned> Algorithm<T> for AdamWC
         p: &crate::SelectedParameter,
         variables: &VarBuilder,
         options: Option<AdamWOptions>,
+        shard: Option<(usize, Held)>,
     ) -> Result<(Binding, Self::Plan)> {
         let options = options.expect("AdamW storage options");
         let variable = p.variable();
@@ -335,6 +400,10 @@ impl<T: OptimizerElement + Serialize + DeserializeOwned> Algorithm<T> for AdamWC
             .supports_optimizer_state(T::DTYPE, clumsy_tensor::OptimizerStateFormat::Bnb8);
         let moment_format = options.moments.resolve(variable, bnb8_supported);
         let encoded = matches!(moment_format, MomentFormat::Bnb8 { .. });
+        ensure!(
+            shard.is_none() || (!encoded && options.master_weights == MasterWeights::Parameter),
+            "a replicated weight with a sharded update needs dense AdamW moments and no master copy"
+        );
         // Validate cuts before publishing a record. Only the physical buffers
         // carry local ranges; every owner writes the same whole-value binding.
         let blocks = if policy.enabled && encoded {
@@ -381,14 +450,14 @@ impl<T: OptimizerElement + Serialize + DeserializeOwned> Algorithm<T> for AdamWC
                     .transpose()?,
                 policy,
             },
-            blocks,
+            Plan { blocks, shard },
         ))
     }
 
     async fn load(
         variable: &NamedVar,
         binding: &Binding,
-        blocks: Self::Plan,
+        Plan { blocks, shard }: Self::Plan,
         variables: &VarBuilder,
         fresh: bool,
     ) -> Result<Buffers> {
@@ -403,8 +472,9 @@ impl<T: OptimizerElement + Serialize + DeserializeOwned> Algorithm<T> for AdamWC
             }
             anyhow::Ok(buffer)
         };
-        let shape: Box<[_]> = variable.tensor().layout().dims().collect();
-        let dense = |suffix| buffer(suffix, T::DTYPE, &shape, variable.held());
+        let held = shard.as_ref().map(|(_, held)| held).or(variable.held());
+        let shape = held.map_or_else(|| variable.tensor().layout().dims().collect(), Held::dims);
+        let dense = |suffix| buffer(suffix, T::DTYPE, &shape, held);
         let moments = match &binding.moment_format {
             MomentFormat::Dense => Moments::Dense {
                 first: dense("first_moment").await?,
@@ -438,7 +508,15 @@ impl<T: OptimizerElement + Serialize + DeserializeOwned> Algorithm<T> for AdamWC
         } else {
             None
         };
-        Ok(Buffers { moments, master })
+        Ok(Buffers { shard, moments, master })
+    }
+
+    fn gradient_shard(state: &Buffers) -> Option<&Tensor> {
+        state.shard.as_ref()?;
+        let Moments::Dense { first, .. } = &state.moments else {
+            unreachable!("sharded updates require dense moments")
+        };
+        Some(first.as_tensor())
     }
 
     fn buffers(state: &Buffers) -> impl Iterator<Item = &Tensor> {
@@ -453,10 +531,23 @@ impl<T: OptimizerElement + Serialize + DeserializeOwned> Algorithm<T> for AdamWC
     }
 
     async fn prepare(&self, slot: &Slot<Buffers>, value: &Tensor, count: u64) -> Result<Self::Update> {
-        let value = match &slot.state.moments {
-            Moments::Dense { .. } => clumsy_tensor::optim::prepare_gradient::<T>(slot.variable.tensor(), value).await?,
-            Moments::Bnb8(_) => {
-                clumsy_tensor::no_grad(async {
+        match &slot.state.moments {
+            Moments::Dense { first, second } => {
+                let update = AdamWUpdate::new(self, count)?;
+                let parameter = slot.variable.mutable();
+                if slot.state.shard.is_some() {
+                    let value = update.prepare_shard(&parameter, first, second, value).await?;
+                    return Ok((value, Prepared::Dense(update)));
+                }
+                let value = clumsy_tensor::optim::prepare_gradient::<T>(slot.variable.tensor(), value).await?;
+                if slot.state.master.is_some() {
+                    clumsy_tensor::optim::validate_dense_state::<T>(&parameter, &[first, second], &value)?;
+                }
+                update.validate(slot.state.master.as_ref().unwrap_or(&parameter), first, second, &value)?;
+                Ok((value, Prepared::Dense(update)))
+            }
+            Moments::Bnb8(moments) => {
+                let value = clumsy_tensor::no_grad(async {
                     let value = if matches!(value.dtype(), DType::F32 | DType::BF16) {
                         value.detach()
                     } else {
@@ -464,32 +555,19 @@ impl<T: OptimizerElement + Serialize + DeserializeOwned> Algorithm<T> for AdamWC
                     };
                     value.contiguous().await
                 })
-                .await?
-            }
-        };
-        let update = match &slot.state.moments {
-            Moments::Dense { first, second } => {
-                let update = AdamWUpdate::new(self, count)?;
-                let parameter = slot.variable.mutable();
-                if slot.state.master.is_some() {
-                    clumsy_tensor::optim::validate_dense_state::<T>(&parameter, &[first, second], &value)?;
-                }
-                update.validate(slot.state.master.as_ref().unwrap_or(&parameter), first, second, &value)?;
-                Prepared::Dense(update)
-            }
-            Moments::Bnb8(moments) => {
+                .await?;
                 let update = Bnb8AdamWUpdate::new(self, count)?;
                 update.validate(&slot.variable.mutable(), slot.state.master.as_ref(), moments, &value)?;
-                Prepared::Bnb8(update)
+                Ok((value, Prepared::Bnb8(update)))
             }
-        };
-        Ok((value, update))
+        }
     }
 
     async fn apply(
         slot: &mut Slot<Buffers>,
         (gradient, update): Self::Update,
         spill: Option<&TransferQueue>,
+        mesh: Option<state::MeshStep<'_>>,
     ) -> Result<()> {
         let device = slot.variable.tensor().device();
         let gradient = &if gradient.device() == device {
@@ -501,7 +579,13 @@ impl<T: OptimizerElement + Serialize + DeserializeOwned> Algorithm<T> for AdamWC
         };
         match (update, &mut slot.state.moments) {
             (Prepared::Dense(update), Moments::Dense { first, second }) => {
-                if let Some(master) = &mut slot.state.master {
+                if let Some((input, _)) = slot.state.shard {
+                    let (world, plan, coord, pass) = mesh.expect("checked before mutation");
+                    let mut part = plan.pack_update(input, coord, slot.variable.tensor()).await?;
+                    update.apply(&mut part, first, second, gradient).await?;
+                    let whole = world.gather_update(pass, plan, coord, input, &part).await?;
+                    slot.variable.mutable().set(&whole).await?;
+                } else if let Some(master) = &mut slot.state.master {
                     update.apply(master, first, second, gradient).await?;
                     clumsy_tensor::no_grad(async {
                         slot.variable
@@ -566,7 +650,7 @@ async fn spilled_view_leaves_room_for_an_exact_fit() -> Result<()> {
     adam.stage(&mut step, adam.admit("small", &small)?, &mut budget).await?;
     assert_eq!(step.gradient_bytes(), GradientBytes { host: 8, gpu: 8 });
     assert_eq!(adam.step_count()?, 0);
-    assert_eq!(adam.commit(step).await?, 2);
+    assert_eq!(adam.commit(step, None).await?, 2);
     // With beta1 zero the first moment records the exact gradient applied.
     for (name, expected) in [("view", [2f32, 3.]), ("small", [4., 5.])] {
         let first = adam.moments(name)?.0.to_device(&Device::Cpu).await?;

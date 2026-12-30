@@ -66,13 +66,10 @@ Tensor handle and does not wait for prior work.
 | `device.cooperate().await` | A CPU scheduling checkpoint has completed; GPU owners complete immediately without waiting for submitted work. |
 | `device.synchronize().await` | Work up to the recorded stream point has completed. |
 
-Small constructor uploads, existing-allocation writes, readbacks and CUDA binary
-layout tables share 32 registered 64 KiB host slots per GPU owner. The slots remain warm
-until that owner is released; larger transfers or requests beyond the slot limit
-use temporary staging, except that `bytes::to_le_bytes` and
-`bytes::read_le_bytes` have the card write a contiguous value straight into the
-buffer they return. Admission for resident models and image phases reserves
-the 2 MiB retained capacity once per distinct execution owner.
+Constructor uploads, existing-allocation writes, readbacks and CUDA binary
+layout tables lease independent regions from a registered mapping per GPU
+owner. Admission reserves its [configured capacity](../kernels/build-configuration.md#ordinary-gpu-transfer-cache)
+once per distinct owner. A cache miss never waits on another caller's lease.
 See [borrowed transfers](../runtime/completion.md#borrowed-transfers) for the
 driver APIs and cancellation lifetime rules.
 

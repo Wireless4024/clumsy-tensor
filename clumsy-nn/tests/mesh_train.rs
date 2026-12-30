@@ -54,11 +54,14 @@ use clumsy_runtime::gang::{
 };
 use clumsy_runtime::time::sleep;
 use clumsy_tensor::mesh::{
+    ExchangeEntry,
     MeshCoord,
     MeshLayout,
     MeshShape,
     PieceMap,
     SemanticPlan,
+    Spread,
+    ValueId,
     ValueLabel,
     World,
     dry_run,
@@ -164,6 +167,10 @@ struct Asked {
     forgets: bool,
     /// Give each gang its own rows of the scale instead of a copy.
     shard_scale: bool,
+    /// Split only updates, leaving a copy of the weights on each replica.
+    zero2: bool,
+    /// Split every weight along the replica axis, independently of samples.
+    zero3: bool,
     /// The learning rate of the optimizer at the last coordinate before its first step and
     /// after it. The others take 1e-2 at every step.
     rates: Option<[f64; 2]>,
@@ -214,6 +221,8 @@ struct Asked {
     unlogged: bool,
     /// The sample a driver that keeps nothing starts at.
     starts: Option<u64>,
+    /// A cut from the job's shares or one supplied by hand.
+    samples: Option<Arc<PieceMap>>,
     /// Whether the driver is told of other counts of samples than the row was derived for.
     miscounts: bool,
     /// The device every coordinate of the process holds its values on and computes on, which
@@ -365,7 +374,10 @@ async fn train<T: Real>(world: &World, asked: &Asked, until: Position, replay: V
     // An axis of one holder is left whole.
     let cut = |extent: u32, cuts: &'static [usize]| if extent == 1 { &[][..] } else { cuts };
     let pieces = |cuts| PieceMap::new(SAMPLES, 1, cut(replicas, cuts), &holders(replicas), replicas);
-    let samples = Arc::new(pieces(if replicas == 2 { &[2] } else { &[1, 3] })?);
+    let samples = match &asked.samples {
+        Some(map) => map.clone(),
+        None => Arc::new(pieces(if replicas == 2 { &[2] } else { &[1, 3] })?),
+    };
     let inner = Arc::new(PieceMap::new(INNER, 1, cut(slices, &[2]), &holders(slices), slices)?);
     // What the driver is told the replicas take, which a program may get wrong.
     let counted = match asked.miscounts {
@@ -375,6 +387,38 @@ async fn train<T: Real>(world: &World, asked: &Asked, until: Position, replay: V
     let labels = labels(mesh, &samples, &inner, T::DTYPE);
     let counted = counted.unwrap_or_else(|| labels[0].clone());
     let mut declared = replicated(&labels);
+    if asked.zero2 || asked.zero3 {
+        // The width is cut 2:1:1, including disjoint ranges on replica 0.
+        // Only slice 0 updates scale: other slices borrow it by broadcast.
+        let pieces = Arc::new(PieceMap::new(WIDTH, 1, &[1, 2, 3], &[0, 1, 2, 0], replicas)?);
+        for input in 1..5 {
+            let compute = labels[input].layout.clone();
+            let split = Spread::Shard {
+                tensor_axis: usize::from(CUT[input] == Some(0)),
+                pieces: pieces.clone(),
+            };
+            let replica = if input == 1 {
+                MeshLayout::at(mesh, MeshCoord::ORIGIN)?.across(REPLICA, Spread::Replica)?
+            } else {
+                compute.clone()
+            };
+            let (storage, gradient) = if asked.zero2 {
+                (replica.clone(), replica.across(REPLICA, split)?)
+            } else {
+                (
+                    replica.across(REPLICA, split.clone())?,
+                    compute.clone().across(REPLICA, split)?,
+                )
+            };
+            let weight = mesh::Parameter {
+                name: NAMES[input].into(),
+                dims: DIMS[input].into(),
+                dtype: T::DTYPE,
+                policy: ParameterPolicy::default(),
+            };
+            declared[input] = weight.place(storage, Some(gradient), compute)?.declared();
+        }
+    }
     if asked.shard_scale {
         // Scale and samples have matching rows. Gathering columns within a
         // gang requires no exchange that would notice a missing row owner.
@@ -398,12 +442,20 @@ async fn train<T: Real>(world: &World, asked: &Asked, until: Position, replay: V
         declared[4].binding = None;
     }
     let plan: Rc<SemanticPlan> = Rc::new(dry_run(mesh, declared, block).await?);
+    if asked.zero2 || asked.zero3 {
+        let gathers = plan
+            .forward_entries()
+            .iter()
+            .filter(|e| matches!(e, ExchangeEntry::Gather { .. }));
+        assert_eq!(gathers.count(), if asked.zero3 { NAMES.len() - 1 } else { 0 });
+    }
     world.agree(&plan).await?;
 
     let coords = world.coords();
     let (mut models, mut seats) = (Vec::new(), Vec::new());
     for coord in coords.iter() {
         let wholes: Vec<_> = (1..5)
+            .filter(|&input| plan.values()[input].label.layout.holds(*coord))
             .map(|input| {
                 let label = &plan.values()[input].label;
                 let held = clumsy_nn::mesh::held(label, *coord).unwrap();
@@ -458,7 +510,8 @@ async fn train<T: Real>(world: &World, asked: &Asked, until: Position, replay: V
             moments: MomentPolicy::Dense,
             ..Default::default()
         };
-        let mut adam = AdamW::<T>::new_with_options(model.parameters(), config(), schedules, options, state).await?;
+        let mut adam =
+            AdamW::<T>::for_mesh(model.parameters(), config(), schedules, options, state, &plan, *coord).await?;
         if asked.ahead && odd {
             let nothing = async |parameter: &NamedVar| {
                 let dims: Vec<usize> = parameter.tensor().layout().dims().collect();
@@ -611,6 +664,14 @@ async fn train<T: Real>(world: &World, asked: &Asked, until: Position, replay: V
             outputs.borrow_mut().push((taken.clone(), values));
         }
         at.backward(run, [Some(output.clone())], 0).await?;
+        if asked.zero2 || asked.zero3 {
+            let expected: usize = (1..5)
+                .filter_map(|input| plan.cotangent(ValueId(input))?.local_dims(coord))
+                .map(|dims| dims.iter().product::<usize>() * size_of::<T>())
+                .sum();
+            let bytes = at.gradient_bytes();
+            assert_eq!(bytes.host + bytes.gpu, expected);
+        }
         if observe {
             assert!(at.gradient_bytes().host > 0, "no reduced gradient before the verdict");
         }
@@ -630,7 +691,7 @@ async fn train<T: Real>(world: &World, asked: &Asked, until: Position, replay: V
     let mut settled = Vec::new();
     loop {
         while let Some(window) = trainer.step(until, &plan, &each).await? {
-            if asked.shard_scale && window.verdict == Decision::Void {
+            if (asked.shard_scale || asked.zero2 || asked.zero3) && window.verdict == Decision::Void {
                 lost_shard.set(true);
             }
             let loss = window.loss.map(|(sum, count)| (sum.to_bits(), count));
@@ -712,8 +773,12 @@ async fn train<T: Real>(world: &World, asked: &Asked, until: Position, replay: V
     }
     world.finish().await?;
     let mut parameters = Vec::new();
-    for ((_, model), seat) in models.iter().zip(trainer.seats()) {
-        for name in &NAMES[1..] {
+    for ((coord, model), seat) in models.iter().zip(trainer.seats()) {
+        for (input, name) in NAMES.iter().enumerate().skip(1) {
+            if !plan.values()[input].label.layout.holds(*coord) {
+                assert!(!model.contains(name)?);
+                continue;
+            }
             // What a process trains stays on the device it was named.
             let host = matches!(model.get(name)?.device(), clumsy_tensor::DeviceRef::Cpu);
             anyhow::ensure!(
@@ -1025,6 +1090,8 @@ fn a_member_of_a_job_that_trains() {
             after_backward: world.setting("after_backward").is_some(),
             forgets: world.setting("forgets").is_some(),
             shard_scale: world.setting("shard_scale").is_some(),
+            zero2: world.setting("zero2").is_some(),
+            zero3: world.setting("zero3").is_some(),
             log: world.setting("log").map(PathBuf::from),
             checkpoints: world.setting("checkpoint").map_or_else(Vec::new, numbers),
             leads: world.setting("leads").is_some(),
@@ -1036,6 +1103,10 @@ fn a_member_of_a_job_that_trains() {
             // Only the last member of that incarnation is slow.
             slow: world.setting("slow").is_some() && bootstrap.gang.incarnation == 4 && bootstrap.slot == 1,
             unrecorded: world.setting("unrecorded").is_some(),
+            samples: world
+                .setting("shares")
+                .map(|_| mesh::replica_samples(&bootstrap, SAMPLES).map(Arc::new))
+                .transpose()?,
             miscounts: strays || world.setting("counts").is_some_and(|counts| numbers(counts)[0] == gang),
             lingers: world.setting("lingers").map(|lingers| numbers(lingers)[0]),
             poison,
@@ -1080,7 +1151,15 @@ fn job(name: &str, settings: &[(&str, String)], restarts: u32) -> (End, PathBuf)
 
 /// A [`job`] whose waits on a peer have the deadline `pass_deadline`.
 fn job_within(name: &str, settings: &[(&str, String)], restarts: u32, pass_deadline: Duration) -> (End, PathBuf) {
-    job_traced(name, settings, restarts, pass_deadline, Box::default(), None)
+    job_traced(
+        name,
+        settings,
+        restarts,
+        pass_deadline,
+        Box::default(),
+        None,
+        Default::default(),
+    )
 }
 
 /// A [`job`] whose member in slot 0 of each gang holds at `point` whenever it passes it. The
@@ -1128,7 +1207,15 @@ fn job_holding(name: &str, settings: &[(&str, String)], restarts: u32, point: &s
     let pass_deadline = Duration::from_secs(60);
     let ended = {
         let _done = Done(done);
-        job_traced(name, settings, restarts, pass_deadline, [holds].into(), Some(&trace))
+        job_traced(
+            name,
+            settings,
+            restarts,
+            pass_deadline,
+            [holds].into(),
+            Some(&trace),
+            Default::default(),
+        )
     };
     watcher.join().unwrap();
     ended
@@ -1167,6 +1254,7 @@ fn job_traced(
     pass_deadline: Duration,
     holds: Box<[Hold]>,
     trace: Option<&std::path::Path>,
+    members: [Entries; 2],
 ) -> (End, PathBuf) {
     let seen = scratch(&format!("seen-{name}"));
     let mut all = vec![("seen", seen.to_str().unwrap().to_owned())];
@@ -1179,7 +1267,7 @@ fn job_traced(
         rendezvous_deadline: Duration::from_secs(if cards { 300 } else { 60 }),
         pass_deadline,
         settings: Entries::new(all).unwrap(),
-        members: vec![Entries::default(); 2].into(),
+        members: members.into(),
         gangs: settings
             .iter()
             .find(|(key, _)| *key == "gangs")
@@ -1371,9 +1459,17 @@ fn one_window_protocol_counts_each_sample_once() {
 #[test]
 fn the_gangs_of_a_job_train_what_a_process_alone_trains() {
     let (logs, own) = (scratch("job-log"), scratch("own-log"));
-    let (ended, seen) = job("job", &[("log", logs.to_str().unwrap().to_owned())], 0);
+    // The job takes 3, 1 and 2 samples by share; the reference cuts at 3 and 4.
+    let settings = [
+        ("log", logs.to_str().unwrap().to_owned()),
+        ("shares", "30:10:20".to_owned()),
+        ("observe", String::new()),
+    ];
+    let (ended, seen) = job("job", &settings, 0);
     assert_eq!(ended, End::Finished);
     let asked = Asked {
+        samples: Some(Arc::new(PieceMap::new(SAMPLES, 1, &[3, 4], &[0, 1, 2], 3).unwrap())),
+        shows: Shows::Windows,
         log: Some(own.clone()),
         ..Default::default()
     };
@@ -1400,6 +1496,37 @@ fn the_gangs_of_a_job_train_what_a_process_alone_trains() {
         window.sealed = [].into();
     }
     assert_eq!(theirs.windows, ours.windows);
+}
+
+#[test]
+fn a_job_refuses_empty_or_disputed_shares_before_training() {
+    // Even 11:10:9 would put both cuts in the same places as 1:1:1.
+    let different = Entries::new([("shares", "11:10:9")]).unwrap();
+    for (shares, second, cause) in [
+        ("1:10:10", Entries::default(), "holder 0"),
+        ("1:1:1", different, "whole job"),
+    ] {
+        let logs = scratch("shares-log");
+        let settings = [
+            ("log", logs.to_str().unwrap().to_owned()),
+            ("shares", shares.to_owned()),
+        ];
+        let (ended, seen) = job_traced(
+            "shares",
+            &settings,
+            0,
+            Duration::from_secs(60),
+            Box::default(),
+            None,
+            [Entries::default(), second],
+        );
+        let End::Refused { gang, slot } = ended else {
+            panic!("{shares}: {ended:?}");
+        };
+        let told = said(&seen, gang, slot);
+        assert!(told.contains(cause), "{shares}: {told}");
+        assert!(!log_path(&logs, 1).exists());
+    }
 }
 
 #[test]
@@ -1442,6 +1569,86 @@ fn the_gangs_that_stand_train_on_without_a_gang_that_is_lost() {
     let replayed = alone(Asked::default(), UNTIL, vec![log]).unwrap();
     assert_eq!(verdicts(&replayed), [Commit, Void, Commit, Commit, Commit]);
     agree(&seen, &[0, 2], &replayed, false);
+}
+
+#[test]
+fn zero2_skips_without_publishing_any_update() {
+    let asked = Asked {
+        zero2: true,
+        poison: 7..8,
+        shows: Shows::Windows,
+        ..Default::default()
+    };
+    let left = alone(asked, Position { version: 2, ..UNTIL }, Vec::new()).unwrap();
+    assert_eq!(verdicts(&left), [Commit, Skip, Commit]);
+    assert_eq!(left.held[0], left.held[1]);
+    assert_ne!(left.held[1], left.held[2]);
+}
+
+#[test]
+fn zero2_gangs_resume_as_replicas_with_the_same_weights_and_moments() {
+    resume_as_replicas("zero2");
+}
+
+#[test]
+fn zero3_gangs_resume_as_replicas_with_the_same_weights_and_moments() {
+    resume_as_replicas("zero3");
+}
+
+fn resume_as_replicas(stage: &str) {
+    let kept = scratch(&format!("{stage}-kept"));
+    let settings = [
+        ("log", kept.to_str().unwrap().to_owned()),
+        (stage, String::new()),
+        ("checkpoint", "2".to_owned()),
+        ("until", "2".to_owned()),
+    ];
+    let (end, seen) = job(stage, &settings, 0);
+    assert_eq!(end, End::Finished, "{}", said(&seen, 0, 0));
+    let checkpoint = Checkpoint::latest(&kept).unwrap().unwrap();
+    let mut parts = Vec::new();
+    for gang in 0..3 {
+        for slice in 0..2 {
+            let left = member(&seen, gang, slice);
+            assert_eq!(left.saved[0].2.as_deref().unwrap(), checkpoint.token());
+            parts.push(left.held[0][0].clone());
+        }
+    }
+    assert_eq!(*checkpoint.digest(), *digest(&parts.iter().collect::<Vec<_>>()));
+    let run = |log| {
+        alone(
+            Asked {
+                log,
+                shows: Shows::Windows,
+                ..Default::default()
+            },
+            UNTIL,
+            Vec::new(),
+        )
+        .unwrap()
+    };
+    let replicated = run(None);
+    let resumed = run(Some(kept));
+    // Every seat restores the named AdamW slots from all six owners, then
+    // trains another two steps. Compare the entire state, including counters.
+    assert_eq!(resumed.held, replicated.held[1..]);
+}
+
+#[test]
+fn zero2_losing_an_owner_before_forward_prevents_the_next_row() {
+    lose_owner("zero2");
+}
+
+#[test]
+fn zero3_losing_an_owner_before_forward_prevents_the_next_row() {
+    lose_owner("zero3");
+}
+
+fn lose_owner(stage: &str) {
+    let settings = [(stage, String::new()), ("dies", "1:1:1".to_owned())];
+    let (end, seen) = job(&format!("lost-{stage}"), &settings, 0);
+    let cause = said(&seen, 0, 0);
+    assert!(cause.contains("no remaining owner of scale"), "{end:?}: {cause}");
 }
 
 #[test]
@@ -1812,7 +2019,15 @@ fn a_gang_that_is_slow_in_one_slot_when_it_is_taken_back_is_lost_alone() {
         slot: Some(1),
         lasts: None,
     };
-    let (ended, seen) = job_traced("slow", &settings, 2, Duration::from_secs(3), [holds].into(), None);
+    let (ended, seen) = job_traced(
+        "slow",
+        &settings,
+        2,
+        Duration::from_secs(3),
+        [holds].into(),
+        None,
+        Default::default(),
+    );
     assert_eq!(ended, End::Finished);
     // The window is void at the deadline, and the gang is all that is lost: the gangs that
     // stood go on under the same epoch, and the next incarnation comes back later.

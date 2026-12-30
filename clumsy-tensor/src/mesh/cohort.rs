@@ -14,6 +14,7 @@ use clumsy_runtime::gang::{
     Outcome,
     Publisher,
     Relay,
+    Shards,
     Spoke,
     Verdict,
     Window,
@@ -31,8 +32,11 @@ use super::{
     MeshCoord,
     OpClass,
     SemanticPlan,
+    Spread,
     Transition,
+    ValueLabel,
     exit_status,
+    transit,
 };
 use crate::bytes::{
     from_le_bytes,
@@ -75,6 +79,14 @@ enum Part {
 }
 
 impl Part {
+    async fn shards(&self, window: &Window, entry: u32, shards: Shards<'_>) -> io::Result<Vec<Vec<u8>>> {
+        match self {
+            Self::Publisher(hub) => hub.shards(window, entry, shards).await,
+            Self::Relay(hub) => hub.shards(window, entry, shards).await,
+            Self::Spoke(spoke) => spoke.shards(window, entry, shards).await,
+        }
+    }
+
     async fn agree(&self, what: &str, ours: &[u8]) -> io::Result<()> {
         match self {
             Self::Publisher(hub) => hub.agree(what, ours).await,
@@ -84,8 +96,15 @@ impl Part {
     }
 }
 
+pub(super) enum Partition {
+    Gather,
+    ReduceScatter,
+    /// Gather the stepped ranges after the verdict, not speculative weights.
+    Publish,
+}
+
 /// In one gang every payload follows its gang route. With several, gang `g` runs replica
-/// `g`, and the runtime reduces input cotangents between corresponding slots in a window.
+/// `g`. Corresponding slots exchange named weights and sum input cotangents in a window.
 pub(super) struct CohortExchange {
     gang: GangExchange,
     /// With several gangs, check mesh and build between gangs as well as inside each one.
@@ -96,6 +115,8 @@ pub(super) struct CohortExchange {
     plans: RefCell<Vec<[u8; 32]>>,
     /// The window that is open.
     window: RefCell<Option<Rc<Window>>>,
+    /// The seal used for distributing stepped ranges, only until the next window.
+    committed: RefCell<Option<Rc<Window>>>,
 }
 
 impl CohortExchange {
@@ -106,6 +127,7 @@ impl CohortExchange {
             part: OnceCell::new(),
             plans: RefCell::default(),
             window: RefCell::default(),
+            committed: RefCell::default(),
         }
     }
 
@@ -195,6 +217,7 @@ impl CohortExchange {
             return Err(refused("the member in slot 0 of gang 0 opens the windows of a job"));
         };
         self.closed()?;
+        self.committed.take();
         let window = Rc::new(hub.open(state, note).await?);
         self.window.replace(Some(window.clone()));
         Ok(window)
@@ -209,6 +232,7 @@ impl CohortExchange {
             ));
         }
         self.closed()?;
+        self.committed.take();
         let window = match part {
             Part::Publisher(_) => unreachable!("the publisher was refused"),
             Part::Relay(relay) => relay.opened().await?,
@@ -269,7 +293,10 @@ impl CohortExchange {
                 spoke.outcome(window).await?
             }
         };
-        self.window.take();
+        let closed = self.window.take();
+        if decided.verdict == Verdict::Commit {
+            self.committed.replace(closed);
+        }
         Ok(decided)
     }
 
@@ -389,6 +416,98 @@ impl CohortExchange {
         Ok(source.clone())
     }
 
+    // Ordinary exchanges run inside an open window. A committed update is
+    // gathered on the same links, but must never accept placeholder bytes.
+    pub(super) async fn partition(
+        &self,
+        pass: u64,
+        entry: u32,
+        at: MeshCoord,
+        op: Partition,
+        shard: &ValueLabel,
+        source: &Tensor,
+    ) -> Result<Tensor> {
+        let window = match op {
+            Partition::Gather | Partition::ReduceScatter => self.window_of(pass)?,
+            Partition::Publish => self
+                .committed
+                .borrow()
+                .clone()
+                .filter(|w| w.number == pass)
+                .context("no committed window for this update")?,
+        };
+        let Some(Spread::Shard { tensor_axis, pieces }) = shard.layout.spread(REPLICA) else {
+            return Err(refused("a shard exchange needs a cut along replicas"));
+        };
+        let n = pieces.holder_extent();
+        if at != self.gang.coord() || window.sealed.len() != n as usize {
+            return Err(refused("a shard exchange requires this slot of every replica"));
+        }
+        let me = at.index(REPLICA);
+        let part = self.part()?;
+        let device = &source.device().to_owned();
+        let dtype = shard.format.value_dtype();
+        let shape = |i| shard.local_dims(at.with(REPLICA, i)).context("missing shard");
+        let bytes = |i| {
+            Landing {
+                device,
+                dtype,
+                dims: &shape(i)?,
+            }
+            .bytes()
+            .context("a shard is larger than memory")
+        };
+        match op {
+            Partition::Gather | Partition::Publish => {
+                let local = to_le_bytes(source).await?;
+                let lengths = (0..n).map(bytes).collect::<Result<Box<[_]>>>()?;
+                let send = Shards::Gather {
+                    committed: matches!(op, Partition::Publish),
+                    local: &local,
+                    lengths: &lengths,
+                };
+                let received = part.shards(&window, entry, send).await?;
+                let mut shards = Vec::with_capacity(received.len());
+                for (i, data) in received.into_iter().enumerate() {
+                    shards.push(if i as u32 == me {
+                        source.clone()
+                    } else {
+                        from_le_bytes(&data, dtype, &shape(i as u32)?, device).await?
+                    });
+                }
+                transit::assemble(shards, *tensor_axis, pieces).await
+            }
+            Partition::ReduceScatter => {
+                let mut parts = Vec::with_capacity(n as usize);
+                for i in 0..n {
+                    parts.push(if i == me {
+                        Vec::new()
+                    } else {
+                        let term = transit::take(source, *tensor_axis, &pieces.held_by(i)).await?;
+                        to_le_bytes(&term).await?
+                    });
+                }
+                let send = Shards::Scatter {
+                    parts: &parts,
+                    bytes: bytes(me)?,
+                };
+                let received = part.shards(&window, entry, send).await?;
+                drop(parts);
+                let mut sum = None;
+                let dims = shape(me)?;
+                for (i, data) in received.into_iter().enumerate() {
+                    let term = if i as u32 == me {
+                        transit::take(source, *tensor_axis, &pieces.held_by(me)).await?
+                    } else {
+                        from_le_bytes(&data, dtype, &dims, device).await?
+                    };
+                    sum = Some(transit::add(sum, term).await?);
+                }
+                sum.context("a mesh axis has a coordinate")
+            }
+        }
+    }
+
     /// Refuse a payload that would cross between gangs.
     fn in_gang(&self, key: ExchangeKey) -> Result<()> {
         let [from, to] = [key.sender(), key.receiver()].map(|coord: MeshCoord| coord.index(REPLICA));
@@ -417,23 +536,6 @@ async fn add(shares: Vec<(u32, Vec<u8>)>, landing: Landing<'_>) -> Result<Vec<u8
     to_le_bytes(&sum).await
 }
 
-/// A binding can put several changes of placement between a stored input
-/// and its uses. Its cotangent sums belong to the view, not the storage id.
-fn named_view(plan: &SemanticPlan, mut value: usize) -> bool {
-    while let Some(step) = value.checked_sub(plan.inputs()) {
-        let step = &plan.steps()[step];
-        match step.class {
-            OpClass::Transition(
-                Transition::BroadcastFrom { .. } | Transition::AllGather { .. } | Transition::TakeShard { .. },
-            ) => {
-                value = step.operands[0].0 as usize;
-            }
-            _ => return false,
-        }
-    }
-    plan.binding(value).is_some()
-}
-
 fn crosses(plan: &SemanticPlan) -> Result<(), gang::Refusal> {
     for (entry, exchange) in plan.entries().iter().enumerate() {
         let (transition, way, allowed) = match exchange {
@@ -442,14 +544,21 @@ fn crosses(plan: &SemanticPlan) -> Result<(), gang::Refusal> {
                 let OpClass::Transition(transition) = &step.class else {
                     continue;
                 };
-                let broadcast = matches!(transition, Transition::BroadcastFrom { root: 0, .. })
-                    && named_view(plan, step.operands[0].0 as usize);
-                (transition, "forward", broadcast)
+                let weights = matches!(
+                    transition,
+                    Transition::BroadcastFrom { root: 0, .. } | Transition::AllGather { .. }
+                ) && plan.named_view(step.operands[0]);
+                (transition, "forward", weights)
             }
+            // Only the planner creates these, for named replica shards.
+            ExchangeEntry::Gather { .. } => continue,
             ExchangeEntry::Backward { value, transition, .. } => {
-                let value = value.0 as usize;
-                let at_input = value < plan.inputs() || named_view(plan, value);
-                let summed = at_input && matches!(transition, Transition::AllReduce { .. });
+                let at_input = (value.0 as usize) < plan.inputs() || plan.named_view(*value);
+                let summed = at_input
+                    && matches!(
+                        transition,
+                        Transition::AllReduce { .. } | Transition::ReduceScatter { .. }
+                    );
                 (transition, "back", summed)
             }
         };
@@ -457,7 +566,7 @@ fn crosses(plan: &SemanticPlan) -> Result<(), gang::Refusal> {
             let kind = transition.kind();
             return Err(gang::Refusal::new(format!(
                 "entry {entry} of the plan is a {kind:?} along the replica axis on the way {way}, and between the \
-                 gangs of a job only named inputs from gang 0 and sums of input cotangents cross"
+                 gangs of a job only named weight transfers and sums of input cotangents cross"
             )));
         }
     }
@@ -502,6 +611,26 @@ impl Exchange for CohortExchange {
         landing: Landing<'a>,
     ) -> Option<LocalBoxFuture<'a, Result<Tensor>>> {
         (self.several() && axis == REPLICA).then(|| self.across(pass, entry, at, term, landing).boxed_local())
+    }
+
+    fn shards<'a>(
+        &'a self,
+        pass: u64,
+        entry: u32,
+        at: MeshCoord,
+        transition: &'a Transition,
+        shard: &'a ValueLabel,
+        source: &'a Tensor,
+    ) -> Option<LocalBoxFuture<'a, Result<Tensor>>> {
+        if !self.several() || transition.axis() != REPLICA {
+            return None;
+        }
+        let op = match transition {
+            Transition::AllGather { .. } => Partition::Gather,
+            Transition::ReduceScatter { .. } => Partition::ReduceScatter,
+            _ => return None,
+        };
+        Some(self.partition(pass, entry, at, op, shard, source).boxed_local())
     }
 
     fn poison(&self, cause: &str) {

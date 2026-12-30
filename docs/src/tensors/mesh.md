@@ -74,9 +74,8 @@ Every region goes through the same four steps:
      [serves requests](../runtime/gangs.md#serve-requests), the member that
      accepted one tells the others each pass and they wait for it.
    - In a job of several gangs each member holds a hand-off that keeps the
-     exchanges of its own gang as above and carries the one sum that crosses
-     between [replicas in gangs](#replicas-in-gangs). The runtime chooses
-     a reducer in each slot; gang 0 coordinates the window and
+     exchanges of its own gang as above and carries weights and gradients
+     between [replicas in gangs](#replicas-in-gangs). Gang 0 coordinates the window and
      [times the other gangs](../runtime/gangs.md#run-several-gangs-as-one-job).
 4. **Send cotangents back.** `Run::backward` takes the cotangent of each
    output and returns one per input. Every coordinate that ran the region
@@ -99,6 +98,12 @@ holder's pieces need not be neighbours, and every coordinate of the axis must
 hold at least one: a run with an empty shard is refused. Two values line up
 when they hold the same pieces, so the weights of the example are cut by
 equal maps.
+
+For one contiguous piece per holder, `PieceMap::from_shares(11, &[1, 2, 2])`
+cuts at 2 and 6. It rounds each cumulative fraction down, so the last piece
+ends at 11, not 10. The shares are positive `u32` weights in holder order;
+an empty list or a piece that rounds to zero elements is refused. See
+[setting replica shares](../training/mesh-training.md#set-replica-shares) for a training job.
 
 A local tensor is always in this sense. `follow` takes a replica whole and a
 shard as the held pieces, and gives its outputs back the same way.
@@ -185,8 +190,10 @@ with one owner, as in the [CPU fixture](https://github.com/Wireless4024/clumsy-t
 ## Going backward
 
 For a [named weight](../training/optimizers.md#values-held-in-parts),
-the input label describes storage. Before the region runs, the row brings
-the weight to its gradient layout (if tracked) and then its compute layout.
+the input label describes storage. Ordinarily the row places the weight
+first in its gradient layout (if tracked) and then in its compute layout.
+For ZeRO-2 the gradient cut is only a backward destination; forward goes
+directly from storage to compute.
 An unchanged layout needs no step. A changed axis uses a broadcast from a
 pin or a gather of shards, then takes the requested pieces if needed. This
 can materialize a replica; it is not a direct shard-to-shard transfer. On
@@ -198,6 +205,9 @@ sequence of steps is the same.
 On the way back, the ordinary adjoints combine the contributions of the
 uses, assemble the specified gradient view and return only the stored
 ranges. A broadcast does not sum copies of an already complete gradient.
+For [ZeRO-3](#replicas-in-gangs), the last gather is deferred until each
+use. Backward replays that use and reduces its contribution directly to
+the holders, rather than accumulating a whole gradient for tied weights.
 
 `Declared::tracked` says which inputs get a cotangent, and the dry run derives
 the rest under the recording mode around it: a row derived under `no_grad`
@@ -219,7 +229,7 @@ the forward value.
 The exchanges a backward pass needs are entries of the row, beside the forward
 ones. A replica that the slices read together with their shards is owed a
 share of its cotangent by each of them, and the block's one backward exchange
-carries those shares. Uses that contribute in the same layout share a single
+carries those shares. Except for per-use gathers, uses in the same layout share a single
 local sum. When it must cross several axes, the row carries that sum through
 each intermediate layout in slice, stage, replica order, skipping unchanged
 axes. Only the last result is added to the value's cotangent. A coordinate
@@ -234,10 +244,10 @@ async callback once, including zeros. One callback can overlap the walk to
 the next input. Do not update a weight there: backward may still need it,
 and [the window can still be vetoed](../training/mesh-training.md#what-the-driver-settles).
 
-The cotangents a coordinate gets back are those of the parts it holds, which
-is what an optimizer of its process takes: a store that is told what its
-tensors hold trains [values held in parts](../training/optimizers.md#values-held-in-parts)
-with AdamW as one owner would train the whole.
+`SemanticPlan::cotangent` describes the ranges each coordinate gets back:
+normally its storage ranges, but only its update ranges for a ZeRO-2 weight.
+AdamW trains these [values held in parts](../training/optimizers.md#values-held-in-parts)
+as one owner would train the whole.
 
 ## Replicas in gangs
 
@@ -256,9 +266,19 @@ when the region uses a distributed view of a [single owner's weight](../training
 sends shares directly to the reducer for the corresponding slot. It adds them
 in gang order, including its own in place, and sends every gang the same sum.
 This matches the order used in one thread, so the results agree bit for bit
-when the devices compute alike. A row that moves anything
-else along the replica axis is refused by `World::agree` in every gang: a
-reduction on the way forward, a gather, or a sum of an activation's cotangent.
+when the devices compute alike.
+
+With every gang present, a named input sharded across replicas can instead
+use an all-gather. For [ZeRO-3](../training/mesh-training.md#shard-weights-across-replicas),
+the row lists `ExchangeEntry::Gather` at the consuming operand, first for
+forward and again before its local backward computation. ZeRO-2 keeps
+the weights resident and omits both gathers. In both cases each use sends
+a reduce-scatter straight to the gradient owners, which add only the terms
+for their pieces in gang order. Even a replica with no seed participates.
+For ZeRO-2, `World::gather_update` distributes the stepped weight pieces
+after a commit and before the next window.
+`World::agree` refuses other replica-axis traffic such as
+forward reductions, activation gathers and sums of activation cotangents.
 
 One gang and several use the same *windows*, the [rounds of the cohort](../runtime/gangs.md#run-several-gangs-as-one-job)
 formed when the `World` starts. Slot 0 of gang 0 opens a window on
@@ -337,9 +357,10 @@ does not finish first.
 
 A window is committed when every process holds its results, computed from the
 window's version, and only a committed window is applied. A spoke gang lost
-inside a window makes it void: its sums may be partial,
-and the program computes the window again under the next number. A window
-that is opened without the lost gang has the sums of the replicas that are
+inside a window makes it void: sums may be partial and shards may be
+missing. A row that needs every shard cannot run under a smaller seal.
+Otherwise the program can compute the window again under the next number.
+A window opened without the lost gang has the sums of the replicas that are
 left: what an owner of everything computes when the lost replica's samples
 send nothing back. That is the next window when the process that opens it
 knows of the loss by then, and the one after when the word of another slot
@@ -411,7 +432,7 @@ value would find there, however the value is cut.
   on [one machine](../runtime/gangs.md#limits). Each opens the device
   its program chooses, and a launcher's setting
   [can name one](../runtime/gangs.md#write-a-program-for-a-gang).
-- **Between gangs only named weights from gang 0 and sums of input cotangents
+- **Between gangs only named weight transfers and sums of input cotangents
   cross**, inside a window, and a window carries one run. Anything else that would cross
   refuses the process. In a `World` of one gang, or of a
   process alone, the replicas hand their shares to each other as its slices

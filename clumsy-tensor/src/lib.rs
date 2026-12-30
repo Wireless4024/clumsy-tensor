@@ -85,7 +85,6 @@ pub use clumsy_kernels::data::row_sort::{
 mod dims;
 pub mod dynamics;
 mod layout;
-#[cfg(not(target_arch = "wasm32"))]
 pub mod mesh;
 pub mod optim;
 pub use dims::{

@@ -19,6 +19,11 @@ use anyhow::{
     Context,
     ensure,
 };
+use clumsy_tensor::mesh::{
+    MeshCoord,
+    SemanticPlan,
+    World,
+};
 pub use clumsy_tensor::optim::{
     AdamWConfig,
     SgdConfig,
@@ -119,7 +124,7 @@ macro_rules! optimizer {
                 schedules: StepSchedules<T>,
                 variables: VarBuilder,
             ) -> Result<Self> {
-                State::new(parameters, config, schedules, variables, None, false)
+                State::new(parameters, config, schedules, variables, None, None)
                     .await
                     .map(Self)
             }
@@ -206,6 +211,7 @@ macro_rules! single_buffer {
             p: &crate::SelectedParameter,
             variables: &VarBuilder,
             _: Option<AdamWOptions>,
+            _: Option<(usize, Held)>,
         ) -> Result<(Binding, ())> {
             let variable = p.variable();
             ensure!(

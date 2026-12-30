@@ -225,13 +225,15 @@ let parameters = model.parameters(); // Give these to AdamW on this coordinate.
 
 `gate.local(coord)` describes all three views as ranges. Only the storage
 view is persistent. For a selected weight each range has **one** updater:
-pin or shard storage on every mesh axis longer than one. A shared scale can
-live on one slice and be broadcast to the others each forward. A coordinate
+pin or shard storage on every nontrivial mesh axis, or shard the update
+instead on the replica axis for [ZeRO-2](mesh-training.md#shard-weights-across-replicas).
+A shared scale can live on one slice and be broadcast to the others each forward. A coordinate
 without storage reads no bytes and keeps no moments for that weight. For
 a frozen weight set `policy.enabled` to `false` and use `None` for the
 gradient: its operation can still send gradients to earlier inputs.
-Excluding a parameter only from the optimizer with `exclude_names` skips
-its moments and update without turning off gradient tracking.
+For weights stepped where stored, `exclude_names` skips their moments and
+updates without turning off gradient tracking. A ZeRO-2 cut needs every
+updater; freeze the weight instead of excluding its owners.
 
 `PlacedParameter::encode_frozen_rows()` opts a local frozen BF16 matrix into
 [Q8_0 storage](mesh-training.md#qwen35-text-on-slices) before declaration.
@@ -239,8 +241,9 @@ Its compute and storage layouts must match; the local operation owns decoding.
 
 The same [mesh row](../tensors/mesh.md#going-backward) describes the views
 for one owner or many. To [share weights across gangs](mesh-training.md#bind-the-weights),
-pin storage on replica 0. `mesh::inputs` binds named inputs to the store and
-`Run::backward` returns cotangents in storage order. For a full example see
+pin storage on replica 0 or shard the gradients, with or without sharding
+the weights. `mesh::inputs` binds named inputs to the store and
+`Run::backward` returns the ranges each updater needs. For a full example see
 [the CPU training fixture](https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-nn/tests/held.rs).
 
 [`Held`][held] is the dims of the whole value and the ranges of it that the
@@ -266,13 +269,14 @@ the owner before the update.
 | What | For a described value |
 | --- | --- |
 | Optimizer record | Keeps the dims of the whole value. Holders with the same named parameters write the same record regardless of their cuts |
-| Dense moments and optional master weight | Same shape and ranges as the stored parameter |
+| Dense moments and optional master weight | Same shape and ranges as the stored parameter, except for ZeRO-2: dense moments follow the gradient cut and a separate master is not supported |
 | BNB8 moments | Both U8 code arrays follow the flat element ranges. Both F32 scale arrays follow the corresponding block indices. A new cut moves these bytes without decoding or requantizing |
 | Checkpoint | The [state manifest][checkpoint] says what each tensor holds. Restoring a store's own file requires the same ranges, not just the same local shapes. A [mesh checkpoint](mesh-training.md#what-restores-and-into-what) saves each named range once and can restore it across different owners |
 | `Sgd`, `Muon`, `clip_grad_norm` | Refuse a parameter that holds a part. Muon's update and a gradient norm are functions of the whole value. All three take a value that is described as whole |
 
-The update needs no exchange between holders once each has its cotangents:
-dense moments update per element, BNB8 per intact block. Hand on what
+AdamW updates dense moments per element and BNB8 per intact block. Only
+ZeRO-2 needs to share the updated ranges; use `AdamW::for_mesh` and the
+window driver for that case. For an optimizer that steps storage directly, hand on what
 `Run::backward` returns, zeros included. Omitting a cotangent skips the
 step for that value in one process only. Every process must take the same steps.
 

@@ -33,15 +33,9 @@ use core::{
 pub(crate) enum Slot {
     Cpu(ReadBuffer),
     #[cfg(feature = "cuda")]
-    Cuda(
-        clumsy_gpu_driver::HostSlot<clumsy_gpu_driver::Cuda>,
-        clumsy_gpu_driver::TransferPool<clumsy_gpu_driver::Cuda>,
-    ),
+    Cuda(clumsy_gpu_driver::HostSlot<clumsy_gpu_driver::Cuda>),
     #[cfg(feature = "hip")]
-    Hip(
-        clumsy_gpu_driver::HostSlot<clumsy_gpu_driver::Hip>,
-        clumsy_gpu_driver::TransferPool<clumsy_gpu_driver::Hip>,
-    ),
+    Hip(clumsy_gpu_driver::HostSlot<clumsy_gpu_driver::Hip>),
 }
 impl Slot {
     #[cfg(not(target_arch = "wasm32"))]
@@ -50,36 +44,36 @@ impl Slot {
         match self {
             Self::Cpu(slot) => slot,
             #[cfg(feature = "cuda")]
-            Self::Cuda(slot, _) => slot.into_buffer(),
+            Self::Cuda(slot) => slot.into_buffer(),
             #[cfg(feature = "hip")]
-            Self::Hip(slot, _) => slot.into_buffer(),
+            Self::Hip(slot) => slot.into_buffer(),
         }
     }
     pub(crate) fn len(&self) -> usize {
         match self {
             Self::Cpu(slot) => slot.len(),
             #[cfg(feature = "cuda")]
-            Self::Cuda(slot, _) => slot.len(),
+            Self::Cuda(slot) => slot.len(),
             #[cfg(feature = "hip")]
-            Self::Hip(slot, _) => slot.len(),
+            Self::Hip(slot) => slot.len(),
         }
     }
     pub(crate) fn bytes_mut(&mut self) -> ReadBytesMut<'_> {
         match self {
             Self::Cpu(slot) => slot.as_bytes_mut(),
             #[cfg(feature = "cuda")]
-            Self::Cuda(slot, _) => slot.as_bytes_mut(),
+            Self::Cuda(slot) => slot.as_bytes_mut(),
             #[cfg(feature = "hip")]
-            Self::Hip(slot, _) => slot.as_bytes_mut(),
+            Self::Hip(slot) => slot.as_bytes_mut(),
         }
     }
     pub(crate) fn bytes(&self) -> ReadBytes<'_> {
         match self {
             Self::Cpu(slot) => slot.as_bytes(),
             #[cfg(feature = "cuda")]
-            Self::Cuda(slot, _) => slot.as_bytes(),
+            Self::Cuda(slot) => slot.as_bytes(),
             #[cfg(feature = "hip")]
-            Self::Hip(slot, _) => slot.as_bytes(),
+            Self::Hip(slot) => slot.as_bytes(),
         }
     }
     pub(crate) fn split_at(self, at: usize) -> std::io::Result<(Self, Self)> {
@@ -89,14 +83,14 @@ impl Slot {
                 Ok((Self::Cpu(left), Self::Cpu(right)))
             }
             #[cfg(feature = "cuda")]
-            Self::Cuda(slot, pool) => {
+            Self::Cuda(slot) => {
                 let (left, right) = slot.split_at(at)?;
-                Ok((Self::Cuda(left, pool.clone()), Self::Cuda(right, pool)))
+                Ok((Self::Cuda(left), Self::Cuda(right)))
             }
             #[cfg(feature = "hip")]
-            Self::Hip(slot, pool) => {
+            Self::Hip(slot) => {
                 let (left, right) = slot.split_at(at)?;
-                Ok((Self::Hip(left, pool.clone()), Self::Hip(right, pool)))
+                Ok((Self::Hip(left), Self::Hip(right)))
             }
         }
     }
@@ -104,9 +98,9 @@ impl Slot {
         Ok(match (self, other) {
             (Self::Cpu(left), Self::Cpu(right)) => Self::Cpu(left.join(right)?),
             #[cfg(feature = "cuda")]
-            (Self::Cuda(left, pool), Self::Cuda(right, _)) => Self::Cuda(left.join(right)?, pool),
+            (Self::Cuda(left), Self::Cuda(right)) => Self::Cuda(left.join(right)?),
             #[cfg(feature = "hip")]
-            (Self::Hip(left, pool), Self::Hip(right, _)) => Self::Hip(left.join(right)?, pool),
+            (Self::Hip(left), Self::Hip(right)) => Self::Hip(left.join(right)?),
             #[allow(unreachable_patterns)]
             _ => anyhow::bail!("host regions use different backends"),
         })
@@ -139,24 +133,15 @@ unsafe impl IoBufMut for Slot {
 }
 
 impl HostBuffers {
-    pub(crate) fn allocations(&self) -> Vec<clumsy_runtime::buf::BufferAllocation> {
-        match &self.kind {
-            Buffers::Cpu(pool) => pool.allocations().collect(),
-            #[cfg(feature = "cuda")]
-            Buffers::Cuda(pool) => pool.allocations().collect(),
-            #[cfg(feature = "hip")]
-            Buffers::Hip(pool) => pool.allocations().collect(),
-        }
-    }
     /// The returned slot keeps the original reusable mapping until its consumer
     /// retires. No tensor-storage borrow crosses a native completion.
     pub(crate) async fn download_slot(&self, source: &crate::ReadRange) -> Result<Slot> {
         let slot = match &self.kind {
             Buffers::Cpu(pool) => Slot::Cpu(pool.acquire(source.len())?),
             #[cfg(feature = "cuda")]
-            Buffers::Cuda(pool) => Slot::Cuda(pool.acquire(source.len())?, pool.clone()),
+            Buffers::Cuda(pool) => Slot::Cuda(pool.acquire(source.len())?),
             #[cfg(feature = "hip")]
-            Buffers::Hip(pool) => Slot::Hip(pool.acquire(source.len())?, pool.clone()),
+            Buffers::Hip(pool) => Slot::Hip(pool.acquire(source.len())?),
         };
         self.download_into(slot, source).await
     }
@@ -170,9 +155,9 @@ impl HostBuffers {
                 Slot::Cpu(buffer)
             }
             #[cfg(feature = "cuda")]
-            Buffers::Cuda(pool) => Slot::Cuda(pool.lend(buffer)?, pool.clone()),
+            Buffers::Cuda(pool) => Slot::Cuda(pool.lend(buffer)?),
             #[cfg(feature = "hip")]
-            Buffers::Hip(pool) => Slot::Hip(pool.lend(buffer)?, pool.clone()),
+            Buffers::Hip(pool) => Slot::Hip(pool.lend(buffer)?),
         })
     }
     /// Read `source` into the whole of `slot`, which comes back filled. No
@@ -204,8 +189,9 @@ impl HostBuffers {
                 Slot::Cpu(slot)
             }
             #[cfg(feature = "cuda")]
-            (Slot::Cuda(host, pool), ReadPermission::Cuda(lease)) => {
-                let (host, _) = pool
+            (Slot::Cuda(host), ReadPermission::Cuda(lease)) => {
+                let (host, _) = host
+                    .pool()
                     .download_leased(
                         host,
                         lease
@@ -213,11 +199,12 @@ impl HostBuffers {
                             .keep_alive((source.owner.clone(), source.retained.clone())),
                     )?
                     .await?;
-                Slot::Cuda(host, pool)
+                Slot::Cuda(host)
             }
             #[cfg(feature = "hip")]
-            (Slot::Hip(host, pool), ReadPermission::Hip(lease)) => {
-                let (host, _) = pool
+            (Slot::Hip(host), ReadPermission::Hip(lease)) => {
+                let (host, _) = host
+                    .pool()
                     .download_leased(
                         host,
                         lease
@@ -225,7 +212,7 @@ impl HostBuffers {
                             .keep_alive((source.owner.clone(), source.retained.clone())),
                     )?
                     .await?;
-                Slot::Hip(host, pool)
+                Slot::Hip(host)
             }
             #[allow(unreachable_patterns)]
             _ => anyhow::bail!("range download backend mismatch"),
@@ -270,16 +257,18 @@ impl HostBuffers {
                 }
             }
             #[cfg(feature = "cuda")]
-            (Slot::Cuda(slot, pool), WritePermission::Cuda(lease)) => {
+            (Slot::Cuda(slot), WritePermission::Cuda(lease)) => {
                 drop(
-                    pool.upload_leased(slot, lease.keep_alive((owner.clone(), retained.clone())))?
+                    slot.pool()
+                        .upload_leased(slot, lease.keep_alive((owner.clone(), retained.clone())))?
                         .await?,
                 );
             }
             #[cfg(feature = "hip")]
-            (Slot::Hip(slot, pool), WritePermission::Hip(lease)) => {
+            (Slot::Hip(slot), WritePermission::Hip(lease)) => {
                 drop(
-                    pool.upload_leased(slot, lease.keep_alive((owner.clone(), retained.clone())))?
+                    slot.pool()
+                        .upload_leased(slot, lease.keep_alive((owner.clone(), retained.clone())))?
                         .await?,
                 );
             }
@@ -412,9 +401,9 @@ impl HostBuffers {
         Ok(match &self.kind {
             Buffers::Cpu(pool) => pool.try_acquire(bytes)?.map(Slot::Cpu),
             #[cfg(feature = "cuda")]
-            Buffers::Cuda(pool) => pool.try_acquire(bytes)?.map(|slot| Slot::Cuda(slot, pool.clone())),
+            Buffers::Cuda(pool) => pool.try_acquire(bytes)?.map(Slot::Cuda),
             #[cfg(feature = "hip")]
-            Buffers::Hip(pool) => pool.try_acquire(bytes)?.map(|slot| Slot::Hip(slot, pool.clone())),
+            Buffers::Hip(pool) => pool.try_acquire(bytes)?.map(Slot::Hip),
         })
     }
     /// Fill one final byte lease from file ranges in parallel. The same allocation
@@ -438,7 +427,7 @@ impl HostBuffers {
     ) -> Result<HostBuffer<u8>> {
         super::loading::validate_encoded_parts(bytes, crate::StorageFormat::Dense(crate::DType::U8), ranges, encoded)?;
         let slot = self.try_acquire_slot(bytes)?.ok_or(HostBufferCapacity)?;
-        let slot = super::loading::read_host_regions(slot, ranges, encoded, observe).await?;
+        let slot = super::loading::read_host_regions(self, slot, ranges, encoded, observe).await?;
         Ok(HostBuffer {
             slot,
             device: self.device.clone(),
@@ -513,15 +502,13 @@ impl HostBuffers {
         };
         match (buffer.slot, &*allocation) {
             #[cfg(feature = "cuda")]
-            (Slot::Cuda(host, pool), crate::storage::Allocation::Cuda(value)) => completed(Slot::Cuda(
-                download(host, &pool, value.data.as_ref(), _start).await?,
-                pool,
-            )),
+            (Slot::Cuda(host), crate::storage::Allocation::Cuda(value)) => {
+                completed(Slot::Cuda(download(host, value.data.as_ref(), _start).await?))
+            }
             #[cfg(feature = "hip")]
-            (Slot::Hip(host, pool), crate::storage::Allocation::Hip(value)) => completed(Slot::Hip(
-                download(host, &pool, value.data.as_ref(), _start).await?,
-                pool,
-            )),
+            (Slot::Hip(host), crate::storage::Allocation::Hip(value)) => {
+                completed(Slot::Hip(download(host, value.data.as_ref(), _start).await?))
+            }
             _ => anyhow::bail!("host-buffer readback requires CUDA/HIP; no implicit CPU copy is performed"),
         }
     }
@@ -627,13 +614,13 @@ impl<T: TensorElement> HostBuffer<T> {
         };
         match (self.slot, &buffers.kind) {
             #[cfg(feature = "cuda")]
-            (Slot::Cuda(host, _), Buffers::Cuda(pool)) => rebound(Slot::Cuda(pool.adopt(host)?, pool.clone())),
+            (Slot::Cuda(host), Buffers::Cuda(pool)) => rebound(Slot::Cuda(pool.adopt(host)?)),
             #[cfg(feature = "hip")]
-            (Slot::Hip(host, _), Buffers::Hip(pool)) => rebound(Slot::Hip(pool.adopt(host)?, pool.clone())),
+            (Slot::Hip(host), Buffers::Hip(pool)) => rebound(Slot::Hip(pool.adopt(host)?)),
             #[cfg(all(feature = "cuda", feature = "hip"))]
-            (Slot::Cuda(host, _), Buffers::Hip(pool)) => rebound(Slot::Hip(pool.adopt(host)?, pool.clone())),
+            (Slot::Cuda(host), Buffers::Hip(pool)) => rebound(Slot::Hip(pool.adopt(host)?)),
             #[cfg(all(feature = "cuda", feature = "hip"))]
-            (Slot::Hip(host, _), Buffers::Cuda(pool)) => rebound(Slot::Cuda(pool.adopt(host)?, pool.clone())),
+            (Slot::Hip(host), Buffers::Cuda(pool)) => rebound(Slot::Cuda(pool.adopt(host)?)),
             _ => anyhow::bail!("host-buffer rebinding requires shared CUDA/HIP registration"),
         }
     }
@@ -657,8 +644,8 @@ impl<T: TensorElement> HostBuffer<T> {
                 anyhow::bail!("host-buffer upload requires a CUDA/HIP pool; no implicit CPU copy is performed")
             }
             #[cfg(feature = "cuda")]
-            (Slot::Cuda(host, pool), Device::Cuda(device)) => {
-                let data = upload(host, pool, _bytes, device.stream()).await?;
+            (Slot::Cuda(host), Device::Cuda(device)) => {
+                let data = upload(host, _bytes, device.stream()).await?;
                 // SAFETY: `upload` copied the initialized prefix of `len` T values into an exactly sized buffer,
                 // awaited the transfer, and handed the buffer to the device stream.
                 Ok(unsafe {
@@ -669,8 +656,8 @@ impl<T: TensorElement> HostBuffer<T> {
                 })
             }
             #[cfg(feature = "hip")]
-            (Slot::Hip(host, pool), Device::Hip(device)) => {
-                let data = upload(host, pool, _bytes, device.stream()).await?;
+            (Slot::Hip(host), Device::Hip(device)) => {
+                let data = upload(host, _bytes, device.stream()).await?;
                 // SAFETY: `upload` copied the initialized prefix of `len` T values into an exactly sized buffer,
                 // awaited the transfer, and handed the buffer to the device stream.
                 Ok(unsafe {
@@ -689,7 +676,6 @@ impl<T: TensorElement> HostBuffer<T> {
 #[cfg(any(feature = "cuda", feature = "hip"))]
 async fn download<B: clumsy_gpu_driver::GpuBackend>(
     host: clumsy_gpu_driver::HostSlot<B>,
-    pool: &clumsy_gpu_driver::TransferPool<B>,
     data: Option<&clumsy_gpu_driver::Buffer<B, u8>>,
     start: usize,
 ) -> Result<clumsy_gpu_driver::HostSlot<B>> {
@@ -698,14 +684,13 @@ async fn download<B: clumsy_gpu_driver::GpuBackend>(
     }
     let data = data.ok_or(TensorError::StorageBounds)?;
     let end = start.checked_add(host.len()).ok_or(TensorError::StorageBounds)?;
-    let (host, _data) = pool.download(host, data.slice(start..end)?)?.await?;
+    let (host, _data) = host.pool().download(host, data.slice(start..end)?)?.await?;
     Ok(host)
 }
 
 #[cfg(any(feature = "cuda", feature = "hip"))]
 async fn upload<B: clumsy_gpu_driver::GpuBackend>(
     mut host: clumsy_gpu_driver::HostSlot<B>,
-    pool: clumsy_gpu_driver::TransferPool<B>,
     bytes: usize,
     stream: &std::rc::Rc<clumsy_gpu_driver::Stream<B>>,
 ) -> Result<Option<clumsy_gpu_driver::Buffer<B, u8>>> {
@@ -713,6 +698,7 @@ async fn upload<B: clumsy_gpu_driver::GpuBackend>(
         return Ok(None);
     }
     host.truncate(bytes);
+    let pool = host.pool();
     // SAFETY: the awaited `pool.upload` overwrites all `bytes` bytes from the truncated host slot before the
     // buffer is returned; on error it is dropped unread.
     let data = unsafe { pool.stream().alloc::<u8>(bytes) }?;

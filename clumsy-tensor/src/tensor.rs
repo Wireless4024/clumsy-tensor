@@ -926,6 +926,116 @@ mod tests {
     };
 
     #[clumsy_compute_macros::test]
+    async fn mesh_scatters_each_tied_term_and_releases_whole_temporaries_between_uses() -> Result<()> {
+        use crate::mesh::*;
+        use futures_util::future::LocalBoxFuture;
+        use std::cell::RefCell;
+
+        // Observe the storage, not just a header: a detached leaf, transpose
+        // or saved primal would all keep the allocation alive.
+        #[derive(Default)]
+        struct Watch(RefCell<Vec<std::rc::Weak<Storage, StorageHeaderAlloc>>>);
+        impl Exchange for Watch {
+            fn send<'a>(&'a self, _: ExchangeKey, _: &'a Tensor) -> LocalBoxFuture<'a, Result<()>> {
+                unreachable!()
+            }
+            fn receive<'a>(&'a self, _: ExchangeKey, _: Landing<'a>) -> LocalBoxFuture<'a, Result<Tensor>> {
+                unreachable!()
+            }
+            fn poison(&self, _: &str) {}
+            fn shards<'a>(
+                &'a self,
+                _: u64,
+                _: u32,
+                _: MeshCoord,
+                op: &'a Transition,
+                _: &'a ValueLabel,
+                source: &'a Tensor,
+            ) -> Option<LocalBoxFuture<'a, Result<Tensor>>> {
+                Some(Box::pin(async move {
+                    assert!(self.0.borrow().iter().all(|storage| storage.strong_count() == 0));
+                    match op {
+                        Transition::AllGather { .. } => {
+                            let weight = Tensor::from_slice(&[2f64, 3.], &[2])?;
+                            self.0.borrow_mut().push(Rc::downgrade(&weight.0.storage));
+                            Ok(weight)
+                        }
+                        // The other replica contributes zero.
+                        Transition::ReduceScatter { .. } => {
+                            self.0.borrow_mut().push(Rc::downgrade(&source.0.storage));
+                            Tensor::from_slice(&source.as_slice::<f64>()?[..1], &[1])
+                        }
+                        _ => unreachable!(),
+                    }
+                }))
+            }
+        }
+        async fn twice([x, w]: [MeshValue; 2]) -> Result<[RegionOutput; 1]> {
+            Ok([x.mul(&w).await?.mul(&w).await?.into()])
+        }
+        let mesh = MeshShape::new(2, 1, 1)?;
+        let at = MeshCoord::ORIGIN;
+        let home = MeshLayout::at(mesh, at)?;
+        let cut = home.clone().across(
+            MeshAxis::Replica,
+            Spread::Shard {
+                tensor_axis: 0,
+                pieces: PieceMap::new(2, 1, &[1], &[0, 1], 2)?.into(),
+            },
+        )?;
+        let input = |dims: &[usize]| {
+            Declared::new(
+                ValueLabel {
+                    layout: cut.clone(),
+                    dims: dims.into(),
+                    format: crate::StorageFormat::Dense(crate::DType::F64),
+                },
+                true,
+            )
+        };
+        let compute = home.across(MeshAxis::Replica, Spread::Replica)?;
+        for replicated in [true, false] {
+            let mut w = input(&[2]);
+            if replicated {
+                w.label.layout = compute.clone();
+            }
+            w.binding = Some(InputBinding {
+                name: "w".into(),
+                gradient: Some(cut.clone()),
+                compute: compute.clone(),
+            });
+            let plan = Rc::new(dry_run(mesh, [input(&[2, 2]), w], twice).await?);
+            for seeded in [true, false] {
+                let watch = Rc::new(Watch::default());
+                let x = Tensor::from_slice(&[1f64, 1.], &[1, 2])?;
+                let part = if replicated {
+                    Tensor::from_slice(&[2f64, 3.], &[2])?
+                } else {
+                    Tensor::from_slice(&[2f64], &[1])?
+                };
+                let run = follow(
+                    &plan,
+                    at,
+                    0,
+                    &Device::Cpu,
+                    watch.clone(),
+                    [Some(x.clone()), Some(part)],
+                    twice,
+                )
+                .await?;
+                let gathers = if replicated { 0 } else { 2 };
+                assert_eq!(watch.0.borrow().len(), gathers);
+                assert!(watch.0.borrow().iter().all(|storage| storage.strong_count() == 0));
+                let [_, gradient] = run.backward([seeded.then_some(x)]).await?;
+                assert_eq!(gradient.unwrap().as_slice::<f64>()?[0], if seeded { 4. } else { 0. });
+                assert_eq!(watch.0.borrow().len(), 2 * gathers + 2); // two whole gradient terms
+                assert!(watch.0.borrow().iter().all(|storage| storage.strong_count() == 0));
+            }
+        }
+        Ok(())
+    }
+
+    #[clumsy_compute_macros::test]
     async fn checkpoint_releases_original_and_replayed_interior_payloads() {
         use crate::{
             GradientSpec,

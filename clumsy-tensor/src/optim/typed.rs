@@ -25,6 +25,17 @@ pub fn validate_dense_state<T: OptimizerElement>(
     state: &[&TensorMut],
     gradient: &Tensor,
 ) -> Result<()> {
+    validate_dense_buffers::<T>(parameter, state, gradient, false)
+}
+
+// The buffers match the gradient. For a partitioned update the parameter
+// itself is still a whole replica until the verdict, not a packed copy.
+fn validate_dense_buffers<T: OptimizerElement>(
+    parameter: &TensorMut,
+    state: &[&TensorMut],
+    gradient: &Tensor,
+    partitioned: bool,
+) -> Result<()> {
     crate::capture::reject("optimizer mutation")?;
     anyhow::ensure!(
         parameter.format().supports_optimizer_dtype(T::DTYPE),
@@ -52,7 +63,7 @@ pub fn validate_dense_state<T: OptimizerElement>(
         if !value.device().same_device(&parameter.device()) {
             return Err(TensorError::BackendMismatch.into());
         }
-        if !value.layout().dims().eq(parameter.layout().dims()) {
+        if (i != 0 || !partitioned) && !value.layout().dims().eq(gradient.layout().dims()) {
             return Err(TensorError::ShapeMismatch.into());
         }
         if !value.layout().is_contiguous() {
@@ -152,6 +163,22 @@ impl<T: OptimizerElement> TypedAdamWUpdate<T> {
         self.coefficients()?;
         validate_dense_state::<T>(parameter, &[first, second], gradient)
     }
+
+    /// Prepare the local gradient of a replicated weight without packing the
+    /// parameter before the commit decision. The caller checks the ownership
+    /// cut; `apply` still requires the matching packed parameter at commit.
+    pub async fn prepare_shard(
+        &self,
+        parameter: &TensorMut,
+        first: &TensorMut,
+        second: &TensorMut,
+        gradient: &Tensor,
+    ) -> Result<Tensor> {
+        self.coefficients()?;
+        validate_dense_buffers::<T>(parameter, &[first, second], gradient, true)?;
+        crate::no_grad(async { gradient.detach().to_dtype(T::DTYPE).await?.contiguous().await }).await
+    }
+
     pub async fn apply(
         &self,
         parameter: &mut TensorMut,

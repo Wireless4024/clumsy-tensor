@@ -1699,6 +1699,7 @@ async fn the_replicas_of_one_thread_match_one_owner() -> Result<()> {
                 class => panic!("{class:?} exchanges nothing"),
             },
             ExchangeEntry::Backward { transition, .. } => transition.axis(),
+            ExchangeEntry::Gather { .. } => REPLICA,
         };
         assert!(plan.forward_entries().iter().all(|entry| along(entry) == SLICE));
         let summed: Vec<u32> = (plan.backward_entries().iter())

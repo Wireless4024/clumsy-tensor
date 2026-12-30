@@ -587,6 +587,31 @@ async fn placement_at_the_only_index_is_a_replica_in_both_directions() -> Result
     Ok(())
 }
 
+#[test]
+fn a_sharded_update_cannot_be_replicated_across_slices() -> Result<()> {
+    let mesh = MeshShape::new(2, 1, 2)?;
+    let storage = MeshLayout::at(mesh, MeshCoord::ORIGIN)?.across(MeshAxis::Replica, Spread::Replica)?;
+    let compute = storage.clone().across(SLICE, Spread::Replica)?;
+    let cut = Spread::Shard {
+        tensor_axis: 0,
+        pieces: Arc::new(PieceMap::from_shares(WIDTH, &[3, 1])?),
+    };
+    let scale = |layout: &MeshLayout, gradient| {
+        let mut input = declared(layout.clone(), &[WIDTH]);
+        input.binding = Some(InputBinding {
+            name: "scale".into(),
+            gradient: Some(gradient),
+            compute: compute.clone(),
+        });
+        input.check()
+    };
+    let duplicated = compute.clone().across(MeshAxis::Replica, cut.clone())?;
+    assert_eq!(scale(&compute, duplicated), Err(InputFault::ReplicatedUpdate(SLICE)));
+    assert_eq!(scale(&storage, storage.clone().across(MeshAxis::Replica, cut)?), Ok(()));
+    assert_eq!(scale(&compute, compute.clone()), Ok(()));
+    Ok(())
+}
+
 #[clumsy_compute_macros::test]
 async fn agreement_includes_names_and_the_gradient_boundary_even_for_identical_steps() -> Result<()> {
     let mesh = slices(2);

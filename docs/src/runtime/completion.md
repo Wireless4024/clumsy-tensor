@@ -131,16 +131,23 @@ pool. Slots return to that pool after completion; registrations remain until
 its owners are released. Capacity and slot exhaustion fail without growing the
 pool. Static capture replay reuses its recorded upload without leasing a slot.
 
-Tensor execution owners keep a lazy pool of 32 slots of 64 KiB for ordinary
+Tensor execution owners lazily register one host mapping for ordinary
 `from_slice_on` and `bytes::from_le_bytes` uploads, existing-allocation writes,
-small readbacks and
+packed uploads, readbacks and
 [CUDA binary layout tables](../design/async-execution.md#await-has-an-operation-specific-meaning).
-Cloned device handles share the pool;
-independent owners have separate pools even on the same GPU. Larger transfers or
-requests that find every slot occupied use temporary staging, except that
-`bytes::to_le_bytes` and `bytes::read_le_bytes` read a contiguous value that
-the pool does not take straight into the buffer they return. The retained limit
-is 2 MiB per GPU owner, and CPU owners reserve nothing.
+Clones share the mapping. Independent owners have separate budgets even on the
+same GPU. Each retains [32 MiB by default](../kernels/build-configuration.md#ordinary-gpu-transfer-cache);
+CPU owners reserve nothing. An exact request may take up to half the budget
+(16 MiB by default). Reservations round up to 8 KiB units; only the requested
+bytes cross the bus.
+
+Requests too large for the cache or its largest free run never wait for a lease.
+They use temporary staging outside the retained budget, except that
+`bytes::to_le_bytes` and `bytes::read_le_bytes` read contiguous values straight
+into the buffer they return. A failed submission is an error, not a cache miss.
+Explicit buffers, transfer queues, loaders and gang credits have their own
+budgets; none borrow an apparently idle peer's memory.
+
 `Device::transfer_staging_bytes()` reports that planned capacity before first
 use. Admission for resident models and image phases includes it once per distinct
 owner as both host and pinned memory. Weight-only placement bundles remain

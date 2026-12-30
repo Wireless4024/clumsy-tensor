@@ -35,6 +35,7 @@ impl<T: OptimizerElement + Serialize + DeserializeOwned> Algorithm<T> for SgdCon
         slot: &mut Slot<TensorMut>,
         (gradient, update): Self::Update,
         _: Option<&TransferQueue>,
+        _: Option<state::MeshStep<'_>>,
     ) -> Result<()> {
         update
             .apply(&mut slot.variable.mutable(), &mut slot.state, &gradient)

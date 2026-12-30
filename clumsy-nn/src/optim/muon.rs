@@ -103,6 +103,7 @@ impl<T: OptimizerElement + Serialize + DeserializeOwned> Algorithm<T> for MuonCo
         slot: &mut Slot<TensorMut>,
         (momentum, parameter): Self::Update,
         _: Option<&TransferQueue>,
+        _: Option<state::MeshStep<'_>>,
     ) -> Result<()> {
         slot.state.set(&momentum).await?;
         slot.variable.mutable().set(&parameter).await
