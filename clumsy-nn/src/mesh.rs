@@ -2,8 +2,8 @@
 //! their steps, the log of its windows, and the lineage it keeps its checkpoints in.
 //!
 //! `wasm32` has no gang, so the driver, its log, its lineage, `inputs` and `replica_samples` are
-//! left out there. What is built is what a store is told: the [parameters](Parameter) of a mesh
-//! program and what a coordinate [holds](held) of a value.
+//! left out there. A store can still be told the [parameters](Parameter) of a mesh program and
+//! what a coordinate [holds](held) of a value.
 use crate::{
     Held,
     Result,
@@ -36,9 +36,9 @@ mod tracing;
 #[cfg(not(target_arch = "wasm32"))]
 mod train;
 
+#[cfg(not(target_arch = "wasm32"))]
 /// A program error that another attempt would meet again. A launcher must not restart
 /// a gang for a configuration or binding mistake.
-#[cfg(not(target_arch = "wasm32"))]
 fn refused(reason: String) -> Error {
     gang::Refusal::new(reason).into()
 }
@@ -83,12 +83,12 @@ pub use train::{
     Trainer,
 };
 
+#[cfg(not(target_arch = "wasm32"))]
 /// Cut a window of `samples` for a job with one replica per gang. The launcher
 /// sets `--setting shares=40:60` for two gangs, for example. Without `shares`
 /// each gang gets an equal weight. A member cannot override the job's split.
 /// Use the returned [`PieceMap`] on the input's sample axis before deriving the
 /// row; [`Trainer`] reads the counts from that same input.
-#[cfg(not(target_arch = "wasm32"))]
 pub fn replica_samples(job: &gang::Bootstrap, samples: usize) -> Result<PieceMap> {
     let setting = job.job.get("shares");
     if let Some(local) = job.member.get("shares")
