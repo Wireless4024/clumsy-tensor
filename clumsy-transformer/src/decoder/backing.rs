@@ -126,6 +126,12 @@ pub struct BackingUsage {
     pub evicted_bytes: u64,
     pub failures: u64,
 }
+impl BackingUsage {
+    pub(super) fn occupied(&self) -> u64 {
+        // Both charges draw on the same bounded budget.
+        self.retained_bytes + self.reserved_bytes
+    }
+}
 struct Budget {
     // Cells and charges must follow a join without retaining the store that owns them.
     parent: OnceCell<Rc<Budget>>,

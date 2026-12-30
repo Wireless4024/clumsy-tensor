@@ -66,8 +66,8 @@ pub(crate) struct CheckpointCore {
     pub(super) bytes: u64,
 }
 #[derive(Clone)]
-pub(super) struct LiveCursor {
-    prompt: Vec<U24>,
+struct Cursor {
+    prompt: Box<[U24]>,
     checkpoint: Option<usize>,
     consumed: usize,
     next: Option<U24>,
@@ -77,6 +77,15 @@ pub(super) struct LiveCursor {
     /// The caller decides after every token whether to force the next ones.
     single: bool,
     emitted: u32,
+}
+impl Cursor {
+    fn prefilling(&self) -> bool {
+        self.consumed < self.prompt.len()
+    }
+}
+#[derive(Clone)]
+pub(super) struct LiveCursor {
+    cursor: Cursor,
     retain: bool,
     eos_tokens: Vec<U24>,
     max_seq_len: u32,
@@ -104,7 +113,7 @@ impl<C> GenerationCheckpoint<C> {
     }
     /// API-returned outputs already acknowledged by the caller at capture.
     pub fn emitted_tokens(&self) -> Option<u32> {
-        self.core.live.as_ref().map(|live| live.emitted)
+        self.core.live.as_ref().map(|live| live.cursor.emitted)
     }
 }
 impl GenerationContextId {
@@ -191,18 +200,13 @@ pub struct GenerationUsage {
 struct Request {
     id: RequestId,
     context: Option<GenerationContextId>,
-    prompt: Vec<U24>,
     prepared: Option<crate::PreparedPrompt>,
-    checkpoint: Option<usize>,
-    consumed: usize,
-    next: Option<U24>,
-    remaining: u32,
-    emitted: u32,
-    sampler: Option<Sampler>,
-    forced: VecDeque<U24>,
-    /// The caller decides after every token whether to force the next ones.
-    single: bool,
-    final_blocks: u32,
+    cursor: Cursor,
+    demand: Demand,
+}
+struct Demand {
+    final_tokens: usize,
+    final_blocks: usize,
     needs_tail: bool,
     host_capacity_bytes: u64,
 }
@@ -211,7 +215,7 @@ impl Request {
     fn finish(&self, token: U24, count: usize, full: bool, eos: &[U24]) -> Option<FinishReason> {
         if eos.contains(&token) {
             Some(FinishReason::Eos)
-        } else if count == self.remaining as usize {
+        } else if count == self.cursor.remaining as usize {
             Some(FinishReason::TokenLimit)
         } else if full {
             Some(FinishReason::ContextLimit)
@@ -405,8 +409,8 @@ impl<'a, M: TokenModel> ContinuousBatcher<'a, M> {
                 } else {
                     0
                 };
-                future += request.final_blocks as usize - resident;
-                tail = tail.max(usize::from(request.needs_tail));
+                future += request.demand.final_blocks - resident;
+                tail = tail.max(usize::from(request.demand.needs_tail));
             }
         }
         (future, tail)
@@ -414,7 +418,7 @@ impl<'a, M: TokenModel> ContinuousBatcher<'a, M> {
     fn enqueue(&mut self, request: Request) -> Result<()> {
         let tokens = self
             .queued_tokens
-            .checked_add(request.prompt.len())
+            .checked_add(request.cursor.prompt.len())
             .context("queued token count overflow")?;
         if self.queue.len() >= self.limits.max_queued_requests || tokens > self.limits.max_queued_tokens {
             return Err(CapacityError::QueueFull {
@@ -429,8 +433,23 @@ impl<'a, M: TokenModel> ContinuousBatcher<'a, M> {
     }
     fn dequeue(&mut self, index: usize) -> Request {
         let request = self.queue.remove(index).expect("checked queue index");
-        self.queued_tokens -= request.prompt.len();
+        self.queued_tokens -= request.cursor.prompt.len();
         request
+    }
+    fn vacant_lane(&self) -> Option<usize> {
+        self.lanes
+            .iter()
+            .enumerate()
+            .position(|(lane, slot)| matches!(slot, Slot::Vacant) && self.decoder.lanes[lane].available())
+    }
+    fn context_lane(&self, context: GenerationContextId) -> Option<usize> {
+        self.lanes.iter().position(|slot| slot.context() == Some(context))
+    }
+    fn unfinished_mut(&mut self, id: RequestId) -> Option<&mut Request> {
+        self.queue
+            .iter_mut()
+            .chain(self.lanes.iter_mut().filter_map(Slot::request_mut))
+            .find(|request| request.id == id)
     }
     fn oldest_retained(&self, except: Option<usize>) -> Option<usize> {
         self.lanes
@@ -524,7 +543,7 @@ impl<'a, M: TokenModel> ContinuousBatcher<'a, M> {
     pub fn export_context_host_bytes(&self, context: GenerationContextId) -> Result<Option<u64>> {
         self.decoder.require_host()?;
         ensure!(self.is_idle(), "checkpoint export requires an idle generator");
-        let Some(lane) = self.lanes.iter().position(|slot| slot.context() == Some(context)) else {
+        let Some(lane) = self.context_lane(context) else {
             return Ok(None);
         };
         ensure!(
@@ -536,7 +555,7 @@ impl<'a, M: TokenModel> ContinuousBatcher<'a, M> {
     /// Copy a completed retained context into an immutable host checkpoint. The source remains valid.
     pub async fn export_context(&mut self, context: GenerationContextId) -> Result<Option<GenerationCheckpoint>> {
         ensure!(self.is_idle(), "checkpoint export requires an idle generator");
-        let Some(lane) = self.lanes.iter().position(|slot| slot.context() == Some(context)) else {
+        let Some(lane) = self.context_lane(context) else {
             return Ok(None);
         };
         ensure!(
@@ -557,12 +576,7 @@ impl<'a, M: TokenModel> ContinuousBatcher<'a, M> {
             checkpoint.core.live.is_none(),
             "a live checkpoint requires import_request"
         );
-        let lane = self
-            .lanes
-            .iter()
-            .enumerate()
-            .position(|(lane, slot)| matches!(slot, Slot::Vacant) && self.decoder.lanes[lane].available())
-            .context("checkpoint import requires a vacant lane")?;
+        let lane = self.vacant_lane().context("checkpoint import requires a vacant lane")?;
         let context = GenerationContextId::new()?;
         let request = RequestId(self.next_id);
         let next_id = self.next_id.checked_add(1).context("generation request ID exhausted")?;
@@ -610,19 +624,11 @@ impl<'a, M: TokenModel> ContinuousBatcher<'a, M> {
             .context("live capture requires an admitted unfinished request")?;
         let request = self.lanes[lane].request().unwrap();
         ensure!(
-            request.emitted == acknowledged_tokens,
+            request.cursor.emitted == acknowledged_tokens,
             "live capture output acknowledgement mismatch"
         );
         let live = LiveCursor {
-            prompt: request.prompt.clone(),
-            checkpoint: request.checkpoint,
-            consumed: request.consumed,
-            next: request.next,
-            remaining: request.remaining,
-            sampler: request.sampler.clone(),
-            forced: request.forced.clone(),
-            single: request.single,
-            emitted: request.emitted,
+            cursor: request.cursor.clone(),
             retain: request.context.is_some(),
             eos_tokens: self.eos_tokens.clone(),
             max_seq_len: self.decoder.config.max_seq_len,
@@ -660,32 +666,33 @@ impl<'a, M: TokenModel> ContinuousBatcher<'a, M> {
             "live checkpoint context or stop policy mismatch"
         );
         let committed = checkpoint.tokens.len();
-        let prompt = live.prompt.len();
+        let prompt = live.cursor.prompt.len();
         ensure!(
             prompt > 0
                 && prompt <= live.max_seq_len as usize
-                && live.remaining > 0
+                && live.cursor.remaining > 0
                 && committed < live.max_seq_len as usize,
             "invalid live checkpoint boundary"
         );
-        if let Some(next) = live.next {
+        if let Some(next) = live.cursor.next {
             ensure!(
-                live.consumed == prompt
-                    && live.emitted > 0
-                    && committed as u64 == prompt as u64 + u64::from(live.emitted) - 1
+                live.cursor.consumed == prompt
+                    && live.cursor.emitted > 0
+                    && committed as u64 == prompt as u64 + u64::from(live.cursor.emitted) - 1
                     && !live.eos_tokens.contains(&next)
                     && (next.get() as usize) < self.decoder.model.vocab_size(),
                 "invalid sampled-token checkpoint cursor"
             );
         } else {
             ensure!(
-                live.consumed < prompt && committed == live.consumed && live.emitted == 0,
+                live.cursor.consumed < prompt && committed == live.cursor.consumed && live.cursor.emitted == 0,
                 "invalid partial-prefill checkpoint cursor"
             );
         }
         ensure!(
-            live.forced.len() <= live.remaining as usize
+            live.cursor.forced.len() <= live.cursor.remaining as usize
                 && live
+                    .cursor
                     .forced
                     .iter()
                     .all(|token| (token.get() as usize) < self.decoder.model.vocab_size()),
@@ -694,53 +701,28 @@ impl<'a, M: TokenModel> ContinuousBatcher<'a, M> {
         if let Some(prepared) = &checkpoint.prepared {
             prepared.validate_append(
                 0,
-                &live.prompt,
+                &live.cursor.prompt,
                 self.decoder.model.vocab_size(),
                 checkpoint.prepared_prefix,
             )?;
         } else {
             ensure!(
-                live.prompt
+                live.cursor
+                    .prompt
                     .iter()
                     .all(|t| (t.get() as usize) < self.decoder.model.vocab_size()),
                 "invalid checkpoint replay input"
             );
         }
-        Self::validate_checkpoint(checkpoint.prepared.as_ref(), prompt, live.checkpoint)?;
-        let final_tokens = if live.next.is_some() {
-            committed as u64 + u64::from(live.remaining)
-        } else {
-            prompt as u64 + u64::from(live.remaining) - 1
-        };
-        let final_tokens = final_tokens.min(u64::from(live.max_seq_len)) as usize;
-        let final_blocks = self.decoder.history_blocks(final_tokens);
-        let tail = self.decoder.tail_reserve(final_tokens);
-        let capacity = self.decoder.pool.capacity();
-        if final_blocks + tail > capacity {
-            return Err(CapacityError::Impossible {
-                required: final_blocks + tail,
-                capacity,
-            }
-            .into());
-        }
-        let host_capacity_bytes = self
-            .decoder
-            .cache
-            .storage()
-            .backing_capacity_bytes(final_tokens, self.decoder.host.is_disk())?
-            .checked_add(
-                checkpoint
-                    .prepared
-                    .as_ref()
-                    .map_or(Ok(0), crate::PreparedPrompt::checkpoint_bytes)?,
-            )
-            .context("continuation host extent overflow")?;
+        Self::validate_checkpoint(checkpoint.prepared.as_ref(), prompt, live.cursor.checkpoint)?;
+        let demand = self.demand(&live.cursor, checkpoint.prepared.as_ref())?;
         let source_pinned = if self.decoder.host.same_owner(&checkpoint.state.host) {
             0
         } else {
             checkpoint.state.host.protected_bytes_except(std::iter::empty())
         };
-        let host_admission = host_capacity_bytes
+        let host_admission = demand
+            .host_capacity_bytes
             .checked_add(source_pinned)
             .is_some_and(|bytes| self.continuation_fits_host(bytes, None));
         let (promised, old_tail) = if host_admission {
@@ -749,18 +731,15 @@ impl<'a, M: TokenModel> ContinuousBatcher<'a, M> {
             self.full_promises()
         };
         let required = promised
-            .checked_add(final_blocks)
-            .and_then(|n| n.checked_add(old_tail.max(tail)))
+            .checked_add(demand.final_blocks)
+            .and_then(|n| n.checked_add(old_tail.max(usize::from(demand.needs_tail))))
             .context("checkpoint reservation overflow")?;
         let available = self.decoder.pool.available();
         if required > available {
             return Err(CapacityError::Waiting { required, available }.into());
         }
         let lane = self
-            .lanes
-            .iter()
-            .enumerate()
-            .position(|(lane, slot)| matches!(slot, Slot::Vacant) && self.decoder.lanes[lane].available())
+            .vacant_lane()
             .context("live import requires a vacant enabled lane")?;
         let id = RequestId(self.next_id);
         let next_id = self.next_id.checked_add(1).context("request ID exhausted")?;
@@ -772,19 +751,9 @@ impl<'a, M: TokenModel> ContinuousBatcher<'a, M> {
         let mut request = Request {
             id,
             context,
-            prompt: live.prompt.clone(),
             prepared: None,
-            checkpoint: live.checkpoint,
-            consumed: live.consumed,
-            next: live.next,
-            remaining: live.remaining,
-            emitted: live.emitted,
-            sampler: live.sampler.clone(),
-            forced: live.forced.clone(),
-            single: live.single,
-            final_blocks: u32::try_from(final_blocks)?,
-            needs_tail: tail != 0,
-            host_capacity_bytes,
+            cursor: live.cursor.clone(),
+            demand,
         };
         request.prepared = self.decoder.import_checkpoint(lane as u32, checkpoint).await?;
         // No awaits or fallible work after whole-state publication.
@@ -792,7 +761,7 @@ impl<'a, M: TokenModel> ContinuousBatcher<'a, M> {
         self.admitted.push(Admission {
             request: id,
             lane: lane as u32,
-            cached_tokens: live.consumed as u32,
+            cached_tokens: live.cursor.consumed as u32,
         });
         self.lanes[lane] = Slot::Running(Box::new(request));
         self.maintenance.admit(lane);
@@ -849,7 +818,7 @@ impl<'a, M: TokenModel> ContinuousBatcher<'a, M> {
         Self::validate_checkpoint(prepared.as_ref(), prompt.len(), checkpoint)?;
         let context = GenerationContextId::new()?;
         let mut request = self.request(prompt, prepared, max_new_tokens, sampling, Some(context), None)?;
-        request.checkpoint = checkpoint.filter(|_| self.host_mode());
+        request.cursor.checkpoint = checkpoint.filter(|_| self.host_mode());
         let id = request.id;
         self.enqueue(request)?;
         Ok((id, context))
@@ -894,7 +863,7 @@ impl<'a, M: TokenModel> ContinuousBatcher<'a, M> {
             !self.queue.iter().any(|request| request.context == Some(context)),
             "generation context is busy"
         );
-        let Some(lane) = self.lanes.iter().position(|slot| slot.context() == Some(context)) else {
+        let Some(lane) = self.context_lane(context) else {
             return Ok(ResumeContext::Missing);
         };
         ensure!(
@@ -925,8 +894,8 @@ impl<'a, M: TokenModel> ContinuousBatcher<'a, M> {
             Some(context),
             state.prepared_prefix_at(consumed),
         )?;
-        request.consumed = consumed;
-        request.checkpoint = checkpoint.filter(|&boundary| boundary >= consumed && self.host_mode());
+        request.cursor.consumed = consumed;
+        request.cursor.checkpoint = checkpoint.filter(|&boundary| boundary >= consumed && self.host_mode());
         let id = request.id;
         // Immediate resume must not bypass older queued work. A caller holding
         // complete input can submit it through the same FIFO queue instead.
@@ -936,8 +905,8 @@ impl<'a, M: TokenModel> ContinuousBatcher<'a, M> {
         } else {
             self.decoder.history_blocks(consumed)
         };
-        let extra = request.final_blocks as usize - committed;
-        let required = future + extra + tail.max(usize::from(request.needs_tail));
+        let extra = request.demand.final_blocks - committed;
+        let required = future + extra + tail.max(usize::from(request.demand.needs_tail));
         let reclaimable = if rewind && self.decoder.lanes[lane].resident {
             self.decoder
                 .block_table(lane as u32)?
@@ -948,7 +917,7 @@ impl<'a, M: TokenModel> ContinuousBatcher<'a, M> {
             0
         };
         if !self.queue.is_empty()
-            || (!self.continuation_fits_host(request.host_capacity_bytes, Some((lane, rewind)))
+            || (!self.continuation_fits_host(request.demand.host_capacity_bytes, Some((lane, rewind)))
                 && !self.reclaim_for(required.saturating_sub(reclaimable), 0, lane))
         {
             self.pressure_waits += 1;
@@ -995,7 +964,7 @@ impl<'a, M: TokenModel> ContinuousBatcher<'a, M> {
             self.dequeue(index);
             return true;
         }
-        if let Some(lane) = self.lanes.iter().position(|slot| slot.context() == Some(context)) {
+        if let Some(lane) = self.context_lane(context) {
             self.release_lane(lane);
             return true;
         }
@@ -1010,7 +979,7 @@ impl<'a, M: TokenModel> ContinuousBatcher<'a, M> {
     ) -> Result<RequestId> {
         let request = self.request(prompt, prepared, max_new_tokens, sampling, None, None)?;
         let id = request.id;
-        let prompt_tokens = request.prompt.len();
+        let prompt_tokens = request.cursor.prompt.len();
         self.enqueue(request)?;
         log::debug!(
             "generation_submitted request={} prompt_tokens={prompt_tokens} output_limit={max_new_tokens} queued={}",
@@ -1044,12 +1013,36 @@ impl<'a, M: TokenModel> ContinuousBatcher<'a, M> {
             );
         }
         ensure!(max_new_tokens > 0, "generation token limit must be positive");
-        // The terminal sampled token is emitted but never appended to KV.
-        let final_tokens = (prompt.len() as u64 + u64::from(max_new_tokens) - 1)
+        let cursor = Cursor {
+            prompt: prompt.into(),
+            checkpoint: None,
+            consumed: 0,
+            next: None,
+            remaining: max_new_tokens,
+            emitted: 0,
+            sampler: sampling.sampler(),
+            forced: VecDeque::new(),
+            single: false,
+        };
+        let demand = self.demand(&cursor, prepared.as_ref())?;
+        let id = RequestId(self.next_id);
+        self.next_id = self.next_id.checked_add(1).context("request ID exhausted")?;
+        Ok(Request {
+            id,
+            context,
+            prepared,
+            cursor,
+            demand,
+        })
+    }
+    fn demand(&self, cursor: &Cursor, prepared: Option<&crate::PreparedPrompt>) -> Result<Demand> {
+        // A live cursor already counts its sampled next token. Only the terminal
+        // output stays out of KV, whether we start fresh or import mid-turn.
+        let final_tokens = (cursor.prompt.len() as u64 + u64::from(cursor.emitted) + u64::from(cursor.remaining) - 1)
             .min(u64::from(self.decoder.config.max_seq_len)) as usize;
         let final_blocks = self.decoder.history_blocks(final_tokens);
-        let tail_reserve = self.decoder.tail_reserve(final_tokens);
-        let required = final_blocks + tail_reserve;
+        let tail = self.decoder.tail_reserve(final_tokens);
+        let required = final_blocks + tail;
         let capacity = self.decoder.pool.capacity();
         if required > capacity {
             return Err(CapacityError::Impossible { required, capacity }.into());
@@ -1059,29 +1052,12 @@ impl<'a, M: TokenModel> ContinuousBatcher<'a, M> {
             .cache
             .storage()
             .backing_capacity_bytes(final_tokens, self.decoder.host.is_disk())?
-            .checked_add(
-                prepared
-                    .as_ref()
-                    .map_or(Ok(0), crate::PreparedPrompt::checkpoint_bytes)?,
-            )
+            .checked_add(prepared.map_or(Ok(0), crate::PreparedPrompt::checkpoint_bytes)?)
             .context("continuation host extent overflow")?;
-        let id = RequestId(self.next_id);
-        self.next_id = self.next_id.checked_add(1).context("request ID exhausted")?;
-        Ok(Request {
-            id,
-            context,
-            prompt,
-            prepared,
-            checkpoint: None,
-            consumed: 0,
-            next: None,
-            remaining: max_new_tokens,
-            emitted: 0,
-            sampler: sampling.sampler(),
-            forced: VecDeque::new(),
-            single: false,
-            final_blocks: u32::try_from(final_blocks).context("request page count exceeds kernel index range")?,
-            needs_tail: tail_reserve != 0,
+        Ok(Demand {
+            final_tokens,
+            final_blocks,
+            needs_tail: tail != 0,
             host_capacity_bytes,
         })
     }
@@ -1097,38 +1073,23 @@ impl<'a, M: TokenModel> ContinuousBatcher<'a, M> {
             "forced token outside model vocabulary"
         );
         let request = self
-            .queue
-            .iter_mut()
-            .find(|request| request.id == id)
-            .or_else(|| {
-                self.lanes
-                    .iter_mut()
-                    .filter_map(Slot::request_mut)
-                    .find(|request| request.id == id)
-            })
+            .unfinished_mut(id)
             .context("forced tokens require an unfinished request")?;
-        ensure!(request.forced.is_empty(), "a forced sequence is already pending");
+        ensure!(request.cursor.forced.is_empty(), "a forced sequence is already pending");
         ensure!(
-            tokens.len() <= request.remaining as usize,
+            tokens.len() <= request.cursor.remaining as usize,
             "forced sequence exceeds remaining output tokens"
         );
-        request.forced.extend(tokens.iter().copied());
+        request.cursor.forced.extend(tokens.iter().copied());
         Ok(())
     }
     /// Keep an unfinished request to one token a step. A caller that decides
     /// after each token whether to force the next ones needs that: a drafted
     /// round emits several tokens before the caller sees the first of them.
     pub fn single_steps(&mut self, id: RequestId) -> Result<()> {
-        self.queue
-            .iter_mut()
-            .find(|request| request.id == id)
-            .or_else(|| {
-                self.lanes
-                    .iter_mut()
-                    .filter_map(Slot::request_mut)
-                    .find(|request| request.id == id)
-            })
+        self.unfinished_mut(id)
             .context("single steps require an unfinished request")?
+            .cursor
             .single = true;
         Ok(())
     }
@@ -1157,13 +1118,13 @@ impl<'a, M: TokenModel> ContinuousBatcher<'a, M> {
             let Some(request) = self.lanes[lane].request() else {
                 continue;
             };
-            if request.checkpoint != Some(request.consumed) || !self.decoder.lanes[lane].resident {
+            if request.cursor.checkpoint != Some(request.cursor.consumed) || !self.decoder.lanes[lane].resident {
                 continue;
             }
             // Publication follows a complete download. A dropped future leaves
             // the boundary pending and committed device state available to retry.
             self.decoder.capture_anchor(lane as u32).await?;
-            self.lanes[lane].request_mut().unwrap().checkpoint = None;
+            self.lanes[lane].request_mut().unwrap().cursor.checkpoint = None;
         }
         Ok(())
     }
@@ -1174,12 +1135,7 @@ impl<'a, M: TokenModel> ContinuousBatcher<'a, M> {
             loop {
                 self.collect_jobs().await?;
                 while !self.queue.is_empty() {
-                    let lane = self
-                        .lanes
-                        .iter()
-                        .enumerate()
-                        .position(|(lane, slot)| matches!(slot, Slot::Vacant) && self.decoder.lanes[lane].available())
-                        .or_else(|| self.oldest_retained(None));
+                    let lane = self.vacant_lane().or_else(|| self.oldest_retained(None));
                     let Some(lane) = lane else {
                         break;
                     };
@@ -1189,58 +1145,51 @@ impl<'a, M: TokenModel> ContinuousBatcher<'a, M> {
                     let request = self.queue.front().unwrap();
                     // KV alone cannot recover logits for a completely cached prompt.
                     // Acquire reusable pages before reclaiming other retained lanes.
-                    let reused_before = self.decoder.reused_tokens;
-                    let mut consumed = if request.prepared.is_none() {
+                    let mut prefix = request.prepared.is_none().then(|| {
                         self.decoder
-                            .reuse_prefix(lane as u32, &request.prompt[..request.prompt.len() - 1])?
-                            as usize
+                            .reserve_prefix(&request.cursor.prompt[..request.cursor.prompt.len() - 1])
+                    });
+                    let backing_headroom = self.continuation_headroom(request.demand.host_capacity_bytes, None);
+                    if backing_headroom.is_some() {
+                        if self.decoder.pool.available() < self.host_promises() {
+                            prefix = None;
+                        }
                     } else {
-                        0
-                    };
-                    let backing_headroom = self.continuation_headroom(request.host_capacity_bytes, None);
-                    if backing_headroom.is_some() && self.decoder.pool.available() < self.host_promises() {
-                        self.decoder.reset(lane as u32)?;
-                        self.decoder.reused_tokens = reused_before;
-                        consumed = 0;
+                        let (future, tail) = self.full_promises();
+                        let held = prefix.as_ref().map_or(0, |pages| pages.allocated.len());
+                        let future = future + request.demand.final_blocks - held;
+                        let tail = tail.max(usize::from(request.demand.needs_tail));
+                        if !self.reclaim_for(future, tail, lane) {
+                            self.pressure_waits += 1;
+                            // Earlier admitted requests own enough growth capacity to
+                            // finish. Keep FIFO order and run them before retrying.
+                            break;
+                        }
                     }
-                    let (future, tail) = self.full_promises();
-                    let future = future + request.final_blocks as usize - self.decoder.history_blocks(consumed);
-                    let tail = tail.max(usize::from(request.needs_tail));
-                    if backing_headroom.is_none() && !self.reclaim_for(future, tail, lane) {
-                        self.decoder.reset(lane as u32)?;
-                        self.decoder.reused_tokens = reused_before;
-                        self.pressure_waits += 1;
-                        // Earlier admitted requests own enough growth capacity to
-                        // finish. Keep FIFO order and run them before retrying.
-                        break;
-                    }
+                    let request = self.queue.front().unwrap();
+                    let tokens = &request.cursor.prompt[..request.cursor.prompt.len() - 1];
+                    let mut consumed = prefix.map_or(0, |pages| self.decoder.attach_prefix(lane as u32, tokens, pages));
                     // Disk restore allocates one private page per block it saves
                     // in future growth. Unlike shared pages, it cannot help admission.
-                    let request = self.queue.front().unwrap();
                     if consumed == 0 && request.prepared.is_none() && self.decoder.host.is_disk() {
-                        let reserve = self.host_promises() + 1 + usize::from(request.needs_tail);
+                        let reserve = self.host_promises() + 1 + usize::from(request.demand.needs_tail);
                         consumed = self
                             .decoder
-                            .reuse_disk_prefix(
-                                lane as u32,
-                                &request.prompt[..request.prompt.len() - 1],
-                                reserve,
-                                backing_headroom,
-                            )
+                            .reuse_disk_prefix(lane as u32, tokens, reserve, backing_headroom)
                             .await?;
                     }
                     let mut request = self.dequeue(0);
-                    request.consumed = consumed;
+                    request.cursor.consumed = consumed;
                     self.admitted.push(Admission {
                         request: request.id,
                         lane: lane as u32,
-                        cached_tokens: request.consumed as u32,
+                        cached_tokens: request.cursor.consumed as u32,
                     });
                     log::debug!(
                         "generation_admitted request={} lane={lane} prompt_tokens={} cached_tokens={}",
                         request.id.0,
-                        request.prompt.len(),
-                        request.consumed
+                        request.cursor.prompt.len(),
+                        request.cursor.consumed
                     );
                     self.lanes[lane] = Slot::Running(Box::new(request));
                     self.maintenance.admit(lane);
@@ -1248,10 +1197,8 @@ impl<'a, M: TokenModel> ContinuousBatcher<'a, M> {
                 // Rotate bounded quanta across lanes. Demand includes any restore
                 // and provisional tail; copies cannot borrow future deduplication.
                 if let Err(error) = self.prepare_host_focus().await {
-                    if matches!(
-                        error.downcast_ref::<CapacityError>(),
-                        Some(CapacityError::BackingBudget { .. } | CapacityError::BackingFiles { .. })
-                    ) && let Some(lane) = self.focus_lane()
+                    if TokenDecoder::<M>::backing_full(&error)
+                        && let Some(lane) = self.focus_lane()
                         && let Some(request) = self.lanes[lane].id()
                     {
                         self.release_lane(lane);
@@ -1289,17 +1236,18 @@ impl<'a, M: TokenModel> ContinuousBatcher<'a, M> {
                     {
                         continue;
                     }
-                    let prefill = request.consumed < request.prompt.len();
-                    let mut count = if prefill {
+                    let mut count = if request.cursor.prefilling() {
                         let end = request
+                            .cursor
                             .consumed
                             .saturating_add(self.chunk_size.get())
-                            .min(request.prompt.len());
+                            .min(request.cursor.prompt.len());
                         request
+                            .cursor
                             .checkpoint
-                            .filter(|&boundary| boundary > request.consumed)
+                            .filter(|&boundary| boundary > request.cursor.consumed)
                             .map_or(end, |boundary| end.min(boundary))
-                            - request.consumed
+                            - request.cursor.consumed
                     } else {
                         // A drafted round appends the next token and every proposal.
                         1 + drafting
@@ -1318,11 +1266,7 @@ impl<'a, M: TokenModel> ContinuousBatcher<'a, M> {
                     } else {
                         available.saturating_sub(protected)
                     };
-                    let restore = if state.resident {
-                        0
-                    } else {
-                        self.decoder.history_blocks(position)
-                    };
+                    let restore = self.restore_pages(lane);
                     let demand = |count| restore + self.decoder.append_pages(position, count);
                     // Find the largest fitting token quantum, without scanning KV.
                     let (mut low, mut high) = (0, count);
@@ -1340,12 +1284,7 @@ impl<'a, M: TokenModel> ContinuousBatcher<'a, M> {
                     available -= demand(low);
                     if Some(lane) == focus {
                         let end = self.focus_end().unwrap();
-                        protected = if position + low < end {
-                            self.decoder.history_blocks(end) - self.decoder.history_blocks(position + low)
-                                + self.decoder.tail_reserve(end)
-                        } else {
-                            0
-                        };
+                        protected = self.service_reserve(position + low, end);
                     }
                     remaining -= low;
                     selected.push((lane, low));
@@ -1382,10 +1321,16 @@ impl<'a, M: TokenModel> ContinuousBatcher<'a, M> {
                     .iter()
                     .map(|&(lane, count)| {
                         let request = self.lanes[lane].request().unwrap();
-                        let tokens = if request.consumed < request.prompt.len() {
-                            &request.prompt[request.consumed..request.consumed + count]
+                        let tokens = if request.cursor.prefilling() {
+                            &request.cursor.prompt[request.cursor.consumed..request.cursor.consumed + count]
                         } else {
-                            std::slice::from_ref(request.next.as_ref().expect("completed prefill has a next token"))
+                            std::slice::from_ref(
+                                request
+                                    .cursor
+                                    .next
+                                    .as_ref()
+                                    .expect("completed prefill has a next token"),
+                            )
                         };
                         LaneInput {
                             lane: lane as u32,
@@ -1399,7 +1344,7 @@ impl<'a, M: TokenModel> ContinuousBatcher<'a, M> {
                     .collect::<Vec<_>>();
                 let roles = |index: usize| {
                     let request = self.lanes[inputs[index].lane as usize].request().unwrap();
-                    if request.consumed == request.prompt.len() {
+                    if !request.cursor.prefilling() {
                         super::workload::WorkloadRole::Generated
                     } else {
                         super::workload::WorkloadRole::Supplied
@@ -1419,9 +1364,9 @@ impl<'a, M: TokenModel> ContinuousBatcher<'a, M> {
                 for (row, (lane, count)) in consumed.into_iter().enumerate() {
                     self.maintenance.served(lane as usize);
                     let request = self.lanes[lane as usize].request_mut().unwrap();
-                    request.consumed = (request.consumed + count).min(request.prompt.len());
-                    request.next = None;
-                    if request.consumed == request.prompt.len() {
+                    request.cursor.consumed = (request.cursor.consumed + count).min(request.cursor.prompt.len());
+                    request.cursor.next = None;
+                    if !request.cursor.prefilling() {
                         ready.push((row, lane, request.id));
                     }
                 }
@@ -1452,9 +1397,9 @@ impl<'a, M: TokenModel> ContinuousBatcher<'a, M> {
             let Some(request) = self.lanes[lane as usize].request_mut().filter(|r| r.id == id) else {
                 continue;
             };
-            let index = if let Some(token) = request.forced.front() {
+            let index = if let Some(token) = request.cursor.forced.front() {
                 token.get()
-            } else if let Some(sampler) = &mut request.sampler {
+            } else if let Some(sampler) = &mut request.cursor.sampler {
                 let start = row * vocab;
                 match sampler.select(&logits.as_ref().unwrap()[start..start + vocab]) {
                     Ok(index) => index,
@@ -1501,9 +1446,9 @@ impl<'a, M: TokenModel> ContinuousBatcher<'a, M> {
         let (Some((lane, request)), None) = (running.next(), running.next()) else {
             return Ok(None);
         };
-        if request.consumed < request.prompt.len()
-            || request.single
-            || request.sampler.is_some()
+        if request.cursor.prefilling()
+            || request.cursor.single
+            || request.cursor.sampler.is_some()
             || request.prepared.is_some()
         {
             return Ok(None);
@@ -1518,7 +1463,7 @@ impl<'a, M: TokenModel> ContinuousBatcher<'a, M> {
     /// to an ordinary step.
     async fn step_drafted(&mut self, lane: usize, count: usize) -> Result<Option<GenerationStep>> {
         let request = self.lanes[lane].request().unwrap();
-        let next = request.next.expect("completed prefill has a next token");
+        let next = request.cursor.next.expect("completed prefill has a next token");
         let room = (self.decoder.config.max_seq_len - self.decoder.info(lane as u32)?.seq_len) as usize;
         let eos = &self.eos_tokens;
         let mut emitted = Vec::new();
@@ -1529,7 +1474,7 @@ impl<'a, M: TokenModel> ContinuousBatcher<'a, M> {
             .append_drafted(lane as u32, next, count, |drafts, choices| {
                 rows = choices.len();
                 for (row, &choice) in choices.iter().enumerate() {
-                    let token = request.forced.get(row).copied().unwrap_or_else(|| {
+                    let token = request.cursor.forced.get(row).copied().unwrap_or_else(|| {
                         U24::checked(choice).expect("logit index fits the checked decoder vocabulary")
                     });
                     emitted.push(token);
@@ -1567,9 +1512,12 @@ impl<'a, M: TokenModel> ContinuousBatcher<'a, M> {
                 finish: finish.filter(|_| index == last),
             });
         }
-        request.forced.drain(..emitted.len().min(request.forced.len()));
-        request.remaining -= emitted.len() as u32;
-        request.emitted += emitted.len() as u32;
+        request
+            .cursor
+            .forced
+            .drain(..emitted.len().min(request.cursor.forced.len()));
+        request.cursor.remaining -= emitted.len() as u32;
+        request.cursor.emitted += emitted.len() as u32;
         if finish.is_some() {
             if let Some(context) = request.context {
                 self.lanes[lane] = Slot::Retained(Retained { request: id, context });
@@ -1579,14 +1527,14 @@ impl<'a, M: TokenModel> ContinuousBatcher<'a, M> {
             }
             log::debug!("generation_finished request={} lane={lane} reason={finish:?}", id.0);
         } else {
-            request.next = Some(emitted[last]);
+            request.cursor.next = Some(emitted[last]);
         }
     }
 
     async fn readback(&self, pending: &Pending) -> Result<(Option<Tensor>, Option<Tensor>)> {
         let mut ready = pending.ready.iter().filter_map(|&(_, lane, id)| {
             let request = self.lanes[lane as usize].request().filter(|r| r.id == id)?;
-            Some(&request.sampler)
+            Some(&request.cursor.sampler)
         });
         // Preserve strict device argmax, including for greedy lanes in a mixed batch.
         let indices = if ready.clone().any(Option::is_none) {
@@ -3234,7 +3182,7 @@ mod tests {
                 Traffic::Scheduled(&|_| WorkloadRole::Generated),
             )
             .await?;
-        batcher.lanes[lane as usize].request_mut().unwrap().next = None;
+        batcher.lanes[lane as usize].request_mut().unwrap().cursor.next = None;
         batcher.pending = Some(Pending {
             logits: Tensor::from_vec(vec![1f32], &[1])?,
             ready: vec![(0, lane, request)],

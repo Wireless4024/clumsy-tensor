@@ -427,6 +427,11 @@ impl Lane {
     fn available(&self) -> bool {
         self.enabled && self.restoring.strong_count() == 0
     }
+    fn backing(&self) -> Option<&state::StateCheckpoint> {
+        self.checkpoint
+            .as_ref()
+            .filter(|copy| copy.manifest().end() == self.tokens.len())
+    }
     fn host_bytes(&self) -> u64 {
         clumsy_tensor::memory::retained_bytes(
             self.checkpoint
@@ -770,21 +775,23 @@ impl<'a, M: TokenModel> TokenDecoder<'a, M> {
     /// stays allocated; removed blocks become immediately reusable.
     /// Retain complete leading blocks shared with another idle session.
     pub fn evict_prefix(&mut self, tokens: &[U24], retain_tokens: usize) -> usize {
-        let mut parent = None;
-        let mut path = Vec::new();
-        for tokens in tokens.chunks_exact(self.config.block_size as usize) {
-            let key = PrefixKey {
-                parent,
-                tokens: tokens.to_vec(),
-            };
-            let Some((id, prefix)) = self.pool.lookup(&key) else {
-                break;
-            };
-            parent = Some(prefix);
-            path.push(id);
-        }
+        let path = self.prefix_path(tokens).collect::<Vec<_>>();
         let keep = (retain_tokens / self.config.block_size as usize).min(path.len());
         self.pool.evict_path(&path[keep..])
+    }
+    fn prefix_path<'t>(&'t self, tokens: &'t [U24]) -> impl Iterator<Item = usize> + 't {
+        let mut parent = None;
+        tokens
+            .chunks_exact(self.config.block_size as usize)
+            .map_while(move |tokens| {
+                let key = PrefixKey {
+                    parent,
+                    tokens: tokens.to_vec(),
+                };
+                let (id, prefix) = self.pool.lookup(&key)?;
+                parent = Some(prefix);
+                Some(id)
+            })
     }
     /// Forget every request and reusable prefix after a parameter update.
     pub fn clear(&mut self) {
@@ -819,6 +826,19 @@ impl<'a, M: TokenModel> TokenDecoder<'a, M> {
         }
         Ok(())
     }
+    fn missing_backup_bytes(&self, lane: usize) -> Result<u64> {
+        let state = &self.lanes[lane];
+        if state.backing().is_some() {
+            return Ok(0);
+        }
+        self.cache.storage().missing_host_bytes(
+            lane,
+            state.tokens.len(),
+            &self.host,
+            &self.pool.versions(self.block_table(lane as u32)?),
+            &state.identity,
+        )
+    }
     fn export_checkpoint_host_bytes(&self, lane: u32, request_prepared: Option<&PreparedPrompt>) -> Result<u64> {
         self.require_host()?;
         let state = self.lanes.get(lane as usize).context("invalid decoder lane")?;
@@ -829,22 +849,16 @@ impl<'a, M: TokenModel> TokenDecoder<'a, M> {
                 "request and lane preparation identity differ"
             );
         }
-        let additional = if state.checkpoint.is_none() && state.resident && !self.host.is_disk() {
-            self.cache.storage().missing_host_bytes(
-                lane as usize,
-                state.tokens.len(),
-                &self.host,
-                &self.pool.versions(self.block_table(lane)?),
-                &state.identity,
-            )?
+        let additional = if state.resident && !self.host.is_disk() {
+            self.missing_backup_bytes(lane as usize)?
         } else {
             0
         };
         let mut total = self
-            .usage()
-            .host_bytes
-            .checked_add(self.usage().host_reserved_bytes)
-            .and_then(|bytes| bytes.checked_add(additional))
+            .host
+            .host_usage()
+            .occupied()
+            .checked_add(additional)
             .context("checkpoint extent overflow")?;
         if let Some(prepared) = prepared {
             total = total
@@ -1016,13 +1030,7 @@ impl<'a, M: TokenModel> TokenDecoder<'a, M> {
     fn park_backed(&mut self, lane: u32) -> Result<()> {
         self.require_host()?;
         let state = self.lanes.get(lane as usize).context("invalid decoder lane")?;
-        ensure!(
-            state
-                .checkpoint
-                .as_ref()
-                .is_some_and(|checkpoint| checkpoint.manifest().end() == state.tokens.len()),
-            "parking requires a complete current backing"
-        );
+        ensure!(state.backing().is_some(), "parking requires a complete current backing");
         self.release(lane);
         self.lanes[lane as usize].resident = false;
         log::debug!("decoder_offloaded lane={lane}");
@@ -1168,24 +1176,32 @@ impl<'a, M: TokenModel> TokenDecoder<'a, M> {
                 .all(|&token| (token.get() as usize) < self.model.vocab_size()),
             "token outside model vocabulary"
         );
-        if !self.cache.storage().supports_prefix() {
-            return Ok(0);
+        let prefix = self.reserve_prefix(tokens);
+        Ok(self.attach_prefix(lane, tokens, prefix) as u32)
+    }
+    // Pin before reclaiming any other lane, but publish neither tokens nor
+    // reuse statistics until admission. A declined reservation unpins on drop.
+    fn reserve_prefix(&self, tokens: &[U24]) -> Reservation {
+        let mut pages = Reservation::new(&self.pool);
+        if self.cache.storage().supports_prefix() {
+            pages
+                .allocated
+                .extend(self.prefix_path(tokens).map(|slot| self.pool.pin(slot)));
         }
+        pages
+    }
+    fn attach_prefix(&mut self, lane: u32, tokens: &[U24], mut pages: Reservation) -> usize {
+        let Some(last) = pages.allocated.last() else { return 0 };
+        self.namespace_bound = true;
         let start = lane as usize * self.layout.blocks_per_lane as usize;
         let state = &mut self.lanes[lane as usize];
-        for (index, tokens) in tokens.chunks_exact(self.config.block_size as usize).enumerate() {
-            let key = PrefixKey {
-                parent: state.prefix,
-                tokens: tokens.to_vec(),
-            };
-            let Some((block, prefix)) = self.pool.lookup(&key) else {
-                break;
-            };
-            self.pool.pin(block);
-            self.tables[start + index] = block as u32;
-            state.prefix = Some(prefix);
-            state.tokens.extend_from_slice(tokens);
+        for (index, page) in pages.allocated.iter().enumerate() {
+            self.tables[start + index] = page.slot as u32;
         }
+        state.prefix = Some(self.pool.prefix_id(last.slot));
+        let consumed = pages.allocated.len() * self.config.block_size as usize;
+        state.tokens.extend_from_slice(&tokens[..consumed]);
+        pages.committed = true;
         state.checkpoint = None;
         self.reused_tokens += state.tokens.len() as u64;
         log::debug!(
@@ -1193,7 +1209,7 @@ impl<'a, M: TokenModel> TokenDecoder<'a, M> {
             tokens.len(),
             state.tokens.len()
         );
-        Ok(state.tokens.len() as u32)
+        consumed
     }
     pub async fn append(&mut self, inputs: &[LaneInput<'_>]) -> Result<Tensor> {
         self.append_with(inputs, crate::Logits::Last).await
@@ -1400,11 +1416,7 @@ impl<'a, M: TokenModel> TokenDecoder<'a, M> {
         check: impl FnMut(&Self, usize, &Lane) -> Result<()>,
     ) -> Result<AppendPages> {
         self.check_append(inputs, draft, check)?;
-        let mut reservation = Reservation {
-            pool: self.pool.clone(),
-            allocated: Vec::new(),
-            committed: false,
-        };
+        let mut reservation = Reservation::new(&self.pool);
 
         let mut tables = Vec::with_capacity(inputs.len());
         let mut copies = Vec::new();
@@ -1893,8 +1905,13 @@ impl BlockPool {
     fn prefix_id(&self, slot: usize) -> u64 {
         self.0.borrow().blocks[slot].prefix.as_ref().unwrap().id
     }
-    fn pin(&self, slot: usize) {
-        self.0.borrow_mut().pin(slot);
+    fn pin(&self, slot: usize) -> PageKey {
+        let mut pool = self.0.borrow_mut();
+        pool.pin(slot);
+        PageKey {
+            slot,
+            generation: pool.blocks[slot].generation,
+        }
     }
     fn release(&self, slot: usize) {
         self.0.borrow_mut().release(slot);
@@ -1978,6 +1995,13 @@ struct Reservation {
     committed: bool,
 }
 impl Reservation {
+    fn new(pool: &BlockPool) -> Self {
+        Self {
+            pool: pool.clone(),
+            allocated: Vec::new(),
+            committed: false,
+        }
+    }
     fn allocate(&mut self) -> Result<usize> {
         let key = self.pool.allocate()?;
         self.allocated.push(key);

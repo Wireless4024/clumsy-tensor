@@ -592,6 +592,7 @@ async fn bounded_growth_serializes_pressure_and_reclaims_only_actual_pages() -> 
         let usage = batcher.decoder().usage();
         assert_eq!(usage.allocated_bytes, 384);
         assert_eq!(usage.host_bytes, 0);
+        assert_eq!(usage.reused_tokens, if reused { 2 } else { 0 });
         assert!(usage.live_blocks + batcher.generation_usage().reserved_blocks <= 3);
     }
     assert!(batcher.is_idle());

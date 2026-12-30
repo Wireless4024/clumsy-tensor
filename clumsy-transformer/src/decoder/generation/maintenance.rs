@@ -73,19 +73,18 @@ impl Job {
         Rc::ptr_eq(&self.identity, &lane.identity) && self.end == lane.tokens.len()
     }
     fn poll(&mut self, cx: &mut TaskContext<'_>) -> bool {
+        fn poll_transfer<T>(
+            job: &mut clumsy_nn::TransferJob<T>,
+            cx: &mut TaskContext<'_>,
+            complete: fn(Box<T>) -> Completed,
+        ) -> Poll<Result<Completed>> {
+            Pin::new(job)
+                .poll(cx)
+                .map(|result| result.and_then(|value| value.into_result()).map(Box::new).map(complete))
+        }
         let result = match &mut self.work {
-            Work::Backup(job) => Pin::new(job).poll(cx).map(|value| {
-                value
-                    .and_then(|value| value.into_result())
-                    .map(Box::new)
-                    .map(Completed::Backup)
-            }),
-            Work::Restore(job) => Pin::new(job).poll(cx).map(|value| {
-                value
-                    .and_then(|value| value.into_result())
-                    .map(Box::new)
-                    .map(Completed::Restore)
-            }),
+            Work::Backup(job) => poll_transfer(job, cx, Completed::Backup),
+            Work::Restore(job) => poll_transfer(job, cx, Completed::Restore),
             Work::Ready(_) => return true,
         };
         if let Poll::Ready(result) = result {
@@ -184,11 +183,24 @@ impl<M: TokenModel> ContinuousBatcher<'_, M> {
     pub(super) fn host_mode(&self) -> bool {
         self.decoder.config.cache_mode != CacheMode::Resident && self.decoder.host.usage().capacity_bytes != 0
     }
-    fn job(&self, lane: usize) -> Option<&Job> {
+    fn job_index(&self, lane: usize) -> Option<usize> {
         self.maintenance
             .jobs
             .iter()
-            .find(|job| job.lane == lane && job.matches(&self.decoder))
+            .position(|job| job.lane == lane && job.matches(&self.decoder))
+    }
+    fn job(&self, lane: usize) -> Option<&Job> {
+        self.job_index(lane).map(|index| &self.maintenance.jobs[index])
+    }
+    fn promote_backup(&mut self, index: usize, park: bool) {
+        let job = &mut self.maintenance.jobs[index];
+        if job.backup {
+            job.park |= park;
+            if !job.required {
+                job.required = true;
+                self.maintenance.promotions += 1;
+            }
+        }
     }
     pub(super) fn backup_pending(&self, lane: usize) -> bool {
         self.job(lane).is_some_and(|job| job.backup)
@@ -199,33 +211,13 @@ impl<M: TokenModel> ContinuousBatcher<'_, M> {
     pub(super) fn restoring(&self, lane: usize) -> bool {
         self.job(lane).is_some_and(|job| !job.backup)
     }
-    fn backed(&self, lane: usize) -> bool {
-        let state = &self.decoder.lanes[lane];
-        state
-            .checkpoint
-            .as_ref()
-            .is_some_and(|copy| copy.manifest().end() == state.tokens.len())
-    }
-    fn missing_backup_bytes(&self, lane: usize) -> Result<u64> {
-        if self.backed(lane) {
-            return Ok(0);
-        }
-        let state = &self.decoder.lanes[lane];
-        self.decoder.cache.storage().missing_host_bytes(
-            lane,
-            state.tokens.len(),
-            &self.decoder.host,
-            &self.decoder.pool.versions(self.decoder.block_table(lane as u32)?),
-            &state.identity,
-        )
-    }
     fn backup_capacity(&self) -> BackupCapacity {
         let usage = self.decoder.host.usage();
         BackupCapacity {
             limit: usage.capacity_bytes / 2,
             // Publication only moves bytes from reserved to retained; it
             // must not manufacture fresh capacity for another attempt.
-            occupied: usage.retained_bytes.saturating_add(usage.reserved_bytes),
+            occupied: usage.occupied(),
             files: self
                 .decoder
                 .host
@@ -251,7 +243,7 @@ impl<M: TokenModel> ContinuousBatcher<'_, M> {
                     && state.resident
                     && state.available()
                     && state.tokens.len() >= self.decoder.config.block_size as usize
-                    && !self.backed(*lane)
+                    && state.backing().is_none()
                     && self.job(*lane).is_none()
                     && !self.maintenance.lanes[*lane].attempted.as_ref().is_some_and(|attempt| {
                         attempt.identity.ptr_eq(&Rc::downgrade(&state.identity))
@@ -377,14 +369,6 @@ impl<M: TokenModel> ContinuousBatcher<'_, M> {
             end: state.tokens.len(),
             deferred: None,
         });
-        let bytes = self.missing_backup_bytes(lane)?;
-        let capacity = self.backup_capacity();
-        // Optional copies may occupy at most half the budget. The other half
-        // and the second job are available for demand and required writes.
-        if capacity.occupied.saturating_add(bytes) > capacity.limit {
-            self.maintenance.lanes[lane].attempted.as_mut().unwrap().deferred = Some(capacity);
-            return Ok(());
-        }
         if !self.start_backup(lane, false).await? {
             // Preflight may evict optional owners or release reservations on
             // failure. Observe the settled state, not our own rollback.
@@ -423,7 +407,7 @@ impl<M: TokenModel> ContinuousBatcher<'_, M> {
                 .into());
             }
         }
-        if self.backed(lane) {
+        if self.decoder.lanes[lane].backing().is_some() {
             if required {
                 self.decoder.park_backed(lane as u32)?;
                 self.maintenance.parked += 1;
@@ -431,34 +415,28 @@ impl<M: TokenModel> ContinuousBatcher<'_, M> {
             }
             return Ok(true);
         }
-        if let Some(job) = self
-            .maintenance
-            .jobs
-            .iter_mut()
-            .find(|job| job.lane == lane && job.matches(&self.decoder))
-        {
-            if required && job.backup && !job.required {
-                job.required = true;
-                self.maintenance.promotions += 1;
+        if let Some(index) = self.job_index(lane) {
+            if required {
+                self.promote_backup(index, true);
             }
-            if required && job.backup {
-                job.park = true;
-            }
-            return Ok(job.backup);
+            return Ok(self.maintenance.jobs[index].backup);
         }
         if self.decoder.cache.storage().transfer_jobs() >= 2 {
             return Ok(false);
         }
-        let bytes = self.missing_backup_bytes(lane)?;
-        let usage = self.decoder.host.usage();
-        if required
-            && usage
-                .retained_bytes
-                .saturating_add(usage.reserved_bytes)
-                .saturating_add(bytes)
-                > usage.capacity_bytes
-        {
-            self.revoke_optional_copies();
+        let bytes = self.decoder.missing_backup_bytes(lane)?;
+        if required {
+            let usage = self.decoder.host.usage();
+            if usage.occupied().saturating_add(bytes) > usage.capacity_bytes {
+                self.revoke_optional_copies();
+            }
+        } else {
+            // Optional copies may occupy at most half the budget. The other half
+            // and the second job are available for demand and required writes.
+            let capacity = self.backup_capacity();
+            if capacity.occupied.saturating_add(bytes) > capacity.limit {
+                return Ok(false);
+            }
         }
         let identity = self.decoder.lanes[lane].identity.clone();
         let end = self.decoder.lanes[lane].tokens.len();
@@ -487,16 +465,8 @@ impl<M: TokenModel> ContinuousBatcher<'_, M> {
     pub(super) async fn join_backup(&mut self, lane: usize) -> Result<()> {
         // Explicit export promotes interest without parking the still-resident
         // context. The same ticket and complete store objects are reused.
-        if let Some(job) = self
-            .maintenance
-            .jobs
-            .iter_mut()
-            .find(|job| job.lane == lane && job.matches(&self.decoder))
-            && job.backup
-            && !job.required
-        {
-            job.required = true;
-            self.maintenance.promotions += 1;
+        if let Some(index) = self.job_index(lane) {
+            self.promote_backup(index, false);
         }
         while self.job(lane).is_some() {
             self.wait_jobs().await?;
@@ -557,11 +527,20 @@ impl<M: TokenModel> ContinuousBatcher<'_, M> {
                     .enumerate()
                     .filter(|(lane, _)| Some(*lane) != resume.map(|(selected, _)| selected))
                     .filter_map(|(_, slot)| slot.request())
-                    .try_fold(initial, |sum, request| sum.checked_add(request.host_capacity_bytes))
+                    .try_fold(initial, |sum, request| {
+                        sum.checked_add(request.demand.host_capacity_bytes)
+                    })
             })
     }
-    pub(super) fn service_reserve(&self, lane: usize, end: usize) -> usize {
-        let position = self.decoder.lanes[lane].tokens.len();
+    pub(super) fn restore_pages(&self, lane: usize) -> usize {
+        let state = &self.decoder.lanes[lane];
+        if state.resident || self.restoring(lane) {
+            0
+        } else {
+            self.decoder.history_blocks(state.tokens.len())
+        }
+    }
+    pub(super) fn service_reserve(&self, position: usize, end: usize) -> usize {
         if end <= position {
             return 0;
         }
@@ -569,30 +548,19 @@ impl<M: TokenModel> ContinuousBatcher<'_, M> {
     }
     pub(super) fn host_promises(&self) -> usize {
         self.maintenance.focus.as_ref().map_or(0, |focus| {
-            self.service_reserve(focus.lane, focus.end)
-                + if !self.decoder.lanes[focus.lane].resident && !self.restoring(focus.lane) {
-                    self.decoder.history_blocks(self.decoder.lanes[focus.lane].tokens.len())
-                } else {
-                    0
-                }
+            self.service_reserve(self.decoder.lanes[focus.lane].tokens.len(), focus.end)
+                + self.restore_pages(focus.lane)
         })
     }
     fn quantum_end(&self, lane: usize) -> usize {
         let request = self.lanes[lane].request().unwrap();
         let position = self.decoder.lanes[lane].tokens.len();
-        let remaining = if request.next.is_some() {
-            request.remaining as usize
-        } else {
-            request.prompt.len() - request.consumed + request.remaining as usize - 1
-        };
-        let quantum = if request.consumed < request.prompt.len() {
+        let quantum = if request.cursor.prefilling() {
             self.chunk_size.get()
         } else {
             (self.decoder.config.block_size as usize).min(32)
         };
-        position
-            .saturating_add(remaining.min(quantum))
-            .min(self.decoder.config.max_seq_len as usize)
+        position.saturating_add(quantum).min(request.demand.final_tokens)
     }
     pub(super) async fn prepare_host_focus(&mut self) -> Result<()> {
         if !self.host_mode() {
@@ -631,12 +599,7 @@ impl<M: TokenModel> ContinuousBatcher<'_, M> {
         if self.restoring(lane) || self.parking(lane) {
             return Ok(());
         }
-        let restore = if self.decoder.lanes[lane].resident {
-            0
-        } else {
-            self.decoder.history_blocks(self.decoder.lanes[lane].tokens.len())
-        };
-        let required = restore + self.service_reserve(lane, focus.end);
+        let required = self.host_promises();
         let mut victims = (0..self.lanes.len())
             .filter(|&other| {
                 other != lane && self.decoder.lanes[other].resident && !matches!(self.lanes[other], Slot::Vacant)
@@ -645,7 +608,7 @@ impl<M: TokenModel> ContinuousBatcher<'_, M> {
         victims.sort_by_key(|&other| {
             (
                 !matches!(self.lanes[other], Slot::Retained(_)),
-                !self.backed(other),
+                self.decoder.lanes[other].backing().is_none(),
                 self.maintenance.lanes[other].last_service,
             )
         });

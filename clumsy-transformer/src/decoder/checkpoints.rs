@@ -135,10 +135,7 @@ impl<M: TokenModel> TokenDecoder<'_, M> {
             self.lanes[lane as usize].restoring.strong_count() == 0,
             "lane has an unfinished restore"
         );
-        let existing = self.lanes[lane as usize]
-            .checkpoint
-            .clone()
-            .filter(|checkpoint| checkpoint.manifest().end() == info.seq_len as usize);
+        let existing = self.lanes[lane as usize].backing().cloned();
         let bytes = if let Some(checkpoint) = &existing {
             checkpoint.transfer_bytes()?
         } else {
@@ -276,11 +273,7 @@ impl<M: TokenModel> TokenDecoder<'_, M> {
         validation?;
         let permit = queue.reserve(validated.transfer_bytes()?)?;
         let boundary = self.boundary(lane)?;
-        let mut reservation = Reservation {
-            pool: self.pool.clone(),
-            allocated: Vec::new(),
-            committed: false,
-        };
+        let mut reservation = Reservation::new(&self.pool);
         let mut blocks = Vec::new();
         for _ in 0..self.history_blocks(metadata.tokens.len()) {
             blocks.push(reservation.allocate()? as u32);
