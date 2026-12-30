@@ -190,6 +190,8 @@ async fn exchanged(
     Ok(Some(result))
 }
 
+// Called by `world` only, which `wasm32` leaves out.
+#[cfg(not(target_arch = "wasm32"))]
 pub(super) async fn gather_update(
     exchange: &dyn Exchange,
     pass: u64,

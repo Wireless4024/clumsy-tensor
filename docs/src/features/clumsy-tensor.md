@@ -31,7 +31,8 @@ These columns describe native hosts. The [browser CPU example](https://github.co
 on `wasm32-unknown-unknown` checks F32 construction, multiplication, sum and
 readback with asynchronous inputs. It runs in one Web Worker without shared
 memory or, with atomics and cross-origin isolation, with two additional Rayon
-workers. There is no `mesh` module or dynamic provider in this example.
+workers. The example uses no dynamic provider and nothing of
+[`mesh`](#distributed-values).
 Separately, `Device::webgpu().await?` opens a [browser WebGPU](../backends/wgpu.md#browser-webgpu)
 owner with the `wgpu` feature. For tested cases in the browser rather than
 native backend capabilities, see [browser operation coverage](#browser-operation-coverage).
@@ -845,6 +846,12 @@ reduction that has not happened yet), or pinned to one index. A shard's
 a built-in step have one dense element type, except that the choice of a
 maximum takes the U32 indices of its candidates beside their values. `silu`, `add`, `mul`
 and `linear` take element types that have a cotangent, so not an index.
+
+On `wasm32-unknown-unknown` the module has the labels, the plans, the regions
+and the in-process `LocalExchange`. A gang is made of processes, so `World` is
+a type without values there, and `GangExchange`, `Seating`, `Decided` and the
+exit-status helpers are left out. This part of the wasm32 build compiles; the
+repository has no browser check for it.
 
 | Operation | Operands along a mesh axis | Result there |
 | --- | --- | --- |

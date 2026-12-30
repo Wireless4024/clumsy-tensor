@@ -267,6 +267,8 @@ pub(super) fn check_owners(plan: &SemanticPlan, replicas: &[u32]) -> Result<()> 
     Ok(())
 }
 
+// Reports a wrong binding as the refusal of a gang, which `wasm32` leaves out.
+#[cfg(not(target_arch = "wasm32"))]
 /// Supply a region's named inputs from the store and the other inputs (samples, for
 /// example) from `operand`. Check the actual ranges, not just the tensor dimensions:
 /// equal-sized shards are not interchangeable. A parameter without declared ranges

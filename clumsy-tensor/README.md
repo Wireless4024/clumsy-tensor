@@ -146,7 +146,7 @@ each dot product the Rust future waits for inputs from the page. The example
 checks that the reply wakes the runtime and that the worker processes a
 JavaScript event between batches. A synchronous kernel still occupies the
 worker, not the page. This build runs Rayon submissions inline. Neither build
-uses WebGPU or the native `mesh` API.
+uses WebGPU or the `mesh` module.
 
 ### Add two Rayon workers
 
