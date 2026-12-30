@@ -211,8 +211,9 @@ modification-time generation; keep their files immutable while open. These
 metadata checks detect common local replacements without certifying file content.
 
 Speaker extraction accepts 1,280–576,000 samples for the stock Base encoder.
-Its frontend is separate from ASR: 24 kHz, FFT 1024, hop 256, 128 Slaney bands,
-explicit reflection, magnitude and natural-log compression. Checkpoint weights
+Its frontend uses 24 kHz, FFT 1024, hop 256, 128 Slaney bands, explicit reflection,
+magnitude and natural-log compression. Unlike ASR, it rounds the triangular
+filter weights to F32 **before** area normalization. Checkpoint weights
 retain their native dtype. The shared speaker convolution follows the reference
 backend's bias boundary: CPU adds bias in F32 before narrowing; CUDA materializes
 the native convolution output before adding its native-dtype bias.

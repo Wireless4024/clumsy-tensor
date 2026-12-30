@@ -168,9 +168,12 @@ impl Config {
     }
     /// No allocation or device work: use before accepting a preparation phase.
     pub fn validate_samples(&self, samples: usize, sample_rate: u32) -> Result<usize> {
+        let frames = super::frontend::Frontend::validate_samples(samples, sample_rate)?;
+        self.validate_frames(frames)
+    }
+
+    pub(super) fn validate_frames(&self, frames: usize) -> Result<usize> {
         self.validate()?;
-        super::frontend::Frontend::validate_samples(samples, sample_rate)?;
-        let frames = samples / HOP_LENGTH;
         ensure!(
             frames > self.maximum_padding()?,
             "speaker reference is too short for reflect-padded TDNN layers"

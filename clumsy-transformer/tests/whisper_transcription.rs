@@ -15,6 +15,7 @@ use clumsy_transformer::{
     Logits,
     PretrainedOptions,
     ResidentOptions,
+    mel_filters,
     progress::LoadProgress,
     transcription::{
         FinishReason,
@@ -25,7 +26,6 @@ use clumsy_transformer::{
         Model,
         ProcessorConfig,
         WhisperFrontend,
-        mel_filters,
     },
 };
 use serde::Deserialize;

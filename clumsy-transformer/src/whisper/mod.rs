@@ -23,10 +23,7 @@ pub(crate) const DISCOVERY: crate::catalog::TaskFamily = crate::catalog::TaskFam
     model_type: Some(MODEL_TYPE),
 };
 
-pub use assets::{
-    ProcessorConfig,
-    mel_filters,
-};
+pub use assets::ProcessorConfig;
 pub use frontend::WhisperFrontend;
 pub use model::{
     Config,

@@ -68,26 +68,19 @@ impl ProcessorConfig {
             "Whisper frontend supports 80 or 128 mel filters"
         );
         ensure!(
-            self.sampling_rate == audio::SAMPLE_RATE
-                && self.hop_length == audio::HOP_LENGTH
-                && self.n_fft == audio::N_FFT
-                && self.chunk_length == audio::MAX_SAMPLES / audio::SAMPLE_RATE,
-            "Whisper requires 16 kHz, FFT 400, hop 160 and a 30-second chunk"
-        );
-        ensure!(
             self.padding_side == "right" && self.padding_value == 0.0 && self.dither == 0.0,
             "Whisper requires right zero padding and no dither"
         );
-        ensure!(
-            self.n_samples.is_none_or(|n| n == audio::MAX_SAMPLES)
-                && self.nb_max_frames.is_none_or(|n| n == audio::FEATURE_FRAMES),
-            "Whisper processor frame/sample limits disagree"
-        );
-        Ok(())
+        audio::validate_geometry(
+            self.sampling_rate,
+            self.hop_length,
+            self.n_fft,
+            self.chunk_length,
+            self.n_samples,
+            self.nb_max_frames,
+        )
     }
 }
-
-pub use crate::audio::mel_filters;
 
 #[derive(Clone, Debug, Deserialize)]
 pub(super) struct Generation {
@@ -186,12 +179,6 @@ impl Generation {
         ensure!(
             !self.suppress_tokens.contains(&self.eos_token_id),
             "Whisper EOS cannot be permanently suppressed"
-        );
-        ensure!(
-            self.forced_decoder_ids
-                .as_ref()
-                .is_none_or(|ids| ids.is_empty() || ids.as_slice() == [(1, self.no_timestamps_token_id)]),
-            "unsupported Whisper forced decoder tokens; English no-timestamps controls are required"
         );
         Ok(())
     }

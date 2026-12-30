@@ -75,7 +75,9 @@ impl Transcriber {
                 "chat_template.jinja",
             ])
             .await?;
-        ProcessorConfig::from_json(Sidecar::Config.json(directory.join("processor_config.json"))?)?;
+        let mel_bins = ProcessorConfig::from_json(Sidecar::Config.json(directory.join("processor_config.json"))?)?
+            .feature_extractor
+            .feature_size;
         let generation = Sidecar::Config.json(directory.join("generation_config.json"))?;
         validate_generation(&generation, &config.eos_token_id, config.pad_token_id)?;
         let text = TextProcessor::load(&directory, &config)?;
@@ -85,7 +87,7 @@ impl Transcriber {
             config,
             source,
             text,
-            filters: audio::mel_filters(128)?.into(),
+            filters: audio::mel_filters(mel_bins)?.into(),
         })
     }
 
@@ -113,8 +115,9 @@ impl Transcriber {
     }
 
     pub(crate) fn request_prefix(&self, samples: usize, options: &TranscribeOptions) -> Result<Vec<U24>> {
+        let (valid, _) = Frontend::frame_counts(samples);
         let prefix = self.text.prompt(
-            audio_rows(Frontend::valid_frames(samples))?,
+            audio_rows(valid)?,
             options.language.as_deref(),
             options.prompt.as_deref(),
         )?;
@@ -160,7 +163,12 @@ impl Transcriber {
         .await?;
         options.stage(LoadStage::AudioFrontend);
         let (features, valid) = {
-            let filters = Tensor::from_slice_on(&self.filters, &[128, 201], &device).await?;
+            let filters = Tensor::from_slice_on(
+                &self.filters,
+                &[self.config.audio_config.num_mel_bins, audio::FFT_BINS],
+                &device,
+            )
+            .await?;
             let frontend = Frontend::new(filters).await?;
             let waveform = Tensor::from_slice_on(samples, &[samples.len()], &device).await?;
             let (features, valid) = frontend.log_mel(&waveform).await?;
@@ -214,25 +222,24 @@ impl Transcriber {
     ) -> Result<()> {
         let a = &self.config.audio_config;
         let t = &self.config.text_config;
-        let valid = Frontend::valid_frames(samples);
-        let frames = valid.div_ceil(100) * 100;
+        let (valid, frames) = Frontend::frame_counts(samples);
         let rows = audio_rows(valid)?;
         let block = a.block();
         let window = rows.min(block.window_rows);
         let frontend = add(&[
             bytes(4, &[samples])?,
             bytes(4, &[samples.max(Frontend::MIN_SAMPLES)])?,
-            bytes(4, &[400, 5])?,
-            bytes(4, &[201, valid + 1, 2])?,
-            bytes(4, &[201, valid, 3])?,
-            bytes(4, &[128, 201])?,
-            bytes(4, &[128, frames, 5])?,
-            bytes(2, &[128, frames])?,
+            bytes(4, &[audio::N_FFT, 5])?,
+            bytes(4, &[audio::FFT_BINS, valid + 1, 2])?,
+            bytes(4, &[audio::FFT_BINS, valid, 3])?,
+            bytes(4, &[a.num_mel_bins, audio::FFT_BINS])?,
+            bytes(4, &[a.num_mel_bins, frames, 5])?,
+            bytes(2, &[a.num_mel_bins, frames])?,
         ])?;
         // Chunks execute serially; account overlapping conv/bias/activation
         // outputs at the largest stage and all retained projected chunk rows.
         let encoder = add(&[
-            bytes(2, &[128, frames])?,
+            bytes(2, &[a.num_mel_bins, frames])?,
             bytes(2, &[a.downsample_hidden_size, 64, 50, 3])?,
             bytes(2, &[13, a.downsample_hidden_size, 16])?,
             bytes(4, &[rows, block.width, 12])?,

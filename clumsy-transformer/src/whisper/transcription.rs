@@ -6,10 +6,10 @@ use super::{
     ProcessorConfig,
     WhisperFrontend,
     assets,
-    mel_filters,
 };
 use crate::{
     Logits,
+    audio,
     pretrained::RootCheckpoint,
     progress::LoadStage,
     transcription::{
@@ -75,7 +75,7 @@ impl Transcriber {
         ensure!(
             processor.feature_size == config.num_mel_bins
                 && config.num_mel_bins == 80
-                && config.input_frames()? == crate::audio::FEATURE_FRAMES
+                && config.input_frames()? == audio::FEATURE_FRAMES
                 && config.max_target_positions > 2,
             "Whisper transcription requires an English 80-mel, 3000-frame checkpoint with decoder room for output"
         );
@@ -131,7 +131,7 @@ impl Transcriber {
         let cleanup = cleanup_requested && cleanup_override;
         let source = SourceArchive::open(files.weights().await?).await?;
         let source = crate::model::TranscriptionSource::resolve(source, "Whisper", DType::F32)?;
-        let filters = mel_filters(processor.feature_size)?;
+        let filters = audio::mel_filters(processor.feature_size)?;
         Ok(Self {
             config,
             source,
@@ -209,7 +209,8 @@ impl Transcriber {
         .await?;
         options.stage(LoadStage::AudioFrontend);
         let features = {
-            let bank = Tensor::from_slice_on(&self.filters, &[self.config.num_mel_bins, 201], &device).await?;
+            let bank =
+                Tensor::from_slice_on(&self.filters, &[self.config.num_mel_bins, audio::FFT_BINS], &device).await?;
             let frontend = WhisperFrontend::new(bank).await?;
             let audio = Tensor::from_slice_on(samples, &[samples.len()], &device).await?;
             frontend.log_mel(&audio).await?
@@ -248,16 +249,16 @@ impl Transcriber {
         let frontend = add(&[
             bytes(4, &[samples])?,
             bytes(4, &[crate::MAX_AUDIO_SAMPLES])?,
-            bytes(4, &[400, 5])?,
-            bytes(4, &[201, 3001, 2])?,
-            bytes(4, &[201, 3000, 3])?,
-            bytes(4, &[c.num_mel_bins, 201])?,
-            bytes(4, &[c.num_mel_bins, 3000, 4])?,
+            bytes(4, &[audio::N_FFT, 5])?,
+            bytes(4, &[audio::FFT_BINS, audio::FEATURE_FRAMES + 1, 2])?,
+            bytes(4, &[audio::FFT_BINS, audio::FEATURE_FRAMES, 3])?,
+            bytes(4, &[c.num_mel_bins, audio::FFT_BINS])?,
+            bytes(4, &[c.num_mel_bins, audio::FEATURE_FRAMES, 4])?,
         ])?;
         let enc = c.encoder_block();
         let encoder = add(&[
-            bytes(4, &[c.num_mel_bins, 3000])?,
-            bytes(4, &[enc.width, 3000, 2])?,
+            bytes(4, &[c.num_mel_bins, audio::FEATURE_FRAMES])?,
+            bytes(4, &[enc.width, audio::FEATURE_FRAMES, 2])?,
             bytes(4, &[source, enc.width, 8])?,
             bytes(4, &[source, enc.ffn_dim, 2])?,
             bytes(4, &[enc.heads, source, source, 2])?,

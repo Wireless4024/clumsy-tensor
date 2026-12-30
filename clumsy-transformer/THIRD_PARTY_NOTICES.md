@@ -133,12 +133,13 @@ Apache-2.0. The standalone
 configuration and header were inspected separately. Trained weights, tokenizer
 assets and source downloads are not included in the source package.
 
-The speaker frontend's mel-filter coefficient construction separately adapts
+The speaker frontend uses the Slaney coefficient constructor in `src/audio.rs`,
+whose speaker variant adapts
 [librosa 0.11.0 `filters.py::mel`](https://github.com/librosa/librosa/blob/0.11.0/librosa/filters.py)
 and [`core/convert.py`](https://github.com/librosa/librosa/blob/0.11.0/librosa/core/convert.py).
 It preserves the F32 triangle assignment before Slaney area normalization.
 The ISC copyright, permission and disclaimer are retained in
-`src/qwen/qwen3_tts/speaker/frontend.rs`; this is a separately licensed portion,
+`src/audio.rs`; this is a separately licensed portion,
 reflected by `AND ISC` in the package metadata. No librosa runtime dependency is
 introduced.
 
@@ -199,7 +200,7 @@ donor files; no exact Git commit is inferred for that installed release.
 | --- | --- |
 | [`modeling_whisper.py`](https://github.com/huggingface/transformers/blob/v5.20.1/src/transformers/models/whisper/modeling_whisper.py), [`configuration_whisper.py`](https://github.com/huggingface/transformers/blob/v5.20.1/src/transformers/models/whisper/configuration_whisper.py) | `src/whisper/model.rs` and `src/whisper/model/layers.rs`: typed configuration, convolutional encoder, pre-normalized self/cross attention, exact GELU, positions and tied decoder output |
 | [`feature_extraction_whisper.py`](https://github.com/huggingface/transformers/blob/v5.20.1/src/transformers/models/whisper/feature_extraction_whisper.py) | `src/audio.rs`: shared F32 magnitude-then-square, mel/log/floor/normalization order and observable intermediates; `src/whisper/frontend.rs` retains the bounded Whisper waveform contract |
-| [`audio_utils.py`](https://github.com/huggingface/transformers/blob/v5.20.1/src/transformers/audio_utils.py) | `src/audio.rs`: Slaney conversion, triangular filters and area normalization in F64 before F32 narrowing; `src/whisper/assets.rs` re-exports the coefficient constructor |
+| [`audio_utils.py`](https://github.com/huggingface/transformers/blob/v5.20.1/src/transformers/audio_utils.py) | `src/audio.rs`: Slaney conversion, triangular filters and area normalization in F64 before F32 narrowing for Whisper and Qwen3-ASR |
 | [`generation_whisper.py`](https://github.com/huggingface/transformers/blob/v5.20.1/src/transformers/models/whisper/generation_whisper.py), [`tokenization_whisper.py`](https://github.com/huggingface/transformers/blob/v5.20.1/src/transformers/models/whisper/tokenization_whisper.py), [`tokenization_utils_base.py`](https://github.com/huggingface/transformers/blob/v5.20.1/src/transformers/tokenization_utils_base.py), [`tokenization_utils_tokenizers.py`](https://github.com/huggingface/transformers/blob/v5.20.1/src/transformers/tokenization_utils_tokenizers.py) | `src/whisper/assets.rs`: bounded English control-token policy, checkpoint suppression metadata, timestamp filtering during rendering and tokenizer cleanup |
 
 The model donor notice is:

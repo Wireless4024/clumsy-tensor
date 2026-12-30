@@ -164,7 +164,7 @@ The final STFT frame is removed. Rounded complex magnitude is squared, multiplie
 by the Slaney mel bank, clamped to `1e-10`, transformed with log10 and floored
 at each recording's maximum minus eight. Features are `(log_mel + 4) / 4`.
 
-`mel_filters(80|128)` constructs the coefficients in F64 and narrows after
+`clumsy_transformer::mel_filters(80|128)` constructs the coefficients in F64 and narrows after
 normalization, matching the selected HF processor's construction. Older
 checkpoint JSON may contain a serialized table; the upstream processor
 regenerates it, and the native asset layer follows that behavior. The standalone
