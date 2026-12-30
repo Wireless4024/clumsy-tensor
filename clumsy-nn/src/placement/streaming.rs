@@ -38,7 +38,7 @@ use std::{
 
 #[derive(Clone, Debug, Serialize)]
 pub struct ResolvedCluster {
-    pub groups: Box<[Rc<str>]>,
+    pub groups: Box<[Box<str>]>,
     pub capacity_bytes: u64,
     pub payload_bytes: u64,
 }
@@ -418,7 +418,7 @@ impl Placement {
                 .into_iter()
                 .collect();
             descriptions.push(ResolvedCluster {
-                groups: ids.iter().map(|&id| runtime.groups[id].name.clone()).collect(),
+                groups: ids.iter().map(|&id| runtime.groups[id].name.as_ref().into()).collect(),
                 capacity_bytes: unit_bytes(&runtime.blocks, blocks.iter().copied())?,
                 payload_bytes: blocks
                     .iter()

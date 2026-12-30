@@ -15,6 +15,19 @@ use std::{
     path::PathBuf,
 };
 
+#[test]
+fn detached_placement_metadata_is_thread_safe() {
+    fn transferable<T: Send + Sync>(_: T) {}
+
+    // Only the device itself may bind a placement owner to a thread.
+    transferable(PlacementOwner::new("cpu", Device::Cpu, 24).id);
+    transferable(ResolvedCluster {
+        groups: Box::new(["layer".into()]),
+        capacity_bytes: 24,
+        payload_bytes: 24,
+    });
+}
+
 struct Files(PathBuf);
 impl Files {
     fn new(label: &str, layers: &[&str]) -> Result<Self> {
@@ -608,7 +621,7 @@ async fn mixed_owner_registered_model_matches_cpu_and_first_owner_defaults() -> 
     };
     let report = placement.resolve(Some(&map))?;
     assert_eq!(
-        report.groups.iter().map(|g| g.compute.as_str()).collect::<Vec<_>>(),
+        report.groups.iter().map(|g| g.compute.as_ref()).collect::<Vec<_>>(),
         ["nvidia", "amd", "host"]
     );
     assert_eq!(placement.stats()?.source.payload_bytes, 0);

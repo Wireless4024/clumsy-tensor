@@ -20,18 +20,20 @@ use std::{
     io::Read,
     num::NonZeroU64,
     path::Path,
+    sync::Arc,
 };
 
 /// One existing execution owner and a hard limit for its immutable weight replicas.
 /// Activations, workspace, driver allocations and host staging are not this budget.
 #[derive(Clone, Debug)]
 pub struct PlacementOwner {
-    pub id: std::rc::Rc<str>,
+    /// Shared with reports and cache entries without tying the owner to a thread.
+    pub id: Arc<str>,
     pub device: Device,
     pub weight_budget: u64,
 }
 impl PlacementOwner {
-    pub fn new(id: impl Into<std::rc::Rc<str>>, device: Device, weight_budget: u64) -> Self {
+    pub fn new(id: impl Into<Arc<str>>, device: Device, weight_budget: u64) -> Self {
         Self {
             id: id.into(),
             device,
@@ -228,14 +230,14 @@ impl PlacementProfile {
 pub struct ResolvedGroup {
     pub id: std::rc::Rc<str>,
     pub kind: std::rc::Rc<str>,
-    pub compute: std::rc::Rc<str>,
+    pub compute: Arc<str>,
     pub residency: Residency,
     pub members: Box<[std::rc::Rc<str>]>,
     pub weight_bytes: u64,
 }
 #[derive(Clone, Debug, Serialize)]
 pub struct ResolvedBlock {
-    pub compute: std::rc::Rc<str>,
+    pub compute: Arc<str>,
     pub bytes: u64,
     /// Populated extent, including only necessary inter-member alignment.
     pub payload_bytes: u64,
@@ -246,8 +248,8 @@ pub struct ResolvedBlock {
 pub struct ResolvedPlacement {
     pub format: &'static str,
     pub groups: Box<[ResolvedGroup]>,
-    pub weight_bytes: BTreeMap<std::rc::Rc<str>, u64>,
-    pub weight_budgets: BTreeMap<std::rc::Rc<str>, u64>,
+    pub weight_bytes: BTreeMap<Arc<str>, u64>,
+    pub weight_budgets: BTreeMap<Arc<str>, u64>,
     pub blocks: Box<[ResolvedBlock]>,
 }
 impl ResolvedPlacement {

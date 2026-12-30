@@ -138,7 +138,7 @@ impl Replica {
 #[derive(Clone, Debug, Serialize)]
 pub struct CacheEntry {
     pub name: std::rc::Rc<str>,
-    pub owner: std::rc::Rc<str>,
+    pub owner: std::sync::Arc<str>,
     pub state: ResidencyState,
     pub bytes: u64,
     pub generation: u64,
