@@ -1149,13 +1149,18 @@ impl<'a, M: TokenModel> ContinuousBatcher<'a, M> {
                         self.decoder
                             .reserve_prefix(&request.cursor.prompt[..request.cursor.prompt.len() - 1])
                     });
-                    let backing_headroom =
-                        self.continuation_headroom(request.demand.host_capacity_bytes, None, prefix.as_ref());
-                    if backing_headroom.is_some() {
-                        if self.decoder.pool.available() < self.host_promises() {
-                            prefix = None;
-                        }
-                    } else {
+                    let bytes = request.demand.host_capacity_bytes;
+                    let mut backing_headroom = self.continuation_headroom(bytes, None, prefix.as_ref());
+                    if backing_headroom.is_some()
+                        && prefix.is_some()
+                        && self.decoder.pool.available() < self.host_promises()
+                    {
+                        // The focus needs these pages. Dropping them may expose more of a
+                        // file shared with a running fork, so cost the actual admission.
+                        prefix = None;
+                        backing_headroom = self.continuation_headroom(bytes, None, None);
+                    }
+                    if backing_headroom.is_none() {
                         let (future, tail) = self.full_promises();
                         let held = prefix.as_ref().map_or(0, |pages| pages.allocated.len());
                         let future = future + request.demand.final_blocks - held;

@@ -1138,6 +1138,41 @@ async fn disk_retained_resume_reserves_inherited_file_overhang() -> Result<()> {
 }
 
 #[clumsy_compute_macros::test]
+async fn disk_focus_pressure_drops_shared_coverage_before_admission() -> Result<()> {
+    let directory = crate::decoder::disk::tests::Fixture::new("focus-overhang");
+    let model = HistoryModel::default();
+    let mut batcher = ContinuousBatcher::new(
+        &model,
+        DecoderConfig {
+            cache_mode: CacheMode::Disk,
+            max_host_bytes: crate::decoder::CacheBudget::Bytes(0),
+            host_backup_policy: crate::decoder::HostBackupPolicy::Pressure,
+            ..config(2, 5)
+        },
+        NonZeroUsize::new(8).unwrap(),
+    )
+    .await?;
+    // Two eight-token promises (1024 bytes each) plus one uncovered page.
+    batcher.set_backing_store(BackingStore::disk(directory.config(2176)).await?)?;
+    let prompt = tokens(&[1, 2, 3, 4, 5, 6, 7, 1]);
+    let (_, context) = batcher.submit_retained(prompt.clone(), 1, Sampling::default())?;
+    let lane = batcher.step().await?.admitted[0].lane;
+    batcher.decoder.download(lane).await?;
+    assert!(batcher.release_context(context));
+
+    // The running fork uses one page of the file. Pinning three for the next
+    // turn would cover enough bytes but leave too few pages for the focus.
+    batcher.submit(tokens(&[1, 2, 7, 7]), 5)?;
+    assert_eq!(batcher.step().await?.admitted[0].cached_tokens, 2);
+    batcher.submit(prompt, 1)?;
+    let step = batcher.step().await?;
+    assert!(step.failed.is_empty());
+    assert!(step.admitted.is_empty(), "must charge all three uncovered pages");
+    assert_eq!(batcher.generation_usage().queued_requests, 1);
+    Ok(())
+}
+
+#[clumsy_compute_macros::test]
 async fn disk_pending_backup_promotion_joins_one_payload_write() -> Result<()> {
     let directory = crate::decoder::disk::tests::Fixture::new("promote");
     let model = HistoryModel::default();
