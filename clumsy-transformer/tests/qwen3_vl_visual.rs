@@ -134,7 +134,7 @@ async fn projected_visual_features_reject_invalid_geometry_and_representation() 
     let config = VisionConfig::from_json(small_config())?;
     let f32 = Tensor::from_slice_on(&[0f32; 6 * 64], &[6, 64], &Device::Cpu).await?;
     let bf16 = f32.to_dtype(DType::BF16).await?;
-    let stack = || vec![bf16.clone(); 3];
+    let stack = || vec![bf16.clone(); 3].into_boxed_slice();
     let valid = VisualFeatures::new(&config, bf16.clone(), stack(), [1, 4, 6])?;
     assert_eq!(valid.grid_thw(), [1, 4, 6]);
     assert_eq!(valid.spatial_merge_size(), 2);
@@ -149,7 +149,7 @@ async fn projected_visual_features_reject_invalid_geometry_and_representation() 
         assert!(VisualFeatures::new(&config, bf16.clone(), stack(), grid).is_err());
     }
     assert!(VisualFeatures::new(&config, f32, stack(), [1, 4, 6]).is_err());
-    assert!(VisualFeatures::new(&config, bf16.clone(), vec![bf16.clone(); 2], [1, 4, 6]).is_err());
+    assert!(VisualFeatures::new(&config, bf16.clone(), vec![bf16.clone(); 2].into(), [1, 4, 6]).is_err());
     assert!(VisualFeatures::new(&config, bf16.narrow(1, 0, 32)?, stack(), [1, 4, 6]).is_err());
     Ok(())
 }
@@ -367,7 +367,11 @@ async fn reference(device: Device, backend: &str, strict: bool) -> Result<()> {
             assert!(
                 conditioner
                     .encoder()
-                    .encode_visual(&case.tokens, invalid, &features)
+                    .encode_visuals(
+                        &case.tokens,
+                        std::slice::from_ref(&(invalid)),
+                        std::slice::from_ref(&features)
+                    )
                     .await
                     .is_err()
             );
@@ -377,16 +381,25 @@ async fn reference(device: Device, backend: &str, strict: bool) -> Result<()> {
         assert!(
             conditioner
                 .encoder()
-                .encode_visual(&invalid, range.clone(), &features)
+                .encode_visuals(
+                    &invalid,
+                    std::slice::from_ref(&(range.clone())),
+                    std::slice::from_ref(&features)
+                )
                 .await
                 .is_err()
         );
         assert_eq!(conditioner.encoder().placement().stats()?.outer_acquisitions, before);
         let full = conditioner
             .encoder()
-            .encode_visual_observed(&case.tokens, range.clone(), &features, |name, tensor| {
-                observed.insert(name.to_owned(), tensor.clone());
-            })
+            .encode_visuals_observed(
+                &case.tokens,
+                std::slice::from_ref(&(range.clone())),
+                std::slice::from_ref(&features),
+                |name, tensor| {
+                    observed.insert(name.to_owned(), tensor.clone());
+                },
+            )
             .await?;
         for name in &case.trace {
             let local = name
@@ -560,7 +573,7 @@ async fn reference(device: Device, backend: &str, strict: bool) -> Result<()> {
         mismatched[1] = VisualFeatures::new(
             &VisionConfig::from_json(fewer_stacks)?,
             features[1].hidden_states().clone(),
-            features[1].deepstack()[..2].to_vec(),
+            features[1].deepstack()[..2].into(),
             features[1].grid_thw(),
         )?;
         assert!(
@@ -575,7 +588,7 @@ async fn reference(device: Device, backend: &str, strict: bool) -> Result<()> {
         mismatched[1] = VisualFeatures::new(
             &VisionConfig::from_json(different_token)?,
             features[1].hidden_states().clone(),
-            features[1].deepstack().to_vec(),
+            features[1].deepstack().into(),
             features[1].grid_thw(),
         )?;
         assert!(
@@ -592,7 +605,7 @@ async fn reference(device: Device, backend: &str, strict: bool) -> Result<()> {
         mismatched[1] = VisualFeatures::new(
             &VisionConfig::from_json(different_merge)?,
             features[1].hidden_states().clone(),
-            features[1].deepstack().to_vec(),
+            features[1].deepstack().into(),
             [time, height / merge, width / merge],
         )?;
         assert!(

@@ -16,8 +16,8 @@ use clumsy_nn::{
 };
 use std::path::Path;
 
-/// New inference streaming retains compact pinned weights unless disk is explicit.
-/// The pinned budget is checked before payload reads; failure never falls back.
+/// Streaming retains compact pinned weights unless disk is explicit. The pinned
+/// budget is checked before payload reads; failure never falls back.
 pub use crate::model::WeightSource;
 #[derive(Clone, Copy, Debug)]
 pub struct RollingOptions {

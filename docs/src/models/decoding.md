@@ -628,7 +628,8 @@ permit this operation.
 For resident E2B-it safetensors text inference, point `ModelLoadOptions::draft_model`
 (CLI: `--spec-draft-model`) at the local `google/gemma-4-E2B-it-assistant` directory.
 GGUF-layout targets do not support this assistant. Native exports keep a loaded
-assistant with its configuration. `Auto` uses it on reload without a donor;
+assistant with its configuration under `clumsy.gemma4_assistant.config`.
+Regenerate assistant exports that lack this key. `Auto` uses it on reload without a donor;
 `Drafter::None` skips it and leaves it out of a new export. Without an assistant
 `Auto` generates normally; a named incompatible donor is an error. The assistant
 reads the target's token embedding, last kept hidden row and sliding/full KV.

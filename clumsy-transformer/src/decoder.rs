@@ -354,9 +354,12 @@ pub trait TokenModel {
     ) -> Result<Tensor>;
     /// Append one previously emitted token on one lane and return last logits.
     /// Prompt tokens, including a one-token remainder, go through `forward_batch`.
-    async fn forward_generated_token(&self, cache: &mut Self::Cache, step: &DecoderStep<'_>) -> Result<Tensor> {
+    fn forward_generated_token(
+        &self,
+        cache: &mut Self::Cache,
+        step: &DecoderStep<'_>,
+    ) -> impl Future<Output = Result<Tensor>> {
         self.forward_batch(cache, step, crate::Logits::Last, None::<fn(Self::Observation, &Tensor)>)
-            .await
     }
     fn enable_native_replay(&mut self, _placement: clumsy_nn::Placement) -> Result<clumsy_nn::Device> {
         anyhow::bail!("native replay is not supported by this model")
@@ -504,7 +507,7 @@ pub struct TokenDecoder<'a, M: TokenModel> {
     host_capacity: u64,
     layout: CacheLayout,
     cache: M::Cache,
-    lanes: Vec<Lane>,
+    lanes: Box<[Lane]>,
     tables: Box<[u32]>,
     pool: BlockPool,
     reused_tokens: u64,
@@ -514,11 +517,11 @@ pub struct TokenDecoder<'a, M: TokenModel> {
     host: BackingStore,
 }
 impl<'a, M: TokenModel> TokenDecoder<'a, M> {
-    pub async fn new(model: &'a M, config: DecoderConfig) -> Result<Self> {
-        Self::build(ModelRef::Borrowed(model), config).await
+    pub fn new(model: &'a M, config: DecoderConfig) -> impl Future<Output = Result<Self>> {
+        Self::build(ModelRef::Borrowed(model), config)
     }
-    pub async fn owned(model: M, config: DecoderConfig) -> Result<Self> {
-        Self::build(ModelRef::Owned(model), config).await
+    pub fn owned(model: M, config: DecoderConfig) -> impl Future<Output = Result<Self>> {
+        Self::build(ModelRef::Owned(model), config)
     }
     #[cfg_attr(feature = "fastrace", fastrace::trace(name = "decoder.allocate"))]
     async fn build(model: ModelRef<'a, M>, config: DecoderConfig) -> Result<Self> {
@@ -527,10 +530,8 @@ impl<'a, M: TokenModel> TokenDecoder<'a, M> {
             config.max_seq_len as usize <= model.max_seq_len(),
             "decoder context exceeds model limit"
         );
-        ensure!(
-            model.vocab_size() > 0 && model.vocab_size() <= U24::MAX as usize,
-            "decoder vocabulary does not fit U24 token IDs (maximum reserved for masking)"
-        );
+        crate::text_config::checked_vocab_size(model.vocab_size())
+            .context("decoder vocabulary does not fit U24 token IDs (maximum reserved for masking)")?;
         let mut cache = model.allocate_cache(layout).await?;
         let (host_capacity, tables, pool) = Self::prepare_cache(config, layout, &mut cache)?;
         log::debug!(
@@ -801,7 +802,7 @@ impl<'a, M: TokenModel> TokenDecoder<'a, M> {
             .map_while(move |tokens| {
                 let key = PrefixKey {
                     parent,
-                    tokens: tokens.to_vec(),
+                    tokens: tokens.into(),
                 };
                 let (id, prefix) = self.pool.lookup(&key)?;
                 parent = Some(prefix);
@@ -912,10 +913,10 @@ impl<'a, M: TokenModel> TokenDecoder<'a, M> {
                 .chain(anchor.iter().flat_map(|copy| copy.tensors())),
         )?;
         Ok(CheckpointCore {
-            _host_objects: host_objects,
+            _host_objects: host_objects.into(),
             namespace: self.namespace.clone(),
             model_type: std::any::type_name::<M>(),
-            tokens: state.tokens.clone(),
+            tokens: state.tokens.as_slice().into(),
             state: checkpoint,
             prepared,
             prepared_prefix: state.prepared_prefix,
@@ -980,10 +981,7 @@ impl<'a, M: TokenModel> TokenDecoder<'a, M> {
                 && checkpoint.model_type == std::any::type_name::<M>()
                 && checkpoint.tokens.len() <= self.config.max_seq_len as usize
                 && (checkpoint.prepared.is_some()
-                    || checkpoint
-                        .tokens
-                        .iter()
-                        .all(|token| (token.get() as usize) < self.model.vocab_size())),
+                    || crate::input::tokens_in_vocab(&checkpoint.tokens, self.model.vocab_size())),
             "checkpoint model namespace, context capacity or vocabulary mismatch"
         );
         let validated = self
@@ -1025,8 +1023,8 @@ impl<'a, M: TokenModel> TokenDecoder<'a, M> {
             None
         };
         let metadata = checkpoints::RestoreMetadata {
-            host_objects: checkpoint._host_objects.clone(),
-            tokens: checkpoint.tokens.clone(),
+            host_objects: checkpoint._host_objects.to_vec(),
+            tokens: checkpoint.tokens.to_vec(),
             prepared: prepared.clone(),
             prepared_prefix: checkpoint.prepared_prefix,
             anchor,
@@ -1186,9 +1184,7 @@ impl<'a, M: TokenModel> TokenDecoder<'a, M> {
             "prefix exceeds decoder context"
         );
         ensure!(
-            tokens
-                .iter()
-                .all(|&token| (token.get() as usize) < self.model.vocab_size()),
+            crate::input::tokens_in_vocab(tokens, self.model.vocab_size()),
             "token outside model vocabulary"
         );
         let prefix = self.reserve_prefix(tokens);
@@ -1226,10 +1222,14 @@ impl<'a, M: TokenModel> TokenDecoder<'a, M> {
         );
         consumed
     }
-    pub async fn append(&mut self, inputs: &[LaneInput<'_>]) -> Result<Tensor> {
-        self.append_with(inputs, crate::Logits::Last).await
+    pub fn append(&mut self, inputs: &[LaneInput<'_>]) -> impl Future<Output = Result<Tensor>> {
+        self.append_with(inputs, crate::Logits::Last)
     }
-    pub async fn append_with(&mut self, inputs: &[LaneInput<'_>], logits: crate::Logits) -> Result<Tensor> {
+    pub fn append_with(
+        &mut self,
+        inputs: &[LaneInput<'_>],
+        logits: crate::Logits,
+    ) -> impl Future<Output = Result<Tensor>> {
         self.append_inner(
             inputs,
             &[],
@@ -1237,21 +1237,23 @@ impl<'a, M: TokenModel> TokenDecoder<'a, M> {
             None::<fn(M::Observation, &Tensor)>,
             Traffic::Supplied,
         )
-        .await
     }
     /// Bind a prepared prompt to an empty lane and append one or more checked
     /// chunks. After prefill, ordinary `append` retains the prompt's positions.
-    pub async fn append_prepared(&mut self, inputs: &[PreparedLaneInput<'_>], logits: crate::Logits) -> Result<Tensor> {
+    pub fn append_prepared(
+        &mut self,
+        inputs: &[PreparedLaneInput<'_>],
+        logits: crate::Logits,
+    ) -> impl Future<Output = Result<Tensor>> {
         self.append_prepared_inner(inputs, logits, None::<fn(M::Observation, &Tensor)>)
-            .await
     }
-    pub async fn append_prepared_observed(
+    pub fn append_prepared_observed(
         &mut self,
         inputs: &[PreparedLaneInput<'_>],
         logits: crate::Logits,
         observe: impl FnMut(M::Observation, &Tensor),
-    ) -> Result<Tensor> {
-        self.append_prepared_inner(inputs, logits, Some(observe)).await
+    ) -> impl Future<Output = Result<Tensor>> {
+        self.append_prepared_inner(inputs, logits, Some(observe))
     }
     async fn append_prepared_inner(
         &mut self,
@@ -1276,21 +1278,20 @@ impl<'a, M: TokenModel> TokenDecoder<'a, M> {
         self.append_inner(&tokens, &prepared, logits, observe, Traffic::Supplied)
             .await
     }
-    pub async fn append_observed(
+    pub fn append_observed(
         &mut self,
         inputs: &[LaneInput<'_>],
         observe: impl FnMut(M::Observation, &Tensor),
-    ) -> Result<Tensor> {
-        self.append_with_observed(inputs, crate::Logits::Last, observe).await
+    ) -> impl Future<Output = Result<Tensor>> {
+        self.append_with_observed(inputs, crate::Logits::Last, observe)
     }
-    pub async fn append_with_observed(
+    pub fn append_with_observed(
         &mut self,
         inputs: &[LaneInput<'_>],
         logits: crate::Logits,
         observe: impl FnMut(M::Observation, &Tensor),
-    ) -> Result<Tensor> {
+    ) -> impl Future<Output = Result<Tensor>> {
         self.append_inner(inputs, &[], logits, Some(observe), Traffic::Supplied)
-            .await
     }
     fn append_scheduled(
         &mut self,
@@ -1352,7 +1353,7 @@ impl<'a, M: TokenModel> TokenDecoder<'a, M> {
                     }
                 } else {
                     ensure!(
-                        input.tokens.iter().all(|t| (t.get() as usize) < model.vocab_size()),
+                        crate::input::tokens_in_vocab(input.tokens, model.vocab_size()),
                         "token outside model vocabulary"
                     );
                 }
@@ -1671,7 +1672,7 @@ impl<'a, M: TokenModel> TokenDecoder<'a, M> {
                 ensure!(
                     extra < room
                         && lane.prepared.is_none()
-                        && (input.tokens[0].get() as usize) < self.model.vocab_size(),
+                        && crate::input::token_in_vocab(input.tokens[0], self.model.vocab_size()),
                     "drafted block needs a text lane with room for every row"
                 );
                 1 + extra
@@ -1706,7 +1707,7 @@ fn publish(pool: &BlockPool, lane: &mut Lane, blocks: &mut [u32], first: usize, 
             *block as usize,
             PrefixKey {
                 parent: lane.prefix,
-                tokens: tokens.to_vec(),
+                tokens: tokens.into(),
             },
             parent,
         ) as u32;
@@ -1716,7 +1717,7 @@ fn publish(pool: &BlockPool, lane: &mut Lane, blocks: &mut [u32], first: usize, 
 #[derive(Clone, Debug, Hash, PartialEq, Eq)]
 struct PrefixKey {
     parent: Option<u64>,
-    tokens: Vec<U24>,
+    tokens: Box<[U24]>,
 }
 struct Prefix {
     // Immutable object identity within this pool owner, independent of a reused
@@ -1744,7 +1745,7 @@ impl Block {
     }
 }
 struct PoolState {
-    blocks: Vec<Block>,
+    blocks: Box<[Block]>,
     index: HashMap<PrefixKey, usize>,
     // Every unreferenced page remains allocatable. Free pages and cached leaves
     // precede parents, retaining age order within each class. A parent is only a
@@ -1879,7 +1880,7 @@ struct PageKey {
 }
 struct PageLease {
     pool: BlockPool,
-    keys: Vec<PageKey>,
+    keys: Box<[PageKey]>,
 }
 impl BlockPool {
     fn new(count: usize) -> Self {

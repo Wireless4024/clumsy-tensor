@@ -346,7 +346,7 @@ mod enabled {
                     async |device| {
                         let generated = execute(
                             &config.settings,
-                            &device,
+                            device,
                             request.prepared,
                             request.adapter,
                             &parameters,
@@ -623,7 +623,7 @@ mod enabled {
     }
     async fn execute(
         settings: &Settings,
-        device: &Device,
+        device: Device,
         prepared: PreparedRequest,
         adapter: Option<LoraAdapter>,
         parameters: &Parameters,
@@ -636,7 +636,7 @@ mod enabled {
             .latent_shape([parameters.height, parameters.width])
             .map_err(execution_error)?;
         let latents = Rng::new(parameters.seed)
-            .normal(&shape, DType::BF16, device, 0., 1.)
+            .normal(&shape, DType::BF16, &device, 0., 1.)
             .await
             .with_context(|| format!("image initialization on {device}"))
             .map_err(execution_error)?
@@ -725,20 +725,20 @@ mod enabled {
         }
     }
 
-    pub(crate) async fn generate(
+    pub(crate) fn generate(
         request: Request<Incoming>,
         controller: &Controller,
         peer: LocalSocket,
-    ) -> Result<Response<ResponseBody>, ApiError> {
-        submit(request, controller, peer, false).await
+    ) -> impl Future<Output = Result<Response<ResponseBody>, ApiError>> {
+        submit(request, controller, peer, false)
     }
 
-    pub(crate) async fn edit_image(
+    pub(crate) fn edit_image(
         request: Request<Incoming>,
         controller: &Controller,
         peer: LocalSocket,
-    ) -> Result<Response<ResponseBody>, ApiError> {
-        submit(request, controller, peer, true).await
+    ) -> impl Future<Output = Result<Response<ResponseBody>, ApiError>> {
+        submit(request, controller, peer, true)
     }
 
     async fn submit(
@@ -801,23 +801,17 @@ mod enabled {
             let prepare = prepare_image(&shared, run.text.as_ref(), &run.permit, &run.cancel, &config, workspace);
             let loading = run.prepare("preparing", prepare).await?;
             let image = run
-                .on_device(
-                    request.runtime,
-                    config.selector,
-                    lane::DeviceWork::Image,
-                    async |device| {
-                        execute(
-                            &config.settings,
-                            &device,
-                            request.prepared,
-                            request.adapter,
-                            &parameters,
-                            run.state(),
-                            loading,
-                        )
-                        .await
-                    },
-                )
+                .on_device(request.runtime, config.selector, lane::DeviceWork::Image, |device| {
+                    execute(
+                        &config.settings,
+                        device,
+                        request.prepared,
+                        request.adapter,
+                        &parameters,
+                        run.state(),
+                        loading,
+                    )
+                })
                 .await?;
             Ok(image.into_http_response(&run.id))
         });

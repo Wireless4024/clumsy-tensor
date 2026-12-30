@@ -222,7 +222,7 @@ async fn check_adapter(
     let model = load(ModelLoadOptions {
         mode: LoadMode::Training,
         lora: Some(LoraConfig {
-            targets: vec![target.into()],
+            targets: Box::new([target.into()]),
             rank: 4,
             alpha: 8.,
         }),
@@ -235,7 +235,7 @@ async fn check_adapter(
         .backings
         .iter()
         .flat_map(|b| &b.members)
-        .find(|m| m.name == physical_weight)
+        .find(|m| m.name.as_ref() == physical_weight)
         .expect("resident target weight");
     assert_eq!(
         weight.encoding,
@@ -445,7 +445,7 @@ async fn activation_checkpointing_rejects_a_model_without_block_replay() -> Resu
         ModelLoadOptions {
             mode: LoadMode::Training,
             lora: Some(LoraConfig {
-                targets: vec![SMOL.into()],
+                targets: Box::new([SMOL.into()]),
                 rank: 4,
                 alpha: 8.,
             }),
@@ -467,7 +467,7 @@ fn lora_options(target: &str) -> ModelLoadOptions {
     ModelLoadOptions {
         mode: LoadMode::Training,
         lora: Some(LoraConfig {
-            targets: vec![target.into()],
+            targets: Box::new([target.into()]),
             rank: 4,
             alpha: 8.,
         }),
@@ -710,7 +710,7 @@ async fn gemma4_checkpoint_measure() -> Result<()> {
                 mode: LoadMode::Training,
                 activation_checkpointing: checkpoint,
                 lora: Some(LoraConfig {
-                    targets: vec![GEMMA.into()],
+                    targets: Box::new([GEMMA.into()]),
                     rank: 16,
                     alpha: 32.,
                 }),
@@ -771,7 +771,7 @@ const QWEN_PROJECTIONS: [&str; 15] = [
 
 fn selection(targets: &[&str]) -> LoraConfig {
     LoraConfig {
-        targets: targets.iter().map(|target| target.to_string()).collect(),
+        targets: targets.iter().copied().map(Box::from).collect(),
         rank: 4,
         alpha: 8.,
     }
@@ -1034,7 +1034,7 @@ async fn qwen35_load_plan_carries_the_adapter() -> Result<()> {
             .await?;
         Ok(ModelLoadOptions {
             lora: Some(LoraConfig {
-                targets: vec![scope.into()],
+                targets: Box::new([scope.into()]),
                 rank,
                 alpha,
             }),
@@ -1361,7 +1361,10 @@ async fn check_qwen_export(
         let directory = peft::Directory(scratch(scratch_name));
         save(&training, &directory.0, "tiny-qwen", tower).await?;
         let adapter = resolve(&directory).await?;
-        let expected: Vec<_> = targets.iter().map(|s| s.replacen("model.layers.", prefix, 1)).collect();
+        let expected: Vec<_> = targets
+            .iter()
+            .map(|s| s.replacen("model.layers.", prefix, 1).into_boxed_str())
+            .collect();
         assert_eq!(adapter.file().modules(), expected);
         assert_eq!((adapter.file().rank(), adapter.file().alpha()), (4, 8.));
         let frozen = load(ModelLoadOptions {
@@ -1862,7 +1865,7 @@ async fn peft_adapters_are_refused_by_name() -> Result<()> {
         },
     )
     .await?;
-    assert_eq!(nested.file().modules(), [SMOL]);
+    assert_eq!(nested.file().modules(), [Box::<str>::from(SMOL)]);
     // Without the Hub client, a repository ID says what it needs.
     #[cfg(not(feature = "hf-hub"))]
     {

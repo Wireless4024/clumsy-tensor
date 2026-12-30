@@ -81,8 +81,8 @@ impl<'a, M: TokenModel> ModelSession<'a, M> {
     /// the `forward_with(tokens, Logits::Last)` result.
     /// Empty, out-of-vocabulary or over-context input fails before execution; a
     /// backend failure leaves provisional slots uncommitted without advancing.
-    pub async fn forward(&mut self, tokens: &[U24]) -> Result<Tensor> {
-        self.forward_with(tokens, Logits::Last).await
+    pub fn forward(&mut self, tokens: &[U24]) -> impl Future<Output = Result<Tensor>> {
+        self.forward_with(tokens, Logits::Last)
     }
     /// Append tokens and return the selected rows: `[tokens, vocabulary]` for
     /// `Logits::All`, `[1, vocabulary]` for `Logits::Last`.
@@ -95,12 +95,12 @@ impl<'a, M: TokenModel> ModelSession<'a, M> {
     /// `forward` with synchronous, read-only observations of the same execution.
     /// Clone a tensor in the callback to retain it for later asynchronous
     /// readback. Observations are provisional until the whole forward succeeds.
-    pub async fn forward_observed(
+    pub fn forward_observed(
         &mut self,
         tokens: &[U24],
         observe: impl FnMut(M::Observation, &Tensor),
-    ) -> Result<Tensor> {
-        self.forward_with_observed(tokens, Logits::Last, observe).await
+    ) -> impl Future<Output = Result<Tensor>> {
+        self.forward_with_observed(tokens, Logits::Last, observe)
     }
     /// `forward_with` with the observations of [`Self::forward_observed`].
     pub async fn forward_with_observed(

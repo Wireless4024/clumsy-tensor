@@ -79,8 +79,8 @@ where
     B: Binding,
     C: Algorithm<T, Binding = B>,
 {
-    pub async fn next_controls(&self) -> Result<StepControls<T>> {
-        self.schedules.value_at(self.config.controls(), self.step).await
+    pub fn next_controls(&self) -> impl Future<Output = Result<StepControls<T>>> {
+        self.schedules.value_at(self.config.controls(), self.step)
     }
 
     pub fn validate(&self, parameters: &[B], aliases: &crate::StateAliases) -> Result<()> {

@@ -22,7 +22,7 @@ let sources = Sources::open(
 ).await?;
 let mut pipeline = Pipeline::new(sources, device, ResidentOptions::default())?;
 let options = GenerateOptions::new(prefix_cache_byte_limit); // 40 steps
-let rgba = pipeline.generate("A red cube.", initial_latents, options).await?;
+let rgba = pipeline.generate("A red cube.", initial_latents, options, |_| Ok(())).await?;
 ```
 
 `Sources::open` reads configuration, tokenizer and archive metadata, without
@@ -101,11 +101,11 @@ let sources = sources.with_vision(
 let mut pipeline = Pipeline::new(sources, device, loading)?;
 let reference = ReferencePixels::new([height, width], interleaved_rgba8)?;
 let rgba = pipeline.edit_images(
-    "Make the cube blue.", &[reference], initial_latents, options,
+    "Make the cube blue.", &[reference], initial_latents, options, |_| Ok(()),
 ).await?;
 ```
 
-`edit_images` and `edit_images_observed` take a nonempty ordered slice; an empty
+`edit_images` takes a nonempty ordered slice; an empty
 slice is rejected, and `generate` is the path without references. For multiple
 images, reference numbering in the prompt follows the slice order:
 
@@ -113,7 +113,7 @@ images, reference numbering in the prompt follows the slice order:
 let references = [background, person];
 let rgba = pipeline.edit_images(
     "Place the person from image 2 into the room in image 1.",
-    &references, initial_latents, options,
+    &references, initial_latents, options, |_| Ok(()),
 ).await?;
 ```
 
@@ -146,7 +146,7 @@ adjacent image spans. Later segments can attend to preceding segments. Choose an
 `max_prefix_cache_bytes` that fits the request. The text-generation default is
 not automatically increased. Scheduler resolution shift uses target geometry.
 
-`edit_images_observed` has the same event, observer cancellation and cleanup contract
+`edit_images` has the same event, observer cancellation and cleanup contract
 as generation, with two additional phases: `Vision` and `ReferenceEncoding`.
 Use `workspace.vision` and `workspace.reference_encoding` for their additional
 activation reserves, and `GenerateOptions::encode` to cap each encoder
@@ -230,7 +230,7 @@ requests; callers must coordinate independent users of the physical device.
 The device and reusable native pool may stay allocated after a phase. Pool
 reserved bytes do not mean that retired weights are still live.
 
-`generate_observed` emits owned metadata for admitted, loaded and released
+`generate` passes its observer owned metadata for admitted, loaded and released
 components and completed denoising steps. It never gives the observer component
 or tensor handles. A released event follows completion of teardown; the next
 component has not loaded yet. Returning an error stops the request, releases

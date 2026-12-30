@@ -92,8 +92,12 @@ macro_rules! optimizer {
     ($name:ident, $config:ident) => {
         impl $name<f32> {
             /// Construct with F32 working precision.
-            pub async fn new(parameters: Parameters, config: $config, variables: VarBuilder) -> Result<Self> {
-                Self::new_typed(parameters, config, variables).await
+            pub fn new(
+                parameters: Parameters,
+                config: $config,
+                variables: VarBuilder,
+            ) -> impl Future<Output = Result<Self>> {
+                Self::new_typed(parameters, config, variables)
             }
         }
         impl<T: OptimizerElement + Serialize + DeserializeOwned> $name<T> {
@@ -102,8 +106,12 @@ macro_rules! optimizer {
             /// Resume checks precision, configuration, schedules, names, aliases,
             /// policies, shapes, physical bindings and the incomplete-update marker.
             /// Old schemas are not migrated. Restore model and optimizer together.
-            pub async fn new_typed(parameters: Parameters, config: $config<T>, variables: VarBuilder) -> Result<Self> {
-                Self::new_scheduled(parameters, config, StepSchedules::default(), variables).await
+            pub fn new_typed(
+                parameters: Parameters,
+                config: $config<T>,
+                variables: VarBuilder,
+            ) -> impl Future<Output = Result<Self>> {
+                Self::new_scheduled(parameters, config, StepSchedules::default(), variables)
             }
             pub async fn new_scheduled(
                 parameters: Parameters,
@@ -175,11 +183,11 @@ macro_rules! optimizer {
             /// Shape/type/device/alias/borrow/count errors precede all parameter writes.
             /// Strided gradients are explicitly copied to dense temporary storage; dense
             /// gradients retain their existing backing. Returns parameters updated.
-            pub async fn step_with(
+            pub fn step_with(
                 &mut self,
                 gradient: impl AsyncFnMut(&NamedVar) -> Result<Option<Tensor>>,
-            ) -> Result<usize> {
-                self.0.step_with(gradient).await
+            ) -> impl Future<Output = Result<usize>> {
+                self.0.step_with(gradient)
             }
         }
     };

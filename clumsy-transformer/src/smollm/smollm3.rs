@@ -118,7 +118,7 @@ pub struct Config {
 /// Model-level geometry and layer scheduling in the flat HF checkpoint.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct DecoderGeometry {
-    pub model_type: String,
+    pub model_type: Box<str>,
     pub hidden_size: usize,
     pub num_hidden_layers: usize,
     pub max_position_embeddings: usize,
@@ -131,9 +131,9 @@ pub struct DecoderGeometry {
     #[serde(default)]
     pub sliding_window: Option<usize>,
     #[serde(default)]
-    pub layer_types: Option<Vec<String>>,
+    pub layer_types: Option<Box<[Box<str>]>>,
     #[serde(default)]
-    pub no_rope_layers: Option<Vec<u8>>,
+    pub no_rope_layers: Option<Box<[u8]>>,
     #[serde(default = "default_no_rope_interval")]
     pub no_rope_layer_interval: usize,
 }
@@ -171,7 +171,7 @@ impl Config {
 /// constructor calls it before it reads a tensor.
 fn supports(config: &Config) -> Result<()> {
     let decoder = &config.decoder;
-    ensure!(decoder.model_type == "smollm3", "expected model_type=smollm3");
+    ensure!(decoder.model_type.as_ref() == "smollm3", "expected model_type=smollm3");
     ensure!(decoder.tie_word_embeddings, "expected tied embeddings");
     ensure!(!decoder.mlp_bias, "biased SmolLM3 projections are not supported");
     config.attention.supports()?;
@@ -184,7 +184,7 @@ fn supports(config: &Config) -> Result<()> {
             .layer_types
             .iter()
             .flatten()
-            .all(|kind| kind == "full_attention"),
+            .all(|kind| kind.as_ref() == "full_attention"),
         "only full_attention layers are supported"
     );
     ROPE.runs(config.rope.rope_type)
@@ -253,21 +253,7 @@ pub(super) static ARCHITECTURE: Architecture = Architecture {
     },
     parse: |json| Ok(Config::from_json(json)?.into()),
 };
-impl crate::ArchiveConfig for Config {
-    fn from_archive(source: &SourceArchive<'_>) -> Result<Self> {
-        ARCHITECTURE.read_config(source, Config::from_json)
-    }
-    #[cfg(feature = "ggml")]
-    fn from_gguf_archive(source: &clumsy_nn::GgufArchive<'_>) -> Result<Self> {
-        ARCHITECTURE.check_gguf(source)?;
-        gguf::config(source)
-    }
-}
-impl From<Config> for TransformerConfig {
-    fn from(config: Config) -> Self {
-        Self::new(config, &ARCHITECTURE)
-    }
-}
+text::archive_config!(gguf::config);
 impl ModelConfig for Config {
     fn layer_count(&self) -> usize {
         self.decoder.num_hidden_layers
@@ -362,8 +348,8 @@ impl TextModel for Model {
     fn state(&self) -> Result<crate::decoder::StateSpec> {
         self.state_spec(self.kv_format).map(|d| d.spec)
     }
-    async fn select_replay(&mut self, placement: &Placement) -> Result<()> {
-        self.enable_default_native_replay(Some(placement.clone())).await
+    fn select_replay(&mut self, placement: &Placement) -> impl Future<Output = Result<()>> {
+        self.enable_default_native_replay(Some(placement.clone()))
     }
     async fn stream(&mut self, load: crate::model::StreamingLoad<'_>) -> Result<()> {
         let groups = self
@@ -430,7 +416,11 @@ impl Model<Mlp> {
     /// BF16 weights are uploaded without widening.
     /// Borrowed in-memory archives are copied once into the builder's ownership;
     /// file-backed archives remain lazy and do not copy the whole checkpoint.
-    pub async fn from_archive(config: Config, source: SourceArchive<'_>, device: Device) -> Result<Self> {
+    pub fn from_archive(
+        config: Config,
+        source: SourceArchive<'_>,
+        device: Device,
+    ) -> impl Future<Output = Result<Self>> {
         TextLoad::direct::<Self>(
             config,
             source,
@@ -439,15 +429,14 @@ impl Model<Mlp> {
             u64::MAX,
             None,
         )
-        .await
     }
     /// Construct the same model from existing, initialized or training-owned
     /// BF16 parameters. The caller retains the store for optimizer/checkpoint use.
     /// Archive loading remains strict through the corresponding VarBuilder.
     /// This low-level constructor stays eager; inference archive/Auto loaders
     /// select native replay without changing training-owned parameter semantics.
-    pub async fn from_variables(config: Config, variables: VarBuilder) -> Result<Self> {
-        Self::from_variables_with_head(config, variables, drafting::Head::None, WeightLayout::default()).await
+    pub fn from_variables(config: Config, variables: VarBuilder) -> impl Future<Output = Result<Self>> {
+        Self::from_variables_with_head(config, variables, drafting::Head::None, WeightLayout::default())
     }
     async fn from_variables_with_head(
         config: Config,
@@ -457,8 +446,8 @@ impl Model<Mlp> {
     ) -> Result<Self> {
         let context = variables.tuning_context().cloned();
         let mlp = config.mlp.clone();
-        let mut model = Self::build(config, variables, layout, false, head, async |variables| {
-            mlp.clone().load(variables).await
+        let mut model = Self::build(config, variables, layout, false, head, |variables| {
+            mlp.clone().load(variables)
         })
         .await?;
         if let Some(context) = context {
@@ -468,14 +457,9 @@ impl Model<Mlp> {
     }
     async fn from_streaming_variables(config: Config, variables: VarBuilder, layout: WeightLayout) -> Result<Self> {
         let mlp = config.mlp.clone();
-        Self::build(
-            config,
-            variables,
-            layout,
-            true,
-            drafting::Head::None,
-            async |variables| mlp.clone().load(variables).await,
-        )
+        Self::build(config, variables, layout, true, drafting::Head::None, |variables| {
+            mlp.clone().load(variables)
+        })
         .await
     }
     /// Load an MLP recipe with a builder scoped to `model.layers.{index}.mlp`.
@@ -675,8 +659,13 @@ impl<M: Module> TokenModel for Model<M> {
     fn draft_capacity(&self) -> usize {
         self.head.limit()
     }
-    async fn draft(&self, cache: &mut Cache, step: &DecoderStep<'_>, count: usize) -> Result<Option<Proposals>> {
-        self.propose(cache, step, count).await
+    fn draft(
+        &self,
+        cache: &mut Cache,
+        step: &DecoderStep<'_>,
+        count: usize,
+    ) -> impl Future<Output = Result<Option<Proposals>>> {
+        self.propose(cache, step, count)
     }
     async fn forward_drafted(
         &self,
@@ -688,8 +677,8 @@ impl<M: Module> TokenModel for Model<M> {
         self.forward_with_head(cache, step, crate::Logits::All, None, true, ids)
             .await
     }
-    async fn keep_drafted(&self, cache: &mut Cache, tokens: &[U24]) -> Result<()> {
-        self.keep_block(cache, tokens).await
+    fn keep_drafted(&self, cache: &mut Cache, tokens: &[U24]) -> impl Future<Output = Result<()>> {
+        self.keep_block(cache, tokens)
     }
     fn tuning(&self, workload: &crate::decoder::TokenWorkload<'_>) -> crate::decoder::ModelTuning<'_> {
         match self.prefill.as_ref().zip(prefill::eligible(workload)) {
@@ -697,11 +686,11 @@ impl<M: Module> TokenModel for Model<M> {
             None => crate::decoder::ModelTuning::Automatic,
         }
     }
-    async fn allocate_cache(&self, layout: CacheLayout) -> Result<Cache> {
-        self.allocate_state(layout, self.kv_format).await
+    fn allocate_cache(&self, layout: CacheLayout) -> impl Future<Output = Result<Cache>> {
+        self.allocate_state(layout, self.kv_format)
     }
-    async fn allocate_cache_with_format(&self, layout: CacheLayout, format: KvFormat) -> Result<Cache> {
-        self.allocate_state(layout, format).await
+    fn allocate_cache_with_format(&self, layout: CacheLayout, format: KvFormat) -> impl Future<Output = Result<Cache>> {
+        self.allocate_state(layout, format)
     }
     fn enable_native_replay(&mut self, placement: clumsy_nn::Placement) -> Result<Device> {
         self.enable_native_replay(Some(placement))?;

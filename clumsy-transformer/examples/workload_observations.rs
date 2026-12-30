@@ -63,10 +63,10 @@ async fn main() -> Result<()> {
         route: WorkloadRoute::Append,
         all_logits: false,
         conditioned: false,
-        lanes: vec![WorkloadLane {
+        lanes: Box::new([WorkloadLane {
             new_tokens: 8,
             ..Default::default()
-        }],
+        }]),
     };
     let plan = snapshot.plan_with_seeds(
         PreparationBudget {

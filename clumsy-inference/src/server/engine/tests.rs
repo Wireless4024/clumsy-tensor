@@ -322,36 +322,75 @@ async fn external_channel_reply_wakes_the_local_runtime() -> Result<()> {
 
 #[clumsy_compute_macros::test]
 async fn buffered_pipeline_disconnect_cancels_after_stream_headers() -> Result<()> {
-    (async {
-        for vision_passes in [0, 1] {
-        for (streaming,path) in [(false,"/v1/responses"),(true,"/api/openai/v1/responses"),(false,"/api/openai/responses")] {
-            let (service,mut receiver)=service(64,1,TEMPLATE)?;let accepted=service.accepted.clone();
-            let observed=service.clone();
-            let listener=clumsy_runtime::net::TcpListener::bind("127.0.0.1:0").await?;
-            let client=clumsy_runtime::net::TcpStream::connect(listener.local_addr()?).await?;
-            let (stream,_)=listener.accept().await?;
-            let connection=clumsy_runtime::spawn(async move {
-                let peer=LocalSocket::new(stream.clone());http1::Builder::new().half_close(true).serve_connection(HyperStream::new(stream),service_fn(move |request| {
-                    let service=service.clone();let peer=peer.clone();
-                    async move {Ok::<_,Infallible>(routes::handle(request,Controller::with_instance(service).0,peer,None).await.unwrap_or_else(ApiError::response))}
-                })).await
+    for vision_passes in [0, 1] {
+        for (streaming, path) in [
+            (false, "/v1/responses"),
+            (true, "/api/openai/v1/responses"),
+            (false, "/api/openai/responses"),
+        ] {
+            let (service, mut receiver) = service(64, 1, TEMPLATE)?;
+            let accepted = service.accepted.clone();
+            let observed = service.clone();
+            let listener = clumsy_runtime::net::TcpListener::bind("127.0.0.1:0").await?;
+            let client = clumsy_runtime::net::TcpStream::connect(listener.local_addr()?).await?;
+            let (stream, _) = listener.accept().await?;
+            let connection = clumsy_runtime::spawn(async move {
+                let peer = LocalSocket::new(stream.clone());
+                http1::Builder::new()
+                    .half_close(true)
+                    .serve_connection(
+                        HyperStream::new(stream),
+                        service_fn(move |request| {
+                            let service = service.clone();
+                            let peer = peer.clone();
+                            async move {
+                                Ok::<_, Infallible>(
+                                    routes::handle(request, Controller::with_instance(service).0, peer, None)
+                                        .await
+                                        .unwrap_or_else(ApiError::response),
+                                )
+                            }
+                        }),
+                    )
+                    .await
             });
-            let body=json!({"model":"tiny","input":"t1","max_output_tokens":16,"stream":streaming}).to_string();
-            let wire=format!("POST {path} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n",body.len());
+            let body = json!({"model":"tiny","input":"t1","max_output_tokens":16,"stream":streaming}).to_string();
+            let wire = format!(
+                "POST {path} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n",
+                body.len()
+            );
             client.write_all(wire.into_bytes()).await.0?;
-            let Command::Generate(mut job)=next(&mut receiver).await else {panic!("expected generation")};
-            job.accounting.borrow_mut().vision_passes=vision_passes;
-            assert_eq!(accepted.get(),1);drop(client);
-            clumsy_runtime::time::timeout(Duration::from_secs(3),job.reply.closed()).await?;
-            assert_eq!(accepted.get(),1,"only the owner may release the remaining admission permit");
-            drop(job);assert_eq!(accepted.get(),0);
-            let _=clumsy_runtime::time::timeout(Duration::from_secs(3),connection).await?.expect("connection task panicked");
-            let status=observed.status.borrow();
-            let metric=status.recent.front().expect("cancelled operation must be recorded").borrow();
-            assert_eq!(metric.phase,RequestPhase::Cancelled);
-            assert_eq!(metric.vision_passes,vision_passes,"completed encoding must survive cancellation");
-        }}Ok(())
-    }).await
+            let Command::Generate(mut job) = next(&mut receiver).await else {
+                panic!("expected generation")
+            };
+            job.accounting.borrow_mut().vision_passes = vision_passes;
+            assert_eq!(accepted.get(), 1);
+            drop(client);
+            clumsy_runtime::time::timeout(Duration::from_secs(3), job.reply.closed()).await?;
+            assert_eq!(
+                accepted.get(),
+                1,
+                "only the owner may release the remaining admission permit"
+            );
+            drop(job);
+            assert_eq!(accepted.get(), 0);
+            let _ = clumsy_runtime::time::timeout(Duration::from_secs(3), connection)
+                .await?
+                .expect("connection task panicked");
+            let status = observed.status.borrow();
+            let metric = status
+                .recent
+                .front()
+                .expect("cancelled operation must be recorded")
+                .borrow();
+            assert_eq!(metric.phase, RequestPhase::Cancelled);
+            assert_eq!(
+                metric.vision_passes, vision_passes,
+                "completed encoding must survive cancellation"
+            );
+        }
+    }
+    Ok(())
 }
 
 #[clumsy_compute_macros::test]
@@ -424,369 +463,357 @@ async fn responses_reject_images_before_rendering_a_text_only_template() -> Resu
 #[clumsy_compute_macros::test]
 #[ignore = "generated model fixtures: see clumsy-inference/MANUAL_TESTS.md"]
 async fn cancelled_operations_retain_admission_until_owner_cleanup() -> Result<()> {
-    (async {
-        let (service, receiver) = service(64, 2, TEMPLATE)?;
-        let (controller, _changes) = Controller::with_instance(service.clone());
-        let fixture = fixtures::fixture("smollm3");
-        let model = clumsy_transformer::AutoTransformerModel::load(
-            fixture,
-            Device::Cpu,
-            DecoderConfig {
-                max_seq_len: 64,
-                block_size: 2,
-                ..Default::default()
-            },
-        )
-        .await?;
-        let (operation, output, job, mut result) = request(&service, vec![U24::new(1); 48], None);
-        let (queued, queued_output, queued_job, _) = request(&service, vec![U24::new(2); 48], None);
-        let queue = service.ready().unwrap().queue;
-        queue.try_send(Command::Generate(job)).ok().unwrap();
-        queue.try_send(Command::Generate(queued_job)).ok().unwrap();
-        assert_eq!(service.accepted.get(), 2);
-        drop(queued_output);
-        drop(queued);
-        let mut owner = Box::pin(generate(
-            model.into_generator(std::num::NonZeroUsize::MIN)?,
-            receiver,
-            service.clone(),
-        ));
+    let (service, receiver) = service(64, 2, TEMPLATE)?;
+    let (controller, _changes) = Controller::with_instance(service.clone());
+    let fixture = fixtures::fixture("smollm3");
+    let model = clumsy_transformer::AutoTransformerModel::load(
+        fixture,
+        Device::Cpu,
+        DecoderConfig {
+            max_seq_len: 64,
+            block_size: 2,
+            ..Default::default()
+        },
+    )
+    .await?;
+    let (operation, output, job, mut result) = request(&service, vec![U24::new(1); 48], None);
+    let (queued, queued_output, queued_job, _) = request(&service, vec![U24::new(2); 48], None);
+    let queue = service.ready().unwrap().queue;
+    queue.try_send(Command::Generate(job)).ok().unwrap();
+    queue.try_send(Command::Generate(queued_job)).ok().unwrap();
+    assert_eq!(service.accepted.get(), 2);
+    drop(queued_output);
+    drop(queued);
+    let mut owner = Box::pin(generate(
+        model.into_generator(std::num::NonZeroUsize::MIN)?,
+        receiver,
+        service.clone(),
+    ));
+    poll_fn(|cx| {
+        assert!(owner.as_mut().poll(cx).is_pending());
+        Poll::Ready(())
+    })
+    .await;
+    assert_eq!(service.accepted.get(), 1);
+    assert!(matches!(result.try_recv(), Err(oneshot::error::TryRecvError::Empty)));
+    drop(output);
+    drop(operation);
+    assert_eq!(
+        service.accepted.get(),
+        1,
+        "the generation owner retains admission until cleanup"
+    );
+    assert_eq!(controller.can_change().unwrap_err().code, "model_busy");
+    // A generation step can suspend at multiple CPU checkpoints before
+    // its cancellation scan. Let those wakes reach the actual scheduler.
+    clumsy_runtime::time::timeout(
+        Duration::from_secs(3),
         poll_fn(|cx| {
             assert!(owner.as_mut().poll(cx).is_pending());
-            Poll::Ready(())
-        })
-        .await;
-        assert_eq!(service.accepted.get(), 1);
-        assert!(matches!(result.try_recv(), Err(oneshot::error::TryRecvError::Empty)));
-        drop(output);
-        drop(operation);
-        assert_eq!(
-            service.accepted.get(),
-            1,
-            "the generation owner retains admission until cleanup"
-        );
-        assert_eq!(controller.can_change().unwrap_err().code, "model_busy");
-        // A generation step can suspend at multiple CPU checkpoints before
-        // its cancellation scan. Let those wakes reach the actual scheduler.
-        clumsy_runtime::time::timeout(
-            Duration::from_secs(3),
-            poll_fn(|cx| {
-                assert!(owner.as_mut().poll(cx).is_pending());
-                if service.accepted.get() == 0 {
-                    Poll::Ready(())
-                } else {
-                    Poll::Pending
-                }
-            }),
-        )
-        .await?;
-        assert_eq!(service.accepted.get(), 0);
-        assert!(controller.can_change().is_ok());
-        Ok(())
-    })
-    .await
+            if service.accepted.get() == 0 {
+                Poll::Ready(())
+            } else {
+                Poll::Pending
+            }
+        }),
+    )
+    .await?;
+    assert_eq!(service.accepted.get(), 0);
+    assert!(controller.can_change().is_ok());
+    Ok(())
 }
 
 #[clumsy_compute_macros::test]
 async fn terminal_handover_is_transactional_and_uses_one_admission() -> Result<()> {
-    (async {
-        let (service, mut receiver) = service(512, 1, TEMPLATE)?;
-        let id = service
-            .create_session(SessionSettings {
-                instructions: "t3".into(),
-                max_output_tokens: 16,
-                auto_compact: true,
-            })
-            .unwrap();
-        let input = std::iter::repeat_n("t1", 100).collect::<Vec<_>>().join(" ");
-        let mut output = service
+    let (service, mut receiver) = service(512, 1, TEMPLATE)?;
+    let id = service
+        .create_session(SessionSettings {
+            instructions: "t3".into(),
+            max_output_tokens: 16,
+            auto_compact: true,
+        })
+        .unwrap();
+    let input = std::iter::repeat_n("t1", 100).collect::<Vec<_>>().join(" ");
+    let mut output = service
+        .start_session(
+            &id,
+            Turn {
+                input: input.into(),
+                max_output_tokens: Some(16),
+                ..Default::default()
+            },
+            false,
+            service.admit().unwrap(),
+        )
+        .unwrap();
+    let Command::Generate(job) = next(&mut receiver).await else {
+        panic!("expected answer")
+    };
+    let prefix = job.prompt.clone();
+    answer(job, &[4, 2]);
+    finish(&mut output).await.unwrap();
+    let before = service.sessions.borrow().get(&id).unwrap().value();
+    assert_eq!(before["messages"].as_array().unwrap().len(), 2);
+    let mut compact = service
+        .start_session(&id, Turn::default(), true, service.admit().unwrap())
+        .unwrap();
+    let Command::Generate(job) = next(&mut receiver).await else {
+        panic!("expected handover")
+    };
+    assert!(job.compacting);
+    assert!(job.prompt.starts_with(&prefix));
+    assert_eq!(service.accepted.get(), 1);
+    assert_eq!(
+        service
             .start_session(
                 &id,
                 Turn {
-                    input: input.into(),
-                    max_output_tokens: Some(16),
+                    input: "t1".into(),
                     ..Default::default()
                 },
                 false,
-                service.admit().unwrap(),
+                job._permit.clone()
             )
-            .unwrap();
-        let Command::Generate(job) = next(&mut receiver).await else {
-            panic!("expected answer")
-        };
-        let prefix = job.prompt.clone();
-        answer(job, &[4, 2]);
-        finish(&mut output).await.unwrap();
-        let before = service.sessions.borrow().get(&id).unwrap().value();
-        assert_eq!(before["messages"].as_array().unwrap().len(), 2);
-        let mut compact = service
-            .start_session(&id, Turn::default(), true, service.admit().unwrap())
-            .unwrap();
-        let Command::Generate(job) = next(&mut receiver).await else {
-            panic!("expected handover")
-        };
-        assert!(job.compacting);
-        assert!(job.prompt.starts_with(&prefix));
-        assert_eq!(service.accepted.get(), 1);
-        assert_eq!(
-            service
-                .start_session(
-                    &id,
-                    Turn {
-                        input: "t1".into(),
-                        ..Default::default()
-                    },
-                    false,
-                    job._permit.clone()
-                )
-                .err()
-                .unwrap()
-                .code,
-            "session_busy"
-        );
-        answer(job, &[5, 2]);
-        let Command::Evict { reply, .. } = next(&mut receiver).await else {
-            panic!("expected cleanup")
-        };
-        compact.cancel.cancel(ApiError::cancelled());
-        let _ = reply.send(3);
-        assert_eq!(finish(&mut compact).await.err().unwrap().code, "request_cancelled");
-        let unchanged = service.sessions.borrow().get(&id).unwrap().value();
-        assert_eq!(unchanged["revision"], before["revision"]);
-        assert_eq!(unchanged["messages"], before["messages"]);
-        assert!(unchanged["busy"].is_null());
-        let mut compact = service
-            .start_session(&id, Turn::default(), true, service.admit().unwrap())
-            .unwrap();
-        let Command::Generate(job) = next(&mut receiver).await else {
-            panic!("expected handover")
-        };
-        answer(job, &[5, 2]);
-        let Command::Evict { reply, .. } = next(&mut receiver).await else {
-            panic!("expected cleanup")
-        };
-        reply.send(3).unwrap();
-        let done = finish(&mut compact).await.unwrap();
-        assert_eq!(done.response["compaction"]["evicted_cached_blocks"], 3);
-        assert_eq!(done.response["compaction"]["cached_input_tokens"], 16);
-        let after = service.sessions.borrow().get(&id).unwrap().value();
-        assert_eq!(after["settings"]["instructions"], "t3");
-        assert_eq!(after["summary"], "t5");
-        assert_eq!(after["messages"], json!([]));
-        assert_eq!(service.accepted.get(), 0);
-        Ok(())
-    })
-    .await
+            .err()
+            .unwrap()
+            .code,
+        "session_busy"
+    );
+    answer(job, &[5, 2]);
+    let Command::Evict { reply, .. } = next(&mut receiver).await else {
+        panic!("expected cleanup")
+    };
+    compact.cancel.cancel(ApiError::cancelled());
+    let _ = reply.send(3);
+    assert_eq!(finish(&mut compact).await.err().unwrap().code, "request_cancelled");
+    let unchanged = service.sessions.borrow().get(&id).unwrap().value();
+    assert_eq!(unchanged["revision"], before["revision"]);
+    assert_eq!(unchanged["messages"], before["messages"]);
+    assert!(unchanged["busy"].is_null());
+    let mut compact = service
+        .start_session(&id, Turn::default(), true, service.admit().unwrap())
+        .unwrap();
+    let Command::Generate(job) = next(&mut receiver).await else {
+        panic!("expected handover")
+    };
+    answer(job, &[5, 2]);
+    let Command::Evict { reply, .. } = next(&mut receiver).await else {
+        panic!("expected cleanup")
+    };
+    reply.send(3).unwrap();
+    let done = finish(&mut compact).await.unwrap();
+    assert_eq!(done.response["compaction"]["evicted_cached_blocks"], 3);
+    assert_eq!(done.response["compaction"]["cached_input_tokens"], 16);
+    let after = service.sessions.borrow().get(&id).unwrap().value();
+    assert_eq!(after["settings"]["instructions"], "t3");
+    assert_eq!(after["summary"], "t5");
+    assert_eq!(after["messages"], json!([]));
+    assert_eq!(service.accepted.get(), 0);
+    Ok(())
 }
 
 #[clumsy_compute_macros::test]
 async fn stateless_compaction_preserves_instructions_pending_input_and_named_sessions() -> Result<()> {
-    (async {
-        let template = "{% for message in messages %}{{ message.role }} {{ message.content }} end {% endfor %}";
-        let (service, mut receiver) = service(512, 1, template)?;
-        let id = service.create_session(SessionSettings::default()).unwrap();
-        let before = service.sessions.borrow().get(&id).unwrap().value();
-        for instructions in [None, Some(""), Some("t3")] {
-            for pending in [None, Some("t30 ก😀\nkeep \"exactly\"")] {
-                let history = vec![
-                    Message {
-                        role: Role::User,
-                        content: std::iter::repeat_n("t1", 100).collect::<Vec<_>>().join(" ").into(),
-                    },
-                    Message {
-                        role: Role::Assistant,
-                        content: "t4".into(),
-                    },
-                ];
-                let mut original = Vec::new();
-                if let Some(instructions) = instructions {
-                    original.push(clumsy_transformer::chat::StructuredMessageRef {
-                        role: Role::System,
-                        content: clumsy_transformer::chat::ContentRef::Text(instructions),
-                    });
-                }
-                original.extend(history.iter().map(Message::as_ref));
-                let rendered = service
-                    .ready()
-                    .unwrap()
-                    .tokenizer
-                    .render_structured(&original, false, service.today())
-                    .unwrap();
-                let prefix = service.tokenize(&rendered).unwrap();
-                let mut input = history.clone();
-                if let Some(pending) = pending {
-                    input.push(Message {
-                        role: Role::User,
-                        content: pending.into(),
-                    });
-                }
-                let mut output = service
-                    .start_compaction(instructions.map(Rc::from), input, service.admit().unwrap())
-                    .unwrap();
-                let Command::Generate(job) = next(&mut receiver).await else {
-                    panic!("expected terminal handover")
-                };
-                assert!(job.compacting);
-                assert_eq!(job.meta.session_id, None);
-                assert_eq!(job.meta.instructions.as_deref(), instructions);
-                assert!(job.prompt.starts_with(&prefix));
-                assert!(
-                    !job.prompt.contains(&U24::new(30)),
-                    "pending user input must not be summarized"
-                );
-                let input_tokens = job.prompt.len();
-                answer(job, &[5, 2]);
-                let Command::Evict {
-                    reply,
-                    exclude,
-                    exclude_request,
-                    ..
-                } = next(&mut receiver).await
-                else {
-                    panic!("expected temporary cache cleanup")
-                };
-                assert_eq!(exclude, None);
-                assert_eq!(exclude_request.as_deref(), Some(output.meta.id.as_str()));
-                reply.send(2).unwrap();
-                let done = finish(&mut output).await.unwrap();
-                assert_eq!(done.response["object"], "response.compaction");
-                assert_eq!(done.response["usage"]["input_tokens"], input_tokens);
-                assert_eq!(done.response["usage"]["output_tokens"], 2);
-                assert_eq!(done.response["usage"]["input_tokens_details"]["cached_tokens"], 16);
-                assert_eq!(
-                    done.response["usage"]["input_tokens_details"]["cache_write_tokens"],
-                    input_tokens - 16
-                );
-                let mut replay = done.response["output"].as_array().unwrap().clone();
-                for message in &replay {
-                    assert!(message["id"].is_string());
-                    assert_eq!(message["type"], "message");
-                    assert_eq!(message["status"], "completed");
-                }
-                if let Some(pending) = pending {
-                    assert_eq!(replay.last().unwrap()["content"][0]["text"], pending);
-                    assert_ne!(replay[0]["id"], replay[1]["id"]);
-                } else {
-                    replay.push(json!({"role":"user","content":"Continue."}));
-                }
-                let mut bytes =
-                    serde_json::to_vec(&json!({"model":"tiny","instructions":instructions,"input":replay})).unwrap();
-                let spec = openai::parse_request(&mut bytes, &mut simd_json::Buffers::default()).unwrap();
-                let messages = openai::messages(&spec.input, spec.instructions.as_deref(), true).unwrap();
-                assert_eq!(
-                    messages.first().unwrap().role,
-                    if instructions.is_some() {
-                        Role::System
-                    } else {
-                        Role::Assistant
-                    }
-                );
-                assert_eq!(
-                    serde_json::to_value(&messages.last().unwrap().content).unwrap(),
-                    pending.unwrap_or("Continue.")
-                );
-                assert_eq!(service.sessions.borrow().list().len(), 1);
-                assert_eq!(service.sessions.borrow().get(&id).unwrap().value(), before);
-                assert_eq!(service.accepted.get(), 0);
+    let template = "{% for message in messages %}{{ message.role }} {{ message.content }} end {% endfor %}";
+    let (service, mut receiver) = service(512, 1, template)?;
+    let id = service.create_session(SessionSettings::default()).unwrap();
+    let before = service.sessions.borrow().get(&id).unwrap().value();
+    for instructions in [None, Some(""), Some("t3")] {
+        for pending in [None, Some("t30 ก😀\nkeep \"exactly\"")] {
+            let history = vec![
+                Message {
+                    role: Role::User,
+                    content: std::iter::repeat_n("t1", 100).collect::<Vec<_>>().join(" ").into(),
+                },
+                Message {
+                    role: Role::Assistant,
+                    content: "t4".into(),
+                },
+            ];
+            let mut original = Vec::new();
+            if let Some(instructions) = instructions {
+                original.push(clumsy_transformer::chat::StructuredMessageRef {
+                    role: Role::System,
+                    content: clumsy_transformer::chat::ContentRef::Text(instructions),
+                });
             }
+            original.extend(history.iter().map(Message::as_ref));
+            let rendered = service
+                .ready()
+                .unwrap()
+                .tokenizer
+                .render_structured(&original, false, service.today())
+                .unwrap();
+            let prefix = service.tokenize(&rendered).unwrap();
+            let mut input = history.clone();
+            if let Some(pending) = pending {
+                input.push(Message {
+                    role: Role::User,
+                    content: pending.into(),
+                });
+            }
+            let mut output = service
+                .start_compaction(instructions.map(Rc::from), input, service.admit().unwrap())
+                .unwrap();
+            let Command::Generate(job) = next(&mut receiver).await else {
+                panic!("expected terminal handover")
+            };
+            assert!(job.compacting);
+            assert_eq!(job.meta.session_id, None);
+            assert_eq!(job.meta.instructions.as_deref(), instructions);
+            assert!(job.prompt.starts_with(&prefix));
+            assert!(
+                !job.prompt.contains(&U24::new(30)),
+                "pending user input must not be summarized"
+            );
+            let input_tokens = job.prompt.len();
+            answer(job, &[5, 2]);
+            let Command::Evict {
+                reply,
+                exclude,
+                exclude_request,
+                ..
+            } = next(&mut receiver).await
+            else {
+                panic!("expected temporary cache cleanup")
+            };
+            assert_eq!(exclude, None);
+            assert_eq!(exclude_request.as_deref(), Some(output.meta.id.as_str()));
+            reply.send(2).unwrap();
+            let done = finish(&mut output).await.unwrap();
+            assert_eq!(done.response["object"], "response.compaction");
+            assert_eq!(done.response["usage"]["input_tokens"], input_tokens);
+            assert_eq!(done.response["usage"]["output_tokens"], 2);
+            assert_eq!(done.response["usage"]["input_tokens_details"]["cached_tokens"], 16);
+            assert_eq!(
+                done.response["usage"]["input_tokens_details"]["cache_write_tokens"],
+                input_tokens - 16
+            );
+            let mut replay = done.response["output"].as_array().unwrap().clone();
+            for message in &replay {
+                assert!(message["id"].is_string());
+                assert_eq!(message["type"], "message");
+                assert_eq!(message["status"], "completed");
+            }
+            if let Some(pending) = pending {
+                assert_eq!(replay.last().unwrap()["content"][0]["text"], pending);
+                assert_ne!(replay[0]["id"], replay[1]["id"]);
+            } else {
+                replay.push(json!({"role":"user","content":"Continue."}));
+            }
+            let mut bytes =
+                serde_json::to_vec(&json!({"model":"tiny","instructions":instructions,"input":replay})).unwrap();
+            let spec = openai::parse_request(&mut bytes, &mut simd_json::Buffers::default()).unwrap();
+            let messages = openai::messages(&spec.input, spec.instructions.as_deref(), true).unwrap();
+            assert_eq!(
+                messages.first().unwrap().role,
+                if instructions.is_some() {
+                    Role::System
+                } else {
+                    Role::Assistant
+                }
+            );
+            assert_eq!(
+                serde_json::to_value(&messages.last().unwrap().content).unwrap(),
+                pending.unwrap_or("Continue.")
+            );
+            assert_eq!(service.sessions.borrow().list().len(), 1);
+            assert_eq!(service.sessions.borrow().get(&id).unwrap().value(), before);
+            assert_eq!(service.accepted.get(), 0);
         }
-        let messages = vec![
-            Message {
-                role: Role::User,
-                content: std::iter::repeat_n("t1", 100).collect::<Vec<_>>().join(" ").into(),
-            },
-            Message {
-                role: Role::Assistant,
-                content: "t4".into(),
-            },
-        ];
-        let mut output = service
-            .start_compaction(None, messages, service.admit().unwrap())
-            .unwrap();
-        let Command::Generate(job) = next(&mut receiver).await else {
-            panic!("expected terminal handover")
-        };
-        answer(job, &[5, 2]);
-        let Command::Evict { reply, .. } = next(&mut receiver).await else {
-            panic!("expected cleanup")
-        };
-        output.cancel.cancel(ApiError::cancelled());
-        let _ = reply.send(0);
-        assert_eq!(finish(&mut output).await.err().unwrap().code, "request_cancelled");
-        assert_eq!(service.sessions.borrow().get(&id).unwrap().value(), before);
-        assert_eq!(service.accepted.get(), 0);
-        Ok(())
-    })
-    .await
+    }
+    let messages = vec![
+        Message {
+            role: Role::User,
+            content: std::iter::repeat_n("t1", 100).collect::<Vec<_>>().join(" ").into(),
+        },
+        Message {
+            role: Role::Assistant,
+            content: "t4".into(),
+        },
+    ];
+    let mut output = service
+        .start_compaction(None, messages, service.admit().unwrap())
+        .unwrap();
+    let Command::Generate(job) = next(&mut receiver).await else {
+        panic!("expected terminal handover")
+    };
+    answer(job, &[5, 2]);
+    let Command::Evict { reply, .. } = next(&mut receiver).await else {
+        panic!("expected cleanup")
+    };
+    output.cancel.cancel(ApiError::cancelled());
+    let _ = reply.send(0);
+    assert_eq!(finish(&mut output).await.err().unwrap().code, "request_cancelled");
+    assert_eq!(service.sessions.borrow().get(&id).unwrap().value(), before);
+    assert_eq!(service.accepted.get(), 0);
+    Ok(())
 }
 #[clumsy_compute_macros::test]
 async fn automatic_handover_then_answer_and_fresh_output_clamping() -> Result<()> {
-    (async {
-        let (service, mut receiver) = service(1024, 1, TEMPLATE)?;
-        let id = service
-            .create_session(SessionSettings {
-                max_output_tokens: 128,
+    let (service, mut receiver) = service(1024, 1, TEMPLATE)?;
+    let id = service
+        .create_session(SessionSettings {
+            max_output_tokens: 128,
+            ..Default::default()
+        })
+        .unwrap();
+    let mut first = service
+        .start_session(
+            &id,
+            Turn {
+                input: std::iter::repeat_n("t1", 600).collect::<Vec<_>>().join(" ").into(),
+                max_output_tokens: Some(500),
                 ..Default::default()
-            })
-            .unwrap();
-        let mut first = service
-            .start_session(
-                &id,
-                Turn {
-                    input: std::iter::repeat_n("t1", 600).collect::<Vec<_>>().join(" ").into(),
-                    max_output_tokens: Some(500),
-                    ..Default::default()
-                },
-                false,
-                service.admit().unwrap(),
-            )
-            .unwrap();
-        let Command::Generate(job) = next(&mut receiver).await else {
-            panic!("first turn must generate")
-        };
-        assert!(!job.compacting);
-        assert!(job.limit < 500);
-        answer(job, &[3, 2]);
-        finish(&mut first).await.unwrap();
-        let mut second = service
-            .start_session(
-                &id,
-                Turn {
-                    input: "t4".into(),
-                    ..Default::default()
-                },
-                false,
-                service.admit().unwrap(),
-            )
-            .unwrap();
-        let Command::Generate(job) = next(&mut receiver).await else {
-            panic!("expected handover")
-        };
-        assert!(job.compacting);
-        answer(job, &[5, 2]);
-        let Command::Generate(job) = next(&mut receiver).await else {
-            panic!("expected answer without another permit")
-        };
-        assert!(!job.compacting);
-        assert_eq!(service.accepted.get(), 1);
-        answer(job, &[6, 2]);
-        let Command::Evict { reply, .. } = next(&mut receiver).await else {
-            panic!("expected cleanup")
-        };
-        reply.send(2).unwrap();
-        let done = finish(&mut second).await.unwrap();
-        assert!(done.metrics.compaction.is_some());
-        assert_eq!(done.metrics.model_segments, 1, "handover isn't a replay");
-        assert_eq!(done.metrics.output_tokens, 2);
-        assert_eq!(service.status()["runtime"]["recent"][0], json!(done.metrics));
-        let history = service.sessions.borrow().get(&id).unwrap().value();
-        assert_eq!(history["summary"], "t5");
-        assert_eq!(history["messages"][0]["content"], "t4");
-        assert_eq!(history["messages"][1]["content"], "t6");
-        assert_eq!(service.accepted.get(), 0);
-        Ok(())
-    })
-    .await
+            },
+            false,
+            service.admit().unwrap(),
+        )
+        .unwrap();
+    let Command::Generate(job) = next(&mut receiver).await else {
+        panic!("first turn must generate")
+    };
+    assert!(!job.compacting);
+    assert!(job.limit < 500);
+    answer(job, &[3, 2]);
+    finish(&mut first).await.unwrap();
+    let mut second = service
+        .start_session(
+            &id,
+            Turn {
+                input: "t4".into(),
+                ..Default::default()
+            },
+            false,
+            service.admit().unwrap(),
+        )
+        .unwrap();
+    let Command::Generate(job) = next(&mut receiver).await else {
+        panic!("expected handover")
+    };
+    assert!(job.compacting);
+    answer(job, &[5, 2]);
+    let Command::Generate(job) = next(&mut receiver).await else {
+        panic!("expected answer without another permit")
+    };
+    assert!(!job.compacting);
+    assert_eq!(service.accepted.get(), 1);
+    answer(job, &[6, 2]);
+    let Command::Evict { reply, .. } = next(&mut receiver).await else {
+        panic!("expected cleanup")
+    };
+    reply.send(2).unwrap();
+    let done = finish(&mut second).await.unwrap();
+    assert!(done.metrics.compaction.is_some());
+    assert_eq!(done.metrics.model_segments, 1, "handover isn't a replay");
+    assert_eq!(done.metrics.output_tokens, 2);
+    assert_eq!(service.status()["runtime"]["recent"][0], json!(done.metrics));
+    let history = service.sessions.borrow().get(&id).unwrap().value();
+    assert_eq!(history["summary"], "t5");
+    assert_eq!(history["messages"][0]["content"], "t4");
+    assert_eq!(history["messages"][1]["content"], "t6");
+    assert_eq!(service.accepted.get(), 0);
+    Ok(())
 }
 
 #[clumsy_compute_macros::test]
@@ -851,199 +878,221 @@ async fn slow_consumer_keeps_its_terminal_failure_separate() -> Result<()> {
 
 #[clumsy_compute_macros::test]
 async fn insufficient_handover_keeps_committed_history() -> Result<()> {
-    (async {
-        let (service, mut receiver) = service(512, 1, TEMPLATE)?;
-        let id = service.create_session(SessionSettings::default()).unwrap();
-        let mut first = service
-            .start_session(
-                &id,
-                Turn {
-                    input: std::iter::repeat_n("t1", 80).collect::<Vec<_>>().join(" ").into(),
-                    ..Default::default()
-                },
-                false,
-                service.admit().unwrap(),
-            )
-            .unwrap();
-        let Command::Generate(job) = next(&mut receiver).await else {
-            panic!("expected answer")
-        };
-        answer(job, &[3, 2]);
-        finish(&mut first).await.unwrap();
-        let before = service.sessions.borrow().get(&id).unwrap().value();
-        let mut compact = service
-            .start_session(&id, Turn::default(), true, service.admit().unwrap())
-            .unwrap();
-        let Command::Generate(job) = next(&mut receiver).await else {
-            panic!("expected handover")
-        };
-        answer(job, &[2]);
-        let Command::Evict { reply, .. } = next(&mut receiver).await else {
-            panic!("temporary cache must be retired")
-        };
-        reply.send(0).unwrap();
-        let error = finish(&mut compact).await.err().unwrap();
-        assert_eq!(error.code, "compaction_insufficient");
-        assert!(error.message.contains("empty_summary"));
-        let after = service.sessions.borrow().get(&id).unwrap().value();
-        assert_eq!(before, after);
-        assert_eq!(service.accepted.get(), 0);
-        Ok(())
-    })
-    .await
+    let (service, mut receiver) = service(512, 1, TEMPLATE)?;
+    let id = service.create_session(SessionSettings::default()).unwrap();
+    let mut first = service
+        .start_session(
+            &id,
+            Turn {
+                input: std::iter::repeat_n("t1", 80).collect::<Vec<_>>().join(" ").into(),
+                ..Default::default()
+            },
+            false,
+            service.admit().unwrap(),
+        )
+        .unwrap();
+    let Command::Generate(job) = next(&mut receiver).await else {
+        panic!("expected answer")
+    };
+    answer(job, &[3, 2]);
+    finish(&mut first).await.unwrap();
+    let before = service.sessions.borrow().get(&id).unwrap().value();
+    let mut compact = service
+        .start_session(&id, Turn::default(), true, service.admit().unwrap())
+        .unwrap();
+    let Command::Generate(job) = next(&mut receiver).await else {
+        panic!("expected handover")
+    };
+    answer(job, &[2]);
+    let Command::Evict { reply, .. } = next(&mut receiver).await else {
+        panic!("temporary cache must be retired")
+    };
+    reply.send(0).unwrap();
+    let error = finish(&mut compact).await.err().unwrap();
+    assert_eq!(error.code, "compaction_insufficient");
+    assert!(error.message.contains("empty_summary"));
+    let after = service.sessions.borrow().get(&id).unwrap().value();
+    assert_eq!(before, after);
+    assert_eq!(service.accepted.get(), 0);
+    Ok(())
 }
 
 #[clumsy_compute_macros::test]
 async fn tiny_history_skips_compaction_and_large_reply_limits_still_continue() -> Result<()> {
-    (async {
-        let (service, mut receiver) = service(512, 1, TEMPLATE)?;
-        let id = service.create_session(SessionSettings::default()).unwrap();
-        let mut first = service
-            .start_session(
-                &id,
-                Turn {
-                    input: "t1".into(),
-                    ..Default::default()
-                },
-                false,
-                service.admit().unwrap(),
-            )
-            .unwrap();
-        let Command::Generate(job) = next(&mut receiver).await else {
-            panic!("expected answer")
-        };
-        answer(job, &[3, 2]);
-        finish(&mut first).await.unwrap();
-        let before = service.sessions.borrow().get(&id).unwrap().value();
-        let mut compact = service
-            .start_session(&id, Turn::default(), true, service.admit().unwrap())
-            .unwrap();
-        assert_eq!(finish(&mut compact).await.err().unwrap().code, "compaction_not_useful");
-        assert!(matches!(receiver.try_recv(), Err(mpsc::error::TryRecvError::Empty)));
-        assert_eq!(service.sessions.borrow().get(&id).unwrap().value(), before);
-        let mut next_turn = service
-            .start_session(
-                &id,
-                Turn {
-                    input: "t4".into(),
-                    max_output_tokens: Some(500),
-                    ..Default::default()
-                },
-                false,
-                service.admit().unwrap(),
-            )
-            .unwrap();
-        let Command::Generate(job) = next(&mut receiver).await else {
-            panic!("expected clamped answer")
-        };
-        assert!(!job.compacting);
-        assert!(job.limit < 500);
-        answer(job, &[6, 2]);
-        assert!(finish(&mut next_turn).await.unwrap().metrics.compaction.is_none());
-        assert_eq!(service.accepted.get(), 0);
-        Ok(())
-    })
-    .await
+    let (service, mut receiver) = service(512, 1, TEMPLATE)?;
+    let id = service.create_session(SessionSettings::default()).unwrap();
+    let mut first = service
+        .start_session(
+            &id,
+            Turn {
+                input: "t1".into(),
+                ..Default::default()
+            },
+            false,
+            service.admit().unwrap(),
+        )
+        .unwrap();
+    let Command::Generate(job) = next(&mut receiver).await else {
+        panic!("expected answer")
+    };
+    answer(job, &[3, 2]);
+    finish(&mut first).await.unwrap();
+    let before = service.sessions.borrow().get(&id).unwrap().value();
+    let mut compact = service
+        .start_session(&id, Turn::default(), true, service.admit().unwrap())
+        .unwrap();
+    assert_eq!(finish(&mut compact).await.err().unwrap().code, "compaction_not_useful");
+    assert!(matches!(receiver.try_recv(), Err(mpsc::error::TryRecvError::Empty)));
+    assert_eq!(service.sessions.borrow().get(&id).unwrap().value(), before);
+    let mut next_turn = service
+        .start_session(
+            &id,
+            Turn {
+                input: "t4".into(),
+                max_output_tokens: Some(500),
+                ..Default::default()
+            },
+            false,
+            service.admit().unwrap(),
+        )
+        .unwrap();
+    let Command::Generate(job) = next(&mut receiver).await else {
+        panic!("expected clamped answer")
+    };
+    assert!(!job.compacting);
+    assert!(job.limit < 500);
+    answer(job, &[6, 2]);
+    assert!(finish(&mut next_turn).await.unwrap().metrics.compaction.is_none());
+    assert_eq!(service.accepted.get(), 0);
+    Ok(())
 }
 
 #[clumsy_compute_macros::test]
 async fn large_handover_allowance_is_bounded_by_replaceable_history() -> Result<()> {
-    (async {
-        let template="{% for message in messages %}role {{ message.role }} content {{ message.content }} end {% endfor %}assistant";
-        let (service,mut receiver)=super::super::tests::service_with_compaction(16384,1,template,8192)?;
-        assert_eq!(service.status()["compaction"]["max_output_tokens"],8192);assert_eq!(service.status()["compaction"]["supported"],true);
-        let id=service.create_session(SessionSettings::default()).unwrap();
-        let mut first=service.start_session(&id,Turn {input:std::iter::repeat_n("t1",100).collect::<Vec<_>>().join(" ").into(),..Default::default()},false,service.admit().unwrap()).unwrap();
-        let Command::Generate(job)=next(&mut receiver).await else {panic!("expected answer")};let prefix=job.prompt[..job.prompt.len()-1].to_vec();answer(job,&[3,2]);finish(&mut first).await.unwrap();
-        let mut compact=service.start_session(&id,Turn::default(),true,service.admit().unwrap()).unwrap();
-        let Command::Generate(job)=next(&mut receiver).await else {panic!("expected handover")};let budget=job.limit;
-        assert!((16..100).contains(&budget));assert!(job.prompt.starts_with(&prefix));answer(job,&[5,2]);
-        let Command::Evict {reply,..}=next(&mut receiver).await else {panic!("expected cleanup")};reply.send(0).unwrap();
-        let done=finish(&mut compact).await.unwrap();assert_eq!(done.response["compaction"]["summary_token_budget"],budget);
-        assert!(done.response["compaction"]["after_tokens"].as_u64().unwrap()<done.response["compaction"]["before_tokens"].as_u64().unwrap());assert_eq!(service.accepted.get(),0);Ok(())
-    }).await
+    let template =
+        "{% for message in messages %}role {{ message.role }} content {{ message.content }} end {% endfor %}assistant";
+    let (service, mut receiver) = super::super::tests::service_with_compaction(16384, 1, template, 8192)?;
+    assert_eq!(service.status()["compaction"]["max_output_tokens"], 8192);
+    assert_eq!(service.status()["compaction"]["supported"], true);
+    let id = service.create_session(SessionSettings::default()).unwrap();
+    let mut first = service
+        .start_session(
+            &id,
+            Turn {
+                input: std::iter::repeat_n("t1", 100).collect::<Vec<_>>().join(" ").into(),
+                ..Default::default()
+            },
+            false,
+            service.admit().unwrap(),
+        )
+        .unwrap();
+    let Command::Generate(job) = next(&mut receiver).await else {
+        panic!("expected answer")
+    };
+    let prefix = job.prompt[..job.prompt.len() - 1].to_vec();
+    answer(job, &[3, 2]);
+    finish(&mut first).await.unwrap();
+    let mut compact = service
+        .start_session(&id, Turn::default(), true, service.admit().unwrap())
+        .unwrap();
+    let Command::Generate(job) = next(&mut receiver).await else {
+        panic!("expected handover")
+    };
+    let budget = job.limit;
+    assert!((16..100).contains(&budget));
+    assert!(job.prompt.starts_with(&prefix));
+    answer(job, &[5, 2]);
+    let Command::Evict { reply, .. } = next(&mut receiver).await else {
+        panic!("expected cleanup")
+    };
+    reply.send(0).unwrap();
+    let done = finish(&mut compact).await.unwrap();
+    assert_eq!(done.response["compaction"]["summary_token_budget"], budget);
+    assert!(
+        done.response["compaction"]["after_tokens"].as_u64().unwrap()
+            < done.response["compaction"]["before_tokens"].as_u64().unwrap()
+    );
+    assert_eq!(service.accepted.get(), 0);
+    Ok(())
 }
 
 #[clumsy_compute_macros::test]
 #[ignore = "generated model fixtures: see clumsy-inference/MANUAL_TESTS.md"]
 async fn completed_uncommitted_session_path_stays_protected() -> Result<()> {
-    (async {
-        let (service, receiver) = service(64, 2, TEMPLATE)?;
-        let (controller, _changes) = Controller::with_instance(service.clone());
-        let fixture = fixtures::fixture("smollm3");
-        let model = clumsy_transformer::AutoTransformerModel::load(
-            fixture,
-            Device::Cpu,
-            DecoderConfig {
-                max_seq_len: 64,
-                block_size: 2,
-                ..Default::default()
-            },
-        )
+    let (service, receiver) = service(64, 2, TEMPLATE)?;
+    let (controller, _changes) = Controller::with_instance(service.clone());
+    let fixture = fixtures::fixture("smollm3");
+    let model = clumsy_transformer::AutoTransformerModel::load(
+        fixture,
+        Device::Cpu,
+        DecoderConfig {
+            max_seq_len: 64,
+            block_size: 2,
+            ..Default::default()
+        },
+    )
+    .await?;
+    let path = vec![U24::new(1); 16];
+    let (operation, output, mut job, result) = request(&service, path.clone(), Some("held-session".into()));
+    let (tokens, _receive) = mpsc::channel(32);
+    job.tokens = tokens;
+    job.limit = 1;
+    service
+        .ready()
+        .unwrap()
+        .queue
+        .send(Command::Generate(job))
+        .await
+        .ok()
+        .unwrap();
+    let worker = clumsy_runtime::spawn(generate(
+        model.into_generator(std::num::NonZeroUsize::new(16).unwrap())?,
+        receiver,
+        service.clone(),
+    ));
+    let generated = clumsy_runtime::time::timeout(Duration::from_secs(5), result)
+        .await?
+        .unwrap()
+        .unwrap();
+    assert_eq!(generated.tokens.len(), 1);
+    assert_eq!(controller.can_change().unwrap_err().code, "model_busy");
+    assert!(service.pending_histories.borrow().contains_key(&operation.meta.id));
+    // Remove the retained lane's page references so this test isolates the
+    // unpublished session path's protection, rather than live-lane ownership.
+    service
+        .release_contexts(vec![service.text_context.take().unwrap()], operation.permit.clone())
         .await?;
-        let path = vec![U24::new(1); 16];
-        let (operation, output, mut job, result) = request(&service, path.clone(), Some("held-session".into()));
-        let (tokens, _receive) = mpsc::channel(32);
-        job.tokens = tokens;
-        job.limit = 1;
+    assert_eq!(
         service
-            .ready()
-            .unwrap()
-            .queue
-            .send(Command::Generate(job))
+            .evict_histories(
+                vec![path.clone()],
+                None,
+                None,
+                Vec::new(),
+                Admission::acquire(&service.accepted, service.capacity + 1).unwrap()
+            )
             .await
-            .ok()
-            .unwrap();
-        let worker = clumsy_runtime::spawn(generate(
-            model.into_generator(std::num::NonZeroUsize::new(16).unwrap())?,
-            receiver,
-            service.clone(),
-        ));
-        let generated = clumsy_runtime::time::timeout(Duration::from_secs(5), result)
-            .await?
-            .unwrap()
-            .unwrap();
-        assert_eq!(generated.tokens.len(), 1);
-        assert_eq!(controller.can_change().unwrap_err().code, "model_busy");
-        assert!(service.pending_histories.borrow().contains_key(&operation.meta.id));
-        // Remove the retained lane's page references so this test isolates the
-        // unpublished session path's protection, rather than live-lane ownership.
+            .unwrap(),
+        0
+    );
+    drop(output);
+    drop(operation);
+    assert!(
         service
-            .release_contexts(vec![service.text_context.take().unwrap()], operation.permit.clone())
-            .await?;
-        assert_eq!(
-            service
-                .evict_histories(
-                    vec![path.clone()],
-                    None,
-                    None,
-                    Vec::new(),
-                    Admission::acquire(&service.accepted, service.capacity + 1).unwrap()
-                )
-                .await
-                .unwrap(),
-            0
-        );
-        drop(output);
-        drop(operation);
-        assert!(
-            service
-                .evict_histories(
-                    vec![path],
-                    None,
-                    None,
-                    Vec::new(),
-                    Admission::acquire(&service.accepted, service.capacity + 1).unwrap()
-                )
-                .await
-                .unwrap()
-                > 0
-        );
-        assert!(service.pending_histories.borrow().is_empty());
-        let _ = worker.cancel().await;
-        Ok(())
-    })
-    .await
+            .evict_histories(
+                vec![path],
+                None,
+                None,
+                Vec::new(),
+                Admission::acquire(&service.accepted, service.capacity + 1).unwrap()
+            )
+            .await
+            .unwrap()
+            > 0
+    );
+    assert!(service.pending_histories.borrow().is_empty());
+    let _ = worker.cancel().await;
+    Ok(())
 }
 
 #[clumsy_compute_macros::test]
@@ -1237,8 +1286,8 @@ mod image_context_cleanup {
         fn validate_prompt(&self, _: &PreparedPrompt) -> clumsy_nn::Result<()> {
             Ok(())
         }
-        async fn allocate_cache(&self, layout: CacheLayout) -> clumsy_nn::Result<LaneStorage> {
-            LaneStorage::new(layout, StateSpec::default()).await
+        fn allocate_cache(&self, layout: CacheLayout) -> impl Future<Output = clumsy_nn::Result<LaneStorage>> {
+            LaneStorage::new(layout, StateSpec::default())
         }
         async fn forward_batch(
             &self,

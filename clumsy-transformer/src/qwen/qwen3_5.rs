@@ -182,7 +182,7 @@ pub struct Image {
 }
 struct ImageContext {
     config: Config,
-    positions: Vec<[u32; 3]>,
+    positions: Box<[[u32; 3]]>,
     next_position: u32,
 }
 /// Dense text geometry with optional visual construction metadata. Ordinary
@@ -382,7 +382,7 @@ impl Config {
             self.embedding.hidden_size,
             ImageContext {
                 config: self.projected_config(),
-                positions,
+                positions: positions.into(),
                 next_position: next,
             },
         )
@@ -437,21 +437,7 @@ pub(super) static ARCHITECTURE: Architecture = Architecture {
     },
     parse: |json| Ok(Config::from_json(json)?.into()),
 };
-impl From<Config> for TransformerConfig {
-    fn from(config: Config) -> Self {
-        Self::new(config, &ARCHITECTURE)
-    }
-}
-impl crate::ArchiveConfig for Config {
-    fn from_archive(source: &SourceArchive<'_>) -> Result<Self> {
-        ARCHITECTURE.read_config(source, Self::from_json)
-    }
-    #[cfg(feature = "ggml")]
-    fn from_gguf_archive(source: &clumsy_nn::GgufArchive<'_>) -> Result<Self> {
-        ARCHITECTURE.check_gguf(source)?;
-        Self::read_gguf_geometry(source)
-    }
-}
+text::archive_config!(Config::read_gguf_geometry);
 impl ModelConfig for Config {
     fn layer_count(&self) -> usize {
         self.decoder.num_hidden_layers
@@ -810,13 +796,13 @@ pub struct SpeculativeBlock {
     /// Next-token logits for every input row.
     pub logits: Tensor,
     /// Outputs of the requested layers in request order, one row per input token.
-    pub hidden: Vec<Tensor>,
+    pub hidden: Box<[Tensor]>,
     state: SpeculativeState,
 }
 struct SpeculativeState {
     lane: usize,
     rows: usize,
-    states: Vec<RowStates>,
+    states: Box<[RowStates]>,
     /// The forward that produced this block; see [`Cache::keep_rows`].
     forward: u64,
     /// The storage epoch that forward staged into.
@@ -831,7 +817,7 @@ pub struct Cache {
     #[cfg(any(feature = "cuda", feature = "hip"))]
     replay: replay::DecodeReplay,
     state: LaneStorage,
-    layers: Vec<LayerState>,
+    layers: Box<[LayerState]>,
     /// Stamp of the latest forward on this cache, unique across caches.
     forward: u64,
     draft: speculator::Drafting,
@@ -868,8 +854,8 @@ impl Cache {
     /// committed, rolled back or reset, is rejected.
     /// Attention history past those rows stays provisional: the next step starts
     /// at the kept end and overwrites it. Publication remains the caller's commit.
-    pub async fn keep_rows(&mut self, block: &SpeculativeBlock, rows: usize) -> Result<()> {
-        self.keep_states(&block.state, rows).await
+    pub fn keep_rows(&mut self, block: &SpeculativeBlock, rows: usize) -> impl Future<Output = Result<()>> {
+        self.keep_states(&block.state, rows)
     }
     async fn keep_states(&mut self, block: &SpeculativeState, rows: usize) -> Result<()> {
         ensure!(
@@ -891,7 +877,7 @@ impl Cache {
     }
 }
 impl Model {
-    fn state_spec(&self, format: KvFormat) -> Result<(StateSpec, Vec<LayerState>, Option<HistoryId>)> {
+    fn state_spec(&self, format: KvFormat) -> Result<(StateSpec, Box<[LayerState]>, Option<HistoryId>)> {
         let c = &self.config;
         let mut spec = StateSpec::default();
         let mut layers = Vec::new();
@@ -941,7 +927,7 @@ impl Model {
             HeadState::None => None,
             HeadState::Mtp(id) | HeadState::Dspark(id) => Some(id),
         };
-        Ok((spec, layers, draft))
+        Ok((spec, layers.into(), draft))
     }
 }
 type Observer<'a> = &'a mut dyn FnMut(ForwardPoint, &Tensor);
@@ -968,8 +954,8 @@ impl TokenModel for Model {
     fn prepared_device(&self) -> Option<&Device> {
         Some(&self.device)
     }
-    async fn allocate_cache(&self, layout: CacheLayout) -> Result<Cache> {
-        self.allocate_cache_with_format(layout, self.kv_format).await
+    fn allocate_cache(&self, layout: CacheLayout) -> impl Future<Output = Result<Cache>> {
+        self.allocate_cache_with_format(layout, self.kv_format)
     }
     async fn allocate_cache_with_format(&self, layout: CacheLayout, format: KvFormat) -> Result<Cache> {
         let (spec, layers, history) = self.state_spec(format)?;
@@ -1010,19 +996,24 @@ impl TokenModel for Model {
     fn draft_capacity(&self) -> usize {
         self.speculator.limit()
     }
-    async fn draft(&self, cache: &mut Cache, step: &DecoderStep<'_>, count: usize) -> Result<Option<Proposals>> {
-        self.speculator.propose(self, cache, step, count).await
+    fn draft(
+        &self,
+        cache: &mut Cache,
+        step: &DecoderStep<'_>,
+        count: usize,
+    ) -> impl Future<Output = Result<Option<Proposals>>> {
+        self.speculator.propose(self, cache, step, count)
     }
-    async fn forward_drafted(
+    fn forward_drafted(
         &self,
         cache: &mut Cache,
         step: &DecoderStep<'_>,
         ids: Option<&DeviceProposals>,
-    ) -> Result<Tensor> {
-        self.forward_block(cache, step, ids).await
+    ) -> impl Future<Output = Result<Tensor>> {
+        self.forward_block(cache, step, ids)
     }
-    async fn keep_drafted(&self, cache: &mut Cache, tokens: &[U24]) -> Result<()> {
-        self.keep_block(cache, tokens).await
+    fn keep_drafted(&self, cache: &mut Cache, tokens: &[U24]) -> impl Future<Output = Result<()>> {
+        self.keep_block(cache, tokens)
     }
     async fn forward_batch(
         &self,
@@ -1034,8 +1025,12 @@ impl TokenModel for Model {
         self.forward_ordinary(cache, step, logits, observe.as_mut().map(|f| f as Observer<'_>), false)
             .await
     }
-    async fn forward_generated_token(&self, cache: &mut Cache, step: &DecoderStep<'_>) -> Result<Tensor> {
-        self.forward_ordinary(cache, step, Logits::Last, None, true).await
+    fn forward_generated_token(
+        &self,
+        cache: &mut Cache,
+        step: &DecoderStep<'_>,
+    ) -> impl Future<Output = Result<Tensor>> {
+        self.forward_ordinary(cache, step, Logits::Last, None, true)
     }
 }
 impl Model {
@@ -1065,13 +1060,13 @@ impl Model {
     /// `layers` selects layer outputs by zero-based decoder layer index; the
     /// layer count selects the final normalized hidden state the head reads.
     /// Rejects caches with coupled row scales before staging any writes.
-    pub async fn forward_speculative(
+    pub fn forward_speculative(
         &self,
         cache: &mut Cache,
         step: &DecoderStep<'_>,
         layers: &[usize],
-    ) -> Result<SpeculativeBlock> {
-        self.verify_block(cache, step, layers, None).await
+    ) -> impl Future<Output = Result<SpeculativeBlock>> {
+        self.verify_block(cache, step, layers, None)
     }
     async fn verify_block(
         &self,
@@ -1184,7 +1179,7 @@ impl Model {
             }
         }
         if !model.is_rolling() {
-            model.placement.trim_evictable().await?;
+            model.placement.trim_evictable()?;
         }
         let rotary = Rotary::mrope(
             &model.rotary,
@@ -1376,7 +1371,7 @@ impl Model {
                         states.push(RowStates {
                             id: *id,
                             history,
-                            recurrent: rows.recurrent,
+                            recurrent: rows.recurrent.into(),
                         });
                     }
                     if let Some(layers) = requested {
@@ -1430,7 +1425,7 @@ impl Model {
                     observe(ForwardPoint::LayerOutput(index), &hidden);
                 }
                 if trim {
-                    model.placement.trim_evictable().await?;
+                    model.placement.trim_evictable()?;
                 }
                 Ok(hidden)
             })
@@ -1468,7 +1463,7 @@ impl Model {
                     }
                 }
                 if trim {
-                    model.placement.trim_evictable().await?;
+                    model.placement.trim_evictable()?;
                 }
                 model.lm_head.forward_single(hidden).await
             })
@@ -1477,12 +1472,12 @@ impl Model {
             observe(ForwardPoint::Logits, &logits);
         }
         if trim {
-            model.placement.trim_evictable().await?;
+            model.placement.trim_evictable()?;
         }
         let mut output = DecodeOutput::new(logits, next);
-        output.rows = states;
+        output.rows = states.into();
         if let Some(slots) = tapped {
-            output.hidden = DraftInputs::collect(slots)?.into_vec();
+            output.hidden = DraftInputs::collect(slots)?;
         }
         Ok(output)
     }
@@ -1513,20 +1508,19 @@ enum Mixer {
     Delta(Delta),
 }
 impl PlacedLayer {
-    async fn load(
+    fn load(
         variables: VarBuilder,
         c: &Config,
         index: usize,
         delta_dtypes: [DType; 3],
         layout: WeightLayout,
-    ) -> Result<Self> {
+    ) -> impl Future<Output = Result<Self>> {
         Self::new(
             variables,
             "decoder_layer",
             LayerWeights { delta_dtypes, layout },
-            async |v, p| Layer::build(&v, c, index, p.delta_dtypes, p.layout).await,
+            async move |v, p| Layer::build(&v, c, index, p.delta_dtypes, p.layout).await,
         )
-        .await
     }
 
     async fn checkpoint(

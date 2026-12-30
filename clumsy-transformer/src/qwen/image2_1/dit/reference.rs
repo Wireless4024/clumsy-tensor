@@ -71,12 +71,9 @@ pub(super) struct PrefixLayout {
     pub text_rows: usize,
     pub prefix_rows: usize,
     pub target_frame: usize,
-    pub references: Vec<ReferenceLayout>,
+    pub references: Box<[ReferenceLayout]>,
 }
 impl PrefixLayout {
-    pub fn text(rows: usize) -> Result<Self> {
-        Self::references(rows, &[])
-    }
     pub fn references(conditioning_rows: usize, references: &[ReferenceShape]) -> Result<Self> {
         let mut layouts = Vec::with_capacity(references.len());
         let (mut previous_slot, mut image_slots, mut prefix_rows, mut position) = (0usize, 0usize, 0usize, 0usize);
@@ -132,7 +129,7 @@ impl PrefixLayout {
             text_rows,
             prefix_rows,
             target_frame,
-            references: layouts,
+            references: layouts.into(),
         })
     }
     pub fn segments(&self) -> Vec<Segment> {

@@ -99,7 +99,7 @@ async fn still_image_conditioning_gradients() -> Result<()> {
     let ids = prompt();
     let inference = TextEncoder::load(&ck, device.clone()).await?;
     let error = inference
-        .encode_visual(&ids, 2..6, &features)
+        .encode_visuals(&ids, std::slice::from_ref(&(2..6)), std::slice::from_ref(&features))
         .await
         .err()
         .context("inference accepted tracked visual projections")?;
@@ -110,7 +110,7 @@ async fn still_image_conditioning_gradients() -> Result<()> {
         "{error:#}"
     );
     let hidden = text
-        .encode_visual(&ids, 2..6, &features)
+        .encode_visuals(&ids, std::slice::from_ref(&(2..6)), std::slice::from_ref(&features))
         .await
         .context("text/DeepStack forward")?;
     let loss = conditioning_loss(&hidden).await?;
@@ -213,7 +213,12 @@ async fn still_image_conditioner_adapters() -> Result<()> {
     let device = Device::from_env()?;
     let px = pixels(&ck, &device).await?;
     let forward = async |vision: &VisionEncoder, text: &TextEncoder| {
-        text.encode_visual(&prompt(), 2..6, &vision.encode(&px).await?).await
+        text.encode_visuals(
+            &prompt(),
+            std::slice::from_ref(&(2..6)),
+            std::slice::from_ref(&vision.encode(&px).await?),
+        )
+        .await
     };
     let baseline = {
         let vision = VisionEncoder::load(&ck, device.clone(), Default::default()).await?;
@@ -222,7 +227,7 @@ async fn still_image_conditioner_adapters() -> Result<()> {
     };
     let config = |scope: &str| {
         Some(LoraConfig {
-            targets: vec![scope.into()],
+            targets: Box::new([scope.into()]),
             rank: 4,
             alpha: 8.,
         })
@@ -311,7 +316,14 @@ async fn still_image_conditioner_qat() -> Result<()> {
     let features = vision.encode(&pixels(&ck, &device).await?).await?;
     let local = local_text_checkpoint(&ck, "language_model.").await?;
     let text = TextEncoder::load_for_qat(&local.0, device.clone(), TARGET, format).await?;
-    let hidden = async |m: &TextEncoder| m.encode_visual(&prompt(), 2..6, &features).await;
+    let hidden = async |m: &TextEncoder| {
+        m.encode_visuals(
+            &prompt(),
+            std::slice::from_ref(&(2..6)),
+            std::slice::from_ref(&features),
+        )
+        .await
+    };
     let params = text.parameters()?;
     assert_eq!(params.len(), 1);
     let name = "language_model.layers.1.self_attn.q_proj.weight";
@@ -390,7 +402,7 @@ async fn still_image_block_replay_matches_eager() -> Result<()> {
     let px = pixels(&ck, &device).await?;
     let adapters = |targets: &[&str]| {
         Some(clumsy_nn::LoraConfig {
-            targets: targets.iter().map(|scope| scope.to_string()).collect(),
+            targets: targets.iter().copied().map(Box::from).collect(),
             rank: 4,
             alpha: 8.,
         })
@@ -411,9 +423,12 @@ async fn still_image_block_replay_matches_eager() -> Result<()> {
         .await?;
         text.set_activation_checkpointing(replayed)?;
         let mut names = Vec::new();
-        text.encode_visual_observed(&prompt(), 2..6, &vision.encode(&px).await?, |name, _| {
-            names.push(name.to_owned())
-        })
+        text.encode_visuals_observed(
+            &prompt(),
+            std::slice::from_ref(&(2..6)),
+            std::slice::from_ref(&vision.encode(&px).await?),
+            |name, _| names.push(name.to_owned()),
+        )
         .await?;
         // The DeepStack addition follows the layer; it is not part of the replayed region.
         replay::observed(&names, "layers.0", &["layers.0.deepstack"], replayed)?;
@@ -425,7 +440,13 @@ async fn still_image_block_replay_matches_eager() -> Result<()> {
                 .map(|parameter| parameter.variable().clone()),
         )?;
         replay::trajectory(parameters, &device, async || {
-            let hidden = text.encode_visual(&prompt(), 2..6, &vision.encode(&px).await?).await?;
+            let hidden = text
+                .encode_visuals(
+                    &prompt(),
+                    std::slice::from_ref(&(2..6)),
+                    std::slice::from_ref(&vision.encode(&px).await?),
+                )
+                .await?;
             let loss = conditioning_loss(&hidden).await?;
             Ok((hidden, loss))
         })

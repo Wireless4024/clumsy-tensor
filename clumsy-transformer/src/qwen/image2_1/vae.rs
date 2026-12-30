@@ -61,17 +61,17 @@ use crate::ResidentOptions;
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Config {
     #[serde(rename = "_class_name")]
-    pub class_name: String,
+    pub class_name: Box<str>,
     pub base_dim: usize,
     pub decoder_base_dim: Option<usize>,
     pub z_dim: usize,
-    pub dim_mult: Vec<usize>,
+    pub dim_mult: Box<[usize]>,
     pub num_res_blocks: usize,
-    pub attn_scales: Vec<f64>,
-    pub temperal_downsample: Vec<bool>,
+    pub attn_scales: Box<[f64]>,
+    pub temperal_downsample: Box<[bool]>,
     pub dropout: f64,
-    pub latents_mean: Vec<f32>,
-    pub latents_std: Vec<f32>,
+    pub latents_mean: Box<[f32]>,
+    pub latents_std: Box<[f32]>,
     pub is_residual: bool,
     pub in_channels: usize,
     pub out_channels: usize,
@@ -88,16 +88,16 @@ impl Config {
     }
     pub(super) fn supports(&self) -> Result<()> {
         ensure!(
-            self.class_name == "AutoencoderKLQwenImage21",
+            self.class_name.as_ref() == "AutoencoderKLQwenImage21",
             "expected AutoencoderKLQwenImage21"
         );
         ensure!(
             self.z_dim == 64
                 && self.in_channels == 4
                 && self.out_channels == 4
-                && self.dim_mult == [1, 2, 4, 8, 8]
+                && self.dim_mult.as_ref() == [1, 2, 4, 8, 8]
                 && self.num_res_blocks == 2
-                && self.temperal_downsample == [false, true, true, true]
+                && self.temperal_downsample.as_ref() == [false, true, true, true]
                 && self.is_residual
                 && self.patch_size.is_none()
                 && self.scale_factor_spatial == 16
@@ -246,7 +246,7 @@ impl ObservedConv {
     }
 }
 struct ChannelNorm {
-    name: String,
+    name: Box<str>,
     gamma: Weight,
     channels: usize,
 }
@@ -258,7 +258,7 @@ impl ChannelNorm {
             vec![channels, 1, 1, 1]
         };
         Ok(Self {
-            name: v.prefix().to_owned(),
+            name: v.prefix().into(),
             gamma: dense_weight(&v, &shape, "gamma").await?,
             channels,
         })
@@ -293,7 +293,7 @@ impl ChannelNorm {
     }
 }
 struct Residual {
-    name: String,
+    name: Box<str>,
     norm1: ChannelNorm,
     conv1: ObservedConv,
     norm2: ChannelNorm,
@@ -303,7 +303,7 @@ struct Residual {
 impl Residual {
     async fn load(v: VarBuilder, input: usize, output: usize) -> Result<Self> {
         Ok(Self {
-            name: v.prefix().to_owned(),
+            name: v.prefix().into(),
             norm1: ChannelNorm::load(v.pp("norm1"), input, false).await?,
             conv1: ObservedConv::load(v.pp("conv1"), input, output, 3).await?,
             norm2: ChannelNorm::load(v.pp("norm2"), output, false).await?,
@@ -329,7 +329,7 @@ impl Residual {
     }
 }
 struct Attention {
-    name: String,
+    name: Box<str>,
     channels: usize,
     norm: ChannelNorm,
     qkv: ObservedConv,
@@ -338,7 +338,7 @@ struct Attention {
 impl Attention {
     async fn load(v: VarBuilder, channels: usize) -> Result<Self> {
         Ok(Self {
-            name: v.prefix().to_owned(),
+            name: v.prefix().into(),
             channels,
             norm: ChannelNorm::load(v.pp("norm"), channels, true).await?,
             qkv: ObservedConv::load(v.pp("to_qkv"), channels, extent(&[channels, 3])?, 1).await?,
@@ -428,8 +428,8 @@ async fn duplicate_upsample(x: &Tensor, output: usize, temporal: usize) -> Resul
         .reshape(&[1, output, height * 2, width * 2])
 }
 struct UpBlock {
-    name: String,
-    resnets: Vec<Residual>,
+    name: Box<str>,
+    resnets: Box<[Residual]>,
     upsample: Option<ObservedConv>,
     channels: usize,
     temporal: usize,
@@ -448,8 +448,8 @@ impl UpBlock {
             );
         }
         Ok(Self {
-            name: v.prefix().to_owned(),
-            resnets,
+            name: v.prefix().into(),
+            resnets: resnets.into(),
             channels: output,
             temporal,
             upsample: if upsample {
@@ -586,13 +586,13 @@ macro_rules! component {
                 let (config, source) = component_source(ComponentSource::new(directory.as_ref())).await?;
                 Self::from_archive(config, source, device, options).await
             }
-            pub async fn from_archive(
+            pub fn from_archive(
                 config: Config,
                 source: SourceArchive<'_>,
                 device: Device,
                 options: ResidentOptions,
-            ) -> Result<Self> {
-                Self::from_archive_admitted(config, source, device, options, Default::default(), |_| Ok(())).await
+            ) -> impl Future<Output = Result<Self>> {
+                Self::from_archive_admitted(config, source, device, options, Default::default(), |_| Ok(()))
             }
             pub(in crate::qwen::image2_1) async fn from_archive_admitted(
                 config: Config,
@@ -660,7 +660,7 @@ pub struct Decoder {
     mid_before: Residual,
     attention: Attention,
     mid_after: Residual,
-    up: Vec<UpBlock>,
+    up: Box<[UpBlock]>,
     norm: ChannelNorm,
     output: ObservedConv,
 }
@@ -744,6 +744,7 @@ impl Decoder {
         let widest = extent(&[width, 8])?;
         ensure!(width > 0, "VAE decoder needs a positive channel width");
         let (post_quant, input, norm, output) = v
+            .clone()
             .with_group("input_output", async |v| {
                 let post_quant = ObservedConv::load(v.pp(POST_QUANT), config.z_dim, config.z_dim, 1).await?;
                 config.check_latent_statistics()?;
@@ -775,7 +776,7 @@ impl Decoder {
         for i in 0..5 {
             up.push(
                 v.pp(format!("decoder.up_blocks.{i}"))
-                    .with_group("upsample_block", async |v| {
+                    .with_group("upsample_block", |v| {
                         UpBlock::load(
                             v,
                             width * widths[i],
@@ -783,7 +784,6 @@ impl Decoder {
                             i < 4,
                             if i < 3 { 2 } else { 1 },
                         )
-                        .await
                     })
                     .await?,
             );
@@ -798,7 +798,7 @@ impl Decoder {
             mid_before,
             attention,
             mid_after,
-            up,
+            up: up.into(),
             norm,
             output,
         })
@@ -806,11 +806,8 @@ impl Decoder {
     /// Decode a normalized BF16 latent grid `[64,H,W]` into an independently owned
     /// BF16 RGBA tensor `[4,16H,16W]` in `[0,1]`, preserving alpha. No compositing,
     /// tiling, encoding, temporal cache or batch dimension is implicit.
-    pub async fn decode(&self, latents: &Tensor) -> Result<Tensor> {
-        self.decode_with_options(latents, AttentionOptions::default()).await
-    }
-    pub async fn decode_with_options(&self, latents: &Tensor, options: AttentionOptions) -> Result<Tensor> {
-        self.decode_observed(latents, options, |_, _| {}).await
+    pub fn decode(&self, latents: &Tensor, options: AttentionOptions) -> impl Future<Output = Result<Tensor>> {
+        self.decode_observed(latents, options, |_, _| {})
     }
     /// Observe CHW intermediates, including unclamped `decoder.conv_out`,
     /// `decoded` in `[-1,1]`, and `rgba` in `[0,1]`. Retaining observations extends

@@ -274,7 +274,7 @@ impl Model {
                     let variables = placement.builder(DType::BF16)?;
                     let embedding = variables
                         .pp("embed_tokens")
-                        .with_group("embedding", async |v| config.embedding.table(packed_table, v).await)
+                        .with_group("embedding", |v| config.embedding.table(packed_table, v))
                         .await?;
                     ensure!(
                         config.embedding.hidden_size == config.backbone.hidden_size,
@@ -376,8 +376,8 @@ impl Model {
         source::resident_resources(&self.placement, &self.device)
     }
     /// Return the final-normalized hidden state of the last unpadded token.
-    pub async fn encode(&self, tokens: &[U24]) -> Result<Tensor> {
-        self.encode_observed(tokens, |_, _| {}).await
+    pub fn encode(&self, tokens: &[U24]) -> impl Future<Output = Result<Tensor>> {
+        self.encode_observed(tokens, |_, _| {})
     }
     /// Observe the ordinary dense stages without changing pooling or arithmetic.
     /// With activation checkpointing on, a replayed layer reports its output but not its interior values.
@@ -387,9 +387,7 @@ impl Model {
             "embedding token count outside model context"
         );
         ensure!(
-            tokens
-                .iter()
-                .all(|t| (t.get() as usize) < self.config.embedding.vocab_size),
+            crate::input::tokens_in_vocab(tokens, self.config.embedding.vocab_size),
             "embedding token outside vocabulary"
         );
         self.placement

@@ -15,7 +15,7 @@ Decoder::prepare(
     1024 * 1024,
 ).await?;
 let decoder = Decoder::load("/models/qwen-image21-vae-bf16.safetensors", device).await?;
-let rgba = decoder.decode(&normalized_latents).await?;
+let rgba = decoder.decode(&normalized_latents, Default::default()).await?;
 drop(decoder); // rgba owns its storage independently
 ```
 
@@ -37,7 +37,7 @@ encoder-only prepared artifact is separate from a decoder-only artifact.
 use clumsy_transformer::qwen::image2_1::vae::{Encoder, AttentionOptions};
 
 let encoder = Encoder::load(complete_bf16_vae_directory, device).await?;
-let reference_latents = encoder.encode_with_options(&rgba_f32, AttentionOptions {
+let reference_latents = encoder.encode(&rgba_f32, AttentionOptions {
     max_attention_score_bytes: 64 * 1024 * 1024,
 }).await?;
 drop(encoder);
@@ -68,7 +68,7 @@ residual block that changes its channel count. Scopes carry the checkpoint
 prefix, as in `decoder.mid_block.attentions.0.proj` or
 `encoder.down_blocks.1.resnets.0.conv_shortcut`. The 3×3 convolutions are not
 adapter targets.
-Pass `encoder.encode(&rgba).await?` directly to the decoder. Convert the
+Pass `encoder.encode(&rgba, Default::default()).await?` directly to the decoder. Convert the
 reconstruction to F32 and compute its mean squared error against the original
 F32 RGBA image. Do not detach the latents: the same loss trains both halves.
 
@@ -133,7 +133,7 @@ score allocation, using query chunks when needed:
 ```rust,ignore
 use clumsy_transformer::qwen::image2_1::vae::AttentionOptions;
 
-let rgba = decoder.decode_with_options(&normalized_latents, AttentionOptions {
+let rgba = decoder.decode(&normalized_latents, AttentionOptions {
     max_attention_score_bytes: 64 * 1024 * 1024,
 }).await?;
 ```

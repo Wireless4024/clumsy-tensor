@@ -252,7 +252,11 @@ async fn bounded_transcription_admission_and_retry() -> Result<()> {
     let resource = report.resource_bundle.context("missing memory declaration")?;
     for (name, expected) in [("request/encoder", 20_496_000), ("request/decoder", 744_180)] {
         assert_eq!(
-            resource.backings.iter().find(|b| b.name == name).map(|b| b.bytes),
+            resource
+                .backings
+                .iter()
+                .find(|b| b.name.as_ref() == name)
+                .map(|b| b.bytes),
             Some(expected),
             "{name} working memory for the serving fixture and three-token prefix"
         );

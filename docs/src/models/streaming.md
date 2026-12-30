@@ -263,8 +263,8 @@ file interval.
 ## Observing and controlling residency
 
 Use `Placement::stats`, `cache_entries`, and `trim_evictable` to inspect bytes and
-release completed, unprotected replicas. These are logical/physical accounting
-figures, not total RSS or total VRAM measurements.
+release completed, unprotected replicas synchronously. The figures track logical
+and physical allocations, not total RSS or total VRAM.
 
 Runnable consumers: [streamed_experts.rs](https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-nn/examples/streamed_experts.rs) and
 [routed_experts.rs](https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-nn/examples/routed_experts.rs). Ordinary acquisition awaits the direct

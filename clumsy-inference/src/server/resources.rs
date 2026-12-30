@@ -189,7 +189,7 @@ impl Service {
             && !bundle
                 .components
                 .iter()
-                .any(|component| component.name == clumsy_transformer::decoder::HOST_COPY_COMPONENT)
+                .any(|component| component.name.as_ref() == clumsy_transformer::decoder::HOST_COPY_COMPONENT)
         {
             bundle.append("", &budget)?;
         }
@@ -203,7 +203,7 @@ impl Service {
         if !bundle
             .components
             .iter()
-            .any(|component| component.name == clumsy_transformer::decoder::HOST_COPY_COMPONENT)
+            .any(|component| component.name.as_ref() == clumsy_transformer::decoder::HOST_COPY_COMPONENT)
             && let Some(budget) = self.resources.host_budget.borrow().as_ref()
         {
             bundle.append("", budget).map_err(ApiError::internal)?;

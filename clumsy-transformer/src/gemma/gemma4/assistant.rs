@@ -44,7 +44,8 @@ use clumsy_tensor::operation::shape;
 use serde::Deserialize;
 use std::cell::OnceCell;
 
-const KEY: &str = "gemma4_assistant.config";
+// Native checkpoints persist this key so the assistant can reload without its donor.
+pub(super) const KEY: &str = "clumsy.gemma4_assistant.config";
 #[derive(Deserialize)]
 pub(super) struct Config {
     architectures: Box<[Box<str>]>,
@@ -189,41 +190,39 @@ pub(super) struct Head {
     pub capacity: usize,
 }
 impl Head {
-    pub(super) async fn load(root: &VarBuilder, config: Config, options: DraftOptions) -> Result<Self> {
-        root.pp("assistant")
-            .with_group("gemma_assistant", async |v| {
-                let c = &config.text_config;
-                let h = c.embedding.hidden_size;
-                let import = weights::Import::default();
-                let mut layers = Vec::with_capacity(c.attention.num_hidden_layers);
-                for i in 0..c.attention.num_hidden_layers {
-                    layers.push(Layer::build(v.pp(format!("model.layers.{i}")), c, i, &import).await?);
-                }
-                Ok(Self {
-                    pre: linear_b(config.backbone_hidden_size * 2, h, false, v.pp("pre_projection")).await?,
-                    post: linear_b(h, config.backbone_hidden_size, false, v.pp("post_projection")).await?,
-                    norm: Bf16RmsNorm::load_final(c.norm, v.pp("model.norm")).await?,
-                    layers: layers.into_boxed_slice(),
-                    centroids: linear_b(h, config.num_centroids, false, v.pp("masked_embedding.centroids")).await?,
-                    ordering: v
-                        .pp("masked_embedding")
-                        .with_dtype(DType::I64)
-                        .get_weight(
-                            &[c.embedding.vocab_size],
-                            "token_ordering",
-                            clumsy_nn::WeightOptions::Constant,
-                        )
-                        .await?,
-                    table: v
-                        .pp("model.embed_tokens")
-                        .get_weight(&[c.embedding.vocab_size, h], "weight", Default::default())
-                        .await?,
-                    token_ids: OnceCell::new(),
-                    capacity: options.max_tokens.unwrap_or(DraftOptions::MTP_TOKENS),
-                    config,
-                })
+    pub(super) fn load(root: &VarBuilder, config: Config, options: DraftOptions) -> impl Future<Output = Result<Self>> {
+        root.pp("assistant").with_group("gemma_assistant", async move |v| {
+            let c = &config.text_config;
+            let h = c.embedding.hidden_size;
+            let import = weights::Import::default();
+            let mut layers = Vec::with_capacity(c.attention.num_hidden_layers);
+            for i in 0..c.attention.num_hidden_layers {
+                layers.push(Layer::build(v.pp(format!("model.layers.{i}")), c, i, &import).await?);
+            }
+            Ok(Self {
+                pre: linear_b(config.backbone_hidden_size * 2, h, false, v.pp("pre_projection")).await?,
+                post: linear_b(h, config.backbone_hidden_size, false, v.pp("post_projection")).await?,
+                norm: Bf16RmsNorm::load_final(c.norm, v.pp("model.norm")).await?,
+                layers: layers.into_boxed_slice(),
+                centroids: linear_b(h, config.num_centroids, false, v.pp("masked_embedding.centroids")).await?,
+                ordering: v
+                    .pp("masked_embedding")
+                    .with_dtype(DType::I64)
+                    .get_weight(
+                        &[c.embedding.vocab_size],
+                        "token_ordering",
+                        clumsy_nn::WeightOptions::Constant,
+                    )
+                    .await?,
+                table: v
+                    .pp("model.embed_tokens")
+                    .get_weight(&[c.embedding.vocab_size, h], "weight", Default::default())
+                    .await?,
+                token_ids: OnceCell::new(),
+                capacity: options.max_tokens.unwrap_or(DraftOptions::MTP_TOKENS),
+                config,
             })
-            .await
+        })
     }
     async fn ordering(&self) -> Result<&[u32]> {
         if let Some(ids) = self.token_ids.get() {

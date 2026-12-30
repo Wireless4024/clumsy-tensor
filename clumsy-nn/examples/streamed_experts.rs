@@ -76,7 +76,7 @@ async fn main() -> Result<()> {
         }
     }
     println!("{}", serde_json::to_string_pretty(&placement.stats()?)?);
-    placement.trim_evictable().await?;
+    placement.trim_evictable()?;
     if let Some(directory) = export {
         let report = placement
             .export(

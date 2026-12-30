@@ -150,7 +150,7 @@ pub(super) fn complete_path(record: &Record) -> Option<PathBuf> {
         }
         let root = record.snapshot_path()?;
         for file in library.files.iter() {
-            let metadata = std::fs::metadata(root.join(&file.path)).ok()?;
+            let metadata = std::fs::metadata(root.join(file.path.as_ref())).ok()?;
             if !metadata.is_file() || metadata.len() != file.bytes {
                 return None;
             }
@@ -227,7 +227,7 @@ pub(super) async fn entries(controller: &Controller) -> Result<Vec<Value>, ApiEr
             (record.clone(), download, conversion)
         })
         .collect();
-    let owned_counts: HashMap<String, usize> = controller
+    let owned_counts: HashMap<Box<str>, usize> = controller
         .models
         .borrow()
         .list()
@@ -671,19 +671,19 @@ async fn matches_request(request: &Add, record: &Record) -> Result<bool, ApiErro
         if parsed
             .file
             .as_ref()
-            .is_some_and(|file| library.file.as_ref() != Some(file))
+            .is_some_and(|file| library.file.as_deref() != Some(file.as_str()))
         {
             return Ok(false);
         }
         (parsed.revision, parsed.subfolder)
     };
     if revision.as_ref().is_some_and(|revision| {
-        record.source.revision.as_ref() != Some(revision) && library.requested_revision != *revision
+        record.source.revision.as_ref() != Some(revision) && library.requested_revision.as_ref() != revision
     }) || request.kind.is_some_and(|kind| library.kind != kind)
         || request
             .entrypoint
             .as_ref()
-            .is_some_and(|entrypoint| library.entrypoint != *entrypoint)
+            .is_some_and(|entrypoint| library.entrypoint.as_ref() != entrypoint)
         || subfolder
             .as_ref()
             .is_some_and(|folder| record.source.subfolder.as_ref() != Some(folder))
@@ -691,9 +691,12 @@ async fn matches_request(request: &Add, record: &Record) -> Result<bool, ApiErro
         return Ok(false);
     }
     if let Some(files) = &request.files {
-        let mut files = files.clone();
-        files.sort();
-        if files != library.files.iter().map(|file| file.path.clone()).collect::<Vec<_>>() {
+        let mut files: Vec<_> = files.iter().map(String::as_str).collect();
+        files.sort_unstable();
+        if files
+            .into_iter()
+            .ne(library.files.iter().map(|file| file.path.as_ref()))
+        {
             return Ok(false);
         }
     }
@@ -846,8 +849,8 @@ pub(super) async fn add(
                     kind: request.kind.unwrap_or_default(),
                     file: None,
                     files: Box::default(),
-                    entrypoint: String::new(),
-                    requested_revision: revision,
+                    entrypoint: Box::default(),
+                    requested_revision: revision.into(),
                 },
             )
         } else {
@@ -904,7 +907,7 @@ pub(super) async fn add(
                 .cached_files(
                     &model,
                     selection.revision(),
-                    library.files.iter().map(|file| file.path.clone()).collect(),
+                    library.files.iter().map(|file| file.path.to_string()).collect(),
                 )
                 .await
             && let Some(paths) = cached.into_iter().collect::<Option<Vec<_>>>()
@@ -977,7 +980,7 @@ fn reference_record<'a>(controller: &Controller, reference: &'a str) -> Result<(
                 .filter(|record| {
                     record.library.is_some()
                         && reference
-                            .strip_prefix(&record.id)
+                            .strip_prefix(record.id.as_ref())
                             .is_some_and(|tail| tail.starts_with('/'))
                 })
                 .max_by_key(|record| record.id.len())
@@ -1015,7 +1018,7 @@ pub(super) fn reference_selected(controller: &Controller, value: &str) -> bool {
     library
         .files
         .iter()
-        .any(|file| file.path == path || file.path.starts_with(&format!("{path}/")))
+        .any(|file| file.path.as_ref() == path || file.path.starts_with(&format!("{path}/")))
 }
 
 /// Complete a captured Hub collection from its manifest, not from unrelated
@@ -1270,19 +1273,19 @@ pub(super) async fn prepare(acquisition: LibraryDownload, progress: LoadProgress
 /// SDK cache paths retain the repository-relative tree beneath one snapshot.
 /// This check is shared by completed downloads and cache-only registrations.
 #[cfg(feature = "hf-hub")]
-fn prepared_files(library: LibrarySource, revision: String, paths: Vec<(String, PathBuf)>) -> Result<Preparation> {
+fn prepared_files(library: LibrarySource, revision: String, paths: Vec<(Box<str>, PathBuf)>) -> Result<Preparation> {
     let (first, downloaded) = paths.first().context("no selected files were acquired")?;
     let (root, commit) = pretrained::snapshot_for_file(downloaded, first)?;
     ensure!(commit == revision, "Hub returned a different asset revision");
     for (file, path) in &paths {
         ensure!(
-            path == &root.join(file),
+            path == &root.join(file.as_ref()),
             "selected files resolved to different snapshots"
         );
     }
     for file in library.files.iter() {
-        let metadata =
-            std::fs::metadata(root.join(&file.path)).with_context(|| format!("missing acquired file {}", file.path))?;
+        let metadata = std::fs::metadata(root.join(file.path.as_ref()))
+            .with_context(|| format!("missing acquired file {}", file.path))?;
         ensure!(
             metadata.is_file() && metadata.len() == file.bytes,
             "acquired file size differs from inspected metadata: {}",

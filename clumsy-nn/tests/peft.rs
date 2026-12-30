@@ -24,7 +24,7 @@ async fn trained_linear_round_trips_through_peft() -> Result<()> {
         Ok((placement, layer))
     };
     let config = LoraConfig {
-        targets: vec!["readout".into()],
+        targets: Box::new(["readout".into()]),
         rank: 2,
         alpha: 6.,
     };
@@ -77,7 +77,7 @@ async fn component_export_refuses_unrepresentable_b() -> Result<()> {
         std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("overflow-{}.safetensors", std::process::id()));
     let mut factors = LoraFactors::new();
     let config = LoraConfig {
-        targets: vec!["readout".into()],
+        targets: Box::new(["readout".into()]),
         rank: 1,
         alpha: 2.,
     };

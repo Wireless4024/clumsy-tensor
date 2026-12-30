@@ -205,7 +205,7 @@ async fn prepared_source_pins_revision_and_keeps_matching_model_metadata() -> Re
     downloads
         .start_with(
             "attempt".into(),
-            Target::text(Some(record.id.clone()), selection),
+            Target::text(Some(record.id.to_string()), selection),
             |_, _| async { Ok(Preparation::from(prepared())) },
         )
         .unwrap();

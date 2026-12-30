@@ -44,7 +44,7 @@ async fn main() -> Result<()> {
     } else {
         Transformer::load(&args[0], device).await?
     };
-    let velocity = transformer.velocity(&latents, &text, timestep).await?;
+    let velocity = transformer.velocity(&latents, &text, &[], timestep).await?;
     let weight_bytes = transformer.placement().stats()?.resident_weight_bytes;
     drop(transformer);
     let host = velocity.to_device(&Device::Cpu).await?.to_dtype(DType::F32).await?;

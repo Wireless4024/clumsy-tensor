@@ -44,8 +44,9 @@ that cannot hold both. Four host slots are reused across the reads. GPU examples
 require matching ordinary kernel images, as described in the backend guides.
 
 `WeightLoader::new(placement.clone(), LoadOptions { slot_bytes, slots_per_owner })`
-reuses the archive's opened `File` and per-file admission. It does not reopen
-paths, adopt descriptor duplicates or maintain another file table. Open the archive
+configures the loader synchronously and reuses the archive's opened `File` and
+per-file admission. It does not reopen paths, adopt descriptor duplicates or
+maintain another file table. Open the archive
 and execute the loader on the application-owned runtime. Clone the loader to share
 its placement state; a second independent loader for that placement is rejected.
 

@@ -72,7 +72,7 @@ async fn qwen35_visual_merger_adapter_reaches_image_logits() -> Result<()> {
             mode: LoadMode::Training,
             images: Some(Default::default()),
             lora: Some(clumsy_nn::LoraConfig {
-                targets: vec![TARGET.into()],
+                targets: Box::new([TARGET.into()]),
                 rank: 2,
                 alpha: 4.,
             }),
@@ -151,8 +151,8 @@ async fn qwen35_image_block_replay_matches_eager() -> Result<()> {
                         "model.language_model.layers.0.linear_attn.out_proj",
                         "model.language_model.layers.1.self_attn.o_proj",
                     ]
-                    .map(str::to_owned)
-                    .to_vec(),
+                    .map(Box::<str>::from)
+                    .into(),
                     rank: 4,
                     alpha: 8.,
                 }),
@@ -275,8 +275,8 @@ async fn qwen35_frozen_adapter_matches_trained_image_logits() -> Result<()> {
             "model.language_model.layers.0.linear_attn.out_proj",
             "model.language_model.layers.1.self_attn.o_proj",
         ]
-        .map(str::to_owned)
-        .to_vec(),
+        .map(Box::<str>::from)
+        .into(),
         rank: 4,
         alpha: 8.,
     };
@@ -321,7 +321,7 @@ async fn qwen35_frozen_adapter_matches_trained_image_logits() -> Result<()> {
     for target in &lora.targets {
         let a = store.get(&format!("{target}.lora.a.weight"))?;
         let b = store.get(&format!("{target}.lora.b.weight"))?;
-        factors.insert(target, &a, &b).await?;
+        factors.insert(target.as_ref(), &a, &b).await?;
     }
 
     let serving = || ModelLoadOptions {

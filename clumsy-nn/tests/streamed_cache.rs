@@ -115,7 +115,7 @@ async fn packed_cycle(device: Device, label: &str) -> Result<()> {
     assert!(stats.cache.reused_allocations >= 4);
     assert_eq!(stats.cache.peak_allocated_bytes, [64]);
     assert_eq!(stats.cache.reserved_bytes, [0]);
-    p.trim_evictable().await?;
+    p.trim_evictable()?;
     assert_eq!(p.stats()?.cache.allocated_bytes, [0]);
     Ok(())
 }
@@ -335,7 +335,7 @@ async fn cycle(device: Device, label: &str) -> Result<()> {
     assert!(stats.cache.evictions > 0 && stats.cache.reloads > 0 && stats.cache.reused_allocations > 0);
     assert_eq!(stats.cache.hit_bytes, 2 * 24);
     // Layers still exist; dropping replica owners really returns/releases backing.
-    p.trim_evictable().await?;
+    p.trim_evictable()?;
     assert_eq!(p.stats()?.resident_weight_bytes["compute"], 0);
     assert_eq!(p.stats()?.cache.allocated_bytes, [0]);
     assert_eq!(
@@ -422,7 +422,7 @@ async fn protected_state_and_staging_caps_are_checked_before_loading() -> Result
         .filter(|e| e.name.starts_with("a."))
         .collect::<Vec<_>>();
     assert!(a.iter().all(|e| e.state == ResidencyState::Ready && e.generation == 1));
-    p.trim_evictable().await?;
+    p.trim_evictable()?;
     assert_eq!(p.stats()?.resident_weight_bytes["compute"], 24);
     let too_small = f.cache(23, Device::Cpu).await?;
     let _ = layers_for_one(&too_small).await?;
@@ -481,7 +481,7 @@ async fn pinned_host_cache_recycles_within_budget() -> Result<()> {
             assert_eq!(p.stats()?.source.payload_bytes, 72);
             assert_eq!(p.stats()?.cache.host_hit_bytes, 72);
         }
-        p.trim_evictable().await?;
+        p.trim_evictable()?;
         assert_eq!(p.stats()?.resident_weight_bytes["compute"], 0);
     }
     Ok(())
@@ -532,7 +532,7 @@ async fn explicit_trim_failure_prevents_subsequent_cached_acquisition() -> Resul
             Device::Hip(gpu) => pending_error!(gpu),
             _ => unreachable!(),
         }
-        assert!(p.trim_evictable().await.is_err());
+        assert!(p.trim_evictable().is_err());
         let stats = p.stats()?;
         assert_eq!(stats.cache.evictions, 0);
         assert_eq!(stats.resident_weight_bytes["compute"], 24);

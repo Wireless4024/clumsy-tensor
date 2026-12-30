@@ -85,7 +85,7 @@ use crate::ResidentOptions;
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Config {
     #[serde(rename = "_class_name")]
-    pub class_name: String,
+    pub class_name: Box<str>,
     pub patch_size: usize,
     pub in_channels: usize,
     pub out_channels: usize,
@@ -131,7 +131,7 @@ impl Config {
     }
     pub(super) fn supports(&self) -> Result<()> {
         ensure!(
-            self.class_name == "QwenImage21Transformer2DModel",
+            self.class_name.as_ref() == "QwenImage21Transformer2DModel",
             "expected QwenImage21Transformer2DModel"
         );
         ensure!(
@@ -154,8 +154,8 @@ struct Inputs {
     output: Linear,
 }
 impl Inputs {
-    async fn load(v: VarBuilder, c: &Config, final_dtype: DType) -> Result<Self> {
-        v.with_group("input_output", async |v| {
+    fn load(v: VarBuilder, c: &Config, final_dtype: DType) -> impl Future<Output = Result<Self>> {
+        v.with_group("input_output", async move |v| {
             let d = c.hidden_size()?;
             let text_norm = v
                 .pp("txt_in.text_norm")
@@ -178,7 +178,6 @@ impl Inputs {
                 output: linear_b(d, c.out_channels, false, v.pp("proj_out")).await?,
             })
         })
-        .await
     }
 }
 
@@ -221,8 +220,8 @@ pub(super) async fn component_source(source: ComponentSource<'_>) -> Result<(Con
 }
 
 impl Transformer {
-    pub async fn load(directory: impl AsRef<Path>, device: Device) -> Result<Self> {
-        Self::load_with_options(directory, device, ResidentOptions::default()).await
+    pub fn load(directory: impl AsRef<Path>, device: Device) -> impl Future<Output = Result<Self>> {
+        Self::load_with_options(directory, device, ResidentOptions::default())
     }
     /// Train the selected weights through uncached velocity prediction.
     pub async fn load_for_training(
@@ -265,13 +264,13 @@ impl Transformer {
         let (config, source) = component_source(ComponentSource::new(directory.as_ref())).await?;
         Self::from_archive_admitted(config, source, device, options, adapter.inference().await?, |_| Ok(())).await
     }
-    pub async fn from_archive(
+    pub fn from_archive(
         config: Config,
         source: SourceArchive<'_>,
         device: Device,
         options: ResidentOptions,
-    ) -> Result<Self> {
-        Self::from_archive_admitted(config, source, device, options, Default::default(), |_| Ok(())).await
+    ) -> impl Future<Output = Result<Self>> {
+        Self::from_archive_admitted(config, source, device, options, Default::default(), |_| Ok(()))
     }
     pub(super) async fn from_archive_admitted(
         config: Config,
@@ -450,34 +449,18 @@ impl Transformer {
     ///
     /// This returns an independent target-only allocation. Loading admission
     /// excludes forward temporaries and input/output allocations.
-    pub async fn velocity(&self, latents: &Tensor, conditioning: &Tensor, timestep: f32) -> Result<Tensor> {
-        self.velocity_with_references(latents, conditioning, &[], timestep)
-            .await
-    }
-    /// Observe ordinary intermediates. Retaining them extends their allocations'
-    /// lifetimes and increases execution memory independently of the loader budget.
-    pub async fn velocity_observed(
-        &self,
-        latents: &Tensor,
-        conditioning: &Tensor,
-        timestep: f32,
-        observe: impl FnMut(&str, &Tensor),
-    ) -> Result<Tensor> {
-        self.velocity_with_references_observed(latents, conditioning, &[], timestep, observe)
-            .await
-    }
-    /// Predict target-only velocity from ordered normalized reference grids.
+    ///
     /// Empty references are the ordinary text-only generation path. Slots are
     /// disjoint ranges in the complete system-trimmed VLM conditioning matrix;
     /// each grid is inserted at its original image-pad slots. Text and reference
     /// rows use t=0; only the target uses `timestep`.
-    pub async fn velocity_with_references(
+    pub fn velocity(
         &self,
         latents: &Tensor,
         conditioning: &Tensor,
         references: &[ReferenceImage<'_>],
         timestep: f32,
-    ) -> Result<Tensor> {
+    ) -> impl Future<Output = Result<Tensor>> {
         self.predict(
             latents,
             conditioning,
@@ -486,21 +469,19 @@ impl Transformer {
             |_, _| {},
             self.activation_checkpointing,
         )
-        .await
     }
     /// Observe the ordered text/reference blocks followed by target rows.
     /// Retained observations have independent lifetimes and are outside
     /// prefix-cache payload limits.
-    pub async fn velocity_with_references_observed(
+    pub fn velocity_observed(
         &self,
         latents: &Tensor,
         conditioning: &Tensor,
         references: &[ReferenceImage<'_>],
         timestep: f32,
         observe: impl FnMut(&str, &Tensor),
-    ) -> Result<Tensor> {
+    ) -> impl Future<Output = Result<Tensor>> {
         self.predict(latents, conditioning, references, timestep, observe, false)
-            .await
     }
     /// `replay` runs each block as a checkpoint region, which reports no interior values to `observe`.
     async fn predict(
@@ -785,8 +766,8 @@ struct NonAffineNorm {
     epsilon: f64,
 }
 impl NonAffineNorm {
-    async fn forward(&self, input: &Tensor) -> Result<Tensor> {
-        normalization::layer_norm(input, &self.one, &self.zero, self.epsilon).await
+    fn forward(&self, input: &Tensor) -> impl Future<Output = Result<Tensor>> {
+        normalization::layer_norm(input, &self.one, &self.zero, self.epsilon)
     }
 }
 struct Modulation {
@@ -828,11 +809,10 @@ struct Block {
 }
 type PlacedBlock = crate::placed::PlacedLayer<Block, [DType; 2]>;
 impl PlacedBlock {
-    async fn load(variables: VarBuilder, c: BlockConfig, norms: [DType; 2]) -> Result<Self> {
-        Self::new(variables, "transformer_block", norms, async |v, norms| {
+    fn load(variables: VarBuilder, c: BlockConfig, norms: [DType; 2]) -> impl Future<Output = Result<Self>> {
+        Self::new(variables, "transformer_block", norms, async move |v, norms| {
             Block::build(&v, c, *norms).await
         })
-        .await
     }
     /// Run the block as an activation-checkpoint region. Everything it reads is a
     /// port: the hidden rows, the modulation rows, the norm constants, the rotary

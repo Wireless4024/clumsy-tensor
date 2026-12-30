@@ -202,7 +202,7 @@ impl Inspection {
                     ApiError::invalid("files", format!("file was not found in this inspection: {path}"))
                 })?;
             required.push(profiles::models::LibraryFile {
-                path: path.clone(),
+                path: path.as_str().into(),
                 bytes: file.bytes,
             });
         }
@@ -280,10 +280,10 @@ impl Inspection {
         }
         Ok(LibrarySource {
             kind,
-            file: is_file.then(|| entrypoint.to_owned()),
+            file: is_file.then(|| entrypoint.into()),
             files: required.into_boxed_slice(),
             entrypoint: entrypoint.into(),
-            requested_revision: self.requested_revision.clone(),
+            requested_revision: self.requested_revision.as_str().into(),
         })
     }
 }
@@ -787,7 +787,7 @@ mod tests {
         assert!(!inspection.requires_selection);
         assert_eq!(inspection.total_bytes, 50);
         assert!(!inspection.selected_files.iter().any(|path| path == "README.md"));
-        assert_eq!(inspection.selection(None, None, None).unwrap().entrypoint, "");
+        assert_eq!(inspection.selection(None, None, None).unwrap().entrypoint.as_ref(), "");
     }
     #[test]
     fn nested_speech_component_requires_explicit_multi_selection() {
@@ -848,7 +848,7 @@ mod tests {
             .selection(Some(&selected), None, Some(LibraryKind::Directory))
             .unwrap();
         assert_eq!(collection.kind, LibraryKind::Directory);
-        assert_eq!(collection.entrypoint, "");
+        assert_eq!(collection.entrypoint.as_ref(), "");
         assert!(collection.file.is_none());
         assert_eq!(collection.files.len(), 2);
         for kind in [LibraryKind::File, LibraryKind::Model, LibraryKind::Adapter] {
@@ -890,7 +890,7 @@ mod tests {
         let collection = inspection
             .selection(Some(&selected), None, Some(LibraryKind::Directory))
             .unwrap();
-        assert_eq!(collection.entrypoint, "parts");
+        assert_eq!(collection.entrypoint.as_ref(), "parts");
         assert!(
             inspection
                 .selection(Some(&selected), Some("parts"), Some(LibraryKind::File))
@@ -900,7 +900,7 @@ mod tests {
             .selection(Some(&selected), Some("parts"), Some(LibraryKind::Adapter))
             .unwrap();
         assert_eq!(adapter.kind, LibraryKind::Adapter);
-        assert_eq!(adapter.entrypoint, "parts");
+        assert_eq!(adapter.entrypoint.as_ref(), "parts");
     }
 
     #[test]

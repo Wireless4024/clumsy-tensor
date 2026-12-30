@@ -292,8 +292,8 @@ async fn one_clip_decoder_block_replay_matches_eager() -> Result<()> {
                 "model.language_model.layers.0.self_attn.q_proj",
                 "model.language_model.layers.0.mlp.down_proj",
             ]
-            .map(str::to_owned)
-            .to_vec(),
+            .map(Box::<str>::from)
+            .into(),
             rank: 4,
             alpha: 8.,
         };
@@ -356,7 +356,7 @@ async fn one_clip_projector_lora() -> Result<()> {
         to_le_bytes(&transcript_logits(&base, &base.encode(&mel, 50).await?).await?).await?
     };
     let config = LoraConfig {
-        targets: vec![TARGET.into()],
+        targets: Box::new([TARGET.into()]),
         rank: 4,
         alpha: 8.,
     };

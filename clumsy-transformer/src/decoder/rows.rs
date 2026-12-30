@@ -99,7 +99,7 @@ impl<'a, P> HostInput<'a, P> {
                 )?;
             } else {
                 ensure!(
-                    lane.tokens.iter().all(|t| (t.get() as usize) < model.vocab_size()),
+                    crate::input::tokens_in_vocab(lane.tokens, model.vocab_size()),
                     "token outside model vocabulary"
                 );
             }

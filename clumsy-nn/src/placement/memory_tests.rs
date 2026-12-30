@@ -207,8 +207,7 @@ async fn rejects_before_reading(configured: bool) -> Result<()> {
                 slot_bytes: 16,
                 slots_per_owner: 1,
             },
-        )
-        .await?;
+        )?;
         let error = admitted.materialize(|_, _, _, _| unreachable!()).await.unwrap_err();
         assert!(error.to_string().contains("loading configuration changed"));
         assert_eq!(placement.stats()?.source.requested_bytes, 0);
@@ -220,7 +219,7 @@ async fn rejects_before_reading(configured: bool) -> Result<()> {
     let loading = bundle
         .components
         .iter()
-        .find(|component| component.name == "loading")
+        .find(|component| component.name.as_ref() == "loading")
         .unwrap();
     assert_eq!(
         loading
@@ -366,16 +365,13 @@ async fn pageable_loading_backing(retained: bool) -> Result<()> {
     )?;
     let _layer = crate::linear(2, 2, placement.builder(DType::F32)?.pp("layer")).await?;
     let loader = if retained {
-        Some(
-            WeightLoader::new(
-                placement.clone(),
-                LoadOptions {
-                    slot_bytes: 16,
-                    slots_per_owner: 2,
-                },
-            )
-            .await?,
-        )
+        Some(WeightLoader::new(
+            placement.clone(),
+            LoadOptions {
+                slot_bytes: 16,
+                slots_per_owner: 2,
+            },
+        )?)
     } else {
         None
     };

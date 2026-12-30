@@ -60,11 +60,11 @@ pub(crate) const CONFIG_KEY: &str = "clumsy.dspark.config";
 /// writes it.
 #[derive(Clone, Debug, PartialEq, Deserialize)]
 pub struct Config {
-    pub speculators_model_type: String,
+    pub speculators_model_type: Box<str>,
     /// Hidden states of the target the drafter reads, as indices into the
     /// target's hidden-state list: entry `k` is the output of decoder layer
     /// `k - 1`.
-    pub aux_hidden_state_layer_ids: Vec<usize>,
+    pub aux_hidden_state_layer_ids: Box<[usize]>,
     /// Rows of the query block the drafter was trained with. A round proposes
     /// at most this many tokens, and the trainer scores whole blocks.
     pub block_size: usize,
@@ -74,7 +74,7 @@ pub struct Config {
     /// the first.
     pub mask_token_id: u32,
     pub markov_rank: usize,
-    pub markov_head_type: String,
+    pub markov_head_type: Box<str>,
     /// The first query row is the newest chosen token.
     pub sample_from_anchor: bool,
     /// Width of one target hidden state; the drafter's own width when absent.
@@ -129,8 +129,8 @@ impl Config {
         let policy = &self.transformer_layer_config.policy;
         let rope = &self.transformer_layer_config.rope_parameters;
         ensure!(
-            self.speculators_model_type == "dspark"
-                && self.markov_head_type == "vanilla"
+            self.speculators_model_type.as_ref() == "dspark"
+                && self.markov_head_type.as_ref() == "vanilla"
                 && self.sample_from_anchor
                 && self.block_size > 0,
             "unsupported DSpark draft model"
@@ -243,6 +243,7 @@ impl Drafter {
             shape.d2t_width(variables.contains("d2t")?)?
         };
         let (markov_embedding, markov_projection, offsets) = variables
+            .clone()
             .with_group("dspark_markov", async |variables| {
                 Ok((
                     variables
@@ -329,8 +330,8 @@ impl Drafter {
             .await
     }
     /// Rotation tables of `count` rows at positions from `start` on.
-    async fn rotary(&self, start: usize, count: usize, device: &Device) -> Result<Rotary> {
-        self.transformer.paired_rotary(start, count, device).await
+    fn rotary(&self, start: usize, count: usize, device: &Device) -> impl Future<Output = Result<Rotary>> {
+        self.transformer.paired_rotary(start, count, device)
     }
     /// Append `context` rows, from [`Self::context`], to `history` at positions
     /// from `start` on. A query attends to them and to nothing else of those

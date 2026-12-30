@@ -134,7 +134,7 @@ impl Config {
 /// failed appends can leave private tail writes, which the next append overwrites.
 pub(crate) struct Cache {
     kv: Bf16PagedKv,
-    blocks: Vec<u32>,
+    blocks: Box<[u32]>,
     pub position: usize,
     capacity: usize,
 }
@@ -243,11 +243,16 @@ pub(crate) struct Transformer {
     replay: bool,
 }
 impl Transformer {
-    pub(crate) async fn paired_rotary(&self, start: usize, count: usize, device: &Device) -> Result<Rotary> {
-        Rotary::paired(&self.frequencies.inverse, start, count, device).await
+    pub(crate) fn paired_rotary(
+        &self,
+        start: usize,
+        count: usize,
+        device: &Device,
+    ) -> impl Future<Output = Result<Rotary>> {
+        Rotary::paired(&self.frequencies.inverse, start, count, device)
     }
-    pub async fn load(v: VarBuilder, c: &Config, rope: &Rope) -> Result<Self> {
-        Self::load_with_norm_dtypes(v, c, rope, DType::BF16, None).await
+    pub fn load(v: VarBuilder, c: &Config, rope: &Rope) -> impl Future<Output = Result<Self>> {
+        Self::load_with_norm_dtypes(v, c, rope, DType::BF16, None)
     }
     /// Packed archives keep normalization vectors dense in their stored dtype.
     pub async fn load_with_norm_dtypes(

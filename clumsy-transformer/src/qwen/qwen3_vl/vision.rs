@@ -85,7 +85,7 @@ impl VisionConfig {
 #[derive(Clone, Debug)]
 pub struct VisualFeatures {
     hidden_states: Tensor,
-    deepstack: Vec<Tensor>,
+    deepstack: Box<[Tensor]>,
     grid_thw: [usize; 3],
     spatial_merge_size: usize,
     image_token_id: u32,
@@ -96,7 +96,7 @@ impl VisualFeatures {
     pub fn new(
         config: &VisionConfig,
         hidden_states: Tensor,
-        deepstack: Vec<Tensor>,
+        deepstack: Box<[Tensor]>,
         grid_thw: [usize; 3],
     ) -> Result<Self> {
         ensure!(
@@ -162,40 +162,44 @@ pub struct VisionEncoder {
     training: Option<clumsy_nn::VarStore>,
 }
 impl VisionEncoder {
-    pub async fn load(directory: impl AsRef<Path>, device: Device, options: ResidentOptions) -> Result<Self> {
-        Self::load_mode(directory.as_ref(), device, options, Default::default()).await
+    pub fn load(
+        directory: impl AsRef<Path>,
+        device: Device,
+        options: ResidentOptions,
+    ) -> impl Future<Output = Result<Self>> {
+        Self::load_mode(directory, device, options, Default::default())
     }
     /// Train the dense BF16 tower (`None`) or only the selected visual Linear
     /// adapters (`Some`), retaining the main and DeepStack outputs.
-    pub async fn load_for_training(
+    pub fn load_for_training(
         directory: impl AsRef<Path>,
         device: Device,
         lora: Option<clumsy_nn::LoraConfig>,
-    ) -> Result<Self> {
+    ) -> impl Future<Output = Result<Self>> {
         Self::load_mode(
-            directory.as_ref(),
+            directory,
             device,
             ResidentOptions::default(),
             super::training_policy(lora),
         )
-        .await
     }
     async fn load_mode(
-        directory: &Path,
+        directory: impl AsRef<Path>,
         device: Device,
         options: ResidentOptions,
         policy: crate::model::ComponentWeights,
     ) -> Result<Self> {
-        let (config, weights) = crate::pretrained::open_sidecar_directory(directory, VisionConfig::from_json).await?;
+        let (config, weights) =
+            crate::pretrained::open_sidecar_directory(directory.as_ref(), VisionConfig::from_json).await?;
         Self::from_archive_admitted(config, weights, device, options, policy, |_| Ok(())).await
     }
-    pub async fn from_archive(
+    pub fn from_archive(
         config: VisionConfig,
         source: SourceArchive<'_>,
         device: Device,
         options: ResidentOptions,
-    ) -> Result<Self> {
-        Self::from_archive_admitted(config, source, device, options, Default::default(), |_| Ok(())).await
+    ) -> impl Future<Output = Result<Self>> {
+        Self::from_archive_admitted(config, source, device, options, Default::default(), |_| Ok(()))
     }
     pub(crate) async fn from_archive_admitted(
         config: VisionConfig,
@@ -244,8 +248,8 @@ impl VisionEncoder {
     pub fn placement(&self) -> &Placement {
         self.inner.placement()
     }
-    pub async fn encode(&self, images: &PreparedImages) -> Result<VisualFeatures> {
-        self.encode_observed(images, |_, _| {}).await
+    pub fn encode(&self, images: &PreparedImages) -> impl Future<Output = Result<VisualFeatures>> {
+        self.encode_observed(images, |_, _| {})
     }
     pub async fn encode_observed(
         &self,
@@ -263,8 +267,8 @@ impl VisionEncoder {
     }
     /// Encode a nonempty ordered image batch. The shared tower executes each
     /// image independently and preserves its main and DeepStack projections.
-    pub async fn encode_images(&self, images: &PreparedImages) -> Result<Vec<VisualFeatures>> {
-        self.encode_images_observed(images, |_, _| {}).await
+    pub fn encode_images(&self, images: &PreparedImages) -> impl Future<Output = Result<Vec<VisualFeatures>>> {
+        self.encode_images_observed(images, |_, _| {})
     }
     /// Observer names retain the shared tower's `image.{index}.` prefix.
     pub async fn encode_images_observed(

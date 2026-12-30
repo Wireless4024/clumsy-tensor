@@ -493,16 +493,15 @@ impl Synthesizer {
     /// Synthesize without resampling. An application cancelling this future
     /// must drain its accepted loading I/O (for example, in a nested Clumsy
     /// runtime) and synchronize its device before releasing admission.
-    pub async fn synthesize(
+    pub fn synthesize(
         &self,
         text: &str,
         voice: Voice<'_>,
         language: &str,
         device: Device,
         options: SynthesisOptions,
-    ) -> Result<Synthesis> {
+    ) -> impl Future<Output = Result<Synthesis>> {
         self.synthesize_checked(text, voice, language, device, options, || Ok(()))
-            .await
     }
     pub async fn synthesize_checked(
         &self,
@@ -580,7 +579,7 @@ impl Synthesizer {
     /// caches, chunk workspace and readback admitted before the first chunk.
     /// Dropping this future requires the same accepted-I/O drain and device
     /// synchronization as [`Self::synthesize`].
-    pub async fn synthesize_streaming(
+    pub fn synthesize_streaming(
         &self,
         text: &str,
         voice: Voice<'_>,
@@ -589,9 +588,8 @@ impl Synthesizer {
         options: SynthesisOptions,
         streaming: StreamingOptions,
         emit: impl AsyncFnMut(SynthesisChunk) -> Result<()>,
-    ) -> Result<SynthesisSummary> {
+    ) -> impl Future<Output = Result<SynthesisSummary>> {
         self.synthesize_streaming_checked(text, voice, language, device, options, streaming, || Ok(()), emit)
-            .await
     }
 
     /// Checked streaming synthesis. Checks run before loading and between

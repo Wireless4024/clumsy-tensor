@@ -29,7 +29,7 @@ use std::collections::{
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct LoraConfig {
-    pub targets: Vec<String>,
+    pub targets: Box<[Box<str>]>,
     pub rank: usize,
     pub alpha: f64,
 }
@@ -68,7 +68,7 @@ impl LoraConfig {
         resource::add(&[resource::bytes(4, &a)?, resource::bytes(4, &b)?])
     }
     pub(crate) fn selects(&self, scope: &str) -> bool {
-        self.targets.iter().any(|target| target == scope)
+        self.targets.iter().any(|target| target.as_ref() == scope)
     }
     /// Only selected projections enter the construction report, once per scope.
     pub(crate) fn declare<'a, T>(
@@ -90,7 +90,7 @@ impl LoraConfig {
     pub(crate) fn check_constructed<T>(&self, built: &BTreeMap<String, T>) -> Result<()> {
         for target in &self.targets {
             ensure!(
-                built.contains_key(target),
+                built.contains_key(target.as_ref()),
                 "LoRA target {target:?} was not constructed as an adapter-capable projection"
             );
         }
@@ -226,7 +226,7 @@ impl LoraFactors {
             let [a, b] = LoraConfig::factor_names(target);
             let a = parameters.get(&a)?.variable().tensor();
             let b = parameters.get(&b)?.variable().tensor();
-            factors.insert(target, a, b).await?;
+            factors.insert(target.as_ref(), a, b).await?;
         }
         Ok(factors)
     }
@@ -275,7 +275,7 @@ mod tests {
     #[test]
     fn factor_pair_must_fit_even_when_each_matrix_fits() {
         let config = LoraConfig {
-            targets: vec![String::new()],
+            targets: Box::new([Box::default()]),
             rank: isize::MAX as usize / 8 + 1,
             alpha: 1.,
         };

@@ -408,7 +408,7 @@ impl Placement {
             }
             let registry = store.group_registry();
             for group in self.groups()?.into_iter().filter(|_| !selective) {
-                let declaration = registry.begin(&group.id, group.kind)?;
+                let declaration = registry.begin(group.id, group.kind)?;
                 for member in group.members {
                     declaration.scope.member(member)?;
                 }

@@ -165,7 +165,7 @@ impl Mtp {
             "expected one BF16 final hidden row per MTP input token"
         );
         ensure!(
-            lane.tokens.iter().all(|t| (t.get() as usize) < c.embedding.vocab_size),
+            crate::input::tokens_in_vocab(lane.tokens, c.embedding.vocab_size),
             "token outside Qwen vocabulary"
         );
         let end = (lane.position as usize)
@@ -204,7 +204,7 @@ impl Mtp {
             hidden = last;
             position += u32::try_from(n)?;
         }
-        model.placement.trim_evictable().await?;
+        model.placement.trim_evictable()?;
         match drafts.as_slice() {
             [single] => Ok(single.clone()),
             _ => shape::cat(&drafts, 0).await,

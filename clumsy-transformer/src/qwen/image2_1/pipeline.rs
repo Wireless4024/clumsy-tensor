@@ -466,18 +466,14 @@ impl Pipeline {
     /// Consume a uniquely owned dense BF16 initial latent grid and return owned
     /// BF16 RGBA `[4,16H,16W]` in `[0,1]`. No random initialization, CFG, dtype/device
     /// round trip, extra latent normalization or output encoding is implicit.
-    pub async fn generate(&mut self, prompt: &str, latents: Tensor, options: GenerateOptions) -> Result<Tensor> {
-        self.generate_observed(prompt, latents, options, |_| Ok(())).await
-    }
-    pub async fn generate_observed(
+    pub fn generate(
         &mut self,
         prompt: &str,
         latents: Tensor,
         options: GenerateOptions,
         observe: impl FnMut(Event) -> Result<()>,
-    ) -> Result<Tensor> {
+    ) -> impl Future<Output = Result<Tensor>> {
         self.run_observed(Input::Raw(prompt), None, latents, options, observe)
-            .await
     }
     /// Edit a nonempty ordered reference list using the same independent initial
     /// latent grid and schedule as generation. Each image retains its own visual
@@ -485,26 +481,15 @@ impl Pipeline {
     /// already sized; both encoders consume that geometry without another
     /// resize. Components load and release serially: vision, text, VAE encoder,
     /// DiT, VAE decoder.
-    pub async fn edit_images(
-        &mut self,
-        prompt: &str,
-        references: &[ReferencePixels],
-        latents: Tensor,
-        options: GenerateOptions,
-    ) -> Result<Tensor> {
-        self.edit_images_observed(prompt, references, latents, options, |_| Ok(()))
-            .await
-    }
-    pub async fn edit_images_observed(
+    pub fn edit_images(
         &mut self,
         prompt: &str,
         references: &[ReferencePixels],
         latents: Tensor,
         options: GenerateOptions,
         observe: impl FnMut(Event) -> Result<()>,
-    ) -> Result<Tensor> {
+    ) -> impl Future<Output = Result<Tensor>> {
         self.run_observed(Input::Raw(prompt), Some(references), latents, options, observe)
-            .await
     }
     async fn run_observed(
         &mut self,
@@ -630,7 +615,7 @@ impl Pipeline {
             .sources
             .transformer
             .config
-            .references_prefix_cache_bytes(rows, &reference_shapes)?;
+            .prefix_cache_bytes(rows, &reference_shapes)?;
         ensure!(
             prefix_bytes <= options.max_prefix_cache_bytes,
             "Image 2.1 prefix needs {prefix_bytes} bytes, limit is {}",
@@ -784,7 +769,7 @@ impl Pipeline {
             let mut encoded = Vec::with_capacity(references.len());
             for reference in references {
                 let pixels = reference.tensor(&self.device).await?;
-                encoded.push(encoder.encode_with_options(&pixels, options.encode).await?);
+                encoded.push(encoder.encode(&pixels, options.encode).await?);
                 drop(pixels);
             }
             drop(encoder);
@@ -888,7 +873,7 @@ impl Pipeline {
         )
         .await?;
         self.loaded(Phase::Decoding, decoder.placement(), observe)?;
-        let rgba = decoder.decode_with_options(&latents, options.decode).await?;
+        let rgba = decoder.decode(&latents, options.decode).await?;
         drop(decoder);
         drop(latents);
         self.released(Phase::Decoding, observe).await?;

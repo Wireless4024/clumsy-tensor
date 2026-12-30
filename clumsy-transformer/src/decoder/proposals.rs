@@ -45,14 +45,15 @@ impl DeviceProposals {
             crate::weights::TokenTable::Packed(_) => table.lookup(&self.host_ids().await?, device).await,
         }
     }
-    pub(crate) async fn embed(&self, table: &Embedding, anchor: U24) -> Result<Tensor> {
-        self.gather(table, Some(anchor)).await
+    pub(crate) fn embed(&self, table: &Embedding, anchor: U24) -> impl Future<Output = Result<Tensor>> {
+        self.gather(table, Some(anchor))
     }
     async fn gather(&self, table: &Embedding, anchor: Option<U24>) -> Result<Tensor> {
         let lease = table.weight().acquire().await?;
         let result = async {
             ensure!(
-                self.vocab <= lease.layout().dim(0) && anchor.is_none_or(|t| (t.get() as usize) < self.vocab),
+                self.vocab <= lease.layout().dim(0)
+                    && anchor.is_none_or(|t| crate::input::token_in_vocab(t, self.vocab)),
                 "draft vocabulary exceeds embedding table"
             );
             let device = lease.device().to_owned();

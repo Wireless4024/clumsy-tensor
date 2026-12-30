@@ -196,6 +196,7 @@ async fn check(device: Device, backend: &str, first: Sources, second: Sources, q
         .prefill(
             &initial,
             conditioning.hidden_states(),
+            &[],
             reference.model_timesteps[0],
             CACHE_BYTES,
         )
@@ -238,6 +239,7 @@ async fn check(device: Device, backend: &str, first: Sources, second: Sources, q
             .prefill(
                 &expected_initial,
                 &expected_text,
+                &[],
                 reference.model_timesteps[0],
                 CACHE_BYTES,
             )
@@ -348,7 +350,7 @@ async fn check(device: Device, backend: &str, first: Sources, second: Sources, q
     let mut completed = 0;
     let mut admitted = 0;
     let output = pipeline
-        .generate_observed(
+        .generate(
             &reference.prompt,
             answers.load_tensor("initial", &device).await?.copy().await?,
             options,

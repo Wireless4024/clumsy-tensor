@@ -56,21 +56,19 @@ pub(super) async fn prepare_media(
 
 /// The inner work is cancellable; the enclosing runtime drains accepted file
 /// reads and retained staging before its caller releases numerical admission.
-pub(crate) async fn run_request_work<T>(
-    runtime: &mut clumsy_runtime::Runtime,
-    cancelled: impl std::future::Future<Output = ApiError>,
-    work: impl std::future::Future<Output = Result<T, ApiError>>,
-) -> Result<T, ApiError> {
-    runtime
-        .nested(async move {
-            let work = work.fuse();
-            futures_util::pin_mut!(work);
-            futures_util::select_biased! {
-                error = cancelled.fuse() => Err(error),
-                result = work => result,
-            }
-        })
-        .await
+pub(crate) fn run_request_work<'a, T>(
+    runtime: &'a mut clumsy_runtime::Runtime,
+    cancelled: impl Future<Output = ApiError> + 'a,
+    work: impl Future<Output = Result<T, ApiError>> + 'a,
+) -> impl Future<Output = Result<T, ApiError>> {
+    runtime.nested(async move {
+        let work = work.fuse();
+        futures_util::pin_mut!(work);
+        futures_util::select_biased! {
+            error = cancelled.fuse() => Err(error),
+            result = work => result,
+        }
+    })
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
@@ -108,8 +106,8 @@ pub(super) struct Recipe {
     pub generation_limits: clumsy_transformer::decoder::GenerationLimits,
 }
 impl Recipe {
-    pub async fn load(&self, service: &Rc<Service>) -> Result<TextWorker> {
-        self.load_for(service, None, None).await
+    pub fn load(&self, service: &Rc<Service>) -> impl Future<Output = Result<TextWorker>> {
+        self.load_for(service, None, None)
     }
     pub(super) async fn load_for(
         &self,

@@ -182,8 +182,8 @@ impl Output {
         }
     }
     // Cancelling a pending borrowed wait leaves queued events in this receiver.
-    pub async fn next(&mut self) -> Option<std::result::Result<Event, ApiError>> {
-        poll_fn(|cx| self.poll_next(cx)).await
+    pub fn next(&mut self) -> impl Future<Output = Option<std::result::Result<Event, ApiError>>> {
+        poll_fn(move |cx| self.poll_next(cx))
     }
     pub async fn finish(&mut self) -> std::result::Result<Completed, ApiError> {
         while let Some(event) = self.next().await {
@@ -496,13 +496,13 @@ impl Service {
             retention: operation.retention.clone(),
         }
     }
-    pub async fn generate_text(
+    pub fn generate_text(
         &self,
         operation: &Operation,
         prompt: Vec<U24>,
         limit: u32,
         compacting: bool,
-    ) -> std::result::Result<GenerationResult, ApiError> {
+    ) -> impl Future<Output = std::result::Result<GenerationResult, ApiError>> {
         self.generate_input(
             operation,
             GenerationInput {
@@ -514,16 +514,14 @@ impl Service {
             },
             compacting,
         )
-        .await
     }
-    pub async fn generate_input(
+    pub fn generate_input(
         &self,
         operation: &Operation,
         input: GenerationInput,
         compacting: bool,
-    ) -> std::result::Result<GenerationResult, ApiError> {
+    ) -> impl Future<Output = std::result::Result<GenerationResult, ApiError>> {
         self.generate_input_mode(operation, input, compacting, !compacting)
-            .await
     }
     pub async fn generate_input_mode(
         &self,

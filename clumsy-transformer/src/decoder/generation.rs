@@ -95,10 +95,10 @@ pub struct GenerationCheckpoint<C = ()> {
 }
 #[derive(Clone)]
 pub(crate) struct CheckpointCore {
-    pub(super) _host_objects: Vec<super::backing::CopyLease>,
+    pub(super) _host_objects: Box<[super::backing::CopyLease]>,
     pub(super) namespace: super::CacheNamespace,
     pub(super) model_type: &'static str,
-    pub(super) tokens: Vec<U24>,
+    pub(super) tokens: Box<[U24]>,
     pub(super) state: super::state::StateCheckpoint,
     pub(super) prepared: Option<crate::PreparedPrompt>,
     pub(super) prepared_prefix: Option<usize>,
@@ -128,7 +128,7 @@ impl Cursor {
 pub(super) struct LiveCursor {
     cursor: Cursor,
     retain: bool,
-    eos_tokens: Vec<U24>,
+    eos_tokens: Box<[U24]>,
     max_seq_len: u32,
 }
 impl<C> GenerationCheckpoint<C> {
@@ -322,7 +322,7 @@ pub struct ContinuousBatcher<'a, M: TokenModel> {
     eos_tokens: Vec<U24>,
     chunk_size: NonZeroUsize,
     queue: VecDeque<Request>,
-    lanes: Vec<Slot>,
+    lanes: Box<[Slot]>,
     next_id: u64,
     admitted: Vec<Admission>,
     pending: Option<Pending>,
@@ -346,9 +346,7 @@ impl<'a, M: TokenModel> ContinuousBatcher<'a, M> {
         eos_tokens.sort_unstable_by_key(|t| t.get());
         eos_tokens.dedup();
         ensure!(
-            eos_tokens
-                .iter()
-                .all(|token| (token.get() as usize) < decoder.model.vocab_size()),
+            crate::input::tokens_in_vocab(&eos_tokens, decoder.model.vocab_size()),
             "EOS token is outside the vocabulary"
         );
         let config = decoder.config();
@@ -537,9 +535,7 @@ impl<'a, M: TokenModel> ContinuousBatcher<'a, M> {
     pub fn add_stop_tokens(&mut self, tokens: &[U24]) -> Result<()> {
         ensure!(self.is_idle(), "stop tokens can only be added while generation is idle");
         ensure!(
-            tokens
-                .iter()
-                .all(|token| (token.get() as usize) < self.decoder.model.vocab_size()),
+            crate::input::tokens_in_vocab(tokens, self.decoder.model.vocab_size()),
             "stop token is outside the vocabulary"
         );
         self.eos_tokens.extend_from_slice(tokens);
@@ -656,7 +652,7 @@ impl<'a, M: TokenModel> ContinuousBatcher<'a, M> {
         let live = LiveCursor {
             cursor: request.cursor.clone(),
             retain: request.context.is_some(),
-            eos_tokens: self.eos_tokens.clone(),
+            eos_tokens: self.eos_tokens.as_slice().into(),
             max_seq_len: self.decoder.config.max_seq_len,
         };
         let prepared = request.prepared.clone();
@@ -668,11 +664,11 @@ impl<'a, M: TokenModel> ContinuousBatcher<'a, M> {
     /// Restore with fresh local request/context handles. On failure/drop the
     /// checkpoint remains reusable and no destination request is published.
     /// Resume the frozen caller continuation through checkpoint.continuation().
-    pub async fn import_request<C>(
+    pub fn import_request<C>(
         &mut self,
         checkpoint: &GenerationCheckpoint<C>,
-    ) -> Result<(RequestId, Option<GenerationContextId>)> {
-        self.import_request_core(&checkpoint.core).await
+    ) -> impl Future<Output = Result<(RequestId, Option<GenerationContextId>)>> {
+        self.import_request_core(&checkpoint.core)
     }
     pub(crate) async fn import_request_core(
         &mut self,
@@ -688,7 +684,7 @@ impl<'a, M: TokenModel> ContinuousBatcher<'a, M> {
             .as_ref()
             .context("a retained checkpoint requires import_context")?;
         ensure!(
-            live.max_seq_len == self.decoder.config.max_seq_len && live.eos_tokens == self.eos_tokens,
+            live.max_seq_len == self.decoder.config.max_seq_len && live.eos_tokens.as_ref() == self.eos_tokens,
             "live checkpoint context or stop policy mismatch"
         );
         let committed = checkpoint.tokens.len();
@@ -706,7 +702,7 @@ impl<'a, M: TokenModel> ContinuousBatcher<'a, M> {
                     && live.cursor.emitted > 0
                     && committed as u64 == prompt as u64 + u64::from(live.cursor.emitted) - 1
                     && !live.eos_tokens.contains(&next)
-                    && (next.get() as usize) < self.decoder.model.vocab_size(),
+                    && crate::input::token_in_vocab(next, self.decoder.model.vocab_size()),
                 "invalid sampled-token checkpoint cursor"
             );
         } else {
@@ -717,11 +713,7 @@ impl<'a, M: TokenModel> ContinuousBatcher<'a, M> {
         }
         ensure!(
             live.cursor.forced.len() <= live.cursor.remaining as usize
-                && live
-                    .cursor
-                    .forced
-                    .iter()
-                    .all(|token| (token.get() as usize) < self.decoder.model.vocab_size()),
+                && crate::input::tokens_in_vocab(&live.cursor.forced, self.decoder.model.vocab_size()),
             "invalid checkpoint forced-token suffix"
         );
         if let Some(prepared) = &checkpoint.prepared {
@@ -733,10 +725,7 @@ impl<'a, M: TokenModel> ContinuousBatcher<'a, M> {
             )?;
         } else {
             ensure!(
-                live.cursor
-                    .prompt
-                    .iter()
-                    .all(|t| (t.get() as usize) < self.decoder.model.vocab_size()),
+                crate::input::tokens_in_vocab(&live.cursor.prompt, self.decoder.model.vocab_size()),
                 "invalid checkpoint replay input"
             );
         }
@@ -946,9 +935,7 @@ impl<'a, M: TokenModel> ContinuousBatcher<'a, M> {
             prepared.validate_append(0, &prompt, self.decoder.model.vocab_size(), prepared_prefix)?;
         } else {
             ensure!(
-                prompt
-                    .iter()
-                    .all(|&token| (token.get() as usize) < self.decoder.model.vocab_size()),
+                crate::input::tokens_in_vocab(&prompt, self.decoder.model.vocab_size()),
                 "token outside model vocabulary"
             );
         }
@@ -1007,9 +994,7 @@ impl<'a, M: TokenModel> ContinuousBatcher<'a, M> {
     /// Validate the complete sequence before changing the request.
     pub fn force_tokens(&mut self, id: RequestId, tokens: &[U24]) -> Result<()> {
         ensure!(
-            tokens
-                .iter()
-                .all(|token| (token.get() as usize) < self.decoder.model.vocab_size()),
+            crate::input::tokens_in_vocab(tokens, self.decoder.model.vocab_size()),
             "forced token outside model vocabulary"
         );
         let request = self
@@ -1571,8 +1556,8 @@ mod tests {
         fn eos_token(&self) -> Option<U24> {
             None
         }
-        async fn allocate_cache(&self, layout: CacheLayout) -> Result<LaneStorage> {
-            LaneStorage::new(layout, StateSpec::default()).await
+        fn allocate_cache(&self, layout: CacheLayout) -> impl Future<Output = Result<LaneStorage>> {
+            LaneStorage::new(layout, StateSpec::default())
         }
         async fn forward_batch(
             &self,
@@ -1630,8 +1615,8 @@ mod tests {
             ensure!(*prompt.context::<u32>()? < 7, "invalid condition");
             Ok(())
         }
-        async fn allocate_cache(&self, layout: CacheLayout) -> Result<LaneStorage> {
-            LaneStorage::new(layout, StateSpec::default()).await
+        fn allocate_cache(&self, layout: CacheLayout) -> impl Future<Output = Result<LaneStorage>> {
+            LaneStorage::new(layout, StateSpec::default())
         }
         async fn forward_batch(
             &self,
@@ -3754,8 +3739,8 @@ mod tests {
         fn eos_token(&self) -> Option<U24> {
             self.eos
         }
-        async fn allocate_cache(&self, layout: CacheLayout) -> Result<LaneStorage> {
-            LaneStorage::new(layout, StateSpec::default()).await
+        fn allocate_cache(&self, layout: CacheLayout) -> impl Future<Output = Result<LaneStorage>> {
+            LaneStorage::new(layout, StateSpec::default())
         }
         async fn forward_batch(
             &self,

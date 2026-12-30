@@ -185,12 +185,12 @@ impl<M> DraftHead<M> {
 pub(crate) struct Pending<T> {
     pub lane: u32,
     pub position: u32,
-    pub hidden: Vec<Tensor>,
+    pub hidden: Box<[Tensor]>,
     pub target: T,
 }
 
 impl<T> Pending<T> {
-    pub(crate) fn new(lane: &LaneStep<'_>, hidden: Vec<Tensor>, target: T) -> Self {
+    pub(crate) fn new(lane: &LaneStep<'_>, hidden: Box<[Tensor]>, target: T) -> Self {
         Self {
             lane: lane.lane,
             position: lane.position,

@@ -478,7 +478,7 @@ async fn check_denoising(device: Device, backend: &str, strict: bool) -> Result<
                     .await?
                     .report(&format!("{backend}.first_gap.previous_latent"));
                 let time = model_timestep(session.state().schedule().timesteps()[index])?;
-                let velocity = model.velocity(&item(&samples, index)?, &text, time).await?;
+                let velocity = model.velocity(&item(&samples, index)?, &text, &[], time).await?;
                 Difference::measure(&velocity, &item(&velocities, index)?)
                     .await?
                     .report(&format!("{backend}.first_gap.same_input_velocity"));

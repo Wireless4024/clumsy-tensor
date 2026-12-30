@@ -205,7 +205,7 @@ mod tests {
             report
                 .phases
                 .iter()
-                .map(|p| (p.name.as_str(), p.host_bytes))
+                .map(|p| (p.name.as_ref(), p.host_bytes))
                 .collect::<Vec<_>>(),
             [
                 ("whisper_frontend", 1100),

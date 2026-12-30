@@ -151,8 +151,8 @@ async fn check_block_replay(weights: Option<&std::path::Path>) -> Result<()> {
     let run = async |replayed| -> Result<Vec<Vec<u8>>> {
         let adapters = clumsy_nn::LoraConfig {
             targets: ["layers.0.self_attn.q_proj", "layers.0.mlp.down_proj"]
-                .map(str::to_owned)
-                .to_vec(),
+                .map(Box::<str>::from)
+                .into(),
             rank: 4,
             alpha: 8.,
         };
@@ -203,7 +203,7 @@ async fn check_pooled_adapter(weights: Option<&std::path::Path>) -> Result<()> {
             .backings
             .iter()
             .flat_map(|b| &b.members)
-            .find(|w| w.name == "blk.0.attn_q.weight")
+            .find(|w| w.name.as_ref() == "blk.0.attn_q.weight")
             .context("missing resident GGUF query projection")?;
         ensure!(query.encoding == Some(clumsy_compute::encoding::QuantizedFormat::Q8_0));
     }

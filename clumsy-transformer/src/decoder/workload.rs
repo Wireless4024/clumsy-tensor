@@ -79,13 +79,13 @@ impl WorkloadConfig {
 /// only propose experiments: they never authorize sharing measured recipes.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkloadIdentity {
-    pub model: String,
+    pub model: Box<str>,
     pub lane_count: u32,
     pub max_seq_len: u32,
     pub block_size: u32,
 }
 impl WorkloadIdentity {
-    pub fn new(model: impl Into<String>, decoder: DecoderConfig) -> Self {
+    pub fn new(model: impl Into<Box<str>>, decoder: DecoderConfig) -> Self {
         Self {
             model: model.into(),
             lane_count: decoder.lane_count,
@@ -171,7 +171,7 @@ pub struct WorkloadShape {
     /// A prepared/conditioned input cannot be reconstructed from text lengths.
     pub conditioned: bool,
     /// Preserve pairings and execution order, without physical lane/request IDs.
-    pub lanes: Vec<WorkloadLane>,
+    pub lanes: Box<[WorkloadLane]>,
 }
 
 impl WorkloadShape {
@@ -430,7 +430,7 @@ pub struct PlannedWorkload {
     /// Original decayed bucket counts for observed cases; zero for seed-only
     /// cases. Seed selection never changes or invents observed frequency.
     pub counts: WorkloadCounts,
-    pub prompt_lengths: Vec<u32>,
+    pub prompt_lengths: Box<[u32]>,
     pub prefill_chunk_size: NonZeroUsize,
     pub decode_steps: u32,
 }
@@ -455,7 +455,7 @@ impl PlannedWorkload {
             .lanes
             .iter()
             .map(|lane| if initial { lane.new_tokens } else { lane.context_tokens })
-            .collect::<Vec<_>>();
+            .collect::<Box<[_]>>();
         Some(Self {
             shape: shape.clone(),
             origin: PlannedWorkloadOrigin::Seed,
@@ -640,7 +640,7 @@ impl WorkloadObserver {
                     route,
                     all_logits,
                     conditioned,
-                    lanes: lanes.to_vec(),
+                    lanes: lanes.into(),
                 },
                 counts: WorkloadCounts::default(),
             });

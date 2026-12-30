@@ -127,7 +127,7 @@ impl LogMelFrontend {
         waveform: &Tensor,
         samples: usize,
         frames: usize,
-        observe: &mut impl FnMut(&str, &Tensor),
+        mut observe: impl FnMut(&str, &Tensor),
     ) -> Result<Tensor> {
         ensure!(
             (1..=samples).contains(&waveform.numel()) && samples <= MAX_SAMPLES,
@@ -140,7 +140,7 @@ impl LogMelFrontend {
             let zero = creation::full(0f32, &[samples - waveform.numel()], &self.device().to_owned()).await?;
             shape::cat(&[waveform, &zero], 0).await?
         };
-        let features = self.extract(&audio, observe).await?;
+        let features = self.extract(&audio, &mut observe).await?;
         ensure!(
             frames >= features.layout().dim(1),
             "mel padding cannot truncate features"

@@ -100,7 +100,7 @@ impl<M: Module> Model<M> {
                 },
                 block_size: step.block_size,
             };
-            cache.staged = Some(Pending::new(lane, captured.into_vec(), pages));
+            cache.staged = Some(Pending::new(lane, captured, pages));
         } else {
             let features = head.context(&captured).await?;
             let mut start = 0;

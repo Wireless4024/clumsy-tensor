@@ -610,8 +610,8 @@ async fn fixed_frame_talker_block_replay_matches_eager() -> Result<()> {
                 "talker.model.layers.0.self_attn.q_proj",
                 "talker.model.layers.0.mlp.down_proj",
             ]
-            .map(str::to_owned)
-            .to_vec(),
+            .map(Box::<str>::from)
+            .into(),
             rank: 4,
             alpha: 8.,
         };

@@ -154,7 +154,7 @@ async fn qwen_auto_streaming_keeps_the_resident_base_without_drafting() -> Resul
     for group in &placement.groups {
         assert_eq!(
             group.residency == clumsy_nn::Residency::Streamed,
-            group.kind == "decoder_layer"
+            group.kind.as_ref() == "decoder_layer"
         );
     }
     let tokens = [1, 3, 7, 2].map(U24::new);
@@ -1020,6 +1020,11 @@ async fn native_gemma_assistant_reloads_without_the_donor() -> Result<()> {
             clumsy_transformer::TransformerExport::Shards(Default::default()),
         )
         .await?;
+    drop(model);
+    drop(donor);
+    let archive = SourceArchive::open(&exported.index).await?;
+    assert!(archive.metadata().document("clumsy.gemma4_assistant.config").is_some());
+    drop(archive);
     let mut fp8 = options.clone();
     fp8.kv_format = Some(KvFormat::Fp8);
     let error = AutoTransformerModel::load_with_options(&exported.index, Device::Cpu, fp8)
@@ -1028,7 +1033,12 @@ async fn native_gemma_assistant_reloads_without_the_donor() -> Result<()> {
         .expect("FP8 must not admit the attached assistant");
     assert!(error.to_string().contains("independent KV row scales"), "{error:#}");
     let auto = AutoTransformerModel::load_with_options(exported.index, Device::Cpu, options).await?;
-    assert!(auto.placement().groups()?.iter().any(|g| g.kind == "gemma_assistant"));
+    assert!(
+        auto.placement()
+            .groups()?
+            .iter()
+            .any(|g| g.kind.as_ref() == "gemma_assistant")
+    );
     Ok(())
 }
 
@@ -1097,7 +1107,12 @@ async fn native_dspark_follows_the_loaded_head() -> Result<()> {
         serde_json::from_slice::<serde_json::Value>(&fs::read(donor.join("config.json"))?)?
     );
     let auto = AutoTransformerModel::from_checkpoint(source.fork(), Device::Cpu, options.clone()).await?;
-    assert!(auto.placement().groups()?.iter().any(|g| g.kind == "dspark_markov"));
+    assert!(
+        auto.placement()
+            .groups()?
+            .iter()
+            .any(|g| g.kind.as_ref() == "dspark_markov")
+    );
 
     let mut disabled = options;
     disabled.drafting.drafter = Drafter::None;
@@ -1274,7 +1289,7 @@ async fn resident_layer_groups_pack_through_the_shared_policy() -> Result<()> {
         let layers = report
             .groups
             .iter()
-            .filter(|group| group.kind == "decoder_layer")
+            .filter(|group| group.kind.as_ref() == "decoder_layer")
             .collect::<Vec<_>>();
         assert!(!layers.is_empty());
         for layer in layers {
@@ -2471,9 +2486,9 @@ async fn external_checkpoint_default_loading() -> Result<()> {
     let placement = model.placement();
     let report = placement.report()?;
     let before = placement.stats()?;
-    let mut allocations = BTreeMap::<String, u64>::new();
+    let mut allocations = BTreeMap::<Box<str>, u64>::new();
     for block in &report.blocks {
-        *allocations.entry(block.compute.clone()).or_default() += block.bytes;
+        *allocations.entry(block.compute.as_ref().into()).or_default() += block.bytes;
     }
     assert_eq!(before.resident_weight_bytes, allocations);
     assert!(

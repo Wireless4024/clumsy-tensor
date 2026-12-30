@@ -124,7 +124,7 @@ impl Attached {
             anyhow::bail!("DSpark drafting follows one chosen token")
         };
         ensure!(
-            (anchor.get() as usize) < self.drafter.target_vocab,
+            crate::input::token_in_vocab(*anchor, self.drafter.target_vocab),
             "DSpark drafting follows a token of the target vocabulary"
         );
         let (sequences, end) = history_rows(lane.position, count, lane.blocks, step.block_size)?;

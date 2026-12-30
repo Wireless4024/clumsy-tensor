@@ -182,6 +182,29 @@ impl TextLoad<'_> {
     }
 }
 
+// Both typed and automatic loads use the family's registration. Only the GGUF
+// geometry reader differs; call it after checking the archive's architecture.
+macro_rules! archive_config {
+    ($gguf:path) => {
+        impl From<Config> for TransformerConfig {
+            fn from(config: Config) -> Self {
+                Self::new(config, &ARCHITECTURE)
+            }
+        }
+        impl $crate::ArchiveConfig for Config {
+            fn from_archive(source: &SourceArchive<'_>) -> Result<Self> {
+                ARCHITECTURE.read_config(source, Self::from_json)
+            }
+            #[cfg(feature = "ggml")]
+            fn from_gguf_archive(source: &clumsy_nn::GgufArchive<'_>) -> Result<Self> {
+                ARCHITECTURE.check_gguf(source)?;
+                $gguf(source)
+            }
+        }
+    };
+}
+pub(crate) use archive_config;
+
 macro_rules! text_config {
     ($model:ty $(, $processor:literal)?) => {
         fn as_any(&self) -> &dyn std::any::Any { self }
@@ -210,8 +233,8 @@ pub(crate) use text_config;
 
 macro_rules! placed_loader {
     () => {
-        pub async fn load(path: impl AsRef<Path>, device: Device) -> Result<Self> {
-            Self::load_with_placement(path, device, u64::MAX, None).await
+        pub fn load(path: impl AsRef<Path>, device: Device) -> impl Future<Output = Result<Self>> {
+            Self::load_with_placement(path, device, u64::MAX, None)
         }
         /// Weight budgets exclude activations and KV. The profile selects
         /// residency and how much host backing to retain between group uses.
@@ -224,13 +247,13 @@ macro_rules! placed_loader {
             let (config, weights) = $crate::open_archive::<Config>(path).await?;
             Self::from_archive(config, weights, device, weight_budget, profile).await
         }
-        pub async fn from_archive(
+        pub fn from_archive(
             config: Config,
             source: SourceArchive<'_>,
             device: Device,
             weight_budget: u64,
             profile: Option<&PlacementProfile>,
-        ) -> Result<Self> {
+        ) -> impl Future<Output = Result<Self>> {
             $crate::model::text::TextLoad::direct::<Self>(
                 config,
                 source,
@@ -239,7 +262,6 @@ macro_rules! placed_loader {
                 weight_budget,
                 profile,
             )
-            .await
         }
     };
 }

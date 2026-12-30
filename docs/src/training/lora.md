@@ -22,7 +22,7 @@ one value projection, not every projection with the same suffix:
 let options = ModelLoadOptions {
     mode: LoadMode::Training,
     lora: Some(LoraConfig {
-        targets: vec!["model.layers.0.self_attn.v_proj".into()],
+        targets: Box::new(["model.layers.0.self_attn.v_proj".into()]),
         rank: 4,
         alpha: 8.0,
     }),
@@ -124,7 +124,7 @@ The component models make the same trade after loading, with
 
 | Component | Replayed | Stays eager |
 | --- | --- | --- |
-| Qwen-Image 2.1 `dit::Transformer` | each transformer block of `velocity` and `velocity_with_references` | the `_observed` calls |
+| Qwen-Image 2.1 `dit::Transformer` | each transformer block of `velocity`, with or without reference images | `velocity_observed` |
 | `qwen3_embedding::Model` | each decoder layer of `encode` | |
 | `qwen3_asr::Model` | each text decoder layer | the audio encoder |
 | `qwen3_tts::generator::Model` | each talker layer | the code predictor |
@@ -522,7 +522,7 @@ async fn start_adapters(registry: &ModuleRegistry) -> Result<(Model, AdamW)> {
     let rng = Rng::new(42);
     let model = Model::load_with_lora(
         "dense.safetensors", device.clone(), registry,
-        LoraConfig { targets: vec!["model.first".into()], rank: 1, alpha: 2. },
+        LoraConfig { targets: Box::new(["model.first".into()]), rank: 1, alpha: 2. },
         async |request| Init::KaimingUniform { fan: Fan::In, gain: 1. / 3f64.sqrt() }
             .tensor(request.shape, request.dtype, request.device, &rng).await,
     ).await?;

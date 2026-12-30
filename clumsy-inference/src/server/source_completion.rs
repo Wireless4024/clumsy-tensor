@@ -366,7 +366,7 @@ mod tests {
                     kind,
                     file: None,
                     files: Box::default(),
-                    entrypoint: String::new(),
+                    entrypoint: Box::default(),
                     requested_revision: "main".into(),
                 },
                 false,

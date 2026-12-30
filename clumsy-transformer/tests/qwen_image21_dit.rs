@@ -87,7 +87,7 @@ async fn frozen_dit_latent_backward() -> Result<()> {
         latent.shape()
     );
     let velocity = model
-        .velocity(&latent, &text, 0.5)
+        .velocity(&latent, &text, &[], 0.5)
         .await
         .context("uncached velocity")?
         .to_dtype(DType::F32)
@@ -165,10 +165,10 @@ async fn velocity_adapter() -> Result<()> {
     let (model, latent, text, _) = fixed_flow_case(&device, TrainingWeights::Lora(lora::config(SCOPE))).await?;
     let baseline = Transformer::load(flow_directory(), device)
         .await?
-        .velocity(&latent, &text, 0.5)
+        .velocity(&latent, &text, &[], 0.5)
         .await?;
     lora::qualify(SCOPE, model.parameters()?, &baseline, async || {
-        model.velocity(&latent, &text, 0.5).await
+        model.velocity(&latent, &text, &[], 0.5).await
     })
     .await
 }
@@ -187,7 +187,7 @@ async fn diffusers_adapter_predicts_trained_velocity() -> Result<()> {
     let (trained, latent, text, _) = fixed_flow_case(&device, TrainingWeights::Lora(config.clone())).await?;
     // The ordinary training path is the oracle: install known, nonzero A/B and save
     // exactly those values using the denoiser checkpoint's Diffusers spelling.
-    let plain = to_le_bytes(&trained.velocity(&latent, &text, 0.5).await?).await?;
+    let plain = to_le_bytes(&trained.velocity(&latent, &text, &[], 0.5).await?).await?;
     let parameters = trained.parameters()?;
     let mut factors = Vec::new();
     for (param, file, seed) in [("a", "down", 7), ("b", "up", 13)] {
@@ -205,7 +205,7 @@ async fn diffusers_adapter_predicts_trained_velocity() -> Result<()> {
             to_le_bytes(var.tensor()).await?,
         ));
     }
-    let expected = to_le_bytes(&trained.velocity(&latent, &text, 0.5).await?).await?;
+    let expected = to_le_bytes(&trained.velocity(&latent, &text, &[], 0.5).await?).await?;
     assert_ne!(expected, plain);
     drop(parameters);
     let export = std::path::Path::new(env!("CARGO_TARGET_TMPDIR"))
@@ -217,7 +217,7 @@ async fn diffusers_adapter_predicts_trained_velocity() -> Result<()> {
         Transformer::load_with_adapter(flow_directory(), device.clone(), Default::default(), &exported).await?;
     assert_eq!(
         expected,
-        to_le_bytes(&served.velocity(&latent, &text, 0.5).await?).await?
+        to_le_bytes(&served.velocity(&latent, &text, &[], 0.5).await?).await?
     );
     drop(served);
     drop(exported);
@@ -253,13 +253,13 @@ async fn diffusers_adapter_predicts_trained_velocity() -> Result<()> {
     let id = path.to_str().unwrap();
     write(None)?;
     let adapter = LoraAdapter::resolve(id, Default::default()).await?;
-    assert_eq!(adapter.source().file().modules(), &[SCOPE]);
+    assert_eq!(adapter.source().file().modules(), [Box::<str>::from(SCOPE)]);
     let mut frozen =
         Transformer::load_with_adapter(flow_directory(), device.clone(), Default::default(), &adapter).await?;
     assert!(frozen.parameters().is_err() && frozen.set_activation_checkpointing(true).is_err());
     assert_eq!(
         expected,
-        to_le_bytes(&frozen.velocity(&latent, &text, 0.5).await?).await?
+        to_le_bytes(&frozen.velocity(&latent, &text, &[], 0.5).await?).await?
     );
     drop(adapter);
     drop(frozen);
@@ -285,7 +285,7 @@ async fn diffusers_adapter_predicts_trained_velocity() -> Result<()> {
         let model =
             Transformer::load_with_adapter(flow_directory(), device.clone(), Default::default(), &adjusted).await?;
         assert_eq!(
-            &to_le_bytes(&model.velocity(&latent, &text, 0.5).await?).await?,
+            &to_le_bytes(&model.velocity(&latent, &text, &[], 0.5).await?).await?,
             reference
         );
     }
@@ -309,8 +309,8 @@ async fn velocity_block_replay_matches_eager() -> Result<()> {
                 "transformer_blocks.0.attn.to_q",
                 "transformer_blocks.0.img_mlp.out",
             ]
-            .map(str::to_owned)
-            .to_vec(),
+            .map(Box::<str>::from)
+            .into(),
             rank: 4,
             alpha: 8.,
         };
@@ -323,7 +323,7 @@ async fn velocity_block_replay_matches_eager() -> Result<()> {
                 latents: &reference,
                 slots: 1..2,
             };
-            let velocity = model.velocity_with_references(&latent, &text, &[image], 0.5).await?;
+            let velocity = model.velocity(&latent, &text, &[image], 0.5).await?;
             let loss = velocity_mse(&velocity, &target).await?;
             Ok((velocity, loss))
         })
@@ -345,7 +345,7 @@ async fn fixed_velocity_overfit() -> Result<()> {
     let device = Device::from_env()?;
     let (model, latent, text, target) = fixed_flow_case(&device, TrainingWeights::Dense).await?;
     ensure!(
-        model.prefill(&latent, &text, 0.5, usize::MAX).await.is_err(),
+        model.prefill(&latent, &text, &[], 0.5, usize::MAX).await.is_err(),
         "training admitted a stale prefix"
     );
     let params = model.parameters()?;
@@ -362,7 +362,7 @@ async fn fixed_velocity_overfit() -> Result<()> {
     .await?;
     let mut baseline = 0.;
     for updates in 0usize..=32 {
-        let velocity = model.velocity(&latent, &text, 0.5).await?;
+        let velocity = model.velocity(&latent, &text, &[], 0.5).await?;
         let loss = velocity_mse(&velocity, &target).await?;
         let mse = values(&loss).await?[0];
         ensure!(mse.is_finite(), "nonfinite velocity loss at update {updates}");
@@ -414,7 +414,7 @@ async fn fixed_velocity_backward_reference() -> Result<()> {
         ensure!(expected.dtype() == actual.dtype(), "{name}: dtype mismatch");
         exact(actual, &expected, name).await?;
     }
-    let velocity = model.velocity(&latent, &text, 0.5).await?;
+    let velocity = model.velocity(&latent, &text, &[], 0.5).await?;
     let expected = answers.load_tensor("velocity", &Device::Cpu).await?;
     let forward = support::numerics::compare(&velocity, &expected).await?;
     let loss = velocity_mse(&velocity, &target).await?;
@@ -564,7 +564,7 @@ async fn check_reference(device: Device, backend: &str, strict: bool, selected: 
             .await?;
         let mut observed = Vec::new();
         let output = model
-            .velocity_observed(&latents, &text, case.timestep, |name, value| {
+            .velocity_observed(&latents, &text, &[], case.timestep, |name, value| {
                 observed.push((name.to_owned(), value.clone()));
             })
             .await?;
@@ -622,7 +622,7 @@ async fn cuda_dit_reference_diagnostics() -> Result<()> {
 async fn full_output(model: &Transformer, latents: &Tensor, text: &Tensor, timestep: f32) -> Result<(Tensor, Tensor)> {
     let mut full = None;
     let velocity = model
-        .velocity_observed(latents, text, timestep, |name, value| {
+        .velocity_observed(latents, text, &[], timestep, |name, value| {
             if name == "proj_out" {
                 full = Some(value.clone());
             }
@@ -645,7 +645,12 @@ async fn check_structure(device: Device) -> Result<()> {
     let latents = inputs.load_tensor("rect2x4.latents", &device).await?;
     let text = inputs.load_tensor("rect2x4.conditioning", &device).await?;
     let (base, full) = full_output(&model, &latents, &text, 0.73).await?;
-    exact(&base, &model.velocity(&latents, &text, 0.73).await?, "fresh repeat").await?;
+    exact(
+        &base,
+        &model.velocity(&latents, &text, &[], 0.73).await?,
+        "fresh repeat",
+    )
+    .await?;
 
     let packed = latents.reshape(&[64, 8])?;
     let changed = shape::cat(
@@ -691,18 +696,25 @@ async fn check_structure(device: Device) -> Result<()> {
     let (_, changed_full) = full_output(&model, &latents, &changed_text, 0.73).await?;
     exact(&full.narrow(0, 0, 2)?, &changed_full.narrow(0, 0, 2)?, "text is causal").await?;
     let strided = text.transpose(0, 1)?.contiguous().await?.transpose(0, 1)?;
-    exact(&base, &model.velocity(&latents, &strided, 0.73).await?, "strided text").await?;
+    exact(
+        &base,
+        &model.velocity(&latents, &strided, &[], 0.73).await?,
+        "strided text",
+    )
+    .await?;
     let transposed = latents.permute(&[0, 2, 1])?;
     exact(
-        &model.velocity(&transposed, &text, 0.73).await?,
-        &model.velocity(&transposed.contiguous().await?, &text, 0.73).await?,
+        &model.velocity(&transposed, &text, &[], 0.73).await?,
+        &model
+            .velocity(&transposed.contiguous().await?, &text, &[], 0.73)
+            .await?,
         "strided grid",
     )
     .await?;
 
     let before = model.placement().stats()?.outer_acquisitions;
     for timestep in [-0.1, 1.1, f32::NAN] {
-        assert!(model.velocity(&latents, &text, timestep).await.is_err());
+        assert!(model.velocity(&latents, &text, &[], timestep).await.is_err());
     }
     for invalid in [
         creation::full(BF16::from_f32(0.), &[0, 64], &device).await?,
@@ -710,7 +722,7 @@ async fn check_structure(device: Device) -> Result<()> {
         creation::full(BF16::from_f32(0.), &[3, 32], &device).await?,
         text.to_dtype(DType::F32).await?,
     ] {
-        assert!(model.velocity(&latents, &invalid, 0.5).await.is_err());
+        assert!(model.velocity(&latents, &invalid, &[], 0.5).await.is_err());
     }
     for invalid in [
         creation::full(BF16::from_f32(0.), &[64, 1, 4], &device).await?,
@@ -718,12 +730,12 @@ async fn check_structure(device: Device) -> Result<()> {
         creation::full(BF16::from_f32(0.), &[64, 8], &device).await?,
         creation::full(BF16::from_f32(0.), &[64, 2, 2050], &device).await?,
     ] {
-        assert!(model.velocity(&invalid, &text, 0.5).await.is_err());
+        assert!(model.velocity(&invalid, &text, &[], 0.5).await.is_err());
     }
     if !matches!(device, Device::Cpu) {
         assert!(
             model
-                .velocity(&latents, &text.to_device(&Device::Cpu).await?, 0.5)
+                .velocity(&latents, &text.to_device(&Device::Cpu).await?, &[], 0.5)
                 .await
                 .is_err()
         );
@@ -893,8 +905,8 @@ async fn check_q8(device: Device) -> Result<()> {
     let latents = inputs.load_tensor("rect2x4.latents", &device).await?;
     let text = inputs.load_tensor("rect2x4.conditioning", &device).await?;
     diagnose_internal(
-        &quantized.velocity(&latents, &text, 0.73).await?,
-        &dense.velocity(&latents, &text, 0.73).await?,
+        &quantized.velocity(&latents, &text, &[], 0.73).await?,
+        &dense.velocity(&latents, &text, &[], 0.73).await?,
         "Q8_0 versus dense (quantization diagnostic)",
     )
     .await?;
@@ -928,8 +940,8 @@ async fn check_q8(device: Device) -> Result<()> {
         "Q8_0 versus dense 40-step denoising (quantization diagnostic)",
     )
     .await?;
-    let bytes = dense.prefix_cache_bytes(text.layout().dim(0))?;
-    assert_eq!(bytes, quantized.prefix_cache_bytes(text.layout().dim(0))?);
+    let bytes = dense.config().prefix_cache_bytes(text.layout().dim(0), &[])?;
+    assert_eq!(bytes, quantized.config().prefix_cache_bytes(text.layout().dim(0), &[])?);
     let mut dense_cached = clumsy_transformer::qwen::image2_1::scheduler::DenoisingSession::new(
         &dense,
         &text,

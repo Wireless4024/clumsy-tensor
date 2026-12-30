@@ -181,8 +181,8 @@ impl Placement {
     /// decoding included, and nothing is tracked for gradients. Call after
     /// resident materialization; requires `set_lora_factors`. Repeating the call
     /// changes nothing.
-    pub async fn materialize_frozen_lora(&self) -> Result<()> {
-        self.frozen_lora(Materialization::Frozen).await
+    pub fn materialize_frozen_lora(&self) -> impl Future<Output = Result<()>> {
+        self.frozen_lora(Materialization::Frozen)
     }
 
     #[allow(clippy::await_holding_refcell_ref)] // One exclusive materialization owns the adapter state until the factors are published.

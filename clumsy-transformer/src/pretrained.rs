@@ -122,7 +122,11 @@ impl HubFiles {
     /// Resolve an anchor file at a branch, tag or commit, then pin every later
     /// asset to the immutable snapshot that supplied it. This does not parse
     /// architecture-specific configuration or open model weights.
-    pub async fn resolve(repository: &str, options: PretrainedOptions, anchor: &str) -> Result<(Self, PathBuf)> {
+    pub fn resolve(
+        repository: &str,
+        options: PretrainedOptions,
+        anchor: &str,
+    ) -> impl Future<Output = Result<(Self, PathBuf)>> {
         Self::resolve_kind(
             hf_hub::RepoTypeAny::Model,
             repository,
@@ -130,17 +134,16 @@ impl HubFiles {
             anchor,
             AssetScope::Standalone,
         )
-        .await
     }
 
     /// Resolve a file that accompanies a model load, such as an adapter. A
     /// progress handle reports its assets like any other; the revision the
     /// handle reports stays the model's.
-    pub(crate) async fn resolve_beside_model(
+    pub(crate) fn resolve_beside_model(
         repository: &str,
         options: PretrainedOptions,
         anchor: &str,
-    ) -> Result<(Self, PathBuf)> {
+    ) -> impl Future<Output = Result<(Self, PathBuf)>> {
         Self::resolve_kind(
             hf_hub::RepoTypeAny::Model,
             repository,
@@ -148,15 +151,14 @@ impl HubFiles {
             anchor,
             AssetScope::Companion,
         )
-        .await
     }
 
     /// Resolve a file in the Hub dataset namespace (distinct from model repositories).
-    pub async fn resolve_dataset(
+    pub fn resolve_dataset(
         repository: &str,
         options: PretrainedOptions,
         anchor: &str,
-    ) -> Result<(Self, PathBuf)> {
+    ) -> impl Future<Output = Result<(Self, PathBuf)>> {
         Self::resolve_kind(
             hf_hub::RepoTypeAny::Dataset,
             repository,
@@ -164,7 +166,6 @@ impl HubFiles {
             anchor,
             AssetScope::Standalone,
         )
-        .await
     }
 
     async fn resolve_kind(
@@ -1073,7 +1074,11 @@ impl AutoTransformerModel {
     /// weight/scale pairs use DynamicGroups for 128x128 blocks or DynamicRows for
     /// tensorwide weight scales, selected from the imported configuration.
     /// No model-wide precision option is needed.
-    pub async fn from_pretrained(identifier: impl AsRef<str>, device: Device, lanes: DecoderConfig) -> Result<Self> {
+    pub fn from_pretrained(
+        identifier: impl AsRef<str>,
+        device: Device,
+        lanes: DecoderConfig,
+    ) -> impl Future<Output = Result<Self>> {
         Self::from_pretrained_with_options(
             identifier,
             device,
@@ -1083,7 +1088,6 @@ impl AutoTransformerModel {
             },
             PretrainedOptions::default(),
         )
-        .await
     }
     pub async fn from_pretrained_with_options(
         identifier: impl AsRef<str>,

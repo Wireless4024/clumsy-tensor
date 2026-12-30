@@ -94,7 +94,7 @@ impl Serialize for Selection {
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Catalog {
-    format: String,
+    format: Box<str>,
     sources: Vec<Source>,
 }
 impl Catalog {
@@ -174,7 +174,7 @@ impl Selection {
         // not prevent acquiring files that can be loaded with corrected settings.
         #[derive(Deserialize)]
         struct SourcePreferences {
-            format: String,
+            format: Box<str>,
             source: Option<Source>,
         }
         let saved = read_settings::<SourcePreferences>(path, |s| &s.format)?;
@@ -310,7 +310,7 @@ impl Selection {
             } else {
                 SourceKind::Hub
             },
-            id: self.model.identifier().into_owned(),
+            id: self.model.identifier().into(),
             revision: Some(self.revision().into()),
             subfolder: Some(self.subfolder().into()),
         }
@@ -476,7 +476,7 @@ pub(crate) fn discover(root: Option<&Path>) -> Result<Vec<Value>> {
             .into_iter()
             .map(|source| {
                 let location_available = match source.kind {
-                    SourceKind::Local => Some(Path::new(&source.id).exists()),
+                    SourceKind::Local => Some(Path::new(source.id.as_ref()).exists()),
                     SourceKind::Hub => None,
                 };
                 json!({"source":source,"location_available":location_available,"availability":"unchecked"})

@@ -95,7 +95,7 @@ impl Job {
     }
 }
 pub(super) struct Maintenance {
-    lanes: Vec<HostLane>,
+    lanes: Box<[HostLane]>,
     jobs: Vec<Job>,
     focus: Option<Focus>,
     clock: u64,

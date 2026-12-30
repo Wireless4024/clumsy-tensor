@@ -141,7 +141,7 @@ impl Decoder {
             .load(
                 &policy,
                 admit,
-                async |placement| Self::declare(config, placement, device).await,
+                |placement| Self::declare(config, placement, device),
                 |model| &mut model.training,
             )
             .await
@@ -357,15 +357,14 @@ struct Codebook {
     width: usize,
 }
 impl Codebook {
-    async fn load(v: VarBuilder, bins: usize, width: usize) -> Result<Self> {
-        v.with_group("codebook", async |v| {
+    fn load(v: VarBuilder, bins: usize, width: usize) -> impl Future<Output = Result<Self>> {
+        v.with_group("codebook", async move |v| {
             Ok(Self {
                 sum: dense_weight(&v, &[bins, width], "embedding_sum").await?,
                 usage: dense_weight(&v, &[bins], "cluster_usage").await?,
                 width,
             })
         })
-        .await
     }
     async fn forward(&self, ids: &[u32], batch: usize, frames: usize, device: &Device) -> Result<Tensor> {
         let ids = Tensor::from_slice_on(ids, &[ids.len()], device).await?;

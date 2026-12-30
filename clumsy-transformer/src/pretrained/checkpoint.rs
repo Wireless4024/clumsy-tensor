@@ -38,8 +38,8 @@ pub(crate) enum RootFiles {
 impl RootCheckpoint {
     /// Accept a local directory, a local weight file/index with an adjacent
     /// `config.json`, or a Hub repository ID. No URLs or subfolders.
-    pub async fn resolve(identifier: &str, options: PretrainedOptions) -> Result<Self> {
-        Self::open(identifier, options, LocalRoot::DirectoryOrFile).await
+    pub fn resolve(identifier: &str, options: PretrainedOptions) -> impl Future<Output = Result<Self>> {
+        Self::open(identifier, options, LocalRoot::DirectoryOrFile)
     }
 
     pub fn model_type(&self) -> Option<&str> {

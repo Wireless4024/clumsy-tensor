@@ -80,7 +80,9 @@ async fn visual_prompt(checkpoint: &Path, device: &Device) -> Result<(Tensor, Pa
     let rgb = RgbImage::new([8, 8], (0..192).map(|i| ((i * 7 + 3) % 251) as u8).collect())?;
     let features = vision.encode(&proc.prepare(&[rgb], device, 1 << 20).await?).await?;
     let ids = [1, 28, 30, 30, 30, 30, 29, 4, 5].map(U24::new);
-    let rows = text.encode_visual(&ids, 2..6, &features).await?;
+    let rows = text
+        .encode_visuals(&ids, std::slice::from_ref(&(2..6)), std::slice::from_ref(&features))
+        .await?;
     Ok((rows, vision.parameters()?, text.parameters()?))
 }
 
@@ -101,7 +103,10 @@ async fn fixed_rgba_pointwise_adapters() -> Result<()> {
     let device = Device::from_env()?;
     let vae = std::env::var("CLUMSY_IMAGE21_GRAD_VAE")?;
     let rgba = fixed_rgba(&device, 48).await?;
-    let latents = Encoder::load(&vae, device.clone()).await?.encode(&rgba).await?;
+    let latents = Encoder::load(&vae, device.clone())
+        .await?
+        .encode(&rgba, Default::default())
+        .await?;
     // Each half's quantization projection, both attention projections and the shortcut of a stage that changes width.
     for scope in [
         "quant_conv",
@@ -111,13 +116,16 @@ async fn fixed_rgba_pointwise_adapters() -> Result<()> {
     ] {
         let encoder = Encoder::load_for_training(&vae, device.clone(), Some(lora::config(scope))).await?;
         lora::qualify(scope, encoder.parameters()?, &latents, async || {
-            encoder.encode(&rgba).await
+            encoder.encode(&rgba, Default::default()).await
         })
         .await?;
     }
 
     // Keep the input latents fixed so that only the decoder adapter can change the pixels.
-    let pixels = Decoder::load(&vae, device.clone()).await?.decode(&latents).await?;
+    let pixels = Decoder::load(&vae, device.clone())
+        .await?
+        .decode(&latents, Default::default())
+        .await?;
     for scope in [
         "post_quant_conv",
         "decoder.mid_block.attentions.0.to_qkv",
@@ -126,7 +134,7 @@ async fn fixed_rgba_pointwise_adapters() -> Result<()> {
     ] {
         let decoder = Decoder::load_for_training(&vae, device.clone(), Some(lora::config(scope))).await?;
         lora::qualify(scope, decoder.parameters()?, &pixels, async || {
-            decoder.decode(&latents).await
+            decoder.decode(&latents, Default::default()).await
         })
         .await?;
     }
@@ -150,15 +158,24 @@ async fn fixed_rgba_decoder_adapter_reload() -> Result<()> {
     let device = Device::from_env()?;
     let vae = std::env::var("CLUMSY_IMAGE21_GRAD_VAE")?;
     let rgba = fixed_rgba(&device, 32).await?;
-    let latents = Encoder::load(&vae, device.clone()).await?.encode(&rgba).await?;
-    let base = to_le_bytes(&Decoder::load(&vae, device.clone()).await?.decode(&latents).await?).await?;
+    let latents = Encoder::load(&vae, device.clone())
+        .await?
+        .encode(&rgba, Default::default())
+        .await?;
+    let base = to_le_bytes(
+        &Decoder::load(&vae, device.clone())
+            .await?
+            .decode(&latents, Default::default())
+            .await?,
+    )
+    .await?;
     let config = lora::config(SCOPE);
     let decoder = Decoder::load_for_training(&vae, device.clone(), Some(config.clone())).await?;
     let params = decoder.parameters()?;
     assert_eq!(params.len(), 2);
     let b = params.get("post_quant_conv.lora.b.weight")?.variable().clone();
     let initial = to_le_bytes(b.tensor()).await?;
-    let reconstruction = decoder.decode(&latents).await?;
+    let reconstruction = decoder.decode(&latents, Default::default()).await?;
     assert_eq!(to_le_bytes(&reconstruction).await?, base);
     let loss = reconstruction
         .to_dtype(DType::F32)
@@ -183,7 +200,7 @@ async fn fixed_rgba_decoder_adapter_reload() -> Result<()> {
     .await?;
     assert_eq!(optimizer.step(&grads).await?, 2);
     assert_ne!(to_le_bytes(b.tensor()).await?, initial);
-    let trained = to_le_bytes(&decoder.decode(&latents).await?).await?;
+    let trained = to_le_bytes(&decoder.decode(&latents, Default::default()).await?).await?;
     assert_ne!(trained, base);
     let dir = peft::Directory(
         PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("vae-post-quant-{}", std::process::id())),
@@ -191,11 +208,14 @@ async fn fixed_rgba_decoder_adapter_reload() -> Result<()> {
     let factors = clumsy_nn::LoraFactors::from_parameters(&config, &params).await?;
     clumsy_nn::peft::save(&dir.0, &config, &factors, None, None).await?;
     b.mutable().set(&creation::full_like(b.tensor(), 0.).await?).await?;
-    assert_eq!(to_le_bytes(&decoder.decode(&latents).await?).await?, base);
+    assert_eq!(
+        to_le_bytes(&decoder.decode(&latents, Default::default()).await?).await?,
+        base
+    );
     let file = clumsy_nn::peft::AdapterFile::open(&dir.0).await?;
     let frozen = Decoder::load_with_adapter(&vae, device, &file).await?;
     assert!(frozen.parameters().is_err());
-    let pixels = frozen.decode(&latents).await?;
+    let pixels = frozen.decode(&latents, Default::default()).await?;
     assert!(!pixels.requires_grad());
     assert_eq!(to_le_bytes(&pixels).await?, trained);
     Ok(())
@@ -211,15 +231,24 @@ async fn fixed_rgba_decoder_pointwise_qat() -> Result<()> {
     let device = Device::from_env()?;
     let vae = PathBuf::from(std::env::var("CLUMSY_IMAGE21_GRAD_VAE")?);
     let rgba = fixed_rgba(&device, 32).await?;
-    let latents = Encoder::load(&vae, device.clone()).await?.encode(&rgba).await?;
-    let bare = to_le_bytes(&Decoder::load(&vae, device.clone()).await?.decode(&latents).await?).await?;
+    let latents = Encoder::load(&vae, device.clone())
+        .await?
+        .encode(&rgba, Default::default())
+        .await?;
+    let bare = to_le_bytes(
+        &Decoder::load(&vae, device.clone())
+            .await?
+            .decode(&latents, Default::default())
+            .await?,
+    )
+    .await?;
     let decoder = Decoder::load_for_post_quant_qat(&vae, device.clone(), clumsy_nn::QuantizedFormat::Q8_0).await?;
     let params = decoder.parameters()?;
     assert_eq!(params.len(), 1);
     let master = params.get(WEIGHT)?.variable().tensor().clone();
     assert_eq!(master.shape(), [64, 64, 1, 1]);
     let initial = to_le_bytes(&master).await?;
-    let pixels = decoder.decode(&latents).await?;
+    let pixels = decoder.decode(&latents, Default::default()).await?;
     let before = to_le_bytes(&pixels).await?;
     assert_ne!(before, bare, "training forward bypassed the encoder");
     let loss = pixels
@@ -249,7 +278,7 @@ async fn fixed_rgba_decoder_pointwise_qat() -> Result<()> {
     .await?;
     assert_eq!(optimizer.step(&grads).await?, 1);
     assert_ne!(to_le_bytes(&master).await?, initial);
-    let trained = to_le_bytes(&decoder.decode(&latents).await?).await?;
+    let trained = to_le_bytes(&decoder.decode(&latents, Default::default()).await?).await?;
     assert_ne!(trained, before);
 
     let dir =
@@ -284,7 +313,7 @@ async fn fixed_rgba_decoder_pointwise_qat() -> Result<()> {
     }
     let frozen = Decoder::load(&file, device).await?;
     assert!(frozen.parameters().is_err());
-    let reopened = frozen.decode(&latents).await?;
+    let reopened = frozen.decode(&latents, Default::default()).await?;
     assert!(!reopened.requires_grad());
     assert_eq!(to_le_bytes(&reopened).await?, trained);
     Ok(())
@@ -300,14 +329,14 @@ async fn fixed_rgba_reconstruction_backward() -> Result<()> {
         let encoder = Encoder::load(&vae, device.clone()).await?;
         let decoder = Decoder::load(&vae, device.clone()).await?;
         ensure!(encoder.parameters().is_err() && decoder.parameters().is_err());
-        let latents = encoder.encode(&rgba).await?;
-        ensure!(!latents.requires_grad() && !decoder.decode(&latents).await?.requires_grad());
+        let latents = encoder.encode(&rgba, Default::default()).await?;
+        ensure!(!latents.requires_grad() && !decoder.decode(&latents, Default::default()).await?.requires_grad());
     }
     let encoder = Encoder::load_for_training(&vae, device.clone(), None).await?;
     let decoder = Decoder::load_for_training(&vae, device.clone(), None).await?;
-    let latents = encoder.encode(&rgba).await?;
+    let latents = encoder.encode(&rgba, Default::default()).await?;
     ensure!(latents.requires_grad() && latents.shape() == [64, 2, 2]);
-    let reconstruction = decoder.decode(&latents).await?;
+    let reconstruction = decoder.decode(&latents, Default::default()).await?;
     ensure!(reconstruction.requires_grad() && reconstruction.shape() == rgba.shape());
     let loss = reconstruction
         .to_dtype(DType::F32)
@@ -404,7 +433,10 @@ async fn decoded_edit_gradients() -> Result<()> {
     )
     .await?
     .with_grad()?;
-    let reference = encoder.encode(&rgba).await.context("VAE reference encode")?;
+    let reference = encoder
+        .encode(&rgba, Default::default())
+        .await
+        .context("VAE reference encode")?;
     let pattern = |n: usize| {
         (0..n)
             .map(|i| BF16::from_f32(((i % 31) as f32 - 15.) / 16.))
@@ -426,7 +458,7 @@ async fn decoded_edit_gradients() -> Result<()> {
         )
     };
     let velocity = dit
-        .velocity_with_references(
+        .velocity(
             &target,
             &rows,
             &[ReferenceImage {
@@ -446,7 +478,7 @@ async fn decoded_edit_gradients() -> Result<()> {
         .to_dtype(DType::BF16)
         .await?;
     let decoded = decoder
-        .decode(&next)
+        .decode(&next, Default::default())
         .await
         .context("VAE decode")?
         .to_dtype(DType::F32)

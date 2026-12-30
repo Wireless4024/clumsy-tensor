@@ -45,6 +45,8 @@ explicitly configured owners to choose mixed policies. See
 ## Group declaration
 
 A constructor calls `vb.with_group(kind, callback)` before requesting weights.
+The group takes ownership of the builder. Use `vb.pp(...)` for a child or
+`vb.clone()` if the caller also needs the same builder afterwards.
 The builder prefix identifies the group; `kind` is a descriptive selector. An
 explicit parent group absorbs its child Linear groups. A normal container does
 not create a group automatically.

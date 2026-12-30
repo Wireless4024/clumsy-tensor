@@ -68,10 +68,10 @@ pub(crate) fn expand_placeholders(
 #[serde(deny_unknown_fields)]
 pub struct ImageAssets {
     format_version: u32,
-    processor_json: String,
+    processor_json: Box<str>,
 }
 impl ImageAssets {
-    pub fn new(processor_json: impl Into<String>) -> Result<Self> {
+    pub fn new(processor_json: impl Into<Box<str>>) -> Result<Self> {
         let assets = Self {
             format_version: 1,
             processor_json: processor_json.into(),

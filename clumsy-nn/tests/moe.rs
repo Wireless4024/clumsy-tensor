@@ -435,7 +435,7 @@ fn mixed_expert_owners_and_returned_weight_views() -> Result<()> {
         };
         for (id, owner) in [(2, "amd"), (3, "nvidia")] {
             profile.rules.push(PlacementRule {
-                select: PlacementSelector::Group(format!("experts.{id}")),
+                select: PlacementSelector::Group(format!("experts.{id}").into()),
                 compute: owner.into(),
                 residency: Residency::Streamed,
             });

@@ -208,11 +208,11 @@ impl Settings {
 #[serde(deny_unknown_fields)]
 pub(super) struct RequestSettings {
     #[schemars(extend("pattern" = "^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$", "x-hidden" = true))]
-    pub profile: String,
+    pub profile: Box<str>,
     /// Select a built-in recipe; omit to preserve the saved source, null for local paths.
     #[serde(default, deserialize_with = "configuration::provided")]
     #[schemars(with = "Option<String>", extend("x-hidden" = true))]
-    pub preset: Option<Option<String>>,
+    pub preset: Option<Option<Box<str>>>,
     /// Omitted members inherit saved settings. Supplied objects replace that member.
     #[serde(default)]
     #[schemars(with = "Settings", title = "Image settings", extend("x-group" = true))]
@@ -543,7 +543,10 @@ mod tests {
                 .unwrap()
                 .extend(fields.as_object().unwrap().clone());
             let reopened = Profile::resolve(Some(&directory.0), request(body), DeviceSelector::Cpu)?;
-            assert_eq!(reopened.requested.recipe.as_ref().unwrap().id, "qwen-image-2.1-q8-gguf");
+            assert_eq!(
+                reopened.requested.recipe.as_ref().unwrap().id.as_ref(),
+                "qwen-image-2.1-q8-gguf"
+            );
             assert_eq!(reopened.requested.settings.max_tokens, 77);
             assert_eq!(reopened.requested.settings.max_pixels, 512 * 512);
             assert_eq!(
@@ -569,7 +572,7 @@ mod tests {
             DeviceSelector::Cpu,
         )?;
         assert_eq!(
-            editing.requested.recipe.as_ref().unwrap().id,
+            editing.requested.recipe.as_ref().unwrap().id.as_ref(),
             "qwen-image-2.1-q8-gguf-edit"
         );
         assert_eq!(editing.requested.settings.max_tokens, 1024);
@@ -594,7 +597,7 @@ mod tests {
             DeviceSelector::Cpu,
         )?;
         assert_eq!(
-            reopened.requested.recipe.as_ref().unwrap().id,
+            reopened.requested.recipe.as_ref().unwrap().id.as_ref(),
             "qwen-image-2.1-q8-gguf-edit"
         );
         assert_eq!(reopened.requested.settings.max_tokens, 1024);
@@ -607,7 +610,7 @@ mod tests {
             DeviceSelector::Cpu,
         )?;
         assert_eq!(
-            reset.requested.recipe.as_ref().unwrap().id,
+            reset.requested.recipe.as_ref().unwrap().id.as_ref(),
             "qwen-image-2.1-q8-gguf-edit"
         );
         assert!(reset.requested.settings.vision_encoder_weights.is_none());
@@ -622,7 +625,10 @@ mod tests {
         )?;
         assert!(local.requested.recipe.is_none());
         assert!(local.requested.settings.vision_encoder_weights.is_none());
-        assert_eq!(local.saved.unwrap().recipe.unwrap().id, "qwen-image-2.1-q8-gguf-edit");
+        assert_eq!(
+            local.saved.unwrap().recipe.unwrap().id.as_ref(),
+            "qwen-image-2.1-q8-gguf-edit"
+        );
         Ok(())
     }
 }

@@ -274,6 +274,6 @@ fn malformed_and_overflow_plans_do_not_mutate_geometry() -> Result<()> {
     assert!(destination.append("one/", &bundle).is_err());
     assert_eq!(destination.backings.len(), 2);
     destination.append("two/", &bundle)?;
-    assert_eq!(destination.components[1].backings, [2, 3]);
+    assert_eq!(destination.components[1].backings.as_ref(), [2, 3]);
     Ok(())
 }

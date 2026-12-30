@@ -176,7 +176,7 @@ pub(crate) struct Tower {
     patch_weight: Weight,
     patch_bias: Weight,
     position: Weight,
-    blocks: Vec<Block>,
+    blocks: Box<[Block]>,
     merger: Merger,
     deepstack_mergers: Box<[Merger]>,
 }
@@ -185,6 +185,7 @@ impl Tower {
         let variables = placement.builder(DType::BF16)?.pp("model.visual");
         let h = config.block.hidden_size;
         let (patch_weight, patch_bias, position) = variables
+            .clone()
             .with_group("patch_embed", async |v| {
                 Ok((
                     vision::weight(
@@ -236,7 +237,7 @@ impl Tower {
             patch_weight,
             patch_bias,
             position,
-            blocks,
+            blocks: blocks.into(),
             merger,
             deepstack_mergers: deepstack_mergers.into_boxed_slice(),
         })
@@ -330,7 +331,7 @@ impl Tower {
             }
             output.push(VisionOutput {
                 hidden_states: self.merger.forward(hidden, image.visual_rows, &mut trace).await?,
-                deepstack,
+                deepstack: deepstack.into(),
                 grid_thw: [1, image.patch_grid[0], image.patch_grid[1]],
             });
         }
@@ -397,7 +398,7 @@ impl Tower {
 }
 pub(crate) struct VisionOutput {
     pub hidden_states: Tensor,
-    pub deepstack: Vec<Tensor>,
+    pub deepstack: Box<[Tensor]>,
     pub grid_thw: [usize; 3],
 }
 
@@ -516,27 +517,25 @@ struct Block {
     fc2: Linear,
 }
 impl Block {
-    async fn load(variables: VarBuilder, c: &BlockConfig) -> Result<Self> {
-        variables
-            .with_group("vision_block", async |v| {
-                Ok(Self {
-                    norm1: clumsy_nn::layer_norm(c.hidden_size, 1e-6, v.pp("norm1")).await?,
-                    norm2: clumsy_nn::layer_norm(c.hidden_size, 1e-6, v.pp("norm2")).await?,
-                    qkv: linear_b(c.hidden_size, product(&[3, c.hidden_size])?, true, v.pp("attn.qkv"))
-                        .await?
-                        .with_bf16_bias_before_rounding(),
-                    projection: linear_b(c.hidden_size, c.hidden_size, true, v.pp("attn.proj"))
-                        .await?
-                        .with_bf16_bias_before_rounding(),
-                    fc1: linear_b(c.hidden_size, c.intermediate_size, true, v.pp("mlp.linear_fc1"))
-                        .await?
-                        .with_bf16_bias_before_rounding(),
-                    fc2: linear_b(c.intermediate_size, c.hidden_size, true, v.pp("mlp.linear_fc2"))
-                        .await?
-                        .with_bf16_bias_before_rounding(),
-                })
+    fn load(variables: VarBuilder, c: &BlockConfig) -> impl Future<Output = Result<Self>> {
+        variables.with_group("vision_block", async move |v| {
+            Ok(Self {
+                norm1: clumsy_nn::layer_norm(c.hidden_size, 1e-6, v.pp("norm1")).await?,
+                norm2: clumsy_nn::layer_norm(c.hidden_size, 1e-6, v.pp("norm2")).await?,
+                qkv: linear_b(c.hidden_size, product(&[3, c.hidden_size])?, true, v.pp("attn.qkv"))
+                    .await?
+                    .with_bf16_bias_before_rounding(),
+                projection: linear_b(c.hidden_size, c.hidden_size, true, v.pp("attn.proj"))
+                    .await?
+                    .with_bf16_bias_before_rounding(),
+                fc1: linear_b(c.hidden_size, c.intermediate_size, true, v.pp("mlp.linear_fc1"))
+                    .await?
+                    .with_bf16_bias_before_rounding(),
+                fc2: linear_b(c.intermediate_size, c.hidden_size, true, v.pp("mlp.linear_fc2"))
+                    .await?
+                    .with_bf16_bias_before_rounding(),
             })
-            .await
+        })
     }
     async fn forward(
         &self,

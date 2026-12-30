@@ -229,7 +229,7 @@ async fn main() -> Result<()> {
         placement_report
             .groups
             .iter()
-            .any(|g| g.kind == "embedding" && matches!(&*g.members, [name] if name.as_ref() == embedding_name)),
+            .any(|g| g.kind.as_ref() == "embedding" && matches!(&*g.members, [name] if name.as_ref() == embedding_name)),
         "embedding/head group lacks one canonical member"
     );
     samples.push(sample("after_load", &device, Some(&model)).await?);

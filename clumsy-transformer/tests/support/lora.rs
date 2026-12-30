@@ -23,7 +23,7 @@ use clumsy_tensor::operation::creation;
 
 pub fn config(scope: &str) -> LoraConfig {
     LoraConfig {
-        targets: vec![scope.into()],
+        targets: Box::new([scope.into()]),
         rank: 4,
         alpha: 8.,
     }

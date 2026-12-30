@@ -98,9 +98,9 @@ impl GenerationDefaults {
 pub(super) struct Source {
     kind: SourceKind,
     /// Informational only: the invocation always supplies the loading source.
-    id: String,
-    revision: Option<String>,
-    subfolder: Option<String>,
+    id: Box<str>,
+    revision: Option<Box<str>>,
+    subfolder: Option<Box<str>>,
 }
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

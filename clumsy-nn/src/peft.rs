@@ -253,7 +253,7 @@ impl AdapterFile {
         layout: Layout,
         rank: usize,
         alpha: f64,
-        modules: Vec<String>,
+        modules: Box<[Box<str>]>,
     ) -> Result<Self> {
         let config = LoraConfig {
             targets: modules,
@@ -281,7 +281,7 @@ impl AdapterFile {
         self.config().alpha
     }
     /// HF module paths of the adapted projections, as the adapter names them.
-    pub fn modules(&self) -> &[String] {
+    pub fn modules(&self) -> &[Box<str>] {
         &self.config().targets
     }
     /// Check each factor pair against its base Linear's (input, output) widths
@@ -311,8 +311,8 @@ impl AdapterFile {
         Ok((self.config().clone(), self.read_factors().await?))
     }
     /// Read the factors for the exact scopes in [`Self::config`] after admission.
-    pub async fn read_factors(&self) -> Result<LoraFactors> {
-        self.read_targets(self.modules()).await
+    pub fn read_factors(&self) -> impl Future<Output = Result<LoraFactors>> {
+        self.read_targets(self.modules())
     }
     /// Read every factor as an F32 host copy, with each module path mapped by
     /// `scope` onto the projection scope the receiving model declares. Whether
@@ -322,7 +322,7 @@ impl AdapterFile {
             targets: self
                 .modules()
                 .iter()
-                .map(|module| scope(module))
+                .map(|module| scope(module).map(String::into_boxed_str))
                 .collect::<Result<_>>()?,
             rank: self.rank(),
             alpha: self.alpha(),
@@ -330,7 +330,7 @@ impl AdapterFile {
         let factors = self.read_targets(&config.targets).await?;
         Ok((config, factors))
     }
-    async fn read_targets(&self, targets: &[String]) -> Result<LoraFactors> {
+    async fn read_targets(&self, targets: &[Box<str>]) -> Result<LoraFactors> {
         let inner = &*self.0;
         inner
             .weights
@@ -352,7 +352,7 @@ impl AdapterFile {
                 pair.push(stored.to_dtype(DType::F32).await?);
             }
             factors
-                .insert(target.clone(), &pair[0], &pair[1])
+                .insert(target.as_ref(), &pair[0], &pair[1])
                 .await
                 .with_context(|| format!("adapter module {module}"))?;
         }
@@ -438,7 +438,7 @@ fn interpret(config: &serde_json::Map<String, Value>) -> Result<(usize, f64)> {
 
 /// Module paths of an adapter file that holds nothing but complete Linear
 /// factor pairs of the configured rank. Headers only.
-fn modules(weights: &SourceArchive<'_>, rank: usize, layout: &Layout) -> Result<Vec<String>> {
+fn modules(weights: &SourceArchive<'_>, rank: usize, layout: &Layout) -> Result<Box<[Box<str>]>> {
     let mut found = BTreeMap::<&str, [Option<&[usize]>; 2]>::new();
     for (name, tensor) in weights.tensors() {
         if layout.scalar_alphas
@@ -501,7 +501,7 @@ fn modules(weights: &SourceArchive<'_>, rank: usize, layout: &Layout) -> Result<
                 "adapter module {module} has factors of shape {a:?} and {b:?}; {CONFIG} sets r = {rank}, and \
                  per-module ranks are not read"
             );
-            Ok(module.to_owned())
+            Ok(module.into())
         })
         .collect()
 }

@@ -208,7 +208,7 @@ struct Group {
 #[derive(Clone, Debug, Serialize)]
 pub struct PlacementStats {
     pub source: ArchiveReadStats,
-    pub resident_weight_bytes: BTreeMap<String, u64>,
+    pub resident_weight_bytes: BTreeMap<Box<str>, u64>,
     pub cache: CacheStats,
     pub outer_acquisitions: u64,
     pub nested_acquisitions: u64,
@@ -259,10 +259,10 @@ impl Placement {
             .iter()
             .chain(profile.rules.iter().map(|rule| &rule.compute))
         {
-            if !owners.iter().any(|owner| &owner.id == compute) {
+            if !owners.iter().any(|owner| owner.id.as_ref() == compute.as_ref()) {
                 let selector = compute.parse::<clumsy_tensor::DeviceSelector>()?;
                 owners.push(PlacementOwner::new(
-                    compute.clone(),
+                    compute.as_ref(),
                     selector.open_with_env_images()?,
                     bytes,
                 ));
@@ -461,10 +461,10 @@ impl Placement {
         let mut unique = vec![BTreeSet::new(); self.inner.owners.len()];
         let mut resolved = Vec::new();
         let mut assignments = Vec::new();
-        for (group, (owner, residency)) in groups.iter().zip(policies) {
+        for (group, (owner, residency)) in groups.into_iter().zip(policies) {
             let slot = *runtime
                 .group_ids
-                .get(group.id.as_str())
+                .get(group.id.as_ref())
                 .with_context(|| format!("group {} has no logical execution handle", group.id))?;
             let mut members = Vec::new();
             let mut bytes = factor_bytes.get(&slot).copied().unwrap_or(0);
@@ -491,11 +491,11 @@ impl Placement {
             );
             assignments.push((slot, members, owner, residency));
             resolved.push(ResolvedGroup {
-                id: group.id.clone(),
-                kind: group.kind.clone(),
+                id: group.id,
+                kind: group.kind,
                 compute: self.inner.owners[owner].id.clone(),
                 residency,
-                members: group.members.clone().into_boxed_slice(),
+                members: group.members,
                 weight_bytes: bytes,
             });
         }
@@ -574,7 +574,7 @@ impl Placement {
             .collect();
         let report = ResolvedPlacement {
             format: "clumsy.resolved-placement.v1",
-            groups: resolved,
+            groups: resolved.into(),
             weight_bytes,
             weight_budgets,
             blocks,
@@ -590,8 +590,8 @@ impl Placement {
     }
     /// Complete resident groups only after resolve and memory preflight succeed. Deferred groups stay
     /// absent until acquired. An error never publishes a partially ready group.
-    pub async fn materialize_resident(&self) -> Result<()> {
-        self.materialize_resident_observed(|_, _, _, _| {}).await
+    pub fn materialize_resident(&self) -> impl Future<Output = Result<()>> {
+        self.materialize_resident_observed(|_, _, _, _| {})
     }
     /// Observe group boundaries outside the placement borrow. The observer stays
     /// on the caller's thread and may inspect completed allocation statistics.
@@ -666,7 +666,7 @@ impl Placement {
         let mut bytes = BTreeMap::new();
         for (i, owner) in self.inner.owners.iter().enumerate() {
             let size = cache::live_bytes(&runtime.blocks, i);
-            bytes.insert(owner.id.clone(), size);
+            bytes.insert(owner.id.as_ref().into(), size);
         }
         let cache = runtime.cache.snapshot(&runtime.blocks);
         let cache = {
@@ -688,9 +688,9 @@ impl Placement {
             failure: runtime.failure.clone(),
         })
     }
-    /// Evict completed, unprotected replicas and free idle pool allocations.
+    /// Synchronously evict completed, unprotected replicas and free idle pool allocations.
     /// Active groups and escaped Tensor views remain accounted and untouched.
-    pub async fn trim_evictable(&self) -> Result<()> {
+    pub fn trim_evictable(&self) -> Result<()> {
         let mut runtime = self
             .inner
             .runtime

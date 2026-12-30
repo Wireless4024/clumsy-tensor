@@ -99,7 +99,7 @@ mod tests;
 pub(crate) struct RowStates {
     pub id: RecurrentId,
     pub history: Tensor,
-    pub recurrent: Vec<Tensor>,
+    pub recurrent: Box<[Tensor]>,
 }
 
 pub(crate) struct DecodeOutput {
@@ -108,8 +108,8 @@ pub(crate) struct DecodeOutput {
     /// writes inactive rows directly. Neither path publishes decoder state.
     pub next: Vec<(RecurrentId, Vec<Tensor>)>,
     /// Draft features of an ordinary step or requested outputs of a speculative block.
-    pub hidden: Vec<Tensor>,
-    pub rows: Vec<RowStates>,
+    pub hidden: Box<[Tensor]>,
+    pub rows: Box<[RowStates]>,
 }
 impl DecodeOutput {
     /// Results of a forward that reports no speculative block.
@@ -117,8 +117,8 @@ impl DecodeOutput {
         DecodeOutput {
             logits,
             next,
-            hidden: Vec::new(),
-            rows: Vec::new(),
+            hidden: Box::default(),
+            rows: Box::default(),
         }
     }
 }
@@ -393,7 +393,7 @@ mod native {
         Ok(DecodeOutput {
             next: Vec::new(),
             logits,
-            hidden: taps,
+            hidden: taps.into(),
             rows,
         })
     }

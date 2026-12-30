@@ -575,13 +575,11 @@ impl VarStore {
         Ok(())
     }
 
-    pub async fn get_or_init(&self, request: &Request<'_>, init: Initialization<'_>) -> Result<Tensor> {
-        self.get_or_init_with(request, async || {
+    pub fn get_or_init(&self, request: &Request<'_>, init: Initialization<'_>) -> impl Future<Output = Result<Tensor>> {
+        self.get_or_init_with(request, move || {
             init.recipe
                 .tensor(request.shape, request.dtype, request.device, init.rng)
-                .await
         })
-        .await
     }
     pub(crate) fn existing(&self, request: &Request<'_>) -> Result<Option<Tensor>> {
         validate_policy(request)?;

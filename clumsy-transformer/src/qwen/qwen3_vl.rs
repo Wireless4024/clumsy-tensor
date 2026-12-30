@@ -231,7 +231,7 @@ pub(super) enum TextLoad<'a> {
 /// Dense or packed embeddings and projections use the shared NN loader. GGUF
 /// Qwen3-VL names retain their physical storage, including F32 norm scales that
 /// are rounded to BF16 at execution. Projected still-image inputs use
-/// [`Self::encode_visual`]. [`Self::load_for_training`] supports full dense BF16
+/// [`Self::encode_visuals`]. [`Self::load_for_training`] supports full dense BF16
 /// training or adapters on a frozen base. Streaming and video are unsupported.
 pub struct TextEncoder {
     config: Config,
@@ -244,81 +244,80 @@ pub struct TextEncoder {
     activation_checkpointing: bool,
 }
 impl TextEncoder {
-    pub async fn load(directory: impl AsRef<Path>, device: Device) -> Result<Self> {
-        Self::load_with_options(directory, device, ResidentOptions::default()).await
+    pub fn load(directory: impl AsRef<Path>, device: Device) -> impl Future<Output = Result<Self>> {
+        Self::load_with_options(directory, device, ResidentOptions::default())
     }
-    pub async fn load_with_options(
+    pub fn load_with_options(
         directory: impl AsRef<Path>,
         device: Device,
         options: ResidentOptions,
-    ) -> Result<Self> {
-        Self::load_mode(directory.as_ref(), None, device, options, TextLoad::Inference(None)).await
+    ) -> impl Future<Output = Result<Self>> {
+        Self::load_mode(directory, None, device, options, TextLoad::Inference(None))
     }
     /// Train the dense BF16 backbone or, with `lora`, only the selected text Linear
     /// adapters. `weights` can select a separate checkpoint (including a frozen
     /// GGUF); the configuration always comes from `directory`.
-    pub async fn load_for_training(
+    pub fn load_for_training(
         directory: impl AsRef<Path>,
         weights: Option<&Path>,
         device: Device,
         lora: Option<clumsy_nn::LoraConfig>,
-    ) -> Result<Self> {
+    ) -> impl Future<Output = Result<Self>> {
         Self::load_mode(
-            directory.as_ref(),
+            directory,
             weights,
             device,
             ResidentOptions::default(),
             TextLoad::Training(lora),
         )
-        .await
     }
     /// Train one dense BF16 text projection in the specified GGML deployment format.
     /// Use its full HF language scope, e.g. `model.language_model.layers.1.self_attn.q_proj`,
     /// independent of how the checkpoint prefixes language weights. Visual weights are not loaded.
     #[cfg(feature = "ggml")]
-    pub async fn load_for_qat(
+    pub fn load_for_qat(
         directory: impl AsRef<Path>,
         device: Device,
         target: &str,
         format: clumsy_compute::encoding::QuantizedFormat,
-    ) -> Result<Self> {
+    ) -> impl Future<Output = Result<Self>> {
         Self::load_mode(
-            directory.as_ref(),
+            directory,
             None,
             device,
             ResidentOptions::default(),
             TextLoad::Qat(target, format),
         )
-        .await
     }
     async fn load_mode(
-        directory: &Path,
+        directory: impl AsRef<Path>,
         weights: Option<&Path>,
         device: Device,
         options: ResidentOptions,
         mode: TextLoad<'_>,
     ) -> Result<Self> {
         options.reset();
+        let directory = directory.as_ref();
         let config = Config::from_json(clumsy_nn::Sidecar::Config.json(directory.join("config.json"))?)?;
         let source = weight_source(&config, weights.unwrap_or(directory)).await?;
         Self::from_archive_admitted(config, source, device, options, mode, |_| Ok(())).await
     }
-    pub async fn from_archive(
+    pub fn from_archive(
         config: Config,
         source: SourceArchive<'_>,
         device: Device,
         options: ResidentOptions,
-    ) -> Result<Self> {
-        Self::from_archive_admitted(config, source, device, options, TextLoad::Inference(None), |_| Ok(())).await
+    ) -> impl Future<Output = Result<Self>> {
+        Self::from_archive_admitted(config, source, device, options, TextLoad::Inference(None), |_| Ok(()))
     }
     /// Reattach frozen PEFT language-backbone factors to a standalone conditioner.
-    pub async fn from_archive_with_adapter(
+    pub fn from_archive_with_adapter(
         config: Config,
         source: SourceArchive<'_>,
         device: Device,
         options: ResidentOptions,
         adapter: &clumsy_nn::peft::AdapterFile,
-    ) -> Result<Self> {
+    ) -> impl Future<Output = Result<Self>> {
         Self::from_archive_admitted(
             config,
             source,
@@ -327,7 +326,6 @@ impl TextEncoder {
             TextLoad::Inference(Some(adapter)),
             |_| Ok(()),
         )
-        .await
     }
     pub(super) async fn from_archive_admitted(
         config: Config,
@@ -398,7 +396,7 @@ impl TextEncoder {
                 async |placement| {
                     let embedding = variables
                         .pp("embed_tokens")
-                        .with_group("embedding", async |v| config.embedding.table(packed_table, v).await)
+                        .with_group("embedding", |v| config.embedding.table(packed_table, v))
                         .await?;
                     ensure!(
                         config.layer.hidden_size == config.embedding.hidden_size,
@@ -465,8 +463,8 @@ impl TextEncoder {
     /// Returns dense BF16 [tokens.len(), hidden_size] after the final layer's
     /// residual addition. No normalization, vocabulary projection, pooling,
     /// prefix removal or padding is applied to this output.
-    pub async fn encode(&self, tokens: &[U24]) -> Result<Tensor> {
-        self.encode_observed(tokens, |_, _| {}).await
+    pub fn encode(&self, tokens: &[U24]) -> impl Future<Output = Result<Tensor>> {
+        self.encode_observed(tokens, |_, _| {})
     }
     /// Observe ordinary intermediate tensors without changing execution.
     /// Retaining a tensor in the observer retains its backing allocation.
@@ -478,46 +476,17 @@ impl TextEncoder {
         execution.finish().await?;
         result
     }
-    /// Encode one contiguous still-image span. Its placeholders are replaced
-    /// with the main visual projection, and DeepStack outputs are added after
-    /// the first decoder layers. Rotary positions use the merged image grid;
-    /// causal attention continues to follow physical sequence order.
-    pub async fn encode_visual(
-        &self,
-        tokens: &[U24],
-        image_range: Range<usize>,
-        features: &VisualFeatures,
-    ) -> Result<Tensor> {
-        self.encode_visual_observed(tokens, image_range, features, |_, _| {})
-            .await
-    }
-    pub async fn encode_visual_observed(
-        &self,
-        tokens: &[U24],
-        image_range: Range<usize>,
-        features: &VisualFeatures,
-        observe: impl FnMut(&str, &Tensor),
-    ) -> Result<Tensor> {
-        self.encode_visuals_observed(
-            tokens,
-            std::slice::from_ref(&image_range),
-            std::slice::from_ref(features),
-            observe,
-        )
-        .await
-    }
     /// Fuse a nonempty ordered collection of still-image spans. Image ranges
     /// are sorted, disjoint and cover exactly the checkpoint's image-pad IDs.
     /// Each image retains its own grid and DeepStack features. Tracked visual
     /// projections require a text encoder loaded for training.
-    pub async fn encode_visuals(
+    pub fn encode_visuals(
         &self,
         tokens: &[U24],
         image_ranges: &[Range<usize>],
         features: &[VisualFeatures],
-    ) -> Result<Tensor> {
+    ) -> impl Future<Output = Result<Tensor>> {
         self.encode_visuals_observed(tokens, image_ranges, features, |_, _| {})
-            .await
     }
     /// Existing text observer names describe the full sequence after all
     /// images have been fused at that boundary.
@@ -591,9 +560,7 @@ impl TextEncoder {
             "Qwen3-VL text sequence must fit the nonempty model context"
         );
         ensure!(
-            tokens
-                .iter()
-                .all(|id| (id.get() as usize) < self.config.embedding.vocab_size),
+            crate::input::tokens_in_vocab(tokens, self.config.embedding.vocab_size),
             "Qwen3-VL input token is outside the vocabulary"
         );
         Ok(())

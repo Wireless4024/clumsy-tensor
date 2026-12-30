@@ -88,8 +88,7 @@ mod example {
                     slot_bytes: 16,
                     slots_per_owner: 4,
                 },
-            )
-            .await?;
+            )?;
             placement.resolve(Some(&PlacementProfile {
                 default_residency: Residency::Streamed,
                 staging_bytes: Some(64),
@@ -114,7 +113,7 @@ mod example {
                 "Staging: {:?} bytes; source bytes read: {}; reused allocations: {}",
                 stats.staging_bytes, cache.source.payload_bytes, cache.cache.reused_allocations
             );
-            placement.trim_evictable().await?;
+            placement.trim_evictable()?;
             Ok(())
         })
     }

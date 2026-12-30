@@ -215,7 +215,7 @@ async fn exercise(a_owner: &Device, b_owner: &Device, input_owner: &Device, labe
                 .is_err()
         );
         assert!(!output.exists());
-        placement.trim_evictable().await?;
+        placement.trim_evictable()?;
         assert_eq!(placement.stats()?.resident_weight_bytes.values().sum::<u64>(), bytes);
         assert_eq!(placement.stats()?.source.payload_bytes, bytes);
         assert_eq!(placement.stats()?.active_leases, 0);

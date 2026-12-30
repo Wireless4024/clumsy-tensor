@@ -207,7 +207,7 @@ impl TextProcessor {
         ensure!(
             !tokens.is_empty()
                 && tokens.len() < self.positions
-                && tokens.iter().all(|id| (id.get() as usize) < self.vocabulary),
+                && crate::input::tokens_in_vocab(&tokens, self.vocabulary),
             "ASR prompt exceeds decoder context/vocabulary"
         );
         ensure!(

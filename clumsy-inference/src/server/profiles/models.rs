@@ -69,7 +69,7 @@ pub(crate) use storage::{
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct OwnedCache {
-    pub key: String,
+    pub key: Box<str>,
     #[serde(default)]
     removing: bool,
 }
@@ -112,7 +112,7 @@ impl From<JobPhase> for AcquisitionPhase {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Acquisition {
-    pub id: String,
+    pub id: Box<str>,
     pub phase: AcquisitionPhase,
     pub resolved_revision: Option<String>,
     pub error: Option<String>,
@@ -139,19 +139,19 @@ pub(crate) enum LibraryKind {
 #[serde(deny_unknown_fields)]
 pub(crate) struct LibrarySource {
     pub kind: LibraryKind,
-    pub file: Option<String>,
+    pub file: Option<Box<str>>,
     /// The exact acquisition set; cache readiness checks every member and size.
     pub files: Box<[LibraryFile]>,
     /// Repository-relative file or directory opened by this alias; empty is root.
-    pub entrypoint: String,
+    pub entrypoint: Box<str>,
     /// Keep the user's ref alongside the pinned commit used by retries.
-    pub requested_revision: String,
+    pub requested_revision: Box<str>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct LibraryFile {
-    pub path: String,
+    pub path: Box<str>,
     pub bytes: u64,
 }
 
@@ -210,7 +210,7 @@ pub(crate) enum RemovalIntent<'a> {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Record {
-    pub id: String,
+    pub id: Box<str>,
     pub source: SourceRequest,
     #[serde(default)]
     pub images: bool,
@@ -315,7 +315,7 @@ impl Record {
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Stored {
-    format: String,
+    format: Box<str>,
     records: Vec<Record>,
     /// Unaliased managed files remain discoverable and can be registered again.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -368,9 +368,12 @@ impl Registry {
         error: Option<&str>,
         update: AttemptUpdate<'_>,
     ) -> Result<()> {
-        let current = self
-            .get(model)
-            .filter(|record| record.acquisition.as_ref().is_some_and(|attempt| attempt.id == id));
+        let current = self.get(model).filter(|record| {
+            record
+                .acquisition
+                .as_ref()
+                .is_some_and(|attempt| attempt.id.as_ref() == id)
+        });
         let Some(mut record) = current.cloned() else {
             ensure!(
                 matches!(update, AttemptUpdate::Download { .. }),
@@ -489,7 +492,7 @@ impl Registry {
     }
 
     pub fn get(&self, id: &str) -> Option<&Record> {
-        self.records.iter().find(|record| record.id == id)
+        self.records.iter().find(|record| record.id.as_ref() == id)
     }
 
     #[cfg(test)]
@@ -630,7 +633,7 @@ impl Registry {
                 kind: LibraryKind::File,
                 file: None,
                 files: Box::default(),
-                entrypoint: String::new(),
+                entrypoint: Box::default(),
                 requested_revision: "local".into(),
             }),
         };
@@ -670,16 +673,19 @@ impl Registry {
         );
         let mut retained = self.retained.clone();
         if let Some(owned) = &record.owned_cache
-            && !self
-                .records
-                .iter()
-                .any(|other| other.id != id && other.owned_cache.as_ref().is_some_and(|cache| cache.key == owned.key))
+            && !self.records.iter().any(|other| {
+                other.id.as_ref() != id && other.owned_cache.as_ref().is_some_and(|cache| cache.key == owned.key)
+            })
         {
             ensure!(retained.len() < MAX_MODELS, "too many retained library allocations");
             retained.push(record.clone());
         }
         self.publish_with_retained(
-            self.records.iter().filter(|record| record.id != id).cloned().collect(),
+            self.records
+                .iter()
+                .filter(|record| record.id.as_ref() != id)
+                .cloned()
+                .collect(),
             retained,
         )
     }
@@ -700,7 +706,12 @@ impl Registry {
         let mut retained = self.retained.clone();
         let index = retained
             .iter()
-            .position(|record| record.owned_cache.as_ref().is_some_and(|owned| owned.key == key))
+            .position(|record| {
+                record
+                    .owned_cache
+                    .as_ref()
+                    .is_some_and(|owned| owned.key.as_ref() == key)
+            })
             .context("unknown retained storage")?;
         let mut record = retained.remove(index);
         record.id = alias.into();
@@ -1002,20 +1013,25 @@ impl Registry {
         )?;
         let pending = matches!(record.removal(), Some(RemovalIntent::Owned(_)));
         removal.validate(pending)?;
-        let shared = self
-            .records
-            .iter()
-            .any(|record| record.id != id && record.owned_cache.as_ref().is_some_and(|other| other.key == owned.key));
+        let shared = self.records.iter().any(|record| {
+            record.id.as_ref() != id && record.owned_cache.as_ref().is_some_and(|other| other.key == owned.key)
+        });
         ensure!(!pending || !shared, "pending removal acquired another reference");
         if shared {
-            self.publish(self.records.iter().filter(|record| record.id != id).cloned().collect())?;
+            self.publish(
+                self.records
+                    .iter()
+                    .filter(|record| record.id.as_ref() != id)
+                    .cloned()
+                    .collect(),
+            )?;
             return Ok(RemovePlan::AliasRemoved);
         }
         if !pending {
             let mut records = self.records.clone();
             records
                 .iter_mut()
-                .find(|record| record.id == id)
+                .find(|record| record.id.as_ref() == id)
                 .unwrap()
                 .owned_cache
                 .as_mut()
@@ -1043,7 +1059,13 @@ impl Registry {
                 "shared-cache removal was not started"
             ),
         }
-        self.publish(self.records.iter().filter(|record| record.id != id).cloned().collect())
+        self.publish(
+            self.records
+                .iter()
+                .filter(|record| record.id.as_ref() != id)
+                .cloned()
+                .collect(),
+        )
     }
 }
 

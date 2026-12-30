@@ -36,8 +36,8 @@ pub trait Module {
     fn placement_group(&self, _inputs: &[Tensor]) -> Result<Option<crate::ExecutionGroup>> {
         Ok(None)
     }
-    async fn forward(&self, inputs: &[Tensor]) -> Result<Self::Output> {
-        self.forward_t(inputs, false).await
+    fn forward(&self, inputs: &[Tensor]) -> impl Future<Output = Result<Self::Output>> {
+        self.forward_t(inputs, false)
     }
     async fn forward_t(&self, inputs: &[Tensor], train: bool) -> Result<Self::Output> {
         let signature = self.signature();
@@ -48,24 +48,23 @@ pub trait Module {
         Self::Output::from_vec(outputs)
     }
     /// Evaluate one borrowed input, preserving this module's output type.
-    /// Return the forward future directly rather than nesting another async state machine.
     #[inline]
-    fn forward_single(&self, input: &Tensor) -> impl std::future::Future<Output = Result<Self::Output>> {
+    fn forward_single(&self, input: &Tensor) -> impl Future<Output = Result<Self::Output>> {
         self.forward(std::slice::from_ref(input))
     }
     /// Forward one borrowed input with an explicit training mode.
     #[inline]
-    async fn forward_single_t(&self, input: &Tensor, train: bool) -> Result<Self::Output> {
-        self.forward_t(std::slice::from_ref(input), train).await
+    fn forward_single_t(&self, input: &Tensor, train: bool) -> impl Future<Output = Result<Self::Output>> {
+        self.forward_t(std::slice::from_ref(input), train)
     }
     async fn forward_into(&self, inputs: &[Tensor], outputs: &mut Vec<Tensor>, train: bool) -> Result<()>;
     /// Export this forward. Typed modules name their ports automatically;
     /// builder-named state enters the recipe on first use.
-    async fn capture(&self, inputs: &[Tensor]) -> Result<crate::capture::Captured<Self::Output>>
+    fn capture(&self, inputs: &[Tensor]) -> impl Future<Output = Result<crate::capture::Captured<Self::Output>>>
     where
         Self::Output: clumsy_tensor::TensorOutputs,
     {
-        crate::capture::with_capture(self.forward(inputs)).await
+        crate::capture::with_capture(self.forward(inputs))
     }
 }
 
@@ -128,12 +127,12 @@ impl DynModule {
         Ok(outputs)
     }
     /// Evaluate one borrowed input; the module may return multiple outputs.
-    pub async fn forward_single(&self, input: &Tensor) -> Result<Vec<Tensor>> {
-        self.forward(std::slice::from_ref(input), false).await
+    pub fn forward_single(&self, input: &Tensor) -> impl Future<Output = Result<Vec<Tensor>>> {
+        self.forward_single_t(input, false)
     }
     /// Forward one borrowed input with an explicit training mode.
-    pub async fn forward_single_t(&self, input: &Tensor, train: bool) -> Result<Vec<Tensor>> {
-        self.forward(std::slice::from_ref(input), train).await
+    pub fn forward_single_t(&self, input: &Tensor, train: bool) -> impl Future<Output = Result<Vec<Tensor>>> {
+        self.forward(std::slice::from_ref(input), train)
     }
 }
 impl std::fmt::Debug for DynModule {
@@ -148,8 +147,13 @@ impl Module for DynModule {
     fn signature(&self) -> Signature {
         self.signature.clone()
     }
-    async fn forward_into(&self, inputs: &[Tensor], outputs: &mut Vec<Tensor>, train: bool) -> Result<()> {
-        DynModule::forward_into(self, inputs, outputs, train).await
+    fn forward_into(
+        &self,
+        inputs: &[Tensor],
+        outputs: &mut Vec<Tensor>,
+        train: bool,
+    ) -> impl Future<Output = Result<()>> {
+        DynModule::forward_into(self, inputs, outputs, train)
     }
     fn placement_group(&self, inputs: &[Tensor]) -> Result<Option<crate::ExecutionGroup>> {
         self.module.placement_group(inputs)

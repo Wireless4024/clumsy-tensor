@@ -458,7 +458,7 @@ async fn stock_gguf_qat_velocity() -> Result<()> {
     let noise = inputs.load_tensor("rect2x4.latents", &device).await?;
     let latent = noise.mul_scalar(BF16::from_f32(0.5)).await?;
     let text = inputs.load_tensor("rect2x4.conditioning", &device).await?;
-    let velocity = model.velocity(&latent, &text, 0.5).await?;
+    let velocity = model.velocity(&latent, &text, &[], 0.5).await?;
     let initial = to_le_bytes(&velocity).await?;
     let residual = velocity
         .to_dtype(DType::F32)
@@ -474,7 +474,7 @@ async fn stock_gguf_qat_velocity() -> Result<()> {
         "no denoiser update"
     );
     ensure!(to_le_bytes(&master).await? != before, "unchanged master");
-    let expected = to_le_bytes(&no_grad(model.velocity(&latent, &text, 0.5)).await?).await?;
+    let expected = to_le_bytes(&no_grad(model.velocity(&latent, &text, &[], 0.5)).await?).await?;
     ensure!(initial != expected, "unchanged post-update velocity");
 
     let patch = root.join("patch.safetensors");
@@ -515,7 +515,7 @@ async fn stock_gguf_qat_velocity() -> Result<()> {
     ] {
         let reloaded = Transformer::from_archive(config.clone(), source, device.clone(), Default::default()).await?;
         ensure!(
-            to_le_bytes(&reloaded.velocity(&latent, &text, 0.5).await?).await? == expected,
+            to_le_bytes(&reloaded.velocity(&latent, &text, &[], 0.5).await?).await? == expected,
             "reloaded velocity differs"
         );
     }
@@ -540,7 +540,7 @@ async fn stock_gguf_lora_velocity() -> Result<()> {
     let text = inputs.load_tensor("rect2x4.conditioning", &device).await?;
     let baseline = Transformer::load(root, device.clone())
         .await?
-        .velocity(&latents, &text, 0.73)
+        .velocity(&latents, &text, &[], 0.73)
         .await?;
     // Exercise both packed regions independently and the F32 projection rounded to BF16 at use.
     for scope in [
@@ -551,7 +551,7 @@ async fn stock_gguf_lora_velocity() -> Result<()> {
         let model =
             Transformer::load_for_training(root, device.clone(), TrainingWeights::Lora(lora::config(scope))).await?;
         lora::qualify(scope, model.parameters()?, &baseline, async || {
-            model.velocity(&latents, &text, 0.73).await
+            model.velocity(&latents, &text, &[], 0.73).await
         })
         .await?;
     }
@@ -563,15 +563,15 @@ async fn stock_gguf_lora_velocity() -> Result<()> {
                 "transformer_blocks.0.img_mlp.gate_layer",
                 "transformer_blocks.0.img_mlp.proj",
             ]
-            .map(str::to_owned)
-            .to_vec(),
+            .map(Box::<str>::from)
+            .into(),
             rank: 4,
             alpha: 8.,
         };
         let mut model = Transformer::load_for_training(root, device.clone(), TrainingWeights::Lora(adapters)).await?;
         model.set_activation_checkpointing(replayed)?;
         replay::trajectory(model.parameters()?, &device, async || {
-            let velocity = model.velocity(&latents, &text, 0.73).await?;
+            let velocity = model.velocity(&latents, &text, &[], 0.73).await?;
             let values = velocity.to_dtype(DType::F32).await?;
             let loss = values.mul(&values).await?.mean(.., false).await?;
             Ok((velocity, loss))
@@ -690,12 +690,12 @@ async fn check(device: Device) -> Result<()> {
     let text = inputs.load_tensor("rect2x4.conditioning", &device).await?;
     let (mut a, mut b) = (BTreeMap::new(), BTreeMap::new());
     actual
-        .velocity_observed(&latents, &text, 0.73, |n, t| {
+        .velocity_observed(&latents, &text, &[], 0.73, |n, t| {
             a.insert(n.into(), t.clone());
         })
         .await?;
     expected
-        .velocity_observed(&latents, &text, 0.73, |n, t| {
+        .velocity_observed(&latents, &text, &[], 0.73, |n, t| {
             b.insert(n.into(), t.clone());
         })
         .await?;
@@ -713,7 +713,7 @@ async fn check(device: Device) -> Result<()> {
     let mut pipeline = Pipeline::new(sources, device.clone(), ResidentOptions::default())?;
     let (mut live, mut loaded) = (None, 0);
     let output = pipeline
-        .generate_observed(
+        .generate(
             "A red cube.",
             latents,
             GenerateOptions {
@@ -786,7 +786,7 @@ async fn inference_loaders(device: Device, require_mmq: bool) -> Result<()> {
     let text = inputs.load_tensor("wide8x10.conditioning", &device).await?;
     let mut expected = BTreeMap::new();
     explicit
-        .velocity_observed(&latents, &text, 0.5, |name, tensor| {
+        .velocity_observed(&latents, &text, &[], 0.5, |name, tensor| {
             expected.insert(name.to_owned(), tensor.clone());
         })
         .await?;
@@ -859,7 +859,7 @@ async fn inference_loaders(device: Device, require_mmq: bool) -> Result<()> {
         .await?;
         let mut trace = BTreeMap::new();
         actual
-            .velocity_observed(&latents, &text, 0.5, |name, tensor| {
+            .velocity_observed(&latents, &text, &[], 0.5, |name, tensor| {
                 trace.insert(name.to_owned(), tensor.clone());
             })
             .await?;

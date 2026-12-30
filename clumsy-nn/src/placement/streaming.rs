@@ -38,25 +38,25 @@ use std::{
 
 #[derive(Clone, Debug, Serialize)]
 pub struct ResolvedCluster {
-    pub groups: Vec<String>,
+    pub groups: Box<[Rc<str>]>,
     pub capacity_bytes: u64,
     pub payload_bytes: u64,
 }
 #[derive(Clone, Debug, Serialize)]
 pub struct StreamingReport {
     pub placement: ResolvedPlacement,
-    pub resident_bytes: BTreeMap<String, u64>,
+    pub resident_bytes: BTreeMap<Box<str>, u64>,
     pub host_payload_bytes: u64,
     pub slots: usize,
     pub slot_allowance: Option<u64>,
-    pub clusters: Vec<ResolvedCluster>,
+    pub clusters: Box<[ResolvedCluster]>,
 }
 /// Aggregate admission and protection without replacing constituent group IDs.
 #[derive(Clone, Debug)]
 pub struct ExecutionCluster {
     // Read by the concurrent loader.
     group: ExecutionGroup,
-    members: Vec<ExecutionGroup>,
+    members: Box<[ExecutionGroup]>,
 }
 impl ExecutionCluster {
     pub fn groups(&self) -> &[ExecutionGroup] {
@@ -66,7 +66,7 @@ impl ExecutionCluster {
 #[derive(Clone, Debug)]
 pub struct StreamingPlan {
     pub report: StreamingReport,
-    pub clusters: Vec<ExecutionCluster>,
+    pub clusters: Box<[ExecutionCluster]>,
 }
 /// Ordered executable boundaries. A sequence may be packed together or split
 /// into its children; a Group is indivisible. The caller executes the leaves in
@@ -285,16 +285,16 @@ impl Placement {
         for (group, (owner, _)) in groups.iter().zip(policies.choices) {
             let id = runtime
                 .group_ids
-                .get(group.id.as_str())
+                .get(group.id.as_ref())
                 .with_context(|| format!("group {} has no logical execution handle", group.id))?;
             if !ids.contains(id) {
                 continue;
             }
-            let select = super::PlacementSelector::Group(group.id.clone());
+            let select = super::PlacementSelector::Group(group.id.as_ref().into());
             profile.rules.retain(|rule| rule.select != select);
             profile.rules.push(super::PlacementRule {
                 select,
-                compute: self.inner.owners[owner].id.clone(),
+                compute: self.inner.owners[owner].id.as_ref().into(),
                 residency: Residency::Streamed,
             });
         }
@@ -392,7 +392,7 @@ impl Placement {
         let mut runtime = self.inner.runtime.borrow_mut();
         let mut resident_bytes = BTreeMap::new();
         for (owner, value) in self.inner.owners.iter().enumerate() {
-            resident_bytes.insert(value.id.clone(), runtime.cache.protected_bytes[owner]);
+            resident_bytes.insert(value.id.as_ref().into(), runtime.cache.protected_bytes[owner]);
         }
         let (rolling_slots, slot_allowance) = match layout {
             Layout::Rolling { slots, .. } | Layout::Budgeted { slots, .. } => {
@@ -418,7 +418,7 @@ impl Placement {
                 .into_iter()
                 .collect();
             descriptions.push(ResolvedCluster {
-                groups: ids.iter().map(|&id| runtime.groups[id].name.to_string()).collect(),
+                groups: ids.iter().map(|&id| runtime.groups[id].name.clone()).collect(),
                 capacity_bytes: unit_bytes(&runtime.blocks, blocks.iter().copied())?,
                 payload_bytes: blocks
                     .iter()
@@ -463,9 +463,9 @@ impl Placement {
                 host_payload_bytes,
                 slots: rolling_slots.map_or(0, |(_, slots)| slots),
                 slot_allowance,
-                clusters: descriptions,
+                clusters: descriptions.into(),
             },
-            clusters,
+            clusters: clusters.into(),
         })
     }
 }

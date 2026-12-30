@@ -101,8 +101,7 @@ async fn native_overlap<B: GpuBackend>(
                 slot_bytes: 16,
                 slots_per_owner: 2,
             },
-        )
-        .await?;
+        )?;
         if copy_stream {
             loader.enable_copy_stream()?;
         }

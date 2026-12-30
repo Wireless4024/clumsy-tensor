@@ -261,7 +261,7 @@ impl WeightLoader {
     /// before resolve so its bounded slots replace whole-weight staging estimates.
     /// Buffer setup is synchronous; reads use the archive's application-owned runtime.
     #[cfg_attr(feature = "fastrace", fastrace::trace(name = "placement.loader.new"))]
-    pub async fn new(placement: Placement, options: LoadOptions) -> Result<Self> {
+    pub fn new(placement: Placement, options: LoadOptions) -> Result<Self> {
         options.check()?;
         clumsy_tensor::capture::reject("loading runtime setup inside capture")?;
         let identity = {
@@ -492,13 +492,13 @@ impl WeightLoader {
     /// Prepare one declared group, then use ordinary typed or erased execution.
     /// Input transfers and CPU numerical work use the same async Tensor APIs;
     /// the final GPU wait uses a recorded stream event, not device synchronization.
-    pub async fn execute<T>(
-        &self,
-        group: &ExecutionGroup,
-        inputs: &[Tensor],
-        run: impl AsyncFnOnce(&[Tensor]) -> Result<T>,
-    ) -> Result<T> {
-        group.execute_with(inputs, false, self.prepare(group), run).await
+    pub fn execute<'a, T: 'a>(
+        &'a self,
+        group: &'a ExecutionGroup,
+        inputs: &'a [Tensor],
+        run: impl AsyncFnOnce(&[Tensor]) -> Result<T> + 'a,
+    ) -> LocalBoxFuture<'a, Result<T>> {
+        group.execute_with(inputs, false, self.prepare(group), run)
     }
     /// Await the declared module group and run its usual forward boundary. An
     /// ungrouped container must schedule its children explicitly, not load them all.

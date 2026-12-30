@@ -509,21 +509,7 @@ pub(super) static ARCHITECTURE: Architecture = Architecture {
     },
     parse: |json| Ok(Config::from_json(json)?.into()),
 };
-impl From<Config> for TransformerConfig {
-    fn from(config: Config) -> Self {
-        Self::new(config, &ARCHITECTURE)
-    }
-}
-impl crate::ArchiveConfig for Config {
-    fn from_archive(source: &SourceArchive<'_>) -> Result<Self> {
-        ARCHITECTURE.read_config(source, Self::from_json)
-    }
-    #[cfg(feature = "ggml")]
-    fn from_gguf_archive(source: &clumsy_nn::GgufArchive<'_>) -> Result<Self> {
-        ARCHITECTURE.check_gguf(source)?;
-        gguf::config(source)
-    }
-}
+text::archive_config!(gguf::config);
 impl ModelConfig for Config {
     fn layer_count(&self) -> usize {
         self.attention.num_hidden_layers
@@ -666,8 +652,8 @@ impl TextModel for Model {
     }
 }
 impl TransformerModel for Model {
-    async fn forward(&self, tokens: &[U24], logits: Logits) -> Result<Tensor> {
-        self.forward_sequence(tokens, logits).await
+    fn forward(&self, tokens: &[U24], logits: Logits) -> impl Future<Output = Result<Tensor>> {
+        self.forward_sequence(tokens, logits)
     }
     async fn forward_prepared(&self, prompt: &PreparedPrompt, logits: Logits) -> Result<Tensor> {
         self.forward(
@@ -699,7 +685,7 @@ pub struct Model {
     replay_weights: bool,
     native_replay: bool,
     rotary_tables: Box<[(usize, Frequencies)]>,
-    global_factors: Option<Vec<f32>>,
+    global_factors: Option<Box<[f32]>>,
     rotary_slots: Box<[usize]>,
 }
 impl Model {
@@ -794,6 +780,7 @@ impl Model {
             .checked_mul(config.ple.hidden_size_per_layer_input)
             .context("PLE extent overflow")?;
         let (ple_embedding, ple_projection, ple_norm, ple_group) = variables
+            .clone()
             .with_group("ple", async |v| {
                 Ok((
                     TokenTable::load(
@@ -902,7 +889,7 @@ pub struct Cache {
     #[cfg(any(feature = "cuda", feature = "hip"))]
     replay: replay::DecodeReplay,
     state: LaneStorage,
-    producers: Vec<HistoryId>,
+    producers: Box<[HistoryId]>,
     feedback: Option<RecurrentId>,
     /// Epoch and input rows of the latest uncommitted verification.
     verified: Option<Verified>,
@@ -915,7 +902,7 @@ struct Verified {
 }
 replay::decoder_cache!(Cache);
 impl Model {
-    fn state_spec(&self, format: KvFormat) -> Result<(StateSpec, Vec<HistoryId>, Option<RecurrentId>)> {
+    fn state_spec(&self, format: KvFormat) -> Result<(StateSpec, Box<[HistoryId]>, Option<RecurrentId>)> {
         let c = &self.config;
         let mut spec = StateSpec::default();
         let mut producers = Vec::new();
@@ -958,7 +945,7 @@ impl Model {
                 device: self.device.clone(),
             }])
         });
-        Ok((spec, producers, feedback))
+        Ok((spec, producers.into(), feedback))
     }
 }
 impl TokenModel for Model {
@@ -983,8 +970,8 @@ impl TokenModel for Model {
     fn prepared_device(&self) -> Option<&Device> {
         Some(&self.device)
     }
-    async fn allocate_cache(&self, layout: CacheLayout) -> Result<Cache> {
-        self.allocate_cache_with_format(layout, self.kv_format).await
+    fn allocate_cache(&self, layout: CacheLayout) -> impl Future<Output = Result<Cache>> {
+        self.allocate_cache_with_format(layout, self.kv_format)
     }
     async fn allocate_cache_with_format(&self, layout: CacheLayout, format: KvFormat) -> Result<Cache> {
         let (spec, producers, feedback) = self.state_spec(format)?;
@@ -997,22 +984,25 @@ impl TokenModel for Model {
             verified: None,
         })
     }
-    async fn forward_batch(
+    fn forward_batch(
         &self,
         cache: &mut Cache,
         step: &DecoderStep<'_>,
         logits: crate::Logits,
         mut observe: Option<impl FnMut(String, &Tensor)>,
-    ) -> Result<Tensor> {
-        self.forward(step.lanes, Some(cache), logits, None, |name, tensor| {
+    ) -> impl Future<Output = Result<Tensor>> {
+        self.forward(step.lanes, Some(cache), logits, None, move |name, tensor| {
             if let Some(observe) = &mut observe {
                 observe(name.to_owned(), tensor);
             }
         })
-        .await
     }
     #[cfg(any(feature = "cuda", feature = "hip"))]
-    async fn forward_generated_token(&self, cache: &mut Cache, step: &DecoderStep<'_>) -> Result<Tensor> {
+    fn forward_generated_token(
+        &self,
+        cache: &mut Cache,
+        step: &DecoderStep<'_>,
+    ) -> impl Future<Output = Result<Tensor>> {
         self.forward(
             step.lanes,
             Some(cache),
@@ -1020,7 +1010,6 @@ impl TokenModel for Model {
             Some(Feedback::Generated(step)),
             |_, _| {},
         )
-        .await
     }
     fn draft_capacity(&self) -> usize {
         self.assistant.as_ref().map_or(0, |head| head.capacity)
@@ -1120,7 +1109,7 @@ impl Model {
         hidden = crate::input::merge_embeddings(hidden, lanes).await?;
         observe("embedding", &hidden);
         observe("lookup_ids", &ids);
-        model.placement.trim_evictable().await?;
+        model.placement.trim_evictable()?;
         let ple = model
             .ple_group
             .execute(&[hidden.clone(), ids], false, async |inputs| {
@@ -1148,7 +1137,7 @@ impl Model {
             })
             .await?;
         observe("ple", &ple);
-        model.placement.trim_evictable().await?;
+        model.placement.trim_evictable()?;
         let mut rotaries = Vec::with_capacity(self.rotary_tables.len());
         for (index, table) in &self.rotary_tables {
             let factors = if c.attention.local(*index) {
@@ -1295,14 +1284,14 @@ impl Model {
             }
             observe(&format!("layer.{index}"), &hidden);
             if trim {
-                model.placement.trim_evictable().await?;
+                model.placement.trim_evictable()?;
             }
         }
         let hidden = crate::decoder::select_rows(hidden, last, &model.device).await?;
         let hidden = model.norm.forward_single(&hidden).await?;
         observe("norm", &hidden);
         if trim {
-            model.placement.trim_evictable().await?;
+            model.placement.trim_evictable()?;
         }
         let mut logits = model.lm_head.forward_single(&hidden).await?;
         observe("head", &logits);
@@ -1319,7 +1308,7 @@ impl Model {
         }
         observe("logits", &logits);
         if trim {
-            model.placement.trim_evictable().await?;
+            model.placement.trim_evictable()?;
         }
         Ok((logits, hidden))
     }
@@ -1342,11 +1331,15 @@ async fn scale(input: &Tensor, scalar: f32) -> Result<Tensor> {
 }
 type PlacedLayer = crate::placed::PlacedLayer<Layer, Rc<weights::Import>>;
 impl PlacedLayer {
-    async fn load(variables: VarBuilder, c: &Config, index: usize, import: &Rc<weights::Import>) -> Result<Self> {
-        Self::new(variables, "decoder_layer", import.clone(), async |v, import| {
+    fn load(
+        variables: VarBuilder,
+        c: &Config,
+        index: usize,
+        import: &Rc<weights::Import>,
+    ) -> impl Future<Output = Result<Self>> {
+        Self::new(variables, "decoder_layer", import.clone(), async move |v, import| {
             Layer::build(v, c, index, import).await
         })
-        .await
     }
 
     /// Uncached suffix layers read a previous producer's K/V. Both sides of

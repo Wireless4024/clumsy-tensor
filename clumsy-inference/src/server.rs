@@ -1234,8 +1234,8 @@ async fn load_text_model(
     Ok((generator, receiver))
 }
 
-async fn body(request: Request<Incoming>) -> std::result::Result<hyper::body::Bytes, ApiError> {
-    body_limit(request, BODY_LIMIT).await
+fn body(request: Request<Incoming>) -> impl Future<Output = std::result::Result<hyper::body::Bytes, ApiError>> {
+    body_limit(request, BODY_LIMIT)
 }
 async fn body_limit(request: Request<Incoming>, limit: usize) -> std::result::Result<hyper::body::Bytes, ApiError> {
     clumsy_runtime::time::timeout(

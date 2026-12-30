@@ -36,7 +36,7 @@ async fn main() -> Result<()> {
     }
     let mut pipeline = Pipeline::new(sources, device, ResidentOptions::default())?;
     let rgba = pipeline
-        .generate_observed(&args[7], latents, options, |event| {
+        .generate(&args[7], latents, options, |event| {
             match event {
                 Event::Loaded {
                     phase, weight_bytes, ..

@@ -16,9 +16,9 @@ use clumsy_nn::resource::{
 pub enum WeightSource {
     Local(PathBuf),
     Hub {
-        repository: String,
-        filename: String,
-        revision: String,
+        repository: Box<str>,
+        filename: Box<str>,
+        revision: Box<str>,
     },
 }
 
@@ -179,7 +179,7 @@ impl Batch {
             ensure!(
                 !input.is_empty()
                     && input.len() <= config.backbone.max_position_embeddings
-                    && input.iter().all(|id| (id.get() as usize) < config.embedding.vocab_size),
+                    && crate::input::tokens_in_vocab(input, config.embedding.vocab_size),
                 "embedding sequence outside checkpoint bounds"
             );
         }
@@ -292,11 +292,11 @@ pub(super) async fn open_local(directory: &Path, weights: Option<&Path>) -> Resu
 }
 
 impl Config {
-    async fn open_weights(&self, path: &Path) -> Result<SourceArchive<'static>> {
+    fn open_weights(&self, path: &Path) -> impl Future<Output = Result<SourceArchive<'static>>> {
         crate::qwen::open_weights(
             path,
             #[cfg(feature = "ggml")]
-            |archive| {
+            move |archive| {
                 use crate::model::gguf::HeadGeometry;
                 self.backbone.geometry(&self.rope)?.check(
                     archive,
@@ -315,7 +315,6 @@ impl Config {
                 Ok(())
             },
         )
-        .await
     }
 }
 

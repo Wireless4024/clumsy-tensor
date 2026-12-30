@@ -172,7 +172,7 @@ impl Model {
             .load(
                 &policy,
                 admit,
-                async |placement| Self::declare(config, placement, device).await,
+                |placement| Self::declare(config, placement, device),
                 |model| &mut model.training,
             )
             .await
@@ -382,8 +382,13 @@ impl Model {
 
     /// Consume the complete Qwen assistant wrapper emitted by the speech text
     /// processor. Explicit language and voice names are case-insensitive.
-    pub async fn condition(&self, tokens: &[U24], voice: TokenizedVoice<'_>, language: &str) -> Result<Conditioning> {
-        self.condition_observed(tokens, voice, language, |_, _| {}).await
+    pub fn condition(
+        &self,
+        tokens: &[U24],
+        voice: TokenizedVoice<'_>,
+        language: &str,
+    ) -> impl Future<Output = Result<Conditioning>> {
+        self.condition_observed(tokens, voice, language, |_, _| {})
     }
     pub async fn condition_observed(
         &self,
@@ -476,8 +481,8 @@ impl Model {
         result
     }
 
-    pub async fn forward_talker(&self, input: &Tensor) -> Result<TalkerOutput> {
-        self.forward_talker_observed(input, |_, _| {}).await
+    pub fn forward_talker(&self, input: &Tensor) -> impl Future<Output = Result<TalkerOutput>> {
+        self.forward_talker_observed(input, |_, _| {})
     }
     pub async fn forward_talker_observed(
         &self,

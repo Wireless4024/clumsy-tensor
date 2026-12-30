@@ -709,7 +709,7 @@ async fn phase_host_denial_precedes_worker_release_and_artifact_acceptance() -> 
         report
             .phases
             .iter()
-            .map(|phase| phase.name.as_str())
+            .map(|phase| phase.name.as_ref())
             .collect::<Vec<_>>(),
         ["text_artifact", "return_to_text"]
     );

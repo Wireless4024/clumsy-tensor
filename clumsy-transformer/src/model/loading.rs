@@ -338,7 +338,7 @@ impl StreamingLoad<'_> {
             super::WeightSource::Disk => (0, false),
         };
         placement.stream_groups(&mut profile, groups)?;
-        let loader = clumsy_nn::WeightLoader::new(placement.clone(), transfer).await?;
+        let loader = clumsy_nn::WeightLoader::new(placement.clone(), transfer)?;
         loader.enable_copy_stream()?;
         let plan = plan(placement, &profile, streaming.slots)?;
         let admitted = preflight(placement, execution, &options.resident_policy(), state)?;
@@ -394,13 +394,13 @@ impl<'a> ResidentLoading<'a> {
     /// its bounded staging participates in admission; training stays mutable.
     /// Saved LoRA factors start a training load, and an inference load installs
     /// them frozen once its resident weights are ready.
-    pub(crate) async fn materialize(
+    pub(crate) fn materialize(
         &self,
         placement: &Placement,
         profile: Option<&PlacementProfile>,
         state: impl FnOnce() -> Result<crate::decoder::StateSpec>,
-    ) -> Result<Option<VarStore>> {
-        self.materialize_admitted(placement, profile, state, |_| Ok(())).await
+    ) -> impl Future<Output = Result<Option<VarStore>>> {
+        self.materialize_admitted(placement, profile, state, |_| Ok(()))
     }
     /// Additional caller-owned backing is admitted after resolution and the
     /// ordinary model check, before either loader reads weight payloads.
@@ -425,7 +425,7 @@ impl<'a> ResidentLoading<'a> {
         // Explicit lazy profiles use ordinary group acquisition. Concurrent
         // streaming instead owns preparation through materialize_streaming/rolling.
         let loader = if self.asynchronous && profile.fully_resident() {
-            Some(clumsy_nn::WeightLoader::new(placement.clone(), Default::default()).await?)
+            Some(clumsy_nn::WeightLoader::new(placement.clone(), Default::default())?)
         } else {
             None
         };
@@ -717,7 +717,7 @@ mod tests {
             bundle
                 .backings
                 .iter()
-                .filter(|backing| backing.name == "execution/transfer_staging")
+                .filter(|backing| backing.name.as_ref() == "execution/transfer_staging")
                 .map(|backing| backing.bytes)
                 .collect::<Vec<_>>(),
             if staging == 0 { vec![] } else { vec![staging] }

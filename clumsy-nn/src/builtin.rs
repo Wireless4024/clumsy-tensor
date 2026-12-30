@@ -119,8 +119,8 @@ where
     fn output_names() -> &'static [&'static str] {
         Op::OUTPUTS
     }
-    async fn forward_impl_t(&self, inputs: &Self::Parameters, _train: bool) -> Result<Tensor> {
-        clumsy_tensor::operation::invoke(self.op, inputs).await
+    fn forward_impl_t(&self, inputs: &Self::Parameters, _train: bool) -> impl Future<Output = Result<Tensor>> {
+        clumsy_tensor::operation::invoke(self.op, inputs)
     }
 }
 impl<Op, const N: usize> SerializableModule for TensorOp<Op, N>
@@ -220,8 +220,8 @@ impl<Op: Replay<N>, const N: usize> ModuleImpl for Recorded<Op, N> {
     fn output_names() -> &'static [&'static str] {
         Op::OUTPUTS
     }
-    async fn forward_impl_t(&self, inputs: &Self::Parameters, _train: bool) -> Result<Tensor> {
-        self.0.replay(inputs).await
+    fn forward_impl_t(&self, inputs: &Self::Parameters, _train: bool) -> impl Future<Output = Result<Tensor>> {
+        self.0.replay(inputs)
     }
 }
 impl<Op: Replay<N>, const N: usize> SerializableModule for Recorded<Op, N> {
@@ -352,8 +352,13 @@ impl Module for WithoutGrad {
     fn signature(&self) -> Signature {
         self.0.signature().clone()
     }
-    async fn forward_into(&self, inputs: &[Tensor], outputs: &mut Vec<Tensor>, train: bool) -> Result<()> {
-        clumsy_tensor::no_grad(async { self.0.forward_into(inputs, outputs, train).await }).await
+    fn forward_into(
+        &self,
+        inputs: &[Tensor],
+        outputs: &mut Vec<Tensor>,
+        train: bool,
+    ) -> impl Future<Output = Result<()>> {
+        clumsy_tensor::no_grad(self.0.forward_into(inputs, outputs, train))
     }
 }
 impl SerializableModule for WithoutGrad {

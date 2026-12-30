@@ -186,12 +186,7 @@ pub async fn causal_lm_loss(logits: &Tensor, labels: &[U24]) -> Result<Tensor> {
         "labels must align with all-token logits"
     );
     let vocab = logits.layout().dim(1);
-    ensure!(
-        labels
-            .iter()
-            .all(|id| id.get() == U24::MAX || (id.get() as usize) < vocab),
-        "label outside model vocabulary"
-    );
+    crate::input::validate_labels(labels, vocab)?;
     let targets = labels
         .iter()
         .skip(1)
@@ -703,7 +698,7 @@ impl LoadedModel {
 }
 impl AutoTransformerModel {
     /// Load an HF config directory or a self-describing native checkpoint.
-    pub async fn load(path: impl AsRef<Path>, device: Device, lanes: DecoderConfig) -> Result<Self> {
+    pub fn load(path: impl AsRef<Path>, device: Device, lanes: DecoderConfig) -> impl Future<Output = Result<Self>> {
         Self::load_with_options(
             path,
             device,
@@ -712,7 +707,6 @@ impl AutoTransformerModel {
                 ..Default::default()
             },
         )
-        .await
     }
     #[cfg_attr(feature = "fastrace", fastrace::trace(name = "model.load_path"))]
     pub async fn load_with_options(path: impl AsRef<Path>, device: Device, options: ModelLoadOptions) -> Result<Self> {
@@ -878,8 +872,8 @@ impl AutoTransformerModel {
             .context("model was not loaded for training")?
             .parameters())
     }
-    pub async fn forward(&self, tokens: &[U24], logits: Logits) -> Result<Tensor> {
-        TransformerModel::forward(self, tokens, logits).await
+    pub fn forward(&self, tokens: &[U24], logits: Logits) -> impl Future<Output = Result<Tensor>> {
+        TransformerModel::forward(self, tokens, logits)
     }
     /// Collect bounded successful append/full-forward geometry. Keep a clone of
     /// the handle to snapshot outside generation; preparation is excluded. The
@@ -1232,14 +1226,14 @@ impl AutoSession<'_> {
     pub fn set_enabled(&mut self, enabled: bool) {
         self.lanes.set_enabled(self.lane, enabled).expect("session lane");
     }
-    pub async fn download(&mut self) -> Result<()> {
-        self.lanes.download(self.lane).await
+    pub fn download(&mut self) -> impl Future<Output = Result<()>> {
+        self.lanes.download(self.lane)
     }
-    pub async fn offload(&mut self) -> Result<()> {
-        self.lanes.offload(self.lane).await
+    pub fn offload(&mut self) -> impl Future<Output = Result<()>> {
+        self.lanes.offload(self.lane)
     }
-    pub async fn restore(&mut self) -> Result<()> {
-        self.lanes.restore(self.lane).await
+    pub fn restore(&mut self) -> impl Future<Output = Result<()>> {
+        self.lanes.restore(self.lane)
     }
     pub fn evict_host(&mut self) -> Result<()> {
         self.lanes.evict_host(self.lane)

@@ -24,7 +24,7 @@ async fn configured(base: &Tensor, target: &str, budget: u64) -> Result<Placemen
         vec![PlacementOwner::new("cpu", Device::Cpu, budget)],
     )?;
     placement.configure_lora(&LoraConfig {
-        targets: vec![target.into()],
+        targets: Box::new([target.into()]),
         rank: 1,
         alpha: 1.,
     })?;
@@ -146,9 +146,13 @@ async fn root_linear_round_trips_unprefixed_factors() -> Result<()> {
         assert_eq!(storage(source).await?, storage(copy).await?);
     }
     let bundle = loaded.resource_bundle()?;
-    let backing = bundle.backings.iter().find(|b| b.name == "adapter/cpu").unwrap();
+    let backing = bundle
+        .backings
+        .iter()
+        .find(|b| b.name.as_ref() == "adapter/cpu")
+        .unwrap();
     assert_eq!(
-        backing.members.iter().map(|m| m.name.as_str()).collect::<Vec<_>>(),
+        backing.members.iter().map(|m| m.name.as_ref()).collect::<Vec<_>>(),
         ["lora.a.weight", "lora.b.weight"]
     );
     Ok(())
@@ -217,18 +221,18 @@ async fn saved_factors_install_frozen_beside_resident_weights() -> Result<()> {
     let adapters = bundle
         .components
         .iter()
-        .find(|component| component.name == "adapters")
+        .find(|component| component.name.as_ref() == "adapters")
         .expect("adapters component");
     let [backing] = adapters.backings[..] else {
         panic!("one owner holds the factors");
     };
     let backing = &bundle.backings[backing];
-    assert_eq!((backing.name.as_str(), backing.bytes), ("adapter/cpu", FACTOR_BYTES));
+    assert_eq!((backing.name.as_ref(), backing.bytes), ("adapter/cpu", FACTOR_BYTES));
     assert_eq!(
         backing
             .members
             .iter()
-            .map(|member| (member.name.as_str(), member.shape.as_slice(), member.payload_bytes))
+            .map(|member| (member.name.as_ref(), member.shape.as_ref(), member.payload_bytes))
             .collect::<Vec<_>>(),
         [
             ("encoder.readout.lora.a.weight", &[1, 32][..], 128),
@@ -302,7 +306,7 @@ async fn pointwise(device: &Device, kernel: &[usize]) -> Result<(Placement, Poin
         vec![PlacementOwner::new("owner", device.clone(), 1024)],
     )?;
     placement.configure_lora(&LoraConfig {
-        targets: vec!["proj".into()],
+        targets: Box::new(["proj".into()]),
         rank: 1,
         alpha: 2.,
     })?;
@@ -557,7 +561,7 @@ async fn merged_export_reports_each_weight_with_its_own_update() -> Result<()> {
         vec![PlacementOwner::new("cpu", Device::Cpu, 1 << 20)],
     )?;
     placement.configure_lora(&LoraConfig {
-        targets: layers.iter().map(|(scope, ..)| scope.to_string()).collect(),
+        targets: layers.iter().map(|(scope, ..)| Box::<str>::from(*scope)).collect(),
         rank: 1,
         alpha: 1.,
     })?;

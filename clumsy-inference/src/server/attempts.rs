@@ -172,7 +172,7 @@ impl<P: Payload> Table<P> {
             .borrow()
             .iter()
             .rev()
-            .find(|job| job.id.as_ref() == id && job.payload.model() == Some(&record.id))
+            .find(|job| job.id.as_ref() == id.as_ref() && job.payload.model() == Some(&record.id))
             .cloned()
     }
     pub fn find(&self, id: &str) -> Result<Rc<Attempt<P>>, ApiError> {

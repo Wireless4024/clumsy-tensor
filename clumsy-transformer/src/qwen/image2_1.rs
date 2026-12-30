@@ -70,9 +70,9 @@ fn system_prompt() -> String {
 
 /// Exact token IDs, including the system context consumed by the encoder.
 pub struct Prompt {
-    tokens: Vec<U24>,
+    tokens: Box<[U24]>,
     system_tokens: usize,
-    image_ranges: Vec<Range<usize>>,
+    image_ranges: Box<[Range<usize>]>,
 }
 impl Prompt {
     pub fn tokens(&self) -> &[U24] {
@@ -94,8 +94,8 @@ impl Prompt {
 /// Checkpoint tokenizer/template assets; loading does not acquire model weights.
 pub struct PromptProcessor {
     tokenizer: ChatTokenizer,
-    system: Vec<U24>,
-    media_tokens: Vec<u32>,
+    system: Box<[U24]>,
+    media_tokens: Box<[u32]>,
 }
 impl PromptProcessor {
     pub fn load(directory: impl AsRef<Path>) -> Result<Self> {
@@ -115,10 +115,10 @@ impl PromptProcessor {
                     .token_to_id(token)
                     .with_context(|| format!("Qwen-Image 2.1 tokenizer lacks {token}"))
             })
-            .collect::<Result<Vec<_>>>()?;
+            .collect::<Result<Box<[_]>>>()?;
         Ok(Self {
             tokenizer,
-            system,
+            system: system.into(),
             media_tokens,
         })
     }
@@ -145,9 +145,9 @@ impl PromptProcessor {
             "Qwen-Image text conditioning does not accept image/video tokens"
         );
         Ok(Prompt {
-            tokens,
+            tokens: tokens.into(),
             system_tokens: self.system.len(),
-            image_ranges: Vec::new(),
+            image_ranges: Box::default(),
         })
     }
     /// Expand ordered reference placeholders in the checkpoint's raw template
@@ -203,9 +203,9 @@ impl PromptProcessor {
         let (tokens, image_ranges) =
             crate::image::expand_placeholders(&tokens, image_id, visual_rows.iter().copied(), expanded, None);
         Ok(Prompt {
-            tokens,
+            tokens: tokens.into(),
             system_tokens: self.system.len(),
-            image_ranges,
+            image_ranges: image_ranges.into(),
         })
     }
 }
@@ -214,8 +214,8 @@ impl PromptProcessor {
 /// User-role delimiters and the assistant prefix remain in the sequence.
 pub struct TextConditioning {
     hidden_states: Tensor,
-    tokens: Vec<U24>,
-    image_ranges: Vec<Range<usize>>,
+    tokens: Box<[U24]>,
+    image_ranges: Box<[Range<usize>]>,
 }
 impl TextConditioning {
     pub fn hidden_states(&self) -> &Tensor {
@@ -305,7 +305,7 @@ pub(super) async fn encode_images_prompt(
 }
 
 async fn retain_conditioning(hidden: Tensor, prepared: Prompt) -> Result<TextConditioning> {
-    let tokens = prepared.conditioning_tokens().to_vec();
+    let tokens: Box<[_]> = prepared.conditioning_tokens().into();
     let hidden_states = hidden.narrow(0, prepared.system_tokens(), tokens.len())?.copy().await?;
     let image_ranges = prepared
         .image_ranges

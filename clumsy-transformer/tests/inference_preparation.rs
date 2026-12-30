@@ -802,10 +802,10 @@ async fn observed_joint_plan_reaches_actual_preparation_routes() -> Result<()> {
             route: WorkloadRoute::Append,
             all_logits: false,
             conditioned: false,
-            lanes: vec![WorkloadLane {
+            lanes: Box::new([WorkloadLane {
                 new_tokens: 8,
                 ..Default::default()
-            }],
+            }]),
         }],
         Some(SeedReservation {
             max_cases: NonZeroUsize::MIN,

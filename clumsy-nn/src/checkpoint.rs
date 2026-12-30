@@ -468,8 +468,8 @@ pub(crate) trait SavedValues {
     async fn saved(&mut self, name: &str) -> Result<&[u8]>;
 }
 impl SavedValues for SourceArchive<'_> {
-    async fn saved(&mut self, name: &str) -> Result<&[u8]> {
-        self.bytes(name).await
+    fn saved(&mut self, name: &str) -> impl Future<Output = Result<&[u8]>> {
+        self.bytes(name)
     }
 }
 /// Replace every value `store` may write with its saved bytes, once every value it may not

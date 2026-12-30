@@ -48,14 +48,16 @@ impl WhisperFrontend {
     pub fn log_mel(&self, waveform: &Tensor) -> impl Future<Output = Result<Tensor>> {
         self.log_mel_observed(waveform, |_, _| {})
     }
-    pub async fn log_mel_observed(&self, waveform: &Tensor, mut observe: impl FnMut(&str, &Tensor)) -> Result<Tensor> {
-        self.core
-            .extract_padded(waveform, MAX_SAMPLES, FEATURE_FRAMES, &mut observe)
-            .await
+    pub fn log_mel_observed(
+        &self,
+        waveform: &Tensor,
+        observe: impl FnMut(&str, &Tensor),
+    ) -> impl Future<Output = Result<Tensor>> {
+        self.core.extract_padded(waveform, MAX_SAMPLES, FEATURE_FRAMES, observe)
     }
     #[cfg(test)]
-    async fn extract(&self, audio: &Tensor, observe: &mut impl FnMut(&str, &Tensor)) -> Result<Tensor> {
-        self.core.extract(audio, observe).await
+    fn extract(&self, audio: &Tensor, observe: &mut impl FnMut(&str, &Tensor)) -> impl Future<Output = Result<Tensor>> {
+        self.core.extract(audio, observe)
     }
 }
 #[cfg(test)]

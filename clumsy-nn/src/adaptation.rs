@@ -36,7 +36,7 @@ use std::{
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct LoraBinding {
-    pub scope: String,
+    pub scope: Rc<str>,
     pub linear: LinearConfig,
     pub weight: Rc<str>,
     pub bias: Option<Rc<str>>,
@@ -47,16 +47,16 @@ pub struct LoraBinding {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct StateUse {
-    path: String,
-    lookup: String,
+    path: Rc<str>,
+    lookup: Rc<str>,
     name: Rc<str>,
     count: usize,
 }
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct StatePresence {
-    path: String,
-    lookup: String,
+    path: Rc<str>,
+    lookup: Rc<str>,
     name: Option<Rc<str>>,
 }
 
@@ -67,13 +67,13 @@ struct StatePresence {
 pub struct LoraPlan {
     version: u32,
     config: LoraConfig,
-    layers: Vec<LoraBinding>,
-    state: Vec<StateInfo>,
+    layers: Box<[LoraBinding]>,
+    state: Box<[StateInfo]>,
     aliases: crate::StateAliases,
-    metadata: Vec<String>,
-    absent_metadata: Vec<String>,
-    uses: Vec<StateUse>,
-    presence: Vec<StatePresence>,
+    metadata: Box<[Box<str>]>,
+    absent_metadata: Box<[Box<str>]>,
+    uses: Box<[StateUse]>,
+    presence: Box<[StatePresence]>,
 }
 impl LoraPlan {
     pub fn config(&self) -> &LoraConfig {
@@ -85,7 +85,7 @@ impl LoraPlan {
     pub fn retained_state(&self) -> &[StateInfo] {
         &self.state
     }
-    pub fn retained_metadata(&self) -> &[String] {
+    pub fn retained_metadata(&self) -> &[Box<str>] {
         &self.metadata
     }
     pub(crate) fn adapter_names(&self) -> BTreeSet<&str> {
@@ -98,13 +98,13 @@ impl LoraPlan {
         ensure!(self.version == 1, "unsupported LoRA plan version {}", self.version);
         ensure!(dtype == DType::F32, "automatic LoRA currently requires F32");
         self.config.check()?;
-        let targets: BTreeSet<_> = self.config.targets.iter().map(String::as_str).collect();
+        let targets: BTreeSet<_> = self.config.targets.iter().map(AsRef::as_ref).collect();
         ensure!(
             self.layers.len() == targets.len()
                 && self
                     .layers
                     .iter()
-                    .map(|layer| layer.scope.as_str())
+                    .map(|layer| layer.scope.as_ref())
                     .collect::<BTreeSet<_>>()
                     == targets,
             "LoRA bindings do not match the requested scopes"
@@ -167,7 +167,8 @@ impl LoraPlan {
                 "duplicate retained state use"
             );
             ensure!(
-                usage.lookup == usage.name.as_ref() || self.aliases.get(usage.lookup.as_str()) == Some(&usage.name),
+                usage.lookup.as_ref() == usage.name.as_ref()
+                    || self.aliases.get(usage.lookup.as_ref()) == Some(&usage.name),
                 "retained lookup alias mismatch for {}",
                 usage.lookup
             );
@@ -181,14 +182,15 @@ impl LoraPlan {
             if let Some(name) = &query.name {
                 ensure!(
                     state.contains_key(name.as_ref())
-                        && (query.lookup == name.as_ref() || self.aliases.get(query.lookup.as_str()) == Some(name)),
+                        && (query.lookup.as_ref() == name.as_ref()
+                            || self.aliases.get(query.lookup.as_ref()) == Some(name)),
                     "retained presence query mismatch"
                 );
             } else {
                 ensure!(
-                    !state.contains_key(query.lookup.as_str())
-                        && !self.aliases.contains_key(query.lookup.as_str())
-                        && !adapters.contains(query.lookup.as_str()),
+                    !state.contains_key(query.lookup.as_ref())
+                        && !self.aliases.contains_key(query.lookup.as_ref())
+                        && !adapters.contains(query.lookup.as_ref()),
                     "LoRA factors would change an absent-state construction query"
                 );
             }
@@ -248,8 +250,8 @@ impl LoraPlan {
         }
         for query in &self.presence {
             let name = aliases
-                .get(query.lookup.as_str())
-                .map_or(query.lookup.as_str(), AsRef::as_ref);
+                .get(query.lookup.as_ref())
+                .map_or(query.lookup.as_ref(), AsRef::as_ref);
             let actual = state
                 .iter()
                 .find(|info| info.name.as_ref() == name)
@@ -261,10 +263,16 @@ impl LoraPlan {
             );
         }
         for key in &self.metadata {
-            ensure!(metadata.contains_key(key), "missing retained model metadata {key}");
+            ensure!(
+                metadata.contains_key(key.as_ref()),
+                "missing retained model metadata {key}"
+            );
         }
         for key in &self.absent_metadata {
-            ensure!(!metadata.contains_key(key), "absent model metadata appeared: {key}");
+            ensure!(
+                !metadata.contains_key(key.as_ref()),
+                "absent model metadata appeared: {key}"
+            );
         }
         Ok(())
     }
@@ -293,7 +301,7 @@ impl LoraPlan {
             let value = source
                 .get_metadata(key)
                 .with_context(|| format!("missing retained model metadata {key}"))?;
-            output.put_metadata(key, value.as_ref())?;
+            output.put_metadata(key.as_ref(), value.as_ref())?;
         }
         Ok(())
     }
@@ -355,10 +363,10 @@ impl LoraPlan {
 #[derive(Default)]
 struct BuildReport {
     layers: BTreeMap<String, LoraBinding>,
-    uses: BTreeMap<(String, String, Rc<str>), usize>,
-    presence: BTreeMap<(String, String), Option<Rc<str>>>,
-    metadata: BTreeSet<String>,
-    absent_metadata: BTreeSet<String>,
+    uses: BTreeMap<(Rc<str>, Rc<str>, Rc<str>), usize>,
+    presence: BTreeMap<(Rc<str>, Rc<str>), Option<Rc<str>>>,
+    metadata: BTreeSet<Box<str>>,
+    absent_metadata: BTreeSet<Box<str>>,
 }
 pub(crate) struct BuildContext {
     store: VarStore,
@@ -388,7 +396,7 @@ impl BuildContext {
             .report
             .try_borrow_mut()
             .context("LoRA construction report is borrowed")?;
-        let count = report.uses.entry((path, lookup.into(), name)).or_default();
+        let count = report.uses.entry((path.into(), lookup.into(), name)).or_default();
         *count = count.checked_add(1).context("state use count overflow")?;
         Ok(())
     }
@@ -419,7 +427,7 @@ impl BuildContext {
             .report
             .try_borrow_mut()
             .context("LoRA construction report is borrowed")?;
-        if let Some(previous) = report.presence.insert((path, lookup.into()), name.clone()) {
+        if let Some(previous) = report.presence.insert((path.into(), lookup.into()), name.clone()) {
             ensure!(
                 previous == name,
                 "state presence changed during construction for {lookup}"
@@ -507,7 +515,7 @@ impl BuildContext {
             .chain(report.presence.keys().map(|(_, lookup)| lookup))
             .filter_map(|lookup| {
                 all_aliases
-                    .get_key_value(lookup.as_str())
+                    .get_key_value(lookup.as_ref())
                     .map(|(alias, target)| (alias.clone(), target.clone()))
             })
             .collect();

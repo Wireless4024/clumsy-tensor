@@ -141,7 +141,7 @@ impl Settings {
 #[serde(deny_unknown_fields)]
 pub(super) struct RequestSettings {
     #[schemars(extend("pattern" = "^[a-z0-9]+(-[a-z0-9]+)*$", "maxLength" = 64, "x-hidden" = true))]
-    pub profile: String,
+    pub profile: Box<str>,
     /// Omitted members inherit saved settings. Supplied objects replace that member.
     #[serde(default)]
     #[schemars(with = "Settings", title = "Speech settings", extend("x-group" = true))]
@@ -289,7 +289,7 @@ impl Profile {
             .filter(|entry| validate_id(&entry.file_name().to_string_lossy()).is_ok())
             .count();
         ensure!(count < MAX_VOICES, "saved voice limit ({MAX_VOICES}) reached");
-        let destination = voices.join(&metadata.id);
+        let destination = voices.join(metadata.id.as_ref());
         ensure!(
             fs::symlink_metadata(&destination).is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound),
             "voice ID already exists; choose a new ID"
@@ -335,26 +335,26 @@ pub(super) enum VoiceMode {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct VoiceMetadata {
-    pub format: String,
-    pub id: String,
-    pub name: String,
-    pub description: String,
-    pub input: String,
-    pub language: String,
+    pub format: Box<str>,
+    pub id: Box<str>,
+    pub name: Box<str>,
+    pub description: Box<str>,
+    pub input: Box<str>,
+    pub language: Box<str>,
     pub seed: u64,
     pub base: ModelIdentity,
     pub designer: ModelIdentity,
     pub mode: VoiceMode,
     pub preparation_version: u32,
     pub embedding_size: usize,
-    pub embedding_dtype: String,
+    pub embedding_dtype: Box<str>,
     pub sample_rate: u32,
     pub channels: usize,
     pub samples: usize,
 }
 impl VoiceMetadata {
     pub(super) fn validate(&self) -> Result<()> {
-        ensure!(self.format == VOICE_FORMAT, "unsupported saved voice format");
+        ensure!(self.format.as_ref() == VOICE_FORMAT, "unsupported saved voice format");
         validate_id(&self.id)?;
         bounded_text("voice name", &self.name, 128)?;
         bounded_text("voice description", &self.description, MAX_DESCRIPTION_BYTES)?;
@@ -369,7 +369,8 @@ impl VoiceMetadata {
             "unsupported voice preparation version"
         );
         ensure!(
-            (1..=PreparedSpeaker::MAX_DIMENSION).contains(&self.embedding_size) && self.embedding_dtype == "F32",
+            (1..=PreparedSpeaker::MAX_DIMENSION).contains(&self.embedding_size)
+                && self.embedding_dtype.as_ref() == "F32",
             "saved voice requires a bounded F32 speaker embedding"
         );
         ensure!(
@@ -409,7 +410,7 @@ fn read_voice_metadata(directory: &Path) -> Result<VoiceMetadata> {
             .context("parse saved voice metadata")?;
     metadata.validate()?;
     ensure!(
-        directory.file_name().and_then(|name| name.to_str()) == Some(metadata.id.as_str()),
+        directory.file_name().and_then(|name| name.to_str()) == Some(metadata.id.as_ref()),
         "saved voice ID does not match its directory"
     );
     Ok(metadata)

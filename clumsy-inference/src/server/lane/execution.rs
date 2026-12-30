@@ -198,8 +198,8 @@ impl Execution {
             .ok_or_else(|| ApiError::internal("retained checkpoint extent overflow"))?;
         let progress = self.state().progress.borrow().clone();
         let runtime = clumsy_runtime::Runtime::new().map_err(ApiError::internal)?;
-        self.on_device(runtime, selector, DeviceWork::Audio, async |device| {
-            work(device, retained, progress).await
+        self.on_device(runtime, selector, DeviceWork::Audio, |device| {
+            work(device, retained, progress)
         })
         .await
     }

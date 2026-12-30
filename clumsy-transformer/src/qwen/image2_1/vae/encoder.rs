@@ -72,8 +72,8 @@ async fn average_downsample(x: &Tensor, temporal: usize, spatial: usize) -> Resu
 }
 
 struct DownBlock {
-    name: String,
-    resnets: Vec<Residual>,
+    name: Box<str>,
+    resnets: Box<[Residual]>,
     downsample: Option<ObservedConv>,
     temporal: usize,
 }
@@ -91,8 +91,8 @@ impl DownBlock {
             );
         }
         Ok(Self {
-            name: v.prefix().to_owned(),
-            resnets,
+            name: v.prefix().into(),
+            resnets: resnets.into(),
             downsample: if downsample {
                 Some(
                     ObservedConv::load_with_config(
@@ -138,7 +138,7 @@ pub struct Encoder {
     placement: Placement,
     training: Option<clumsy_nn::VarStore>,
     input: ObservedConv,
-    down: Vec<DownBlock>,
+    down: Box<[DownBlock]>,
     mid_before: Residual,
     attention: Attention,
     mid_after: Residual,
@@ -162,6 +162,7 @@ impl Encoder {
         let widest = extent(&[width, 8])?;
         ensure!(width > 0, "VAE encoder needs a positive channel width");
         let (input, norm, output, quant) = v
+            .clone()
             .with_group("input_output", async |v| {
                 Ok((
                     ObservedConv::load(v.pp("encoder.conv_in"), 4, width, 3).await?,
@@ -177,7 +178,7 @@ impl Encoder {
         for i in 0..5 {
             down.push(
                 v.pp(format!("encoder.down_blocks.{i}"))
-                    .with_group("downsample_block", async |v| {
+                    .with_group("downsample_block", |v| {
                         DownBlock::load(
                             v,
                             width * widths[i],
@@ -185,7 +186,6 @@ impl Encoder {
                             i < 4,
                             if (1..4).contains(&i) { 2 } else { 1 },
                         )
-                        .await
                     })
                     .await?,
             );
@@ -206,7 +206,7 @@ impl Encoder {
             placement,
             training: None,
             input,
-            down,
+            down: down.into(),
             mid_before,
             attention,
             mid_after,
@@ -219,11 +219,8 @@ impl Encoder {
     /// normalized BF16 posterior-mode latents `[64,H/16,W/16]`. Both sides must
     /// be positive multiples of sixteen. RGBA normalization uses F32 `2*x-1`
     /// before conversion to BF16; alpha remains a separate input channel.
-    pub async fn encode(&self, rgba: &Tensor) -> Result<Tensor> {
-        self.encode_with_options(rgba, AttentionOptions::default()).await
-    }
-    pub async fn encode_with_options(&self, rgba: &Tensor, options: AttentionOptions) -> Result<Tensor> {
-        self.encode_observed(rgba, options, |_, _| {}).await
+    pub fn encode(&self, rgba: &Tensor, options: AttentionOptions) -> impl Future<Output = Result<Tensor>> {
+        self.encode_observed(rgba, options, |_, _| {})
     }
     /// Observe CHW intermediates, including BF16 `normalized` input,
     /// `posterior_mode` before latent normalization, and `normalized_latents`.

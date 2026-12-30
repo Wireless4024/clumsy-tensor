@@ -214,8 +214,8 @@ impl Placement {
                 .map(|&entry| {
                     let entry = &runtime.entries[entry];
                     Member {
-                        name: entry.info.name.to_string(),
-                        shape: entry.info.shape.clone(),
+                        name: entry.info.name.as_ref().into(),
+                        shape: entry.info.shape.as_slice().into(),
                         dtype: entry.info.dtype,
                         encoding: entry.info.encoding,
                         payload_bytes: entry.source.len() as u64,
@@ -265,8 +265,8 @@ impl Placement {
                     let payload_bytes = crate::resource::bytes(4, &shape)?;
                     bytes = crate::resource::add(&[bytes, payload_bytes])?;
                     members.push(Member {
-                        name,
-                        shape: shape.to_vec(),
+                        name: name.into(),
+                        shape: shape.into(),
                         dtype: DType::F32,
                         encoding: None,
                         payload_bytes,
@@ -276,7 +276,7 @@ impl Placement {
                     continue;
                 }
                 let id = bundle.backing(format!("adapter/{}", owner.id), Arena::on(&owner.device)?, bytes);
-                bundle.backings[id].members = members;
+                bundle.backings[id].members = members.into();
                 if setup.materialized()
                     && let Some(live) = &mut live
                 {

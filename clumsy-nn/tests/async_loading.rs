@@ -168,14 +168,7 @@ async fn resident_backward(device: Device, label: &str) -> Result<()> {
     let f = Fixture::new(label)?;
     let p = f.placement(device, 48).await?;
     let expert = Expert::new(p.builder(DType::F32)?.pp("expert"), 2).await?;
-    let loader = (WeightLoader::new(
-        p.clone(),
-        LoadOptions {
-            slot_bytes: 16,
-            slots_per_owner: 2,
-        },
-    ))
-    .await?;
+    let loader = configure_loader(&p, 16, 2)?;
     p.resolve(None)?;
     assert!(p.materialize_training().await.is_err());
     assert_eq!(p.stats()?.source.payload_bytes, 0);
@@ -195,14 +188,7 @@ async fn resident_backward(device: Device, label: &str) -> Result<()> {
     assert_eq!(p.stats()?.source.payload_bytes, 48);
     let p = f.placement(Device::Cpu, 48).await?;
     let expert = Expert::new(p.builder(DType::F32)?.pp("expert"), 2).await?;
-    let loader = (WeightLoader::new(
-        p.clone(),
-        LoadOptions {
-            slot_bytes: 16,
-            slots_per_owner: 2,
-        },
-    ))
-    .await?;
+    let loader = configure_loader(&p, 16, 2)?;
     p.resolve(Some(&profile(32)))?;
     assert!((loader.forward_single(&expert, &x)).await.is_err());
     assert_eq!(p.stats()?.source.payload_bytes, 0);
@@ -227,7 +213,7 @@ fn hip_resident_loader_backward() -> Result<()> {
     run(resident_backward(device, "resident-backward-hip"))
 }
 
-async fn loader(p: &Placement, bytes: usize, slots: usize) -> Result<WeightLoader> {
+fn configure_loader(p: &Placement, bytes: usize, slots: usize) -> Result<WeightLoader> {
     WeightLoader::new(
         p.clone(),
         LoadOptions {
@@ -235,7 +221,6 @@ async fn loader(p: &Placement, bytes: usize, slots: usize) -> Result<WeightLoade
             slots_per_owner: slots,
         },
     )
-    .await
 }
 fn poll_pending<T>(future: std::pin::Pin<&mut impl Future<Output = T>>) {
     assert!(future.poll(&mut Context::from_waker(Waker::noop())).is_pending());
@@ -799,14 +784,7 @@ fn asymmetric_clusters_reuse_maximum_capacity_without_reading_padding() -> Resul
             layers.push(layer);
         }
         let _base = linear(2, 2, vb.pp("other.layer0")).await?;
-        WeightLoader::new(
-            p.clone(),
-            LoadOptions {
-                slot_bytes: 16,
-                slots_per_owner: 2,
-            },
-        )
-        .await?;
+        configure_loader(&p, 16, 2)?;
         let plan = p.resolve_rolling(&rolling_profile(), &groups, 2, &[2, 1])?;
         assert_eq!(
             plan.report.clusters.iter().map(|c| c.payload_bytes).collect::<Vec<_>>(),
@@ -914,14 +892,7 @@ fn budgeted_groups_fill_three_layers_and_descend_only_at_declared_boundaries() -
             let p = f.placement(Device::Cpu, budget).await?;
             let (layers, groups) = decoder_layers(&p, 12).await?;
             let _base = linear(2, 2, p.builder(DType::F32)?.pp("other.layer0")).await?;
-            WeightLoader::new(
-                p.clone(),
-                LoadOptions {
-                    slot_bytes: 16,
-                    slots_per_owner: 2,
-                },
-            )
-            .await?;
+            configure_loader(&p, 16, 2)?;
             let units = groups
                 .chunks(4)
                 .map(|layers| {
@@ -1052,7 +1023,7 @@ fn rolling_shared_backing_does_not_consume_duplicate_slots() -> Result<()> {
                 groups.push(group);
                 weights.push(weight);
             }
-            loader(&p, 16, 2).await?;
+            configure_loader(&p, 16, 2)?;
             let plan = p.resolve_rolling(&rolling_profile(), &groups, 2, &[1])?;
             assert_eq!(plan.report.resident_bytes["compute"], if protected { 16 } else { 0 });
             assert!(
@@ -1108,14 +1079,7 @@ fn shared_unit_admission_regression() -> Result<()> {
             groups.push(vec![group]);
             weights.push((shared, private));
         }
-        let loader = (WeightLoader::new(
-            p.clone(),
-            LoadOptions {
-                slot_bytes: 16,
-                slots_per_owner: 2,
-            },
-        ))
-        .await?;
+        let loader = configure_loader(&p, 16, 2)?;
         let plan = p.resolve_clusters(&profile(32), &groups)?;
         for index in [0, 1, 0] {
             let prepared = (loader.prepare_cluster(&plan.clusters[index])).await?;
@@ -1152,14 +1116,7 @@ fn whole_expert_lru_hits_and_one_slot_demand_make_progress() -> Result<()> {
         let f = Fixture::new("whole-experts")?;
         let p = f.placement(Device::Cpu, 64).await?;
         let (layers, groups) = decoder_layers(&p, 3).await?;
-        let loader = (WeightLoader::new(
-            p.clone(),
-            LoadOptions {
-                slot_bytes: 16,
-                slots_per_owner: 2,
-            },
-        ))
-        .await?;
+        let loader = configure_loader(&p, 16, 2)?;
         let plan = p.resolve_clusters(&profile(32), &groups.into_iter().map(|g| vec![g]).collect::<Vec<_>>())?;
         assert_eq!(plan.report.placement.blocks.len(), 3);
         for i in [0, 1, 0, 2] {
@@ -1186,14 +1143,7 @@ fn whole_expert_lru_hits_and_one_slot_demand_make_progress() -> Result<()> {
         );
         let p = f.placement(Device::Cpu, 32).await?;
         let (layers, groups) = decoder_layers(&p, 3).await?;
-        (WeightLoader::new(
-            p.clone(),
-            LoadOptions {
-                slot_bytes: 16,
-                slots_per_owner: 2,
-            },
-        ))
-        .await?;
+        configure_loader(&p, 16, 2)?;
         let plan = p.resolve_clusters(&profile(32), &groups.into_iter().map(|g| vec![g]).collect::<Vec<_>>())?;
         let output = plan
             .run(input()?, false, async |i, x| layers[i].forward_single(&x).await)
@@ -1214,19 +1164,12 @@ fn selective_pairs_exchange_while_the_eight_resident_layers_stay_loaded() -> Res
         let mut profile = PlacementProfile::default();
         for i in [0, 1, 5, 6] {
             profile.rules.push(PlacementRule {
-                select: PlacementSelector::Group(format!("expert.layer{i}")),
+                select: PlacementSelector::Group(format!("expert.layer{i}").into()),
                 compute: "compute".into(),
                 residency: Residency::Streamed,
             });
         }
-        WeightLoader::new(
-            p.clone(),
-            LoadOptions {
-                slot_bytes: 32,
-                slots_per_owner: 2,
-            },
-        )
-        .await?;
+        configure_loader(&p, 32, 2)?;
         let ranges = [0..2, 2..5, 5..7, 7..12];
         let plan = p.resolve_clusters(
             &profile,
@@ -1275,7 +1218,7 @@ fn rolling_lookahead_does_not_wait_for_next_io_before_current_execution() -> Res
         let f = Fixture::new("rolling-lookahead")?;
         let p = f.placement(Device::Cpu, 256).await?;
         let (_layers, groups) = decoder_layers(&p, 4).await?;
-        let loader = loader(&p, 16, 2).await?;
+        let loader = configure_loader(&p, 16, 2)?;
         let plan = p.resolve_rolling(&profile(32), &groups, 2, &[2, 1])?;
         loader.prepare_cluster(&plan.clusters[0]).await?.finish().await?;
         let executed = Cell::new(0);
@@ -1310,7 +1253,7 @@ async fn model_contract(device: Device, label: &str, copy_stream: bool) -> Resul
     let vb = p.builder(DType::F32)?;
     let expert = Expert::new(vb.pp("expert"), 10).await?;
     let other = Expert::new(vb.pp("other"), 1).await?;
-    let loader = loader(&p, 16, 4).await?;
+    let loader = configure_loader(&p, 16, 4)?;
     if copy_stream {
         loader.enable_copy_stream()?;
     }
@@ -1388,7 +1331,7 @@ async fn model_contract(device: Device, label: &str, copy_stream: bool) -> Resul
     assert_eq!(loader.stats()?.staging_bytes, [64]);
     assert_eq!(loader.stats()?.copy_streams, [expected_copy]);
     assert!(loader.enable_copy_stream().is_err());
-    p.trim_evictable().await?;
+    p.trim_evictable()?;
     assert_eq!(p.stats()?.cache.allocated_bytes, [0]);
     println!(
         "MODEL_LOADING_PASS {label}: twenty weights, four reused slots, one canonical read per member, complete-group publication and typed/erased parity"
@@ -1429,7 +1372,7 @@ async fn pipelined_staging_contention(device: Device, label: &str) -> Result<()>
                 .await?,
         );
     }
-    let loader = loader(&p, 8, 2).await?;
+    let loader = configure_loader(&p, 8, 2)?;
     p.resolve(Some(&profile(16)))?;
     let mut first = Box::pin(loader.acquire(&weights[0]));
     poll_pending(first.as_mut());
@@ -1473,7 +1416,7 @@ fn cancellation_releases_reservations_but_forgetting_keeps_them() -> Result<()> 
             let f = Fixture::new(label)?;
             let p = f.placement(Device::Cpu, budget).await?;
             let expert = Expert::new(p.builder(DType::F32)?.pp("expert"), 10).await?;
-            let loader = loader(&p, 16, 4).await?;
+            let loader = configure_loader(&p, 16, 4)?;
             p.resolve(Some(&PlacementProfile {
                 weight_blocks: block_bytes.map(|bytes: u64| clumsy_nn::WeightBlocks::Fixed(bytes.try_into().unwrap())),
                 ..profile(64)
@@ -1542,7 +1485,7 @@ fn direct_load_returns_interleaved_leases_on_success_or_cancellation() -> Result
                 request.await?.finish().await?;
             }
             assert_eq!(p.stats()?.active_leases, 0);
-            p.trim_evictable().await?;
+            p.trim_evictable()?;
             assert_eq!(p.stats()?.cache.allocated_bytes, [0]);
         }
         Ok(())
@@ -1556,7 +1499,7 @@ fn truncated_sources_fail_all_waiters_without_publication() -> Result<()> {
         let f = Fixture::new("truncated-waiters")?;
         let p = f.placement(Device::Cpu, 240).await?;
         let expert = Expert::new(p.builder(DType::F32)?.pp("expert"), 10).await?;
-        let loader = loader(&p, 16, 4).await?;
+        let loader = configure_loader(&p, 16, 4)?;
         p.resolve(Some(&profile(64)))?;
         let mut a = Box::pin(loader.acquire(expert.layers[0].weight()));
         let mut b = Box::pin(loader.acquire(expert.layers[0].weight()));
@@ -1591,7 +1534,7 @@ fn different_groups_share_one_canonical_weight_and_private_members() -> Result<(
                 .with_bindings(&BTreeMap::from([("weight".into(), "expert.layer0.weight".into())]))?,
         )
         .await?;
-        let loader = loader(&p, 16, 3).await?;
+        let loader = configure_loader(&p, 16, 3)?;
         p.resolve(Some(&profile(48)))?;
         let mut x = Box::pin(loader.acquire(a.weight()));
         let mut y = Box::pin(loader.acquire(b.weight()));
@@ -1620,48 +1563,21 @@ fn unsupported_setup_and_whole_group_budgets_fail_before_payload() -> Result<()>
             let p = f.placement(Device::Cpu, 32).await?;
             let _ = linear(2, 2, p.builder(DType::F32)?.pp("other.layer0")).await?;
             if loader_first {
-                loader(&p, 16, 2).await?;
+                configure_loader(&p, 16, 2)?;
                 assert!(p.resolve(Some(&partial)).is_err());
             } else {
                 // One byte is a valid LRU ceiling, not a complete retained source.
                 p.resolve(Some(&partial))?;
-                assert!(loader(&p, 16, 2).await.is_err());
+                assert!(configure_loader(&p, 16, 2).is_err());
                 assert!(p.loading_stats()?.is_none());
             }
             assert_eq!(p.stats()?.source.payload_bytes, 0);
         }
         let p = f.placement(Device::Cpu, 240).await?;
         let _ = Expert::new(p.builder(DType::F32)?.pp("expert"), 10).await?;
-        assert!(
-            (WeightLoader::new(
-                p.clone(),
-                LoadOptions {
-                    slot_bytes: 0,
-                    slots_per_owner: 4
-                }
-            ))
-            .await
-            .is_err()
-        );
-        let loader = (WeightLoader::new(
-            p.clone(),
-            LoadOptions {
-                slot_bytes: 16,
-                slots_per_owner: 4,
-            },
-        ))
-        .await?;
-        assert!(
-            (WeightLoader::new(
-                p.clone(),
-                LoadOptions {
-                    slot_bytes: 16,
-                    slots_per_owner: 4
-                }
-            ))
-            .await
-            .is_err()
-        );
+        assert!(configure_loader(&p, 0, 4).is_err());
+        let loader = configure_loader(&p, 16, 4)?;
+        assert!(configure_loader(&p, 16, 4).is_err());
         assert!(p.resolve(Some(&profile(63))).is_err());
         assert_eq!(p.stats()?.source.payload_bytes, 0);
         p.resolve(Some(&profile(64)))?;
@@ -1679,14 +1595,7 @@ fn unsupported_setup_and_whole_group_budgets_fail_before_payload() -> Result<()>
         let mut host = profile(64);
         host.host_cache_bytes = 64;
         other.resolve(Some(&host))?;
-        let retained = (WeightLoader::new(
-            other.clone(),
-            LoadOptions {
-                slot_bytes: 16,
-                slots_per_owner: 4,
-            },
-        ))
-        .await?;
+        let retained = configure_loader(&other, 16, 4)?;
         (retained.materialize_host()).await?;
         assert_eq!(
             (retained.forward_single(&layer, &input()?)).await?.as_slice::<f32>()?,
@@ -1708,14 +1617,7 @@ fn cancelling_queued_reads_releases_destinations_and_allows_retry() -> Result<()
         let f = Fixture::new("queued-cancel")?;
         let p = f.placement(Device::Cpu, 240).await?;
         let expert = Expert::new(p.builder(DType::F32)?.pp("expert"), 10).await?;
-        let loader = (WeightLoader::new(
-            p.clone(),
-            LoadOptions {
-                slot_bytes: 16,
-                slots_per_owner: 4,
-            },
-        ))
-        .await?;
+        let loader = configure_loader(&p, 16, 4)?;
         p.resolve(Some(&profile(64)))?;
         let mut request = Box::pin(loader.acquire(expert.layers[0].weight()));
         poll_pending(request.as_mut());
@@ -1746,20 +1648,13 @@ fn shared_file_keys_survive_path_replacement_and_detect_source_truncation() -> R
             )?;
             fs::write(f.root.join(format!("part{i}.safetensors")), b"not the opened archive")?;
         }
-        let loader = (WeightLoader::new(
-            p.clone(),
-            LoadOptions {
-                slot_bytes: 16,
-                slots_per_owner: 4,
-            },
-        ))
-        .await?;
+        let loader = configure_loader(&p, 16, 4)?;
         p.resolve(Some(&profile(64)))?;
         assert_eq!(
             (loader.forward_single(&expert, &input()?)).await?.as_slice::<f32>()?,
             [165., 220.]
         );
-        p.trim_evictable().await?;
+        p.trim_evictable()?;
         fs::OpenOptions::new()
             .write(true)
             .open(f.root.join("retained0.safetensors"))?
@@ -1793,14 +1688,7 @@ async fn encoded_contract(device: Device, label: &str, copy_stream: bool) -> Res
     )?;
     p.declare_leading_region("expert.weight", &store.info()[0], 1..2, &[2, 32])?;
     let layer = linear_b(32, 2, false, p.builder(DType::BF16)?.pp("expert")).await?;
-    let loader = (WeightLoader::new(
-        p.clone(),
-        LoadOptions {
-            slot_bytes: 34,
-            slots_per_owner: 1,
-        },
-    ))
-    .await?;
+    let loader = configure_loader(&p, 34, 1)?;
     if copy_stream {
         loader.enable_copy_stream()?;
     }
@@ -1888,14 +1776,7 @@ async fn invalid_q8(device: Device, label: &str, copy_stream: bool) -> Result<()
         vec![PlacementOwner::new("compute", device, 68)],
     )?;
     let layer = linear_b(32, 2, false, p.builder(DType::F32)?.pp("expert")).await?;
-    let loader = (WeightLoader::new(
-        p.clone(),
-        LoadOptions {
-            slot_bytes: 34,
-            slots_per_owner: 1,
-        },
-    ))
-    .await?;
+    let loader = configure_loader(&p, 34, 1)?;
     if copy_stream {
         loader.enable_copy_stream()?;
     }
@@ -1930,14 +1811,7 @@ async fn empty_contract(device: Device, label: &str, copy_stream: bool) -> Resul
         vec![PlacementOwner::new("compute", device, 0)],
     )?;
     let layer = linear_b(2, 0, false, p.builder(DType::F32)?.pp("empty")).await?;
-    let loader = (WeightLoader::new(
-        p.clone(),
-        LoadOptions {
-            slot_bytes: 1,
-            slots_per_owner: 1,
-        },
-    ))
-    .await?;
+    let loader = configure_loader(&p, 1, 1)?;
     if copy_stream {
         loader.enable_copy_stream()?;
     }
@@ -1989,7 +1863,7 @@ fn canonical_sources_do_not_share_replicas_between_execution_owners() -> Result<
                 ("bias".into(), "expert.layer0.bias".into()),
             ]);
             let b = linear(2, 2, vb.pp("other.layer0").with_bindings(&bindings)?).await?;
-            let loader = loader(&p, 16, 2).await?;
+            let loader = configure_loader(&p, 16, 2)?;
             let mut map = profile(64);
             map.rules.push(PlacementRule {
                 select: PlacementSelector::Group("other.layer0".into()),
@@ -2075,14 +1949,7 @@ fn cuda_rolling_large_sources_overlap_fixture() -> Result<()> {
                 groups.push(group);
                 weights.push(weight);
             }
-            let loader = (WeightLoader::new(
-                p.clone(),
-                LoadOptions {
-                    slot_bytes: 1 << 20,
-                    slots_per_owner: 2,
-                },
-            ))
-            .await?;
+            let loader = configure_loader(&p, 1 << 20, 2)?;
             loader.enable_copy_stream()?;
             let mut profile = rolling_profile();
             profile.host_cache_bytes = if retained { (3 * bytes) as u64 } else { 0 };
@@ -2113,7 +1980,7 @@ async fn prefetch_with_completion_policy(device: Device, label: &str) -> Result<
     let fixture = Fixture::new(label)?;
     let placement = fixture.placement(device, 24).await?;
     let layer = linear(2, 2, placement.builder(DType::F32)?.pp("other.layer0")).await?;
-    let loader = loader(&placement, 16, 2).await?;
+    let loader = configure_loader(&placement, 16, 2)?;
     loader.enable_copy_stream()?;
     placement.resolve(Some(&profile(32)))?;
     for _ in 0..2 {
@@ -2132,7 +1999,7 @@ async fn prefetch_with_completion_policy(device: Device, label: &str) -> Result<
         assert_eq!(stats.copy_streams, [true]);
         assert_eq!(placement.stats()?.active_leases, 0);
         assert!(placement.stats()?.cache.peak_allocated_bytes[0] <= 24);
-        placement.trim_evictable().await?;
+        placement.trim_evictable()?;
     }
     Ok(())
 }
@@ -2208,7 +2075,7 @@ async fn cancel_submitted_upload<B: clumsy_gpu_driver::GpuBackend>(
     let f = Fixture::new(label)?;
     let p = f.placement(device, 24).await?;
     let layer = linear(2, 2, p.builder(DType::F32)?.pp("other.layer0")).await?;
-    let loader = loader(&p, 16, 2).await?;
+    let loader = configure_loader(&p, 16, 2)?;
     p.resolve(Some(&profile(32)))?;
     let mut request = Box::pin(loader.acquire(layer.weight()));
     poll_pending(request.as_mut());
@@ -2390,14 +2257,7 @@ fn failed_group_completion_retains_failure_and_prevents_eviction() -> Result<()>
                 let layer = linear(2, 2, p.builder(DType::F32)?.pp("other.layer0")).await?;
                 let group = ModuleImpl::execution_group(&layer).unwrap();
                 let second = linear(2, 2, p.builder(DType::F32)?.pp("expert.layer0")).await?;
-                let loader = WeightLoader::new(
-                    p.clone(),
-                    LoadOptions {
-                        slot_bytes: 16,
-                        slots_per_owner: 2,
-                    },
-                )
-                .await?;
+                let loader = configure_loader(&p, 16, 2)?;
                 p.resolve(Some(&profile(32)))?;
                 let result = if groups == 1 {
                     loader
@@ -2424,7 +2284,7 @@ fn failed_group_completion_retains_failure_and_prevents_eviction() -> Result<()>
                 assert!(result.is_err());
                 assert!(p.stats()?.failure.is_some());
                 assert_eq!(p.stats()?.active_leases, groups);
-                assert!(p.trim_evictable().await.is_err());
+                assert!(p.trim_evictable().is_err());
                 assert!(loader.acquire(layer.weight()).await.is_err());
             }
             // Drop a failed lease while another direct load holds the store.

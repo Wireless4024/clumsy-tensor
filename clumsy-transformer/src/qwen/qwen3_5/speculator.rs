@@ -35,8 +35,8 @@ use clumsy_tensor::operation::shape;
 pub(super) type Speculator = DraftHead<Mtp>;
 
 impl Speculator {
-    pub(super) async fn attach(metadata: HeadMetadata, root: &VarBuilder, c: &Config) -> Result<Self> {
-        metadata.attach(root, c, c.embedding.hidden_size, async |v, required| {
+    pub(super) fn attach(metadata: HeadMetadata, root: &VarBuilder, c: &Config) -> impl Future<Output = Result<Self>> {
+        metadata.attach(root, c, c.embedding.hidden_size, async move |v, required| {
             let Some(kind) = Mtp::target_layer(c) else {
                 ensure!(
                     !required,
@@ -49,7 +49,7 @@ impl Speculator {
                 return Ok(None);
             }
             Ok(Some(Mtp::load(v, c, kind).await?))
-        }).await
+        })
     }
     pub(super) fn mtp(&self) -> Option<&Mtp> {
         if let Self::Mtp(head, _) = self {
@@ -175,7 +175,7 @@ impl Speculator {
             Self::Dspark(head) => {
                 self.catch_up(model, cache, step, lane).await?;
                 let ids = model.dspark_proposals(head, cache, step, count).await?;
-                model.placement.trim_evictable().await?;
+                model.placement.trim_evictable()?;
                 ids
             }
             Self::Mtp(head, _) => {

@@ -36,7 +36,7 @@ fn unknown() -> ApiError {
 }
 
 pub(super) fn entries(controller: &Controller) -> Vec<Value> {
-    let mut rows: BTreeMap<String, Value> = controller
+    let mut rows: BTreeMap<Box<str>, Value> = controller
         .models
         .borrow()
         .list()
@@ -101,7 +101,7 @@ pub(super) fn entries(controller: &Controller) -> Vec<Value> {
         && (rows.contains_key(service.model.as_str()) || selected.state != ControllerState::Model(ModelState::Error))
     {
         let id = &service.model;
-        let row = rows.entry(id.to_owned()).or_insert_with(|| {
+        let row = rows.entry(id.as_str().into()).or_insert_with(|| {
             json!({"id":id,"name":id,
             "object":"model","created":0,"owned_by":"clumsy","source":"preset","can_remove":false})
         });
@@ -211,7 +211,7 @@ pub(super) async fn load(
     let request = configuration::LoadRequest {
         registered: true,
         model: source.model,
-        served_model_name: Some(record.id),
+        served_model_name: Some(record.id.into()),
         images: record.images,
         chat_assets: source.chat_assets,
         cache_dir: source.cache_dir,

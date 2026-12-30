@@ -69,8 +69,8 @@ when using serial residency.
 
 For a loss on still-image conditioning, load both encoders from the same dense
 BF16 checkpoint with `VisionEncoder::load_for_training` and
-`TextEncoder::load_for_training`. Keep both owners alive, pass `vision.encode(...)`
-directly into `text.encode_visual(...)`, and call
+`TextEncoder::load_for_training`. Keep both owners alive, pass the features from
+`vision.encode_images(...)` to `text.encode_visuals(tokens, ranges, &features)`, and call
 `autograd::backward(&loss, None, BackwardMode::Detached).await?`.
 The final argument of each loader selects what to train. `None` trains that encoder's
 dense weights; `Some(clumsy_nn::LoraConfig { targets, rank, alpha })` freezes
@@ -133,7 +133,7 @@ component-only archive.
 `TextEncoder::load_for_qat(config_dir, device, target, format)` trains one
 dense BF16 text projection with an explicit GGML encoding (such as `Q8_0`).
 Use the full HF language scope, e.g. `model.language_model.layers.1.self_attn.q_proj`.
-`parameters()` exposes only its BF16 master. Use the normal `encode_visual`
+`parameters()` exposes only its BF16 master. Use the normal `encode_visuals`
 conditioning loss; the visual encoder and its processor stay separate. Write
 the standalone text weights with `Placement::export` and `ExportRequest::Qat` in
 `QatExport::Full` mode, then reopen them with `TextEncoder::from_archive`.

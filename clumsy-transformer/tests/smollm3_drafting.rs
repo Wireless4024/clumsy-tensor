@@ -441,7 +441,7 @@ async fn packed_tied_table_serves_input_logits_and_draft_verification() -> Resul
         };
         entries.push((name, tensor.shape().to_vec(), kind, bytes));
     }
-    let bytes = fixture_gguf::gguf(&entries);
+    let bytes = fixture_gguf::gguf(None, &entries);
     let source = clumsy_nn::GgufArchive::from_bytes(&bytes)?.into_inference_weight_source()?;
     let model = with_stored_head(&config, source, &[], Drafter::Mtp).await?;
     let tokens = [29, 0, 7, 29].map(U24::new);

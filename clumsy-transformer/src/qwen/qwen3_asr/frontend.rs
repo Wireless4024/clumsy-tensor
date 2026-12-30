@@ -99,10 +99,7 @@ impl Frontend {
     pub async fn log_mel(&self, waveform: &Tensor) -> Result<(Tensor, usize)> {
         let samples = waveform.numel().max(Self::MIN_SAMPLES);
         let (valid, padded) = Self::frame_counts(samples);
-        let features = self
-            .core
-            .extract_padded(waveform, samples, padded, &mut |_, _| {})
-            .await?;
+        let features = self.core.extract_padded(waveform, samples, padded, |_, _| {}).await?;
         Ok((features, valid))
     }
 }

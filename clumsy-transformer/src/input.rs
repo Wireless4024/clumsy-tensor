@@ -1,4 +1,4 @@
-//! Checked projected-image prompts shared by decoder families and request lanes.
+//! Token validation and projected-image prompts shared by model families and request lanes.
 //!
 //! Features have already passed through the matching vision encoder/projector.
 //! This boundary does not decode pixels or identify the originating checkpoint.
@@ -19,6 +19,24 @@ use std::{
     ops::Range,
     rc::Rc,
 };
+
+pub(crate) fn token_in_vocab(token: U24, vocab: usize) -> bool {
+    (token.get() as usize) < vocab
+}
+
+pub(crate) fn tokens_in_vocab<'a>(tokens: impl IntoIterator<Item = &'a U24>, vocab: usize) -> bool {
+    tokens.into_iter().all(|&token| token_in_vocab(token, vocab))
+}
+
+pub(crate) fn validate_labels(labels: &[U24], vocab: usize) -> Result<()> {
+    ensure!(
+        labels
+            .iter()
+            .all(|&id| id.get() == U24::MAX || token_in_vocab(id, vocab)),
+        "label outside model vocabulary"
+    );
+    Ok(())
+}
 
 /// One contiguous image span, in logical prompt-token coordinates. Features are
 /// BF16 `[visual_rows, language_hidden_width]`, with their original scale.
@@ -99,6 +117,7 @@ impl PreparedPrompt {
             !tokens.is_empty() && !images.is_empty(),
             "prepared prompt needs tokens and image features"
         );
+        let text_token = |&token: &U24| token.get() != image_token && token_in_vocab(token, vocab);
         let mut previous = 0;
         for image in &images {
             ensure!(
@@ -110,9 +129,7 @@ impl PreparedPrompt {
                 "image feature hidden width mismatch"
             );
             ensure!(
-                tokens[previous..image.start]
-                    .iter()
-                    .all(|t| t.get() != image_token && (t.get() as usize) < vocab),
+                tokens[previous..image.start].iter().all(text_token),
                 "unbound image placeholder or token outside vocabulary"
             );
             ensure!(
@@ -122,9 +139,7 @@ impl PreparedPrompt {
             previous = image.end;
         }
         ensure!(
-            tokens[previous..]
-                .iter()
-                .all(|t| t.get() != image_token && (t.get() as usize) < vocab),
+            tokens[previous..].iter().all(text_token),
             "unbound image placeholder or token outside vocabulary"
         );
         Ok(Self(Rc::new(PromptData {
@@ -245,7 +260,7 @@ impl PreparedPrompt {
             "append does not match the remaining prepared prompt"
         );
         ensure!(
-            tokens[prepared..].iter().all(|t| (t.get() as usize) < vocab),
+            tokens_in_vocab(&tokens[prepared..], vocab),
             "token outside model vocabulary"
         );
         Ok(&tokens[prepared..])

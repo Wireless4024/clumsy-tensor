@@ -682,9 +682,11 @@ async fn real_restore_cancellation_and_source_failure_release_partial_owners() -
         if cancelled {
             let reports = &accounting.borrow().memory_admissions;
             assert_eq!(reports.len(), 2, "retain both checks when payload loading is cancelled");
-            assert_eq!(reports.last().unwrap().phases[0].name, "load_model");
+            assert_eq!(reports.last().unwrap().phases[0].name.as_ref(), "load_model");
             assert_eq!(
-                service.status.borrow().memory_admission.as_ref().unwrap().phases[0].name,
+                service.status.borrow().memory_admission.as_ref().unwrap().phases[0]
+                    .name
+                    .as_ref(),
                 "load_model"
             );
             let status = service.status.borrow();
@@ -778,7 +780,7 @@ async fn loader_memory_denial_retains_structured_error_and_artifact() -> Result<
     assert_eq!(reports.len(), 2);
     assert!(reports[0].accepted);
     assert!(!reports[1].accepted);
-    assert_eq!(reports[1].phases[0].name, "load_model");
+    assert_eq!(reports[1].phases[0].name.as_ref(), "load_model");
     assert_eq!(
         service.artifacts.borrow().get("artifact_call_committed")?["text"],
         "accepted output"

@@ -122,20 +122,20 @@ pub struct Model {
     training: Option<clumsy_nn::VarStore>,
 }
 impl Model {
-    pub async fn load(path: impl AsRef<Path>, device: Device) -> Result<Self> {
-        Self::load_with_options(path, device, LoadOptions::default()).await
+    pub fn load(path: impl AsRef<Path>, device: Device) -> impl Future<Output = Result<Self>> {
+        Self::load_with_options(path, device, LoadOptions::default())
     }
     pub async fn load_with_options(path: impl AsRef<Path>, device: Device, options: LoadOptions) -> Result<Self> {
         let path = path.as_ref();
         let config = Config::from_json(crate::pretrained::checkpoint_sidecar(path)?)?;
         Self::from_archive(config, SourceArchive::open(path).await?, device, options).await
     }
-    pub async fn from_archive(
+    pub fn from_archive(
         config: Config,
         source: SourceArchive<'_>,
         device: Device,
         options: LoadOptions,
-    ) -> Result<Self> {
+    ) -> impl Future<Output = Result<Self>> {
         Self::from_archive_admitted(
             config,
             crate::model::TranscriptionSource::new(source),
@@ -143,7 +143,6 @@ impl Model {
             options,
             |_| Ok(()),
         )
-        .await
     }
     async fn from_archive_admitted(
         config: Config,
@@ -170,7 +169,7 @@ impl Model {
             .load(
                 &policy,
                 admit,
-                async |placement| Self::declare(config, placement, device).await,
+                |placement| Self::declare(config, placement, device),
                 |model| &mut model.training,
             )
             .await
@@ -275,15 +274,13 @@ impl Model {
             "ASR token count exceeds decoder context"
         );
         ensure!(
-            tokens
-                .iter()
-                .all(|id| (id.get() as usize) < self.config.text_config.vocab_size),
+            crate::input::tokens_in_vocab(tokens, self.config.text_config.vocab_size),
             "ASR token outside vocabulary"
         );
         Ok(())
     }
-    pub async fn encode(&self, features: &Tensor, valid_frames: usize) -> Result<Tensor> {
-        self.encode_observed(features, valid_frames, |_, _| {}).await
+    pub fn encode(&self, features: &Tensor, valid_frames: usize) -> impl Future<Output = Result<Tensor>> {
+        self.encode_observed(features, valid_frames, |_, _| {})
     }
     /// Features are BF16 [128,ceil(valid_frames/100)*100], with literal-zero
     /// right mel padding. Valid frames are contiguous and limited to 30 seconds.
@@ -343,8 +340,8 @@ impl Model {
             .forward_single(&Tensor::from_slice_on(tokens, &[tokens.len()], &self.device).await?)
             .await
     }
-    pub async fn forward_embeddings(&self, input: &Tensor, logits: Logits) -> Result<Tensor> {
-        self.forward_embeddings_observed(input, logits, |_, _| {}).await
+    pub fn forward_embeddings(&self, input: &Tensor, logits: Logits) -> impl Future<Output = Result<Tensor>> {
+        self.forward_embeddings_observed(input, logits, |_, _| {})
     }
     pub async fn forward_embeddings_observed(
         &self,
@@ -398,8 +395,8 @@ impl Session<'_> {
     pub fn reset(&mut self) {
         self.cache.reset();
     }
-    pub async fn forward_embeddings(&mut self, input: &Tensor, logits: Logits) -> Result<Tensor> {
-        self.forward_embeddings_observed(input, logits, |_, _| {}).await
+    pub fn forward_embeddings(&mut self, input: &Tensor, logits: Logits) -> impl Future<Output = Result<Tensor>> {
+        self.forward_embeddings_observed(input, logits, |_, _| {})
     }
     pub async fn forward_embeddings_observed(
         &mut self,

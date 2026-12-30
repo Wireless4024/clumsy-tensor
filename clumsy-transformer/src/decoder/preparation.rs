@@ -185,9 +185,7 @@ impl<M: TokenModel> TokenDecoder<'_, M> {
                     "preparation prompt and feedback exceed decoder context"
                 );
                 ensure!(
-                    prompt
-                        .iter()
-                        .all(|token| (token.get() as usize) < self.model.vocab_size()),
+                    crate::input::tokens_in_vocab(prompt, self.model.vocab_size()),
                     "preparation token outside model vocabulary"
                 );
                 total = total

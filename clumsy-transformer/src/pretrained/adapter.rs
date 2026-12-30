@@ -76,8 +76,8 @@ impl AdapterSource {
     }
 
     /// Acquire PEFT factors without reconsidering a previously chosen origin.
-    pub async fn from_source(source: Source) -> Result<Self> {
-        Self::acquire(source, Format::Peft).await
+    pub fn from_source(source: Source) -> impl Future<Output = Result<Self>> {
+        Self::acquire(source, Format::Peft)
     }
 
     pub(crate) async fn resolve_component(

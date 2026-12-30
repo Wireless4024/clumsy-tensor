@@ -107,7 +107,7 @@ fn forgetting_an_alias_preserves_other_aliases_and_external_files() -> Result<()
         kind: LibraryKind::File,
         file: None,
         files: Box::default(),
-        entrypoint: String::new(),
+        entrypoint: Box::default(),
         requested_revision: "main".into(),
     });
     registry.register(registered)?;
@@ -165,7 +165,7 @@ fn pending_shared_cache_removal_cannot_be_forgotten_or_replaced() -> Result<()> 
         kind: LibraryKind::Model,
         file: None,
         files: Box::default(),
-        entrypoint: String::new(),
+        entrypoint: Box::default(),
         requested_revision: "main".into(),
     });
     source.prepared = Some(serde_json::from_value(json!({"cache_removal":{
@@ -307,7 +307,7 @@ fn registry_captures_relative_paths_without_changing_ids_or_symlinks() -> Result
     local.source.cache_dir = Some(cache.clone());
     registry.register(local)?;
     let stored = registry.get("unchanged-public-id").unwrap();
-    assert_eq!(stored.id, "unchanged-public-id");
+    assert_eq!(stored.id.as_ref(), "unchanged-public-id");
     assert_eq!(Path::new(&stored.source.model), cwd.join(relative));
     assert_eq!(stored.source.chat_assets, Some(cwd.join(&chat)));
     assert_eq!(stored.source.cache_dir, Some(cwd.join(&cache)));
@@ -469,7 +469,7 @@ fn library_binding_rejects_local_source_rebind_at_commit() -> Result<()> {
         kind: LibraryKind::Directory,
         file: None,
         files: Box::default(),
-        entrypoint: String::new(),
+        entrypoint: Box::default(),
         requested_revision: "main".into(),
     };
     registry.begin_library("shared", first_selection.clone(), "first", library.clone(), false)?;
@@ -567,7 +567,7 @@ fn managed_acquisition_reuses_ownership_and_reopens_running_as_interrupted() -> 
     let retried = registry.get("alias").unwrap();
     assert_eq!(retried.owned_cache, first.owned_cache);
     assert!(retried.prepared.is_none());
-    assert_eq!(retried.acquisition.as_ref().unwrap().id, "second");
+    assert_eq!(retried.acquisition.as_ref().unwrap().id.as_ref(), "second");
     assert_eq!(fs::read_dir(root.join(MANAGED_DIRECTORY))?.count(), 1);
     Ok(())
 }

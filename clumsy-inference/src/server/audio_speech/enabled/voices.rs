@@ -124,19 +124,19 @@ pub(crate) fn list_voices(controller: &Controller) -> Result<Response<ResponseBo
         json!({"profile":config.profile.id,"voices":voices}),
     ))
 }
-pub(crate) async fn design(
+pub(crate) fn design(
     request: Request<Incoming>,
     controller: &Controller,
     peer: LocalSocket,
-) -> Result<Response<ResponseBody>, ApiError> {
-    run(request, controller, peer, Action::Design).await
+) -> impl Future<Output = Result<Response<ResponseBody>, ApiError>> {
+    run(request, controller, peer, Action::Design)
 }
-pub(crate) async fn save_voice(
+pub(crate) fn save_voice(
     request: Request<Incoming>,
     controller: &Controller,
     peer: LocalSocket,
-) -> Result<Response<ResponseBody>, ApiError> {
-    run(request, controller, peer, Action::Save).await
+) -> impl Future<Output = Result<Response<ResponseBody>, ApiError>> {
+    run(request, controller, peer, Action::Save)
 }
 
 fn prepare_job(action: Action, body: &[u8], config: &Configured, controller: &Controller) -> Result<Job, ApiError> {
@@ -371,11 +371,11 @@ impl Prepared {
                 let prompt = speaker.to_safetensors().map_err(ApiError::internal)?;
                 let metadata = speech_profiles::VoiceMetadata {
                     format: speech_profiles::VOICE_FORMAT.into(),
-                    id: request.id,
-                    name: request.name,
-                    description: preview.description.clone(),
-                    input: preview.input.clone(),
-                    language: preview.language.clone(),
+                    id: request.id.into(),
+                    name: request.name.into(),
+                    description: preview.description.as_str().into(),
+                    input: preview.input.as_str().into(),
+                    language: preview.language.as_str().into(),
                     seed: preview.seed,
                     base: preview.base.clone(),
                     designer: preview.designer.clone(),
@@ -425,15 +425,9 @@ async fn run(
     worker.run(work.status(action), async move |run| {
         let state = run.state();
         let prepared = run
-            .audio(
-                &shared,
-                config.selector,
-                retained,
-                async |device, retained, progress| {
-                    work.execute(&config, device, retained, progress, &run.cancel, state)
-                        .await
-                },
-            )
+            .audio(&shared, config.selector, retained, |device, retained, progress| {
+                work.execute(&config, device, retained, progress, &run.cancel, state)
+            })
             .await?;
         let result = prepared.publish(&run.id, &config, &previews, state, &run.cancel);
         if let Some(job) = state.job.borrow_mut().as_mut() {
@@ -447,7 +441,7 @@ async fn run(
                     job["seed"] = preview.seed.to_string().into();
                 }
                 Ok(Completed::Save(voice)) => {
-                    job["voice"] = voice.id.clone().into();
+                    job["voice"] = voice.id.as_ref().into();
                     job["mode"] = "x_vector_only".into();
                     job["embedding_size"] = voice.embedding_size.into();
                 }

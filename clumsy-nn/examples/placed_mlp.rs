@@ -48,7 +48,7 @@ async fn main() -> Result<()> {
     let mode = args.next().context("missing inspect/run mode")?;
     ensure!(mode == "inspect" || mode == "run", "expected inspect or run");
     let profile = match args.next() {
-        Some(path) => Some(PlacementProfile::load(path).await?),
+        Some(path) => Some(PlacementProfile::load(path)?),
         None => None,
     };
     ensure!(args.next().is_none(), "unexpected argument");

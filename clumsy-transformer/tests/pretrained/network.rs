@@ -292,7 +292,7 @@ async fn hub_adapter_pins_one_revision_then_works_offline() -> Result<()> {
         )
         .await?;
         assert_eq!(adapter.resolved_revision(), Some(COMMIT));
-        assert_eq!(adapter.file().modules(), [MODULE]);
+        assert_eq!(adapter.file().modules(), [Box::<str>::from(MODULE)]);
         assert_eq!((adapter.file().rank(), adapter.file().alpha()), (4, 8.));
     }
     // A handle shared with a model load reports the adapter's files and keeps
@@ -395,7 +395,7 @@ async fn component_adapter_pins_the_weights_without_a_peft_config() -> Result<()
     let mut options = hub.options(&dir.0);
     let adapter = LoraAdapter::resolve("clumsy-test/image", options.clone()).await?;
     assert_eq!(adapter.source().resolved_revision(), Some(COMMIT));
-    assert_eq!(adapter.source().file().modules(), ["proj"]);
+    assert_eq!(adapter.source().file().modules(), [Box::<str>::from("proj")]);
     options.local_files_only = true;
     options.subfolder = None;
     let file = format!("clumsy-test/image/nested/text/{}", LoraAdapter::DIRECTORY_WEIGHTS);

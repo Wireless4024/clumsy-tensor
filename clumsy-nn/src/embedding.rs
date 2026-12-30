@@ -41,31 +41,33 @@ impl Embedding {
     }
 }
 
-pub async fn embedding(num_embeddings: usize, embedding_dim: usize, variables: VarBuilder) -> Result<Embedding> {
-    variables
-        .with_group("embedding", async |variables| {
-            ensure!(
-                matches!(variables.dtype(), DType::F32 | DType::F64 | DType::F16 | DType::BF16),
-                "unsupported Embedding value dtype"
-            );
-            let weight = variables
-                .get_weight(
-                    &[num_embeddings, embedding_dim],
-                    "weight",
-                    Init::Normal { mean: 0., std: 1. }.into(),
-                )
-                .await?;
-            ensure!(weight.quantization().is_none(), "Embedding weights must remain dense");
-            Ok(Embedding {
-                weight,
-                config: EmbeddingConfig {
-                    num_embeddings,
-                    embedding_dim,
-                },
-                group: variables.execution_group()?,
-            })
+pub fn embedding(
+    num_embeddings: usize,
+    embedding_dim: usize,
+    variables: VarBuilder,
+) -> impl Future<Output = Result<Embedding>> {
+    variables.with_group("embedding", async move |variables| {
+        ensure!(
+            matches!(variables.dtype(), DType::F32 | DType::F64 | DType::F16 | DType::BF16),
+            "unsupported Embedding value dtype"
+        );
+        let weight = variables
+            .get_weight(
+                &[num_embeddings, embedding_dim],
+                "weight",
+                Init::Normal { mean: 0., std: 1. }.into(),
+            )
+            .await?;
+        ensure!(weight.quantization().is_none(), "Embedding weights must remain dense");
+        Ok(Embedding {
+            weight,
+            config: EmbeddingConfig {
+                num_embeddings,
+                embedding_dim,
+            },
+            group: variables.execution_group()?,
         })
-        .await
+    })
 }
 impl ModuleImpl for Embedding {
     type Parameters = [Tensor; 1];
@@ -103,7 +105,7 @@ impl SerializableModule for Embedding {
     fn config(&self) -> &Self::Config {
         &self.config
     }
-    async fn load(config: Self::Config, _: &ModuleRegistry, variables: VarBuilder) -> Result<Self> {
-        embedding(config.num_embeddings, config.embedding_dim, variables).await
+    fn load(config: Self::Config, _: &ModuleRegistry, variables: VarBuilder) -> impl Future<Output = Result<Self>> {
+        embedding(config.num_embeddings, config.embedding_dim, variables)
     }
 }

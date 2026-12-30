@@ -46,7 +46,7 @@ transcript tokens (including EOS) for cross-entropy, with targets shifted once.
 Pass `LoadOptions { mode: clumsy_nn::LoadMode::Training, ..Default::default() }`
 to `Model::load_with_options`. `parameters()` exposes the audio encoder, projector
 and text decoder, counting the tied weight once. Set
-`lora: Some(clumsy_nn::LoraConfig { targets: vec!["model.multi_modal_projector.linear_2".into()], rank: 4, alpha: 8. })`
+`lora: Some(clumsy_nn::LoraConfig { targets: Box::new(["model.multi_modal_projector.linear_2".into()]), rank: 4, alpha: 8. })`
 to freeze the checkpoint and train only the audio-to-text projector's A and B
 factors. Both modes use the same transcript loss. An adapter run can
 [recompute the text decoder layers during backward](../training/lora.md#recompute-blocks-instead-of-retaining-activations). The frontend is not

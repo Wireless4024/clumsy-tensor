@@ -293,22 +293,20 @@ pub struct PreparedDecoder<'a> {
 
 impl PreparedDecoder<'_> {
     /// Evaluate a complete prefix using the prepared cross-attention projections.
-    pub async fn decode(&self, tokens: &[U24], logits: Logits) -> Result<Tensor> {
-        self.model
-            .decode_with(
-                |i| AttentionInput::Projected(&self.cross[i]),
-                tokens,
-                logits,
-                &mut |_, _| {},
-            )
-            .await
+    pub fn decode(&self, tokens: &[U24], logits: Logits) -> impl Future<Output = Result<Tensor>> {
+        self.model.decode_with(
+            move |i| AttentionInput::Projected(&self.cross[i]),
+            tokens,
+            logits,
+            |_, _| {},
+        )
     }
 }
 
 impl Model {
     /// Load an HF directory, or a safetensors file/index with adjacent config.json.
-    pub async fn load(path: impl AsRef<Path>, device: Device) -> Result<Self> {
-        Self::load_with_options(path, device, LoadOptions::default()).await
+    pub fn load(path: impl AsRef<Path>, device: Device) -> impl Future<Output = Result<Self>> {
+        Self::load_with_options(path, device, LoadOptions::default())
     }
     pub async fn load_with_options(path: impl AsRef<Path>, device: Device, options: LoadOptions) -> Result<Self> {
         let path = path.as_ref();
@@ -316,12 +314,12 @@ impl Model {
         let source = SourceArchive::open(path).await?;
         Self::from_archive(config, source, device, options).await
     }
-    pub async fn from_archive(
+    pub fn from_archive(
         config: Config,
         source: SourceArchive<'_>,
         device: Device,
         options: LoadOptions,
-    ) -> Result<Self> {
+    ) -> impl Future<Output = Result<Self>> {
         Self::from_archive_admitted(
             config,
             crate::model::TranscriptionSource::new(source),
@@ -329,7 +327,6 @@ impl Model {
             options,
             |_| Ok(()),
         )
-        .await
     }
     pub(super) async fn from_archive_admitted(
         config: Config,
@@ -363,7 +360,7 @@ impl Model {
             .load(
                 &policy,
                 admit,
-                async |placement| Self::declare(config, placement, device).await,
+                |placement| Self::declare(config, placement, device),
                 |model| &mut model.training,
             )
             .await
@@ -467,8 +464,8 @@ impl Model {
     /// Encode one F32 `[num_mel_bins, input_frames]` mel tensor. Silence padding
     /// belongs to the feature processor; every audio position is attended.
     /// Returns F32 `[max_source_positions, d_model]` on the model's owner.
-    pub async fn encode(&self, features: &Tensor) -> Result<Tensor> {
-        self.encode_observed(features, |_, _| {}).await
+    pub fn encode(&self, features: &Tensor) -> impl Future<Output = Result<Tensor>> {
+        self.encode_observed(features, |_, _| {})
     }
     /// Observe batch-squeezed intermediates. Retaining observations extends
     /// allocation lifetimes and is additional to ordinary execution memory.
@@ -481,18 +478,18 @@ impl Model {
     /// Teacher-forced F32 decoding with explicit encoder conditioning. Input
     /// tokens are the decoder prefix itself; this does not shift labels or add
     /// control tokens. All returns `[tokens.len(), vocab_size]`, Last `[1,V]`.
-    pub async fn decode(&self, encoder: &Tensor, tokens: &[U24], logits: Logits) -> Result<Tensor> {
-        self.decode_observed(encoder, tokens, logits, |_, _| {}).await
+    pub fn decode(&self, encoder: &Tensor, tokens: &[U24], logits: Logits) -> impl Future<Output = Result<Tensor>> {
+        self.decode_observed(encoder, tokens, logits, |_, _| {})
     }
     pub async fn decode_observed(
         &self,
         encoder: &Tensor,
         tokens: &[U24],
         logits: Logits,
-        mut observe: impl FnMut(&str, &Tensor),
+        observe: impl FnMut(&str, &Tensor),
     ) -> Result<Tensor> {
         self.validate_encoder(encoder)?;
-        self.decode_with(|_| AttentionInput::Hidden(encoder), tokens, logits, &mut observe)
+        self.decode_with(|_| AttentionInput::Hidden(encoder), tokens, logits, observe)
             .await
     }
     /// Project one encoder output for repeated full-prefix inference. The
@@ -518,15 +515,15 @@ impl Model {
         encoder: impl Fn(usize) -> AttentionInput<'a>,
         tokens: &[U24],
         logits: Logits,
-        observe: &mut impl FnMut(&str, &Tensor),
+        mut observe: impl FnMut(&str, &Tensor),
     ) -> Result<Tensor> {
         self.validate_tokens(tokens)?;
         self.placement
-            .execute(&self.device, self.decode_inner(encoder, tokens, logits, observe))
+            .execute(&self.device, self.decode_inner(encoder, tokens, logits, &mut observe))
             .await
     }
-    pub async fn forward(&self, features: &Tensor, tokens: &[U24], logits: Logits) -> Result<Tensor> {
-        self.forward_observed(features, tokens, logits, |_, _| {}).await
+    pub fn forward(&self, features: &Tensor, tokens: &[U24], logits: Logits) -> impl Future<Output = Result<Tensor>> {
+        self.forward_observed(features, tokens, logits, |_, _| {})
     }
     pub async fn forward_observed(
         &self,
@@ -582,9 +579,7 @@ impl Model {
             "Whisper decoder prefix must contain 1..=max_target_positions tokens"
         );
         ensure!(
-            tokens
-                .iter()
-                .all(|token| (token.get() as usize) < self.config.vocab_size),
+            crate::input::tokens_in_vocab(tokens, self.config.vocab_size),
             "Whisper decoder token is outside the vocabulary"
         );
         Ok(())

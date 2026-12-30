@@ -208,9 +208,7 @@ async fn edit_case_observed(
     options: GenerateOptions,
     observe: impl FnMut(Event) -> Result<()>,
 ) -> Result<Tensor> {
-    pipeline
-        .edit_images_observed(PROMPT, pixels, initial, options, observe)
-        .await
+    pipeline.edit_images(PROMPT, pixels, initial, options, observe).await
 }
 async fn compare(
     actual: &Tensor,
@@ -387,7 +385,9 @@ async fn manual(
         ResidentOptions::default(),
     )
     .await?;
-    let cache_bytes = transformer.references_prefix_cache_bytes(reference.conditioning_rows, &reference.shapes())?;
+    let cache_bytes = transformer
+        .config()
+        .prefix_cache_bytes(reference.conditioning_rows, &reference.shapes())?;
     let references = reference_latents
         .iter()
         .zip(slots)
@@ -576,7 +576,7 @@ async fn composition_case(
                     bundle
                         .backings
                         .iter()
-                        .find(|b| b.name == format!("request/{name}"))
+                        .find(|b| b.name.as_ref() == format!("request/{name}"))
                         .map(|b| b.bytes)
                 };
                 assert_eq!(request("reference_rgba8"), Some(host_pixels));

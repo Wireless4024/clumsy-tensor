@@ -130,15 +130,14 @@ mod linux {
             self.output.write(format!("{value}\n").as_bytes()).await?;
             Ok(())
         }
-        async fn error(&self, error: ApiError) -> Result<()> {
-            self.value("error", error.value()).await
+        fn error(&self, error: ApiError) -> impl Future<Output = Result<()>> {
+            self.value("error", error.value())
         }
-        async fn delta(&self, output: &Output, delta: &str) -> Result<()> {
+        fn delta(&self, output: &Output, delta: &str) -> impl Future<Output = Result<()>> {
             self.value(
                 "response.output_text.delta",
                 json!({"request_id":output.meta.id,"session_id":output.meta.session_id,"delta":delta}),
             )
-            .await
         }
         async fn reasoning(&self, output: &Output, delta: &str) -> Result<()> {
             if !delta.is_empty() {

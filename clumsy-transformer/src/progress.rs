@@ -78,7 +78,7 @@ pub struct LoadStatus {
     pub completed_groups: usize,
     pub total_groups: usize,
     pub weights: Vec<WeightProgress>,
-    pub allocated_weight_bytes: BTreeMap<String, u64>,
+    pub allocated_weight_bytes: BTreeMap<Box<str>, u64>,
     /// Detached declarations and the latest pre-payload admission snapshot.
     pub resource_bundle: Option<clumsy_nn::resource::Bundle>,
     pub memory_admission: Option<clumsy_nn::resource::Report>,
@@ -182,8 +182,8 @@ impl LoadProgress {
             .groups
             .iter()
             .map(|g| WeightProgress {
-                name: g.id.clone(),
-                device: g.compute.clone(),
+                name: g.id.to_string(),
+                device: g.compute.to_string(),
                 bytes: g.weight_bytes,
                 state: WeightState::Pending,
                 members: g.members.iter().map(ToString::to_string).collect(),

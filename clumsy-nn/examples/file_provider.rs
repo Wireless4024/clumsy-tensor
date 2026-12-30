@@ -53,6 +53,6 @@ async fn main() -> Result<()> {
     let output = layer.forward_single(&input).await?.to_device(&Device::Cpu).await?;
     println!("Output: {:?}", &*output.as_slice::<f32>()?);
     println!("{}", serde_json::to_string_pretty(&placement.stats()?.source)?);
-    placement.trim_evictable().await?;
+    placement.trim_evictable()?;
     Ok(())
 }

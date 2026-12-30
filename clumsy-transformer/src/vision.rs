@@ -58,7 +58,7 @@ pub(crate) async fn load_inference<M>(
     .load_with(
         &Default::default(),
         |_| Ok(()),
-        async |placement| declare(placement, device).await,
+        |placement| declare(placement, device),
         async |model, _| Ok(model),
     )
     .await

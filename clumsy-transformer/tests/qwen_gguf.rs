@@ -394,7 +394,7 @@ async fn external_gguf_lora_sft_step() -> Result<()> {
                 mode: LoadMode::Training,
                 activation_checkpointing: env::var("CLUMSY_SFT_CHECKPOINT").as_deref() == Ok("1"),
                 lora: Some(LoraConfig {
-                    targets: vec![target.clone()],
+                    targets: Box::new([target.as_str().into()]),
                     rank: 16,
                     alpha: 32.,
                 }),

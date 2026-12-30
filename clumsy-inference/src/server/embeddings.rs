@@ -92,11 +92,11 @@ impl Payload for Settings {
 #[serde(deny_unknown_fields)]
 struct Configuration {
     #[serde(default = "default_profile")]
-    profile: String,
+    profile: Box<str>,
     #[serde(default)]
     overrides: serde_json::Map<String, Value>,
 }
-fn default_profile() -> String {
+fn default_profile() -> Box<str> {
     "qwen3-embedding".into()
 }
 fn resolve(root: Option<&Path>, request: Configuration) -> Result<store::Profile<Settings>> {

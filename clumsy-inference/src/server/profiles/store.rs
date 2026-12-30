@@ -141,7 +141,7 @@ impl<S: Payload> Profile<S> {
             .transpose()?
             .flatten())
     }
-    pub fn open(root: Option<&Path>, id: String, defaults: impl FnOnce() -> S) -> Result<Self> {
+    pub fn open(root: Option<&Path>, id: Box<str>, defaults: impl FnOnce() -> S) -> Result<Self> {
         let directory = Self::directory(root, &id)?;
         let saved = directory.as_deref().map(Saved::read).transpose()?.flatten();
         let requested = saved.clone().unwrap_or_else(|| Saved {
@@ -150,7 +150,7 @@ impl<S: Payload> Profile<S> {
             settings: defaults(),
         });
         Ok(Self {
-            id: id.into(),
+            id,
             directory,
             saved,
             requested,

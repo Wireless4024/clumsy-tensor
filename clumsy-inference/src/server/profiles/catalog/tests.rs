@@ -219,7 +219,7 @@ fn a_full_catalog_replaces_only_the_oldest_distinct_hint() -> Result<()> {
     let catalog = Catalog::read(&directory.0.join("owner/repo"))?;
     assert_eq!(catalog.sources.len(), MAX_LOCATIONS);
     for (index, source) in catalog.sources.iter().enumerate() {
-        assert_eq!(source.revision, Some((index + 1).to_string()));
+        assert_eq!(source.revision, Some((index + 1).to_string().into()));
     }
     Ok(())
 }

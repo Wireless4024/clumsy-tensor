@@ -16,6 +16,7 @@ let transformer = Transformer::load(pipeline_directory.join("transformer"), devi
 let velocity = transformer.velocity(
     &latents,                       // BF16 [in_channels, height, width]
     conditioning.hidden_states(),   // BF16 [text_tokens, context_in_dim]
+    &[],                            // no reference images
     0.75,                           // normalized timestep in [0, 1]
 ).await?;
 drop(transformer);
@@ -142,7 +143,7 @@ fails and names the affected projection rather than writing an unusable file.
 
 ### Reference conditioning
 
-`velocity_with_references` and `prefill_with_references` take an ordered slice
+`velocity` and `prefill` take an ordered slice
 of `ReferenceImage` values, each containing borrowed BF16 `[64,H,W]` latents
 and its image-placeholder range in retained conditioning. Each raster latent
 area must equal four times its placeholder count. Ranges must be ordered,
@@ -158,7 +159,7 @@ uses non-image text count plus the sum of those larger sides, not the expanded
 prefix length. The actual rotary frame must remain
 below 8192, while expanded prefix rows can exceed 8192.
 
-`references_prefix_cache_bytes` accepts shape-only `ReferenceShape` descriptors
+`dit::Config::prefix_cache_bytes` accepts shape-only `ReferenceShape` descriptors
 and uses the same geometry/range validation to compute complete K/V admission
 before loading. A single reference is a one-element slice; an empty slice follows
 the text-only path. `PrefixCache::prefix_rows()` includes expanded
@@ -203,9 +204,9 @@ an immutable `PrefixCache` for later calls with the same model and target geomet
 
 ```rust,ignore
 let text = conditioning.hidden_states();
-let cache_limit = transformer.prefix_cache_bytes(text.layout().dim(0))?;
+let cache_limit = transformer.config().prefix_cache_bytes(text.layout().dim(0), &[])?;
 let (first_velocity, prefix) = transformer.prefill(
-    &latents, text, 0.75, cache_limit,
+    &latents, text, &[], 0.75, cache_limit,
 ).await?;
 let next_velocity = prefix.velocity(&next_latents, 0.70).await?;
 assert_eq!(prefix.retained_bytes(), cache_limit);

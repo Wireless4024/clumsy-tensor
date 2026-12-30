@@ -479,7 +479,7 @@ async fn bounded_requests_admission_and_retry() -> Result<()> {
         bundle
             .backings
             .iter()
-            .find(|b| b.name == "request/encoder")
+            .find(|b| b.name.as_ref() == "request/encoder")
             .map(|b| b.bytes),
         Some(123_888),
         "encoder workspace for the serving fixture: 100 padded frames, seven valid rows"

@@ -151,7 +151,7 @@ async fn saved_projector_reproduces_image_logits() -> Result<()> {
         to_le_bytes(&model.forward_prepared(&prompt(model).await?, Logits::Last).await?).await
     };
     let config = clumsy_nn::LoraConfig {
-        targets: vec!["model.embed_vision.embedding_projection".into()],
+        targets: Box::new(["model.embed_vision.embedding_projection".into()]),
         rank: 4,
         alpha: 8.,
     };
@@ -224,8 +224,8 @@ async fn image_block_replay_matches_eager() -> Result<()> {
                         "model.language_model.layers.0.self_attn.v_proj",
                         "model.language_model.layers.3.self_attn.o_proj",
                     ]
-                    .map(str::to_owned)
-                    .to_vec(),
+                    .map(Box::<str>::from)
+                    .into(),
                     rank: 4,
                     alpha: 8.,
                 }),

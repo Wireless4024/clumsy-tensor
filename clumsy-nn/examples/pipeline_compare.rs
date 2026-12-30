@@ -181,8 +181,7 @@ mod comparison {
                                 slot_bytes: bytes,
                                 slots_per_owner: 2,
                             },
-                        )
-                        .await?;
+                        )?;
                         if mode == "pipeline-copy" {
                             loader.enable_copy_stream()?;
                         }
@@ -204,7 +203,7 @@ mod comparison {
                             .await?;
                         assert_eq!(warm.output.to_device(&Device::Cpu).await?.as_slice::<f32>()?, expected);
                         drop(warm);
-                        p.trim_evictable().await?;
+                        p.trim_evictable()?;
                         device.synchronize().await?;
                         let (resident_pages, total_pages) = cache_state(&file, cold)?;
                         let before = p.stats()?.source.payload_bytes;

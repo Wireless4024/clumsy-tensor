@@ -132,26 +132,26 @@ impl Arena {
 /// Physical storage facts, including mixed dense/encoded members of a block.
 #[derive(Clone, Debug, Serialize)]
 pub struct Member {
-    pub name: String,
-    pub shape: Vec<usize>,
+    pub name: Box<str>,
+    pub shape: Box<[usize]>,
     pub dtype: crate::DType,
     pub encoding: Option<clumsy_tensor::QuantizedFormat>,
     pub payload_bytes: u64,
 }
 #[derive(Clone, Debug, Serialize)]
 pub struct Backing {
-    pub name: String,
+    pub name: Box<str>,
     pub arena: Arena,
     pub bytes: u64,
-    pub members: Vec<Member>,
+    pub members: Box<[Member]>,
     /// Capacity kept available for bounded work; listing this in `live` does
     /// not claim an allocation or provide allocator credit.
     pub reservation: bool,
 }
 #[derive(Clone, Debug, Serialize)]
 pub struct Component {
-    pub name: String,
-    pub backings: Vec<usize>,
+    pub name: Box<str>,
+    pub backings: Box<[usize]>,
 }
 #[derive(Clone, Debug, Default, Serialize)]
 pub struct Bundle {
@@ -160,11 +160,11 @@ pub struct Bundle {
 }
 #[derive(Clone, Debug, Serialize)]
 pub struct Phase {
-    pub name: String,
-    pub components: Vec<usize>,
+    pub name: Box<str>,
+    pub components: Box<[usize]>,
 }
 impl Phase {
-    pub fn new(name: impl Into<String>, components: impl IntoIterator<Item = usize>) -> Self {
+    pub fn new(name: impl Into<Box<str>>, components: impl IntoIterator<Item = usize>) -> Self {
         Self {
             name: name.into(),
             components: components.into_iter().collect(),
@@ -173,29 +173,29 @@ impl Phase {
 }
 
 impl Bundle {
-    pub fn backing(&mut self, name: impl Into<String>, arena: Arena, bytes: u64) -> usize {
+    pub fn backing(&mut self, name: impl Into<Box<str>>, arena: Arena, bytes: u64) -> usize {
         let id = self.backings.len();
         self.backings.push(Backing {
             name: name.into(),
             arena,
             bytes,
-            members: Vec::new(),
+            members: Box::default(),
             reservation: false,
         });
         id
     }
-    pub fn reserve(&mut self, name: impl Into<String>, arena: Arena, bytes: u64) -> usize {
+    pub fn reserve(&mut self, name: impl Into<Box<str>>, arena: Arena, bytes: u64) -> usize {
         let id = self.backing(name, arena, bytes);
         self.backings[id].reservation = true;
         id
     }
-    pub fn component(&mut self, name: impl Into<String>, backings: impl IntoIterator<Item = usize>) -> Result<usize> {
+    pub fn component(&mut self, name: impl Into<Box<str>>, backings: impl IntoIterator<Item = usize>) -> Result<usize> {
         let name = name.into();
         ensure!(
             !name.is_empty() && !self.components.iter().any(|component| component.name == name),
             "empty or duplicate component name {name:?}"
         );
-        let backings: Vec<_> = backings.into_iter().collect();
+        let backings: Box<[_]> = backings.into_iter().collect();
         ensure!(
             backings.iter().all(|&id| id < self.backings.len()),
             "unknown component backing"
@@ -268,7 +268,11 @@ impl Bundle {
         offset
             .checked_add(other.backings.len())
             .context("backing ID overflow")?;
-        let names: Vec<_> = other.components.iter().map(|c| format!("{prefix}{}", c.name)).collect();
+        let names: Vec<Box<str>> = other
+            .components
+            .iter()
+            .map(|c| format!("{prefix}{}", c.name).into())
+            .collect();
         ensure!(
             names
                 .iter()
@@ -277,7 +281,7 @@ impl Bundle {
         );
         let first = self.components.len();
         self.backings.extend(other.backings.iter().cloned().map(|mut backing| {
-            backing.name = format!("{prefix}{}", backing.name);
+            backing.name = format!("{prefix}{}", backing.name).into();
             backing
         }));
         self.components
@@ -502,7 +506,7 @@ pub struct Peak {
 }
 #[derive(Clone, Debug, Serialize)]
 pub struct PhaseReport {
-    pub name: String,
+    pub name: Box<str>,
     pub devices: Vec<DeviceReport>,
     pub host_bytes: u64,
     pub pinned_bytes: u64,

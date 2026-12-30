@@ -1406,12 +1406,9 @@ async fn phase_bundle_uses_ggml_q8_backing_and_shared_packed_blocks() -> Result<
         let weight = &bundle.backings[bundle.components[0].backings[0]];
         assert_eq!(weight.bytes, physical);
         assert_eq!(weight.members.iter().map(|m| m.payload_bytes).sum::<u64>(), 68);
-        assert!(
-            weight
-                .members
-                .iter()
-                .all(|m| m.dtype == DType::BF16 && m.encoding == Some(QuantizedFormat::Q8_0) && m.shape == [1, 32])
-        );
+        assert!(weight.members.iter().all(|m| m.dtype == DType::BF16
+            && m.encoding == Some(QuantizedFormat::Q8_0)
+            && m.shape.as_ref() == [1, 32]));
         let denied = bundle.evaluate(
             &[Phase::new("load", bundle.all_components())],
             &[],
@@ -1492,7 +1489,7 @@ async fn backend_shares_existing_store_and_builds_quantized_linear() -> Result<(
         [dot + 3., dot + 4.]
     );
     assert_eq!(
-        store.residency_groups()?[0].members,
+        store.residency_groups()?[0].members.as_ref(),
         ["archive.weight", "proj.bias"].map(std::rc::Rc::<str>::from)
     );
     vb.set_metadata("step", &7u32)?;

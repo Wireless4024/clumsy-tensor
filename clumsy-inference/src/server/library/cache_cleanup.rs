@@ -284,14 +284,14 @@ impl Plan {
                 (None, None)
             };
             members.push(Member {
-                path: file.path.clone().into(),
+                path: file.path.clone(),
                 bytes: file.bytes,
                 blob,
                 identity,
             });
         }
         let mut plan = Self {
-            alias: record.id.clone().into(),
+            alias: record.id.clone(),
             cache_dir,
             repository: record.source.model.clone().into(),
             revision: revision.into(),
@@ -350,7 +350,7 @@ impl Plan {
     fn validate_binding(&self, records: &[Record]) -> Result<()> {
         let current = records
             .iter()
-            .find(|record| record.id == *self.alias)
+            .find(|record| record.id == self.alias)
             .context("cache alias no longer exists")?;
         ensure!(
             current.owned_cache.is_none()
@@ -374,7 +374,7 @@ impl Plan {
                 && library.files.iter().all(|file| self
                     .members
                     .iter()
-                    .any(|member| member.path.as_ref() == file.path && member.bytes == file.bytes)),
+                    .any(|member| member.path == file.path && member.bytes == file.bytes)),
             "cache alias file selection changed"
         );
         Ok(())
@@ -643,11 +643,11 @@ fn same_cache(record: &Record, cache: &Path, source: &str) -> Result<bool> {
 fn protection(plan: &Plan, layout: &Layout, member: &Member, records: &[Record]) -> Result<Option<String>> {
     let pointer = layout.pointer(&member.path)?;
     let blob = member.blob.as_ref().map(|blob| layout.blob(blob)).transpose()?;
-    for record in records.iter().filter(|record| record.id != *plan.alias) {
+    for record in records.iter().filter(|record| record.id != plan.alias) {
         if record.source.model == *plan.repository && same_cache(record, &plan.cache_dir, &record.source.model)? {
             if let Some(library) = &record.library {
                 if record.source.revision.as_deref() == Some(&*plan.revision)
-                    && library.files.iter().any(|file| file.path == *member.path)
+                    && library.files.iter().any(|file| file.path == member.path)
                 {
                     return Ok(Some(format!("Keep: alias @{} also selects this file.", record.id)));
                 }
@@ -849,7 +849,7 @@ mod tests {
                             bytes: *bytes,
                         })
                         .collect(),
-                    entrypoint: String::new(),
+                    entrypoint: Box::default(),
                     requested_revision: "main".into(),
                 }),
             })

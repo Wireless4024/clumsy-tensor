@@ -7,26 +7,26 @@ use std::fs;
 #[derive(Clone, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Asset {
-    path: String,
-    role: String,
+    path: Box<str>,
+    role: Box<str>,
     bytes: u64,
 }
 #[derive(Clone, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Repository {
-    repository: String,
-    revision: String,
-    files: Vec<Asset>,
+    repository: Box<str>,
+    revision: Box<str>,
+    files: Box<[Asset]>,
 }
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Recipe {
-    pub id: String,
-    name: String,
-    description: String,
-    license: String,
-    loader: String,
-    repositories: Vec<Repository>,
+    pub id: Box<str>,
+    name: Box<str>,
+    description: Box<str>,
+    license: Box<str>,
+    loader: Box<str>,
+    repositories: Box<[Repository]>,
     pub defaults: image_profiles::Settings,
 }
 impl Recipe {
@@ -42,15 +42,8 @@ impl Recipe {
     /// download and does not persist machine-specific snapshot paths as intent.
     pub async fn resolve_settings(&self, mut settings: image_profiles::Settings) -> Result<image_profiles::Settings> {
         self.validate()?;
-        let selection = Selection {
-            preset: self.clone(),
-            profile: self.id.clone(),
-            cache_dir: settings.cache_dir.clone(),
-            offline: true,
-            profiles_root: None,
-            default_device: settings.device.parse()?,
-        };
-        let assets = resolve_assets(&selection, LoadProgress::default())
+        settings.device.parse::<DeviceSelector>()?;
+        let assets = resolve_assets(self, settings.cache_dir.as_deref(), true, LoadProgress::default())
             .await
             .context("preset files are unavailable; download the preset before loading")?;
         let one = |role: &str| -> Result<PathBuf> {
@@ -109,7 +102,7 @@ impl Recipe {
         self.id == other.id && self.loader == other.loader && self.repositories == other.repositories
     }
     pub fn validate(&self) -> Result<()> {
-        ensure!(self.loader == "qwen-image-2.1-gguf", "unknown preset loader");
+        ensure!(self.loader.as_ref() == "qwen-image-2.1-gguf", "unknown preset loader");
         ensure!(!self.repositories.is_empty(), "preset has no repositories");
         let mut repositories = BTreeSet::new();
         for repo in &self.repositories {
@@ -164,7 +157,7 @@ fn built_in() -> Result<Vec<Recipe>> {
 pub(super) fn find(id: &str) -> Result<Recipe> {
     built_in()?
         .into_iter()
-        .find(|recipe| recipe.id == id)
+        .find(|recipe| recipe.id.as_ref() == id)
         .with_context(|| format!("unknown built-in preset {id:?}"))
 }
 pub(super) fn list() -> Value {
@@ -179,8 +172,8 @@ pub(super) fn list() -> Value {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RequestPreset {
-    preset: String,
-    profile: Option<String>,
+    preset: Box<str>,
+    profile: Option<Box<str>>,
     #[serde(default, deserialize_with = "configuration::provided")]
     cache_dir: Option<Option<PathBuf>>,
     #[serde(default)]
@@ -189,7 +182,7 @@ struct RequestPreset {
 #[derive(Clone, Serialize)]
 pub(super) struct Selection {
     pub preset: Recipe,
-    pub profile: String,
+    pub profile: Box<str>,
     cache_dir: Option<PathBuf>,
     offline: bool,
     #[serde(skip)]
@@ -222,25 +215,30 @@ impl Selection {
 }
 
 #[derive(Serialize)]
-struct ResolvedAsset {
-    repository: String,
-    revision: String,
-    file: String,
-    role: String,
+struct ResolvedAsset<'a> {
+    repository: &'a str,
+    revision: &'a str,
+    file: &'a str,
+    role: &'a str,
     bytes: u64,
     path: PathBuf,
 }
 #[cfg(feature = "hf-hub")]
-async fn resolve_assets(selection: &Selection, progress: LoadProgress) -> Result<Vec<ResolvedAsset>> {
+async fn resolve_assets<'a>(
+    recipe: &'a Recipe,
+    cache_dir: Option<&Path>,
+    offline: bool,
+    progress: LoadProgress,
+) -> Result<Vec<ResolvedAsset<'a>>> {
     use clumsy_transformer::pretrained::HubFiles;
     let mut assets = Vec::new();
-    for repo in &selection.preset.repositories {
+    for repo in &recipe.repositories {
         let hub = HubFiles::new(
             &repo.repository,
             PretrainedOptions {
-                revision: Some(repo.revision.as_str().into()),
-                cache_dir: selection.cache_dir.clone(),
-                local_files_only: selection.offline,
+                revision: Some(repo.revision.clone()),
+                cache_dir: cache_dir.map(Path::to_owned),
+                local_files_only: offline,
                 progress: Some(progress.clone()),
                 hub_runtime: HubRuntime::CurrentTokio,
                 ..Default::default()
@@ -270,10 +268,10 @@ async fn resolve_assets(selection: &Selection, progress: LoadProgress) -> Result
                     .with_context(|| format!("invalid JSON asset {}", file.path))?;
             }
             assets.push(ResolvedAsset {
-                repository: repo.repository.clone(),
-                revision: repo.revision.clone(),
-                file: file.path.clone(),
-                role: file.role.clone(),
+                repository: &repo.repository,
+                revision: &repo.revision,
+                file: &file.path,
+                role: &file.role,
                 bytes: file.bytes,
                 path,
             });
@@ -282,7 +280,12 @@ async fn resolve_assets(selection: &Selection, progress: LoadProgress) -> Result
     Ok(assets)
 }
 #[cfg(not(feature = "hf-hub"))]
-async fn resolve_assets(_: &Selection, _: LoadProgress) -> Result<Vec<ResolvedAsset>> {
+async fn resolve_assets<'a>(
+    _: &'a Recipe,
+    _: Option<&Path>,
+    _: bool,
+    _: LoadProgress,
+) -> Result<Vec<ResolvedAsset<'a>>> {
     anyhow::bail!("preset acquisition requires the hf-hub build feature")
 }
 use profiles::models::{
@@ -290,7 +293,13 @@ use profiles::models::{
     Preparation,
 };
 async fn acquire(selection: &Selection, progress: LoadProgress) -> Result<Preparation> {
-    let assets = resolve_assets(selection, progress).await?;
+    let assets = resolve_assets(
+        &selection.preset,
+        selection.cache_dir.as_deref(),
+        selection.offline,
+        progress,
+    )
+    .await?;
     Ok(Preparation {
         availability: Some(Availability::Downloaded),
         details: [
@@ -368,7 +377,7 @@ mod tests {
         let revision = "0123456789abcdef0123456789abcdef01234567";
         let snapshot = cache.join(format!("models--test--image/snapshots/{revision}"));
         let mut recipe = find("qwen-image-2.1-q8-gguf")?;
-        let files: Vec<_> = [
+        let files: Box<[_]> = [
             ("processor/tokenizer.json", "processor"),
             ("processor/tokenizer_config.json", "processor"),
             ("text/config.json", "text_encoder_config"),
@@ -387,15 +396,15 @@ mod tests {
         })
         .collect();
         for file in &files {
-            let path = snapshot.join(&file.path);
+            let path = snapshot.join(file.path.as_ref());
             fs::create_dir_all(path.parent().unwrap())?;
             fs::write(path, b"{}")?;
         }
-        recipe.repositories = vec![Repository {
+        recipe.repositories = Box::new([Repository {
             repository: "test/image".into(),
             revision: revision.into(),
             files,
-        }];
+        }]);
         let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
         runtime.block_on(async {
             let intent = image_profiles::Settings {
@@ -429,11 +438,13 @@ mod tests {
 
             let visual = snapshot.join("weights/visual.safetensors");
             fs::write(&visual, b"{}")?;
-            recipe.repositories[0].files.push(Asset {
+            let mut files = std::mem::take(&mut recipe.repositories[0].files).into_vec();
+            files.push(Asset {
                 path: "weights/visual.safetensors".into(),
                 role: "vision_encoder_weights".into(),
                 bytes: 2,
             });
+            recipe.repositories[0].files = files.into();
             let resolved = recipe.resolve_settings(intent.clone()).await?;
             assert_eq!(resolved.vision_encoder_weights.as_deref(), Some(visual.as_path()));
             assert!(intent.vision_encoder_weights.is_none());
@@ -523,10 +534,10 @@ mod tests {
         assert_eq!(
             additional,
             vec![&(
-                "Qwen/Qwen-Image-2.1".to_owned(),
-                "d26bb61231c349cf6b7896fa83353113880e1ba3".to_owned(),
-                "text_encoder/model-00001-of-00004.safetensors".to_owned(),
-                "vision_encoder_weights".to_owned(),
+                "Qwen/Qwen-Image-2.1".into(),
+                "d26bb61231c349cf6b7896fa83353113880e1ba3".into(),
+                "text_encoder/model-00001-of-00004.safetensors".into(),
+                "vision_encoder_weights".into(),
                 4_998_056_552,
             )]
         );
@@ -546,7 +557,7 @@ mod tests {
                 .as_array()
                 .unwrap()
                 .iter()
-                .find(|entry| entry["recipe"]["id"] == recipe.id)
+                .find(|entry| entry["recipe"]["id"] == recipe.id.as_ref())
                 .expect("both built-in recipes must be selectable");
             assert_eq!(listed["recipe"], serde_json::to_value(recipe)?);
         }
@@ -608,13 +619,13 @@ mod tests {
         );
         recipe.repositories = ["one", "two"]
             .map(|name| Repository {
-                repository: format!("test/{name}"),
+                repository: format!("test/{name}").into(),
                 revision: commit.into(),
-                files: vec![Asset {
+                files: Box::new([Asset {
                     path: "config.json".into(),
                     role: "config".into(),
                     bytes: 2,
-                }],
+                }]),
             })
             .into();
         let one = root.0.join(format!("cache/models--test--one/snapshots/{commit}"));

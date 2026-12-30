@@ -115,7 +115,7 @@ async fn main() -> Result<()> {
         device.clone(),
         &registry,
         LoraConfig {
-            targets: vec!["model.first".into()],
+            targets: Box::new(["model.first".into()]),
             rank: 1,
             alpha: 2.,
         },

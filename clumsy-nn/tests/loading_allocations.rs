@@ -341,7 +341,7 @@ async fn retained_pageable_weights_release_oversized_capacity() -> Result<()> {
             large_allocations,
             "a small retained weight must not allocate largest-weight staging"
         );
-        placement.trim_evictable().await?;
+        placement.trim_evictable()?;
         assert_eq!(placement.stats()?.cache.allocated_bytes, [0]);
         assert_eq!(placement.stats()?.cache.host_bytes, (BYTES + 16) as u64);
         // Source bytes predate measurement and CPU replicas have been released.

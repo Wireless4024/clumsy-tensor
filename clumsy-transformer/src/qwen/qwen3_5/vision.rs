@@ -101,8 +101,8 @@ impl VisionEncoder {
         weight_budget: u64,
     ) -> Result<Self> {
         ensure!(!source.is_gguf(), "Qwen vision requires safetensors weights");
-        vision::load_inference(source, device, weight_budget, async |placement, device| {
-            Self::declare(config, placement, device).await
+        vision::load_inference(source, device, weight_budget, |placement, device| {
+            Self::declare(config, placement, device)
         })
         .await
     }
@@ -120,8 +120,8 @@ impl VisionEncoder {
     pub fn placement(&self) -> &Placement {
         self.tower.placement()
     }
-    pub async fn encode(&self, images: &PreparedImages) -> Result<Vec<Tensor>> {
-        self.encode_observed(images, |_, _| {}).await
+    pub fn encode(&self, images: &PreparedImages) -> impl Future<Output = Result<Vec<Tensor>>> {
+        self.encode_observed(images, |_, _| {})
     }
     /// Observe named intermediate tensors without transferring them to the host.
     /// Retaining observer handles retains their memory; ordinary encode drops

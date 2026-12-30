@@ -61,9 +61,9 @@ async fn evaluate<M: TokenModel>(
     );
     let report = placement.report()?;
     let before = placement.stats()?;
-    let mut allocations = std::collections::BTreeMap::<String, u64>::new();
+    let mut allocations = std::collections::BTreeMap::<Box<str>, u64>::new();
     for block in &report.blocks {
-        *allocations.entry(block.compute.clone()).or_default() += block.bytes;
+        *allocations.entry(block.compute.as_ref().into()).or_default() += block.bytes;
     }
     if resident {
         ensure!(

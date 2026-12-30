@@ -251,8 +251,8 @@ impl Encoder {
     }
     /// Native embedding `[enc_dim]`, with no L2 normalization or speaker-token
     /// lookup. The caller binds its serialized representation to this Base model.
-    pub async fn encode(&self, waveform: &Tensor, sample_rate: u32) -> Result<Tensor> {
-        self.encode_observed(waveform, sample_rate, |_, _| {}).await
+    pub fn encode(&self, waveform: &Tensor, sample_rate: u32) -> impl Future<Output = Result<Tensor>> {
+        self.encode_observed(waveform, sample_rate, |_, _| {})
     }
     pub async fn encode_observed(
         &self,

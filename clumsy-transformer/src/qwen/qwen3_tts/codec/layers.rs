@@ -216,15 +216,14 @@ pub(super) struct Snake {
     width: usize,
 }
 impl Snake {
-    pub(super) async fn load(v: VarBuilder, width: usize) -> Result<Self> {
-        v.with_group("snake", async |v| {
+    pub(super) fn load(v: VarBuilder, width: usize) -> impl Future<Output = Result<Self>> {
+        v.with_group("snake", async move |v| {
             Ok(Self {
                 alpha: dense_weight(&v, &[width], "alpha").await?,
                 beta: dense_weight(&v, &[width], "beta").await?,
                 width,
             })
         })
-        .await
     }
     pub(super) async fn forward(&self, input: &Tensor) -> Result<Tensor> {
         let alpha = self.alpha.acquire().await?;

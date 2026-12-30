@@ -269,25 +269,28 @@ impl Linear {
 /// # })?;
 /// # Ok::<(), clumsy_nn::Error>(())
 /// ```
-pub async fn linear(in_features: usize, out_features: usize, variables: VarBuilder) -> Result<Linear> {
-    linear_b(in_features, out_features, true, variables).await
+pub fn linear(in_features: usize, out_features: usize, variables: VarBuilder) -> impl Future<Output = Result<Linear>> {
+    linear_b(in_features, out_features, true, variables)
 }
 
 /// The same factory with an explicit bias switch. False does not request or
 /// initialize a bias.
-pub async fn linear_b(in_features: usize, out_features: usize, bias: bool, variables: VarBuilder) -> Result<Linear> {
+pub fn linear_b(
+    in_features: usize,
+    out_features: usize,
+    bias: bool,
+    variables: VarBuilder,
+) -> impl Future<Output = Result<Linear>> {
     let config = LinearConfig {
         in_features,
         out_features,
         bias,
         activation: Activation::Linear,
     };
-    build_linear(config, variables).await
+    build_linear(config, variables)
 }
-async fn build_linear(config: LinearConfig, variables: VarBuilder) -> Result<Linear> {
-    variables
-        .with_group("linear", async |variables| bind_linear(config, variables).await)
-        .await
+fn build_linear(config: LinearConfig, variables: VarBuilder) -> impl Future<Output = Result<Linear>> {
+    variables.with_group("linear", move |variables| bind_linear(config, variables))
 }
 async fn bind_linear(config: LinearConfig, variables: VarBuilder) -> Result<Linear> {
     let LinearConfig {
@@ -544,7 +547,7 @@ impl SerializableModule for Linear {
     fn config(&self) -> &Self::Config {
         &self.config
     }
-    async fn load(config: Self::Config, _: &ModuleRegistry, variables: VarBuilder) -> Result<Self> {
-        build_linear(config, variables).await
+    fn load(config: Self::Config, _: &ModuleRegistry, variables: VarBuilder) -> impl Future<Output = Result<Self>> {
+        build_linear(config, variables)
     }
 }

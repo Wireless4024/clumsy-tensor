@@ -171,13 +171,13 @@ async fn structure(device: Device) -> Result<()> {
     let mut answers = SourceArchive::open(fixture().join(reference("cpu")?.tensor_file)).await?;
     let input = answers.load_tensor("rect48x32.rgba_input", &device).await?;
     let before = values(&input).await?;
-    let output = model.encode(&input).await?;
+    let output = model.encode(&input, Default::default()).await?;
     assert_eq!(output.shape(), [64, 3, 2]);
     assert_eq!(output.dtype(), DType::BF16);
     assert!(!output.shares_storage(&input));
     assert_eq!(output.storage().num_bytes(), 64 * 3 * 2 * 2);
     let repeated = model
-        .encode_with_options(
+        .encode(
             &input,
             AttentionOptions {
                 max_attention_score_bytes: 6 * 4,
@@ -187,10 +187,10 @@ async fn structure(device: Device) -> Result<()> {
     compare_consistency(&repeated, &output, "full encode with one query per chunk", true).await?;
     let strided = input.transpose(1, 2)?;
     assert_eq!(
-        values(&model.encode(&strided).await?).await?,
-        values(&model.encode(&strided.contiguous().await?).await?).await?
+        values(&model.encode(&strided, Default::default()).await?).await?,
+        values(&model.encode(&strided.contiguous().await?, Default::default()).await?).await?
     );
-    let tracked = model.encode(&input.with_grad()?).await?;
+    let tracked = model.encode(&input.with_grad()?, Default::default()).await?;
     assert!(tracked.requires_grad());
     assert_eq!(values(&tracked).await?, values(&output).await?);
     let acquisitions = model.placement().stats()?.outer_acquisitions;
@@ -205,11 +205,11 @@ async fn structure(device: Device) -> Result<()> {
         input.mul_scalar(f32::NAN).await?,
         input.add_scalar(f32::INFINITY).await?,
     ] {
-        assert!(model.encode(&invalid).await.is_err());
+        assert!(model.encode(&invalid, Default::default()).await.is_err());
     }
     assert!(
         model
-            .encode_with_options(
+            .encode(
                 &input,
                 AttentionOptions {
                     max_attention_score_bytes: 23,
@@ -219,7 +219,12 @@ async fn structure(device: Device) -> Result<()> {
             .is_err()
     );
     if !matches!(device, Device::Cpu) {
-        assert!(model.encode(&input.to_device(&Device::Cpu).await?).await.is_err());
+        assert!(
+            model
+                .encode(&input.to_device(&Device::Cpu).await?, Default::default())
+                .await
+                .is_err()
+        );
     }
     assert_eq!(model.placement().stats()?.outer_acquisitions, acquisitions);
     assert_eq!(model.placement().stats()?.active_leases, 0);
@@ -268,8 +273,8 @@ async fn prepared_f32(device: Device, backend: &str) -> Result<()> {
     let mut inputs = SourceArchive::open(fixture().join(reference(backend)?.tensor_file)).await?;
     let input = inputs.load_tensor("rect48x32.rgba_input", &device).await?;
     assert_eq!(
-        values(&model.encode(&input).await?).await?,
-        values(&dense.encode(&input).await?).await?
+        values(&model.encode(&input, Default::default()).await?).await?,
+        values(&dense.encode(&input, Default::default()).await?).await?
     );
     assert!(Encoder::prepare(fixture().join("vae-f32"), &path, 4093).await.is_err());
     drop((model, dense, prepared, expected));
@@ -358,7 +363,7 @@ fn encoder_cancellation_releases_execution_and_preserves_input() -> Result<()> {
     })?;
     let before = clumsy_runtime::block_on(values(&input))?;
     {
-        let mut pending = std::pin::pin!(model.encode(&input));
+        let mut pending = std::pin::pin!(model.encode(&input, Default::default()));
         let mut context = std::task::Context::from_waker(std::task::Waker::noop());
         assert!(std::future::Future::poll(pending.as_mut(), &mut context).is_pending());
         assert!(model.placement().stats()?.active_leases > 0);
@@ -366,8 +371,11 @@ fn encoder_cancellation_releases_execution_and_preserves_input() -> Result<()> {
     assert_eq!(model.placement().stats()?.active_leases, 0);
     clumsy_runtime::block_on(async {
         assert_eq!(values(&input).await?, before);
-        let retry = model.encode(&input).await?;
-        assert_eq!(values(&retry).await?, values(&model.encode(&input).await?).await?);
+        let retry = model.encode(&input, Default::default()).await?;
+        assert_eq!(
+            values(&retry).await?,
+            values(&model.encode(&input, Default::default()).await?).await?
+        );
         Ok::<_, anyhow::Error>(())
     })?;
     Ok(())
