@@ -955,7 +955,10 @@ async fn a_weight_shared_by_adapted_and_dense_uses_rejects_merge() -> Result<()>
         )
         .await,
     );
-    assert!(error.contains("unmatched"), "{error}");
+    assert!(
+        error.contains("LoRA target \"diagnostic_first\" was not constructed"),
+        "{error}"
+    );
     Ok(())
 }
 

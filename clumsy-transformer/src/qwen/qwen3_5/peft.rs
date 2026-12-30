@@ -83,13 +83,8 @@ pub async fn save(model: &AutoTransformerModel, directory: &Path, hf_base: &str,
     let mut factors = LoraFactors::new();
     for scope in &config.targets {
         let hf = format!("{}{}", tower.prefix(), projection(scope)?);
-        factors
-            .insert(
-                &hf,
-                &store.get(&format!("{scope}.lora.a.weight"))?,
-                &store.get(&format!("{scope}.lora.b.weight"))?,
-            )
-            .await?;
+        let [a, b] = LoraConfig::factor_names(scope);
+        factors.insert(&hf, &store.get(&a)?, &store.get(&b)?).await?;
         targets.push(hf);
     }
     clumsy_nn::peft::save(

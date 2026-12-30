@@ -5,10 +5,112 @@ use crate::{
     Result,
     Tensor,
     TensorMut,
+    resource,
 };
 use anyhow::ensure;
 use clumsy_compute::ops::UMul;
-use std::collections::BTreeMap;
+use serde::{
+    Deserialize,
+    Serialize,
+};
+use std::collections::{
+    BTreeMap,
+    BTreeSet,
+    btree_map,
+};
+
+/// Exact construction scopes, including an empty string for a root Linear.
+/// Fresh factors use the model's A initializer or placement's seeded uniform draw;
+/// B starts at zero so the base projection is unchanged.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LoraConfig {
+    pub targets: Vec<String>,
+    pub rank: usize,
+    pub alpha: f64,
+}
+impl LoraConfig {
+    pub fn check(&self) -> Result<()> {
+        ensure!(!self.targets.is_empty(), "LoRA targets must not be empty");
+        ensure!(
+            self.targets.iter().collect::<BTreeSet<_>>().len() == self.targets.len(),
+            "duplicate LoRA target scope"
+        );
+        self.scaling()?;
+        Ok(())
+    }
+    pub(crate) fn scaling(&self) -> Result<f64> {
+        ensure!(self.rank > 0, "LoRA rank must be positive");
+        ensure!(self.alpha.is_finite(), "LoRA alpha must be finite");
+        let scale = f64::from((self.alpha / self.rank as f64) as f32);
+        ensure!(
+            scale.is_finite() && (self.alpha == 0. || scale != 0.),
+            "LoRA scale must be representable in F32"
+        );
+        Ok(scale)
+    }
+    pub(crate) const FACTOR_SUFFIXES: [&'static str; 2] = ["lora.a.weight", "lora.b.weight"];
+    /// Logical A and B parameter names. A root projection has no leading dot.
+    pub fn factor_names(scope: &str) -> [String; 2] {
+        let separator = if scope.is_empty() { "" } else { "." };
+        Self::FACTOR_SUFFIXES.map(|suffix| format!("{scope}{separator}{suffix}"))
+    }
+    pub(crate) fn factor_shapes(&self, input: usize, output: usize) -> [[usize; 2]; 2] {
+        [[self.rank, input], [output, self.rank]]
+    }
+    /// Checked storage for both F32 factors of one projection, in bytes.
+    pub fn factor_bytes(&self, input: usize, output: usize) -> Result<u64> {
+        let [a, b] = self.factor_shapes(input, output);
+        resource::add(&[resource::bytes(4, &a)?, resource::bytes(4, &b)?])
+    }
+    pub(crate) fn selects(&self, scope: &str) -> bool {
+        self.targets.iter().any(|target| target == scope)
+    }
+    /// Only selected projections enter the construction report, once per scope.
+    pub(crate) fn declare<'a, T>(
+        &self,
+        built: &'a mut BTreeMap<String, T>,
+        scope: &str,
+        input: usize,
+        output: usize,
+    ) -> Result<Option<btree_map::VacantEntry<'a, String, T>>> {
+        if !self.selects(scope) {
+            return Ok(None);
+        }
+        check_dimensions(scope, input, output)?;
+        let btree_map::Entry::Vacant(entry) = built.entry(scope.into()) else {
+            anyhow::bail!("LoRA scope {scope:?} was constructed more than once");
+        };
+        Ok(Some(entry))
+    }
+    pub(crate) fn check_constructed<T>(&self, built: &BTreeMap<String, T>) -> Result<()> {
+        for target in &self.targets {
+            ensure!(
+                built.contains_key(target),
+                "LoRA target {target:?} was not constructed as an adapter-capable projection"
+            );
+        }
+        Ok(())
+    }
+    pub(crate) async fn fresh_factors(
+        &self,
+        input: usize,
+        output: usize,
+        device: &Device,
+        init_a: impl AsyncFnOnce(&[usize]) -> Result<TensorMut>,
+    ) -> Result<(TensorMut, TensorMut)> {
+        let [a, b] = self.factor_shapes(input, output);
+        Ok((init_a(&a).await?, TensorMut::full(0f32, &b, device).await?))
+    }
+}
+
+pub(crate) fn check_dimensions(scope: &str, input: usize, output: usize) -> Result<()> {
+    ensure!(
+        input > 0 && output > 0,
+        "LoRA target {scope:?} has an empty feature dimension"
+    );
+    Ok(())
+}
 
 /// Bias-free adapter factors. The projection retains ownership of its base weight.
 #[derive(Clone, Debug)]
@@ -84,17 +186,13 @@ impl LoraFactors {
         Self::default()
     }
     /// Snapshot the selected trainable A/B parameters without retaining the base.
-    pub async fn from_parameters(config: &crate::LoraConfig, parameters: &crate::Parameters) -> Result<Self> {
+    pub async fn from_parameters(config: &LoraConfig, parameters: &crate::Parameters) -> Result<Self> {
         let mut factors = Self::new();
         config.check()?;
         for target in &config.targets {
-            let prefix = if target.is_empty() {
-                String::new()
-            } else {
-                format!("{target}.")
-            };
-            let a = parameters.get(&format!("{prefix}lora.a.weight"))?.variable().tensor();
-            let b = parameters.get(&format!("{prefix}lora.b.weight"))?.variable().tensor();
+            let [a, b] = LoraConfig::factor_names(target);
+            let a = parameters.get(&a)?.variable().tensor();
+            let b = parameters.get(&b)?.variable().tensor();
             factors.insert(target, a, b).await?;
         }
         Ok(factors)
@@ -137,20 +235,19 @@ impl LoraFactors {
     }
 }
 
-pub(crate) fn scaling(rank: usize, alpha: f64) -> Result<f64> {
-    ensure!(rank > 0, "LoRA rank must be positive");
-    ensure!(alpha.is_finite(), "LoRA alpha must be finite");
-    let scale = f64::from((alpha / rank as f64) as f32);
-    ensure!(
-        scale.is_finite() && (alpha == 0. || scale != 0.),
-        "LoRA scale must be representable in F32"
-    );
-    Ok(scale)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn factor_pair_must_fit_even_when_each_matrix_fits() {
+        let config = LoraConfig {
+            targets: vec![String::new()],
+            rank: isize::MAX as usize / 8 + 1,
+            alpha: 1.,
+        };
+        assert!(config.factor_bytes(1, 1).is_err());
+    }
 
     /// The residual is half a step of the output type plus a part too small for that
     /// type to hold. Rounded by itself it is exactly half a step, and one added to it

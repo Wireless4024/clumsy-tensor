@@ -8,7 +8,6 @@ use super::{
 };
 use crate::{
     DType,
-    Init,
     LoraConfig,
     LoraFactors,
     LoraState,
@@ -41,20 +40,17 @@ struct Target {
     base: Option<(usize, bool)>,
 }
 impl Target {
-    /// A and B shapes of this projection's factors.
-    fn factor_shapes(&self, rank: usize) -> [[usize; 2]; 2] {
-        [[rank, self.input], [self.output, rank]]
-    }
     /// Saved factors must have exactly the shapes this projection's factors take.
-    fn check_saved(&self, scope: &str, rank: usize, saved: [&Tensor; 2]) -> Result<()> {
-        for (value, shape) in saved.into_iter().zip(self.factor_shapes(rank)) {
+    fn check_saved(&self, scope: &str, config: &LoraConfig, saved: [&Tensor; 2]) -> Result<[[usize; 2]; 2]> {
+        let shapes = config.factor_shapes(self.input, self.output);
+        for (value, shape) in saved.into_iter().zip(shapes) {
             ensure!(
-                value.shape() == shape,
+                value.layout().dims().eq(shape),
                 "a saved LoRA factor of {scope} has shape {:?}; the projection needs {shape:?}",
                 value.shape()
             );
         }
-        Ok(())
+        Ok(shapes)
     }
 }
 pub(super) struct Declarations {
@@ -71,23 +67,19 @@ impl Declarations {
     /// Name, shape and owning group of every factor the resolved load creates.
     pub(super) fn factors(&self) -> impl Iterator<Item = (String, [usize; 2], usize)> + '_ {
         self.targets.iter().flat_map(|(scope, target)| {
-            let [a, b] = target.factor_shapes(self.config.rank);
-            [
-                (format!("{scope}.lora.a.weight"), a, target.group),
-                (format!("{scope}.lora.b.weight"), b, target.group),
-            ]
+            LoraConfig::factor_names(scope)
+                .into_iter()
+                .zip(self.config.factor_shapes(target.input, target.output))
+                .map(|(name, shape)| (name, shape, target.group))
         })
     }
     pub(super) fn group_bytes(&self) -> Result<BTreeMap<usize, u64>> {
+        self.config.check_constructed(&self.targets)?;
         let mut groups = BTreeMap::new();
-        for target in &self.config.targets {
-            let projection = self.targets.get(target).with_context(|| {
-                format!("LoRA target {target:?} was not constructed as an adapter-capable projection")
-            })?;
+        for projection in self.targets.values() {
             let total = groups.entry(projection.group).or_insert(0u64);
-            for shape in projection.factor_shapes(self.config.rank) {
-                *total = crate::resource::add(&[*total, crate::resource::bytes(4, &shape)?])?;
-            }
+            let bytes = self.config.factor_bytes(projection.input, projection.output)?;
+            *total = crate::resource::add(&[*total, bytes])?;
         }
         Ok(groups)
     }
@@ -167,7 +159,7 @@ impl Placement {
         }
         for (scope, a, b) in factors.iter() {
             ensure!(
-                setup.config.targets.iter().any(|target| target == scope),
+                setup.config.selects(scope),
                 "saved LoRA factors for {scope}, which is not a LoRA target"
             );
             ensure!(
@@ -177,7 +169,7 @@ impl Placement {
                 setup.config.rank
             );
             if let Some(target) = setup.targets.get(scope) {
-                target.check_saved(scope, setup.config.rank, [a, b])?;
+                target.check_saved(scope, &setup.config, [a, b])?;
             }
         }
         setup.saved = Some(factors);
@@ -279,36 +271,30 @@ impl Declarations {
         };
         let rng = Rng::new(0);
         let config = &self.config;
-        let scale = crate::lora::scaling(config.rank, config.alpha)?;
+        let scale = config.scaling()?;
         let mut initialized = Vec::new();
         for (scope, target) in &self.targets {
             let owner = owners[target.group];
-            let shapes = target.factor_shapes(config.rank);
             let (a, b) = if let Some(saved) = &self.saved {
-                let values = saved
+                let [a, b] = saved
                     .get(scope)
                     .with_context(|| format!("no saved LoRA factors for target {scope}"))?;
-                target.check_saved(scope, config.rank, [&values[0], &values[1]])?;
-                let mut placed = Vec::with_capacity(2);
-                for (value, shape) in values.iter().zip(&shapes) {
-                    placed.push(TensorMut::from_le_bytes(&to_le_bytes(value).await?, DType::F32, shape, owner).await?);
-                }
-                let b = placed.pop().expect("B factor");
-                (placed.pop().expect("A factor"), b)
+                let [a_shape, b_shape] = target.check_saved(scope, config, [a, b])?;
+                let place = async |value: &Tensor, shape: [usize; 2]| {
+                    TensorMut::from_le_bytes(&to_le_bytes(value).await?, DType::F32, &shape, owner).await
+                };
+                (place(a, a_shape).await?, place(b, b_shape).await?)
             } else {
                 let bound = 1. / (target.input as f64).sqrt();
-                (
-                    Init::Uniform {
-                        min: -bound,
-                        max: bound,
-                    }
-                    .tensor(&shapes[0], DType::F32, owner, &rng)
-                    .await?,
-                    Init::Zeros.tensor(&shapes[1], DType::F32, owner, &rng).await?,
-                )
+                config
+                    .fresh_factors(target.input, target.output, owner, async |shape| {
+                        rng.uniform(shape, DType::F32, owner, -bound, bound).await
+                    })
+                    .await?
             };
-            let a = store.insert_parameter(&format!("{scope}.lora.a.weight"), a)?;
-            let b = store.insert_parameter(&format!("{scope}.lora.b.weight"), b)?;
+            let [a_name, b_name] = LoraConfig::factor_names(scope);
+            let a = store.insert_parameter(&a_name, a)?;
+            let b = store.insert_parameter(&b_name, b)?;
             initialized.push((&target.slot, LoraState::new(a, b, scale)));
         }
         for (slot, state) in initialized {
@@ -386,29 +372,21 @@ impl ExecutionGroup {
         let Some(setup) = setup.as_mut() else {
             return Ok(None);
         };
-        if !setup.config.targets.iter().any(|target| target == scope) {
+        let Some(entry) = setup.config.declare(&mut setup.targets, scope, input, output)? else {
             return Ok(None);
-        }
-        ensure!(input > 0 && output > 0, "empty LoRA projection {scope}");
-        ensure!(
-            !setup.targets.contains_key(scope),
-            "duplicate LoRA projection scope {scope}"
-        );
+        };
         let base = match &weight.inner {
             super::weight::WeightValue::Logical { entry, transforms, .. } => Some((*entry, transforms.is_empty())),
             super::weight::WeightValue::Direct(_) => None,
         };
         let slot = Slot::default();
-        setup.targets.insert(
-            scope.to_owned(),
-            Target {
-                group: self.id,
-                input,
-                output,
-                slot: slot.clone(),
-                base,
-            },
-        );
+        entry.insert(Target {
+            group: self.id,
+            input,
+            output,
+            slot: slot.clone(),
+            base,
+        });
         Ok(Some(slot))
     }
 }

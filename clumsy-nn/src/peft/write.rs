@@ -77,7 +77,7 @@ pub async fn save_component(
         !component.is_empty() && !component.contains('.'),
         "expected one component name"
     );
-    let scale = crate::lora::scaling(config.rank, config.alpha)? as f32;
+    let scale = config.scaling()? as f32;
     let bytes = encode(config, factors, &format!("{component}."), scale).await?;
     fs::File::create_new(file.as_ref())
         .context("create new component adapter")?

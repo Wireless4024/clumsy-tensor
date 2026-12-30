@@ -294,7 +294,7 @@ impl AdapterFile {
                 .layout
                 .factors
                 .iter()
-                .zip([[self.rank(), input], [output, self.rank()]])
+                .zip(self.config().factor_shapes(input, output))
             {
                 let name = format!("{}{module}.{factor}.weight", inner.layout.prefix);
                 let shape = inner.weights.tensors()[name.as_str()].shape.as_ref();

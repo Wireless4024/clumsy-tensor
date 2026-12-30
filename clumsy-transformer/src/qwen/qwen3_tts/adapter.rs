@@ -82,12 +82,8 @@ impl PresetAdapter {
                 anyhow::bail!("expected a matrix for {scope}");
             };
             // AdapterFile widens one pair to F32 before snapshotting it into the host factor set.
-            let bytes = input
-                .checked_add(output)
-                .and_then(|n| n.checked_mul(factors.rank()))
-                .and_then(|n| n.checked_mul(4))
-                .context("TTS adapter factor extent overflow")? as u64;
-            host_bytes = host_bytes.checked_add(bytes).context("TTS adapter payload overflow")?;
+            let bytes = factors.config().factor_bytes(input, output)?;
+            host_bytes = clumsy_nn::resource::add(&[host_bytes, bytes])?;
             read_scratch = read_scratch.max(bytes);
             Ok((input, output))
         })?;
@@ -132,9 +128,7 @@ impl PresetAdapter {
         );
         let ids = extra.load_tensor(IDS, &Device::Cpu).await?;
         let values = extra.load_tensor(VALUES, &Device::Cpu).await?;
-        host_bytes = host_bytes
-            .checked_add((values.numel() * 4) as u64)
-            .context("TTS adapter row extent overflow")?;
+        host_bytes = clumsy_nn::resource::add(&[host_bytes, clumsy_nn::resource::bytes(4, &[values.numel()])?])?;
         let mut rows = BTreeMap::new();
         for (&id, row) in ids
             .as_slice::<i32>()?
