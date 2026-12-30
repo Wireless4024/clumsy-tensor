@@ -618,7 +618,9 @@ impl<M: Module> Model<M> {
     }
     pub(crate) async fn enable_default_native_replay(&mut self, placement: Option<clumsy_nn::Placement>) -> Result<()> {
         self.placement = placement;
-        self.native_replay = replay::eligible(&self.device, self.placement.as_ref(), self.streaming.is_none())?;
+        self.native_replay = graph_capture_enabled()?
+            && self.streaming.is_none()
+            && replay::resident_native(&self.device, self.placement.as_ref())?;
         if self.native_replay
             && let Some(placement) = &self.placement
         {
@@ -644,7 +646,7 @@ impl<M: Module> Model<M> {
             "SmolLM3 logical weights require placement preparation for native replay"
         );
         ensure!(
-            replay::eligible(&self.device, self.placement.as_ref(), true)?,
+            replay::resident_native(&self.device, self.placement.as_ref())?,
             "SmolLM3 native replay requires resident CUDA or HIP weights on one execution owner"
         );
         self.native_replay = true;

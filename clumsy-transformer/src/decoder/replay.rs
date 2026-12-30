@@ -4,16 +4,25 @@
 use super::RecurrentId;
 use clumsy_nn::Tensor;
 
-/// Placed weights must all stay on the execution device. A direct model may
-/// instead own its tensors outright. Only native backends can record a graph.
+/// Checkpoint-qualified replay ignores the graph setting on CPU. SmolLM3
+/// validates it at load even on CPU and supplies its own typed weights.
 pub(crate) fn eligible(
     device: &clumsy_nn::Device,
-    placement: Option<&clumsy_nn::Placement>,
+    placement: &clumsy_nn::Placement,
     weights_ok: bool,
 ) -> clumsy_nn::Result<bool> {
-    if !weights_ok || !crate::model::graph_capture_enabled()? {
-        return Ok(false);
-    }
+    Ok(weights_ok
+        && !matches!(device, clumsy_nn::Device::Cpu)
+        && crate::model::graph_capture_enabled()?
+        && resident_native(device, Some(placement))?)
+}
+
+/// Placed weights must all stay on the execution device. A direct model may
+/// instead own its tensors outright. Only native backends can record a graph.
+pub(crate) fn resident_native(
+    device: &clumsy_nn::Device,
+    placement: Option<&clumsy_nn::Placement>,
+) -> clumsy_nn::Result<bool> {
     let native = match device {
         #[cfg(feature = "cuda")]
         clumsy_nn::Device::Cuda(_) => true,

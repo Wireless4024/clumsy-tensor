@@ -754,11 +754,8 @@ impl Model {
         })
     }
     fn select_decode_replay(&mut self) -> Result<()> {
-        self.native_replay = replay::eligible(
-            &self.device,
-            Some(&self.placement),
-            !self.is_rolling() && self.replay_weights,
-        )?;
+        self.native_replay =
+            replay::eligible(&self.device, &self.placement, !self.is_rolling() && self.replay_weights)?;
         Ok(())
     }
     pub fn config(&self) -> &Config {

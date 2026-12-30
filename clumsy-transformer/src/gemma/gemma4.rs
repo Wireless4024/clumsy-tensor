@@ -879,7 +879,7 @@ impl Model {
     fn select_decode_replay(&mut self) -> Result<()> {
         self.native_replay = replay::eligible(
             &self.device,
-            Some(&self.placement),
+            &self.placement,
             self.assistant.is_none() && self.replay_weights,
         )?;
         Ok(())

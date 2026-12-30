@@ -1612,6 +1612,11 @@ async fn graph_capture_environment() -> Result<()> {
         if value == "invalid" {
             assert!(direct.err().unwrap().to_string().contains("CLUMSY_GRAPH_CAPTURE"));
             assert!(auto.err().unwrap().to_string().contains("CLUMSY_GRAPH_CAPTURE"));
+            if matches!(device, Device::Cpu) {
+                for name in ["qwen3_5", "gemma4"] {
+                    AutoTransformerModel::load(fixture(name), Device::Cpu, lanes()).await?;
+                }
+            }
             return Ok(());
         }
         let disabled = matches!(value.as_str(), "0" | "false");
