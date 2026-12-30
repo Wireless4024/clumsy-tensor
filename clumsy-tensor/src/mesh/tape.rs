@@ -19,6 +19,7 @@ use super::refusal::{
 use super::scope::Seat;
 use super::{
     ExchangeEntry,
+    MeshAxis,
     MeshCoord,
     OpClass,
     ReduceKind,
@@ -30,6 +31,7 @@ use super::{
     ValueId,
     ValueLabel,
     transit,
+    value::evaluate,
 };
 use crate::bytes::from_le_bytes;
 use crate::{
@@ -46,9 +48,17 @@ pub(super) struct Tape {
     /// is pushed into it.
     locals: Box<[Option<Tensor>]>,
     /// By step: the recorded computation up to (but not through) the result leaf.
-    producers: Box<[Option<Tensor>]>,
+    producers: Box<[Option<Producer>]>,
     /// By backward entry: the leaf the entry's operand slots computed on.
     ports: Box<[Option<Tensor>]>,
+}
+
+#[derive(Clone)]
+enum Producer {
+    Recorded(Tensor),
+    // Only the other operand. Saving the result's history here would also
+    // save the whole weight, defeating the point of gathering it on demand.
+    Replay(Tensor),
 }
 
 impl Tape {
@@ -117,7 +127,17 @@ impl Seat {
         let id = ValueId(self.plan.inputs() as u32 + step);
         let planned = &self.plan.values()[id.0 as usize];
         let result = crate::recording::in_mode(planned.tracked, work).await?;
-        let expected = self.plan.cotangent(id).map(|cotangent| cotangent.format.value_dtype());
+        self.finish(step, result, None)
+    }
+
+    fn finish(&self, step: u32, result: Tensor, replay: Option<Tensor>) -> Result<Tensor> {
+        let id = ValueId(self.plan.inputs() as u32 + step);
+        let planned = &self.plan.values()[id.0 as usize];
+        let expected = self
+            .plan
+            .cotangent(id)
+            .filter(|_| replay.is_none())
+            .map(|cotangent| cotangent.format.value_dtype());
         let taped = result.gradient_spec().map(|spec| spec.dtype());
         if result.device() != self.device.as_ref()
             || planned.label.local_dims(self.coord).as_deref() != Some(result.shape().as_slice())
@@ -130,10 +150,104 @@ impl Seat {
         }
         if planned.tracked {
             let cut = self.cut(id, &result)?;
-            self.tape.borrow_mut().producers[step as usize] = Some(result);
+            self.tape.borrow_mut().producers[step as usize] = Some(match replay {
+                Some(other) => Producer::Replay(other),
+                None => Producer::Recorded(result),
+            });
             return Ok(cut);
         }
         Ok(result)
+    }
+
+    async fn gather(&self, entry: u32, used: Use, shard: ValueId, part: &Tensor) -> Result<Tensor> {
+        let weight = self.plan.steps()[used.step as usize].operands[used.operand];
+        transit::exchange(
+            self,
+            entry,
+            &Transition::AllGather {
+                axis: MeshAxis::Replica,
+            },
+            &self.plan.values()[shard.0 as usize].label,
+            &self.plan.values()[weight.0 as usize].label,
+            Some(part),
+        )
+        .await?
+        .context("a local use needs its weight")
+    }
+
+    pub(super) async fn borrow_weight(&self, step: u32, inputs: [Option<&Tensor>; 2]) -> Result<Tensor> {
+        let entry = self
+            .plan
+            .forward_entry(step)
+            .context("missing local operand or gather")?;
+        let ExchangeEntry::Gather { used, shard } = self.plan.entries()[entry as usize] else {
+            unreachable!()
+        };
+        let other = 1 - used.operand;
+        let other = self.operand(step, other, inputs[other].context("missing activation")?)?;
+        let part = local(&self.tape.borrow().locals, shard)?.clone();
+        let weight = self.gather(entry, used, shard, &part).await?;
+        let result = crate::recording::in_mode(false, self.apply(used, &weight, &other)).await?;
+        self.finish(step, result, Some(other))
+    }
+
+    fn apply<'a>(
+        &'a self,
+        used: Use,
+        weight: &'a Tensor,
+        other: &'a Tensor,
+    ) -> impl Future<Output = Result<Tensor>> + 'a {
+        let (lhs, rhs) = if used.operand == 0 {
+            (weight, other)
+        } else {
+            (other, weight)
+        };
+        evaluate(&self.plan.steps()[used.step as usize].class, lhs, rhs)
+    }
+
+    // Both exchanges are unconditional, even if this replica has no seed.
+    // Only the VJP needs a history, and it dies before the next step runs.
+    async fn replay(
+        &self,
+        entry: u32,
+        locals: &[Option<Tensor>],
+        other: &Tensor,
+        seed: Option<&Tensor>,
+        store: &mut GradStore,
+    ) -> Result<()> {
+        let ExchangeEntry::Gather { used, shard } = self.plan.entries()[entry as usize] else {
+            unreachable!()
+        };
+        let part = local(locals, shard)?;
+        let send = entry + 1;
+        let ExchangeEntry::Backward { transition, .. } = &self.plan.entries()[send as usize] else {
+            unreachable!()
+        };
+        let from = self.plan.contribution(send).context("a weight has a gradient")?;
+        let weight = self.gather(entry, used, shard, part).await?;
+        let term = if let Some(seed) = seed {
+            let weight = leaf(&weight, &from)?;
+            let producer = crate::recording::in_mode(true, self.apply(used, &weight, other)).await?;
+            store.accumulate(&producer, Some(seed)).await?;
+            store.finish_leaf(&weight)?
+        } else {
+            None
+        };
+        drop(weight);
+        let term = match term {
+            Some(term) => term,
+            None => {
+                zeros(
+                    &from.local_dims(self.coord).expect("local use"),
+                    from.format.value_dtype(),
+                    self,
+                )
+                .await?
+            }
+        };
+        let to = self.tracked(shard)?;
+        let reduced = transit::exchange(self, send, transition, &from, &to, Some(&term)).await?;
+        store.accumulate(part, reduced.as_ref()).await
     }
 
     /// The result of transition `step` as the run computes on it.
@@ -278,7 +392,7 @@ impl<I: RegionInputs, const O: usize> Run<I, O> {
         // Nor does a pass start that an entry would stop halfway.
         for entry in plan.backward_entries() {
             if let ExchangeEntry::Backward {
-                transition: transition @ (Transition::ReduceScatter { .. } | Transition::TakeShard { .. }),
+                transition: transition @ Transition::TakeShard { .. },
                 ..
             } = entry
             {
@@ -351,6 +465,12 @@ impl<I: RegionInputs, const O: usize> Run<I, O> {
                     }
                 }
 
+                let replay = matches!(plan.backward_entries().get(next_port),
+                    Some(ExchangeEntry::Gather { used, .. }) if plan.inputs() + used.step as usize == value);
+                let entry = (forward + next_port) as u32;
+                if replay {
+                    next_port += 2; // the gather and its reduce-scatter, also on nonparticipants
+                }
                 let Some(result) = locals[value].take() else { continue };
                 let cotangent = store.finish_leaf(&result)?;
                 let Some(step) = value.checked_sub(plan.inputs()) else {
@@ -368,15 +488,19 @@ impl<I: RegionInputs, const O: usize> Run<I, O> {
                     return Ok(Some((value, gradient)));
                 };
                 let producer = producers[step].take();
+                if let Some(Producer::Replay(other)) = producer {
+                    debug_assert!(replay);
+                    seat.replay(entry, &locals, &other, cotangent.as_ref(), &mut store)
+                        .await?;
+                    continue;
+                }
                 let Some(cotangent) = cotangent else { continue };
                 let planned = &plan.steps()[step];
                 let OpClass::Transition(transition) = &planned.class else {
-                    store
-                        .accumulate(
-                            &producer.context("a tracked local step has a producer")?,
-                            Some(&cotangent),
-                        )
-                        .await?;
+                    let Some(Producer::Recorded(result)) = producer else {
+                        anyhow::bail!("missing local producer")
+                    };
+                    store.accumulate(&result, Some(&cotangent)).await?;
                     continue;
                 };
                 let source = planned.operands[0];

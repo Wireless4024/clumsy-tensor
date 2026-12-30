@@ -16,6 +16,8 @@ use super::{
     ExchangeKey,
     MeshAxis,
     MeshCoord,
+    Transition,
+    ValueLabel,
 };
 use crate::bytes::{
     from_le_bytes,
@@ -98,6 +100,22 @@ pub trait Exchange {
         landing: Landing<'a>,
     ) -> Option<LocalBoxFuture<'a, Result<Tensor>>> {
         let _ = (pass, entry, at, axis, term, landing);
+        None
+    }
+
+    /// A carrier-owned all-gather or sum reduce-scatter. `shard` describes the
+    /// cut side (input for gather, result for scatter). As with `sum`, `None`
+    /// leaves the exchange to the ordinary pairwise hand-offs.
+    fn shards<'a>(
+        &'a self,
+        pass: u64,
+        entry: u32,
+        at: MeshCoord,
+        transition: &'a Transition,
+        shard: &'a ValueLabel,
+        source: &'a Tensor,
+    ) -> Option<LocalBoxFuture<'a, Result<Tensor>>> {
+        let _ = (pass, entry, at, transition, shard, source);
         None
     }
 

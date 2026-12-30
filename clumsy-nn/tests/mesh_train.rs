@@ -54,6 +54,7 @@ use clumsy_runtime::gang::{
 };
 use clumsy_runtime::time::sleep;
 use clumsy_tensor::mesh::{
+    ExchangeEntry,
     MeshCoord,
     MeshLayout,
     MeshShape,
@@ -164,6 +165,8 @@ struct Asked {
     forgets: bool,
     /// Give each gang its own rows of the scale instead of a copy.
     shard_scale: bool,
+    /// Split every weight along the replica axis, independently of samples.
+    zero3: bool,
     /// The learning rate of the optimizer at the last coordinate before its first step and
     /// after it. The others take 1e-2 at every step.
     rates: Option<[f64; 2]>,
@@ -380,6 +383,31 @@ async fn train<T: Real>(world: &World, asked: &Asked, until: Position, replay: V
     let labels = labels(mesh, &samples, &inner, T::DTYPE);
     let counted = counted.unwrap_or_else(|| labels[0].clone());
     let mut declared = replicated(&labels);
+    if asked.zero3 {
+        // The width is cut 2:1:1, including disjoint ranges on replica 0.
+        // Scale has no inner axis: only slice 0 stores its width shard.
+        let pieces = Arc::new(PieceMap::new(WIDTH, 1, &[1, 2, 3], &[0, 1, 2, 0], replicas)?);
+        for input in 1..5 {
+            let compute = labels[input].layout.clone();
+            let split = clumsy_tensor::mesh::Spread::Shard {
+                tensor_axis: usize::from(CUT[input] == Some(0)),
+                pieces: pieces.clone(),
+            };
+            let gradient = compute.clone().across(REPLICA, split.clone())?;
+            let storage = if input == 1 {
+                MeshLayout::at(mesh, MeshCoord::ORIGIN)?.across(REPLICA, split)?
+            } else {
+                gradient.clone()
+            };
+            let weight = mesh::Parameter {
+                name: NAMES[input].into(),
+                dims: DIMS[input].into(),
+                dtype: T::DTYPE,
+                policy: ParameterPolicy::default(),
+            };
+            declared[input] = weight.place(storage, Some(gradient), compute)?.declared();
+        }
+    }
     if asked.shard_scale {
         // Scale and samples have matching rows. Gathering columns within a
         // gang requires no exchange that would notice a missing row owner.
@@ -403,12 +431,20 @@ async fn train<T: Real>(world: &World, asked: &Asked, until: Position, replay: V
         declared[4].binding = None;
     }
     let plan: Rc<SemanticPlan> = Rc::new(dry_run(mesh, declared, block).await?);
+    if asked.zero3 {
+        let gathers = plan
+            .forward_entries()
+            .iter()
+            .filter(|e| matches!(e, ExchangeEntry::Gather { .. }));
+        assert_eq!(gathers.count(), NAMES.len() - 1, "all four weights must be borrowed");
+    }
     world.agree(&plan).await?;
 
     let coords = world.coords();
     let (mut models, mut seats) = (Vec::new(), Vec::new());
     for coord in coords.iter() {
         let wholes: Vec<_> = (1..5)
+            .filter(|&input| plan.values()[input].label.layout.holds(*coord))
             .map(|input| {
                 let label = &plan.values()[input].label;
                 let held = clumsy_nn::mesh::held(label, *coord).unwrap();
@@ -616,6 +652,15 @@ async fn train<T: Real>(world: &World, asked: &Asked, until: Position, replay: V
             outputs.borrow_mut().push((taken.clone(), values));
         }
         at.backward(run, [Some(output.clone())], 0).await?;
+        if asked.zero3 {
+            let expected: usize = plan.values()[1..5]
+                .iter()
+                .filter_map(|v| v.label.local_dims(coord))
+                .map(|dims| dims.iter().product::<usize>() * size_of::<T>())
+                .sum();
+            let bytes = at.gradient_bytes();
+            assert_eq!(bytes.host + bytes.gpu, expected);
+        }
         if observe {
             assert!(at.gradient_bytes().host > 0, "no reduced gradient before the verdict");
         }
@@ -635,7 +680,7 @@ async fn train<T: Real>(world: &World, asked: &Asked, until: Position, replay: V
     let mut settled = Vec::new();
     loop {
         while let Some(window) = trainer.step(until, &plan, &each).await? {
-            if asked.shard_scale && window.verdict == Decision::Void {
+            if (asked.shard_scale || asked.zero3) && window.verdict == Decision::Void {
                 lost_shard.set(true);
             }
             let loss = window.loss.map(|(sum, count)| (sum.to_bits(), count));
@@ -717,8 +762,12 @@ async fn train<T: Real>(world: &World, asked: &Asked, until: Position, replay: V
     }
     world.finish().await?;
     let mut parameters = Vec::new();
-    for ((_, model), seat) in models.iter().zip(trainer.seats()) {
-        for name in &NAMES[1..] {
+    for ((coord, model), seat) in models.iter().zip(trainer.seats()) {
+        for (input, name) in NAMES.iter().enumerate().skip(1) {
+            if !plan.values()[input].label.layout.holds(*coord) {
+                assert!(!model.contains(name)?);
+                continue;
+            }
             // What a process trains stays on the device it was named.
             let host = matches!(model.get(name)?.device(), clumsy_tensor::DeviceRef::Cpu);
             anyhow::ensure!(
@@ -1030,6 +1079,7 @@ fn a_member_of_a_job_that_trains() {
             after_backward: world.setting("after_backward").is_some(),
             forgets: world.setting("forgets").is_some(),
             shard_scale: world.setting("shard_scale").is_some(),
+            zero3: world.setting("zero3").is_some(),
             log: world.setting("log").map(PathBuf::from),
             checkpoints: world.setting("checkpoint").map_or_else(Vec::new, numbers),
             leads: world.setting("leads").is_some(),
@@ -1507,6 +1557,54 @@ fn the_gangs_that_stand_train_on_without_a_gang_that_is_lost() {
     let replayed = alone(Asked::default(), UNTIL, vec![log]).unwrap();
     assert_eq!(verdicts(&replayed), [Commit, Void, Commit, Commit, Commit]);
     agree(&seen, &[0, 2], &replayed, false);
+}
+
+#[test]
+fn zero3_gangs_resume_as_replicas_with_the_same_weights_and_moments() {
+    let kept = scratch("zero3-kept");
+    let settings = [
+        ("log", kept.to_str().unwrap().to_owned()),
+        ("zero3", String::new()),
+        ("checkpoint", "2".to_owned()),
+        ("until", "2".to_owned()),
+    ];
+    let (end, seen) = job("zero3", &settings, 0);
+    assert_eq!(end, End::Finished, "{}", said(&seen, 0, 0));
+    let checkpoint = Checkpoint::latest(&kept).unwrap().unwrap();
+    let mut parts = Vec::new();
+    for gang in 0..3 {
+        for slice in 0..2 {
+            let left = member(&seen, gang, slice);
+            assert_eq!(left.saved[0].2.as_deref().unwrap(), checkpoint.token());
+            parts.push(left.held[0][0].clone());
+        }
+    }
+    assert_eq!(*checkpoint.digest(), *digest(&parts.iter().collect::<Vec<_>>()));
+    let run = |log| {
+        alone(
+            Asked {
+                log,
+                shows: Shows::Windows,
+                ..Default::default()
+            },
+            UNTIL,
+            Vec::new(),
+        )
+        .unwrap()
+    };
+    let replicated = run(None);
+    let resumed = run(Some(kept));
+    // Every seat restores the named AdamW slots from all six owners, then
+    // trains another two steps. Compare the entire state, including counters.
+    assert_eq!(resumed.held, replicated.held[1..]);
+}
+
+#[test]
+fn zero3_losing_an_owner_before_forward_prevents_the_next_row() {
+    let settings = [("zero3", String::new()), ("dies", "1:1:1".to_owned())];
+    let (end, seen) = job("lost-zero3", &settings, 0);
+    let cause = said(&seen, 0, 0);
+    assert!(cause.contains("no remaining owner of scale"), "{end:?}: {cause}");
 }
 
 #[test]

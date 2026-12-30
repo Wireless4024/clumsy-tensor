@@ -74,9 +74,10 @@ impl Parameter {
     /// Each element of a selected weight has one updater. Pin or shard each nontrivial
     /// storage axis; replicas belong in `compute` or `gradient`. A frozen weight can be
     /// stored in replicas and has no gradient layout.
-    /// To share a trained weight across gangs, pin storage to replica 0 (the gang
-    /// every window includes) and replicate its compute view. Each forward
-    /// distributes the owner's current value, not a separately updated copy.
+    /// To use a weight across gangs, replicate its compute view. Pin storage to
+    /// replica 0 for a broadcast, or shard both storage and gradient along the
+    /// replica axis for ZeRO-3. The latter requires every gang. A data-parallel
+    /// MLP borrows the gathered weight per use and returns a reduced shard.
     pub fn place(
         self,
         storage: MeshLayout,

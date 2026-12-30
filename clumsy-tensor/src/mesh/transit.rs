@@ -21,6 +21,7 @@ use super::{
     MeshAxis,
     MeshCoord,
     OpClass,
+    PieceMap,
     PieceSet,
     ReduceKind,
     Spread,
@@ -59,15 +60,17 @@ pub(super) async fn run(seat: &Seat, step: u32, source: Option<&Tensor>) -> Resu
         let held = pieces.held_by(seat.coord.index(*axis));
         return Ok(Some(take(&whole, *tensor_axis, &held).await?));
     }
-    let entry = plan
-        .forward_entry(step)
-        .context("an exchanging transition has an entry")?;
+    // A borrowed view has entries at its uses, not at its declaration.
+    let Some(entry) = plan.forward_entry(step) else {
+        debug_assert!(matches!(transition, Transition::AllGather { .. }));
+        return Ok(None);
+    };
     exchange(seat, entry, transition, from, to, source).await
 }
 
 /// Carry out entry `entry` of the seat's plan at this coordinate: `transition` takes what is
-/// spread as `from` to what is spread as `to`. A forward entry moves a value, a backward entry
-/// a cotangent, and the two labels say which shape and element type each coordinate holds.
+/// spread as `from` to what is spread as `to`. A gather moves a value even on replay;
+/// the other backward entries move cotangents. Both labels give local shapes and types.
 /// `None` means the result does not live at this coordinate.
 ///
 /// What a coordinate sends and what it waits for are in flight together: a hand-off may hold a
@@ -154,6 +157,9 @@ async fn exchanged(
             tensor_axis, pieces, ..
         } => {
             let mine = present()?;
+            if let Some(scatter) = seat.exchange.shards(seat.pass, entry, seat.coord, transition, to, mine) {
+                return scatter.await.map(Some);
+            }
             let mut parts = Vec::new();
             for peer in lane.peers() {
                 parts.push((peer, take(mine, *tensor_axis, &pieces.held_by(peer)).await?));
@@ -167,9 +173,14 @@ async fn exchanged(
                 anyhow::bail!("entry {entry} gathers what is not sharded along its axis");
             };
             let mine = present()?;
+            if let Some(gather) = seat
+                .exchange
+                .shards(seat.pass, entry, seat.coord, transition, from, mine)
+            {
+                return gather.await.map(Some);
+            }
             let gather = async {
-                // Every piece, keyed by where it starts on the logical axis.
-                let mut parts = Vec::new();
+                let mut shards = Vec::with_capacity(lane.extent() as usize);
                 for holder in 0..lane.extent() {
                     let shard = if holder == own {
                         mine.clone()
@@ -178,13 +189,9 @@ async fn exchanged(
                         lane.receive(holder, &held.context("a peer along the axis holds its shard")?)
                             .await?
                     };
-                    for (global, local) in pieces.held_by(holder).ranges() {
-                        parts.push((global.start, shard.narrow(*tensor_axis, local.start, local.len())?));
-                    }
+                    shards.push(shard);
                 }
-                parts.sort_by_key(|(start, _)| *start);
-                let parts: Vec<Tensor> = parts.into_iter().map(|(_, part)| part).collect();
-                cat(&parts[..], *tensor_axis).await
+                assemble(shards, *tensor_axis, pieces).await
             };
             try_join(lane.share(mine), gather).await?.1
         }
@@ -292,11 +299,24 @@ impl<'a> Lane<'a> {
     }
 }
 
-async fn add(sum: Option<Tensor>, term: Tensor) -> Result<Tensor> {
+pub(super) async fn add(sum: Option<Tensor>, term: Tensor) -> Result<Tensor> {
     match sum {
         Some(sum) => sum.add(&term).await,
         None => Ok(term),
     }
+}
+
+/// Reassemble packed shards in logical order, including interleaved cuts.
+pub(super) async fn assemble(shards: Vec<Tensor>, axis: usize, pieces: &PieceMap) -> Result<Tensor> {
+    let mut parts = Vec::with_capacity(pieces.piece_count());
+    for (holder, shard) in shards.into_iter().enumerate() {
+        for (global, local) in pieces.held_by(holder as u32).ranges() {
+            parts.push((global.start, shard.narrow(axis, local.start, local.len())?));
+        }
+    }
+    parts.sort_by_key(|(start, _)| *start);
+    let parts: Vec<_> = parts.into_iter().map(|(_, part)| part).collect();
+    cat(&parts[..], axis).await
 }
 
 /// The pieces of `set` cut out of tensor axis `tensor_axis` of a whole local tensor, in global

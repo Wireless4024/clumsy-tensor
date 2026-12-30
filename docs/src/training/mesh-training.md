@@ -85,8 +85,8 @@ Only the owner loads the norm, holds its moments and updates it on `Commit`.
 Each forward broadcasts its current value to the corresponding slots of the
 [sealed gangs](../tensors/mesh.md#replicas-in-gangs), then across slices.
 Backward sums distinct contributions, not identical copies of a gradient.
-A matrix can instead have one owner per slice, still on replica 0. Other
-gangs may leave a window, so cannot supply its weights. Use `AdamW::for_seat`
+A matrix can instead have one owner per slice, still on replica 0, or
+[one owner per shard](#shard-weights-across-replicas). Use `AdamW::for_seat`
 for the local optimizer: even a seat with no updates follows the schedule
 and advances its step on `Commit`. See the [two-window CPU example](https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-nn/tests/common/full_rank.rs).
 
@@ -94,6 +94,73 @@ Use `Trainer::resume` to [keep a lineage](#keep-a-lineage-and-go-on-from-a-check
 even when the seats own different parameters. An explicit data-parallel
 `InputBinding` with replicated
 storage still steps a separate copy per replica; that is not a single updater.
+
+### Shard weights across replicas
+
+Use ZeRO stage 3 when the weights, gradients and AdamW moments are too
+large to keep on every replica. Give the gradient the same replica cut as
+storage and make only the compute layout a replica. For example, cut a
+matrix's columns 3:1 independently of its sample split:
+
+```rust,ignore
+let pieces = std::sync::Arc::new(PieceMap::from_shares(width, &[3, 1])?);
+let storage = compute.clone().across(MeshAxis::Replica, Spread::Shard {
+    tensor_axis: 1, pieces,
+})?;
+let gate = gate.place(storage.clone(), Some(storage), compute)?;
+```
+
+The [MLP example](https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-nn/examples/zero3.rs)
+uses dense F32 moments. Its inner dimension is the slice axis; the replica
+cut is on the width. With several slices, a scale vector can live on just
+slice 0 of each gang: broadcast the shard across slices in the gradient
+view before gathering across replicas. Every weight range needs a live
+owner. Losing a gang voids that window and training cannot continue with
+the remaining gangs alone. Resume a complete checkpoint under a legal cut.
+
+For the block's `linear`, `linear_partial`, `mul` and `add` uses, each
+replica gathers just the weight it needs. It discards the whole weight,
+gathers again to replay the local operation for backward, then sums only
+its part of the gradient. A tied weight repeats this per use. This requires
+each use to contribute a partial sum across replicas and match the gradient
+layout on the other axes. Other layouts, custom local operations and weights
+returned as outputs can materialize a whole replica for the run. Allow room
+for a layer's transient tensors, activations and host transfers as well as
+the stored state. This is not an automatic placement policy for a decoder.
+
+To compare two CPU processes, omit `--setting devices=cuda+hip` below.
+For two cards, set up [images for both](#set-replica-shares) first.
+
+```sh
+cargo build --locked -p clumsy-runtime --bin clumsy-gang
+cargo build --locked -p clumsy-nn --features cuda,hip --example zero3
+CLUMSY_DEVICE_LOCK=wait target/debug/clumsy-gang --slots 1 --gangs 2 \
+  --rendezvous-deadline-ms 300000 --setting shares=1:2 --setting devices=cuda+hip \
+  -- target/debug/examples/zero3
+```
+
+Each gang prints local payload bytes, median synchronized window time
+and the largest absolute difference from replicated training over its
+weights and both moments. The two runs use the same samples and initial
+weights. Times include the forward and backward passes, communication,
+verdict and update, not initialization or reading back the comparison.
+
+One local run of the commands above, using 96 F32 rows of width 128 and
+inner width 256, gave these medians in milliseconds over nine windows
+after two warmups. The CPU columns are a two-process CPU job; the card
+columns are one job with the RTX 4080 on gang 0 and HIP `gfx1201` on gang 1.
+
+| Gang (rows) | Parameter / gradient / dense moment bytes, ZeRO-3 | CPU replicated | CPU ZeRO-3 | Card replicated | Card ZeRO-3 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 0 (32) | 295296 / 295296 / 590592 | 87.270 | 93.947 | 18.350 | 45.422 |
+| 1 (64) | 98432 / 98432 / 196864 | 89.828 | 92.215 | 19.342 | 46.250 |
+
+Replication used 393728 / 393728 / 787456 bytes **per gang**. These are
+tensor payloads, including the gradients held before the verdict, not peak
+device memory. The maximum absolute difference was zero on both jobs.
+This small block traded time for space: it gathered each weight twice and
+recomputed the local operation. Timings varied substantially on the shared
+machine; use the example to measure the tradeoff on your devices.
 
 ## Qwen3.5 text on slices
 
