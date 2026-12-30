@@ -137,6 +137,30 @@ unit trace, Hermiticity and positive semidefiniteness to `1e-12` without
 repairing the state. These are numerical checks on a synthetic model, not
 evidence for memory in a device.
 
+### Recover the order and pulse gains
+
+[The calibration experiment](https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-tensor/examples/two_qubit/inverse.rs)
+uses two separate shots at unit drive. For `XX` on `|00⟩`, measure
+`(ZI, −XY)`; for `ZI` on `|+x,0⟩`, measure `(XI, YI)`. Sample at `1/8`,
+`1/4`, `1/2`, `3/4` and `1` of the active pulse. The L1 simulator uses 256
+steps per pulse and adds fixed readout errors of at most `0.002` to the
+20 scalar observations.
+
+The fitter sees only those readings and the known experiment design. For each
+pair, it evaluates the first 32 terms of `Σ (i g s^α)^k / Γ(1 + α k)` rather
+than fitting the simulator's own grid. [Gauss–Newton](../training/optimizers.md)
+differentiates the series and minimizes half the sum of squared residuals.
+The search starts at `(0.85, 1.25, 1.25)` with order restricted to `0.7–1`
+and positive gains to `0.5–2`. On CPU it recovered `(0.9090, 1.3767, 0.9367)`
+for hidden `(α, g_XX, g_ZI) = (0.91, 1.38, 0.94)`.
+
+The held-out experiment applies **both** pulses to `|+y,0⟩`. Over all 15
+components in the second pulse, the 128-step prediction had RMSE `0.00212`
+against the clean 256-step simulation at matching times. This tests prediction,
+not uniqueness. Unknown drive scaling would be indistinguishable from a gain;
+the order is shared across the two calibrated drives, not a recovered general
+memory kernel.
+
 ## Native build prerequisites
 
 Complete the [LLVM 23 host setup](installation.md#llvm-23-build-host): LLVM

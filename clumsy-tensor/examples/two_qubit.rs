@@ -11,6 +11,8 @@ use std::{
     f64::consts::FRAC_PI_2,
 };
 
+#[path = "two_qubit/inverse.rs"]
+mod inverse;
 #[path = "two_qubit/memory.rs"]
 mod memory;
 
@@ -190,7 +192,13 @@ async fn ordinary() -> Result<()> {
 #[clumsy_tensor::main]
 async fn main() -> Result<()> {
     ordinary().await?;
-    memory::verify().await
+    memory::verify().await?;
+    let hidden = inverse::Model {
+        alpha: 0.91,
+        gains: [1.38, 0.94],
+    };
+    inverse::recover(hidden).await?;
+    Ok(())
 }
 
 #[test]
