@@ -1,4 +1,4 @@
-//! CPU: evolve two qubits as 15 real Pauli expectations and independently as a C128 density matrix.
+//! CPU: infer two-qubit memory, optimize a gate in Pauli coordinates and verify it in C128.
 use anyhow::ensure;
 use clumsy_tensor::{
     Complex,
@@ -11,6 +11,8 @@ use std::{
     f64::consts::FRAC_PI_2,
 };
 
+#[path = "two_qubit/control.rs"]
+mod control;
 #[path = "two_qubit/inverse.rs"]
 mod inverse;
 #[path = "two_qubit/memory.rs"]
@@ -197,8 +199,8 @@ async fn main() -> Result<()> {
         alpha: 0.91,
         gains: [1.38, 0.94],
     };
-    inverse::recover(hidden).await?;
-    Ok(())
+    let fitted = inverse::recover(hidden).await?;
+    control::verify(fitted, hidden).await
 }
 
 #[test]

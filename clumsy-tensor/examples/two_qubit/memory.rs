@@ -78,21 +78,22 @@ impl Grid {
     }
 }
 
-// Reconstruct ρ = (II + Σ r_j P_j)/4. Test ρ + tol I by Hermitian
-// elimination: strictly positive pivots certify λ_min(ρ) > -tol. The shift
-// is only in the diagnostic; the evolution never clips or normalizes a state.
+// Reconstruct ρ = (II + Σ r_j P_j)/4.
 fn check_state(r: &Bloch, basis: &[C]) -> Result<()> {
-    let mut rho = [[ZERO; 4]; 4];
-    for i in 0..4 {
-        for j in 0..4 {
-            let k = 4 * i + j;
-            let mut sum = basis[k];
-            for (p, &x) in r.iter().enumerate() {
-                sum = sum + C::new(x, 0.) * basis[16 * (p + 1) + k];
-            }
-            rho[i][j] = sum * C::new(0.25, 0.);
+    check_density(std::array::from_fn(|k| {
+        let mut sum = basis[k];
+        for (p, &x) in r.iter().enumerate() {
+            sum = sum + C::new(x, 0.) * basis[16 * (p + 1) + k];
         }
-    }
+        sum * C::new(0.25, 0.)
+    }))
+}
+
+// Test ρ + tol I by Hermitian elimination: strictly positive pivots certify
+// λ_min(ρ) > -tol. The shift is only in the diagnostic; the evolution never
+// clips or normalizes a state.
+pub(super) fn check_density(mut matrix: [C; 16]) -> Result<()> {
+    let rho = matrix.as_chunks_mut::<4>().0;
     let trace = (0..4).fold(ZERO, |sum, i| sum + rho[i][i]);
     ensure!((trace - ONE).abs() < TOL, "trace {trace:?}");
     for i in 0..4 {

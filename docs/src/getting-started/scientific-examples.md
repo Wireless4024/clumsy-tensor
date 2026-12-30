@@ -161,6 +161,42 @@ not uniqueness. Unknown drive scaling would be indistinguishable from a gain;
 the order is shared across the two calibrated drives, not a recovered general
 memory kernel.
 
+### Optimize an entangling gate
+
+A pulse can prepare the right Bell state and still get other inputs wrong.
+[The controller](https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-tensor/examples/two_qubit/control.rs)
+targets the entire ideal `XX` then `ZI` gate above. It scores the map from
+`s = 0` to `s = 2` with one unbroken history. Each command `u` is in
+`[0, 2.5]` and multiplies the fitted gain of its pulse. Starting at
+`π/(2 × fitted gain)` capped at `2.5`, the search tests eight neighboring
+command pairs within bounds. It halves the spacing from `0.25` over six
+rounds, using 32 steps per pulse. Only the fitted model guides the search.
+
+For four levels, [average gate fidelity](https://arxiv.org/abs/quant-ph/0205035)
+is `(4 + T)/20`, where `T` is the trace of the simulated map followed by the
+inverse ideal gate, acting on operators. The search computes `T` from the
+identity and all 15 Pauli directions. A separate C128 simulation evolves the
+16 product states by direct commutators and sums past density differences
+for L1. It uses the dual basis to compute `T` because the inputs aren't
+orthogonal. The two gate scores agreed within `1e-12` on the same grid.
+
+Freeze the commands and run C128 at **64 steps per pulse** with the hidden
+parameters, checking trace, Hermiticity and positivity at each step:
+
+| Commands | Average gate fidelity |
+| --- | ---: |
+| `π/2` on each drive, assuming unit gains | 0.795683 |
+| Correct only for the fitted gains | 0.875081 |
+| Optimize with memory: `(1.015962, 1.442531)` | 0.888531 |
+
+The optimized gate also gives Bell-state fidelity `0.870128` from `|00⟩`.
+Vary the hidden order by `±0.02` and each gain independently by `±5%`.
+Across all eight corners the optimized gate scored at least `0.866238`
+and beat the uncalibrated commands by at least `0.060380`. It did **not**
+always beat gain correction alone: the smallest paired difference was
+`−0.002534`. These are finite-grid checks of one pulse pair, not a global
+optimum or a robustness guarantee.
+
 ## Native build prerequisites
 
 Complete the [LLVM 23 host setup](installation.md#llvm-23-build-host): LLVM
