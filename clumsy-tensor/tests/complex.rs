@@ -4,6 +4,7 @@ use clumsy_tensor::{
     Device,
     DynLayout,
     Result,
+    StorageFormat,
     Tensor,
     bytes,
     spectral::{
@@ -115,6 +116,22 @@ async fn check<T: clumsy_tensor::TensorElement + PartialEq + std::fmt::Debug>(
     assert!(result.device().same_device(&device.as_ref()));
     assert_eq!(result.dtype(), T::DTYPE);
     assert_eq!(result.to_device(&Device::Cpu).await?.as_slice::<T>()?, expected);
+    Ok(())
+}
+
+#[clumsy_tensor::test]
+async fn c128_operations_on_component_aligned_region() -> Result<()> {
+    let d = Device::from_env()?;
+    let data = Tensor::from_slice_on(&[0f64, 3., 4., 5., 12., 8., 15.], &[7], &d).await?;
+    // SAFETY: the upload initializes the entire F64 range on the owning stream.
+    let pairs = unsafe { data.storage_region(8..56, StorageFormat::Dense(DType::F64), &[3, 2])? };
+    let z = pairs.view_as_complex()?;
+    assert_eq!(z.storage().alignment(), 8);
+    check(&d, z.abs().await?, &[5f64, 13., 17.]).await?;
+    let stride = z.view(DynLayout::strided(&[2], &[2])?, 0)?;
+    let c = Complex::<f64>::new;
+    check(&d, stride.conj().await?, &[c(3., -4.), c(8., -15.)]).await?;
+    check(&d, stride.mul(&stride).await?, &[c(-7., 24.), c(-161., 240.)]).await?;
     Ok(())
 }
 

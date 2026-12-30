@@ -34,6 +34,8 @@ fn native_scalars_have_one_shared_identity_and_exact_storage_width() {
     check::<Complex<f64>>(DType::C128, 16);
     assert_eq!(align_of::<Complex<f32>>(), align_of::<f32>());
     assert_eq!(align_of::<Complex<f64>>(), align_of::<f64>());
+    assert_eq!(clumsy_compute::memory::alignment::<Complex<f64>>(), align_of::<f64>());
+    assert_eq!(clumsy_compute::memory::alignment::<[f64; 2]>(), 16);
 }
 
 #[test]

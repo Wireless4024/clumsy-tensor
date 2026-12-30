@@ -95,7 +95,10 @@ macro_rules! component {
             }
         }
         // SAFETY: two identical IEEE floats in repr(C) have no padding or pointers.
-        unsafe impl MemoryValue for Complex<$real> {}
+        unsafe impl MemoryValue for Complex<$real> {
+            // A view of adjacent components can start one component into an allocation.
+            const ALIGN_AS_PACKET: bool = false;
+        }
         impl ArithmeticIdentity for Complex<$real> {
             const ZERO: Self = Self::new(0., 0.);
             const ONE: Self = Self::new(1., 0.);
