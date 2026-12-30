@@ -78,6 +78,40 @@ For both orbits, maximum relative energy drift fell from `1.446e-6` to
 not exactly unitary. The state is never renormalized, so the measured drift
 shows the timestep error, not physical loss of probability.
 
+## Prepare a Bell pair
+
+```sh
+CLUMSY_DEVICE=cpu cargo run --locked -j 6 -p clumsy-tensor \
+  --no-default-features --example two_qubit
+```
+
+A fair coin can reproduce a 50:50 split between `|00⟩` and `|11⟩`. It can't
+reproduce their quantum coherence. That's why [two_qubit.rs](https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-tensor/examples/two_qubit.rs)
+checks the relative phase. In the basis `|00⟩, |01⟩, |10⟩, |11⟩`, set `ℏ = 1`
+and apply two constant pulses, each with Hamiltonian `P/2` for a duration of `π/2`:
+
+1. `P = X ⊗ X` takes `|00⟩` to `(|00⟩ − i|11⟩)/√2`. The density matrix
+   entry `ρ[00,11]` is `i/2`.
+2. `P = Z ⊗ I` rotates the first qubit, giving the Bell state
+   `Φ+ = (|00⟩ + |11⟩)/√2` up to a global phase. Now `ρ[00,11] = 1/2`.
+
+The F64 model evolves the 15 real expectations `r_AB = Tr(ρ (A ⊗ B))` in
+`I, X, Y, Z` order on each qubit, omitting `II` because the trace is one.
+An independent [C128](../tensors/datatypes.md#complex-numbers) calculation
+evolves `ρ` directly as `U ρ U†`. Both use exact rotations for each constant
+pulse, not a timestep approximation.
+
+The example compares all 15 components and checks the trace initially and
+after each of eight equal steps per pulse. It uses all 16 pairs drawn from
+`|0⟩, |1⟩, |+x⟩, |+y⟩`, so even components that stay zero for `|00⟩` get
+tested. For `|00⟩` it also checks both coherences, the final state fidelity
+`(1 + r_XX − r_YY + r_ZZ)/4` against one and the six local expectations
+against zero. All absolute errors must be below `1e-12`.
+
+On CPU the largest component error was `1.888e-15`, and the Bell fidelity
+rounded to `1.000000000000000`. This is state preparation in a closed system,
+not a gate fidelity measurement or a model of noise or memory.
+
 ## Native build prerequisites
 
 Complete the [LLVM 23 host setup](installation.md#llvm-23-build-host): LLVM

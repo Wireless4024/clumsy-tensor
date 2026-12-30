@@ -4,7 +4,7 @@ description: >-
   Run or adapt Clumsy scientific examples for fluid dynamics, Navier-Stokes,
   Taylor-Green fields, cylinder PINNs, inverse fPINNs, beam equations, Taylor ODE
   rollouts, Hamiltonian dynamics, N-body gravity, two-state quantum evolution,
-  Caputo derivatives and fractional integrals.
+  two-qubit Bell states, Caputo derivatives and fractional integrals.
   Use for bounded experiments and numerical qualification.
 ---
 
@@ -27,6 +27,7 @@ below before extending an application.
 | Automatic Taylor derivatives for a beam PINN | [taylor_pinn.rs](../../../clumsy-tensor/examples/taylor_pinn.rs) and [Taylor guide](../../../docs/src/tensors/taylor.md) |
 | Symplectic dynamics and potential fitting | [Hamiltonian guide](../../../docs/src/tensors/autograd.md) and [hamiltonian_fit.rs](../../../clumsy-tensor/examples/common/hamiltonian_fit.rs) |
 | N-body gravity and two-state quantum evolution | [physics_verlet.rs](../../../clumsy-tensor/examples/physics_verlet.rs) and [CPU reference orbits and amplitudes](../../../docs/src/getting-started/scientific-examples.md#gravity-and-a-two-state-quantum-system) |
+| Two-qubit Pauli–Bloch evolution and Bell preparation | [two_qubit.rs](../../../clumsy-tensor/examples/two_qubit.rs) and [pulses, C128 reference and state fidelity](../../../docs/src/getting-started/scientific-examples.md#prepare-a-bell-pair) |
 | Fractional derivatives of uniform samples and thermal order fitting | [Caputo L1 guide](../../../docs/src/tensors/caputo.md) and [caputo_l1.rs](../../../clumsy-tensor/examples/caputo_l1.rs) |
 | Riemann–Liouville integrals and higher Caputo orders from Taylor rows | [fractional_calculus.rs](../../../clumsy-tensor/examples/fractional_calculus.rs) and [order conventions](../../../docs/src/tensors/caputo.md#integrate-a-history) |
 | Recover tracer order and diffusivity with a CPU fPINN | [inverse_fpinn.rs](../../../clumsy-tensor/examples/inverse_fpinn.rs) and [data split and training budget](../../../docs/src/tensors/caputo.md#infer-tracer-transport) |
